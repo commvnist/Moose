@@ -186,6 +186,7 @@ import {
   type NextWays,
   type PinWay,
   type SystemSeal,
+  type Trial,
   type KeptUnsent,
   type Place,
   type Proof,
@@ -622,6 +623,10 @@ async function systemSecret(): Promise<Uint8Array<ArrayBuffer> | KeyStoreError> 
   return opened.secret;
 }
 
+/// The proof this run was unlocked with, while the lock is as it was then:
+/// the move to the system's key store, some time after the start, takes the
+/// PIN or password there along.
+let unlockedBy: Proof | null = null;
 /// The proof that the person who opened this device with its account's
 /// password may give it a new PIN or password, until they did or didn't.
 let accountProof: Proof | null = null;
@@ -675,6 +680,7 @@ async function unlockWith(proof: Proof) {
   try {
     const opened = await at.unlock(proof, KEEP_HISTORY, homeLock());
     if (opened.rekeyed) lockChannel.postMessage("locked");
+    unlockedBy = proof;
     await mendSystem(proof, systemWhy).catch((error: unknown) => console.warn("moose: the system's key store keeps no new key:", error));
     return opened;
   } catch (error) {
@@ -813,8 +819,57 @@ let passwordKnown: boolean | null = null;
 /// The last try to have the system's key store keep the key failed.
 let keepFailed = false;
 
-/// Has the system's key store keep this device's key. Nothing does yet.
-async function keepBySystem(): Promise<void> {}
+/// Has the system's key store keep this device's key, in two runs of the
+/// app. The first makes what will open it, and sees each part open, with
+/// nothing changed yet. A later one sees them open again, as a store may
+/// give back in one run what it never wrote down, and only then puts the key
+/// under them. Anything that is missing leaves the device as it is.
+async function keepBySystem() {
+  const at = globalStore();
+  if (at.isKept() || keepable()) return;
+  const here = await systemHere();
+  if (typeof here === "string" || !KEY_STORES_OFFERED.includes(here.kind)) return;
+  keepFailed = true;
+  const trial = await at.trial();
+  if (trial?.run !== here.run && !(trial && (await takeTrial(trial)))) await makeTrial(here.run);
+  keepFailed = !at.isKept() && !(await at.trial());
+}
+
+/// Makes a trial in this `run`.
+async function makeTrial(run: string) {
+  const at = globalStore();
+  await at.setTrial(null);
+  const made = await sealNew();
+  if (typeof made === "string") return;
+  const listing = await vault.list();
+  if (!listing) return;
+  const hasPassword = listing.items.some((i) => i.item === "wrap/password");
+  const own = at.way("pin");
+  // Never by the store alone.
+  if (!hasPassword && (!own || own.digits)) return;
+  const account = hasPassword ? await putDeviceKey(listing) : null;
+  if (hasPassword && !account) return;
+  await at.setTrial({ system: made.system, account, run });
+}
+
+/// Puts a new secret in the vault for this device, and reads it back.
+async function putDeviceKey(listing: Listing): Promise<Trial["account"]> {
+  const secret = crypto.getRandomValues(new Uint8Array(32));
+  const emptied = listing.items.find(({ item }) => item.startsWith(DEVICE_KEY) && deviceKeyIn(vaultText(listing, item))?.secret === null);
+  const item = emptied?.item ?? DEVICE_KEY + (await hexDigest(crypto.getRandomValues(new Uint8Array(32)))).slice(0, 32);
+  await vault.change(item, (held) => (held && !held.gone ? null : { ...deviceKeyItem(secret) }));
+  const kept = await readDeviceKey(item);
+  return kept && kept !== "unread" && sameBytes(kept, secret) ? { item, hash: await sha256(secret) } : null;
+}
+
+/// This device's secret in the vault's `item`: null where it holds none for
+/// this device, "unread" where the home doesn't answer.
+async function readDeviceKey(item: string): Promise<Uint8Array<ArrayBuffer> | null | "unread"> {
+  const listing = await vault.list().catch(() => null);
+  if (!listing || !saved) return "unread";
+  const key = deviceKeyIn(vaultText(listing, item));
+  return key?.device === thisDevice() ? key.secret : null;
+}
 
 /// The text of `item` in `listing`; null where it isn't there or doesn't open.
 function vaultText(listing: Listing, item: string): string | null {
@@ -824,6 +879,44 @@ function vaultText(listing: Listing, item: string): string | null {
   } catch {
     return null;
   }
+}
+
+/// Puts this device's key under what `trial` made in an earlier run of the
+/// app, once all of it opened again. Resolves false where another trial is
+/// to be made, and true also where it goes on in a later run.
+async function takeTrial(trial: Trial): Promise<boolean> {
+  const at = globalStore();
+  const opened = await openSealed(trial.system.blob, trial.system.hash);
+  if (typeof opened === "string") return opened !== "lost";
+  const system = opened.secret;
+  const news: NewWay[] = [];
+  if (trial.account) {
+    const { item, hash } = trial.account;
+    const secret = await readDeviceKey(item);
+    if (secret === "unread") return true;
+    if (!secret || !sameBytes(await sha256(secret), hash)) return false;
+    news.push({ secret, way: { kind: "account", item } });
+  }
+  const typed = at.way("pin");
+  // A PIN or password goes along, by what it was typed as at this start.
+  const proof = typed && unlockedBy?.kind === "pin" ? unlockedBy : null;
+  if (!typed) news.push({ secret: system, way: { kind: "system" } });
+  else if (!proof) return true;
+  else if (typed.digits) {
+    const { salt, m, t, p } = typed;
+    news.push({ secret: await systemPinSecret(proof.secret, system), way: { kind: "system-pin", salt, m, t, p } });
+  } else {
+    const { salt, m, t, p } = typed;
+    news.push({ secret: proof.secret, way: { kind: "pin", salt, m, t, p, digits: false } });
+  }
+  if (!news.some(({ way }) => way.kind === "account" || way.kind === "pin")) return false;
+  const first = !at.isLockSet();
+  await at.startKeeping(news, { blob: trial.system.blob, hash: trial.system.hash }, history ?? KEEP_HISTORY, at.isRemote() ? homeLock() : null, proof, homeLock());
+  unlockedBy = null;
+  noteOwnKey(await at.deviceKey());
+  // Other tabs reload: what they hold is the old key.
+  lockChannel.postMessage(first ? "locked" : "changed");
+  return true;
 }
 
 /// Sees that the vault still holds this device's secret, for this device, and
@@ -963,6 +1056,7 @@ async function setLock(request: Extract<Request, { op: "lockSet" }>) {
   } catch (error) {
     lockFailure(error, proof);
   }
+  unlockedBy = null;
   wakeAll();
   // Other tabs reload, so none keeps offering what this one changed.
   lockChannel.postMessage(firstLock && (pin || passkey) ? "locked" : "changed");
