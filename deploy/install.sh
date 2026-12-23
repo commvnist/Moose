@@ -708,6 +708,8 @@ hand_over() { # hand_over <command> [<argument>...]
         # Through a pipe: others can read an argument, and a file stays on
         # the disk.
         set -- "$@" --key-file -
+        # One is left where this was cut off before.
+        rm -f "$NEXT/.key"
         mkfifo -m 600 "$NEXT/.key" || fail "Couldn't hand the key on to the newest script. $SAFE"
         printf '%s\n' "$BACKUP_KEY" > "$NEXT/.key" &
         exec < "$NEXT/.key"
