@@ -1311,9 +1311,14 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
   // URLs made here, shown until the dialog closes: the server keeps only
   // their tokens' hashes, so this is the one time they can be copied.
   const [tokens, setTokens] = useState<{ hash: string; token: string }[]>([]);
+  // Its server's address, with the door while that is private.
+  const [base, setBase] = useState(`${originOf(screen.host)}/`);
+  useEffect(() => {
+    client.request<{ link: string }>({ op: "linkTo", host: screen.host.split("!")[0], path: "/" }).then(({ link }) => setBase(link), () => undefined);
+  }, [screen.host]);
   const urlOf = (w: Webhook) => {
     const made = tokens.find((t) => t.hash === w.tokenHash);
-    return made ? `${originOf(screen.host)}/v1/hooks/${w.id}/${made.token}` : null;
+    return made ? `${base}v1/hooks/${w.id}/${made.token}` : null;
   };
   /// `made` learns the token's hash before the action goes.
   const issue = async (action: (token: string) => Action, made?: (hash: string) => void) => {

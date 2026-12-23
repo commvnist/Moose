@@ -20,6 +20,7 @@ import type { QueuedText } from "./saver";
 import { editsMessage } from "./rich";
 import { matches, terms, words } from "./search";
 import type { VaultSeen } from "./vault";
+import type { KeptWay } from "./ways";
 
 const DB = "moose";
 const STORE = "kv";
@@ -87,6 +88,8 @@ export interface ListEntry {
   /// Whether the account takes part there under a member key: a device that
   /// hasn't got it yet waits for it. Apps up to 0.9.x don't say.
   member?: boolean;
+  /// The server's door, where one is known, for the account's new devices.
+  door?: string;
 }
 
 /// A member key the account takes part in one community under (decision
@@ -294,6 +297,8 @@ export interface Saved {
   /// Hosts by when a connection there was last lost and none signed in
   /// since: a group whose host stays out of reach a week is shown as gone.
   unreachable?: Record<string, number>;
+  /// The doors of other servers this device was told of, by host (ways.ts).
+  doors?: Record<string, KeptWay>;
   /// The emoji last used on this device, the newest first.
   emoji?: string[];
   /// Whether direct conversations with new friends should be hosted on

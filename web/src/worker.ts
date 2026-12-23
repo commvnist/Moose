@@ -159,7 +159,7 @@ import { takesNaming } from "./threads";
 import { highest, indexOf, lacksAll, listingOf, lostFrom, olderIn, VaultSync, wholeVault, type Listing, type VaultDevice, type VaultItem, type VaultSeen } from "./vault";
 import { blockedKeys, blockedPeople, entriesOf, learnKeys } from "./blocked";
 import { channelPlace, FOR_GOOD, isMuted, levelIn, nextEnd, threadPlace, type PlaceEntry } from "./levels";
-import { communityKey, domainOf, hostNaming, originOf, parseCommunityKey, parseHost, serverName } from "./links";
+import { communityKey, domainOf, hostNaming, originOf, parseCommunityKey, parseHost, serverName, splitDoor } from "./links";
 import {
   AuthMissing,
   History,
@@ -217,6 +217,7 @@ import { end, Saver, type Keep } from "./saver";
 import { MIN_PASSWORD, passwordProblem } from "./password";
 import { KEY_STORES_OFFERED, freeUp, keeperFailed, type KeyStoreAnswer, type KeyStoreCall, type KeyStoreError, type KeyStoreKind, } from "./keyStore";
 import { noAnswer, refusalOf } from "./refusal";
+import { ShutOut, afterFailing, asksFirst, doorOf, doubt, enter, fetch, isHidden, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./ways";
 
 /// How long this device keeps a recovery key nobody has saved yet. After
 /// it, the account can never have one: replacing it takes the old one.
@@ -280,8 +281,8 @@ async function api<T>(
       ...limitOf(path),
     });
     text = await response.text();
-  } catch {
-    throw new Problem(unreachable);
+  } catch (error) {
+    throw new Problem(error instanceof ShutOut ? error.message : unreachable);
   }
   let parsed: unknown = null;
   try {
@@ -303,10 +304,95 @@ async function api<T>(
 
 // -- Servers ------------------------------------------------------------------
 
-function socketUrl(host: string): string {
-  const scheme = location.protocol === "https:" ? "wss" : "ws";
-  return `${scheme}://${host}/v1/gateway`;
+waysOf({
+  /// Another server's door, which the home knows where the account's own
+  /// conversations lead there.
+  async ask(host) {
+    if (!saved?.token || movedTo()) return null;
+    const answer = await authed(saved.token, "POST", "/v1/account/doors", { servers: [host] });
+    return answer.ok ? (((await answer.json()) as { doors: Record<string, string> }).doors[host] ?? null) : null;
+  },
+  changed() {
+    keepDoors();
+    push();
+  },
+});
+
+/// Keeps the doors of other servers with the account, and in its list for its
+/// other devices: a new one gets into a private server only by that.
+function keepDoors() {
+  if (!saved) return;
+  const doors = otherWays();
+  if (JSON.stringify(doors) !== JSON.stringify(saved.doors ?? {})) {
+    saved.doors = doors;
+    void persist();
+  }
+  let list = saved.list;
+  for (const { server, addedAt: _added, removedAt: _removed, ...kept } of present(list)) {
+    const door = doors[server.split("!")[0]]?.door;
+    if (!door || kept.door === door) continue;
+    // As in `markMembers`.
+    list = JSON.parse(mark_entry(JSON.stringify(list), "server", server, true, 0, JSON.stringify({ ...kept, door }))) as ListEntry[];
+  }
+  if (list === saved.list) return;
+  saved.list = list;
+  void persist();
+  void syncList();
 }
+
+/// Takes the door `session`, signed in at `host`, was told.
+async function heardDoor(host: string, session: Session | null) {
+  const door = session?.door();
+  if (door && door !== doorOf(host)) {
+    await offer(host, door);
+    await enter(host);
+  }
+  if (!doorOf(host)) return;
+  await look(host);
+  keepDoors();
+}
+
+/// Tells the home which door this device came through, so that it counts as
+/// one that gets in, and learns the newest.
+async function askHomesDoor() {
+  for (let tries = 0; tries < 2 && saved?.token && !movedTo(); tries++) {
+    const by = await enter(saved.home);
+    const answer = await authed(saved.token, by ? "POST" : "GET", "/v1/account/door", by ? { door: by } : undefined);
+    const { door } = answer.ok ? ((await answer.json()) as { door?: string | null }) : {};
+    if (!door || door === by || !saved) return;
+    await offer(saved.home, door);
+  }
+}
+
+/// Connects `c` again at once where a door was found that lets this device in.
+async function lookForDoor(c: Conn) {
+  const found = await afterFailing(c.host);
+  if (found === "out") push();
+  if (found !== "in" || c.socket || c.closed || c.halted) return;
+  if (c.retryTimer) clearTimeout(c.retryTimer);
+  connect(c);
+}
+
+/// The connections closed to hear a door (`hearDoorSoon`).
+const closedForDoor = new WeakSet<WebSocket>();
+/// How long after joining that is, so that what joining sends is through.
+const HEAR_DOOR_MS = 2_000;
+
+/// A server says its door as a member signs in, and `c` joined after it had:
+/// signs in there again, or this device doesn't get in once the server is
+/// private. The home says its own (`askHomesDoor`).
+function hearDoorSoon(c: Conn) {
+  const { socket } = c;
+  if (!socket || c.community || c.host === saved?.home || doorOf(c.host)) return;
+  setTimeout(() => {
+    if (c.socket !== socket || !c.signedIn || doorOf(c.host)) return;
+    closedForDoor.add(socket);
+    socket.close();
+  }, HEAR_DOOR_MS);
+}
+
+/// Connections waiting for their server's word on its door.
+const entering = new WeakSet<Conn>();
 
 // -- State ------------------------------------------------------------------
 
@@ -635,7 +721,7 @@ function homeLock(): Remote {
         });
       } catch {
         throw new Problem(
-          `Your home server, ${location.host}, can't be reached, and this device needs it to unlock. Try again once you're online.`,
+          shutOut(location.host) ? new ShutOut(location.host).message : `Your home server, ${location.host}, can't be reached, and this device needs it to unlock. Try again once you're online.`,
           "UNREACHABLE",
         );
       }
@@ -2086,7 +2172,8 @@ function pushNow() {
     host: active,
     servers,
     uploads: uploadsFor(active),
-    inviteLink: standing ? withNames(standing, screen.view) : null,
+    inviteLink: standing ? linkFor(withNames(standing, screen.view)) : null,
+    ...(shutOut(c?.community?.host ?? active) ? { shutOut: new ShutOut(c?.community?.host ?? active).message } : {}),
     callCheck: saved?.servers[active]?.callCheck === true,
     recovery: unsavedRecovery(),
     recoveryUntil: saved ? saved.recoveryMadeAt + RECOVERY_KEPT_MS : 0,
@@ -2140,7 +2227,16 @@ function connect(c: Conn) {
   setConnection(c, "connecting");
   // Connected by `settleKeys`.
   if (keysUnsettled) return;
-  const ws = new WebSocket(socketUrl(c.host));
+  if (asksFirst(c.host)) {
+    if (entering.has(c)) return;
+    entering.add(c);
+    void enter(c.host).finally(() => {
+      entering.delete(c);
+      if (!c.socket) connect(c);
+    });
+    return;
+  }
+  const ws = new WebSocket(socketAt(c.host));
   ws.binaryType = "arraybuffer";
   ws.onmessage = (event) => {
     if (!c.session || c.socket !== ws) return;
@@ -2162,6 +2258,7 @@ function connect(c: Conn) {
   ws.onclose = (closed) => {
     if (c.socket !== ws) return;
     const wasSignedIn = c.signedIn;
+    doubt(c.host);
     c.socket = null;
     c.signedIn = false;
     if (c.session) apart(c.host, c.session, (session) => session.disconnected());
@@ -2173,7 +2270,7 @@ function connect(c: Conn) {
       void keepJoining(c, c.joining, busy);
       return;
     }
-    if (closedUnstored.has(ws)) {
+    if (closedUnstored.has(ws) || closedForDoor.has(ws)) {
       setConnection(c, "offline");
       if (!c.closed && !c.halted) connect(c);
       return;
@@ -2206,6 +2303,7 @@ function connect(c: Conn) {
     if (out && (c.turnedAway || closed.code === 1013) && c.host !== saved?.home && c.spaces.size === 0) wait = Math.max(wait, OUT_WAITS_MS);
     c.backoff = Math.min(c.backoff * 2, 30_000);
     c.retryTimer = setTimeout(() => connect(c), wait);
+    if (!wasSignedIn) void lookForDoor(c);
   };
   c.socket = ws;
 }
@@ -2222,7 +2320,7 @@ async function keepJoining(c: Conn, joining: NonNullable<Conn["joining"]>, busy:
   const there = c.turnedAway || busy || (await isThere(c.host));
   if (c.joining !== joining || c.socket || c.closed) return;
   // Nothing is kept of a join that didn't start.
-  if (!there) return fail(c, `${serverName(c.host)} can't be reached right now. Try again later.`, "JOIN_WAITED");
+  if (!there) return fail(c, shutOut(c.host) ? new ShutOut(c.host).message : `${serverName(c.host)} can't be reached right now. Try again later.`, "JOIN_WAITED");
   if (Date.now() >= joining.until)
     return fail(
       c,
@@ -2797,6 +2895,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         follow(event.old, event.new, memberName(screen.view, event.old, event.new));
         break;
       case "signedIn":
+        void heardDoor(elsewhere ? c.community!.host : c.host, elsewhere ? c.community!.session : c.session);
         // Only signing in here, the community's wake is for the other server.
         if (elsewhere || !c.community) wakeAgain(c.community ?? c);
         if (event.member) {
@@ -2862,6 +2961,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         // move home to a community known by one, there may be no other).
         if (c.via === null && c.host === saved?.home) relayAll();
         if (c.via === null && c.host === saved?.home) {
+          void askHomesDoor().catch((error: unknown) => console.warn("moose: the home didn't say its door:", error));
           void syncInbox();
           void readVault();
           void readNotices();
@@ -3065,6 +3165,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
     c.joining = null;
     addToList(c.host, screen.view.community?.root);
     joined.resolve();
+    hearDoorSoon(c);
   }
   if (c.leaving && screen.view.removed) {
     c.leaving = false;
@@ -5987,7 +6088,7 @@ async function putUpload(u: Upload, gone = () => false): Promise<void> {
   if (gone()) return removeBlob(u);
   const sealed = await sealFile(u.file, u.key);
   if (gone()) return removeBlob(u);
-  const url = `${originOf(target.host)}/v1/media/${hexOf(answer.blob)}`;
+  const url = await reach(`${originOf(target.host)}/v1/media/${hexOf(answer.blob)}`);
   const put = putSealed(url, answer.token, sealed, (sent) => {
     u.sent = Math.min(sent, u.total);
     progressTimer ??= setTimeout(() => {
@@ -9493,6 +9594,7 @@ function apply(list: ListEntry[]) {
   for (const e of list) {
     const present = e.addedAt > (e.removedAt ?? 0);
     const named = parseCommunityKey(e.server);
+    if (present && named && e.door) spare(named.host, e.door);
     if (e.server === saved.home || !named) continue;
     const c = conns.get(e.server);
     if (present && !saved.servers[e.server]) {
@@ -11087,8 +11189,8 @@ async function authed(token: string, method: string, path: string, body?: unknow
       // Pictures take as long as the connection needs.
       ...(raw ? {} : limitOf(path)),
     });
-  } catch {
-    throw new Problem("Can't reach your server. Check your connection and try again.");
+  } catch (error) {
+    throw new Problem(error instanceof ShutOut ? error.message : "Can't reach your server. Check your connection and try again.");
   }
 }
 
@@ -11182,7 +11284,7 @@ async function relayGet(link: Linking, slot: number): Promise<string> {
 /// The link a new device shows: `https://{home}/link#{id}.{key}`.
 function parseLink(text: string): { host: string; id: string; key: string } | null {
   try {
-    const url = new URL(text.trim());
+    const url = new URL(splitDoor(text.trim()).url);
     const [id, key, extra] = url.hash.slice(1).split(".");
     if (url.pathname !== "/link" || !id || !key || extra !== undefined) return null;
     if (!/^[A-Za-z0-9_-]{22}$/.test(id) || !/^[A-Za-z0-9_-]{43}$/.test(key)) return null;
@@ -11200,7 +11302,7 @@ async function linkStart(): Promise<{ link: string; qr: string }> {
   const { id } = await api<{ id: string }>("/v1/link", {});
   const key = JSON.parse(link_key()) as { secret: string; public: string };
   linking = { role: "new", id, secret: key.secret, public: key.public, signedIn: null, ended: false };
-  const link = `${location.protocol}//${location.host}/link#${id}.${key.public}`;
+  const link = linkFor(`${location.protocol}//${location.host}/link#${id}.${key.public}`);
   return { link, qr: qr_svg(link) };
 }
 
@@ -12816,6 +12918,7 @@ async function openAccount(step?: string): Promise<Opened> {
       .dropStale(homeLock())
       .catch((error: unknown) => console.error("moose: old device-lock shares not dropped:", error));
   }
+  takeWays(saved.doors ?? {});
   await persist();
   active = saved.home;
   whoAmI(saved);
@@ -12920,7 +13023,7 @@ function reading(request: { conversation?: string; channel: number }): Reading |
 
 /// Requests that begin without the engine and wait for it where they need
 /// it: what a first visit shows doesn't wait for a megabyte to arrive.
-const BEFORE_ENGINE: ReadonlySet<Request["op"]> = new Set(["init", "preview", "signupOpen", "systemAnswer"]);
+const BEFORE_ENGINE: ReadonlySet<Request["op"]> = new Set(["init", "preview", "signupOpen", "systemAnswer", "door", "linkTo"]);
 
 /// The shown community's invites, each with its link where this device made
 /// it. Links that no longer work are forgotten.
@@ -12940,7 +13043,8 @@ function invitesOf(c: Conn): Invite[] {
     kept.links = links;
     void persist();
   }
-  return invites;
+  // With the door as it is now: a link kept may be from before it changed.
+  return invites.map((i) => ({ ...i, link: i.link && linkFor(i.link) }));
 }
 
 /// What removing someone from `c`'s community is done with (removal.ts).
@@ -13162,7 +13266,7 @@ async function serve(request: Request): Promise<unknown> {
         const moved = e instanceof Problem && e.code === "SPACE_MOVED" && e.movedTo;
         const link = moved ? movedInvite(request.inviteCode, moved) : null;
         if (!moved || !link) throw e;
-        return { ...(await ask(new URL(link).host)), movedTo: link };
+        return { ...(await ask(new URL(link).host)), movedTo: linkFor(link) };
       }
     }
     case "join": {
@@ -13986,7 +14090,7 @@ async function serve(request: Request): Promise<unknown> {
         kept.links = { ...kept.links, [invite_id(code)]: named };
         void persist();
       }
-      return named;
+      return linkFor(named);
     }
     case "invites":
       return invitesOf(shown());
@@ -14270,6 +14374,26 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     case "canTellHome":
       return signedInAtHome();
+    case "door": {
+      await offer(request.host, request.door);
+      const waiting = allConns().filter((c) => c.host === request.host && !c.socket && !c.closed && !c.halted);
+      for (const c of waiting) {
+        if (c.retryTimer) clearTimeout(c.retryTimer);
+        connect(c);
+      }
+      if (!request.wait) return null;
+      return { leads: (await enter(request.host)) !== null, known: !!saved && hostNaming(Object.keys(saved.servers), serverName(request.host)) !== undefined };
+    }
+    case "linkTo": {
+      const hidden = await isHidden(request.host);
+      return { link: linkFor(`${originOf(request.host)}${request.path}`), needsDoor: hidden && !doorOf(request.host) };
+    }
+    case "ownLink": {
+      const { host } = location;
+      if (!(await isHidden(host)) || !doorOf(host)) return null;
+      const link = linkFor(`${originOf(host)}/`);
+      return { link, qr: qr_svg(link) };
+    }
     case "mayMove":
       return (await homeDevices())?.may_move ?? true;
     case "renamedRead": {

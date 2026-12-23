@@ -108,7 +108,8 @@ import { foldBlocked, keepSame, pendingShown, rowKey } from "./log/rows";
 import { Viewer } from "./log/Viewer";
 import { MentionOptions } from "./log/writing";
 import { askToKeep, forgetHadAccount, forgetsUnvisited, hadAccount, noteAccount, notingFirst } from "./keep";
-import { domainOf, invitedTo, joinLink, originOf, parseHost, parseInvite, serverName } from "./links";
+import { arrivedWith, forgetDoor, openedAt } from "./arrive";
+import { domainOf, invitedTo, joinLink, parseHost, parseInvite, parseServerLink, serverName, splitDoor } from "./links";
 import { SearchDialog } from "./SearchDialog";
 import { mentionOptions } from "./mentions";
 import { KEEPER, KEYRING_AWAY, likelyStore, upper } from "./keyStore";
@@ -189,13 +190,14 @@ type Route =
   | { page: "home" };
 
 function route(): Route {
-  const fragment = location.hash.slice(1);
-  if (location.pathname === "/claim" && fragment) return { page: "claim", token: fragment };
-  if (location.pathname === "/invite" && fragment) return { page: "invite", code: fragment };
-  const host = parseHost(new URLSearchParams(location.search).get("server") ?? "");
-  if (location.pathname === "/join" && fragment && host) return { page: "join", host, code: fragment };
-  if (location.pathname === "/link" && fragment) return { page: "link", link: location.href };
-  if (location.pathname === "/move") return { page: "move" };
+  const { pathname, hash, searchParams, href } = openedAt;
+  const fragment = hash.slice(1);
+  if (pathname === "/claim" && fragment) return { page: "claim", token: fragment };
+  if (pathname === "/invite" && fragment) return { page: "invite", code: fragment };
+  const host = parseHost(searchParams.get("server") ?? "");
+  if (pathname === "/join" && fragment && host) return { page: "join", host, code: fragment };
+  if (pathname === "/link" && fragment) return { page: "link", link: href };
+  if (pathname === "/move") return { page: "move" };
   return { page: "home" };
 }
 
@@ -214,7 +216,6 @@ export function App() {
   const [signup, setSignup] = useState<"closed" | "open" | "making">("closed");
   const [locked, setLocked] = useState<LockedInfo | null>(null);
   const here = useMemo(route, []);
-  const openedAt = useMemo(() => location.href, []);
   // The page was opened with an account here already: one made or signed in
   // to on an invite page joins with that invite itself.
   const [arrived, setArrived] = useState(false);
@@ -263,6 +264,7 @@ export function App() {
 
   useEffect(() => {
     if (!account) return;
+    forgetDoor();
     noteAccount();
     void askToKeep(false);
   }, [account]);
@@ -391,7 +393,7 @@ export function App() {
     !oldKept &&
     (linked ? before : screen.startedOver && !leftHere && screen.servers.every((s) => s.home))
   ) {
-    return <StartedOver screen={screen} leftHere={leftHere} next={linked ? openedAt : null} onKeep={() => setOldKept(true)} />;
+    return <StartedOver screen={screen} leftHere={leftHere} next={linked ? openedAt.href : null} onKeep={() => setOldKept(true)} />;
   }
   if (account && screen) {
     return (
@@ -1757,7 +1759,17 @@ function ElsewhereAccount({ code, onSignedIn }: { code: string; onSignedIn: () =
       setHere(true);
       return;
     }
-    location.assign(joinLink(domain, location.host, code));
+    void client.request<{ link: string; needsDoor: boolean }>({ op: "linkTo", host: location.host, path: "/" }).then(
+      ({ link, needsDoor }) => {
+        // The server took its door out of the address before this page had it.
+        if (needsDoor && !arrivedWith) {
+          setError(`${serverName(location.host)} is private, so your own app needs the whole invite link. Copy it from where it was sent to you, then paste it in your app, under "Add a server".`);
+          return;
+        }
+        location.assign(joinLink(domain, location.host, code, arrivedWith ?? splitDoor(link).door));
+      },
+      (e: Error) => setError(e.message),
+    );
   }
   return (
     <form onSubmit={go} className="stack elsewhere">
@@ -2006,9 +2018,23 @@ function AddServer({ waits, onClose }: { waits: string | null; onClose: () => vo
   const [error, setError] = useState<string | null>(null);
   const [invite, setInvite] = useState<{ host: string; code: string } | null>(null);
   if (invite) return <JoinDialog host={invite.host} code={invite.code} waits={waits} onClose={onClose} />;
-  function next(event: FormEvent) {
+  async function next(event: FormEvent) {
     event.preventDefault();
+    const own = parseServerLink(link);
+    if (own) {
+      // A private server's link: for one the account is on that shut it out.
+      const { leads, known } = await client.request<{ leads: boolean; known: boolean }>({ op: "door", ...own, wait: true });
+      if (leads && known) onClose();
+      else
+        setError(
+          leads
+            ? `That link opens ${serverName(own.host)}. To join a community there, you need an invite link.`
+            : `${serverName(own.host)} didn't let this device in with that link. Ask its owner for the newest one.`,
+        );
+      return;
+    }
     const parsed = parseInvite(link);
+    if (parsed?.door) await client.request({ op: "door", host: parsed.host, door: parsed.door });
     if (!parsed) {
       setError(`That isn't an invite link. They look like ${location.protocol}//chat.example/invite#…`);
       return;
@@ -2017,7 +2043,7 @@ function AddServer({ waits, onClose }: { waits: string | null; onClose: () => vo
   }
   return (
     <Dialog title="Add a server" onClose={onClose}>
-      <form onSubmit={next} className="stack">
+      <form onSubmit={(e) => void next(e)} className="stack">
         <label>
           <span>Invite link</span>
           <input value={link} onChange={(e) => setLink(e.target.value)} placeholder="Paste the link you were sent" autoFocus data-autofocus />
@@ -2308,7 +2334,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   const banners = (
     <>
       {/* Each server its own: a lost connection is one that server had. */}
-      {!screen.storageFails && <ConnectionBanner key={screen.host} connection={screen.connection} />}
+      {!screen.storageFails && <ConnectionBanner key={screen.host} connection={screen.connection} shutOut={screen.shutOut} />}
       {screen.renamed && <RenamedBanner {...screen.renamed} />}
       <MoveNotices home={screen.home} />
       <AccountBanner screen={screen} />
@@ -3089,7 +3115,7 @@ const DROP_SHOWN_MS = 3_000;
 
 /// That the server isn't reached: at once while the app first reaches it,
 /// and after `DROP_SHOWN_MS` once a connection it had is lost.
-function ConnectionBanner({ connection }: { connection: Screen["connection"] }) {
+function ConnectionBanner({ connection, shutOut }: { connection: Screen["connection"]; shutOut?: string }) {
   const [last, setLast] = useState(connection);
   const [held, setHeld] = useState(false);
   if (connection !== last) {
@@ -3107,7 +3133,7 @@ function ConnectionBanner({ connection }: { connection: Screen["connection"] }) 
   if (connection === "online" || held) return null;
   return (
     <div className={`link-state ${connection}`} role="status">
-      <p>{connection === "connecting" ? "Connecting…" : "You're offline. Messages go when you're back."}</p>
+      <p>{shutOut ?? (connection === "connecting" ? "Connecting…" : "You're offline. Messages go when you're back.")}</p>
     </div>
   );
 }
@@ -3124,7 +3150,13 @@ function MovedBanner({ moved, onRefuse }: { moved: NonNullable<HomeScreen["moved
           " That server doesn't know, and this device can't tell it. It still gives people your old address, so tell them the new one."}
       </p>
       <div className="row">
-        <button onClick={() => location.assign(originOf(moved.host))}>Sign in there</button>
+        <button
+          onClick={() =>
+            void client.request<{ link: string }>({ op: "linkTo", host: moved.host, path: "/" }).then(({ link }) => location.assign(link))
+          }
+        >
+          Sign in there
+        </button>
         <button onClick={onRefuse}>I didn't move it</button>
       </div>
     </div>
