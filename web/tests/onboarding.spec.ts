@@ -6358,6 +6358,7 @@ test("a move no signed-in device made changes nothing at home, is asked about, a
     await stays.getByRole("button", { name: "Change keys…" }).click();
     await laptop.getByRole("dialog", { name: "Change keys" }).getByRole("button", { name: "Cancel" }).click();
     expect(await serves()).toBe(here);
+    await dialogGone(laptop);
     await laptop.reload();
     await expect(await settingsOf(laptop, "Account")).toContainText(here);
     await closeSettings(laptop);
@@ -6967,6 +6968,7 @@ test("a device of the person's that a refusal signed out keeps its messages, ask
     await expect(asked).toHaveCount(0);
     await laptop.reload();
     await expect(await devices(laptop)).toHaveCount(2, { timeout: 30_000 });
+    await dialogGone(phone);
     await phone.reload();
     await expect(log(phone).getByText("from the phone")).toBeVisible({ timeout: 60_000 });
   } finally {
@@ -7303,6 +7305,7 @@ test("a browser that deletes what isn't visited says so, and whoever isn't asked
     await expect(days(page)).toHaveCount(0);
     await closeSettings(page);
     await expect(setup).toContainText("Nobody else is here yet.");
+    await dialogGone(page);
     await page.reload();
     await expect(setup).toContainText("Nobody else is here yet.", { timeout: 30_000 });
     await page.evaluate(() => localStorage.removeItem("moose.dataSeen"));
@@ -7757,7 +7760,7 @@ test("a new device whose server leaves out saved lists stops before it opens a c
     await expect(tablet.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
     await expect(tablet.getByRole("region", { name: "Warning" })).toHaveCount(0);
     // It makes no second key for the profile where there should be one.
-    await (await settingsOf(tablet, "Profile")).getByLabel("Status").fill("Out sailing");
+    await (await settingsOf(tablet, "Profile")).getByLabel("About you").fill("Out sailing");
     await tablet.getByRole("button", { name: "Save", exact: true }).click();
     await expect(tablet.getByText("Your server didn't give your profile's key, which it should have. Try again in a moment.")).toBeVisible({ timeout: 30_000 });
     expect(await vault.read("profile")).toBeNull();
@@ -8400,6 +8403,7 @@ test("a device that put back an older list still asks before it changes the keys
     await closeSettings(phone);
     // With the index left out as well, and after another start.
     sql("DELETE FROM vault_items WHERE item = 'index'");
+    await dialogGone(phone);
     await phone.reload();
     await expect.poll(async () => (await there.index())?.items.blocked ?? 0, { timeout: 30_000 }).toBeGreaterThan(2);
     await (await settingsOf(phone, "Account")).getByRole("button", { name: "Change keys…" }).click();
@@ -8529,6 +8533,7 @@ test("new keys in a log delete nothing until a home has them from a signed-in de
     await sure.getByRole("button", { name: "Cancel" }).click();
     await expect(sure).toHaveCount(0);
     expect((await keptAccount(phone)).identity).toBeTruthy();
+    await dialogGone(phone);
     await phone.reload();
     await expect(asked).toBeVisible({ timeout: 60_000 });
 
@@ -8663,6 +8668,7 @@ for (const [from, port, name] of [
         await expect(page.getByRole("heading", { name: "Name not readable", level: 1 })).toBeVisible({ timeout: 60_000 });
         await expect(page.getByText("An older invite link to this community may still bring them back.", { exact: false })).toBeVisible();
         await screen(page, "92-names-closed");
+        await dialogGone(page);
         await page.goto(invite);
       }
       await expect(page.getByRole("heading", { name: "general", level: 1 })).toBeVisible({ timeout: 60_000 });

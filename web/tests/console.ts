@@ -96,6 +96,13 @@ function watchBrowser(browser: Browser) {
   browser.newContext = async (...options) => {
     const context = await newContext(...options);
     await watchContext(context);
+    // Once a test ran out of time its contexts are gone: that closing one
+    // fails must not hide the step it stood at.
+    const close = context.close.bind(context);
+    context.close = (options) =>
+      close(options).catch((error: unknown) => {
+        if (test.info().status !== "timedOut") throw error;
+      });
     return context;
   };
 }
