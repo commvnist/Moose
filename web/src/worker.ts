@@ -151,7 +151,8 @@ import {
 import { Sent } from "./changes";
 import { roomFor } from "./pictures";
 import { Reading } from "./reading";
-import { deletionKey, emptied } from "./deletions";
+import { deletionKey, disappeared, emptied } from "./deletions";
+import { dueUntil, isDue, sweep, type Timed } from "./expiry";
 import { editsMessage } from "./rich";
 import { SEALED_PLACEHOLDERS, claimedName, readable, unnamedGroup, withNames } from "./names";
 import { takesNaming } from "./threads";
@@ -2471,6 +2472,7 @@ type Unsent = Pick<ChatMessage, "channel" | "text"> & {
   sendId: string;
   /// Unix seconds, 0 where that isn't known.
   queuedAt: number;
+  disappearsAfter: number;
   thread: ThreadRef | null;
   title: string;
   attachments: ArrivedFile[];
@@ -3012,6 +3014,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
   if (c.community) c.community.screen.view = screen.view;
   wakeDue(c.host, c.community ?? c, false);
   showKept(c.host, c);
+  sweepOnceKnown(c.host, c);
   judgeHeld(c);
   markQueued(c.host, c);
   nameFormer(c);
@@ -3228,7 +3231,7 @@ async function fetchPinned(c: Conn, channel: number) {
     if (engineOf(c) !== session) return;
     let added = false;
     for (const m of kept) {
-      if (c.dropped.has(`${channel}:${m.id}`)) continue;
+      if (c.dropped.has(`${channel}:${m.id}`) || isOver(c, m)) continue;
       const held = session.held(m.sender, channel, m.title ?? "", m.text) ?? null;
       added = showBeside(c.host, c.screen, { ...m, held }) || added;
     }
@@ -3286,6 +3289,12 @@ interface Keeper extends Wakeful {
   dropped: Set<string>;
   /// The automod rules the shown messages were last judged by, as JSON.
   heldBy?: string;
+  /// The session whose messages that are due went, once it knew its server's
+  /// time.
+  sweptFor?: Session | null;
+  /// Kept messages that are due by this device's clock alone aren't shown
+  /// until the server's time is known: they may be.
+  withheld?: boolean;
 }
 
 /// Shown messages already judged by their keeper's current automod rules.
@@ -3324,7 +3333,7 @@ function placeOf(where: string, k: Keeper, kept: History | Held | null = history
 
 /// A message event as the engine gives it (crates/wasm `event_json`): what
 /// a message lacks is null there.
-type ArrivedMessage = Omit<ChatMessage, "attachments" | "replyTo" | "targetRef" | "reaction" | "edit" | "deletion"> & {
+type ArrivedMessage = Omit<ChatMessage, "attachments" | "replyTo" | "targetRef" | "reaction" | "edit" | "deletion" | "received"> & {
   attachments: ArrivedFile[];
   replyTo: number | null;
   targetRef: string | null;
@@ -3370,7 +3379,7 @@ function received(
     if (event.targetRef) takeDeletion(where, k, event.channel, event.deletion.target, event.sender, event.targetRef);
     return null;
   }
-  const m: KeptMessage = asLeft({
+  let m: KeptMessage = asLeft({
     id: event.id,
     channel: event.channel,
     sender: event.sender,
@@ -3390,7 +3399,17 @@ function received(
     })),
     ...placement(event),
     ...rich(event),
+    received: Math.floor(Date.now() / 1000),
   });
+  // One its server still gives after its time: at most its place, for the
+  // replies in its thread.
+  if (isOver(k, m) === true) {
+    if (!m.replies || m.deleted) {
+      wanted.delete(`${where}#${m.channel}:${m.id}`);
+      return null;
+    }
+    m = disappeared(m);
+  }
   const loaded = k.screen.loaded;
   if (wanted.delete(`${where}#${m.channel}:${m.id}`) && loaded && !k.screen.messages[m.channel]?.some((x) => x.id === m.id)) {
     showBeside(where, { loaded }, m);
@@ -3421,7 +3440,7 @@ function received(
   const target = m.edit && list.find((x) => x.id === m.edit!.target);
   if (target && edits(m, target)) change(list, target.id, { shown: { text: m.text, by: m.id } });
   readings.get(k.screen.messages)?.get(m.channel)?.arrived(m);
-  return m.deleted ? null : m;
+  return m.deleted || m.disappeared ? null : m;
 }
 
 /// The messages remembered as deleted, for everyone or here alone; the
@@ -3831,7 +3850,10 @@ function rich(m: {
   previews?: LinkPreview[];
   reaction?: ChatMessage["reaction"] | null;
   edit?: ChatMessage["edit"] | null;
-}): Partial<Pick<ChatMessage, "ref" | "replyTo" | "targetRef" | "emoji" | "previews" | "reaction" | "edit">> {
+  disappearsAfter?: number;
+  received?: number;
+  disappeared?: boolean;
+}): Partial<Pick<ChatMessage, "ref" | "replyTo" | "targetRef" | "emoji" | "previews" | "reaction" | "edit" | "disappearsAfter" | "received" | "disappeared">> {
   const out: ReturnType<typeof rich> = {};
   if (m.ref) out.ref = m.ref;
   if (m.replyTo != null) out.replyTo = m.replyTo;
@@ -3843,6 +3865,9 @@ function rich(m: {
     out.reaction = { target, emoji, remove, ...(custom ? { custom } : {}) };
   }
   if (m.edit) out.edit = { target: m.edit.target };
+  if (m.disappearsAfter) out.disappearsAfter = m.disappearsAfter;
+  if (m.received !== undefined) out.received = m.received;
+  if (m.disappeared) out.disappeared = true;
   return out;
 }
 
@@ -3920,6 +3945,9 @@ function showKept(where: string, k: Keeper) {
 /// can't be shown doesn't keep the others from it: it is read at each start.
 function addKept(where: string, k: Keeper, m: KeptMessage) {
   if (k.dropped.has(`${m.channel}:${m.id}`)) return;
+  const over = isOver(k, m);
+  if (over === "perhaps") k.withheld = true;
+  if (over) return;
   try {
     addMessage(k.screen, m, where);
   } catch (error) {
@@ -3976,6 +4004,125 @@ function readingOf(where: string, k: Keeper, channel: number): Reading | null {
   return reading;
 }
 
+
+// -- Messages that disappear ----------------------------------------------------
+
+/// How often messages that are due go; servers too delete them by the hour.
+const SWEEP_EVERY_MS = 3_600_000;
+/// Up to when messages are due (expiry.ts), and whether the server's time is
+/// known, by session: read once for all that arrive together.
+const clocks = new Map<Session, { until: number; known: boolean }>();
+
+function clockOf(session: Session): { until: number; known: boolean } {
+  let clock = clocks.get(session);
+  if (!clock) {
+    if (clocks.size === 0) setTimeout(() => clocks.clear());
+    const view = JSON.parse(session.view(Date.now())) as View;
+    clock = { until: dueUntil(view, Date.now() / 1000), known: view.serverAhead !== null };
+    clocks.set(session, clock);
+  }
+  return clock;
+}
+
+/// Whether `m` is due at `k`: "perhaps" where this device's clock says so and
+/// the server's time isn't known.
+function isOver(k: Keeper, m: Timed): boolean | "perhaps" {
+  const session = sessionIn(k);
+  if (!session || !isDue(m, Date.now() / 1000)) return false;
+  const { until, known } = clockOf(session);
+  return isDue(m, until) || (!known && "perhaps");
+}
+
+/// Every place with messages, and what keeps them: a community followed at
+/// another server is its own connection's.
+function keepers(): [string, Keeper & { screen: { loaded?: Screen["loaded"] } }][] {
+  const rooms = allSpaces().filter((s) => s.of === null);
+  return [...[...conns.values()].map((c) => [c.host, c] as [string, Conn]), ...rooms.map((s) => [s.key, s] as [string, Space])];
+}
+
+/// Has the messages at `of` that are due go, from the screen and from what
+/// this device kept.
+async function sweepDue(of = keepers()) {
+  const places: (Place & { until: number })[] = [];
+  let shown = false;
+  const known: typeof of = [];
+  for (const [where, k] of of) {
+    const session = sessionIn(k);
+    // It notices that this device's clock was set anew, before it says what
+    // the server's is.
+    if (!session || !apart(where, session, (s) => s.tick(Date.now()))) continue;
+    clocks.delete(session);
+    const { until, known: heard } = clockOf(session);
+    k.sweptFor = heard ? session : null;
+    if (heard) known.push([where, k]);
+    shown = sweepShown(where, k, until) || shown;
+    const place = placeOf(where, k);
+    if (place) places.push({ ...place, until });
+  }
+  if (shown) push();
+  for (const c of allConns()) after(c);
+  if (!history || places.length === 0) return;
+  try {
+    for (const { where, channel, ids } of await history.expire(places)) {
+      for (const id of ids) if (keptEdits.has(editKey(where, channel, id))) keepEdit(editKey(where, channel, id), null);
+      const k = of.find(([place]) => place === where)?.[1];
+      if (k) void readings.get(k.screen.messages)?.get(channel)?.recount();
+    }
+  } catch (error) {
+    // They are looked for again at the next round.
+    console.error(`moose: messages that are due weren't deleted: ${error instanceof Error ? error.name : typeof error}`);
+  }
+  for (const [where, k] of known) {
+    if (!k.withheld) continue;
+    k.withheld = false;
+    k.keptFor = null;
+    showKept(where, k);
+  }
+}
+
+/// Has them go once `k`'s session knows its server's time.
+function sweepOnceKnown(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"] } }) {
+  const session = sessionIn(k);
+  if (!session || k.sweptFor === session || (k.screen.view?.serverAhead ?? null) === null) return;
+  k.sweptFor = session;
+  setTimeout(() => void sweepDue([[where, k]]));
+}
+
+/// Takes the messages due by `until` off `k`'s screen; answers whether there
+/// were any.
+function sweepShown(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"] } }, until: number): boolean {
+  let any = false;
+  for (const lists of [k.screen.messages, k.screen.loaded]) {
+    for (const [of, list] of Object.entries(lists ?? {})) {
+      const channel = Number(of);
+      if (!list.some((m) => isDue(m, until))) continue;
+      any = true;
+      const { gone, emptied: places } = sweep(list, until);
+      for (const m of list) {
+        if (!gone.has(m.id) && !places.has(m.id)) continue;
+        m.attachments.forEach((_, index) => fileSecrets.delete(where, channel, m.id, index));
+        readings.get(k.screen.messages)?.get(channel)?.forget(m.id);
+        if (m.reaction || m.edit) continue;
+        postMessage({ type: "unnotify", place: where, message: m.id } satisfies Push);
+        keepEdit(editKey(where, channel, m.id), null);
+        // Until there is a history to look through.
+        const place = history ? null : placeOf(where, k, held);
+        if (place) held!.dropAnswered(place, channel, m.id);
+      }
+      const fewer = new Map<number, number>();
+      for (const m of list) if (m.thread && !m.deleted && gone.has(m.id)) fewer.set(m.thread.id, (fewer.get(m.thread.id) ?? 0) + 1);
+      lists![channel] = list
+        .filter((m) => !gone.has(m.id))
+        .map((m) => {
+          const left = places.has(m.id) ? disappeared(m) : m;
+          return fewer.has(m.id) && left.replies ? { ...left, replies: Math.max(0, left.replies - fewer.get(m.id)!) } : left;
+        });
+    }
+  }
+  return any;
+}
+
+setInterval(() => void sweepDue(), SWEEP_EVERY_MS);
 
 /// One place's part in a search: what of it may be shown, and by which
 /// names.
@@ -5520,6 +5667,7 @@ function rowOf(where: string, u: Unsent): PendingMessage {
     ...(u.emoji.length ? { emoji: u.emoji } : {}),
     ...(u.previews.length ? { previews: u.previews } : {}),
     sendId: u.sendId,
+    disappearsAfter: u.disappearsAfter,
   };
   outgoing.set(row.key, { request, where, files: u.attachments.length ? null : [] });
   return row;
@@ -5600,7 +5748,10 @@ function deliverMessage(pending: PendingMessage, request: SendRequest, where: st
     previews: request.previews ?? [],
     thread: request.thread ? { id: request.thread.id, hash: request.thread.hash } : null,
     title: request.title?.trim() ?? "",
+    disappearsAfter: request.disappearsAfter,
   };
+  // Tried again, it stays as long as it was to at first.
+  request.disappearsAfter ??= placeKnown(where)?.screen.view?.community?.messageTimer;
   pending.ref = target.session.send_content(request.channel, JSON.stringify(message), Date.now());
   // The engine has it: it is no draft any more, and is kept as on its way
   // in the same write.
@@ -6202,6 +6353,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   notePeople(s);
   wakeDue(s.key, s, true);
   showKept(s.key, s);
+  sweepOnceKnown(s.key, s);
   judgeHeld(s);
   markQueued(s.key, s);
   askReplica(s);
@@ -13056,9 +13208,12 @@ async function serve(request: Request): Promise<unknown> {
               previews: request.previews ?? [],
             };
       const thread = request.thread ? { id: request.thread.id, hash: request.thread.hash } : null;
+      // It goes with its message, on every device and server.
+      const its = k ? withEdits(k, request.channel, request.target)[0] : undefined;
+      const lasting = its ? { disappearsAfter: its.disappearsAfter ?? 0, targetTime: its.serverTime } : {};
       orRefused(target.screen, () => {
         const sendId = request.op === "edit" ? b64(crypto.getRandomValues(new Uint8Array(16))) : undefined;
-        const sent = target.session.send_content(request.channel, JSON.stringify({ ...message, thread, sendId }), Date.now());
+        const sent = target.session.send_content(request.channel, JSON.stringify({ ...message, ...lasting, thread, sendId }), Date.now());
         // In place of one that wasn't taken before.
         if (request.op === "edit") {
           const key = editKey(where, request.channel, request.target);

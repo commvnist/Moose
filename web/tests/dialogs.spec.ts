@@ -61,11 +61,11 @@ const screen: Screen = {
     me,
     member: true,
     removed: false,
-    reading: false,
+    reading: false, hubClears: true, serverAhead: 0, newestSent: 0,
     community: {
       name: "Book club", root: "", namesKey: null, channels: [channel(1, "general"), channel(2, "design")], categories: [], members: [member], roles: [],
       bans: [], invited: [], replicasOnHomes: true, replicaServers: [], verification: "none", automod: [], verifyWait: 0, moderates: true,
-      revealingInvites: 0, offeredTo: null, permissions: 1, webhooks: [],
+      revealingInvites: 0, messageTimer: 0, mayChangeTimer: false, offeredTo: null, permissions: 1, webhooks: [],
     },
   },
   ready: [1, 2],

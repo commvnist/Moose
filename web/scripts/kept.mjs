@@ -49,7 +49,8 @@ const KEPT = {
   "web/src/App.tsx": [`"moose-move"`, `"moose-move-ready"`],
   "web/src/Settings.tsx": [`"moose-move"`, `"moose-move-ready"`],
   // In the browser: a new name opens an empty database, or forgets a choice.
-  "web/src/store.ts": [`"moose"`, `"moose-history"`, `"moose-search"`, `"moose-push"`, `"moose-search-index"`],
+  "web/src/store.ts": [`"moose"`, `"moose-history"`, `"moose-search"`, `"moose-push"`, `"moose-search-index"`, `DUE = "due"`, `NAMES = "names"`],
+  "web/src/keep.ts": [`"moose.hadAccount"`],
   "web/src/voice.ts": [`"moose.voice"`],
   "web/src/sounds.ts": [`"moose.sounds"`],
   "web/src/emoji.ts": [`"moose.emoji"`],

@@ -13,7 +13,7 @@ export function deletionKey(sender: string, ref: string): string {
 
 /// What stays of a deleted message: its place, so the thread it roots and
 /// the replies quoting it still have one, and nothing it said. `hidden`:
-/// removed from this device only.
+/// removed from this device only. Its place goes when its time comes.
 export function emptied<M extends ChatMessage>(m: M, hidden = false): M {
   return {
     id: m.id,
@@ -30,5 +30,13 @@ export function emptied<M extends ChatMessage>(m: M, hidden = false): M {
     ...(m.replies !== undefined ? { replies: m.replies, lastReplyAt: m.lastReplyAt } : {}),
     deleted: true,
     ...(hidden ? { hidden } : {}),
+    ...(m.disappearsAfter ? { disappearsAfter: m.disappearsAfter } : {}),
+    ...(m.received !== undefined ? { received: m.received } : {}),
   } as unknown as M;
+}
+
+/// What stays of a message that disappeared while replies need its place.
+export function disappeared<M extends ChatMessage>(m: M): M {
+  const { disappearsAfter: _, hidden: _h, ...left } = emptied(m);
+  return { ...left, disappeared: true } as unknown as M;
 }

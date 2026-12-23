@@ -13,7 +13,8 @@
 
 import type { PlaceEntry } from "./levels";
 import type { ChatMessage, Draft, FileInfo, PendingMessage, Remembered, Request } from "./protocol";
-import { emptied } from "./deletions";
+import { disappeared, emptied } from "./deletions";
+import { dueAt, isDue, sweep } from "./expiry";
 import { plain } from "./markdown";
 import type { QueuedText } from "./saver";
 import { editsMessage } from "./rich";
@@ -2568,7 +2569,15 @@ interface Row extends Sealed {
   k: Key;
   t: number;
   n: number;
+  /// When it is due, for one that disappears.
+  due?: number;
 }
+
+/// A row to write, with the messages it names.
+type Writing = Row & { names?: number[] };
+
+/// The messages of one channel that disappeared.
+export type Expired = Place & { channel: number; ids: number[] };
 
 /// A kept message's key: its place's `where` and `root`, its channel, its id.
 type Key = [string, string, number, number];
@@ -2582,6 +2591,16 @@ const GENERATION = "generation";
 /// The last generation that messages were dropped for to seal the others
 /// again, in `META`.
 const DROPPED = "dropped";
+/// In `META`, by when they are due (Unix seconds): the rows of messages that
+/// disappear, as `[DUE, time, ...k]`. A row written again or dropped may
+/// leave one behind, which goes when its time comes.
+const DUE = "due";
+type DueKey = [typeof DUE, number, ...Key];
+/// In `META`, by the message named: what edits, reacts to or replies to one
+/// that disappears, as `[NAMES, where, root, channel, named, id]`. They go
+/// with the one named, or keep its place.
+const NAMES = "names";
+type NamesKey = [typeof NAMES, string, string, number, number, number];
 
 export function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   return a.length === b.length && a.every((x, i) => x === b[i]);
@@ -2994,6 +3013,14 @@ export class History {
       row: { k: [place.where, place.root, message.channel, message.id] as Key, t: message.serverTime },
       message,
     }));
+    // One kept again has its time from when this device first had it.
+    for (const each of batch) {
+      const { k } = each.row;
+      if (!each.message.disappearsAfter) continue;
+      const [was] = await openRows(this.key, await readAll<Row>(this.db, MESSAGES, IDBKeyRange.only(k)), this.older);
+      if (was?.received === undefined || was.sender !== each.message.sender || was.ref !== each.message.ref) continue;
+      each.message = { ...each.message, received: Math.min(was.received, each.message.received ?? Infinity) };
+    }
     // An edit is kept on the message it edits too, as the text it now
     // shows, so search finds the message by what it says now.
     for (const { row, message } of [...batch]) {
@@ -3008,11 +3035,11 @@ export class History {
       if (same) same.message = { ...same.message, shown };
       else batch.push({ row: { k, t: target.serverTime }, message: { ...target, shown } });
     }
-    const rows: Row[] = await Promise.all(
+    const rows: Writing[] = await Promise.all(
       batch.map(async ({ row, message }) => {
         const sealed = await seal(this.key, message, row.k);
         // The sealed text, and about what its key and fields take.
-        return { ...row, ...sealed, n: sealed.data.byteLength + 64 };
+        return { ...row, ...sealed, n: sealed.data.byteLength + 64, ...dueOf(message), names: namesOf(message) };
       }),
     );
     const { replaced, dropped } = await this.put(rows);
@@ -3087,12 +3114,107 @@ export class History {
     }
     const message = emptied(kept, hidden);
     const sealed = await seal(this.key, message, at(id));
-    const { dropped } = await this.put([{ k: at(id), t: kept.serverTime, ...sealed, n: sealed.data.byteLength + 64 }]);
+    const { dropped } = await this.put([{ k: at(id), t: kept.serverTime, ...sealed, n: sealed.data.byteLength + 64, ...dueOf(message) }]);
     return async () => {
       await told();
       await this.index.added([{ k: at(id), message, replaced: true }]);
       await this.index.removed(dropped);
     };
+  }
+
+  /// Deletes the messages of `places` that disappear and are due by the time
+  /// given for each (expiry.ts), with their edits and reactions, leaving
+  /// the place of one that replies need. Answers what went, by channel.
+  async expire(places: (Place & { until: number })[]): Promise<Expired[]> {
+    const until = new Map(places.map((p) => [JSON.stringify([p.where, p.root]), p.until]));
+    const most = Math.max(0, ...until.values());
+    const due = await this.run("look for messages that are due", async () => {
+      await this.follow();
+      return transaction(this.db, "readonly", (tx) =>
+        request<DueKey[]>(tx.objectStore(META).getAllKeys(IDBKeyRange.bound([DUE, 0], [DUE, most, []]))),
+      );
+    });
+    const channels = new Map<string, { place: Place; channel: number; until: number; due: DueKey[] }>();
+    for (const key of due) {
+      const [, at, where, root, channel] = key;
+      const upTo = until.get(JSON.stringify([where, root]));
+      if (upTo === undefined || at > upTo) continue;
+      const name = JSON.stringify([where, root, channel]);
+      const of = channels.get(name) ?? { place: { where, root }, channel, until: upTo, due: [] };
+      of.due.push(key);
+      channels.set(name, of);
+    }
+    const expired: Expired[] = [];
+    // One at a time, so that what else is read or written takes its turn.
+    for (const each of channels.values()) {
+      const went = await this.run("delete messages that are due", () => this.expireIn(each));
+      if (went) expired.push(went);
+    }
+    return expired;
+  }
+
+  private async expireIn({ place, channel, until, due }: { place: Place; channel: number; until: number; due: DueKey[] }): Promise<Expired | null> {
+    const at = (id: number): Key => [place.where, place.root, channel, id];
+    const name = (named: number, id: number): NamesKey => [NAMES, place.where, place.root, channel, named, id];
+    const get = async (ids: Iterable<number>) => {
+      const rows = await transaction(this.db, "readonly", (tx) =>
+        Promise.all([...ids].map((id) => request<Row | undefined>(tx.objectStore(MESSAGES).get(at(id))))),
+      );
+      return this.open(rows.filter((r) => r !== undefined));
+    };
+    const ids = new Set(due.map((key) => key[5]));
+    const over = (await get(ids)).filter((m) => isDue(m, until));
+    // The place of one that disappeared before may be needed no more.
+    const left = (await get(new Set(over.flatMap(namesOf).filter((id) => !ids.has(id))))).filter((m) => m.disappeared);
+    for (const m of left) ids.add(m.id);
+    const last = Math.max(0, ...over.map((m) => m.id));
+    // What names those, and what names one before them that isn't here.
+    const missing = new Set<number>();
+    const naming = await transaction(this.db, "readonly", async (tx) => {
+      const [store, meta] = [tx.objectStore(MESSAGES), tx.objectStore(META)];
+      const from = [NAMES, place.where, place.root, channel];
+      const before = await request<NamesKey[]>(meta.getAllKeys(IDBKeyRange.bound(from, [...from, last])));
+      for (const id of new Set(before.map((key) => key[4]))) if (!(await request(store.getKey(at(id))))) missing.add(id);
+      const their = await Promise.all([...ids].map((id) => request<NamesKey[]>(meta.getAllKeys(IDBKeyRange.bound([...from, id], [...from, id, []])))));
+      return [...before.filter((key) => missing.has(key[4]) && !ids.has(key[4])), ...their.flat()];
+    });
+    const have = new Set([...over, ...left].map((m) => m.id));
+    const list = [...over, ...left, ...(await get(new Set(naming.map((key) => key[5]).filter((id) => !have.has(id)))))];
+    const { gone, emptied: places } = sweep(list, until, (id) => missing.has(id));
+    const stay = await Promise.all(
+      list
+        .filter((m) => places.has(m.id))
+        .map(async (m) => {
+          const message = disappeared(m);
+          const sealed = await seal(this.key, message, at(m.id));
+          return { message, row: { k: at(m.id), t: m.serverTime, ...sealed, n: sealed.data.byteLength + 64 } as Row };
+        }),
+    );
+    await transaction(this.db, "readwrite", async (tx) => {
+      await this.checkGeneration(tx);
+      const store = tx.objectStore(MESSAGES);
+      const meta = tx.objectStore(META);
+      let bytes = (await request<number | undefined>(meta.get(BYTES))) ?? 0;
+      for (const k of [...gone].map(at).concat(stay.map(({ row }) => row.k))) {
+        bytes -= (await request<Row | undefined>(store.get(k)))?.n ?? 0;
+        store.delete(k);
+      }
+      for (const { row } of stay) {
+        store.put(row);
+        bytes += row.n;
+      }
+      // Not of one that is still there: it didn't open now.
+      for (const key of due) {
+        const row = await request<Row | undefined>(store.get(at(key[5])));
+        if (row?.due !== key[1]) meta.delete(key);
+      }
+      for (const m of list) if (gone.has(m.id)) for (const id of namesOf(m)) meta.delete(name(id, m.id));
+      for (const key of naming) if (!(await request(store.getKey(at(key[4])))) || !(await request(store.getKey(at(key[5]))))) meta.delete(key);
+      meta.put(Math.max(0, bytes), BYTES);
+    });
+    await this.index.added(stay.map(({ row, message }) => ({ k: row.k, message, replaced: true })));
+    await this.index.removed([...gone].map(at));
+    return gone.size + stay.length > 0 ? { ...place, channel, ids: [...gone, ...places] } : null;
   }
 
   /// Drops every message kept for `where`, under any root.
@@ -3103,6 +3225,12 @@ export class History {
     void this.run("forget messages", async () => {
       await this.follow();
       await this.remove(IDBKeyRange.bound([where], [where, []]));
+      await transaction(this.db, "readwrite", async (tx) => {
+        const meta = tx.objectStore(META);
+        const due = await request<DueKey[]>(meta.getAllKeys(IDBKeyRange.bound([DUE], [DUE, []])));
+        for (const key of due) if (key[2] === where) meta.delete(key);
+        meta.delete(IDBKeyRange.bound([NAMES, where], [NAMES, where, []]));
+      });
       await this.index.forget(where);
     });
   }
@@ -3118,6 +3246,7 @@ export class History {
         const meta = tx.objectStore(META);
         tx.objectStore(MESSAGES).clear();
         meta.put(0, BYTES);
+        for (const kind of [DUE, NAMES]) meta.delete(IDBKeyRange.bound([kind], [kind, []]));
         // It may name a lock that went with that account.
         if (this.generation === null) meta.delete(GENERATION);
         else meta.put(this.generation, GENERATION);
@@ -3266,7 +3395,7 @@ export class History {
   /// Where the browser's own quota is reached first, the oldest tenth goes
   /// and the write is tried once more. Answers the rows that replaced one
   /// kept under their key (as JSON) and the keys of those dropped.
-  private async put(rows: Row[], retried = false): Promise<{ replaced: Set<string>; dropped: Key[] }> {
+  private async put(rows: Writing[], retried = false): Promise<{ replaced: Set<string>; dropped: Key[] }> {
     const replaced = new Set<string>();
     const dropped: Key[] = [];
     try {
@@ -3275,11 +3404,17 @@ export class History {
         const store = tx.objectStore(MESSAGES);
         const meta = tx.objectStore(META);
         let bytes = (await request<number | undefined>(meta.get(BYTES))) ?? 0;
-        for (const row of rows) {
+        for (const { names = [], ...row } of rows) {
           const old = await request<Row | undefined>(store.get(row.k));
           if (old) replaced.add(JSON.stringify(row.k));
           bytes += row.n - (old?.n ?? 0);
           store.put(row);
+          if (row.due !== undefined) meta.put(true, [DUE, row.due, ...row.k] satisfies DueKey);
+          for (const id of names) {
+            const [where, root, channel, own] = row.k;
+            const timed = row.due ?? (await request<Row | undefined>(store.get([where, root, channel, id])))?.due;
+            if (timed !== undefined) meta.put(true, [NAMES, where, root, channel, id, own] satisfies NamesKey);
+          }
         }
         bytes = await this.dropOldest(store, bytes, this.limit, dropped);
         meta.put(bytes, BYTES);
@@ -3339,6 +3474,15 @@ export class History {
     });
   }
 }
+
+/// What a row says of when `message` is due.
+const dueOf = (message: KeptMessage) => {
+  const due = dueAt(message);
+  return due === null ? {} : { due };
+};
+
+/// The messages `m` names: what it edits, reacts to or replies to.
+const namesOf = (m: KeptMessage) => [m.edit?.target, m.reaction?.target, m.thread?.id, m.replyTo].filter((id) => id !== undefined);
 
 /// Opens `rows` with `key`, or `older` where there is one still, leaving out
 /// and reporting any that don't open (altered, or moved from another key).

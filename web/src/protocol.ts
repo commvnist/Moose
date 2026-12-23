@@ -149,6 +149,8 @@ export type Request =
       /// Set by the worker as it first goes: 16 random bytes (base64url)
       /// that make every try of it one message to its server.
       sendId?: string;
+      /// Set with it: how long it was to stay then, in seconds.
+      disappearsAfter?: number;
     }
   /// Sends a message that failed once more, or forgets it.
   | { op: "sendAgain" | "discard"; key: string; conversation?: string }
@@ -837,6 +839,14 @@ export interface View {
   removed: boolean;
   /// Read from a replica, read-only, while its hub can't be reached.
   reading: boolean;
+  /// Whether the server deletes messages that disappear.
+  hubClears: boolean;
+  /// How far its clock is ahead of this device's, in seconds; null while
+  /// that isn't known.
+  serverAhead: number | null;
+  /// A time two other members have reached, by what they signed (Unix
+  /// seconds): the server's clock can't be before it.
+  newestSent: number;
   community: {
     name: string;
     /// The founding entry's hash, base64url: invite links carry it.
@@ -866,6 +876,10 @@ export interface View {
     revealingInvites: number;
     /// The member the owner offers the community to, hex.
     offeredTo: string | null;
+    /// How long messages stay that are sent from now on, in seconds; 0: for
+    /// good.
+    messageTimer: number;
+    mayChangeTimer: boolean;
     /// This member's permissions across the community.
     permissions: number;
     webhooks: Webhook[];
@@ -930,6 +944,15 @@ export interface ChatMessage {
   deleted?: boolean;
   /// Deleted on this device only.
   hidden?: boolean;
+  /// How long it stays, in seconds, as its sender signed it (expiry.ts);
+  /// absent for one that stays for good.
+  disappearsAfter?: number;
+  /// When this device first had it (Unix seconds, its own clock); absent
+  /// where an app kept it that knew no such messages.
+  received?: number;
+  /// What is left of one that disappeared: only its place, for the replies
+  /// that need it.
+  disappeared?: boolean;
   /// This member's deletion of it waits to be sent.
   deleting?: boolean;
   /// This member's edit of it that waits to be sent, shown in its place.

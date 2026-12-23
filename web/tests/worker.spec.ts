@@ -30,7 +30,7 @@ globalThis.WebSocket = class {
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { startDms, saved: () => saved, serve, sessionOf, conns, saver, communityCards, finishAccount, takeNewKeys, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store };
+globalThis.inside = { startDms, saved: () => saved, serve, sessionOf, conns, saver, communityCards, finishAccount, takeNewKeys, sweepDue, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -254,6 +254,115 @@ test("a message its sender deletes leaves no words on the disk, also where it co
   await one.page.close();
   const next = await tab(context);
   expect(await keeps(next)).toEqual(["", "said after"]);
+});
+
+/// Seconds from now, by this machine's clock, which is the worker's too.
+const ago = (seconds: number) => Math.floor(Date.now() / 1000) - seconds;
+/// A message to stay a day, sent, stored and had `seconds` ago.
+const day = (id: number, text: string, seconds: number, more: Record<string, unknown> = {}) =>
+  message(id, text, { sentAt: ago(seconds), serverTime: ago(seconds), disappearsAfter: 86_400, ...more });
+/// Has the disk hold `events`' messages as had when they were sent.
+const kept = ({ worker }: Tab, events: ReturnType<typeof day>[]) =>
+  worker.evaluate(
+    ([where, all]) => {
+      for (const { type, replyTo, targetRef, reaction, edit, thread, ...m } of all as any[]) (globalThis as any).inside.kept().keep({ where, root: "root 7" }, { ...m, received: m.sentAt });
+    },
+    [ROOM, events] as const,
+  );
+
+/// Has `seconds` pass, and what is due then go.
+const later = ({ worker }: Tab, seconds: number) =>
+  worker.evaluate(async (ms) => {
+    const now = Date.now;
+    Date.now = () => now() + ms;
+    await (globalThis as any).inside.sweepDue();
+  }, seconds * 1000);
+
+test("a message due while the app was closed isn't shown at the next start, and goes once the server's time is known", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await kept(one, [day(1, "over", 90_000), day(2, "not yet", 80_000), message(3, "stays")]);
+  await one.page.close();
+  // The server can't be reached: nothing is deleted by this device's clock.
+  const two = await tab(context);
+  await expect.poll(() => shows(two)).toEqual(["not yet", "stays"]);
+  await two.worker.evaluate(() => (globalThis as any).inside.sweepDue());
+  expect(await keeps(two)).toEqual(["not yet", "over", "stays"]);
+  // Its clock is behind this device's: not over after all.
+  await says(two, HOME, { space: "7", clock: { serverAhead: -10_000 } });
+  await expect.poll(() => shows(two)).toEqual(["over", "not yet", "stays"]);
+  expect(await keeps(two)).toEqual(["not yet", "over", "stays"]);
+  await two.page.close();
+  const three = await tab(context);
+  await expect.poll(() => shows(three)).toEqual(["not yet", "stays"]);
+  await says(three, HOME, { space: "7", clock: { serverAhead: 5 } });
+  await expect.poll(() => keeps(three)).toEqual(["not yet", "stays"]);
+  expect(await shows(three)).toEqual(["not yet", "stays"]);
+});
+
+test("a message on screen goes when it is due, with its edits and its notification, and its place stays for a reply", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await one.worker.evaluate(() => {
+    const send = globalThis.postMessage;
+    (globalThis as any).told = [];
+    globalThis.postMessage = (m: any) => (m?.type === "unnotify" && (globalThis as any).told.push(m.message), send(m));
+  });
+  await says(one, HOME, {
+    space: "7",
+    clock: { serverAhead: 0 },
+    events: [
+      day(1, "over", 86_390),
+      day(2, "answered", 86_390),
+      day(3, "over, edited", 80_000, { edit: { target: 1 }, targetRef: "r1" }),
+      day(4, "an answer", 80_000, { replyTo: 2, targetRef: "r2" }),
+    ],
+  });
+  expect(await shows(one)).toEqual(["over", "answered", "over, edited", "an answer"]);
+  await later(one, 20);
+  expect(await shows(one)).toEqual(["", "an answer"]);
+  expect(await keeps(one)).toEqual(["", "an answer"]);
+  expect(await one.worker.evaluate(() => (globalThis as any).told)).toEqual([1, 2]);
+});
+
+test("a message its server still gives after its time is neither shown nor kept", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await says(one, HOME, {
+    space: "7",
+    clock: { serverAhead: 0 },
+    events: [day(1, "over", 90_000), day(2, "a root", 90_000, { replies: 2 }), day(3, "not yet", 80_000)],
+  });
+  expect(await shows(one)).toEqual(["", "not yet"]);
+  expect(await keeps(one)).toEqual(["", "not yet"]);
+});
+
+test("a reaction or edit says how long its message stays, and a text tried again what its first try had", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await says(one, HOME, { space: "7", events: [day(1, "goes", 80_000, { sender: "me" }), message(2, "stays")] });
+  const sent = () =>
+    one.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.texts.map((t: any) => [t.disappearsAfter, t.targetTime]), ROOM);
+  await ask(one, { op: "react", channel: 1, target: 1, targetRef: "r1", emoji: "x", remove: false });
+  await ask(one, { op: "edit", channel: 1, target: 1, targetRef: "r1", text: "goes too" });
+  await ask(one, { op: "react", channel: 1, target: 2, targetRef: "r2", emoji: "x", remove: false });
+  const [reaction, edit, other] = await sent();
+  expect(reaction[0]).toBe(86_400);
+  expect(edit).toEqual(reaction);
+  expect(other).toEqual([0, 2]);
+  expect(Math.abs(reaction[1] - ago(80_000))).toBeLessThan(60);
+  // The timer was on as it was written, and is off as it is tried again.
+  const timer = (seconds: number) =>
+    one.worker.evaluate(
+      ([room, seconds]) => ((globalThis as any).inside.sessionOf(room).screen.view.community.messageTimer = seconds),
+      [ROOM, seconds] as const,
+    );
+  await timer(604_800);
+  await write(one, "a week");
+  await says(one, HOME, { space: "7", refuse: "a week" });
+  await timer(0);
+  await ask(one, { op: "sendAgain", key: "a week" });
+  expect((await sent()).at(-1)[0]).toBe(604_800);
 });
 
 test("trying again a message that is no longer here says so", async ({ context }) => {
@@ -494,6 +603,23 @@ test("a message its sender deletes while none can be kept is not there at the ne
   expect(await keeps(next)).toEqual(["", "said after"]);
 });
 
+test("a message that is due while none can be kept is not there at the next start", async ({ context }) => {
+  await device(context);
+  const holder = await context.newPage();
+  await holder.goto(origin);
+  await forgetHeld(holder);
+  const app = await tab(context);
+  expect(await accountWarning(app)).toContain("kept until the app is opened again");
+  await says(app, HOME, { space: "7", clock: { serverAhead: 0 }, events: [day(1, "over", 86_390), day(2, "not yet", 80_000)] });
+  await later(app, 20);
+  expect(await shows(app)).toEqual(["not yet"]);
+  await save(app);
+  await app.page.close();
+  await holder.close();
+  const next = await tab(context);
+  expect(await keeps(next)).toEqual(["not yet"]);
+});
+
 test("an edit the engine refuses at once is answered with its refusal", async ({ context }) => {
   await device(context);
   const one = await tab(context);
@@ -585,6 +711,7 @@ test("an edit still on its way as its tab closes is there to save again in anoth
   expect(await notice(two, ROOM)).toBe("Your edit wasn't sent. Save it again, or cancel.");
   await expect.poll(() => keptEdits(two)).toHaveLength(2);
   await ask(two, { op: "dropEdit", channel: 1, id: 3 });
+  await two.worker.evaluate(() => (globalThis as any).inside.saver.settled());
   await two.page.close();
   const next = await tab(context);
   // What the closed tab's account had left to send goes, but not what was
@@ -1015,6 +1142,35 @@ test("a connection that has sent nothing for a minute asks its server something,
   // Not again until another minute has passed without a frame.
   expect(await at(119_000)).toBe(1);
   expect(await at(120_000)).toBe(2);
+});
+
+test("what a community followed at another server says is kept, shown at the next start, and goes when it is due", async ({ context }) => {
+  const times = { addedAt: 1, sealedRecovery: "" };
+  await device(context, true, {
+    list: [{ server: HOME, root: "root", ...times }],
+    members: [{ root: "root", seed: "", recovery: "", ...times }],
+  });
+  const seen = (tab: Tab) =>
+    tab.worker.evaluate((home) => ((globalThis as any).inside.conns.get(home).screen.messages[1] ?? []).map((m: any) => m.text), HOME);
+  const onDisk = (tab: Tab) =>
+    tab.worker.evaluate(async (where) => {
+      const { messages } = await (globalThis as any).inside.kept().newest({ where, root: "root 9" }, 50);
+      return messages.map((m: any) => m.text);
+    }, HOME);
+  const app = await tab(context);
+  await expect.poll(() => connections(app, HUB)).toBe(1);
+  await says(app, HUB, { space: "9", clock: { serverAhead: 0 }, events: [day(1, "over soon", 86_390), message(2, "stays")] });
+  expect(await seen(app)).toEqual(["over soon", "stays"]);
+  expect(await onDisk(app)).toEqual(["over soon", "stays"]);
+  await save(app);
+  await app.page.close();
+  const next = await tab(context);
+  await expect.poll(() => connections(next, HUB)).toBe(1);
+  await says(next, HUB, { space: "9", clock: { serverAhead: 0 }, events: [{ type: "changed" }] });
+  await expect.poll(() => seen(next)).toEqual(["over soon", "stays"]);
+  await later(next, 20);
+  expect(await seen(next)).toEqual(["stays"]);
+  expect(await onDisk(next)).toEqual(["stays"]);
 });
 
 test("what a community followed at another server says is kept, and its threads, pins, commands and reports go there", async ({ context }) => {

@@ -480,6 +480,76 @@ test("search finds a message as soon as it is kept, before it is written, and on
   });
 });
 
+test("messages that are due go from the disk and from search with what names them, also after a lock is set, and no others", async ({ tab }) => {
+  const page = await tab();
+  const timed = (id: number, text: string, more = {}) => ({ ...message(id, text), sentAt: 100, serverTime: 100, received: 100, disappearsAfter: 50, ref: `r${id}`, hash: `h${id}`, ...more });
+  const found = await page.evaluate(
+    async ([place, other, all, again]) => {
+      await store.save({ an: "account" }, []);
+      const history = await store.openHistory(() => {});
+      for (const m of all) history.keep(place, m);
+      history.keep(other, all[0]);
+      const texts = async (at = place) => (await history.newest(at, 50)).messages.map((m: any) => (m.disappeared ? "a place" : m.text));
+      const finds = async (word: string) => (await history.search([{ ...place, channels: [1] }], word, 9, () => true)).hits.length;
+      const allOf = (db: string, name: string, what: "getAll" | "getAllKeys") =>
+        new Promise<any[]>((resolve) => {
+          const asked = indexedDB.open(db);
+          asked.onsuccess = () => {
+            asked.result.transaction(name).objectStore(name)[what]().onsuccess = (e: any) => {
+              asked.result.close();
+              resolve(e.target.result);
+            };
+          };
+        });
+      const notes = async () => (await allOf("moose-history", "meta", "getAllKeys")).filter(Array.isArray);
+      /// How much the words found by take, those of a message that went no
+      /// more among them.
+      const words = async () => (await allOf("moose-search", "chunks", "getAll")).reduce((sum, c) => sum + c.data.byteLength, 0);
+      await texts();
+      await is.lock(history);
+      // Had again later, its time is still from the first.
+      history.keep(place, again);
+      const before = [await texts(), await finds("secret")];
+      const early = await history.expire([{ ...place, until: 149 }]);
+      const still = await texts();
+      const indexed = await words();
+      const changed = await history.expire([{ ...place, until: 150 }]);
+      const fewer = (await words()) < indexed;
+      const named = (await notes()).filter(([kind]) => kind === "names").map((key) => key.slice(4));
+      const after = [await texts(), await finds("secret"), await finds("newer"), await finds("stays")];
+      const some = await words();
+      const later = await history.expire([{ ...place, until: 1000 }]);
+      const none = (await words()) < some;
+      return { before, early, still, fewer: fewer && none, named, changed, after, later, last: await texts(), other: await texts(other), again: await history.expire([{ ...place, until: 2000 }]), notes: await notes() };
+    },
+    [
+      place,
+      { where: "there", root: "r" },
+      [
+        timed(1, "a secret"),
+        { ...message(2, "stays"), sender: 3 },
+        timed(3, "a newer secret", { edit: { target: 1 }, targetRef: "r1", received: 140 , sentAt: 140, serverTime: 140 }),
+        timed(4, "", { reaction: { target: 1, emoji: "x", remove: false }, targetRef: "r1", sentAt: 140, serverTime: 140, received: 140 }),
+        timed(5, "a root of a secret"),
+        timed(6, "a reply", { thread: { id: 5, hash: "h5" }, sentAt: 500, serverTime: 500, received: 500 }),
+        timed(7, "a secret answer", { replyTo: 6, targetRef: "r6" }),
+      ],
+      timed(1, "a secret", { serverTime: 900, received: 900 }),
+    ] as const,
+  );
+  const here = (...ids: number[]) => ({ ...place, channel: 1, ids });
+  expect(found.before).toEqual([["a secret", "stays", "a newer secret", "", "a root of a secret", "a reply", "a secret answer"], 3]);
+  expect([found.early, found.still]).toEqual([[], found.before[0]]);
+  expect(found.changed).toEqual([here(1, 7, 3, 4, 5)]);
+  expect(found.fewer).toBe(true);
+  expect(found.named).toEqual([[5, 6]]);
+  expect(found.after).toEqual([["stays", "a place", "a reply"], 0, 0, 1]);
+  expect([found.later, found.last]).toEqual([[here(6, 5)], ["stays"]]);
+  expect([found.other, found.again]).toEqual([["a secret"], []]);
+  // Nothing is left that says when they were due, but of the other place's.
+  expect(found.notes).toEqual([["due", 150, "there", "r", 1, 1]]);
+});
+
 test("a deletion written beside the account after its message takes it at the next start", async ({ tab }) => {
   const first = await tab();
   await first.evaluate(

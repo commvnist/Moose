@@ -198,6 +198,17 @@ export class Reading {
     for (const ids of this.replies.values()) ids.delete(id);
   }
 
+  /// Messages went from what is kept: counts what is left anew.
+  recount(): Promise<void> {
+    return this.run(async () => {
+      const { history, place, channel } = this.shelf;
+      const gap = this.gap;
+      if (gap) this.gap = { ...gap, count: await history.count(place, channel, gap.before, gap.after) };
+      if (this.before !== null) await this.countBefore();
+      this.tell();
+    }, undefined);
+  }
+
   /// A thread opened beside the list: its root and replies stay, wherever
   /// the list goes.
   open(root: number) {

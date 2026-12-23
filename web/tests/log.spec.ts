@@ -542,6 +542,35 @@ test("a message that may have arrived says so, and is sent again only once that 
   await expect.poll(() => tell(page, (fake) => fake.again)).toEqual(["a"]);
 });
 
+test("a picture open over the window is put away, and not kept, once its message is gone", async ({ page }) => {
+  await open(page, "n=60");
+  const row = page.locator("[data-message]", { has: page.locator(".picture-open") }).last();
+  await row.scrollIntoViewIfNeeded();
+  await row.locator(".picture-open").first().click();
+  const viewer = page.locator(".viewer");
+  const url = await viewer.locator("img").getAttribute("src");
+  await page.evaluate(() => {
+    const [revoke, all] = [URL.revokeObjectURL, ((window as any).revoked = [] as string[])];
+    URL.revokeObjectURL = (url) => {
+      all.push(url);
+      revoke.call(URL, url);
+    };
+  });
+  const kept = () => page.evaluate((url) => !(window as any).revoked.includes(url), url);
+  const id = Number(/\d+/.exec((await viewer.getAttribute("aria-label"))!));
+  const gone = (message: number) =>
+    page.evaluate((message) => {
+      const { fake } = window as unknown as { fake: Fake };
+      fake.notice({ type: "unnotify", place: fake.screen.host, message });
+    }, message);
+  await gone(id + 1);
+  await expect(viewer).toBeVisible();
+  expect(await kept()).toBe(true);
+  await gone(id);
+  await expect(viewer).toHaveCount(0);
+  await expect.poll(kept).toBe(false);
+});
+
 test("a sound plays in place", async ({ page }) => {
   await open(page, "n=24");
   const row = page.locator("[data-message]", { hasText: "voice-22.mp3" });

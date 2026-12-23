@@ -5,7 +5,7 @@
 // asks; whoever tests with it drives the rest through `window.fake`.
 
 import { apply, Sent } from "../../src/changes";
-import type { Channel, ChatMessage, Draft, FileInfo, Member, Request, Screen } from "../../src/protocol";
+import type { Channel, ChatMessage, Draft, FileInfo, Member, Push, Request, Screen } from "../../src/protocol";
 import { roomFor } from "../../src/pictures";
 import { Reading } from "../../src/reading";
 import type { History, KeptMessage } from "../../src/store";
@@ -170,7 +170,7 @@ const screen: Screen = {
     me: ME,
     member: true,
     removed: false,
-    reading: false,
+    reading: false, hubClears: true, serverAhead: 0, newestSent: 0,
     community: {
       name: "Perf",
       root: "root",
@@ -187,7 +187,7 @@ const screen: Screen = {
       automod: [],
       verifyWait: 0,
       moderates: false,
-      revealingInvites: 0,
+      revealingInvites: 0, messageTimer: 0, mayChangeTimer: false,
       offeredTo: null,
       permissions: 0x70060,
       webhooks: [],
@@ -330,7 +330,7 @@ async function pictureOf(id: number, index: number): Promise<Blob> {
   return canvas.convertToBlob({ type: "image/png" });
 }
 
-export type Notice = { type: "notify" };
+export type Notice = Extract<Push, { type: "notify" | "unnotify" }>;
 
 export class WorkerError extends Error {
   constructor(
@@ -436,6 +436,9 @@ async function serve(r: Request): Promise<unknown> {
   }
 }
 
+/// Who hears what the worker tells the page.
+const noticed = new Set<(notice: Notice) => void>();
+
 export class Client {
   requests: Request[] = [];
   request<T = unknown>(request: Request): Promise<T> {
@@ -450,7 +453,10 @@ export class Client {
   }
   subscribeScreen = (listener: (s: Screen) => void) => this.onScreen(listener);
   screen = () => told;
-  onNotice = () => () => {};
+  onNotice = (listener: (notice: Notice) => void) => {
+    noticed.add(listener);
+    return () => void noticed.delete(listener);
+  };
   onRemoved = () => () => {};
   onDrafts = () => () => {};
   onEmoji = () => () => {};
@@ -462,6 +468,8 @@ export class Client {
 const stored: { at: number; drafts: Record<string, Draft | null> }[] = [];
 
 const fake = {
+  /// Tells the page what the worker would.
+  notice: (notice: Notice) => noticed.forEach((listener) => listener(notice)),
   /// The messages the page asked to send again.
   again: [] as string[],
   /// The warnings the page said were on screen.

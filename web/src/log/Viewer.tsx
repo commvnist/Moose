@@ -7,6 +7,7 @@ import { time } from "../dates";
 import { ChevronLeftIcon, ChevronRightIcon, CloseIcon, CopyIcon, DownloadIcon } from "../icons";
 import { shownInline, type ChatMessage, type FileInfo } from "../protocol";
 import type { Shown } from "../rich";
+import { client } from "../session";
 import { useBack } from "../ui/back";
 import { say } from "../ui/Notice";
 import { useOpened } from "./Files";
@@ -67,6 +68,11 @@ export function Viewer({
   const [busy, setBusy] = useState(false);
   const opener = useRef(document.activeElement);
   useBack(true, onClose);
+  // Its message was deleted, or disappeared.
+  useEffect(
+    () => client.onNotice((n) => n.type === "unnotify" && n.place === shown.where && n.message === shown.message && onClose()),
+    [shown, onClose],
+  );
 
   useLayoutEffect(() => {
     dialog.current!.showModal();
