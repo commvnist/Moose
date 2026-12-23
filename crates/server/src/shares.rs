@@ -182,7 +182,7 @@ impl Sums {
         let of = |sum: Option<&Sum>| {
             let sum = sum.copied().unwrap_or_default();
             if spared {
-                sum.all - sum.before
+                sum.all.saturating_sub(sum.before)
             } else {
                 sum.all
             }
@@ -331,7 +331,7 @@ impl Shares {
         let mut sums = self.sums.lock().expect("sums lock");
         let read_at = sums.read_at;
         let person = sums.people.entry(who.as_bytes().to_vec()).or_default();
-        let unsent = size.min(person.all - person.before);
+        let unsent = size.min(person.all.saturating_sub(person.before));
         person.all -= unsent;
         *self.way().entry(*who).or_default() += size;
         Sending {
@@ -633,15 +633,35 @@ async fn parts_since(dir: &Path) -> Result<Duration, ServerError> {
 mod tests {
     use super::*;
 
-    /// Whoever read the sum of what someone sent before a file was added to
-    /// it finds the file still on its way.
+    /// Files from before there were parts that were taken off again leave
+    /// less than what is noted as from before.
     #[tokio::test]
-    async fn a_sent_file_stays_on_its_way_while_its_sender_is_judged() {
+    async fn less_than_was_there_before_the_parts_counts_as_nothing() {
+        let shares = shares().await;
+        let who = moose_core::keys::SigningKey::from_seed(&[1; 32]).public();
+        let sum = Sum { all: 5, before: 9 };
+        let key = who.as_bytes().to_vec();
+        shares.sums.lock().unwrap().people.insert(key, sum);
+        let sending = shares.sending(&who, 3);
+        assert_eq!(sending.unsent, 0);
+        let held = |sums: &Sums| sums.held(&Holder::Person(&who, false), true).own;
+        assert_eq!(held(&shares.sums.lock().unwrap()), 0);
+    }
+
+    async fn shares() -> Arc<Shares> {
         let pool = PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
         let dir = std::env::temp_dir().join(hex(&crate::random_bytes::<8>()));
         std::fs::create_dir(&dir).unwrap();
         let shares = Shares::new(pool, &dir, 1_000_000_000, None).await.unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+        shares
+    }
+
+    /// Whoever read the sum of what someone sent before a file was added to
+    /// it finds the file still on its way.
+    #[tokio::test]
+    async fn a_sent_file_stays_on_its_way_while_its_sender_is_judged() {
+        let shares = shares().await;
         let who = moose_core::keys::SigningKey::from_seed(&[1; 32]).public();
         let judging = shares.judging.read().await;
         shares.sending(&who, 20_000_000).stored();
