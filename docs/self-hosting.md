@@ -191,7 +191,9 @@ server, that server has to get in too. The two tell each other by themselves,
 once both run a version that knows private mode. `private on` refuses while
 one can't get in yet, and names it: its members would see those conversations
 as abandoned, and could take them over. Ask its owner to update and try again
-a minute after, or go on without it by adding `--cut-off` and its name. A
+a minute after, or go on without it by adding `--cut-off` and its name. Where
+it says that nobody here has opened the conversation since the update, have one
+of its people here open Moose once. A
 server that none of your people deal with isn't given the link. The command
 names it and goes on: if its people have a conversation on your server, that
 will look abandoned to them, and they could take it over.
@@ -245,7 +247,10 @@ for itself, in its volume `moose_caddy_config`. Whoever can read those has it.
 
 If another web server or proxy of yours stands in front, only that one can
 hide what it answers by itself. `sudo moose doctor` asks as a stranger would
-and says when something shows.
+and says when something shows. One that takes the place of Moose's own Caddy
+has to set the header `Moose-Way` to the link's 32 characters where a request's
+path starts with them, and remove it everywhere else: without it, someone who
+isn't given the link, such as a banned account, can't join calls.
 
 ## Updating
 

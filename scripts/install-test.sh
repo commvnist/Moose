@@ -759,6 +759,10 @@ check "the server counts a signed-in device that hasn't used the link" "says_out
 no_private "private mode with servers that can't get in" "To go on without them: sudo .* private on --cut-off off.example.net --cut-off old.example.net" on --yes
 no_private "private mode with one of them left" "To go on without it: sudo .* private on --cut-off old.example.net --cut-off off.example.net" on --yes --cut-off old.example.net
 no_private "cutting off a server that isn't there" "doesn't deal with old.example" on --yes --cut-off old.example
+who_is_out "devices: 0" "server: friend.example.net unopened"
+no_private "private mode with a server whose conversation nobody here has opened" "To go on without it: sudo .* private on --cut-off friend.example.net" on --yes
+check "it says what to do about it" "grep -q 'Nobody here has opened the conversation shared with friend.example.net since the update' '$WORK/outv' && grep -q 'Have them open Moose once' '$WORK/outv'"
+no_private "private mode without it, and without an answer" "answer typed at a terminal, or --yes" on --cut-off friend.example.net
 who_is_out "devices: 1" "elsewhere: 0" "webhooks: 2" "invites: 1" "server: friend.example.net ok"
 no_private "private mode without an answer" "answer typed at a terminal, or --yes" on
 check "it says first who would be shut out" "grep -q 'Signed-in device that .*: 1\$' '$WORK/outv' && grep -q 'Webhooks that .*: 2\$' '$WORK/outv' && ! grep -q 'Members' '$WORK/outv'"

@@ -2831,7 +2831,7 @@ say_who_is_out() { # say_who_is_out <what> <text, with %s for the plural>
 some_above() { [ "$(who_is_out devices)" = 0 ] || printf ' (some may be on the devices above)'; }
 
 # The servers this one deals with that wouldn't get in, but for those the owner
-# leaves out: "<name> <old or waiting>", a line each. One that isn't to get in
+# leaves out: "<name> <old, unopened or waiting>", a line each. One that isn't to get in
 # (untold) holds nothing up.
 servers_out() {
     local name state
@@ -2861,6 +2861,9 @@ refuse_cut_off_servers() { # refuse_cut_off_servers <the command to give again>
     say "and its members could take them over. These can't:"
     printf '%s\n' "$out" | while read -r name state; do
         if [ "$state" = old ]; then say "  $name runs a version that can't reach a private server. Ask its owner to update, and try again a minute after"
+        elif [ "$state" = unopened ]; then
+            say "  Nobody here has opened the conversation shared with $name since the update."
+            say "  Have them open Moose once, or go on with --cut-off"
         else say "  $name hasn't answered through the link yet. It is asked again each hour"; fi
     done
     fail "To go on without $([ "$(printf '%s\n' "$out" | wc -l)" = 1 ] && echo it || echo them): sudo $MOOSE $1$(for name in $cut; do printf ' --cut-off %s' "$name"; done). $SAFE"
