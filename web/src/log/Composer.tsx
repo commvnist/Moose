@@ -137,17 +137,17 @@ export function Composer({
   const uploading = adding.length > 0 || files.some((f) => !f.ready);
 
   const chosen = files.length + adding.length;
+  /// How many files were here when the app closed, which went with it: said
+  /// until others are chosen, the message goes, or the person has read it.
+  const [gone, setGone] = useState(() => (files.length === 0 && keptDraft(keptAt)?.files) || 0);
+  if (gone && chosen) setGone(0);
 
   // The draft stays with its channel or thread while another is shown, and
   // while the app is closed.
   const restored = useRef(false);
   useLayoutEffect(() => {
-    const kept = keptDraft(keptAt);
-    if (kept?.text) setDraft(mentions.restore(kept.text));
-    // The page ended with files here: nothing says so but this.
-    if (kept?.files && files.length === 0) {
-      setProblem(kept.files === 1 ? "The file you added here has to be chosen again." : "The files you added here have to be chosen again.");
-    }
+    const kept = keptDraft(keptAt)?.text;
+    if (kept) setDraft(mentions.restore(kept));
   }, []);
   useEffect(() => {
     // The first time, what was kept is not in the field yet.
@@ -159,9 +159,9 @@ export function Composer({
       text: draft ? mentions.sent(draft) : "",
       ...(title ? { title } : {}),
       ...(replying ? { replyTo: replying } : {}),
-      ...(chosen ? { files: chosen } : {}),
+      ...(chosen || gone ? { files: chosen || gone } : {}),
     });
-  }, [keptAt, draft, title, replying, chosen]);
+  }, [keptAt, draft, title, replying, chosen, gone]);
 
   // A file is added once it was among `files`, also when removed since.
   const added = useRef(new Set<string>());
@@ -185,6 +185,7 @@ export function Composer({
       return;
     }
     setWaiting(false);
+    setGone(0);
     const text = draft.trim();
     setProblem(null);
     setDraft("");
@@ -323,6 +324,18 @@ export function Composer({
   return (
     <>
       {problem && <Notice kind="error">{problem}</Notice>}
+      {gone > 0 && (
+        <Notice
+          kind="warning"
+          action={
+            <button type="button" onClick={() => setGone(0)}>
+              Got it
+            </button>
+          }
+        >
+          {gone === 1 ? "The file you added here has to be chosen again." : "The files you added here have to be chosen again."}
+        </Notice>
+      )}
       {files.length > 0 && (
         <ul className="uploads" aria-label="Files to send">
           {files.map((f) => {

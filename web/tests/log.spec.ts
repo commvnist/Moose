@@ -576,6 +576,15 @@ test("files chosen and not sent are asked for again once the page ended", async 
   await open(page, `n=24&drafts=${encodeURIComponent(JSON.stringify(drafts))}`);
   await expect(field).toHaveValue("with my notes");
   await expect(again).toBeVisible();
+  // Read, it stays away; until then the draft still says so.
+  await field.press("End");
+  await field.press("!");
+  await expect.poll(async () => Object.values(await kept())).toEqual([{ text: "with my notes!", files: 1 }]);
+  await page.getByRole("button", { name: "Got it" }).click();
+  await expect(again).toHaveCount(0);
+  await expect.poll(async () => Object.values(await kept())).toEqual([{ text: "with my notes!" }]);
+  await open(page, `n=24&drafts=${encodeURIComponent(JSON.stringify(drafts))}`);
+  await expect(again).toBeVisible();
   // Chosen again and sent, nothing is asked for and nothing stays behind.
   await page.locator('.composer input[type="file"]').setInputFiles(notes);
   await expect(again).toHaveCount(0);
