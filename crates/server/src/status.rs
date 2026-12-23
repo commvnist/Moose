@@ -123,7 +123,8 @@ impl Kept {
 
     /// Runs `send`, which tells that `member` is `online` or no longer,
     /// unless they appear offline (`unknown` says so where nothing is
-    /// known): whoever hides them waits, and is told of after.
+    /// known): whoever hides them waits, and is told of after. Whoever was
+    /// shown online is told of as gone in any case.
     pub(crate) fn tell(
         &self,
         member: &PublicKey,
@@ -136,6 +137,8 @@ impl Kept {
             && !hidden.get(member).copied().unwrap_or(unknown)
         {
             self.note_told(member, online);
+            send();
+        } else if !online && self.note_told(member, false) {
             send();
         }
     }
@@ -646,6 +649,9 @@ pub(crate) async fn heard_all(app: &App, space: u64) {
 pub(crate) async fn read_all_again(app: &App) {
     let mut all = vec![Served::Community(&app.community)];
     all.extend(app.spaces.all().await.into_iter().map(Served::Space));
+    for space in &all {
+        space.statuses.told.lock().expect("told lock").clear();
+    }
     let changes: Vec<u64> = all.iter().map(|s| s.statuses.changes()).collect();
     let mut stored = match all_stored(&app.pool, &all).await {
         Ok(stored) => stored,
@@ -659,7 +665,6 @@ pub(crate) async fn read_all_again(app: &App) {
         }
     };
     for (space, changes) in all.iter().zip(changes) {
-        space.statuses.told.lock().expect("told lock").clear();
         let turn = space.statuses.turn.lock().await;
         if space.statuses.changes() == changes {
             let now = stored.remove(&(space.space() as i64));

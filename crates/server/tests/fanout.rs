@@ -261,23 +261,15 @@ async fn hiding_shows_only_to_those_who_were_shown_someone() {
     let (a, b, owner, mut owner_on_a) = two_processes().await;
     let (alice, mut alice_on_b) = member(&b, &owner, &mut owner_on_a).await;
     let (bob, bob_on_b) = member(&b, &owner, &mut owner_on_a).await;
-    let told = async |client: &mut Client, person: &Person| {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        client.head().await;
-        let events = std::mem::take(&mut client.events).into_iter();
-        let of_them = events.filter_map(|e| presence(e.event?));
-        let of_them = of_them.filter(|(who, _)| *who == person.id().to_vec());
-        of_them.map(|(_, online)| online).collect::<Vec<_>>()
-    };
     drop(bob_on_b);
     owner_on_a
         .event_where(|e| presence(e).filter(|(id, online)| *id == bob.id().to_vec() && !online))
         .await;
     let (mut bob_on_b, _) = Client::login_saying(&b, &bob, pb::Hidden::Yes).await;
     hide(&mut bob_on_b, true).await;
-    assert_eq!(told(&mut owner_on_a, &bob).await, Vec::<bool>::new());
+    assert_eq!(told_of(&mut owner_on_a, &bob).await, Vec::<bool>::new());
 
-    told(&mut owner_on_a, &alice).await;
+    told_of(&mut owner_on_a, &alice).await;
     // As before Valkey took in that she came.
     let prefix = format!("moose:{DOMAIN}:{}:", database_name(&a.pool).await);
     let valkey = redis::Client::open(valkey_url()).unwrap();
@@ -289,7 +281,87 @@ async fn hiding_shows_only_to_those_who_were_shown_someone() {
     let mut forget = redis::cmd("DEL");
     let _: () = forget.arg(sets).query_async(&mut conn).await.unwrap();
     hide(&mut alice_on_b, true).await;
-    assert_eq!(told(&mut owner_on_a, &alice).await, [false]);
+    assert_eq!(told_of(&mut owner_on_a, &alice).await, [false]);
+}
+
+/// Presence of `person` that `client` was told of since the last time.
+async fn told_of(client: &mut Client, person: &Person) -> Vec<bool> {
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    client.head().await;
+    let events = std::mem::take(&mut client.events).into_iter();
+    let events = events.filter_map(|e| presence(e.event?));
+    let of_them = events.filter(|(who, _)| *who == person.id().to_vec());
+    of_them.map(|(_, online)| online).collect()
+}
+
+/// Whoever hides in the community and closes before saying so in a
+/// conversation goes offline there on both processes, as they were shown.
+#[tokio::test]
+async fn whoever_goes_before_hiding_in_a_conversation_goes_offline_there() {
+    let (a, b, owner, mut owner_on_a) = two_processes().await;
+    let (alice, mut alice_on_a) = member(&a, &owner, &mut owner_on_a).await;
+    make_home_account(&a, &owner, "owner").await;
+    let space = owner_on_a.create_space(pb::SpaceKind::Group).await.unwrap();
+    owner_on_a.open_space(space).await.unwrap();
+    let found = found_conversation(&owner, pb::SpaceKind::Group);
+    owner_on_a.submit(found).await.unwrap();
+    let (mut owner_on_b, _) = Client::login(&b, &owner).await;
+    owner_on_b.open_space(space).await.unwrap();
+    let invited = invite_for(b"alice", &alice);
+    let entry = owner_on_a.entry(&owner.identity, invited).await;
+    owner_on_a.submit(entry).await.unwrap();
+    alice_on_a.open_space(space).await.unwrap();
+    let joined = join(&alice, b"alice");
+    let entry = alice_on_a.entry(&alice.identity, joined).await;
+    alice_on_a.submit(entry).await.unwrap();
+    assert_eq!(told_of(&mut owner_on_b, &alice).await.last(), Some(&true));
+
+    alice_on_a.space = 0;
+    hide(&mut alice_on_a, true).await;
+    for owner in [&mut owner_on_a, &mut owner_on_b] {
+        told_of(owner, &alice).await;
+    }
+    drop(alice_on_a);
+    for owner in [&mut owner_on_a, &mut owner_on_b] {
+        assert_eq!(told_of(owner, &alice).await, [false]);
+    }
+}
+
+/// After a gap nobody counts as shown, also where who appears offline can't
+/// be read: whoever goes then is told of to nobody who came since.
+#[tokio::test]
+async fn after_a_gap_nobody_counts_as_shown_though_the_database_fails() {
+    let (a, _b, owner, mut owner_on_a) = two_processes().await;
+    let channel = format!("moose:{DOMAIN}:{}:events", database_name(&a.pool).await);
+    let valkey = redis::Client::open(valkey_url()).unwrap();
+    let conn = valkey.get_multiplexed_async_connection().await.unwrap();
+    // A notice of one more process, about no space here.
+    let notice = async |number: u64| {
+        let mut notice = vec![2u8];
+        notice.extend_from_slice(&[7; 16]);
+        notice.extend_from_slice(&number.to_be_bytes());
+        notice.extend_from_slice(&77u64.to_be_bytes());
+        let mut publish = redis::cmd("PUBLISH");
+        publish.arg(&channel).arg(notice);
+        let _: i64 = publish.query_async(&mut conn.clone()).await.unwrap();
+    };
+    notice(1).await;
+    // Alice's process hears that one's third alone, and so of no gap.
+    let c = shared(a.pool.clone()).await;
+    let (alice, alice_on_c) = member(&c, &owner, &mut owner_on_a).await;
+    sqlx::query("ALTER TABLE member_statuses RENAME TO gone_statuses")
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    notice(3).await;
+    while let Some(Ok(frame)) = owner_on_a.socket.next().await {
+        if matches!(frame, WsMessage::Close(_)) {
+            break;
+        }
+    }
+    let (mut owner_on_a, _) = Client::login(&a, &owner).await;
+    drop(alice_on_c);
+    assert_eq!(told_of(&mut owner_on_a, &alice).await, [] as [bool; 0]);
 }
 
 /// An account's devices on two processes hear of each other's use.
