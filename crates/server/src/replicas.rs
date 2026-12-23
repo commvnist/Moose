@@ -75,6 +75,9 @@ fn of_one(pace: Pace) -> usize {
 const SLOW_FOR: Duration = Duration::from_secs(600);
 /// Spaces in one question to a hub.
 const HEADS_PAGE: usize = 100;
+/// The most bytes of its answer, and the only bound on its rows' groups: at
+/// two bytes each that is half a million, 17 MB once read.
+const HEADS_BYTES: usize = 1 << 20;
 
 impl peer::Page for pb::PeerHeads {
     const ROWS: usize = HEADS_PAGE;
@@ -524,7 +527,7 @@ impl Follower {
                     let asked = Instant::now();
                     let give = Give::IfTold;
                     let heads =
-                        peer::pull_granted(&app, &to, &path, give, None, PULL_TIMEOUT, 1 << 20)
+                        peer::pull_granted(&app, &to, &path, give, None, PULL_TIMEOUT, HEADS_BYTES)
                             .await;
                     Done::Heads(page, heads, asked.elapsed())
                 });
