@@ -237,3 +237,28 @@ fn a_status_ends_at_its_times_by_each_of_its_parts() {
     };
     assert!(later.says(&holiday()) && !later.says(&status));
 }
+
+#[test]
+#[ignore = "a measurement: run it with --release --nocapture"]
+fn measure_opening_10_000() {
+    let place = Place::new();
+    let (keys, me) = (place.keys(), place.identity.public());
+    let sealed: Vec<Vec<u8>> = (0..10_000)
+        .map(|n| {
+            let status = Status {
+                changed_at: n,
+                text: format!("in meeting {n}"),
+                own_text: true,
+                ..Status::default()
+            };
+            seal(&place.log, &place.key, &place.device, &status).unwrap()
+        })
+        .collect();
+    let start = std::time::Instant::now();
+    let opened = sealed
+        .iter()
+        .filter(|sealed| open(&place.log, &keys, &me, sealed).is_some())
+        .count();
+    println!("{opened} opened in {:?}", start.elapsed());
+    assert_eq!(opened, sealed.len());
+}
