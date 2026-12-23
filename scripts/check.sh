@@ -63,6 +63,20 @@ livekit() {
     docker rm "$id" >/dev/null
 }
 
+# The Caddy the deployment runs, for the tests of private mode.
+caddy() {
+    [ -z "${MOOSE_TEST_CADDY:-}" ] || return 0
+    image="$(sed -n 's|^ *image: *\(caddy:.*\)$|\1|p' deploy/compose.yaml)"
+    MOOSE_TEST_CADDY="$PWD/target/caddy-${image##*:}"
+    export MOOSE_TEST_CADDY
+    [ ! -x "$MOOSE_TEST_CADDY" ] || return 0
+    mkdir -p target
+    docker pull -q "$image"
+    id="$(docker create "$image")"
+    docker cp "$id:/usr/bin/caddy" "$MOOSE_TEST_CADDY"
+    docker rm "$id" >/dev/null
+}
+
 # The engine is built for the web app by the version Cargo.lock pins.
 wasm_bindgen() {
     want="$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;}' Cargo.lock)"
@@ -80,6 +94,7 @@ rust() {
 
 web() {
     livekit
+    caddy
     wasm_bindgen
     (cd sdk/bot && npm test)
     cargo build --locked -p moose-server -p moose-bot

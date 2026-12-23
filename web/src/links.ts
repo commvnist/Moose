@@ -50,21 +50,75 @@ export function parseCommunityKey(key: string): { host: string; space: string } 
   return /^[1-9]\d{0,18}$/.test(space) ? { host, space } : null;
 }
 
-/// An invite link's server and secret code, or null when `text` isn't
-/// one this app can open (over HTTPS, an invite on a plain-HTTP server
-/// can't be).
-export function parseInvite(text: string): { host: string; code: string } | null {
-  let url: URL;
+/// A private server's door, a secret its addresses have as the first part of
+/// their path in links people send (`https://name/<door>/invite#…`), and at
+/// the end of the fragment inside the app (`https://name/invite#…!<door>`),
+/// which no request carries. desktop/src/setup/routes.js reads the same.
+const DOOR = "[0-9a-f]{32}";
+const DOOR_FIRST = new RegExp(`^/(${DOOR})(?:/(.*))?$`);
+const DOOR_LAST = new RegExp(`!(${DOOR})$`);
+
+export const isDoor = (text: string): boolean => new RegExp(`^${DOOR}$`).test(text);
+
+/// `link` without the door it holds, and the door; the link as it is where it
+/// holds none, or two.
+export function splitDoor(link: string): { url: string; door: string | null } {
+  const url = new URL(link);
+  const first = DOOR_FIRST.exec(url.pathname);
+  const last = DOOR_LAST.exec(url.hash);
+  if (!first === !last) return { url: link, door: null };
+  if (first) url.pathname = `/${first[2] ?? ""}`;
+  else url.hash = url.hash.slice(1).replace(DOOR_LAST, "");
+  return { url: url.toString(), door: (first ?? last)![1] };
+}
+
+/// Whether `text` is a link that holds a door.
+export function hasDoor(link: string): boolean {
   try {
-    url = new URL(text.trim());
+    return splitDoor(link).door !== null;
+  } catch {
+    return false;
+  }
+}
+
+/// `url`, one of a server's own addresses without a door, through `door`.
+export function behindDoor(url: string, door: string): string {
+  const through = new URL(url, location.origin);
+  through.pathname = `/${door}${through.pathname}`;
+  return through.toString();
+}
+
+/// An invite link's server and secret code, with the server's door where it
+/// has one, or null when `text` isn't one this app can open (over HTTPS, an
+/// invite on a plain-HTTP server can't be).
+export function parseInvite(text: string): { host: string; code: string; door: string | null } | null {
+  const link = parseLink(text);
+  const code = link?.url.hash.slice(1);
+  if (!link || link.url.pathname !== "/invite" || !code || DOOR_LAST.test(link.url.hash)) return null;
+  return { host: link.host, code, door: link.door };
+}
+
+/// The server and door of a private server's own link
+/// (`https://name/<door>/`), or null when `text` is none.
+export function parseServerLink(text: string): { host: string; door: string } | null {
+  const link = parseLink(text);
+  if (!link?.door || link.url.pathname !== "/" || link.url.hash || link.url.search) return null;
+  return { host: link.host, door: link.door };
+}
+
+function parseLink(text: string): { url: URL; host: string; door: string | null } | null {
+  let url: URL;
+  let door: string | null;
+  try {
+    const split = splitDoor(text.trim());
+    url = new URL(split.url);
+    door = split.door;
   } catch {
     return null;
   }
-  const code = url.hash.slice(1);
-  if (url.protocol !== location.protocol || url.pathname !== "/invite" || !code) return null;
-  if (url.username || url.password) return null;
+  if (url.protocol !== location.protocol || url.username || url.password) return null;
   const host = parseHost(url.host);
-  return host ? { host, code } : null;
+  return host ? { url, host, door } : null;
 }
 
 /// The key the app keeps the community under that the invite `code` of the
@@ -75,11 +129,11 @@ export function invitedTo(host: string, code: string): string {
 }
 
 /// Where an account homed on `domain` joins `host` with `code`: its own
-/// app, which holds its keys.
-export function joinLink(domain: string, host: string, code: string): string {
+/// app, which holds its keys. `door` is `host`'s, which `domain` never sees.
+export function joinLink(domain: string, host: string, code: string, door: string | null = null): string {
   const url = new URL(`${location.protocol}//${domain}/join`);
   url.searchParams.set("server", host);
-  url.hash = code;
+  url.hash = door ? `${code}!${door}` : code;
   return url.toString();
 }
 

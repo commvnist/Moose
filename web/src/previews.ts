@@ -8,6 +8,7 @@ import { parse, type Inline } from "./markdown";
 import { shrink } from "./emoji";
 import type { LinkPreview } from "./protocol";
 import { desktop } from "./desktop";
+import { hasDoor } from "./links";
 
 /// Whether this app can make previews at all.
 export const canPreview = typeof desktop?.preview === "function";
@@ -44,7 +45,8 @@ function links(text: string): string[] {
   const walk = (nodes: Inline[]) => {
     for (const n of nodes) {
       if (typeof n === "string") continue;
-      if (n.t === "link") out.add(n.text);
+      // The desktop would ask a private server itself, with its door.
+      if (n.t === "link") hasDoor(n.text) || out.add(n.text);
       else if ("c" in n) walk(n.c);
     }
   };

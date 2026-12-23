@@ -125,6 +125,9 @@ class Engine {
     return "[]";
   }
   inherit_names_keys() {}
+  door() {
+    return null;
+  }
   relay_through() {}
   join_call() {
     this.out.push(bytes({ joins: this.space }));

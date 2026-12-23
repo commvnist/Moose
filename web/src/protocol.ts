@@ -257,6 +257,14 @@ export type Request =
   /// Whether this device may move the account: false where its home knows
   /// another that was on the account before it.
   | { op: "mayMove" }
+  /// Takes a server's door from a link; with `wait`, answers whether it lets
+  /// this device in, and whether the account is in a community there.
+  | { op: "door"; host: string; door: string; wait?: boolean }
+  /// The link to `path` at `host`, with its door while it is private;
+  /// `needsDoor` where it is and this device doesn't know it.
+  | { op: "linkTo"; host: string; path: string }
+  /// This private server's own link and its QR code, or null.
+  | { op: "ownLink" }
   /// Takes the newest of the account's saved lists from its home, and answers
   /// the names of those a move would lose, as neither has them; null for none.
   | { op: "moveLoses" }
@@ -1239,6 +1247,9 @@ export interface Screen {
   halted: string | null;
   /// Why the join under way here isn't through yet, while it is tried again.
   joinWaits: string | null;
+  /// What to do where its server keeps this device out: it is private, and no
+  /// door known here leads in.
+  shutOut?: string;
   /// Why each move under way isn't through yet, by the server it goes to,
   /// while it is tried again.
   moveWaits: Record<string, string>;

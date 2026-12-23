@@ -1,0 +1,374 @@
+// How the worker reaches servers. A private server's Caddy lets in only who
+// knows its door, a secret first part of its addresses' path
+// (deploy/Caddyfile): this keeps the doors this device was told of, finds out
+// which of them leads in before anything is sent, and asks for a newer one
+// where none does. Every request of the worker goes through `fetch` here, so
+// none can forget the door; with none known, or none that works, it goes to
+// the plain address, as to a server that isn't private.
+//
+// A door is never logged, and no error's text holds one.
+
+import { behindDoor, isDoor, originOf, serverName, splitDoor } from "./links";
+
+/// What is kept of a server: its door, and whether it is private, so that
+/// links to it need the door.
+export interface KeptWay {
+  door: string;
+  hidden: boolean;
+}
+
+interface Way {
+  /// The door that let this device in last.
+  door: string | null;
+  /// One a link or the server itself gave, which takes `door`'s place once it
+  /// lets this device in; and one from the account's list, tried last.
+  offered: string | null;
+  spare: string | null;
+  hidden: boolean;
+  /// Whether `door` leads in, as last asked, and when that was.
+  through: boolean;
+  askedAt: number;
+  asking: Promise<string | null> | null;
+  /// Whether the server keeps this device out, as last found out.
+  shutOut: boolean;
+  lookedAt: number;
+  looking: Promise<boolean> | null;
+}
+
+/// Said where a server keeps this device out.
+export class ShutOut extends Error {
+  constructor(host: string) {
+    super(
+      host === location.host
+        ? `${serverName(host)} doesn't let this device in. Ask its owner for the server's link, then open it here. Nothing on this device is lost.`
+        : `${serverName(host)} doesn't let this device in. Paste the whole link you were sent for it, under "Add a server", or ask its owner for one. Nothing on this device is lost.`,
+    );
+  }
+}
+
+/// Longest wait for a server's word on a door.
+const ENTER_MS = 5_000;
+/// How long doors that didn't let this device in aren't tried again, and a
+/// server that kept it out isn't looked at again. One that did counts until
+/// something speaks against it (`doubt`).
+const FRESH_MS = 10_000;
+const LOOK_AGAIN_MS = 30_000;
+
+const ways = new Map<string, Way>();
+
+/// What the worker does for this: asks the home for `host`'s door, and keeps
+/// what changed.
+let home: { ask(host: string): Promise<string | null>; changed(host: string): void } = {
+  ask: async () => null,
+  changed: () => undefined,
+};
+
+export function waysOf(by: typeof home) {
+  home = by;
+}
+
+function wayTo(host: string): Way {
+  let w = ways.get(host);
+  if (!w) {
+    w = {
+      ...{ door: null, offered: null, spare: null, hidden: false, through: false, askedAt: 0, asking: null },
+      ...{ shutOut: false, lookedAt: 0, looking: null },
+    };
+    ways.set(host, w);
+  }
+  return w;
+}
+
+// -- What this site's own door is kept in ----------------------------------------
+
+// Outside the device lock, which its server may be needed to open, and apart
+// from the account: whoever signs out still has to get in to sign in again.
+const DB = "moose-door";
+
+function kept<T>(act: (store: IDBObjectStore) => IDBRequest<T>): Promise<T | null> {
+  return new Promise((resolve) => {
+    const open = indexedDB.open(DB, 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("ways");
+    // Without storage, as in some private windows, the browser's cookie does.
+    open.onerror = () => resolve(null);
+    open.onsuccess = () => {
+      const tx = open.result.transaction("ways", "readwrite");
+      const asked = act(tx.objectStore("ways"));
+      tx.oncomplete = () => resolve(asked.result);
+      tx.onerror = tx.onabort = () => resolve(null);
+      open.result.onversionchange = () => open.result.close();
+      void Promise.resolve().then(() => open.result.close());
+    };
+  });
+}
+
+const own = location.host;
+const loaded = kept<KeptWay | undefined>((ways) => ways.get(own)).then((way) => way && takeKept(own, way));
+
+function takeKept(host: string, way: Partial<KeptWay>) {
+  const w = wayTo(host);
+  if (typeof way.door === "string" && isDoor(way.door)) w.door ??= way.door;
+  w.hidden ||= way.hidden === true;
+}
+
+/// What the account keeps of other servers.
+export function takeWays(all: Record<string, KeptWay>) {
+  for (const [host, way] of Object.entries(all)) if (host !== own) takeKept(host, way);
+}
+
+export function otherWays(): Record<string, KeptWay> {
+  return Object.fromEntries([...ways].flatMap(([host, { door, hidden }]) => (host !== own && door ? [[host, { door, hidden }]] : [])));
+}
+
+async function keep(host: string) {
+  const { door, hidden } = wayTo(host);
+  if (host === own && door) await kept((ways) => ways.put({ door, hidden } satisfies KeptWay, own));
+  home.changed(host);
+}
+
+/// The door kept for `host`, or null.
+export const doorOf = (host: string): string | null => ways.get(host)?.door ?? null;
+
+// -- Getting in ------------------------------------------------------------------
+
+/// Asks whether `door` leads to `host`, which renews a browser's cookie there
+/// too; null where the server can't be reached.
+async function enters(host: string, door: string): Promise<boolean | null> {
+  const signal = AbortSignal.timeout(ENTER_MS);
+  try {
+    const { status } = await globalThis.fetch(`${originOf(host)}/${door}/enter`, { cache: "no-store", signal });
+    return status === 204 ? true : status >= 500 ? null : false;
+  } catch {
+    // Any other answer of another server's can't be read from here.
+    return host !== own && (await answers(host)) ? false : null;
+  }
+}
+
+/// Whether a server is at `host` at all, whatever it says.
+async function answers(host: string): Promise<boolean> {
+  const signal = AbortSignal.timeout(ENTER_MS);
+  try {
+    await globalThis.fetch(`${originOf(host)}/`, { mode: "no-cors", credentials: "omit", cache: "no-store", signal });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/// Whether a door of `host` is to be tried before anything is sent there.
+export function asksFirst(host: string): boolean {
+  const w = ways.get(host);
+  if (!w || !(w.door || w.offered || w.spare)) return false;
+  return w.through ? w.askedAt === 0 : Date.now() - w.askedAt > FRESH_MS;
+}
+
+/// The door that leads to `host` now, trying those known where that isn't
+/// known; null to go without.
+export async function enter(host: string): Promise<string | null> {
+  if (host === own) await loaded;
+  const w = ways.get(host);
+  if (!w) return null;
+  if (w.asking) return w.asking;
+  if (!asksFirst(host)) return w.through ? w.door : null;
+  w.asking = (async () => {
+    const had = w.door;
+    w.through = false;
+    for (const door of new Set([w.offered, w.door, w.spare])) {
+      if (!door) continue;
+      const leads = await enters(host, door);
+      // Kept to be tried again.
+      if (leads === null) break;
+      if (door === w.offered) w.offered = null;
+      if (!leads) continue;
+      w.door = door;
+      w.through = true;
+      w.shutOut = false;
+      break;
+    }
+    w.askedAt = Date.now();
+    if (w.door !== had) {
+      await keep(host);
+      void look(host);
+    }
+    return w.through ? w.door : null;
+  })().finally(() => (w.asking = null));
+  return w.asking;
+}
+
+/// Takes `door`, which a link or `host` itself gave: used once it lets this
+/// device in, so one that was made up or has ended takes no other's place.
+/// Resolves once it is kept, not once it was tried.
+export async function offer(host: string, door: string) {
+  if (!isDoor(door)) return;
+  if (host === own) await loaded;
+  const w = wayTo(host);
+  if (w.door === door) {
+    if (!w.through) w.askedAt = 0;
+    return;
+  }
+  w.offered = door;
+  w.askedAt = w.lookedAt = 0;
+  w.shutOut = false;
+  // Kept at once where there is none to lose, so that a reload has it.
+  if (!w.door && host === own) await kept((ways) => ways.put({ door, hidden: false } satisfies KeptWay, own));
+}
+
+/// Takes a door the account's list has for `host`: older than this device's,
+/// perhaps, so tried only where that one no longer works.
+export function spare(host: string, door: string) {
+  const w = wayTo(host);
+  if (!isDoor(door) || host === own || w.door === door || w.spare === door) return;
+  w.spare = door;
+  if (!w.through) w.askedAt = 0;
+}
+
+/// The connection to `host` ended: its door is tried again before the next.
+export function doubt(host: string) {
+  const w = ways.get(host);
+  if (w) w.askedAt = 0;
+}
+
+/// Finds out whether strangers get in at `host`, for the links made to it.
+export async function look(host: string) {
+  const w = ways.get(host);
+  if (!w) return;
+  let hidden: boolean;
+  try {
+    const { status } = await globalThis.fetch(`${originOf(host)}/.well-known/moose/server`, {
+      credentials: "omit",
+      cache: "no-store",
+      signal: AbortSignal.timeout(ENTER_MS),
+    });
+    if (status !== 404 && status !== 200) return;
+    hidden = status === 404;
+  } catch {
+    if (host === own || !(await answers(host))) return;
+    hidden = true;
+  }
+  if (hidden === w.hidden) return;
+  w.hidden = hidden;
+  await keep(host);
+}
+
+/// Whether `host` has a wall this device stands before: asks a person's home
+/// for a newer door then, and answers whether it still keeps them out.
+async function keptOut(host: string): Promise<boolean> {
+  const w = wayTo(host);
+  if (w.looking) return w.looking;
+  if (Date.now() - w.lookedAt < LOOK_AGAIN_MS) return w.shutOut;
+  w.looking = (async () => {
+    if (await enter(host)) return false;
+    let out: boolean;
+    try {
+      const card = await globalThis.fetch(`${originOf(host)}/.well-known/moose/server`, {
+        cache: "no-store",
+        signal: AbortSignal.timeout(ENTER_MS),
+      });
+      out = card.status === 404;
+    } catch {
+      out = host !== own && (await answers(host));
+    }
+    if (out && host !== own) {
+      const door = await home.ask(host).catch(() => null);
+      if (door && door !== w.door) {
+        await offer(host, door);
+        if (await enter(host)) out = false;
+      }
+    }
+    return out;
+  })()
+    .then((out) => {
+      w.lookedAt = Date.now();
+      if (out !== w.shutOut) {
+        w.shutOut = out;
+        home.changed(host);
+      }
+      return out;
+    })
+    .finally(() => (w.looking = null));
+  return w.looking;
+}
+
+/// After a try to connect to `host` failed: `in` where a door was found that
+/// lets this device in, so it can try again at once.
+export async function afterFailing(host: string): Promise<"in" | "out" | "away"> {
+  const had = ways.get(host)?.through ? doorOf(host) : null;
+  if (await keptOut(host)) return "out";
+  const w = wayTo(host);
+  return w.through && w.door !== had ? "in" : "away";
+}
+
+/// Whether `host` was last found to keep this device out. Where nothing says
+/// that it is a private server, it may only be starting: a server's own
+/// proxy answers then too.
+export function shutOut(host: string): boolean {
+  const w = ways.get(host);
+  return !!w?.shutOut && (host === own || w.hidden || !!(w.door || w.spare));
+}
+
+// -- Requests --------------------------------------------------------------------
+
+/// The address to ask `url` at, once it is known which door leads there.
+export async function reach(url: string): Promise<string> {
+  const { host } = new URL(url, location.origin);
+  const door = await enter(host);
+  return door ? behindDoor(url, door) : url;
+}
+
+/// The gateway's address at `host`, through the door that let this device in
+/// last (`enter`).
+export function socketAt(host: string): string {
+  const w = ways.get(host);
+  const plain = `${originOf(host)}/v1/gateway`;
+  return (w?.through && w.door ? behindDoor(plain, w.door) : plain).replace(/^http/, "ws");
+}
+
+/// The global `fetch`, for Moose's servers: through the door where one leads
+/// in. What a private server's wall answered never counts as the server's:
+/// the request goes again through a newer door, or fails with `ShutOut`.
+export async function fetch(url: string, init?: RequestInit): Promise<Response> {
+  const { host } = new URL(url, location.origin);
+  const door = await enter(host);
+  const send = (by: string | null) => globalThis.fetch(by ? behindDoor(url, by) : url, init);
+  let response: Response | null = null;
+  let failure: unknown = null;
+  try {
+    response = await send(door);
+    // The server's own 404 says something.
+    if (response.status !== 404 || (await response.clone().text()) !== "") return response;
+  } catch (error) {
+    failure = error;
+    if (init?.signal?.aborted) throw error;
+  }
+  if (door) doubt(host);
+  const out = await keptOut(host);
+  const now = await enter(host);
+  // Not where the same door still leads in: the failure was another then, and
+  // the server may have taken the request.
+  if (now && now !== door) return send(now);
+  if (out && shutOut(host)) throw new ShutOut(host);
+  // Sent without the cookie that lets this browser in: not the server's word.
+  if (response && init?.credentials === "omit" && !door) {
+    await look(host);
+    if (ways.get(host)?.hidden) throw new ShutOut(host);
+  }
+  if (response) return response;
+  throw failure;
+}
+
+// -- Links -----------------------------------------------------------------------
+
+/// `link`, one to a server, as another person or device has to open it: with
+/// the server's door while it is private, else without.
+export function linkFor(link: string): string {
+  const { url, door } = splitDoor(link);
+  const w = ways.get(new URL(url).host);
+  return w?.hidden ? ((w.door ?? door) ? behindDoor(url, (w.door ?? door)!) : url) : url;
+}
+
+/// Whether `host` is private, looking where that isn't known yet.
+export async function isHidden(host: string): Promise<boolean> {
+  const w = wayTo(host);
+  if (!w.hidden) await look(host);
+  return w.hidden;
+}

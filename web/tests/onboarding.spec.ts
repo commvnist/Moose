@@ -2051,7 +2051,7 @@ test.describe.serial("a community from its setup link", () => {
     await erinBox.fill("hi Bea, it's Erin");
     await erinBox.press("Enter");
     const beaChats = bea.getByRole("navigation", { name: "Conversations" });
-    await beaChats.getByRole("button", { name: /^Erin, \d+ unread messages?$/ }).click({ timeout: 60_000 });
+    await beaChats.getByRole("button", { name: /^Erin(, [A-Z][a-z ]+)?, \d+ unread messages?$/ }).click({ timeout: 60_000 });
     const beaLog = bea.getByRole("log", { name: "Messages in Erin" });
     await expect(beaLog.getByText("hi Bea, it's Erin")).toBeVisible({ timeout: 30_000 });
     const beaBox = bea.getByRole("textbox", { name: "Message Erin" });
@@ -2182,7 +2182,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(beaLog.getByText("hi Bea, it's Erin")).toBeVisible({ timeout: 30_000 });
     await beaBox.fill("still here after a reload");
     await beaBox.press("Enter");
-    await expect(erin.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Bea, \d+ unread messages?$/ })).toBeVisible({
+    await expect(erin.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Bea(, [A-Z][a-z ]+)?, \d+ unread messages?$/ })).toBeVisible({
       timeout: 30_000,
     });
     await screen(bea, "12-group");
@@ -2341,7 +2341,7 @@ test.describe.serial("a community from its setup link", () => {
     const box = bea2.getByRole("textbox", { name: "Message Erin" });
     await box.fill("Bea here, on my laptop");
     await box.press("Enter");
-    await erin.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Bea, \d+ unread messages?$/ }).click({
+    await erin.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Bea(, [A-Z][a-z ]+)?, \d+ unread messages?$/ }).click({
       timeout: 60_000,
     });
     await expect(erin.getByRole("log", { name: "Messages in Bea" }).getByText("Bea here, on my laptop")).toBeVisible({
@@ -3737,7 +3737,7 @@ test.describe.serial("a community from its setup link", () => {
       // home hosts and her move replaced, so it keeps what it read of it
       // once that home is gone.
       await toHome(moving);
-      await chatsOf(moving).getByRole("button", { name: /^Gus, replaced/ }).click({ timeout: 60_000 });
+      await chatsOf(moving).getByRole("button", { name: /^Gus(, [A-Z][a-z ]+)?, replaced/ }).click({ timeout: 60_000 });
       await expect(moving.getByRole("log", { name: "Messages in Gus" }).getByText("gus before the move")).toBeVisible({
         timeout: 60_000,
       });
@@ -3836,7 +3836,7 @@ test.describe.serial("a community from its setup link", () => {
       await gus.getByRole("textbox", { name: "Message Uma" }).fill("found you");
       await gus.getByRole("textbox", { name: "Message Uma" }).press("Enter");
       await toHome(moving);
-      await chatsOf(moving).getByRole("button", { name: /^Gus(, \d+ unread messages?)?$/ }).click({ timeout: 60_000 });
+      await chatsOf(moving).getByRole("button", { name: /^Gus(, [A-Z][a-z ]+)?(, \d+ unread messages?)?$/ }).click({ timeout: 60_000 });
       await expect(moving.getByRole("log", { name: "Messages in Gus" }).getByText("found you")).toBeVisible({ timeout: 30_000 });
       // The new conversation replaced the old one on both sides, which
       // each still reads from what it kept.
@@ -3845,7 +3845,7 @@ test.describe.serial("a community from its setup link", () => {
         [moving, "Gus"],
       ] as const) {
         await expect(chatsOf(page).getByRole("button", { name: new RegExp(`^(${name}|chat)`) })).toHaveCount(2);
-        await chatsOf(page).getByRole("button", { name: new RegExp(`^${name}, replaced`) }).click();
+        await chatsOf(page).getByRole("button", { name: new RegExp(`^${name}(, [A-Z][a-z ]+)?, replaced`) }).click();
         await expect(page.getByRole("log", { name: `Messages in ${name}` }).getByText("gus before the move")).toBeVisible({
           timeout: 30_000,
         });

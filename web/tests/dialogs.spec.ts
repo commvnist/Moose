@@ -191,7 +191,7 @@ test("the account goes to another server only once the person agrees to what its
   await context.route("http://there.example/**", (route) =>
     route.fulfill({ contentType: "text/html", body: `<script>opener.postMessage({ type: "moose-move-ready" }, "*")</script>` }),
   );
-  await open(page, { servers: [...screen.servers, there] });
+  await open(page, { servers: [...screen.servers, there] }, { linkTo: { link: "http://there.example/move", needsDoor: false } });
   const handedOver = () => page.workers()[0].evaluate(() => (self as any).asked.filter((op: string) => op === "moveHandover").length);
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await page.getByRole("navigation", { name: "Settings" }).getByRole("button", { name: "Account" }).click();
