@@ -10232,19 +10232,34 @@ test("a device whose recovery key was never saved and is gone starts to use the 
   }
 });
 
-/// Has each message of `page`'s history fail to be written as `name` says,
-/// `times` times.
-const failWrites = (page: Page, name: string, times: number) =>
+/// Has each message of `page`'s history, or what else is in `store`, fail to
+/// be written as `name` says, `times` times. Called again, that many more.
+const failWrites = (page: Page, name: string, times: number, store = "messages") =>
   gatewayOf(page).evaluate(
-    ([name, times]) => {
+    ([name, times, store]) => {
       const { put } = IDBObjectStore.prototype;
-      let left = times as number;
+      const at = globalThis as unknown as { failsLeft?: number };
+      const again = at.failsLeft !== undefined;
+      at.failsLeft = times as number;
+      if (again) return;
+      // Its transaction says why it ended, as one the browser ended does.
+      const ended = new WeakMap<IDBTransaction, DOMException>();
+      const error = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, "error")!;
+      Object.defineProperty(IDBTransaction.prototype, "error", {
+        get(this: IDBTransaction) {
+          return ended.get(this) ?? error.get!.call(this);
+        },
+      });
       IDBObjectStore.prototype.put = function (value, key) {
-        if (this.name === "messages" && left-- > 0) throw new DOMException("Not written.", name as string);
+        if (this.name === store && at.failsLeft!-- > 0) {
+          const why = new DOMException("Not written.", name as string);
+          ended.set(this.transaction, why);
+          throw why;
+        }
         return key === undefined ? put.call(this, value) : put.call(this, value, key);
       };
     },
-    [name, times],
+    [name, times, store],
   );
 
 test("a device moves its key to the system's key store, or gets a lock, only with room to write everything again, and says how much to free", async ({
@@ -10305,10 +10320,10 @@ test("a device moves its key to the system's key store, or gets a lock, only wit
     // The disk fills up in the middle all the same: no message goes for it,
     // and the device opens with both keys until there is room to go on.
     store.free = 1e12;
-    let failed = false;
+    let fails: string | null = "meta";
     store.before = async () => {
-      if (!failed) await failWrites(page, "QuotaExceededError", 1e9);
-      failed = true;
+      if (fails) await failWrites(page, "QuotaExceededError", 1e9, fails);
+      fails = null;
     };
     await again();
     await waysOf(page).toEqual(["account", "system"]);
@@ -10320,8 +10335,21 @@ test("a device moves its key to the system's key store, or gets a lock, only wit
       await expect(search.getByRole("list", { name: "Matches" }).getByRole("listitem").filter({ hasText: text })).toBeVisible({ timeout: 30_000 });
       await search.getByRole("button", { name: "Close" }).click();
     };
-    const offline = (url: URL) => url.pathname.startsWith("/v1/");
-    await page.context().route(offline, (route) => route.abort());
+    // As one leaves it that had a lock before.
+    await page.evaluate(
+      () =>
+        new Promise<void>((done, fail) => {
+          const opening = indexedDB.open("moose-history");
+          opening.onerror = () => fail(opening.error);
+          opening.onsuccess = () => {
+            const tx = opening.result.transaction("meta", "readwrite");
+            tx.objectStore("meta").put("the lock before", "generation");
+            tx.oncomplete = () => (opening.result.close(), done());
+          };
+        }),
+    );
+    // Only this device has the message meanwhile.
+    home.sql("CREATE TABLE aside AS SELECT * FROM messages WHERE NOT control; DELETE FROM messages WHERE NOT control");
     for (let i = 0; i < 2; i++) {
       await again();
       await expect(log(page).getByText("kept on this device")).toBeVisible({ timeout: 30_000 });
@@ -10336,15 +10364,20 @@ test("a device moves its key to the system's key store, or gets a lock, only wit
       await expect(settings.getByRole("alert")).toHaveText(/^Free up about 0\.\d GB on this device, then quit the app and open it again\.$/, { timeout: 30_000 });
       expect((await lockOf(page))?.ways).toEqual(["account", "system"]);
     }
-    await page.context().unroute(offline);
-    await again();
+    home.sql("INSERT INTO messages SELECT * FROM aside; DROP TABLE aside");
+    await closeSettings(page);
     await send(page, "written meanwhile");
     await expect(log(page).locator(".message:not(.pending)", { hasText: "written meanwhile" })).toBeVisible({ timeout: 60_000 });
+    // It fills up again as the next start goes on, and then has room.
     store.free = 1e12;
-    await again();
-    for (const text of ["kept on this device", "written meanwhile"]) {
-      await expect(log(page).getByText(text)).toBeVisible({ timeout: 30_000 });
-      await finds(text);
+    fails = "messages";
+    for (let i = 0; i < 2; i++) {
+      await again();
+      for (const text of ["kept on this device", "written meanwhile"]) {
+        await expect(log(page).getByText(text)).toBeVisible({ timeout: 30_000 });
+        await finds(text);
+      }
+      if (i === 0) await says("Part of what's stored here still opens from a copy of the app's files.");
     }
     await expect.poll(async () => (await storeShape(page)).cryptoKeys, { timeout: 30_000 }).toEqual([]);
 

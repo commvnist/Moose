@@ -1286,8 +1286,6 @@ async function stopSystem(current: { pin: string } | undefined) {
     const { salt, m, t, p } = typed;
     next.pin = { secret: pinSecret(current!.pin, typed), way: { kind: "pin", salt, m, t, p, digits: true } };
   }
-  // A move cut short is finished first, or nothing changes.
-  if (at.isUnfinished()) await needRoom(at.took());
   // Before the lock changes: the app ending in between mustn't have the next
   // runs move the key back.
   if (saved) {
