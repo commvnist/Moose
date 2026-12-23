@@ -131,6 +131,10 @@ class Engine {
   next_wakeup(): number | undefined {
     return undefined;
   }
+  /// Its server isn't private.
+  door(): string | undefined {
+    return undefined;
+  }
   /// Counted, by space, where the worker can read it (`keptOpen`).
   keep_open() {
     const kept = ((globalThis as { keptOpen?: string[] }).keptOpen ??= []);
