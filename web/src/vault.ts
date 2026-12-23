@@ -7,6 +7,8 @@
 // item, or leaves one out: it then puts the newer one back. Apps up to 0.9.x
 // write items without a counter and never read the index.
 
+import type { Rises } from "./starts";
+
 export interface VaultItem {
   item: string;
   ciphertext: string;
@@ -41,6 +43,9 @@ export interface VaultIndex {
   /// devices that found it so holds. Once there are none, what was in it is
   /// all on devices, and one of them saves over it.
   shut?: Record<string, { n: number; lacks: Copies }>;
+  /// The devices that were given older lists as they signed in, as another
+  /// one found (starts.ts).
+  olderStarts?: string[];
 }
 
 /// The highest counters a device saw, kept with its account.
@@ -53,6 +58,8 @@ export interface VaultSeen {
   /// The copies known of that this device doesn't hold and the home didn't
   /// give.
   lacks?: Gaps;
+  /// When `n` rose.
+  rises?: Rises;
 }
 
 /// The device asking: its key, and the account's document as it knows it.
@@ -355,6 +362,9 @@ const knownOf = ({ index, since }: Listing, item: string) => Math.max(index?.ite
 /// What the lists are kept in, and how two copies of one merge. Lists are
 /// JSON, in one form: merging the same entries gives the same text.
 export interface VaultLists<Item extends string> {
+  /// The devices the index is to say were given older lists, those that it
+  /// says so of (`told`) among them.
+  olderStarts?(told: string[]): string[];
   /// The lists' items, in the order a reading takes them.
   names: readonly Item[];
   /// The vault's items, or null where the home didn't say.
@@ -820,7 +830,9 @@ export class VaultSync<Item extends string> {
         Object.keys(short).length === 0 &&
         Object.keys(seen.lacks ?? {}).length === 0 &&
         [...Object.entries(items), ...Object.entries(seen.items)].every(([item, n]) => (counts.get(item) ?? 0) >= n);
-      if (!older && !risen && !joins && noted && document === (index?.document ?? 0)) {
+      const before = index?.olderStarts ?? [];
+      const olderStarts = (this.lists.olderStarts?.(before) ?? before).filter((d) => !me || me.version < document || me.devices.includes(d));
+      if (!older && !risen && !joins && noted && isSame(before, olderStarts) && document === (index?.document ?? 0)) {
         if (index) this.lists.changed(index.at);
         seen.n = Math.max(seen.n, index?.n ?? 0);
         saw();
@@ -835,6 +847,7 @@ export class VaultSync<Item extends string> {
       const next: VaultIndex = {
         ...index,
         ...{ n: after(index?.n ?? 0, since.n, seen.n), items, apps, document, short, times, shut },
+        ...(before.length + olderStarts.length > 0 ? { olderStarts } : {}),
         at: risen || !index?.at ? Date.now() : index.at,
       };
       if (!(await this.saveIndex(now, next))) continue;

@@ -7369,6 +7369,55 @@ async function vaultOf(page: Page, sql: (query: string) => string) {
   return { read, write, copy, names, index };
 }
 
+test("a new device given older saved lists is told of on the device that had seen newer ones, and on itself", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, sql, signIn, end } = await oneHome(browser, 131, "os");
+  try {
+    const vault = await vaultOf(page, sql);
+    const warning = (on: Page) => on.getByRole("region", { name: "Warning" });
+    await expect.poll(async () => (await vault.index())?.apps ?? {}, { timeout: 30_000 }).not.toEqual({});
+    const older = vault.copy("before");
+    await vault.write("blocked", [blockedAs("Trudy"), { vault: { n: 9 } }]);
+    await page.reload();
+    await expect.poll(async () => (await vault.index())?.items.blocked, { timeout: 30_000 }).toBe(9);
+    const newer = vault.copy("after");
+    // That was a while ago.
+    const seen = async () => (await keptAccount(page)).vaultSeen as { rises: [number, number][] };
+    await expect.poll(async () => (await seen()).rises.length, { timeout: 30_000 }).toBeGreaterThan(1);
+    const { rises, ...rest } = await seen();
+    await changeKept(page, { set: { vaultSeen: { ...rest, rises: rises.map(([n, at]) => [n, at - 3_600_000]) } } });
+    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    await page.goto("about:blank");
+
+    older();
+    const phone = await signIn();
+    await phone.goto("about:blank");
+    newer();
+    await page.goBack();
+    await expect(warning(page)).toContainText("when you signed in there", { timeout: 60_000 });
+    await screen(page, "94-lists-older-elsewhere");
+    await phones(page, warning(page), "94-phone-lists-older-elsewhere");
+    await expect.poll(async () => (await read(vault))?.length, { timeout: 30_000 }).toBe(1);
+    await phone.goBack();
+    await expect(warning(phone)).toContainText(LISTS_WARNING, { timeout: 60_000 });
+    await expect
+      .poll(async () => ((await keptAccount(phone)).blocked as { name: string }[]).map((b) => b.name), { timeout: 30_000 })
+      .toEqual(["Trudy"]);
+    // Once read, it is over on both.
+    for (const on of [page, phone]) {
+      await warning(on).getByRole("button", { name: "OK" }).click();
+      await on.reload();
+      await expect(on.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+      await expect(warning(on)).toHaveCount(0);
+    }
+  } finally {
+    await end();
+  }
+});
+
+/// The devices the index of `vault` says were given older lists.
+const read = async (vault: Awaited<ReturnType<typeof vaultOf>>) => (await vault.read<{ olderStarts?: string[] }>("index"))?.olderStarts;
+
 /// Someone blocked, as the vault's list has them.
 const blockedAs = (name: string) => ({ identity: Buffer.from(name.padEnd(32)).toString("hex"), name, addedAt: 1_700_000_000_000 });
 const LISTS_WARNING = "Your server gave this device an older copy of your saved lists";
@@ -8363,12 +8412,29 @@ test("keys changed in a new community where nobody has written yet leave its cha
 
 /// Leaves the key of a community's names out of what a change of keys hands
 /// on, as releases up to 0.9.2 did.
-const NAMES_LEFT_OUT = `
+const INTENT_WITHOUT_NAMES = `
 (() => {
   const text = JSON.stringify;
   JSON.stringify = (value, ...how) => text(value?.rotate && value.names ? { ...value, names: undefined } : value, ...how);
 })();
 `;
+const NAMES_LEFT_OUT = `${INTENT_WITHOUT_NAMES}
+Object.defineProperty(Object.prototype, "inheritNames", { configurable: true, get: () => undefined, set() {} });
+`;
+
+test("every key of names held is handed on in a change of keys", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, change, says, end } = await homeToChangeKeys(browser, 132, "rk", INTENT_WITHOUT_NAMES);
+  try {
+    await expect(await change(page, "battery staple horse")).toHaveCount(0, { timeout: 60_000 });
+    await closeSettings(page);
+    await says(page, "the first word");
+    await expect(page.getByRole("heading", { name: "general", level: 1 })).toBeVisible();
+    await expect(page.getByText("Name not readable")).toHaveCount(0);
+  } finally {
+    await end();
+  }
+});
 
 for (const [from, port, name] of [
   ["a link this device made", 95, "re"],
@@ -8388,7 +8454,7 @@ for (const [from, port, name] of [
       await closeSettings(page);
       if (from !== "a link this device made") {
         await expect(page.getByRole("heading", { name: "Name not readable", level: 1 })).toBeVisible({ timeout: 60_000 });
-        await expect(page.getByText("A message from another member or an invite link to this community brings them back.", { exact: false })).toBeVisible();
+        await expect(page.getByText("An older invite link to this community may still bring them back.", { exact: false })).toBeVisible();
         await screen(page, "92-names-closed");
         await page.goto(invite);
       }
@@ -8401,6 +8467,31 @@ for (const [from, port, name] of [
     }
   });
 }
+
+test("names whose key a change of keys lost are given anew", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, change, end } = await homeToChangeKeys(browser, 130, "rn", NAMES_LEFT_OUT);
+  try {
+    await expect(await change(page, "battery staple horse")).toHaveCount(0, { timeout: 60_000 });
+    await closeSettings(page);
+    await page.getByRole("button", { name: "Give new names…" }).click({ timeout: 60_000 });
+    const dialog = page.getByRole("dialog", { name: "Give new names" });
+    for (const field of await dialog.getByRole("textbox").all()) await field.fill(`New ${await field.evaluate((e) => (e as HTMLInputElement).labels![0].textContent)}`);
+    await dialog.getByRole("button", { name: "Save names" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "new-text-channel", level: 1 })).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByText("Name not readable")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Give new names…" })).toHaveCount(0);
+    const field = page.getByRole("textbox", { name: "Message #new-text-channel" });
+    await field.fill("under its new name");
+    await field.press("Enter");
+    await expect(page.getByRole("log").locator(".message:not(.pending)", { hasText: "under its new name" })).toBeVisible({ timeout: 60_000 });
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "new-text-channel", level: 1 })).toBeVisible({ timeout: 60_000 });
+  } finally {
+    await end();
+  }
+});
 
 test("a change of keys the home took goes on into the community though storing it fails, and another waits for it", async ({ browser }) => {
   test.setTimeout(240_000);

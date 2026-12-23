@@ -22,7 +22,9 @@ import { goToMessage, Keyboard, lastChannel, useChannelKeys, useWantedChannel } 
 import { visible } from "./clean";
 import { useTitle } from "./title";
 import { APP } from "./name";
-import { lacksNames, namesClosed } from "./names";
+import { lacksNames } from "./names";
+import { NamesUnread } from "./NamesAnew";
+import { OpenedNotice } from "./Opened";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
 import { showUnreadOnIcon, unreadCount } from "./appBadge";
@@ -2127,7 +2129,7 @@ type Open =
   | { dialog: "createChannel"; category: number | null }
   | { dialog: "createCategory" }
   | { dialog: "category"; id: number }
-  | { dialog: "channel"; id: number }
+  | { dialog: "channel"; id: number; start?: "permissions" }
   | { dialog: "member"; id: string }
   | { dialog: "remove"; id: string; name: string }
   | { dialog: "members" }
@@ -2385,12 +2387,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
             )}
           </ul>
         )}
-        {namesClosed(screen.view) && (
-          <p className="muted names-closed">
-            The names here can't be read on this device yet. A message from another member or an invite link to this
-            community brings them back.
-          </p>
-        )}
+        <NamesUnread client={client} screen={screen} community={community} />
         <nav aria-label="Channels">
           {(manageChannels || groups[0]?.id === null) && (
             <h3 className="category">
@@ -2516,6 +2513,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
             backLabel="Channels"
             banners={banners}
             onSearch={onSearch}
+            onAccess={can(community.permissions, P.manageRoles) ? () => setOpen({ dialog: "channel", id: channel.id, start: "permissions" }) : undefined}
             onPerson={onPerson}
             focus={focus?.channel === channel.id ? focus : null}
             // The count is the channel's; a thread shows only some of it.
@@ -2603,7 +2601,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
       {open?.dialog === "channel" &&
         (() => {
           const c = community.channels.find((x) => x.id === open.id);
-          return c ? <ChannelSettings client={client} screen={screen} community={community} channel={c} onClose={close} /> : null;
+          return c ? <ChannelSettings client={client} screen={screen} community={community} channel={c} start={open.start} onClose={close} /> : null;
         })()}
       {open?.dialog === "member" &&
         (() => {
@@ -3454,6 +3452,7 @@ function Conversation({
   backLabel,
   banners,
   onSearch,
+  onAccess,
   onDetails,
   focus = null,
   peer = null,
@@ -3496,6 +3495,8 @@ function Conversation({
   banners?: React.ReactNode;
   /// Opens the search of its messages.
   onSearch?: () => void;
+  /// Opens who sees the channel, for those who may set it.
+  onAccess?: () => void;
   /// Opens a group's name and members.
   onDetails?: () => void;
   /// A message of this channel to show and scroll to: a search's match.
@@ -3610,10 +3611,10 @@ function Conversation({
       ),
       ...pending.map((p) => ({
         shown: pendingShown(p, me ?? "", quoted(p.replyTo)),
-        state: p.failed ? failureOf(p) : online ? ("sending" as const) : ("waiting" as const),
+        state: p.failed ? failureOf(p) : channel.opened ? ("held" as const) : online ? ("sending" as const) : ("waiting" as const),
       })),
     ];
-  }, [messages, pending, me, online, hidden, inThread, gap]);
+  }, [messages, pending, me, online, hidden, inThread, gap, channel.opened]);
 
   const hand = (o: Own) => {
     deliver(client, o).catch((e: unknown) => say(e instanceof Error ? e.message : String(e)));
@@ -4090,6 +4091,7 @@ function Conversation({
             messages={messages}
             pending={pending}
             online={online}
+            held={!!channel.opened}
             actions={actions}
             all={all}
             members={members}
@@ -4156,6 +4158,7 @@ function Conversation({
       {screen.banner && (
         <Notice kind="warning">{screen.banner}</Notice>
       )}
+      <OpenedNotice client={client} channel={channel} by={channel.opened ? label(members.get(channel.opened.by)) : ""} onAccess={onAccess} />
       <Told notice={screen.notice} />
       <MentionOptions value={options}>
         <Composer
@@ -4278,6 +4281,7 @@ function Posts({
   messages,
   pending,
   online,
+  held,
   actions,
   all,
   members,
@@ -4290,6 +4294,7 @@ function Posts({
   messages: Shown[];
   pending: PendingMessage[];
   online: boolean;
+  held: boolean;
   actions: RowActions;
   all: ChatMessage[];
   members: Map<string, Member>;
@@ -4316,7 +4321,7 @@ function Posts({
           {p.failed ? (
             <NotSent how={failureOf(p)} onRemove={() => actions.discard(p.key)} onRetry={() => actions.retry(p.key)} />
           ) : (
-            <small className="muted">{online ? "Sending…" : "Waiting for a connection"}</small>
+            <small className="muted">{held ? "Waiting: read the notice below" : online ? "Sending…" : "Waiting for a connection"}</small>
           )}
         </li>
       ))}
