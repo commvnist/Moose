@@ -190,8 +190,16 @@ your link right after the server's name
 server, that server has to get in too. The two tell each other by themselves,
 once both run a version that knows private mode. `private on` refuses while
 one can't get in yet, and names it: its members would see those conversations
-as abandoned, and could take them over. Ask its owner to update, or go on
-without it by adding `--cut-off` and its name.
+as abandoned, and could take them over. Ask its owner to update and try again
+a minute after, or go on without it by adding `--cut-off` and its name. Where
+it says that nobody here has opened the conversation since the update, have one
+of its people here open Moose once. If nobody here knows that server, leave it
+out with `--cut-off`: a stranger can have brought its conversation here.
+
+A server with which nobody of yours has opened a shared conversation may not be
+given the link at all. The command then names it and goes on: if its people
+have a conversation on your server, that will look abandoned to them, and they
+could take it over.
 
 **If the link got out,** `sudo moose private new-link` makes another, and
 people's apps change over the next time they are open. Webhooks, bots and
@@ -200,8 +208,26 @@ ends. So give webhooks and bots the new address and make new invites, give
 people's apps some days, then type `sudo moose private forget-old`. To do both
 at once, add `--now` to `new-link`: whoever's app isn't open at that moment
 then has to open the new link, and webhooks, bots and open invites stop until
-you have done the same for them. If you see your own server's empty page,
-`sudo moose private link` on its machine always shows the way in.
+you have done the same for them.
+
+If the server doesn't run with the new link, that change is undone: both links
+work, and the old one is still the one that counts. Each command says so. Type
+`sudo moose private new-link` again, which makes that same new link count, and
+end the old one as above.
+
+If someone shouldn't have the new link, see to that before you make it:
+
+- **With an account on this server,** ban them from the community, or type
+  `sudo moose accounts suspend <name>`. A banned account doesn't get the new
+  link, and is out once the old one ends; lifting the ban gives it the link.
+  Removing someone without a ban isn't enough.
+- **With an account on another server,** a ban isn't enough. They still get the
+  link while they share a conversation with your people here, and a friend's
+  server may pass it on to them. To keep them out for sure, take them out of
+  those conversations too.
+
+If you see your own server's empty page, `sudo moose private link` on its
+machine always shows the way in.
 
 **Backups.** Each of these changes ends with a backup, so that restoring the
 newest one brings the server back as it is now, and not with a link you ended.
@@ -212,8 +238,8 @@ machine is there:
 
 - Its name: in DNS, in the public logs of certificates (for good, also those
   from before), and in each connection to it.
-- That it runs Caddy, a web server many sites use, and that TCP port 7881 is
-  open, for calls.
+- A web server (Caddy, which many sites use) with an empty page, and an open
+  TCP port 7881, for calls.
 - Traffic: who connects, when and how much. A call looks like a call.
 - What search engines, archives or people saw before you turned it on.
 - To the services that deliver notifications, the server's name; to GitHub,
@@ -229,7 +255,10 @@ for itself, in its volume `moose_caddy_config`. Whoever can read those has it.
 
 If another web server or proxy of yours stands in front, only that one can
 hide what it answers by itself. `sudo moose doctor` asks as a stranger would
-and says when something shows.
+and says when something shows. One that takes the place of Moose's own Caddy
+has to set the header `Moose-Way` to the link's 32 characters where a request's
+path starts with them, and remove it everywhere else: without it, someone who
+isn't given the link, such as a banned account, can't join calls.
 
 ## Updating
 

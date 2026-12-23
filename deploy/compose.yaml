@@ -185,6 +185,8 @@ services:
       MOOSE_PRIVATE: ${MOOSE_PRIVATE:-false}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # The empty page that strangers get in private mode.
+      - ./page:/srv:ro
       - caddy_data:/data
       - caddy_config:/config
 
