@@ -218,7 +218,11 @@ export class Session {
 export const snapshotOf = (space: string) => b64(bytes({ space, texts: [] }));
 
 export default async () => undefined;
-export const identity_of = () => JSON.stringify({ identity: "me", hex: "me" });
+/// The document after a key change, which isn't empty, is another identity's.
+export const identity_of = (document?: Uint8Array) => {
+  const identity = document?.length ? "me, new keys" : "me";
+  return JSON.stringify({ identity, hex: identity });
+};
 export const document_info = () =>
   JSON.stringify({ identity: "me", version: 1, displayName: "Ada", address: "ada@here.example", devices: [], recovery: "" });
 export const member_identity = () => JSON.stringify({ document: "", profile: "BB" });

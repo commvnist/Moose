@@ -748,7 +748,7 @@ test("an edit goes on from an engine that has it, and one no engine has after a 
   expect(await sends(next)).toEqual(["better 1"]);
   await next.worker.evaluate(() => (globalThis as any).inside.saver.settled());
   expect(await unsaved(next)).toEqual([null]);
-  await next.worker.evaluate(() => (globalThis as any).inside.takeNewKeys({ identity: JSON.stringify({ document: "", changed: true }), vaultKey: null }));
+  await next.worker.evaluate(() => (globalThis as any).inside.takeNewKeys({ identity: JSON.stringify({ document: btoa("new keys") }), vaultKey: null }));
   await expect.poll(() => unsaved(next)).toEqual(["better 1"]);
   expect(await notice(next, ROOM)).toContain("your account has new keys");
   // The message's editor says why too: saved again, it would be refused.
