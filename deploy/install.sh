@@ -2840,14 +2840,13 @@ servers_out() {
         case " $cut " in *" $name "*) ;; *) printf '%s %s\n' "$name" "$state" ;; esac
     done
 }
-# The servers that aren't given the link, as nobody here deals with them any
-# more.
+# The servers that aren't given the link, as nobody here deals with them.
 say_who_is_not_told() {
     local name
     printf '%s\n' "$OUT" | sed -n 's/^server: \([^ ]*\) untold$/\1/p' | while read -r name; do
-        say "  $name isn't given the link, as nobody here deals with it any more. A"
-        say "  conversation of its people is on this server: it will look abandoned to them,"
-        say "  and they could take it over"
+        say "  $name isn't given the link, as nobody on this server deals with it. If"
+        say "  its people have a conversation here, that will look abandoned to them, and"
+        say "  they could take it over"
     done
 }
 refuse_cut_off_servers() { # refuse_cut_off_servers <the command to give again>

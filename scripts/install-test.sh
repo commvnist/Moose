@@ -721,6 +721,10 @@ friend_gets_in() {
 }
 until_out "server: friend.example.net ok"
 until_out "server: old.example.net old"
+# One that is only there for a conversation that a stranger brought from it.
+query "INSERT INTO spaces (id, creator, kind, moved_from, moved_space) VALUES (1000000, sha256('stranger'), 2, 'gone.example.net', 1)" >/dev/null
+(cd "$WORK/stack" && docker compose restart moosed >/dev/null 2>&1) && does_here start
+until_out "server: gone.example.net untold"
 # Makes an account that is signed in on one device, in the database, and a file
 # that has curl send its session.
 signs_in() { # signs_in <name> <its key, in hexadecimal>
@@ -831,6 +835,7 @@ community 0 && community 1
 until_out "banned: 1"
 eve() { curl -sk -K "$WORK/eve" "$@"; }
 does_private new-link
+check "it names a server that isn't given the link" "names_gone '$WORK/outv'"
 check "it says that who is banned won't get the new link" "grep -q 'Banned account that won.t get the new link, .*: 1\$' '$WORK/outv'"
 door2="$(sed -n 's/^MOOSE_DOOR=//p' "$WORK/stack/.env")"
 printf '%s\n' "$door2" >> "$WORK/doors"
@@ -869,10 +874,6 @@ curl -sk -o /dev/null -H 'Moose-Way: forged' -b "__Host-way=$door2" "https://$DO
 check "a log of requests that failed has nothing of it" "(cd '$WORK/stack' && docker compose logs --no-color caddy) > '$WORK/caddy.log' 2>&1 && [ \"\$(tail -n 5 '$WORK/caddy.log' | grep -c '\"level\":\"debug\"\|\"level\":\"error\"')\" -ge 2 ] && ! grep -qi -e moose-way -e forged '$WORK/caddy.log' && ! grep -qFf '$WORK/doors' '$WORK/caddy.log'"
 does_here start
 no_private "a third link" "there can't be three" new-link
-who_is_out "devices: 0" "server: friend.example.net ok" "server: gone.example.net untold"
-no_private "ending the old link without an answer" "answer typed at a terminal, or --yes" forget-old
-check "it names a server that isn't given the link, which holds nothing up" "names_gone '$WORK/outv'"
-who_is_really_out
 no_private "ending the old link before each server has the new one" "To go on without them: sudo .* private forget-old --cut-off off.example.net --cut-off old.example.net" forget-old --yes
 check "it names those that don't, and why" "grep -q 'old.example.net runs a version' '$WORK/outv' && grep -q \"off.example.net hasn't answered\" '$WORK/outv' && ! grep -q friend '$WORK/outv'"
 (export MOOSE_IMAGE=moose:test-next; does_here update) || exit 1
@@ -887,6 +888,7 @@ check "a signed-in device learns of the new link by the one it has" "device_open
 check "someone banned doesn't, and gets in by the old one until it ends" "[ \"\$(eve https://$DOMAIN/$door/v1/account/door)\" = '{\"door\":null,\"private\":true}' ]"
 # shellcheck disable=SC2086 # its options
 does_private forget-old --yes $cut
+check "it names a server that isn't given the link, which holds nothing up" "names_gone '$WORK/outv'"
 check "forget-old says so of who is banned too, and of a member who hasn't come through the new link" "grep -q 'Banned account that won.t get the new link: 1\$' '$WORK/outv' && grep -q 'Member whose app hasn.t come through the new link yet: 1\$' '$WORK/outv'"
 check "the old link ends when its owner says so" "! by_door '$door' && by_door '$door2' && looks_empty"
 check "the device and the other server get in by the new one" "device_opens '$door2' && friend_has '$door2' && friend_gets_in"

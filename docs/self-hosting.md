@@ -192,9 +192,9 @@ once both run a version that knows private mode. `private on` refuses while
 one can't get in yet, and names it: its members would see those conversations
 as abandoned, and could take them over. Ask its owner to update and try again
 a minute after, or go on without it by adding `--cut-off` and its name. A
-server that nobody here deals with any more isn't given the link. If a
-conversation of its people is still on yours, the command names it and goes on:
-that conversation will look abandoned to them, and they could take it over.
+server that none of your people deal with isn't given the link. The command
+names it and goes on: if its people have a conversation on your server, that
+will look abandoned to them, and they could take it over.
 
 **If the link got out,** `sudo moose private new-link` makes another, and
 people's apps change over the next time they are open. Webhooks, bots and
