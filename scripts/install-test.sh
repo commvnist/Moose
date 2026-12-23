@@ -1118,7 +1118,7 @@ fill() {
     until [ "$(df -Pk "$WORK/stack" | awk 'NR == 2 { print $4 }')" = 0 ]; do sleep 0.05; done
 }
 empty() { rm -f "$WORK/full"; wait $! || true; rm -f "$WORK/stack/filler"; }
-# One taken away while Compose looks may leave the next another number.
+# All of them: next to one that stays, a new one gets another number.
 no_moosed() { docker ps -aq --filter label=com.docker.compose.project=moose --filter label=com.docker.compose.service=moosed | xargs -r docker rm -f >/dev/null 2>&1 || true; }
 at_the_switch() { until [ -e "$WORK/stack/.changing" ] && [ ! -e "$WORK/stack/next/.env" ]; do kill -0 "$changing" 2>/dev/null || { hide "$WORK/outv"; echo "FAIL the change ended before the disk was full"; exit 1; }; sleep 0.02; done; }
 same() { cmp -s "$WORK/before.env" "$WORK/stack/good/.env"; }
@@ -1229,7 +1229,9 @@ for wrong in 'MOOSE_DOOR=.*' 'MOOSE_DOOR_BEFORE=.*' 'MOOSE_PRIVATE=yes'; do
 done
 
 # Back to 0.9.2, which has no private mode: only if told to.
-early="$WORK/stack/backups/$(date -u -d "3 minutes ago" +%Y%m%dT%H%M%SZ)"
+# Under a time at which no other was made.
+ago=180
+while early="$WORK/stack/backups/$(date -u -d "$ago seconds ago" +%Y%m%dT%H%M%SZ)"; [ -e "$early" ]; do ago=$((ago + 1)); done
 cp -a "$WORK/by-092" "$early"
 for f in Caddyfile compose.yaml; do repo show "$last_readable:deploy/$f" > "$early/$f"; done
 printf '%s\n' "$IMAGE" > "$early/image" && echo 0.9.2 > "$early/version"
