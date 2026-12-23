@@ -124,12 +124,54 @@ test("an answer that breaks off or never comes is neither a match nor a change, 
   change = () => undefined;
 });
 
+test("a whole check ends in time, also where the server goes on for ever", async () => {
+  change = (at, reply, packed) => (at === "/icon.png" ? "endless" : at === "/sw.js" && packed ? { ...reply, status: 404 } : reply);
+  // A quarter of an hour, made short.
+  await app.evaluate(() => {
+    const whole = AbortSignal.timeout;
+    AbortSignal.timeout = (ms) => ((AbortSignal.timeout = whole), whole.call(AbortSignal, ms / 300));
+  });
+  const began = Date.now();
+  // What differs is said all the same.
+  await expect((await check()).getByRole("listitem")).toHaveText(["/sw.js"]);
+  expect(Date.now() - began).toBeGreaterThan(2500);
+  expect(Date.now() - began).toBeLessThan(8000);
+  change = () => undefined;
+});
+
+test("what a server sends isn't kept, so that it can't fill the memory", async () => {
+  const long = Buffer.alloc(19 * 1024 * 1024);
+  const packed = gzipSync(long);
+  change = (at, reply, takes) => {
+    const headers = reply.headers.filter(([n]) => n !== "Content-Encoding");
+    return takes ? { ...reply, headers: [...headers, ["Content-Encoding", "gzip"]], body: packed } : { ...reply, headers, body: long };
+  };
+  await app.evaluate(() => {
+    const at = globalThis as unknown as { most: number; first: number; watch: NodeJS.Timeout };
+    at.first = at.most = process.memoryUsage().rss;
+    at.watch = setInterval(() => (at.most = Math.max(at.most, process.memoryUsage().rss)), 10);
+  });
+  // Without the app itself, no more than it and the page would be asked for.
+  const all = change;
+  change = (at, reply, takes, headers) => (at === "/assets/index-0100.js" ? reply : all(at, reply, takes, headers));
+  await expect(await check()).toContainText("The website was changed");
+  const grown = await app.evaluate(() => {
+    const at = globalThis as unknown as { most: number; first: number; watch: NodeJS.Timeout };
+    clearInterval(at.watch);
+    return (at.most - at.first) / 1024 / 1024;
+  });
+  expect(grown).toBeLessThan(150);
+  change = () => undefined;
+});
+
 test("a private server's link with its door is checked past the blank page, and an error page is told", async () => {
   const door = "0123456789abcdef0123456789abcdef";
   change = (at, reply, _packed, headers) =>
     headers.cookie === `__Host-way=${door}` ? reply : { status: at === "/" ? 200 : 404, headers: [], body: "" };
   await expect(await check()).toContainText("sent a blank page");
   await expect(await check(`${site.origin}/${door}/`)).toContainText("The website is the released one");
+  // The door of the server that a link to /join is for goes to that one alone.
+  await expect(await check(`${site.origin}/join?server=friend.example#code!${door}`)).toContainText("sent a blank page");
   // Not kept from one check to the next.
   await expect(await check()).toContainText("sent a blank page");
   change = (at, reply) => (at === "/invite" ? { ...reply, status: 503 } : reply);

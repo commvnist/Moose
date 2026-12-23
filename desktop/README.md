@@ -129,6 +129,10 @@ be told from a changed one, and the app says so. The server sees your IP
 address, as when you open its website; `github.com` isn't told which server
 you check.
 
+Of what the server sends, only sizes and hashes are kept. An answer over 20 MB
+differs from any release's. After 200 MB in all, or a quarter of an hour, no
+more is asked for, and what differed until then is said.
+
 `node scripts/webcheck.mjs` makes the same check from a terminal, against a
 release in a folder.
 

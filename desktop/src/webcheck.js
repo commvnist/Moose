@@ -6,11 +6,14 @@
 // now. main.js and scripts/webcheck.mjs bring the network.
 
 import { createHash, createPublicKey, verify } from "node:crypto";
+import { doorOf } from "./setup/routes.js";
 import { isNewer } from "./update.js";
 import { PAGES } from "./visitor.js";
 
-/** @typedef {{ status: number, headers: [string, string][], body: Uint8Array }} Answer the body unpacked, headers as they came */
-/** @typedef {(path: string, packed: boolean) => Promise<Answer>} Get one request to the server (visitor.js), no redirect followed; rejects where no whole answer came, with TooLong for one over MOST_BYTES */
+/** @typedef {{ status: number, headers: [string, string][] }} Head headers as they came */
+/** @typedef {(part: Uint8Array) => void} Take is given a body part by part, unpacked; the request ends with what it throws */
+/** @typedef {(path: string, packed: boolean, take: Take) => Promise<Head>} Get one request to the server (visitor.js), no redirect followed; rejects where no whole answer came */
+/** @typedef {Head & { size: number, hash: string, failed?: boolean }} Answer what is kept of one: a server could send more than memory holds. `failed`: no whole answer came */
 /** @typedef {(version: string, file: string) => Promise<Uint8Array>} Fetch a file of a release; rejects where there is none */
 /** @typedef {{ version: string, date: string, previous: string | null, files: Map<string, string> | null, headers: Map<string, Map<string, string>> }} Release `files` is null before 0.10.0 */
 /**
@@ -35,13 +38,26 @@ const AT_ONCE = 6;
 const BUSY = [429, 502, 503, 504];
 
 /// Limits: on the time until an answer goes on, on that of a whole check, and
-/// on an answer's size. No file of a release comes near the last.
+/// on the size of an answer and of all together, unpacked. A release's files,
+/// asked for twice, come to about 20 MB.
 export const LATE_MS = 30_000;
 export const WHOLE_MS = 15 * 60_000;
-export const MOST_BYTES = 20 * 1024 * 1024;
+const MOST_BYTES = 20 * 1024 * 1024;
+const MOST_IN_ALL = 10 * MOST_BYTES;
 
 /// An answer over MOST_BYTES: whatever it is, it isn't a release's.
-export class TooLong extends Error {}
+class TooLong extends Error {}
+
+/// `take` for as long as an answer isn't over MOST_BYTES.
+/** @returns {Take} */
+export function withinLimit(/** @type {Take} */ take) {
+  let size = 0;
+  return (part) => {
+    size += part.length;
+    if (size > MOST_BYTES) throw new TooLong();
+    take(part);
+  };
+}
 
 /// The server someone names, by its name or any link to it, and the door of
 /// a private one where the link has it (setup/routes.js); or null.
@@ -50,8 +66,7 @@ export function serverAt(/** @type {string} */ typed) {
   try {
     const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(typed.trim()) ? typed.trim() : `https://${typed.trim()}`);
     if (url.protocol !== "https:" || url.username || url.password) return null;
-    const door = /^\/([0-9a-f]{32})(?:\/|$)/.exec(url.pathname)?.[1] ?? /!([0-9a-f]{32})$/.exec(url.hash)?.[1];
-    return { origin: url.origin, door: door ?? null };
+    return { origin: url.origin, door: doorOf(url) };
   } catch {
     return null;
   }
@@ -90,8 +105,8 @@ export async function checkServer({ get, newest, fetch, signers, current }) {
     let release = await readRelease(version, fetch, signers);
     const ask = asker(get);
     const front = await ask("/", true);
-    if (front.status === 200 && front.body.length === 0 && !front.failed) return { kind: "unchecked", why: "closed" };
-    const page = front.status === 200 && !front.failed ? sha256(front.body) : null;
+    if (front.status === 200 && front.size === 0 && !front.failed) return { kind: "unchecked", why: "closed" };
+    const page = front.status === 200 && !front.failed ? front.hash : null;
     /** @type {Release[]} */
     const known = [];
     let its;
@@ -106,10 +121,16 @@ export async function checkServer({ get, newest, fetch, signers, current }) {
       release = await readRelease(version, fetch, signers);
     }
     // The page is none of theirs, but the app beside it is: the page was changed.
-    for (const other of known) its ??= (await sendsAppOf(other, ask)) ? other : undefined;
+    let missing = front.failed;
+    for (const other of known) {
+      if (its) break;
+      const sends = await sendsAppOf(other, ask);
+      if (sends) its = other;
+      else if (sends === null) missing = true;
+    }
     if (!its) {
-      if (front.failed) return { kind: "unchecked", why: "server" };
-      return BUSY.includes(front.status) ? { kind: "error", what: ["/"] } : { kind: "unknown" };
+      if (BUSY.includes(front.status)) return { kind: "error", what: ["/"] };
+      return missing ? { kind: "unchecked", why: "server" } : { kind: "unknown" };
     }
     const { changed, busy, failed } = await compare(its, ask);
     if (changed.length) return { kind: "changed", version: its.version, date: its.date, newest: latest, what: changed };
@@ -122,26 +143,41 @@ export async function checkServer({ get, newest, fetch, signers, current }) {
   }
 }
 
-/** @typedef {(path: string, packed: boolean) => Promise<Answer & { failed?: boolean }>} Ask */
+/** @typedef {(path: string, packed: boolean) => Promise<Answer>} Ask */
 
-const NOTHING = { status: 0, headers: [], body: new Uint8Array() };
+/** @type {Answer} */
+const NOTHING = { status: 0, headers: [], size: 0, hash: "" };
 
 /// Asks the server for a path, a second time where no answer came or it was
-/// busy, and never for what it has answered. `failed`: no whole answer.
+/// busy, and never for what it has answered. Once MOST_IN_ALL has come, no
+/// more is asked for.
 /** @returns {Ask} */
 function asker(/** @type {Get} */ get) {
   /** @type {Map<string, ReturnType<Ask>>} */
   const asked = new Map();
+  let left = MOST_IN_ALL;
+  /** @returns {Promise<Answer>} */
   const once = async (/** @type {string} */ path, /** @type {boolean} */ packed) => {
+    if (left < 0) return { ...NOTHING, failed: true };
+    const hash = createHash("sha256");
+    let size = 0;
+    const take = withinLimit((part) => {
+      hash.update(part);
+      size += part.length;
+    });
     try {
-      return await get(path, packed);
+      const { status, headers } = await get(path, packed, (part) => {
+        left -= part.length;
+        if (left < 0) throw new Error("too much in all");
+        take(part);
+      });
+      return { status, headers, size, hash: hash.digest("hex") };
     } catch (error) {
       // Its hash is none of a release's.
       return error instanceof TooLong ? NOTHING : { ...NOTHING, failed: true };
     }
   };
   const twice = async (/** @type {string} */ path, /** @type {boolean} */ packed) => {
-    /** @type {Awaited<ReturnType<Ask>>} */
     const answer = await once(path, packed);
     return answer.failed || BUSY.includes(answer.status) ? once(path, packed) : answer;
   };
@@ -154,12 +190,14 @@ function asker(/** @type {Get} */ get) {
 }
 
 /// Whether the server sends the script that is the app itself in `release`,
-/// whatever its page says. A build of someone's own has another.
+/// whatever its page says; null where it gave no answer to that. A build of
+/// someone's own has another.
 async function sendsAppOf(/** @type {Release} */ release, /** @type {Ask} */ ask) {
   for (const [file, hash] of release.files ?? []) {
     if (!/^assets\/index-[\w-]+\.js$/.test(file)) continue;
     const answer = await ask(`/${file}`, true);
-    if (answer.status === 200 && sha256(answer.body) === hash) return true;
+    if (answer.failed || BUSY.includes(answer.status)) return null;
+    if (answer.status === 200 && answer.hash === hash) return true;
   }
   return false;
 }
@@ -185,7 +223,7 @@ async function compare(/** @type {Release} */ release, /** @type {Ask} */ ask) {
       const hash = files.get(PAGES.includes(path) ? "index.html" : path.slice(1));
       if (answer.failed) failed = true;
       else if (BUSY.includes(answer.status)) PAGES.includes(path) ? busy.add(path) : (failed = true);
-      else if (answer.status !== 200 || sha256(answer.body) !== hash || !headersAre(release, path, answer.headers)) changed.add(path);
+      else if (answer.status !== 200 || answer.hash !== hash || !headersAre(release, path, answer.headers)) changed.add(path);
     }
   };
   for (const packed of [true, false]) {

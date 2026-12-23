@@ -12,7 +12,9 @@ const APP_PATHS = new Set(["/", "/invite", "/claim", "/join"]);
 /// request carries.
 const DOOR = "[0-9a-f]{32}";
 const DOOR_FIRST = new RegExp(`^/(${DOOR})(/.*)?$`);
-const DOOR_LAST = new RegExp(`!${DOOR}$`);
+const DOOR_LAST = new RegExp(`!(${DOOR})$`);
+/// The pages whose address can hold the door of the server they are on.
+const LETS_IN = ["/", "/invite", "/claim"];
 
 /**
  * The page's own address for `url`, where that is a page behind a door;
@@ -21,12 +23,22 @@ const DOOR_LAST = new RegExp(`!${DOOR}$`);
  */
 export function pageOf(url) {
   const [, door, page = "/"] = DOOR_FIRST.exec(url.pathname) ?? [];
-  if (!door || !["/", "/invite", "/claim"].includes(page) || DOOR_LAST.test(url.hash)) return url;
+  if (!door || !LETS_IN.includes(page) || DOOR_LAST.test(url.hash)) return url;
   if (page === "/" ? url.hash.length > 1 || url.search : url.hash.length <= 1) return url;
   const its = new URL(url);
   its.pathname = page;
   its.hash = `${url.hash.slice(1)}!${door}`;
   return its;
+}
+
+/**
+ * The door of `url`'s own server, where the link has it, or null. The door at
+ * the end of `/join`'s fragment is the other server's.
+ * @param {URL} url
+ */
+export function doorOf(url) {
+  const last = LETS_IN.includes(url.pathname) ? DOOR_LAST.exec(url.hash)?.[1] : undefined;
+  return DOOR_FIRST.exec(url.pathname)?.[1] ?? last ?? null;
 }
 
 /**

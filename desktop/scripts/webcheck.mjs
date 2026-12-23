@@ -7,54 +7,49 @@
 // Prints the result as JSON; ends with 0 only where the website matches. For
 // a certificate the system doesn't trust, name its CA in NODE_EXTRA_CA_CERTS.
 // A private server's door goes in MOOSE_DOOR, which no process list shows.
+import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import https from "node:https";
 import path from "node:path";
+import { PassThrough } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import zlib from "node:zlib";
 import { visit } from "../src/visitor.js";
-import { checkServer, LATE_MS, MOST_BYTES, serverAt, TooLong, WAY } from "../src/webcheck.js";
+import { checkServer, LATE_MS, serverAt, WAY } from "../src/webcheck.js";
 
-/** @type {Record<string, (bytes: Buffer, options: { maxOutputLength: number }) => Buffer>} */
-const UNPACK = { gzip: zlib.gunzipSync, deflate: zlib.inflateSync, br: zlib.brotliDecompressSync, zstd: zlib.zstdDecompressSync };
+/** @type {Record<string, () => import("node:stream").Duplex>} */
+const UNPACK = { gzip: zlib.createGunzip, deflate: zlib.createInflate, br: zlib.createBrotliDecompress, zstd: zlib.createZstdDecompress };
 
 /**
- * One answer, whole and unpacked, asked for as main.js `askFor` has Chromium
- * ask.
- * @returns {Promise<import("../src/webcheck.js").Answer>}
+ * One answer, whole, its body given to `take` unpacked, asked for as main.js
+ * `askFor` has Chromium ask.
+ * @returns {Promise<import("../src/webcheck.js").Head>}
  */
-export function get(/** @type {string} */ origin, /** @type {string} */ path, /** @type {boolean} */ packed, /** @type {string | null} */ door = null) {
+export async function get(
+  /** @type {string} */ origin,
+  /** @type {string} */ path,
+  /** @type {boolean} */ packed,
+  /** @type {import("../src/webcheck.js").Take} */ take,
+  /** @type {string | null} */ door = null,
+) {
   const { headers } = visit(origin, path, { platform: process.platform, chrome: "140", packed });
   if (door) headers.push(["Cookie", `${WAY}=${door}`]);
-  return new Promise((resolve, reject) => {
-    const request = https.get(origin + path, { headers: Object.fromEntries(headers), timeout: LATE_MS }, (response) => {
-      /** @type {Buffer[]} */
-      const parts = [];
-      let size = 0;
-      response.on("data", (part) => {
-        parts.push(part);
-        size += part.length;
-        if (size > MOST_BYTES) request.destroy(new TooLong());
-      });
-      response.on("error", reject);
-      response.on("end", () => {
-        if (!response.complete) return reject(new Error("broke off"));
-        try {
-          const packed = response.headers["content-encoding"];
-          const all = Buffer.concat(parts);
-          const body = packed && packed !== "identity" ? UNPACK[packed](all, { maxOutputLength: MOST_BYTES }) : all;
-          const raw = response.rawHeaders;
-          const sent = raw.flatMap((name, i) => (i % 2 ? [] : [/** @type {[string, string]} */ ([name, raw[i + 1]])]));
-          resolve({ status: response.statusCode ?? 0, headers: sent, body });
-        } catch (error) {
-          reject(/** @type {{ code?: string }} */ (error).code === "ERR_BUFFER_TOO_LARGE" ? new TooLong() : error);
-        }
-      });
-    });
-    request.on("timeout", () => request.destroy(new Error("no answer in time")));
-    request.on("error", reject);
+  const request = https.get(origin + path, { headers: Object.fromEntries(headers), timeout: LATE_MS });
+  request.on("timeout", () => request.destroy(new Error("no answer in time")));
+  const [response] = /** @type {[import("node:http").IncomingMessage]} */ (await once(request, "response"));
+  request.on("error", () => {}); // The body's reader below is told too.
+  const encoding = response.headers["content-encoding"] ?? "identity";
+  const unpacked = encoding === "identity" ? new PassThrough() : UNPACK[encoding]();
+  await pipeline(response, unpacked, async (/** @type {AsyncIterable<Buffer>} */ parts) => {
+    for await (const part of parts) take(part);
   });
+  const raw = response.rawHeaders;
+  return {
+    status: response.statusCode ?? 0,
+    headers: raw.flatMap((name, i) => (i % 2 ? [] : [/** @type {[string, string]} */ ([name, raw[i + 1]])])),
+  };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -70,7 +65,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const door = process.env.MOOSE_DOOR || server.door;
   const result = await checkServer({
     signers: await readFile(values.signers, "utf8"),
-    get: (at, packed) => get(server.origin, at, packed, door),
+    get: (at, packed, take) => get(server.origin, at, packed, take, door),
     newest: async () => version,
     fetch: async (asked, file) => {
       if (asked !== version) throw new Error("the folder holds another release");

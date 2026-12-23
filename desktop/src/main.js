@@ -39,7 +39,7 @@ import { accelerator, mayCaptureScreen, mayCheck, mayRequest, pageOrigin } from 
 import { makePreview, pinnedFetch } from "./preview.js";
 import { isNewer, newerVersion, releaseFile, RELEASES, versionAt } from "./update.js";
 import { visit } from "./visitor.js";
-import { checkServer, LATE_MS, MOST_BYTES, serverAt, TooLong, WAY, WHOLE_MS } from "./webcheck.js";
+import { checkServer, LATE_MS, serverAt, WAY, WHOLE_MS, withinLimit } from "./webcheck.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /// The app's id on Windows, the same as the installer's (electron-builder.yml
@@ -289,13 +289,14 @@ function newestRelease() {
 /// app's code (electron-builder.yml).
 const signersPath = () => (app.isPackaged ? path.join(here, "..", "release-signers") : path.join(here, "..", "..", "deploy", "release-signers"));
 
-/// One answer from the network for the website check, whole, unpacked as a
-/// page's would be, and within the check's limits. It comes to this process
-/// and no page. With `onward`, a redirect to another HTTPS address is followed.
-/** @returns {Promise<import("./webcheck.js").Answer>} */
+/// One answer from the network for the website check: `take` is given its
+/// body, unpacked as a page's would be. It comes to this process and no page.
+/// With `onward`, a redirect to another HTTPS address is followed.
+/** @returns {Promise<import("./webcheck.js").Head>} */
 function askFor(
   /** @type {Electron.ClientRequestConstructorOptions} */ options,
   /** @type {[string, string][]} */ headers,
+  /** @type {import("./webcheck.js").Take} */ take,
   /** @type {AbortSignal} */ ended,
   onward = false,
 ) {
@@ -318,25 +319,24 @@ function askFor(
     ended.addEventListener("abort", stopped);
     let hops = 0;
     request.on("redirect", (status, _method, to) => {
-      if (!onward) end(() => resolve({ status, headers: [], body: new Uint8Array() }));
+      if (!onward) end(() => resolve({ status, headers: [] }));
       else if (to.startsWith("https://") && ++hops <= 5) request.followRedirect();
       else fail(new Error("leads elsewhere"));
     });
     request.on("response", (response) => {
-      /** @type {Buffer[]} */
-      const parts = [];
-      let size = 0;
       response.on("data", (part) => {
         if (over) return;
         late.refresh();
-        parts.push(part);
-        size += part.length;
-        if (size > MOST_BYTES) fail(new TooLong());
+        try {
+          take(part);
+        } catch (error) {
+          fail(/** @type {Error} */ (error));
+        }
       });
       response.on("end", () => {
         const raw = response.rawHeaders;
         const sent = raw.flatMap((name, i) => (i % 2 ? [] : [/** @type {[string, string]} */ ([name, raw[i + 1]])]));
-        end(() => resolve({ status: response.statusCode, headers: sent, body: Buffer.concat(parts) }));
+        end(() => resolve({ status: response.statusCode, headers: sent }));
       });
       response.on("error", fail);
     });
@@ -361,13 +361,14 @@ async function checkWebsite(
   return checkServer({
     current: app.getVersion(),
     signers: await readFile(signersPath(), "utf8"),
-    get: (path, packed) => {
+    get: (path, packed, take) => {
       const { headers, priority, incremental } = visit(origin, path, { ...as, packed });
       const page = headers.some(([, value]) => value === "navigate");
       // Chromium takes a visit's headers only of a request with credentials.
       return askFor(
         { url: origin + path, session: visitor, credentials: "include", ...(page ? {} : { origin }), priority, priorityIncremental: incremental },
         headers,
+        take,
         ended,
       );
     },
@@ -377,14 +378,17 @@ async function checkWebsite(
       return version;
     },
     fetch: async (version, file) => {
+      /** @type {Uint8Array[]} */
+      const parts = [];
       const answer = await askFor(
         { url: releaseFile(version, file), session: session.fromPartition("updates"), credentials: "omit" },
         [["User-Agent", APP], ["Accept-Language", "en"]],
+        withinLimit((part) => parts.push(part)),
         ended,
         true,
       );
       if (answer.status !== 200) throw new Error(`answered ${answer.status}`);
-      return answer.body;
+      return Buffer.concat(parts);
     },
   });
 }

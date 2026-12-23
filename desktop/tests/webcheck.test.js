@@ -39,7 +39,7 @@ async function checked(
     const result = await checkServer({
       signers: signing.signers,
       current,
-      get: (path, packed) => ask(site.origin, path, packed),
+      get: (path, packed, take) => ask(site.origin, path, packed, take),
       newest: async () => newest,
       fetch: async (version, file) => {
         const text = releases[version]?.[file];
@@ -184,8 +184,8 @@ test("a private server's blank page asks for its link, and with the door it is c
       fetch: async (/** @type {string} */ _, /** @type {string} */ file) => Buffer.from(release0[file]),
     };
     const release0 = release(signing, { version: "0.10.0", web });
-    assert.deepEqual(await checkServer({ ...from, get: (path, packed) => ask(gate.origin, path, packed) }), { kind: "unchecked", why: "closed" });
-    assert.deepEqual(await checkServer({ ...from, get: (path, packed) => ask(site.origin, path, packed, door) }), MATCH);
+    assert.deepEqual(await checkServer({ ...from, get: (path, packed, take) => ask(gate.origin, path, packed, take) }), { kind: "unchecked", why: "closed" });
+    assert.deepEqual(await checkServer({ ...from, get: (path, packed, take) => ask(site.origin, path, packed, take, door) }), MATCH);
     assert.ok(site.asked.every((a) => a.headers.cookie === `__Host-way=${door}` && !a.path.includes(door)));
   } finally {
     gate.stop();
@@ -220,6 +220,27 @@ test("a server that doesn't answer in full is never said to match, nor accused",
   assert.deepEqual(await said((at, r) => (at === "/sw.js" && !cut ? ((cut = true), "cut") : r)), MATCH);
 });
 
+test("where the app itself gives no answer beside a changed page, the website isn't called someone's own", async () => {
+  const page = (/** @type {string} */ at, /** @type {import("./website.js").Reply} */ r) =>
+    EVERYWHERE.includes(at) ? { ...r, headers: r.headers.filter(([n]) => n !== "Content-Encoding"), body: "<p>" } : r;
+  for (const answer of /** @type {import("./website.js").Change[]} */ ([() => "cut", (_, r) => ({ ...r, status: 503 })])) {
+    assert.deepEqual(await said((at, r, packed, headers) => (at === APP ? answer(at, r, packed, headers) : page(at, r))), { kind: "unchecked", why: "server" });
+  }
+  assert.deepEqual(await said((at, r) => (at === APP ? { ...r, status: 404 } : page(at, r))), { kind: "unknown" });
+});
+
+test("a server that sends without end is asked for no more, and what differs is still said", async () => {
+  const long = Buffer.alloc(19 * 1024 * 1024);
+  const { asked, ...result } = await checked((at, r, packed) => {
+    const headers = r.headers.filter(([n]) => n !== "Content-Encoding");
+    if (at === "/sw.js" && packed) return { ...r, headers, body: "evil()" };
+    return at === "/" || at === "/sw.js" ? r : { ...r, status: 503, headers, body: long };
+  });
+  assert.deepEqual(result, changed("/sw.js"));
+  // Each of the other 8 paths would be asked for four times.
+  assert.ok(asked.length < 20, `asked ${asked.length} times`);
+});
+
 test("lists and addresses are read strictly", () => {
   const hash = "0".repeat(64);
   assert.deepEqual([...(listOf(`${hash}  a/b.js\n`) ?? [])], [["a/b.js", hash]]);
@@ -230,6 +251,10 @@ test("lists and addresses are read strictly", () => {
   for (const typed of ["chat.example", " https://chat.example/invite#abc ", "https://chat.example:443"]) assert.deepEqual(serverAt(typed), { origin: "https://chat.example", door: null }, typed);
   const door = "0123456789abcdef0123456789abcdef";
   for (const typed of [`chat.example/${door}`, `https://chat.example/${door}/invite#abc`, `https://chat.example/invite#abc!${door}`]) assert.deepEqual(serverAt(typed), { origin: "https://chat.example", door }, typed);
+  // The door at the end of /join is the other server's, and is told to nobody.
+  for (const typed of [`https://chat.example/join?server=friend.example#code!${door}`, `chat.example/elsewhere#a!${door}`]) assert.deepEqual(serverAt(typed), { origin: "https://chat.example", door: null }, typed);
+  const own = door.replace("0", "f");
+  assert.deepEqual(serverAt(`https://chat.example/${own}/join?server=friend.example#code!${door}`), { origin: "https://chat.example", door: own });
   for (const typed of ["", "http://chat.example", "moose://chat.example/invite#a", "https://a@chat.example", "a b"]) assert.equal(serverAt(typed), null, typed);
 });
 

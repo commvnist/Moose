@@ -12,7 +12,7 @@ import path from "node:path";
 import { brotliCompressSync, gzipSync, zstdCompressSync } from "node:zlib";
 
 /** @typedef {{ status: number, headers: [string, string][], body: Buffer | string }} Reply */
-/** @typedef {(path: string, reply: Reply, packed: boolean, headers: import("node:http").IncomingHttpHeaders) => Reply | "hang" | "cut" | "slow" | void} Change `slow`: the reply, over 2 seconds */
+/** @typedef {(path: string, reply: Reply, packed: boolean, headers: import("node:http").IncomingHttpHeaders) => Reply | "hang" | "cut" | "slow" | "endless" | void} Change `slow`: the reply, over 2 seconds; `endless`: a little at a time, for ever */
 
 const sha256 = (/** @type {string | Buffer} */ bytes) => createHash("sha256").update(bytes).digest("hex");
 const TYPES = { html: "text/html", js: "text/javascript", css: "text/css", wasm: "application/wasm", png: "image/png" };
@@ -132,6 +132,12 @@ export async function serve(
     }
     const answer = change(at, reply, takes.includes("gzip"), request.headers) ?? reply;
     if (answer === "hang") return;
+    if (answer === "endless") {
+      response.writeHead(reply.status, reply.headers.filter(([n]) => n !== "Content-Encoding").flat());
+      const more = setInterval(() => response.write("more"), 200);
+      response.on("close", () => clearInterval(more));
+      return;
+    }
     if (answer === "slow") {
       const body = Buffer.from(reply.body);
       const part = Math.ceil(body.length / 5);
