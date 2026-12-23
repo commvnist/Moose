@@ -3139,7 +3139,7 @@ function ConnectionBanner({ connection, shutOut }: { connection: Screen["connect
   }, [held]);
   if (connection === "online" || held) return null;
   return (
-    <div className={`link-state ${connection}`} role="status">
+    <div className={`link-state ${connection}${shutOut ? " stays" : ""}`} role="status">
       <p>{shutOut ?? (connection === "connecting" ? "Connecting…" : "You're offline. Messages go when you're back.")}</p>
     </div>
   );
@@ -3148,6 +3148,12 @@ function ConnectionBanner({ connection, shutOut }: { connection: Screen["connect
 /// Whoever didn't move it can take it back.
 function MovedBanner({ moved, onRefuse }: { moved: NonNullable<HomeScreen["moved"]>; onRefuse: () => void }) {
   const here = serverName(location.host);
+  const [closed, setClosed] = useState(false);
+  async function goThere() {
+    const { link, needsDoor } = await client.request<{ link: string; needsDoor: boolean }>({ op: "linkTo", host: moved.host, path: "/" });
+    if (needsDoor) setClosed(true);
+    else location.assign(link);
+  }
   return (
     <div className="banner" role="region" aria-label="Your account moved">
       <p>
@@ -3156,14 +3162,14 @@ function MovedBanner({ moved, onRefuse }: { moved: NonNullable<HomeScreen["moved
         {moved.untold &&
           " That server doesn't know, and this device can't tell it. It still gives people your old address, so tell them the new one."}
       </p>
+      {closed && (
+        <p role="alert">
+          {serverName(moved.host)} is private, and this device doesn't have its link. A device signed in there shows it in
+          Settings, under Devices. Open that link here.
+        </p>
+      )}
       <div className="row">
-        <button
-          onClick={() =>
-            void client.request<{ link: string }>({ op: "linkTo", host: moved.host, path: "/" }).then(({ link }) => location.assign(link))
-          }
-        >
-          Sign in there
-        </button>
+        <button onClick={() => void goThere()}>Sign in there</button>
         <button onClick={onRefuse}>I didn't move it</button>
       </div>
     </div>

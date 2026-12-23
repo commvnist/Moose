@@ -224,7 +224,7 @@ import { end, Saver, type Keep } from "./saver";
 import { MIN_PASSWORD, passwordProblem } from "./password";
 import { KEY_STORES_OFFERED, freeUp, keeperFailed, type KeyStoreAnswer, type KeyStoreCall, type KeyStoreError, type KeyStoreKind, } from "./keyStore";
 import { noAnswer, refusalOf } from "./refusal";
-import { ShutOut, afterFailing, asksFirst, doorOf, doubt, enter, fetch, isHidden, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./ways";
+import { ShutOut, afterFailing, asksFirst, doorOf, doubt, enter, fetch, isHidden, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./ways";
 
 /// How long this device keeps a recovery key nobody has saved yet. After
 /// it, the account can never have one: replacing it takes the old one.
@@ -313,9 +313,10 @@ async function api<T>(
 
 waysOf({
   /// Another server's door, which the home knows where the account's own
-  /// conversations lead there.
+  /// conversations lead there. It isn't asked about any other: it doesn't
+  /// know which communities the account is in.
   async ask(host) {
-    if (!saved?.token || movedTo()) return null;
+    if (!saved?.token || movedTo() || !talksTo(host)) return null;
     const answer = await authed(saved.token, "POST", "/v1/account/doors", { servers: [host] });
     return answer.ok ? (((await answer.json()) as { doors: Record<string, string> }).doors[host] ?? null) : null;
   },
@@ -324,6 +325,18 @@ waysOf({
     push();
   },
 });
+
+/// Whether a conversation of the account's is hosted at `host`, or has
+/// somebody in it who is at home there.
+function talksTo(host: string): boolean {
+  const there = serverName(host);
+  return present(saved!.conversations).some(({ conversation, host: hub }) => {
+    if (serverName(hub) === there || serverName(hostOf(conversation)) === there) return true;
+    const members = findSpace(conversation)?.screen.view?.community?.members ?? [];
+    const friend = present(saved!.friends).find((f) => f.dm === conversation);
+    return [...members, ...(friend ? [friend] : [])].some((m) => domainOf(m.address) === there);
+  });
+}
 
 /// Keeps the doors of other servers with the account, and in its list for its
 /// other devices: a new one gets into a private server only by that.
@@ -336,7 +349,7 @@ function keepDoors() {
   }
   let list = saved.list;
   for (const { server, addedAt: _added, removedAt: _removed, ...kept } of present(list)) {
-    const door = doors[server.split("!")[0]]?.door;
+    const door = leadingTo(server.split("!")[0]);
     if (!door || kept.door === door) continue;
     // As in `markMembers`.
     list = JSON.parse(mark_entry(JSON.stringify(list), "server", server, true, 0, JSON.stringify({ ...kept, door }))) as ListEntry[];
@@ -2162,6 +2175,8 @@ function onDisk(): Promise<void> | null {
   })();
 }
 
+const ownsIt = (view: View | null) => !!view?.community?.members.some((m) => m.owner && m.id === view.me);
+
 function pushNow() {
   if (!pushing) return;
   pushing = false;
@@ -2181,7 +2196,7 @@ function pushNow() {
     servers,
     uploads: uploadsFor(active),
     inviteLink: standing ? linkFor(withNames(standing, screen.view)) : null,
-    ...(shutOut(c?.community?.host ?? active) ? { shutOut: new ShutOut(c?.community?.host ?? active).message } : {}),
+    ...(shutOut(c?.community?.host ?? active) ? { shutOut: new ShutOut(c?.community?.host ?? active, ownsIt(screen.view)).message } : {}),
     callCheck: saved?.servers[active]?.callCheck === true,
     recovery: unsavedRecovery(),
     recoveryUntil: saved ? saved.recoveryMadeAt + RECOVERY_KEPT_MS : 0,
@@ -13261,6 +13276,7 @@ async function openAccount(step?: string): Promise<Opened> {
       .catch((error: unknown) => console.error("moose: old device-lock shares not dropped:", error));
   }
   takeWays(saved.doors ?? {});
+  for (const { server, door } of present(saved.list)) if (door) spare(server.split("!")[0], door);
   await persist();
   active = saved.home;
   whoAmI(saved);
@@ -14444,6 +14460,8 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "createInvite": {
       const c = shown();
+      // Known before the link is made: one without the door opens nothing.
+      await isHidden(c.community?.host ?? c.host);
       c.screen.notice = null;
       let code: string | null = null;
       try {
@@ -14758,7 +14776,7 @@ async function serve(request: Request): Promise<unknown> {
         connect(c);
       }
       if (!request.wait) return null;
-      return { leads: (await enter(request.host)) !== null, known: !!saved && hostNaming(Object.keys(saved.servers), serverName(request.host)) !== undefined };
+      return { leads: (await enter(request.host)) === request.door, known: !!saved && hostNaming(Object.keys(saved.servers), serverName(request.host)) !== undefined };
     }
     case "linkTo": {
       const hidden = await isHidden(request.host);

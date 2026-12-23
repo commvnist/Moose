@@ -1897,3 +1897,59 @@ test("a page that signs out isn't emptied before it hears how that went", async 
   });
   expect(emptied).toEqual({ screens: 0, out: true });
 });
+
+const FIRST = "11111111111111111111111111111111";
+const SECOND = "22222222222222222222222222222222";
+/// Every server answers as a private one does to who comes without a door
+/// that leads in, as `doors` are; what was asked is kept.
+const walled = ({ worker }: Tab, ...doors: string[]) =>
+  worker.evaluate((doors) => {
+    const g = globalThis as any;
+    g.asked = [];
+    g.fetch = async (url: string, init: RequestInit = {}) => {
+      g.asked.push(`${url} ${init.body ?? ""}`);
+      if (doors.some((door) => url.includes(`/${door}/`))) return new Response(null, { status: 204 });
+      if (init.mode === "no-cors") return new Response("");
+      if (url.endsWith("/v1/account/doors")) return Response.json({ doors: {} });
+      throw new TypeError("closed");
+    };
+  }, doors);
+
+test("the home is asked for the door of a server a conversation leads to, and never hears of a community's", async ({ context }) => {
+  const talk = { conversation: "far.example/3", host: "far.example", space: "3", kind: "group", name: "Far", addedAt: 1 };
+  await device(context, false, { token: "a token", conversations: [talk] });
+  const app = await tab(context);
+  await walled(app);
+  for (const host of ["club.example", "far.example"])
+    await ask(app, { op: "preview", host, inviteCode: "code" }).catch(() => undefined);
+  const asked = (await app.worker.evaluate(() => (globalThis as any).asked)) as string[];
+  const doors = asked.filter((a) => a.includes("/v1/account/doors"));
+  expect(doors.join()).toContain("far.example");
+  expect(doors.join()).not.toContain("club.example");
+});
+
+test("a door that no longer leads in never takes another's place in the account's list, which is tried then", async ({ context }) => {
+  const entry = { server: HUB, addedAt: 1, door: SECOND };
+  await device(context, false, { list: [entry], doors: { [HUB]: { door: FIRST, hidden: true } } });
+  const app = await tab(context);
+  await walled(app);
+  await app.worker.evaluate(() => ((globalThis as any).marks = true));
+  const listed = () => app.worker.evaluate((host) => (globalThis as any).inside.saved().list.find((e: any) => e.server === host)?.door, HUB);
+  await ask(app, { op: "preview", host: HUB, inviteCode: "code" }).catch(() => undefined);
+  expect(await listed()).toBe(SECOND);
+  const asked = (await app.worker.evaluate(() => (globalThis as any).asked)) as string[];
+  expect(asked.join()).toContain(`/${SECOND}/enter`);
+});
+
+test("an invite made before the server was found private has its door", async ({ context }) => {
+  const here = { snapshot: snapshotOf("0"), intent: null, inviteLink: null };
+  await device(context, false, { servers: { [HOME]: here }, doors: { [HOME]: { door: FIRST, hidden: false } } });
+  const app = await tab(context);
+  await walled(app, FIRST);
+  const link = await app.worker.evaluate((home) => {
+    const { conns, serve } = (globalThis as any).inside;
+    conns.get(home).session.create_invite = () => "code";
+    return serve({ op: "createInvite", hours: null, maxUses: null });
+  }, HOME);
+  expect(link).toContain(`/${FIRST}/invite#code`);
+});

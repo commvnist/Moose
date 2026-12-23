@@ -145,6 +145,13 @@
   animation: log-appear var(--motion-160) both;
 }
 
+/* Longer, and there until something is done: above the messages, not over
+   them. */
+.link-state.stays {
+  height: auto;
+  padding-bottom: var(--space-8);
+}
+
 /* Most connections are made before there is reason to speak of it. */
 .link-state.connecting p {
   animation-delay: 1s;
