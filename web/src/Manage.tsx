@@ -57,6 +57,7 @@ export function memberWith(community: Community, id: string | null): Member | un
   return id === null ? undefined : community.members.find((m) => m.id === id || m.earlier?.includes(id));
 }
 
+/// Whether it was taken: if not, the screen's notice says why.
 export function act(client: Client, action: Action) {
   return client.request<boolean>({ op: "act", action });
 }
@@ -191,8 +192,7 @@ export function CreateChannel({
   async function submit(e: FormEvent) {
     e.preventDefault();
     if (!clean) return;
-    await act(client, { kind: "createChannel", name: clean, voice, forum: kind === "forum", category: inside ?? undefined });
-    onClose();
+    if (await act(client, { kind: "createChannel", name: clean, voice, forum: kind === "forum", category: inside ?? undefined })) onClose();
   }
   return (
     <Dialog title="Create channel" onClose={onClose}>
@@ -213,7 +213,7 @@ export function CreateChannel({
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder={voice ? "Lounge" : "new-channel"} maxLength={100} autoFocus data-autofocus />
         </label>
         {community.categories.length > 0 && <CategorySelect categories={community.categories} value={inside} onChange={setInside} />}
-        <Told fresh notice={screen.notice} />
+        <Told fresh notice={screen.notice} failures={screen.failures} />
         <FormEnd action="Create channel" disabled={!clean} onCancel={onClose} />
       </form>
     </Dialog>
@@ -225,8 +225,7 @@ export function CreateCategory({ client, screen, onClose }: { client: Client; sc
   async function submit(e: FormEvent) {
     e.preventDefault();
     if (!name.trim()) return;
-    await act(client, { kind: "createCategory", name: name.trim() });
-    onClose();
+    if (await act(client, { kind: "createCategory", name: name.trim() })) onClose();
   }
   return (
     <Dialog title="Create category" onClose={onClose}>
@@ -235,7 +234,7 @@ export function CreateCategory({ client, screen, onClose }: { client: Client; sc
           <span>Category name</span>
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Projects" maxLength={100} autoFocus data-autofocus />
         </label>
-        <Told fresh notice={screen.notice} />
+        <Told fresh notice={screen.notice} failures={screen.failures} />
         <FormEnd action="Create category" disabled={!name.trim()} onCancel={onClose} />
       </form>
     </Dialog>
@@ -267,12 +266,14 @@ export function CategorySettings({
     <Dialog title={`Edit ${category.name}`} onClose={onClose}>
       <form
         className="stack"
-        onSubmit={(e) => {
+        onSubmit={async (e) => {
           e.preventDefault();
           if (!name.trim()) return;
-          if (renamed) void act(client, { kind: "editCategory", category: category.id, name: name.trim() });
+          if (renamed && !(await act(client, { kind: "editCategory", category: category.id, name: name.trim() }))) return;
           if (to !== at) {
-            for (const [id, position] of placed(siblings, category.id, to)) void act(client, { kind: "editCategory", category: id, position });
+            for (const [id, position] of placed(siblings, category.id, to)) {
+              if (!(await act(client, { kind: "editCategory", category: id, position }))) return;
+            }
           }
           onClose();
         }}
@@ -284,7 +285,7 @@ export function CategorySettings({
         {siblings.length > 1 && (
           <PositionSelect others={siblings.filter((k) => k.id !== category.id)} value={to} onChange={setChosen} />
         )}
-        <Told fresh notice={screen.notice} />
+        <Told fresh notice={screen.notice} failures={screen.failures} />
         <FormEnd action="Save" disabled={!name.trim() || (!renamed && to === at)} onCancel={onClose} />
       </form>
       <div className="stack apart">
@@ -295,8 +296,7 @@ export function CategorySettings({
             aria-label="Delete category"
             onClick={async () => {
               if (!(await ask({ title: `Delete the ${category.name} category?`, about: "Its channels stay.", act: "Delete" }))) return;
-              await act(client, { kind: "deleteCategory", category: category.id });
-              onClose();
+              if (await act(client, { kind: "deleteCategory", category: category.id })) onClose();
             }}
           >
             Delete
@@ -360,7 +360,7 @@ export function ChannelSettings({
   async function save(e: FormEvent) {
     e.preventDefault();
     if (!clean || !changed) return;
-    await act(client, {
+    const taken = await act(client, {
       kind: "editChannel",
       channel: channel.id,
       name: clean !== channel.name ? clean : undefined,
@@ -370,9 +370,10 @@ export function ChannelSettings({
       category: category !== channel.category ? (category ?? 0) : undefined,
       position: to !== at ? to : undefined,
     });
+    if (!taken) return;
     if (to !== at) {
       for (const [id, position] of placed(siblings, channel.id, to)) {
-        if (id !== channel.id) await act(client, { kind: "editChannel", channel: id, position });
+        if (id !== channel.id && !(await act(client, { kind: "editChannel", channel: id, position }))) return;
       }
     }
     setDraft({});
@@ -420,7 +421,7 @@ export function ChannelSettings({
             onChange={setChosen}
           />
         )}
-        <Told fresh notice={screen.notice} />
+        <Told fresh notice={screen.notice} failures={screen.failures} />
         <SectionEnd
           form={form}
           changed={changed}
@@ -444,8 +445,7 @@ export function ChannelSettings({
                 act: "Delete",
               });
               if (!yes) return;
-              await act(client, { kind: "deleteChannel", channel: channel.id });
-              onClose();
+              if (await act(client, { kind: "deleteChannel", channel: channel.id })) onClose();
             }}
           >
             Delete
@@ -534,19 +534,19 @@ function Overview({
         <form
           id={form}
           className="stack"
-          onSubmit={(e) => {
+          onSubmit={async (e) => {
             e.preventDefault();
             if (!name.trim()) return;
-            if (renames) void act(client, { kind: "rename", name: name.trim() });
-            if (timer !== community.messageTimer) void act(client, { kind: "setMessageTimer", seconds: timer }).then(() => setChosen(null));
+            if (renames && !(await act(client, { kind: "rename", name: name.trim() }))) return;
+            if (timer !== community.messageTimer && (await act(client, { kind: "setMessageTimer", seconds: timer }))) setChosen(null);
           }}
         >
           <label>
             <span>Community name</span>
             <input value={name} onChange={(e) => setDraft(e.target.value)} maxLength={100} />
           </label>
-          <TimerChoice value={timer} now={community.messageTimer} why={noTimerHere(screen)} onChange={setChosen} />
-          <Told fresh notice={screen.notice} />
+          <TimerChoice community value={timer} now={community.messageTimer} why={noTimerHere(screen)} onChange={setChosen} />
+          <Told fresh notice={screen.notice} failures={screen.failures} />
           <SectionEnd
             form={form}
             changed={changed}
@@ -561,7 +561,7 @@ function Overview({
         <>
           <Setting name="Community name" about={community.name} />
           <Setting name="Members" about={String(community.members.length)} />
-          <TimerChoice value={community.messageTimer} now={community.messageTimer} why={noTimerHere(screen)} onChange={() => {}} />
+          <TimerChoice community value={community.messageTimer} now={community.messageTimer} why={noTimerHere(screen)} onChange={() => {}} />
         </>
       )}
       {manages && screen.copies && <Copies client={client} place={screen.host} name={community.name} copies={screen.copies} waits={screen.moveWaits} />}
@@ -893,7 +893,7 @@ function Automod({ client, screen, community }: { client: Client; screen: Screen
           )}
         </Add>
       )}
-      <Told fresh notice={screen.notice} />
+      <Told fresh notice={screen.notice} failures={screen.failures} />
     </section>
   );
 }
@@ -1025,7 +1025,7 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
       )}
       {role.everyone && <p className="muted">What every member can do, whatever other roles they have.</p>}
       <RolePlace client={client} screen={screen} community={community} role={role} />
-      <Told fresh notice={screen.notice} />
+      <Told fresh notice={screen.notice} failures={screen.failures} />
       <p className="muted">A permission applies as soon as it is switched.</p>
       {(["General", "Text", "Voice"] as const).map((group) => (
         <fieldset key={group} className="switches">
@@ -1076,7 +1076,7 @@ function Bans({ client, screen, community }: { client: Client; screen: Screen; c
   const named = (b: Community["bans"][number]) => b.name ?? b.id.slice(0, 8);
   return (
     <div className="stack">
-      <Told fresh notice={screen.notice} />
+      <Told fresh notice={screen.notice} failures={screen.failures} />
       {community.bans.length === 0 ? (
         <p className="muted">Nobody is banned.</p>
       ) : (
@@ -1182,7 +1182,7 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
         A bot is a member with keys of its own, run by whoever set it up with <code>moose-bot</code>. It reads and
         sends only in the channels picked here, and members see it marked as a bot.
       </p>
-      <Told fresh notice={screen.notice} />
+      <Told fresh notice={screen.notice} failures={screen.failures} />
       {bots.length > 0 && (
         <ul className="plain" aria-label="Bots">
           {bots.map((b) => (
@@ -1350,7 +1350,7 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
         <code>{'{"content": "Deploy finished"}'}</code> to its URL. Posts reach this server unencrypted and wait there, for
         up to a day, until a member's app or the webhook's bot encrypts them into the channel.
       </p>
-      <Told fresh notice={screen.notice} />
+      <Told fresh notice={screen.notice} failures={screen.failures} />
       {community.webhooks.length > 0 && (
         <ul className="plain" aria-label="Webhooks">
           {community.webhooks.map((w) => {
@@ -1688,7 +1688,7 @@ export function MemberCard({
               ))}
           </ul>
         )}
-        <Told fresh notice={screen.notice} />
+        <Told fresh notice={screen.notice} failures={screen.failures} />
         {!self && !member.owner && (can(p, P.timeoutMembers) || can(p, P.kickMembers) || can(p, P.banMembers)) && (
           <section className="stack" aria-labelledby="moderation-title">
             <h3 id="moderation-title" className="dialog-section">

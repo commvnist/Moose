@@ -360,7 +360,7 @@ export function RemoveDialog({
             </label>
           </fieldset>
         )}
-        {error ? <Notice kind="error">{error}</Notice> : <Told fresh notice={screen.notice} />}
+        {error ? <Notice kind="error">{error}</Notice> : <Told fresh notice={screen.notice} failures={screen.failures} />}
         {out ? (
           leaves && (
             <FormEnd

@@ -4660,7 +4660,7 @@ function ConversationPane({
         onClose={() => setSearching(false)}
       />
     )}
-    {details && conversation.kind === "direct" && <TimerDialog client={client} conversation={conversation} onClose={() => setDetails(false)} />}
+    {details && conversation.kind === "direct" && <TimerDialog key={conversation.key} client={client} conversation={conversation} onClose={() => setDetails(false)} />}
     {details && conversation.kind === "group" && (
       <GroupDetails
         key={conversation.key}

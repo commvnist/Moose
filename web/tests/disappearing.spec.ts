@@ -105,7 +105,7 @@ for (const [who, set, kind, more, said] of [
   ["a member who doesn't manage the community", {}, undefined, {}, "Only people who may manage this community can change this."],
   ["whoever manages it, on an older server", { may: true, manages: true, clears: false }, undefined, {}, "This server needs Moose 0.10 or later for this."],
   ["a group's member", {}, "group", {}, "Only the group's owner can change this."],
-  ["one of two, before the other's app allows it", {}, "direct", {}, "Only Ana can change this until they open a newer version of Moose."],
+  ["one of two, before the other's app allows it", {}, "direct", {}, "Ana has to open Moose 0.10 or later before either of you can change this."],
   ["one of two, with the server away", { may: true }, "direct", { gone: true }, "This can't be changed right now."],
 ] as [string, Set, "direct" | "group" | undefined, Partial<ConversationScreen>, string][]) {
   test(`how long messages stay can't be changed by ${who}, who is told why`, async ({ page }) => {
@@ -132,4 +132,41 @@ test("a choice counts once it is saved, and a length of another app is shown as 
   await save.click();
   await expect(choice.locator("option:checked")).toHaveText("2 days");
   await expect(dialog.getByText("This can't stop anyone from keeping a message", { exact: false })).toBeVisible();
+});
+
+test("a community's timer that couldn't be saved stays chosen, and the settings say why, each time", async ({ page }) => {
+  await shows(page, { may: true, manages: true });
+  const why = "This community can't be reached right now. Try again in a moment.";
+  const refuse = (words: string) => page.evaluate((words) => (window as unknown as { fake: Fake }).fake.refuse(words), words);
+  await refuse(why);
+  const dialog = page.getByRole("dialog");
+  const choice = dialog.getByLabel("Disappearing messages");
+  const save = dialog.getByRole("button", { name: "Save" });
+  for (const _ of ["first", "again, opened anew"]) {
+    await page.getByRole("button", { name: "Community settings", exact: true }).click();
+    await expect(dialog.getByText(why)).toHaveCount(0);
+    await choice.selectOption("7 days");
+    await save.click();
+    await expect(dialog.getByText(why)).toBeVisible();
+    await expect(choice.locator("option:checked")).toHaveText("7 days");
+    await dialog.getByRole("button", { name: "Undo changes" }).click();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+  }
+  await page.getByRole("button", { name: "Community settings", exact: true }).click();
+  await choice.selectOption("7 days");
+  await refuse("");
+  await save.click();
+  await expect(save).toHaveCount(0);
+});
+
+test("a length chosen for one person isn't there for the next, and a server's refusal is said where it was chosen", async ({ page }) => {
+  await shows(page, { may: true }, "direct");
+  await page.getByRole("button", { name: "Disappearing messages", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Disappearing messages").selectOption("7 days");
+  await shows(page, { may: true }, "direct", { notice: "The server refused it." });
+  await expect(dialog.getByText("The server refused it.")).toBeVisible();
+  await shows(page, { may: true }, "direct", { key: "here/2", name: "Pete" });
+  await expect(page.locator("option:checked", { hasText: "7 days" })).toHaveCount(0);
 });

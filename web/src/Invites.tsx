@@ -97,7 +97,7 @@ export function Invites({ client, screen, community }: { client: Client; screen:
   };
   return (
     <div className="stack">
-      <Told fresh notice={screen.notice} />
+      <Told fresh notice={screen.notice} failures={screen.failures} />
       {invites === null ? (
         <p className="muted">Loading links…</p>
       ) : open.length === 0 ? (
@@ -209,7 +209,7 @@ export function InviteDialog({
         {error && (
           <Notice kind="error">{error}</Notice>
         )}
-        <Told fresh notice={screen.notice} />
+        <Told fresh notice={screen.notice} failures={screen.failures} />
         {shown && <CopyLink link={shown} label="Invite link" main />}
         <FormEnd
           action="Create link"

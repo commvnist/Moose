@@ -425,6 +425,12 @@ async function serve(r: Request): Promise<unknown> {
     case "keepDrafts":
       stored.push({ at: performance.now(), drafts: r.drafts });
       return null;
+    case "act":
+      if (!refused) return true;
+      screen.notice = refused;
+      screen.failures += 1;
+      push();
+      return false;
     case "react":
       arrive({ channel: of, sender: ME, reaction: { target: r.target, emoji: r.emoji, remove: r.remove }, targetRef: r.targetRef });
       return null;

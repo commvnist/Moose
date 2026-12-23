@@ -43,11 +43,13 @@ export function Notice({
 }
 
 /// The worker's last word on what was asked of it, if any. With `fresh`, as
-/// in a dialog, what it said before this was opened isn't repeated.
-export function Told({ notice, fresh }: { notice: string | null; fresh?: boolean }) {
-  const [before, setBefore] = useState(fresh ? notice : null);
-  if (before !== null && notice !== before) setBefore(null);
-  if (!notice || notice === before) return null;
+/// in a dialog, what it said before this was opened isn't repeated, unless
+/// it is said again (`failures` grew).
+export function Told({ notice, fresh, failures }: { notice: string | null; fresh?: boolean; failures?: number }) {
+  const [before, setBefore] = useState(fresh ? { notice, failures } : null);
+  const same = before !== null && notice === before.notice && failures === before.failures;
+  if (before !== null && !same) setBefore(null);
+  if (!notice || same) return null;
   return <Notice kind={notice.startsWith(REPORTED) ? "info" : "error"}>{notice}</Notice>;
 }
 

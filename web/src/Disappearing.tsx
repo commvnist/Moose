@@ -8,7 +8,7 @@ import { dueAt, type Timed } from "./expiry";
 import { HourglassIcon } from "./icons";
 import type { ConversationScreen, TimerSet, View } from "./protocol";
 import { Dialog } from "./ui/Dialog";
-import { Notice } from "./ui/Notice";
+import { Notice, Told } from "./ui/Notice";
 
 /// How long messages may stay; the log takes any time from a day to a year.
 const TIMERS: [string, number][] = [
@@ -75,12 +75,15 @@ export function TimerChoice({
   value,
   now,
   why,
+  community,
   onChange,
   children,
 }: {
   value: number;
   now: number;
   why: string | null;
+  /// It is a community's, where messages can be reported.
+  community?: boolean;
   onChange: (seconds: number) => void;
   children?: ReactNode;
 }) {
@@ -109,8 +112,9 @@ export function TimerChoice({
         </p>
         <p>
           This can't stop anyone from keeping a message: with a screenshot, a saved file or a changed app. Backups, and servers and apps
-          older than 0.10, can keep them longer too. While it is on, people with an app older than 0.10 can read here, but have to update
-          to write.
+          older than 0.10, can keep them longer too.{community && " The server keeps a reported message until the report is closed."} While
+          it is on, and until the last message sent under it is gone, people with an app older than 0.10 can read here, but have to
+          update to write.
         </p>
       </div>
     </div>
@@ -132,7 +136,7 @@ function noTimerIn(c: ConversationScreen): string | null {
   if (keepsThem(c)) return OLD_SERVER;
   if (community.mayChangeTimer) return null;
   if (c.kind === "group") return "Only the group's owner can change this.";
-  return `Only ${c.name} can change this until they open a newer version of Moose.`;
+  return `${c.name} has to open Moose 0.10 or later before either of you can change this.`;
 }
 
 /// How long messages stay in a conversation: chosen, then saved, as it holds
@@ -178,7 +182,7 @@ export function ConversationTimer({ client, conversation }: { client: Client; co
         </button>
       </TimerChoice>
       {set && <p className="fine">{sentence(`${set.mine ? "You" : set.name} last changed this ${when(set.time)}`)}</p>}
-      {error && <Notice kind="error">{error}</Notice>}
+      {error ? <Notice kind="error">{error}</Notice> : <Told fresh notice={conversation.notice} />}
     </form>
   );
 }
