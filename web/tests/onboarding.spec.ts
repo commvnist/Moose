@@ -3008,7 +3008,16 @@ test.describe.serial("a community from its setup link", () => {
       expect(landed.status()).toBe(204);
       await say(erin, "Bea", "said while the keys change");
       await expect.poll(beside, { timeout: 30_000 }).toBe(true);
+      // A save under the old keys is still under way as the new ones come.
+      await holdShut(bea, "moose", "kv");
+      await say(erin, "Bea", "said once more");
+      await bea.waitForTimeout(3000);
+      const found = bea.context().waitForEvent("requestfinished", (r) => r.url().includes("/.well-known/moose/id/"));
       await route.fulfill({ status: 502, body: "" });
+      void found.then(async () => {
+        await bea.waitForTimeout(1500);
+        await letGo(bea);
+      });
     });
     await dialog.getByLabel("Recovery key").fill(recovery);
     await dialog.getByRole("button", { name: "Change keys" }).click();
