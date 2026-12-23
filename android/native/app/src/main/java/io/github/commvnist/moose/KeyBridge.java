@@ -22,8 +22,10 @@ import java.util.regex.Pattern;
  * and frame speaks. Only the app's own page in the view itself is answered.
  * An older WebView has no such listener, and the page then finds no store.
  *
- * The page sends "&lt;id&gt; keyStore", "&lt;id&gt; sealKey &lt;base64&gt;" or
- * "&lt;id&gt; openKey &lt;base64&gt;", and gets JSON with the same id.
+ * The page sends "&lt;id&gt; keyStore", "&lt;id&gt; sealKey &lt;base64&gt;",
+ * "&lt;id&gt; openKey &lt;base64&gt;" or "&lt;id&gt; freeSpace", and gets JSON
+ * with the same id. The last is the room on the disk that holds the app's
+ * data, for before the page writes much of it anew.
  */
 final class KeyBridge implements WebViewCompat.WebMessageListener {
     private static final String NAME = "mooseKeys";
@@ -37,11 +39,19 @@ final class KeyBridge implements WebViewCompat.WebMessageListener {
     private static final ExecutorService WORK = Executors.newSingleThreadExecutor();
     private static final Pattern MESSAGE = Pattern.compile("([A-Za-z0-9-]{1,64}) ([A-Za-z]{1,16})(?: ([A-Za-z0-9+/=]{0,8192}))?");
 
+    /** The disk that holds the app's data. */
+    interface Disk {
+        /** The bytes the app may still use. Throws where the system doesn't say. */
+        long free();
+    }
+
     private final SystemKey key;
+    private final Disk disk;
     private final Set<String> appOrigins;
 
-    KeyBridge(SystemKey key, Set<String> appOrigins) {
+    KeyBridge(SystemKey key, Disk disk, Set<String> appOrigins) {
         this.key = key;
+        this.disk = disk;
         this.appOrigins = appOrigins;
     }
 
@@ -67,7 +77,7 @@ final class KeyBridge implements WebViewCompat.WebMessageListener {
         String text = message.getData();
         String origin = pageOrigin(sourceOrigin.toString(), isMainFrame, view.getUrl(), appOrigins);
         WORK.execute(() -> {
-            String answer = answer(key, origin, text);
+            String answer = answer(key, disk, origin, text);
             if (answer == null) return;
             view.post(() -> {
                 // The page may have been left meanwhile.
@@ -89,20 +99,21 @@ final class KeyBridge implements WebViewCompat.WebMessageListener {
     }
 
     /** The answer to `text` for the page at `origin` (null: not the app's own), or null where there is no id to answer to. */
-    static String answer(SystemKey key, String origin, String text) {
+    static String answer(SystemKey key, Disk disk, String origin, String text) {
         Matcher message = text == null ? null : MESSAGE.matcher(text);
         if (message == null || !message.matches()) return null;
         String id = message.group(1);
         try {
-            return "{\"id\":\"" + id + "\"," + result(key, origin, message.group(2), message.group(3)) + "}";
+            return "{\"id\":\"" + id + "\"," + result(key, disk, origin, message.group(2), message.group(3)) + "}";
         } catch (SystemKey.Refusal e) {
             return "{\"id\":\"" + id + "\",\"error\":\"" + e.getMessage() + "\"}";
         }
     }
 
-    private static String result(SystemKey key, String origin, String call, String value) throws SystemKey.Refusal {
+    private static String result(SystemKey key, Disk disk, String origin, String call, String value) throws SystemKey.Refusal {
         if (origin == null) throw new SystemKey.Refusal(SystemKey.REFUSED);
         if (call.equals("keyStore") && value == null) return "\"kind\":\"android\",\"run\":\"" + RUN + "\"";
+        if (call.equals("freeSpace") && value == null) return "\"bytes\":" + free(disk);
         if (value == null) throw new SystemKey.Refusal(SystemKey.REFUSED);
         byte[] bytes;
         try {
@@ -113,6 +124,16 @@ final class KeyBridge implements WebViewCompat.WebMessageListener {
         if (call.equals("sealKey")) return "\"blob\":\"" + base64(key.seal(origin, bytes)) + "\"";
         if (call.equals("openKey")) return "\"secret\":\"" + base64(key.open(origin, bytes)) + "\",\"again\":false";
         throw new SystemKey.Refusal(SystemKey.REFUSED);
+    }
+
+    private static long free(Disk disk) throws SystemKey.Refusal {
+        try {
+            long bytes = disk.free();
+            if (bytes >= 0) return bytes;
+        } catch (RuntimeException e) {
+            // Told below, without the reason.
+        }
+        throw new SystemKey.Refusal(SystemKey.LATER);
     }
 
     private static String base64(byte[] bytes) {

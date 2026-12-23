@@ -285,6 +285,7 @@ test.describe.serial("the desktop app", () => {
       "keyStore",
       "sealKey",
       "openKey",
+      "freeSpace",
     ]);
     const local = await owner.page.evaluate(() =>
       (globalThis as unknown as { mooseDesktop: { preview(url: string): Promise<unknown> } }).mooseDesktop.preview(location.href),

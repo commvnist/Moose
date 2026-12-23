@@ -12,10 +12,10 @@ import { DOMAIN_B, PORT, PORT_B } from "../playwright.config";
 const ORIGIN = `http://localhost:${PORT}`;
 const ORIGIN_B = `http://${DOMAIN_B}:${PORT_B}`;
 
-type Answer = { kind?: string; run?: string; blob?: number[]; secret?: number[]; again?: boolean; error?: string };
+type Answer = { kind?: string; run?: string; blob?: number[]; secret?: number[]; again?: boolean; bytes?: number; error?: string };
 
 /// One of the bridge's calls, bytes as lists.
-function call(page: Page, name: "keyStore" | "sealKey" | "openKey", bytes?: number[]): Promise<Answer> {
+function call(page: Page, name: "keyStore" | "sealKey" | "openKey" | "freeSpace", bytes?: number[]): Promise<Answer> {
   return page.evaluate(
     async ([name, bytes]) => {
       const bridge = (globalThis as unknown as { mooseDesktop: Record<string, (b?: Uint8Array) => Promise<Record<string, unknown>>> }).mooseDesktop;
@@ -84,12 +84,18 @@ const has = (program: string) => {
 
 test("without a keyring the page is told there is no store, and the setup page is told nothing", async () => {
   test.skip(process.platform !== "linux", "Linux's own case");
-  const { app, page } = await launch(temp("none"));
+  const home = temp("none");
+  const { app, page } = await launch(home);
   // The setup page has the same preload, and isn't the app's own page.
-  for (const name of ["keyStore", "sealKey", "openKey"] as const) expect(await call(page, name, secret)).toEqual({ error: "refused" });
+  for (const name of ["keyStore", "sealKey", "openKey", "freeSpace"] as const) expect(await call(page, name, secret)).toEqual({ error: "refused" });
   await enter(page);
   expect(await call(page, "keyStore")).toEqual({ kind: "none", run: expect.stringMatching(/^[0-9a-f-]{36}$/) });
   expect(await call(page, "sealKey", secret)).toEqual({ error: "none" });
+  // The room on the disk is the system's own number, and comes alone.
+  const free = await call(page, "freeSpace");
+  expect(Object.keys(free)).toEqual(["bytes"]);
+  const [, avail] = execFileSync("df", ["--output=avail", "-B1", home], { encoding: "utf8" }).split("\n");
+  expect(Math.abs(free.bytes! - Number(avail))).toBeLessThan(200e6);
   // A frame of the page has no bridge at all.
   const framed = await page.evaluate(() => {
     const frame = document.createElement("iframe");

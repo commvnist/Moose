@@ -101,6 +101,10 @@ built into it, which protects nothing: the app takes that for no store. It
 settles which keyring it uses once, so one that was locked when the app
 started is used only after the app was quit and opened again.
 
+Before the page writes its data anew under another key, it asks how much room
+the disk with the app's data has (`src/space.js`), answered to the same page
+alone.
+
 ### Checking a server's website
 
 Someone who uses Moose in a browser runs the code their server sends them.

@@ -48,6 +48,8 @@ app is uninstalled or its data is cleared.
 Before Android 12 a Keystore that fails can't be told from one without the key,
 so the app remembers that it made one, and makes no other. A key that failed in
 5 runs in a row is told as lost, and kept.
+The same listener tells the page how much room the phone has for the app's
+data, which it asks before it writes that anew under another key.
 
 ## Install and update
 
