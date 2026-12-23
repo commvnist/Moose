@@ -2194,11 +2194,12 @@ impl Delivery {
         // One plain filter per mode, so each reads its own index: the ids
         // asked for (`before` ignored), the deletions, the pin lists, one thread (`thread
         // <> 0` lets the planner read the partial index), or the channel.
+        // The rows with keys have an index of their own.
         // Replies are counted from the partial index of messages in
         // threads, which stays small however many top-level messages
         // there are.
         macro_rules! history_sql {
-            ($filter:literal) => {
+            ($($filter:tt)+) => {
                 concat!(
                     "SELECT m.id, m.sender_device, m.epoch,
                             CASE WHEN m.deleted_hash IS NULL THEN m.envelope ELSE '' END,
@@ -2214,11 +2215,27 @@ impl Delivery {
                      ) r ON m.thread = 0
                      WHERE m.space = $4 AND m.channel = $1
                        AND (m.deleted_hash IS NULL OR ($7 AND r.replies > 0)) AND ",
-                    $filter,
+                    $($filter)+,
                     " LIMIT $3"
                 )
             };
         }
+        // Asked for without the rows that carry keys, or for those alone.
+        let apart = h.control() != pb::ControlRows::With;
+        macro_rules! page_sql {
+            ($filter:literal) => {
+                match h.control() {
+                    pb::ControlRows::With => history_sql!($filter, " ORDER BY m.id DESC"),
+                    pb::ControlRows::Without => {
+                        history_sql!($filter, " AND NOT m.control ORDER BY m.id DESC")
+                    }
+                    pb::ControlRows::Only => {
+                        history_sql!($filter, " AND m.control ORDER BY m.id DESC")
+                    }
+                }
+            };
+        }
+        let mut control_apart = false;
         let before = if h.deletions { i(h.after) } else { before };
         let query = if h.deletions {
             // Ascending, so a device reads on from where it left off.
@@ -2228,9 +2245,11 @@ impl Delivery {
         } else if h.pins {
             history_sql!("m.pins AND m.id < $2 ORDER BY m.id DESC")
         } else if h.thread != 0 {
-            history_sql!("m.thread = $6 AND m.thread <> 0 AND m.id < $2 ORDER BY m.id DESC")
+            control_apart = apart;
+            page_sql!("m.thread = $6 AND m.thread <> 0 AND m.id < $2")
         } else {
-            history_sql!("m.thread = 0 AND NOT m.pins AND m.id < $2 ORDER BY m.id DESC")
+            control_apart = apart;
+            page_sql!("m.thread = 0 AND NOT m.pins AND m.id < $2")
         };
         let rows = sqlx::query(query)
             .bind(i(h.channel))
@@ -2264,7 +2283,7 @@ impl Delivery {
                     deleted_hash: r.get::<Option<Vec<u8>>, _>(11).unwrap_or_default(),
                 })
                 .collect(),
-            ..Default::default()
+            control_apart,
         })
     }
 

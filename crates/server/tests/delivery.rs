@@ -3621,6 +3621,71 @@ fn ids(messages: &[pb::StoredMessage]) -> Vec<u64> {
     messages.iter().map(|m| m.id).collect()
 }
 
+/// However many rows of keys lie over them, the newest messages come in one
+/// answer, and the newest keys in another.
+#[tokio::test]
+async fn the_rows_that_carry_keys_are_read_apart() {
+    let (server, owner, mut client) = founded_per_channel().await;
+    let (channel, ..) = channel_with_group(&owner, &mut client).await;
+    let insert = "INSERT INTO messages (space, channel, sender_device, epoch, envelope,
+                                        server_time, control, thread)
+         SELECT 0, $1, '\\x01', 1, '\\x02', 1700000000, $2, $4 FROM generate_series(1, $3)
+         RETURNING id";
+    let rows = async |control: bool, count: i32, thread: i64| -> Vec<u64> {
+        let ids: Vec<i64> = sqlx::query_scalar(insert)
+            .bind(channel as i64)
+            .bind(control)
+            .bind(count)
+            .bind(thread)
+            .fetch_all(&server.pool)
+            .await
+            .unwrap();
+        let mut ids: Vec<u64> = ids.into_iter().map(|id| id as u64).collect();
+        ids.sort_by(|a, b| b.cmp(a));
+        ids
+    };
+    let texts = rows(false, 60, 0).await;
+    let replies = rows(false, 2, texts[0] as i64).await;
+    let keys = rows(true, 4_800, 0).await;
+    let mut asked = async |h: pb::GetHistory| {
+        let request = Request::GetHistory(pb::GetHistory { channel, ..h });
+        match client.request(request).await.unwrap() {
+            Reply::Messages(m) => (ids(&m.messages), m.control_apart),
+            other => panic!("unexpected reply {other:?}"),
+        }
+    };
+    let of = |control: pb::ControlRows, limit| pb::GetHistory {
+        control: control.into(),
+        limit,
+        ..Default::default()
+    };
+    use pb::ControlRows::{Only, With, Without};
+    assert_eq!(
+        asked(of(Without, 50)).await,
+        (texts[..50].to_vec(), true),
+        "the newest messages"
+    );
+    assert_eq!(asked(of(Only, 100)).await, (keys[..100].to_vec(), true));
+    assert_eq!(asked(of(With, 50)).await, (keys[..50].to_vec(), false));
+    let older = pb::GetHistory {
+        before: texts[49],
+        ..of(Without, 50)
+    };
+    assert_eq!(asked(older).await, (texts[50..].to_vec(), true));
+    let thread = |control| pb::GetHistory {
+        thread: texts[0],
+        ..of(control, 0)
+    };
+    assert_eq!(asked(thread(Without)).await, (replies, true));
+    assert_eq!(asked(thread(Only)).await, (vec![], true));
+    // Not where messages are named.
+    let named = pb::GetHistory {
+        ids: vec![keys[0]],
+        ..of(Without, 0)
+    };
+    assert_eq!(asked(named).await, (vec![keys[0]], false));
+}
+
 /// Bob joins as a plain member and is added to `channel`'s group.
 async fn bob_in_channel(
     server: &TestServer,
