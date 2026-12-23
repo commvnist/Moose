@@ -765,7 +765,9 @@ impl Engine {
 mod tests {
     use std::collections::VecDeque;
 
-    use moose_core::identity::next_document;
+    use moose_core::identity::{
+        add_device, issue_device_certificate, next_document, revoke_device,
+    };
     use moose_core::keys::SigningKey;
     use moose_core::member;
     use moose_proto::Message as _;
@@ -1066,6 +1068,115 @@ mod tests {
         };
         r.write(&by, Change::Kick(kick), None);
         assert!(!r.e.statuses.rows.contains_key(&others[0].public()));
+    }
+
+    #[test]
+    fn a_status_goes_with_the_device_or_the_member_it_was_of() {
+        let (mut r, mut server) = (Read::owned(), Server::default());
+        let (me, by, phone) = (r.e.identity(), r.owner_key(), SigningKey::generate());
+        let write = |r: &mut Read, document: &pb::Signed| {
+            let update = pb::UpdateIdentity {
+                document: Some(document.clone()),
+            };
+            r.write(&r.owner_key(), Change::UpdateIdentity(update), None);
+        };
+        let document = r.e.keys.document.clone();
+        let certificate = issue_device_certificate(&by, phone.public(), "Phone", 1);
+        let with = next_document(&by, &document, |c| add_device(c, &certificate)).unwrap();
+        write(&mut r, &with);
+        connect(&mut r, false);
+        server.serve(&mut [&mut r]);
+        let key = r.e.newest_names_key_held().unwrap();
+        let status = wish(State::Away, "lunch").status.unwrap();
+        let sealed = status::seal(r.log(), &key, &phone, &status).unwrap();
+        let now = r.e.now_ms;
+        let mut told = |r: &mut Read, who: &PublicKey| {
+            let row = server.put(who.as_bytes(), sealed.clone());
+            let told = event(E::StatusChanged(pb::StatusChanged { row: Some(row) }));
+            r.e.receive(&told, now).unwrap();
+        };
+        told(&mut r, &me);
+        assert_eq!(r.e.status_of(&me).unwrap().text, "lunch");
+        let without = next_document(&by, &with, |c| revoke_device(c, &phone.public()));
+        write(&mut r, &without.unwrap());
+        assert_eq!(r.e.status_of(&me), None);
+
+        // One of somebody who isn't in the community isn't kept.
+        let stranger = SigningKey::generate().public();
+        told(&mut r, &stranger);
+        assert!(!r.e.statuses.rows.contains_key(&stranger));
+    }
+
+    #[test]
+    fn a_status_is_posted_after_its_own_is_read_and_in_its_turn() {
+        let (mut r, mut server) = (Read::owned(), Server::default());
+        connect(&mut r, false);
+        r.requests();
+        give(&mut r, wish(State::Away, "lunch"), true);
+        let now = r.e.now_ms;
+        r.e.tick(now);
+        let posts = |(_, q): &(u64, Request)| matches!(q, Request::SetStatus(_));
+        assert!(!r.requests().iter().any(posts));
+
+        // One this device only heard of waits for its turn.
+        r.e.disconnected();
+        connect(&mut r, false);
+        server.serve(&mut [&mut r]);
+        r.e.statuses.wish = Some(wish(State::Away, "lunch"));
+        r.e.statuses.turn_at = r.e.now_ms + 1_000;
+        pass(&mut r, 999);
+        server.serve(&mut [&mut r]);
+        assert_eq!(server.asked, 0);
+        pass(&mut r, 1);
+        server.serve(&mut [&mut r]);
+        assert_eq!(server.asked, 1);
+    }
+
+    #[test]
+    fn going_away_by_itself_is_not_posted_where_there_are_many() {
+        for (many, posts) in [(false, 1), (true, 0)] {
+            let (mut r, mut server) = (Read::owned(), Server::default());
+            let me = r.e.identity();
+            let c = r.e.community.as_mut().unwrap();
+            let one = c.members[&me].clone();
+            while many && c.members.len() <= MANY {
+                c.members
+                    .insert(SigningKey::generate().public(), one.clone());
+            }
+            connect(&mut r, false);
+            server.serve(&mut [&mut r]);
+            pass(&mut r, SPREAD_MS);
+            server.serve(&mut [&mut r]);
+            let mut away = away_by_itself();
+            away.status.as_mut().unwrap().own_text = false;
+            give(&mut r, away, false);
+            pass(&mut r, TURN_MS);
+            server.serve(&mut [&mut r]);
+            assert_eq!(server.asked, posts);
+        }
+    }
+
+    #[test]
+    fn words_over_before_they_were_taken_show_nobody_to_be_there() {
+        let (mut r, mut server) = (Read::owned(), Server::default());
+        connect(&mut r, false);
+        // Their words now: none, instead of the profile's.
+        give(&mut r, wish(State::Online, ""), true);
+        server.serve(&mut [&mut r]);
+        assert_eq!(server.asked, 1);
+        let mut hidden = wish(State::Online, "back at two");
+        hidden.hidden = true;
+        hidden.status.as_mut().unwrap().text_until = r.e.now + 60;
+        r.e.statuses.posting = true;
+        give(&mut r, hidden, true);
+        // The server had refused what was under way.
+        pass(&mut r, 59_000);
+        r.e.status_refused(ErrorCode::Unavailable);
+        assert!(r.e.statuses.owed);
+        pass(&mut r, AGAIN_MS);
+        server.serve(&mut [&mut r]);
+        assert_eq!(r.e.status_hidden(), Some(true));
+        assert_eq!(server.asked, 1);
     }
 
     #[test]

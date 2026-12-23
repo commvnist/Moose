@@ -9743,6 +9743,24 @@ mod tests {
         Engine::new(keys, "chat.example", Intent::SignIn).unwrap()
     }
 
+    #[test]
+    fn a_document_above_what_changes_lead_to_is_not_taken() {
+        let mut e = engine();
+        let now = 1_750_000_000;
+        // The highest a version may be: 10 minutes ahead, in milliseconds.
+        let most = (now + 600) * 1_000;
+        for (version, taken) in [(most + 1, false), (most, true)] {
+            let mut body = pb::IdentityDocument::decode(e.keys.document.body.as_slice()).unwrap();
+            body.version = version;
+            let document = e
+                .keys
+                .identity
+                .sign(Purpose::IdentityDocument, body.encode_to_vec());
+            e.set_document(document, now * 1_000);
+            assert_eq!(e.document_version() == version, taken);
+        }
+    }
+
     /// An old invite redeemed at a community's founding server once it
     /// moved: the server refuses the Join naming the hub, and the joiner is
     /// told to join there with the same invite rather than given up.

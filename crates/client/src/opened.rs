@@ -301,6 +301,46 @@ mod tests {
     }
 
     #[test]
+    fn a_channel_opened_twice_asks_again_and_lets_neither_in() {
+        let (mut r, by, mallory) = private();
+        let (channel, nina) = (r.channel, SigningKey::generate());
+        r.admit(&nina);
+        let roles = r.log().members[&mallory.public()].roles.iter();
+        let given = Change::SetMemberRoles(pb::SetMemberRoles {
+            member: nina.public().to_vec(),
+            roles: roles.copied().collect(),
+        });
+        r.write(&by, given, None);
+        r.write(&mallory, sight(channel, member(&mallory), true), None);
+        let (first, now) = (r.e.opening(channel).unwrap().sequence, r.e.now_ms);
+        r.write(&nina, sight(channel, member(&nina), true), None);
+        let second = r.e.opening(channel).unwrap();
+        assert_eq!(second.by, nina.public());
+        assert!(second.sequence > first);
+        // Whom the first let in saw it when the second came, but not by right.
+        assert!(r.e.openings.let_in(channel, &mallory.public()));
+        assert!(r.e.openings.let_in(channel, &nina.public()));
+        assert!(!r.e.openings.let_in(channel, &by.public()));
+
+        // Sent anyway after one, the person is asked again after the next.
+        let (mut r, by, mallory) = private();
+        let channel = r.channel;
+        r.admit(&nina);
+        let roles = r.log().members[&mallory.public()].roles.iter();
+        let given = Change::SetMemberRoles(pb::SetMemberRoles {
+            member: nina.public().to_vec(),
+            roles: roles.copied().collect(),
+        });
+        r.write(&by, given, None);
+        r.write(&mallory, sight(channel, member(&mallory), true), None);
+        let first = r.e.opening(channel).unwrap().sequence;
+        r.e.send_anyway(channel, first, now);
+        assert_eq!(r.e.opening(channel), None);
+        r.write(&nina, sight(channel, member(&nina), true), None);
+        assert_eq!(r.e.opening(channel).unwrap().by, nina.public());
+    }
+
+    #[test]
     fn who_saw_a_channel_before_settles_who_sees_it() {
         let (mut r, by, mallory) = private();
         let (channel, bob) = (r.channel, SigningKey::generate());
