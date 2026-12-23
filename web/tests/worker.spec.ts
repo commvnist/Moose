@@ -798,7 +798,8 @@ test("only an error of the browser's storage says that this device can't store",
   for (const [name, storage] of [
     ["OperationError", false],
     ["DataCloneError", false],
-    ["AbortError", false],
+    ["AbortError", true],
+    ["AbortError once", false],
     ["UnknownError", true],
     ["NotReadableError", true],
     ["InvalidStateError", true],
@@ -810,7 +811,11 @@ test("only an error of the browser's storage says that this device can't store",
     const [said, warned, dials] = await app.worker.evaluate(async (name) => {
       const g = globalThis as any;
       const encrypt = SubtleCrypto.prototype.encrypt;
-      SubtleCrypto.prototype.encrypt = () => Promise.reject(new DOMException("Not this time.", name));
+      const [kind, once] = name.split(" ");
+      SubtleCrypto.prototype.encrypt = () => {
+        if (once) SubtleCrypto.prototype.encrypt = encrypt;
+        return Promise.reject(new DOMException("Not this time.", kind));
+      };
       const said = await g.inside.saver.save().then(() => null, (error: Error) => error.name);
       SubtleCrypto.prototype.encrypt = encrypt;
       const warned = /nothing is sent or received/.test(g.inside.accountWarning());
@@ -821,7 +826,8 @@ test("only an error of the browser's storage says that this device can't store",
       for (let i = 0; i < 40 && g.sockets.length === before; i++) await new Promise((r) => setTimeout(r, 100));
       return [said, warned, g.sockets.length > before];
     }, name);
-    expect(said).toBe(name);
+    // Tried once more by itself.
+    expect(said).toBe(name.endsWith("once") ? null : name);
     expect(warned, name).toBe(storage);
     expect(dials, name).toBe(true);
     await expect.poll(warns, { timeout: 10_000 }).toBe(false);
@@ -1554,7 +1560,7 @@ test("signing out again after its deletion failed deletes the account", async ({
   await ask(one, out);
   await one.page.close();
   const next = await loaded(context);
-  expect(await next.worker.evaluate(() => (globalThis as any).inside.serve({ op: "init" }))).toEqual({ account: false });
+  expect(await next.worker.evaluate(() => (globalThis as any).inside.serve({ op: "init" }))).toEqual({ account: false, fresh: false });
 });
 
 test("a profile just saved isn't replaced by an answer from before", async ({ context }) => {

@@ -9,7 +9,7 @@ import { date, sentence, time, when } from "./dates";
 import { BlockedPeople } from "./Blocking";
 import { CopyIcon, TrashIcon } from "./icons";
 import { ShortcutsList } from "./Keyboard";
-import { askToKeep, canAsk, isKept } from "./keep";
+import { askToKeep, atRisk, canAsk, firefox, forgetsUnvisited } from "./keep";
 import { freeUp, KEEPER, KEY_STORAGE, KEYRING_AWAY, likelyStore, upper, type KeyStoreKind } from "./keyStore";
 import { originOf, serverName } from "./links";
 import { Setting } from "./Manage";
@@ -1041,7 +1041,7 @@ function KeyStoreOffer({ system, locked, onChanged }: { system: SystemState; loc
 function KeptByBrowser() {
   const [kept, setKept] = useState(true);
   const [refused, setRefused] = useState(false);
-  useEffect(() => void isKept().then(setKept), []);
+  useEffect(() => void atRisk().then((risk) => setKept(!risk)), []);
   if (kept) return null;
   const again = async () => {
     const now = await askToKeep(true);
@@ -1053,14 +1053,17 @@ function KeptByBrowser() {
     <>
       <h4 className="dialog-section">This device's data</h4>
       <p className="muted">
-        When this device's disk is nearly full, your browser may delete everything {APP} stored here, your messages too.
-        Keep more than 2 GB free, and link another device or use the desktop app.
+        {forgetsUnvisited
+          ? `This browser deletes everything ${APP} stored here, your messages too, after 7 days without a visit. To keep it, add ${APP} to your Home Screen or Dock from the Share menu, and sign in there.`
+          : `When this device's disk is nearly full, your browser may delete everything ${APP} stored here, your messages too. Keep more than 2 GB free, and link another device or use the desktop app.`}
       </p>
-      {canAsk && (
+      {canAsk && !forgetsUnvisited && (
         <Setting
           name="Keep it on this device"
           about={
-            refused
+            firefox
+              ? "Choose Allow when Firefox asks. If you blocked it, change it in the site's permissions."
+              : refused
               ? `Your browser didn't agree. It may once ${APP} is installed as an app or may show notifications.`
               : `Your browser can agree not to delete it, more likely once ${APP} is installed as an app or may show notifications.`
           }
