@@ -334,8 +334,10 @@ export interface Saved {
   /// The highest counters this device saw in the vault (vault.ts).
   vaultSeen?: VaultSeen;
   /// When the home last gave this device an older copy of the lists;
-  /// `back`: the newer ones were put back; `done`: the person has read so.
-  olderLists?: { at: number; back: boolean; done?: true };
+  /// `back`: the newer ones were put back; `kept`: no other device is left
+  /// that could have them, so this one's stand; `done`: the person has read
+  /// so.
+  olderLists?: { at: number; back: boolean; kept?: true; done?: true };
   /// The person signed in though the home left some of the lists out: nothing
   /// waits for those, until they are here.
   listsAnyway?: true;

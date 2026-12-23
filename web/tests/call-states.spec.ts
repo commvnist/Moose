@@ -41,7 +41,7 @@ const screen: Screen = {
   view, ready: [1], atHome: true,
   home: {
     friends: [], requests: [], asked: [], dmsAtHome: false, devices: [], address: "ben@here.example", displayName: "Ben", moved: null, notice: null,
-    passwordChanged: null, newSignIns: null, heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, signedOut: [],
+    passwordChanged: null, newSignIns: null, heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, signedOut: [],
     conversations: [{ key: PLACE, name: "Ana", kind: "direct", replaced: false, unread: false, count: 0, mentions: 0, call: null, muted: false, heard: true }],
     conversation: {
       key: PLACE, name: "Ana", kind: "direct", connection: "online", view, messages: {}, pending: [], uploads: [], ready: [1], waiting: [], earlier: [], spans: {},

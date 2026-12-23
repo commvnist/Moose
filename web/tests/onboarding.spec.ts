@@ -7464,7 +7464,8 @@ test("a community isn't joined until the account's server saved the member key f
     expect(refused).toBeGreaterThan(1);
     await expect(shown(page)).toHaveCount(0);
     expect(await sentTo(page, rooks, identity)).toEqual(nothing);
-    if (process.env.E2E_SHOTS) await page.screenshot({ path: `${process.env.E2E_SHOTS}/68-join-not-saved.png` });
+    await screen(page, "68-join-not-saved");
+    await phones(page, join.getByRole("alert"), "68-phone-join-not-saved");
 
     // Closed while it tries: not joined once the key is saved either.
     const before = refused;
@@ -7544,6 +7545,99 @@ test("a community joined on another device waits for its member key on a device 
     expect((await sentTo(phone, rooks, identity)).naming).toBe(0);
   } finally {
     await context.close();
+    await end();
+  }
+});
+
+test("a saved list no device has any more is given up on a device in use, and one that turns up with it brings it back", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page: laptop, sql, origin, signIn, end } = await oneHome(browser, 83, "gl");
+  const { context, page: tablet } = await person(browser);
+  try {
+    const vault = await vaultOf(laptop, sql);
+    await vault.write("blocked", [blockedAs("Mallory"), { vault: { n: 1 } }]);
+    await laptop.reload();
+    await expect.poll(async () => (await vault.index())?.items.blocked, { timeout: 30_000 }).toBe(1);
+    const phone = await signIn();
+    await expect.poll(async () => ((await keptAccount(phone)).blocked as unknown[]).length, { timeout: 30_000 }).toBe(1);
+    await expect.poll(async () => Object.keys((await vault.index())?.apps ?? {}).length, { timeout: 30_000 }).toBe(2);
+    await phone.goto("about:blank");
+    const older = vault.copy("before", "'blocked'");
+    await vault.write("blocked", [blockedAs("Mallory"), blockedAs("Trudy"), { vault: { n: 2 } }]);
+    await laptop.reload();
+    await expect.poll(async () => (await vault.index())?.items.blocked, { timeout: 30_000 }).toBe(2);
+    await laptop.goto("about:blank");
+    older();
+
+    await phone.goto(origin);
+    const warning = phone.getByRole("region", { name: "Warning" });
+    await expect(warning).toContainText("the newest ones may not be back there yet", { timeout: 30_000 });
+    await screen(phone, "70-lists-gone-warning");
+    await phones(phone, warning, "70-phone-lists-gone-warning");
+    const asks = phone.getByRole("alertdialog", { name: "Use what this device has?" });
+    await warning.getByRole("button", { name: "Use what this device has…" }).click();
+    await expect(asks).toContainText("none of your other devices has the newest copy of: blocked people.");
+    await asks.getByRole("button", { name: "Cancel" }).click();
+
+    // Until then every sign-in stops.
+    await tablet.goto(origin);
+    await tablet.getByLabel("Your name here").fill("quinn");
+    await tablet.getByLabel("Password").fill("correct horse battery");
+    await tablet.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(tablet.getByRole("button", { name: "Sign in anyway" })).toBeVisible({ timeout: 30_000 });
+    await screen(tablet, "71-sign-in-lists-missing");
+    await phones(tablet, tablet.getByRole("button", { name: "Sign in anyway" }), "71-phone-sign-in-lists-missing");
+
+    const devices = await settingsOf(phone, "Devices");
+    await expect(devices).toContainText("Your server doesn't have the newest copy of: blocked people.");
+    await screen(phone, "72-lists-gone-settings");
+    await phones(phone, devices, "72-phone-lists-gone-settings");
+    await devices.getByRole("button", { name: "Use what this device has…" }).click();
+    await screen(phone, "73-use-lists-here");
+    await phones(phone, asks, "73-phone-use-lists-here");
+    await asks.getByRole("button", { name: "Use what this device has" }).click();
+    await expect(devices.getByText("Some saved lists aren't complete")).toHaveCount(0, { timeout: 30_000 });
+    await closeSettings(phone);
+    await expect(warning).toHaveCount(0);
+    expect(await (await vaultOf(phone, sql)).names("blocked")).toEqual(["Mallory"]);
+
+    await tablet.reload();
+    await tablet.getByLabel("Your name here").fill("quinn");
+    await tablet.getByLabel("Password").fill("correct horse battery");
+    await tablet.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(tablet.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+
+    await laptop.goBack();
+    await expect.poll(async () => (await vault.names("blocked")).sort(), { timeout: 30_000 }).toEqual(["Mallory", "Trudy"]);
+    await expect.poll(async () => ((await keptAccount(phone)).blocked as unknown[]).length, { timeout: 30_000 }).toBe(2);
+  } finally {
+    await context.close();
+    await end();
+  }
+});
+
+test("the account's only device goes on with its lists by itself where its server lost the newest, and says so", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, sql, signIn, end } = await oneHome(browser, 84, "od");
+  try {
+    const vault = await vaultOf(page, sql);
+    await vault.write("blocked", [blockedAs("Mallory"), { vault: { n: 1 } }]);
+    await page.reload();
+    await expect.poll(async () => (await vault.index())?.items.blocked, { timeout: 30_000 }).toBe(1);
+    const index = (await vault.index())!;
+    await vault.write("index", { ...index, items: { ...index.items, blocked: 5 } });
+    await page.reload();
+    const warning = page.getByRole("region", { name: "Warning" });
+    await expect(warning).toContainText("No other device is on your account, so what this one has counts now", { timeout: 30_000 });
+    await expect(warning.getByRole("button", { name: "Use what this device has…" })).toHaveCount(0);
+    await warning.getByRole("button", { name: "OK" }).click();
+    await expect(warning).toHaveCount(0);
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    await page.waitForTimeout(1_000);
+    await expect(warning).toHaveCount(0);
+    await signIn();
+  } finally {
     await end();
   }
 });

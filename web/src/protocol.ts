@@ -315,6 +315,9 @@ export type Request =
   | { op: "listsFromSeen" }
   /// The person has read the warning that `warningEnds` says ends so.
   | { op: "warningDone" }
+  /// Has what this device holds of the vault's `items`, which `lacking`
+  /// named, count as the newest.
+  | { op: "useListsHere"; items: string[] }
   /// Changes this device's notification settings.
   | { op: "notify"; on?: boolean; text?: boolean }
   /// Sets what `place` (levels.ts) notifies of, on all the account's
@@ -1411,6 +1414,10 @@ export interface HomeScreen {
   listsChangedAt: number | null;
   /// The same as this device signed in, while the person hasn't read it.
   listsFrom: number | null;
+  /// The vault's items of which neither the home nor this device has the
+  /// newest copy known, and what the person knows them as; null where there
+  /// are none.
+  lacking: { items: string[]; names: string } | null;
   /// This device heard that the account's keys were changed, and no home of
   /// the account has word of it: the person is asked.
   heardKeys: boolean;

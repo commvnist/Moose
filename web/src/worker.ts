@@ -5888,6 +5888,7 @@ function homeScreen(): HomeScreen | null {
     heardMove: heardScreen(),
     listsChangedAt,
     listsFrom: saved.listsFrom ?? null,
+    lacking: listsLacking.length > 0 ? { items: listsLacking, names: itemNames(listsLacking) } : null,
     heardKeys: saved.heardKeys === true,
     // One listed again since it was signed out is shown as listed only.
     signedOut: signedOut.filter((d) => !info(keysOf(saved!).document).devices.some((l) => l.device === d.device)),
@@ -7902,10 +7903,12 @@ const OLDER_BACK =
   "Your server gave this device an older copy of your saved lists, such as friends and blocked people. The newer ones were put back. This is normal if the server was just restored from a backup. If it wasn't, ask whoever runs it.";
 const OLDER_THERE =
   "Your server gave this device an older copy of your saved lists, such as friends and blocked people, and the newest ones may not be back there yet. Open Moose on your other devices, which may have them. If you see this again, ask whoever runs your server.";
+const OLDER_KEPT =
+  "Your server lost the newest copy of your saved lists, such as friends and blocked people. No other device is on your account, so what this one has counts now: check that no one you blocked is missing. If you see this again, ask whoever runs your server.";
 
 function olderWarning(): string | null {
   const told = saved?.olderLists;
-  return told && !told.done ? (told.back ? OLDER_BACK : OLDER_THERE) : null;
+  return told && !told.done ? (told.kept ? OLDER_KEPT : told.back ? OLDER_BACK : OLDER_THERE) : null;
 }
 
 /// How the person gets the account's session back, where this device can
@@ -8032,7 +8035,14 @@ const vault = new VaultSync<VaultList>({
       if (held && held.identitySeed !== identitySeed) return null;
       return { ...(saved.keysChangedAt ? { changedAt: saved.keysChangedAt } : {}), document, ...held, identitySeed };
     },
-    profile: (held) => held ?? (saved?.profileKey ? { key: saved.profileKey } : null),
+    // Another one there was made after this device's was given up.
+    profile(held) {
+      if (typeof held?.key === "string" && saved?.profileKey && held.key !== saved.profileKey) {
+        setProfileKey(held.key);
+        void persist();
+      }
+      return held ?? (saved?.profileKey ? { key: saved.profileKey } : null);
+    },
   },
   me: () => saved && vaultDevice(saved),
   seen: vaultSeen,
@@ -8056,7 +8066,7 @@ const vault = new VaultSync<VaultList>({
   },
   async whole() {
     const told = saved?.olderLists;
-    const there = told && !told.done && !told.back;
+    const there = told && !told.done && !told.back && !told.kept;
     if (!there && !saved?.listsAnyway) return;
     if (there) told.back = true;
     delete saved!.listsAnyway;
@@ -8066,6 +8076,23 @@ const vault = new VaultSync<VaultList>({
   // A change of keys gives the account another identity.
   current: async () => !!saved && (await accountHere()) === true,
   anyway: () => saved?.listsAnyway === true,
+  missing(items) {
+    if (items.join() === listsLacking.join()) return;
+    listsLacking = items;
+    push();
+  },
+  async alone(item) {
+    await goOnWith(item);
+    // Told already by whoever went on without them.
+    if (!saved || saved.listsAnyway) return;
+    saved.olderLists = { at: Date.now(), back: false, kept: true };
+    await persist();
+    push();
+  },
+  made(item) {
+    if (item !== "profile") return JSON.stringify({ v: 1, gone: true });
+    return JSON.stringify({ key: saved?.profileKey ?? vault_key() });
+  },
   changed(at) {
     if (at === listsChangedAt) return;
     listsChangedAt = at;
@@ -8077,6 +8104,14 @@ const vault = new VaultSync<VaultList>({
 let seenKept: string | undefined;
 /// When the account's lists last changed, by the vault's index as last read.
 let listsChangedAt: number | null = null;
+/// The vault's items that neither it nor this device has the newest copy of.
+let listsLacking: string[] = [];
+
+/// Goes on with `item`, now that what this device had of it counts.
+async function goOnWith(item: string) {
+  if (item === "members") openWaiting();
+  if (item === "profile") await ownProfileKey(false);
+}
 /// How long the person isn't told again that their server gave an older copy.
 const OLDER_TOLD_MS = 24 * 60 * 60_000;
 
@@ -10253,7 +10288,7 @@ function listsMissing(older: string[]): string {
   const what = devices
     ? "Your server didn't give your account's list of devices, or gave an older one, so this device can't tell whether your saved lists are all there."
     : `Your server didn't give all of your account's saved lists: ${itemNames(items)}.`;
-  return `${what} Open Moose on a device you already use, then try again. If you go on, ${said}.`;
+  return `${what} Open Moose on a device you already use, then try again. If you go on, ${said}. If no device has them any more, you can settle that afterwards under Settings › Devices.`;
 }
 
 /// `lost` of the vault's items would be gone with a change of keys.
@@ -12074,6 +12109,20 @@ async function serve(request: Request): Promise<unknown> {
       await persist();
       push();
       return null;
+    case "useListsHere": {
+      if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device to change your saved lists.");
+      let all = true;
+      for (const item of request.items) {
+        if (!listsLacking.includes(item)) continue;
+        if (await vault.settle(item)) await goOnWith(item);
+        else all = false;
+      }
+      if (!all) throw new Problem("Your server didn't save your lists. Try again in a moment.");
+      if (saved.olderLists) saved.olderLists.done = true;
+      await persist();
+      push();
+      return null;
+    }
     case "warningSeen":
       warningSeen(request.warning);
       return null;

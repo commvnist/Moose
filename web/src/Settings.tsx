@@ -23,6 +23,7 @@ import type { HomeScreen, LockState, Screen, ServerTab, SignedIn } from "./proto
 import { client, profiles } from "./session";
 import { play, setSoundSettings, useSoundSettings } from "./sounds";
 import { ask } from "./ui/ask";
+import { useListsHere } from "./ui/listsHere";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, say } from "./ui/Notice";
@@ -549,6 +550,16 @@ function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
       {error && <Notice kind="error">{error}</Notice>}
       {home.listsChangedAt !== null && (
         <p className="muted">{sentence(`Your saved lists last changed ${when(home.listsChangedAt / 1000)}`)}</p>
+      )}
+      {home.lacking && (
+        <Setting
+          name="Some saved lists aren't complete"
+          about={`Your server doesn't have the newest copy of: ${home.lacking.names}. Open Moose on your other devices: one that has it brings it back by itself. If none does, go on with what's here.`}
+        >
+          <button type="button" disabled={busy} onClick={() => void run(() => useListsHere(home.lacking!))}>
+            Use what this device has…
+          </button>
+        </Setting>
       )}
       <Setting name="Link a device" about='On the new device, open this site and choose "Use a signed-in device".'>
         <button type="button" aria-label="Link a device…" onClick={() => setLinking(true)}>

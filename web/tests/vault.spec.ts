@@ -99,6 +99,9 @@ class Device {
   current = true;
   /// Whether the person went on without what the home left out.
   anyway = false;
+  /// What it says is missing, and what it gave up by itself.
+  missing: string[] = [];
+  alone: string[] = [];
   /// How many more items it saves before it stops, and whether the last one
   /// still arrives.
   stops: { after: number; arrives: boolean } | null = null;
@@ -145,6 +148,9 @@ class Device {
       current: async () => this.current,
       anyway: () => this.anyway,
       changed: () => undefined,
+      missing: (items) => void (this.missing = items),
+      alone: async (item) => void this.alone.push(item),
+      made: (item) => JSON.stringify(item === "profile" ? { key: "made anew" } : { v: 1, gone: true }),
     });
   }
 
@@ -729,6 +735,157 @@ test("a list that was empty as the device went back to an earlier app, and got i
   }
 });
 
+for (const how of ["left out", "that doesn't open", "given older"] as const) {
+  test(`a list ${how} that no device has any more is given up on a device in use, and one that turns up with it later adds it`, async () => {
+    const { home, one, two } = await withheld();
+    const held = home.items.get("blocked")!;
+    if (how === "left out") home.items.delete("blocked");
+    if (how === "that doesn't open") home.items.set("blocked", { ...held, ciphertext: "not sealed" });
+    await two.read();
+    await two.quiet();
+    expect(two.missing).toEqual(["blocked"]);
+    expect(await missing(home)).toEqual(["blocked"]);
+    const told = two.told.length;
+
+    // One that doesn't open stays missing where the home doesn't take the
+    // save, as one that has the newer copy wouldn't. The others were saved, as
+    // the device has them, by the reading.
+    const saves = how === "that doesn't open";
+    const { put } = home;
+    for (const refuses of [async () => null, async () => Promise.reject(new Stops())]) {
+      home.put = refuses;
+      expect(await two.sync.settle("blocked")).toBe(!saves);
+      await two.quiet();
+    }
+    home.put = put;
+    if (saves) expect(await losing(two)).toEqual(["blocked"]);
+
+    expect(await two.sync.settle("blocked")).toBe(true);
+    await two.quiet();
+    expect(two.missing).toEqual([]);
+    expect(two.told.length).toBe(told);
+    expect(two.sync.hasNewest("blocked")).toBe(true);
+    expect(await losing(two)).toEqual([]);
+    expect(await missing(home)).toEqual([]);
+    expect(home.ids("blocked")).toEqual(["mallory"]);
+    // Also after a restart, and for a device that comes to the account now.
+    two.restart();
+    home.join("three");
+    const three = new Device(home, "three");
+    for (const device of [two, three]) {
+      await device.read();
+      await device.quiet();
+      expect(device.missing).toEqual([]);
+    }
+
+    await one.read();
+    await one.quiet();
+    expect(home.ids("blocked")).toEqual(["mallory", "trudy"]);
+    await two.read();
+    expect(two.ids("blocked")).toEqual(["mallory", "trudy"]);
+    expect(await missing(home)).toEqual([]);
+  });
+}
+
+test("an item that is no list and that no device has any more is given up too", async () => {
+  const { home, one } = await settled();
+  const later = "from-a-later-app";
+  home.items.set(later, { item: later, ciphertext: seal(later, withCounter("{}", 4)), version: 1 });
+  await one.read();
+  await one.quiet();
+  home.join("two");
+  await one.read();
+  await one.quiet();
+  home.items.delete("profile");
+  home.items.set(later, { item: later, ciphertext: "not sealed", version: 2 });
+  await one.read();
+  await one.quiet();
+  expect(one.missing.sort()).toEqual([later, "profile"]);
+  expect((await missing(home)).sort()).toEqual([later, "profile"]);
+  for (const item of one.missing.slice()) expect(await one.sync.settle(item)).toBe(true);
+  await one.quiet();
+  expect(one.missing).toEqual([]);
+  expect(await missing(home)).toEqual([]);
+  expect(JSON.parse(home.text("profile"))).toMatchObject({ key: "made anew" });
+  expect(JSON.parse(home.text(later))).toMatchObject({ v: 1, gone: true });
+});
+
+test("what is missing is given up without a word from the person only where no other device is on the account", async () => {
+  for (const alone of [false, true]) {
+    const { home, two } = await withheld();
+    if (alone) home.leave("one");
+    await two.read();
+    await two.quiet();
+    expect(two.missing).toEqual(alone ? [] : ["blocked"]);
+    expect(two.alone).toEqual(alone ? ["blocked"] : []);
+    expect(await missing(home)).toEqual(alone ? [] : ["blocked"]);
+  }
+  // A home that takes nothing isn't asked again and again.
+  const { home, one } = await settled();
+  const later = "from-a-later-app";
+  home.items.set(later, { item: later, ciphertext: seal(later, withCounter("{}", 4)), version: 1 });
+  await one.read();
+  await one.quiet();
+  home.items.delete(later);
+  const { put } = home;
+  let tries = 0;
+  home.put = async (item, ...rest) => {
+    if (item !== later) return put.call(home, item, ...rest);
+    tries += 1;
+    if (tries > 50) throw new Stops();
+    return null;
+  };
+  for (let again = 0; again < 5; again++) {
+    await one.read();
+    await one.quiet();
+  }
+  expect(one.alone).toEqual([]);
+  expect(one.missing).toEqual([later]);
+  expect(tries).toBeLessThan(10);
+});
+
+test("devices that each hold a part of a list that doesn't open put it back between them", async () => {
+  const { home, one } = await settled();
+  home.join("two");
+  const two = new Device(home, "two");
+  await two.read();
+  await one.read();
+  // Each saves over a copy the home then takes back.
+  const before = home.items.get("blocked")!;
+  await one.mark("blocked", "trudy");
+  await one.quiet();
+  home.items.set("blocked", before);
+  await two.mark("blocked", "oscar");
+  await two.quiet();
+  home.items.set("blocked", { ...home.items.get("blocked")!, ciphertext: "not sealed" });
+  expect(home.index().short).toMatchObject({ blocked: expect.any(Array) });
+  for (const device of [one, two, one]) {
+    await device.read();
+    await device.quiet();
+  }
+  expect(home.ids("blocked")).toEqual(["mallory", "oscar", "trudy"]);
+  expect(await missing(home)).toEqual([]);
+  expect(home.index().shut).toEqual({});
+
+  // What was noted of an earlier copy says nothing of the next.
+  await two.read();
+  home.join("three");
+  const three = new Device(home, "three");
+  await three.read();
+  await three.quiet();
+  await one.mark("blocked", "ivan");
+  await one.quiet();
+  const held = home.items.get("blocked")!;
+  const index = home.index();
+  const noted = { ...index, shut: { blocked: { n: index.items.blocked - 1, lacks: [[1, 1]] } } };
+  home.items.set("index", { ...home.items.get("index")!, ciphertext: seal("index", JSON.stringify(noted)) });
+  home.items.set("blocked", { ...held, ciphertext: "not sealed" });
+  await three.read();
+  await three.quiet();
+  expect(home.items.get("blocked")!.ciphertext).toBe("not sealed");
+  expect(await losing(three)).toEqual(["blocked"]);
+});
+
 test("a vault made anew goes on from the counters seen", async () => {
   const made = wholeVault({ blocked: "[]", identity: "{}" }, { device: "one", version: 7 }, { n: 9, items: { blocked: 5 } }, { "device-key/a": 3 });
   expect(counterOf(made.blocked)).toBe(6);
@@ -834,12 +991,19 @@ test("whatever a home holds back while devices save, each knows what it lacks, a
     const devices = [one];
     const marked = { blocked: new Set(["mallory"]), friends: new Set(["fay"]) };
     const before: VaultItem[] = [];
-    home.saved.push(() => before.push(...home.items.values()));
+    /// What was ever in the home: one a device couldn't save there yet is
+    /// known to it alone.
+    const there = { blocked: new Set(["mallory"]), friends: new Set(["fay"]) };
+    const opens = (item: string) => home.items.has(item) && home.items.get(item)!.ciphertext !== "not sealed";
+    home.saved.push(() => {
+      before.push(...home.items.values());
+      for (const list of ["blocked", "friends"] as const) if (opens(list)) for (const id of home.ids(list)) there[list].add(id);
+    });
     for (let step = 0; step < 40; step++) {
       const device = devices[roll(devices.length)];
       const id = `${run}-${step}`;
       const item = (["blocked", "friends"] as const)[roll(2)];
-      const what = roll(10);
+      const what = roll(11);
       if (what < 3) {
         await device.mark(item, id);
         marked[item].add(id);
@@ -851,13 +1015,15 @@ test("whatever a home holds back while devices save, each knows what it lacks, a
       else if (what === 8) {
         const copies = before.filter((i) => i.item === item);
         if (copies.length > 0) home.items.set(item, copies[roll(copies.length)]);
+      } else if (what === 9 && home.items.has(item)) {
+        home.items.set(item, { ...home.items.get(item)!, ciphertext: "not sealed" });
       } else device.restart();
       await device.quiet();
       for (const d of devices) {
         const lost = await losing(d);
         for (const list of ["blocked", "friends"] as const) {
-          const held = new Set([...d.ids(list), ...(home.items.has(list) ? home.ids(list) : [])]);
-          if ([...marked[list]].every((i) => held.has(i))) continue;
+          const held = new Set([...d.ids(list), ...(opens(list) ? home.ids(list) : [])]);
+          if ([...there[list]].every((i) => held.has(i))) continue;
           lacking += 1;
           expect(lost, `run ${run}, step ${step}, ${d.name}`).toContain(list);
         }

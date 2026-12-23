@@ -34,6 +34,7 @@ import { Centered, Logo } from "./ui/Card";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
+import { useListsHere } from "./ui/listsHere";
 import { MoveTo, useMove } from "./ui/MoveTo";
 import { Notice, Told, say } from "./ui/Notice";
 import {
@@ -3023,6 +3024,14 @@ function AccountBanner({ screen }: { screen: Screen }) {
               <button type="button" onClick={() => void client.request({ op: "warningDone" })}>
                 OK
               </button>
+              {screen.home?.lacking && (
+                <button
+                  type="button"
+                  onClick={() => void useListsHere(screen.home!.lacking!).catch((e: unknown) => say(e instanceof Error ? e.message : String(e)))}
+                >
+                  Use what this device has…
+                </button>
+              )}
             </div>
           )}
           {signIn && (

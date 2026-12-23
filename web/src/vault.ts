@@ -37,6 +37,10 @@ export interface VaultIndex {
   short?: Gaps;
   /// What the times in each list came to at its newest (`timesOf`).
   times?: Counts;
+  /// Of a list that doesn't open, the copies up to `n` that none of the
+  /// devices that found it so holds. Once there are none, what was in it is
+  /// all on devices, and one of them saves over it.
+  shut?: Record<string, { n: number; lacks: Copies }>;
 }
 
 /// The highest counters a device saw, kept with its account.
@@ -121,6 +125,11 @@ function gapsOf(held: unknown): Gaps {
   return Object.fromEntries(all.filter(([, some]) => some.length > 0));
 }
 
+function shutOf(held: unknown): NonNullable<VaultIndex["shut"]> {
+  const all = Object.entries((held ?? {}) as Record<string, { n?: unknown; lacks?: unknown } | null>);
+  return Object.fromEntries(all.flatMap(([item, e]) => (isCount(e?.n) ? [[item, { n: e.n, lacks: gapsOf({ item: e.lacks }).item ?? [] }]] : [])));
+}
+
 const isCount = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) > 0;
 const isMarker = (entry: unknown): entry is { vault: { n?: unknown } } =>
   typeof entry === "object" && entry !== null && typeof (entry as { vault?: unknown }).vault === "object" && (entry as { vault: unknown }).vault !== null;
@@ -158,7 +167,7 @@ export function withCounter(text: string, n: number): string {
 /// The index in `text`; null where it is none, as where it is missing.
 export function indexOf(text: string): VaultIndex | null {
   try {
-    const { n, items, apps, document, at, short, times, ...later } = JSON.parse(text) as Partial<VaultIndex>;
+    const { n, items, apps, document, at, short, times, shut, ...later } = JSON.parse(text) as Partial<VaultIndex>;
     if (!isCount(n)) return null;
     const counted = (counts?: Counts) => Object.fromEntries(Object.entries(counts ?? {}).filter(([, count]) => isCount(count)));
     return {
@@ -170,6 +179,7 @@ export function indexOf(text: string): VaultIndex | null {
       at: isCount(at) ? at : 0,
       short: gapsOf(short),
       times: counted(times),
+      shut: shutOf(shut),
     };
   } catch {
     return null;
@@ -222,7 +232,7 @@ export function wholeVault(
     const sum = timesOf(text);
     if (sum) times[item] = sum;
   }
-  const own = { n: after(seen.n), items, apps: { [me.device]: 1 }, document: me.version, at: Date.now(), short: {}, times };
+  const own = { n: after(seen.n), items, apps: { [me.device]: 1 }, document: me.version, at: Date.now(), short: {}, times, shut: {} };
   const index: VaultIndex = { ...later, ...own };
   return { ...made, [INDEX]: JSON.stringify(index) };
 }
@@ -377,6 +387,14 @@ export interface VaultLists<Item extends string> {
   anyway(): boolean;
   /// When the lists last changed, as the index says.
   changed(at: number): void;
+  /// The items that neither the vault nor this device has the newest known
+  /// copy of.
+  missing(items: string[]): void;
+  /// What was missing of `item` was given up, as no other device is left on
+  /// the account that could have it.
+  alone(item: string): Promise<void>;
+  /// What `item`, which is no list, becomes where nothing is left of it.
+  made(item: string): string;
 }
 
 const ATTEMPTS = 3;
@@ -391,6 +409,10 @@ export class VaultSync<Item extends string> {
   /// The items this device has the newest known copy of, as it last read them.
   private readonly newest = new Set<string>();
   private tending = false;
+  /// The item whose missing copies are being given up.
+  private settling: string | null = null;
+  /// Those given up in this run of the app without being asked.
+  private readonly settled = new Set<string>();
   private readonly lists: VaultLists<Item>;
 
   constructor(lists: VaultLists<Item>) {
@@ -453,6 +475,52 @@ export class VaultSync<Item extends string> {
     return this.next(item, () => this.once(item, async (held) => (held === null ? { text, same: false } : { text: held, same: true })));
   }
 
+  /// Gives up the copies of `item` that neither the vault nor this device
+  /// has: what this device holds of it is the newest from now on. A device
+  /// that turns up later with one of them still merges it in. Resolves
+  /// whether the vault took it.
+  settle(item: string): Promise<boolean> {
+    return this.next(item, async () => {
+      const listing = await this.list();
+      if (!listing || !(await this.isCurrent(listing))) return false;
+      this.settling = item;
+      try {
+        if (!this.isList(item)) return await this.once(item, async (held) => ({ text: held ?? this.lists.made(item), same: false }));
+        const seen = await this.lists.seen();
+        const [before, lacked] = [seen.items[item], seen.lacks?.[item]];
+        const known = either(either(listing.index?.short?.[item] ?? [], lacked ?? []), copies(1, knownOf(listing, item)));
+        if (known.length > 0) seen.items[item] = Math.max(before ?? 0, lastOf(known));
+        delete seen.lacks?.[item];
+        const done = await this.once(item, (text) => this.merged(item as Item, text)).catch(() => false);
+        // The home may still have it: it is missing as before.
+        if (!done) {
+          if (before === undefined) delete seen.items[item];
+          else seen.items[item] = before;
+          if (lacked) (seen.lacks ??= {})[item] = lacked;
+        }
+        return done;
+      } finally {
+        this.settling = null;
+        // The index is told too, where the list itself was as it should be.
+        this.tendSoon();
+      }
+    });
+  }
+
+  /// Says what `listing` and this device lack. Where this is the account's
+  /// only device, no other can bring it: it goes on with what it has.
+  private noteMissing(listing: Listing) {
+    const missing = lostFrom(listing, (item) => this.holds(item), (item) => this.isList(item)).filter((item) => item !== INDEX);
+    this.lists.missing(missing);
+    const { index, me } = listing;
+    if (!me || me.version < (index?.document ?? 0) || me.devices.length !== 1 || me.devices[0] !== me.device) return;
+    for (const item of missing) {
+      if (this.settled.has(item)) continue;
+      this.settled.add(item);
+      void this.settle(item).then((done) => (done ? this.lists.alone(item) : undefined));
+    }
+  }
+
   private next(item: string, once: () => Promise<boolean>): Promise<boolean> {
     const done = this.idle.then(async () => {
       const synced = await once().catch((error: unknown) => {
@@ -504,7 +572,7 @@ export class VaultSync<Item extends string> {
       const gap = this.isList(item) ? gapIn(listing, item) : [];
       // Another device may have what this one lacks, and this may have been
       // one bad answer: only the person gives up what is there.
-      if (current && !opens && gap.length > 0 && !this.lists.anyway()) {
+      if (current && !opens && gap.length > 0 && !this.lists.anyway() && !(await this.isAllHeld(listing, item))) {
         await this.lists.older(false);
         return false;
       }
@@ -542,12 +610,12 @@ export class VaultSync<Item extends string> {
       }
       listing = await this.list();
     }
-    if (listing && older) await this.lists.older(false);
+    if (listing && older && this.settling === null) await this.lists.older(false);
     return false;
   }
 
   private async put(older: boolean, newest: boolean): Promise<boolean> {
-    if (older) await this.lists.older(newest);
+    if (older && this.settling === null) await this.lists.older(newest);
     return true;
   }
 
@@ -595,6 +663,22 @@ export class VaultSync<Item extends string> {
     if (!(await this.saveIndex(listing, { ...index, n: after(index.n, seen.n), short }))) return null;
     if (older) await this.lists.older(false);
     return true;
+  }
+
+  /// Whether the devices that found `item`, a list, not to open hold all that
+  /// was in it between them, this one counted, which the index is told.
+  private async isAllHeld(listing: Listing, item: string): Promise<boolean> {
+    const { index, since } = listing;
+    if (!index || isIndexOlder(listing)) return false;
+    const noted = index.shut?.[item];
+    const n = Math.max(knownOf(listing, item), noted?.n ?? 0);
+    const before = noted?.n === n ? noted.lacks : null;
+    const lacks = both(before ?? copies(1, n), notHeld(since, item));
+    if (!before || !isSame(before, lacks)) {
+      const { n: seen } = await this.lists.seen();
+      if (!(await this.saveIndex(listing, { ...index, n: after(index.n, seen), shut: { ...index.shut, [item]: { n, lacks } } }))) return false;
+    }
+    return lacks.length === 0;
   }
 
   /// Whether what is in `listing` may be saved over with this vault key.
@@ -691,6 +775,10 @@ export class VaultSync<Item extends string> {
         else if (merged) short[item] = both(some, notHeld(seen, item));
         if (short[item].length === 0) delete short[item];
       }
+      // One that opens again, or is gone, is looked at anew the next time.
+      const shut = Object.fromEntries(
+        Object.entries(index?.shut ?? {}).filter(([item]) => !counts.has(item) && now.items.some((i) => i.item === item)),
+      );
       const times = { ...index?.times };
       for (const [item, sum] of now.times) if (sum > (times[item] ?? 0)) times[item] = sum;
       const items = { ...index?.items };
@@ -718,6 +806,7 @@ export class VaultSync<Item extends string> {
         seen.n = Math.max(seen.n, index?.n ?? 0);
         saw();
         if (whole) await this.lists.whole();
+        this.noteMissing(now);
         return this.lists.keepSeen();
       }
       const apps = { ...index?.apps, ...(joins ? { [me!.device]: 1 } : {}) };
@@ -726,7 +815,7 @@ export class VaultSync<Item extends string> {
       if (me && me.version >= document) for (const d of Object.keys(apps)) if (!me.devices.includes(d)) delete apps[d];
       const next: VaultIndex = {
         ...index,
-        ...{ n: after(index?.n ?? 0, since.n, seen.n), items, apps, document, short, times },
+        ...{ n: after(index?.n ?? 0, since.n, seen.n), items, apps, document, short, times, shut },
         at: risen || !index?.at ? Date.now() : index.at,
       };
       if (!(await this.saveIndex(now, next))) continue;
@@ -734,6 +823,7 @@ export class VaultSync<Item extends string> {
       this.lists.changed(next.at);
       if (older) await this.lists.older(true);
       if (whole) await this.lists.whole();
+      this.noteMissing(now);
       return this.lists.keepSeen();
     }
   }
