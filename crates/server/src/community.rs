@@ -1677,12 +1677,14 @@ impl CommunityService {
         out
     }
 
-    /// The retention in days (0: forever).
+    /// The retention in days (0: forever). A conversation has none, whatever
+    /// its log says: apps set none there, and another server wrote its copy.
     pub async fn retention_days(&self) -> u32 {
         self.state
             .read()
             .await
             .as_ref()
+            .filter(|c| !c.is_conversation())
             .map(|c| c.retention_days)
             .unwrap_or(0)
     }

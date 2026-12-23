@@ -5,6 +5,7 @@
 mod common;
 
 use common::*;
+use moose_core::community::entry_hash;
 use moose_server::expiry;
 use moose_server::gateway::now_seconds;
 
@@ -195,6 +196,50 @@ async fn a_clock_that_jumps_ahead_deletes_nothing_at_first() {
     assert!(!stored(&server, id).await.unwrap().1, "deleted by it");
     expiry::sweep(&server.app, ahead).await.unwrap();
     assert_eq!(stored(&server, id).await, None);
+}
+
+/// A conversation's log may come from another server, which can hold a
+/// retention no app sets there: its messages stay.
+#[tokio::test]
+async fn a_conversation_s_messages_stay_whatever_retention_its_log_names() {
+    let (server, alice, mut a, channel, epoch) = chat(true).await;
+    let text = pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![1; 32],
+        ..Default::default()
+    };
+    let id = sent(&mut a, &text).await.unwrap().id;
+    sent(&mut a, &text).await.unwrap();
+    sqlx::query("UPDATE messages SET server_time = 1")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let retention = Change::SetCommunity(pb::SetCommunity {
+        retention_days: Some(1),
+        ..Default::default()
+    });
+    let entry = a.entry(&alice.identity, retention).await;
+    sqlx::query(
+        "INSERT INTO governance_log (space, sequence, hash, entry)
+         SELECT $1, max(sequence) + 1, $2, $3 FROM governance_log WHERE space = $1",
+    )
+    .bind(a.space as i64)
+    .bind(entry_hash(&entry).to_vec())
+    .bind(entry.encode_to_vec())
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let entry_sequence = a.entries().await.unwrap().len() as u64 - 1;
+    let server = server.restart().await;
+    let service = server.app.spaces.get(a.space).await.unwrap().unwrap();
+    assert_eq!(
+        service.head().await.unwrap().sequence,
+        entry_sequence,
+        "the entry is read"
+    );
+    server.app.delivery.expire(&service).await.unwrap();
+    assert!(stored(&server, id).await.is_some());
 }
 
 /// What a sweep cut short had only marked goes with the next, though nobody
