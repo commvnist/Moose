@@ -9,9 +9,11 @@ import { date, time } from "./dates";
 import { BlockedPeople } from "./Blocking";
 import { CopyIcon, TrashIcon } from "./icons";
 import { ShortcutsList } from "./Keyboard";
+import { askToKeep, canAsk, isKept } from "./keep";
 import { originOf, serverName } from "./links";
 import { Setting } from "./Manage";
 import { CustomEmojiSettings } from "./MessageParts";
+import { APP } from "./name";
 import { claimedName } from "./names";
 import { NotificationSettings } from "./notify";
 import { Cancelled, NoPrf, lockPasskeyPrf, lockSalt, makeLockPasskey, makePasskey, passkeysLikely } from "./passkey";
@@ -84,6 +86,7 @@ export function OwnSettings({ screen }: { screen: Screen }) {
             <Devices home={h} screen={screen} />
           ))}
           <DeviceLock />
+          <KeptByBrowser />
         </>
       ),
     },
@@ -706,6 +709,44 @@ export function LinkDevice({ link, onClose }: { link?: string; onClose: () => vo
         </form>
       )}
     </Dialog>
+  );
+}
+
+/// Where the browser didn't say that it keeps what the app stores: what can
+/// happen, what helps, and asking it again.
+function KeptByBrowser() {
+  const [kept, setKept] = useState(true);
+  const [refused, setRefused] = useState(false);
+  useEffect(() => void isKept().then(setKept), []);
+  if (kept) return null;
+  const again = async () => {
+    const now = await askToKeep(true);
+    setKept(now);
+    setRefused(!now);
+    if (now) say(`Your browser keeps what ${APP} stores now.`);
+  };
+  return (
+    <>
+      <h4 className="dialog-section">This device's data</h4>
+      <p className="muted">
+        When this device's disk is nearly full, your browser may delete everything {APP} stored here, your messages too.
+        Keep more than 2 GB free, and link another device or use the desktop app.
+      </p>
+      {canAsk && (
+        <Setting
+          name="Keep it on this device"
+          about={
+            refused
+              ? `Your browser didn't agree. It may once ${APP} is installed as an app or may show notifications.`
+              : `Your browser can agree not to delete it, more likely once ${APP} is installed as an app or may show notifications.`
+          }
+        >
+          <button type="button" aria-label="Ask the browser to keep this device's data" onClick={() => void again()}>
+            Ask
+          </button>
+        </Setting>
+      )}
+    </>
   );
 }
 

@@ -6739,6 +6739,70 @@ test("a device of the person's that a refusal signed out keeps its messages, ask
   }
 });
 
+test("the browser is asked to keep what the app stores once an account is here, and the settings say where it didn't agree", async ({ browser }) => {
+  test.setTimeout(120_000);
+  const { origin, end } = await oneHome(browser, 81, "kp");
+  const others: BrowserContext[] = [];
+  try {
+    // How often the browser was asked, over every page load of the tab.
+    const counted = (context: BrowserContext, firefox: boolean) =>
+      context.addInitScript((firefox) => {
+        if (firefox) {
+          const agent = "Mozilla/5.0 (X11; Linux x86_64; rv:155.0) Gecko/20100101 Firefox/155.0";
+          Object.defineProperty(Navigator.prototype, "userAgent", { get: () => agent });
+        }
+        // The browser the tests run in never agrees; this one does once
+        // the test says so.
+        if (typeof StorageManager === "undefined") return;
+        StorageManager.prototype.persisted = async () => sessionStorage.getItem("kept") === "1";
+        StorageManager.prototype.persist = async () => {
+          sessionStorage.setItem("asked", String(Number(sessionStorage.getItem("asked")) + 1));
+          if (sessionStorage.getItem("agrees")) sessionStorage.setItem("kept", "1");
+          return sessionStorage.getItem("kept") === "1";
+        };
+      }, firefox);
+    const asked = (p: Page) => p.evaluate(() => Number(sessionStorage.getItem("asked")));
+    const risk = (p: Page) => p.getByText("your browser may delete everything Moose stored here", { exact: false });
+    const ask = (p: Page) => p.getByRole("button", { name: "Ask the browser to keep this device's data" });
+    for (const firefox of [false, true]) {
+      const { context, page: other } = await person(browser);
+      others.push(context);
+      await counted(context, firefox);
+      await other.goto(origin);
+      await expect(other.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
+      expect(await asked(other)).toBe(0);
+      await other.getByLabel("Your name here").fill("quinn");
+      await other.getByLabel("Password").fill("correct horse battery");
+      await other.getByRole("button", { name: "Sign in", exact: true }).click();
+      await expect(other.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+      // Firefox asks the person, so not by itself there.
+      await expect.poll(() => asked(other)).toBe(firefox ? 0 : 1);
+      await other.reload();
+      await expect(other.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+      await expect.poll(() => asked(other)).toBe(firefox ? 0 : 2);
+      await settingsOf(other, "Devices");
+      await expect(risk(other)).toBeVisible();
+      await ask(other).scrollIntoViewIfNeeded();
+      if (!firefox) await screen(other, "90-may-be-deleted");
+      await ask(other).click();
+      await expect(other.getByText("Your browser didn't agree.", { exact: false })).toBeVisible();
+      expect(await asked(other)).toBe(firefox ? 1 : 3);
+      // Agreed to: nothing is said any more, nor asked.
+      await other.evaluate(() => sessionStorage.setItem("agrees", "1"));
+      await ask(other).click();
+      await expect(risk(other)).toHaveCount(0);
+      await other.reload();
+      const devices = await settingsOf(other, "Devices");
+      await expect(devices.getByRole("heading", { name: "Lock this device" })).toBeVisible();
+      await expect(risk(other)).toHaveCount(0);
+      expect(await asked(other)).toBe(firefox ? 2 : 4);
+    }
+  } finally {
+    for (const context of others) await context.close();
+    await end();
+  }
+});
+
 test("a device left out while away keeps the one added meanwhile, and only Remove, or Erase it, deletes one", async ({ browser }) => {
   test.setTimeout(300_000);
   const { page: laptop, origin, signIn, document, store, devices, keys, end } = await oneHome(browser, 86, "qn");
