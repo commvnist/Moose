@@ -25,8 +25,8 @@ export interface KeyStoreAnswer {
 }
 
 /// The kinds a device starts to use. One that is left out still opens the
-/// devices that use it.
-export const KEY_STORES_OFFERED: readonly KeyStoreKind[] = ["windows", "android", "keyring"];
+/// devices that use it, and the others are told nothing of it.
+export const KEY_STORES_OFFERED: readonly KeyStoreKind[] = ["android", "keyring"];
 
 /// Who keeps the key, as in "Windows keeps the key".
 export const KEEPER: Record<KeyStoreKind, string> = { windows: "Windows", android: "Android", keyring: "your keyring" };

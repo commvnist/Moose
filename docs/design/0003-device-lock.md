@@ -134,7 +134,7 @@ Not built. The app runs on its home's site, and its data belongs to that site's 
 
 ### The system's key store
 
-In the desktop and Android apps, Windows, Android or the Linux keyring can keep what opens the device, so that a copy of its files alone doesn't open what is stored from then on, though nothing is asked at a start. Bytes the browser deleted, the old key's among them, can stay in its files after the move, over many starts, until the database happens to write that file anew; a copy made before still opens with the old key. The website has no such store; a first lock there leaves the same traces.
+In the Android app and the desktop app on Linux, Android or the keyring can keep what opens the device, so that a copy of its files alone doesn't open what is stored from then on, though nothing is asked at a start. Bytes the browser deleted, the old key's among them, can stay in its files after the move, over many starts, until the database happens to write that file anew; a copy made before still opens with the old key. The website has no such store; a first lock there leaves the same traces.
 
 The page passes the worker's calls on to the app: `keyStore` names the store and this run of the app, `sealKey` seals 32 bytes, `openKey` opens them again. An answer without them is `none` (this run has no store), `later` (it didn't answer properly this time) or `lost` (it works, and this doesn't open with it). Bytes whose SHA-256 isn't the one the device noted count as lost.
 
@@ -146,7 +146,7 @@ Three more ways wrap `K`, beside those above:
 
 The sealed secret is in the lock once, as `lock.system = {blob, hash, next?: {blob, run}}`. When the store asks for it to be sealed anew, the new blob waits as `next` and takes the other's place once it opened in another run of the app.
 
-**Never the store alone.** Each such device also has a way that needs no store: `account`, or a password of its own (`pin`, not of digits). A move or a change of the lock that would leave neither is refused. A cleared TPM, a new keyring or a restored phone thus costs one sign-in, not the messages kept on the device.
+**Never the store alone.** Each such device also has a way that needs no store: `account`, or a password of its own (`pin`, not of digits). A move or a change of the lock that would leave neither is refused. A new keyring or a restored phone thus costs one sign-in, not the messages kept on the device.
 
 **The move takes two runs of the app.** The first makes the secrets, has the store seal its own, puts the account's in the vault, sees each open, and notes them (`lock-try`) with nothing about the device changed. A later run sees both open again, and only then makes a new `K` and seals everything under it, as re-keying does. A store may give back in one run what it never wrote down. `K` itself changes since the old one lay beside the data. It starts only on the home's own site, signed in, with no recovery key unsaved and no passkey lock, once the person gave the account's password on this device or asked for it in Settings.
 

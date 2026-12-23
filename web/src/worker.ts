@@ -222,7 +222,7 @@ import { isEmoji, oneLine, type MemberStatus, type Presence, type StatusEntry } 
 import { Statuses, type Place as StatusPlace } from "./statuses";
 import { end, Saver, type Keep } from "./saver";
 import { MIN_PASSWORD, passwordProblem } from "./password";
-import { KEY_STORES_OFFERED, freeUp, keeperFailed, type KeyStoreAnswer, type KeyStoreCall, type KeyStoreError, type KeyStoreKind, } from "./keyStore";
+import { KEY_STORES_OFFERED, freeUp, keeperFailed, type KeyStoreAnswer, type KeyStoreCall, type KeyStoreError, type KeyStoreKind, likelyStore } from "./keyStore";
 import { noAnswer, refusalOf } from "./refusal";
 import { ShutOut, afterFailing, asksFirst, doorOf, doubt, enter, fetch, isHidden, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./ways";
 
@@ -1489,12 +1489,15 @@ function tendKey(): Promise<void> {
   });
 }
 
-/// How the system's key store and this device stand, for the settings.
-async function systemState(): Promise<SystemState> {
+/// How the system's key store and this device stand, for the settings; null
+/// where it isn't offered, whether or not it answers.
+async function systemState(): Promise<SystemState | null> {
   const at = globalStore();
   if (at.isKept()) return { kind: keeper, state: "used" };
   const here = await systemHere();
-  if (here === "none" || (typeof here !== "string" && !KEY_STORES_OFFERED.includes(here.kind))) return { kind: null, state: "none" };
+  const its = typeof here === "string" ? likelyStore() : here.kind;
+  if (its && !KEY_STORES_OFFERED.includes(its)) return null;
+  if (here === "none") return { kind: null, state: "none" };
   if (typeof here === "string") return { kind: keeper, state: "failed" };
   const { kind } = here;
   if (passwordKnown === null && saved?.token) await vault.list().catch(() => null);

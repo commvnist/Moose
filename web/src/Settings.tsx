@@ -1109,7 +1109,7 @@ function DeviceLock() {
   // In the apps, how the system's key store and this device stand.
   const [system, setSystem] = useState<SystemState | null>(null);
   const read = async () => {
-    if (inApp) setSystem(await client.request<SystemState>({ op: "systemState" }).catch(() => null));
+    if (inApp) setSystem(await client.request<SystemState | null>({ op: "systemState" }).catch(() => null));
     await client.request<LockState>({ op: "lockState" }).then(setState, () => setState(null));
   };
   useEffect(() => {

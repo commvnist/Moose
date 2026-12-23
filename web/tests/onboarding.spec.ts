@@ -10526,7 +10526,7 @@ interface StandInStore {
 }
 
 async function withKeyStore(context: BrowserContext): Promise<StandInStore> {
-  const store: StandInStore = { kind: "windows", run: "run-1", key: 1, old: null, wrong: false, fail: null, sealed: 0, free: 1e12, before: async () => {} };
+  const store: StandInStore = { kind: "keyring", run: "run-1", key: 1, old: null, wrong: false, fail: null, sealed: 0, free: 1e12, before: async () => {} };
   await context.exposeFunction("standInStore", async (call: string, bytes: number[]) => {
     if (call === "freeSpace") return store.free === null ? { error: "later" } : { bytes: store.free };
     if (store.fail) return { error: store.fail };
@@ -10623,7 +10623,7 @@ test("in the apps the system's key store keeps a new device's key from its secon
       await startAgain(page);
       await quilting(page);
       devices = await settingsOf(page, "Devices");
-      await expect(devices.getByText("Windows key storage starts after you quit the app and open it again.")).toBeVisible({ timeout: 30_000 });
+      await expect(devices.getByText("Keyring storage starts after you quit the app and open it again.")).toBeVisible({ timeout: 30_000 });
       await screen(page, "75-keys-wait");
       await closeSettings(page);
     }
@@ -10651,7 +10651,7 @@ test("in the apps the system's key store keeps a new device's key from its secon
     await quilting(page);
     await expect(log(page).getByText("kept on this device")).toBeVisible({ timeout: 30_000 });
     devices = await settingsOf(page, "Devices");
-    await expect(devices.getByText("Windows keeps the key to what's stored here. A copy of the app's files can't be opened without it.")).toBeVisible({ timeout: 30_000 });
+    await expect(devices.getByText("Your keyring keeps the key to what's stored here. A copy of the app's files can't be opened without it.")).toBeVisible({ timeout: 30_000 });
     // What a browser may delete is said on the website alone.
     await expect(devices.getByText("your browser may delete")).toHaveCount(0);
     await screen(page, "76-keys-kept");
@@ -10659,7 +10659,7 @@ test("in the apps the system's key store keeps a new device's key from its secon
     await closeSettings(page);
 
     // Lost: said so, and only this account opens it.
-    const lost = page.getByRole("heading", { name: "Windows can't open this device's data" });
+    const lost = page.getByRole("heading", { name: "Your keyring can't open this device's data" });
     const open = async (name: string, password: string) => {
       await page.getByLabel("Your name here").fill(name);
       await page.getByLabel("Account password").fill(password);
@@ -10674,7 +10674,7 @@ test("in the apps the system's key store keeps a new device's key from its secon
     await expect(page.getByRole("alert")).toHaveText("That name and password don't match an account here.", { timeout: 30_000 });
     // The store back as it was opens it, with nothing deleted meanwhile.
     store.key = 1;
-    await page.getByRole("button", { name: "Try Windows again" }).click();
+    await page.getByRole("button", { name: "Try your keyring again" }).click();
     await quilting(page);
 
     // Someone else's account opens nothing.
@@ -10812,7 +10812,7 @@ test("a PIN asked for each time needs the system's key store too, can be set ane
     // The PIN opens nothing without the store.
     store.key = 2;
     await startAgain(page, store);
-    await expect(page.getByRole("heading", { name: "Windows can't open this device's data" })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByRole("heading", { name: "Your keyring can't open this device's data" })).toBeVisible({ timeout: 30_000 });
     await expect(page.getByRole("button", { name: /^Use your PIN/ })).toHaveCount(0);
     await page.getByLabel("Your name here").fill("quinn");
     await page.getByLabel("Account password").fill("correct horse battery");
@@ -10846,7 +10846,7 @@ test("a PIN asked for each time needs the system's key store too, can be set ane
     const items = () => sql("SELECT count(*) || ' ' || max(length(ciphertext)) FROM vault_items WHERE item LIKE 'device-key/%'");
     const full = items();
     devices = await settingsOf(page, "Devices");
-    await devices.getByRole("button", { name: "Stop using it… (Windows key storage)" }).click();
+    await devices.getByRole("button", { name: "Stop using it… (keyring storage)" }).click();
     await devices.getByRole("button", { name: "Stop using it", exact: true }).click();
     await waysOf(page).toEqual(["device"]);
     await expect.poll(items, { timeout: 30_000 }).not.toBe(full);
@@ -10862,14 +10862,14 @@ test("a PIN asked for each time needs the system's key store too, can be set ane
     await expect(devices.getByText("Enter your account password once")).toBeVisible({ timeout: 30_000 });
     await screen(page, "83-keys-use");
     await phones(page, devices, "83-phone-keys-use");
-    await devices.getByRole("button", { name: "Use it… (Windows key storage)" }).click();
+    await devices.getByRole("button", { name: "Use it… (keyring storage)" }).click();
     await devices.getByLabel("Account password").fill("not the password at all");
-    await devices.getByRole("button", { name: "Use Windows key storage", exact: true }).click();
+    await devices.getByRole("button", { name: "Use keyring storage", exact: true }).click();
     await expect(devices.getByRole("alert")).toHaveText("That isn't your account password.", { timeout: 30_000 });
     expect((await lockOf(page))?.trial).toBe(false);
     await devices.getByLabel("Account password").fill("correct horse battery");
-    await devices.getByRole("button", { name: "Use Windows key storage", exact: true }).click();
-    await expect(devices.getByText("Windows key storage starts after you quit the app and open it again.")).toBeVisible({ timeout: 30_000 });
+    await devices.getByRole("button", { name: "Use keyring storage", exact: true }).click();
+    await expect(devices.getByText("Keyring storage starts after you quit the app and open it again.")).toBeVisible({ timeout: 30_000 });
     // The emptied item is used again.
     expect(items()).toMatch(/^1 /);
     await startAgain(page, store);
@@ -10897,6 +10897,101 @@ test("a PIN asked for each time needs the system's key store too, can be set ane
     await quilting(page);
     expect((await lockOf(page))?.item).toBe(item);
   } finally {
+    await home.end();
+  }
+});
+
+test("on Windows the system's key store isn't offered, whatever it answers, and a device that uses it still opens", async ({ browser }) => {
+  test.setTimeout(300_000);
+  const stores: StandInStore[] = [];
+  const home = await oneHome(browser, 29, "kw", async (context) => void stores.push(await withKeyStore(context)));
+  const { page: used, origin, sql } = home;
+  const context = await browser.newContext({
+    userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
+  });
+  try {
+    const page = await context.newPage();
+    const store = await withKeyStore(context);
+    store.kind = "windows";
+    await page.goto(origin);
+    await page.getByLabel("Your name here").fill("quinn");
+    await page.getByLabel("Password").fill("correct horse battery");
+    await screen(page, "89-windows-sign-in");
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await quilting(page);
+    const nothingSaid = async (p: Page) => {
+      const devices = await settingsOf(p, "Devices");
+      await expect(devices.getByRole("button", { name: /^(Lock with a PIN or password|Change PIN or password)…$/ })).toBeVisible({ timeout: 30_000 });
+      await expect(devices.getByText(/key storage|keeps the key|opens everything|account password once/i)).toHaveCount(0);
+      await expect(devices.getByRole("button", { name: /^Use it/ })).toHaveCount(0);
+      await expect(devices.getByRole("alert")).toHaveCount(0);
+      return devices;
+    };
+    for (const fail of [null, null, "none", "later"]) {
+      store.fail = fail;
+      await startAgain(page, store);
+      await quilting(page);
+      await nothingSaid(page);
+    }
+    store.fail = null;
+    expect(await lockOf(page)).toMatchObject({ ways: [], trial: false });
+    expect([store.sealed, sql("SELECT count(*) FROM vault_items WHERE item LIKE 'device-key/%'")]).toEqual([0, "0"]);
+    await screen(page, "90-windows-devices");
+
+    // A PIN asked for each time works as it does without a store.
+    const devices = page.getByRole("dialog", { name: "Settings", exact: true });
+    await devices.getByRole("button", { name: "Lock with a PIN or password…" }).click();
+    await screen(page, "91-windows-set-pin");
+    await devices.getByLabel("PIN or password").fill("482913");
+    await devices.getByLabel("Again").fill("482913");
+    await devices.getByRole("button", { name: "Lock", exact: true }).click();
+    await expect(devices.getByLabel("Lock again after")).toBeVisible({ timeout: 30_000 });
+    await startAgain(page, store);
+    await expect(page.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText(/key storage|Windows/)).toHaveCount(0);
+    await screen(page, "92-windows-locked");
+    await page.getByRole("textbox").fill("482913");
+    await page.getByRole("button", { name: "Unlock" }).click();
+    await quilting(page);
+    await nothingSaid(page);
+    await screen(page, "93-windows-with-pin");
+    expect((await lockOf(page))?.ways).toEqual(["pin"]);
+    expect(store.sealed).toBe(0);
+
+    // One that already uses it.
+    const its = stores[0];
+    await used.getByRole("region", { name: "Finish setting up" }).getByRole("button", { name: "Show key" }).click();
+    await used.getByRole("button", { name: "I've saved it" }).click();
+    await expect.poll(async () => (await lockOf(used))?.trial, { timeout: 30_000 }).toBe(true);
+    await startAgain(used, its);
+    await quilting(used);
+    await waysOf(used).toEqual(["account", "system"]);
+    its.kind = "windows";
+    await startAgain(used, its);
+    await quilting(used);
+    const there = await settingsOf(used, "Devices");
+    await expect(there.getByText("Windows keeps the key to what's stored here.")).toBeVisible({ timeout: 30_000 });
+    its.key = 2;
+    await startAgain(used, its);
+    await expect(used.getByRole("heading", { name: "Windows can't open this device's data" })).toBeVisible({ timeout: 30_000 });
+    await used.getByLabel("Your name here").fill("quinn");
+    await used.getByLabel("Account password").fill("correct horse battery");
+    await used.getByRole("button", { name: "Open", exact: true }).click();
+    await quilting(used);
+    await startAgain(used, its);
+    await quilting(used);
+
+    // Once it stops, it isn't offered again.
+    const settings = await settingsOf(used, "Devices");
+    await settings.getByRole("button", { name: "Stop using it… (Windows key storage)" }).click();
+    await settings.getByRole("button", { name: "Stop using it", exact: true }).click();
+    await waysOf(used).toEqual(["device"]);
+    await startAgain(used, its);
+    await quilting(used);
+    await nothingSaid(used);
+    expect((await lockOf(used))?.ways).toEqual(["device"]);
+  } finally {
+    await context.close();
     await home.end();
   }
 });
@@ -10935,10 +11030,10 @@ test("a device linked by another one keeps its key as it was until the account's
     await devices.getByLabel("PIN or password").fill("482913");
     await devices.getByLabel("Again").fill("482913");
     await devices.getByRole("button", { name: "Lock", exact: true }).click();
-    await devices.getByRole("button", { name: "Use it… (Windows key storage)" }).click();
+    await devices.getByRole("button", { name: "Use it… (keyring storage)" }).click();
     await devices.getByLabel("Account password").fill("correct horse battery");
-    await devices.getByRole("button", { name: "Use Windows key storage", exact: true }).click();
-    await expect(devices.getByText("Windows key storage starts after you quit the app and open it again.")).toBeVisible({ timeout: 30_000 });
+    await devices.getByRole("button", { name: "Use keyring storage", exact: true }).click();
+    await expect(devices.getByText("Keyring storage starts after you quit the app and open it again.")).toBeVisible({ timeout: 30_000 });
     for (let i = 0; i < 2; i++) {
       await startAgain(page, store);
       await page.getByLabel("Your PIN").fill("482913");
@@ -11015,7 +11110,7 @@ test("an account without a password never leaves a device to the system's key st
       await quilting(page);
     }
     let devices = await settingsOf(page, "Devices");
-    await expect(devices.getByText("Set a device password to use Windows key storage.")).toBeVisible({ timeout: 30_000 });
+    await expect(devices.getByText("Set a device password to use keyring storage.")).toBeVisible({ timeout: 30_000 });
     expect(await lockOf(page)).toMatchObject({ ways: [], trial: false });
     expect(sql("SELECT count(*) FROM vault_items WHERE item LIKE 'device-key/%'")).toBe("0");
 
@@ -11044,7 +11139,7 @@ test("an account without a password never leaves a device to the system's key st
     await waysOf(page).toEqual(["pin", "system"]);
     store.key = 2;
     await startAgain(page, store);
-    await expect(page.getByRole("heading", { name: "Windows can't open this device's data" })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByRole("heading", { name: "Your keyring can't open this device's data" })).toBeVisible({ timeout: 30_000 });
     await unlock();
   } finally {
     await home.end();
@@ -11176,7 +11271,7 @@ test("a device moves its key to the system's key store, or gets a lock, only wit
       await startAgain(page, store);
       await quilting(page);
     };
-    const short = "Free up about 0.2 GB on this device to use Windows key storage, then quit the app and open it again.";
+    const short = "Free up about 0.2 GB on this device to use keyring storage, then quit the app and open it again.";
     for (let i = 0; i < 2; i++) {
       await again();
       await says(short);
@@ -11250,7 +11345,7 @@ test("a device moves its key to the system's key store, or gets a lock, only wit
       await expect(settings.getByText(/Free up about 0\.\d GB on this device, then quit the app and open it again\./)).toBeVisible();
       await screen(page, "85-keys-unfinished");
       // What changes how it opens has to finish first.
-      await settings.getByRole("button", { name: "Stop using it… (Windows key storage)" }).click();
+      await settings.getByRole("button", { name: "Stop using it… (keyring storage)" }).click();
       await settings.getByRole("button", { name: "Stop using it", exact: true }).click();
       await expect(settings.getByRole("alert")).toHaveText(/^Free up about 0\.\d GB on this device, then quit the app and open it again\.$/, { timeout: 30_000 });
       expect((await lockOf(page))?.ways).toEqual(["account", "system"]);
@@ -11399,7 +11494,7 @@ test("a system's key store that doesn't answer keeps no other way in from openin
     let answer = () => {};
     const silent = () => void (store.before = () => new Promise<void>((resolve) => (answer = resolve)));
     const other = page.getByRole("button", { name: "Open another way" });
-    const heading = page.getByRole("heading", { name: "Windows didn't open this device's data" });
+    const heading = page.getByRole("heading", { name: "Your keyring didn't open this device's data" });
     silent();
     await startAgain(page, store);
     await expect(page.getByText(/^Waiting for/)).toBeVisible({ timeout: 30_000 });
@@ -11407,7 +11502,7 @@ test("a system's key store that doesn't answer keeps no other way in from openin
     await other.click();
     await expect(heading).toBeVisible({ timeout: 30_000 });
     // Tried again, it can be left again.
-    await page.getByRole("button", { name: "Try Windows again" }).click();
+    await page.getByRole("button", { name: "Try your keyring again" }).click();
     await other.click();
     await expect(page.getByLabel("Account password")).toBeEnabled({ timeout: 30_000 });
     await open("correct horse battery");

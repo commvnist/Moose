@@ -1705,7 +1705,7 @@ export interface LockState {
   short?: number | null;
 }
 
-/// What `systemState` answers.
+/// What `systemState` answers, or null where the store isn't offered.
 export interface SystemState {
   kind: KeyStoreKind | null;
   state: KeyStoreState;

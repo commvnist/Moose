@@ -93,7 +93,8 @@ The page can have the system seal a secret of 32 bytes and open it again
 (`src/keys.js`, through Electron's `safeStorage`): on Windows with DPAPI, on
 Linux with the desktop's keyring. What was sealed opens only for the same
 person on the same system, and only for the page of the server it was sealed
-on. The app keeps none of it.
+on. The app keeps none of it. The page starts to use it by itself or offers
+it on Linux; on Windows it only opens a device that already uses it.
 
 It is answered to the app's own page in the window alone, never to a frame,
 the setup page, or anything a server sent (`src/permissions.js`
