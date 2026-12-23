@@ -1219,6 +1219,84 @@ async fn a_ban_or_a_suspension_keeps_the_door_from_the_next_request() {
     }
 }
 
+/// Requests that wait for who is told to be worked out take one answer,
+/// however fast what it rests on changes, and none misses a ban made before
+/// it was asked for.
+#[tokio::test]
+async fn who_is_told_is_worked_out_once_for_all_who_wait_and_misses_no_ban() {
+    let all = servers_each(&[A, B], |i, _, c| {
+        if i == 1 {
+            c.door = Door::parse(FIRST);
+        }
+    })
+    .await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = common::kept::conversation(a, pb::SpaceKind::Group).await;
+    let mut at_b = common::kept::at_home(b, &chat.bob, "bob@b.example").await;
+    common::kept::until_kept(&mut at_b, A, chat.space, &chat.root).await;
+    let hub = host(A);
+    let within = Duration::from_secs(20);
+    let ask = async || {
+        let asked = b
+            .app
+            .peers
+            .get(&hub, "/v1/x", ("", Give::IfTold), None, within, 4096);
+        asked.await.unwrap().door
+    };
+    assert!(ask().await);
+
+    let app = b.app.clone();
+    let changing = tokio::spawn(async move {
+        loop {
+            app.doors.changed();
+            tokio::task::yield_now().await;
+        }
+    });
+    tokio::task::yield_now().await;
+    let worked_out = || {
+        let times = &b.app.doors.worked_out;
+        times.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let before = worked_out();
+    let asked = futures_util::future::join_all((0..64).map(|_| ask())).await;
+    let times = worked_out() - before;
+    assert!(asked.iter().all(|door| *door));
+    // The hub is asked for its head each second too.
+    assert!(times <= 4, "worked out {times} times for 64");
+
+    let owner = Person::new();
+    let (mut client, _) = Client::login(b, &owner).await;
+    let claim = b.claim_token.clone().unwrap();
+    client
+        .submit_with_token(found(&owner), &claim)
+        .await
+        .unwrap();
+    let member = chat.bob.id().to_vec();
+    for _ in 0..8 {
+        for banned in [true, false] {
+            let member = member.clone();
+            let change = if banned {
+                Change::Ban(pb::Ban {
+                    member,
+                    ..Default::default()
+                })
+            } else {
+                Change::Unban(pb::Unban { member })
+            };
+            let entry = client.entry(&owner.identity, change).await;
+            // Others wait as it is made.
+            let others = futures_util::future::join_all((0..16).map(|_| ask()));
+            let made = async {
+                client.submit(entry).await.unwrap();
+                ask().await
+            };
+            let (door, _) = tokio::join!(made, others);
+            assert_eq!(door, !banned);
+        }
+    }
+    changing.abort();
+}
+
 /// A copy counts for whoever here opened it, also once the one who asked
 /// for it is gone, and after them for the next to open it.
 #[tokio::test]

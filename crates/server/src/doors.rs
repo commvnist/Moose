@@ -154,23 +154,22 @@ pub(crate) async fn given(app: &App, host: &Host, give: Give<'_>) -> bool {
 /// since anything it rests on last changed in this process, and within a
 /// round, for what another process or `moosed` changed.
 async fn told(app: &App, host: &Host) -> Result<bool, ServerError> {
-    // One works it out for all who wait.
+    // What has changed by now counts, not what does while this waits: one
+    // works it out for all who ask meanwhile, however fast it changes.
+    let (asked, began) = (app.doors.changes(app), Instant::now());
     let mut told = app.doors.told.lock().await;
-    let now = app.doors.changes(app);
     if let Some(told) = told.as_ref()
-        && told.at.elapsed() < ROUND
-        && told.changes == now
+        && told.changes.0 >= asked.0
+        && told.changes.1 >= asked.1
+        && (told.at >= began || told.at.elapsed() < ROUND)
     {
         return Ok(told.hosts.contains(host));
     }
-    let at = Instant::now();
+    let (changes, at) = (app.doors.changes(app), Instant::now());
+    app.doors.worked_out.fetch_add(1, Ordering::Relaxed);
     let hosts = told_to(app).await?.told;
     let may = hosts.contains(host);
-    *told = Some(Told {
-        hosts,
-        changes: now,
-        at,
-    });
+    *told = Some(Told { hosts, changes, at });
     Ok(may)
 }
 
@@ -485,6 +484,8 @@ pub struct Doors {
     told: tokio::sync::Mutex<Option<Told>>,
     /// Counts what changed here of who is told the door.
     changes: AtomicU64,
+    /// How often who is told was worked out for a request.
+    pub worked_out: AtomicU64,
     /// One of those sent a request: it may answer now.
     heard: tokio::sync::Notify,
     /// Questions for others' doors, per account.
@@ -501,6 +502,7 @@ impl Default for Doors {
             unnoted: AtomicBool::new(false),
             told: tokio::sync::Mutex::default(),
             changes: AtomicU64::new(0),
+            worked_out: AtomicU64::new(0),
             heard: tokio::sync::Notify::new(),
             asked: Limiter::new(10.0 / 60.0, 30.0),
             confirmed: Mutex::default(),
@@ -512,7 +514,7 @@ impl Doors {
     /// A space here has another hub or someone else counts for it, or an
     /// account here ended: who is told the door is worked out again before
     /// it next goes to anyone.
-    pub(crate) fn changed(&self) {
+    pub fn changed(&self) {
         self.changes.fetch_add(1, Ordering::SeqCst);
     }
 
