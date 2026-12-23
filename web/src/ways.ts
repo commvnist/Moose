@@ -24,6 +24,8 @@ interface Way {
   /// lets this device in; and one from the account's list, tried last.
   offered: string | null;
   spare: string | null;
+  /// Those last turned away.
+  refused: Set<string>;
   hidden: boolean;
   /// Whether `door` leads in, as last asked, and when that was.
   through: boolean;
@@ -71,7 +73,7 @@ function wayTo(host: string): Way {
   let w = ways.get(host);
   if (!w) {
     w = {
-      ...{ door: null, offered: null, spare: null, hidden: false, through: false, askedAt: 0, asking: null },
+      ...{ door: null, offered: null, spare: null, refused: new Set<string>(), hidden: false, through: false, askedAt: 0, asking: null },
       ...{ shutOut: false, lookedAt: 0, looking: null },
     };
     ways.set(host, w);
@@ -146,6 +148,8 @@ async function enters(host: string, door: string): Promise<boolean | null> {
     const { status } = await globalThis.fetch(`${originOf(host)}/${door}/enter`, { cache: "no-store", signal });
     return status === 204 ? true : status >= 500 ? null : false;
   } catch {
+    // Too slow to say.
+    if (signal.aborted) return null;
     // Any other answer of another server's can't be read from here.
     return host !== own && (await answers(host)) ? false : null;
   }
@@ -193,7 +197,11 @@ export async function enter(host: string): Promise<string | null> {
           break;
         }
         if (door === w.offered) w.offered = null;
-        if (!leads) continue;
+        if (!leads) {
+          w.refused.add(door);
+          continue;
+        }
+        w.refused.delete(door);
         w.door = door;
         w.through = true;
         w.shutOut = false;
@@ -356,9 +364,10 @@ export async function fetch(url: string, init?: RequestInit): Promise<Response> 
   if (door) doubt(host);
   const out = await keptOut(host);
   const now = await enter(host);
-  // Not where the same door still leads in: the failure was another then, and
-  // the server may have taken the request.
-  if (now && now !== door) return send(now);
+  // Not where the server may have taken the request: only one that changes
+  // nothing there is sent twice, or one that the wall is known to have met.
+  const again = response !== null || /^(GET|HEAD)$/.test(init?.method ?? "GET") || (door !== null && ways.get(host)!.refused.has(door));
+  if (now && now !== door && again) return send(now);
   if (out && shutOut(host)) throw new ShutOut(host);
   // Sent without the cookie that lets this browser in: not the server's word.
   if (response && init?.credentials === "omit" && !door) {

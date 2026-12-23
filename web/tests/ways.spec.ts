@@ -73,3 +73,32 @@ for (const [what, open] of [
     expect(await entering).toBe(SECOND);
     expect(ways.doorOf(host)).toBe(SECOND);
   });
+
+test("what a server may have taken isn't sent twice, though the answer and a door's word were lost", async () => {
+  test.setTimeout(20_000);
+  let slow = true;
+  const there = server("slow.example", [FIRST], async (path, { method, signal }) => {
+    if (path.endsWith("/enter") && slow) {
+      slow = false;
+      await new Promise((_, lost) => signal!.addEventListener("abort", () => lost(signal!.reason)));
+    }
+    if (method !== "POST") return;
+    // Taken, and long after it no answer.
+    Date.now = () => real.now() + 60_000;
+    throw new TypeError("lost");
+  });
+  ways.takeWays({ "slow.example": { door: FIRST, hidden: true } });
+  await expect(ways.fetch("https://slow.example/v1/inbox/bea", { method: "POST", body: "{}" })).rejects.toThrow();
+  expect(there.asked.filter((a) => a.startsWith("POST"))).toHaveLength(1);
+});
+
+test("what a wall turned away is sent through the new door", async () => {
+  const there = server("anew.example", [FIRST]);
+  ways.takeWays({ "anew.example": { door: FIRST, hidden: true } });
+  expect(await ways.enter("anew.example")).toBe(FIRST);
+  there.doors = [SECOND];
+  ways.spare("anew.example", SECOND);
+  const answer = await ways.fetch("https://anew.example/v1/inbox/bea", { method: "POST", body: "{}" });
+  expect(await answer.text()).toBe("ok");
+  expect(there.asked.filter((a) => a.startsWith("POST"))).toEqual([`POST /${FIRST}/v1/inbox/bea`, `POST /${SECOND}/v1/inbox/bea`]);
+});
