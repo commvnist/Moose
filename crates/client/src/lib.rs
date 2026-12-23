@@ -7059,7 +7059,10 @@ impl Engine {
                 self.voice_changed(v, true);
                 self.events.push(Event::CommunityChanged);
             }
-            Some(E::Message(m)) => self.arrived(m, true),
+            Some(E::Message(m)) => {
+                self.server_clock.heard(m.server_time, self.now);
+                self.arrived(m, true);
+            }
             Some(E::InboxChanged(_)) => self.events.push(Event::InboxChanged),
             Some(E::StatusChanged(s)) => {
                 if let Some(row) = s.row {
@@ -9110,7 +9113,11 @@ impl Engine {
             _ if m.deletion => return None,
             _ => {}
         }
-        self.server_clock.newest_sent = self.server_clock.newest_sent.max(o.sent_at);
+        // A bot is no other person: whoever runs it may be one already.
+        let of_bot = |c: &Community| c.is_bot(&o.identity);
+        if o.identity != self.identity() && !self.community.as_ref().is_some_and(of_bot) {
+            self.server_clock.signed(o.identity, o.sent_at);
+        }
         let at = Sent {
             channel: m.channel,
             id: m.id,
