@@ -664,7 +664,7 @@ impl Peers {
         if let Some(grant) = grant {
             request = request.header(crate::peer::GRANT_HEADER, grant);
         }
-        body_within(request.timeout(timeout), &url, max_bytes).await
+        body_within(request.timeout(timeout), domain, path, max_bytes).await
     }
 
     /// `POST path` at `domain` with `body` and the `Moose-Peer` header
@@ -688,11 +688,13 @@ impl Peers {
             .timeout(timeout)
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| said(domain, path, e))?;
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        while let Some(chunk) = response.chunk().await.map_err(|e| said(domain, path, e))? {
             if body.len() + chunk.len() > max_bytes {
-                return Err(format!("{url} answered more than {max_bytes} bytes"));
+                return Err(format!(
+                    "{domain}{path} answered more than {max_bytes} bytes"
+                ));
             }
             body.extend_from_slice(&chunk);
         }
@@ -721,8 +723,8 @@ impl Peers {
             .send();
         tokio::time::timeout(timeout, sent)
             .await
-            .map_err(|_| format!("{url} didn't answer within {timeout:?}"))?
-            .map_err(|e| e.to_string())
+            .map_err(|_| format!("{domain}{path} didn't answer within {timeout:?}"))?
+            .map_err(|e| said(domain, path, e))
     }
 
     /// `GET path` at `domain`, unsigned, under the same fetch rules as
@@ -735,16 +737,16 @@ impl Peers {
         max_bytes: usize,
     ) -> Result<Answer, String> {
         let (client, url) = self.locate(domain, path);
-        body_within(client.get(&url).timeout(timeout), &url, max_bytes).await
+        body_within(client.get(&url).timeout(timeout), domain, path, max_bytes).await
     }
 
     async fn read(&self, domain: &Host) -> Result<Card, String> {
         let path = "/.well-known/moose/server";
         let (client, url) = self.locate(domain, path);
         let Answer { status, body, .. } =
-            body_within(client.get(&url), &url, CARD_MAX_BYTES).await?;
+            body_within(client.get(&url), domain, path, CARD_MAX_BYTES).await?;
         if status != reqwest::StatusCode::OK {
-            return Err(format!("{url} answered {status}"));
+            return Err(format!("{domain}{path} answered {status}"));
         }
         read_card(&body, domain)
     }
@@ -890,13 +892,21 @@ pub struct Answer {
     pub body: Vec<u8>,
 }
 
-/// Sends `request` to `url`, failing past `max_bytes` of body.
+/// What went wrong with a request for `path` at `domain`, without the
+/// address it was sent to: a private server's has its secret in it.
+pub(crate) fn said(domain: &Host, path: &str, e: reqwest::Error) -> String {
+    format!("{domain}{path}: {}", e.without_url())
+}
+
+/// Sends `request`, for `path` at `domain`, failing past `max_bytes` of
+/// body.
 pub(crate) async fn body_within(
     request: reqwest::RequestBuilder,
-    url: &str,
+    domain: &Host,
+    path: &str,
     max_bytes: usize,
 ) -> Result<Answer, String> {
-    let mut response = request.send().await.map_err(|e| e.to_string())?;
+    let mut response = request.send().await.map_err(|e| said(domain, path, e))?;
     let retry_after = response
         .headers()
         .get(header::RETRY_AFTER)
@@ -908,9 +918,11 @@ pub(crate) async fn body_within(
         max_bytes.max(REFUSAL_BYTES)
     };
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+    while let Some(chunk) = response.chunk().await.map_err(|e| said(domain, path, e))? {
         if body.len() + chunk.len() > max_bytes {
-            return Err(format!("{url} answered more than {max_bytes} bytes"));
+            return Err(format!(
+                "{domain}{path} answered more than {max_bytes} bytes"
+            ));
         }
         body.extend_from_slice(&chunk);
     }
@@ -1028,6 +1040,43 @@ mod tests {
         let asked = peers.get_public(&domain, "/", Duration::from_secs(10), 100);
         assert!(asked.await.is_err());
         assert!(!reached(&inside).await, "the server connected to itself");
+    }
+
+    /// What fails names the server and the path, never the address asked.
+    #[tokio::test]
+    async fn an_error_names_the_server_and_not_the_address_asked() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let origin = Url::parse(&format!("http://{address}")).unwrap();
+        let domain = Host::parse("far.example").unwrap();
+        let peers = Peers::new(BTreeMap::from([(domain.clone(), origin)]));
+        // One answer too long, then one cut short, then none.
+        let answering = tokio::spawn(async move {
+            for body in ["123456", "1"] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: 6\r\nconnection: close\r\n\r\n{body}"
+                );
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        let within = Duration::from_secs(1);
+        let mut errors = Vec::new();
+        for _ in 0..2 {
+            let asked = peers.get_public(&domain, "/v1/x", within, 5).await;
+            errors.push(asked.err().unwrap());
+        }
+        answering.await.unwrap();
+        errors.push(peers.key(&domain, false).await.unwrap_err().to_string());
+        let posted = peers.post(&domain, "/v1/x", "", Vec::new(), within, 5);
+        errors.push(posted.await.unwrap_err());
+        let streamed = peers.post_streaming(&domain, "/v1/x", "", Vec::new(), within, within);
+        errors.push(streamed.await.unwrap_err());
+        for error in errors {
+            assert!(error.contains("far.example"), "{error}");
+            assert!(!error.contains(&address.port().to_string()), "{error}");
+        }
     }
 
     /// An answer that sends the request on would choose where this server

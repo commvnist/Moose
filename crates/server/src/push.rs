@@ -852,7 +852,8 @@ async fn post_wakes(app: &App, home: &str, batch: &[(Vec<u8>, Kind)]) {
         tracing::warn!(%home, "a stored wake names no valid home; skipped");
         return;
     };
-    let (client, url) = app.peers.locate(&host, "/v1/push/wake");
+    let path = "/v1/push/wake";
+    let (client, url) = app.peers.locate(&host, path);
     let body = Wakes {
         wakes: batch
             .iter()
@@ -863,7 +864,7 @@ async fn post_wakes(app: &App, home: &str, batch: &[(Vec<u8>, Kind)]) {
             .collect(),
     };
     let request = client.post(&url).timeout(WAKE_TIMEOUT).json(&body);
-    let answer = match body_within(request, &url, WAKES_ANSWER_BYTES).await {
+    let answer = match body_within(request, &host, path, WAKES_ANSWER_BYTES).await {
         Ok(a) if a.status.is_success() => a.body,
         Ok(a) => {
             tracing::warn!(%home, status = %a.status, "a home refused wakes; dropped");

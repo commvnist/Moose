@@ -1206,7 +1206,7 @@ impl Link {
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|e| Failed::Unreachable(e.to_string()))?
+            .map_err(|e| Failed::Unreachable(crate::servers::said(&self.hub, &path, e)))?
         {
             if bytes.len() + chunk.len() > length {
                 return Err(Failed::Unreachable(format!(
