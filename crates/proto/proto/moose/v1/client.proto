@@ -66,12 +66,22 @@ message ClientState {
   // 16 bytes each, of those no other key it holds opens; the log's first is
   // never among them.
   repeated bytes names_key_told = 63;
-  // The log sequence after which this device judges by the rules for new
-  // entries what a live entry opens; 0: not set yet.
+  // The log sequence from which this device judges by the rules for new
+  // entries what an entry opens; 0: not set yet.
   uint64 judges_from = 64;
   // Where the person chose to send although an entry opened the channel
   // against those rules.
   repeated OpenedAnyway opened_anyway = 65;
+  // A text of this member's own was seen here, so the others know who they
+  // are and may be shown their status.
+  bool introduced = 66;
+  // The names key being told to others.
+  NamesKeyTelling names_key_telling = 67;
+}
+
+message NamesKeyTelling {
+  bytes key_id = 1;          // 16 bytes
+  repeated uint64 told = 2;  // the channels it was told or heard in
 }
 
 message OpenedAnyway {
@@ -101,8 +111,9 @@ message SentText {
   uint64 id = 3;      // the message's id there
   uint64 channel = 4;
   QueuedText text = 5;
-  // When the hub stored it, Unix seconds; 0 where an older app kept it.
-  uint64 server_time = 6;
+  // When this device heard that the hub took it, by its own clock, Unix
+  // seconds; 0 where an older app kept it.
+  uint64 taken_at = 6;
 }
 
 message KeptMeasurements {

@@ -148,6 +148,7 @@ async fn a_login_must_answer_this_challenge_with_a_listed_device() {
         identity_document: Some(alice.document(1, vec![])),
         device_key: alice.device.public().to_vec(),
         challenge_signature: Some(signature),
+        ..Default::default()
     };
     assert_eq!(
         code(&client.request(Request::Auth(auth)).await.unwrap_err()),
@@ -1159,6 +1160,7 @@ async fn a_socket_reads_no_more_than_a_sign_in_before_it_signs_in() {
             identity_document: None,
             device_key: vec![7; 4 * moose_server::gateway::SIGNING_IN_BYTES],
             challenge_signature: None,
+            ..Default::default()
         })),
     };
     let _ = client

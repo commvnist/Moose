@@ -21,6 +21,9 @@ use crate::{Engine, Event, Notice, Pending};
 
 /// How often this member attests while online (ms).
 const ATTEST_EVERY_MS: u64 = 60 * 60 * 1000;
+/// How often one in charge who appears offline does, where nobody else in
+/// charge did meanwhile.
+const HIDDEN_EVERY_SECONDS: u64 = 20 * 60 * 60;
 /// How long the stored attestations and this connection's own may take
 /// (ms); past this, trust is judged from those heard, so a server that
 /// never answers can't keep the warning from showing.
@@ -123,7 +126,25 @@ impl Engine {
             .attestations
             .attested_ms
             .is_none_or(|at| self.now_ms >= at + ATTEST_EVERY_MS);
-        if let (true, Some(c)) = (due, &self.community) {
+        // One who appears offline is told of by this alone: not before it is
+        // known that they don't, and then only as the log needs it.
+        let offline = self.appears_offline();
+        let stored = self.attestations.stored_done;
+        let speaks = due
+            && match offline {
+                None => false,
+                Some(true) => stored && self.needed_though_hidden(),
+                Some(false) => true,
+            };
+        if due && offline.is_none() {
+            self.attestations.own_pending = true;
+        }
+        if due && !speaks && offline == Some(true) && stored {
+            // Looked at again in an hour.
+            self.attestations.attested_ms = Some(self.now_ms);
+            self.own_answered();
+        }
+        if let (true, Some(c)) = (speaks, &self.community) {
             self.attestations.attested_ms = Some(self.now_ms);
             self.attestations.own_pending = true;
             let signed = sign_attestation(&self.keys.identity, c, self.now);
@@ -135,6 +156,20 @@ impl Engine {
             );
         }
         self.update_trust();
+    }
+
+    /// Whether nobody in charge said lately what the log holds, so that
+    /// this member, who is, says it though they appear offline.
+    fn needed_though_hidden(&self) -> bool {
+        let (Some(c), me) = (&self.community, self.identity()) else {
+            return false;
+        };
+        let lately = |at: u64| self.now < at.saturating_add(HIDDEN_EVERY_SECONDS);
+        let heard = self.attestations.heard();
+        let own = heard.iter().find(|(k, _)| *k == me);
+        c.base_permissions(&me).intersects(gossip::MODERATION)
+            && !own.is_some_and(|(_, a)| lately(a.created_at))
+            && !moderator_last_seen(c, &self.log, &heard, &me, self.now).is_some_and(lately)
     }
 
     /// The server kept this member's attestation.
@@ -215,6 +250,11 @@ impl Engine {
         let heard = self.attestations.heard();
         let last = moderator_last_seen(c, &self.log, &heard, &self.identity(), self.now);
         Some(gossip::trust(c.kind, self.now, last, joined))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attestations_loaded(&self) -> bool {
+        self.attestations.loaded
     }
 
     /// Shows the trust when it changes.
@@ -299,6 +339,7 @@ impl Engine {
         change
             .into_iter()
             .chain(attest)
+            .chain(self.statuses_undecided_until())
             .chain(load)
             .chain(early)
             .min()

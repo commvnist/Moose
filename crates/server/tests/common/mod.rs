@@ -355,6 +355,7 @@ impl Client {
             identity_document: Some(document),
             device_key: person.device.public().to_vec(),
             challenge_signature: Some(signature),
+            ..Default::default()
         };
         let result = match client.request(Request::Auth(auth)).await {
             Ok(Reply::Ready(ready)) => Ok(ready),

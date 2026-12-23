@@ -868,3 +868,90 @@ fn a_device_that_missed_a_recovery_change_sees_a_key_change_signed_by_the_new_re
     );
     assert!(!rotated_away(&first, &by_forger, Some(&forged)));
 }
+
+#[test]
+fn a_document_at_the_largest_version_has_no_next_one_but_a_new_key_does() {
+    let f = Fixture::new();
+    let last = f.document(&f.identity, u64::MAX, vec![]);
+    let next = next_document(&f.identity, &last, |_| {});
+    assert_eq!(next.unwrap_err(), IdentityError::Malformed);
+    let new = SigningKey::generate();
+    let certificate = issue_device_certificate(&new, f.device.public(), "Laptop", 200);
+    let (statement, first) = rotate_identity(&f.recovery, &last, &new, &certificate, 200).unwrap();
+    assert_eq!(verify_document(&first).unwrap().version, 1);
+    let mut known = KnownIdentity::first_seen(&last).unwrap();
+    known.offer_rotation(&statement).unwrap();
+    assert_eq!(known.offer_document(&first), Ok(Change::Updated));
+}
+
+#[test]
+fn a_version_leaps_above_the_time_in_milliseconds() {
+    let now = 1_800_000_000;
+    let most = (now + 600) * 1_000;
+    assert!(!version_leaps(most, now));
+    assert!(version_leaps(most + 1, now));
+    assert!(!version_leaps(most + 1, now + 1));
+    assert!(!version_leaps(u64::MAX, u64::MAX));
+}
+
+/// Every release reads a certificate as those before the field do.
+#[test]
+fn a_certificate_says_which_saved_lists_its_device_started_from() {
+    use crate::account::VaultKey;
+    let (identity, vault) = (SigningKey::generate(), VaultKey::generate());
+    let devices: Vec<PublicKey> = (0..5).map(|_| SigningKey::generate().public()).collect();
+    let started = |device: &PublicKey, start| {
+        issue_started_certificate(&identity, *device, "Laptop", 7, start)
+    };
+    // One whose field is of another type.
+    let mut odd = decode::<DeviceCertificate>(&started(&devices[3], vec![]).body)
+        .unwrap()
+        .encode_to_vec();
+    moose_proto::encoding::uint64::encode(90, &5, &mut odd);
+    let certificates = vec![
+        started(&devices[0], vault.seal_start(&devices[0], 41)),
+        issue_device_certificate(&identity, devices[1], "Phone", 7),
+        // Taken from another device's.
+        started(&devices[2], vault.seal_start(&devices[0], 41)),
+        identity.sign(Purpose::DeviceCertificate, odd),
+        started(&devices[4], vault.seal_start(&devices[4], u64::MAX)),
+    ];
+    let content = DocumentContent {
+        recovery: RecoveryKey::generate().public(),
+        address: Address::parse("ana@home.example").unwrap(),
+        display_name: "Ana".into(),
+        devices: certificates.clone(),
+        revoked: vec![],
+        version: 1,
+    };
+    let document = sign_document(&identity, &content);
+    let read = |document: &Signed, vault: &VaultKey| {
+        let starts = device_starts(document).unwrap().into_iter();
+        let open = |(device, sealed): (PublicKey, Vec<u8>)| {
+            assert_eq!(sealed.len(), 48);
+            Some((device, vault.open_start(&device, &sealed)?))
+        };
+        starts.filter_map(open).collect::<Vec<_>>()
+    };
+    let said = vec![(devices[0], 41), (devices[4], u64::MAX)];
+    assert_eq!(read(&document, &vault), said);
+    assert_eq!(read(&document, &VaultKey::generate()), []);
+    let verified = verify_document(&document).unwrap();
+    assert_eq!(verified.devices.len(), 5);
+    // Later versions, whoever makes them, carry the certificates as signed.
+    let next = next_document(&identity, &document, |c| {
+        revoke_device(c, &devices[4]);
+    })
+    .unwrap();
+    assert_eq!(read(&next, &vault), said[..1]);
+    let body: IdentityDocument = decode(&next.body).unwrap();
+    assert_eq!(body.devices, certificates[..4]);
+    // A member key's document says nothing of it.
+    let member = SigningKey::generate();
+    let as_member = crate::member::document(
+        &member,
+        RecoveryKey::generate().public(),
+        &verify_document(&next).unwrap(),
+    );
+    assert_eq!(device_starts(&as_member).unwrap(), []);
+}

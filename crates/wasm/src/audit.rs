@@ -7,7 +7,7 @@
 //! entries are only decoded here.
 
 use crate::manage::{bot_of_card, key_change};
-use moose_core::community::{EVERYONE, decode_entry, invite_named};
+use moose_core::community::{EVERYONE, MESSAGE_TIMER, decode_entry, invite_named};
 use moose_core::keys::PublicKey;
 use moose_core::names::{Field, NamesKeys, show};
 use moose_core::permissions::Permissions;
@@ -56,6 +56,7 @@ struct Then {
     /// Allowed and denied, by the channel's or category's entry and who.
     overwrites: HashMap<(u64, Who), (u64, u64)>,
     invites: HashMap<[u8; 32], Vec<u8>>,
+    nicknames: HashMap<Vec<u8>, String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -160,6 +161,7 @@ pub fn read(
             continue;
         };
         let Some(change) = entry.change else { continue };
+        let names_key = entry.names_key.is_some();
         let removed = match &change {
             Change::Kick(c) => Some(hex(&c.member)),
             // Someone removed may have come back and changed keys.
@@ -179,7 +181,20 @@ pub fn read(
             }
             _ => None,
         };
-        let line = describe(
+        // One written again only for the key it names.
+        let again = match &change {
+            Change::SetNickname(c) => {
+                let nickname = show(keys, Field::Nickname, &c.nickname, &c.sealed_nickname);
+                let before = then.nicknames.insert(c.member.clone(), nickname.clone());
+                names_key && c.member == entry.author && before.unwrap_or_default() == nickname
+            }
+            Change::Join(_) => {
+                then.nicknames.remove(&entry.author);
+                false
+            }
+            _ => false,
+        };
+        let mut line = describe(
             &mut then,
             keys,
             &entry.author,
@@ -187,6 +202,11 @@ pub fn read(
             entry.created_at,
             change,
         );
+        if again {
+            line.parts = vec![say("made a new key for names")];
+        } else if names_key {
+            line.parts.push(say(", with a new key for names"));
+        }
         let asked = match &query.kind {
             Some(kind) => kind == line.kind,
             None => line.kind != "devices",
@@ -223,6 +243,16 @@ pub fn read(
         }
     }
     json!({"entries": found, "more": more})
+}
+
+/// A message timer's length in words: "7 days", or in hours where it is no
+/// whole number of days.
+fn lasting(seconds: u32) -> String {
+    let (count, unit) = match seconds {
+        s if s % 86_400 == 0 => (s / 86_400, "day"),
+        s => (s.div_ceil(3_600), "hour"),
+    };
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
 }
 
 #[allow(clippy::too_many_lines)] // one arm for each kind of entry
@@ -263,6 +293,17 @@ fn describe(
                     "set messages to be deleted after {days} days"
                 ))]),
                 None => {}
+            }
+            match c.message_timer_seconds {
+                Some(0) => said.push(vec![say("turned off disappearing messages")]),
+                Some(seconds) if MESSAGE_TIMER.contains(&seconds) => {
+                    said.push(vec![Text(format!(
+                        "set messages to disappear after {}",
+                        lasting(seconds)
+                    ))]);
+                }
+                // It doesn't count.
+                _ => {}
             }
             match c.verification_level {
                 Some(l) if l == pb::VerificationLevel::Approval as i32 => {
@@ -864,5 +905,100 @@ mod tests {
             limit: 1,
         };
         assert_eq!(sentences(changes, &bens), ["people: left"]);
+    }
+
+    #[test]
+    fn a_new_names_key_is_told_with_who_made_it() {
+        let mut entry = CommunityEntry {
+            author: ANA.to_vec(),
+            change: Some(Change::Kick(pb::Kick {
+                member: BEN.to_vec(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let mut said = |step| {
+            entry.names_key = step;
+            let log = [Signed {
+                body: entry.encode_to_vec(),
+                ..Default::default()
+            }];
+            let query = Query {
+                person: vec![],
+                kind: None,
+                limit: 9,
+            };
+            read(&log, &BTreeMap::new(), &NamesKeys::default(), &query)["entries"][0].take()
+        };
+        assert_eq!(said(None)["parts"].as_array().unwrap().len(), 2);
+        let line = said(Some(pb::NamesKeyStep::default()));
+        assert_eq!(line["author"], hex(&ANA));
+        assert_eq!(line["parts"][2], ", with a new key for names");
+    }
+
+    #[test]
+    fn a_nickname_written_again_for_a_names_key_is_told_as_the_key() {
+        let entry = |member: &[u8], nickname: &str, key: bool| Signed {
+            body: CommunityEntry {
+                author: ANA.to_vec(),
+                change: Some(Change::SetNickname(pb::SetNickname {
+                    member: member.to_vec(),
+                    nickname: nickname.into(),
+                    ..Default::default()
+                })),
+                names_key: key.then(pb::NamesKeyStep::default),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            ..Default::default()
+        };
+        let log = [
+            entry(&ANA, "", true),
+            entry(&ANA, "Al", true),
+            entry(&ANA, "Al", true),
+            entry(&BEN, "Al", true),
+            entry(&BEN, "Al", true),
+        ];
+        let query = Query {
+            person: vec![],
+            kind: None,
+            limit: 9,
+        };
+        let told = read(&log, &BTreeMap::new(), &NamesKeys::default(), &query);
+        let lines = told["entries"].as_array().unwrap();
+        let first = |line: &Value| line["parts"][0].as_str().unwrap().to_owned();
+        let said: Vec<String> = lines.iter().map(first).collect();
+        let (key, own) = ("made a new key for names", "changed their nickname to ");
+        let bens = "changed the nickname of ";
+        // The newest first.
+        assert_eq!(said, [bens, bens, key, own, key]);
+        assert_eq!(lines[2]["parts"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_message_timer_is_told_by_its_length_unless_it_does_not_count() {
+        let set = |seconds| {
+            let settings = pb::SetCommunity {
+                message_timer_seconds: Some(seconds),
+                ..Default::default()
+            };
+            (ANA, Change::SetCommunity(settings))
+        };
+        let all = Query {
+            person: vec![],
+            kind: None,
+            limit: 10,
+        };
+        let changes = [0, 60, 90_000, 604_800, 86_400].map(set).to_vec();
+        assert_eq!(
+            sentences(changes, &all),
+            [
+                "community: set messages to disappear after 1 day",
+                "community: set messages to disappear after 7 days",
+                "community: set messages to disappear after 25 hours",
+                "community: changed how the community works",
+                "community: turned off disappearing messages",
+            ]
+        );
     }
 }

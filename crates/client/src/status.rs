@@ -1,0 +1,1384 @@
+//! Members' statuses in this place: what the others say of themselves, and
+//! what the app has this member say.
+//!
+//! The app keeps the person's choice for all their devices and gives it here
+//! once it has read it ([`Engine::set_status`]); this module brings what the
+//! server holds in step with it. The newer choice stays, and of several
+//! devices one posts. Whether the member appears offline is the server's to
+//! keep, since it tells the others who is connected.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use moose_core::keys::PublicKey;
+use moose_core::member::is_member_address;
+use moose_core::status::{self, SEALED_BYTES, Status};
+use moose_proto::v1::client_frame::Request;
+use moose_proto::v1::community_entry::Change;
+use moose_proto::v1::member_status::State;
+use moose_proto::v1::{self as pb, ErrorCode};
+
+use crate::sealed::random_below;
+use crate::{Engine, Event, Pending};
+
+/// How many held statuses one request names.
+const PAGE: usize = 500;
+/// Above this many members the statuses are asked for within
+/// [`SPREAD_MS`], at random, and going away by itself isn't posted.
+const MANY: usize = 1_000;
+const SPREAD_MS: u64 = 30_000;
+/// What every device of a person would post at once, each posts within this,
+/// at random, unless another was faster.
+const TURN_MS: u64 = 3_000;
+/// How long going away by itself holds, and how much of it is left when it
+/// is posted again: it ends though no updated app is there to say so.
+const AWAY_SECONDS: u64 = 4 * 3_600;
+const AWAY_LEFT_SECONDS: u64 = 3_600;
+/// Pauses before a refused request is made again.
+const LIMITED_MS: u64 = 10_000;
+const AGAIN_MS: u64 = 60_000;
+/// How long a server that wasn't told whether its member appears offline
+/// waits for it, and this device before it lets on that it is there.
+pub(crate) const UNDECIDED_MS: u64 = 10_000;
+
+/// What the app has this member show here.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Wish {
+    /// `None`: nothing (someone they blocked is here). Its `changed_at` is
+    /// when it was chosen.
+    pub status: Option<Status>,
+    /// The others are told they are offline.
+    pub hidden: bool,
+    /// Its state is Away only because no device is in use, or Online again
+    /// since one is: the first of them posts it, for a few hours.
+    pub automatic: bool,
+}
+
+struct Row {
+    tag: Vec<u8>,
+    sealed: Vec<u8>,
+    /// What it opened to.
+    opened: Option<Status>,
+}
+
+#[derive(Default)]
+pub(crate) struct Statuses {
+    /// The app shows and sets statuses ([`Engine::use_statuses`]).
+    used: bool,
+    /// This server keeps them.
+    served: bool,
+    rows: BTreeMap<PublicKey, Row>,
+    /// When the newest one seen of each member was set: an older one served
+    /// again isn't shown.
+    newest: BTreeMap<PublicKey, u64>,
+    reading: Reading,
+    /// Some may open now that didn't.
+    reopen: bool,
+    /// When the next part of one ends, Unix seconds by the server's clock.
+    ends_at: Option<u64>,
+    wish: Option<Wish>,
+    /// The words were chosen on this device and aren't there yet.
+    owed: bool,
+    /// Another device may post the same before this time.
+    turn_at: u64,
+    posting: bool,
+    again_at: u64,
+    /// Whether the server says this member is offline, where it told.
+    pub(crate) hidden: Option<bool>,
+    /// Since when this connection is signed in (ms).
+    since: Option<u64>,
+    /// A text of this member's own was seen here.
+    pub(crate) introduced: bool,
+    idle: bool,
+    idle_told: bool,
+}
+
+/// How far this connection has read what the server holds.
+#[derive(Default)]
+enum Reading {
+    #[default]
+    Not,
+    /// This member's own, first.
+    Own,
+    /// Its own is known. The rest from after this key, at the time given;
+    /// `asked`: it is on its way.
+    Rest {
+        after: Vec<u8>,
+        at: u64,
+        asked: bool,
+    },
+    All,
+}
+
+impl Statuses {
+    pub(crate) fn disconnected(&mut self) {
+        self.reading = Reading::Not;
+        self.wish = None;
+        self.posting = false;
+        self.again_at = 0;
+        self.hidden = None;
+        self.since = None;
+        self.idle_told = false;
+        self.served = false;
+    }
+
+    fn own_known(&self) -> bool {
+        matches!(self.reading, Reading::Rest { .. } | Reading::All)
+    }
+
+    pub(crate) fn reopen(&mut self) {
+        self.reopen = true;
+    }
+}
+
+/// `status` as it counts at `now` (Unix seconds): a part whose time is over
+/// is as if never set.
+fn settled(status: &Status, now: u64) -> Status {
+    let mut s = status.clone();
+    s.state = status.state_at(now);
+    if s.state != status.state {
+        s.state_until = 0;
+    }
+    if s.text_until != 0 && now >= s.text_until {
+        s.text_until = 0;
+        s.text.clear();
+        s.emoji.clear();
+    }
+    s
+}
+
+/// Whether `shown` already says what `wish` asks for.
+fn agrees(wish: &Wish, shown: &Status, now: u64) -> bool {
+    let Some(wanted) = &wish.status else {
+        return false;
+    };
+    let wanted = settled(wanted, now);
+    if wish.automatic {
+        same_words(&wanted, shown) && wanted.state == shown.state
+    } else {
+        wanted.says(shown)
+    }
+}
+
+fn same_words(a: &Status, b: &Status) -> bool {
+    (&a.text, &a.emoji, a.text_until, a.own_text) == (&b.text, &b.emoji, b.text_until, b.own_text)
+}
+
+/// The key before `key`, so that a range after it starts with `key`.
+fn before(key: &PublicKey) -> Vec<u8> {
+    let mut bytes = key.to_vec();
+    for byte in bytes.iter_mut().rev() {
+        let (less, borrow) = byte.overflowing_sub(1);
+        *byte = less;
+        if !borrow {
+            break;
+        }
+    }
+    bytes
+}
+
+impl Engine {
+    /// The app shows and sets statuses, so they are read, and the server is
+    /// told when it isn't known yet whether this member appears offline.
+    /// Call it before connecting.
+    pub fn use_statuses(&mut self) {
+        self.statuses.used = true;
+    }
+
+    /// What this member shows here, as the app has just read it from what
+    /// all their devices share, or as the person has just chosen it on this
+    /// one (`chosen`). Give it on every connection, before it or once that
+    /// was read: until then nothing is posted.
+    pub fn set_status(&mut self, wish: Wish, chosen: bool, now_ms: u64) {
+        self.set_time(now_ms);
+        let s = &mut self.statuses;
+        if chosen {
+            s.owed = true;
+            s.again_at = 0;
+        }
+        // One device of several posts what all of them learn.
+        s.turn_at = self.now_ms + if chosen { 0 } else { random_below(TURN_MS) };
+        s.wish = Some(wish);
+        self.own_settled(&self.identity());
+        self.raise_wish();
+        self.pump();
+    }
+
+    /// Whether this device is used, in the space 0 of its account's home,
+    /// which tells the account's devices whether any is
+    /// ([`Event::AccountActivity`]).
+    pub fn set_idle(&mut self, idle: bool, now_ms: u64) {
+        self.set_time(now_ms);
+        self.statuses.idle = idle;
+        self.pump();
+    }
+
+    /// Whether this server keeps statuses; false before signing in.
+    pub fn statuses_served(&self) -> bool {
+        self.statuses.served
+    }
+
+    /// Whether the server tells others this member is offline; `None`
+    /// before it said.
+    pub fn status_hidden(&self) -> Option<bool> {
+        self.statuses.hidden
+    }
+
+    /// What `member` says of themselves now; `None` where they said
+    /// nothing, or nothing that counts.
+    pub fn status_of(&self, member: &PublicKey) -> Option<Status> {
+        let status = self.statuses.rows.get(member)?.opened.as_ref()?;
+        let newest = self.statuses.newest.get(member).copied();
+        if newest.is_some_and(|at| status.changed_at < at) {
+            return None;
+        }
+        Some(settled(status, self.server_clock.at(self.now)))
+    }
+
+    /// What the server is told at sign-in.
+    pub(crate) fn hidden_said(&self) -> pb::Hidden {
+        match &self.statuses.wish {
+            _ if !self.statuses.used => pb::Hidden::No,
+            None => pb::Hidden::NotKnown,
+            Some(wish) if wish.hidden => pb::Hidden::Yes,
+            Some(_) => pb::Hidden::No,
+        }
+    }
+
+    /// Whether this member appears offline; `None` while that isn't known
+    /// and still may be.
+    pub(crate) fn appears_offline(&self) -> Option<bool> {
+        let s = &self.statuses;
+        if let Some(wish) = &s.wish {
+            return Some(wish.hidden);
+        }
+        let undecided = s
+            .since
+            .is_some_and(|at| self.now_ms < at.saturating_add(UNDECIDED_MS));
+        match s.hidden {
+            Some(true) => Some(true),
+            _ if s.used && undecided => None,
+            _ => Some(false),
+        }
+    }
+
+    /// When [`Engine::appears_offline`] stops waiting for the app (ms).
+    pub(crate) fn statuses_undecided_until(&self) -> Option<u64> {
+        self.appears_offline()
+            .is_none()
+            .then_some(self.statuses.since? + UNDECIDED_MS)
+    }
+
+    /// Signed in.
+    pub(crate) fn statuses_ready(&mut self, served: bool, hidden: bool) {
+        let relaying = self.relaying;
+        let s = &mut self.statuses;
+        // What the home that passes this on says is of itself; the hub's
+        // refusal tells where it keeps none.
+        s.served = served || relaying;
+        s.hidden = (served && !relaying).then_some(hidden);
+        s.since = Some(self.now_ms);
+    }
+
+    /// A wish given now is newer than what the server is known to hold.
+    fn raise_wish(&mut self) {
+        let me = self.identity();
+        let s = &mut self.statuses;
+        if !s.own_known() {
+            return;
+        }
+        if let (Some(status), Some(&at)) = (
+            s.wish.as_mut().and_then(|w| w.status.as_mut()),
+            s.newest.get(&me),
+        ) {
+            status.changed_at = status.changed_at.max(at.saturating_add(1));
+        }
+    }
+
+    /// Reads and posts what is due.
+    pub(crate) fn statuses_due(&mut self) {
+        if !self.signed_in {
+            return;
+        }
+        if self.space == 0 && self.statuses.served && self.statuses.idle != self.statuses.idle_told
+        {
+            let idle = self.statuses.idle;
+            self.statuses.idle_told = idle;
+            self.request(Pending::Idle, Request::SetIdle(pb::SetIdle { idle }));
+        }
+        if !self.member || !self.statuses.used {
+            return;
+        }
+        if std::mem::take(&mut self.statuses.reopen) {
+            self.reopen_statuses();
+        }
+        let server_now = self.server_clock.at(self.now);
+        if self.statuses.ends_at.is_some_and(|at| server_now >= at) {
+            self.next_end();
+            self.events.push(Event::StatusesChanged);
+        }
+        if !self.statuses.served {
+            return;
+        }
+        self.read_statuses();
+        self.post_status();
+    }
+
+    // -- Reading ------------------------------------------------------------
+
+    fn read_statuses(&mut self) {
+        let me = self.identity();
+        let (after, through) = match &mut self.statuses.reading {
+            reading @ Reading::Not => {
+                *reading = Reading::Own;
+                (before(&me), me.to_vec())
+            }
+            Reading::Rest { after, at, asked } if !*asked && self.now_ms >= *at => {
+                *asked = true;
+                (after.clone(), Vec::new())
+            }
+            _ => return,
+        };
+        let within = |k: &&PublicKey| {
+            k.as_bytes().as_slice() > after.as_slice()
+                && (through.is_empty() || k.as_bytes().as_slice() <= through.as_slice())
+        };
+        let mut held: Vec<PublicKey> = self
+            .statuses
+            .rows
+            .keys()
+            .filter(within)
+            .take(PAGE + 1)
+            .copied()
+            .collect();
+        let more = held.len() > PAGE;
+        held.truncate(PAGE);
+        let through = match held.last() {
+            Some(last) if more => last.to_vec(),
+            _ => through,
+        };
+        let have = held.iter().map(|k| self.statuses.rows[k].tag.clone());
+        let have = have.collect();
+        self.request(
+            Pending::Statuses {
+                after: after.clone(),
+                through: through.clone(),
+                held,
+            },
+            Request::GetStatuses(pb::GetStatuses {
+                after,
+                through,
+                have,
+            }),
+        );
+    }
+
+    pub(crate) fn statuses_read(
+        &mut self,
+        after: Vec<u8>,
+        through: Vec<u8>,
+        held: Vec<PublicKey>,
+        answer: pb::Statuses,
+    ) {
+        // An empty one: all that was asked for.
+        let reached = if answer.through.is_empty() {
+            through
+        } else {
+            answer.through
+        };
+        let within = |k: &PublicKey| reached.is_empty() || k.to_vec() <= reached;
+        for (i, member) in held.iter().enumerate() {
+            let kept = answer
+                .kept
+                .get(i / 8)
+                .is_some_and(|byte| byte >> (i % 8) & 1 == 1);
+            if !kept && within(member) {
+                self.statuses.rows.remove(member);
+            }
+        }
+        for row in answer.rows {
+            self.take_status(row);
+        }
+        let first = matches!(self.statuses.reading, Reading::Own);
+        self.statuses.reading = if first {
+            let many = self
+                .community
+                .as_ref()
+                .is_some_and(|c| c.members.len() > MANY);
+            let wait = if many { random_below(SPREAD_MS) } else { 0 };
+            Reading::Rest {
+                after: Vec::new(),
+                at: self.now_ms + wait,
+                asked: false,
+            }
+        } else if reached.is_empty() || reached <= after {
+            Reading::All
+        } else {
+            Reading::Rest {
+                after: reached,
+                at: 0,
+                asked: false,
+            }
+        };
+        if first {
+            self.own_settled(&self.identity());
+            self.raise_wish();
+        }
+        self.next_end();
+        self.events.push(Event::StatusesChanged);
+    }
+
+    /// The server didn't give them.
+    pub(crate) fn statuses_refused(&mut self, code: ErrorCode) {
+        let first = matches!(self.statuses.reading, Reading::Own);
+        match code {
+            ErrorCode::Unavailable | ErrorCode::Internal => {
+                let at = self.now_ms + AGAIN_MS;
+                match &mut self.statuses.reading {
+                    // The rest brings this member's own too.
+                    reading if first => {
+                        *reading = Reading::Rest {
+                            after: Vec::new(),
+                            at,
+                            asked: false,
+                        };
+                    }
+                    Reading::Rest {
+                        at: next, asked, ..
+                    } => {
+                        *next = at;
+                        *asked = false;
+                    }
+                    _ => {}
+                }
+            }
+            // It keeps none.
+            _ => self.statuses.served = false,
+        }
+    }
+
+    /// One changed.
+    pub(crate) fn status_changed(&mut self, row: pb::StatusRow) {
+        if self.statuses.used {
+            self.take_status(row);
+            self.next_end();
+            self.events.push(Event::StatusesChanged);
+        }
+    }
+
+    fn take_status(&mut self, row: pb::StatusRow) {
+        let Ok(member) = PublicKey::from_bytes(&row.member) else {
+            return;
+        };
+        let known = |c: &moose_core::community::Community| c.members.contains_key(&member);
+        if !self.community.as_ref().is_some_and(known) {
+            return;
+        }
+        if row.sealed.len() != SEALED_BYTES || row.tag.len() > 32 {
+            self.statuses.rows.remove(&member);
+            return;
+        }
+        let row = Row {
+            tag: row.tag,
+            opened: None,
+            sealed: row.sealed,
+        };
+        self.statuses.rows.insert(member, row);
+        self.open_status(&member);
+    }
+
+    fn open_status(&mut self, member: &PublicKey) {
+        let (Some(c), Some(row)) = (&self.community, self.statuses.rows.get_mut(member)) else {
+            return;
+        };
+        row.opened = status::open(c, &self.names_keys, member, &row.sealed);
+        if let Some(status) = &row.opened {
+            let newest = self.statuses.newest.entry(*member).or_default();
+            *newest = status.changed_at.max(*newest);
+        }
+        self.own_settled(member);
+    }
+
+    /// Where what is there of this member's own is what this device wants,
+    /// whichever device posted it, it is this one's from here on.
+    fn own_settled(&mut self, member: &PublicKey) {
+        if *member != self.identity() {
+            return;
+        }
+        let now = self.server_clock.at(self.now);
+        let s = &mut self.statuses;
+        if !s.own_known() {
+            return;
+        }
+        let there = s.rows.get(member).and_then(|r| r.opened.as_ref());
+        let shown = there.map_or_else(Status::default, |s| settled(s, now));
+        let Some(wish) = &mut s.wish else { return };
+        let same = agrees(wish, &shown, now);
+        let Some(wanted) = &mut wish.status else {
+            return;
+        };
+        if same {
+            wanted.changed_at = wanted.changed_at.max(shown.changed_at);
+        }
+        if same_words(&settled(wanted, now), &shown) {
+            s.owed = false;
+        }
+    }
+
+    fn reopen_statuses(&mut self) {
+        let shut = self.statuses.rows.iter();
+        let shut: Vec<PublicKey> = shut
+            .filter(|(_, row)| row.opened.is_none())
+            .map(|(member, _)| *member)
+            .collect();
+        for member in &shut {
+            self.open_status(member);
+        }
+        if !shut.is_empty() {
+            self.next_end();
+            self.events.push(Event::StatusesChanged);
+        }
+    }
+
+    /// After an entry of the log: whoever is out has no status here, and one
+    /// counts by the devices its member has now.
+    pub(crate) fn statuses_after(&mut self, entry: &pb::CommunityEntry) {
+        if self.statuses.rows.is_empty() {
+            return;
+        }
+        let Some(c) = &self.community else { return };
+        match &entry.change {
+            Some(
+                Change::Kick(_) | Change::Ban(_) | Change::Leave(_) | Change::RotateIdentity(_),
+            ) => {
+                let members: BTreeSet<_> = c.members.keys().collect();
+                self.statuses.rows.retain(|k, _| members.contains(k));
+                self.statuses.newest.retain(|k, _| members.contains(k));
+            }
+            Some(Change::UpdateIdentity(_)) => {
+                if let Ok(author) = PublicKey::from_bytes(&entry.author) {
+                    self.open_status(&author);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn next_end(&mut self) {
+        let now = self.server_clock.at(self.now);
+        let opened = self
+            .statuses
+            .rows
+            .values()
+            .filter_map(|r| r.opened.as_ref());
+        self.statuses.ends_at = opened
+            .flat_map(|s| [s.state_until, s.text_until])
+            .filter(|&at| at > now)
+            .min();
+    }
+
+    // -- Posting --------------------------------------------------------------
+
+    /// The status to post now, if any; within, `None` to take the one there
+    /// away.
+    fn status_to_post(&self) -> Option<Option<Status>> {
+        let (s, me) = (&self.statuses, self.identity());
+        let (wish, c) = (s.wish.as_ref()?, self.community.as_ref()?);
+        if !s.own_known() {
+            return None;
+        }
+        let row = s.rows.get(&me);
+        let Some(wanted) = &wish.status else {
+            return row.map(|_| None);
+        };
+        // The members don't know yet who this one is.
+        let own = c.members.get(&me)?.identity.document();
+        if is_member_address(&own.address) && !s.introduced {
+            return None;
+        }
+        self.newest_names_key_held()?;
+        let now = self.server_clock.at(self.now);
+        let mut wanted = settled(wanted, now);
+        let there = row.and_then(|r| r.opened.as_ref());
+        let shown = there.map_or_else(Status::default, |s| settled(s, now));
+        let words = same_words(&wanted, &shown);
+        if wish.hidden {
+            // Only what the person does shows them to be there.
+            if !s.owed || words {
+                return None;
+            }
+        } else if wish.automatic {
+            let away = wanted.state == State::Away;
+            let holds =
+                !away || shown.state_until == 0 || shown.state_until > now + AWAY_LEFT_SECONDS;
+            if agrees(wish, &shown, now) && holds {
+                return None;
+            }
+            if c.members.len() > MANY && words {
+                return None;
+            }
+            wanted.state_until = if away { now + AWAY_SECONDS } else { 0 };
+        } else if agrees(wish, &shown, now) {
+            return None;
+        }
+        let newest = s.newest.get(&me).copied().unwrap_or(0);
+        if there.is_some_and(|t| t.changed_at > wanted.changed_at) {
+            // Another device's choice is newer; this one hears of it.
+            return None;
+        }
+        wanted.changed_at = wanted.changed_at.max(newest.saturating_add(1));
+        Some(Some(wanted))
+    }
+
+    /// Whether the server is to be told of appearing offline or not.
+    fn hidden_to_post(&self) -> Option<bool> {
+        let hidden = self.statuses.wish.as_ref()?.hidden;
+        (self.statuses.hidden != Some(hidden)).then_some(hidden)
+    }
+
+    fn post_status(&mut self) {
+        let s = &self.statuses;
+        if s.posting || self.now_ms < s.again_at || self.is_reading() {
+            return;
+        }
+        let hidden = self.hidden_to_post();
+        // Shown again only together with what is to be seen then.
+        if hidden == Some(false) && !s.own_known() {
+            return;
+        }
+        let due = hidden.is_some() || self.now_ms >= s.turn_at;
+        let status = self.status_to_post().filter(|_| due);
+        if status.is_none() && hidden.is_none() {
+            return;
+        }
+        let sealed = match &status {
+            Some(Some(status)) => {
+                let (Some(c), Some(key)) = (&self.community, self.newest_names_key_held()) else {
+                    return;
+                };
+                status::seal(c, &key, &self.keys.device, status)
+            }
+            Some(None) => Some(Vec::new()),
+            None => None,
+        };
+        if sealed.is_none() && hidden.is_none() {
+            // More than a status holds: the app checks that first.
+            return;
+        }
+        let me = self.identity();
+        let replaces = self.statuses.rows.get(&me).map(|r| r.tag.clone());
+        self.statuses.posting = true;
+        self.request(
+            Pending::Status {
+                sealed: sealed.clone(),
+                hidden,
+            },
+            Request::SetStatus(pb::SetStatus {
+                replaces: replaces.unwrap_or_default(),
+                sealed,
+                hidden,
+            }),
+        );
+    }
+
+    /// The server took it, or says what is there instead.
+    pub(crate) fn status_kept(
+        &mut self,
+        sealed: Option<Vec<u8>>,
+        hidden: Option<bool>,
+        answer: pb::StatusKept,
+    ) {
+        self.statuses.posting = false;
+        if hidden.is_some() {
+            self.statuses.hidden = hidden;
+        }
+        let Some(sent) = sealed else {
+            self.events.push(Event::StatusesChanged);
+            return;
+        };
+        if answer.taken {
+            self.statuses.owed = false;
+        }
+        self.status_changed(pb::StatusRow {
+            member: self.identity().to_vec(),
+            tag: answer.tag,
+            sealed: if answer.taken { sent } else { answer.sealed },
+        });
+    }
+
+    pub(crate) fn status_refused(&mut self, code: ErrorCode) {
+        self.statuses.posting = false;
+        let wait = if code == ErrorCode::RateLimited {
+            LIMITED_MS
+        } else {
+            AGAIN_MS
+        };
+        self.statuses.again_at = self.now_ms + wait;
+    }
+
+    /// A text of this member's own was seen here.
+    pub(crate) fn seen_from(&mut self, sender: &PublicKey) {
+        if !self.statuses.introduced && *sender == self.identity() {
+            self.statuses.introduced = true;
+        }
+    }
+
+    /// When there is something to do next (ms).
+    pub(crate) fn statuses_wakeup(&self) -> Option<u64> {
+        let s = &self.statuses;
+        if !self.signed_in || !self.member || !s.used {
+            return None;
+        }
+        let ahead = self.server_clock.at(self.now).cast_signed() - self.now.cast_signed();
+        let here = |at: u64| at.saturating_add_signed(-ahead).saturating_mul(1_000);
+        let ends = s.ends_at.map(here);
+        if !s.served {
+            return ends;
+        }
+        let reads = match &s.reading {
+            Reading::Rest { at, asked, .. } if !asked => Some(*at),
+            _ => None,
+        };
+        let posts = (!s.posting && !self.is_reading())
+            .then(|| {
+                let hidden = self.hidden_to_post();
+                if hidden.is_some_and(|h| h || s.own_known()) {
+                    return Some(s.again_at);
+                }
+                self.status_to_post().map(|_| s.again_at.max(s.turn_at))
+            })
+            .flatten();
+        let renews = s.wish.as_ref().filter(|w| w.automatic && !w.hidden);
+        let renews = renews.and_then(|_| {
+            let own = s.rows.get(&self.identity())?.opened.as_ref()?;
+            let from = own.state_until.checked_sub(AWAY_LEFT_SECONDS)?;
+            Some(here(from)).filter(|&at| at > self.now_ms)
+        });
+        ends.into_iter()
+            .chain(reads)
+            .chain(posts)
+            .chain(renews)
+            .min()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use moose_core::identity::next_document;
+    use moose_core::keys::SigningKey;
+    use moose_core::member;
+    use moose_proto::Message as _;
+    use moose_proto::v1::event::Event as E;
+    use moose_proto::v1::response::Result as Reply;
+    use moose_proto::v1::server_frame::Frame;
+
+    use super::*;
+    use crate::names_keys::Read;
+
+    /// What a server does with statuses, for devices that are connected.
+    #[derive(Default)]
+    struct Server {
+        rows: BTreeMap<Vec<u8>, pb::StatusRow>,
+        hidden: BTreeSet<Vec<u8>>,
+        tags: u64,
+        /// The posts it was asked for, and those it took.
+        asked: usize,
+        taken: usize,
+        /// Every request but its first kind, as it came.
+        seen: Vec<Request>,
+    }
+
+    fn frame(frame: Frame) -> Vec<u8> {
+        let frame = Some(frame);
+        pb::ServerFrame { space: 0, frame }.encode_to_vec()
+    }
+
+    fn event(event: E) -> Vec<u8> {
+        frame(Frame::Event(pb::Event { event: Some(event) }))
+    }
+
+    impl Server {
+        /// Answers `request` by `me`: the answer, and what all are told.
+        fn answer(&mut self, me: &[u8], request: Request) -> Option<(Reply, Option<E>)> {
+            self.seen.push(request.clone());
+            match request {
+                Request::GetStatuses(g) => {
+                    let all = self.rows.iter();
+                    let within = all.filter(|(k, _)| {
+                        **k > g.after && (g.through.is_empty() || **k <= g.through)
+                    });
+                    let within: Vec<_> = within.map(|(_, row)| row.clone()).collect();
+                    let mut kept = vec![0u8; g.have.len().div_ceil(8)];
+                    for (i, tag) in g.have.iter().enumerate() {
+                        if within.iter().any(|r| r.tag == *tag) {
+                            kept[i / 8] |= 1 << (i % 8);
+                        }
+                    }
+                    let rows = within.into_iter().filter(|r| !g.have.contains(&r.tag));
+                    let mut rows: Vec<_> = rows.collect();
+                    let more = rows.len() > 2;
+                    rows.truncate(2);
+                    let through = rows.last().filter(|_| more).map(|r| r.member.clone());
+                    let through = through.unwrap_or_default();
+                    let answer = pb::Statuses {
+                        rows,
+                        kept,
+                        through,
+                    };
+                    Some((Reply::Statuses(answer), None))
+                }
+                Request::SetStatus(s) => {
+                    match s.hidden {
+                        Some(true) => self.hidden.insert(me.to_vec()),
+                        Some(false) => self.hidden.remove(me),
+                        None => false,
+                    };
+                    let Some(sealed) = s.sealed else {
+                        return Some((Reply::StatusKept(pb::StatusKept::default()), None));
+                    };
+                    self.asked += 1;
+                    let there = self.rows.get(me).cloned().unwrap_or_default();
+                    if there.tag != s.replaces {
+                        let answer = pb::StatusKept {
+                            taken: false,
+                            tag: there.tag,
+                            sealed: there.sealed,
+                        };
+                        return Some((Reply::StatusKept(answer), None));
+                    }
+                    self.taken += 1;
+                    let row = self.put(me, sealed);
+                    let answer = pb::StatusKept {
+                        taken: true,
+                        tag: row.tag.clone(),
+                        sealed: Vec::new(),
+                    };
+                    let told = pb::StatusChanged { row: Some(row) };
+                    Some((Reply::StatusKept(answer), Some(E::StatusChanged(told))))
+                }
+                Request::SetIdle(_) | Request::Attest(_) => Some((Reply::Ok(pb::Empty {}), None)),
+                Request::GetAttestations(_) => {
+                    Some((Reply::Attestations(pb::Attestations::default()), None))
+                }
+                _ => None,
+            }
+        }
+
+        fn put(&mut self, member: &[u8], sealed: Vec<u8>) -> pb::StatusRow {
+            self.tags += 1;
+            let row = pb::StatusRow {
+                member: member.to_vec(),
+                tag: self.tags.to_be_bytes().to_vec(),
+                sealed,
+            };
+            if row.sealed.is_empty() {
+                self.rows.remove(member);
+            } else {
+                self.rows.insert(member.to_vec(), row.clone());
+            }
+            row
+        }
+
+        /// Everything `reads` asks is answered, until nothing is due now.
+        fn serve(&mut self, reads: &mut [&mut Read]) {
+            loop {
+                let mut any = false;
+                for i in 0..reads.len() {
+                    let now = reads[i].e.now_ms;
+                    reads[i].e.tick(now);
+                    for (id, request) in reads[i].requests() {
+                        let me = reads[i].e.identity().to_vec();
+                        let Some((reply, told)) = self.answer(&me, request) else {
+                            continue;
+                        };
+                        any = true;
+                        if let Some(told) = told {
+                            for r in reads.iter_mut() {
+                                r.e.receive(&event(told.clone()), now).unwrap();
+                            }
+                        }
+                        let answer = response(id, reply);
+                        reads[i].e.receive(&answer, now).unwrap();
+                    }
+                }
+                if !any {
+                    return;
+                }
+            }
+        }
+
+        fn status(&self, r: &Read, who: &PublicKey) -> Option<Status> {
+            let row = self.rows.get(who.as_bytes().as_slice())?;
+            status::open(r.log(), r.e.names_keys(), who, &row.sealed)
+        }
+    }
+
+    fn response(request_id: u64, reply: Reply) -> Vec<u8> {
+        frame(Frame::Response(pb::Response {
+            request_id,
+            result: Some(reply),
+        }))
+    }
+
+    /// `r` as an app that shows statuses, signed in to a server with them.
+    fn connect(r: &mut Read, hidden: bool) {
+        r.e.use_statuses();
+        r.e.member = true;
+        r.e.signed_in = true;
+        r.e.statuses_ready(true, hidden);
+    }
+
+    fn wish(state: State, text: &str) -> Wish {
+        let changed_at = 1_750_000_000_000;
+        let status = Status {
+            changed_at,
+            state,
+            text: text.into(),
+            own_text: true,
+            ..Status::default()
+        };
+        Wish {
+            status: Some(status),
+            ..Wish::default()
+        }
+    }
+
+    fn away_by_itself() -> Wish {
+        Wish {
+            automatic: true,
+            ..wish(State::Away, "")
+        }
+    }
+
+    fn pass(r: &mut Read, ms: u64) {
+        let now = r.e.now_ms + ms;
+        r.e.tick(now);
+    }
+
+    fn give(r: &mut Read, wish: Wish, chosen: bool) {
+        let now = r.e.now_ms;
+        r.e.set_status(wish, chosen, now);
+    }
+
+    /// Another device of the same person's, with the same log.
+    fn twin(r: &Read) -> Read {
+        let e = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
+        let mut twin = r.beside(e);
+        let now = r.e.now_ms;
+        twin.e.set_time(now);
+        twin.requests();
+        twin
+    }
+
+    #[test]
+    fn a_status_is_posted_once_the_app_has_read_the_choice() {
+        let (mut r, mut server) = (Read::owned(), Server::default());
+        let me = r.e.identity();
+        connect(&mut r, false);
+        server.serve(&mut [&mut r]);
+        pass(&mut r, 60_000);
+        server.serve(&mut [&mut r]);
+        assert_eq!(server.asked, 0);
+        give(&mut r, wish(State::DoNotDisturb, "busy"), true);
+        server.serve(&mut [&mut r]);
+        let there = server.status(&r, &me).unwrap();
+        assert_eq!(there.state, State::DoNotDisturb);
+        assert_eq!(r.e.status_of(&me), Some(there));
+        // Read again on the next connection, it is there already.
+        r.e.disconnected();
+        connect(&mut r, false);
+        give(&mut r, wish(State::DoNotDisturb, "busy"), false);
+        pass(&mut r, TURN_MS);
+        server.serve(&mut [&mut r]);
+        assert_eq!(server.asked, 1);
+        // Nothing chosen anywhere: nothing to say, and none is kept.
+        let (mut r, mut server) = (Read::owned(), Server::default());
+        connect(&mut r, false);
+        let nothing = Wish {
+            status: Some(Status::default()),
+            ..Wish::default()
+        };
+        give(&mut r, nothing, false);
+        pass(&mut r, TURN_MS);
+        server.serve(&mut [&mut r]);
+        assert_eq!(server.asked, 0);
+    }
+
+    #[test]
+    fn what_others_say_is_read_in_pages_kept_and_let_go() {
+        let (mut r, mut server) = (Read::owned(), Server::default());
+        let others: Vec<SigningKey> = (0..5).map(|_| SigningKey::generate()).collect();
+        for other in &others {
+            r.admit(other);
+        }
+        // Statuses count by the devices of each member's document, and
+        // these have none: only this member's own opens.
+        let me = r.e.identity();
+        let key = r.e.newest_names_key_held().unwrap();
+        let own = |text: &str, at: u64| {
+            let status = Status {
+                changed_at: at,
+                text: text.into(),
+                own_text: true,
+                ..Status::default()
+            };
+            status::seal(r.log(), &key, &r.e.keys.device, &status).unwrap()
+        };
+        let (newer, older) = (own("newer", 9), own("older", 8));
+        for other in &others {
+            server.put(other.public().as_bytes(), newer.clone());
+        }
+        server.put(me.as_bytes(), newer.clone());
+        connect(&mut r, false);
+        server.serve(&mut [&mut r]);
+        assert_eq!(r.e.statuses.rows.len(), 6);
+        assert_eq!(r.e.status_of(&me).unwrap().text, "newer");
+        assert_eq!(r.e.status_of(&others[0].public()), None);
+
+        // One of them gone and one changed while away.
+        server.rows.remove(others[1].public().as_bytes().as_slice());
+        let tag = server.put(others[2].public().as_bytes(), newer).tag;
+        r.e.disconnected();
+        connect(&mut r, false);
+        server.seen.clear();
+        server.serve(&mut [&mut r]);
+        assert_eq!(r.e.statuses.rows.len(), 5);
+        assert_eq!(r.e.statuses.rows[&others[2].public()].tag, tag);
+        let have = server.seen.iter().map(|q| match q {
+            Request::GetStatuses(g) => g.have.len(),
+            _ => 0,
+        });
+        assert!(have.sum::<usize>() >= 6);
+
+        // An older one served again isn't shown.
+        let row = server.put(me.as_bytes(), older);
+        let told = event(E::StatusChanged(pb::StatusChanged { row: Some(row) }));
+        let now = r.e.now_ms;
+        r.e.receive(&told, now).unwrap();
+        assert_eq!(r.e.status_of(&me), None);
+
+        // Whoever is put out is forgotten.
+        let by = r.owner_key();
+        let kick = pb::Kick {
+            member: others[0].public().to_vec(),
+            ..Default::default()
+        };
+        r.write(&by, Change::Kick(kick), None);
+        assert!(!r.e.statuses.rows.contains_key(&others[0].public()));
+    }
+
+    #[test]
+    fn of_two_devices_the_newer_choice_stays_in_any_order() {
+        let mut first = Read::owned();
+        let me = first.e.identity();
+        for round in 0..1_000u64 {
+            let (mut a, mut b) = (twin(&first), twin(&first));
+            let mut server = Server::default();
+            connect(&mut a, false);
+            connect(&mut b, false);
+            server.serve(&mut [&mut a, &mut b]);
+            let older = wish(State::Away, "older");
+            let mut newer = wish(State::DoNotDisturb, "newer");
+            newer.status.as_mut().unwrap().changed_at += 1 + round;
+            give(&mut a, older, true);
+            give(&mut b, newer.clone(), true);
+            // Requests, answers and events, each device's in its order and
+            // the two devices' interleaved at random.
+            let mut waiting: [VecDeque<Vec<u8>>; 2] = Default::default();
+            let mut asked: [VecDeque<(u64, Request)>; 2] = Default::default();
+            let mut shared = false;
+            let mut steps = 0;
+            loop {
+                steps += 1;
+                assert!(steps < 500, "no end in sight");
+                for (i, r) in [&mut a, &mut b].into_iter().enumerate() {
+                    asked[i].extend(r.requests());
+                }
+                let mut ready: Vec<(usize, bool)> = Vec::new();
+                for i in 0..2 {
+                    ready.extend((!waiting[i].is_empty()).then_some((i, true)));
+                    ready.extend((!asked[i].is_empty()).then_some((i, false)));
+                }
+                if ready.is_empty() {
+                    if shared {
+                        break;
+                    }
+                    // The first device hears of the choice made on the other.
+                    shared = true;
+                    give(&mut a, newer.clone(), false);
+                    pass(&mut a, TURN_MS);
+                    continue;
+                }
+                let (i, arrives) = ready[random_below(ready.len() as u64) as usize];
+                if arrives {
+                    let frame = waiting[i].pop_front().unwrap();
+                    let r = if i == 0 { &mut a } else { &mut b };
+                    let now = r.e.now_ms;
+                    r.e.receive(&frame, now).unwrap();
+                } else {
+                    let (id, request) = asked[i].pop_front().unwrap();
+                    if let Some((reply, told)) = server.answer(me.as_bytes(), request) {
+                        for queue in &mut waiting {
+                            queue.extend(told.clone().map(event));
+                        }
+                        waiting[i].push_back(response(id, reply));
+                    }
+                }
+            }
+            let there = server.status(&a, &me).unwrap();
+            assert_eq!(there.text, "newer", "round {round}");
+            for r in [&a, &b] {
+                assert_eq!(r.e.status_of(&me).unwrap().text, "newer");
+            }
+            assert!(server.taken <= 4, "{} posts", server.taken);
+        }
+        first.requests();
+    }
+
+    #[test]
+    fn one_who_appears_offline_does_nothing_by_themselves() {
+        let (mut r, mut server) = (Read::owned(), Server::default());
+        let me = r.e.identity();
+        connect(&mut r, false);
+        give(&mut r, wish(State::Away, "lunch"), true);
+        server.serve(&mut [&mut r]);
+        assert_eq!(server.asked, 1);
+        let hidden = |mut w: Wish| {
+            w.hidden = true;
+            w
+        };
+        assert_eq!(r.e.hidden_said(), pb::Hidden::No);
+        give(&mut r, hidden(wish(State::Online, "lunch")), true);
+        assert_eq!(r.e.hidden_said(), pb::Hidden::Yes);
+        server.serve(&mut [&mut r]);
+        assert_eq!((server.asked, server.hidden.len()), (1, 1));
+        assert_eq!(r.e.status_hidden(), Some(true));
+        // Learnt from another device, or by itself: nothing.
+        give(&mut r, hidden(wish(State::Online, "home")), false);
+        pass(&mut r, TURN_MS);
+        server.serve(&mut [&mut r]);
+        give(&mut r, hidden(away_by_itself()), false);
+        pass(&mut r, TURN_MS);
+        server.serve(&mut [&mut r]);
+        assert_eq!(server.asked, 1);
+        // The person's own words, which show them to be there.
+        give(&mut r, hidden(wish(State::Online, "back at two")), true);
+        server.serve(&mut [&mut r]);
+        assert_eq!(server.status(&r, &me).unwrap().text, "back at two");
+        // Shown again together with what there is to see.
+        server.seen.clear();
+        give(&mut r, wish(State::Online, "back"), true);
+        server.serve(&mut [&mut r]);
+        let posts = server.seen.iter().filter_map(|q| match q {
+            Request::SetStatus(s) => Some((s.hidden, s.sealed.is_some())),
+            _ => None,
+        });
+        assert_eq!(posts.collect::<Vec<_>>(), [(Some(false), true)]);
+        assert!(server.hidden.is_empty());
+        r.e.disconnected();
+        assert_eq!(r.e.hidden_said(), pb::Hidden::NotKnown);
+    }
+
+    #[test]
+    fn a_device_that_does_not_know_yet_shows_nobody() {
+        let (mut r, mut server) = (Read::owned(), Server::default());
+        connect(&mut r, false);
+        // Its own status isn't read yet, so it doesn't come back into view.
+        give(&mut r, wish(State::Online, ""), false);
+        r.e.statuses.hidden = Some(true);
+        r.requests();
+        let now = r.e.now_ms;
+        r.e.tick(now);
+        let posts = |(_, q): &(u64, Request)| matches!(q, Request::SetStatus(_));
+        assert!(!r.requests().iter().any(posts));
+        r.e.disconnected();
+        connect(&mut r, true);
+        give(&mut r, wish(State::Online, "x"), false);
+        server.serve(&mut [&mut r]);
+        assert_eq!(r.e.status_hidden(), Some(false));
+    }
+
+    fn attests(server: &Server) -> usize {
+        let seen = server.seen.iter();
+        seen.filter(|q| matches!(q, Request::Attest(_))).count()
+    }
+
+    #[test]
+    fn an_owner_who_appears_offline_attests_once_a_day_where_nobody_else_did() {
+        let (mut r, mut server) = (Read::owned(), Server::default());
+        connect(&mut r, false);
+        // Not before it is known.
+        server.serve(&mut [&mut r]);
+        assert_eq!(attests(&server), 0);
+        let hidden = Wish {
+            hidden: true,
+            ..wish(State::Online, "")
+        };
+        give(&mut r, hidden, false);
+        server.serve(&mut [&mut r]);
+        assert_eq!(attests(&server), 1);
+        for _ in 0..19 {
+            pass(&mut r, 3_600_000);
+            server.serve(&mut [&mut r]);
+        }
+        assert_eq!(attests(&server), 1);
+        for _ in 0..2 {
+            pass(&mut r, 3_600_000);
+            server.serve(&mut [&mut r]);
+        }
+        assert_eq!(attests(&server), 2);
+        give(&mut r, wish(State::Online, ""), false);
+        pass(&mut r, 3_600_000);
+        server.serve(&mut [&mut r]);
+        assert_eq!(attests(&server), 3);
+
+        // Someone who isn't in charge never does.
+        let (mut r, mut server) = (Read::joined(), Server::default());
+        connect(&mut r, true);
+        server.serve(&mut [&mut r]);
+        pass(&mut r, UNDECIDED_MS);
+        server.serve(&mut [&mut r]);
+        assert_eq!(attests(&server), 0);
+        assert!(r.e.attestations_loaded());
+        // Nobody said, and the server didn't either: as before.
+        let (mut r, mut server) = (Read::joined(), Server::default());
+        connect(&mut r, false);
+        server.serve(&mut [&mut r]);
+        assert_eq!(attests(&server), 0);
+        pass(&mut r, UNDECIDED_MS);
+        server.serve(&mut [&mut r]);
+        assert_eq!(attests(&server), 1);
+    }
+
+    #[test]
+    fn going_away_by_itself_lapses_and_is_renewed_while_true() {
+        let (mut r, mut server) = (Read::owned(), Server::default());
+        let me = r.e.identity();
+        connect(&mut r, false);
+        give(&mut r, away_by_itself(), false);
+        pass(&mut r, TURN_MS);
+        server.serve(&mut [&mut r]);
+        let there = server.status(&r, &me).unwrap();
+        assert_eq!(there.state_until, r.e.now + AWAY_SECONDS);
+        pass(&mut r, 2 * 3_600_000);
+        server.serve(&mut [&mut r]);
+        assert_eq!(server.asked, 1);
+        let renews = r.e.statuses_wakeup().unwrap();
+        assert_eq!(renews, (there.state_until - AWAY_LEFT_SECONDS) * 1_000);
+        let wait = renews - r.e.now_ms;
+        pass(&mut r, wait);
+        server.serve(&mut [&mut r]);
+        assert_eq!(server.asked, 2);
+        // Its app closed: it ends though nobody says so.
+        r.e.statuses.wish = None;
+        let end = r.e.statuses_wakeup().unwrap();
+        assert_eq!(r.e.status_of(&me).unwrap().state, State::Away);
+        r.e.take();
+        let wait = end - r.e.now_ms;
+        pass(&mut r, wait);
+        assert_eq!(r.e.status_of(&me).unwrap().state, State::Online);
+        assert!(r.e.take().1.contains(&Event::StatusesChanged));
+    }
+
+    #[test]
+    fn nothing_is_said_where_the_others_do_not_know_who_it_is() {
+        let (mut r, mut server) = (Read::owned(), Server::default());
+        // Its place in the log is held by a member key.
+        let me = r.e.identity();
+        let document = r.e.keys.document.clone();
+        let next = next_document(&r.owner_key(), &document, |content| {
+            content.address = member::address(&me);
+        });
+        let change = Change::UpdateIdentity(pb::UpdateIdentity {
+            document: Some(next.unwrap()),
+        });
+        let by = r.owner_key();
+        r.write(&by, change, None);
+        connect(&mut r, false);
+        give(&mut r, wish(State::Away, "lunch"), true);
+        server.serve(&mut [&mut r]);
+        assert_eq!(server.asked, 0);
+        r.e.seen_from(&SigningKey::generate().public());
+        server.serve(&mut [&mut r]);
+        assert_eq!(server.asked, 0);
+        r.e.seen_from(&me);
+        server.serve(&mut [&mut r]);
+        assert_eq!(server.asked, 1);
+        assert!(twin(&r).e.statuses.introduced);
+        // Someone they blocked came: it goes, and stays gone.
+        give(&mut r, Wish::default(), false);
+        pass(&mut r, TURN_MS);
+        server.serve(&mut [&mut r]);
+        assert!(server.rows.is_empty());
+        assert_eq!(r.e.status_of(&me), None);
+        pass(&mut r, 60_000);
+        server.serve(&mut [&mut r]);
+        assert_eq!(server.asked, 2);
+    }
+
+    #[test]
+    fn a_refused_post_waits_and_an_older_server_is_left_alone() {
+        let (mut r, mut server) = (Read::owned(), Server::default());
+        connect(&mut r, false);
+        server.serve(&mut [&mut r]);
+        give(&mut r, wish(State::Away, "one"), true);
+        let refuse = |r: &mut Read, code: ErrorCode| {
+            let mut asked = r.requests().into_iter();
+            let status = |q: &Request| matches!(q, Request::SetStatus(_) | Request::GetStatuses(_));
+            let (id, _) = asked.find(|(_, q)| status(q)).unwrap();
+            let error = pb::Error {
+                code: code.into(),
+                ..Default::default()
+            };
+            let now = r.e.now_ms;
+            r.e.receive(&response(id, Reply::Error(error)), now)
+                .unwrap();
+        };
+        refuse(&mut r, ErrorCode::RateLimited);
+        assert!(r.requests().is_empty());
+        assert_eq!(r.e.statuses_wakeup(), Some(r.e.now_ms + LIMITED_MS));
+        pass(&mut r, LIMITED_MS);
+        server.serve(&mut [&mut r]);
+        assert_eq!(server.asked, 1);
+
+        let mut r = Read::owned();
+        connect(&mut r, false);
+        r.e.statuses_due();
+        r.e.pump();
+        refuse(&mut r, ErrorCode::Malformed);
+        assert!(!r.e.statuses_served());
+        give(&mut r, wish(State::Away, "one"), true);
+        assert!(r.requests().is_empty());
+    }
+
+    #[test]
+    fn the_home_is_told_whether_this_device_is_used() {
+        let mut r = Read::owned();
+        connect(&mut r, false);
+        let now = r.e.now_ms;
+        r.requests();
+        let told = |r: &mut Read| -> Vec<bool> {
+            let all = r.requests().into_iter();
+            all.filter_map(|(_, q)| match q {
+                Request::SetIdle(s) => Some(s.idle),
+                _ => None,
+            })
+            .collect()
+        };
+        r.e.set_idle(false, now);
+        assert!(told(&mut r).is_empty());
+        r.e.set_idle(true, now);
+        r.e.set_idle(true, now);
+        assert_eq!(told(&mut r), [true]);
+        r.e.disconnected();
+        connect(&mut r, false);
+        r.e.tick(now);
+        assert_eq!(told(&mut r), [true]);
+        let active = pb::AccountActivity { active: true };
+        let heard = event(E::AccountActivity(active));
+        r.e.take();
+        r.e.receive(&heard, now).unwrap();
+        assert_eq!(r.e.take().1, [Event::AccountActivity { active: true }]);
+    }
+}

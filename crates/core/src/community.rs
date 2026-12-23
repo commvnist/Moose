@@ -24,7 +24,8 @@
 //! invite, setting the same timeout, roles or nickname, and offering an
 //! identity document that is not newer.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, CommunityEntry, Signed, community_entry::Change as PbChange};
@@ -53,6 +54,9 @@ const MAX_CHANNELS_AND_CATEGORIES: usize = 500;
 const MAX_MEMBERS: usize = 10_000;
 /// The longest slow mode: one text per member every 6 hours.
 pub const MAX_SLOWMODE_SECONDS: u32 = 6 * 3600;
+/// How long a message that disappears may stay, in seconds: a day to a year.
+/// Of any other length it is taken to stay for good.
+pub const MESSAGE_TIMER: std::ops::RangeInclusive<u32> = 86_400..=31_536_000;
 /// How long a member waits after joining under [`Verification::Wait`].
 pub const VERIFICATION_WAIT_SECONDS: u64 = 600;
 /// How far (seconds) an entry's own date may lie from the server's.
@@ -91,6 +95,8 @@ pub enum EntryError {
     OpensChannel,
     #[error("this would let people into a channel you can't see")]
     OpensHiddenChannel,
+    #[error("this identity document's version is higher than its changes lead")]
+    VersionLeaps,
     #[error("the author's highest role is not above the target")]
     Hierarchy,
     #[error("no such {0}")]
@@ -103,6 +109,16 @@ pub enum EntryError {
     Identity(IdentityError),
     #[error("{0}")]
     Automod(#[from] crate::automod::RuleError),
+}
+
+impl EntryError {
+    /// Whether this refuses, by a rule for new entries alone, an entry that
+    /// releases from before the rule take. An app of one gives such an entry
+    /// back where a server lacks it, and takes a plain refusal for a server
+    /// hiding changes: it is told to try again later instead.
+    pub fn is_later_rule(&self) -> bool {
+        matches!(self, Self::OpensHiddenChannel | Self::VersionLeaps)
+    }
 }
 
 impl From<IdentityError> for EntryError {
@@ -287,10 +303,15 @@ pub struct Applied {
     pub effect: Effect,
 }
 
+/// The most steps an invite's preview carries ([`Community::steps_to_name`]).
+pub const MAX_STEPS_SHOWN: usize = 1000;
+
 /// A names key named after the log's first ([`pb::NamesKeyStep`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NamesStep {
     pub id: KeyId,
+    /// Who named it.
+    pub by: PublicKey,
     /// Older keys by their ids, each sealed under this one.
     pub older: Vec<(KeyId, Vec<u8>)>,
     /// The entry's own time.
@@ -328,6 +349,12 @@ pub struct Community {
     pub icon: Vec<u8>,
     pub join_policy: JoinPolicy,
     pub retention_days: u32,
+    /// How long apps say that what they send from now on stays, in seconds;
+    /// 0: for good.
+    pub message_timer: u32,
+    /// When the last message sent under a timer set before the current one
+    /// is due, Unix seconds.
+    pub timed_until: u64,
     pub verification: Verification,
     /// The automod rules every member's app applies ([`crate::automod`]).
     pub automod: Vec<pb::AutomodRule>,
@@ -654,6 +681,8 @@ impl Community {
             icon: Vec::new(),
             join_policy: JoinPolicy::InviteOnly,
             retention_days: 0,
+            message_timer: 0,
+            timed_until: 0,
             verification: Verification::None,
             automod: Vec::new(),
             owner: author,
@@ -729,16 +758,23 @@ impl Community {
             sequence: entry.sequence,
             time: entry.created_at,
         };
-        let revoked_before = self.revoked_by(&change);
+        let before = self.devices_before(&change);
         let narrows = narrows_rights(&change);
         let was_member = self.is_member(&author);
         let effect = self.change(&context, change)?;
-        let device_removed =
-            revoked_before.is_some_and(|(who, before)| self.revoked_count(&who) > before);
-        if narrows || device_removed {
+        if let Some((who, revoked, listed)) = before {
+            // Counted as every release does, since servers and apps compare
+            // this number.
+            let more_revoked = self.revoked_count(&who) > revoked;
+            if more_revoked {
+                self.rights = entry.sequence;
+            }
+            // A document keeps so many revoked keys and no more.
+            self.names_key_due |= more_revoked || !listed.is_subset(&self.listed_devices(&who));
+        }
+        if narrows {
             self.rights = entry.sequence;
         }
-        self.names_key_due |= device_removed;
         if let Some(step) = &entry.names_key
             && was_member
         {
@@ -755,6 +791,53 @@ impl Community {
             created_at: entry.created_at,
             effect,
         })
+    }
+
+    /// The steps from the newest names key back to the one that seals the
+    /// name, each linking the next, so that whoever is shown an invite with
+    /// one of those keys reads the name ([`names::open_name`]); none where
+    /// the newest seals it, or no way leads there.
+    pub fn steps_to_name(&self) -> Vec<pb::NamesKeyStep> {
+        let Some(sealing) = self.sealed_name.first_chunk::<8>() else {
+            return Vec::new();
+        };
+        let Some(newest) = self.names_key_newest.map(|id| names::check_of(&id)) else {
+            return Vec::new();
+        };
+        // The way each key was come to, nearest first.
+        let mut from = BTreeMap::from([(newest, None)]);
+        let mut next = VecDeque::from([newest]);
+        while let Some(at) = next.pop_front()
+            && at != *sealing
+        {
+            for (id, _) in self.names_steps.get(&at).iter().flat_map(|s| &s.older) {
+                let older = names::check_of(id);
+                if let Entry::Vacant(e) = from.entry(older) {
+                    e.insert(Some(at));
+                    next.push_back(older);
+                }
+            }
+        }
+        let mut steps = Vec::new();
+        let mut to = *sealing;
+        while let Some(Some(at)) = from.get(&to) {
+            let step = &self.names_steps[at];
+            let link = step.older.iter().find(|(id, _)| names::check_of(id) == to);
+            let link = link.map(|(id, sealed)| pb::OlderKey {
+                key_id: id.to_vec(),
+                sealed: sealed.clone(),
+            });
+            steps.push(pb::NamesKeyStep {
+                key_id: step.id.to_vec(),
+                older: link.into_iter().collect(),
+            });
+            to = *at;
+        }
+        steps.reverse();
+        if steps.len() > MAX_STEPS_SHOWN {
+            return Vec::new();
+        }
+        steps
     }
 
     /// The id of the names key whose check is `check`, if this log names it.
@@ -781,17 +864,18 @@ impl Community {
             && self.names_key(&names::check_of(&id)).is_none()
             && older.len() <= names::MAX_OLDER;
         if counts {
-            self.keep_step(id, older, at);
+            self.keep_step(id, *author, older, at);
             self.names_key_newest = Some(id);
             self.names_key_due = false;
         }
         counts
     }
 
-    fn keep_step(&mut self, id: KeyId, older: Vec<(KeyId, Vec<u8>)>, at: u64) {
+    fn keep_step(&mut self, id: KeyId, by: PublicKey, older: Vec<(KeyId, Vec<u8>)>, at: u64) {
         let order = self.names_steps.len();
         let step = NamesStep {
             id,
+            by,
             older,
             at,
             order,
@@ -800,16 +884,27 @@ impl Community {
         self.names_ids.push(id);
     }
 
-    /// For an `UpdateIdentity`, its subject and how many devices the log
-    /// holds revoked for it before the change.
-    fn revoked_by(&self, change: &PbChange) -> Option<(PublicKey, usize)> {
+    /// For an `UpdateIdentity`, its subject, how many devices the log holds
+    /// revoked for it before the change, and those it lists.
+    fn devices_before(&self, change: &PbChange) -> Option<(PublicKey, usize, BTreeSet<PublicKey>)> {
         let PbChange::UpdateIdentity(c) = change else {
             return None;
         };
         let subject = identity::verify_document(c.document.as_ref()?)
             .ok()?
             .identity_key;
-        Some((subject, self.revoked_count(&subject)))
+        let listed = self.listed_devices(&subject);
+        Some((subject, self.revoked_count(&subject), listed))
+    }
+
+    /// The devices `member`'s document lists, without those it revokes.
+    fn listed_devices(&self, member: &PublicKey) -> BTreeSet<PublicKey> {
+        let Some(m) = self.members.get(member) else {
+            return BTreeSet::new();
+        };
+        let document = m.identity.document();
+        let listed = document.devices.iter().map(|d| d.device_key);
+        listed.filter(|d| !document.revoked.contains(d)).collect()
     }
 
     fn revoked_count(&self, member: &PublicKey) -> usize {
@@ -822,6 +917,25 @@ impl Community {
 
     pub fn is_member(&self, identity: &PublicKey) -> bool {
         self.members.contains_key(identity)
+    }
+
+    /// Whether messages sent under a timer may be here still at `now` (Unix
+    /// seconds), so that nothing is sent by an app that knows no timers. Of
+    /// the log alone, whatever single messages say.
+    pub fn has_timed_messages(&self, now: u64) -> bool {
+        self.message_timer != 0 || now < self.timed_until
+    }
+
+    /// Whether `who` may set how long messages stay.
+    pub fn may_set_timer(&self, who: &PublicKey) -> bool {
+        self.sets_timer(who, 0) && self.require(who, Permissions::MANAGE_SERVER).is_ok()
+    }
+
+    /// Whether the message timer an entry of `author` sets counts: off, or
+    /// in its limits, and in a group its owner's.
+    fn sets_timer(&self, author: &PublicKey, seconds: u32) -> bool {
+        (seconds == 0 || MESSAGE_TIMER.contains(&seconds))
+            && (self.kind != pb::SpaceKind::Group || self.acts_as_owner(author))
     }
 
     /// Whether this key holds the owner's powers. A disputed owner keeps
@@ -1058,7 +1172,8 @@ impl Community {
     /// them. A names key that breaks its rules is refused here alone for the
     /// same reason. Everything else about the entry is [`Community::apply`]'s.
     pub fn check_new(&self, signed: &Signed) -> Result<(), EntryError> {
-        // Every field, those too that replay would pass over.
+        // Every field, those too that replay would pass over. A founding
+        // entry, which is not checked here, may hold one.
         CommunityEntry::decode(signed.body.as_slice()).map_err(|_| EntryError::Malformed)?;
         self.check_settings(signed)?;
         self.check_step(signed)
@@ -1072,7 +1187,7 @@ impl Community {
         };
         let counts = self.is_member(&author)
             && self
-                .with_change(&author, change)?
+                .with_change(&author, change, entry.created_at)?
                 .take_step(&author, step, entry.created_at);
         if counts {
             Ok(())
@@ -1096,13 +1211,25 @@ impl Community {
                         name: c.name.clone(),
                         sealed_name: c.sealed_name.clone(),
                         names_key_id: c.names_key_id.clone(),
+                        message_timer_seconds: c.message_timer_seconds,
                         ..Default::default()
                     };
                     if *c != naming {
                         return Err(EntryError::Invalid(
-                            "only a community has settings besides its name",
+                            "only a community has settings besides its name and message timer",
                         ));
                     }
+                }
+                if let Some(seconds) = c.message_timer_seconds
+                    && !self.sets_timer(&author, seconds)
+                {
+                    return Err(EntryError::Invalid(
+                        if seconds == 0 || MESSAGE_TIMER.contains(&seconds) {
+                            "only the group's owner sets how long messages stay"
+                        } else {
+                            "messages disappear after a day at the least, a year at the most"
+                        },
+                    ));
                 }
                 if c.verification_level.is_some_and(|l| level_of(l).is_none()) {
                     return Err(EntryError::Invalid("unknown verification level"));
@@ -1157,6 +1284,7 @@ impl Community {
             _ => {}
         }
         self.check_timeout(&author, entry.created_at, entry.change.as_ref())?;
+        Self::check_versions(entry.change.as_ref(), entry.created_at)?;
         self.check_standing(&author, &author, entry.change.as_ref())
     }
 
@@ -1237,6 +1365,7 @@ impl Community {
     pub fn check_vouched(&self, signed: &Signed, voucher: &PublicKey) -> Result<(), EntryError> {
         let (entry, author) = open_entry(signed)?;
         let change = entry.change.as_ref();
+        Self::check_versions(change, entry.created_at)?;
         self.check_timeout(&author, entry.created_at, change)
             .or_else(|e| {
                 // Whoever may lift the time-out may let through what it holds
@@ -1260,7 +1389,7 @@ impl Community {
             // Seeing the channel isn't enough to let others in: whoever
             // vouches for that could have done it.
             if e == EntryError::OpensHiddenChannel
-                && change.is_none_or(|c| self.with_change(voucher, c).is_err())
+                && change.is_none_or(|c| self.with_change(voucher, c, self.head_time).is_err())
             {
                 return Err(e);
             }
@@ -1401,16 +1530,55 @@ impl Community {
         }
     }
 
-    /// This state after `change` by `author`, made next.
-    fn with_change(&self, author: &PublicKey, change: &PbChange) -> Result<Self, EntryError> {
+    /// Refuses an identity document of a version after which there may be no
+    /// next one ([`identity::version_leaps`]), in an entry made at `at`.
+    fn check_versions(change: Option<&PbChange>, at: u64) -> Result<(), EntryError> {
+        let document = match change {
+            Some(PbChange::Join(c)) => &c.identity_document,
+            Some(PbChange::UpdateIdentity(c)) => &c.document,
+            Some(PbChange::RotateIdentity(c)) => &c.new_document,
+            _ => return Ok(()),
+        };
+        // One that doesn't verify is the replay's to refuse.
+        match document.as_ref().map(identity::verify_document) {
+            Some(Ok(d)) if identity::version_leaps(d.version, at) => Err(EntryError::VersionLeaps),
+            _ => Ok(()),
+        }
+    }
+
+    /// This state after `change` by `author`, made next at `time`.
+    fn with_change(
+        &self,
+        author: &PublicKey,
+        change: &PbChange,
+        time: u64,
+    ) -> Result<Self, EntryError> {
         let mut after = self.clone();
         let context = Context {
             author: *author,
             sequence: self.head_sequence + 1,
-            time: self.head_time,
+            time,
         };
         after.change(&context, change.clone())?;
         Ok(after)
+    }
+
+    /// The channels `signed`, the next entry, opens to someone against the
+    /// rules for new entries. A server that keeps them never gives an app
+    /// such an entry; one that doesn't, or an older one, may.
+    pub fn opened_against_rules(&self, signed: &Signed) -> Vec<Id> {
+        let Ok((entry, author)) = open_entry(signed) else {
+            return Vec::new();
+        };
+        let change = entry.change.as_ref();
+        match (self.check_standing(&author, &author, change), change) {
+            (Err(EntryError::OpensChannel), Some(PbChange::EditChannel(c))) => vec![c.channel],
+            (Err(EntryError::OpensHiddenChannel), Some(change)) => {
+                let places = self.opens_hidden(&author, &author, change, true);
+                places.into_iter().flatten().collect()
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// Whether whoever made `invite` is banned from this community: it
@@ -1630,6 +1798,15 @@ impl Community {
                     self.retention_days = days;
                 }
                 // Fields that break their limits are skipped (check_new).
+                if let Some(seconds) = c.message_timer_seconds
+                    && self.sets_timer(&author, seconds)
+                {
+                    if self.message_timer != 0 {
+                        let last = cx.time.saturating_add(self.message_timer.into());
+                        self.timed_until = self.timed_until.max(last);
+                    }
+                    self.message_timer = seconds;
+                }
                 if let Some(level) = c.verification_level.and_then(level_of)
                     && !self.is_conversation()
                 {
@@ -2665,7 +2842,7 @@ impl Community {
         // Names keys named there seal the ban reasons taken from there.
         for (check, step) in &after.names_steps {
             if !before.names_steps.contains_key(check) && self.names_key(check).is_none() {
-                self.keep_step(step.id, step.older.clone(), step.at);
+                self.keep_step(step.id, step.by, step.older.clone(), step.at);
             }
         }
         // An order used there serves for no offer here.

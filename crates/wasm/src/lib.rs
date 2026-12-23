@@ -14,8 +14,8 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_client::{
-    Engine, Event, Intent, Keep, Keys, MoveStage, Notice, Place, Restored, Signing, Trust, Unsent,
-    UnsentEdit, rich,
+    Engine, Event, Intent, Keep, Keys, Lasting, MoveStage, Notice, Place, Restored, Sending,
+    Signing, Trust, Unsent, UnsentEdit, rich,
 };
 use moose_core::account::{Suite, VaultKey};
 use moose_core::address::{Address, Host, suggest_name as suggest};
@@ -23,8 +23,8 @@ use moose_core::attachment;
 use moose_core::community::Id;
 use moose_core::encryption::HeldKey;
 use moose_core::identity::{
-    DocumentContent, RecoveryKey, add_device, issue_device_certificate, next_document,
-    revoke_device, sign_document, verify_document,
+    DocumentContent, RecoveryKey, add_device, issue_device_certificate, issue_started_certificate,
+    next_document, revoke_device, sign_document, verify_document,
 };
 use moose_core::keys::{self, CodeCheck, PublicKey, SigningKey};
 use moose_core::permissions::Permissions;
@@ -41,6 +41,7 @@ mod audit;
 mod inbox;
 mod manage;
 mod servers;
+mod status;
 
 fn b64(bytes: &[u8]) -> String {
     B64.encode(bytes)
@@ -292,15 +293,14 @@ pub fn attachment_chunk() -> Vec<f64> {
 }
 
 /// A community's name sealed under `key` (both base64url), as an invite
-/// preview carries it: the name, or undefined when it doesn't open.
+/// preview carries it, opened over the preview's `steps` (each base64url)
+/// where an older key seals it: the name, or undefined when it doesn't open.
 #[wasm_bindgen]
-pub fn open_community_name(key: &str, sealed: &str) -> Option<String> {
-    let key = key32(key).ok()?;
-    moose_core::names::open_text(
-        &key,
-        moose_core::names::Field::CommunityName,
-        &unb64(sealed).ok()?,
-    )
+pub fn open_community_name(key: &str, sealed: &str, steps: Option<Vec<String>>) -> Option<String> {
+    let decoded = |step: &String| pb::NamesKeyStep::decode(unb64(step).ok()?.as_slice()).ok();
+    let steps = steps.unwrap_or_default();
+    let steps: Option<Vec<_>> = steps.iter().map(decoded).collect();
+    moose_core::names::open_name(&key32(key).ok()?, &unb64(sealed).ok()?, &steps?)
 }
 
 /// The sealed size of a file of `size` bytes: what an upload declares.
@@ -422,10 +422,61 @@ pub fn public_key_of(seed: &str) -> Result<String, JsError> {
     Ok(b64(signing_key(seed)?.public().as_bytes()))
 }
 
+/// What a certificate says of the saved lists its device started from.
+fn lists_start(
+    device: &PublicKey,
+    vault_key: Option<String>,
+    counter: Option<f64>,
+) -> Result<Option<Vec<u8>>, JsError> {
+    let (Some(key), Some(counter)) = (vault_key, counter) else {
+        return Ok(None);
+    };
+    let key = VaultKey::from_bytes(key32(&key)?);
+    Ok(Some(key.seal_start(device, counter as u64)))
+}
+
+/// A certificate for `device`, and what `document` makes with it: one that
+/// says no `start` where the document has no room for it.
+fn listing(
+    identity: &SigningKey,
+    device: &PublicKey,
+    label: &str,
+    now_ms: f64,
+    start: Option<Vec<u8>>,
+    document: impl Fn(&Signed) -> Result<Signed, moose_core::identity::IdentityError>,
+) -> Result<(Signed, Signed), JsError> {
+    let now = (now_ms / 1000.0) as u64;
+    if let Some(start) = start {
+        let certificate = issue_started_certificate(identity, *device, label, now, start);
+        if let Ok(next) = document(&certificate) {
+            return Ok((certificate, next));
+        }
+    }
+    let certificate = issue_device_certificate(identity, *device, label, now);
+    let next = document(&certificate).map_err(err)?;
+    Ok((certificate, next))
+}
+
+/// From which of the account's saved lists its devices started, as JSON:
+/// `{<device key, base64url>: counter}`, without those that don't say or
+/// said it under another vault key.
+#[wasm_bindgen]
+pub fn device_starts(document: &str, vault_key: &str) -> Result<String, JsError> {
+    let key = VaultKey::from_bytes(key32(vault_key)?);
+    let starts = moose_core::identity::device_starts(&signed(document)?).map_err(err)?;
+    let counters = starts.iter().filter_map(|(device, sealed)| {
+        let counter = key.open_start(device, sealed)?;
+        Some((b64(device.as_bytes()), json!(counter)))
+    });
+    Ok(Value::Object(counters.collect()).to_string())
+}
+
 /// This browser's device `device_seed` added to the identity whose seed
 /// is `identity_seed`: its certificate labelled `label`, and `document`'s
-/// next version listing it. Returns JSON: `certificate` and `document`
-/// (encoded, signed).
+/// next version listing it. With `vault_key` and `lists_counter`, the
+/// counter of the saved lists this device was given, the certificate says
+/// that counter to the account's other devices ([`device_starts`]). Returns
+/// JSON: `certificate` and `document` (encoded, signed).
 #[wasm_bindgen]
 pub fn add_this_device(
     identity_seed: &str,
@@ -433,15 +484,21 @@ pub fn add_this_device(
     document: &str,
     label: &str,
     now_ms: f64,
+    vault_key: Option<String>,
+    lists_counter: Option<f64>,
 ) -> Result<String, JsError> {
     let identity = signing_key(identity_seed)?;
     let device = signing_key(device_seed)?;
-    let certificate =
-        issue_device_certificate(&identity, device.public(), label, (now_ms / 1000.0) as u64);
-    let next = next_document(&identity, &signed(document)?, |c| {
-        add_device(c, &certificate)
-    })
-    .map_err(err)?;
+    let current = signed(document)?;
+    let start = lists_start(&device.public(), vault_key, lists_counter)?;
+    let (certificate, next) = listing(
+        &identity,
+        &device.public(),
+        label,
+        now_ms,
+        start,
+        |certificate| next_document(&identity, &current, |c| add_device(c, certificate)),
+    )?;
     Ok(json!({
         "certificate": b64(&certificate.encode_to_vec()),
         "document": b64(&next.encode_to_vec()),
@@ -451,9 +508,11 @@ pub fn add_this_device(
 
 /// The document that moves the identity's home: `document`'s next version
 /// naming `address` and listing this browser's device `device_seed`,
-/// certified with `label`. Returns JSON: `certificate` and `document`,
-/// encoded and signed.
+/// certified with `label`; `vault_key` and `lists_counter` as for
+/// [`add_this_device`]. Returns JSON: `certificate` and `document`, encoded
+/// and signed.
 #[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
 pub fn moved_document(
     identity_seed: &str,
     device_seed: &str,
@@ -461,17 +520,27 @@ pub fn moved_document(
     address: &str,
     label: &str,
     now_ms: f64,
+    vault_key: Option<String>,
+    lists_counter: Option<f64>,
 ) -> Result<String, JsError> {
     let identity = signing_key(identity_seed)?;
     let device = signing_key(device_seed)?;
     let address = Address::parse(address).map_err(err)?;
-    let certificate =
-        issue_device_certificate(&identity, device.public(), label, (now_ms / 1000.0) as u64);
-    let next = next_document(&identity, &signed(document)?, |c| {
-        c.address = address;
-        add_device(c, &certificate)
-    })
-    .map_err(err)?;
+    let current = signed(document)?;
+    let start = lists_start(&device.public(), vault_key, lists_counter)?;
+    let (certificate, next) = listing(
+        &identity,
+        &device.public(),
+        label,
+        now_ms,
+        start,
+        |certificate| {
+            next_document(&identity, &current, |c| {
+                c.address = address.clone();
+                add_device(c, certificate)
+            })
+        },
+    )?;
     Ok(json!({
         "certificate": b64(&certificate.encode_to_vec()),
         "document": b64(&next.encode_to_vec()),
@@ -857,6 +926,13 @@ pub fn document_info(document: &str) -> Result<String, JsError> {
         "recovery": b64(d.recovery.sign_key.as_bytes()),
     })
     .to_string())
+}
+
+/// Whether a document heard of at `version` is higher than changes lead at
+/// `now_ms` (Unix milliseconds): it is ignored then.
+#[wasm_bindgen]
+pub fn version_leaps(version: f64, now_ms: f64) -> bool {
+    moose_core::identity::version_leaps(version as u64, now_ms as u64 / 1_000)
 }
 
 /// The public signing key (unpadded base64url) of the recovery key
@@ -1771,6 +1847,9 @@ impl Session {
     /// shows nothing, which wakes no device. A message the engine refuses
     /// gets a failed event. `sendId` (16 random bytes, base64url) makes
     /// later tries of it one message: those have the same one, and `again`.
+    /// `disappearsAfter` is what the message a reaction or edit names has,
+    /// with its `serverTime` as `targetTime`, or what the first try of a text
+    /// sent again had; a text without one stays as the timer says now.
     /// Answers the `ref` its message event has once it
     /// is sent, and its failed event in `unsent` if it isn't.
     pub fn send_content(
@@ -1836,20 +1915,30 @@ impl Session {
         };
         let (channel, now_ms) = (channel as Id, now_ms as u64);
         let content = pb::Content { kind: Some(kind) };
-        let reference = match m["sendId"].as_str() {
-            None if m["quiet"] == json!(true) => self.engine.send_quietly(channel, content, now_ms),
-            None => self.engine.send_content(channel, content, thread, now_ms),
-            Some(id) => {
-                let id = unb64(id)?
-                    .try_into()
-                    .map_err(|_| JsError::new("a send id is 16 bytes"))?;
-                if m["again"].as_bool().unwrap_or_default() {
-                    self.engine.send_again(channel, content, thread, id, now_ms)
-                } else {
-                    self.engine.send_as(channel, content, thread, id, now_ms)
-                }
+        let send_id = match m["sendId"].as_str() {
+            None if m["quiet"] == json!(true) => {
+                let reference = self.engine.send_quietly(channel, content, now_ms);
+                return Ok(b64(&reference));
             }
+            None => None,
+            Some(id) => Some(
+                unb64(id)?
+                    .try_into()
+                    .map_err(|_| JsError::new("a send id is 16 bytes"))?,
+            ),
         };
+        let lasting = m["disappearsAfter"].as_u64().map(|after| Lasting {
+            after: u32::try_from(after).unwrap_or(0),
+            since: m["targetTime"].as_u64().unwrap_or(0),
+        });
+        let sending = Sending {
+            thread,
+            send_id,
+            again: send_id.is_some() && m["again"].as_bool().unwrap_or_default(),
+            lasting,
+            ..Sending::new(content)
+        };
+        let reference = self.engine.send(channel, sending, now_ms);
         Ok(b64(&reference))
     }
 
@@ -1907,6 +1996,65 @@ impl Session {
         self.engine
             .delete_message(channel as Id, &named, thread, signing, now_ms as u64);
         Ok(())
+    }
+
+    /// The person chose to send in `channel` though the entry `entry`
+    /// opened it (its `opened`): what waits there goes out.
+    pub fn send_anyway(&mut self, channel: f64, entry: f64, now_ms: f64) {
+        let (channel, entry) = (channel as Id, entry as u64);
+        self.engine.send_anyway(channel, entry, now_ms as u64);
+    }
+
+    /// This app shows and sets statuses. Call it before connecting.
+    pub fn use_statuses(&mut self) {
+        self.engine.use_statuses();
+    }
+
+    /// What this member shows here, as JSON: `{status: {changedAt (Unix ms),
+    /// state ("online", "away" or "dnd"), stateUntil, emoji, text,
+    /// textUntil, ownText} or null for nothing, hidden, automatic}`, times
+    /// in Unix seconds, 0 for until changed. `chosen`: the person has just
+    /// chosen it on this device; else it was read, on this connection, from
+    /// what their devices share. Refuses one that doesn't fit.
+    pub fn set_status(&mut self, wish: &str, chosen: bool, now_ms: f64) -> Result<(), JsError> {
+        let wish = status::wish(wish).ok_or_else(|| JsError::new("That status is too long."))?;
+        self.engine.set_status(wish, chosen, now_ms as u64);
+        Ok(())
+    }
+
+    /// Whether this device is used, for the session in space 0 of the
+    /// account's home, which answers all of the account's with
+    /// `accountActivity`.
+    pub fn set_idle(&mut self, idle: bool, now_ms: f64) {
+        self.engine.set_idle(idle, now_ms as u64);
+    }
+
+    /// `{served, hidden}` as JSON: whether this server keeps statuses, and
+    /// whether it says this member is offline (null before it told).
+    pub fn status_kept(&self) -> String {
+        json!({
+            "served": self.engine.statuses_served(),
+            "hidden": self.engine.status_hidden(),
+        })
+        .to_string()
+    }
+
+    /// What members say of themselves now, as JSON: `{<member id>: {state,
+    /// stateUntil, emoji, text, textUntil, ownText}}`, of those who say
+    /// something. Read it again at `statusesChanged`.
+    pub fn statuses(&self) -> String {
+        let members = self.engine.community().into_iter();
+        let all = members.flat_map(|c| c.members.keys()).filter_map(|id| {
+            let status = self.engine.status_of(id)?;
+            Some((hex(id), status::shown(&status)))
+        });
+        Value::Object(all.collect()).to_string()
+    }
+
+    /// The secret path a private server's addresses start with, for members
+    /// who signed in there; else undefined. Never logged.
+    pub fn door(&self) -> Option<String> {
+        self.engine.door().map(str::to_owned)
     }
 
     /// Whether a deletion in `channel` may go without telling the server
@@ -2392,6 +2540,14 @@ impl Session {
                         "canShareScreen": p.contains(Permissions::SHARE_SCREEN),
                         "slowmode": ch.slowmode_seconds,
                         "slowWait": self.engine.slowmode_wait(*id),
+                        // Who opened it against the rules, and by which
+                        // entry: what is written there waits for the
+                        // person (`send_anyway`), or for someone who
+                        // manages it to set who sees it. Else null.
+                        "opened": self.engine.opening(*id).map(|o| json!({
+                            "by": hex(&o.by),
+                            "entry": o.sequence,
+                        })),
                         "voice": self.engine.voice().get(id).into_iter().flatten().map(|(identity, device)| json!({
                             "identity": hex(identity),
                             "device": b64(device.as_bytes()),
@@ -2487,6 +2643,9 @@ impl Session {
                 },
                 "automod": manage::automod(c),
                 "verifyWait": self.engine.verification_wait(),
+                // Seconds what is sent from now on stays; 0: for good.
+                "messageTimer": c.message_timer,
+                "mayChangeTimer": c.may_set_timer(&me),
                 "moderates": self.engine.moderates(),
                 "replicasOnHomes": c.replicas_on_homes,
                 "replicaServers": c.replica_servers.iter().map(|h| h.to_string()).collect::<Vec<_>>(),
@@ -2499,11 +2658,18 @@ impl Session {
                 "webhooks": manage::webhooks(c),
             })
         });
+        let clock = self.engine.server_clock();
         json!({
             "me": hex(&me),
             "member": self.engine.is_member(),
             "removed": self.engine.is_removed(),
             "reading": self.engine.is_reading(),
+            // This server deletes messages by their timer.
+            "hubClears": self.engine.hub_clears(),
+            // Its clock: seconds ahead of this device's (null: not heard),
+            // and the newest time a sender signed in a message opened here.
+            "serverAhead": clock.ahead,
+            "newestSent": clock.newest_sent,
             "community": community,
         })
         .to_string()
@@ -2637,6 +2803,7 @@ fn unsent_json(u: &Unsent) -> Value {
         "sendId": b64(&u.send_id),
         "channel": u.channel,
         "queuedAt": u.queued_at,
+        "disappearsAfter": u.disappears_after,
         "thread": u.thread.as_ref().map(thread_json),
         "title": t.title,
         "text": t.body,
@@ -2656,6 +2823,8 @@ fn edit_json(u: &UnsentEdit) -> Value {
         "target": e.target,
         "targetRef": b64(&e.target_ref),
         "text": e.body,
+        "disappearsAfter": u.lasting.after,
+        "targetTime": u.lasting.since,
         "emoji": e.emoji.iter().map(emoji_json).collect::<Vec<_>>(),
         "previews": e.previews.iter().map(preview_json).collect::<Vec<_>>(),
     })
@@ -2713,6 +2882,8 @@ fn event_json(event: &Event) -> Value {
             "sender": hex(&m.sender),
             "sentAt": m.sent_at,
             "serverTime": m.server_time,
+            // Seconds it stays, as its sender signed it; 0: for good.
+            "disappearsAfter": m.disappears_after,
             "text": m.text,
             "attachments": m.attachments.iter().map(attachment_json).collect::<Vec<_>>(),
             "profileKey": (!m.profile_key.is_empty()).then(|| b64(&m.profile_key)),
@@ -2871,6 +3042,10 @@ fn event_json(event: &Event) -> Value {
             json!({"type": "admissionRefused", "message": message})
         }
         Event::InboxChanged => json!({"type": "inboxChanged"}),
+        Event::StatusesChanged => json!({"type": "statusesChanged"}),
+        Event::AccountActivity { active } => {
+            json!({"type": "accountActivity", "active": active})
+        }
         Event::DeviceRevoked => json!({"type": "deviceRevoked"}),
         Event::MemberKeysChanged { old, new } => json!({
             "type": "memberKeysChanged",

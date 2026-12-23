@@ -20,6 +20,18 @@ message DeviceCertificate {
   bytes device_key = 2;   // Ed25519 public key, 32 bytes
   uint64 issued_at = 3;   // Unix seconds
   string label = 4;       // Shown to the user, e.g. "Firefox on Linux"
+  reserved 90;            // DeviceStart.saved_lists
+}
+
+// Read from the same bytes as a DeviceCertificate, apart from it: a field
+// that doesn't decode counts as absent and the certificate stands, as it
+// does for releases that know no such field.
+message DeviceStart {
+  // The counter of the account's saved lists the device started from, 8
+  // bytes, little-endian, sealed under the vault key for this device: always
+  // 48 bytes. The account's other devices tell by it that it was given
+  // older lists. Never in a member key's certificate.
+  optional bytes saved_lists = 90;
 }
 
 // The public half of a recovery key.

@@ -526,6 +526,9 @@ impl Engine {
                 continue;
             };
             let request = &late.request;
+            if self.openings.let_in(channel, &request.identity) {
+                continue;
+            }
             if let Ok(answer) = self.device.answer_keyring(group, request, &readers, newest) {
                 let asker = request.identity;
                 let ch = self.channels.entry(channel).or_default();

@@ -13,6 +13,7 @@ use app::*;
 use common::*;
 use moose_client::{Engine, Intent};
 use moose_core::community::Community;
+use moose_core::encryption::GroupMode;
 use moose_core::names::{self, NamesKeys, PLACEHOLDER};
 use moose_core::permissions::Permissions;
 
@@ -197,19 +198,17 @@ async fn another_device_of_whoever_named_a_key_reads_it_at_once_and_tells_the_ot
     run("the entry", [&mut bob_app], |[a]| a.head() == head).await;
     run_for(Duration::from_secs(1), [&mut bob_app]).await;
     assert!(!shows(&bob_app, "plans"));
-    let nickname = Change::SetNickname(pb::SetNickname {
-        member: bob.id().to_vec(),
-        nickname: "B".into(),
-        ..Default::default()
-    });
-    let at = bob_app.clock();
-    assert!(!bob_app.engine.change(nickname.clone(), at));
 
     let engine = Engine::restore(&before, DOMAIN).unwrap();
     let mut other = App::connect(&server, engine, 0).await;
     run("the owner's names", [&mut other], |[a]| shows(a, "plans")).await;
     let both = [&mut other, &mut bob_app];
     run("Bob's names", both, |[_, b]| shows(b, "plans")).await;
+    let nickname = Change::SetNickname(pb::SetNickname {
+        member: bob.id().to_vec(),
+        nickname: "B".into(),
+        ..Default::default()
+    });
     let at = bob_app.clock();
     assert!(bob_app.engine.change(nickname, at));
 }
@@ -277,4 +276,112 @@ async fn a_log_with_a_names_key_that_does_not_decode_still_loads_and_goes_on() {
     let now = owner_app.clock();
     assert!(owner_app.engine.change(channel("trips"), now));
     run("the next", [&mut owner_app], |[a]| shows(a, "trips")).await;
+}
+
+async fn rows(server: &TestServer) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM messages WHERE control")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+}
+
+/// What tells a key takes the place of messages in a page of history.
+#[tokio::test]
+async fn two_hundred_bans_hide_no_message_from_who_joins_after() {
+    let (server, _owner, mut app, general) = set_up(|_| ()).await;
+    let bob = Person::new();
+    let mut bob_app = App::joining(&server, &bob).await;
+    let both = [&mut app, &mut bob_app];
+    run("Bob joined", both, |a| a.iter().all(|a| members(a) == 2)).await;
+    say(&mut app, general, "hello", [&mut bob_app]).await;
+    let before = rows(&server).await;
+    for n in 0..200 {
+        let now = app.clock();
+        assert!(app.engine.change(ban(&Person::new(), "raid"), now));
+        run("the ban", [&mut app, &mut bob_app], |[a, _]| {
+            a.engine.community().unwrap().bans.len() == n + 1
+        })
+        .await;
+    }
+    let both = [&mut app, &mut bob_app];
+    run_for(Duration::from_secs(3), both).await;
+    assert!(rows(&server).await - before <= 2);
+
+    // As apps of before that, or many at once, leave them.
+    for _ in 0..200 {
+        sqlx::query(
+            "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time, control)
+             SELECT nextval('messages_id_seq'), space, channel, sender_device, epoch, envelope, server_time, true
+             FROM messages WHERE NOT control ORDER BY id LIMIT 1",
+        )
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    }
+    let carol = Person::new();
+    let mut carol_app = App::joining(&server, &carol).await;
+    let all = [&mut carol_app, &mut app, &mut bob_app];
+    run("the text", all, |[carol, ..]| carol.heard("hello")).await;
+}
+
+/// The owner makes a key where only Carol hears it; Dave shares no channel
+/// with the owner's others but one with Carol.
+#[tokio::test]
+async fn whoever_hears_a_key_tells_it_on_where_its_maker_does_not_read() {
+    let (server, owner, mut owner_app, _) = set_up(|c| c.group_mode = GroupMode::PerChannel).await;
+    let (bob, carol, dave) = (Person::new(), Person::new(), Person::new());
+    let mut bob_app = App::joining(&server, &bob).await;
+    let mut carol_app = App::joining(&server, &carol).await;
+    let mut dave_app = App::joining(&server, &dave).await;
+    let all = [&mut owner_app, &mut bob_app, &mut carol_app, &mut dave_app];
+    run("all joined", all, |a| a.iter().all(|a| members(a) == 4)).await;
+    let mut admin = Client::login(&server, &owner).await.0;
+    let general = owner_app.engine.text_channels()[0].0;
+    let others = [&mut bob_app, &mut carol_app, &mut dave_app];
+    say(&mut owner_app, general, "hello", others).await;
+    let entry = admin.entry(&owner.identity, channel("side")).await;
+    let side = admin.submit(entry).await.unwrap().sequence;
+    let view = Permissions::VIEW_CHANNEL.0;
+    let moderates = Change::CreateRole(pb::CreateRole {
+        name: "Mods".into(),
+        permissions: Permissions::BAN_MEMBERS.0,
+        ..Default::default()
+    });
+    let entry = admin.entry(&owner.identity, moderates).await;
+    let mods = admin.submit(entry).await.unwrap().sequence;
+    let given = Change::SetMemberRoles(pb::SetMemberRoles {
+        member: bob.id().to_vec(),
+        roles: vec![mods],
+    });
+    let entry = admin.entry(&owner.identity, given).await;
+    admin.submit(entry).await.unwrap();
+    // Bob, who bans, doesn't see #side, nor Dave #general.
+    let hidden = |channel, who: &Person| {
+        Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Channel(channel)),
+            subject: Some(pb::set_overwrite::Subject::Member(who.id().to_vec())),
+            allow: 0,
+            deny: view,
+        })
+    };
+    let mut head = 0;
+    for change in [hidden(side, &bob), hidden(general, &dave)] {
+        let entry = admin.entry(&owner.identity, change).await;
+        head = admin.submit(entry).await.unwrap().sequence;
+    }
+    let all = [&mut owner_app, &mut bob_app, &mut carol_app, &mut dave_app];
+    run("the log", all, |a| a.iter().all(|a| a.head() == head)).await;
+    let now = bob_app.clock();
+    let gone = Person::new();
+    assert!(bob_app.engine.change(ban(&gone, "spam"), now));
+    let reads = |app: &App| {
+        let c = app.engine.shown_community().unwrap();
+        c.bans.get(&gone.id()).is_some_and(|why| why == "spam")
+    };
+    let all = [&mut owner_app, &mut bob_app, &mut carol_app, &mut dave_app];
+    run("Carol's names", all, |a| reads(a[2])).await;
+    // Time passes for Carol: none tells it on at once.
+    carol_app.ahead_ms += 60_000;
+    let all = [&mut owner_app, &mut bob_app, &mut carol_app, &mut dave_app];
+    run("Dave's names", all, |a| reads(a[3])).await;
 }

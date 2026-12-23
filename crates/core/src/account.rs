@@ -211,6 +211,18 @@ impl VaultKey {
         open(&self.0, item.as_bytes(), sealed)
     }
 
+    /// The counter of the saved lists `device` started from, for its
+    /// certificate ([`crate::identity::issue_started_certificate`]).
+    pub fn seal_start(&self, device: &PublicKey, counter: u64) -> Vec<u8> {
+        seal(&self.0, &start_label(device), &counter.to_le_bytes())
+    }
+
+    /// The counter [`VaultKey::seal_start`] sealed for `device`.
+    pub fn open_start(&self, device: &PublicKey, sealed: &[u8]) -> Option<u64> {
+        let counter = open(&self.0, &start_label(device), sealed).ok()?;
+        Some(u64::from_le_bytes(counter.as_slice().try_into().ok()?))
+    }
+
     /// Wraps this key under a passkey's PRF output, for the credential
     /// `credential_id`.
     pub fn wrap_for_passkey(&self, prf_output: &[u8], credential_id: &[u8]) -> Vec<u8> {
@@ -261,6 +273,12 @@ impl VaultKey {
             .map_err(|_| VaultError::Malformed)?;
         Ok(Self::from_bytes(bytes))
     }
+}
+
+/// Bound into the counter a device's certificate carries, so it stands for
+/// no other device and no vault item.
+fn start_label(device: &PublicKey) -> Vec<u8> {
+    [b"moose.v1 device-start".as_slice(), device.as_bytes()].concat()
 }
 
 fn derive(input: &[u8], info: &[u8]) -> Zeroizing<[u8; 32]> {

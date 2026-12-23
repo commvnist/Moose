@@ -656,6 +656,8 @@ pub struct Device {
     /// The names key every sealed body carries, once set.
     names_key: Option<crate::names::NamesKey>,
     newest_names_key: Option<crate::names::NamesKey>,
+    /// Seconds the message of the next sealed body stays.
+    disappears_after: u32,
     /// A sealed member profile the next sealed body carries, once set.
     profile: Vec<u8>,
     /// The token key the server gave for sealed sending, carried in every
@@ -679,6 +681,7 @@ impl Device {
             verified: Verified::default(),
             names_key: None,
             newest_names_key: None,
+            disappears_after: 0,
             profile: Vec::new(),
             token_key: None,
         })
@@ -696,6 +699,12 @@ impl Device {
     /// everyone gone since may.
     pub fn carry_newest_names_key(&mut self, key: Option<crate::names::NamesKey>) {
         self.newest_names_key = key;
+    }
+
+    /// Has bodies sealed from now on say that their message stays for
+    /// `seconds`; 0: for good.
+    pub fn disappear_after(&mut self, seconds: u32) {
+        self.disappears_after = seconds;
     }
 
     /// Carries `profile`, a member profile sealed under the names key, in
@@ -1279,7 +1288,7 @@ impl Device {
                 .newest_names_key
                 .map(|k| k.to_vec())
                 .unwrap_or_default(),
-            disappears_after: 0,
+            disappears_after: self.disappears_after,
         };
         let mut sealed = pb::Sealed {
             body: Some(self.key.sign(Purpose::Message, body.encode_to_vec())),
@@ -2098,6 +2107,8 @@ pub struct Opened {
     pub profile: Vec<u8>,
     /// The token key the sender's server gave it, if 32 bytes.
     pub token_key: Option<[u8; 32]>,
+    /// How long the message stays, as its sender signed it, in seconds.
+    pub disappears_after: u32,
 }
 
 /// How a later message names message `nonce` of `identity`, so that a
@@ -2549,6 +2560,7 @@ impl Group {
             newest_names_key: checked.newest_names_key,
             profile: checked.profile,
             token_key: checked.token_key,
+            disappears_after: checked.disappears_after,
         };
         Ok((opened, used, committed))
     }
@@ -2651,6 +2663,8 @@ pub struct VerifiedSealed {
     pub profile: Vec<u8>,
     /// The token key the sender's server gave it, if 32 bytes.
     pub token_key: Option<[u8; 32]>,
+    /// How long the message stays, as its sender signed it, in seconds.
+    pub disappears_after: u32,
 }
 
 /// Checks a message's `Sealed` (its plaintext) on its own: the device
@@ -2691,6 +2705,7 @@ fn verify_sealed_by(sealed: &[u8], senders: &Verified) -> Result<VerifiedSealed,
         newest_names_key: body.newest_names_key.as_slice().try_into().ok(),
         profile: body.profile,
         token_key: body.token_key.as_slice().try_into().ok(),
+        disappears_after: body.disappears_after,
     })
 }
 
