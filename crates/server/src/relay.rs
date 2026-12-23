@@ -1227,7 +1227,7 @@ impl Link {
 }
 
 /// A hub's refusal, as its JSON error body gives it.
-fn refusal(body: &[u8]) -> Option<ApiError> {
+pub(crate) fn refusal(body: &[u8]) -> Option<ApiError> {
     let r: crate::account::ErrorBody = serde_json::from_slice(body).ok()?;
     let code = ErrorCode::from_str_name(&format!("ERROR_CODE_{}", r.code))?;
     Some(ApiError::new(code, r.message))

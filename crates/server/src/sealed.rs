@@ -268,6 +268,23 @@ pub(crate) struct Paid {
     pub(crate) class: Class,
 }
 
+/// The tokens of `payment`, if they are `count` distinct ones and whole.
+pub(crate) fn shown(payment: &pb::TokenPayment, count: usize) -> Option<Vec<Token>> {
+    let inputs: std::collections::BTreeSet<&[u8]> =
+        payment.tokens.iter().map(|t| t.input.as_slice()).collect();
+    if payment.tokens.len() != count || inputs.len() != count {
+        return None;
+    }
+    let token = |t: &pb::SendToken| {
+        let input = t.input.as_slice().try_into().ok()?;
+        (t.output.len() == 64).then(|| Token {
+            input,
+            output: t.output.clone(),
+        })
+    };
+    payment.tokens.iter().map(token).collect()
+}
+
 /// Checks that `payment` holds exactly `count` distinct tokens of `class`
 /// for `channel`, issued for the community's current rights in an open
 /// period: `STALE_TOKEN` when rights narrowed since or the period passed,
@@ -284,30 +301,12 @@ pub(crate) async fn check(
     let Some(payment) = payment else {
         return Err(ApiError::malformed().into());
     };
-    let inputs: std::collections::BTreeSet<&[u8]> =
-        payment.tokens.iter().map(|t| t.input.as_slice()).collect();
-    if payment.tokens.len() != count
-        || inputs.len() != count
-        || payment
-            .tokens
-            .iter()
-            .any(|t| t.input.len() != 32 || t.output.len() != 64)
-    {
-        return Err(ApiError::malformed().into());
-    }
+    let shown = shown(payment, count).ok_or_else(ApiError::malformed)?;
     if payment.rights != community.rights().await || !token::period_open(payment.period, now) {
         return Err(stale().into());
     }
     let info = token::info(0, class, channel, payment.rights, payment.period);
     let key = tokens.key.clone();
-    let shown: Vec<Token> = payment
-        .tokens
-        .iter()
-        .map(|t| Token {
-            input: t.input.as_slice().try_into().expect("length checked"),
-            output: t.output.clone(),
-        })
-        .collect();
     let valid = tokio::task::spawn_blocking(move || shown.iter().all(|t| key.check(&info, t)))
         .await
         .map_err(|e| ServerError::Corrupt(format!("checking tokens stopped: {e}")))?;

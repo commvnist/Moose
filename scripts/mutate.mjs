@@ -57,7 +57,7 @@ export function mutated(/** @type {(below: number) => number} */ next, /** @type
 }
 
 /// Hands `check` 2,000 texts, and says which seed they came from where one
-/// fails.
+/// fails, except in CI.
 export function fuzz(/** @type {(next: (below: number) => number) => void} */ check) {
   const seed = Number(process.env.MOOSE_FUZZ_SEED) || 1 + Math.floor(Math.random() * 0xffffffff);
   const next = numbers(seed);
@@ -65,9 +65,10 @@ export function fuzz(/** @type {(next: (below: number) => number) => void} */ ch
     try {
       check(next);
     } catch (error) {
-      // What it was given is for whoever runs it again.
-      const what = process.env.CI ? "" : `: ${error instanceof Error ? error.message : error}`;
-      throw new Error(`text ${n} of MOOSE_FUZZ_SEED=${seed} fails${what}`);
+      // Where others read the output, it doesn't say how to do it again.
+      if (process.env.CI) throw new Error("a changed text fails: run this test on your own machine");
+      const what = error instanceof Error ? error.message : error;
+      throw new Error(`text ${n} of MOOSE_FUZZ_SEED=${seed} fails: ${what}`);
     }
   }
 }

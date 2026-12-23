@@ -4,19 +4,22 @@
 use std::sync::OnceLock;
 
 use moose_core::account::VaultKey;
+use moose_core::community::Community;
 use moose_core::keys::Purpose;
 use moose_core::names::{self, Field, KeyId, NamesKey, NamesKeys};
-use moose_core::{attachment, device_lock, link, member};
+use moose_core::status::Status;
+use moose_core::{attachment, device_lock, link, member, status};
 use moose_proto::Message;
 use moose_proto::v1 as pb;
 
-use crate::log::{COMMUNITY, start};
-use crate::people::{self, people};
+use crate::log::{COMMUNITY, complete_step, start};
+use crate::people::{self, PEOPLE, Person, people};
+use crate::reach::reached;
 use crate::records::Records;
 use crate::sealing::{boxed, public, with_nonce};
 
 const KEY: [u8; 32] = [21; 32];
-const FIELDS: [Field; 10] = [
+const FIELDS: [Field; 11] = [
     Field::CommunityName,
     Field::CategoryName,
     Field::ChannelName,
@@ -27,6 +30,7 @@ const FIELDS: [Field; 10] = [
     Field::Reason,
     Field::Profile,
     Field::OlderKey,
+    Field::Status,
 ];
 
 /// What a record is the content of.
@@ -43,7 +47,12 @@ pub const SIZES: u8 = 7;
 pub const LOCK: u8 = 8;
 /// Sealed bytes as they are, for every opener.
 pub const SEALED: u8 = 9;
-pub const KINDS: u8 = 10;
+/// What a member says of themselves, by the member the tag names.
+pub const STATUS: u8 = 10;
+/// An invite's preview: the community's name, sealed under the names key its
+/// first byte means, and the steps back to that from the one the tag means.
+pub const STEPS: u8 = 11;
+pub const KINDS: u8 = 12;
 
 /// The first three bytes say which sealed byte changes, and how.
 pub fn sealed(data: &[u8]) {
@@ -52,8 +61,10 @@ pub fn sealed(data: &[u8]) {
     };
     let at = usize::from(u16::from_le_bytes([low, high]));
     // Opens what was sealed, and never once a byte of it changed.
-    let try_both = |mut sealed: Vec<u8>, open: &dyn Fn(&[u8]) -> bool| {
-        open(&sealed);
+    let try_both = |what: &str, mut sealed: Vec<u8>, open: &dyn Fn(&[u8]) -> bool| {
+        if open(&sealed) {
+            reached(what);
+        }
         if flip != 0 {
             let at = at % sealed.len();
             sealed[at] ^= flip;
@@ -74,7 +85,7 @@ pub fn sealed(data: &[u8]) {
                 let field = FIELDS[choice % FIELDS.len()];
                 let own = names::seal(&KEY, field, bytes);
                 assert_eq!(names::open(&KEY, field, &own).as_deref(), Some(bytes));
-                try_both(name(&KEY, field, bytes), &|s| {
+                try_both(&format!("{field:?}"), name(&KEY, field, bytes), &|s| {
                     let _ = names::open_text(&KEY, field, s);
                     let _ = names::show(keys, field, "", s);
                     let _ = names::open_nickname(keys, "", s);
@@ -82,23 +93,27 @@ pub fn sealed(data: &[u8]) {
                 });
             }
             PROFILE => profile(bytes),
-            ITEM => try_both(with_nonce(&KEY, b"item", bytes), &|s| {
+            ITEM => try_both("vault item", with_nonce(&KEY, b"item", bytes), &|s| {
                 VaultKey::from_bytes(KEY).open("item", s).is_ok()
             }),
             VAULT_RECOVERY => try_both(
+                "vault key",
                 boxed(b"moose.v1 vault-wrap recovery", &recovery_key, bytes),
                 &|s| VaultKey::open_with_recovery(recovery, s).is_ok(),
             ),
             MEMBER_RECOVERY => try_both(
+                "member key",
                 boxed(b"moose.v1 member-recovery", &recovery_key, bytes),
                 &|s| member::open_recovery(recovery, s).is_some(),
             ),
             LINK => {
                 let to = public(&KEY);
                 let up = boxed(b"moose link v1: to the signed-in device", &to, bytes);
-                try_both(up, &|s| link::open_as_signed_in(&KEY, s).is_ok());
+                try_both("link up", up, &|s| link::open_as_signed_in(&KEY, s).is_ok());
                 let down = boxed(b"moose link v1: to the new device", &to, bytes);
-                try_both(down, &|s| link::open_as_new_device(&KEY, s).is_ok());
+                try_both("link down", down, &|s| {
+                    link::open_as_new_device(&KEY, s).is_ok()
+                });
             }
             FILE => {
                 let sealed = attachment::seal(&KEY, bytes);
@@ -107,7 +122,7 @@ pub fn sealed(data: &[u8]) {
                     attachment::sealed_len(bytes.len() as u64)
                 );
                 assert_eq!(attachment::open(&KEY, &sealed).as_deref(), Ok(bytes));
-                try_both(sealed, &|s| attachment::open(&KEY, s).is_ok());
+                try_both("file", sealed, &|s| attachment::open(&KEY, s).is_ok());
             }
             SIZES => {
                 let numbers = bytes.as_chunks::<8>().0;
@@ -116,6 +131,7 @@ pub fn sealed(data: &[u8]) {
                 for padded in [padded, attachment::padme(size)] {
                     if let Some(fetched) = attachment::fetch_len(size, padded) {
                         assert!(fetched > size, "a file's tags take room");
+                        reached("size");
                     }
                 }
                 let mut chunk = bytes.to_vec();
@@ -130,9 +146,16 @@ pub fn sealed(data: &[u8]) {
                 // What the bounds let through is slow by design.
                 if memory <= 1024 || memory > 256 * 1024 {
                     let salt = bytes.get(12..).unwrap_or_default();
-                    let _ = device_lock::pin_secret(b"1234", salt, memory, passes, lanes);
+                    if device_lock::pin_secret(b"1234", salt, memory, passes, lanes).is_ok() {
+                        reached("lock");
+                    }
                 }
             }
+            STATUS => {
+                let who = &people()[choice % PEOPLE];
+                try_both("status", said(who, bytes), &|s| status_of(who, s).is_some());
+            }
+            STEPS => steps(choice as u8, bytes),
             _ => {
                 for field in FIELDS {
                     let _ = names::open(&KEY, field, bytes);
@@ -163,10 +186,75 @@ pub fn name(key: &NamesKey, field: Field, plain: &[u8]) -> Vec<u8> {
         Field::Reason => b"moose.v1 name reason",
         Field::Profile => b"moose.v1 name profile",
         Field::OlderKey => b"moose.v1 name older-key",
+        Field::Status => b"moose.v1 name status",
     };
     // A seal starts with what names its key.
     let named = names::check(key);
     [&named[..], &with_nonce(key, label, plain)].concat()
+}
+
+/// `text` as a names key seals it: its length before it, then nothing up to
+/// `size`.
+pub fn padded(text: &[u8], size: usize) -> Vec<u8> {
+    let mut plain = [&(text.len() as u32).to_be_bytes()[..], text].concat();
+    plain.resize(size.max(plain.len()), 0);
+    plain
+}
+
+/// A `MemberStatus` with what `who` leaves out: where they say it, their
+/// device and its signature. Sealed under `key`.
+pub fn member_status(log: &Community, key: &NamesKey, who: &Person, bytes: &[u8]) -> Vec<u8> {
+    let mut body = bytes.to_vec();
+    if let Ok(mut said) = pb::MemberStatus::decode(bytes) {
+        if said.place.is_empty() {
+            said.place = log.root_hash[..16].to_vec();
+        }
+        if said.device.is_empty() {
+            said.device = who.device.public().to_vec();
+        }
+        body = said.encode_to_vec();
+    }
+    let signed = who.device.sign(Purpose::MemberStatus, body);
+    name(key, Field::Status, &padded(&signed.encode_to_vec(), 512))
+}
+
+/// What the community that names [`KEY`] shows `who` to say.
+fn status_of(who: &Person, sealed: &[u8]) -> Option<Status> {
+    let log = &start(COMMUNITY).state;
+    status::open(log, names_keys(), &who.key.public(), sealed)
+}
+
+/// What `who` says there, sealed.
+fn said(who: &Person, bytes: &[u8]) -> Vec<u8> {
+    let log = &start(COMMUNITY).state;
+    let sealed = member_status(log, &KEY, who, bytes);
+    if let Some(status) = status_of(who, &sealed) {
+        let others = people().iter().filter(|p| p.id() != who.id());
+        for other in others {
+            assert!(status_of(other, &sealed).is_none(), "taken as another's");
+        }
+        let again = status::seal(log, &KEY, &who.device, &status).expect("it fitted before");
+        assert_eq!(status_of(who, &again).as_ref(), Some(&status));
+        for now in [0, status.state_until, status.text_until, u64::MAX] {
+            let _ = (status.state_at(now), status.words_at(now));
+        }
+    }
+    sealed
+}
+
+fn steps(from: u8, bytes: &[u8]) {
+    let Ok(mut preview) = pb::InvitePreview::decode(bytes) else {
+        return;
+    };
+    preview.names_steps.iter_mut().for_each(complete_step);
+    if let Some((&n, text)) = preview.sealed_name.split_first() {
+        let plain = padded(text, 64);
+        preview.sealed_name = name(&names_key(n).0, Field::CommunityName, &plain);
+    }
+    let (key, _) = names_key(from);
+    if names::open_name(&key, &preview.sealed_name, &preview.names_steps).is_some() {
+        reached("name over steps");
+    }
 }
 
 /// The names key an input means by `n`, and its id.
@@ -206,5 +294,6 @@ fn profile(bytes: &[u8]) {
     let named = member::read_profile(&bytes);
     if member::open_profile(&bytes, &member).is_ok() {
         assert_eq!(named.expect("it opened").0, member);
+        reached("profile");
     }
 }

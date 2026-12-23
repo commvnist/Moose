@@ -6,6 +6,8 @@ import { test, expect } from "@playwright/test";
 import { fuzz, mutated, quickest } from "../../scripts/mutate.mjs";
 import { looks, visible, webLink } from "../src/clean";
 import { parseHost, parseInvite } from "../src/links";
+import { claimedName, readable, unnamedGroup, withNames } from "../src/names";
+import type { View } from "../src/protocol";
 import { MAX_FORMATTED, parse, type Inline } from "../src/markdown";
 
 const WRITTEN = [
@@ -59,13 +61,38 @@ test("a message is formatted in no time, and links only to the web", () => {
   });
 });
 
-test("a name is cleaned in no time, and once is enough", () => {
+test("a name is cleaned in no time, and a second time keeps its letters", () => {
   fuzz((next) => {
     const name = mutated(next, WRITTEN, MAX_FORMATTED);
     quick("visible", () => visible(name));
     // It keeps the last answers: each try asks for a new one.
     quick("looks", (attempt) => looks(name + " ".repeat(attempt)));
     expect(letters(visible(visible(name)))).toBe(letters(visible(name)));
+  });
+});
+
+test("a device's name stands in a sentence as one short line without quotes", () => {
+  fuzz((next) => {
+    const label = mutated(next, WRITTEN, MAX_FORMATTED);
+    quick("claimedName", () => claimedName(label));
+    const name = claimedName(label);
+    expect([...name].length).toBeLessThanOrEqual(40);
+    expect(name).not.toMatch(/["\u201c\u201d\u201e\n\r\u2028\u2029\u202a-\u202e\u2066-\u2069]/);
+    unnamedGroup([label, name, label]);
+  });
+});
+
+test("an invite gains the names key once, and names without one say so", () => {
+  const seen = (namesKey: string, name: string) =>
+    ({ community: { namesKey, channels: [{ name }], categories: [], roles: [{ name: "\u2026" }] } }) as unknown as View;
+  fuzz((next) => {
+    const link = mutated(next, LINKS, MAX_FORMATTED);
+    const once = withNames(link, seen("bmFtZXM", ""));
+    expect(once.startsWith(link)).toBe(true);
+    expect(withNames(once, seen("bmFtZXM", ""))).toBe(once);
+    const shown = readable(seen("", link)).community;
+    expect(shown?.channels[0]?.name).toBe(link);
+    expect(shown?.roles[0]?.name).toBe("Loading\u2026");
   });
 });
 

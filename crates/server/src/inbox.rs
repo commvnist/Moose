@@ -17,7 +17,7 @@ use axum::http::{HeaderMap, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_core::address;
-use moose_core::inbox::{Kind, open_item};
+use moose_core::inbox::{Item, Kind, open_item};
 use moose_core::keys::PublicKey;
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, ErrorCode, Signed};
@@ -130,20 +130,8 @@ fn refused(code: ErrorCode, message: &str) -> Failure {
     Failure::new(status, code, message)
 }
 
-/// `POST /v1/inbox/{name}`, from any origin: stores a signed item for
-/// the account `name`, once per (sender, item id).
-pub async fn post(
-    State(app): State<Arc<App>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Path(name): Path<String>,
-    Json(body): Json<Posted>,
-) -> Result<StatusCode, Failure> {
-    let ip = client_ip(app.config.behind_proxy, peer, &headers);
-    app.inbox
-        .by_network
-        .take(&community::site(ip), Instant::now())
-        .map_err(Failure::limited)?;
+/// The item a post holds, if its sender signed it about `now`.
+pub(crate) fn read_posted(body: &Posted, now: u64) -> Result<(Signed, Item), Failure> {
     let signed = Signed::decode(decode_b64(&body.item)?.as_slice())
         .map_err(|_| Failure::bad_request("That isn't an inbox item."))?;
     let item = open_item(&signed).map_err(|e| match e {
@@ -159,12 +147,30 @@ pub async fn post(
             Failure::bad_request("That isn't an inbox item.")
         }
     })?;
-    if now_seconds().abs_diff(item.sent_at) > CLOCK_SKEW_SECONDS {
+    if now.abs_diff(item.sent_at) > CLOCK_SKEW_SECONDS {
         return Err(refused(
             ErrorCode::Clock,
             "Your device's clock is off. Set it to the right time, then try again.",
         ));
     }
+    Ok((signed, item))
+}
+
+/// `POST /v1/inbox/{name}`, from any origin: stores a signed item for
+/// the account `name`, once per (sender, item id).
+pub async fn post(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<Posted>,
+) -> Result<StatusCode, Failure> {
+    let ip = client_ip(app.config.behind_proxy, peer, &headers);
+    app.inbox
+        .by_network
+        .take(&community::site(ip), Instant::now())
+        .map_err(Failure::limited)?;
+    let (signed, item) = read_posted(&body, now_seconds())?;
     let not_here = || {
         refused(
             ErrorCode::NotFound,

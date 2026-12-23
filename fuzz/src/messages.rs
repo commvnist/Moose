@@ -12,6 +12,7 @@ use moose_proto::v1::{self as pb};
 
 use crate::group::{CHANNEL, HISTORY_START, OLDER, Small, older_key};
 use crate::people::{self, PEOPLE, Person, people};
+use crate::reach::{reached, read, variant};
 use crate::records::Records;
 use crate::sealing::{NONCE, boxed, sealed};
 
@@ -97,34 +98,41 @@ pub fn message(data: &[u8]) {
             let opened = small.seconds.open_live(&bytes, 1);
             if let Ok(live) = &opened {
                 assert_eq!((live.channel, live.epoch), place);
+                reached("opened live");
             }
             for opened in [
                 opened,
-                small.seconds.open(&bytes),
-                small.seconds.open_history(&bytes, place.1),
+                read("opened", small.seconds.open(&bytes)),
+                read("opened older", small.seconds.open_history(&bytes, place.1)),
             ]
             .into_iter()
             .flatten()
             {
-                read(&opened);
+                shows(&opened);
             }
             if let Ok(plain) = small.seconds.sealed_plaintext(&bytes) {
-                let _ = verify_sealed(&plain);
+                let _ = read("verified", verify_sealed(&plain));
             }
         }
     });
 }
 
 /// What the app makes of an opened message.
-fn read(opened: &Opened) {
-    let _ = rich::check(&opened.content);
+fn shows(opened: &Opened) {
+    if let Some(kind) = &opened.content.kind {
+        reached(variant(kind));
+    }
+    let _ = read("checked", rich::check(&opened.content));
     if let Some(shown) = rich::shown(&opened.content) {
         let _ = mentions::wake_hints(&shown.text);
+        reached("shown");
     }
     if let Some(gossip) = &opened.gossip {
-        let _ = Heard::gossiped(gossip);
+        let _ = read("gossip", Heard::gossiped(gossip));
     }
-    let _ = read_profile(&opened.profile);
+    if read_profile(&opened.profile).is_ok() {
+        reached("profile");
+    }
 }
 
 /// What a keyring record holds.
@@ -166,6 +174,9 @@ pub fn keyring(data: &[u8]) {
                 let entitled = small.readers.history.contains(&who.key.public());
                 assert!(taken.is_err() || entitled, "a stranger's keys were taken");
                 still_held(small, &held);
+                if taken.is_ok_and(|taken| taken.added > 0) {
+                    reached("page taken");
+                }
             };
             match tag % KEYRING_KINDS {
                 PAGE => deliver(small, delivery(boxed(b"moose.v1 keyring", &to, bytes))),
@@ -183,7 +194,7 @@ pub fn keyring(data: &[u8]) {
                     let key = [key; 32];
                     let stored = envelope(place, &key, &signed(who, place, &key, bytes));
                     let held = confirmed(small);
-                    let _ = small.seconds.open_history(&stored, place.1);
+                    let _ = read("opened older", small.seconds.open_history(&stored, place.1));
                     still_held(small, &held);
                     let _ = small.seconds.vouchers(OLDER, place.1);
                 }
@@ -199,6 +210,7 @@ pub fn keyring(data: &[u8]) {
                             &small.readers,
                             1,
                         );
+                        let answer = read("answered", answer);
                         assert!(
                             answer.is_err() || small.readers.history.contains(&who.key.public())
                         );
@@ -240,5 +252,6 @@ fn opened(who: &Person, kind: pb::content::Kind) -> Opened {
         newest_names_key: None,
         profile: vec![],
         token_key: None,
+        disappears_after: 0,
     }
 }
