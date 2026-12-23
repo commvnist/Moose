@@ -705,7 +705,7 @@ test("a device kept by the system's key store leaves nothing the old key opens",
         );
       }
     }
-    return { opens, sealed: sealed.map(([name]) => name).sort(), keys: all.filter(([, r]) => r instanceof CryptoKey).map(([name]) => name) };
+    return { opens, sealed: sealed.map(([name]) => name).sort(), keys: all.filter(([, r]) => r instanceof CryptoKey || Object.values(r ?? {}).some((v) => v instanceof CryptoKey)).map(([name]) => name) };
   });
   expect(left.opens).toEqual([]);
   expect(left.keys).toEqual([]);
