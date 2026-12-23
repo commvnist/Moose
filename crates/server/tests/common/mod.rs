@@ -144,6 +144,11 @@ impl TestServer {
         .unwrap();
         config.media_dir = media_dir();
         configure(&mut config);
+        // As one that ran until now, so that messages that disappear go when
+        // a test says their time is over.
+        let looked = serde_json::json!({ "at": moose_server::gateway::now_seconds() });
+        let clock = moose_server::expiry::CLOCK;
+        let _ = moose_server::db::settled(&pool, clock, looked.to_string().as_bytes()).await;
         let started = moose_server::start_with_pool(config, pool.clone())
             .await
             .unwrap();

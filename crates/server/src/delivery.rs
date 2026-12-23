@@ -118,7 +118,7 @@ pub struct Delivery {
     /// Told when a message its sender deleted may have left files to
     /// delete.
     pub deleted: tokio::sync::Notify,
-    pub(crate) clock: crate::expiry::Clock,
+    pub clock: crate::expiry::Clock,
 }
 
 fn stale_epoch(epoch: u64) -> ApiError {
@@ -575,7 +575,12 @@ async fn current_segment(
 }
 
 impl Delivery {
-    pub fn new(pool: PgPool, events: Arc<Events>, shares: Arc<crate::shares::Shares>) -> Self {
+    pub fn new(
+        pool: PgPool,
+        events: Arc<Events>,
+        shares: Arc<crate::shares::Shares>,
+        clock: crate::expiry::Clock,
+    ) -> Self {
         Self {
             pool,
             events,
@@ -594,7 +599,7 @@ impl Delivery {
             timed_out_bytes: Limiter::new(TIMED_OUT_BYTES / 3600.0, TIMED_OUT_BYTES),
             timed_out_refused: Episodes::default(),
             deleted: tokio::sync::Notify::new(),
-            clock: Default::default(),
+            clock,
         }
     }
 

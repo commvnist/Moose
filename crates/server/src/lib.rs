@@ -400,7 +400,8 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     )
     .await?;
     let shares = media.shares.clone();
-    let delivery = delivery::Delivery::new(pool.clone(), events.clone(), shares);
+    let clock = expiry::Clock::start(&pool, gateway::now_seconds()).await?;
+    let delivery = delivery::Delivery::new(pool.clone(), events.clone(), shares, clock);
     let app = Arc::new(App {
         config,
         pool,
@@ -831,9 +832,6 @@ pub async fn serve(
             if let Err(e) = reports::expire(&expiring.pool, gateway::now_seconds()).await {
                 tracing::warn!(error = %e, "expiring old reports failed; retrying in an hour");
             }
-            if let Err(e) = expiry::sweep(&expiring, gateway::now_seconds()).await {
-                tracing::warn!(error = %e, "deleting messages that disappear failed; retrying in an hour");
-            }
             if let Err(e) = expiring.delivery.expire(&expiring.community).await {
                 tracing::warn!(error = %e, "expiring commits and messages failed; retrying in an hour");
             }
@@ -871,6 +869,20 @@ pub async fn serve(
                 }
             }
             expiring.swept.send_replace(true);
+        }
+    });
+    let disappearing = app.clone();
+    let disappear = tokio::spawn(async move {
+        loop {
+            let clock = &disappearing.delivery.clock;
+            tokio::time::sleep(clock.next_sweep(gateway::now_seconds())).await;
+            match expiry::sweep(&disappearing, gateway::now_seconds()).await {
+                // Their files go with them.
+                Ok(()) => disappearing.delivery.deleted.notify_one(),
+                Err(e) => {
+                    tracing::warn!(error = %e, "deleting messages that disappear failed; retrying within the hour");
+                }
+            }
         }
     });
     // The files of messages people delete go at once, not within the hour.
@@ -950,6 +962,7 @@ pub async fn serve(
     .await;
     bus::leave(&app_for_leave).await;
     expiry.abort();
+    disappear.abort();
     ended.abort();
     emptied.abort();
     copies.abort();

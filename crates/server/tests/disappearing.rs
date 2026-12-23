@@ -192,10 +192,80 @@ async fn a_clock_that_jumps_ahead_deletes_nothing_at_first() {
     let id = sent(&mut a, &text).await.unwrap().id;
     sent(&mut a, &text).await.unwrap();
     let ahead = now_seconds() + 2 * u64::from(DAY);
-    expiry::sweep(&server.app, ahead).await.unwrap();
-    assert!(!stored(&server, id).await.unwrap().1, "deleted by it");
-    expiry::sweep(&server.app, ahead).await.unwrap();
+    for later in [0, 60, 3_599] {
+        expiry::sweep(&server.app, ahead + later).await.unwrap();
+        assert!(!stored(&server, id).await.unwrap().1, "deleted by it");
+    }
+    expiry::sweep(&server.app, ahead + 3_600).await.unwrap();
     assert_eq!(stored(&server, id).await, None);
+}
+
+/// Nor does one that is ahead when the server starts, whether it was off for
+/// a week or its clock is wrong: an hour after it does, also where it starts
+/// again meanwhile.
+#[tokio::test]
+async fn a_clock_that_is_ahead_at_start_deletes_nothing_at_first() {
+    let looked = |ago: u64| format!(r#"{{"at":{}}}"#, now_seconds() - ago);
+    // Never looked at, off for a week, and an hour ahead.
+    for kept in [String::new(), looked(7 * 86_400), looked(3_610)] {
+        let (mut server, _, mut a, channel, epoch) = chat(true).await;
+        let text = pb::SendMessage {
+            channel,
+            epoch,
+            envelope: vec![1; 32],
+            disappears_after: Some(DAY),
+            ..Default::default()
+        };
+        let id = sent(&mut a, &text).await.unwrap().id;
+        sent(&mut a, &text).await.unwrap();
+        sqlx::query("UPDATE messages SET expires_at = 1")
+            .execute(&server.pool)
+            .await
+            .unwrap();
+        moose_server::db::set_setting(&server.pool, expiry::CLOCK, kept.as_bytes())
+            .await
+            .unwrap();
+        // The second is a start within the hour.
+        for start in 1..=2 {
+            server = server.restart().await;
+            expiry::sweep(&server.app, now_seconds()).await.unwrap();
+            assert!(!stored(&server, id).await.unwrap().1, "{kept} {start}");
+        }
+        let within = server.app.delivery.clock.next_sweep(now_seconds());
+        assert!(within.as_secs() <= 3_600, "{within:?}");
+        expiry::sweep(&server.app, now_seconds() + 3_600)
+            .await
+            .unwrap();
+        assert_eq!(stored(&server, id).await, None, "{kept}");
+    }
+}
+
+/// The last text of a member stays for as long as slow mode can go by it.
+#[tokio::test]
+async fn a_short_lifetime_doesn_t_end_slow_mode_s_wait() {
+    let (server, alice, mut a, channel, epoch) = chat(true).await;
+    let text = pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![1; 32],
+        disappears_after: Some(1),
+        ..Default::default()
+    };
+    let before = sent(&mut a, &text).await.unwrap();
+    let slow = Change::EditChannel(pb::EditChannel {
+        channel,
+        slowmode_seconds: Some(6 * 3600),
+        ..Default::default()
+    });
+    let entry = a.entry(&alice.identity, slow).await;
+    a.submit(entry).await.unwrap();
+    let during = sent(&mut a, &text).await.unwrap();
+    let stays = |id, server_time| {
+        let server = &server;
+        async move { stored(server, id).await.unwrap().2.unwrap() as u64 - server_time }
+    };
+    assert!(stays(before.id, before.server_time).await <= 3_600);
+    assert!(stays(during.id, during.server_time).await >= 6 * 3600);
 }
 
 /// A conversation's log may come from another server, which can hold a
@@ -240,34 +310,6 @@ async fn a_conversation_s_messages_stay_whatever_retention_its_log_names() {
     );
     server.app.delivery.expire(&service).await.unwrap();
     assert!(stored(&server, id).await.is_some());
-}
-
-/// The last text of a member stays for as long as slow mode can go by it.
-#[tokio::test]
-async fn a_short_lifetime_doesn_t_end_slow_mode_s_wait() {
-    let (server, alice, mut a, channel, epoch) = chat(true).await;
-    let text = pb::SendMessage {
-        channel,
-        epoch,
-        envelope: vec![1; 32],
-        disappears_after: Some(1),
-        ..Default::default()
-    };
-    let before = sent(&mut a, &text).await.unwrap();
-    let slow = Change::EditChannel(pb::EditChannel {
-        channel,
-        slowmode_seconds: Some(6 * 3600),
-        ..Default::default()
-    });
-    let entry = a.entry(&alice.identity, slow).await;
-    a.submit(entry).await.unwrap();
-    let during = sent(&mut a, &text).await.unwrap();
-    let stays = |id, server_time| {
-        let server = &server;
-        async move { stored(server, id).await.unwrap().2.unwrap() as u64 - server_time }
-    };
-    assert!(stays(before.id, before.server_time).await <= 3_600);
-    assert!(stays(during.id, during.server_time).await >= 6 * 3600);
 }
 
 /// The root of a thread stays for a reply that is being stored as the root
