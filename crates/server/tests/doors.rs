@@ -988,3 +988,50 @@ async fn a_banned_persons_other_keys_get_no_new_door_either() {
     }
     assert_eq!(doors().await, [None, None]);
 }
+
+/// People whom a log makes up don't keep the others of a server from being
+/// asked about.
+#[tokio::test]
+async fn made_up_members_keep_no_real_ones_server_unreachable() {
+    let front = Front::default();
+    let Pair { a, b, .. } = pair(&front).await;
+    front.set(|gate| gate.doors = vec![FIRST]);
+    let b = b.restart_with(|c| c.door = Door::parse(FIRST)).await;
+    until_checked(&b, "server: a.example ok").await;
+
+    // The real one last, as a log has them.
+    let mut people: Vec<Person> = (0..8).map(|_| Person::new()).collect();
+    people.sort_by_key(Person::id);
+    let real = people.last().unwrap();
+    account(&b, real, "real@b.example").await;
+    let carol = Person::new();
+    let token = account(&a, &carol, "carol@a.example").await;
+    let (mut client, _) =
+        Client::login_with(&a, &carol, carol.document_at("carol@a.example", 1)).await;
+    let space = client.create_space(pb::SpaceKind::Group).await.unwrap();
+    client.open_space(space).await.unwrap();
+    let found = Change::Found(pb::Found {
+        name: "Chat".into(),
+        owner_document: Some(carol.document_at("carol@a.example", 1)),
+        kind: pb::SpaceKind::Group.into(),
+        ..Default::default()
+    });
+    let found = sign_entry(&carol.identity, 0, None, now(), found);
+    client.submit(found).await.unwrap();
+    for (n, person) in people.iter().enumerate() {
+        let name = if n == 7 {
+            "real".into()
+        } else {
+            format!("x{n}")
+        };
+        let address = format!("{name}@b.example");
+        common::kept::join_by_invite(&a, &mut client, &carol, person, &address).await;
+    }
+    let ask = serde_json::json!({ "servers": [B] });
+    let mut known = Vec::new();
+    for _ in 0..2 {
+        let doors = post(&a, "/v1/account/doors", &token, ask.clone()).await;
+        known.push(doors["doors"][B] == FIRST);
+    }
+    assert_eq!(known, [false, true]);
+}

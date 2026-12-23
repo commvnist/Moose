@@ -614,7 +614,8 @@ const ASKED_AT_ONCE: usize = 50;
 /// People of one server whose home is asked about them for one question.
 const CONFIRMED_OF_ONE: usize = 5;
 const CONFIRMED_FOR: Duration = Duration::from_secs(24 * 3600);
-/// How long one a home didn't confirm isn't asked about again.
+/// How long one a home didn't confirm isn't asked about again; the next
+/// question is about others of its people.
 const DENIED_FOR: Duration = Duration::from_secs(60);
 const CONFIRMED_KEPT: usize = 4096;
 const CONFIRM_WITHIN: Duration = Duration::from_secs(3);
@@ -710,22 +711,22 @@ async fn confirmed(app: &App, host: &Host, people: &[(PublicKey, String)]) -> bo
     let fresh = |(there, at): &(bool, Instant)| {
         at.elapsed() < if *there { CONFIRMED_FOR } else { DENIED_FOR }
     };
-    // Said within a day that one of them is, or within a minute that none is.
-    let said = {
+    let mut asked = Vec::new();
+    {
         let confirmed = app.doors.confirmed.lock().expect("confirmed lock");
-        let said = people.iter().map(|(key, _)| {
+        for (key, name) in people {
             let said = confirmed.get(&(host.clone(), *key));
-            said.filter(|said| fresh(said)).map(|(there, _)| *there)
-        });
-        said.collect::<Vec<_>>()
-    };
-    if said.contains(&Some(true)) {
-        return true;
+            match said.filter(|said| fresh(said)) {
+                Some((true, _)) => return true,
+                Some((false, _)) => {}
+                None => asked.push((said.map(|(_, at)| *at), key, name)),
+            }
+        }
     }
-    if said.contains(&Some(false)) {
-        return false;
-    }
-    for (key, name) in people.iter().take(CONFIRMED_OF_ONE) {
+    // Those never asked about first, then those longest ago: whoever a log
+    // makes up keeps nobody else from their turn.
+    asked.sort_by_key(|(at, ..)| *at);
+    for (_, key, name) in asked.into_iter().take(CONFIRMED_OF_ONE) {
         let path = format!("/.well-known/moose/id/{name}");
         let answer = app.peers.get_public(host, &path, CONFIRM_WITHIN, 64 * 1024);
         let there = answer
