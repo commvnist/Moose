@@ -11,6 +11,7 @@ use std::time::Duration;
 use common::kept::*;
 use common::*;
 use moose_core::address::Host;
+use moose_server::doors::Tell;
 use moose_server::peer;
 
 const A: &str = "a.example";
@@ -287,7 +288,7 @@ async fn post_relayed(
         .post(
             &to,
             &path,
-            &signature,
+            (&signature, Tell::Nothing),
             body,
             Duration::from_secs(10),
             1 << 20,
@@ -475,7 +476,7 @@ async fn a_newer_stream_for_a_device_and_conversation_ends_the_older() {
             .post_streaming(
                 &to,
                 &path,
-                &signature,
+                (&signature, Tell::Nothing),
                 body,
                 Duration::from_secs(10),
                 Duration::from_secs(60),
@@ -829,7 +830,7 @@ async fn a_removed_devices_stream_ends_and_its_members_other_ones_go_on() {
         let posted = b.app.peers.post_streaming(
             &to,
             &path,
-            &signature,
+            (&signature, Tell::Nothing),
             body,
             limit,
             Duration::from_secs(60),
@@ -908,7 +909,7 @@ async fn a_member_suspended_at_the_hub_is_shut_out_through_their_home_too() {
     let mut stream = b
         .app
         .peers
-        .post_streaming(&to, &path, &signature, body, limit, lasts)
+        .post_streaming(&to, &path, (&signature, Tell::Nothing), body, limit, lasts)
         .await
         .unwrap();
     assert_eq!(stream.status(), 200);
@@ -955,6 +956,7 @@ async fn a_hub_notes_a_homes_contact_on_each_request_a_failed_over_copy_never_ma
             &b.app,
             &Host::parse(A).unwrap(),
             &path,
+            Tell::Nothing,
             None,
             within,
             1 << 20,

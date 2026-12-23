@@ -307,6 +307,44 @@ pub(crate) async fn erase(
     Ok(true)
 }
 
+/// Every key of the people whom the keys `banned` name: those they changed
+/// to since, and those by which an account here takes part.
+pub(crate) async fn all_keys_of(
+    pool: &PgPool,
+    banned: &[Vec<u8>],
+) -> Result<std::collections::HashSet<Vec<u8>>, sqlx::Error> {
+    if banned.is_empty() {
+        return Ok(Default::default());
+    }
+    let keys: Vec<Vec<u8>> = sqlx::query_scalar(
+        // A key change's statement names the key it moved to.
+        "WITH RECURSIVE changes AS (
+             SELECT old_identity_key, statement FROM identity_rotations
+             WHERE old_identity_key = ANY($1)
+             UNION
+             SELECT r.old_identity_key, r.statement FROM identity_rotations r JOIN changes c
+                 ON position(r.old_identity_key IN c.statement) > 0),
+         named AS (
+             SELECT unnest($1::bytea[]) AS key
+             UNION
+             SELECT k.identity_key FROM (SELECT identity_key FROM identities
+                                         UNION SELECT identity_key FROM home_accounts) k
+                 JOIN changes c ON position(k.identity_key IN c.statement) > 0),
+         accounts AS (
+             SELECT name FROM home_accounts WHERE identity_key IN (SELECT key FROM named)
+             UNION
+             SELECT name FROM account_member_keys WHERE member_key IN (SELECT key FROM named))
+         SELECT key FROM named
+         UNION SELECT identity_key FROM home_accounts WHERE name IN (SELECT name FROM accounts)
+         UNION SELECT member_key FROM account_member_keys
+               WHERE name IN (SELECT name FROM accounts)",
+    )
+    .bind(banned)
+    .fetch_all(pool)
+    .await?;
+    Ok(keys.into_iter().collect())
+}
+
 /// The stored documents of `keys`.
 async fn documents_of(
     tx: &mut sqlx::PgConnection,

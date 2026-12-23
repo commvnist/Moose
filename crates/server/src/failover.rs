@@ -67,6 +67,7 @@ use tokio::sync::OnceCell;
 
 use crate::App;
 use crate::community::{CommunityService, Failure};
+use crate::doors::Tell;
 use crate::error::{ApiError, ServerError};
 use crate::peer;
 
@@ -297,11 +298,14 @@ async fn others_out_of_reach(
         old_hub.domain, old_hub.space
     );
     let path = &path;
+    // The door goes only to those among them it is for: a log says who a
+    // member's home is, and one banned here may be the only one there.
+    let told = &crate::doors::told_to(app).await.unwrap_or_default();
     let asked = homes.iter().map(|home| async move {
         let signature = peer::sign(app, home, "GET", path, &[], crate::gateway::now_seconds());
         let answer = app
             .peers
-            .get(home, path, &signature, None, ASK_TIMEOUT, 1024)
+            .get(home, path, (&signature, Tell::among(told, home)), None, ASK_TIMEOUT, 1024)
             .await;
         let out_of_reach = match &answer {
             Err(_) => true,
@@ -513,6 +517,8 @@ async fn ask_reports(app: &App, state: &Community, old_hub: &community::Hub) -> 
         old_hub.domain, old_hub.space
     );
     let path = &path;
+    // As in `others_out_of_reach`.
+    let told = &crate::doors::told_to(app).await.unwrap_or_default();
     let asked = others.iter().map(|other| async move {
         let signature = peer::sign(app, other, "GET", path, &[], crate::gateway::now_seconds());
         match app
@@ -520,7 +526,7 @@ async fn ask_reports(app: &App, state: &Community, old_hub: &community::Hub) -> 
             .get(
                 other,
                 path,
-                &signature,
+                (&signature, Tell::among(told, other)),
                 None,
                 ASK_TIMEOUT,
                 REACH_REPORTS_BYTES,
@@ -1659,9 +1665,18 @@ async fn tell_one(app: &App, id: u64, to: &Host) -> Result<bool, String> {
     let path = "/v1/peer/failover";
     let body = notice.encode_to_vec();
     let signature = peer::sign(app, to, "POST", path, &body, crate::gateway::now_seconds());
+    // Named by the log to hold a copy, which says nothing of who is there.
+    let tell = crate::doors::tell(app, to).await;
     let (status, answer) = app
         .peers
-        .post(to, path, &signature, body, TELL_TIMEOUT, ANSWER_BYTES)
+        .post(
+            to,
+            path,
+            (&signature, tell),
+            body,
+            TELL_TIMEOUT,
+            ANSWER_BYTES,
+        )
         .await?;
     if status == reqwest::StatusCode::NOT_FOUND {
         // It holds no copy the log names it for: nothing to tell.

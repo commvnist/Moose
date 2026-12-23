@@ -63,6 +63,7 @@ use tokio::sync::Semaphore;
 
 use crate::App;
 use crate::community::Failure;
+use crate::doors::Tell;
 use crate::error::{ApiError, ServerError};
 use crate::identity::Session;
 use crate::limits::{Episodes, Place, Places};
@@ -580,6 +581,8 @@ impl Visit {
 pub(crate) struct Source {
     pub id: u64,
     pub from: Host,
+    /// Whether that server is told this one's door.
+    pub tell: Tell,
     pub space: u64,
     pub copier: [u8; 16],
     pub replica: bool,
@@ -596,6 +599,7 @@ impl Source {
         Source {
             id: self.id,
             from,
+            tell: self.tell,
             space,
             copier: self.copier,
             replica: self.replica,
@@ -754,9 +758,16 @@ pub(crate) async fn start(
     } else {
         LOG_WITHIN_FOR_STRANGERS
     };
+    // Named by whoever asks: a stranger's word tells no server the door,
+    // unless this one deals with it anyway.
+    let tell = match crate::doors::tell_for(app, &session.identity).await {
+        Tell::Door if known => Tell::Door,
+        _ => crate::doors::tell(app, &from).await,
+    };
     let source = Source {
         id: 0,
         from,
+        tell,
         space,
         copier: crate::random_bytes(),
         replica,
@@ -961,6 +972,8 @@ pub(crate) async fn keep_for_network(
     let source = Source {
         id: 0,
         from: peer.clone(),
+        // The operator put both in this network.
+        tell: Tell::Door,
         space,
         copier: crate::random_bytes(),
         replica: true,
@@ -1194,7 +1207,14 @@ async fn begin(
                 stage: Stage::Copying,
             }));
     };
-    let source = Source { id, ..source };
+    // Someone here is in the conversation by an entry they signed, whoever
+    // asked: from now on this server deals with its hub, unless for one
+    // banned here.
+    let tell = match source.tell {
+        Tell::Door => Tell::Door,
+        Tell::Nothing => crate::doors::tell(app, &source.from).await,
+    };
+    let source = Source { id, tell, ..source };
     tokio::spawn(run(app.clone(), source, Some(place), false));
     Ok(Asked {
         id,
@@ -1350,9 +1370,11 @@ pub async fn resume(app: &Arc<App>, id: u64) -> Result<(), ServerError> {
     if let Some((from, space, replica, grant)) = claimed {
         let from = Host::parse(&from)
             .map_err(|_| ServerError::Corrupt(format!("space {id} moves from a bad domain")))?;
+        let tell = crate::doors::tell(app, &from).await;
         let source = Source {
             id,
             from,
+            tell,
             space: u(space),
             copier,
             replica,
@@ -1618,6 +1640,7 @@ async fn pull<T: moose_proto::Message + Default>(
         app,
         &source.from,
         path,
+        source.tell,
         source.grant.as_ref(),
         PULL_TIMEOUT,
         PULL_BYTES,
@@ -3096,6 +3119,7 @@ async fn fetch_file(
         app,
         &source.from,
         &path,
+        source.tell,
         source.grant.as_ref(),
         FILE_TIMEOUT,
         max,
@@ -3209,9 +3233,11 @@ async fn fetch_hosted(app: &App, id: i64) -> Result<Option<Duration>, ServerErro
     };
     let from = Host::parse(&from)
         .map_err(|_| ServerError::Corrupt(format!("space {id} came from a bad domain")))?;
+    let tell = crate::doors::tell(app, &from).await;
     let source = Source {
         id: u(id),
         from,
+        tell,
         space: u(space),
         copier: [0; 16],
         replica: false,
@@ -3843,7 +3869,12 @@ pub async fn check_ready(
         ));
     };
     let path = format!("/v1/peer/moves/{}?from={space}", m.space);
-    let ready = peer::pull::<pb::PeerMoveReady>(app, &to, &path, PULL_TIMEOUT, 4096).await;
+    // Any member may name any server here: it gets the door only if this
+    // one deals with it.
+    let tell = crate::doors::tell(app, &to).await;
+    let ready =
+        peer::pull_granted::<pb::PeerMoveReady>(app, &to, &path, tell, None, PULL_TIMEOUT, 4096)
+            .await;
     if state.is_conversation() && !conversation.is_member_home(&to).await {
         let granted = match &ready {
             Ok(pb::PeerMoveReady {

@@ -9,7 +9,7 @@
 //! it signs. It is kept once that server's card was read through it and the
 //! key there signed the request, so nobody can give a wrong one for another.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +24,7 @@ use futures_util::StreamExt as _;
 use moose_core::address::Host;
 use moose_core::identity::verify_document;
 use moose_core::keys::PublicKey;
+use moose_core::member::MEMBER_DOMAIN;
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, ErrorCode};
 use serde::{Deserialize, Serialize};
@@ -80,6 +81,135 @@ pub fn door_in(headers: &HeaderMap, name: &str) -> Option<Door> {
 /// Whether a request came through this server's door.
 pub(crate) fn came_through(app: &App, headers: &HeaderMap) -> bool {
     app.config.door.is_some() && door_in(headers, CAME_THROUGH) == app.config.door
+}
+
+/// Whether a request to another server carries this server's door. Each
+/// place that signs one says why it may: the door lets whoever holds it in,
+/// so it goes to no server that only a stranger named.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tell {
+    Door,
+    Nothing,
+}
+
+impl Tell {
+    /// The door where `host` is one of `told` ([`told_to`]).
+    pub(crate) fn among(told: &BTreeSet<Host>, host: &Host) -> Self {
+        if told.contains(host) {
+            Tell::Door
+        } else {
+            Tell::Nothing
+        }
+    }
+}
+
+/// What `host` may be told: the door, if it is one of [`told_to`].
+pub(crate) async fn tell(app: &App, host: &Host) -> Tell {
+    if app.config.door.is_none() {
+        return Tell::Nothing;
+    }
+    match told_to(app).await {
+        Ok(told) => Tell::among(&told, host),
+        Err(e) => {
+            tracing::warn!(error = %e, server = %host, "whether a server may be told this one's door couldn't be read; it isn't told now");
+            Tell::Nothing
+        }
+    }
+}
+
+/// What may be told to `person`, someone let in here, or for them: the
+/// door, unless they are banned from this server's community.
+pub(crate) async fn tell_for(app: &App, person: &PublicKey) -> Tell {
+    if app.config.door.is_none() {
+        return Tell::Nothing;
+    }
+    match barred(&app.pool, &app.community).await {
+        Ok(barred) if barred.contains(person.as_bytes().as_slice()) => Tell::Nothing,
+        Ok(_) => Tell::Door,
+        Err(e) => {
+            tracing::warn!(error = %e, "whether someone is banned couldn't be read; they aren't told the door now");
+            Tell::Nothing
+        }
+    }
+}
+
+/// The keys of everyone banned from `community`, this server's own, those
+/// of their accounts here among them. Nobody's once it moved: its hub keeps
+/// the bans then.
+async fn barred(
+    pool: &PgPool,
+    community: &CommunityService,
+) -> Result<HashSet<Vec<u8>>, ServerError> {
+    if community.community_moved().await.is_some() {
+        return Ok(HashSet::new());
+    }
+    Ok(crate::operator::all_keys_of(pool, &community.banned().await).await?)
+}
+
+/// The servers told this one's door, of those it deals with
+/// (`servers::dealt_with`): those of its network, and for each space here
+/// that someone of this server's is in, its hub, the servers that keep
+/// copies of it and the homes of the people in it. Someone banned from this
+/// server's community counts for none of that.
+pub(crate) async fn told_to(app: &App) -> Result<BTreeSet<Host>, ServerError> {
+    let barred = barred(&app.pool, &app.community).await?;
+    let accounts: Vec<Vec<u8>> = sqlx::query_scalar("SELECT identity_key FROM home_accounts")
+        .fetch_all(&app.pool)
+        .await?;
+    let mut ours: HashSet<Vec<u8>> = accounts.into_iter().collect();
+    let mut told: BTreeSet<Host> = app.network.listed(&app.config.domain).into_iter().collect();
+    let community = |c: &moose_core::community::Community| {
+        let members = c.members.iter();
+        members
+            .map(|(key, m)| (key.to_vec(), m.identity.document().address.host().clone()))
+            .collect::<Vec<_>>()
+    };
+    for (key, home) in app.community.inspect(community).await.unwrap_or_default() {
+        ours.insert(key);
+        told.insert(home);
+    }
+    ours.retain(|key| !barred.contains(key));
+    let others = app.spaces.others().await?;
+    let in_network: HashSet<u64> = others
+        .iter()
+        .filter(|(_, host)| app.network.lists(host))
+        .map(|(space, _)| *space)
+        .collect();
+    let mut counted = HashSet::from([0]);
+    for space in app.spaces.all().await {
+        let homes = space
+            .inspect(|c| {
+                let mut members = c.members.keys();
+                let known = in_network.contains(&space.space())
+                    || members.any(|key| ours.contains(key.as_bytes().as_slice()));
+                known.then(|| {
+                    let members = c.members.iter();
+                    members
+                        .filter(|(key, _)| !barred.contains(key.as_bytes().as_slice()))
+                        .map(|(_, m)| m.identity.document().address.host().clone())
+                        .collect::<BTreeSet<_>>()
+                })
+            })
+            .await;
+        if let Some(Some(homes)) = homes {
+            counted.insert(space.space());
+            told.extend(homes);
+        }
+    }
+    // One still being copied isn't among those above: whoever it is charged
+    // to asked for it.
+    let asked: Vec<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT id, creator FROM spaces WHERE moved_from IS NOT NULL")
+            .fetch_all(&app.pool)
+            .await?;
+    let asked = asked.into_iter().filter(|(_, by)| ours.contains(by));
+    counted.extend(asked.map(|(space, _)| space as u64));
+    let others = others
+        .into_iter()
+        .filter(|(space, _)| counted.contains(space));
+    told.extend(others.map(|(_, host)| host));
+    told.retain(|host| *host != app.config.domain && host.as_str() != MEMBER_DOMAIN);
+    Ok(told)
 }
 
 /// How often what is due is looked for, and how often who this server deals
@@ -143,8 +273,25 @@ pub async fn follow(app: Arc<App>) {
 async fn round(app: &Arc<App>, looked: &mut Option<Instant>) -> Result<(), ServerError> {
     let unnoted = app.doors.unnoted.swap(false, Ordering::Relaxed);
     if unnoted || looked.is_none_or(|at| at.elapsed() >= DEALINGS) {
+        // Those only other processes have served so far among them.
+        let all = app.spaces.all_stored().await;
         let hosts = crate::servers::dealt_with(app).await?;
         note(app, &hosts).await?;
+        match all {
+            Ok(_) => {
+                // One no longer dealt with, and not yet forgotten.
+                let dealt: Vec<String> = hosts.iter().map(Host::to_string).collect();
+                sqlx::query(
+                    "UPDATE doors SET kept_from = true WHERE NOT kept_from AND domain <> ALL($1)",
+                )
+                .bind(dealt)
+                .execute(&app.pool)
+                .await?;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "a conversation couldn't be read; servers only it names aren't told this one's door");
+            }
+        }
         *looked = Some(Instant::now());
     }
     type Row = (String, Option<String>, Option<Vec<u8>>);
@@ -173,7 +320,7 @@ async fn round(app: &Arc<App>, looked: &mut Option<Instant>) -> Result<(), Serve
     let due: Vec<String> = sqlx::query_scalar(
         "UPDATE doors SET tries = least(tries + 1, 20),
              next_at = $1 + least($2, 5 * power(2, least(tries, 20))::bigint)
-         WHERE next_at <= $1 RETURNING domain",
+         WHERE next_at <= $1 AND NOT kept_from RETURNING domain",
     )
     .bind(i64::try_from(now_seconds()).unwrap_or(i64::MAX))
     .bind(AGAIN)
@@ -201,24 +348,29 @@ async fn round(app: &Arc<App>, looked: &mut Option<Instant>) -> Result<(), Serve
     Ok(())
 }
 
-/// Notes `hosts` as dealt with, and the doors in memory of those that had
-/// no place for one before.
+/// Notes `hosts` as dealt with, which of them are told this server's door,
+/// and the doors in memory of those that had no place for one before.
 async fn note(app: &App, hosts: &std::collections::BTreeSet<Host>) -> Result<(), ServerError> {
-    let (domains, doors): (Vec<String>, Vec<Option<String>>) = hosts
-        .iter()
-        .map(|host| {
-            let door = app.peers.door_of(host);
-            (host.to_string(), door.map(|door| door.as_str().to_owned()))
-        })
-        .unzip();
+    let told = told_to(app).await?;
+    let (mut domains, mut doors, mut kept_from) = (Vec::new(), Vec::new(), Vec::new());
+    for host in hosts {
+        let door = app.peers.door_of(host);
+        domains.push(host.to_string());
+        doors.push(door.map(|door| door.as_str().to_owned()));
+        kept_from.push(!told.contains(host));
+    }
     sqlx::query(
-        "INSERT INTO doors (domain, door) SELECT * FROM unnest($1::text[], $2::text[]) AS dealt (domain, door)
+        "INSERT INTO doors (domain, door, kept_from)
+         SELECT * FROM unnest($1::text[], $2::text[], $3::boolean[]) AS dealt (domain, door, kept_from)
          ORDER BY domain
-         ON CONFLICT (domain) DO UPDATE SET door = EXCLUDED.door
-         WHERE doors.door IS NULL AND EXCLUDED.door IS NOT NULL",
+         ON CONFLICT (domain) DO UPDATE SET
+             door = coalesce(doors.door, EXCLUDED.door), kept_from = EXCLUDED.kept_from
+         WHERE doors.door IS NULL AND EXCLUDED.door IS NOT NULL
+            OR doors.kept_from <> EXCLUDED.kept_from",
     )
     .bind(domains)
     .bind(doors)
+    .bind(kept_from)
     .execute(&app.pool)
     .await?;
     Ok(())
@@ -242,10 +394,18 @@ pub(crate) async fn settle(
 /// it answers. Whether its version knows no hello; `None` where it gave no
 /// answer to go by.
 async fn greet(app: &App, domain: &Host) -> Option<bool> {
+    // Only one not kept from the door is due, as noted within the minute.
     let signature = peer::sign(app, domain, "GET", HELLO, &[], now_seconds());
     let answer = app
         .peers
-        .get(domain, HELLO, &signature, None, HELLO_WITHIN, 1024)
+        .get(
+            domain,
+            HELLO,
+            (&signature, Tell::Door),
+            None,
+            HELLO_WITHIN,
+            1024,
+        )
         .await;
     match answer {
         Ok(a) if a.status == StatusCode::NO_CONTENT => Some(false),
@@ -331,20 +491,32 @@ pub async fn hello(
 /// This server's door, for someone signed in here.
 #[derive(Serialize, Deserialize, Debug)]
 pub struct AccountDoor {
-    /// Null where this server has none.
+    /// Null where this server has none, and for an account banned from its
+    /// community: what that one has goes on working until its owner ends it.
     pub door: Option<String>,
     /// Whether nobody gets in without it, so that links must carry it.
     pub private: bool,
 }
 
-fn account_door(app: &App) -> impl IntoResponse + use<> {
+fn account_door(app: &App, tell: Tell) -> impl IntoResponse + use<> {
+    let door = app.config.door.as_ref().filter(|_| tell == Tell::Door);
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(AccountDoor {
-            door: app.config.door.as_ref().map(|d| d.as_str().to_owned()),
+            door: door.map(|d| d.as_str().to_owned()),
             private: app.config.private,
         }),
     )
+}
+
+/// What may be told to the account `name` ([`tell_for`]).
+async fn tell_account(app: &App, name: &str) -> Result<Tell, ServerError> {
+    let key: Vec<u8> = sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE name = $1")
+        .bind(name)
+        .fetch_one(&app.pool)
+        .await?;
+    let key = PublicKey::from_bytes(&key).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    Ok(tell_for(app, &key).await)
 }
 
 /// `GET /v1/account/door`.
@@ -352,8 +524,8 @@ pub async fn own(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, Failure> {
-    crate::account::signed_in(&app.pool, &headers).await?;
-    Ok(account_door(&app))
+    let name = crate::account::signed_in(&app.pool, &headers).await?;
+    Ok(account_door(&app, tell_account(&app, &name).await?))
 }
 
 #[derive(Deserialize)]
@@ -368,7 +540,8 @@ pub async fn entered(
     headers: HeaderMap,
     Json(body): Json<Entered>,
 ) -> Result<impl IntoResponse, Failure> {
-    crate::account::signed_in(&app.pool, &headers).await?;
+    let name = crate::account::signed_in(&app.pool, &headers).await?;
+    let mut tell = tell_account(&app, &name).await?;
     if let Some(door) = &app.config.door
         && Door::parse(&body.door).as_ref() == Some(door)
     {
@@ -377,8 +550,10 @@ pub async fn entered(
             .bind(door.hash())
             .execute(&app.pool)
             .await?;
+        // It has it.
+        tell = Tell::Door;
     }
-    Ok(account_door(&app))
+    Ok(account_door(&app, tell))
 }
 
 /// Servers in one question for their doors.
@@ -573,6 +748,13 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
         .ok_or_else(|| ServerError::Corrupt("MOOSE_DOOR is not set".into()))?
         .hash();
     let domain = config.domain.to_string();
+    let load = |space| {
+        let (pool, here) = (pool.clone(), Some(config.domain.clone()));
+        CommunityService::load_space(pool, crate::bus::Events::local(1), space, None, here, None)
+    };
+    let community = load(0).await?;
+    let barred = barred(&pool, &community).await?;
+    let barred: Vec<Vec<u8>> = barred.into_iter().collect();
     // A device is one, however many sessions it left behind.
     let devices: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM (
@@ -580,21 +762,29 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
              LEFT JOIN identities i USING (identity_key)
              WHERE s.expires_at > now() AND a.suspended_at IS NULL
                AND split_part(coalesce(i.address, '@' || $2), '@', 2) = $2
+               AND a.identity_key <> ALL($3)
              GROUP BY s.name, coalesce(s.device_key, s.token_hash)
              HAVING NOT bool_or(s.door_known IS NOT DISTINCT FROM $1)) AS outside",
     )
     .bind(&door)
     .bind(&domain)
+    .bind(&barred)
     .fetch_one(&pool)
     .await?;
-    let community = CommunityService::load(
-        pool.clone(),
-        crate::bus::Events::local(1),
-        config.domain.clone(),
+    // Accounts signed in here that aren't told a new door.
+    let banned: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM home_accounts a LEFT JOIN identities i USING (identity_key)
+         WHERE a.identity_key = ANY($2) AND a.suspended_at IS NULL
+           AND split_part(coalesce(i.address, '@' || $1), '@', 2) = $1
+           AND EXISTS (SELECT 1 FROM account_sessions s
+                       WHERE s.name = a.name AND s.expires_at > now())",
     )
+    .bind(&domain)
+    .bind(&barred)
+    .fetch_one(&pool)
     .await?;
     let now = now_seconds();
-    let (members, webhooks, invites) = community
+    let (mut members, webhooks, invites) = community
         .inspect(|c| {
             let open = |i: &&moose_core::community::Invite| {
                 !i.revoked
@@ -606,8 +796,8 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
             (
                 c.members
                     .keys()
-                    .map(|k| k.as_bytes().to_vec())
-                    .collect::<Vec<_>>(),
+                    .map(PublicKey::to_vec)
+                    .collect::<HashSet<_>>(),
                 c.webhooks.keys().map(signed).collect::<Vec<_>>(),
                 c.invites
                     .values()
@@ -618,8 +808,14 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
         })
         .await
         .unwrap_or_default();
-    // At home here are the accounts that haven't moved away, known also by
-    // the member keys they showed.
+    for key in &barred {
+        members.remove(key);
+    }
+    let members: Vec<Vec<u8>> = members.into_iter().collect();
+    // Members whose app hasn't come through the door yet. At home here are
+    // the accounts that haven't moved away, known also by the member keys
+    // they showed; one who joined under a member key they never showed
+    // counts here, and their devices above.
     let elsewhere: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM unnest($3::bytea[]) AS member (key)
          LEFT JOIN identities i ON i.identity_key = member.key
@@ -661,7 +857,7 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
     .fetch_one(&pool)
     .await?;
     let servers: Vec<(String, Option<Vec<u8>>, bool)> =
-        sqlx::query_as("SELECT domain, told, old FROM doors ORDER BY domain")
+        sqlx::query_as("SELECT domain, told, old FROM doors WHERE NOT kept_from ORDER BY domain")
             .fetch_all(&pool)
             .await?;
     let mut lines = vec![
@@ -669,6 +865,7 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
         format!("elsewhere: {elsewhere}"),
         format!("webhooks: {webhooks}"),
         format!("invites: {invites}"),
+        format!("banned: {banned}"),
     ];
     lines.extend(servers.into_iter().map(|(domain, told, old)| {
         let state = match told {

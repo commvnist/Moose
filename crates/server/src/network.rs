@@ -405,10 +405,13 @@ pub async fn follow(app: Arc<App>) {
 /// (`full`).
 async fn copy_from(app: &Arc<App>, peer: &Host, full: &Episodes<Host>) {
     let began = Instant::now();
-    let listed = peer::pull::<pb::PeerReplicas>(
+    // The operator put both in this network.
+    let listed = peer::pull_granted::<pb::PeerReplicas>(
         app,
         peer,
         "/v1/peer/replicas",
+        crate::doors::Tell::Door,
+        None,
         READ_TIMEOUT,
         LIST_MAX_BYTES,
     )

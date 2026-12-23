@@ -39,7 +39,7 @@ use sha2::{Digest, Sha256};
 
 use crate::account::Failure;
 use crate::community::CommunityService;
-use crate::doors::{self, Door};
+use crate::doors::{self, Door, Tell};
 use crate::error::ServerError;
 use crate::gateway::{client_ip, now_seconds};
 use crate::servers::NoKey;
@@ -920,7 +920,8 @@ pub enum PullError {
 }
 
 /// `GET path` at `domain`, signed by this server, decoded as `T`; within
-/// `timeout`, and refused past `max_bytes`.
+/// `timeout`, and refused past `max_bytes`. It tells this server's door to
+/// nobody.
 pub async fn pull<T: moose_proto::Message + Default>(
     app: &App,
     domain: &Host,
@@ -928,19 +929,21 @@ pub async fn pull<T: moose_proto::Message + Default>(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<T, PullError> {
-    pull_granted(app, domain, path, None, timeout, max_bytes).await
+    pull_granted(app, domain, path, Tell::Nothing, None, timeout, max_bytes).await
 }
 
-/// As [`pull`], carrying `grant` (a signed `CopyGrant`) when given.
+/// As [`pull`], telling this server's door where `tell` says so, and
+/// carrying `grant` (a signed `CopyGrant`) when given.
 pub async fn pull_granted<T: moose_proto::Message + Default>(
     app: &App,
     domain: &Host,
     path: &str,
+    tell: Tell,
     grant: Option<&pb::Signed>,
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<T, PullError> {
-    let body = pull_bytes(app, domain, path, grant, timeout, max_bytes).await?;
+    let body = pull_bytes(app, domain, path, tell, grant, timeout, max_bytes).await?;
     T::decode(body.as_slice()).map_err(|e| PullError::Unreachable(format!("{domain}{path}: {e}")))
 }
 
@@ -949,6 +952,7 @@ pub async fn pull_bytes(
     app: &App,
     domain: &Host,
     path: &str,
+    tell: Tell,
     grant: Option<&pb::Signed>,
     timeout: Duration,
     max_bytes: usize,
@@ -960,7 +964,7 @@ pub async fn pull_bytes(
         .get(
             domain,
             path,
-            &signature,
+            (&signature, tell),
             grant.as_deref(),
             timeout,
             max_bytes,

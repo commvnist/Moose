@@ -14,6 +14,7 @@ use moose_core::address::Host;
 use moose_core::community::{
     FAILOVER_AFTER_SECONDS, entry_hash, open_entry, sign_reachability, sign_vouch,
 };
+use moose_server::doors::Tell;
 use moose_server::servers::Answer;
 use tokio::sync::watch;
 
@@ -662,7 +663,7 @@ async fn a_hub_gives_way_to_no_side_that_moves_nothing() {
         .post(
             &to,
             path,
-            &signature,
+            (&signature, Tell::Nothing),
             body,
             Duration::from_secs(10),
             1 << 20,
@@ -1034,7 +1035,14 @@ async fn a_home_answers_whether_it_reaches_a_hub_only_to_another_members_home() 
         let path = path.clone();
         async move {
             app.peers
-                .get(&to, &path, &signature, None, Duration::from_secs(10), 1024)
+                .get(
+                    &to,
+                    &path,
+                    (&signature, Tell::Nothing),
+                    None,
+                    Duration::from_secs(10),
+                    1024,
+                )
                 .await
                 .unwrap()
         }
@@ -1096,7 +1104,7 @@ async fn answer_to(from: &TestServer, to: &str, notice: pb::PeerFailover) -> (u1
         .post(
             &to,
             path,
-            &signature,
+            (&signature, Tell::Nothing),
             body,
             Duration::from_secs(10),
             4 << 20,

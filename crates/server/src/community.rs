@@ -1855,6 +1855,15 @@ impl CommunityService {
         guard.as_ref().is_some_and(|c| c.is_member(identity)) && !self.held_out(identity)
     }
 
+    /// The keys banned, as [`Self::is_banned`] tells of each.
+    pub(crate) async fn banned(&self) -> Vec<Vec<u8>> {
+        let guard = self.state.read().await;
+        let held = self.held.read().expect("held lock");
+        let held = held.iter().flat_map(|h| h.access.bans.keys());
+        let bans = guard.iter().flat_map(|c| c.bans.keys());
+        held.chain(bans).map(PublicKey::to_vec).collect()
+    }
+
     pub async fn is_banned(&self, identity: &PublicKey) -> bool {
         let guard = self.state.read().await;
         let held = self
