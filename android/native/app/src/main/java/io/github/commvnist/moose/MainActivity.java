@@ -16,6 +16,7 @@ public class MainActivity extends BridgeActivity {
     private AppWebViewClient client;
     private Updates updates;
     private RoomWatch room;
+    private HomeNetwork home;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -27,7 +28,9 @@ public class MainActivity extends BridgeActivity {
         updates = new Updates(this);
         client = new AppWebViewClient(bridge, this, servers);
         bridge.setWebViewClient(client);
-        AppChromeClient chrome = new AppChromeClient(bridge, this, servers);
+        Questions questions = new Questions(this);
+        home = new HomeNetwork(this, bridge.getWebView(), questions);
+        AppChromeClient chrome = new AppChromeClient(bridge, this, servers, questions);
         bridge.getWebView().setWebChromeClient(chrome);
         room = new RoomWatch(this, bridge.getWebView(), chrome::choosing);
         // The page needs none of these: no files, no content providers, no
@@ -43,6 +46,7 @@ public class MainActivity extends BridgeActivity {
         client.onPageStart(() -> {
             saves.abortAll();
             chrome.pageStarted();
+            home.opened(bridge.getWebView().getUrl());
         });
         bridge.getWebView().addJavascriptInterface(new FilesBridge(saves), "mooseFiles");
         // Capacitor loads the bare setup page whenever the activity is made,
@@ -56,6 +60,7 @@ public class MainActivity extends BridgeActivity {
         super.onStart();
         updates.check();
         room.started();
+        home.opened(bridge.getWebView().getUrl());
     }
 
     @Override
@@ -66,6 +71,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onDestroy() {
+        home.destroyed();
         super.onDestroy();
         room.destroyed();
     }

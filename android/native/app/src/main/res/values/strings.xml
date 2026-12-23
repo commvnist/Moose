@@ -5,4 +5,11 @@
     <string name="package_name">io.github.commvnist.moose</string>
     <string name="custom_url_scheme">io.github.commvnist.moose</string>
     <string name="shortcut_servers">Servers and invites</string>
+    <string name="home_title">%s is in your own network</string>
+    <string name="home_why">To reach it, Moose needs to be allowed to use the network you\'re in. Android asks next, and calls it devices nearby.</string>
+    <string name="home_next">Continue</string>
+    <string name="home_refused_title">Moose can\'t reach %s</string>
+    <string name="home_refused">It is in your own network, which Moose isn\'t allowed to use. To allow it, open Moose\'s settings, then Permissions, then Nearby devices.</string>
+    <string name="home_settings">Open settings</string>
+    <string name="home_not_now">Not now</string>
 </resources>

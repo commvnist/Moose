@@ -9,8 +9,6 @@ import android.provider.Settings;
 import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebView;
-import androidx.activity.result.ActivityResultLauncher;
-import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
 import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeWebChromeClient;
@@ -29,16 +27,16 @@ final class AppChromeClient extends BridgeWebChromeClient implements Captures.Ph
     private final WebView view;
     private final Servers servers;
     private final Captures captures = new Captures(this);
-    private final ActivityResultLauncher<String[]> asks;
+    private final Questions questions;
     /** Whether the person is picking a file, or taking a picture, for the page. */
     private boolean choosing;
 
-    AppChromeClient(Bridge bridge, AppCompatActivity activity, Servers servers) {
+    AppChromeClient(Bridge bridge, AppCompatActivity activity, Servers servers, Questions questions) {
         super(bridge);
         this.activity = activity;
         this.view = bridge.getWebView();
         this.servers = servers;
-        asks = activity.registerForActivityResult(new ActivityResultContracts.RequestMultiplePermissions(), (given) -> captures.answered());
+        this.questions = questions;
     }
 
     /** A page starts loading: what the one before it asked for is refused. */
@@ -105,7 +103,7 @@ final class AppChromeClient extends BridgeWebChromeClient implements Captures.Ph
 
     @Override
     public void ask(List<String> resources) {
-        asks.launch(resources.stream().map(AppChromeClient::permission).toArray(String[]::new));
+        questions.ask(resources.stream().map(AppChromeClient::permission).toArray(String[]::new), captures::answered);
     }
 
     @Override

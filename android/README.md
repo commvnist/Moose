@@ -51,6 +51,10 @@ and the app's pages have a server's, so `AppChromeClient` asks Android itself
 (`Captures.java` has who gets them). After an update of Capacitor or of the
 Android tools, make a call from an emulator to a browser.
 
+Servers in the person's own network: from Android 17 on they don't answer an
+app without a permission. The app asks for it when such a server is opened,
+and never otherwise (`HomeNetwork.java`).
+
 Saved data: the account is kept as the website keeps it, encrypted in the
 app's private storage, and excluded from backups and device transfers.
 Once the person locks the device (Settings › Lock this device), its key
