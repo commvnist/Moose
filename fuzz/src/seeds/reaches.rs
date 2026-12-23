@@ -423,7 +423,15 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
         &["told of InvalidState"],
     ),
     ("engine_lies", "two of one place", &["told of Equivocated"]),
-    ("engine_lies", "opened", &["opened against the rules"]),
+    (
+        "engine_lies",
+        "opened",
+        if moose_client::HOLDS_OPENED {
+            &["opened against the rules"]
+        } else {
+            &["Entries"]
+        },
+    ),
     ("engine_lies", "unnamed", &["report shown"]),
     ("engine_lies", "keys wanted", &["MessageAccepted"]),
     (
