@@ -688,6 +688,20 @@ refused() { # refused <what> <why> <folder> [<argument of update>]
     check "$1 is refused with nothing changed" "grep -q \"$2\" '$WORK/outs' && grep -q 'Nothing was changed, and your server runs on' '$WORK/outs' && [ ! -e '$WORK/ran' ] && all_as_it_was | cmp -s - '$WORK/was'"
 }
 runs_version() { docker exec "$(cd "$WORK/stack" && docker compose ps -q moosed | head -n 1)" moosed version | grep -qx "moosed $1"; }
+# Checking a release by hand, against a checkout that trusts this test's key.
+mkdir -p "$WORK/checkout/scripts" "$WORK/checkout/deploy" "$WORK/files"
+cp scripts/verify-release.sh "$WORK/checkout/scripts"
+echo "releases@moose namespaces=\"git,moose-release\" $(cut -d ' ' -f 1,2 "$WORK/key.pub")" > "$WORK/checkout/deploy/release-signers"
+verifies() { # verifies <version> <file besides those of every release>...
+    rm -rf "$WORK/files" && mkdir "$WORK/files"
+    printf 'Moose v%s\ncommit 0\n' "$1" > "$WORK/files/RELEASE"
+    shift
+    (cd "$WORK/files" && touch moosed-linux-amd64 moose-web.tar.gz moose-image-linux-amd64.tar.gz install.sh compose.yaml Caddyfile livekit.yaml after-restore.sql "$@" && sums="$(sha256sum -- *)" && printf '%s\n' "$sums" > SHA256SUMS)
+    ssh-keygen -Y sign -q -f "$WORK/key" -n moose-release "$WORK/files/SHA256SUMS" 2>/dev/null
+    sh "$WORK/checkout/scripts/verify-release.sh" "$WORK/files" > "$WORK/outs" 2>&1
+}
+check "a release from before 0.10.0 can be checked, which had fewer files" "verifies 0.9.2 && grep -q '^Signed release of v0.9.2' '$WORK/outs'"
+check "a later one that lacks any of its files is refused" "verifies 0.10.0 moose-web.files moose-web.headers moose-age.tar.gz && ! verifies 0.10.0 moose-web.headers moose-age.tar.gz && grep -q \"doesn't list moose-web.files\" '$WORK/outs' && ! verifies 1.0.0 moose-web.files moose-web.headers && grep -q \"doesn't list moose-age\" '$WORK/outs'"
 refused "a release for a server with an image of its owner's" "moose update --releases" "$WORK/r1"
 (script="$WORK/r1/install.sh"; does "$WORK/r1" update --releases) || exit 1
 check "a server goes over to signed releases when told to" "runs_version 99.0.0 && grep -qx MOOSE_IMAGE=moose-release:99.0.0 '$WORK/stack/.env' && curl -fsSk https://$DOMAIN/healthz >/dev/null"

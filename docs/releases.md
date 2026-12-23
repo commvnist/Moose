@@ -48,7 +48,6 @@ known by its version is at
 Moose v0.9.0
 commit 5f0c…64 hexadecimal digits…
 date 2026-12-28
-previous 0.8.1
 size 48112345 moose-image-linux-amd64.tar.gz
 size 98765 install.sh
 ```
@@ -114,8 +113,10 @@ scripts/verify-release.sh path/to/release-files
 It checks the signature on `SHA256SUMS` against `deploy/release-signers`
 and each file against `SHA256SUMS`, and says which commit the release was
 built from. It needs all of the release's files in the folder and no others.
-For a release before 0.9.0, use the script of that release's tag. To check
-the tag:
+A release before 0.10.0 has no
+`moose-web.files`, `moose-web.headers` and `moose-age.tar.gz`, and the script
+doesn't ask for them there. For a release before 0.9.0, use the script of
+that release's tag. To check the tag:
 
 ```sh
 git -c gpg.ssh.allowedSignersFile=deploy/release-signers tag -v vX.Y.Z

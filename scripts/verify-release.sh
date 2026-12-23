@@ -19,12 +19,18 @@ signers="$(pwd)/deploy/release-signers"
 ssh-keygen -Y verify -f "$signers" -I releases@moose -n moose-release \
     -s "$dir/SHA256SUMS.sig" < "$dir/SHA256SUMS"
 (cd "$dir" && sha256sum --strict -c SHA256SUMS)
-built="moosed-linux-amd64 moose-web.tar.gz moose-web.files moose-web.headers moose-image-linux-amd64.tar.gz moose-age.tar.gz install.sh compose.yaml Caddyfile livekit.yaml after-restore.sql"
+built="moosed-linux-amd64 moose-web.tar.gz moose-image-linux-amd64.tar.gz install.sh compose.yaml Caddyfile livekit.yaml after-restore.sql"
 # As install.sh looks for it.
 listed() { awk -v f="$1" 'substr($0, 65) == "  " f { n = 1 } END { exit !n }' "$dir/SHA256SUMS"; }
-for f in RELEASE $built; do
-    listed "$f" || { echo "SHA256SUMS doesn't list $f." >&2; exit 1; }
-done
+must_list() { listed "$1" || { echo "SHA256SUMS doesn't list $1." >&2; exit 1; }; }
+must_list RELEASE
+version="$(sed -n '1s/^Moose v\([0-9]*\.[0-9]*\.[0-9]*\)$/\1/p' "$dir/RELEASE")"
+case "$version" in
+    '') echo "RELEASE names no version." >&2; exit 1 ;;
+    0.[0-9].*) ;;
+    *) built="$built moose-web.files moose-web.headers moose-age.tar.gz" ;; # since 0.10.0
+esac
+for f in $built; do must_list "$f"; done
 # Nor may a file that nobody signed pass for one of the release's.
 for f in "$dir"/*; do
     case "${f##*/}" in SHA256SUMS | SHA256SUMS.sig) continue ;; esac
