@@ -10,7 +10,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
@@ -752,6 +753,12 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+/// By a clock nobody sets, from the first call on.
+fn steady_ms() -> u64 {
+    static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
+    STARTED.elapsed().as_millis() as u64
+}
+
 impl Session<'_> {
     async fn run(
         mut self,
@@ -815,6 +822,7 @@ impl Session<'_> {
             tokio::select! {
                 frame = socket.next() => match frame {
                     Some(Ok(WsMessage::Binary(bytes))) => {
+                        self.engine.steady(now_ms(), steady_ms());
                         if let Err(e) = self.engine.receive(&bytes, now_ms()) {
                             self.tell(format!("The server sent something unreadable ({e}); reconnecting."));
                             return Ended::Dropped;
@@ -837,7 +845,10 @@ impl Session<'_> {
                         self.tell(format!("The state couldn't be saved ({e})."));
                     }
                 }
-                () = sleep_until(wakeup) => self.engine.tick(now_ms()),
+                () = sleep_until(wakeup) => {
+                    self.engine.steady(now_ms(), steady_ms());
+                    self.engine.tick(now_ms());
+                }
                 _ = save.tick() => {
                     state.keep(self.engine);
                     if let Err(e) = state.save() {

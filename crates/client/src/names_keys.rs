@@ -394,6 +394,59 @@ fn rows_that_show_nothing_cost_no_pages_or_only_once() {
     assert!(history(&mut r, &rows, false) <= 3);
 }
 
+/// The group is gone, as after a server went back, while pages come.
+#[test]
+fn rows_read_without_a_group_are_read_again_once_there_is_one() {
+    let mut r = Read::owned();
+    let head = Head {
+        sequence: 0,
+        hash: [0; 32],
+    };
+    r.e.slots.entry(r.channel).or_default().group = None;
+    let mut rows: Vec<(u64, bool)> = (1..=300).map(|id| (id, false)).collect();
+    rows.extend((301..=700).map(|id| (id, true)));
+    for filters in [false, true] {
+        assert_eq!(history(&mut r, &rows, filters), 1);
+        assert_eq!(r.e.channels[&r.channel].empty, None);
+    }
+    let state = pb::ClientState::decode(r.e.snapshot().as_slice()).unwrap();
+    assert_eq!(state.empty_rows, []);
+    let group = r.e.device.create_group(r.channel, 0, head).unwrap();
+    r.e.slots.get_mut(&r.channel).unwrap().group = Some(group);
+    // The page, those that show nothing, and the texts below them.
+    assert_eq!(history(&mut r, &rows, false), 5);
+    assert_eq!(r.e.channels[&r.channel].empty, Some((701, 351)));
+}
+
+/// What of a text this device can't show may be shown later.
+#[test]
+fn texts_that_show_nothing_yet_are_not_noted_as_nothing() {
+    let mut r = Read::owned();
+    let (channel, now) = (r.channel, r.e.now_ms);
+    r.e.send_text(channel, "hello", now);
+    let head = r.log().head_sequence;
+    let (sent, _) = r.send_queued(head).unwrap();
+    let text = |id, control| pb::StoredMessage {
+        id,
+        channel,
+        envelope: sent.envelope.clone(),
+        control,
+        ..Default::default()
+    };
+    // Copies of one text, of which it shows the first.
+    for control in [false, true] {
+        for ids in [1..=2, 3..=9] {
+            let page = pb::Messages {
+                messages: ids.map(|id| text(id, control)).collect(),
+                ..Default::default()
+            };
+            r.e.read_back(channel, page, Back::default());
+        }
+        let noted = r.e.channels[&channel].empty.is_some();
+        assert_eq!(noted, control);
+    }
+}
+
 /// Who may tell a key, and where, of three channels Carol reads. In the
 /// first only the owner may send.
 fn read_only() -> (Read, Id, Id) {
@@ -800,6 +853,105 @@ fn once_someone_left_an_app_writes_its_own_nickname_again_with_a_new_names_key()
     assert_eq!(after_the_wait(&mut r), None);
     assert_eq!(r.e.names_key_due_at, None);
     assert!(r.log().names_key_due);
+}
+
+/// Another member names a key that opens nothing before it, and tells it.
+fn part(r: &mut Read, who: &SigningKey, nickname: &str) -> NamesKey {
+    let (key, step) = names::next_step(who, r.log(), &NamesKeys::default());
+    assert!(step.older.is_empty());
+    let change = Change::SetNickname(pb::SetNickname {
+        member: who.public().to_vec(),
+        nickname: nickname.into(),
+        ..Default::default()
+    });
+    r.write(who, change, Some(step));
+    r.e.after_entry(vec![]);
+    r.e.offer_names_key(key);
+    key
+}
+
+#[test]
+fn keys_that_open_no_other_are_joined_after_a_wait_though_nobody_changes_anything() {
+    let mut r = Read::owned();
+    let (bob, carol) = (SigningKey::generate(), SigningKey::generate());
+    r.admit(&bob);
+    r.admit(&carol);
+    r.e.after_entry(vec![]);
+    assert_eq!(r.e.names_key_due_at, None);
+    let theirs = part(&mut r, &bob, "Bobby");
+    assert!(!r.log().names_key_due);
+    assert_eq!(r.e.names_keys.roots().len(), 2);
+    let wait = r.e.names_key_due_at.unwrap() - r.e.now_ms;
+    assert!((500_000..635_000).contains(&wait), "{wait}");
+    let entry = after_the_wait(&mut r).expect("it is submitted");
+    let step = open_entry(&entry).unwrap().0.names_key.unwrap();
+    assert_eq!(step.older.len(), 2);
+    r.answer(
+        |p| matches!(p, Pending::Submit(_)),
+        Reply::EntryAccepted(pb::EntryAccepted::default()),
+    );
+    let joined = NamesKeys::of(r.log(), r.e.names_key());
+    assert!(joined.holds(&theirs) && joined.holds(&r.first));
+    assert_eq!(r.e.names_key_due_at, None);
+
+    // Not where the member appears offline.
+    part(&mut r, &bob, "Rob");
+    r.e.statuses.hidden = Some(true);
+    assert_eq!(after_the_wait(&mut r), None);
+    r.e.statuses.hidden = None;
+    r.e.plan_names_key();
+    assert!(r.e.names_key_due_at.is_some());
+
+    // Another app joins them first: this one waits for its key, and writes
+    // no more, though it doesn't hold it yet.
+    let held = NamesKeys::of(r.log(), r.e.names_keys.roots().to_vec());
+    let (key, step) = names::next_step(&carol, r.log(), &held);
+    let again = names::nickname_again(r.log(), &held, &carol.public()).unwrap();
+    r.write(&carol, again, Some(step));
+    r.e.after_entry(vec![]);
+    assert_eq!(r.e.names_keys.roots().len(), 2);
+    assert_eq!(r.e.names_key_due_at, None);
+    r.e.offer_names_key(key);
+    assert_eq!(r.e.names_keys.roots().len(), 1);
+    assert_eq!(r.e.names_key_due_at, None);
+}
+
+/// However often someone names keys that link to nothing.
+#[test]
+fn apps_join_keys_no_more_than_once_in_ten_minutes() {
+    let (mut r, bob) = (Read::owned(), SigningKey::generate());
+    let carol = SigningKey::generate();
+    r.admit(&bob);
+    r.admit(&carol);
+    let (start, mut written) = (r.e.now_ms, Vec::new());
+    for minute in 1..=120 {
+        r.e.tick(start + minute * 60_000);
+        if let Some(entry) = r.submitted().pop() {
+            written.push(minute);
+            assert!(open_entry(&entry).unwrap().0.names_key.is_some());
+            r.answer(
+                |p| matches!(p, Pending::Submit(_)),
+                Reply::EntryAccepted(pb::EntryAccepted::default()),
+            );
+        }
+        if minute == 60 {
+            // Another app's, just as this one's turn comes nearer.
+            let held = NamesKeys::of(r.log(), r.e.names_keys.roots().to_vec());
+            let (key, step) = names::next_step(&carol, r.log(), &held);
+            let again = names::nickname_again(r.log(), &held, &carol.public()).unwrap();
+            r.write(&carol, again, Some(step));
+            r.e.after_entry(vec![]);
+            r.e.offer_names_key(key);
+            written.push(minute);
+        }
+
+        let nickname = format!("Bob {minute}");
+        part(&mut r, &bob, &nickname);
+    }
+    // They are joined all the same.
+    assert!(written.len() >= 6, "{written:?}");
+    let apart = |w: &[u64]| w[1] - w[0] >= 10 || w[1] == 60;
+    assert!(written.windows(2).all(apart), "{written:?}");
 }
 
 /// Two who each name a key before hearing of the other's.

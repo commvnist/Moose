@@ -29,15 +29,74 @@ pub struct Opening {
     entitled: BTreeSet<PublicKey>,
     /// Who else sees it now.
     outside: BTreeSet<PublicKey>,
+    /// Who else saw it for a while.
+    gone: BTreeSet<PublicKey>,
     /// Nobody else has seen it yet: who does may come later.
     unused: bool,
 }
 
 impl Opening {
-    /// Whether anyone who isn't entitled to sees the channel, or may.
+    /// Whether anyone who isn't entitled to sees the channel, or may. Else
+    /// it is over, and only who is gone is kept, as they may come back.
     fn stands(&self) -> bool {
         self.unused || !self.outside.is_empty()
     }
+
+    /// After an entry that `right` says was by someone entitled, with
+    /// `before` who saw the channel until then where it was over. Answers
+    /// false where nothing of it is left: such an entry let people in, and
+    /// all who see the channel are entitled.
+    fn moved(
+        &mut self,
+        c: &Community,
+        channel: Id,
+        right: bool,
+        before: Option<&BTreeSet<PublicKey>>,
+    ) -> bool {
+        let now = c.head_time;
+        if !self.stands() {
+            let back = |m: &&PublicKey| c.members.contains_key(m) && sees(c, m, channel, now);
+            let back: BTreeSet<_> = self.gone.iter().filter(back).copied().collect();
+            if back.is_empty() {
+                return !(right && before.is_some_and(|b| !viewers(c, channel, now).is_subset(b)));
+            }
+            self.entitled = viewers(c, channel, now);
+            self.entitled.retain(|m| !back.contains(m));
+            self.gone.retain(|m| !back.contains(m));
+            self.outside = back;
+            return true;
+        }
+        let mut outside = viewers(c, channel, now);
+        outside.retain(|m| !self.entitled.contains(m));
+        let mut let_in = false;
+        if right {
+            // Whoever comes by this entry comes by right.
+            let (known, new): (_, BTreeSet<_>) = (outside.into_iter())
+                .partition(|m| self.outside.contains(m) || self.gone.contains(m));
+            outside = known;
+            let_in = !new.is_empty();
+            self.entitled.extend(new);
+        }
+        self.unused &= outside.is_empty();
+        let earlier = std::mem::replace(&mut self.outside, outside);
+        self.gone.extend(earlier);
+        self.gone.retain(|m| !self.outside.contains(m));
+        if self.stands() {
+            return true;
+        }
+        self.entitled.clear();
+        !let_in
+    }
+}
+
+/// What [`Engine::judge_opening`] finds before an entry is applied.
+#[derive(Default)]
+pub(crate) struct Judged {
+    /// The channels it opens against the rules, with who sees each.
+    opened: Vec<(Id, BTreeSet<PublicKey>)>,
+    /// Who sees the channels whose opening is over, where its author is
+    /// entitled to let people in there.
+    before: BTreeMap<Id, BTreeSet<PublicKey>>,
 }
 
 #[derive(Default)]
@@ -63,6 +122,7 @@ impl Openings {
                 sequence: o.sequence,
                 entitled: keys(&o.entitled)?,
                 outside: keys(&o.outside)?,
+                gone: keys(&o.gone)?,
                 unused: o.unused,
             };
             Some((o.channel, opening))
@@ -94,6 +154,7 @@ impl Openings {
                 by: o.by.to_vec(),
                 entitled: keys(&o.entitled),
                 outside: keys(&o.outside),
+                gone: keys(&o.gone),
                 unused: o.unused,
             })
             .collect();
@@ -132,12 +193,35 @@ impl Openings {
 /// Who sees `channel` at `now`.
 fn viewers(c: &Community, channel: Id, now: u64) -> BTreeSet<PublicKey> {
     let members = c.members.keys().copied();
-    members
-        .filter(|m| {
-            let permissions = c.channel_permissions(m, channel, now);
-            permissions.contains(Permissions::VIEW_CHANNEL)
-        })
-        .collect()
+    members.filter(|m| sees(c, m, channel, now)).collect()
+}
+
+fn sees(c: &Community, member: &PublicKey, channel: Id, now: u64) -> bool {
+    let permissions = c.channel_permissions(member, channel, now);
+    permissions.contains(Permissions::VIEW_CHANNEL)
+}
+
+/// Whether `who` sees every channel there is.
+fn sees_all(c: &Community, who: &PublicKey) -> bool {
+    c.acts_as_owner(who) || (c.base_permissions(who)).contains(Permissions::ADMINISTRATOR)
+}
+
+/// Whether `change` can let someone into a channel who is a member already.
+fn may_let_in(change: &Change) -> bool {
+    !matches!(
+        change,
+        Change::Join(_)
+            | Change::Leave(_)
+            | Change::Kick(_)
+            | Change::Ban(_)
+            | Change::Unban(_)
+            | Change::SetNickname(_)
+            | Change::DeleteMessage(_)
+            | Change::RotateIdentity(_)
+            | Change::UpdateIdentity(_)
+            | Change::CreateInvite(_)
+            | Change::RevokeInvite(_)
+    )
 }
 
 /// Whether `change` sets who sees `channel`.
@@ -159,21 +243,28 @@ fn sets_access(c: &Community, change: &Change, channel: Id) -> bool {
 }
 
 impl Engine {
-    /// Judges `entry`, the next of the log, before it is applied: the
-    /// channels it opens against the rules, with who sees each now.
-    pub(crate) fn judge_opening(
-        &self,
-        sequence: u64,
-        entry: &Signed,
-    ) -> Vec<(Id, BTreeSet<PublicKey>)> {
-        let judges = self.openings.judges(sequence);
+    /// Judges `signed`, the next of the log, before it is applied; `entry`
+    /// is what it holds.
+    pub(crate) fn judge_opening(&self, signed: &Signed, entry: &pb::CommunityEntry) -> Judged {
+        let judges = self.openings.judges(entry.sequence);
         let Some(c) = self.community.as_ref().filter(|_| judges) else {
-            return Vec::new();
+            return Judged::default();
         };
-        let opened = c.opened_against_rules(entry).into_iter();
-        opened
-            .map(|channel| (channel, viewers(c, channel, c.head_time)))
-            .collect()
+        let now = c.head_time;
+        let opened = c.opened_against_rules(signed).into_iter();
+        let mut judged = Judged {
+            opened: opened.map(|ch| (ch, viewers(c, ch, now))).collect(),
+            before: BTreeMap::new(),
+        };
+        let lets_in = entry.change.as_ref().is_some_and(may_let_in);
+        let author = PublicKey::from_bytes(&entry.author).ok();
+        let author = author.filter(|a| lets_in && c.members.contains_key(a));
+        if let Some(author) = author {
+            let over = self.openings.channels.iter().filter(|(_, o)| !o.stands());
+            let over = over.filter(|&(&ch, _)| sees_all(c, &author) || sees(c, &author, ch, now));
+            judged.before = over.map(|(&ch, _)| (ch, viewers(c, ch, now))).collect();
+        }
+        judged
     }
 
     /// After an entry: those channels wait from here on. Answers those that
@@ -182,12 +273,13 @@ impl Engine {
         &mut self,
         entry: &pb::CommunityEntry,
         effect: &Effect,
-        opened: Vec<(Id, BTreeSet<PublicKey>)>,
+        judged: Judged,
     ) -> Vec<Id> {
         if !self.openings.judges(entry.sequence) {
             return Vec::new();
         }
         self.openings.judged_to = entry.sequence + 1;
+        let Judged { opened, before } = judged;
         if opened.is_empty() && self.openings.channels.is_empty() {
             return Vec::new();
         }
@@ -197,7 +289,6 @@ impl Engine {
         let Ok(author) = PublicKey::from_bytes(&entry.author) else {
             return Vec::new();
         };
-        let now = c.head_time;
         let moves = !matches!(
             effect,
             Effect::None
@@ -206,13 +297,11 @@ impl Engine {
                 | Effect::ReplicasChanged
                 | Effect::MessageDeleted { .. }
         );
+        let owns = sees_all(c, &author);
         let (mut settled, mut resumed) = (Vec::new(), Vec::new());
         for (&channel, opening) in &mut self.openings.channels {
-            let entitled = opening.entitled.contains(&author)
-                || c.acts_as_owner(&author)
-                || c.base_permissions(&author)
-                    .contains(Permissions::ADMINISTRATOR);
-            if !c.channels.contains_key(&channel) || entitled && sets_access(c, change, channel) {
+            let right = owns || opening.entitled.contains(&author) || before.contains_key(&channel);
+            if !c.channels.contains_key(&channel) || right && sets_access(c, change, channel) {
                 settled.push(channel);
                 continue;
             }
@@ -220,27 +309,20 @@ impl Engine {
                 continue;
             }
             if let Effect::IdentityRotated { old, new } = effect {
-                for keys in [&mut opening.entitled, &mut opening.outside] {
+                for keys in [
+                    &mut opening.entitled,
+                    &mut opening.outside,
+                    &mut opening.gone,
+                ] {
                     if keys.remove(old) {
                         keys.insert(*new);
                     }
                 }
             }
             let stood = opening.stands();
-            let mut outside = viewers(c, channel, now);
-            outside.retain(|m| !opening.entitled.contains(m));
-            if entitled {
-                // Whoever comes by this entry comes by right.
-                let (known, new) = outside
-                    .into_iter()
-                    .partition(|m| opening.outside.contains(m));
-                outside = known;
-                opening.entitled.extend::<BTreeSet<_>>(new);
-            }
-            opening.unused &= outside.is_empty();
-            opening.outside = outside;
-            // It is kept: whoever was let in may come back.
-            if stood && !opening.stands() {
+            if !opening.moved(c, channel, right, before.get(&channel)) {
+                settled.push(channel);
+            } else if stood && !opening.stands() {
                 resumed.push(channel);
             }
         }
@@ -255,14 +337,19 @@ impl Engine {
             if let Some(earlier) = self.openings.of(channel) {
                 entitled.retain(|m| earlier.entitled.contains(m));
             }
-            let mut outside = viewers(c, channel, now);
+            let mut outside = viewers(c, channel, c.head_time);
             outside.retain(|m| !entitled.contains(m));
+            let mut gone = (self.openings.channels.remove(&channel))
+                .map(|o| o.gone)
+                .unwrap_or_default();
+            gone.retain(|m| !outside.contains(m) && !entitled.contains(m));
             let opening = Opening {
                 by: author,
                 sequence: entry.sequence,
                 entitled,
                 unused: outside.is_empty(),
                 outside,
+                gone,
             };
             self.openings.channels.insert(channel, opening);
         }
@@ -519,6 +606,96 @@ mod tests {
         assert!(!r.e.openings.let_in(channel, &nina.public()));
         assert!(r.e.opening(channel).is_some());
         r.write(&nina, sight(channel, view, false), None);
+        assert_eq!(r.e.opening(channel), None);
+    }
+
+    fn kicks(who: &SigningKey) -> Change {
+        Change::Kick(pb::Kick {
+            member: who.public().to_vec(),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn an_opening_that_is_over_is_gone_once_someone_entitled_lets_people_in() {
+        let view = |permissions: Permissions| {
+            Change::EditRole(pb::EditRole {
+                role: EVERYONE,
+                permissions: Some(permissions.0),
+                ..Default::default()
+            })
+        };
+        for kicked_first in [true, false] {
+            let (mut r, by, mallory) = private();
+            let (channel, nina) = (r.channel, SigningKey::generate());
+            r.admit(&SigningKey::generate());
+            // Hidden by what everyone may do, and from Mallory's role.
+            let keepers = *r.log().members[&mallory.public()].roles.first().unwrap();
+            let role = Change::EditRole(pb::EditRole {
+                role: keepers,
+                permissions: Some(Permissions::MANAGE_ROLES.0 | Permissions::VIEW_CHANNEL.0),
+                ..Default::default()
+            });
+            r.write(&by, role, None);
+            r.write(&by, sight(channel, Subject::Role(keepers), false), None);
+            let everyone = r.log().roles[&EVERYONE].permissions;
+            let seen = everyone.union(Permissions::VIEW_CHANNEL);
+            let hidden = Permissions(seen.0 & !Permissions::VIEW_CHANNEL.0);
+            r.write(&by, view(hidden), None);
+            let clear = Change::SetOverwrite(pb::SetOverwrite {
+                target: Some(Target::Channel(channel)),
+                subject: Some(Subject::Role(EVERYONE)),
+                ..Default::default()
+            });
+            r.write(&by, clear, None);
+            r.write(&mallory, sight(channel, member(&mallory), true), None);
+            assert!(r.e.opening(channel).is_some());
+            if kicked_first {
+                r.write(&by, kicks(&mallory), None);
+                assert_eq!(r.e.opening(channel), None);
+                assert_eq!(r.e.openings.channels.len(), 1);
+            }
+            r.write(&by, view(seen), None);
+            if kicked_first {
+                assert!(r.e.openings.channels.is_empty());
+            } else {
+                // She sees it still as she let herself in.
+                assert!(r.e.opening(channel).is_some());
+                r.write(&by, kicks(&mallory), None);
+                assert_eq!(r.e.opening(channel), None);
+            }
+            r.admit(&nina);
+            assert_eq!(r.e.opening(channel), None);
+            if kicked_first {
+                // Also Mallory sees it by right now.
+                r.join(&mallory);
+                assert_eq!(r.e.opening(channel), None);
+            }
+            says(&mut r, "hello");
+            assert!(r.send_queued(99).is_some());
+        }
+    }
+
+    /// Whoever comes after it was over came by right.
+    #[test]
+    fn what_is_over_keeps_only_who_was_let_in() {
+        let (mut r, by, mallory) = private();
+        let (channel, bob) = (r.channel, SigningKey::generate());
+        r.admit(&bob);
+        r.write(&mallory, sight(channel, member(&mallory), true), None);
+        r.write(&by, kicks(&mallory), None);
+        let kept = &r.e.openings.channels[&channel];
+        assert!(kept.entitled.is_empty() && kept.outside.is_empty());
+        assert_eq!(kept.gone, [mallory.public()].into());
+        let state = r.e.snapshot();
+        let state = pb::ClientState::decode(state.as_slice()).unwrap();
+        assert_eq!(state.openings[0].entitled.len(), 0);
+        r.e = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
+        r.join(&mallory);
+        let back = r.e.opening(channel).unwrap();
+        assert_eq!(back.outside, [mallory.public()].into());
+        assert_eq!(back.entitled, [by.public()].into());
+        r.write(&by, kicks(&mallory), None);
         assert_eq!(r.e.opening(channel), None);
     }
 

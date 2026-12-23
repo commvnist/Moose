@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use moose_core::keys::PublicKey;
 use moose_core::member::is_member_address;
-use moose_core::names;
+use moose_core::names::{self, KeyId};
 use moose_core::status::{self, SEALED_BYTES, Status};
 use moose_proto::v1::client_frame::Request;
 use moose_proto::v1::community_entry::Change;
@@ -96,8 +96,9 @@ pub(crate) struct Statuses {
     wish: Option<(Wish, Source)>,
     /// Chosen on this device, and its words aren't there yet.
     owed: Option<Status>,
-    /// Since when this device lacks the log's newest names key (ms).
-    key_missing: Option<u64>,
+    /// The log's newest names key where this device lacks it, and since when
+    /// (ms).
+    key_missing: Option<(KeyId, u64)>,
     /// Its own went out meanwhile under an older one.
     under_older: bool,
     /// Another device may post the same before this time.
@@ -355,7 +356,10 @@ impl Engine {
         if *from == Source::Kept || *from == Source::Read && s.owed.is_none() {
             return;
         }
-        if let (Some(status), Some((at, _))) = (&mut wish.status, s.newest.get(&me)) {
+        let there = s.rows.get(&me).and_then(|r| r.opened.as_ref());
+        let there = there.map(Status::chosen_at);
+        let there = there.or_else(|| Some(s.newest.get(&me)?.0));
+        if let (Some(status), Some(at)) = (&mut wish.status, there) {
             status.changed_at = status.changed_at.max(at.saturating_add(1));
         }
     }
@@ -364,10 +368,12 @@ impl Engine {
     fn look_for_names_key(&mut self) {
         let c = self.community.as_ref();
         let newest = c.and_then(|c| c.names_key_newest);
-        let lacks = newest.is_some_and(|id| self.names_keys.get(&id).is_none());
-        let now = self.now_ms;
+        let lacked = newest.filter(|id| self.names_keys.get(id).is_none());
         let s = &mut self.statuses;
-        s.key_missing = lacks.then(|| s.key_missing.unwrap_or(now));
+        // Each is waited for from when it was named: who has the one before
+        // may be who it was named for.
+        let since = s.key_missing.filter(|(id, _)| Some(*id) == lacked);
+        s.key_missing = lacked.map(|id| since.unwrap_or((id, self.now_ms)));
     }
 
     /// Whether this member's own row, sealed under an older names key, goes
@@ -625,7 +631,7 @@ impl Engine {
         };
         let settled = settled(wanted, now);
         if same || only_lapsed(&settled, &shown) {
-            wanted.changed_at = wanted.changed_at.max(shown.changed_at);
+            wanted.changed_at = wanted.changed_at.max(shown.chosen_at());
         }
         if same_words(&settled, &shown) {
             s.owed = None;
@@ -742,17 +748,20 @@ impl Engine {
             return None;
         }
         let newest = s.newest.get(&me).map_or(0, |(at, _)| *at);
-        if there.is_some_and(|t| t.changed_at > wanted.changed_at) {
-            // Another device's choice is newer; this one hears of it.
+        if there.is_some_and(|t| t.chosen_at() > wanted.changed_at) {
+            // Another device's choice is newer; this one hears of it. What
+            // changed by itself since the choice counts as of the choice.
             return None;
         }
-        wanted.changed_at = wanted.changed_at.max(newest.saturating_add(1));
+        let chosen_at = wanted.changed_at;
+        wanted.changed_at = chosen_at.max(newest.saturating_add(1));
+        wanted.raised = wanted.changed_at - chosen_at;
         Some(Some(wanted))
     }
 
     /// Until when a status waits for the log's newest names key (ms).
     fn waits_for_key(&self) -> Option<u64> {
-        Some(self.statuses.key_missing? + KEY_WAIT_MS)
+        Some(self.statuses.key_missing?.1 + KEY_WAIT_MS)
     }
 
     /// Whether the server is to be told of appearing offline or not.
@@ -911,7 +920,7 @@ mod tests {
     use crate::names_keys::Read;
 
     /// What a server does with statuses, for devices that are connected.
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     struct Server {
         rows: BTreeMap<Vec<u8>, pb::StatusRow>,
         hidden: BTreeSet<Vec<u8>>,
@@ -1419,6 +1428,97 @@ mod tests {
         give(&mut r, wish(State::Away, "lunch"), true);
         server.serve(&mut [&mut r]);
         assert_eq!(server.asked, 1);
+    }
+
+    /// Whoever went first may have been told the second key, or named it.
+    #[test]
+    fn a_status_waits_anew_for_each_names_key_that_is_missing() {
+        let (mut r, mut server) = (Read::owned(), Server::default());
+        let bob = SigningKey::generate();
+        r.admit(&bob);
+        let name = |r: &mut Read, held: &[names::NamesKey], nickname: &str| {
+            let held = moose_core::names::NamesKeys::of(r.log(), held.iter().copied());
+            let (key, step) = names::next_step(&bob, r.log(), &held);
+            let mut change = Change::SetNickname(pb::SetNickname {
+                member: bob.public().to_vec(),
+                nickname: nickname.into(),
+                ..Default::default()
+            });
+            names::seal_change(&mut change, &key, true);
+            if let (Change::SetNickname(c), false) = (&mut change, nickname == "Bobby") {
+                c.nickname = names::OTHER_PLACEHOLDER.into();
+            }
+            r.write(&bob, change, Some(step));
+            key
+        };
+        let old = r.e.newest_names_key_held().unwrap();
+        let first = name(&mut r, &[old], "Bobby");
+        connect(&mut r, false);
+        server.serve(&mut [&mut r]);
+        pass(&mut r, KEY_WAIT_MS - 1_000);
+        server.serve(&mut [&mut r]);
+        let second = name(&mut r, &[old, first], "Rob");
+        give(&mut r, wish(State::Away, "lunch"), true);
+        pass(&mut r, KEY_WAIT_MS - 1_000);
+        server.serve(&mut [&mut r]);
+        assert_eq!(server.asked, 0);
+        // The first alone isn't what it waits for.
+        r.e.offer_names_key(first);
+        server.serve(&mut [&mut r]);
+        assert_eq!(server.asked, 0);
+        r.e.offer_names_key(second);
+        server.serve(&mut [&mut r]);
+        assert_eq!(server.asked, 1);
+        let me = r.e.identity().to_vec();
+        assert!(server.rows[&me].sealed.starts_with(&names::check(&second)));
+    }
+
+    /// Each change by itself puts the row above the one before.
+    #[test]
+    fn a_choice_counts_by_when_it_was_made_not_by_what_changed_by_itself_since() {
+        let (mut r, mut server) = (Read::owned(), Server::default());
+        let me = r.e.identity();
+        connect(&mut r, false);
+        give(&mut r, wish(State::Online, "lunch"), true);
+        server.serve(&mut [&mut r]);
+        let chosen = server.status(&r, &me).unwrap().changed_at;
+        for state in [State::Away, State::Online, State::Away] {
+            let automatic = Wish {
+                automatic: true,
+                ..wish(state, "lunch")
+            };
+            give(&mut r, automatic, false);
+            pass(&mut r, TURN_MS);
+            server.serve(&mut [&mut r]);
+        }
+        let there = server.status(&r, &me).unwrap();
+        assert!(there.changed_at > chosen + 1);
+        assert_eq!(there.chosen_at(), chosen);
+        // Another device's, made since, from the vault: here, and by an app
+        // started after that.
+        for restarted in [false, true] {
+            let (mut r, mut server) = (twin(&r), server.clone());
+            connect(&mut r, false);
+            if restarted {
+                r = twin(&r);
+                connect(&mut r, false);
+            }
+            let mut older = wish(State::DoNotDisturb, "early");
+            older.status.as_mut().unwrap().changed_at = chosen - 1;
+            give(&mut r, older, false);
+            pass(&mut r, TURN_MS);
+            server.serve(&mut [&mut r]);
+            assert_eq!(server.status(&r, &me).unwrap().text, "lunch");
+            let mut newer = wish(State::DoNotDisturb, "in a meeting");
+            newer.status.as_mut().unwrap().changed_at = chosen + 1;
+            give(&mut r, newer, false);
+            pass(&mut r, TURN_MS);
+            server.serve(&mut [&mut r]);
+            let shown = server.status(&r, &me).unwrap();
+            assert_eq!(shown.text, "in a meeting");
+            assert!(shown.changed_at > there.changed_at);
+            assert_eq!(shown.chosen_at(), chosen + 1);
+        }
     }
 
     #[test]
