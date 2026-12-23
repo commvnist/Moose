@@ -307,6 +307,9 @@ interrupted test left.
   you write can still see it, and so can a server running a version
   before 0.10. A channel in slow mode is the exception, and so is a
   message from an app older than 0.7: there the sender is kept with it.
+  So that nobody fills the server's space for files alone, it remembers, in
+  memory only, how many megabytes of files each person sent in the last 30
+  to 60 days.
 
 The design and its threat model are in
 [docs/design/0001-architecture-services-and-ux.md](docs/design/0001-architecture-services-and-ux.md),

@@ -15,6 +15,7 @@ use common::*;
 use moose_core::account::Suite;
 use moose_core::address::Host;
 use moose_server::config::LiveKitConfig;
+use moose_server::gateway::now_seconds;
 use opaque_ke::ClientRegistration;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -167,112 +168,522 @@ async fn uploads_that_are_refused_count_against_no_share() {
     }
 }
 
-/// Sent files of a conversation don't say who uploaded them, so they count
-/// against the person hosting it: neither they nor someone they invited
-/// gets past a share by sending what they upload.
-#[tokio::test]
-async fn sent_files_count_against_the_conversation_s_host() {
-    guests_fill_only_their_share(false).await;
+/// A conversation some send files in: its space, channel and epoch.
+#[derive(Clone, Copy)]
+struct Chat {
+    space: u64,
+    channel: u64,
+    epoch: u64,
 }
 
-/// Nor does someone who isn't a member fill a member's far larger share.
-#[tokio::test]
-async fn a_guest_s_sent_files_leave_a_member_s_share_to_the_member() {
-    guests_fill_only_their_share(true).await;
+/// A founded server with a cap of 1 GB, whose processes share a Valkey.
+async fn with_valkey() -> (TestServer, Person, Client) {
+    founded_with(|c| {
+        c.media_max_gb = 1;
+        c.valkey_url = Some(valkey());
+    })
+    .await
 }
 
-async fn guests_fill_only_their_share(of_member: bool) {
-    let (server, owner, _community) = founded_with(|c| c.media_max_gb = 1).await;
-    let guest = Person::new();
-    let host = if of_member { owner } else { Person::new() };
-    let (mut hosts, chat) = own_conversation(&server, &host, "host").await;
+fn valkey() -> String {
+    std::env::var("MOOSE_TEST_VALKEY_URL")
+        .expect("set MOOSE_TEST_VALKEY_URL to a Valkey URL, such as redis://127.0.0.1:6379")
+}
+
+/// A conversation of `host`'s that `guest`, whose client is `guests`, joined.
+async fn chat(
+    server: &TestServer,
+    host: &Person,
+    name: &str,
+    guest: &Person,
+    guests: &mut Client,
+) -> (Client, Chat) {
+    let (mut hosts, channel) = own_conversation(server, host, name).await;
     let space = hosts.space;
     let entry = hosts
-        .entry(&host.identity, invite_for(b"for-guest", &guest))
+        .entry(&host.identity, invite_for(name.as_bytes(), guest))
         .await;
     hosts.submit(entry).await.unwrap();
-    let (mut guests, own) = own_conversation(&server, &guest, "guest").await;
-    let own_space = guests.space;
     guests.open_space(space).await.unwrap();
     let entry = guests
-        .entry(&guest.identity, join(&guest, b"for-guest"))
+        .entry(&guest.identity, join(guest, name.as_bytes()))
         .await;
     guests.submit(entry).await.unwrap();
+    let epoch = start_group(&mut hosts, host, channel).await;
+    let chat = Chat {
+        space,
+        channel,
+        epoch,
+    };
+    (hosts, chat)
+}
 
-    // Of the 562 MB there, one who isn't a member holds a quarter of what
-    // is left free: with 20 MB files, five.
-    let mut sent = 0;
-    let full = loop {
-        match create_upload(&mut guests, upload(chat, 20_000_000)).await {
-            Ok(()) => sent += 1,
-            Err(e) => break e,
+/// A new person in the server's community, which `owner` founded.
+async fn member(server: &TestServer, owner: &Person, community: &mut Client) -> (Person, Client) {
+    let person = Person::new();
+    let entry = community
+        .entry(&owner.identity, invite_for(b"member", &person))
+        .await;
+    community.submit(entry).await.unwrap();
+    let (mut client, _) = Client::login(server, &person).await;
+    let entry = client
+        .entry(&person.identity, join(&person, b"member"))
+        .await;
+    client.submit(entry).await.unwrap();
+    (person, client)
+}
+
+const FILE: u64 = 20_000_000;
+
+/// Asks again once a client that is too fast may.
+async fn patient(client: &mut Client, request: Request) -> Result<Reply, pb::Error> {
+    loop {
+        match client.request(request.clone()).await {
+            Err(e) if e.message.starts_with("Slow down") => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            answer => return answer,
         }
-        // As sending it leaves it.
-        sqlx::query(
-            "WITH sent AS (
-                 INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control)
-                 VALUES ($1, $2, '', 1, '\\x02', 1700000000, false) RETURNING id)
-             UPDATE blobs SET complete = true, attached_at = 1, uploader = '', message = sent.id
-             FROM sent WHERE attached_at IS NULL",
-        )
-        .bind(space as i64)
-        .bind(chat as i64)
+    }
+}
+
+/// Uploads a file of 20 MB in `chat`, and doesn't send it.
+async fn uploaded(
+    server: &TestServer,
+    client: &mut Client,
+    chat: Chat,
+) -> Result<Vec<u8>, pb::Error> {
+    let file = Request::CreateUpload(upload(chat.channel, FILE));
+    let Reply::UploadReady(ready) = patient(client, file).await? else {
+        panic!("no upload")
+    };
+    sqlx::query("UPDATE blobs SET complete = true WHERE id = $1")
+        .bind(&ready.blob)
         .execute(&server.pool)
         .await
         .unwrap();
-        server.app.media.shares.read(Duration::ZERO).await.unwrap();
-        assert!(sent < 30, "sent files count against nobody");
-    };
-    assert_eq!(sent, 5);
-    assert_eq!(
-        full.message,
-        if of_member {
-            "This conversation has no room left for files from people who aren't members of this server's community."
-        } else {
-            "The person hosting this conversation has no room left for files on this server."
-        }
-    );
-    let e = create_upload(&mut hosts, upload(chat, 20_000_000)).await;
-    if of_member {
-        e.unwrap();
-    } else {
-        assert!(e.unwrap_err().message.starts_with("You've used your share"));
-    }
-    // The guest's own share is untouched, in a conversation of theirs.
-    guests.open_space(own_space).await.unwrap();
-    create_upload(&mut guests, upload(own, 20_000_000))
-        .await
-        .unwrap();
+    Ok(ready.blob)
 }
 
-/// What someone uploads and hasn't sent counts against them wherever it is.
-#[tokio::test]
-async fn files_not_sent_yet_count_against_who_uploads_them() {
-    let (server, owner, _community) = founded_with(|c| c.media_max_gb = 1).await;
-    // The owner is a member, and may hold far more than the guest.
-    let guest = Person::new();
-    let (mut hosts, chat) = own_conversation(&server, &owner, "owner").await;
-    let entry = hosts
-        .entry(&owner.identity, invite_for(b"for-guest", &guest))
-        .await;
-    hosts.submit(entry).await.unwrap();
-    let (mut guests, _) = Client::login(&server, &guest).await;
-    guests.open_space(hosts.space).await.unwrap();
-    let entry = guests
-        .entry(&guest.identity, join(&guest, b"for-guest"))
-        .await;
-    guests.submit(entry).await.unwrap();
-    for _ in 0..5 {
-        create_upload(&mut guests, upload(chat, 20_000_000))
-            .await
-            .unwrap();
-        server.app.media.shares.read(Duration::ZERO).await.unwrap();
+async fn post(client: &mut Client, m: pb::SendMessage) -> u64 {
+    match patient(client, Request::SendMessage(m)).await.unwrap() {
+        Reply::MessageAccepted(accepted) => accepted.id,
+        other => panic!("unexpected reply {other:?}"),
     }
-    let e = create_upload(&mut guests, upload(chat, 20_000_000)).await;
-    assert!(e.unwrap_err().message.starts_with("You've used your share"));
-    create_upload(&mut hosts, upload(chat, 20_000_000))
+}
+
+/// A message that whoever knows `secret` may delete.
+fn text(chat: Chat, secret: [u8; 32], files: Vec<Vec<u8>>) -> pb::SendMessage {
+    pb::SendMessage {
+        channel: chat.channel,
+        epoch: chat.epoch,
+        envelope: vec![2; 64],
+        send_id: moose_server::random_bytes::<16>().to_vec(),
+        delete_tag: moose_core::deletion::tag(&secret).to_vec(),
+        attachments: files,
+        ..Default::default()
+    }
+}
+
+/// Sends a file of 20 MB in `chat`, in a message whose id it returns.
+async fn send_file(server: &TestServer, client: &mut Client, chat: Chat) -> Result<u64, pb::Error> {
+    let file = uploaded(server, client, chat).await?;
+    Ok(post(client, text(chat, [7; 32], vec![file])).await)
+}
+
+/// How many files of 20 MB `client` can send in `chat`, one after another,
+/// before it has used its share.
+async fn sends(server: &TestServer, client: &mut Client, chat: Chat) -> usize {
+    client.open_space(chat.space).await.unwrap();
+    for sent in 0.. {
+        if let Err(e) = send_file(server, client, chat).await {
+            assert_eq!(
+                e.message,
+                "You've used your share of this server's space for files. Delete some files you sent on it, or ask its owner for more room."
+            );
+            return sent;
+        }
+        assert!(sent < 40, "sent files count against nobody");
+    }
+    unreachable!()
+}
+
+/// Has the Valkey hold nothing of `server`'s, as after a restart, and
+/// returns what it held.
+async fn valkey_restarted(server: &TestServer) -> Vec<(String, String)> {
+    let mut valkey = redis::Client::open(valkey())
+        .unwrap()
+        .get_multiplexed_async_connection()
         .await
         .unwrap();
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    let keys: Vec<String> = redis::cmd("KEYS")
+        .arg(format!("moose:*:{database}:sent:*"))
+        .query_async(&mut valkey)
+        .await
+        .unwrap();
+    let mut held = Vec::new();
+    for key in keys {
+        let sum = redis::cmd("GETDEL")
+            .arg(&key)
+            .query_async(&mut valkey)
+            .await;
+        held.push((key, sum.unwrap()));
+    }
+    held
+}
+
+/// Waits until what was sent has reached the Valkey: `sums` of them.
+async fn settled(server: &TestServer, who: &Person, megabytes: u64) {
+    let sent = &server.app.media.shares.sent;
+    for _ in 0..200 {
+        if sent.by(&who.id(), now_seconds()).await == megabytes * 1_000_000 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("not {megabytes} MB sent");
+}
+
+/// Of the 562 MB there for files of people who aren't members, one holds at
+/// most a quarter of what is left free, wherever they send them, and
+/// leaves the host's share alone. What the numbers were before files
+/// stopped naming their senders, they still are.
+#[tokio::test]
+async fn sent_files_count_against_who_sent_them_and_not_the_host() {
+    for (held, sent) in [(0, 5), (6, 4), (23, 1)] {
+        let (server, owner, _community) = with_valkey().await;
+        let guest = Person::new();
+        let (mut guests, _) = Client::login(&server, &guest).await;
+        let (mut hosts, chat) = chat(&server, &owner, "owner", &guest, &mut guests).await;
+        for _ in 0..held {
+            send_file(&server, &mut hosts, chat).await.unwrap();
+        }
+        let guest_sent = sends(&server, &mut guests, chat).await;
+        assert_eq!(guest_sent, sent, "to a member who holds {held}");
+        uploaded(&server, &mut hosts, chat).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_share_is_one_however_many_hosts_someone_sends_files_through() {
+    let (server, _, _community) = with_valkey().await;
+    let guest = Person::new();
+    let (mut guests, _) = Client::login(&server, &guest).await;
+    let mut sent = 0;
+    for n in 0..5 {
+        let name = format!("host{n}");
+        let host = Person::new();
+        let (mut hosts, chat) = chat(&server, &host, &name, &guest, &mut guests).await;
+        sent += sends(&server, &mut guests, chat).await;
+        // The host's own share is as large as what is free allows.
+        uploaded(&server, &mut hosts, chat).await.unwrap();
+    }
+    assert_eq!(sent, 5);
+}
+
+/// A member's share is theirs too, whoever hosts the conversation.
+#[tokio::test]
+async fn a_member_sends_as_many_files_to_an_outsider_as_to_a_member() {
+    for to_member in [true, false] {
+        let (server, owner, mut community) = with_valkey().await;
+        let (person, mut client) = member(&server, &owner, &mut community).await;
+        let host = if to_member { owner } else { Person::new() };
+        let (_hosts, chat) = chat(&server, &host, "host", &person, &mut client).await;
+        let sent = sends(&server, &mut client, chat).await;
+        assert_eq!(sent, 30, "to a member: {to_member}");
+    }
+}
+
+/// What others sent in a conversation leaves its host the share they have.
+#[tokio::test]
+async fn a_host_uploads_after_others_filled_their_conversation() {
+    let (server, _, _community) = with_valkey().await;
+    let (host, guest) = (Person::new(), Person::new());
+    let (mut guests, _) = Client::login(&server, &guest).await;
+    let (mut hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
+    assert_eq!(sends(&server, &mut guests, chat).await, 5);
+    // A quarter of what is free beside the guest's 100 MB.
+    assert_eq!(sends(&server, &mut hosts, chat).await, 4);
+}
+
+/// With no sums, a restart of the Valkey or none at all, files are taken as
+/// long as those of people outside the community leave the others theirs.
+#[tokio::test]
+async fn files_go_on_without_the_sums_of_what_was_sent_within_the_parts() {
+    for restarts in [true, false] {
+        let (server, _, _community) = if restarts {
+            with_valkey().await
+        } else {
+            founded_with(|c| {
+                c.media_max_gb = 1;
+                // Nothing answers there.
+                c.valkey_url = Some("redis://127.0.0.1:1".into());
+            })
+            .await
+        };
+        let (host, guest) = (Person::new(), Person::new());
+        let (mut guests, _) = Client::login(&server, &guest).await;
+        let (_hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
+        let mut sent = 0;
+        if restarts {
+            sent = sends(&server, &mut guests, chat).await as u64;
+            assert_eq!(sent, 5);
+            settled(&server, &guest, 100).await;
+            assert_eq!(valkey_restarted(&server).await.len(), 1);
+            // A quarter of the 462 MB left, counted from nothing.
+            assert_eq!(sends(&server, &mut guests, chat).await, 4);
+            sent += 4;
+            settled(&server, &guest, 80).await;
+            valkey_restarted(&server).await;
+        }
+        guests.open_space(chat.space).await.unwrap();
+        while send_file(&server, &mut guests, chat).await.is_ok() {
+            sent += 1;
+            if restarts {
+                settled(&server, &guest, 20).await;
+                valkey_restarted(&server).await;
+            }
+        }
+        // Not the 28 that would fit: the last is a quarter of what is free
+        // beside it, by itself.
+        assert_eq!(sent, 24, "restarts: {restarts}");
+    }
+}
+
+/// A file leaves what its sender hasn't sent before it is in the sum of what
+/// they did, and counts in between.
+#[tokio::test]
+async fn many_files_sent_at_once_stay_within_the_share() {
+    let (server, _, _community) = with_valkey().await;
+    let (host, guest) = (Person::new(), Person::new());
+    let (mut guests, _) = Client::login(&server, &guest).await;
+    let (_hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
+    let server = Arc::new(server);
+    server.app.media.shares.read(Duration::ZERO).await.unwrap();
+    let started = Instant::now();
+    let mut all = Vec::new();
+    for _ in 0..4 {
+        let (mut client, _) = Client::login(&server, &guest).await;
+        let server = server.clone();
+        all.push(tokio::spawn(async move {
+            client.open_space(chat.space).await.unwrap();
+            let mut sent = 0;
+            for _ in 0..20 {
+                sent += u32::from(send_file(&server, &mut client, chat).await.is_ok());
+            }
+            sent
+        }));
+    }
+    let mut sent = 0;
+    for one in all {
+        sent += one.await.unwrap();
+    }
+    // What is held is read again 3 seconds later, and then without the
+    // uploads being stored at that moment: at most one of each other device.
+    let missed = if started.elapsed() < Duration::from_secs(3) {
+        0
+    } else {
+        3
+    };
+    assert!((5..=5 + missed).contains(&sent), "{sent}");
+    settled(&server, &guest, u64::from(sent) * 20).await;
+}
+
+/// The files of a message count as their sender's while it is being stored:
+/// no longer as unsent, and not yet in the sum of what they sent.
+#[tokio::test]
+async fn files_on_their_way_count_against_who_sends_them() {
+    let (server, _, _community) = with_valkey().await;
+    let (host, guest) = (Person::new(), Person::new());
+    let (mut guests, _) = Client::login(&server, &guest).await;
+    let (_hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
+    guests.open_space(chat.space).await.unwrap();
+    for _ in 0..5 {
+        uploaded(&server, &mut guests, chat).await.unwrap();
+    }
+    let shares = &server.app.media.shares;
+    let sending = shares.sending(&guest.id(), 5 * FILE);
+    sqlx::query("UPDATE blobs SET uploader = '', attached_at = 1")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    shares.read(Duration::ZERO).await.unwrap();
+    uploaded(&server, &mut guests, chat).await.unwrap_err();
+    // Stored by nobody after all, they count for no one.
+    drop(sending);
+    uploaded(&server, &mut guests, chat).await.unwrap();
+}
+
+/// Another process reads what is held every 10 seconds, and until then may
+/// take a file more by what it last read; of what someone sent it hears at
+/// once.
+#[tokio::test]
+async fn processes_share_what_was_sent() {
+    let pool = fresh_database().await;
+    let configure = |c: &mut moose_server::config::Config| {
+        c.media_max_gb = 1;
+        c.valkey_url = Some(valkey());
+    };
+    let a = TestServer::start_configured(pool.clone(), configure).await;
+    let owner = Person::new();
+    let (mut community, _) = Client::login(&a, &owner).await;
+    let token = a.claim_token.clone().unwrap();
+    community
+        .submit_with_token(found(&owner), &token)
+        .await
+        .unwrap();
+    let b = TestServer::start_configured(pool, configure).await;
+    let (host, guest) = (Person::new(), Person::new());
+    let (mut on_a, _) = Client::login(&a, &guest).await;
+    let (_hosts, chat) = chat(&a, &host, "host", &guest, &mut on_a).await;
+    // Both have read the sums before anything was sent.
+    for server in [&a, &b] {
+        server.app.media.shares.read(Duration::ZERO).await.unwrap();
+    }
+    assert_eq!(sends(&a, &mut on_a, chat).await, 5);
+    settled(&a, &guest, 100).await;
+    let (mut on_b, _) = Client::login(&b, &guest).await;
+    assert!(sends(&b, &mut on_b, chat).await <= 1);
+}
+
+/// Deleting a message of one's own gives back the room its files took, and
+/// not to anyone else who deletes it, nor while a report keeps them.
+#[tokio::test]
+async fn deleting_a_message_of_one_s_own_gives_the_room_of_its_files_back() {
+    let (server, _, _community) = with_valkey().await;
+    let (host, guest) = (Person::new(), Person::new());
+    let (mut guests, _) = Client::login(&server, &guest).await;
+    let (_hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
+    let (mut hosts, _) = Client::login(&server, &host).await;
+    hosts.open_space(chat.space).await.unwrap();
+    let first = send_file(&server, &mut guests, chat).await.unwrap();
+    let second = send_file(&server, &mut guests, chat).await.unwrap();
+    let third = send_file(&server, &mut guests, chat).await.unwrap();
+    settled(&server, &guest, 60).await;
+    let deletes = |id| pb::SendMessage {
+        deletes: vec![pb::Deletion {
+            id,
+            secret: vec![7; 32],
+        }],
+        ..text(chat, [8; 32], vec![])
+    };
+    post(&mut guests, deletes(first)).await;
+    settled(&server, &guest, 40).await;
+    // Again, there is nothing more to give back.
+    post(&mut guests, deletes(first)).await;
+    sqlx::query(
+        "INSERT INTO reports (space, channel, message, created_at)
+         SELECT space, channel, id, 0 FROM messages WHERE id = $1",
+    )
+    .bind(second as i64)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    post(&mut guests, deletes(second)).await;
+    // By a moderator's entry.
+    let entry = hosts
+        .entry(
+            &host.identity,
+            Change::DeleteMessage(pb::DeleteMessage {
+                channel: chat.channel,
+                message_id: third.to_be_bytes().to_vec(),
+            }),
+        )
+        .await;
+    hosts.submit(entry).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    settled(&server, &guest, 40).await;
+}
+
+/// The rows of every table that name `person` or their device.
+async fn rows_naming(server: &TestServer, person: &Person) -> Vec<String> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT tablename::text FROM pg_tables WHERE schemaname = 'public' ORDER BY 1",
+    )
+    .fetch_all(&server.pool)
+    .await
+    .unwrap();
+    let hex = |key: &[u8]| -> String { key.iter().map(|b| format!("{b:02x}")).collect() };
+    let device = person.device.public();
+    let mut rows = Vec::new();
+    for table in tables {
+        let sql = format!(
+            "SELECT '{table} ' || t::text FROM \"{table}\" t
+             WHERE t::text LIKE '%' || $1 || '%' OR t::text LIKE '%' || $2 || '%' ORDER BY 1"
+        );
+        let named: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(hex(person.id().as_bytes()))
+            .bind(hex(device.as_bytes()))
+            .fetch_all(&server.pool)
+            .await
+            .unwrap();
+        rows.extend(named);
+    }
+    rows
+}
+
+/// Nothing stored tells who sent a file in a conversation. Of that there is
+/// one number an account in the Valkey, which compose.yaml has save nothing.
+#[tokio::test]
+async fn nothing_stored_tells_who_sent_a_file() {
+    let (server, _, _community) = with_valkey().await;
+    let (host, guest) = (Person::new(), Person::new());
+    let (mut guests, _) = Client::login(&server, &guest).await;
+    let (_hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
+    let before = rows_naming(&server, &guest).await;
+    assert!(!before.is_empty());
+    let file = uploaded(&server, &mut guests, chat).await.unwrap();
+    let unsent = rows_naming(&server, &guest).await;
+    assert!(unsent.len() > before.len(), "an unsent file names nobody");
+    post(&mut guests, text(chat, [7; 32], vec![file])).await;
+    assert_eq!(rows_naming(&server, &guest).await, before);
+
+    settled(&server, &guest, 20).await;
+    let held = valkey_restarted(&server).await;
+    let [(key, sum)] = held.as_slice() else {
+        panic!("{held:?}")
+    };
+    let id: String = guest
+        .id()
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert!(key.ends_with(&format!(":{id}")), "{key}");
+    assert_eq!(sum, "20");
+    let compose = include_str!("../../../deploy/compose.yaml");
+    assert!(compose.contains(r#"["valkey-server", "--save", "", "--appendonly", "no"]"#));
+}
+
+/// The sum of the last 30 days, and that of the 30 before, count for what
+/// they are until the next one, then less each day.
+#[tokio::test]
+async fn what_someone_sent_counts_for_30_to_60_days() {
+    use moose_server::sent::PERIOD_SECONDS;
+    let (server, _, _community) = with_valkey().await;
+    let sent = &server.app.media.shares.sent;
+    let who = Person::new().id();
+    let day = PERIOD_SECONDS / 30;
+    let start = now_seconds() / PERIOD_SECONDS * PERIOD_SECONDS;
+    sent.add(&who, 60, start + 29 * day).await;
+    assert_eq!(sent.by(&who, start + 29 * day).await, 60_000_000);
+    let next = start + PERIOD_SECONDS;
+    assert_eq!(sent.by(&who, next).await, 60_000_000);
+    assert_eq!(sent.by(&who, next + 15 * day).await, 30_000_000);
+    // Still sending doesn't make the older ones last.
+    sent.add(&who, 10, next + 15 * day).await;
+    assert_eq!(sent.by(&who, next + 15 * day).await, 40_000_000);
+    assert_eq!(sent.by(&who, next + PERIOD_SECONDS).await, 10_000_000);
+    // Taken off this period's first, then the last one's, never past none.
+    sent.add(&who, -30, next).await;
+    assert_eq!(sent.by(&who, next).await, 40_000_000);
+    sent.add(&who, -70, next).await;
+    assert_eq!(sent.by(&who, next).await, 0);
+    assert!(valkey_restarted(&server).await.is_empty());
 }
 
 #[tokio::test]

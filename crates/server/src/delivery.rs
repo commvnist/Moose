@@ -100,6 +100,8 @@ pub enum Sender<'a> {
 pub struct Delivery {
     pool: PgPool,
     events: Arc<Events>,
+    /// What each account holds of the space for files.
+    shares: Arc<crate::shares::Shares>,
     /// Places for spaces storing now ([`Delivery::turn`]).
     storing: Semaphore,
     /// Bytes (commits and messages) each member may still store.
@@ -263,9 +265,30 @@ pub(crate) async fn delete_own(
         mark_deleted(&mut *conn, space, &[i(d.id)])
             .await
             .map_err(ServerError::from)?;
+        let files: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT id FROM blobs
+             WHERE space = $1 AND message = $2 AND uploader = '' AND token_expires <> 0",
+        )
+        .bind(space)
+        .bind(i(d.id))
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(ServerError::from)?;
         clear_deleted(&mut *conn, space, i(d.id))
             .await
             .map_err(ServerError::from)?;
+        // All but those an open report keeps.
+        if !files.is_empty() {
+            let gone_with_it: i64 = sqlx::query_scalar(
+                "SELECT coalesce(sum(size), 0)::bigint FROM blobs
+                 WHERE id = ANY($1) AND message IS NULL",
+            )
+            .bind(&files)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(ServerError::from)?;
+            gone.bytes += gone_with_it as u64;
+        }
     }
     Ok(gone)
 }
@@ -377,6 +400,9 @@ pub(crate) struct Gone {
     pub ids: Vec<u64>,
     /// How many this very deletion took away.
     pub now: u64,
+    /// The bytes of files of the asker's own that went with them, where the
+    /// file no longer named them.
+    pub bytes: u64,
 }
 
 /// Whose messages a deletion may name beside those its secrets show.
@@ -543,10 +569,11 @@ async fn current_segment(
 }
 
 impl Delivery {
-    pub fn new(pool: PgPool, events: Arc<Events>) -> Self {
+    pub fn new(pool: PgPool, events: Arc<Events>, shares: Arc<crate::shares::Shares>) -> Self {
         Self {
             pool,
             events,
+            shares,
             storing: Semaphore::new(STORED_AT_ONCE),
             stored_bytes: Limiter::new(STORE_BUDGET_BYTES / 3600.0, STORE_BUDGET_BYTES),
             one_time_by_claimer: Limiter::new(
@@ -1808,6 +1835,7 @@ impl Delivery {
                 Relay::Refused => return Err(ApiError::not_permitted().into()),
             }
         }
+        let mut freed = 0;
         let deleted = if m.deletes.is_empty() {
             Vec::new()
         } else {
@@ -1844,6 +1872,7 @@ impl Delivery {
                     (Sender::Sealed(_), _) => return Err(nothing_deleted().into()),
                 }
             }
+            freed = gone.bytes;
             gone.ids
         };
         let ordinary = !m.control && !m.pins && m.deletes.is_empty();
@@ -1899,8 +1928,9 @@ impl Delivery {
                 .await
                 .map_err(ServerError::from)?;
         }
+        let mut sending = None;
         if !files.is_empty() {
-            crate::media::Media::attach(
+            let bytes = crate::media::Media::attach(
                 &mut tx,
                 community.space(),
                 m.channel,
@@ -1911,6 +1941,11 @@ impl Delivery {
                 community.is_conversation(),
             )
             .await?;
+            if let Sender::Signed(session) = sender
+                && community.is_conversation()
+            {
+                sending = Some(self.shares.sending(&session.identity, bytes));
+            }
         }
         match (sender, &paid) {
             (Sender::Signed(session), _) => {
@@ -1927,6 +1962,14 @@ impl Delivery {
             }
         }
         tx.commit().await.map_err(ServerError::from)?;
+        if let Some(sending) = sending {
+            sending.stored();
+        }
+        if let Sender::Signed(session) = sender
+            && freed > 0
+        {
+            self.shares.deleted(&session.identity, freed);
+        }
         if !deleted.is_empty() {
             self.deleted.notify_one();
         }

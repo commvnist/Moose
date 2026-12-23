@@ -44,6 +44,7 @@ pub mod reports;
 pub mod requests;
 pub mod sealed;
 pub mod senders;
+pub mod sent;
 pub mod servers;
 pub mod shares;
 pub mod spaces;
@@ -376,7 +377,6 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     let accounts = Accounts::load(&pool, &config.web_origin).await?;
     let spaces =
         crate::spaces::Spaces::load(pool.clone(), events.clone(), config.domain.clone()).await?;
-    let delivery = crate::delivery::Delivery::new(pool.clone(), events.clone());
     let reports = reports::Reports::new(pool.clone(), events.clone());
     let calls = calls::Calls::new(config.livekit.clone(), config.federated_calls);
     let server = servers::ServerIdentity::load(&pool, &config).await?;
@@ -396,8 +396,11 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         config.max_file_mb,
         config.media_max_gb,
         beside,
+        bus.clone(),
     )
     .await?;
+    let shares = media.shares.clone();
+    let delivery = delivery::Delivery::new(pool.clone(), events.clone(), shares);
     let app = Arc::new(App {
         config,
         pool,

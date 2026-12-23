@@ -2451,7 +2451,8 @@ async fn processes_starting_together_on_one_media_folder_all_start() {
     let dir = media_dir();
     let pool = PgPool::connect_lazy("postgres://unused/unused").unwrap();
     for _ in 0..300 {
-        let open = || moose_server::media::Media::open(pool.clone(), dir.clone(), 100, 20, [0; 32]);
+        let open =
+            || moose_server::media::Media::open(pool.clone(), dir.clone(), 100, 20, [0; 32], None);
         let (a, b) = tokio::join!(tokio::spawn(open()), tokio::spawn(open()));
         a.unwrap().unwrap();
         b.unwrap().unwrap();

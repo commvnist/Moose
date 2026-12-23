@@ -671,6 +671,11 @@ impl Bus {
         Ok((Arc::new(bus), Arc::new(events)))
     }
 
+    /// The key `name` has in Valkey for this community.
+    pub(crate) fn key(&self, name: &str) -> String {
+        format!("{}{name}", self.prefix)
+    }
+
     fn channel(&self) -> String {
         format!("{}events", self.prefix)
     }
@@ -721,7 +726,7 @@ impl Bus {
         call
     }
 
-    async fn run_script<T: redis::FromRedisValue>(
+    pub(crate) async fn run_script<T: redis::FromRedisValue>(
         &self,
         call: redis::ScriptInvocation<'_>,
     ) -> Result<T, String> {

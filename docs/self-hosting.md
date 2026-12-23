@@ -123,7 +123,9 @@ Some settings people look for (all are [below](#every-setting)):
   quarter of the rest for your members' conversations. Files in
   conversations are refused once their part is full, so raise the limit if
   your people mostly write each other directly. Of what is left, no one
-  person or other server takes more than a share. In the last quarter of the
+  person or other server takes more than a share: what someone sent in
+  conversations counts for 30 to 60 days, until they delete it or Valkey,
+  which holds this in memory only, restarts. In the last quarter of the
   limit, the 1 GB of files each person may start an hour shrinks as space
   runs out.
 
@@ -782,7 +784,10 @@ Valkey, and updates keep the count.
 
 If you start the processes yourself, stop those of the old version before
 you start the first of a new one, or of an older one on the way back.
-They take turns bringing the database up to date.
+They take turns bringing the database up to date. If you also run a Valkey
+of your own, turn its saving off (`--save "" --appendonly no`): it holds how
+many megabytes of files each person sent lately, which is meant to be on no
+disk.
 
 Each open app or browser tab keeps a connection, and each connection holds
 an open file in the server process. As it starts, the server raises its
