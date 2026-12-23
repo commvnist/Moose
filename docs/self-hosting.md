@@ -789,9 +789,9 @@ Valkey, and updates keep the count.
 If you start the processes yourself, stop those of the old version before
 you start the first of a new one, or of an older one on the way back.
 They take turns bringing the database up to date. If you also run a Valkey
-of your own, turn its saving off (`--save "" --appendonly no`): it holds how
-many megabytes of files each person sent lately, which is meant to be on no
-disk.
+of your own, turn off its saving and its log of slow commands (`--save ""
+--appendonly no --slowlog-log-slower-than -1`): it holds how many megabytes
+of files each person sent lately, which is meant to be on no disk.
 
 Each open app or browser tab keeps a connection, and each connection holds
 an open file in the server process. As it starts, the server raises its
