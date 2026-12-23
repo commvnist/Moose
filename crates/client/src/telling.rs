@@ -81,7 +81,7 @@ impl Telling {
     }
 }
 
-fn text_channels(c: &Community) -> impl Iterator<Item = Id> + '_ {
+pub(crate) fn text_channels(c: &Community) -> impl Iterator<Item = Id> + '_ {
     let text = |ch: &&ChannelKind| **ch == ChannelKind::Text;
     let channels = c.channels.iter().map(|(&id, ch)| (id, &ch.kind));
     channels

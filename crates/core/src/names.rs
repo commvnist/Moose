@@ -520,12 +520,14 @@ pub fn writes_name(change: &Change, community: bool) -> bool {
 /// `who`'s own nickname written again, for an entry that names a key and
 /// shows nobody another name: sealed as it is, or, where it was written
 /// plain or there is none, under the log's first key, which every release
-/// opens. None where `held` lacks that.
+/// opens, or the newest of `held` where it lacks that. None where it holds
+/// none.
 pub fn nickname_again(log: &Community, held: &NamesKeys, who: &PublicKey) -> Option<Change> {
     let member = log.members.get(who)?;
     let sealed_nickname = if member.sealed_nickname.is_empty() {
-        let first = held.get(&log.names_key_id?)?;
-        seal(&first, Field::Nickname, member.nickname.as_bytes())
+        let first = held.get(&log.names_key_id?);
+        let key = first.or_else(|| held.newest(log))?;
+        seal(&key, Field::Nickname, member.nickname.as_bytes())
     } else {
         member.sealed_nickname.clone()
     };
