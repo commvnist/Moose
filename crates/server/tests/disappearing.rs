@@ -226,17 +226,18 @@ async fn a_clock_that_is_ahead_at_start_deletes_nothing_at_first() {
         moose_server::db::set_setting(&server.pool, expiry::CLOCK, kept.as_bytes())
             .await
             .unwrap();
+        let mut now = 0;
         // The second is a start within the hour.
         for start in 1..=2 {
             server = server.restart().await;
-            expiry::sweep(&server.app, now_seconds()).await.unwrap();
+            now = now_seconds();
+            expiry::sweep(&server.app, now).await.unwrap();
             assert!(!stored(&server, id).await.unwrap().1, "{kept} {start}");
         }
-        let within = server.app.delivery.clock.next_sweep(now_seconds());
+        let within = server.app.delivery.clock.next_sweep(now);
         assert!(within.as_secs() <= 3_600, "{within:?}");
-        expiry::sweep(&server.app, now_seconds() + 3_600)
-            .await
-            .unwrap();
+        // By the same clock: a second more would be a jump.
+        expiry::sweep(&server.app, now + 3_600).await.unwrap();
         assert_eq!(stored(&server, id).await, None, "{kept}");
     }
 }
