@@ -3642,6 +3642,13 @@ impl Engine {
         Some(self.door.as_str()).filter(|door| !door.is_empty())
     }
 
+    /// Before a frame or a tick at `now_ms`: what a clock nobody sets, from
+    /// whatever start, says then (ms). By it the engine notices that this
+    /// device's was set anew, and doesn't go by what it knew of the server's.
+    pub fn steady(&mut self, now_ms: u64, steady_ms: u64) {
+        self.server_clock.runs(now_ms, steady_ms);
+    }
+
     /// What is known here of the server's clock.
     pub fn server_clock(&self) -> ServerClock {
         self.server_clock
