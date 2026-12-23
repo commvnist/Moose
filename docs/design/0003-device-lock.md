@@ -191,6 +191,7 @@ What this doesn't do: malware running as the person can ask the store as the app
 |---|---|---|
 | page closed or crash while re-keying | next start unlocks and resumes | R5's steps, each safe to repeat |
 | browser quota reached while re-keying | on the website the batch is retried after the oldest 10% go, as kept messages already are, once for each new key; in the apps nothing goes; either way the device opens and a later start goes on | `History.write`'s quota rule, `Store.room` |
+| the browser closes the storage, or a write keeps failing | it is opened again by the next read or write; where that doesn't help, no server is connected to, what wasn't stored is marked as not sent with its words, and storing is tried again after 1 s and up to every 15 s; re-keying goes on at the next start, and storage the browser deleted isn't made anew | `Connection`, `notStored` |
 | another tab of this release open | it reloads to the unlock screen | `generation` check on each write |
 | a tab of an older release open | its writes after the lock are ignored | `account@2` key |
 | home down, remote wipe on | "can't be reached" and no access, including kept messages | the setting's text; turning it off needs the home once, or erase |
