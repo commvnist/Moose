@@ -596,6 +596,10 @@ pub struct InvitePreview {
     /// when not sealed (`name` is then a placeholder).
     #[serde(default)]
     pub sealed_name: String,
+    /// The steps from the newest names key to the one that seals the name,
+    /// each a `NamesKeyStep`, base64url.
+    #[serde(default)]
+    pub names_steps: Vec<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -2673,6 +2677,11 @@ pub async fn invite_preview(
             name: p.name,
             member_count: p.member_count,
             sealed_name: B64.encode(&p.sealed_name),
+            names_steps: p
+                .names_steps
+                .iter()
+                .map(|step| B64.encode(step.encode_to_vec()))
+                .collect(),
         })),
         Err(error) => Err(Failure {
             status: StatusCode::FORBIDDEN,

@@ -1166,7 +1166,7 @@ async fn an_invite_shows_its_community_before_sign_up_and_a_wrong_one_is_refused
     // Founded by hand, unsealed: no sealed name.
     assert_eq!(
         good.body,
-        json!({ "name": "Friends", "member_count": 1, "sealed_name": "" })
+        json!({ "name": "Friends", "member_count": 1, "sealed_name": "", "names_steps": [] })
     );
 
     let wrong = http
