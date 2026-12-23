@@ -38,6 +38,7 @@ import init, {
   move_proof,
   session_proof,
   recovery_order,
+  device_starts,
   moved_document,
   new_device,
   new_identity,
@@ -156,7 +157,8 @@ import { isRow, Reading } from "./reading";
 import { deletionKey, disappeared, emptied } from "./deletions";
 import { clockBehind, dueUntil, hadAt, hiddenUntil, isDue, sweep, type Timed } from "./expiry";
 import { editsMessage } from "./rich";
-import { SEALED_PLACEHOLDERS, claimedName, lacksNames, readable, unnamedGroup, withNames } from "./names";
+import { risen, startedOlder } from "./starts";
+import { SEALED_PLACEHOLDERS, claimedName, hasUnread, lacksNames, readable, unnamedGroup, withNames } from "./names";
 import { takesNaming } from "./threads";
 import { highest, indexOf, lacksAll, listingOf, lostFrom, olderIn, VaultSync, wholeVault, type Listing, type VaultDevice, type VaultItem, type VaultSeen } from "./vault";
 import { blockedKeys, blockedPeople, entriesOf, learnKeys } from "./blocked";
@@ -3059,13 +3061,15 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
     kept.intent = null;
     if (screen.connection === "online") c.inSince = Date.now();
     delete kept.inherit;
+    delete kept.inheritNames;
     // Back in after a reload, with no join left to clear the list's mark.
     if (kept.before && !c.joining) addToList(c.host, screen.view.community?.root);
     delete kept.before;
     delete kept.banned;
     void persist();
   }
-  if (screen.connection === "online" && lacksNames(screen.view)) lookForNames(c);
+  if (!hasUnread(screen.view)) namesFound(c);
+  else if (screen.connection === "online") lookForNames(c);
   if (kept?.setup && screen.view.member && engine.is_set_up(kept.setup)) {
     delete kept.setup;
     void persist();
@@ -4426,7 +4430,7 @@ function open(host: string): Conn {
     start(c, restore(host, kept.snapshot, host, memberDocument), true);
   } else {
     const session = new Session(keys.identity, serverName(host), kept.intent ?? "{}");
-    if (kept.inherit) session.inherit_keys(kept.inherit);
+    inherits(session, kept);
     start(c, session);
   }
   // A home whose community knows this account by a member key still
@@ -4500,6 +4504,15 @@ function rejoin(c: Conn, kept: SavedServer, intent: string): Promise<void> {
 const NAMES_WAIT_MS = 10_000;
 const namesLookedFor = new WeakSet<Session>();
 
+/// Every name of `c`'s community can be read: the next that can't is looked
+/// for anew.
+function namesFound(c: Conn) {
+  const session = engineOf(c);
+  if (!session) return;
+  namesLookedFor.delete(session);
+  namesClosedIn.delete(session);
+}
+
 /// Finds the key of the names of `c`'s community, or says that others have
 /// to bring it.
 function lookForNames(c: Conn) {
@@ -4509,7 +4522,7 @@ function lookForNames(c: Conn) {
   setTimeout(() => {
     if (engineOf(c) !== session || openNames(c)) return;
     setTimeout(() => {
-      if (engineOf(c) !== session || !lacksNames(c.screen.view)) return;
+      if (engineOf(c) !== session || !hasUnread(c.screen.view)) return;
       namesClosedIn.add(session);
       c.screen.view = viewOf(session);
       if (c.community) c.community.screen.view = c.screen.view;
@@ -4537,6 +4550,7 @@ function openNames(c: Conn, names: string | null = null): boolean {
   const intent = JSON.stringify({ root, names });
   // What it could read stays readable, as after a key change.
   kept.inherit = k.session.epoch_keys();
+  kept.inheritNames = k.session.names_keys();
   kept.snapshot = null;
   kept.intent = intent;
   void persist();
@@ -4547,12 +4561,17 @@ function openNames(c: Conn, names: string | null = null): boolean {
   return true;
 }
 
+/// Gives `session`, a new one, the keys held before it.
+function inherits(session: Session, kept: { inherit?: string; inheritNames?: string } | undefined) {
+  if (kept?.inherit) session.inherit_keys(kept.inherit);
+  if (kept?.inheritNames) session.inherit_names_keys(kept.inheritNames);
+}
+
 function restart(c: Conn, intent: string) {
   if (!saved) return;
   end(c);
   const session = new Session(c.member ? communityKeys(c.via ?? c.host).identity : saved.identity, serverName(c.host), intent);
-  const inherit = saved.servers[c.host]?.inherit;
-  if (inherit) session.inherit_keys(inherit);
+  inherits(session, saved.servers[c.host]);
   start(c, session);
 }
 
@@ -4972,6 +4991,7 @@ function joinAt(c: Conn, domain: string, space: string) {
     inviteLink: null,
     at: { host, space },
     ...(kept.inherit ? { inherit: kept.inherit } : {}),
+    ...(kept.inheritNames ? { inheritNames: kept.inheritNames } : {}),
   };
   void persist();
   open(key).joining = joining;
@@ -6373,8 +6393,7 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
     const keys = keyed === null ? saved!.identity : communityKeys(keyed).identity;
     s.session = Session.in_space(keys, serverName(c.host), s.space, intent ?? "{}");
     // Keys held before a key change, until the session is in.
-    const inherit = saved!.spaces[s.key]?.inherit;
-    if (inherit) s.session.inherit_keys(inherit);
+    inherits(s.session, saved!.spaces[s.key]);
   }
   if (saved?.profileKey) s.session.set_profile_key(saved.profileKey);
   if (keyed !== null) s.session.set_member_profile(communityKeys(keyed).profile ?? "");
@@ -6635,6 +6654,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   if (screen.view.member && kept.intent && s.inIt !== null) {
     kept.intent = null;
     delete kept.inherit;
+    delete kept.inheritNames;
     void persist();
   }
   if (raced && !screen.view.removed) {
@@ -9337,8 +9357,13 @@ const OLDER_THERE =
 const OLDER_KEPT =
   "Your server lost the newest copy of your saved lists, such as friends and blocked people. No other device is on your account, so what this one has counts now: check that no one you blocked is missing. If you see this again, ask whoever runs your server.";
 
+/// The same as another device, which calls itself `name`, signed in.
+const olderElsewhere = (name: string) =>
+  `Your server gave ${claimedName(name) ? `your device "${claimedName(name)}"` : "another device of yours"} an older copy of your saved lists, such as friends and blocked people, when you signed in there. Open Moose on both and check that no one you blocked is missing. This is normal if the server was just restored from a backup. If it wasn't, ask whoever runs it.`;
+
 function olderWarning(): string | null {
   const told = saved?.olderLists;
+  if (told?.device !== undefined && !told.done) return olderElsewhere(told.device);
   return told && !told.done ? (told.kept ? OLDER_KEPT : told.back ? OLDER_BACK : OLDER_THERE) : null;
 }
 
@@ -9490,6 +9515,8 @@ const vault = new VaultSync<VaultList>({
   me: () => saved && vaultDevice(saved),
   seen: vaultSeen,
   async keepSeen() {
+    if (saved?.vaultSeen) saved.vaultSeen.rises = risen(saved.vaultSeen.rises, saved.vaultSeen.n, Date.now());
+    void lookAtStarts();
     const seen = JSON.stringify(saved?.vaultSeen);
     if (seen === seenKept) return;
     seenKept = seen;
@@ -9506,6 +9533,18 @@ const vault = new VaultSync<VaultList>({
     }
     await persist();
     push();
+  },
+  olderStarts(told) {
+    if (!saved) return told;
+    const own = public_key_of(keysOf(saved).deviceSeed);
+    // Another device found that this one was given older lists.
+    if (told.includes(own) && !saved.olderStarts?.includes(own)) {
+      (saved.olderStarts ??= []).push(own);
+      saved.olderLists = { at: Date.now(), back: true };
+      void persist();
+      push();
+    }
+    return [...new Set([...told, ...(saved.olderStarts ?? [])])].sort();
   },
   async whole() {
     const told = saved?.olderLists;
@@ -9542,6 +9581,26 @@ const vault = new VaultSync<VaultList>({
     push();
   },
 });
+
+/// Looks whether a device that signed in to the account since was given
+/// older lists than this one had seen by then. It says so here and, by the
+/// index, there; reading the vault anew puts back what is missing in it.
+async function lookAtStarts() {
+  if (!saved?.vaultKey || !saved.vaultSeen?.rises?.length) return;
+  const { document, deviceSeed } = keysOf(saved);
+  const own = public_key_of(deviceSeed);
+  const devices = info(document).devices.filter(({ device }) => device !== own && !saved!.olderStarts?.includes(device));
+  if (devices.length === 0) return;
+  const starts = JSON.parse(device_starts(document, saved.vaultKey)) as Record<string, number>;
+  const older = startedOlder(starts, devices, saved.vaultSeen.rises, Date.now());
+  if (older.length === 0) return;
+  saved.olderStarts = [...(saved.olderStarts ?? []), ...older];
+  saved.olderLists = { at: Date.now(), back: false, device: devices.find(({ device }) => device === older.at(-1))!.label };
+  await persist();
+  push();
+  for (const item of [...VAULT_LISTS, "servers"] as const) vault.forget(item);
+  void vault.readAll();
+}
 
 /// What this device saw of the vault, as last kept.
 let seenKept: string | undefined;
@@ -10164,6 +10223,7 @@ async function adopt(document: string, from: "heard" | "home" | "own" = "home") 
   }
   await persist();
   push();
+  void lookAtStarts();
   // An app up to 0.6.2 changes it without this.
   if (next.recovery !== mine.recovery) void sealedAgain();
   if (moved) void tellHome();
@@ -11165,11 +11225,14 @@ function changeKeys(s: Saved, change: KeptKeyChange) {
   // The keys that open the communities' names, which the new identity can't
   // derive: with no message read yet, nothing else brings them.
   const names = new Map<string, string>();
+  // All of them, where one doesn't open the others.
+  const allNames = new Map<string, string>();
   const take = (key: string, session: Session) => {
     try {
       const { community } = JSON.parse(session.view(Date.now())) as View;
       if (community?.namesKey) names.set(key, community.namesKey);
       keys.set(key, session.epoch_keys());
+      allNames.set(key, session.names_keys());
     } catch (error) {
       // One that broke off: from what it saved, below.
       console.error("moose: an engine didn't give its keys:", error);
@@ -11215,6 +11278,7 @@ function changeKeys(s: Saved, change: KeptKeyChange) {
     const statement = member && change.memberStatements?.[member.root];
     kept.snapshot = null;
     kept.inherit = keys.get(host);
+    kept.inheritNames = allNames.get(host);
     // A join still under way goes on as the new identity's own.
     if (kept.intent === null || onlyOpens(kept.intent)) {
       if (!member) kept.intent = rotate(host, root);
@@ -11227,6 +11291,7 @@ function changeKeys(s: Saved, change: KeptKeyChange) {
   for (const [key, kept] of Object.entries(s.spaces)) {
     kept.snapshot = null;
     kept.inherit = keys.get(key);
+    kept.inheritNames = allNames.get(key);
     if (kept.intent === null || onlyOpens(kept.intent)) {
       kept.intent = rotate(key, roots.get(key) ?? s.conversations.find((e) => e.conversation === key)?.root);
     }
@@ -11774,7 +11839,7 @@ async function signInWith(
       document = with_device(kept.identitySeed, current, pending.certificate);
     } else {
       const added = JSON.parse(
-        add_this_device(kept.identitySeed, device.deviceSeed, current, deviceLabel(), Date.now()),
+        add_this_device(kept.identitySeed, device.deviceSeed, current, deviceLabel(), Date.now(), vaultKey, indexOf(JSON.stringify(held("index")))?.n ?? 0),
       ) as { certificate: string; document: string };
       pending.certificate = added.certificate;
       pending.certified = session.name;
@@ -14216,6 +14281,13 @@ async function serve(request: Request): Promise<unknown> {
       flush(c);
       push();
       return c.screen.failures === failures;
+    }
+    case "sendAnyway": {
+      const c = shown();
+      engineOf(c)!.send_anyway(request.channel, request.entry, Date.now());
+      flush(c);
+      push();
+      return null;
     }
     case "offerCommunity": {
       const c = shown();

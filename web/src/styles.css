@@ -460,12 +460,20 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   vertical-align: -3px;
 }
 
-/* What is left to do after signing up, at the foot of the lists. */
 .names-closed {
-  margin: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-8);
   padding: var(--space-8) var(--space-16);
   font-size: var(--text-sm);
 }
+
+.names-closed > p {
+  margin: 0;
+}
+
+/* What is left to do after signing up, at the foot of the lists. */
 
 .setup {
   flex: none;

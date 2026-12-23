@@ -51,6 +51,8 @@ export interface SavedServer {
   /// `Session.epoch_keys`), for every session made from `intent`, until
   /// that intent is done with.
   inherit?: string;
+  /// The same for the keys its names are sealed with (`Session.names_keys`).
+  inheritNames?: string;
   /// While joining again a community this account left or was removed
   /// from: what was kept of it before, put back if the join is refused.
   before?: { snapshot: string | null; intent: string | null };
@@ -204,8 +206,9 @@ export interface SavedSpace {
   /// address (none where only its log named them): the messages of those
   /// no longer in it go on showing who wrote them.
   people?: Record<string, { name: string; address?: string }>;
-  /// As `SavedServer.inherit`.
+  /// As in `SavedServer`.
   inherit?: string;
+  inheritNames?: string;
   /// Where the conversation is hosted now, once its log moved it from the
   /// server and space its key names; its key stays as it was.
   at?: { host: string; space: string };
@@ -340,8 +343,11 @@ export interface Saved {
   /// When the home last gave this device an older copy of the lists;
   /// `back`: the newer ones were put back; `kept`: no other device is left
   /// that could have them, so this one's stand; `done`: the person has read
-  /// so.
-  olderLists?: { at: number; back: boolean; kept?: true; done?: true };
+  /// so; `device`: it was another device's sign-in, by the name it gave
+  /// itself.
+  olderLists?: { at: number; back: boolean; kept?: true; done?: true; device?: string };
+  /// The devices given older lists as they signed in that this one told of.
+  olderStarts?: string[];
   /// The person signed in though the home left some of the lists out: nothing
   /// waits for those, until they are here.
   listsAnyway?: true;

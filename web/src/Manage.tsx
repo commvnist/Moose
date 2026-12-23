@@ -14,6 +14,7 @@ import { noTimerHere, TimerChoice } from "./Disappearing";
 import { CopyLink, Invites } from "./Invites";
 import { RolePlace } from "./RolePlace";
 import { RemoveDialog, TimeoutDialog } from "./Moderate";
+import { isUnread } from "./names";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { Choice } from "./VoiceSettings";
 import { P, PERMISSIONS } from "./permissions";
@@ -60,7 +61,7 @@ export function memberWith(community: Community, id: string | null): Member | un
 }
 
 /// Whether it was taken: if not, the screen's notice says why.
-export function act(client: Client, action: Action) {
+export function act(client: Client, action: Action & { anew?: true }) {
   return client.request<boolean>({ op: "act", action });
 }
 
@@ -144,7 +145,7 @@ function PositionSelect({ others, value, onChange }: { others: { id: number; nam
 
 /// Text channel names are lower case with dashes for spaces, as people
 /// type them after #; voice channel names stay as written.
-function channelName(name: string, voice: boolean): string {
+export function channelName(name: string, voice: boolean): string {
   const trimmed = name.trim();
   return voice ? trimmed : trimmed.toLowerCase().replace(/\s+/g, "-");
 }
@@ -334,19 +335,22 @@ export function ChannelSettings({
   screen,
   community,
   channel,
+  start,
   onClose,
 }: {
   client: Client;
   screen: Screen;
   community: Community;
   channel: Channel;
+  /// The section to open at.
+  start?: "permissions";
   onClose: () => void;
 }) {
   const voice = channel.kind === "voice";
   // What was changed here and not yet saved; the rest follows the channel,
   // so saving never puts back what someone else changed meanwhile.
   const [draft, setDraft] = useState<Partial<Pick<Channel, "name" | "topic" | "category" | "slowmode">>>({});
-  const { name, topic, category, slowmode } = { ...channel, ...draft };
+  const { name, topic, category, slowmode } = { ...channel, ...(isUnread(channel.name) ? { name: "" } : {}), ...draft };
   // Its place among the channels of the category chosen: until one is
   // picked, where its position puts it.
   const siblings = byPosition(community.channels.filter((c) => c.category === category || c.id === channel.id));
@@ -355,7 +359,8 @@ export function ChannelSettings({
   const [chosen, setChosen] = useState<number | null>(null);
   const to = chosen ?? at;
 
-  const clean = channelName(name, voice);
+  // One that can't be read stays as it is until another is typed.
+  const clean = draft.name === undefined ? channel.name : channelName(name, voice);
   const changed =
     clean !== channel.name || topic.trim() !== channel.topic || slowmode !== channel.slowmode || category !== channel.category || to !== at;
 
@@ -388,7 +393,7 @@ export function ChannelSettings({
       <form id={form} className="stack" onSubmit={(e) => void save(e)}>
         <label>
           <span>Channel name</span>
-          <input value={name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} maxLength={100} />
+          <input value={name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} maxLength={100} placeholder={isUnread(channel.name) ? channel.name : undefined} />
         </label>
         {!voice && (
           <label>
@@ -459,7 +464,7 @@ export function ChannelSettings({
   const sections: Section[] = [];
   if (can(community.permissions, P.manageChannels)) sections.push({ id: "overview", name: "Overview", body: overview });
   if (can(community.permissions, P.manageRoles)) sections.push({ id: "permissions", name: "Permissions", body: <Access {...{ client, screen, community, channel }} /> });
-  return <SettingsSurface title={`${voice ? "" : "#"}${channel.name}`} sections={sections} onClose={onClose} />;
+  return <SettingsSurface title={`${voice ? "" : "#"}${channel.name}`} sections={sections} start={start} onClose={onClose} />;
 }
 
 export function roleName(r: Role | undefined): string {
