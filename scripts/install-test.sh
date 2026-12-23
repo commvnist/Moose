@@ -535,6 +535,9 @@ sed -i '2s/qq*/p/' "$WORK/stack/backup-recipient"
 no_backup "a damaged public half" "is damaged, so backups can't be encrypted"
 : > "$WORK/stack/backup-recipient"
 no_backup "an empty public half" "is damaged, so backups can't be encrypted"
+started="$(docker inspect -f '{{.State.StartedAt}}' moose-moosed-1)"
+if moose_here restore "$WORK/by-092" --yes > "$WORK/oute" 2>&1; then echo "FAIL a restore began that can't keep what there was"; exit 1; fi
+check "nor is one put back, and the server isn't stopped for it" "grep -q 'is damaged, so backups can.t be encrypted.*Nothing was changed' '$WORK/oute' && [ \"\$(docker inspect -f '{{.State.StartedAt}}' moose-moosed-1)\" = '$started' ]"
 cp "$WORK/recipient" "$WORK/stack/backup-recipient"
 rm -r "$WORK/stack/.age"
 sleep 1

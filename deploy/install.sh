@@ -1084,10 +1084,14 @@ is_whole_recipient() {
 $half" ]
 }
 
+check_recipient() {
+    is_whole_recipient || fail "The public half of the backup key, $RECIPIENT, is damaged, so backups can't be encrypted and none is made. To make a new key: sudo $MOOSE backup-key new. $SAFE"
+}
+
 # Gets ready to encrypt. PROBE is a key of this run alone, which opens what
 # it encrypts too: with that it reads it back, as the owner's isn't here.
 start_encrypting() {
-    is_whole_recipient || fail "The public half of the backup key, $RECIPIENT, is damaged, so backups can't be encrypted and none is made. To make a new key: sudo $MOOSE backup-key new. $SAFE"
+    check_recipient
     ensure_age
     PROBE="$("$AGE_KEYGEN" 2>> "$LOG" | keys_in)"
     PROBE_HALF="$(printf '%s\n' "$PROBE" | "$AGE_KEYGEN" -y 2>> "$LOG")" && [ -n "$PROBE" ] && [ -n "$PROBE_HALF" ] \
@@ -2245,6 +2249,8 @@ restore_here() { # restore_here <folder>, with next/ holding what to run then
     waits="$(count_database moose_before)" || fail "The database didn't answer. $(last_line < "$LOG") $SAFE"
     [ "$waits" = 0 ] || fail "The database from before an earlier restore is still here, as moose_before, and would be in the way. The backup made just before that restore holds the same. To delete it: sudo docker exec $(container postgres) dropdb -U moose --force moose_before. $SAFE"
     check_settings
+    # What there is now is backed up first, once the server is stopped.
+    ! has_key || check_recipient
     doing "Loading the backup beside the database in use"
     load_database "$1"
     ok "The backup is loaded; the server still runs on what it had"
