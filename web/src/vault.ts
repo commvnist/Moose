@@ -766,9 +766,10 @@ export class VaultSync<Item extends string> {
   /// Reads the vault, takes each list another device changed since this one
   /// last did or that this one couldn't save, gives what has no counter one,
   /// puts back what is older, and brings the index up to date.
-  async readAll() {
+  /// Resolves whether the home said what the vault holds.
+  async readAll(): Promise<boolean> {
     const listing = await this.list();
-    if (!listing) return;
+    if (!listing) return false;
     for (const item of this.lists.names) if (this.stale(item, listing)) void this.sync(item, listing);
     for (const item of Object.keys(this.lists.kept)) if (this.stale(item, listing)) void this.keep(item, listing);
     this.idle = this.idle.then(async () => {
@@ -776,6 +777,7 @@ export class VaultSync<Item extends string> {
       if (!this.tending) await this.tendOnce(listing);
     });
     for (let idle: unknown; idle !== this.idle; ) await (idle = this.idle);
+    return true;
   }
 
   private async tend(read?: Listing) {

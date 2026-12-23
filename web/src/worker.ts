@@ -354,52 +354,94 @@ function keepDoors() {
   }
   // A friend's own word is newer than what is known here.
   for (const { identity, address, door } of present(saved.friends)) {
-    const now = door ? null : leadingTo(domainOf(address) ?? "");
-    if (now) noteFriend(identity, { door: now });
+    const known = door?.host === domainOf(address) ? {} : knownDoor(address);
+    if (known.door) noteFriend(identity, known);
   }
 }
 
+/// The door that leads to the home of `address`, to be kept with a friend.
+function knownDoor(address: string): Pick<FriendEntry, "door"> {
+  const host = domainOf(address);
+  const door = host && leadingTo(host);
+  return door ? { door: { host, door } } : {};
+}
+
 /// Takes the door the friend or the one who asks, `item`'s sender, gave of
-/// their home. A friend's word is the newest; a request may have waited, so
-/// its door is tried where the one known leads in no longer.
-async function doorFrom(item: { sender: string; address: string; door: string | null }) {
+/// their home, to be tried where the one known leads in no longer: one given
+/// to nobody else would tell that server who comes with it.
+function doorFrom(item: { sender: string; address: string; door: string | null }) {
   const host = domainOf(item.address);
   if (!host || !item.door || host === serverName(saved!.home)) return;
   const friend = present(saved!.friends).find((f) => f.identity === item.sender);
-  // Nobody else's word on a server counts before a door known to lead in.
-  if (!friend || domainOf(friend.address) !== host) return spare(host, item.door);
-  await offer(host, item.door);
-  if (friend.door !== item.door) noteFriend(item.sender, { door: item.door });
+  // Anybody else may claim an address there: it is yet to be confirmed.
+  if (!friend || domainOf(friend.address) !== host) return spare(host, item.door, true);
+  spare(host, item.door);
+  if (friend.door?.host !== host || friend.door.door !== item.door) noteFriend(item.sender, { door: { host, door: item.door } });
 }
 
-/// The door of this account's home to give to `address`'s owner: only where
-/// strangers don't get in, and nobody at home here needs it.
-async function doorFor(address: string): Promise<string | null> {
-  const { home } = saved!;
-  if (domainOf(address) === serverName(home) || !doorOf(home)) return null;
-  return (await isHidden(home)) ? doorOf(home) : null;
+/// Whether this account has something to say to `identity`: a friend or
+/// somebody it asked, and nobody it blocked.
+function hears(identity: string): boolean {
+  if (!saved || blocked().has(hexOf(identity))) return false;
+  return identity in saved.asked || present(saved.friends).some((f) => f.identity === identity);
+}
+
+/// The door of this account's home that `identity`, at `address`, may have
+/// now: only somebody who hears from this account, and nobody whose checked
+/// keys changed until that is acknowledged. Who is at home here needs none.
+function doorFor(identity: string, address: string): string | null {
+  const home = saved?.home;
+  if (!home || movedTo() || domainOf(address) === serverName(home) || !hears(identity)) return null;
+  return unseen().some((n) => n.hold && (n.next === identity || n.old === identity)) ? null : doorOf(home);
+}
+
+/// Whether strangers don't get in at this account's home, so that friends
+/// elsewhere need its door.
+const givesDoor = async () => !!saved && !movedTo() && !!doorOf(saved.home) && (await isHidden(saved.home));
+
+/// Reads the vault, and answers whether this device now knows whom the
+/// account's others befriended, removed and blocked.
+async function knowsFriends(): Promise<boolean> {
+  const from = Date.now();
+  await readVault();
+  return vaultReadAt >= from && vault.hasNewest("friends") && vault.hasNewest("blocked");
+}
+
+/// Whether apps at each server take a friend's door, as its card says, with
+/// when to ask again.
+const takingDoors = new Map<string, { takes: boolean; until: number }>();
+/// Whether those at `host` do; null where it can't be asked.
+async function takesDoors(host: string): Promise<boolean | null> {
+  const known = takingDoors.get(host);
+  if (known && known.until > Date.now()) return known.takes;
+  try {
+    const response = await fetch(`${originOf(host)}/.well-known/moose/server`, { cache: "no-store", signal: AbortSignal.timeout(HOME_TIMEOUT_MS) });
+    if (!response.ok) return null;
+    const { doors } = JSON.parse(server_card(new Uint8Array(await response.arrayBuffer()))) as { doors: boolean };
+    takingDoors.set(host, { takes: doors, until: doors ? Infinity : Date.now() + ASK_AGAIN_MS });
+    return doors;
+  } catch {
+    return null;
+  }
 }
 
 /// The doors other devices were told, for this one.
 function doorsOfFriends() {
-  for (const { address, door } of present(saved!.friends)) {
-    const host = domainOf(address);
-    if (host && door) spare(host, door);
-  }
+  for (const { door } of present(saved!.friends)) if (door) spare(door.host, door.door);
 }
 
 /// Tells friends on other servers this home's door, once it is private and
 /// each time the door is another: an answer to their request once more, which
 /// their app takes the door from and no one is told of. Each device of the
-/// account does so for those no device told yet.
+/// account does so for those no device told yet. One whose home's version
+/// knows no doors is told once it does.
 async function tellFriends() {
-  await vault.idle;
-  if (!saved?.token || movedTo()) return;
+  if (!saved?.token || !(await givesDoor()) || !(await knowsFriends()) || !saved) return;
   for (const friend of present(saved.friends)) {
-    const door = await doorFor(friend.address);
-    if (!door || !saved) continue;
+    const door = doorFor(friend.identity, friend.address);
+    if (!door || friend.toldDoor === door || (await takesDoors(domainOf(friend.address) ?? "")) === false || !saved) continue;
     const waits = saved.outbox.some((o) => o.recipient === friend.identity && o.kind.type === "friendAccept");
-    if (friend.toldDoor !== door && !waits) enqueue(friend.address, friend.identity, { type: "friendAccept", dmsAtHome: saved.dmsAtHome }, true);
+    if (!waits) enqueue(friend.address, friend.identity, { type: "friendAccept", dmsAtHome: saved.dmsAtHome }, true);
   }
 }
 
@@ -7669,6 +7711,7 @@ function keyChangeSeen(identity: string) {
   if (!saved) return;
   for (const n of saved.keyNotices) if (n.next === identity) n.seen = true;
   void persist();
+  void tellFriends();
   push();
 }
 
@@ -7799,7 +7842,8 @@ async function followKeyChanges() {
       continue;
     }
     if (friend) {
-      const { identity: _i, addedAt: _a, removedAt: _r, ...fields } = friend;
+      // What was told was sealed to the old key.
+      const { identity: _i, addedAt: _a, removedAt: _r, toldDoor: _t, ...fields } = friend;
       saved.friends = JSON.parse(
         mark_entry(JSON.stringify(saved.friends), "identity", change.old, false, Date.now(), "{}"),
       ) as FriendEntry[];
@@ -7808,7 +7852,8 @@ async function followKeyChanges() {
     }
     if (ask) {
       delete saved.asked[change.old];
-      saved.asked[next] = ask;
+      const { toldDoor: _t, ...kept } = ask;
+      saved.asked[next] = kept;
     }
     for (const step of chain.slice(1, reached + 1)) done.add(step);
     change.followed = true;
@@ -7839,11 +7884,10 @@ async function befriend(
   if (!saved || !me) return;
   await allow(who.identity, true);
   const { toldDoor } = saved.asked[who.identity] ?? {};
-  const door = doorOf(domainOf(who.address) ?? "");
   setFriend(who.identity, {
     ...{ address: who.address, name: who.name, addressVersion: confirmedVersion(who) },
     ...(toldDoor && { toldDoor }),
-    ...(door && { door }),
+    ...knownDoor(who.address),
   });
   delete saved.asked[who.identity];
   await persist();
@@ -8949,7 +8993,7 @@ async function friendMoved(identity: string, address: string): Promise<boolean> 
     unconfirmed.set(key, Date.now() + ASK_AGAIN_MS);
     return false;
   }
-  setFriend(identity, { address, addressVersion: found.version });
+  setFriend(identity, { address, addressVersion: found.version, ...knownDoor(address) });
   return true;
 }
 
@@ -9031,7 +9075,7 @@ async function inboxOnce() {
         drop(id, false);
         continue;
       }
-      await doorFrom(opened);
+      doorFrom(opened);
       switch (opened.kind.type) {
         case "friendRequest":
           if (asked || friend) {
@@ -9177,13 +9221,16 @@ async function flushOnce() {
   // Items to one person go in the order they were queued: an invite
   // never overtakes the answer it follows.
   const held = new Set<string>();
+  // Read once, and only where a door is to be given.
+  let known: Promise<boolean> | null = null;
+  const knows = () => (known ??= knowsFriends().then((newest) => newest || saved?.listsAnyway === true));
   for (const item of [...saved.outbox]) {
     const now = Date.now();
     if (held.has(item.recipient) || item.nextAt > now) {
       held.add(item.recipient);
       continue;
     }
-    const outcome = await deliver(item);
+    const outcome = await deliver(item, knows);
     if (outcome === "retry" && now - item.firstAt < OUTBOX_KEPT_MS) {
       item.tries += 1;
       item.nextAt = Date.now() + retryAfter(item.tries);
@@ -9191,7 +9238,7 @@ async function flushOnce() {
       continue;
     }
     saved.outbox = saved.outbox.filter((o) => o !== item);
-    if (outcome !== "delivered" && !item.unasked) {
+    if (outcome !== "delivered" && outcome !== "dropped" && !item.unasked) {
       homeNotice =
         outcome === "retry"
           ? `Nothing could be delivered to ${item.address} for a week, so ${APP} stopped trying.`
@@ -9204,12 +9251,23 @@ async function flushOnce() {
   push();
 }
 
-async function deliver(item: Saved["outbox"][number]): Promise<"delivered" | "retry" | { refused: string }> {
+/// Sends `item`, unless its recipient hears from this account no longer:
+/// then it is dropped, however long it waited. `knows` finds out whom the
+/// account's other devices removed or blocked.
+async function deliver(
+  item: Saved["outbox"][number],
+  knows: () => Promise<boolean>,
+): Promise<"delivered" | "dropped" | "retry" | { refused: string }> {
   const at = item.address.lastIndexOf("@");
   const domain = domainOf(item.address);
   if (at <= 0 || !domain) return { refused: "that isn't an address." };
-  // Read now: it may be another than when this was written.
-  const door = await doorFor(item.address);
+  const gives = domain !== serverName(saved!.home) && (await givesDoor());
+  if (gives && hears(item.recipient) && !(await knows())) return "retry";
+  // From here to the sealing nothing waits: who may have the door, and which
+  // it is, is settled as it is sealed.
+  if (!saved || !hears(item.recipient)) return "dropped";
+  const door = gives ? doorFor(item.recipient, item.address) : null;
+  if (item.unasked && !door) return "dropped";
   const body = {
     item: inbox_item(saved!.identity, item.id, item.recipient, Date.now(), JSON.stringify(item.kind), door),
   };
@@ -9225,13 +9283,17 @@ async function deliver(item: Saved["outbox"][number]): Promise<"delivered" | "re
     return "retry";
   }
   if (response.ok) {
-    if (door) toldDoor(item.recipient, door);
+    if (door && (await takesDoors(domain))) toldDoor(item.recipient, door);
     return "delivered";
   }
   const error = (await response.json().catch(() => null)) as { code?: string; message?: string } | null;
+  // Their home lets this account's new keys through only once they follow
+  // them, after a change.
+  const { keysChangedAt } = saved!;
+  const changed = keysChangedAt !== undefined && Date.now() - keysChangedAt < OUTBOX_KEPT_MS;
   // Who no longer has this account as a friend isn't told again at each
   // start.
-  if (door && item.unasked && error?.code === "NOT_PERMITTED") toldDoor(item.recipient, door);
+  if (door && item.unasked && !changed && error?.code === "NOT_PERMITTED") toldDoor(item.recipient, door);
   // A full inbox, a limit, a clock out of step or a server in trouble
   // may pass; anything else won't.
   if (response.status === 429 || response.status >= 500 || error?.code === "CLOCK") return "retry";
@@ -9240,8 +9302,7 @@ async function deliver(item: Saved["outbox"][number]): Promise<"delivered" | "re
   // Otherwise a refusal (unfriended, say) is told at once.
   if (
     response.status === 403 &&
-    saved!.keysChangedAt !== undefined &&
-    Date.now() - saved!.keysChangedAt < OUTBOX_KEPT_MS &&
+    changed &&
     item.kind.type === "conversationInvite" &&
     present(saved!.friends).some((f) => f.identity === item.recipient)
   ) {
@@ -9584,6 +9645,8 @@ function openWaiting() {
 
 let vaultRead: Promise<void> | null = null;
 let vaultAgain = false;
+/// When the home last said what the vault holds, and it was read.
+let vaultReadAt = 0;
 
 /// Reads the vault and takes each list another device changed since this
 /// one last did, or that this one couldn't save: at the start, when the
@@ -9596,7 +9659,7 @@ function readVault(): Promise<void> {
   }
   const once = async () => {
     if (!saved?.vaultKey || !saved.token || keysUnsettled || movedTo()) return;
-    await vault.readAll();
+    if (await vault.readAll()) vaultReadAt = Date.now();
     openWaiting();
     markMembers();
   };

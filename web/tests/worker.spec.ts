@@ -30,7 +30,7 @@ globalThis.WebSocket = class {
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { startDms, saved: () => saved, serve, sessionOf, conns, saver, communityCards, finishAccount, takeNewKeys, sweepDue, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store };
+globalThis.inside = { offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, startDms, saved: () => saved, serve, sessionOf, conns, saver, communityCards, finishAccount, takeNewKeys, sweepDue, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -1651,4 +1651,131 @@ test("an invite made before the server was found private has its door", async ({
     return serve({ op: "createInvite", hours: null, maxUses: null });
   }, HOME);
   expect(link).toContain(`/${FIRST}/invite#code`);
+});
+
+/// A friend's key, as an entry has it.
+const key = (n: number) => Buffer.alloc(32, n).toString("base64url");
+const hex = (n: number) => Buffer.alloc(32, n).toString("hex");
+const friendOf = (n: number, name: string, more: Record<string, unknown> = {}) => ({
+  ...{ identity: key(n), name, address: `${name.toLowerCase()}@${name.toLowerCase()}.example`, addedAt: 1 },
+  ...more,
+});
+/// A private home whose door is `FIRST` and whose vault holds `vault` (null:
+/// it doesn't say), and friends' homes, all open; those named in `old` are
+/// of a version that knows no doors.
+async function amongFriends(context: BrowserContext, more: Record<string, unknown>, vault: Record<string, unknown[]> | null = {}, old: string[] = []) {
+  const known = { token: "a token", vaultKey: "a vault key", blocked: [], places: [], members: [], doors: { [HOME]: { door: FIRST, hidden: false } } };
+  await device(context, false, { ...known, ...more });
+  const app = await tab(context);
+  await app.worker.evaluate(
+    ([home, first, vault, old]) => {
+      const g = globalThis as any;
+      g.marks = true;
+      g.asked = [];
+      g.posted = [];
+      const read = (text: string) => JSON.parse(decodeURIComponent(escape(atob(text.replaceAll("-", "+").replaceAll("_", "/")))));
+      const items = new Map<string, { item: string; ciphertext: string; version: number }>();
+      const sealed = (of: unknown) => btoa(JSON.stringify(JSON.stringify(of))).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_");
+      for (const [item, list] of Object.entries(vault ?? {})) items.set(item, { item, ciphertext: sealed(list), version: 1 });
+      g.fetch = async (url: string, init: RequestInit = {}) => {
+        // The app asks its home by paths alone, through this page's server.
+        const { host, pathname } = new URL(url.startsWith("/") ? `http://${home}/${first}${url}` : url);
+        g.asked.push(`${init.method ?? "GET"} ${host}${pathname}`);
+        if (host === home) {
+          if (init.mode === "no-cors") return new Response("");
+          if (!pathname.startsWith(`/${first}/`)) throw new TypeError("closed");
+          const path = pathname.slice(first.length + 1);
+          if (path === "/enter") return new Response(null, { status: 204 });
+          if (path === "/v1/account/vault") return vault ? Response.json({ items: [...items.values()] }) : Response.json({}, { status: 503 });
+          if (path.startsWith("/v1/account/vault/")) {
+            const item = path.slice("/v1/account/vault/".length);
+            const { ciphertext, version } = JSON.parse(init.body as string);
+            items.set(item, { item, ciphertext, version: version + 1 });
+            return Response.json({ version: version + 1 });
+          }
+          return Response.json({ items: [] });
+        }
+        if (pathname === "/.well-known/moose/server") return Response.json({ domain: host, doors: !old.includes(host) });
+        if (pathname.startsWith("/v1/inbox/")) {
+          g.posted.push([host, read(JSON.parse(init.body as string).item).door]);
+          return new Response(null, { status: 204 });
+        }
+        return Response.json({ message: "nothing" }, { status: 404 });
+      };
+      // Tried just now, before there was a server: again at once.
+      return g.inside.offer(home, first);
+    },
+    [HOME, FIRST, vault, old] as const,
+  );
+  return app;
+}
+const posted = ({ worker }: Tab): Promise<[string, string | null][]> => worker.evaluate(() => (globalThis as any).posted);
+/// Has the app tell its friends the door, and waits until what it sends is out.
+const tells = ({ worker }: Tab) =>
+  worker.evaluate(async () => {
+    const { tellFriends, flushOutbox, saved } = (globalThis as any).inside;
+    await tellFriends();
+    // What waited is due.
+    for (const item of saved().outbox) item.nextAt = 0;
+    await flushOutbox();
+  });
+
+test("the home's door goes to friends and those asked, and to nobody blocked or removed, whatever still waits for them", async ({ context }) => {
+  const waits = (n: number, name: string) => ({
+    ...{ id: key(100 + n), address: `${name}@${name}.example`, recipient: key(n), kind: { type: "friendAccept", dmsAtHome: true }, firstAt: Date.now(), nextAt: 0, tries: 1 },
+  });
+  const app = await amongFriends(context, {
+    friends: [friendOf(1, "Ann"), friendOf(2, "Bob"), friendOf(3, "Cal", { removedAt: 5 })],
+    blocked: [{ identity: hex(2), name: "Bob", addedAt: 5 }],
+    asked: { [key(4)]: { address: "dan@dan.example", name: "Dan", at: Date.now() } },
+    outbox: [waits(2, "bob"), waits(3, "cal"), waits(4, "dan")],
+  });
+  await tells(app);
+  expect((await posted(app)).sort()).toEqual([
+    ["ann.example", FIRST],
+    ["dan.example", FIRST],
+  ]);
+  expect(await app.worker.evaluate(() => (globalThis as any).inside.saved().outbox)).toEqual([]);
+});
+
+test("a friend removed or blocked on another device isn't told the door by this one", async ({ context }) => {
+  const friends = [friendOf(1, "Ann"), friendOf(2, "Bob"), friendOf(3, "Cal")];
+  const app = await amongFriends(
+    context,
+    { friends },
+    { friends: [friends[0], friends[1], { ...friends[2], removedAt: 5 }], blocked: [{ identity: hex(2), name: "Bob", addedAt: 5 }] },
+  );
+  await tells(app);
+  expect(await posted(app)).toEqual([["ann.example", FIRST]]);
+});
+
+test("no friend is told the door while the home doesn't say who is one", async ({ context }) => {
+  const app = await amongFriends(context, { friends: [friendOf(1, "Ann")] }, null);
+  await tells(app);
+  expect(await posted(app)).toEqual([]);
+});
+
+test("the door of a friend's home is never tried at the home they moved to", async ({ context }) => {
+  const app = await amongFriends(context, { friends: [friendOf(1, "Ann")] });
+  await app.worker.evaluate(
+    async ([sender, door]) => {
+      const { doorFrom, setFriend, doorsOfFriends, enter } = (globalThis as any).inside;
+      await doorFrom({ sender, address: "ann@ann.example", door });
+      setFriend(sender, { address: "ann@new.example" });
+      doorsOfFriends();
+      await enter("ann.example");
+      await enter("new.example");
+    },
+    [key(1), SECOND] as const,
+  );
+  const asked = (await app.worker.evaluate(() => (globalThis as any).asked)) as string[];
+  expect(asked).toContain(`GET ann.example/${SECOND}/enter`);
+  expect(asked.filter((a) => a.includes("new.example"))).toEqual([]);
+});
+
+test("a friend is told the door once, one whose home knows no doors not at all", async ({ context }) => {
+  const app = await amongFriends(context, { friends: [friendOf(1, "Ann"), friendOf(2, "Bob")] }, {}, ["bob.example"]);
+  await tells(app);
+  await tells(app);
+  expect(await posted(app)).toEqual([["ann.example", FIRST]]);
 });
