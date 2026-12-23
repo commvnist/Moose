@@ -787,6 +787,82 @@ async fn someone_banned_gets_no_new_door_and_their_server_neither() {
     drop(server);
 }
 
+/// One that knew no hello may have been updated: its next request brings
+/// one, and not each of them does.
+#[tokio::test]
+async fn a_server_that_knew_no_hello_is_asked_again_once_it_calls() {
+    let front = Front::default();
+    let Pair { a, b, space, .. } = pair(&front).await;
+    front.set(|gate| gate.doors = vec![FIRST]);
+    let b = b.restart_with(private(FIRST)).await;
+    until_checked(&b, "server: a.example ok").await;
+    let asked = async |ago: i64| {
+        sqlx::query("UPDATE doors SET old = true, asked_at = $1, next_at = $1 + 3600")
+            .bind(moose_server::gateway::now_seconds() as i64 - ago)
+            .execute(&b.pool)
+            .await
+            .unwrap();
+        // Until a round took that in.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        pull(&a, B, space).await.unwrap();
+    };
+    asked(5).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(checked(&b).await.contains(&"server: a.example old".into()));
+    asked(120).await;
+    until_checked(&b, "server: a.example ok").await;
+}
+
+/// Neither's door leads anywhere, so neither takes the other's hello.
+#[tokio::test]
+async fn servers_whose_doors_lead_nowhere_dont_greet_each_other_without_end() {
+    let Pair { a, b, .. } = pair(&Front::default()).await;
+    let a = a.restart_with(|c| c.door = Door::parse(MADE_UP)).await;
+    let b = b.restart_with(|c| c.door = Door::parse(MADE_UP)).await;
+    let tries = async |server: &TestServer| -> i32 {
+        sqlx::query_scalar("SELECT coalesce(max(tries), 0) FROM doors")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap()
+    };
+    for server in [&a, &b] {
+        until("the first hello", async || tries(server).await > 0).await;
+    }
+    for _ in 0..100 {
+        for (from, to) in [(&a, B), (&b, A)] {
+            let _ = pull(from, to, 1).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let made = (tries(&a).await, tries(&b).await);
+    assert!(made.0 <= 4 && made.1 <= 4, "greeted {made:?} times");
+}
+
+/// Servers that take their time hold up nobody's hello but their own, and
+/// one that answered before comes ahead of them.
+#[tokio::test]
+async fn servers_that_dont_answer_hold_up_no_other() {
+    let slow = Other::start(true, Duration::from_secs(60)).await;
+    let quick = Other::start(true, Duration::ZERO).await;
+    let server = TestServer::start_configured(fresh_database().await, |c| {
+        c.door = Door::parse(FIRST);
+        c.peer_origins
+            .insert(host("quick.example"), quick.origin.clone());
+        for n in 0..80 {
+            let name = format!("dead{n}.example");
+            c.peer_origins.insert(host(&name), slow.origin.clone());
+        }
+        let listed = c.peer_origins.keys().cloned().collect();
+        c.network = Some(moose_server::config::NetworkConfig::Keep(listed));
+    })
+    .await;
+    until_checked(&server, "server: quick.example ok").await;
+    let server = server.restart_with(|c| c.door = Door::parse(SECOND)).await;
+    let started = Instant::now();
+    until_checked(&server, "server: quick.example ok").await;
+    assert!(started.elapsed() < Duration::from_secs(8));
+}
+
 /// A ban names one key: the person's others count as banned too, those they
 /// changed to and the one they take part under with their account.
 #[tokio::test]

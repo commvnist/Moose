@@ -20,7 +20,6 @@ use axum::Json;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
-use futures_util::StreamExt as _;
 use moose_core::address::Host;
 use moose_core::identity::verify_document;
 use moose_core::keys::PublicKey;
@@ -226,13 +225,20 @@ const DEALINGS: Duration = Duration::from_secs(60);
 /// A server that answered is greeted again after so long, and one that
 /// didn't at most so long after.
 const AGAIN: i64 = 3600;
-const AT_ONCE: usize = 8;
+/// Enough that servers which don't answer hold up nobody else.
+const AT_ONCE: usize = 64;
+/// A server that sends a request is greeted then if the last hello was at
+/// least so many seconds ago: one that has yet to answer, and one whose
+/// version knew no hello, which may have been updated since.
+const HEARD_AFTER: i64 = 10;
+const OLD_HEARD_AFTER: i64 = 60;
 const HELLO_WITHIN: Duration = Duration::from_secs(10);
 
 /// What the rounds and the apps' questions keep in memory.
 pub struct Doors {
-    /// Dealt with, and yet to answer to this server's door.
-    unanswered: Mutex<HashSet<Host>>,
+    /// Dealt with, and yet to answer to this server's door, or to a hello;
+    /// and how long after the last a request of theirs brings another.
+    unanswered: Mutex<HashMap<Host, i64>>,
     /// A door came of a server not noted as dealt with, which it may be by
     /// now.
     unnoted: AtomicBool,
@@ -266,18 +272,42 @@ pub async fn follow(app: Arc<App>) {
         tracing::warn!(error = %e, "the servers to greet couldn't be read; they are greeted within the hour");
     }
     let mut looked: Option<Instant> = None;
+    let mut greeting = Greeting::default();
     loop {
-        if let Err(e) = round(&app, &mut looked).await {
+        if let Err(e) = round(&app, &mut looked, &mut greeting).await {
             tracing::warn!(error = %e, "greeting the servers this one deals with failed; retrying");
         }
-        tokio::select! {
-            _ = tokio::time::sleep(ROUND) => {}
-            _ = app.doors.heard.notified() => {}
+        let next = tokio::time::sleep(ROUND);
+        tokio::pin!(next);
+        loop {
+            tokio::select! {
+                () = &mut next => break,
+                () = app.doors.heard.notified() => break,
+                Some(done) = greeting.tasks.join_next_with_id() => {
+                    let id = match &done {
+                        Ok((id, ())) => *id,
+                        Err(e) => e.id(),
+                    };
+                    greeting.now.remove(&id);
+                }
+            }
         }
     }
 }
 
-async fn round(app: &Arc<App>, looked: &mut Option<Instant>) -> Result<(), ServerError> {
+/// The hellos under way: they go on beside the rounds, so that a slow
+/// server holds up no other.
+#[derive(Default)]
+struct Greeting {
+    tasks: tokio::task::JoinSet<()>,
+    now: HashMap<tokio::task::Id, Host>,
+}
+
+async fn round(
+    app: &Arc<App>,
+    looked: &mut Option<Instant>,
+    greeting: &mut Greeting,
+) -> Result<(), ServerError> {
     let unnoted = app.doors.unnoted.swap(false, Ordering::Relaxed);
     if unnoted || looked.is_none_or(|at| at.elapsed() >= DEALINGS) {
         // Those only other processes have served so far among them.
@@ -301,18 +331,20 @@ async fn round(app: &Arc<App>, looked: &mut Option<Instant>) -> Result<(), Serve
         }
         *looked = Some(Instant::now());
     }
-    type Row = (String, Option<String>, Option<Vec<u8>>);
-    let rows: Vec<Row> = sqlx::query_as("SELECT domain, door, told FROM doors")
+    type Row = (String, Option<String>, Option<Vec<u8>>, bool);
+    let rows: Vec<Row> = sqlx::query_as("SELECT domain, door, told, old FROM doors")
         .fetch_all(&app.pool)
         .await?;
     let ours = app.config.door.as_ref().map(Door::hash);
-    let mut unanswered = HashSet::new();
-    for (domain, door, told) in rows {
+    let mut unanswered = HashMap::new();
+    for (domain, door, told, old) in rows {
         let Ok(domain) = Host::parse(&domain) else {
             continue;
         };
         if ours.is_some() && told != ours {
-            unanswered.insert(domain.clone());
+            unanswered.insert(domain.clone(), HEARD_AFTER);
+        } else if ours.is_some() && old {
+            unanswered.insert(domain.clone(), OLD_HEARD_AFTER);
         }
         if let Some(door) = door.as_deref().and_then(Door::parse) {
             app.peers.know(domain, door);
@@ -324,35 +356,48 @@ async fn round(app: &Arc<App>, looked: &mut Option<Instant>) -> Result<(), Serve
     };
     // Each server is greeted by one of the processes. The first tries come
     // soon: Caddy may take this server's new door a moment after it starts.
+    let room = AT_ONCE.saturating_sub(greeting.now.len());
+    let under_way: Vec<String> = greeting.now.values().map(Host::to_string).collect();
+    // Those that answered before first: they most likely do again.
     let due: Vec<String> = sqlx::query_scalar(
-        "UPDATE doors SET tries = least(tries + 1, 20),
+        "UPDATE doors SET tries = least(tries + 1, 20), asked_at = $1,
              next_at = $1 + least($2, 5 * power(2, least(tries, 20))::bigint)
-         WHERE next_at <= $1 AND NOT kept_from RETURNING domain",
+         WHERE domain IN (SELECT domain FROM doors
+                          WHERE next_at <= $1 AND NOT kept_from AND domain <> ALL($3)
+                          ORDER BY tries, told IS NULL, next_at LIMIT $4 FOR UPDATE SKIP LOCKED)
+         RETURNING domain",
     )
     .bind(i64::try_from(now_seconds()).unwrap_or(i64::MAX))
     .bind(AGAIN)
+    .bind(under_way)
+    .bind(room as i64)
     .fetch_all(&app.pool)
     .await?;
-    futures_util::stream::iter(due.iter().filter_map(|d| Host::parse(d).ok()))
-        .for_each_concurrent(AT_ONCE, async |domain| {
-            let Some(old) = greet(app, &domain).await else {
-                return;
-            };
-            let kept = sqlx::query(
-                "UPDATE doors SET told = $2, old = $3, tries = 0, next_at = $4 WHERE domain = $1",
-            )
-            .bind(domain.to_string())
-            .bind(&ours)
-            .bind(old)
-            .bind(i64::try_from(now_seconds()).unwrap_or(i64::MAX) + AGAIN)
-            .execute(&app.pool)
-            .await;
-            if let Err(e) = kept {
-                tracing::warn!(error = %e, server = %domain, "that a server answered couldn't be stored; it is asked again");
-            }
-        })
-        .await;
+    for domain in due.iter().filter_map(|d| Host::parse(d).ok()) {
+        let task = greet_and_note(app.clone(), domain.clone(), ours.clone());
+        let task = greeting.tasks.spawn(task);
+        greeting.now.insert(task.id(), domain);
+    }
     Ok(())
+}
+
+/// Greets `domain`, and stores that it answered to the door hashed `ours`.
+async fn greet_and_note(app: Arc<App>, domain: Host, ours: Vec<u8>) {
+    let Some(old) = greet(&app, &domain).await else {
+        return;
+    };
+    let kept = sqlx::query(
+        "UPDATE doors SET told = $2, old = $3, tries = 0, next_at = $4 WHERE domain = $1",
+    )
+    .bind(domain.to_string())
+    .bind(&ours)
+    .bind(old)
+    .bind(i64::try_from(now_seconds()).unwrap_or(i64::MAX) + AGAIN)
+    .execute(&app.pool)
+    .await;
+    if let Err(e) = kept {
+        tracing::warn!(error = %e, server = %domain, "that a server answered couldn't be stored; it is asked again");
+    }
 }
 
 /// Notes `hosts` as dealt with, which of them are told this server's door,
@@ -428,24 +473,31 @@ async fn greet(app: &App, domain: &Host) -> Option<bool> {
     }
 }
 
-/// A request of `from`'s was verified: where it has yet to answer to this
-/// server's door, it is greeted now.
+/// A request of `from`'s was verified, and within its allowance: where it
+/// has yet to answer to this server's door, or to any hello, it is greeted
+/// now, or once the last hello is long enough ago.
 pub(crate) async fn heard(app: &App, from: &Host) {
-    let waited = app
+    let after = app
         .doors
         .unanswered
         .lock()
         .expect("unanswered lock")
         .remove(from);
-    if !waited {
+    let Some(after) = after else {
         return;
-    }
-    let due = sqlx::query("UPDATE doors SET next_at = 0 WHERE domain = $1")
-        .bind(from.to_string())
-        .execute(&app.pool)
-        .await;
+    };
+    let due: Result<Option<i64>, _> = sqlx::query_scalar(
+        "UPDATE doors SET next_at = least(next_at, asked_at + $2) WHERE domain = $1 RETURNING next_at",
+    )
+    .bind(from.to_string())
+    .bind(after)
+    .fetch_optional(&app.pool)
+    .await;
     match due {
-        Ok(_) => app.doors.heard.notify_one(),
+        Ok(at) if at.is_some_and(|at| at <= i64::try_from(now_seconds()).unwrap_or(i64::MAX)) => {
+            app.doors.heard.notify_one();
+        }
+        Ok(_) => {}
         Err(e) => tracing::warn!(error = %e, server = %from, "a server to greet couldn't be noted"),
     }
 }

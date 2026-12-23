@@ -142,6 +142,10 @@ pub async fn authenticate(
     app.peer_limits
         .take(&from, Instant::now())
         .map_err(Failure::limited)?;
+    // A hello is the answer to one, or brings one with its hour.
+    if path != doors::HELLO {
+        doors::heard(app, &from).await;
+    }
     Ok(from)
 }
 
@@ -284,7 +288,6 @@ impl PeerHeader {
         {
             doors::store(app, &self.from, door).await;
         }
-        doors::heard(app, &self.from).await;
         app.waited.heard_of(&self.from);
         Ok(self.from.clone())
     }

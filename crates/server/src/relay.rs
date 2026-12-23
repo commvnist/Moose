@@ -373,6 +373,7 @@ async fn relayed(
     app.relay_limits
         .take(&device, Instant::now())
         .map_err(Failure::limited)?;
+    crate::doors::heard(app, &peer).await;
 
     // Only for a member at home at the relaying server, of a conversation
     // here: told apart from one that isn't here by no one but this server.
