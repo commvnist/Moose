@@ -10425,3 +10425,72 @@ test("the account's password goes on opening a device whose move to the system's
     await home.end();
   }
 });
+
+test("a system's key store that doesn't answer keeps no other way in from opening the device, and a forgotten account password is set anew elsewhere", async ({
+  browser,
+}) => {
+  test.setTimeout(300_000);
+  const stores: StandInStore[] = [];
+  const home = await oneHome(browser, 28, "kh", async (context) => void stores.push(await withKeyStore(context)));
+  const { signIn, origin } = home;
+  const { context, page: elsewhere } = await person(browser);
+  try {
+    const page = await signIn();
+    const store = stores[1];
+    const recovery = (await keptAccount(home.page)).recovery as string;
+    await expect.poll(async () => (await lockOf(page))?.trial, { timeout: 30_000 }).toBe(true);
+    await startAgain(page, store);
+    await quilting(page);
+    await waysOf(page).toEqual(["account", "system"]);
+    const open = async (password: string) => {
+      await page.getByLabel("Your name here").fill("quinn");
+      await page.getByLabel("Account password").fill(password);
+      await page.getByRole("button", { name: "Open", exact: true }).click();
+    };
+
+    let answer = () => {};
+    const silent = () => void (store.before = () => new Promise<void>((resolve) => (answer = resolve)));
+    const other = page.getByRole("button", { name: "Open another way" });
+    const heading = page.getByRole("heading", { name: "Windows didn't open this device's data" });
+    silent();
+    await startAgain(page, store);
+    await expect(page.getByText(/^Waiting for/)).toBeVisible({ timeout: 30_000 });
+    await screen(page, "86-keys-slow");
+    await other.click();
+    await expect(heading).toBeVisible({ timeout: 30_000 });
+    // Tried again, it can be left again.
+    await page.getByRole("button", { name: "Try Windows again" }).click();
+    await other.click();
+    await expect(page.getByLabel("Account password")).toBeEnabled({ timeout: 30_000 });
+    await open("correct horse battery");
+    await quilting(page);
+
+    // It is waited for all the same, and opens the device once it answers.
+    await startAgain(page, store);
+    await other.click();
+    await expect(heading).toBeVisible({ timeout: 30_000 });
+    store.before = async () => {};
+    answer();
+    await quilting(page);
+
+    // The way out for a forgotten password, as the screen gives it.
+    store.key = 2;
+    await startAgain(page, store);
+    await expect(page.getByText(`Go to ${new URL(origin).host} in a browser and set a new one with your recovery key.`)).toBeVisible({ timeout: 30_000 });
+    await screen(page, "87-keys-lost-password");
+    await phones(page, page.locator("body"), "87-phone-keys-lost-password");
+    await elsewhere.goto(origin);
+    await elsewhere.getByLabel("Your name here").fill("quinn");
+    await elsewhere.getByRole("button", { name: "Use your recovery key" }).click();
+    await elsewhere.getByLabel("Recovery key").fill(recovery);
+    await elsewhere.getByLabel("New password").fill("a horse of another colour");
+    await elsewhere.getByRole("button", { name: "Sign in", exact: true }).click();
+    await quilting(elsewhere);
+    await open("a horse of another colour");
+    await quilting(page);
+    expect(await devicesIn(await settingsOf(page, "Devices")).count()).toBeGreaterThan(0);
+  } finally {
+    await context.close();
+    await home.end();
+  }
+});

@@ -722,6 +722,25 @@ async function mendSystem(proof: Proof, why: KeyStoreError | null) {
 /// Why the system's key store didn't open this device at its start.
 let systemWhy: KeyStoreError | null = null;
 
+/// Goes on to the other ways while the system's key store is waited for.
+let dontWait: (() => void) | null = null;
+
+/// What the system's key store gives at a start, or "later" once the person
+/// chose not to wait. An answer that still comes then has the page start
+/// again, for as long as nothing else opened this device.
+async function secretAtStart(): Promise<Uint8Array<ArrayBuffer> | KeyStoreError> {
+  const asked = systemSecret();
+  const other = new Promise<"other">((resolve) => (dontWait = () => resolve("other")));
+  const first = await Promise.race([asked, other]);
+  dontWait = null;
+  if (first !== "other") return first;
+  void asked.then(
+    (late) => typeof late !== "string" && globalStore().locked() && stale(),
+    (error: unknown) => console.warn("moose: the system's key store failed:", error),
+  );
+  return "later";
+}
+
 /// Opens the account this device keeps, or says how it opens.
 async function openOrLocked(): Promise<InitReply> {
   const at = globalStore();
@@ -730,7 +749,7 @@ async function openOrLocked(): Promise<InitReply> {
   if (!locked) return openAccount(stepAsked).catch(staleThrows);
   systemWhy = null;
   if (at.way("system") || at.way("system-pin")) {
-    const secret = await systemSecret();
+    const secret = await secretAtStart();
     if (typeof secret === "string") systemWhy = secret;
     else if (at.way("system")) {
       const opened = await at.unlock({ kind: "system", secret }, KEEP_HISTORY, null).catch((error: unknown) => {
@@ -12489,6 +12508,9 @@ async function serve(request: Request): Promise<unknown> {
     case "unlockAgain":
       if (!store?.locked()) throw new Problem("This device isn't locked.");
       return opening(openOrLocked);
+    case "unlockOther":
+      dontWait?.();
+      return null;
     case "unlockByAccount":
       return opening(() => unlockByAccount(request.name, request.password));
     case "unlockedAsIs":

@@ -317,11 +317,7 @@ export function App() {
     return (
       <Centered>
         <p className="muted">Loading…</p>
-        {keyStoreSlow && (
-          <p className="muted" role="status">
-            Waiting for the system's key storage. If your system asks for a password, enter it there.
-          </p>
-        )}
+        {keyStoreSlow && <KeyStoreSlow />}
       </Centered>
     );
   }
@@ -962,6 +958,22 @@ function wrongTries(tries: number, total: number, reset: string): string {
   return since + near;
 }
 
+/// Shown while the system's key store takes its time. The ways that don't
+/// need it are a press away, and it is waited for all the same.
+function KeyStoreSlow() {
+  const kind = likelyStore();
+  return (
+    <>
+      <p className="muted" role="status">
+        Waiting for {kind ? KEEPER[kind] : "this device's key storage"}. If you're asked for a password, enter it there.
+      </p>
+      <button type="button" className="link" onClick={() => void client.request({ op: "unlockOther" })}>
+        Open another way
+      </button>
+    </>
+  );
+}
+
 /// What the person is told where the system's key store gave nothing.
 function storeFailure({ kind: told, error }: NonNullable<LockedInfo["store"]>): { title: string; about: string } {
   const kind = told ?? likelyStore();
@@ -992,6 +1004,8 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
   const [pin, setPin] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [trying, setTrying] = useState(false);
+  const slow = useKeyStoreSlow();
   const [forgot, setForgot] = useState(false);
   // The home deleted this device's share: nothing here opens again.
   const [gone, setGone] = useState<string | null>(null);
@@ -1017,6 +1031,7 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
   const [askNew, setAskNew] = useState<OpenedByAccount | null>(null);
   const tryStore = () => {
     setBusy(true);
+    setTrying(true);
     setError(null);
     client
       .request<InitReply>({ op: "unlockAgain" })
@@ -1028,7 +1043,10 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
         }
       })
       .catch((err: Error) => setError(err.message))
-      .finally(() => setBusy(false));
+      .finally(() => {
+        setBusy(false);
+        setTrying(false);
+      });
   };
   const open = (request: { op: "unlock"; pin: string } | { op: "unlock"; prf: string }) =>
     client
@@ -1155,6 +1173,12 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
             onGone={setGone}
           />
         )}
+        {store && locked.account && (
+          <p className="muted">
+            Forgot your account password? Go to {location.host} in a browser and set a new one with your recovery key.
+            Then open this device with it.
+          </p>
+        )}
         {pinOpens && withPin && !byAccount && (
           <form onSubmit={unlock} className="stack">
             <label>
@@ -1200,6 +1224,7 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
             {busy ? "Trying…" : `Try ${store.kind ? KEEPER[store.kind] : "again"}${store.kind ? " again" : ""}`}
           </button>
         )}
+        {trying && slow && <KeyStoreSlow />}
         {(byAccount || !locked.account) && (
           <button type="button" className="link" onClick={() => setForgot(true)} disabled={busy}>
             {locked.account || store ? "Erase this device…" : locked.pin ? `Forgot your ${noun}?` : "Lost your passkey?"}

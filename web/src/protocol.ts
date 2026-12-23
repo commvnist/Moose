@@ -55,6 +55,9 @@ export type Request =
   | { op: "unlock"; prf: string }
   /// Asks the system's key store again; answers as `init` does.
   | { op: "unlockAgain" }
+  /// Goes on to the other ways while the system's key store hasn't answered;
+  /// once it opens the device, the page starts again.
+  | { op: "unlockOther" }
   /// Opens it with its account's name and password, by the secret the
   /// account's vault keeps for it.
   | { op: "unlockByAccount"; name: string; password: string }
