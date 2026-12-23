@@ -6800,7 +6800,7 @@ impl Engine {
             self.fetch_entries();
             return Vec::new();
         }
-        let opened = self.judge_opening(next, entry);
+        let opened = self.judge_opening(entry, &decoded);
         let blind = self.members_in_no_channel(&decoded);
         let applied = match &mut self.community {
             None => match Community::found(entry) {
