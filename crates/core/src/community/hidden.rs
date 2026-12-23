@@ -231,6 +231,9 @@ impl Community {
         if channels.is_empty() && categories.is_empty() {
             return Vec::new();
         }
+        // As at the log's last time: neither what these changes do nor who
+        // sees a place depends on it, whichever time-out or wait for new
+        // members has ended since.
         let Ok(after) = self.with_change(author, change, self.head_time) else {
             return Vec::new();
         };
