@@ -1571,9 +1571,11 @@ pub struct Engine {
     names_keys_told: BTreeSet<KeyId>,
     /// The one being told.
     names_key_telling: Option<Telling>,
-    /// When to name a new key after someone left, unless another app has
-    /// by then (Unix ms; [`leaving`]).
+    /// When to name a new key after someone left, or to join those held,
+    /// unless another app has by then (Unix ms; [`leaving`]); and the newest
+    /// key that links others, as that was drawn.
     names_key_due_at: Option<u64>,
+    names_key_due_after: Option<KeyId>,
     /// When this device last told one by a message for that alone, Unix ms.
     names_key_row_at: Option<u64>,
     /// Whether that was looked at on this connection.
@@ -1768,6 +1770,7 @@ impl Engine {
             names_keys_told: BTreeSet::new(),
             names_key_telling: None,
             names_key_due_at: None,
+            names_key_due_after: None,
             names_key_row_at: None,
             names_key_looked: false,
             naming_sent: false,
@@ -3127,6 +3130,7 @@ impl Engine {
         }
         self.carry_names_key();
         self.statuses.reopen();
+        self.plan_names_key();
         true
     }
 
