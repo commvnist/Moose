@@ -196,6 +196,11 @@ as they are now. Updates then stay on that version, and say so, until you
 run `sudo moose update --newest`. To go back to another version, name its
 backup: `sudo moose rollback 20261219T101500Z`.
 
+While a version before 0.10 runs, people who set themselves to appear
+offline show as online, and "Do not disturb" holds back no notifications on
+devices whose app is closed. Both work again after the next update; nobody
+has to set anything anew.
+
 If the earlier version can't use the database as it is now, the rollback
 says so and leaves the server as it was. Then you can go back with that
 version's own database, by adding `--with-data`. That is a restore: read
@@ -245,7 +250,9 @@ losing the backups here doesn't empty the copy too. Delete old ones
 there yourself now and then.
 
 Whoever can read a copy can't read messages or files, which are end-to-end
-encrypted, but can see who is in what and when they wrote, and can pretend
+encrypted, but can see who is in what, when they wrote, who has set
+themselves to appear offline and until when they don't want to be disturbed,
+and can pretend
 to be your server. Keep it where only you can read it.
 
 `sudo moose doctor` says when the last one was made. To turn them off:

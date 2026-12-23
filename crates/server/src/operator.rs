@@ -387,6 +387,7 @@ async fn erase_from_spaces(
              (SELECT device_key FROM listed_devices WHERE identity_key = ANY($1))",
         "DELETE FROM member_presence WHERE identity_key = ANY($1)",
         "DELETE FROM attestations WHERE signer = ANY($1)",
+        "DELETE FROM member_statuses WHERE member = ANY($1)",
         "INSERT INTO closed_identities (key_hash) SELECT sha256(key) FROM unnest($1::bytea[]) key
          ON CONFLICT DO NOTHING",
         "DELETE FROM identity_rotations WHERE old_identity_key = ANY($1)",

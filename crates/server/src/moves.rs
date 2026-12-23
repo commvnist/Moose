@@ -2267,6 +2267,9 @@ pub(crate) async fn finish(
     mut checked: u64,
 ) -> Result<(), Copying> {
     tokio::time::sleep(GRACE).await;
+    // Its log ends with the move, and its hub takes no more statuses either:
+    // read first, since files may use up the time this hub is given.
+    pass_statuses(app, source, copied).await?;
     pass(app, source, copied).await?;
     let newest = copied.messages_after;
     fill_gaps(app, source, copied, &mut checked, newest).await?;
@@ -3307,6 +3310,43 @@ async fn take_share(app: &App, source: &Source, size: u64) -> Result<Option<Take
     app.media.take_copy(&from, charged.as_ref(), size).await
 }
 
+/// Replaces what the copy holds of its members' statuses with what its hub
+/// does; how many that are. A hub that keeps none, being older, has no such
+/// answer: what the copy holds stays.
+pub(crate) async fn pass_statuses(
+    app: &App,
+    source: &Source,
+    copied: &Copied,
+) -> Result<usize, Copying> {
+    let mut rows: Vec<pb::PeerStatus> = Vec::new();
+    // More than its members could have is no answer to go on reading.
+    for _ in 0..=copied.state.members.len().div_ceil(crate::status::PAGE) {
+        let after = rows.last().and_then(|r| r.row.as_ref());
+        let after = crate::media::hex(after.map_or(&[][..], |r| &r.member));
+        let path = format!("{}?after={after}", source.path("statuses"));
+        let pulled = pull::<pb::PeerStatuses>(app, source, &path);
+        let page = match holding(app, source, copied, pulled).await? {
+            Ok(page) => page,
+            Err(e @ PullError::Refused { .. }) if later(&e).is_none() => {
+                tracing::debug!(error = %e, space = source.id, "no statuses to copy");
+                return Ok(0);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        rows.extend(page.statuses);
+        if !page.more {
+            break;
+        }
+    }
+    let held = rows.len();
+    let mut tx = begin_write(app, source).await?;
+    crate::status::replace(&mut tx, source.id, &copied.state, rows).await?;
+    tx.commit().await?;
+    crate::status::heard_all(app, source.id).await;
+    app.events.statuses_stored(source.id);
+    Ok(held)
+}
+
 /// Replaces the copy's attestations with those the old hub holds that
 /// verify against the copy's log.
 async fn store_attestations(
@@ -3585,6 +3625,7 @@ async fn delete_stored(
         "DELETE FROM groups WHERE space = $1",
         "DELETE FROM group_segments WHERE space = $1",
         "DELETE FROM attestations WHERE space = $1",
+        "DELETE FROM member_statuses WHERE space = $1",
         "DELETE FROM governance_log WHERE space = $1",
     ] {
         sqlx::query(delete).bind(i(id)).execute(&mut *tx).await?;

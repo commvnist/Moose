@@ -640,6 +640,33 @@ pub async fn events(
 }
 
 #[derive(Deserialize)]
+pub struct StatusesAfter {
+    after: Option<String>,
+}
+
+/// `GET /v1/peer/spaces/{space}/statuses?after={member key as hex}`: the
+/// statuses stored for the space's members, sealed as they are, and who
+/// appears offline, in the order of their keys: up to 500.
+pub async fn statuses(
+    State(app): State<Arc<App>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(space): Path<u64>,
+    Query(q): Query<StatusesAfter>,
+    uri: axum::http::Uri,
+) -> Result<Response, Failure> {
+    let service = noted_space(&app, addr, &headers, &uri, space).await?;
+    let after = match q.after.as_deref() {
+        None | Some("") => Vec::new(),
+        Some(key) => crate::media::unhex::<32>(key)
+            .ok_or_else(|| Failure::bad_request("A member's key must be hex."))?
+            .to_vec(),
+    };
+    let page = crate::status::peer_page(&app.pool, service.space(), &after).await?;
+    Ok(answer(page))
+}
+
+#[derive(Deserialize)]
 pub struct MessagesAfter {
     after: Option<u64>,
     limit: Option<u32>,
@@ -862,8 +889,11 @@ pub async fn heads(
         ));
     }
     let mut named = Vec::new();
+    let mut statuses = std::collections::HashMap::new();
     for space in asked {
-        if space_naming(&app, space, &peer, None).await.is_ok() {
+        if let Ok(service) = space_naming(&app, space, &peer, None).await {
+            let digest = service.statuses.digest(&app.pool, space).await?;
+            statuses.insert(i(space), digest);
             named.push(i(space));
         }
     }
@@ -899,7 +929,7 @@ pub async fn heads(
                         start_epoch: 0,
                     })
                     .collect(),
-                statuses: Vec::new(),
+                statuses: statuses.remove(&space).unwrap_or_default(),
             })
             .collect(),
     }))

@@ -670,7 +670,14 @@ async fn a_newer_stream_for_a_device_and_conversation_ends_the_older() {
         streams.push(response);
     }
     let bob = chat.bob.id();
-    let connections = || a.app.presence.lock().unwrap().get(&bob).copied();
+    let connections = || {
+        a.app
+            .presence
+            .lock()
+            .unwrap()
+            .get(&bob)
+            .map(|h| h.connections())
+    };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while connections() != Some(1) {
         assert!(

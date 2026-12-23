@@ -244,6 +244,7 @@ pub struct CommunityService {
     /// lock, so it never runs ahead of or behind the state for long.
     views: std::sync::RwLock<Views>,
     events: Arc<Events>,
+    pub(crate) statuses: crate::status::Kept,
     /// Set, under the state's write lock, once the sweep deleted this
     /// space; a request that still holds the service finds it gone.
     deleted: std::sync::atomic::AtomicBool,
@@ -498,6 +499,7 @@ impl CommunityService {
             (Some(c), Some(lost)) => Held::of(space, c, lost),
             _ => None,
         };
+        let statuses = crate::status::Kept::load(&pool, space as i64).await?;
         Ok(Self {
             pool,
             space,
@@ -508,6 +510,7 @@ impl CommunityService {
             written: std::sync::atomic::AtomicU64::new(0),
             views: std::sync::RwLock::new(views),
             events,
+            statuses,
             deleted: std::sync::atomic::AtomicBool::new(false),
             purged: std::sync::atomic::AtomicBool::new(false),
             landed: std::sync::atomic::AtomicBool::new(landed),
@@ -818,6 +821,7 @@ impl CommunityService {
             "DELETE FROM key_packages WHERE space = $1",
             "DELETE FROM attestations WHERE space = $1",
             "DELETE FROM member_presence WHERE space = $1",
+            "DELETE FROM member_statuses WHERE space = $1",
             "DELETE FROM call_rooms WHERE space = $1",
             "DELETE FROM call_groups WHERE space = $1",
             "DELETE FROM call_servers WHERE space = $1",
@@ -846,6 +850,11 @@ impl CommunityService {
             Effect::ChannelsChanged(_) | Effect::MessageDeleted { .. }
         ) {
             self.events.membership_changed();
+        }
+        match effect {
+            Effect::MemberRemoved { member, .. } => self.statuses.removed(member),
+            Effect::IdentityRotated { old, new } => self.statuses.rotated(old, new),
+            _ => {}
         }
         self.rehold(state);
         let mut views = self.views.write().expect("views lock");
@@ -921,6 +930,10 @@ impl CommunityService {
             .iter()
             .filter(|(device, owner)| before.devices.get(device) == Some(owner))
             .filter(|(device, _)| self.events.is_connected(self.space, device))
+            // Naming someone who appears offline would tell that they are here.
+            .filter(|(_, owner)| {
+                !self.events.withheld(owner) && self.statuses.hidden(owner) != Some(true)
+            })
             .map(|(device, owner)| {
                 let order =
                     moose_core::encryption::committer_order(group, state.head_sequence, device);
@@ -1074,6 +1087,7 @@ impl CommunityService {
             "DELETE FROM key_packages WHERE space = $1",
             "DELETE FROM attestations WHERE space = $1",
             "DELETE FROM member_presence WHERE space = $1",
+            "DELETE FROM member_statuses WHERE space = $1",
             "DELETE FROM call_rooms WHERE space = $1",
             "DELETE FROM call_groups WHERE space = $1",
             "DELETE FROM call_servers WHERE space = $1",
@@ -1124,6 +1138,7 @@ impl CommunityService {
             "DELETE FROM commit_leases WHERE space = $1",
             "DELETE FROM key_packages WHERE space = $1",
             "DELETE FROM member_presence WHERE space = $1",
+            "DELETE FROM member_statuses WHERE space = $1",
             "DELETE FROM call_rooms WHERE space = $1",
             "DELETE FROM call_groups WHERE space = $1",
             "DELETE FROM call_servers WHERE space = $1",
@@ -1184,6 +1199,7 @@ impl CommunityService {
         .bind(self.sql_space())
         .fetch_all(&self.pool)
         .await?;
+        let mut removed = Vec::new();
         for (sequence, row, stored_at) in rows {
             let corrupt = |e: EntryError| {
                 ServerError::Corrupt(format!(
@@ -1220,10 +1236,25 @@ impl CommunityService {
                     );
                     *c = next;
                     self.track(c, &applied.effect);
+                    match &applied.effect {
+                        Effect::MemberRemoved { member, .. }
+                        | Effect::IdentityRotated { old: member, .. } => removed.push(*member),
+                        _ => {}
+                    }
                     event
                 }
             };
             self.events.send_here(event);
+        }
+        removed.retain(|m| guard.as_ref().is_none_or(|c| !c.is_member(m)));
+        if !removed.is_empty() {
+            // What this process stored of them since the other deleted it.
+            let removed: Vec<Vec<u8>> = removed.iter().map(PublicKey::to_vec).collect();
+            sqlx::query("DELETE FROM member_statuses WHERE space = $1 AND member = ANY($2)")
+                .bind(self.sql_space())
+                .bind(&removed)
+                .execute(&self.pool)
+                .await?;
         }
         Ok(())
     }
@@ -1840,8 +1871,11 @@ impl CommunityService {
             .is_some_and(|c| c.replica_servers.contains(host))
     }
 
-    /// Whether `identity` is a member, and not held out
-    /// ([`CommunityService::keep_lost_side`]).
+    /// The state, which no entry changes until this is dropped.
+    pub(crate) async fn held_state(&self) -> tokio::sync::RwLockReadGuard<'_, Option<Community>> {
+        self.state.read().await
+    }
+
     /// The state, to be written; [`Self::written`] counts it.
     async fn write_state(&self) -> tokio::sync::RwLockWriteGuard<'_, Option<Community>> {
         let guard = self.state.write().await;
@@ -1856,6 +1890,8 @@ impl CommunityService {
         self.written.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Whether `identity` is a member, and not held out
+    /// ([`CommunityService::keep_lost_side`]).
     pub async fn is_member(&self, identity: &PublicKey) -> bool {
         let guard = self.state.read().await;
         guard.as_ref().is_some_and(|c| c.is_member(identity)) && !self.held_out(identity)
@@ -2776,11 +2812,16 @@ impl CommunityService {
                     .execute(&mut *tx)
                     .await?;
                 }
-                sqlx::query("DELETE FROM attestations WHERE space = $2 AND signer = $1")
-                    .bind(key)
-                    .bind(self.sql_space())
-                    .execute(&mut *tx)
-                    .await?;
+                for delete in [
+                    "DELETE FROM attestations WHERE space = $2 AND signer = $1",
+                    "DELETE FROM member_statuses WHERE space = $2 AND member = $1",
+                ] {
+                    sqlx::query(delete)
+                        .bind(key)
+                        .bind(self.sql_space())
+                        .execute(&mut *tx)
+                        .await?;
+                }
             }
             Effect::MemberJoined(member) if member == author => {
                 if let Some(ip) = ip {
@@ -2811,6 +2852,22 @@ impl CommunityService {
                     .bind(self.sql_space())
                     .execute(&mut *tx)
                     .await?;
+                // Who appeared offline still does. What they said of
+                // themselves was signed by a device of the old key.
+                sqlx::query("DELETE FROM member_statuses WHERE space = $2 AND member = $1")
+                    .bind(new)
+                    .bind(self.sql_space())
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(
+                    "UPDATE member_statuses SET member = $2, sealed = NULL, tag = NULL
+                     WHERE space = $3 AND member = $1",
+                )
+                .bind(old)
+                .bind(new)
+                .bind(self.sql_space())
+                .execute(&mut *tx)
+                .await?;
                 if let (true, Some(ip)) = (new == author.as_bytes().as_slice(), ip) {
                     record_presence(&mut tx, self.space, author, ip).await?;
                 }
@@ -3013,7 +3070,7 @@ impl CommunityService {
     /// Holds a conversation's row shared until `tx` ends, so the sweep on
     /// any process can't delete the space under an entry being stored.
     /// Refused, and marked deleted here, once the space is gone.
-    async fn hold_space(&self, tx: &mut sqlx::PgConnection) -> Result<(), Failure> {
+    pub(crate) async fn hold_space(&self, tx: &mut sqlx::PgConnection) -> Result<(), Failure> {
         if self.space == 0 {
             return Ok(());
         }

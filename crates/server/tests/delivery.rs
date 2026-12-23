@@ -3457,6 +3457,43 @@ async fn a_change_is_ranked_among_connected_readers_before_and_after_who_may_sen
     assert_eq!(ranked.ranked, ranks(head, [&dave, &frank]));
 }
 
+/// Naming a device would tell that its member is there.
+#[tokio::test]
+async fn no_device_of_someone_who_appears_offline_is_ranked() {
+    let (server, owner, mut owner_client) = founded().await;
+    channel_with_group(&owner, &mut owner_client).await;
+    let (bob, mut bob_client) = joined(&server, &owner, &mut owner_client, b"bob").await;
+    let ranked = async |client: &mut Client, code: &[u8]| {
+        joined(&server, &owner, client, code).await;
+        let head = client.head().await.sequence;
+        let ranked = client.event_where(|e| match e {
+            pb::event::Event::GroupBehind(g) if g.head_sequence == head => Some(g.ranked),
+            _ => None,
+        });
+        ranked.await
+    };
+    let bobs = bob.device.public().to_vec();
+    assert!(ranked(&mut owner_client, b"carol").await.contains(&bobs));
+    for (hidden, code) in [(true, b"dave"), (false, b"erin")] {
+        let hide = Request::SetStatus(pb::SetStatus {
+            hidden: Some(hidden),
+            ..Default::default()
+        });
+        bob_client.request(hide).await.unwrap();
+        let named = ranked(&mut owner_client, code).await.contains(&bobs);
+        assert_eq!(named, !hidden);
+    }
+    // Nor one of whom nobody was told yet.
+    drop(bob_client);
+    let gone = std::time::Instant::now();
+    while server.app.events.is_connected(0, &bob.device.public()) {
+        assert!(gone.elapsed() < std::time::Duration::from_secs(5));
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let _bob = Client::login_saying(&server, &bob, pb::Hidden::Yes).await;
+    assert!(!ranked(&mut owner_client, b"frank").await.contains(&bobs));
+}
+
 /// The devices of `inside`, then those of `waiting`, each in the order that
 /// shares the work out at log sequence `head`, as the server names them.
 fn ranks(channel: u64, head: u64, inside: &[PublicKey], waiting: &[PublicKey]) -> Vec<Vec<u8>> {

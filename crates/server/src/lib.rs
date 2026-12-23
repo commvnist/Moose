@@ -37,6 +37,7 @@ pub mod network;
 pub mod open_files;
 pub mod operator;
 pub mod peer;
+pub mod presence;
 pub mod profile;
 pub mod push;
 pub mod relay;
@@ -49,6 +50,7 @@ pub mod sent;
 pub mod servers;
 pub mod shares;
 pub mod spaces;
+pub mod status;
 pub mod tickets;
 mod turns;
 pub mod uploaders;
@@ -232,7 +234,14 @@ pub struct App {
     /// Valkey, when several processes serve the community.
     pub bus: Option<Arc<bus::Bus>>,
     /// Signed-in connections to this process per identity, for presence.
-    pub presence: std::sync::Mutex<std::collections::HashMap<moose_core::keys::PublicKey, usize>>,
+    pub presence:
+        std::sync::Mutex<std::collections::HashMap<moose_core::keys::PublicKey, presence::Here>>,
+    /// Devices of each account at home here that are in use, on this
+    /// process.
+    pub(crate) in_use:
+        std::sync::Mutex<std::collections::HashMap<moose_core::keys::PublicKey, usize>>,
+    /// What each member sets of their status in a space.
+    pub(crate) statuses: Limiter<(u64, moose_core::keys::PublicKey)>,
     /// Gateway sign-ins per client network (an IPv4 address or IPv6 /64)
     /// and per site (`community::site`).
     pub sign_ins: gateway::SignInLimits,
@@ -427,6 +436,8 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         assembling_by: std::sync::Mutex::new(std::collections::HashSet::new()),
         large_by_member: std::sync::Mutex::new(std::collections::HashMap::new()),
         presence: std::sync::Mutex::new(std::collections::HashMap::new()),
+        in_use: std::sync::Mutex::new(std::collections::HashMap::new()),
+        statuses: Limiter::new(status::SET_PER_SECOND, status::SET_BURST),
         events,
         bus,
         sign_ins: gateway::SignInLimits::default(),
@@ -724,6 +735,7 @@ fn peer_routes(config: &Config) -> Router<Arc<App>> {
         .route("/v1/peer/spaces/{space}/groups", get(peer::groups))
         .route("/v1/peer/spaces/{space}/events", get(peer::events))
         .route("/v1/peer/spaces/{space}/messages", get(peer::messages))
+        .route("/v1/peer/spaces/{space}/statuses", get(peer::statuses))
         .route(
             "/v1/peer/spaces/{space}/message-ids",
             get(peer::message_ids),

@@ -378,6 +378,18 @@ impl Client {
         document: Signed,
         challenge: pb::Challenge,
     ) -> Result<pb::Ready, pb::Error> {
+        self.sign_in_saying(person, document, challenge, pb::Hidden::No)
+            .await
+    }
+
+    /// As [`Client::sign_in`], with what the app says of appearing offline.
+    pub async fn sign_in_saying(
+        &mut self,
+        person: &Person,
+        document: Signed,
+        challenge: pb::Challenge,
+        hidden: pb::Hidden,
+    ) -> Result<pb::Ready, pb::Error> {
         let signature = person.device.sign(
             Purpose::LoginChallenge,
             pb::LoginChallenge {
@@ -390,7 +402,7 @@ impl Client {
             identity_document: Some(document),
             device_key: person.device.public().to_vec(),
             challenge_signature: Some(signature),
-            ..Default::default()
+            hidden: hidden.into(),
         };
         match self.request(Request::Auth(auth)).await {
             Ok(Reply::Ready(ready)) => Ok(ready),
@@ -401,6 +413,20 @@ impl Client {
 
     pub async fn login(server: &TestServer, person: &Person) -> (Self, pb::Ready) {
         let (client, ready) = Client::login_with(server, person, person.document(1, vec![])).await;
+        (client, ready.unwrap())
+    }
+
+    /// Signs in as an app that says `hidden` of appearing offline.
+    pub async fn login_saying(
+        server: &TestServer,
+        person: &Person,
+        hidden: pb::Hidden,
+    ) -> (Self, pb::Ready) {
+        let (mut client, challenge) = Client::open(server).await;
+        let document = person.document(1, vec![]);
+        let ready = client
+            .sign_in_saying(person, document, challenge, hidden)
+            .await;
         (client, ready.unwrap())
     }
 

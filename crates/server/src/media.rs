@@ -155,10 +155,15 @@ macro_rules! left_behind {
 pub(crate) const BROUGHT: &[u8; 16] = b"copied from hub.";
 /// A blob id from its hex form in a path.
 pub(crate) fn blob_id(hex: &str) -> Option<[u8; 16]> {
-    if hex.len() != 32 {
+    unhex(hex)
+}
+
+/// `N` bytes from their hex form.
+pub(crate) fn unhex<const N: usize>(hex: &str) -> Option<[u8; N]> {
+    if hex.len() != 2 * N {
         return None;
     }
-    let mut id = [0u8; 16];
+    let mut id = [0u8; N];
     for (i, b) in id.iter_mut().enumerate() {
         *b = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
     }

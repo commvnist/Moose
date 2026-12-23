@@ -195,6 +195,93 @@ async fn presence_spans_processes() {
     assert_eq!(owner_on_a.event_where(of_alice).await, (alice_id, true));
 }
 
+async fn hide(client: &mut Client, hidden: bool) {
+    let request = Request::SetStatus(pb::SetStatus {
+        hidden: Some(hidden),
+        ..Default::default()
+    });
+    client.request(request).await.unwrap();
+}
+
+/// Whoever appears offline does on every process, whichever took it and
+/// whichever they come back on, also once Valkey's sets are made again.
+#[tokio::test]
+async fn someone_who_appears_offline_does_on_every_process() {
+    let (a, b, owner, mut owner_on_a) = two_processes().await;
+    let (alice, mut alice_on_b) = member(&b, &owner, &mut owner_on_a).await;
+    let (_bob, mut bob_on_b) = member(&b, &owner, &mut owner_on_a).await;
+    let id = alice.id().to_vec();
+    let listed = async |client: &mut Client| {
+        let ask = Request::GetPresence(pb::GetPresence {});
+        match client.request(ask).await.unwrap() {
+            Reply::Online(online) => online.identities.contains(&id),
+            other => panic!("unexpected reply {other:?}"),
+        }
+    };
+    let told = async |client: &mut Client, wait: u64| {
+        tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+        client.head().await;
+        let events = std::mem::take(&mut client.events).into_iter();
+        let of_her = events.filter_map(|e| presence(e.event?));
+        let of_her = of_her.filter(|(who, _)| *who == id);
+        of_her.map(|(_, online)| online).collect::<Vec<_>>()
+    };
+    told(&mut owner_on_a, 500).await;
+    told(&mut bob_on_b, 0).await;
+
+    hide(&mut alice_on_b, true).await;
+    assert_eq!(told(&mut owner_on_a, 500).await, [false]);
+    assert_eq!(told(&mut bob_on_b, 0).await, [false]);
+    let (mut alice_on_a, ready) = Client::login_saying(&a, &alice, pb::Hidden::NotKnown).await;
+    assert!(ready.hidden);
+    // Through a beat of each process.
+    assert_eq!(told(&mut owner_on_a, 6000).await, Vec::<bool>::new());
+    assert_eq!(told(&mut bob_on_b, 0).await, Vec::<bool>::new());
+    assert!(!listed(&mut owner_on_a).await && !listed(&mut bob_on_b).await);
+
+    hide(&mut alice_on_a, false).await;
+    assert_eq!(told(&mut owner_on_a, 500).await, [true]);
+    assert_eq!(told(&mut bob_on_b, 0).await, [true]);
+    assert!(listed(&mut owner_on_a).await && listed(&mut bob_on_b).await);
+
+    // Hidden while on the other, then gone from both, and back.
+    hide(&mut alice_on_a, true).await;
+    assert_eq!(told(&mut owner_on_a, 500).await, [false]);
+    drop((alice_on_a, alice_on_b));
+    let _back = Client::login_saying(&b, &alice, pb::Hidden::NotKnown).await;
+    assert_eq!(told(&mut owner_on_a, 1000).await, Vec::<bool>::new());
+    assert!(!listed(&mut owner_on_a).await);
+}
+
+/// An account's devices on two processes hear of each other's use.
+#[tokio::test]
+async fn whether_an_account_is_in_use_spans_processes() {
+    let (a, b, owner, mut owner_on_a) = two_processes().await;
+    let (alice, joined) = member(&b, &owner, &mut owner_on_a).await;
+    drop(joined);
+    make_home_account(&a, &alice, "alice").await;
+    let (mut on_a, _) = Client::login(&a, &alice).await;
+    let (mut on_b, _) = Client::login(&b, &alice).await;
+    async fn idle(client: &mut Client, idle: bool) {
+        let ask = Request::SetIdle(pb::SetIdle { idle });
+        client.request(ask).await.unwrap();
+    }
+    async fn until_active(client: &mut Client, active: bool) {
+        let said = client.event_where(|e| match e {
+            pb::event::Event::AccountActivity(a) => (a.active == active).then_some(()),
+            _ => None,
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), said)
+            .await
+            .expect("told within 5 s");
+    }
+    idle(&mut on_a, true).await;
+    idle(&mut on_b, false).await;
+    until_active(&mut on_a, true).await;
+    idle(&mut on_b, true).await;
+    until_active(&mut on_a, false).await;
+}
+
 #[tokio::test]
 async fn identities_only_a_stopped_process_held_go_offline() {
     let (a, _b, owner, mut owner_on_a) = two_processes().await;

@@ -718,6 +718,15 @@ pub async fn is_here(pool: &PgPool, identity: &PublicKey) -> Result<bool, sqlx::
     .await
 }
 
+/// Whether `identity` is that of an account at home here, however it was
+/// made.
+pub(crate) async fn at_home(pool: &PgPool, identity: &PublicKey) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = $1)")
+        .bind(identity.as_bytes().as_slice())
+        .fetch_one(pool)
+        .await
+}
+
 /// Open sign-ups, counted once a name is found free, so trying taken names
 /// costs nothing. Invites, the setup link and moves never count.
 struct OpenSignUps {

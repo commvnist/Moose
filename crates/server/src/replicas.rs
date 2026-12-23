@@ -48,6 +48,11 @@ use crate::moves::{self, Copied, Copying, Lack, Pace, Source, Stage, Visit};
 use crate::peer::{self, PullError};
 use crate::{App, failover};
 
+/// How often a copy takes in its members' statuses, once they changed, and
+/// how often where they are more than `MANY_STATUSES`, since it takes all.
+const STATUSES_EVERY: Duration = Duration::from_secs(30);
+const MANY_STATUSES_EVERY: Duration = Duration::from_secs(600);
+const MANY_STATUSES: usize = 100;
 /// How often each process asks the hubs it follows how far they got.
 pub const FOLLOW_EVERY: Duration = Duration::from_secs(1);
 /// Messages stored at a hub this long ago are in its list of ids for
@@ -152,6 +157,10 @@ struct Followed {
     failures: u32,
     failed_at: Instant,
     retry_at: Option<Instant>,
+    /// What the hub said of its statuses when they were last taken in, and
+    /// when they may be again.
+    statuses: Vec<u8>,
+    statuses_at: Instant,
     /// How far the hub said it got when last asked, if it said.
     head: Option<pb::PeerHead>,
     /// Whether it waits for its turn to be pulled (`Hub::due`).
@@ -164,7 +173,14 @@ struct Followed {
 impl Followed {
     /// Whether the hub holds what this copy doesn't, by its heads.
     fn behind(&self, head: &pb::PeerHead) -> bool {
-        self.log_behind(head) || self.groups_behind(head) || self.messages_behind(head)
+        self.log_behind(head)
+            || self.groups_behind(head)
+            || self.messages_behind(head)
+            || self.statuses_behind(head)
+    }
+
+    fn statuses_behind(&self, head: &pb::PeerHead) -> bool {
+        head.statuses != self.statuses && self.statuses_at <= Instant::now()
     }
 
     /// Whether its log names another hub than the one it follows, or this
@@ -422,6 +438,7 @@ impl Follower {
                     continue;
                 }
             };
+            let statuses = crate::status::digest(&app.pool, id).await?;
             let now = Instant::now();
             followed.insert(
                 id,
@@ -439,6 +456,8 @@ impl Follower {
                     head: None,
                     due: false,
                     reached: None,
+                    statuses,
+                    statuses_at: now,
                 },
             );
         }
@@ -686,6 +705,8 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
     let now = Instant::now();
     // What the hub said moved, unless the copy is counted again first.
     let mut moved = f.head.take();
+    let statuses = moved.as_ref().filter(|h| f.statuses_behind(h));
+    let statuses = statuses.map(|h| h.statuses.clone());
     let recount = f.counted_at.elapsed() >= app.config.recount_every;
     if f.elsewhere() {
         moved = None;
@@ -731,6 +752,16 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
                 }
             }
             _ => moves::pass(app, &f.source, &mut f.copied).await?,
+        }
+        if let Some(statuses) = statuses.filter(|_| !f.elsewhere()) {
+            let held = moves::pass_statuses(app, &f.source, &f.copied).await?;
+            f.statuses = statuses;
+            f.statuses_at = Instant::now()
+                + if held > MANY_STATUSES {
+                    MANY_STATUSES_EVERY
+                } else {
+                    STATUSES_EVERY
+                };
         }
         if let Some(settled) = f.settled(now) {
             moves::fill_gaps(app, &f.source, &mut f.copied, &mut f.checked, settled).await?;

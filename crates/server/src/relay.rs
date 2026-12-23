@@ -47,6 +47,7 @@ use crate::error::ApiError;
 use crate::gateway::{self, AssemblySlot, To, client_ip, now_seconds};
 use crate::identity::{self, Session};
 use crate::limits::Episodes;
+use crate::presence::Connected;
 use crate::{App, community, peer};
 
 /// Relayed requests one home's network may send each second, and at once,
@@ -453,8 +454,20 @@ pub async fn submit(
             "A conversation is opened through its stream.",
         ));
     }
-    let from = (&r.server, r.ip);
-    let reply = gateway::answer_relayed(&app, &r.service, &r.session, from, r.frame).await;
+    let status = matches!(r.frame.request, Some(Request::SetStatus(_)));
+    let answered = async move {
+        let from = (&r.server, r.ip);
+        gateway::answer_relayed(&app, &r.service, &r.session, from, r.frame).await
+    };
+    let reply = if status {
+        // Though the home hangs up: once stored that someone appears
+        // offline, everyone here is to hear it.
+        tokio::spawn(answered)
+            .await
+            .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+    } else {
+        answered.await
+    };
     Ok(peer::answer_bytes(reply))
 }
 
@@ -484,7 +497,7 @@ pub async fn listen(
     let events = app.events.subscribe();
     let resets = app.events.resets();
     let returns = app.events.returns();
-    let connected = gateway::Connected::new(&app, r.session.identity).await;
+    let connected = Connected::new(&app, r.session.identity, pb::Hidden::NotKnown).await;
     let opened = gateway::Opened::only(app.events.clone(), r.session.device, space);
     let community = &r.service;
     let ready = gateway::opened_ready(
@@ -660,7 +673,7 @@ struct Stream {
     session: Session,
     space: u64,
     place: Place,
-    _connected: gateway::Connected,
+    _connected: Connected,
     _opened: gateway::Opened,
 }
 

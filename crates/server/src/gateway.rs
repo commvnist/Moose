@@ -19,6 +19,7 @@ use crate::community::{CommunityService, Failure, prefix, site};
 use crate::error::{ApiError, ServerError};
 use crate::identity::{self, LoginError, Session};
 use crate::limits::{Bucket, Limiter, Place, Places};
+use crate::presence::{Connected, InUse};
 use crate::random_bytes;
 use crate::spaces::Lookup;
 use moose_core::address::Host;
@@ -196,6 +197,11 @@ impl Default for SocketPlaces {
 /// How long an answer to whether an identity is an account's here stands:
 /// the account may change its key or be taken over by another.
 const ACCOUNT_STANDS: Duration = Duration::from_secs(60);
+
+/// How often a device may say whether it is in use: at once, and a second
+/// after that.
+const SET_IDLE_BURST: f64 = 10.0;
+const SET_IDLE_PER_SECOND: f64 = 0.1;
 
 /// Whether one connection's identity is that of a member, as last read
 /// while the community's state was as it is, and of an account here, as
@@ -600,71 +606,6 @@ impl Drop for LargeReply {
     }
 }
 
-/// One signed-in connection, counted toward its identity's presence:
-/// members hear when an identity's first connection opens and its last
-/// one closes.
-pub(crate) struct Connected {
-    app: Arc<App>,
-    identity: PublicKey,
-}
-
-impl Connected {
-    pub(crate) async fn new(app: &Arc<App>, identity: PublicKey) -> Self {
-        let first = {
-            let mut counts = app.presence.lock().expect("presence lock");
-            let count = counts.entry(identity).or_insert(0);
-            *count += 1;
-            *count == 1
-        };
-        if first {
-            crate::bus::connection_opened(app, identity).await;
-        }
-        Self {
-            app: app.clone(),
-            identity,
-        }
-    }
-}
-
-impl Drop for Connected {
-    fn drop(&mut self) {
-        let last = {
-            let mut counts = self.app.presence.lock().expect("presence lock");
-            match counts.get_mut(&self.identity) {
-                Some(1) => {
-                    counts.remove(&self.identity);
-                    true
-                }
-                Some(count) => {
-                    *count -= 1;
-                    false
-                }
-                None => false,
-            }
-        };
-        if last {
-            let app = self.app.clone();
-            let identity = self.identity;
-            tokio::spawn(async move { crate::bus::connection_closed(&app, identity).await });
-        }
-    }
-}
-
-/// Tells the members of the community and of every conversation the
-/// identity belongs to that it came online or went offline.
-/// `here` sends only to connections to this process: for presence that
-/// Valkey announced to every process.
-pub(crate) async fn announce_presence(app: &App, identity: PublicKey, online: bool, here: bool) {
-    // Only to spaces where the identity is a member: the community's
-    // members learn nothing of who uses the server's conversations.
-    let event = presence(identity, online);
-    if here {
-        announce_here_where_member(app, identity, event).await;
-    } else {
-        announce_where_member(app, identity, event).await;
-    }
-}
-
 /// Sends `event` about `identity` to the members of each space it belongs
 /// to: the community and every conversation, on every process. Each
 /// process works out the audience from the spaces it has loaded, since it
@@ -688,13 +629,6 @@ pub(crate) async fn announce_here_where_member(
             space.announce_here(event.clone()).await;
         }
     }
-}
-
-fn presence(identity: PublicKey, online: bool) -> pb::event::Event {
-    pb::event::Event::Presence(pb::Presence {
-        identity: identity.as_bytes().to_vec(),
-        online,
-    })
 }
 
 fn reply_len(message: &WsMessage) -> usize {
@@ -823,7 +757,8 @@ pub(crate) async fn opened_ready(
         message_timer: true,
         server_time: now_seconds(),
         door: door_for(app, community, member, &session.identity).await,
-        ..Default::default()
+        statuses: true,
+        hidden: crate::status::opened(app, community, &session.identity).await,
     }
 }
 
@@ -947,6 +882,7 @@ async fn run(
     // Before the device is checked, so a removal stored from then on
     // closes this connection.
     let mut revocations = app.events.revocations();
+    let said = auth.hidden();
     let mut session = match identity::login(
         &app.pool,
         &app.events,
@@ -1020,7 +956,14 @@ async fn run(
     let mut events = app.events.subscribe();
     let mut resets = app.events.resets();
     let mut returns = app.events.returns();
-    let _connected = Connected::new(&app, session.identity).await;
+    let _connected = Connected::new(&app, session.identity, said).await;
+    let mut in_use = match crate::account::at_home(&app.pool, &session.identity).await {
+        Ok(at_home) => at_home.then(|| InUse::new(&app, session.identity)),
+        Err(e) => {
+            tracing::warn!(error = %e, "whether a connection's account is at home here couldn't be read; it doesn't count as in use");
+            None
+        }
+    };
     let member = app.community.is_member(&session.identity).await;
     let (last_resort_held, key_packages_held) =
         crate::delivery::key_packages_held(&app.pool, 0, &session.device).await;
@@ -1039,7 +982,8 @@ async fn run(
         message_timer: true,
         server_time: now_seconds(),
         door: door_for(&app, &app.community, member, &session.identity).await,
-        ..Default::default()
+        statuses: true,
+        hidden: crate::status::opened(&app, &app.community, &session.identity).await,
     };
     if through_door
         && member
@@ -1056,6 +1000,7 @@ async fn run(
     // browsers, which cannot send pings, send GetHead every 60 seconds).
     let idle_timeout = app.config.idle_timeout;
     let mut limit = Bucket::new(20.0, 60.0);
+    let mut idle_limit = Bucket::new(SET_IDLE_PER_SECOND, SET_IDLE_BURST);
     let idle = tokio::time::sleep(idle_timeout);
     tokio::pin!(idle);
     // The spaces whose events this connection gets: the community, and
@@ -1107,6 +1052,26 @@ async fn run(
                 if let Some(Request::ToHub(t)) = request.request {
                     if let Some(reply) = relays.take(request.space, request.request_id, t).await {
                         tx.send(reply).await.map_err(|_| "send failed")?;
+                    }
+                    continue;
+                }
+                // Whether the person is at this device: nothing of any
+                // community's, and kept nowhere.
+                if request.space == 0 && let Some(Request::SetIdle(set)) = request.request {
+                    let now = tokio::time::Instant::now().into_std();
+                    if let Err(wait) = idle_limit.take(now) {
+                        let e = ApiError::new(ErrorCode::RateLimited, format!("Slow down. Try again {}.", wait::after(wait)));
+                        tx.send(to.error(request.request_id, &e, "set idle rate")).await.map_err(|_| "send failed")?;
+                        continue;
+                    }
+                    tx.send(to.reply(request.request_id, Reply::Ok(pb::Empty {}))).await.map_err(|_| "send failed")?;
+                    if let Some(in_use) = &mut in_use {
+                        in_use.set(!set.idle);
+                        // One that just came hears how it is, not only of
+                        // changes.
+                        let used = crate::bus::is_used(&app, &session.identity).await;
+                        let out = crate::presence::use_event(session.identity, used);
+                        tx.send(WsMessage::Binary(out.frame.clone())).await.map_err(|_| "send failed")?;
                     }
                     continue;
                 }
@@ -1339,6 +1304,16 @@ async fn run(
             response = held.due() => {
                 tx.send(response).await.map_err(|_| "send failed")?;
             }
+            () = async {
+                match &in_use {
+                    Some(in_use) => in_use.settled().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(in_use) = &mut in_use {
+                    in_use.set(true);
+                }
+            }
             // An upload in parts not finished in time lapses.
             () = async {
                 match due {
@@ -1445,6 +1420,8 @@ pub(crate) async fn answer_relayed(
                 | Request::GetWelcome(_)
                 | Request::GetAttestations(_)
                 | Request::GetPresence(_)
+                | Request::SetStatus(_)
+                | Request::GetStatuses(_)
                 | Request::JoinVoice(_)
                 | Request::GetVoice(_)
                 | Request::CreateUpload(_)
@@ -1574,6 +1551,7 @@ async fn handle(
                 | Request::GetGroups(_)
                 | Request::GetHistory(_)
                 | Request::GetPresence(_)
+                | Request::GetStatuses(_)
                 | Request::GetVoice(_)
                 | Request::LeaveReport(_)
                 | Request::GatherReports(_)
@@ -1588,9 +1566,29 @@ async fn handle(
             to.error(id, &ApiError::malformed(), "commit part handled above")
         }
         Request::ToHub(_) => to.error(id, &ApiError::malformed(), "to hub handled above"),
-        Request::SetStatus(_) | Request::GetStatuses(_) | Request::SetIdle(_) => {
-            to.error(id, &ApiError::malformed(), "statuses aren't kept here")
+        Request::SetStatus(s) => {
+            let shown = s.hidden == Some(false);
+            match crate::status::set(app, community, &session.identity, s).await {
+                Ok(kept) => {
+                    if shown {
+                        crate::presence::said_shown(app, session.identity).await;
+                    }
+                    to.reply(id, Reply::StatusKept(kept))
+                }
+                Err(f) => to.failure(id, f),
+            }
         }
+        Request::GetStatuses(g) => {
+            match crate::status::page(app, community, &session.identity, g).await {
+                Ok(statuses) => to.reply(id, Reply::Statuses(statuses)),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Request::SetIdle(_) => to.error(
+            id,
+            &ApiError::malformed(),
+            "set idle outside a connection's space 0",
+        ),
         Request::MoveSpace(m) => {
             if to.0 != 0 {
                 return to.error(id, &ApiError::malformed(), "move space outside space 0");
@@ -1730,7 +1728,7 @@ async fn handle(
                     // Presence goes only to a space's members, so one who
                     // joins on this connection is shown online from now.
                     if !was_member && community.is_member(&session.identity).await {
-                        community.announce(presence(session.identity, true)).await;
+                        crate::presence::joined(app, community, session.identity).await;
                     }
                     // The entry may take away someone's right to a call.
                     app.calls.recheck(community.space(), None);
@@ -2011,9 +2009,7 @@ async fn handle(
             if !community.is_member(&session.identity).await {
                 return to.error(id, &ApiError::not_a_member(), "presence by non-member");
             }
-            let connected = crate::bus::connected(app).await;
-            let identities = community
-                .members_of(&connected)
+            let identities = crate::presence::online(app, community)
                 .await
                 .into_iter()
                 .map(|k| k.as_bytes().to_vec())
