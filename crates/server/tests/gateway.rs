@@ -1376,13 +1376,40 @@ async fn a_document_whose_version_leaps_replaces_none() {
     let (newest, stored) = accept().await.unwrap();
     assert_eq!((newest.version, stored), (1, None));
 
-    sqlx::query("UPDATE identities SET document = $1")
-        .bind(leaping.encode_to_vec())
-        .execute(pool)
+    // One a log took before versions were held to the time is stored here
+    // like any other, and stays.
+    let logged = moose_core::identity::KnownIdentity::first_seen(&leaping).unwrap();
+    let (_, stored) = accept_document(pool, events, &leaping, Some(logged), None)
         .await
         .unwrap();
+    assert_eq!(stored.as_ref(), Some(&leaping));
     let (newest, stored) = accept().await.unwrap();
     assert!(newest.version > 1 && stored.is_none());
+}
+
+/// Apps from before versions were held to the time pass such an entry on,
+/// and take any other refusal of it for a server hiding changes.
+#[tokio::test]
+async fn an_entry_passed_on_whose_documents_version_leaps_is_put_off() {
+    let (server, owner, mut client) = founded().await;
+    let entry = client.entry(&owner.identity, invite(b"open")).await;
+    client.submit(entry).await.unwrap();
+    let guest = Person::new();
+    let (mut joining, _) = Client::login(&server, &guest).await;
+    let leaping = Change::Join(pb::Join {
+        invite_code: b"open".to_vec(),
+        identity_document: Some(guest.document((now() + 3_600) * 1_000, vec![])),
+        ..Default::default()
+    });
+    let entry = joining.entry(&guest.identity, leaping).await;
+    let refused = joining.submit(entry.clone()).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::EntryRefused, "{refused:?}");
+
+    let root = entry_hash(&client.entries().await.unwrap()[0]).to_vec();
+    let sequence = client.head().await.sequence + 1;
+    let relay = vouch(&owner, &root, sequence, &entry_hash(&entry));
+    let waits = client.relay(entry, relay).await.unwrap_err();
+    assert_eq!(code(&waits), ErrorCode::RateLimited, "{waits:?}");
 }
 
 #[tokio::test]
