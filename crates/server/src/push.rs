@@ -181,9 +181,8 @@ pub struct Push {
     /// When each device was last woken from each space here, and whether
     /// that wake was urgent.
     woken: Mutex<HashMap<(u64, PublicKey), (Instant, bool)>>,
-    /// When a server's wake token was last held back for a quiet account,
-    /// likewise: it is woken later ([`wake_later`]).
-    held: Mutex<HashMap<Vec<u8>, (Instant, bool)>>,
+    /// The wakes other servers asked for that wait to be made ([`Held`]).
+    held: Held,
     /// Wakes to post, each with its device's home.
     outbound: mpsc::Sender<(String, Outbound)>,
     outbound_jobs: Mutex<Option<mpsc::Receiver<(String, Outbound)>>>,
@@ -191,6 +190,38 @@ pub struct Push {
 
 /// A wake to post to a device's home: its token and kind.
 type Outbound = (Vec<u8>, Kind);
+
+/// By token, when a wake was last held back as its account was quiet, and of
+/// what kind: the first urgent one's. Each is waited for ([`rested`]) and
+/// made then.
+type Held = Mutex<HashMap<Vec<u8>, (tokio::time::Instant, Kind)>>;
+
+/// Notes that a wake of `kind` was held back now; whether none waits yet.
+fn note_held(held: &Held, token: &[u8], kind: Kind) -> bool {
+    let mut held = held.lock().expect("held lock");
+    let before = held.get(token).map(|(_, kind)| *kind);
+    let kind = before.filter(|k| k.urgent()).unwrap_or(kind);
+    held.insert(token.to_vec(), (tokio::time::Instant::now(), kind));
+    before.is_none()
+}
+
+/// Waits until the server that asked for `token`'s last held wake may ask
+/// for another, and takes it: until then its device's messages come to
+/// nothing here.
+async fn rested(held: &Held, token: &[u8]) -> Kind {
+    loop {
+        let until = {
+            let mut held = held.lock().expect("held lock");
+            let (at, kind) = held[token];
+            if at.elapsed() >= PUSH_EVERY {
+                held.remove(token);
+                return kind;
+            }
+            at + PUSH_EVERY
+        };
+        tokio::time::sleep_until(until).await;
+    }
+}
 
 /// Whether a wake of `kind` for `key` goes now: none went within 30
 /// seconds, or the last was not urgent and this one is. Records it if so.
@@ -679,14 +710,14 @@ pub async fn wake(
 /// Wakes the device of `token`, held back now as its account is quiet, once
 /// the server that asked may ask for it again, if it isn't quiet by then:
 /// what it had to say meanwhile it kept to itself, as it isn't told.
-fn wake_later(app: &Arc<App>, token: (Vec<u8>, Kind)) {
-    if !fresh(&app.push.held, &token.0, token.1) {
+fn wake_later(app: &Arc<App>, (token, kind): (Vec<u8>, Kind)) {
+    if !note_held(&app.push.held, &token, kind) {
         return;
     }
     let app = app.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(PUSH_EVERY).await;
-        if let Err(e) = wake_tokens(&app, &[token]).await {
+        let kind = rested(&app.push.held, &token).await;
+        if let Err(e) = wake_tokens(&app, &[(token, kind)]).await {
             tracing::warn!(error = %e, "waking a device after its quiet time failed");
         }
     });
@@ -1079,5 +1110,22 @@ mod tests {
             );
             assert_eq!(Push::payload(kind, None).len(), PAYLOAD_LEN);
         }
+    }
+
+    /// A server that asks again just before the first wake is due waits its
+    /// 30 seconds from then on, and so does its device.
+    #[tokio::test(start_paused = true)]
+    async fn a_wake_held_back_again_is_made_30_seconds_after_the_last() {
+        let held = Held::default();
+        assert!(note_held(&held, b"token", Kind::All));
+        let first = tokio::time::Instant::now();
+        let again = async {
+            tokio::time::sleep(Duration::from_millis(29_900)).await;
+            assert!(!note_held(&held, b"token", Kind::Mention));
+        };
+        let (kind, ()) = tokio::join!(rested(&held, b"token"), again);
+        assert_eq!(kind, Kind::Mention);
+        assert!(first.elapsed() >= Duration::from_millis(59_900));
+        assert!(note_held(&held, b"token", Kind::All));
     }
 }
