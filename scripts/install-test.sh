@@ -49,6 +49,8 @@ cleanup() {
     # Also when a test left .env without a setting compose.yaml requires.
     docker compose -p moose down -v >/dev/null 2>&1 || true
     docker rm -f moose-dns-check moose-port-check moose-test-port >/dev/null 2>&1 || true
+    docker rm -fv test-echo test-front test-friend test-friend-db >/dev/null 2>&1 || true
+    docker network rm test-friends >/dev/null 2>&1 || true
     # By name: by its id, the image under test would go with it.
     docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^moose-backup:' -e '^moose-release:' | xargs -r docker rmi >/dev/null 2>&1 || true
     docker rmi moose:test-next moose:test-broken moose:test-old moose-good:latest >/dev/null 2>&1 || true
@@ -136,6 +138,7 @@ check "healthz over https" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
 check "the server raised its limit on open files" "(cd '$WORK/stack' && docker compose exec -T moosed cat /proc/1/limits) | awk '/^Max open files/ {exit \$4 != \$5}'"
 check "websocket upgrade through caddy" "curl -sk -o /dev/null -w '%{http_code}' --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' https://$DOMAIN/v1/gateway | grep -q 101"
 check "no part of the server holds rights it doesn't name" "[ -z \"\$(docker ps -q --filter label=com.docker.compose.project=moose | xargs docker inspect -f '{{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}} {{gt .HostConfig.Memory 0}}' | grep -vxF '[ALL] [no-new-privileges:true] true')\" ]"
+check "valkey saves nothing, and keeps no list of slow commands" "[ \"\$(for of in save appendonly slowlog-log-slower-than; do docker exec moose-valkey-1 valkey-cli config get \$of; done | tr '\n' ' ')\" = 'save  appendonly no slowlog-log-slower-than -1 ' ]"
 check "only the server reaches the database" "! docker exec moose-caddy-1 nc -zw2 postgres 5432 2>/dev/null && ! docker exec moose-livekit-1 nc -zw2 postgres 5432 2>/dev/null && [ \"\$(docker network inspect -f '{{.Internal}} {{len .Containers}}' moose_database)\" = 'true 2' ]"
 check "calls' ports and firewall are explained" "grep -q 'UDP port 7882 open' '$WORK/out2'"
 check "livekit answers through caddy" "curl -fsSk https://$DOMAIN/livekit/ >/dev/null"
@@ -612,11 +615,44 @@ backup="$WORK/plain"
 # those of the web app and LiveKit, asked in every way.
 door="$(sed -n 's/^MOOSE_DOOR=//p' "$WORK/stack/.env")"
 printf '%s\n' "$door" > "$WORK/doors"
-# A stand-in for what the server says of who would be shut out: the file's text.
-printf '#!/bin/sh\n[ "$1" != private-check ] || exec cat /var/lib/moose/media/.out\nexec /usr/local/bin/moosed-real "$@"\n' > "$WORK/moosed"
-printf 'FROM %s\nUSER 0\nRUN mv /usr/local/bin/moosed /usr/local/bin/moosed-real\nCOPY --chmod=0755 moosed /usr/local/bin/moosed\nUSER 10001:10001\n' "$IMAGE" | docker build --quiet -t moose:test-next -f - "$WORK" >/dev/null
+# Another real server, friend, which this one lists in a network, as it does a
+# stand-in for an old one, old, and one that is never there, off. Between them is
+# test-front, as no other has an address on the internet here.
+between="$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')"
+cat > "$WORK/front" <<EOF
+{
+	admin off
+	auto_https off
+}
+:8095 {
+	header Content-Type application/json
+	respond \`{"code":"NOT_FOUND","message":"","reference":""}\` 404
+}
+:8096 {
+	reverse_proxy https://$DOMAIN {
+		header_up Host $DOMAIN
+		transport http {
+			tls_insecure_skip_verify
+		}
+	}
+}
+:8097 {
+	reverse_proxy 127.0.0.1:8098
+}
+EOF
+docker run -d --name test-front --network host -v "$WORK/front:/etc/caddy/Caddyfile:ro" "$CADDY" >/dev/null
+# What the server says of who would be shut out is its own word, but where a file
+# has another, for counts that are hard to come by.
+printf '#!/bin/sh\n[ "$1" != private-check ] || [ ! -e /var/lib/moose/media/.out ] || exec cat /var/lib/moose/media/.out\nexec /usr/local/bin/moosed-real "$@"\n' > "$WORK/moosed"
+printf 'FROM %s\nENV MOOSE_PEER_ORIGINS="friend.example.net=http://'"$between"':8097,old.example.net=http://'"$between"':8095,off.example.net=http://'"$between"':8094"\nUSER 0\nRUN mv /usr/local/bin/moosed /usr/local/bin/moosed-real\nCOPY --chmod=0755 moosed /usr/local/bin/moosed\nUSER 10001:10001\n' "$IMAGE" | docker build --quiet -t moose:test-next -f - "$WORK" >/dev/null
 (export MOOSE_IMAGE=moose:test-next; does_here update --newest) || exit 1
 who_is_out() { printf '%s\n' "$@" | docker exec -i "$(cd "$WORK/stack" && docker compose ps -q moosed | head -n 1)" sh -c 'cat > /var/lib/moose/media/.out'; }
+who_is_really_out() { docker exec moose-moosed-1 rm -f /var/lib/moose/media/.out; }
+says_out() { docker exec moose-moosed-1 moosed private-check 2>/dev/null | grep -qxF "$1"; } # says_out <line>
+until_out() { # until_out <line>
+    i=0
+    until says_out "$1"; do i=$((i + 1)); [ "$i" -lt 150 ] || { echo "FAIL the server never says: $1"; docker exec moose-moosed-1 moosed private-check; exit 1; }; sleep 1; done
+}
 private() { moose_here private "$@" > "$WORK/outv" 2>&1 < /dev/null; }
 no_private() { # no_private <what> <why> <argument>...
     what="$1" why="$2"
@@ -662,20 +698,60 @@ page() { curl -sk -o /dev/null -D - "https://$DOMAIN$1" | tr -d '\r'; } # page <
 
 check "a server has a door, and isn't private unless its owner says so" "echo '$door' | grep -qx '[0-9a-f]\{32\}' && ! grep -q '^MOOSE_PRIVATE=true' '$WORK/stack/.env' && ! looks_empty && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 check "its door leads in all the same, so that apps can learn it" "by_door '$door'"
+who_is_out "not yet"
 no_private "private mode while the server can't say who is shut out" "couldn't say who would be shut out" on --yes
-who_is_out "devices: 0" "elsewhere: 0" "webhooks: 0" "invites: 0" "server: old.example.net old" "server: off.example.net waiting" "server: good.example.net ok"
-no_private "private mode with servers that can't get in" "To go on without them: sudo .* private on --cut-off old.example.net --cut-off off.example.net" on --yes
+who_is_really_out
+does_here set MOOSE_NETWORK_SERVERS=friend.example.net,old.example.net,off.example.net
+# It joins by the invite, as its owner would.
+docker network create test-friends >/dev/null
+docker run -d --name test-friend-db --network test-friends -e POSTGRES_USER=moose -e POSTGRES_PASSWORD=friend "$(sed -n 's/^ *image: *\(postgres:.*\)$/\1/p' deploy/compose.yaml)" >/dev/null
+invite="$(docker exec moose-moosed-1 moosed network-invite)"
+docker run -d --name test-friend --network test-friends --restart on-failure -p 127.0.0.1:8098:8080 -e MOOSE_DOMAIN=friend.example.net -e MOOSE_DATABASE_URL=postgres://moose:friend@test-friend-db:5432/moose \
+    -e MOOSE_NETWORK="$invite" -e MOOSE_PEER_ORIGINS="$DOMAIN=http://$between:8096" "$IMAGE" >/dev/null
+friend_has() { docker exec test-friend-db psql -U moose -Atqc "SELECT door FROM doors WHERE domain = '$DOMAIN'" | grep -qxF "$1"; } # friend_has <door>
+# Whether it gets in by what it has stored: started anew, it reads the network's
+# list from this server.
+friend_gets_in() {
+    docker stop -t 5 test-friend >/dev/null
+    docker exec test-friend-db psql -U moose -qc "DELETE FROM network_lists"
+    docker start test-friend >/dev/null
+    for i in $(seq 90); do [ "$(docker exec test-friend-db psql -U moose -Atqc "SELECT count(*) FROM network_lists")" != 1 ] || return 0; sleep 1; done
+    return 1
+}
+until_out "server: friend.example.net ok"
+until_out "server: old.example.net old"
+# A signed-in device: its session, in the database.
+head -c 32 /dev/urandom > "$WORK/session"
+query "INSERT INTO identities (identity_key, document, version, recovery_key, address) VALUES (sha256('dana'), '', 1, sha256('dana'), 'dana@$DOMAIN');
+    INSERT INTO home_accounts (name, identity_key, user_handle) VALUES ('dana', sha256('dana'), 'dana');
+    INSERT INTO account_sessions (token_hash, name, expires_at) VALUES ('\\x$(sha256sum "$WORK/session" | cut -d ' ' -f 1)', 'dana', now() + interval '1 day')" >/dev/null
+printf 'header = "Authorization: Bearer %s"\n' "$(base64 -w0 "$WORK/session" | tr '+/' '-_' | tr -d =)" > "$WORK/device"
+device() { curl -sk -K "$WORK/device" "$@"; }
+# What an app does at its start with the link it has: it learns the newest door,
+# asks whether that leads in, and says so by the cookie it got.
+device_opens() { # device_opens <door>
+    learned="$(device "https://$DOMAIN/$1/v1/account/door" | sed -n 's/.*"door":"\([0-9a-f]*\)".*/\1/p')"
+    [ -n "$learned" ] && rm -f "$WORK/cookies" && curl -fsk -c "$WORK/cookies" "https://$DOMAIN/$learned/enter" \
+        && printf '{"door":"%s"}' "$learned" | device -f -b "$WORK/cookies" -H 'Content-Type: application/json' -d @- "https://$DOMAIN/v1/account/door" >/dev/null
+}
+check "the server counts a signed-in device that hasn't used the link" "says_out 'devices: 1'"
+no_private "private mode with servers that can't get in" "To go on without them: sudo .* private on --cut-off off.example.net --cut-off old.example.net" on --yes
 no_private "private mode with one of them left" "To go on without it: sudo .* private on --cut-off old.example.net --cut-off off.example.net" on --yes --cut-off old.example.net
 no_private "cutting off a server that isn't there" "doesn't deal with old.example" on --yes --cut-off old.example
-who_is_out "devices: 1" "elsewhere: 0" "webhooks: 2" "invites: 1" "server: good.example.net ok"
+who_is_out "devices: 1" "elsewhere: 0" "webhooks: 2" "invites: 1" "banned: 3" "server: friend.example.net ok"
 no_private "private mode without an answer" "answer typed at a terminal, or --yes" on
 check "it says first who would be shut out" "grep -q 'Signed-in device that .*: 1\$' '$WORK/outv' && grep -q 'Webhooks that .*: 2\$' '$WORK/outv' && ! grep -q 'Members' '$WORK/outv'"
+who_is_out "devices: 1" "elsewhere: 2" "webhooks: 0" "something new: 5" "server: friend.example.net ok" "other"
+no_private "private mode with a word from the server that this script doesn't know" "answer typed at a terminal, or --yes" on
+check "it says whose app hasn't used the link, wherever they are at home" "grep -q 'Members whose app hasn.t come through the link yet (some may be on the devices above): 2\$' '$WORK/outv' && ! grep -q 'other servers\|new: 5' '$WORK/outv'"
 if moose_here set MOOSE_PRIVATE=true > "$WORK/outv" 2>&1; then echo "FAIL private mode was set without a word"; exit 1; fi
 check "private mode isn't a setting like others" "grep -q 'moose private' '$WORK/outv'"
 at_terminal "private on"
 types "Turn it on? Type yes:" no
 if ends; then echo "FAIL private mode went on without a yes"; exit 1; fi
 check "private mode takes a yes" "! looks_empty"
+who_is_really_out
+cut="--cut-off old.example.net --cut-off off.example.net"
 
 # From here on, nothing may show the door but what is asked for it. The
 # script's own processes are those with its folder in their environment.
@@ -690,12 +766,15 @@ cp -a "$WORK/by-092" "$WORK/stack/backups/20260103T000000Z"
 cp -a "$WORK/by-092" "$WORK/stack/backups/20260103T010000Z"
 kept="$(ls "$WORK/stack/backups")"
 sleep 1
-does_private on --yes
+# shellcheck disable=SC2086 # its options
+does_private on --yes $cut
 check "private mode gives its link" "grep -qx '    https://$DOMAIN/$door/' '$WORK/outv'"
 check "the newest backup knows of private mode at once, and none goes for it" "[ \"\$(backed_up MOOSE_PRIVATE)\" = true ] && [ \"\$(ls '$WORK/stack/backups' | sed '\$d')\" = '$kept' ]"
 rm -rf "$WORK"/stack/backups/20260103T0?0000Z
 check "a stranger gets what a Caddy without a site gives, at every path" looks_empty
 check "the door leads in" "by_door '$door'"
+check "a signed-in device gets nothing without the link, and in by it" "[ -z \"\$(device https://$DOMAIN/v1/account/door)\" ] && says_out 'devices: 1' && device_opens '$door' && says_out 'devices: 0'"
+check "another server gets in as before" "says_out 'server: friend.example.net ok' && friend_has '$door' && friend_gets_in"
 check "a page behind the door leaves the cookie and goes on without it" "page /$door/join?server=a.example > '$WORK/page' && grep -qx 'HTTP/2 303 ' '$WORK/page' && grep -qx 'location: /join?server=a.example' '$WORK/page' && grep -qx 'referrer-policy: no-referrer' '$WORK/page' && grep -qx 'cache-control: no-store' '$WORK/page' && grep -qx 'set-cookie: __Host-way=$door; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=34560000' '$WORK/page' && page /$door | grep -qx 'location: /'"
 check "an app can ask whether its door still leads in" "page /$door/enter > '$WORK/page' && grep -qx 'HTTP/2 204 ' '$WORK/page' && grep -qx 'access-control-allow-origin: \*' '$WORK/page' && grep -q '^set-cookie: __Host-way=$door;' '$WORK/page'"
 gateway() { curl -sk -o /dev/null -w '%{http_code}' --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' --max-time 3 "$@" | grep -q 101; }
@@ -727,37 +806,90 @@ check "an update leaves a private server private" "[ \"\$(runs)\" = \"\$(docker 
 hidden="$(newest)"
 
 # Another link, beside the one there is.
-who_is_out "devices: 3" "server: off.example.net waiting"
+who_is_out "devices: 0" "elsewhere: 1" "banned: 2" "server: friend.example.net ok"
 does_private new-link
+cp "$WORK/outv" "$WORK/outn"
+check "it says that who is banned won't get the new link" "grep -q 'Accounts banned from the community, which won.t get the new link .*: 2\$' '$WORK/outv'"
+who_is_out "devices: 0" "elsewhere: 1" "banned: 1" "server: friend.example.net ok"
+no_private "ending the old link without an answer" "answer typed at a terminal, or --yes" forget-old
+check "so it does before the old one ends" "grep -q 'Account banned from the community, .*: 1\$' '$WORK/outv' && grep -q 'Member whose app hasn.t come through the new link yet: 1\$' '$WORK/outv'"
+who_is_really_out
 door2="$(sed -n 's/^MOOSE_DOOR=//p' "$WORK/stack/.env")"
 printf '%s\n' "$door2" >> "$WORK/doors"
 check "another link works beside the old one, and each keeps to itself" "[ '$door' != '$door2' ] && by_door '$door' && by_door '$door2' && looks_empty && ! page /$door/enter | grep -qF '$door2'"
 both="$(newest)"
-check "it says what will stop with the old one, and is in the newest backup" "names_what_stops '$WORK/outv' && ! grep -q 'nobody is locked out' '$WORK/outv' && [ \"\$(backed_up MOOSE_DOOR)\" = '$door2' ] && [ \"\$(backed_up MOOSE_DOOR_BEFORE)\" = '$door' ]"
+check "it says what will stop with the old one, and is in the newest backup" "names_what_stops '$WORK/outn' && ! grep -q 'nobody is locked out' '$WORK/outn' && [ \"\$(backed_up MOOSE_DOOR)\" = '$door2' ] && [ \"\$(backed_up MOOSE_DOOR_BEFORE)\" = '$door' ]"
 date > "$WORK/stack/.changing"
 no_private "giving a link while a change isn't finished" "sudo .* start" link
 check "no link shows then" "! grep -q '[0-9a-f]\{32\}' '$WORK/outv'"
 rm "$WORK/stack/.changing"
+
+# Which door a request came through, the server hears from Caddy alone. In its
+# place, and LiveKit's, is one that answers with what it was told.
+until_out "server: friend.example.net ok"
+printf ':8080, :7880 {\n\trespond "[{http.request.header.Moose-Way}]"\n}\n' > "$WORK/echo"
+told() { [ "$(curl -sk --max-time 10 -H 'Moose-Way: forged' -H 'moose-way: forged' "$@")" = "[$want]" ]; } # told <curl's arguments>, with $want
+echoes() {
+    (cd "$WORK/stack" && docker compose stop -t 1 moosed livekit >/dev/null 2>&1)
+    docker run -d --name test-echo --network moose_default --network-alias moosed --network-alias livekit -v "$WORK/echo:/etc/caddy/Caddyfile:ro" "$CADDY" >/dev/null
+    want="$1"
+    for i in $(seq 60); do ! told "https://$DOMAIN/$1/x" || return 0; sleep 0.5; done
+    echo "FAIL the server's stand-in wasn't reached"; exit 1
+}
+echoes "$door2"
+for given in "$door" "$door2"; do
+    want="$given"
+    check "the server is told which door a request came through" "told 'https://$DOMAIN/$given/x' && told -X POST -d x=1 'https://$DOMAIN/$given/v1/x' && told -b '__Host-way=$door2' 'https://$DOMAIN/$given/x' && told -H 'Connection: Upgrade' -H 'Upgrade: websocket' --http1.1 'https://$DOMAIN/$given/v1/gateway' && told -H 'Moose-Way: $door2' 'https://$DOMAIN/$given/x'"
+    want=""
+    check "what a request says of that itself never reaches it" "told -b '__Host-way=$given' 'https://$DOMAIN/x' && told -b '__Host-way=$given' -H 'Moose-Way: $door2' 'https://$DOMAIN/v1/x' && told -b '__Host-way=$given' --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' 'https://$DOMAIN/v1/gateway'"
+    check "nor does LiveKit hear of it" "told 'https://$DOMAIN/$given/livekit/x' && told -b '__Host-way=$given' 'https://$DOMAIN/livekit/x'"
+done
+docker rm -f test-echo >/dev/null
+sleep 1
+curl -sk -o /dev/null -H 'Moose-Way: forged' "https://$DOMAIN/$door2/v1/x"
+curl -sk -o /dev/null -H 'Moose-Way: forged' -b "__Host-way=$door2" "https://$DOMAIN/v1/x"
+check "a log of requests that failed has nothing of it" "(cd '$WORK/stack' && docker compose logs --no-color caddy) > '$WORK/caddy.log' 2>&1 && [ \"\$(tail -n 5 '$WORK/caddy.log' | grep -c '\"level\":\"debug\"\|\"level\":\"error\"')\" -ge 2 ] && ! grep -qi -e moose-way -e forged '$WORK/caddy.log' && ! grep -qFf '$WORK/doors' '$WORK/caddy.log'"
+does_here start
 no_private "a third link" "there can't be three" new-link
-no_private "ending the old link before each server has the new one" "off.example.net hasn't answered" forget-old --yes
+no_private "ending the old link before each server has the new one" "To go on without them: sudo .* private forget-old --cut-off off.example.net --cut-off old.example.net" forget-old --yes
+check "it names those that don't, and why" "grep -q 'old.example.net runs a version' '$WORK/outv' && grep -q \"off.example.net hasn't answered\" '$WORK/outv' && ! grep -q friend '$WORK/outv'"
 (export MOOSE_IMAGE=moose:test-next; does_here update) || exit 1
 check "both still work after an update" "by_door '$door' && by_door '$door2'"
-who_is_out "devices: 1" "server: off.example.net ok"
-at_terminal "private forget-old"
+until_out "server: friend.example.net ok"
+at_terminal "private forget-old $cut"
 types "End the old link? Type yes:" no
 if ends; then echo "FAIL a link was ended without a yes"; exit 1; fi
 sed '/End the old link/,$d' "$WORK/screen" > "$WORK/outv"
 check "what stops with the old link is said before the question" "names_what_stops '$WORK/outv' && grep -q 'Signed-in device yet to use the new link.*: 1' '$WORK/outv' && by_door '$door'"
-who_is_out "devices: 3" "server: off.example.net waiting"
-does_private forget-old --yes --cut-off off.example.net
+check "a signed-in device learns of the new link by the one it has" "device_opens '$door' && says_out 'devices: 0'"
+# shellcheck disable=SC2086 # its options
+does_private forget-old --yes $cut
 check "the old link ends when its owner says so" "! by_door '$door' && by_door '$door2' && looks_empty"
+check "the device and the other server get in by the new one" "device_opens '$door2' && friend_has '$door2' && friend_gets_in"
 check "the newest backup has only the new one" "[ \"\$(backed_up MOOSE_DOOR)\" = '$door2' ] && [ -z \"\$(backed_up MOOSE_DOOR_BEFORE)\" ]"
-who_is_out "devices: 0" "server: off.example.net ok"
 no_private "ending a link at once without an answer" "answer typed at a terminal, or --yes" new-link --now
-does_private new-link --now --yes
+# With the other server off, it stays until that is back or its owner goes on
+# without it.
+docker stop -t 5 test-friend >/dev/null
+# shellcheck disable=SC2086 # its options
+if private new-link --now --yes $cut; then echo "FAIL a link was ended that a server needs"; exit 1; fi
+newer="$(sed -n 's/^MOOSE_DOOR=//p' "$WORK/stack/.env")"
+printf '%s\n' "$newer" >> "$WORK/doors"
+check "a link isn't ended at once while a server is off, which is named" "grep -q \"friend.example.net hasn't answered\" '$WORK/outv' && grep -q 'private forget-old .*--cut-off friend.example.net. Both links work' '$WORK/outv' && by_door '$door2' && by_door '$newer'"
+docker start test-friend >/dev/null
+until_out "server: friend.example.net ok"
+# shellcheck disable=SC2086 # its options
+does_private forget-old --yes $cut
+check "back again, it learns the new link and gets in once the old one ended" "! by_door '$door2' && friend_has '$newer' && friend_gets_in"
+docker stop -t 5 test-friend >/dev/null
+# shellcheck disable=SC2086 # its options
+does_private new-link --now --yes $cut --cut-off friend.example.net
 door3="$(sed -n 's/^MOOSE_DOOR=//p' "$WORK/stack/.env")"
 printf '%s\n' "$door3" >> "$WORK/doors"
-check "a link can be replaced at once" "! by_door '$door2' && by_door '$door3'"
+check "a link can be replaced at once" "! by_door '$newer' && by_door '$door3'"
+docker start test-friend >/dev/null
+until_out "server: friend.example.net ok"
+check "a server that was off meanwhile and left out is told of the new link too" "friend_has '$door3' && friend_gets_in"
 check "that says what stops too, and is in the newest backup" "names_what_stops '$WORK/outv' && [ \"\$(backed_up MOOSE_DOOR)\" = '$door3' ] && [ -z \"\$(backed_up MOOSE_DOOR_BEFORE)\" ]"
 
 # Settings edited by hand. One that is lost is put back; one that would be no
@@ -799,17 +931,23 @@ check "with its data too" "[ \"\$(of_note)\" = findme-092 ] && grep -q 'Webhooks
 check "and the server is private again after that" "[ \"\$(of_note)\" = findme-092 ] && looks_empty && by_door '$door3'"
 
 # A change of private mode stays also where no backup can be made.
-who_is_out "devices: 0"
 cp "$WORK/stack/backup-recipient" "$WORK/recipient2"
 : > "$WORK/stack/backup-recipient"
 kept="$(ls "$WORK/stack/backups")"
 does_private off
 check "a backup that fails takes nothing back, and is told of" "! looks_empty && by_door '$door3' && grep -q 'is damaged, so backups can.t be encrypted' '$WORK/outv' && grep -q 'The newest backup .*sudo .* backup\$' '$WORK/outv' && [ \"\$(ls '$WORK/stack/backups')\" = '$kept' ]"
 cp "$WORK/recipient2" "$WORK/stack/backup-recipient"
-does_private on --yes
+until_out "server: friend.example.net ok"
+# shellcheck disable=SC2086 # its options
+does_private on --yes $cut
 does_private off
 check "the newest backup knows that private mode is off" "[ \"\$(backed_up MOOSE_PRIVATE)\" = false ]"
 check "private mode off shows the server again, and the link goes on working" "! looks_empty && by_door '$door3' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
+echoes "$door3"
+want=""
+check "with private mode off too, no request says itself which door it came through" "told https://$DOMAIN/x && told -H 'Moose-Way: $door3' https://$DOMAIN/v1/x && told -b '__Host-way=$door3' https://$DOMAIN/x && told https://$DOMAIN/livekit/x"
+docker rm -f test-echo >/dev/null
+does_here start
 touch "$WORK/enough-doors" && wait "$watching"
 check "the door showed in no process the script ran, nor in one that stays" "[ ! -s '$WORK/names' ] && ! ps -eo args | grep -qFf '$WORK/doors'"
 check "nor in a log, or a file but for the settings" "[ -z \"\$(grep -rlaFf '$WORK/doors' '$WORK/stack' | grep -v '/\.env\$')\" ] && ! docker compose -p moose logs --no-color 2>&1 | grep -qFf '$WORK/doors'"
@@ -841,14 +979,21 @@ gone() { (cd "$WORK/new" && docker compose down -v >/dev/null 2>&1) || true; rm 
 (export MOOSE_IMAGE=moose:test-next; new_here deploy/install.sh restore "$WORK/usb" --key-file "$WORK/keyfile2") || { hide "$WORK/outv"; exit 1; }
 check "a private server is private on a new machine, and its link is said" "[ ! -e '$WORK/usb/.env' ] && stranger_gets_nothing && by_door '$door' && grep -qx '    https://$DOMAIN/$door/' '$WORK/outv'"
 check "its data is there, and its backups go on being encrypted" "[ \"\$(docker exec moose-postgres-1 psql -U moose -Atqc \"SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'\")\" = findme-092 ] && cmp -s '$WORK/recipient2' '$WORK/new/backup-recipient'"
+until_out "server: friend.example.net ok"
+check "the device and the other server get in by the link that came back" "device_opens '$door' && says_out 'devices: 0' && friend_has '$door' && friend_gets_in"
 check "it says how to end a link that was ended after the backup" "grep -q 'you ended .*works again' '$WORK/outv' && grep -q 'sudo .* private new-link --now\$' '$WORK/outv' && ! grep -q 'private forget-old' '$WORK/outv'"
 gone
 # One made while two links worked. --visible changes nothing.
 (export MOOSE_IMAGE=moose:test-next; new_here deploy/install.sh restore "$WORK/usb-both" --visible --key-file "$WORK/keyfile2") || { hide "$WORK/outv"; exit 1; }
+who_is_really_out
 check "where two links came back, it says how to end the older" "stranger_gets_nothing && by_door '$door' && by_door '$door2' && grep -q 'you ended .*works again' '$WORK/outv' && grep -q 'sudo .* private forget-old\$' '$WORK/outv' && ! grep -q 'new-link --now' '$WORK/outv'"
-new_here "$WORK/new/install.sh" private forget-old --yes || { hide "$WORK/outv"; exit 1; }
-check "and that ends it" "! by_door '$door' && by_door '$door2'"
+until_out "server: friend.example.net ok"
+# shellcheck disable=SC2086 # its options
+new_here "$WORK/new/install.sh" private forget-old --yes $cut || { hide "$WORK/outv"; exit 1; }
+check "and that ends it" "! by_door '$door' && by_door '$door2' && friend_has '$door2'"
 gone
+docker rm -fv test-front test-friend test-friend-db >/dev/null
+docker network rm test-friends >/dev/null
 # A backup whose settings of private mode can't be right starts nothing.
 cp -a "$WORK/copy" "$WORK/copy-wrong"
 echo 'MOOSE_DOOR_BEFORE=.*' >> "$WORK/copy-wrong/.env"
