@@ -118,8 +118,9 @@
 
 # Private mode (sudo moose private). A server's link has a secret in it, its
 # door: https://<name>/<door>/. In private mode, someone who came through
-# neither that nor the cookie it leaves gets what a Caddy without a site has:
-# an empty page, and 404 at every other address. That comes from here, so the
+# neither that nor the cookie it leaves gets what a Caddy has whose site is one
+# empty page: that page, which is a file here too (install.sh makes it), so that
+# all that is said of it is Caddy's own, and 404 at every other address. So the
 # server never sees them, and it's the same while the server is away. The door
 # signs nobody in. With private mode off it leads to the same server as the
 # plain address, so that apps can learn it before it is needed.
@@ -128,8 +129,8 @@
 # and so who gets in by the one there is now. Only what is set here reaches it:
 # one that came with a request is replaced, or taken off where there is no door.
 #
-# Nothing here may fail for a stranger: failures are logged, some with the
-# path. So their 404 is `respond`, and not a folder without files.
+# What a stranger asks for isn't to fill the log, so an address that isn't there
+# goes on to `respond`, whose 404 is the same as a failure's.
 (door) {
 	handle /{args[0]} {
 		import way {args[0]}
@@ -181,11 +182,14 @@
 		request_header -Moose-Way
 		import app
 	}
-	handle / {
-		respond 200
-	}
 	handle {
-		respond 404
+		root * /srv
+		route {
+			file_server {
+				pass_thru
+			}
+			respond 404
+		}
 	}
 }
 

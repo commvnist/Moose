@@ -233,8 +233,8 @@ machine is there:
 
 - Its name: in DNS, in the public logs of certificates (for good, also those
   from before), and in each connection to it.
-- That it runs Caddy, a web server many sites use, and that TCP port 7881 is
-  open, for calls.
+- A web server (Caddy, which many sites use) with an empty page, and an open
+  TCP port 7881, for calls.
 - Traffic: who connects, when and how much. A call looks like a call.
 - What search engines, archives or people saw before you turned it on.
 - To the services that deliver notifications, the server's name; to GitHub,

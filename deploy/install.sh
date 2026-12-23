@@ -887,11 +887,25 @@ put_in_place() { # put_in_place <file>...
 # ---- Running it ----
 
 start_stack() {
-    caddy_first \
+    make_page \
+        && caddy_first \
         && compose up -d >> "$LOG" 2>&1 \
         && wait_healthy \
         && use_caddyfile \
         && use_file livekit livekit.yaml /etc/livekit.yaml
+}
+
+# The page strangers get in private mode, an empty file that Caddy serves as it
+# would any. Caddy tells its time, so that isn't the same on every server: it is
+# worked out from this one's own secret, and so comes out the same after a
+# restore. An update leaves the file alone.
+make_page() {
+    local at
+    [ ! -f "$DIR/page/index.html" ] || [ -s "$DIR/page/index.html" ] || return 0
+    # Some second of two years.
+    at=$((1672531200 + 0x$(printf 'page %s' "$(setting LIVEKIT_API_SECRET)" | sha256sum | cut -c 1-8) % 63072000))
+    { mkdir -p "$DIR/page" && chmod 755 "$DIR/page" && : > "$DIR/page/.new" && chmod 644 "$DIR/page/.new" \
+        && touch -d "@$at" "$DIR/page/.new" && mv "$DIR/page/.new" "$DIR/page/index.html"; } 2>> "$LOG"
 }
 
 # Waits for each of the server's containers to be well: up to 10 minutes, for a version
@@ -2877,8 +2891,7 @@ stranger_sees() { # stranger_sees <domain>
     [ "$TLS" != internal ] || insecure=-k
     [ "$HTTPS" != here ] || here="--resolve $1:443:127.0.0.1"
     for path in / /healthz /.well-known/moose/server /livekit/ /index.html; do
-        want=404
-        [ "$path" != / ] || want=200
+        case "$path" in / | /index.html) want=200 ;; *) want=404 ;; esac
         # shellcheck disable=SC2086 # one option and its value, or none
         said="$(curl -sS $insecure $here --max-time 5 -w '%{http_code}' "https://$1$path" 2>/dev/null | tr -d '\0')"
         # 000: no answer at all, which shows nothing.
@@ -3252,7 +3265,7 @@ uninstall() { # uninstall [--delete-data]
         docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^moose-backup:' -e '^moose-good:' -e '^moose-release:' \
             | xargs -r docker rmi >/dev/null 2>&1 || :
         # Only what this script made: the folder may hold other things.
-        for f in backups backup.log good .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient; do rm -rf "${DIR:?}/${f:?}"; done
+        for f in backups backup.log good .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
         ok "Everything of $domain is deleted from this machine"
         return
     fi
