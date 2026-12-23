@@ -4263,6 +4263,14 @@ pub async fn rotate_finish(
 
 // -- Public identity documents --------------------------------------------
 
+/// The answer where there is nothing, in words: a private server's Caddy
+/// answers 404 with none to who comes without its door, and an app that gets
+/// one asks about the door again.
+pub(crate) fn no_such_thing() -> Response {
+    let nothing = "There is nothing here by that name.";
+    Failure::new(StatusCode::NOT_FOUND, ErrorCode::NotFound, nothing).into_response()
+}
+
 /// `GET /.well-known/moose/rotation/{key}`: the statement that moved the
 /// identity key `key` (unpadded base64url) of an account here to another,
 /// as protobuf bytes, signed by that identity's recovery key. A device of
@@ -4270,7 +4278,7 @@ pub async fn rotate_finish(
 /// Any site may read it.
 pub async fn rotation_statement(State(app): State<Arc<App>>, Path(key): Path<String>) -> Response {
     let Ok(key) = B64.decode(&key) else {
-        return StatusCode::NOT_FOUND.into_response();
+        return no_such_thing();
     };
     let statement: Result<Option<Vec<u8>>, sqlx::Error> =
         sqlx::query_scalar("SELECT statement FROM identity_rotations WHERE old_identity_key = $1")
@@ -4284,7 +4292,7 @@ pub async fn rotation_statement(State(app): State<Arc<App>>, Path(key): Path<Str
             bytes,
         )
             .into_response(),
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Ok(None) => no_such_thing(),
         Err(e) => Failure::from(e).into_response(),
     }
 }
@@ -4311,7 +4319,7 @@ pub async fn identity_document(State(app): State<Arc<App>>, Path(name): Path<Str
             bytes,
         )
             .into_response(),
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Ok(None) => no_such_thing(),
         Err(e) => Failure::from(e).into_response(),
     }
 }

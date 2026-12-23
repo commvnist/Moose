@@ -506,7 +506,7 @@ pub async fn list(State(app): State<Arc<App>>) -> Response {
             signed,
         )
             .into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+        None => crate::account::no_such_thing(),
     }
 }
 

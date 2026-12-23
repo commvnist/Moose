@@ -66,7 +66,7 @@ pub async fn get(State(app): State<Arc<App>>, Path(name): Path<String>) -> Respo
             bytes,
         )
             .into_response(),
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Ok(None) => crate::account::no_such_thing(),
         Err(e) => Failure::from(e).into_response(),
     }
 }

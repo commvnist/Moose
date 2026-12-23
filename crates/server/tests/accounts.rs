@@ -748,6 +748,8 @@ async fn identity_documents_are_public_for_home_accounts_only() {
         .await
         .unwrap();
     assert_eq!(missing.status(), 404);
+    // In words: with none it would look like a private server's wall.
+    assert!(!missing.bytes().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -4335,7 +4337,9 @@ async fn a_sealed_profile_is_stored_by_its_account_and_served_to_anyone() {
             .get(format!("{}/.well-known/moose/profile/{name}", http.base))
             .send()
     };
-    assert_eq!(get("owner").await.unwrap().status(), 404);
+    let none = get("owner").await.unwrap();
+    assert_eq!(none.status(), 404);
+    assert!(!none.bytes().await.unwrap().is_empty());
     assert_eq!(put_profile(&http, "AAAA", vec![1; 10]).await, 401);
     assert_eq!(put_profile(&http, &token, vec![]).await, 400);
     assert_eq!(
