@@ -1130,8 +1130,10 @@ keep_door() {
     esac
 }
 
+any_runs() { docker ps -q --filter label=com.docker.compose.project=moose --filter label=com.docker.compose.service=moosed | grep -q .; }
+
 # What says that a change isn't over stays, so `start` goes on with it.
-go_back_later() { fail "The server has to go back to what ran before, and can't yet. $(no_room) Nothing is lost. Make room, then: sudo $MOOSE start.${WHY:+ Why it has to go back: $WHY}"; }
+go_back_later() { fail "The server has to go back to what ran before, and can't yet. $(no_room) Nothing is lost.$(any_runs || printf ' The server is stopped until then.') Make room, then: sudo $MOOSE start.${WHY:+ Why it has to go back: $WHY}"; }
 
 # Puts the files good/ holds back in place: all of them, or returns 1.
 good_files() {
@@ -1781,21 +1783,20 @@ missing_from_backup() { # missing_from_backup <table> <column>
 # ---- Commands ----
 
 # The command `moose`, in the server's folder, and in the path unless
-# another program has that name.
+# another program has that name. The server runs without it, so where it can't
+# be written that is only said.
 add_command() {
-    cat > "$OWN_COMMAND.new" <<EOF
-#!/bin/sh
+    put_text "$OWN_COMMAND" "#!/bin/sh
 # Runs the script that installed this server, so there is one to keep.
-$(command_line)
-EOF
-    chmod 755 "$OWN_COMMAND.new" && mv -f "$OWN_COMMAND.new" "$OWN_COMMAND"
+$(command_line)" && chmod 755 "$OWN_COMMAND" || { warn "The command moose couldn't be renewed. $(no_room) To look after the server without it: sudo sh $DIR/install.sh"; return 0; }
     name_command
     if [ "$MOOSE" != moose ]; then
         say "Another program on this machine is called moose. To look after the server, use: sudo $MOOSE"
         return 0
     fi
-    mkdir -p "$(dirname "$COMMAND")"
-    cp -p "$OWN_COMMAND" "$COMMAND.new.$$" && mv -f "$COMMAND.new.$$" "$COMMAND"
+    if mkdir -p "$(dirname "$COMMAND")" && copy_whole "$OWN_COMMAND" "$COMMAND.new.$$" && mv -f "$COMMAND.new.$$" "$COMMAND"; then return 0; fi 2>> "$LOG"
+    rm -f "$COMMAND.new.$$"
+    warn "The command moose couldn't be written to $COMMAND. To look after the server without it: sudo $OWN_COMMAND"
 }
 
 # "a", "a and b", "a, b and c".
