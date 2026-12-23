@@ -2269,7 +2269,7 @@ const wanted = new Set<string>();
 /// from the server, once the channel's first page is here, so none of that
 /// page is taken for one asked for.
 async function fetchPinned(c: Conn, channel: number) {
-  const session = c.session;
+  const session = engineOf(c);
   if (!session) return;
   const missing = () => {
     const have = new Set([...(c.screen.messages[channel] ?? []), ...(c.screen.loaded[channel] ?? [])].map((m) => m.id));
@@ -2278,7 +2278,7 @@ async function fetchPinned(c: Conn, channel: number) {
   const place = placeOf(c.host, c);
   if (place && missing().length > 0) {
     const kept = await history!.some(place, channel, missing()).catch(() => []);
-    if (c.session !== session) return;
+    if (engineOf(c) !== session) return;
     let added = false;
     for (const m of kept) {
       if (c.dropped.has(`${channel}:${m.id}`)) continue;
@@ -2348,7 +2348,7 @@ let judged = new WeakSet<ChatMessage>();
 /// on this device and shown again, and all of them once the rules change,
 /// since the engine judges only what arrives.
 function judgeHeld(k: Keeper) {
-  const session = k.session;
+  const session = sessionIn(k);
   if (!session) return;
   const rules = JSON.stringify(k.screen.view?.community?.automod ?? []);
   const again = k.heldBy !== rules;
@@ -2369,8 +2369,9 @@ function judgeHeld(k: Keeper) {
 /// Where `k`'s messages are kept: under its log's root, read from the
 /// session where the shown view has none yet.
 function placeOf(where: string, k: Keeper, kept: History | Held | null = history): Place | null {
-  if (!kept || !k.session) return null;
-  const root = k.screen.view?.community?.root ?? viewOf(k.session).community?.root;
+  const session = sessionIn(k);
+  if (!kept || !session) return null;
+  const root = k.screen.view?.community?.root ?? viewOf(session).community?.root;
   return root ? { where, root } : null;
 }
 
@@ -2946,14 +2947,14 @@ function keepAgain(where: string, k: Keeper, channel: number, id: number) {
 /// Shows what this device kept for `k`'s current session, once its root
 /// is known: the newest of each channel, beside what the server sends.
 function showKept(where: string, k: Keeper) {
-  const session = k.session;
+  const session = sessionIn(k);
   if (!history || !session || k.keptFor === session) return;
   const place = placeOf(where, k);
   if (!place) return;
   k.keptFor = session;
   void history.newest(place, KEPT_FIRST).then(
     ({ messages, earlier }) => {
-      if (k.session !== session) return;
+      if (sessionIn(k) !== session) return;
       for (const m of messages) addKept(where, k, m);
       k.screen.earlier = earlier;
       judgeHeld(k);
@@ -3042,9 +3043,9 @@ function searchable(where: string, conversation: boolean) {
   if (!k || !place || shown.length === 0) return null;
   // What automod hides is found only by those who may show it.
   const moderated = new Set(shown.filter((c) => c.canManageMessages).map((c) => c.id));
-  const session = k.session;
+  const session = sessionIn(k);
   // Gone from view already, and found again only if the server refuses.
-  const queued = JSON.parse(sessionIn(k)?.deletions_queued() || "[]") as [number, number][];
+  const queued = JSON.parse(session?.deletions_queued() || "[]") as [number, number][];
   const deleting = new Set(queued.map(([channel, id]) => `${channel}:${id}`));
   const entry = conversation ? saved?.conversations.find((e) => e.conversation === where) : undefined;
   const channels = shown.map((c) => c.id);
@@ -3997,7 +3998,7 @@ function badges(place: string, k: Keeper): { channels: Record<number, Badge>; co
   const me = k.screen.view?.me;
   const marks = me ? marksOf(place) : null;
   if (!me || !marks) return out;
-  const known = !!k.screen.view?.community && !!k.session;
+  const session = k.screen.view?.community ? sessionIn(k) : null;
   const now = Date.now();
   // A conversation's own mute is shown on its row (`conversationBadge`).
   const all = conns.has(place) && isMuted(placesNow().get(place), now);
@@ -4005,10 +4006,10 @@ function badges(place: string, k: Keeper): { channels: Record<number, Badge>; co
     const channel = Number(key);
     const last = marks.channels[channel];
     const muted = all || isMuted(placesNow().get(channelPlace(place, channel)), now);
-    if (known) {
+    if (session) {
       list.forEach((m, i) => {
         if (m.mention !== undefined) return;
-        const mention = m.sender !== me && k.session!.mentions_me(channel, m.sender, m.text, Date.now());
+        const mention = m.sender !== me && session.mentions_me(channel, m.sender, m.text, Date.now());
         list[i] = { ...m, mention };
         if (judged.has(m)) judged.add(list[i]);
       });
@@ -4196,7 +4197,7 @@ function notifyOf(place: string, k: Keeper, m: KeptMessage, conversation: boolea
   if (Date.now() / 1000 - m.serverTime > NOTIFY_FRESH_SECONDS) return;
   const level = levelIn((p) => placesNow().get(p), place, m.channel, levelOf(place, conversation), Date.now());
   if (level === "none") return;
-  const mention = k.session?.mentions_me(m.channel, m.sender, m.text, Date.now()) ?? false;
+  const mention = sessionIn(k)?.mentions_me(m.channel, m.sender, m.text, Date.now()) ?? false;
   const answer = !mention && !!m.thread && follows(place, k, m.channel, m.thread);
   if (!mention && !answer && m.thread) {
     const key = threadPlace(place, m.channel, m.thread.id);
@@ -11717,25 +11718,27 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "openThread": {
       const c = conns.get(active);
-      if (!c?.session) throw new Problem("Not connected yet.");
+      const session = c && engineOf(c);
+      if (!session) throw new Problem("Not connected yet.");
       readingOf(active, c, request.channel)?.open(request.root);
-      c.session.load_thread(request.channel, request.root);
-      after(c);
+      session.load_thread(request.channel, request.root);
+      flush(c);
       return null;
     }
     case "setPins": {
       const c = conns.get(active);
-      if (!c?.session) throw new Problem("Not connected yet.");
-      c.session.set_pins(request.channel, JSON.stringify(request.pins), Date.now());
+      const session = c && engineOf(c);
+      if (!session) throw new Problem("Not connected yet.");
+      session.set_pins(request.channel, JSON.stringify(request.pins), Date.now());
       c.screen.notice = null;
-      after(c);
+      flush(c);
       return null;
     }
     case "command": {
       const c = shown();
       orRefused(c.screen, () => {
-        c.session!.send_command(request.channel, request.bot, request.name, request.args, Date.now());
-        after(c);
+        engineOf(c)!.send_command(request.channel, request.bot, request.name, request.args, Date.now());
+        flush(c);
       });
       push();
       return null;
@@ -12166,23 +12169,23 @@ async function serve(request: Request): Promise<unknown> {
     case "report": {
       const c = shown();
       orRefused(c.screen, () => {
-        c.session!.report(request.channel, request.id, request.reason, request.comment, Date.now());
-        after(c);
+        engineOf(c)!.report(request.channel, request.id, request.reason, request.comment, Date.now());
+        flush(c);
       });
       push();
       return null;
     }
     case "fetchReports": {
       const c = shown();
-      c.session!.fetch_reports();
-      after(c);
+      engineOf(c)!.fetch_reports();
+      flush(c);
       return null;
     }
     case "closeReport": {
       const c = shown();
       c.screen.notice = null;
-      c.session!.close_report(request.id, Date.now());
-      after(c);
+      engineOf(c)!.close_report(request.id, Date.now());
+      flush(c);
       push();
       return null;
     }

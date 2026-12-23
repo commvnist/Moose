@@ -966,6 +966,40 @@ test("a connection that has sent nothing for a minute asks its server something,
   expect(await at(120_000)).toBe(2);
 });
 
+test("what a community followed at another server says is kept, and its threads, pins, commands and reports go there", async ({ context }) => {
+  const times = { addedAt: 1, sealedRecovery: "" };
+  await device(context, true, {
+    list: [{ server: HOME, root: "root", ...times }],
+    members: [{ root: "root", seed: "", recovery: "", ...times }],
+  });
+  const seen = (tab: Tab) =>
+    tab.worker.evaluate((home) => ((globalThis as any).inside.conns.get(home).screen.messages[1] ?? []).map((m: any) => m.text), HOME);
+  const app = await tab(context);
+  await expect.poll(() => connections(app, HUB)).toBe(1);
+  await says(app, HUB, { space: "9", events: [message(1, "first"), message(2, "second")] });
+  await ask(app, { op: "switch", host: HOME });
+  const asked = await app.worker.evaluate(async (home) => {
+    const { conns, serve } = (globalThis as any).inside;
+    const asked: string[] = [];
+    const session = conns.get(home).community.session;
+    for (const call of ["load_thread", "set_pins", "send_command", "report", "fetch_reports", "close_report"]) session[call] = () => void asked.push(call);
+    await serve({ op: "openThread", channel: 1, root: 1 });
+    await serve({ op: "setPins", channel: 1, pins: [] });
+    await serve({ op: "command", channel: 1, bot: "b", name: "n", args: "" });
+    await serve({ op: "report", channel: 1, id: 1, reason: "spam", comment: "" });
+    await serve({ op: "fetchReports" });
+    await serve({ op: "closeReport", id: 1 });
+    return asked;
+  }, HOME);
+  expect(asked).toEqual(["load_thread", "set_pins", "send_command", "report", "fetch_reports", "close_report"]);
+  await save(app);
+  await app.page.close();
+  const next = await tab(context);
+  await expect.poll(() => connections(next, HUB)).toBe(1);
+  await says(next, HUB, { space: "9", events: [{ type: "changed" }] });
+  await expect.poll(() => seen(next)).toEqual(["first", "second"]);
+});
+
 test("a community read from a copy goes back to its server, however often that couldn't be reached", async ({ context }) => {
   const COPY = "copy.example";
   const times = { addedAt: 1, sealedRecovery: "" };
