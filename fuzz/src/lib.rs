@@ -17,6 +17,7 @@ pub mod people;
 pub mod raw;
 pub mod reach;
 pub mod records;
+pub mod requests;
 pub mod sealing;
 pub mod seals;
 pub mod seeds;

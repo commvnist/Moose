@@ -109,6 +109,33 @@ fn bad_signature() -> ApiError {
     )
 }
 
+/// The document and the device `auth` signs in with, if that device signed
+/// `nonce` as this server's challenge and the document verifies.
+pub(crate) fn read_login<'a>(
+    server_name: &str,
+    nonce: &[u8],
+    auth: &'a pb::Auth,
+) -> Result<(&'a Signed, Document, PublicKey), ApiError> {
+    let presented = auth
+        .identity_document
+        .as_ref()
+        .ok_or(ApiError::malformed())?;
+    let device = PublicKey::from_bytes(&auth.device_key).map_err(|_| ApiError::malformed())?;
+    let signed = auth
+        .challenge_signature
+        .as_ref()
+        .ok_or(ApiError::malformed())?;
+    let body = device
+        .verify(Purpose::LoginChallenge, signed)
+        .map_err(|_| bad_signature())?;
+    let challenge = pb::LoginChallenge::decode(body).map_err(|_| ApiError::malformed())?;
+    if challenge.nonce != nonce || challenge.server_name != server_name {
+        return Err(bad_signature());
+    }
+    let claimed = identity::verify_document(presented).map_err(|_| bad_signature())?;
+    Ok((presented, claimed, device))
+}
+
 /// Checks a login: the document verifies, the device signed this server's
 /// challenge, and the newest document this server knows still lists the
 /// device. `known` is what the community log knows of the identity, if it
@@ -123,26 +150,8 @@ pub async fn login(
     known: Option<KnownIdentity>,
     keeps: impl FnOnce() -> bool,
 ) -> Result<Session, LoginError> {
-    let presented = auth
-        .identity_document
-        .as_ref()
-        .ok_or(LoginError::Api(ApiError::malformed()))?;
-    let device = PublicKey::from_bytes(&auth.device_key)
-        .map_err(|_| LoginError::Api(ApiError::malformed()))?;
-    let signed = auth
-        .challenge_signature
-        .as_ref()
-        .ok_or(LoginError::Api(ApiError::malformed()))?;
-    let body = device
-        .verify(Purpose::LoginChallenge, signed)
-        .map_err(|_| LoginError::Api(bad_signature()))?;
-    let challenge =
-        pb::LoginChallenge::decode(body).map_err(|_| LoginError::Api(ApiError::malformed()))?;
-    if challenge.nonce != nonce || challenge.server_name != server_name {
-        return Err(LoginError::Api(bad_signature()));
-    }
-    let claimed =
-        identity::verify_document(presented).map_err(|_| LoginError::Api(bad_signature()))?;
+    let (presented, claimed, device) =
+        read_login(server_name, nonce, auth).map_err(LoginError::Api)?;
     // Before anything of it is stored.
     let keys = crate::operator::keys_of(&claimed.identity_key, known.as_ref());
     if let Some(why) = crate::operator::shut_out(pool, &keys).await? {

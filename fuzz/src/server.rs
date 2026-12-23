@@ -31,7 +31,9 @@ pub const GRANT_HEADER: u8 = 4;
 pub const CARD: u8 = 5;
 /// The list of a network, signed by its keeper.
 pub const LIST: u8 = 6;
-const PEER_KINDS: u8 = 7;
+/// The header that says which door a request came through.
+pub const DOOR: u8 = 7;
+const PEER_KINDS: u8 = 8;
 
 pub const HERE: &str = "home.example";
 pub const FROM: &str = "other.example";
@@ -81,6 +83,13 @@ pub fn peer(data: &[u8]) {
                         assert_eq!(who.key.public(), me, "another's grant was taken");
                         reached("grant");
                     }
+                }
+            }
+            DOOR => {
+                if fuzzing::door(bytes) {
+                    let hex = |b: &u8| b.is_ascii_digit() || (b'a'..=b'f').contains(b);
+                    assert!(bytes.len() == 32 && bytes.iter().all(hex));
+                    reached("door");
                 }
             }
             GRANT_HEADER => {
@@ -265,8 +274,13 @@ pub fn copy(data: &[u8]) {
         reached("moved here");
     }
     let holds: usize = entries[..taken].iter().map(Message::encoded_len).sum();
-    // Twice as much where the conversation is moving here.
-    let twice = if state.hub.as_ref() == Some(&here) {
+    // Twice as much where what it holds moves here; an entry it has no room
+    // for may have moved on.
+    let mut held = begun.state.clone();
+    for entry in &entries[..taken] {
+        held.apply(entry).expect("it was taken");
+    }
+    let twice = if held.hub.as_ref() == Some(&here) {
         2
     } else {
         1

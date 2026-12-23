@@ -8,8 +8,8 @@ use moose_proto::v1::community_entry::Change;
 use super::{Seeds, input};
 use crate::people::people;
 use crate::server::{
-    ADDRESS, BEARER, BLOB, CARD, CLAIMS, FAILOVER, FRAME, FROM, GRANT, GRANT_HEADER, HEADER, HERE,
-    LIST, LIVEKIT, NETWORK, NOW, PART, PARTICIPANT, POST, RELAYED, ROOM, SPACE, SUBSCRIPTION,
+    ADDRESS, BEARER, BLOB, CARD, CLAIMS, DOOR, FAILOVER, FRAME, FROM, GRANT, GRANT_HEADER, HEADER,
+    HERE, LIST, LIVEKIT, NETWORK, NOW, PART, PARTICIPANT, POST, RELAYED, ROOM, SPACE, SUBSCRIPTION,
     TOKEN,
 };
 
@@ -66,6 +66,10 @@ pub fn peer() -> Seeds {
                     (GRANT_HEADER, B64.encode(signed_grant).into()),
                 ],
             ),
+        ),
+        (
+            "door",
+            input(&[], &[(DOOR, b"0123456789abcdef0123456789abcdef")]),
         ),
         (
             "card",
