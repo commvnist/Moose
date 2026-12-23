@@ -324,17 +324,14 @@ impl Events {
     /// and whether members there are shown them `here`.
     pub(crate) fn status_stored(&self, space: u64, identity: &PublicKey, here: bool) {
         if let Some(shared) = &self.shared {
-            let mut body = space.to_be_bytes().to_vec();
-            body.extend_from_slice(identity.as_bytes());
-            body.push(u8::from(here));
-            shared.publish(KIND_STATUS, &body);
+            shared.publish(KIND_STATUS, &status_notice(space, Some((identity, here))));
         }
     }
 
     /// As [`Self::status_stored`], for everyone in `space`.
     pub(crate) fn statuses_stored(&self, space: u64) {
         if let Some(shared) = &self.shared {
-            shared.publish(KIND_STATUS, &space.to_be_bytes());
+            shared.publish(KIND_STATUS, &status_notice(space, None));
         }
     }
 
@@ -1187,6 +1184,27 @@ async fn receive(app: Arc<App>, bus: Arc<Bus>) {
     }
 }
 
+/// The body of a `KIND_STATUS` message: whose status was stored in `space`
+/// and whether they are shown here, or none for everyone's.
+pub(crate) fn status_notice(space: u64, of: Option<(&PublicKey, bool)>) -> Vec<u8> {
+    let mut body = space.to_be_bytes().to_vec();
+    if let Some((identity, here)) = of {
+        body.extend_from_slice(identity.as_bytes());
+        body.push(u8::from(here));
+    }
+    body
+}
+
+/// Reads [`status_notice`].
+pub(crate) fn read_status_notice(body: &[u8]) -> Option<(u64, Option<(PublicKey, bool)>)> {
+    let (space, of) = body.split_first_chunk()?;
+    let of = match of {
+        [] => None,
+        [identity @ .., here] => Some((PublicKey::from_bytes(identity).ok()?, *here == 1)),
+    };
+    Some((u64::from_be_bytes(*space), of))
+}
+
 /// Acts on one bus message.
 async fn deliver(app: &App, bus: &Bus, publishers: &mut Publishers, payload: &[u8]) {
     let Some(received) = parse(payload) else {
@@ -1246,20 +1264,10 @@ async fn deliver(app: &App, bus: &Bus, publishers: &mut Publishers, payload: &[u
             Some(rejoined) => app.events.rejoined_here(Arc::new(rejoined)),
             None => tracing::warn!("unreadable return from another process ignored"),
         },
-        KIND_STATUS => match received.body.split_at_checked(8) {
-            Some((space, of)) => {
-                let space = u64::from_be_bytes(space.try_into().expect("8 bytes"));
-                match of {
-                    [] => crate::status::heard_all(app, space).await,
-                    [identity @ .., here] => match PublicKey::from_bytes(identity) {
-                        Ok(identity) => {
-                            crate::status::heard(app, space, identity, *here == 1).await;
-                        }
-                        Err(_) => {
-                            tracing::warn!("unreadable status notice from another process ignored")
-                        }
-                    },
-                }
+        KIND_STATUS => match read_status_notice(received.body) {
+            Some((space, None)) => crate::status::heard_all(app, space).await,
+            Some((space, Some((identity, here)))) => {
+                crate::status::heard(app, space, identity, here).await;
             }
             None => tracing::warn!("unreadable status notice from another process ignored"),
         },

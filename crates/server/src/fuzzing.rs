@@ -13,8 +13,8 @@ use moose_proto::v1 as pb;
 use crate::peer::{self, PeerHeader};
 use crate::webhooks::Posted;
 use crate::{
-    account, calls, device_lock, doors, failover, gateway, identity, inbox, link, media, moves,
-    network, push, relay, sealed, servers, tickets,
+    account, bus, calls, device_lock, doors, failover, gateway, identity, inbox, link, media,
+    moves, network, push, relay, sealed, servers, status, tickets,
 };
 
 fn with(name: HeaderName, value: &[u8]) -> Option<HeaderMap> {
@@ -166,6 +166,44 @@ pub fn keep_known(groups: &mut pb::PeerGroups, head: u64) {
     moves::keep_known(groups, head);
 }
 
+/// Whether a member's own status is taken as `s` says it.
+pub fn status_set(s: &pb::SetStatus) -> bool {
+    status::well_formed(s)
+}
+
+/// What one who holds the statuses tagged as `have` says is given of `held`.
+pub fn statuses(held: &[pb::StatusRow], have: &[Vec<u8>]) -> pb::Statuses {
+    // As the query answers.
+    let row = |r: &pb::StatusRow| {
+        let sealed = (!have.contains(&r.tag)).then(|| r.sealed.clone());
+        (r.member.clone(), r.tag.clone(), sealed)
+    };
+    status::but_held(held.iter().map(row).collect(), have, vec![])
+}
+
+/// What a copy whose log says `state` stores of a page of its hub's
+/// statuses: whose, whether they appear offline, and the tag and the sealed.
+pub type StoredStatus = (Vec<u8>, bool, Option<Vec<u8>>, Option<Vec<u8>>);
+pub fn copied_statuses(state: &Community, page: pb::PeerStatuses) -> Vec<StoredStatus> {
+    let all = status::columns(state, page.statuses);
+    let sealed = all.tags.into_iter().zip(all.sealed);
+    let rows = all.members.into_iter().zip(all.hidden).zip(sealed);
+    rows.map(|((member, hidden), (tag, sealed))| (member, hidden, tag, sealed))
+        .collect()
+}
+
+/// What another process says of a status it stored, and that written again.
+pub fn status_notice(body: &[u8]) -> Option<(Option<bool>, Vec<u8>)> {
+    let (space, of) = bus::read_status_notice(body)?;
+    let again = bus::status_notice(space, of.as_ref().map(|(who, here)| (who, *here)));
+    Some((of.map(|(_, here)| here), again))
+}
+
+/// Until when a body quiets an account's pushes, as stored.
+pub fn quiet_ends(body: &[u8]) -> Option<i64> {
+    serde_json::from_slice::<account::Quiet>(body).ok()?.ends()
+}
+
 /// Whether a copier and a relay each read `body`, which came with `status`,
 /// as another server's refusal.
 pub fn refusals(status: u16, body: &[u8], retry_after: Option<u64>) -> Option<[bool; 2]> {
@@ -234,4 +272,5 @@ bodies! {
     inbox: Contact, Settings;
     device_lock: LockPut, LockOpen;
     push: Wakes, WakesAnswer;
+    account: Quiet;
 }
