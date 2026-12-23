@@ -308,6 +308,7 @@ async fn accept_over_stored(
 ) -> Result<Option<(Document, Option<Signed>)>, LoginError> {
     let document =
         identity::verify_document(presented).map_err(|_| LoginError::Api(bad_signature()))?;
+    let leaps = identity::version_leaps(document.version, crate::gateway::now_seconds());
     let stored = stored_document(pool, &document.identity_key).await?;
     // What the stored document revokes; all is new against one that no
     // longer verifies.
@@ -333,10 +334,21 @@ async fn accept_over_stored(
         (None, Some(s)) => {
             KnownIdentity::first_seen(s).map_err(|e| ServerError::Corrupt(e.to_string()))?
         }
+        (None, None) if leaps => {
+            return Err(LoginError::Api(ApiError::new(
+                ErrorCode::EntryRefused,
+                crate::community::CLOCK_MAY_BE_WRONG,
+            )));
+        }
         (None, None) => {
             KnownIdentity::first_seen(presented).map_err(|_| LoginError::Api(bad_signature()))?
         }
     };
+    // One whose version leaps is passed over like an older one, unless it is
+    // held already.
+    if leaps && known.document().digest != document.digest {
+        return Ok(Some((known.document().clone(), None)));
+    }
     match known.offer_document(presented) {
         Ok(_) | Err(IdentityError::StaleVersion) | Err(IdentityError::VersionConflict) => {}
         Err(IdentityError::Disputed) => {

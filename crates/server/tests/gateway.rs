@@ -1354,6 +1354,37 @@ async fn a_device_removed_by_another_of_its_identity_s_sign_ins_is_disconnected(
     }
 }
 
+/// A document whose version is far ahead is passed over for the one held,
+/// and one held before that was checked still signs its person in.
+#[tokio::test]
+async fn a_document_whose_version_leaps_replaces_none() {
+    use moose_server::identity::{LoginError, accept_document};
+    let server = TestServer::start().await;
+    let (pool, events) = (&server.pool, &server.app.events);
+    let alice = Person::new();
+    let leaping = alice.document((now() + 3_600) * 1_000, vec![]);
+    let accept = || accept_document(pool, events, &leaping, None, None);
+    let Err(LoginError::Api(refused)) = accept().await else {
+        panic!("a first document that leaps is taken");
+    };
+    assert_eq!(refused.code, ErrorCode::EntryRefused);
+
+    let first = alice.document(1, vec![]);
+    accept_document(pool, events, &first, None, None)
+        .await
+        .unwrap();
+    let (newest, stored) = accept().await.unwrap();
+    assert_eq!((newest.version, stored), (1, None));
+
+    sqlx::query("UPDATE identities SET document = $1")
+        .bind(leaping.encode_to_vec())
+        .execute(pool)
+        .await
+        .unwrap();
+    let (newest, stored) = accept().await.unwrap();
+    assert!(newest.version > 1 && stored.is_none());
+}
+
 #[tokio::test]
 async fn a_stored_document_closes_only_the_devices_it_newly_revokes() {
     use moose_server::identity::accept_document;

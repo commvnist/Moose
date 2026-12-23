@@ -1483,6 +1483,9 @@ async fn store_moved(
         let _ = known.offer_document(&stored);
     }
     let before = known.document().version;
+    if identity::version_leaps(document.version, now_seconds()) {
+        return Err(Failure::bad_request(crate::community::CLOCK_MAY_BE_WRONG));
+    }
     match known.offer_document(signed) {
         Ok(_) if document.version > before => {}
         Err(IdentityError::NotCurrentIdentity | IdentityError::RecoveryMismatch) => {

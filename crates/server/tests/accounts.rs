@@ -2820,6 +2820,21 @@ async fn a_move_proof_is_refused_unless_a_member_signed_it_for_this_name_just_no
         (400, "MALFORMED"),
         "{refused:?}"
     );
+    // Nor does one whose version is ahead of what changes lead to.
+    let proof = move_proof(&alice, &current, "alice", now());
+    let (started, state) = password_register_start(&http, "alice", "pw", proof)
+        .await
+        .unwrap();
+    let address = format!("alice@{DOMAIN}");
+    let leaping = (now() + 3_600) * 1_000;
+    let leaping = document_listing(&alice, &address, leaping, &[], &alice.recovery);
+    let refused =
+        password_register_finish(&http, "pw", started, state, moved_account(&leaping, "k")).await;
+    assert_eq!(refused.status, 400, "{refused:?}");
+    assert!(
+        refused.body.to_string().contains("clock may be wrong"),
+        "{refused:?}"
+    );
     let missing = http
         .client
         .get(format!("{}/.well-known/moose/id/alice", http.base))

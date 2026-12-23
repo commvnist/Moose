@@ -388,6 +388,10 @@ pub(crate) fn wide(ip: IpAddr) -> String {
     }
 }
 
+/// Of an identity document whose version is ahead of what changes lead to.
+pub(crate) const CLOCK_MAY_BE_WRONG: &str =
+    "This device's clock may be wrong, so its keys can't be saved. Set the clock and try again.";
+
 pub(crate) fn refused(e: &EntryError) -> ApiError {
     match e {
         EntryError::WrongSequence { .. } | EntryError::WrongPrevious => ApiError::new(
@@ -404,6 +408,7 @@ pub(crate) fn refused(e: &EntryError) -> ApiError {
             ErrorCode::NotPermitted,
             "That would let people into a channel you can't see. Ask someone who can see it.",
         ),
+        EntryError::VersionLeaps => ApiError::new(ErrorCode::EntryRefused, CLOCK_MAY_BE_WRONG),
         EntryError::Invalid("banned") => ApiError::banned(),
         EntryError::Invalid("the invite is no longer valid") => ApiError::new(
             ErrorCode::EntryRefused,
@@ -2228,9 +2233,9 @@ impl CommunityService {
             Ok(())
         };
         if let Err(e) = by_rules {
-            // Apps from before this rule give such an entry back, and take
+            // Apps from before these rules give such an entry back, and take
             // any other refusal for a server hiding changes (put_off).
-            if !own && e == EntryError::OpensHiddenChannel {
+            if !own && e.is_later_rule() {
                 self.remember_refused(hash, now);
                 return Err(ApiError::new(
                     ErrorCode::RateLimited,
