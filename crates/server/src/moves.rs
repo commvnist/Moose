@@ -53,15 +53,17 @@ use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use moose_core::address::Host;
-use moose_core::community::{self, Community, Effect, Hub};
+use moose_core::community::{self, Applied, Community, Effect, Hub};
 use moose_core::keys::{PublicKey, Purpose};
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, ErrorCode, Signed};
 use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
 use tokio::sync::Semaphore;
 
 use crate::App;
 use crate::community::Failure;
+use crate::doors::{Give, Named};
 use crate::error::{ApiError, ServerError};
 use crate::identity::Session;
 use crate::limits::{Episodes, Place, Places};
@@ -703,6 +705,9 @@ pub(crate) async fn start(
         .filter(|g| own_grant(g, &session.identity, &from, space, &app.config.domain));
     charge_to_member(app, &from, space, &session.identity).await?;
     if let Some(state) = current(app, &from, space, &root, replica).await? {
+        if let Some(copy) = app.spaces.loaded(state.id).await {
+            crate::doors::opened(app, &copy, &session.identity).await;
+        }
         return Ok(state);
     }
     // Space 0 is `from`'s community, which only the servers its log names
@@ -753,6 +758,10 @@ pub(crate) async fn start(
     } else {
         LOG_WITHIN_FOR_STRANGERS
     };
+    // Named by whoever asks: a stranger's word tells no server the door,
+    // unless this one deals with it anyway. Once the copy is stored it says
+    // for itself whether its hub is told.
+    let named = Named::new(session.identity, from.clone());
     let source = Source {
         id: 0,
         from,
@@ -762,7 +771,7 @@ pub(crate) async fn start(
         grant,
         visit: Some(Visit::new(Pace::Log, Vec::new())),
     };
-    let (entries, state) = read_log_within(app, &source, root, within)
+    let (entries, state) = read_log_within(app, &source, Give::Named(&named), root, within)
         .await
         .map_err(|e| unread(e, &source))?;
     drop(stranger);
@@ -966,7 +975,8 @@ pub(crate) async fn keep_for_network(
         grant: None,
         visit: Some(Visit::new(Pace::Log, Vec::new())),
     };
-    let (entries, state) = match read_log_within(app, &source, root, LOG_WITHIN).await {
+    let (entries, state) = match read_log_within(app, &source, Give::IfTold, root, LOG_WITHIN).await
+    {
         Ok(read) => read,
         Err(e) => {
             let kept = match &e {
@@ -1193,6 +1203,10 @@ async fn begin(
                 stage: Stage::Copying,
             }));
     };
+    // A copy that someone of this server's own asked for counts from now
+    // on, so its hub is one this server deals with. One a stranger asked
+    // for doesn't, whoever its log names.
+    app.doors.changed();
     let source = Source { id, ..source };
     tokio::spawn(run(app.clone(), source, Some(place), false));
     Ok(Asked {
@@ -1203,7 +1217,13 @@ async fn begin(
 
 /// Whether `grant` is `identity`'s own, to copy the conversation `space`
 /// hosted at `from` to `here`, unexpired and running at most 8 days.
-fn own_grant(grant: &Signed, identity: &PublicKey, from: &Host, space: u64, here: &Host) -> bool {
+pub(crate) fn own_grant(
+    grant: &Signed,
+    identity: &PublicKey,
+    from: &Host,
+    space: u64,
+    here: &Host,
+) -> bool {
     let Ok(g) = pb::CopyGrant::decode(grant.body.as_slice()) else {
         return false;
     };
@@ -1532,6 +1552,7 @@ impl From<sqlx::Error> for Copying {
 async fn read_log_within(
     app: &App,
     source: &Source,
+    give: Give<'_>,
     root: [u8; 32],
     within: Duration,
 ) -> Result<(Vec<Signed>, Community), Copying> {
@@ -1545,7 +1566,7 @@ async fn read_log_within(
         }
     };
     tokio::select! {
-        read = read_log(app, source, root) => read,
+        read = read_log(app, source, give, root) => read,
         () = tokio::time::sleep(within) => {
             let within = within.as_secs();
             Err(Copying::Unreachable(format!(
@@ -1563,9 +1584,10 @@ async fn read_log_within(
 pub(crate) async fn read_log(
     app: &App,
     source: &Source,
+    give: Give<'_>,
     root: [u8; 32],
 ) -> Result<(Vec<Signed>, Community), Copying> {
-    let first: pb::PeerLog = pull(app, source, &source.path("log")).await?;
+    let first: pb::PeerLog = pull_giving(app, source, give, &source.path("log")).await?;
     let Some(founding) = first.entries.first() else {
         return Err(Copying::Invalid("the log is empty".into()));
     };
@@ -1598,7 +1620,9 @@ pub(crate) async fn read_log(
             return Ok((entries, state));
         }
         let path = format!("{}?after={}", source.path("log"), state.head_sequence);
-        page = pull::<pb::PeerLog>(app, source, &path).await?.entries;
+        page = pull_giving::<pb::PeerLog>(app, source, give, &path)
+            .await?
+            .entries;
     }
 }
 
@@ -1607,10 +1631,21 @@ async fn pull<T: moose_proto::Message + Default>(
     source: &Source,
     path: &str,
 ) -> Result<T, PullError> {
+    pull_giving(app, source, Give::IfTold, path).await
+}
+
+/// As [`pull`], with what `give` allows of this server's door.
+async fn pull_giving<T: moose_proto::Message + Default>(
+    app: &App,
+    source: &Source,
+    give: Give<'_>,
+    path: &str,
+) -> Result<T, PullError> {
     let pulled = peer::pull_granted(
         app,
         &source.from,
         path,
+        give,
         source.grant.as_ref(),
         PULL_TIMEOUT,
         PULL_BYTES,
@@ -1975,6 +2010,34 @@ impl Copied {
     /// Whether the conversation's move names this copy.
     pub(crate) fn named(&self) -> bool {
         self.state.hub.as_ref() == Some(&self.here)
+    }
+
+    /// Replays `signed` as the log's next entry and counts it.
+    pub(crate) fn take(&mut self, signed: &Signed, max_bytes: u64) -> Result<Applied, Copying> {
+        let applied = self.state.apply(signed).map_err(|e| {
+            Copying::Refused(format!(
+                "entry {} doesn't replay: {e}",
+                self.state.head_sequence + 1
+            ))
+        })?;
+        self.held = self.charge(self.held, max_bytes, signed.encoded_len() as u64, 0)?;
+        Ok(applied)
+    }
+
+    /// A copy that holds `state` and is to land at `here`.
+    #[cfg(feature = "fuzzing")]
+    pub(crate) fn of(state: Community, here: Hub) -> Self {
+        Copied {
+            state,
+            messages_after: 0,
+            commits_after: HashMap::new(),
+            held: Held::default(),
+            started: std::time::SystemTime::now(),
+            complete: false,
+            here,
+            lacks: false,
+            broken: false,
+        }
     }
 
     /// `held` with `bytes` and `messages` more, for the caller to keep in
@@ -2444,17 +2507,11 @@ pub(crate) async fn pass_log(
         let mut next = copied.clone();
         let mut tx = begin_write(app, source).await?;
         for signed in &page.entries {
-            let applied = next.state.apply(signed).map_err(|e| {
-                Copying::Refused(format!(
-                    "entry {} doesn't replay: {e}",
-                    next.state.head_sequence + 1
-                ))
-            })?;
+            let applied = next.take(signed, max_bytes)?;
             if copied.broken {
                 replace_other(&mut tx, id, applied.sequence, signed).await?;
             }
             store_entry(&mut tx, id, applied.sequence, signed).await?;
-            next.held = next.charge(next.held, max_bytes, signed.encoded_len() as u64, 0)?;
             if let Effect::MessageDeleted {
                 channel,
                 message_id,
@@ -2517,6 +2574,15 @@ pub(crate) async fn pass(app: &App, source: &Source, copied: &mut Copied) -> Res
     pass_messages(app, source, copied).await
 }
 
+/// Leaves of `groups` those a log up to entry `head` can hold.
+pub(crate) fn keep_known(groups: &mut pb::PeerGroups, head: u64) {
+    let name = |name: u64| name <= head.saturating_mul(2);
+    groups.groups.retain(|g| name(g.name));
+    groups
+        .segments
+        .retain(|s| s.channel <= head && name(s.group_name));
+}
+
 /// Takes the groups as the old hub holds them now, and their commits
 /// since the last pass.
 pub(crate) async fn pass_groups(
@@ -2541,11 +2607,7 @@ pub(crate) async fn pass_groups(
         pass_log(app, source, copied).await?;
     }
     let head = copied.state.head_sequence;
-    let name = |name: u64| name <= head.saturating_mul(2);
-    groups.groups.retain(|g| name(g.name));
-    groups
-        .segments
-        .retain(|s| s.channel <= head && name(s.group_name));
+    keep_known(&mut groups, head);
     let mut tx = begin_write(app, source).await?;
     let names: Vec<i64> = groups.groups.iter().map(|g| i(g.name)).collect();
     // A group gone there goes here, with its commits.
@@ -2697,23 +2759,9 @@ pub(crate) async fn pass_messages(
     Ok(())
 }
 
-/// Stores a page of messages read after id `after` as they came, with a
-/// note of each file they carry, in one transaction, then fetches the
-/// files: a copy stopped anywhere knows which it lacks
-/// ([`fetch_missing`]). Refused unless its ids are in order, in
-/// (`after`, `through`], and within what this server gives out
-/// ([`id_ceiling`]): they keep their ids here, and the server's message
-/// id sequence is moved past them when the copy lands.
-async fn store_messages(
-    app: &App,
-    source: &Source,
-    copied: &mut Copied,
-    after: u64,
-    page: &pb::PeerMessages,
-) -> Result<(), Copying> {
-    let max_bytes = app.config.move_max_bytes;
-    let mut held = copied.held;
-    let mut tx = begin_write(app, source).await?;
+/// Refuses a page of messages asked for after id `after` whose ids are out
+/// of order or not after it, or a file in it that none of them carries.
+pub(crate) fn check_page(page: &pb::PeerMessages, after: u64) -> Result<(), Copying> {
     let ordered = page.messages.windows(2).all(|w| w[0].id < w[1].id)
         && page.messages.first().is_some_and(|m| m.id > after)
         && page.messages.last().map(|m| m.id) == Some(page.through);
@@ -2739,6 +2787,27 @@ async fn store_messages(
             "a file listed with a page of messages is malformed or none of them carries it".into(),
         ));
     }
+    Ok(())
+}
+
+/// Stores a page of messages read after id `after` as they came, with a
+/// note of each file they carry, in one transaction, then fetches the
+/// files: a copy stopped anywhere knows which it lacks
+/// ([`fetch_missing`]). Refused unless its ids are in order, in
+/// (`after`, `through`], and within what this server gives out
+/// ([`id_ceiling`]): they keep their ids here, and the server's message
+/// id sequence is moved past them when the copy lands.
+async fn store_messages(
+    app: &App,
+    source: &Source,
+    copied: &mut Copied,
+    after: u64,
+    page: &pb::PeerMessages,
+) -> Result<(), Copying> {
+    let max_bytes = app.config.move_max_bytes;
+    let mut held = copied.held;
+    let mut tx = begin_write(app, source).await?;
+    check_page(page, after)?;
     let ceiling = id_ceiling(&mut tx).await?;
     if page.through > ceiling {
         return Err(Copying::Refused(format!(
@@ -2746,27 +2815,66 @@ async fn store_messages(
             page.through
         )));
     }
+    let now = crate::gateway::now_seconds();
+    // Messages whose time was over before they came: only their places are
+    // kept, for the sweep here to clear like any.
+    let mut over: HashSet<u64> = HashSet::new();
     for m in &page.messages {
+        let ordinary = !m.control && !m.pins && m.deletes.is_empty();
+        let expires_at =
+            crate::expiry::expires_at(m.server_time, m.disappears_after).filter(|_| ordinary);
+        let mut envelope = m.envelope.as_slice();
+        let mut deleted_hash = (m.deleted_hash.len() == 32).then(|| m.deleted_hash.clone());
+        if app.delivery.clock.over(expires_at, now) {
+            over.insert(m.id);
+            deleted_hash.get_or_insert_with(|| Sha256::digest(envelope).to_vec());
+            envelope = &[];
+        }
+        // A hub from before 0.10 names the senders of a conversation's
+        // messages: they aren't kept here either.
+        let nameless = copied.state.is_conversation()
+            && !m.sender_device.is_empty()
+            && !crate::delivery::keeps_sender(
+                copied
+                    .state
+                    .channels
+                    .get(&m.channel)
+                    .is_some_and(|c| c.slowmode_seconds > 0),
+                ordinary,
+                &m.delete_tag,
+            );
+        let (sender_device, send_id) = if nameless {
+            let id = crate::delivery::sealed_send_id(&m.send_id, &m.delete_tag);
+            (&[][..], id)
+        } else {
+            (m.sender_device.as_slice(), m.send_id.clone())
+        };
+        // Two devices' messages may come to one send id once neither names
+        // its sender: the first keeps it, and both are stored.
         let stored = sqlx::query(
             "INSERT INTO messages (space, id, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins,
-                                   delete_tag, deletes, deleted_hash)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                                   delete_tag, deletes, deleted_hash, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
+                     CASE WHEN $4 <> '' OR NOT EXISTS (SELECT 1 FROM messages
+                               WHERE space = $1 AND sender_device = '' AND send_id = $9) THEN $9 END,
+                     $10, $11, $12, $13, $14, $15)
              ON CONFLICT (space, id) DO NOTHING",
         )
         .bind(i(source.id))
         .bind(i(m.id))
         .bind(i(m.channel))
-        .bind(&m.sender_device)
+        .bind(sender_device)
         .bind(i(m.epoch))
-        .bind(&m.envelope)
+        .bind(envelope)
         .bind(i(m.server_time))
         .bind(m.control)
-        .bind((!m.send_id.is_empty()).then_some(&m.send_id))
+        .bind((!m.send_id.is_empty()).then_some(send_id))
         .bind(i(m.thread))
         .bind(m.pins)
         .bind((m.delete_tag.len() == 32).then_some(&m.delete_tag))
         .bind(crate::delivery::stored_deletes(&m.deletes))
-        .bind((m.deleted_hash.len() == 32).then_some(&m.deleted_hash))
+        .bind(deleted_hash)
+        .bind(expires_at)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -2781,9 +2889,23 @@ async fn store_messages(
             .await
             .map_err(|e| Copying::Refused(format!("a deletion couldn't be copied: {e:?}")))?;
         }
-        held = copied.charge(held, max_bytes, m.envelope.len() as u64 * stored, stored)?;
+        held = copied.charge(held, max_bytes, envelope.len() as u64 * stored, stored)?;
     }
-    for blob in &page.blobs {
+    if !over.is_empty() {
+        let over: Vec<i64> = over.iter().map(|id| i(*id)).collect();
+        crate::delivery::mark_deleted(&mut tx, i(source.id), &over).await?;
+    }
+    for blob in page.blobs.iter().filter(|b| !over.contains(&b.message)) {
+        let nameless;
+        let blob = if copied.state.is_conversation() {
+            nameless = pb::PeerBlob {
+                uploader: Vec::new(),
+                ..blob.clone()
+            };
+            &nameless
+        } else {
+            blob
+        };
         match app.media.note_missing(&mut tx, source.id, blob).await? {
             Noted::Missing => held = copied.charge(held, max_bytes, blob.size, 0)?,
             Noted::Known => {}
@@ -2819,6 +2941,13 @@ async fn store_messages(
     }
 }
 
+/// Whether a list of message ids asked for after id `after` is in order.
+pub(crate) fn ids_ordered(page: &pb::PeerMessageIds, after: u64) -> bool {
+    page.ids.windows(2).all(|w| w[0] < w[1])
+        && page.ids.first().is_some_and(|f| *f > after)
+        && page.ids.last() == Some(&page.through)
+}
+
 /// Fetches each message the old hub lists after `after`, through id
 /// `through`, that the copy lacks, moving `after` along. A hub can list
 /// ids without end, so nothing past `through`, the newest copied, is asked
@@ -2840,10 +2969,7 @@ pub(crate) async fn fill_gaps(
         if page.through <= *after {
             return Ok(());
         }
-        let ordered = page.ids.windows(2).all(|w| w[0] < w[1])
-            && page.ids.first().is_some_and(|f| *f > *after)
-            && page.ids.last() == Some(&page.through);
-        if !ordered {
+        if !ids_ordered(&page, *after) {
             return Err(Copying::Refused(
                 "the list of message ids isn't in order".into(),
             ));
@@ -3014,6 +3140,7 @@ async fn fetch_file(
         app,
         &source.from,
         &path,
+        Give::IfTold,
         source.grant.as_ref(),
         FILE_TIMEOUT,
         max,
@@ -3265,6 +3392,9 @@ const MAX_ID_JUMP: u64 = 1 << 32;
 
 /// The highest message id a copy may hold here now: `MAX_ID_JUMP` past
 /// the last id this server gave out, and at most `MAX_MESSAGE_ID`.
+///
+/// Read plainly, the sequence may show up to 32 more than was given
+/// ([`LAST_ID_GIVEN`]), which is nothing to a bound of this size.
 async fn id_ceiling(tx: &mut sqlx::PgConnection) -> Result<u64, ServerError> {
     let last: i64 = sqlx::query_scalar("SELECT last_value FROM messages_id_seq")
         .fetch_one(&mut *tx)
@@ -3287,6 +3417,12 @@ impl From<sqlx::Error> for MessageIds {
     }
 }
 
+/// The last message id given out; null before the first. PostgreSQL writes
+/// a value 32 ahead into a sequence's row for a moment, each time it logs
+/// it, which only this function's lock on the row hides: a plain read can
+/// show ids as given that are given later.
+pub const LAST_ID_GIVEN: &str = "SELECT pg_sequence_last_value('messages_id_seq')";
+
 /// Moves the server's message id sequence past the ids of space `space`'s
 /// copy as it lands here, in its transaction: new messages come after
 /// them. Refused, changing nothing, where they are past [`id_ceiling`].
@@ -3305,12 +3441,10 @@ pub async fn advance_message_ids(
     let Some(max) = max else {
         return Ok(());
     };
-    let past = "SELECT last_value >= $1 AND is_called FROM messages_id_seq";
-    let given: bool = sqlx::query_scalar(past)
-        .bind(max)
+    let given: Option<i64> = sqlx::query_scalar(LAST_ID_GIVEN)
         .fetch_one(&mut *tx)
         .await?;
-    if given {
+    if given.is_some_and(|given| given >= max) {
         return Ok(());
     }
     let ceiling = id_ceiling(tx).await?;
@@ -3754,7 +3888,12 @@ pub async fn check_ready(
         ));
     };
     let path = format!("/v1/peer/moves/{}?from={space}", m.space);
-    let ready = peer::pull::<pb::PeerMoveReady>(app, &to, &path, PULL_TIMEOUT, 4096).await;
+    // Any member may name any server here: it gets the door only if this
+    // one deals with it.
+    let give = Give::IfTold;
+    let ready =
+        peer::pull_granted::<pb::PeerMoveReady>(app, &to, &path, give, None, PULL_TIMEOUT, 4096)
+            .await;
     if state.is_conversation() && !conversation.is_member_home(&to).await {
         let granted = match &ready {
             Ok(pb::PeerMoveReady {

@@ -40,7 +40,7 @@ message SealedBody {
   // accepted, so readers learn of changes the server might hide.
   Signed gossip = 5;
   bytes nonce = 6; // 16 random bytes: tells two identical sends apart
-  // The log's names key (moose-core `names`), so another device of a
+  // The log's first names key (moose-core `names`), so another device of a
   // reader, or a member who joined without it, learns it. Taken only when
   // the log names its id.
   bytes names_key = 30;
@@ -60,6 +60,14 @@ message SealedBody {
   // from 100, the range kept for encryption.proto fields after 0.4.0, so
   // parallel work in 30-99 doesn't collide.
   bytes key_commitment = 100;
+  // The log's newest names key where it isn't the first, which opens the
+  // ones before it. Set only in a group that stands at or past the entries
+  // that decide who may read the channel.
+  bytes newest_names_key = 101;
+  // How long the message stays, in seconds from its server time: its
+  // readers' devices delete it then. 0, or outside 86,400 to 31,536,000:
+  // it stays. An edit or reaction carries that of its message.
+  uint32 disappears_after = 102;
 }
 
 message Content {

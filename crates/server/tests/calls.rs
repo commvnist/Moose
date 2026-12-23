@@ -613,6 +613,67 @@ async fn a_kicked_members_rejoin_is_removed_on_livekits_webhook() {
 }
 
 #[tokio::test]
+async fn a_private_servers_calls_are_joined_through_its_door() {
+    let port = free_port();
+    let door = "00112233445566778899aabbccddeeff";
+    let before = "ffeeddccbbaa99887766554433221100";
+    let (server, owner, mut client) = founded_with(|c| {
+        c.door = moose_server::doors::Door::parse(door);
+        c.door_before = moose_server::doors::Door::parse(before);
+        c.private = true;
+        let public_url = format!("wss://{DOMAIN}");
+        c.livekit = Some(moose_server::config::LiveKitConfig {
+            public_url,
+            ..LiveKit::config(port)
+        });
+    })
+    .await;
+    let _livekit = LiveKit::start(port, server.addr).await;
+    let lounge = create_voice(&mut client, &owner, "Lounge").await;
+    let token = join_voice(&mut client, lounge).await.unwrap();
+    assert_eq!(token.livekit_url, format!("wss://{DOMAIN}/{door}"));
+
+    // Someone banned shares a conversation with the owner: a call there
+    // gives them the door they came through, and no newer one.
+    let bob = Person::new();
+    make_home_account(&server, &owner, "owner").await;
+    let space = client.create_space(pb::SpaceKind::Group).await.unwrap();
+    let ban = Change::Ban(pb::Ban {
+        member: bob.id().to_vec(),
+        ..Default::default()
+    });
+    change(&mut client, &owner, ban).await;
+    client.open_space(space).await.unwrap();
+    client
+        .submit(found_conversation(&owner, pb::SpaceKind::Group))
+        .await
+        .unwrap();
+    change(&mut client, &owner, invite_for(b"bob", &bob)).await;
+    let chat = create_channel(&mut client, &owner, pb::ChannelKind::Text, "chat").await;
+    let (mut at, _) = Client::login(&server, &bob).await;
+    at.open_space(space).await.unwrap();
+    let entry = at.entry(&bob.identity, join(&bob, b"bob")).await;
+    at.submit(entry).await.unwrap();
+    let through = async |way: Option<&str>| {
+        let (mut at, challenge) = match way {
+            Some(way) => Client::open_through(&server, way).await,
+            None => Client::open(&server).await,
+        };
+        let document = bob.document(1, vec![]);
+        at.sign_in(&bob, document, challenge).await.unwrap();
+        assert_eq!(at.open_space(space).await.unwrap().door, "");
+        join_voice(&mut at, chat).await
+    };
+    let token = through(Some(before)).await.unwrap();
+    assert_eq!(token.livekit_url, format!("wss://{DOMAIN}/{before}"));
+    for ended in [None, Some("0123456789abcdef0123456789abcdef")] {
+        let refused = through(ended).await.unwrap_err();
+        assert_eq!(code(&refused), ErrorCode::NotPermitted);
+        assert!(!refused.message.contains(door), "the door is in it");
+    }
+}
+
+#[tokio::test]
 async fn an_entry_rechecks_a_room_livekit_has_but_the_server_never_stored() {
     let port = free_port();
     let (server, owner, mut owner_client) =
@@ -938,6 +999,16 @@ fn presented(device: &SigningKey, ticket: Signed, via: &str, time: u64) -> Signe
 
 /// Redeems at `via`: the status, and the JSON answer.
 async fn redeem(via: &TestServer, presentation: Signed, document: Signed) -> (u16, Value) {
+    redeem_through(via, presentation, document, "").await
+}
+
+/// [`redeem`], through `door` as Caddy names it.
+async fn redeem_through(
+    via: &TestServer,
+    presentation: Signed,
+    document: Signed,
+    door: &str,
+) -> (u16, Value) {
     let body = pb::RedeemTicket {
         presentation: Some(presentation),
         identity_document: Some(document),
@@ -946,11 +1017,60 @@ async fn redeem(via: &TestServer, presentation: Signed, document: Signed) -> (u1
     let response = reqwest::Client::new()
         .post(format!("http://{}/v1/calls/ticket", via.addr))
         .header("content-type", "application/x-protobuf")
+        .header(moose_server::doors::CAME_THROUGH, door)
         .body(body)
         .send()
         .await
         .unwrap();
     (response.status().as_u16(), response.json().await.unwrap())
+}
+
+/// A ticket gives whoever may not be told a server's newest door the way
+/// they came by.
+#[tokio::test]
+async fn a_ticket_redeemed_by_someone_banned_tells_no_newer_door() {
+    let (door, before) = (
+        "00112233445566778899aabbccddeeff",
+        "ffeeddccbbaa99887766554433221100",
+    );
+    let mut f = federation().await;
+    f.via = f
+        .via
+        .restart_with(|c| {
+            c.door = moose_server::doors::Door::parse(door);
+            c.door_before = moose_server::doors::Door::parse(before);
+            c.private = true;
+            c.livekit.as_mut().unwrap().public_url = format!("wss://{VIA}/livekit");
+        })
+        .await;
+    let issued = async |f: &mut Federation, way: &str| {
+        let issued = ticket(join_via(&mut f.bob_client, f.chat, VIA).await.unwrap());
+        let shown = presented(&f.bob.device, issued.ticket.unwrap(), VIA, now());
+        redeem_through(&f.via, shown, bob_document(&f.bob), way).await
+    };
+    let (status, token) = issued(&mut f, before).await;
+    assert_eq!(status, 200, "{token}");
+    let through = |door: &str| format!("wss://{VIA}/{door}/livekit");
+    assert_eq!(token["livekit_url"], through(door));
+
+    let owner = Person::new();
+    let (mut client, _) = Client::login(&f.via, &owner).await;
+    let claim = f.via.claim_token.clone().unwrap();
+    client
+        .submit_with_token(found(&owner), &claim)
+        .await
+        .unwrap();
+    let ban = Change::Ban(pb::Ban {
+        member: f.bob.id().to_vec(),
+        ..Default::default()
+    });
+    change(&mut client, &owner, ban).await;
+    let (status, token) = issued(&mut f, before).await;
+    assert_eq!(status, 200, "{token}");
+    assert_eq!(token["livekit_url"], through(before));
+    let (status, refused) = issued(&mut f, "").await;
+    assert_eq!(status, 403, "{refused}");
+    assert!(!refused.to_string().contains(door), "the door is in it");
 }
 
 /// A ticket for `device` of `identity` to the call in `channel` of

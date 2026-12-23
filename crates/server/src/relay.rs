@@ -42,6 +42,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::account::Failure;
 use crate::community::CommunityService;
+use crate::doors::Give;
 use crate::error::ApiError;
 use crate::gateway::{self, AssemblySlot, To, client_ip, now_seconds};
 use crate::identity::{self, Session};
@@ -269,6 +270,64 @@ struct Relayed {
     ip: IpAddr,
 }
 
+/// What a member's device asked this hub through its home, as it signed it.
+pub(crate) struct Asked {
+    pub device: PublicKey,
+    pub frame: pb::ClientFrame,
+    time: u64,
+    nonce: Vec<u8>,
+    /// The identity it says it belongs to, not looked at.
+    document: Option<pb::Signed>,
+}
+
+/// The request in `body`, if a device signed it for `space` at `here` within
+/// `SIGNED_WITHIN` of `now`.
+pub(crate) fn asked(body: &[u8], here: &Host, space: u64, now: u64) -> Result<Asked, Failure> {
+    let relay = pb::PeerRelay::decode(body)
+        .map_err(|_| Failure::bad_request("A relayed request couldn't be read."))?;
+    let signed = relay
+        .request
+        .ok_or_else(|| unsigned("a relayed request with no signed request"))?;
+    let request = pb::HubRequest::decode(signed.body.as_slice())
+        .map_err(|_| unsigned("a relayed request that isn't a hub request"))?;
+    let device = PublicKey::from_bytes(&request.device_key)
+        .map_err(|_| unsigned("a relayed request naming no device"))?;
+    device
+        .verify(Purpose::HubRequest, &signed)
+        .map_err(|_| unsigned("a relayed request its device didn't sign"))?;
+    let frame = request
+        .frame
+        .ok_or_else(|| Failure::bad_request("A relayed request carried no request."))?;
+    if Host::parse(&request.hub).ok().as_ref() != Some(here)
+        || request.space != space
+        || frame.space != space
+    {
+        return Err(unsigned(
+            "a relayed request signed for another hub or space",
+        ));
+    }
+    if request.time.abs_diff(now) > SIGNED_WITHIN {
+        return Err(Failure::new(
+            StatusCode::UNAUTHORIZED,
+            ErrorCode::Clock,
+            "Your device's clock is more than 5 minutes off. Set it right and try again.",
+        )
+        .because("a relayed request more than 5 minutes from now"));
+    }
+    if request.nonce.len() != 16 {
+        return Err(Failure::bad_request(
+            "A relayed request's nonce is 16 bytes.",
+        ));
+    }
+    Ok(Asked {
+        device,
+        frame,
+        time: request.time,
+        nonce: request.nonce,
+        document: relay.identity_document,
+    })
+}
+
 /// Reads and checks a relayed request for `space`, cheapest check first.
 async fn relayed(
     app: &Arc<App>,
@@ -309,45 +368,12 @@ async fn relayed(
     let path = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
     let peer = header.verify(app, "POST", path, &body).await?;
 
-    let relay = pb::PeerRelay::decode(body.as_ref())
-        .map_err(|_| Failure::bad_request("A relayed request couldn't be read."))?;
-    let signed = relay
-        .request
-        .ok_or_else(|| unsigned("a relayed request with no signed request"))?;
-    let request = pb::HubRequest::decode(signed.body.as_slice())
-        .map_err(|_| unsigned("a relayed request that isn't a hub request"))?;
-    let device = PublicKey::from_bytes(&request.device_key)
-        .map_err(|_| unsigned("a relayed request naming no device"))?;
-    device
-        .verify(Purpose::HubRequest, &signed)
-        .map_err(|_| unsigned("a relayed request its device didn't sign"))?;
-    let frame = request
-        .frame
-        .ok_or_else(|| Failure::bad_request("A relayed request carried no request."))?;
-    if Host::parse(&request.hub).ok().as_ref() != Some(&app.config.domain)
-        || request.space != space
-        || frame.space != space
-    {
-        return Err(unsigned(
-            "a relayed request signed for another hub or space",
-        ));
-    }
-    if request.time.abs_diff(now_seconds()) > SIGNED_WITHIN {
-        return Err(Failure::new(
-            StatusCode::UNAUTHORIZED,
-            ErrorCode::Clock,
-            "Your device's clock is more than 5 minutes off. Set it right and try again.",
-        )
-        .because("a relayed request more than 5 minutes from now"));
-    }
-    if request.nonce.len() != 16 {
-        return Err(Failure::bad_request(
-            "A relayed request's nonce is 16 bytes.",
-        ));
-    }
+    let asked = asked(&body, &app.config.domain, space, now_seconds())?;
+    let device = asked.device;
     app.relay_limits
         .take(&device, Instant::now())
         .map_err(Failure::limited)?;
+    crate::doors::heard(app, &peer).await;
 
     // Only for a member at home at the relaying server, of a conversation
     // here: told apart from one that isn't here by no one but this server.
@@ -356,8 +382,8 @@ async fn relayed(
         _ => app.spaces.get(space).await.map_err(Failure::from)?,
     }
     .ok_or_else(|| peer::not_named("no such conversation"))?;
-    let presented = relay
-        .identity_document
+    let presented = asked
+        .document
         .ok_or_else(|| Failure::bad_request("A relayed request carried no identity."))?;
     let claimed = moose_core::identity::verify_document(&presented)
         .map_err(|_| unsigned("a relayed request with an identity that doesn't verify"))?;
@@ -384,8 +410,8 @@ async fn relayed(
          VALUES ($1, to_timestamp($2) + make_interval(secs => $3))
          ON CONFLICT (nonce) DO NOTHING",
     )
-    .bind(request.nonce.as_slice())
-    .bind(request.time as f64)
+    .bind(asked.nonce.as_slice())
+    .bind(asked.time as f64)
     .bind((SIGNED_WITHIN + 1) as f64)
     .execute(&app.pool)
     .await?
@@ -402,8 +428,10 @@ async fn relayed(
         session: Session {
             identity: newest.identity_key,
             device,
+            // Its home's request came through that one's.
+            way: None,
         },
-        frame,
+        frame: asked.frame,
         ip,
     })
 }
@@ -954,7 +982,10 @@ impl Relays {
         // Only for a member, and refused as one not kept otherwise, so no
         // account learns which conversations others here are in.
         match self.app.spaces.get(space).await {
-            Ok(Some(replica)) if replica.is_member(&self.session.identity).await => {}
+            // It counts for them from now on: its hub is told the door.
+            Ok(Some(replica)) if replica.is_member(&self.session.identity).await => {
+                crate::doors::opened(&self.app, &replica, &self.session.identity).await;
+            }
             Ok(_) => return Some(to.error(id, &not_kept(), "not a member of the replica")),
             Err(e) => return Some(to.error(id, &ApiError::internal(), &e.to_string())),
         }
@@ -1034,7 +1065,7 @@ impl Link {
             .post_streaming(
                 &self.hub,
                 &path,
-                &signature,
+                (&signature, Give::IfTold),
                 open,
                 ANSWER_TIMEOUT,
                 STREAM_LASTS,
@@ -1158,7 +1189,14 @@ impl Link {
         let mut response = self
             .app
             .peers
-            .post_streaming(&self.hub, &path, &signature, body, timeout, timeout)
+            .post_streaming(
+                &self.hub,
+                &path,
+                (&signature, Give::IfTold),
+                body,
+                timeout,
+                timeout,
+            )
             .await
             .map_err(Failed::Unreachable)?;
         let status = response.status();
@@ -1182,7 +1220,7 @@ impl Link {
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|e| Failed::Unreachable(e.to_string()))?
+            .map_err(|e| Failed::Unreachable(crate::servers::said(&self.hub, &path, e)))?
         {
             if bytes.len() + chunk.len() > length {
                 return Err(Failed::Unreachable(format!(
@@ -1203,7 +1241,7 @@ impl Link {
 }
 
 /// A hub's refusal, as its JSON error body gives it.
-fn refusal(body: &[u8]) -> Option<ApiError> {
+pub(crate) fn refusal(body: &[u8]) -> Option<ApiError> {
     let r: crate::account::ErrorBody = serde_json::from_slice(body).ok()?;
     let code = ErrorCode::from_str_name(&format!("ERROR_CODE_{}", r.code))?;
     Some(ApiError::new(code, r.message))

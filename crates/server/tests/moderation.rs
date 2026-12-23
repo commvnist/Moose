@@ -629,6 +629,15 @@ async fn a_deleted_root_keeps_its_place_while_others_replies_remain_and_nothing_
 
 #[tokio::test]
 async fn a_reported_message_its_sender_deletes_is_hidden_and_kept_until_the_report_closes() {
+    a_reported_message_is_kept_until_the_report_closes(false).await;
+}
+
+#[tokio::test]
+async fn a_reported_message_whose_time_is_over_is_hidden_and_kept_until_the_report_closes() {
+    a_reported_message_is_kept_until_the_report_closes(true).await;
+}
+
+async fn a_reported_message_is_kept_until_the_report_closes(timed: bool) {
     let (server, owner, mut owner_client) = founded().await;
     let (channel, alice, mut alice_client, epoch) =
         shared_channel(&server, &owner, &mut owner_client, 0).await;
@@ -655,10 +664,20 @@ async fn a_reported_message_its_sender_deletes_is_hidden_and_kept_until_the_repo
         ..tagged([2; 32])
     };
     owner_client.place(channel, epoch, reply).await.unwrap();
-    alice_client
-        .delete(channel, epoch, message, [1; 32])
-        .await
-        .unwrap();
+    if timed {
+        sqlx::query("UPDATE messages SET expires_at = 1 WHERE id = $1")
+            .bind(message as i64)
+            .execute(&server.pool)
+            .await
+            .unwrap();
+        let now = moose_server::gateway::now_seconds();
+        moose_server::expiry::sweep(&server.app, now).await.unwrap();
+    } else {
+        alice_client
+            .delete(channel, epoch, message, [1; 32])
+            .await
+            .unwrap();
+    }
 
     let page = alice_client.page(channel, true).await;
     let served = |m: &pb::StoredMessage| m.id == message && !m.envelope.is_empty();

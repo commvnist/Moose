@@ -39,6 +39,7 @@ use sha2::{Digest, Sha256};
 
 use crate::account::Failure;
 use crate::community::CommunityService;
+use crate::doors::{self, Door, Give};
 use crate::error::ServerError;
 use crate::gateway::{client_ip, now_seconds};
 use crate::servers::NoKey;
@@ -141,6 +142,10 @@ pub async fn authenticate(
     app.peer_limits
         .take(&from, Instant::now())
         .map_err(Failure::limited)?;
+    // A hello is the answer to one, or brings one with its hour.
+    if path != doors::HELLO {
+        doors::heard(app, &from).await;
+    }
     Ok(from)
 }
 
@@ -153,6 +158,8 @@ pub struct PeerHeader {
     signature: Vec<u8>,
     /// Where the request came from.
     ip: IpAddr,
+    /// The door the sender says is its own.
+    door: Option<Door>,
 }
 
 /// The server a request says it is from, which nothing shows yet.
@@ -207,6 +214,7 @@ impl PeerHeader {
             time,
             signature,
             ip,
+            door: doors::door_in(headers, doors::HEADER),
         })
     }
 
@@ -222,8 +230,21 @@ impl PeerHeader {
         self.key(app, false).await.map(|_| ())
     }
 
-    /// The sender's key as its card gives it, read again with `again`.
+    /// The door the request gives, if it isn't the one known already.
+    fn new_door(&self, app: &App) -> Option<&Door> {
+        let door = self.door.as_ref()?;
+        (app.peers.door_of(&self.from).as_ref() != Some(door)).then_some(door)
+    }
+
+    /// The sender's key as its card gives it, read again with `again`;
+    /// through the door the request gives first, since there may be no
+    /// other way to it.
     async fn key(&self, app: &App, again: bool) -> Result<PublicKey, Failure> {
+        if let Some(door) = self.new_door(app)
+            && let Some(key) = app.peers.behind(&self.from, door, self.ip).await
+        {
+            return Ok(key);
+        }
         let read = key_of(app, &self.from, again, self.ip).await?;
         read.map_err(|e| match e {
             NoKey::Unread(e) => unknown(&e.to_string()),
@@ -259,6 +280,13 @@ impl PeerHeader {
             if !verifies(again) {
                 return Err(unknown("a peer request its sender's key didn't sign"));
             }
+        }
+        // Its card was read through the door it gave, with the key that
+        // signed this.
+        if let Some(door) = self.new_door(app)
+            && app.peers.keep(&self.from, door)
+        {
+            doors::store(app, &self.from, door).await;
         }
         app.waited.heard_of(&self.from);
         Ok(self.from.clone())
@@ -370,7 +398,7 @@ pub async fn granted(
 
 /// The `Moose-Grant` header's grant, if it carries one; a header that
 /// isn't one counts as none.
-fn grant_of(headers: &HeaderMap) -> Option<pb::Signed> {
+pub(crate) fn grant_of(headers: &HeaderMap) -> Option<pb::Signed> {
     let value = headers.get(GRANT_HEADER)?.to_str().ok()?;
     pb::Signed::decode(B64.decode(value).ok()?.as_slice()).ok()
 }
@@ -655,10 +683,11 @@ pub async fn messages(
         Option<Vec<u8>>,
         Option<Vec<u8>>,
         Option<Vec<u8>>,
+        Option<i64>,
     );
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT id, channel, sender_device, epoch, CASE WHEN deleted_hash IS NULL THEN envelope ELSE '' END,
-                server_time, control, send_id, thread, pins, delete_tag, deletes, deleted_hash
+                server_time, control, send_id, thread, pins, delete_tag, deletes, deleted_hash, expires_at
          FROM messages WHERE space = $1 AND id > $2 ORDER BY id LIMIT $3",
     )
     .bind(space)
@@ -682,6 +711,7 @@ pub async fn messages(
         delete_tag,
         deletes,
         deleted_hash,
+        expires_at,
     ) in rows
     {
         if !messages.is_empty() && bytes + envelope.len() > PAGE_BYTES {
@@ -705,6 +735,7 @@ pub async fn messages(
                 .map(|d| d.deletions)
                 .unwrap_or_default(),
             deleted_hash: deleted_hash.unwrap_or_default(),
+            disappears_after: crate::expiry::lifetime(server_time, expires_at),
         });
     }
     // Rows are read in id order, so every message in (after, through] is
@@ -868,6 +899,7 @@ pub async fn heads(
                         start_epoch: 0,
                     })
                     .collect(),
+                statuses: Vec::new(),
             })
             .collect(),
     }))
@@ -890,8 +922,36 @@ pub enum PullError {
     },
 }
 
+/// What `domain` said to a pull of `path` that it didn't grant.
+pub(crate) fn refusal(
+    domain: &Host,
+    path: &str,
+    status: reqwest::StatusCode,
+    body: &[u8],
+    retry_after: Option<u64>,
+) -> PullError {
+    let refusal: Option<crate::account::ErrorBody> = serde_json::from_slice(body).ok();
+    match refusal {
+        Some(r) => PullError::Refused {
+            domain: domain.to_string(),
+            code: r.code,
+            message: r.message,
+            retry_after,
+        },
+        // As a proxy before it answers.
+        None if status == reqwest::StatusCode::TOO_MANY_REQUESTS => PullError::Refused {
+            domain: domain.to_string(),
+            code: "RATE_LIMITED".into(),
+            message: format!("{path} answered {status}"),
+            retry_after,
+        },
+        None => PullError::Unreachable(format!("{domain}{path} answered {status}")),
+    }
+}
+
 /// `GET path` at `domain`, signed by this server, decoded as `T`; within
-/// `timeout`, and refused past `max_bytes`.
+/// `timeout`, and refused past `max_bytes`. It tells this server's door to
+/// nobody.
 pub async fn pull<T: moose_proto::Message + Default>(
     app: &App,
     domain: &Host,
@@ -899,19 +959,21 @@ pub async fn pull<T: moose_proto::Message + Default>(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<T, PullError> {
-    pull_granted(app, domain, path, None, timeout, max_bytes).await
+    pull_granted(app, domain, path, Give::Nothing, None, timeout, max_bytes).await
 }
 
-/// As [`pull`], carrying `grant` (a signed `CopyGrant`) when given.
+/// As [`pull`], with what `give` allows of this server's door, and
+/// carrying `grant` (a signed `CopyGrant`) when given.
 pub async fn pull_granted<T: moose_proto::Message + Default>(
     app: &App,
     domain: &Host,
     path: &str,
+    give: Give<'_>,
     grant: Option<&pb::Signed>,
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<T, PullError> {
-    let body = pull_bytes(app, domain, path, grant, timeout, max_bytes).await?;
+    let body = pull_bytes(app, domain, path, give, grant, timeout, max_bytes).await?;
     T::decode(body.as_slice()).map_err(|e| PullError::Unreachable(format!("{domain}{path}: {e}")))
 }
 
@@ -920,6 +982,7 @@ pub async fn pull_bytes(
     app: &App,
     domain: &Host,
     path: &str,
+    give: Give<'_>,
     grant: Option<&pb::Signed>,
     timeout: Duration,
     max_bytes: usize,
@@ -931,7 +994,7 @@ pub async fn pull_bytes(
         .get(
             domain,
             path,
-            &signature,
+            (&signature, give),
             grant.as_deref(),
             timeout,
             max_bytes,
@@ -940,23 +1003,13 @@ pub async fn pull_bytes(
         .map_err(PullError::Unreachable)?;
     let status = answer.status;
     if status != reqwest::StatusCode::OK {
-        let refusal: Option<crate::account::ErrorBody> = serde_json::from_slice(&answer.body).ok();
-        return Err(match refusal {
-            Some(r) => PullError::Refused {
-                domain: domain.to_string(),
-                code: r.code,
-                message: r.message,
-                retry_after: answer.retry_after,
-            },
-            // As a proxy before it answers.
-            None if status == reqwest::StatusCode::TOO_MANY_REQUESTS => PullError::Refused {
-                domain: domain.to_string(),
-                code: "RATE_LIMITED".into(),
-                message: format!("{path} answered {status}"),
-                retry_after: answer.retry_after,
-            },
-            None => PullError::Unreachable(format!("{domain}{path} answered {status}")),
-        });
+        return Err(refusal(
+            domain,
+            path,
+            status,
+            &answer.body,
+            answer.retry_after,
+        ));
     }
     Ok(answer.body)
 }

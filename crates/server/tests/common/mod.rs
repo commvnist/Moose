@@ -144,6 +144,11 @@ impl TestServer {
         .unwrap();
         config.media_dir = media_dir();
         configure(&mut config);
+        // As one that ran until now, so that messages that disappear go when
+        // a test says their time is over.
+        let looked = serde_json::json!({ "at": moose_server::gateway::now_seconds() });
+        let clock = moose_server::expiry::CLOCK;
+        let _ = moose_server::db::settled(&pool, clock, looked.to_string().as_bytes()).await;
         let started = moose_server::start_with_pool(config, pool.clone())
             .await
             .unwrap();
@@ -205,16 +210,27 @@ impl TestServer {
     /// another on the same database, address and settings, changed by
     /// `configure`.
     pub async fn restart_with(mut self, configure: impl FnOnce(&mut Config)) -> Self {
+        let (addr, pool, mut config) = (self.addr, self.pool.clone(), self.app.config.clone());
+        self.end().await;
+        config.media_dir = media_dir();
+        // Which may still read the files of this one.
+        configure(&mut config);
+        drop(self);
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        Self::start_listening(listener, pool, |c| *c = config).await
+    }
+
+    /// Stops this server, its background work included.
+    pub async fn stop(mut self) {
+        self.end().await;
+    }
+
+    async fn end(&mut self) {
         let _ = self.stop.take().unwrap().send(());
         tokio::time::timeout(std::time::Duration::from_secs(10), &mut self.task)
             .await
             .expect("the server stops within 10 seconds")
             .unwrap();
-        let mut config = self.app.config.clone();
-        config.media_dir = media_dir();
-        configure(&mut config);
-        let listener = tokio::net::TcpListener::bind(self.addr).await.unwrap();
-        Self::start_listening(listener, self.pool.clone(), |c| *c = config).await
     }
 }
 
@@ -299,14 +315,27 @@ impl Client {
         server: &TestServer,
         forwarded_for: Option<&str>,
     ) -> (Self, pb::Challenge) {
+        let header = forwarded_for.map(|address| ("x-forwarded-for", address));
+        Client::open_with(server, header).await
+    }
+
+    /// Opens a connection, as Caddy would forward one that came through
+    /// `door`.
+    #[allow(dead_code)]
+    pub async fn open_through(server: &TestServer, door: &str) -> (Self, pb::Challenge) {
+        Client::open_with(server, Some((moose_server::doors::CAME_THROUGH, door))).await
+    }
+
+    async fn open_with(
+        server: &TestServer,
+        header: Option<(&'static str, &str)>,
+    ) -> (Self, pb::Challenge) {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let mut request = format!("ws://{}/v1/gateway", server.addr)
             .into_client_request()
             .unwrap();
-        if let Some(address) = forwarded_for {
-            request
-                .headers_mut()
-                .insert("x-forwarded-for", address.parse().unwrap());
+        if let Some((name, value)) = header {
+            request.headers_mut().insert(name, value.parse().unwrap());
         }
         let (socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
         let mut client = Client {
@@ -338,6 +367,17 @@ impl Client {
         forwarded_for: Option<&str>,
     ) -> (Self, Result<pb::Ready, pb::Error>) {
         let (mut client, challenge) = Client::open_from(server, forwarded_for).await;
+        let result = client.sign_in(person, document, challenge).await;
+        (client, result)
+    }
+
+    /// Answers `challenge` with `document` and the person's device.
+    pub async fn sign_in(
+        &mut self,
+        person: &Person,
+        document: Signed,
+        challenge: pb::Challenge,
+    ) -> Result<pb::Ready, pb::Error> {
         let signature = person.device.sign(
             Purpose::LoginChallenge,
             pb::LoginChallenge {
@@ -350,13 +390,13 @@ impl Client {
             identity_document: Some(document),
             device_key: person.device.public().to_vec(),
             challenge_signature: Some(signature),
+            ..Default::default()
         };
-        let result = match client.request(Request::Auth(auth)).await {
+        match self.request(Request::Auth(auth)).await {
             Ok(Reply::Ready(ready)) => Ok(ready),
             Ok(other) => panic!("unexpected reply {other:?}"),
             Err(e) => Err(e),
-        };
-        (client, result)
+        }
     }
 
     pub async fn login(server: &TestServer, person: &Person) -> (Self, pb::Ready) {
@@ -660,6 +700,70 @@ pub async fn until_networks_held(servers: &[TestServer]) {
     }
 }
 
+/// What the server logs, kept for the test to read.
+#[derive(Clone, Default)]
+pub struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Log {
+    /// Keeps what is logged on this thread, which runs the test's whole
+    /// servers, until the guard is dropped.
+    pub fn kept() -> (Self, tracing::subscriber::DefaultGuard) {
+        let log = Self::default();
+        let to = log.clone();
+        let kept = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || to.clone())
+                .finish(),
+        );
+        (log, kept)
+    }
+
+    /// Keeps what every test of the file logs from now on, also what matters
+    /// less. For a line that other tests log too, which what is kept of one
+    /// thread can lack.
+    pub fn of_all_threads() -> Self {
+        static LOG: std::sync::OnceLock<Log> = std::sync::OnceLock::new();
+        let start = || {
+            let log = Self::default();
+            let to = log.clone();
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(move || to.clone())
+                .init();
+            log
+        };
+        LOG.get_or_init(start).clone()
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+
+    /// The first line holding `text`, within 10 seconds.
+    pub async fn line(&self, text: &str) -> String {
+        for _ in 0..200 {
+            let log = String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned();
+            if let Some(line) = log.lines().find(|l| l.contains(text)) {
+                return line.to_owned();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("nothing logged of {text:?} within 10 seconds");
+    }
+}
+
 /// Stores, for `space` on `server`, a group with two commits (one with a
 /// welcome and a tree), a segment, three messages from `first_id` on (one
 /// carrying a file) and the file itself, as delivery would have.
@@ -795,6 +899,36 @@ pub fn device(person: &Person) -> Device {
         issue_device_certificate(&person.identity, person.device.public(), "Laptop", 1),
     )
     .unwrap()
+}
+
+/// Starts `channel`'s group as `owner`, committed at the server; the
+/// channel's epoch after.
+pub async fn start_group(client: &mut Client, owner: &Person, channel: u64) -> u64 {
+    let me = device(owner);
+    let entries = client.entries().await.unwrap();
+    let readers = readers_at(&entries, channel, entries.len() as u64 - 1);
+    let mut group = me
+        .create_group(channel, 0, readers_at(&entries, channel, 0).head)
+        .unwrap();
+    let commit = me
+        .reconcile(&mut group, &readers, &|_| None, false)
+        .unwrap()
+        .expect("the group needs a commit");
+    let submit = pb::SubmitCommit {
+        group: 0,
+        channel,
+        epoch: group.epoch(),
+        commit: commit.commit,
+        welcome: commit.welcome.unwrap_or_default(),
+        head_sequence: readers.head.sequence,
+        call: false,
+        tree: commit.tree.unwrap_or_default(),
+    };
+    let reply = client.request(Request::SubmitCommit(submit)).await.unwrap();
+    let Reply::CommitAccepted(accepted) = reply else {
+        panic!("unexpected reply {reply:?}")
+    };
+    accepted.epoch
 }
 
 /// Who may read `channel` at log sequence `through`, replayed from the

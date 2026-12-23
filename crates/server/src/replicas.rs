@@ -18,7 +18,8 @@
 //! neither reason holds: kept for members, until the log turns copies on
 //! homes off (`ReplicaSet`) or no member is at home here any more; kept
 //! for the network, until the log stops naming this server or the hub is
-//! no longer a network peer (asked hourly, and whenever the log moves).
+//! no longer a network peer (asked hourly, and whenever the log moves;
+//! while the hub can't be reached, only whether this server left).
 //! Either way it goes once this server stops keeping replicas
 //! (`MOOSE_REPLICAS`).
 //!
@@ -40,6 +41,7 @@ use tokio::sync::Semaphore;
 use tokio::task::{JoinError, JoinSet};
 
 use crate::community::Failure;
+use crate::doors::Give;
 use crate::error::{ApiError, ServerError};
 use crate::identity::Session;
 use crate::moves::{self, Copied, Copying, Lack, Pace, Source, Stage, Visit};
@@ -497,7 +499,10 @@ impl Follower {
                 let (app, to, page) = (self.app.clone(), name.clone(), page.to_vec());
                 let task = self.work.spawn(async move {
                     let asked = Instant::now();
-                    let heads = peer::pull(&app, &to, &path, PULL_TIMEOUT, 1 << 20).await;
+                    let give = Give::IfTold;
+                    let heads =
+                        peer::pull_granted(&app, &to, &path, give, None, PULL_TIMEOUT, 1 << 20)
+                            .await;
                     Done::Heads(page, heads, asked.elapsed())
                 });
                 let hub = name.clone();
@@ -601,7 +606,11 @@ impl Follower {
                         Some(wait) => f.later(wait),
                         None => f.failed(now),
                     }
-                    continue;
+                    if f.counted_at.elapsed() < self.app.config.recount_every {
+                        continue;
+                    }
+                    // Whether it is still kept is asked again all the same.
+                    true
                 }
             };
             let wanted = behind
@@ -697,6 +706,15 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
     let head = f.copied.state.head_sequence;
     let messages = f.copied.messages_after;
     let broken = f.copied.broken;
+    if recount && f.retry_at.is_some_and(|at| at > now) {
+        // Its hub isn't asked for more before then, but this server may have
+        // left the network, or its members this server.
+        return if broken {
+            Some(f)
+        } else {
+            settle(app, landing, f).await
+        };
+    }
     let pulled = async {
         // Only what the hub said moved, so following a quiet conversation
         // costs the hub one question shared with its others.
@@ -854,6 +872,7 @@ async fn settle(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Fo
                 Ok(r) if r.rows_affected() == 0 => return None,
                 Ok(_) => {
                     tracing::info!(space = id, to = %hub.domain, "a replica follows its conversation to its new hub");
+                    app.doors.changed();
                     f.source = f.source.at(hub.domain, hub.space);
                 }
                 Err(e) => {
@@ -918,14 +937,20 @@ async fn next(app: &App, f: &Followed) -> Result<Next, sqlx::Error> {
     }
     let state = &f.copied.state;
     // Kept for the hub's network while its log names this server among
-    // those keeping copies; a hub whose card can't be read now (down,
-    // perhaps for good) is no reason to delete it.
+    // those keeping copies; a hub that can't be reached now (down, perhaps
+    // for good) is no reason to delete it, even one taken off the network's
+    // list for that. This server's own leaving is.
     let hub = state.hub.as_ref().map_or(&f.source.from, |h| &h.domain);
     let named = state.replica_servers.contains(&app.config.domain);
-    let for_network = named && app.network.shares(app, hub).await != crate::network::Shared::No;
+    let for_network = named
+        && if f.reached == Some(false) {
+            app.network.lists(&app.config.domain)
+        } else {
+            app.network.shares(app, hub).await != crate::network::Shared::No
+        };
     if !for_network && let Some(why) = not_kept_at_home(app, state).await? {
         return Ok(Next::Drop(if named {
-            "its hub is no longer in this server's network"
+            "this server and its hub are no longer in one network"
         } else {
             why
         }));

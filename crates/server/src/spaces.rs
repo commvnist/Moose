@@ -251,6 +251,7 @@ impl Spaces {
         };
         let service = self.replay(row).await?;
         self.map.write().await.insert(space, service.clone());
+        self.events.membership_changed();
         Ok(Some(service))
     }
 
@@ -273,6 +274,7 @@ impl Spaces {
         let _turn = turn.lock().await;
         self.mended(space);
         let served = self.map.write().await.remove(&space);
+        self.events.membership_changed();
         if let Some(service) = served {
             service.forget().await;
         }
@@ -478,6 +480,7 @@ impl Spaces {
         )
         .await?;
         self.map.write().await.insert(space, Arc::new(service));
+        self.events.membership_changed();
         Ok(space)
     }
 
@@ -524,6 +527,7 @@ impl Spaces {
             match service.delete_if_unused(unfounded).await {
                 Ok(true) => {
                     self.map.write().await.remove(&space);
+                    self.events.membership_changed();
                 }
                 Ok(false) => {}
                 Err(e) => {

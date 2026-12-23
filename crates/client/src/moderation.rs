@@ -412,8 +412,7 @@ impl Engine {
             return d.devices.iter().any(|x| x.device_key == *device) || d.revoked.contains(device);
         }
         self.log().iter().any(|signed| {
-            let document = pb::CommunityEntry::decode(signed.body.as_slice())
-                .ok()
+            let document = crate::decode_entry(signed)
                 .and_then(|e| match e.change? {
                     Change::Found(f) => f.owner_document,
                     Change::Join(j) => j.identity_document,

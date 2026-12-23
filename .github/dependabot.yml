@@ -9,6 +9,7 @@ updates:
     schedule:
       interval: weekly
   - package-ecosystem: cargo
+    # fuzz/ follows the root's Cargo.lock (docs/releases.md).
     directory: /
     schedule:
       interval: weekly

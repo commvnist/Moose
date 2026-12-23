@@ -35,6 +35,7 @@ use sha2::{Digest, Sha256};
 use crate::community::CommunityService;
 use crate::config::LiveKitConfig;
 use crate::error::{ApiError, ServerError};
+use crate::identity::Session;
 use crate::{App, Outgoing};
 
 /// How long a call token admits its holder to the room.
@@ -96,6 +97,10 @@ pub fn sources(permissions: Permissions) -> Vec<&'static str> {
 pub fn entitled(permissions: Permissions) -> bool {
     permissions.contains(ENTITLED)
 }
+
+/// Said to whoever would need this server's newest door for a call and
+/// isn't told it.
+pub(crate) const NO_WAY: &str = "This server's link changed, and calls need the new one, which this account wasn't given. Ask the server's owner.";
 
 pub(crate) fn b64(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
@@ -182,7 +187,7 @@ struct LiveKit {
 pub struct CallError(String);
 
 /// One participant as LiveKit lists it, read for what the server needs.
-struct Participant {
+pub(crate) struct Participant {
     identity: PublicKey,
     device: PublicKey,
     /// The device key as LiveKit names the participant.
@@ -267,20 +272,19 @@ impl Calls {
     /// of whose members has it for a home, or whose log names it among the
     /// servers keeping copies while it shares a network with this server
     /// (else this server is named).
-    #[allow(clippy::too_many_arguments)]
     pub async fn join(
         &self,
         app: &App,
         community: &CommunityService,
-        identity: &PublicKey,
-        device: &PublicKey,
+        session: &Session,
         channel: Id,
         via: &str,
         now: u64,
     ) -> Result<Admission, ApiError> {
+        let (identity, device) = (&session.identity, &session.device);
         if !self.federated {
             return self
-                .token(community, identity, device, channel, now)
+                .token(app, community, session, channel, now)
                 .await
                 .map(Admission::Token);
         }
@@ -311,7 +315,7 @@ impl Calls {
             })?;
         match named {
             None => self
-                .token(community, identity, device, channel, now)
+                .token(app, community, session, channel, now)
                 .await
                 .map(Admission::Token),
             Some(held) if via.is_empty() => Err(ApiError::new(
@@ -368,16 +372,25 @@ impl Calls {
     /// could be held elsewhere.
     async fn token(
         &self,
+        app: &App,
         community: &CommunityService,
-        identity: &PublicKey,
-        device: &PublicKey,
+        session: &Session,
         channel: Id,
         now: u64,
     ) -> Result<pb::VoiceToken, ApiError> {
+        let (identity, device) = (&session.identity, &session.device);
         let Some(livekit) = &self.livekit else {
             return Err(Self::unavailable());
         };
         let permissions = self.entitlement(community, identity, channel, now).await?;
+        let tell = crate::doors::tell_in(app, community, &session.identity).await;
+        let livekit_url = crate::doors::address_for(
+            &app.config,
+            &livekit.config.public_url,
+            tell,
+            session.way.as_ref(),
+        )
+        .ok_or_else(|| ApiError::new(ErrorCode::NotPermitted, NO_WAY))?;
         let room = room_name(community.space(), channel);
         let sources = sources(permissions);
         let token = sign(
@@ -401,7 +414,7 @@ impl Calls {
         // The room's list may have gone stale; read it again alongside.
         self.recheck(community.space(), Some(channel));
         Ok(pb::VoiceToken {
-            livekit_url: livekit.config.public_url.clone(),
+            livekit_url,
             token,
             room,
         })
@@ -1284,7 +1297,7 @@ fn tell(app: &App, community: &CommunityService, channel: Id, participants: &[Pa
     ));
 }
 
-fn read_participant(value: &Value) -> Option<Participant> {
+pub(crate) fn read_participant(value: &Value) -> Option<Participant> {
     let name = value["identity"].as_str()?;
     let device = PublicKey::from_bytes(&URL_SAFE_NO_PAD.decode(name).ok()?).ok()?;
     let identity =

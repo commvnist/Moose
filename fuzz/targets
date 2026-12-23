@@ -1,0 +1,19 @@
+# Each target of scripts/check.sh fuzz, the longest input it is fed and for
+# how many seconds: more where one run takes longer. Four run at a time, so
+# those that take as long stand together.
+engine 16384 60
+mls_in 4096 50
+log_entry 16384 30
+log_raw 16384 30
+message_open 8192 20
+keyring 8192 20
+identity 16384 20
+copy 16384 10
+sealed 4096 15
+items 16384 15
+requests 8192 15
+text_forms 1024 10
+pages 8192 8
+peer 8192 7
+http_in 8192 5
+client_frame 8192 5

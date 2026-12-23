@@ -10,7 +10,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
@@ -56,6 +57,10 @@ pub enum BotError {
     BadName,
     #[error("a command is `name: description`, its name 1 to 32 of a-z 0-9 _ -")]
     BadCommand,
+    #[error(
+        "that isn't a private server's link: its owner gives it, as https://<server>/<32 letters and digits>/"
+    )]
+    BadDoor,
     #[error("{0}")]
     Io(#[from] std::io::Error),
 }
@@ -76,6 +81,9 @@ struct Saved {
     commands: Vec<(String, String)>,
     /// The engine's snapshot, base64url, once it has run.
     engine: Option<String>,
+    /// The secret path a private server's addresses start with.
+    #[serde(default)]
+    door: Option<String>,
 }
 
 /// A bot's keys and its engine's saved state.
@@ -190,6 +198,7 @@ impl State {
                 certificate: B64.encode(certificate.encode_to_vec()),
                 commands: vec![],
                 engine: None,
+                door: None,
             },
             handed: BTreeMap::new(),
         };
@@ -308,6 +317,27 @@ impl State {
         self.save()
     }
 
+    /// Keeps the door of the private server the bot runs at: `link` is the
+    /// address its owner gives, `https://<server>/<door>/`, or the door
+    /// alone. The server tells of a later one itself.
+    pub fn set_door(&mut self, link: &str) -> Result<(), BotError> {
+        let link = link.trim().trim_end_matches('/');
+        let door = link.rsplit('/').next().unwrap_or_default();
+        if !is_door(door) {
+            return Err(BotError::BadDoor);
+        }
+        self.saved.door = Some(door.to_owned());
+        self.save()
+    }
+
+    /// Takes in what `engine` holds, for the next save.
+    fn keep(&mut self, engine: &Engine) {
+        self.saved.engine = Some(B64.encode(engine.snapshot()));
+        if let Some(door) = engine.door().filter(|door| is_door(door)) {
+            self.saved.door = Some(door.to_owned());
+        }
+    }
+
     /// The bot's card, as the code an admin pastes to add it: its
     /// identity document, name, command key and commands, signed by it.
     pub fn card(&self) -> String {
@@ -353,6 +383,29 @@ pub fn parse_command(text: &str) -> Result<(String, String), BotError> {
         return Err(BotError::BadCommand);
     }
     Ok((name, description.trim().to_owned()))
+}
+
+/// Whether `text` may be a private server's door: 32 hexadecimal digits.
+fn is_door(text: &str) -> bool {
+    text.len() == 32 && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The gateway's URL at `server`, behind `door` where it has one.
+fn gateway_at(server: &str, door: Option<&str>) -> String {
+    match door {
+        Some(door) => format!("wss://{server}/{door}/v1/gateway"),
+        None => format!("wss://{server}/v1/gateway"),
+    }
+}
+
+/// Why connecting to `url` failed, without the secret its path may hold.
+fn unreached(server: &str, url: &str, error: &str) -> String {
+    let path = url.splitn(4, '/').nth(3).unwrap_or_default();
+    let mut error = error.replace(url, server);
+    if !path.is_empty() {
+        error = error.replace(path, "…");
+    }
+    error
 }
 
 /// Where the bot connects.
@@ -470,10 +523,9 @@ pub async fn run(
 ) -> Result<(), BotError> {
     let mut state = State::load(dir)?;
     let server_name = config.server.clone();
-    let gateway = config
-        .gateway
-        .clone()
-        .unwrap_or_else(|| format!("wss://{}/v1/gateway", config.server));
+    // A server may have opened, or closed again, since the bot heard its
+    // door: where one way fails the next try goes the other.
+    let mut by_door = true;
     let mut engine = match state.engine(&server_name) {
         Ok(engine) => engine,
         Err(e) => {
@@ -515,6 +567,11 @@ pub async fn run(
             incoming: &incoming,
             forward: forward.as_ref(),
         };
+        let door = state.saved.door.as_deref().filter(|_| by_door);
+        let gateway = config
+            .gateway
+            .clone()
+            .unwrap_or_else(|| gateway_at(&config.server, door));
         let ended = match tokio_tungstenite::connect_async(gateway.as_str()).await {
             Ok((socket, _)) => {
                 session
@@ -529,10 +586,13 @@ pub async fn run(
                     .await
             }
             Err(e) => {
+                by_door = !by_door;
+                let server = &config.server;
+                let e = unreached(server, &gateway, &e.to_string());
                 let _ = incoming.send(
                     Incoming::Error {
                         message: format!(
-                            "Couldn't reach {gateway} ({e}); trying again in {}s.",
+                            "Couldn't reach {server} ({e}); trying again in {}s.",
                             pause.as_secs()
                         ),
                     }
@@ -541,8 +601,9 @@ pub async fn run(
                 Ended::Dropped
             }
         };
+        by_door |= engine.door().is_some();
         engine.disconnected();
-        state.saved.engine = Some(B64.encode(engine.snapshot()));
+        state.keep(&engine);
         state.save()?;
         let closed = ended == Ended::Closed
             || tokio::select! {
@@ -692,6 +753,12 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+/// By a clock nobody sets, from the first call on.
+fn steady_ms() -> u64 {
+    static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
+    STARTED.elapsed().as_millis() as u64
+}
+
 impl Session<'_> {
     async fn run(
         mut self,
@@ -738,7 +805,7 @@ impl Session<'_> {
             // Saved before the server sees what the frames change, so a
             // bot stopped at any moment restarts with the groups it holds.
             if !frames.is_empty() {
-                state.saved.engine = Some(B64.encode(self.engine.snapshot()));
+                state.keep(self.engine);
                 if let Err(e) = state.save() {
                     self.tell(format!("The state couldn't be saved ({e})."));
                     return Ended::Dropped;
@@ -755,6 +822,7 @@ impl Session<'_> {
             tokio::select! {
                 frame = socket.next() => match frame {
                     Some(Ok(WsMessage::Binary(bytes))) => {
+                        self.engine.steady(now_ms(), steady_ms());
                         if let Err(e) = self.engine.receive(&bytes, now_ms()) {
                             self.tell(format!("The server sent something unreadable ({e}); reconnecting."));
                             return Ended::Dropped;
@@ -777,9 +845,12 @@ impl Session<'_> {
                         self.tell(format!("The state couldn't be saved ({e})."));
                     }
                 }
-                () = sleep_until(wakeup) => self.engine.tick(now_ms()),
+                () = sleep_until(wakeup) => {
+                    self.engine.steady(now_ms(), steady_ms());
+                    self.engine.tick(now_ms());
+                }
                 _ = save.tick() => {
-                    state.saved.engine = Some(B64.encode(self.engine.snapshot()));
+                    state.keep(self.engine);
                     if let Err(e) = state.save() {
                         self.tell(format!("The state couldn't be saved ({e})."));
                     }
@@ -852,12 +923,11 @@ impl Session<'_> {
         let community = self.engine.community();
         // Names as members see them: sealed ones opened, and a member
         // key's holder by the identity its profile names.
-        let names_key = self.engine.names_key();
         let channel_name = community
             .and_then(|c| c.channels.get(&m.channel))
             .map(|c| {
                 names::show(
-                    names_key.as_ref(),
+                    self.engine.names_keys(),
                     names::Field::ChannelName,
                     &c.name,
                     &c.sealed_name,
@@ -942,5 +1012,31 @@ mod tests {
         let made = State::init(&dir, &longest);
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(made.is_ok(), "{} characters refused", MAX_BOT_NAME);
+    }
+
+    const DOOR: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn a_private_servers_door_is_kept_from_its_link_and_never_told() {
+        let dir = std::env::temp_dir().join(format!("moose-bot-door-{}", std::process::id()));
+        let mut state = State::init(&dir, "Weather").unwrap();
+        let link = format!("https://chat.example/{DOOR}/\n");
+        let kept = state.set_door(&link).map(|()| State::load(&dir).unwrap());
+        let refused = ["", "https://chat.example/", "https://chat.example/invite"]
+            .map(|link| state.set_door(link).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+        let door = kept.unwrap().saved.door;
+        assert_eq!(door.as_deref(), Some(DOOR));
+        assert_eq!(refused, [true; 3]);
+
+        let url = gateway_at("chat.example", door.as_deref());
+        assert_eq!(url, format!("wss://chat.example/{DOOR}/v1/gateway"));
+        assert_eq!(
+            gateway_at("chat.example", None),
+            "wss://chat.example/v1/gateway"
+        );
+        for error in [format!("no {url} there"), format!("no /{DOOR}/v1/gateway")] {
+            assert!(!unreached("chat.example", &url, &error).contains(DOOR));
+        }
     }
 }

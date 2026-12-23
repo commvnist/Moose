@@ -111,6 +111,9 @@ message PeerMessage {
   // tag it holds, and takes the hub's word for none.
   repeated Deletion deletes = 61;
   bytes deleted_hash = 62;  // as StoredMessage.deleted_hash, `envelope` empty
+  // As SendMessage.disappears_after: the copy deletes it that long after
+  // server_time too.
+  uint32 disappears_after = 70;
 }
 
 // GET /v1/peer/spaces/{space}/message-ids?after={id}: the ids of the
@@ -171,6 +174,19 @@ message PeerHead {
   uint64 log_head = 2;          // the last entry's sequence
   uint64 messages_through = 3;  // the highest message id, 0 for none
   repeated PeerGroup groups = 4; // name and epoch only
+  bytes statuses = 100;          // changes whenever a status there does
+}
+
+// GET /v1/peer/spaces/{space}/statuses?after={member key as hex}: the
+// statuses of a space, by member key, for a server its log names.
+message PeerStatuses {
+  repeated PeerStatus statuses = 1;
+  bool more = 2;
+}
+
+message PeerStatus {
+  StatusRow row = 1;
+  bool hidden = 2;
 }
 
 // POST /v1/peer/spaces/{space}/submit, from a member's home: a request one

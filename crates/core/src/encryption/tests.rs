@@ -1869,16 +1869,12 @@ fn envelope_by(
     content: pb::Content,
 ) -> Vec<u8> {
     let body = pb::SealedBody {
-        names_key: Default::default(),
-        profile: Vec::new(),
-        token_key: Vec::new(),
-        key_commitment: Vec::new(),
         group_id: group_id.to_vec(),
         epoch,
         sent_at: 1,
         content: Some(content),
-        gossip: None,
         nonce: vec![0; 16],
+        ..Default::default()
     };
     let sealed = pb::Sealed {
         body: Some(signer.sign(Purpose::Message, body.encode_to_vec())),

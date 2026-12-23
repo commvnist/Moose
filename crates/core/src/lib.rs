@@ -26,5 +26,6 @@ pub mod placement;
 pub mod qr;
 pub mod report;
 mod sealed_box;
+pub mod status;
 pub mod tokens;
 pub mod wait;

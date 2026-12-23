@@ -148,6 +148,7 @@ async fn a_login_must_answer_this_challenge_with_a_listed_device() {
         identity_document: Some(alice.document(1, vec![])),
         device_key: alice.device.public().to_vec(),
         challenge_signature: Some(signature),
+        ..Default::default()
     };
     assert_eq!(
         code(&client.request(Request::Auth(auth)).await.unwrap_err()),
@@ -770,6 +771,48 @@ async fn an_append_stored_without_its_acknowledgement_is_picked_up_from_the_tabl
     assert_eq!(owner_client.submit(next).await.unwrap().sequence, 2);
 }
 
+/// A field added since 0.9.2 is skipped there whatever it holds, so an entry
+/// a server took before its update can hold one that doesn't decode.
+#[tokio::test]
+async fn a_log_kept_from_before_the_update_is_read_as_it_was_then() {
+    let (server, owner, mut owner_client) = founded().await;
+    let entry = owner_client.entry(&owner.identity, invite(b"in")).await;
+    owner_client.submit(entry).await.unwrap();
+    let alice = Person::new();
+    let (mut alice_client, _) = Client::login(&server, &alice).await;
+    let entry = alice_client
+        .entry(&alice.identity, join(&alice, b"in"))
+        .await;
+    alice_client.submit(entry).await.unwrap();
+    // Alice removes this device from another of hers.
+    let newest = alice.document(2, vec![alice.device.public()]);
+    let update = Change::UpdateIdentity(pb::UpdateIdentity {
+        document: Some(newest.clone()),
+    });
+    let mut body = alice_client.entry(&alice.identity, update).await.body;
+    // Field 90, a message, as a number.
+    body.extend([0xd0, 0x05, 7]);
+    let stored = alice.identity.sign(Purpose::CommunityEntry, body);
+    let pool = server.pool.clone();
+    drop((owner_client, alice_client, server));
+    sqlx::query("INSERT INTO governance_log (sequence, hash, entry) VALUES (3, $1, $2)")
+        .bind(moose_core::community::entry_hash(&stored).as_slice())
+        .bind(stored.encode_to_vec())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let server = TestServer::start_on(pool).await;
+    let (_, refused) = Client::login_with(&server, &alice, alice.document(1, vec![])).await;
+    let refused = refused.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::DeviceRevoked);
+    assert_eq!(refused.newest_document, Some(newest));
+    let (mut owner_client, _) = Client::login(&server, &owner).await;
+    assert_eq!(owner_client.entries().await.unwrap()[3], stored);
+    let next = owner_client.entry(&owner.identity, invite(b"next")).await;
+    assert_eq!(owner_client.submit(next).await.unwrap().sequence, 4);
+}
+
 #[tokio::test]
 async fn an_entry_whose_commit_landed_unacknowledged_is_accepted_and_announced() {
     let (server, owner, mut owner_client) = founded().await;
@@ -1117,6 +1160,7 @@ async fn a_socket_reads_no_more_than_a_sign_in_before_it_signs_in() {
             identity_document: None,
             device_key: vec![7; 4 * moose_server::gateway::SIGNING_IN_BYTES],
             challenge_signature: None,
+            ..Default::default()
         })),
     };
     let _ = client
@@ -1308,6 +1352,64 @@ async fn a_device_removed_by_another_of_its_identity_s_sign_ins_is_disconnected(
         Some(Ok(WsMessage::Close(Some(close)))) => assert_eq!(close.code, CloseCode::Policy),
         other => panic!("expected the removed device's socket closed, got {other:?}"),
     }
+}
+
+/// A document whose version is far ahead is passed over for the one held,
+/// and one held before that was checked still signs its person in.
+#[tokio::test]
+async fn a_document_whose_version_leaps_replaces_none() {
+    use moose_server::identity::{LoginError, accept_document};
+    let server = TestServer::start().await;
+    let (pool, events) = (&server.pool, &server.app.events);
+    let alice = Person::new();
+    let leaping = alice.document((now() + 3_600) * 1_000, vec![]);
+    let accept = || accept_document(pool, events, &leaping, None, None);
+    let Err(LoginError::Api(refused)) = accept().await else {
+        panic!("a first document that leaps is taken");
+    };
+    assert_eq!(refused.code, ErrorCode::EntryRefused);
+
+    let first = alice.document(1, vec![]);
+    accept_document(pool, events, &first, None, None)
+        .await
+        .unwrap();
+    let (newest, stored) = accept().await.unwrap();
+    assert_eq!((newest.version, stored), (1, None));
+
+    // One a log took before versions were held to the time is stored here
+    // like any other, and stays.
+    let logged = moose_core::identity::KnownIdentity::first_seen(&leaping).unwrap();
+    let (_, stored) = accept_document(pool, events, &leaping, Some(logged), None)
+        .await
+        .unwrap();
+    assert_eq!(stored.as_ref(), Some(&leaping));
+    let (newest, stored) = accept().await.unwrap();
+    assert!(newest.version > 1 && stored.is_none());
+}
+
+/// Apps from before versions were held to the time pass such an entry on,
+/// and take any other refusal of it for a server hiding changes.
+#[tokio::test]
+async fn an_entry_passed_on_whose_documents_version_leaps_is_put_off() {
+    let (server, owner, mut client) = founded().await;
+    let entry = client.entry(&owner.identity, invite(b"open")).await;
+    client.submit(entry).await.unwrap();
+    let guest = Person::new();
+    let (mut joining, _) = Client::login(&server, &guest).await;
+    let leaping = Change::Join(pb::Join {
+        invite_code: b"open".to_vec(),
+        identity_document: Some(guest.document((now() + 3_600) * 1_000, vec![])),
+        ..Default::default()
+    });
+    let entry = joining.entry(&guest.identity, leaping).await;
+    let refused = joining.submit(entry.clone()).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::EntryRefused, "{refused:?}");
+
+    let root = entry_hash(&client.entries().await.unwrap()[0]).to_vec();
+    let sequence = client.head().await.sequence + 1;
+    let relay = vouch(&owner, &root, sequence, &entry_hash(&entry));
+    let waits = client.relay(entry, relay).await.unwrap_err();
+    assert_eq!(code(&waits), ErrorCode::RateLimited, "{waits:?}");
 }
 
 #[tokio::test]

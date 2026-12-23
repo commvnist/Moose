@@ -123,6 +123,18 @@ pub async fn make(
     Ok(Json(Made { id: B64.encode(id) }))
 }
 
+pub(crate) fn read_message(body: &Message) -> Result<Vec<u8>, Failure> {
+    let message = decode_b64(&body.data)?;
+    if message.len() > MAX_MESSAGE {
+        return Err(Failure::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            ErrorCode::TooLarge,
+            "That message is too large.",
+        ));
+    }
+    Ok(message)
+}
+
 /// `PUT /v1/link/{id}/{slot}`: stores message `slot`, once, after the one
 /// before it.
 pub async fn put(
@@ -132,14 +144,7 @@ pub async fn put(
 ) -> Result<StatusCode, Failure> {
     let id = id_of(&id)?;
     let slot = slot_of(&slot)?;
-    let message = decode_b64(&body.data)?;
-    if message.len() > MAX_MESSAGE {
-        return Err(Failure::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            ErrorCode::TooLarge,
-            "That message is too large.",
-        ));
-    }
+    let message = read_message(&body)?;
     let mut tx = app.pool.begin().await?;
     // The relay's row orders writers to it.
     let live: Option<bool> = sqlx::query_scalar(

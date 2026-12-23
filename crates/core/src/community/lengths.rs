@@ -6,7 +6,7 @@ use moose_proto::Message;
 use moose_proto::v1::{self as pb, CommunityEntry, community_entry::Change as C};
 
 use super::{EntryError, MAX_ROLES};
-use crate::names::Field;
+use crate::names::{Field, MAX_OLDER};
 
 /// What an entry may hold beyond the fields this release knows, so one a
 /// later release adds is still taken here.
@@ -28,6 +28,20 @@ const STATEMENT_BYTES: usize = 1024;
 pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), EntryError> {
     if body_bytes.saturating_sub(entry.encoded_len()) > UNKNOWN_BYTES {
         return Err(EntryError::Limit("fields this server doesn't know"));
+    }
+    if let Some(pb::NamesKeyStep { key_id, older }) = &entry.names_key {
+        at_most(key_id, KEY_ID_BYTES, "names key id")?;
+        if older.len() > MAX_OLDER {
+            return Err(EntryError::Limit("older names keys"));
+        }
+        for pb::OlderKey {
+            key_id,
+            sealed: key,
+        } in older
+        {
+            at_most(key_id, KEY_ID_BYTES, "names key id")?;
+            sealed(key, Field::OlderKey)?;
+        }
     }
     let Some(change) = &entry.change else {
         return Ok(());
@@ -52,6 +66,7 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
             automod: _,
             offer_to,
             offer_order,
+            message_timer_seconds: _,
             names_key_id,
             sealed_name,
         }) => {

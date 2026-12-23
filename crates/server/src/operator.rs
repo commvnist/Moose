@@ -307,6 +307,50 @@ pub(crate) async fn erase(
     Ok(true)
 }
 
+/// Every key of the people whom the keys `banned` name: those they changed
+/// to since, and those by which an account here takes part. Asked for each
+/// conversation someone opens, so it reads nobody else's.
+pub(crate) async fn all_keys_of(
+    pool: &PgPool,
+    banned: Vec<Vec<u8>>,
+) -> Result<std::collections::HashSet<Vec<u8>>, ServerError> {
+    let mut named: std::collections::HashSet<Vec<u8>> = banned.iter().cloned().collect();
+    let mut changed = banned;
+    while !changed.is_empty() {
+        let statements: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT statement FROM identity_rotations WHERE old_identity_key = ANY($1)",
+        )
+        .bind(&changed)
+        .fetch_all(pool)
+        .await?;
+        changed.clear();
+        for statement in statements {
+            let corrupt = |e| ServerError::Corrupt(format!("a stored key change: {e}"));
+            let signed = pb::Signed::decode(statement.as_slice()).map_err(corrupt)?;
+            let to = pb::RotationStatement::decode(signed.body.as_slice()).map_err(corrupt)?;
+            if named.insert(to.new_identity_key.clone()) {
+                changed.push(to.new_identity_key);
+            }
+        }
+    }
+    if named.is_empty() {
+        return Ok(named);
+    }
+    let theirs: Vec<Vec<u8>> = sqlx::query_scalar(
+        "WITH accounts AS (
+             SELECT name FROM home_accounts WHERE identity_key = ANY($1)
+             UNION SELECT name FROM account_member_keys WHERE member_key = ANY($1))
+         SELECT identity_key FROM home_accounts WHERE name IN (SELECT name FROM accounts)
+         UNION SELECT member_key FROM account_member_keys
+               WHERE name IN (SELECT name FROM accounts)",
+    )
+    .bind(named.iter().cloned().collect::<Vec<_>>())
+    .fetch_all(pool)
+    .await?;
+    named.extend(theirs);
+    Ok(named)
+}
+
 /// The stored documents of `keys`.
 async fn documents_of(
     tx: &mut sqlx::PgConnection,
@@ -511,6 +555,7 @@ pub(crate) async fn watch(app: &App) {
                 .ok()
                 .and_then(|k| PublicKey::from_bytes(&k).ok());
             if let Some(ended) = identity {
+                app.doors.changed();
                 app.events.shut_out(ended);
                 for (identity, keys) in connected(app).await {
                     if identity != ended && keys.contains(&ended) {

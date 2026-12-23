@@ -403,6 +403,16 @@ fn upload_bound(app: &App) -> Duration {
 /// for the encoding around the commit's fields.
 const MAX_PARTS_BYTES: usize = crate::delivery::MAX_COMMIT_BYTES + 64 * 1024;
 
+/// Whether `part` is as large as one in its place is, where each but the last
+/// holds `each` bytes.
+pub(crate) fn sized(part: &pb::SubmitCommitPart, each: usize) -> bool {
+    if part.last {
+        part.bytes.len() <= each
+    } else {
+        part.bytes.len() == each
+    }
+}
+
 /// Takes one part into the connection's assembly.
 fn take_part(
     app: &Arc<App>,
@@ -431,11 +441,7 @@ fn take_part(
     }
     // Every part but the last is full size, so an upload can't be
     // stretched out a few bytes at a time.
-    let sized = if part.last {
-        part.bytes.len() <= app.config.commit_part_bytes
-    } else {
-        part.bytes.len() == app.config.commit_part_bytes
-    };
+    let sized = sized(&part, app.config.commit_part_bytes);
     let Some(a) = assembly
         .as_mut()
         .filter(|a| sized && a.space == to.0 && a.next == part.index)
@@ -509,6 +515,7 @@ pub async fn upgrade(
         )
             .into_response();
     }
+    let way = crate::doors::way(&headers);
     let Some(signing_in) = app.signing_in.take(ip) else {
         return (
             axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -532,7 +539,7 @@ pub async fn upgrade(
     ws.max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
-            if let Err(reason) = run(app, socket, ip, unsigned).await {
+            if let Err(reason) = run(app, socket, ip, unsigned, way).await {
                 tracing::debug!(reason, "gateway connection closed");
             }
         })
@@ -800,6 +807,7 @@ pub(crate) async fn opened_ready(
     id: Vec<u8>,
 ) -> pb::Ready {
     let member = community.is_member(&session.identity).await;
+    crate::doors::opened(app, community, &session.identity).await;
     let (last_resort_held, key_packages_held) =
         crate::delivery::key_packages_held(&app.pool, community.space(), &session.device).await;
     pb::Ready {
@@ -812,6 +820,29 @@ pub(crate) async fn opened_ready(
         lost_branch: community.lost_side_to_carry().filter(|_| member),
         last_resort_held,
         key_packages_held,
+        message_timer: true,
+        server_time: now_seconds(),
+        door: door_for(app, community, member, &session.identity).await,
+        ..Default::default()
+    }
+}
+
+/// This server's door, for a member: also where it isn't private, so that
+/// apps have it before they need it. None for someone banned from this
+/// server's community, in any conversation, and for nobody in one that no
+/// one of this server's own is in.
+async fn door_for(
+    app: &App,
+    space: &CommunityService,
+    member: bool,
+    identity: &PublicKey,
+) -> String {
+    let Some(door) = app.config.door.as_ref().filter(|_| member) else {
+        return String::new();
+    };
+    match crate::doors::tell_in(app, space, identity).await {
+        crate::doors::Tell::Door => door.as_str().to_owned(),
+        crate::doors::Tell::Nothing => String::new(),
     }
 }
 
@@ -858,6 +889,7 @@ async fn run(
     socket: WebSocket,
     ip: IpAddr,
     unsigned: Unsigned,
+    way: Option<crate::doors::Door>,
 ) -> Result<(), &'static str> {
     // The frame limit is the socket's, set at upgrade: until it signs in,
     // the connection under it reads only what an `Auth` frame needs (its
@@ -915,7 +947,7 @@ async fn run(
     // Before the device is checked, so a removal stored from then on
     // closes this connection.
     let mut revocations = app.events.revocations();
-    let session = match identity::login(
+    let mut session = match identity::login(
         &app.pool,
         &app.events,
         &app.config.domain.to_string(),
@@ -940,6 +972,8 @@ async fn run(
             return Err("login failed");
         }
     };
+    session.way = way;
+    let through_door = crate::doors::newest(&app, session.way.as_ref());
     let mut account = AccountHere::default();
     let vouched = match account.vouches(&app, &session.identity).await {
         Ok(vouched) => vouched,
@@ -1002,7 +1036,17 @@ async fn run(
         lost_branch: None,
         last_resort_held,
         key_packages_held,
+        message_timer: true,
+        server_time: now_seconds(),
+        door: door_for(&app, &app.community, member, &session.identity).await,
+        ..Default::default()
     };
+    if through_door
+        && member
+        && let Err(e) = crate::doors::let_in(&app, &session.identity).await
+    {
+        tracing::warn!(error = %e, "that a member's app came through the door couldn't be stored");
+    }
     tx.send(COMMUNITY.reply(request_id, Reply::Ready(ready)))
         .await
         .map_err(|_| "send failed")?;
@@ -1146,6 +1190,12 @@ async fn run(
                         to.error(request.request_id, &e, "account ended")
                     } else {
                         opened.open(request.space);
+                        if through_door
+                            && community.is_member(&session.identity).await
+                            && let Err(e) = crate::doors::let_in(&app, &session.identity).await
+                        {
+                            tracing::warn!(error = %e, "that a member's app came through the door couldn't be stored");
+                        }
                         let ready =
                             opened_ready(&app, community, &session, session_id.to_vec())
                                 .await;
@@ -1538,6 +1588,9 @@ async fn handle(
             to.error(id, &ApiError::malformed(), "commit part handled above")
         }
         Request::ToHub(_) => to.error(id, &ApiError::malformed(), "to hub handled above"),
+        Request::SetStatus(_) | Request::GetStatuses(_) | Request::SetIdle(_) => {
+            to.error(id, &ApiError::malformed(), "statuses aren't kept here")
+        }
         Request::MoveSpace(m) => {
             if to.0 != 0 {
                 return to.error(id, &ApiError::malformed(), "move space outside space 0");
@@ -1794,7 +1847,14 @@ async fn handle(
                 Err(f) => to.failure(id, f),
             }
         }
-        Request::RemoveUpload(r) => match app.media.remove(session.identity.as_bytes(), &r).await {
+        Request::RemoveUpload(r) => match app
+            .media
+            .remove(
+                &app.media.shares.uploaders.marks(&session.identity).await,
+                &r,
+            )
+            .await
+        {
             Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
             Err(f) => to.failure(id, f),
         },
@@ -1910,15 +1970,7 @@ async fn handle(
         Request::JoinVoice(j) => {
             match app
                 .calls
-                .join(
-                    app,
-                    community,
-                    &session.identity,
-                    &session.device,
-                    j.channel,
-                    &j.via,
-                    now_seconds(),
-                )
+                .join(app, community, session, j.channel, &j.via, now_seconds())
                 .await
             {
                 Ok(crate::calls::Admission::Token(token)) => to.reply(id, Reply::VoiceToken(token)),

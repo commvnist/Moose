@@ -4,6 +4,8 @@
 //! `moosed check-config` says whether the settings can work, changing
 //! nothing (the installer asks before it applies them);
 //! `moosed accounts` lists, suspends and deletes the accounts at home here;
+//! `moosed private-check` says who and what wouldn't get in through this
+//! server's door (`moose private` asks);
 //! `moosed status` says how the server stands (`moose doctor` asks);
 //! `moosed healthcheck` exits 0 when the running server answers its
 //! health check (for container health checks); `moosed help` lists these.
@@ -21,6 +23,8 @@ commands:
   accounts        list the accounts here; with suspend, resume or delete and
                   a name, do that to one
   status          say how the server stands: database, calls, disk, counts
+  private-check   say how many devices, members, webhooks, invites and which
+                  servers wouldn't get in if only the server's door led here
   healthcheck     exit 0 when the server on this machine answers its health check
   help            show this
   version         print the version
@@ -69,6 +73,7 @@ async fn main() -> std::process::ExitCode {
                 std::process::ExitCode::FAILURE
             }
         }
+        Some("private-check") => private_check(&config).await,
         Some("accounts") => accounts(&config).await,
         Some("healthcheck") => healthcheck(&config).await,
         Some(other) => {
@@ -141,6 +146,19 @@ fn check_config(config: &Config) -> std::process::ExitCode {
         Err(e) => {
             eprintln!("moosed: {e}");
             std::process::ExitCode::from(2)
+        }
+    }
+}
+
+async fn private_check(config: &Config) -> std::process::ExitCode {
+    match moose_server::doors::check(config).await {
+        Ok(lines) => {
+            println!("{}", lines.join("\n"));
+            std::process::ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("moosed: who would be shut out couldn't be told: {e}");
+            std::process::ExitCode::FAILURE
         }
     }
 }

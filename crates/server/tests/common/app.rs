@@ -1,0 +1,230 @@
+//! Devices running the client engine against the real server, several at a
+//! time and each over its own connection, for test files that take it with
+//! `#[path = "common/app.rs"] mod app;`.
+#![allow(dead_code)]
+
+use std::time::Duration;
+
+use moose_client::{Engine, Event, Intent, Keep, Keys, Notice};
+
+use crate::common::*;
+
+/// How long [`run`] waits for what a test expects.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+pub struct App {
+    pub engine: Engine,
+    socket: Socket,
+    addr: SocketAddr,
+    pub events: Vec<Event>,
+    /// How far this device's clock runs ahead of the server's (ms).
+    pub ahead_ms: i64,
+    /// Every request it sent, in order.
+    pub sent: Vec<Request>,
+}
+
+pub fn keys_of(person: &Person, device: &SigningKey, document: Signed) -> Keys {
+    Keys {
+        identity: SigningKey::from_seed(&person.identity.to_seed()),
+        device: SigningKey::from_seed(&device.to_seed()),
+        document,
+        certificate: issue_device_certificate(&person.identity, device.public(), "Laptop", 1),
+    }
+}
+
+impl App {
+    pub async fn open(server: &TestServer, person: &Person, intent: Intent) -> Self {
+        Self::open_at(server, person, intent, 0).await
+    }
+
+    /// As [`App::open`], with a clock that far ahead of the server's.
+    pub async fn open_at(
+        server: &TestServer,
+        person: &Person,
+        intent: Intent,
+        ahead_ms: i64,
+    ) -> Self {
+        let keys = keys_of(person, &person.device, person.document(1, vec![]));
+        let engine = Engine::new(keys, DOMAIN, intent).unwrap();
+        Self::connect(server, engine, ahead_ms).await
+    }
+
+    pub async fn joining(server: &TestServer, person: &Person) -> Self {
+        let invite_code = b"welcome".to_vec();
+        Self::open(server, person, Intent::Join { invite_code }).await
+    }
+
+    pub async fn connect(server: &TestServer, engine: Engine, ahead_ms: i64) -> Self {
+        let url = format!("ws://{}/v1/gateway", server.addr);
+        let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        Self {
+            engine,
+            socket,
+            addr: server.addr,
+            events: Vec::new(),
+            ahead_ms,
+            sent: Vec::new(),
+        }
+    }
+
+    pub fn clock(&self) -> u64 {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        (now.as_millis() as u64).saturating_add_signed(self.ahead_ms)
+    }
+
+    /// Sends what the engine queued, takes what comes within a moment, and
+    /// lets a wake-up that is due pass.
+    async fn turn(&mut self) {
+        loop {
+            let (frames, events) = self.engine.take();
+            let _: Keep = self.engine.take_keep();
+            self.events.extend(events);
+            let sealed = self.engine.take_sealed();
+            if frames.is_empty() && sealed.is_empty() {
+                break;
+            }
+            for frame in frames {
+                let decoded = pb::ClientFrame::decode(frame.as_slice()).unwrap();
+                self.sent.extend(decoded.request);
+                let message = WsMessage::Binary(frame.into());
+                self.socket.send(message).await.unwrap();
+            }
+            for (_, frame) in sealed {
+                self.post(frame).await;
+            }
+        }
+        let wait = Duration::from_millis(5);
+        if let Ok(message) = tokio::time::timeout(wait, self.socket.next()).await {
+            let message = message.expect("the connection stays open").unwrap();
+            if let WsMessage::Binary(bytes) = message {
+                self.engine.receive(&bytes, self.clock()).unwrap();
+            }
+        }
+        let now = self.clock();
+        if self.engine.next_wakeup().is_some_and(|at| at <= now) {
+            self.engine.tick(now);
+        }
+    }
+
+    async fn post(&mut self, frame: Vec<u8>) {
+        let decoded = pb::ClientFrame::decode(frame.as_slice()).unwrap();
+        self.sent.extend(decoded.request);
+        let answer = reqwest::Client::new()
+            .post(format!("http://{}/v1/sealed", self.addr))
+            .body(frame)
+            .send()
+            .await
+            .unwrap();
+        let answer = answer.bytes().await.unwrap();
+        self.engine.receive(&answer, self.clock()).unwrap();
+    }
+
+    /// Hands its engine `entry` as if the server had announced it: a member
+    /// whose app names an entry the server never took.
+    pub fn announce(&mut self, entry: &Signed) {
+        let event = pb::event::Event::EntryAppended(entry.clone());
+        let frame = pb::ServerFrame {
+            frame: Some(Frame::Event(pb::Event { event: Some(event) })),
+            space: 0,
+        };
+        let now = self.clock();
+        self.engine.receive(&frame.encode_to_vec(), now).unwrap();
+    }
+
+    pub fn say(&mut self, channel: u64, body: &str) {
+        self.engine.send_text(channel, body, self.clock());
+    }
+
+    /// The text `body`, if it was shown here.
+    pub fn heard(&self, body: &str) -> bool {
+        let texts = |e: &Event| matches!(e, Event::Message(m) if m.text == body);
+        self.events.iter().any(texts)
+    }
+
+    pub fn told(&self, notice: &Notice) -> bool {
+        let told = |e: &Event| matches!(e, Event::Notice(n) if n == notice);
+        self.events.iter().any(told)
+    }
+
+    pub fn head(&self) -> u64 {
+        self.engine.community().map_or(0, |c| c.head_sequence)
+    }
+
+    /// The entries of others it gave back to the server.
+    pub fn given_back(&self) -> usize {
+        let back = |r: &&Request| matches!(r, Request::SubmitEntry(s) if s.relay.is_some());
+        self.sent.iter().filter(back).count()
+    }
+}
+
+/// Runs `apps` side by side until `done` says so; fails after 30 s.
+pub async fn run<const N: usize>(
+    what: &str,
+    mut apps: [&mut App; N],
+    done: impl Fn(&[&mut App; N]) -> bool,
+) {
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while !done(&apps) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "not in time: {what}"
+        );
+        for app in &mut apps {
+            app.turn().await;
+        }
+    }
+}
+
+/// Runs `apps` side by side for `wait`.
+pub async fn run_for<const N: usize>(wait: Duration, mut apps: [&mut App; N]) {
+    let until = tokio::time::Instant::now() + wait;
+    while tokio::time::Instant::now() < until {
+        for app in &mut apps {
+            app.turn().await;
+        }
+    }
+}
+
+/// `from` says `body` in `channel`, and all of `to` show it.
+pub async fn say<const N: usize>(from: &mut App, channel: u64, body: &str, to: [&mut App; N]) {
+    from.say(channel, body);
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    let mut to = to;
+    while !(from.heard(body) && to.iter().all(|app| app.heard(body))) {
+        assert!(tokio::time::Instant::now() < deadline, "not heard: {body}");
+        from.turn().await;
+        for app in &mut to {
+            app.turn().await;
+        }
+    }
+}
+
+/// A server whose owner's device founded its community from the setup link,
+/// with the invite code `welcome`, and its "#general" channel's id.
+pub async fn set_up(configure: impl FnOnce(&mut Config)) -> (TestServer, Person, App, u64) {
+    set_up_at(0, configure).await
+}
+
+/// As [`set_up`], where the owner's clock is that far ahead of the server's.
+pub async fn set_up_at(
+    ahead_ms: i64,
+    configure: impl FnOnce(&mut Config),
+) -> (TestServer, Person, App, u64) {
+    let server = TestServer::start_configured(fresh_database().await, configure).await;
+    let owner = Person::new();
+    let intent = Intent::Found {
+        claim_token: server.claim_token.clone().unwrap(),
+        name: "Friends".into(),
+        invite_code: b"welcome".to_vec(),
+    };
+    let mut app = App::open_at(&server, &owner, intent, ahead_ms).await;
+    let ready = |e: &Event| matches!(e, Event::ChannelReady { .. });
+    run("the community", [&mut app], |[a]| {
+        a.events.iter().any(ready)
+    })
+    .await;
+    let channels = app.engine.text_channels();
+    let general = channels.iter().find(|(_, name)| name == "general");
+    let general = general.expect("a first channel").0;
+    (server, owner, app, general)
+}
