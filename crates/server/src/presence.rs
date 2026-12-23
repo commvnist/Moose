@@ -206,15 +206,16 @@ async fn tell(
     everywhere: bool,
 ) {
     status::settle(app, space).await;
-    let state = space.held_state().await;
-    let out = Outgoing::to_members(space.space(), state.iter(), event(identity, online));
-    space.statuses.unless_hidden(&identity, hides, || {
-        if everywhere {
-            app.events.send(out);
-        } else {
-            app.events.send_here(out);
-        }
-    });
+    let send = |out| {
+        space.statuses.tell(&identity, online, hides, || {
+            if everywhere {
+                app.events.send(out);
+            } else {
+                app.events.send_here(out);
+            }
+        });
+    };
+    space.tell_members(event(identity, online), send).await;
 }
 
 /// `identity`, connected here, became a member of `space`: shown to its
@@ -241,17 +242,12 @@ pub(crate) async fn online(app: &App, space: &CommunityService) -> Vec<PublicKey
         return Vec::new();
     }
     status::settle(app, space).await;
-    let connected = crate::bus::connected(app).await;
-    let mut online = Vec::new();
-    for member in space.members_of(&connected).await {
-        let hidden = match space.statuses.hidden(&member) {
-            Some(hidden) => hidden,
-            None => status::hides(app, &member).await,
-        };
-        if !hidden {
-            online.push(member);
-        }
-    }
+    let connected = crate::bus::connected(app).await.into_iter().collect();
+    let mut online = space.members_among(&connected).await;
+    let unknown = online.iter().copied();
+    let unknown = unknown.filter(|m| space.statuses.hidden(m).is_none());
+    let hiding = status::hiding(app, unknown.collect()).await;
+    online.retain(|m| space.statuses.listed(m, hiding.contains(m)));
     online
 }
 

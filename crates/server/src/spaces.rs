@@ -545,6 +545,7 @@ impl Spaces {
                 }
             }
         }
+        crate::status::sweep(&self.pool).await?;
         Ok(())
     }
 }

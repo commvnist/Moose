@@ -635,6 +635,7 @@ if op == 'list' then
   if #keys == 0 then return {} end
   return redis.call('SUNION', unpack(keys))
 end
+if op == 'held' then return held(ARGV[5], nil) and 1 or 0 end
 redis.call('ZADD', processes, now, me)
 if op == 'open' then
   local id = ARGV[5]
@@ -860,6 +861,13 @@ impl Bus {
             .collect())
     }
 
+    /// Whether any live process holds `of`.
+    async fn holds(&self, of: &[u8]) -> Result<bool, String> {
+        let mut call = self.script("held");
+        call.arg(of);
+        self.run_script(call).await
+    }
+
     /// Refreshes this process's liveness, makes its set match its
     /// connections, and drops processes that stopped refreshing theirs.
     async fn refresh_presence(&self, app: &App) {
@@ -956,12 +964,26 @@ pub async fn connected(app: &App) -> Vec<PublicKey> {
     }
 }
 
+/// Whether [`connected`] names `identity`, without reading all it names.
+pub(crate) async fn is_connected(app: &App, identity: &PublicKey) -> bool {
+    if let Some(bus) = &app.bus {
+        match bus.holds(identity.as_bytes()).await {
+            Ok(held) => return held,
+            Err(error) => {
+                tracing::warn!(%error, "whether someone is connected couldn't be read from Valkey; answering for this process only");
+            }
+        }
+    }
+    let all = app.presence.lock().expect("presence lock");
+    all.get(identity).is_some_and(|here| here.shown())
+}
+
 /// Whether `identity`'s account is in use on any process; on this one where
 /// Valkey can't answer.
 pub(crate) async fn is_used(app: &App, identity: &PublicKey) -> bool {
     if let Some(bus) = &app.bus {
-        match bus.run_script::<Vec<Vec<u8>>>(bus.script("list")).await {
-            Ok(held) => return held.contains(&in_use(identity)),
+        match bus.holds(&in_use(identity)).await {
+            Ok(held) => return held,
             Err(error) => {
                 tracing::warn!(%error, "whether an account is in use couldn't be read from Valkey; answering for this process only");
             }
@@ -1191,7 +1213,7 @@ async fn deliver(app: &App, bus: &Bus, publishers: &mut Publishers, payload: &[u
     }
     match received.kind {
         KIND_EVENT => match decode_event(received.body) {
-            Some(out) => app.events.send_here(out),
+            Some(out) => crate::status::pass_on(app, out).await,
             None => tracing::warn!("undecodable event from another process ignored"),
         },
         KIND_LOG => match received.body.try_into().map(u64::from_be_bytes) {

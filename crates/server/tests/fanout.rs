@@ -253,6 +253,45 @@ async fn someone_who_appears_offline_does_on_every_process() {
     assert!(!listed(&mut owner_on_a).await);
 }
 
+/// Whoever members were shown goes offline on every process on hiding, also
+/// where the process that took it doesn't find them connected yet; of
+/// someone they weren't shown they are told nothing.
+#[tokio::test]
+async fn hiding_shows_only_to_those_who_were_shown_someone() {
+    let (a, b, owner, mut owner_on_a) = two_processes().await;
+    let (alice, mut alice_on_b) = member(&b, &owner, &mut owner_on_a).await;
+    let (bob, bob_on_b) = member(&b, &owner, &mut owner_on_a).await;
+    let told = async |client: &mut Client, person: &Person| {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        client.head().await;
+        let events = std::mem::take(&mut client.events).into_iter();
+        let of_them = events.filter_map(|e| presence(e.event?));
+        let of_them = of_them.filter(|(who, _)| *who == person.id().to_vec());
+        of_them.map(|(_, online)| online).collect::<Vec<_>>()
+    };
+    drop(bob_on_b);
+    owner_on_a
+        .event_where(|e| presence(e).filter(|(id, online)| *id == bob.id().to_vec() && !online))
+        .await;
+    let (mut bob_on_b, _) = Client::login_saying(&b, &bob, pb::Hidden::Yes).await;
+    hide(&mut bob_on_b, true).await;
+    assert_eq!(told(&mut owner_on_a, &bob).await, Vec::<bool>::new());
+
+    told(&mut owner_on_a, &alice).await;
+    // As before Valkey took in that she came.
+    let prefix = format!("moose:{DOMAIN}:{}:", database_name(&a.pool).await);
+    let valkey = redis::Client::open(valkey_url()).unwrap();
+    let mut conn = valkey.get_multiplexed_async_connection().await.unwrap();
+    let find = redis::cmd("KEYS")
+        .arg(format!("{prefix}presence:*"))
+        .to_owned();
+    let sets: Vec<String> = find.query_async(&mut conn).await.unwrap();
+    let mut forget = redis::cmd("DEL");
+    let _: () = forget.arg(sets).query_async(&mut conn).await.unwrap();
+    hide(&mut alice_on_b, true).await;
+    assert_eq!(told(&mut owner_on_a, &alice).await, [false]);
+}
+
 /// An account's devices on two processes hear of each other's use.
 #[tokio::test]
 async fn whether_an_account_is_in_use_spans_processes() {

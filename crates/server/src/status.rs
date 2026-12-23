@@ -4,9 +4,10 @@
 //! Who appears offline is held in memory beside each space's state, since
 //! everything that tells who is connected (presence.rs) asks it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+use moose_core::community::Community;
 use moose_core::keys::PublicKey;
 use moose_core::status::SEALED_BYTES;
 use moose_proto::v1::{self as pb, ErrorCode};
@@ -34,6 +35,8 @@ pub(crate) struct Kept {
     /// What `PeerHead.statuses` says, until something changes, and how
     /// often something did.
     digest: std::sync::Mutex<(u64, Option<Vec<u8>>)>,
+    /// Whom members connected to this process were last told are online.
+    told: std::sync::Mutex<HashSet<PublicKey>>,
 }
 
 type Hidden = HashMap<PublicKey, bool>;
@@ -52,12 +55,46 @@ async fn stored(pool: &PgPool, space: i64) -> Result<Hidden, ServerError> {
 
 impl Kept {
     /// As stored for `space`, which isn't served if this can't be read.
-    pub(crate) async fn load(pool: &PgPool, space: i64) -> Result<Self, ServerError> {
-        Ok(Self {
-            hidden: std::sync::RwLock::new(Some(stored(pool, space).await?)),
+    /// Deletes what is left of those `state` holds as no members, whom a
+    /// version that keeps no statuses removed.
+    pub(crate) async fn load(
+        pool: &PgPool,
+        space: i64,
+        state: Option<&Community>,
+    ) -> Result<Self, ServerError> {
+        let mut hidden = stored(pool, space).await?;
+        if let Some(state) = state {
+            let left = hidden.keys().filter(|m| !state.is_member(m));
+            let left: Vec<Vec<u8>> = left.map(PublicKey::to_vec).collect();
+            if !left.is_empty() {
+                // Unless the log went on since, and may have them back.
+                let deleted: Vec<Vec<u8>> = sqlx::query_scalar(
+                    "DELETE FROM member_statuses WHERE space = $1 AND member = ANY($2)
+                       AND (SELECT max(sequence) FROM governance_log WHERE space = $1) = $3
+                     RETURNING member",
+                )
+                .bind(space)
+                .bind(&left)
+                .bind(state.head_sequence as i64)
+                .fetch_all(pool)
+                .await?;
+                for member in deleted {
+                    if let Ok(member) = PublicKey::from_bytes(&member) {
+                        hidden.remove(&member);
+                    }
+                }
+            }
+        }
+        Ok(Self::of(hidden))
+    }
+
+    fn of(hidden: Hidden) -> Self {
+        Self {
+            hidden: std::sync::RwLock::new(Some(hidden)),
             turn: tokio::sync::Mutex::default(),
             digest: std::sync::Mutex::default(),
-        })
+            told: std::sync::Mutex::default(),
+        }
     }
 
     /// Whether `member` appears offline, where this server knows.
@@ -68,14 +105,40 @@ impl Kept {
         }
     }
 
-    /// Runs `send` unless `member` appears offline (`unknown` says so where
-    /// nothing is known): whoever hides them waits, and is told of after.
-    pub(crate) fn unless_hidden(&self, member: &PublicKey, unknown: bool, send: impl FnOnce()) {
+    /// Runs `send`, which tells that `member` is `online` or no longer,
+    /// unless they appear offline (`unknown` says so where nothing is
+    /// known): whoever hides them waits, and is told of after.
+    pub(crate) fn tell(
+        &self,
+        member: &PublicKey,
+        online: bool,
+        unknown: bool,
+        send: impl FnOnce(),
+    ) {
         let hidden = self.hidden.read().expect("hidden lock");
         if let Some(hidden) = &*hidden
             && !hidden.get(member).copied().unwrap_or(unknown)
         {
+            self.note_told(member, online);
             send();
+        }
+    }
+
+    /// As [`Self::tell`], for a list of who is online: whether to name
+    /// `member` in it.
+    pub(crate) fn listed(&self, member: &PublicKey, unknown: bool) -> bool {
+        let mut listed = false;
+        self.tell(member, true, unknown, || listed = true);
+        listed
+    }
+
+    /// Whether members here held `member` for online until now.
+    fn note_told(&self, member: &PublicKey, online: bool) -> bool {
+        let mut told = self.told.lock().expect("told lock");
+        if online {
+            !told.insert(*member)
+        } else {
+            told.remove(member)
         }
     }
 
@@ -100,10 +163,12 @@ impl Kept {
     /// `member` is out, and what is stored of them deleted.
     pub(crate) fn removed(&self, member: &PublicKey) {
         self.put(member, None);
+        self.note_told(member, false);
     }
 
     /// `old` goes on as `new`, and stays hidden where they were.
     pub(crate) fn rotated(&self, old: &PublicKey, new: &PublicKey) {
+        self.note_told(old, false);
         let was = self.put(old, None);
         self.put(new, was);
     }
@@ -111,6 +176,22 @@ impl Kept {
     /// Nobody is shown until who appears offline is read again.
     pub(crate) fn unread(&self) {
         *self.hidden.write().expect("hidden lock") = None;
+    }
+
+    /// Takes in what is stored for all, read again.
+    fn take_in(&self, mut now: Hidden) {
+        self.changed();
+        let mut hidden = self.hidden.write().expect("hidden lock");
+        for (member, was) in hidden.take().unwrap_or_default() {
+            if !was {
+                now.entry(member).or_insert(false);
+            }
+        }
+        *hidden = Some(now);
+    }
+
+    fn changes(&self) -> u64 {
+        self.digest.lock().expect("digest lock").0
     }
 
     fn changed(&self) {
@@ -167,19 +248,48 @@ pub(crate) async fn hosted<'a>(app: &'a App, identity: &PublicKey) -> Vec<Served
 /// conversation here that knows. One conversation alone hides them from
 /// someone they blocked.
 pub(crate) async fn hides(app: &App, identity: &PublicKey) -> bool {
-    if crate::presence::said_hidden(app, identity) {
-        return true;
-    }
-    let mut hidden = false;
-    for space in hosted(app, identity).await {
-        match space.statuses.hidden(identity) {
-            here if space.space() == 0 => return here == Some(true),
-            Some(false) => return false,
-            Some(true) => hidden = true,
-            None => {}
+    !hiding(app, vec![*identity]).await.is_empty()
+}
+
+/// Which of `identities` [`hides`] says yes of, looking through the
+/// conversations once, and only for those who aren't in the community.
+pub(crate) async fn hiding(app: &App, identities: Vec<PublicKey>) -> HashSet<PublicKey> {
+    let (mut hiding, mut left): (HashSet<_>, HashSet<_>) = identities
+        .into_iter()
+        .partition(|k| crate::presence::said_hidden(app, k));
+    let served = async |space: &CommunityService| space.moved_refusal().await.is_none();
+    if !left.is_empty() && served(&app.community).await {
+        for member in app.community.members_among(&left).await {
+            left.remove(&member);
+            if app.community.statuses.hidden(&member) == Some(true) {
+                hiding.insert(member);
+            }
         }
     }
-    hidden
+    if left.is_empty() {
+        return hiding;
+    }
+    let mut hidden = HashSet::new();
+    for space in app.spaces.all().await {
+        let there = space.members_among(&left).await;
+        if there.is_empty() || !served(&space).await {
+            continue;
+        }
+        for member in there {
+            match space.statuses.hidden(&member) {
+                Some(false) => {
+                    left.remove(&member);
+                    hidden.remove(&member);
+                }
+                Some(true) => {
+                    hidden.insert(member);
+                }
+                None => {}
+            }
+        }
+    }
+    hiding.extend(hidden);
+    hiding
 }
 
 /// Whether `identity`, who opens `space`, appears offline there. Where
@@ -392,7 +502,8 @@ async fn turned(
     // held back by it, and who was before hears that they went.
     let here = online(app, identity).await;
     app.events.status_stored(space.space(), identity, here);
-    if here && before != hidden {
+    let told = hidden && space.statuses.note_told(identity, false);
+    if (here && before != hidden) || told {
         tell(space, identity, !hidden).await;
         // Closed meanwhile, which may have been told before this was.
         if !hidden && !online(app, identity).await {
@@ -402,22 +513,45 @@ async fn turned(
 }
 
 async fn online(app: &App, identity: &PublicKey) -> bool {
-    crate::bus::connected(app).await.contains(identity)
+    crate::bus::is_connected(app, identity).await
 }
 
 async fn tell(space: &CommunityService, identity: &PublicKey, online: bool) {
+    space.statuses.note_told(identity, online);
     let event = crate::presence::event(*identity, online);
     space.announce_here(event).await;
 }
 
+/// Sends what another process sent to those connected here too. Whom it
+/// shows them online is noted, and isn't shown them once hidden here, which
+/// that process may have to hear of yet.
+pub(crate) async fn pass_on(app: &App, out: std::sync::Arc<crate::Outgoing>) {
+    if let Some(pb::event::Event::Presence(p)) = &out.event.event
+        && let Ok(identity) = PublicKey::from_bytes(&p.identity)
+        && let Some(space) = loaded(app, out.space).await
+    {
+        if !p.online {
+            space.statuses.note_told(&identity, false);
+        } else if !space.statuses.listed(&identity, false) {
+            return;
+        }
+    }
+    app.events.send_here(out);
+}
+
 /// Another process stored `identity`'s in `space`, where they were `here`:
-/// told to the members connected to this one.
+/// told to the members connected to this one. Whoever they held for online
+/// goes offline once hidden, though that process didn't find them here yet;
+/// nothing is told of anyone else, who would show that they hide.
 pub(crate) async fn heard(app: &App, space: u64, identity: PublicKey, here: bool) {
     let Some(space) = loaded(app, space).await else {
         return;
     };
-    let was = hides(app, &identity).await;
     let _turn = space.statuses.turn.lock().await;
+    let was = match space.statuses.hidden(&identity) {
+        Some(hidden) => hidden,
+        None => hides(app, &identity).await,
+    };
     let hidden: Result<Option<bool>, _> =
         sqlx::query_scalar("SELECT hidden FROM member_statuses WHERE space = $1 AND member = $2")
             .bind(space.space() as i64)
@@ -426,17 +560,17 @@ pub(crate) async fn heard(app: &App, space: u64, identity: PublicKey, here: bool
             .await;
     match hidden {
         Ok(hidden) => {
-            let before = space.statuses.put(&identity, hidden);
+            space.statuses.put(&identity, hidden);
+            let told = hidden == Some(true) && space.statuses.note_told(&identity, false);
             if let Some(hidden) = hidden
-                && here
-                && before.unwrap_or(was) != hidden
+                && ((here && was != hidden) || told)
             {
                 tell(&space, &identity, !hidden).await;
             }
         }
         Err(e) => {
             unread(&space, &e.into());
-            if here {
+            if space.statuses.note_told(&identity, false) || here {
                 tell(&space, &identity, false).await;
             }
         }
@@ -458,19 +592,12 @@ async fn loaded(app: &App, space: u64) -> Option<Served<'_>> {
 /// Reads again who appears offline in `space`.
 pub(crate) async fn read_again(pool: &PgPool, space: &CommunityService) {
     let _turn = space.statuses.turn.lock().await;
-    let read = stored(pool, space.space() as i64).await;
-    space.statuses.changed();
-    match read {
-        Ok(mut now) => {
-            let mut hidden = space.statuses.hidden.write().expect("hidden lock");
-            for (member, was) in hidden.take().unwrap_or_default() {
-                if !was {
-                    now.entry(member).or_insert(false);
-                }
-            }
-            *hidden = Some(now);
+    match stored(pool, space.space() as i64).await {
+        Ok(now) => space.statuses.take_in(now),
+        Err(e) => {
+            space.statuses.changed();
+            unread(space, &e);
         }
-        Err(e) => unread(space, &e),
     }
 }
 
@@ -491,11 +618,66 @@ pub(crate) async fn heard_all(app: &App, space: u64) {
 
 /// Reads again who appears offline in every space here: what other
 /// processes stored may have been missed.
+/// The connections here end, so nobody is held for online any more.
 pub(crate) async fn read_all_again(app: &App) {
-    read_again(&app.pool, &app.community).await;
-    for space in app.spaces.all().await {
-        read_again(&app.pool, &space).await;
+    let mut all = vec![Served::Community(&app.community)];
+    all.extend(app.spaces.all().await.into_iter().map(Served::Space));
+    let changes: Vec<u64> = all.iter().map(|s| s.statuses.changes()).collect();
+    let mut stored = match all_stored(&app.pool, &all).await {
+        Ok(stored) => stored,
+        Err(e) => {
+            for space in &all {
+                space.statuses.changed();
+                space.statuses.unread();
+            }
+            tracing::warn!(error = %e, "reading who appears offline failed; nobody is shown online until it is read");
+            return;
+        }
+    };
+    for (space, changes) in all.iter().zip(changes) {
+        space.statuses.told.lock().expect("told lock").clear();
+        let turn = space.statuses.turn.lock().await;
+        if space.statuses.changes() == changes {
+            let now = stored.remove(&(space.space() as i64));
+            space.statuses.take_in(now.unwrap_or_default());
+        } else {
+            // Something was stored meanwhile, perhaps after the reading.
+            drop(turn);
+            read_again(&app.pool, space).await;
+        }
     }
+}
+
+/// [`stored`] of each of `spaces` that has any, in one query.
+async fn all_stored(
+    pool: &PgPool,
+    spaces: &[Served<'_>],
+) -> Result<HashMap<i64, Hidden>, sqlx::Error> {
+    let ids: Vec<i64> = spaces.iter().map(|s| s.space() as i64).collect();
+    let rows: Vec<(i64, Vec<u8>, bool)> =
+        sqlx::query_as("SELECT space, member, hidden FROM member_statuses WHERE space = ANY($1)")
+            .bind(&ids)
+            .fetch_all(pool)
+            .await?;
+    let mut all: HashMap<i64, Hidden> = HashMap::new();
+    for (space, member, hidden) in rows {
+        if let Ok(member) = PublicKey::from_bytes(&member) {
+            all.entry(space).or_default().insert(member, hidden);
+        }
+    }
+    Ok(all)
+}
+
+/// Deletes what is left of conversations that are gone, which a version
+/// that keeps no statuses deleted.
+pub(crate) async fn sweep(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM member_statuses m
+         WHERE space <> 0 AND NOT EXISTS (SELECT 1 FROM spaces s WHERE s.id = m.space)",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// A member, the tag of what is stored of them, and that, but where the
@@ -534,7 +716,7 @@ pub(crate) async fn page(
     rows.truncate(PAGE);
     let through = rows.last().filter(|_| more).map(|r| r.0.clone());
     let members = |rows: Vec<Row>| {
-        move |c: &moose_core::community::Community| {
+        move |c: &Community| {
             let member = |k: &[u8]| PublicKey::from_bytes(k).is_ok_and(|k| c.is_member(&k));
             let rows = rows.into_iter().filter(|r| member(&r.0));
             rows.collect::<Vec<_>>()
@@ -603,7 +785,7 @@ pub(crate) async fn peer_page(
 pub(crate) async fn replace(
     tx: &mut sqlx::PgConnection,
     space: u64,
-    state: &moose_core::community::Community,
+    state: &Community,
     rows: Vec<pb::PeerStatus>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM member_statuses WHERE space = $1")
@@ -647,16 +829,8 @@ mod tests {
     #[test]
     fn nobody_is_shown_while_who_appears_offline_cant_be_read() {
         let [shown, unknown] = [(); 2].map(|()| moose_core::keys::SigningKey::generate().public());
-        let kept = Kept {
-            hidden: std::sync::RwLock::new(Some(HashMap::from([(shown, false)]))),
-            turn: tokio::sync::Mutex::default(),
-            digest: std::sync::Mutex::default(),
-        };
-        let told = |member| {
-            let mut told = false;
-            kept.unless_hidden(member, false, || told = true);
-            told
-        };
+        let kept = Kept::of(HashMap::from([(shown, false)]));
+        let told = |member| kept.listed(member, false);
         assert!(told(&shown) && told(&unknown));
         kept.unread();
         for member in [&shown, &unknown] {

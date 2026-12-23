@@ -453,6 +453,41 @@ async fn whoever_is_removed_gets_no_status_and_leaves_none() {
     assert_eq!(of_alice().await, 0);
 }
 
+/// What a version that keeps no statuses leaves of someone it removed, or
+/// of a conversation it deleted, counts for nobody and goes.
+#[tokio::test]
+async fn what_is_left_of_former_members_and_conversations_goes() {
+    let (server, owner, mut at_owner) = founded().await;
+    let (alice, mut at_alice) = member(&server, &owner, &mut at_owner).await;
+    let left = Person::new();
+    let store = async |server: &TestServer, space: i64, person: &Person| {
+        sqlx::query("INSERT INTO member_statuses (space, member, hidden) VALUES ($1, $2, true)")
+            .bind(space)
+            .bind(person.id().to_vec())
+            .execute(&server.pool)
+            .await
+            .unwrap();
+    };
+    hide(&mut at_alice, true).await;
+    store(&server, 0, &left).await;
+    store(&server, 77, &alice).await;
+    let server = server.restart_with(|_| {}).await;
+    let kept = [(0, alice.id().to_vec(), true, None)];
+    assert_eq!(rows(&server).await, kept);
+
+    // Nor where they are back before that.
+    let code = b"back".to_vec();
+    let (mut at_owner, _) = Client::login(&server, &owner).await;
+    let entry = at_owner.entry(&owner.identity, invite(&code)).await;
+    at_owner.submit(entry).await.unwrap();
+    store(&server, 0, &left).await;
+    let (mut at_left, _) = Client::login(&server, &left).await;
+    let entry = at_left.entry(&left.identity, join(&left, &code)).await;
+    at_left.submit(entry).await.unwrap();
+    assert_eq!(rows(&server).await, kept);
+    assert!(online(&mut at_owner).await.contains(&left.id().to_vec()));
+}
+
 /// Two communities' operators who lay their databases side by side find
 /// nothing in these rows that is equal, but the size.
 #[tokio::test]

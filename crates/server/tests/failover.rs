@@ -289,6 +289,19 @@ async fn a_conversation_cut_off_from_its_hub_fails_over_and_the_old_hub_gives_wa
     .await
     .unwrap();
 
+    // Carol is connected at Bob's home before that learns of her kick.
+    let status = |hidden| {
+        Request::SetStatus(pb::SetStatus {
+            sealed: Some(vec![1; moose_core::status::SEALED_BYTES]),
+            hidden,
+            ..Default::default()
+        })
+    };
+    let document = carol.document_at("carol@c.example", 1);
+    let (mut watching, _) = Client::login_with(b, &carol, document).await;
+    assert!(watching.open_space(at_b).await.unwrap().member);
+    watching.request(status(Some(true))).await.unwrap();
+
     // The link is back: the old hub learns of the failover, and the
     // failover wins against its kick.
     cut.send_replace(false);
@@ -330,6 +343,26 @@ async fn a_conversation_cut_off_from_its_hub_fails_over_and_the_old_hub_gives_wa
         holds_lost_side(b, at_b).await
     })
     .await;
+    // Told of nobody's status or coming any more.
+    watching.space = 0;
+    watching.head().await;
+    watching.events.clear();
+    at_b_bob.request(status(None)).await.unwrap();
+    let document = chat.alice.document_at("alice@a.example", 1);
+    let (coming, _) = Client::login_with(b, &chat.alice, document).await;
+    let of_alice = at_b_bob.event_where(|e| match e {
+        pb::event::Event::Presence(p) => (p.identity == chat.alice.id().to_vec()).then_some(()),
+        _ => None,
+    });
+    of_alice.await;
+    drop(coming);
+    watching.head().await;
+    let told = watching.events.iter().filter_map(|e| e.event.as_ref());
+    let told = told.filter(|e| {
+        use pb::event::Event::{Presence, StatusChanged};
+        matches!(e, Presence(_) | StatusChanged(_))
+    });
+    assert_eq!(told.count(), 0);
     let (mut at_b_carol, _) =
         Client::login_with(b, &carol, carol.document_at("carol@c.example", 1)).await;
     let ready = at_b_carol.open_space(at_b).await.unwrap();
@@ -387,6 +420,14 @@ async fn a_conversation_cut_off_from_its_hub_fails_over_and_the_old_hub_gives_wa
     let state = Community::replay(&at_b_alice.entries().await.unwrap()).unwrap();
     assert!(state.members.contains_key(&chat.bob.id()));
     assert!(!state.members.contains_key(&carol.id()));
+    // Nothing is kept of Carol's status with that.
+    let kept: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT member FROM member_statuses WHERE space = $1")
+            .bind(at_b as i64)
+            .fetch_all(&b.pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, [chat.bob.id().to_vec()]);
     // Carried: nothing is offered any more.
     assert_eq!(at_b_bob.open_space(at_b).await.unwrap().lost_branch, None);
 }
