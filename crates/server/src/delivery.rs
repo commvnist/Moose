@@ -2264,6 +2264,7 @@ impl Delivery {
                     deleted_hash: r.get::<Option<Vec<u8>>, _>(11).unwrap_or_default(),
                 })
                 .collect(),
+            ..Default::default()
         })
     }
 

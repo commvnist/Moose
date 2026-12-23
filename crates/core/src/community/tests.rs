@@ -4621,6 +4621,51 @@ fn manage_channels_alone_opens_no_private_channel_though_older_logs_that_did_sti
         let signed = seen.next(&keeper.key, way);
         assert_eq!(seen.state.check_new(&signed), Ok(()));
     }
+    // An app that gets one all the same names the channel, whichever rule it
+    // breaks first.
+    let out = || edit(&|e| e.category = Some(open));
+    let by_mallory = log.next(&mallory.key, out());
+    assert_eq!(log.state.opened_against_rules(&by_mallory), [room]);
+    let none = Permissions::NONE;
+    let (speaks, moderates) = (Permissions::SEND_MESSAGES, Permissions::MANAGE_MESSAGES);
+    let above = Subject::Member(mallory.id());
+    let cases = || {
+        [
+            (
+                Subject::Role(keepers),
+                moderates,
+                none,
+                EntryError::NotPermitted,
+            ),
+            (Subject::Role(channels), none, speaks, EntryError::Hierarchy),
+            (above, none, speaks, EntryError::Hierarchy),
+        ]
+    };
+    // Also where who moves it saw it before.
+    for (keeper_saw, (subject, allow, deny, refused)) in [false, true]
+        .into_iter()
+        .flat_map(|saw| cases().map(|case| (saw, case)))
+    {
+        let mut log = log.clone();
+        for to in [Target::Category(closed), Target::Category(open)] {
+            if keeper_saw {
+                let keeper = Subject::Member(keeper.id());
+                log.by(&owner, overwrite(to, keeper, VIEW, none));
+            }
+        }
+        let change = overwrite(Target::Category(closed), subject, allow, deny);
+        log.by(&owner, change);
+        let signed = log.next(&keeper.key, out());
+        assert_eq!(log.state.check_new(&signed), Err(refused));
+        assert_eq!(log.state.opened_against_rules(&signed), [room]);
+        let mut taken = log.state.clone();
+        taken.apply(&signed).unwrap();
+        assert!(
+            taken
+                .channel_permissions(&mallory.id(), room, 0)
+                .contains(VIEW)
+        );
+    }
     // What doesn't change who sees it needs Manage Channels alone.
     let renamed = edit(&|e| e.name = Some("lounge".into()));
     let signed = log.next(&mallory.key, renamed);

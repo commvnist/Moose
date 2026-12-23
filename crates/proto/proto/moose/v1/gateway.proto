@@ -645,10 +645,22 @@ message GetHistory {
   // the channel's newest page.
   bool deletions = 61;
   uint64 after = 62;
+  // Which rows count where neither `pins`, `ids` nor `deletions` is set. A
+  // server from before 0.10 ignores this and answers with all.
+  ControlRows control = 70;
+}
+
+// Rows with StoredMessage.control carry keys and show nothing.
+enum ControlRows {
+  CONTROL_ROWS_WITH = 0;
+  CONTROL_ROWS_WITHOUT = 1;
+  CONTROL_ROWS_ONLY = 2;
 }
 
 message Messages {
   repeated StoredMessage messages = 1;
+  // The answer went by GetHistory.control.
+  bool control_apart = 70;
 }
 
 // Claims the answer to the keyring request in message `message_id`, so

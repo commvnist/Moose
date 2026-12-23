@@ -4,12 +4,13 @@
 //! doesn't can give it to every app, and a replay takes it, or members would
 //! part. So each app also judges the entries that came since it first could:
 //! where one opened a channel, what this person writes there waits until
-//! someone who saw the channel before sets who sees it, whoever came in is
-//! out again, or the person sends anyway; and those let in get no keys.
+//! someone who saw the channel before sets who sees it, nobody who didn't
+//! sees it any longer, or the person sends anyway; and those let in get no
+//! keys. Each entry is judged once: what stands is kept with the state.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use moose_core::community::{Community, Id};
+use moose_core::community::{Community, Effect, Id};
 use moose_core::keys::PublicKey;
 use moose_core::permissions::Permissions;
 use moose_proto::v1::community_entry::Change;
@@ -24,35 +25,87 @@ pub struct Opening {
     pub by: PublicKey,
     /// The entry that did.
     pub sequence: u64,
-    /// Who saw the channel before.
-    before: BTreeSet<PublicKey>,
-    /// Who it let in.
-    came: BTreeSet<PublicKey>,
+    /// Who saw the channel before, or was let in since by one who did.
+    entitled: BTreeSet<PublicKey>,
+    /// Who else sees it now.
+    outside: BTreeSet<PublicKey>,
+    /// Nobody else has seen it yet: who does may come later.
+    unused: bool,
+}
+
+impl Opening {
+    /// Whether anyone who isn't entitled to sees the channel, or may.
+    fn stands(&self) -> bool {
+        self.unused || !self.outside.is_empty()
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct Openings {
     /// The log sequence from which entries are judged; 0: none yet.
     pub(crate) judges_from: u64,
+    /// Up to where they were (exclusive).
+    judged_to: u64,
     channels: BTreeMap<Id, Opening>,
     /// For each channel, the newest entry the person sent anyway after.
     anyway: BTreeMap<Id, u64>,
 }
 
 impl Openings {
-    pub(crate) fn restored(judges_from: u64, anyway: &[pb::OpenedAnyway]) -> Self {
+    pub(crate) fn restored(state: &pb::ClientState) -> Self {
+        let keys = |keys: &[Vec<u8>]| {
+            let keys = keys.iter().map(|k| PublicKey::from_bytes(k));
+            keys.collect::<Result<BTreeSet<_>, _>>().ok()
+        };
+        let opening = |o: &pb::ChannelOpening| {
+            let opening = Opening {
+                by: PublicKey::from_bytes(&o.by).ok()?,
+                sequence: o.sequence,
+                entitled: keys(&o.entitled)?,
+                outside: keys(&o.outside)?,
+                unused: o.unused,
+            };
+            Some((o.channel, opening))
+        };
+        let channels: Option<_> = state.openings.iter().map(opening).collect();
+        let anyway = state.opened_anyway.iter();
         Self {
-            judges_from,
-            channels: BTreeMap::new(),
-            anyway: anyway.iter().map(|o| (o.channel, o.sequence)).collect(),
+            judges_from: state.judges_from,
+            // What can't be read is judged again.
+            judged_to: if channels.is_some() {
+                state.judged_to
+            } else {
+                0
+            },
+            channels: channels.unwrap_or_default(),
+            anyway: anyway.map(|o| (o.channel, o.sequence)).collect(),
         }
     }
 
-    pub(crate) fn saved(&self) -> Vec<pb::OpenedAnyway> {
+    pub(crate) fn save(&self, state: &mut pb::ClientState) {
+        let keys = |keys: &BTreeSet<PublicKey>| keys.iter().map(|k| k.to_vec()).collect();
+        state.judges_from = self.judges_from;
+        state.judged_to = self.judged_to;
+        let channels = self.channels.iter();
+        state.openings = channels
+            .map(|(&channel, o)| pb::ChannelOpening {
+                channel,
+                sequence: o.sequence,
+                by: o.by.to_vec(),
+                entitled: keys(&o.entitled),
+                outside: keys(&o.outside),
+                unused: o.unused,
+            })
+            .collect();
         let anyway = self.anyway.iter();
-        anyway
+        state.opened_anyway = anyway
             .map(|(&channel, &sequence)| pb::OpenedAnyway { channel, sequence })
-            .collect()
+            .collect();
+    }
+
+    /// Whether the entry `sequence` is still to be judged.
+    fn judges(&self, sequence: u64) -> bool {
+        self.judges_from != 0 && sequence >= self.judges_from.max(self.judged_to)
     }
 
     /// The log is known up to `head`: what comes after is judged.
@@ -66,12 +119,13 @@ impl Openings {
     pub(crate) fn of(&self, channel: Id) -> Option<&Opening> {
         let anyway = self.anyway.get(&channel).copied().unwrap_or(0);
         let opening = self.channels.get(&channel);
-        opening.filter(|o| o.sequence > anyway)
+        opening.filter(|o| o.sequence > anyway && o.stands())
     }
 
     /// Whether `member` is in `channel` only by such an opening.
     pub(crate) fn let_in(&self, channel: Id, member: &PublicKey) -> bool {
-        self.of(channel).is_some_and(|o| !o.before.contains(member))
+        self.of(channel)
+            .is_some_and(|o| !o.entitled.contains(member))
     }
 }
 
@@ -112,13 +166,10 @@ impl Engine {
         sequence: u64,
         entry: &Signed,
     ) -> Vec<(Id, BTreeSet<PublicKey>)> {
-        let from = self.openings.judges_from;
-        let Some(c) = self.community.as_ref().filter(|_| from != 0) else {
+        let judges = self.openings.judges(sequence);
+        let Some(c) = self.community.as_ref().filter(|_| judges) else {
             return Vec::new();
         };
-        if sequence < from {
-            return Vec::new();
-        }
         let opened = c.opened_against_rules(entry).into_iter();
         opened
             .map(|channel| (channel, viewers(c, channel, c.head_time)))
@@ -130,8 +181,13 @@ impl Engine {
     pub(crate) fn openings_after(
         &mut self,
         entry: &pb::CommunityEntry,
+        effect: &Effect,
         opened: Vec<(Id, BTreeSet<PublicKey>)>,
     ) -> Vec<Id> {
+        if !self.openings.judges(entry.sequence) {
+            return Vec::new();
+        }
+        self.openings.judged_to = entry.sequence + 1;
         if opened.is_empty() && self.openings.channels.is_empty() {
             return Vec::new();
         }
@@ -142,21 +198,50 @@ impl Engine {
             return Vec::new();
         };
         let now = c.head_time;
-        let mut settled = Vec::new();
-        for (&channel, opening) in &self.openings.channels {
-            let entitled = opening.before.contains(&author)
+        let moves = !matches!(
+            effect,
+            Effect::None
+                | Effect::IdentityDisputed(_)
+                | Effect::HubMoved(_)
+                | Effect::ReplicasChanged
+                | Effect::MessageDeleted { .. }
+        );
+        let (mut settled, mut resumed) = (Vec::new(), Vec::new());
+        for (&channel, opening) in &mut self.openings.channels {
+            let entitled = opening.entitled.contains(&author)
                 || c.acts_as_owner(&author)
                 || c.base_permissions(&author)
                     .contains(Permissions::ADMINISTRATOR);
-            let sees = |m: &PublicKey| {
-                let permissions = c.channel_permissions(m, channel, now);
-                permissions.contains(Permissions::VIEW_CHANNEL)
-            };
-            if !c.channels.contains_key(&channel)
-                || entitled && sets_access(c, change, channel)
-                || !opening.came.is_empty() && !opening.came.iter().any(sees)
-            {
+            if !c.channels.contains_key(&channel) || entitled && sets_access(c, change, channel) {
                 settled.push(channel);
+                continue;
+            }
+            if !moves {
+                continue;
+            }
+            if let Effect::IdentityRotated { old, new } = effect {
+                for keys in [&mut opening.entitled, &mut opening.outside] {
+                    if keys.remove(old) {
+                        keys.insert(*new);
+                    }
+                }
+            }
+            let stood = opening.stands();
+            let mut outside = viewers(c, channel, now);
+            outside.retain(|m| !opening.entitled.contains(m));
+            if entitled {
+                // Whoever comes by this entry comes by right.
+                let (known, new) = outside
+                    .into_iter()
+                    .partition(|m| opening.outside.contains(m));
+                outside = known;
+                opening.entitled.extend::<BTreeSet<_>>(new);
+            }
+            opening.unused &= outside.is_empty();
+            opening.outside = outside;
+            // It is kept: whoever was let in may come back.
+            if stood && !opening.stands() {
+                resumed.push(channel);
             }
         }
         // One this very entry opens stays.
@@ -165,28 +250,51 @@ impl Engine {
             self.openings.channels.remove(channel);
             self.openings.anyway.remove(channel);
         }
-        for (channel, mut before) in opened {
+        for (channel, mut entitled) in opened {
             // Whoever an earlier one let in hasn't seen it by right since.
             if let Some(earlier) = self.openings.of(channel) {
-                before.retain(|m| earlier.before.contains(m));
+                entitled.retain(|m| earlier.entitled.contains(m));
             }
-            let sees = viewers(c, channel, now);
+            let mut outside = viewers(c, channel, now);
+            outside.retain(|m| !entitled.contains(m));
             let opening = Opening {
                 by: author,
                 sequence: entry.sequence,
-                came: sees.difference(&before).copied().collect(),
-                before,
+                entitled,
+                unused: outside.is_empty(),
+                outside,
             };
             self.openings.channels.insert(channel, opening);
         }
+        settled.extend(resumed);
         settled
     }
 
     /// Whether `next`, queued in `channel`, waits for the person: words
-    /// they wrote. A deletion takes words away, and the rest carries none.
+    /// they wrote. A deletion takes words away, an edit of a message deleted
+    /// since says none, and the rest carries none.
     pub(crate) fn waits_for_person(&self, channel: Id, next: &Outgoing) -> bool {
-        matches!(next, Outgoing::Text(text) if text.deletes.is_empty())
-            && self.openings.of(channel).is_some()
+        self.openings.of(channel).is_some()
+            && matches!(next, Outgoing::Text(text)
+                if text.deletes.is_empty() && !self.says_nothing(channel, text))
+    }
+
+    /// Puts what doesn't wait for the person before what does in `channel`'s
+    /// queue, each in its order.
+    pub(crate) fn pass_waiting(&mut self, channel: Id) {
+        let Some(ch) = self.channels.get(&channel) else {
+            return;
+        };
+        let queued = ch.outbox.iter();
+        let waits: Vec<bool> = queued.map(|o| self.waits_for_person(channel, o)).collect();
+        if waits.is_sorted() {
+            return;
+        }
+        let ch = self.channels.get_mut(&channel).expect("as above");
+        let mut waits = waits.into_iter();
+        let (held, next): (Vec<_>, Vec<_>) =
+            (ch.outbox.drain(..)).partition(|_| waits.next().expect("one for each"));
+        ch.outbox.extend(next.into_iter().chain(held));
     }
 
     /// How `channel` was opened against the rules, where what is written
@@ -215,6 +323,7 @@ impl Engine {
 mod tests {
     use moose_core::community::EVERYONE;
     use moose_core::keys::SigningKey;
+    use moose_proto::Message as _;
     use moose_proto::v1::set_overwrite::Subject;
 
     use super::*;
@@ -301,6 +410,46 @@ mod tests {
     }
 
     #[test]
+    fn a_channel_opened_twice_asks_again_and_lets_neither_in() {
+        let (mut r, by, mallory) = private();
+        let (channel, nina) = (r.channel, SigningKey::generate());
+        r.admit(&nina);
+        let roles = r.log().members[&mallory.public()].roles.iter();
+        let given = Change::SetMemberRoles(pb::SetMemberRoles {
+            member: nina.public().to_vec(),
+            roles: roles.copied().collect(),
+        });
+        r.write(&by, given, None);
+        r.write(&mallory, sight(channel, member(&mallory), true), None);
+        let (first, now) = (r.e.opening(channel).unwrap().sequence, r.e.now_ms);
+        r.write(&nina, sight(channel, member(&nina), true), None);
+        let second = r.e.opening(channel).unwrap();
+        assert_eq!(second.by, nina.public());
+        assert!(second.sequence > first);
+        // Whom the first let in saw it when the second came, but not by right.
+        assert!(r.e.openings.let_in(channel, &mallory.public()));
+        assert!(r.e.openings.let_in(channel, &nina.public()));
+        assert!(!r.e.openings.let_in(channel, &by.public()));
+
+        // Sent anyway after one, the person is asked again after the next.
+        let (mut r, by, mallory) = private();
+        let channel = r.channel;
+        r.admit(&nina);
+        let roles = r.log().members[&mallory.public()].roles.iter();
+        let given = Change::SetMemberRoles(pb::SetMemberRoles {
+            member: nina.public().to_vec(),
+            roles: roles.copied().collect(),
+        });
+        r.write(&by, given, None);
+        r.write(&mallory, sight(channel, member(&mallory), true), None);
+        let first = r.e.opening(channel).unwrap().sequence;
+        r.e.send_anyway(channel, first, now);
+        assert_eq!(r.e.opening(channel), None);
+        r.write(&nina, sight(channel, member(&nina), true), None);
+        assert_eq!(r.e.opening(channel).unwrap().by, nina.public());
+    }
+
+    #[test]
     fn who_saw_a_channel_before_settles_who_sees_it() {
         let (mut r, by, mallory) = private();
         let (channel, bob) = (r.channel, SigningKey::generate());
@@ -309,7 +458,7 @@ mod tests {
         let everyone = Subject::Role(EVERYONE);
         r.write(&mallory, sight(channel, everyone.clone(), true), None);
         let opened = r.e.opening(channel).unwrap();
-        assert!(opened.came.contains(&bob.public()));
+        assert!(opened.outside.contains(&bob.public()));
         assert!(r.e.openings.let_in(channel, &bob.public()));
         assert!(!r.e.openings.let_in(channel, &by.public()));
         says(&mut r, "secret");
@@ -332,6 +481,121 @@ mod tests {
         };
         r.write(&by, Change::Kick(kick), None);
         assert_eq!(r.e.opening(channel), None);
+    }
+
+    #[test]
+    fn a_channel_waits_while_anyone_let_in_sees_it_and_again_once_one_is_back() {
+        let (mut r, by, mallory) = private();
+        let (channel, eve) = (r.channel, SigningKey::generate());
+        r.admit(&eve);
+        r.write(&mallory, sight(channel, member(&mallory), true), None);
+        says(&mut r, "secret");
+        // By the rules, as Mallory sees it now.
+        r.write(&mallory, sight(channel, member(&eve), true), None);
+        r.write(&mallory, Change::Leave(pb::Leave {}), None);
+        assert!(r.e.opening(channel).is_some());
+        assert!(r.e.openings.let_in(channel, &eve.public()));
+        assert!(r.send_queued(99).is_none());
+        let entry = r.signed(&eve, Change::Leave(pb::Leave {}), None);
+        assert!(r.e.take_entry(&entry).contains(&channel));
+        assert_eq!(r.e.opening(channel), None);
+        r.join(&eve);
+        assert!(r.e.opening(channel).is_some());
+
+        // Whoever comes by someone entitled is, and settles it as well.
+        let (nina, view) = (SigningKey::generate(), Subject::Role(EVERYONE));
+        r.admit(&nina);
+        let role = Change::CreateRole(pb::CreateRole {
+            name: "Lead".into(),
+            permissions: Permissions::ADMINISTRATOR.0,
+            ..Default::default()
+        });
+        r.write(&by, role, None);
+        let given = Change::SetMemberRoles(pb::SetMemberRoles {
+            member: nina.public().to_vec(),
+            roles: vec![r.log().head_sequence],
+        });
+        r.write(&by, given, None);
+        assert!(!r.e.openings.let_in(channel, &nina.public()));
+        assert!(r.e.opening(channel).is_some());
+        r.write(&nina, sight(channel, view, false), None);
+        assert_eq!(r.e.opening(channel), None);
+    }
+
+    #[test]
+    fn a_channel_is_as_before_once_whoever_opened_it_closes_it() {
+        let (mut r, _, mallory) = private();
+        let channel = r.channel;
+        r.write(&mallory, sight(channel, member(&mallory), true), None);
+        assert!(r.e.opening(channel).is_some());
+        let entry = r.signed(&mallory, sight(channel, member(&mallory), false), None);
+        assert!(r.e.take_entry(&entry).contains(&channel));
+        assert_eq!(r.e.opening(channel), None);
+    }
+
+    /// The rest of the queue goes on past what waits.
+    #[test]
+    fn a_deletion_and_a_key_pass_what_waits_and_the_words_keep_their_order() {
+        let (mut r, _, mallory) = private();
+        let (channel, now) = (r.channel, r.e.now_ms);
+        says(&mut r, "before");
+        r.send_queued(9).unwrap();
+        r.accept(7, now / 1_000);
+        r.write(&mallory, sight(channel, member(&mallory), true), None);
+        says(&mut r, "one");
+        says(&mut r, "two");
+        let head = r.log().head_sequence;
+        assert!(r.send_queued(head).is_none());
+        let named = [(7, [1; 16])];
+        r.e.delete_message(channel, &named, None, crate::Signing::IfNeeded, now);
+        let queued = &mut r.e.channels.get_mut(&channel).unwrap().outbox;
+        if let Some(Outgoing::Text(deletion)) = queued.back_mut() {
+            deletion.signed = true;
+        }
+        queued.push_back(Outgoing::Control(pb::Content::default()));
+        r.e.pass_waiting(channel);
+        let bodies = |r: &Read| -> Vec<String> {
+            let queued = r.e.channels[&channel].outbox.iter();
+            queued
+                .map(|o| match o {
+                    Outgoing::Text(t) if t.deletes.is_empty() => t.body().to_owned(),
+                    Outgoing::Text(_) => "deletion".into(),
+                    _ => "key".into(),
+                })
+                .collect()
+        };
+        assert_eq!(bodies(&r), ["deletion", "key", "one", "two"]);
+        r.e.pass_waiting(channel);
+        assert_eq!(bodies(&r), ["deletion", "key", "one", "two"]);
+        let (sent, _) = r.send_queued(head).unwrap();
+        assert_eq!(sent.deletes.len(), 1);
+    }
+
+    #[test]
+    fn a_restart_judges_only_what_came_since() {
+        let (mut r, by, mallory) = private();
+        let channel = r.channel;
+        r.write(&mallory, sight(channel, member(&mallory), true), None);
+        let first = r.e.opening(channel).unwrap().clone();
+        let head = r.log().head_sequence;
+        let mut state = pb::ClientState::decode(r.e.snapshot().as_slice()).unwrap();
+        assert_eq!(state.judged_to, head + 1);
+        // What is kept counts, not the log again.
+        state.openings[0].sequence = 1;
+        let restored = |state: &pb::ClientState| {
+            Engine::restore(&state.encode_to_vec(), "chat.example").unwrap()
+        };
+        assert_eq!(restored(&state).opening(channel).unwrap().sequence, 1);
+        state.openings[0].sequence = first.sequence;
+        assert_eq!(restored(&state).opening(channel), Some(&first));
+        // A log further on than the state is judged from there.
+        let entry = r.signed(&by, sight(channel, member(&mallory), true), None);
+        state.log.push(entry);
+        assert_eq!(restored(&state).opening(channel), None);
+        // What can't be read is judged again.
+        state.log.pop();
+        state.openings[0].by = vec![1];
+        assert_eq!(restored(&state).opening(channel), Some(&first));
     }
 
     #[test]

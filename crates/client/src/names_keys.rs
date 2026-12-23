@@ -109,8 +109,13 @@ impl Read {
             ..Default::default()
         };
         self.write(&by, Change::CreateInvite(invite), None);
+        self.join(who);
+    }
+
+    /// `who` comes in by the invite [`Read::admit`] made for them.
+    pub(crate) fn join(&mut self, who: &SigningKey) {
         let join = pb::Join {
-            invite_code: code,
+            invite_code: who.public().to_vec(),
             identity_document: Some(document_for(&self.e, who)),
             ..Default::default()
         };
@@ -271,6 +276,250 @@ fn a_message_of_a_group_someone_gone_is_still_in_carries_no_newer_names_key() {
     assert_eq!(r.sent_at(with_bob), (Some(r.first), None));
     r.e.channels.get_mut(&r.channel).unwrap().outbox.pop_front();
     assert_eq!(r.sent_at(without_bob), (Some(r.first), Some(key)));
+}
+
+/// Whoever joins by an older link has the rest from the first message, also
+/// where the newest was told to nobody.
+#[test]
+fn a_message_carries_the_newest_names_key_its_sender_holds() {
+    let mut r = Read::owned();
+    let bob = SigningKey::generate();
+    r.admit(&bob);
+    let key = r.step("plans");
+    let held = NamesKeys::of(r.log(), [r.first]);
+    let (theirs, step) = names::next_step(&bob, r.log(), &held);
+    let mut nickname = Change::SetNickname(pb::SetNickname {
+        member: bob.public().to_vec(),
+        nickname: "Bobby".into(),
+        ..Default::default()
+    });
+    names::seal_change(&mut nickname, &theirs, true);
+    r.write(&bob, nickname, Some(step));
+    assert_eq!(r.e.names_key(), None);
+    let ch = r.e.channels.entry(r.channel).or_default();
+    ch.outbox
+        .push_back(Outgoing::Control(pb::Content::default()));
+    let head = r.log().head_sequence;
+    assert_eq!(r.sent_at(head), (Some(r.first), Some(key)));
+}
+
+/// What the server is asked for of `r`'s channel until nothing more is, of
+/// `rows`: the id of each, and whether it carries keys only. Answers how
+/// many times it was.
+fn history(r: &mut Read, rows: &[(u64, bool)], filters: bool) -> usize {
+    let mut asked = 0;
+    r.e.ask_newest(r.channel);
+    r.e.pump();
+    loop {
+        // More than the server allows at once waits its turn.
+        let now = r.e.now_ms + 1_000;
+        r.e.tick(now);
+        let requests = r.requests().into_iter();
+        let pages: Vec<_> = requests
+            .filter_map(|(id, request)| match request {
+                Request::GetHistory(g) if !g.pins && !g.deletions => Some((id, g)),
+                _ => None,
+            })
+            .collect();
+        if pages.is_empty() {
+            return asked;
+        }
+        for (request_id, g) in pages {
+            asked += 1;
+            let left_out = |control: bool| match pb::ControlRows::try_from(g.control) {
+                Ok(pb::ControlRows::Without) => control,
+                Ok(pb::ControlRows::Only) => !control,
+                _ => false,
+            };
+            let before = if g.before == 0 { u64::MAX } else { g.before };
+            let page = rows.iter().rev().filter(|(id, _)| *id < before);
+            let page = page.filter(|(_, control)| !filters || !left_out(*control));
+            let messages = page
+                .take(g.limit as usize)
+                .map(|&(id, control)| pb::StoredMessage {
+                    id,
+                    channel: g.channel,
+                    control,
+                    ..Default::default()
+                });
+            let answer = pb::Messages {
+                messages: messages.collect(),
+                control_apart: filters && g.control != 0,
+            };
+            let frame = pb::ServerFrame {
+                frame: Some(Frame::Response(pb::Response {
+                    request_id,
+                    result: Some(Reply::Messages(answer)),
+                })),
+                ..Default::default()
+            };
+            r.e.receive(&frame.encode_to_vec(), now).unwrap();
+        }
+    }
+}
+
+#[test]
+fn rows_that_show_nothing_cost_no_pages_or_only_once() {
+    let mut r = Read::owned();
+    let slot = r.e.slots.entry(r.channel).or_default();
+    let head = Head {
+        sequence: 0,
+        hash: [0; 32],
+    };
+    let group = r.e.device.create_group(r.channel, 0, head).unwrap();
+    slot.group = Some(group);
+    let mut rows: Vec<(u64, bool)> = (1..=60).map(|id| (id, false)).collect();
+    rows.extend((61..=4_860).map(|id| (id, true)));
+    // One that leaves them out: the page, and the newest of them apart.
+    assert_eq!(history(&mut r, &rows, true), 2);
+    assert_eq!(r.e.channels[&r.channel].empty, None);
+
+    // One from before.
+    assert_eq!(history(&mut r, &rows, false), BACK_PAGES as usize);
+    let restart = |r: &mut Read| {
+        let state = r.e.snapshot();
+        r.e = Engine::restore(&state, "chat.example").unwrap();
+        (r.e.signed_in, r.e.member) = (true, true);
+        r.e.set_time(T0 * 1_000);
+    };
+    let down_to = 4_860 - 50 - 39 * 100 + 1;
+    assert_eq!(r.e.channels[&r.channel].empty, Some((4_861, down_to)));
+    restart(&mut r);
+    // It goes on from there, to what there is to show.
+    rows.push((4_861, false));
+    rows.extend((4_862..4_900).map(|id| (id, true)));
+    let asked = history(&mut r, &rows, false);
+    assert!((2..=12).contains(&asked), "{asked}");
+    restart(&mut r);
+    assert!(history(&mut r, &rows, false) <= 3);
+}
+
+/// Who may tell a key, and where, of three channels Carol reads. In the
+/// first only the owner may send.
+fn read_only() -> (Read, Id, Id) {
+    let mut r = Read::joined();
+    let by = r.owner_key();
+    let rules = r.channel;
+    r.write(&by, channel("chat"), None);
+    let chat = r.log().head_sequence;
+    let quiet = Change::SetOverwrite(pb::SetOverwrite {
+        target: Some(pb::set_overwrite::Target::Channel(rules)),
+        subject: Some(pb::set_overwrite::Subject::Role(0)),
+        allow: 0,
+        deny: Permissions::SEND_MESSAGES.0,
+    });
+    r.write(&by, quiet, None);
+    r.admit(&SigningKey::generate());
+    r.e.tick(T0 * 1_000);
+    (r, rules, chat)
+}
+
+#[test]
+fn a_key_is_told_where_this_device_can_move_the_group() {
+    let (mut r, rules, chat) = read_only();
+    let me = r.e.identity();
+    let nickname = Change::SetNickname(pb::SetNickname {
+        member: me.to_vec(),
+        nickname: "Al".into(),
+        ..Default::default()
+    });
+    let gone = SigningKey::generate();
+    r.admit(&gone);
+    r.write(&gone, Change::Leave(pb::Leave {}), None);
+    assert!(r.e.change(nickname, T0 * 1_000));
+    r.submitted();
+    r.answer(
+        |p| matches!(p, Pending::Submit(_)),
+        Reply::EntryAccepted(pb::EntryAccepted::default()),
+    );
+    let waits = |r: &Read| r.e.names_key_telling.as_ref().map(|t| t.waits.clone());
+    assert_eq!(waits(&r), Some([chat].into()));
+    // Where it can't send there any more either, both stay chosen, and one
+    // that reaches the rest is looked for with the entry that said so.
+    let by = r.owner_key();
+    let quiet = Change::SetOverwrite(pb::SetOverwrite {
+        target: Some(pb::set_overwrite::Target::Channel(chat)),
+        subject: Some(pb::set_overwrite::Subject::Role(0)),
+        allow: 0,
+        deny: Permissions::SEND_MESSAGES.0,
+    });
+    r.write(&by, quiet, None);
+    r.e.telling_tick();
+    assert_eq!(waits(&r), Some([rules, chat].into()));
+}
+
+#[test]
+fn those_who_heard_a_key_wait_a_turn_more_once_a_group_can_take_it() {
+    let (mut r, _, chat) = read_only();
+    let dave = SigningKey::generate();
+    r.admit(&dave);
+    let key = r.step("plans");
+    r.e.offer_names_key(key);
+    let id = r.log().names_key_newest.unwrap();
+    let mut telling = telling::Telling::of(&pb::NamesKeyTelling {
+        key_id: id.to_vec(),
+        newcomers: true,
+        ..Default::default()
+    })
+    .unwrap();
+    telling.at = Some(0);
+    r.e.names_key_telling = Some(telling);
+    r.channel = chat;
+    r.e.telling_tick();
+    let telling = |r: &Read| {
+        let outbox = &r.e.channels.get(&chat);
+        outbox.is_some_and(|ch| ch.outbox.iter().any(|o| matches!(o, Outgoing::NamesKey)))
+    };
+    assert_eq!(r.e.names_key_telling.as_ref().unwrap().waits, [chat].into());
+    let head = r.log().head_sequence;
+    assert!(r.send_queued(head).is_none());
+    assert!(!telling(&r));
+    let at = r.e.telling_wakeup().unwrap();
+    assert!((1..=10_000).contains(&(at - r.e.now_ms)));
+    // It goes once it is this device's turn, if nobody else was first.
+    r.e.tick(at);
+    assert!(telling(&r));
+    r.e.told_names_key(chat, id);
+    assert_eq!(r.e.names_keys_told, [id].into());
+}
+
+#[test]
+fn members_who_see_their_first_channel_later_are_told_the_newest_key_there() {
+    let mut r = Read::owned();
+    let (bob, by) = (SigningKey::generate(), r.owner_key());
+    r.admit(&bob);
+    let sees = |channel: Id, allow: bool| {
+        let view = Permissions::VIEW_CHANNEL.0;
+        Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Channel(channel)),
+            subject: Some(pb::set_overwrite::Subject::Member(bob.public().to_vec())),
+            allow: if allow { view } else { 0 },
+            deny: if allow { 0 } else { view },
+        })
+    };
+    r.write(&by, sees(r.channel, false), None);
+    r.write(&by, channel("side"), None);
+    let side = r.log().head_sequence;
+    r.write(&by, sees(side, false), None);
+    r.step("plans");
+    let id = r.log().names_key_newest.unwrap();
+    r.e.names_keys_told.insert(id);
+    r.e.names_key_telling = None;
+    let made = r.log().head_sequence;
+    r.write(&by, sees(made, false), None);
+    assert!(r.e.names_key_telling.is_none());
+    r.write(&by, sees(side, true), None);
+    let telling = r.e.names_key_telling.as_ref().unwrap();
+    assert!(!telling.told.contains(&side) && telling.told.contains(&r.channel));
+    let at = r.e.telling_wakeup().unwrap();
+    assert!((10_000..=60_000).contains(&(at - r.e.now_ms)));
+    r.e.tick(at);
+    let waits = |r: &Read| r.e.names_key_telling.as_ref().unwrap().waits.clone();
+    assert_eq!(waits(&r), [side].into());
+    r.e.told_names_key(side, id);
+    // Another channel is nothing new to them.
+    r.write(&by, sees(made, true), None);
+    assert!(r.e.names_key_telling.is_none());
 }
 
 /// Someone who names key after key, telling nobody, keeps no one waiting.

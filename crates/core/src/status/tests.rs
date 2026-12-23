@@ -194,6 +194,20 @@ fn a_status_counts_only_where_and_for_whom_it_was_set() {
     assert_eq!(open(&place.log, &place.keys(), &other, &sealed), None);
     assert_eq!(place.open(&sealed[..SEALED_BYTES - 1]), None);
     assert_eq!(place.open(&[]), None);
+    // More than a status takes, whatever fills it.
+    let mut body = pb::MemberStatus {
+        place: place.log.root_hash[..16].to_vec(),
+        device: place.device.public().to_vec(),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    // A field no app knows, of 600 bytes.
+    body.extend([0xfa, 0x7f, 0xd8, 0x04]);
+    body.extend([0; 600]);
+    let signed = place.device.sign(Purpose::MemberStatus, body);
+    let large = names::seal(&place.key, Field::Status, &signed.encode_to_vec());
+    assert!(place.keys().open(Field::Status, &large).is_some());
+    assert_eq!(place.open(&large), None);
 }
 
 #[test]
@@ -236,4 +250,29 @@ fn a_status_ends_at_its_times_by_each_of_its_parts() {
         ..holiday()
     };
     assert!(later.says(&holiday()) && !later.says(&status));
+}
+
+#[test]
+#[ignore = "a measurement: run it with --release --nocapture"]
+fn measure_opening_10_000() {
+    let place = Place::new();
+    let (keys, me) = (place.keys(), place.identity.public());
+    let sealed: Vec<Vec<u8>> = (0..10_000)
+        .map(|n| {
+            let status = Status {
+                changed_at: n,
+                text: format!("in meeting {n}"),
+                own_text: true,
+                ..Status::default()
+            };
+            seal(&place.log, &place.key, &place.device, &status).unwrap()
+        })
+        .collect();
+    let start = std::time::Instant::now();
+    let opened = sealed
+        .iter()
+        .filter(|sealed| open(&place.log, &keys, &me, sealed).is_some())
+        .count();
+    println!("{opened} opened in {:?}", start.elapsed());
+    assert_eq!(opened, sealed.len());
 }

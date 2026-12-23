@@ -1,6 +1,6 @@
 //! Statuses as the web app gives and reads them.
 
-use moose_client::{Status, Wish};
+use moose_client::{Source, Status, Wish};
 use moose_proto::v1::member_status::State;
 use serde_json::{Value, json};
 
@@ -22,6 +22,16 @@ pub(crate) fn shown(status: &Status) -> Value {
         "textUntil": status.text_until,
         "ownText": status.own_text,
     })
+}
+
+/// Where the app says a wish comes from.
+pub(crate) fn source(text: &str) -> Option<Source> {
+    match text {
+        "chosen" => Some(Source::Chosen),
+        "read" => Some(Source::Read),
+        "kept" => Some(Source::Kept),
+        _ => None,
+    }
 }
 
 /// The wish `text` holds; `None` where it isn't one, or holds more than a
