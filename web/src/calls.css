@@ -193,9 +193,6 @@
 .popover.call-devices {
   width: min(18rem, calc(100vw - var(--space-32)));
   padding: var(--space-16);
-}
-
-.call-devices:popover-open {
   display: flex;
   flex-direction: column;
   gap: var(--space-12);
@@ -353,9 +350,6 @@
 .popover.person-panel {
   width: 16rem;
   padding: var(--space-12);
-}
-
-.person-panel:popover-open {
   display: flex;
   flex-direction: column;
   gap: var(--space-8);

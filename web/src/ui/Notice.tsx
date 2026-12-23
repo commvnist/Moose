@@ -4,6 +4,7 @@
 import { useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { REPORTED } from "../protocol";
 import { useClear } from "./clear";
+import { isPoppedUp } from "./Popover";
 
 type Kind =
   /// Something didn't work. Say what, and what to do about it.
@@ -83,7 +84,7 @@ export function Sayings() {
   // Above whatever opened since the last time.
   useLayoutEffect(() => {
     const region = ref.current!;
-    if (region.matches(":popover-open")) region.hidePopover?.();
+    if (isPoppedUp(region)) region.hidePopover?.();
     region.showPopover?.();
   }, [now]);
   useClear(ref);

@@ -27,6 +27,10 @@ export function place(anchor: DOMRect, panel: HTMLElement, side: "above" | "belo
   panel.style.top = `${up ? anchor.top - GAP - tall : anchor.bottom + GAP}px`;
 }
 
+/// Whether `at` is in the browser's top layer. One from before popovers has
+/// none, and throws at the selector: there it stands where its CSS puts it.
+export const isPoppedUp = (at: HTMLElement) => "showPopover" in at && at.matches(":popover-open");
+
 /// A panel beside `anchor`, over everything. It takes focus, and gives it
 /// back to the anchor; Escape, a press elsewhere and the system's back
 /// close it.
@@ -56,7 +60,7 @@ export function Popover({
   useLayoutEffect(() => {
     const panel = ref.current!;
     const from = anchor.current;
-    if (!panel.matches(":popover-open")) panel.showPopover?.();
+    if (!isPoppedUp(panel)) panel.showPopover?.();
     const put = () => {
       if (!from) return;
       const at = from.getBoundingClientRect();
