@@ -209,6 +209,25 @@ version_of() { # version_of <image>: 0.8.0, say
 # A setting's value in .env, or in the file named (-: what comes in).
 setting() { sed -n "s/^$1=//p" "${2:-$DIR/.env}" 2>/dev/null | tail -n 1 | sed "s/^\(['\"]\)\(.*\)\1\$/\2/"; }
 
+# Files that nothing works without are written whole, beside what is there, and
+# only then put in its place: on a full disk that stays. Both return 1 then, as
+# `set -e` counts for nothing in what an `if`, `!` or `||` calls.
+put_text() { # put_text <file> <text>
+    if (umask 077; printf '%s\n' "$2" > "$1.new") 2>> "$LOG" && printf '%s\n' "$2" | cmp -s - "$1.new" && mv -f "$1.new" "$1"; then return 0; fi
+    rm -f "$1.new"
+    return 1
+}
+copy_whole() { # copy_whole <file> <what to call the copy>
+    if cp -p "$1" "$2" 2>> "$LOG" && cmp -s "$1" "$2"; then return 0; fi
+    rm -f "$2"
+    return 1
+}
+no_room() {
+    local free
+    free="$(free_kb "$DIR")"
+    printf "Couldn't write in %s, whose disk has %s MB free." "$DIR" "$((${free:-0} / 1024))"
+}
+
 # ---- Starting and stopping this script ----
 
 need_tools() {
@@ -253,6 +272,8 @@ begin() { # begin [<seconds to wait for another run>]
     trap tidy_up EXIT
     let_interrupt
     recover
+    # What a full disk kept from it, once there is room.
+    [ ! -f "$GOOD/late" ] || save_good || :
     forget_loaded
 }
 
@@ -317,40 +338,38 @@ EOF
 # Adds what .env lacks (a first install, or a setting a newer version
 # needs) and keeps the rest. Only root can read the file.
 ensure_env() { # ensure_env <domain> <file> [<server image, if it's to be another>]
-    local env ip name value what image
+    local env ip name value what image text
     env="$2" image="${3:-}"
     # Kept once found, unless given again.
     ip=""
     if [ -n "${MOOSE_PUBLIC_IP:-}" ] || [ -z "$(setting MOOSE_PUBLIC_IP "$env")" ]; then
         ip="$(public_ip "$1")" || exit 1
     fi
-    has() { grep -q "^$1=" "$env"; }
-    (
-        umask 077
-        touch "$env"
-        {
-            # A value given again replaces the one kept.
-            sed -e '/^MOOSE_DOOR=$/d' ${ip:+-e '/^MOOSE_PUBLIC_IP=/d'} ${image:+-e '/^MOOSE_IMAGE=/d'} "$env"
-            # A file edited without a final newline would join the next line.
-            [ -z "$(tail -c1 "$env")" ] || echo
-            has MOOSE_DOMAIN || printf 'MOOSE_DOMAIN=%s\n' "$1"
-            has POSTGRES_PASSWORD || printf 'POSTGRES_PASSWORD=%s\n' "$(random_hex)"
-            has MOOSE_TLS || printf 'MOOSE_TLS=%s\n' "$TLS"
-            has LIVEKIT_API_SECRET || printf 'LIVEKIT_API_SECRET=%s\n' "$(random_hex)"
-            has MOOSE_MEDIA_MAX_GB || printf 'MOOSE_MEDIA_MAX_GB=%s\n' "$(media_cap)"
-            has MOOSE_MEMORY_MB || printf 'MOOSE_MEMORY_MB=%s\n' "$(memory_share)"
-            [ -n "$(setting MOOSE_DOOR "$env")" ] || printf 'MOOSE_DOOR=%s\n' "$(first_door)"
-            [ -z "$image" ] || printf 'MOOSE_IMAGE=%s\n' "$image"
-            [ -z "$ip" ] || printf 'MOOSE_PUBLIC_IP=%s\n' "$ip"
-        } > "$env.new"
-        grep -q '^# Settings' "$env.new" || {
-            printf '\n# Settings. Change one with: sudo %s set NAME=value\n' "$MOOSE"
-            settings_list | while IFS='|' read -r name value what; do
-                ! grep -q "^$name=" "$env.new" || continue
-                printf '# %s\n#%s=%s\n' "$what" "$name" "$value"
-            done
-        } >> "$env.new"
-    ) && mv "$env.new" "$env" || fail "Couldn't write $env. $SAFE"
+    has() { grep -qs "^$1=" "$env"; }
+    text="$(
+        # A value given again replaces the one kept.
+        [ ! -f "$env" ] || sed -e '/^MOOSE_DOOR=$/d' ${ip:+-e '/^MOOSE_PUBLIC_IP=/d'} ${image:+-e '/^MOOSE_IMAGE=/d'} "$env"
+        # A file edited without a final newline would join the next line.
+        [ -z "$(tail -c1 "$env" 2>/dev/null)" ] || echo
+        has MOOSE_DOMAIN || printf 'MOOSE_DOMAIN=%s\n' "$1"
+        has POSTGRES_PASSWORD || printf 'POSTGRES_PASSWORD=%s\n' "$(random_hex)"
+        has MOOSE_TLS || printf 'MOOSE_TLS=%s\n' "$TLS"
+        has LIVEKIT_API_SECRET || printf 'LIVEKIT_API_SECRET=%s\n' "$(random_hex)"
+        has MOOSE_MEDIA_MAX_GB || printf 'MOOSE_MEDIA_MAX_GB=%s\n' "$(media_cap)"
+        has MOOSE_MEMORY_MB || printf 'MOOSE_MEMORY_MB=%s\n' "$(memory_share)"
+        [ -n "$(setting MOOSE_DOOR "$env")" ] || printf 'MOOSE_DOOR=%s\n' "$(first_door)"
+        [ -z "$image" ] || printf 'MOOSE_IMAGE=%s\n' "$image"
+        [ -z "$ip" ] || printf 'MOOSE_PUBLIC_IP=%s\n' "$ip"
+    )"
+    printf '%s\n' "$text" | grep -q '^# Settings' || text="$text
+$(
+        printf '\n# Settings. Change one with: sudo %s set NAME=value\n' "$MOOSE"
+        settings_list | while IFS='|' read -r name value what; do
+            ! printf '%s\n' "$text" | grep -q "^$name=" || continue
+            printf '# %s\n#%s=%s\n' "$what" "$name" "$value"
+        done
+    )"
+    put_text "$env" "$text" || fail "$(no_room) $SAFE"
 }
 
 # The secret in this server's links (private mode): the one it last ran with,
@@ -362,16 +381,18 @@ first_door() {
     printf '%s' "$door"
 }
 
-# Sets a value in next/, or in the file named, in place of the line that has it, so the file keeps
-# its order.
+# Sets a value in next/, or in the file named, in place of the line that has it,
+# so the file keeps its order. Returns 1, with the file as it was, if it can't.
 put_setting() { # put_setting <name> <value> [<file>]
-    (umask 077; name="$1" line="$1=$2" awk '
+    if (umask 077; name="$1" line="$1=$2" awk '
         # Not as arguments, which everyone on the machine can read.
         BEGIN { name = ENVIRON["name"]; line = ENVIRON["line"] }
         index($0, name "=") == 1 { if (!set) print line; set = 1; next }
         index($0, "#" name "=") == 1 && !set { print line; set = 1; next }
-        { print } END { if (!set) print line }' "${3:-$NEXT/.env}" > "${3:-$NEXT/.env}.new")
-    mv "${3:-$NEXT/.env}.new" "${3:-$NEXT/.env}"
+        { print } END { if (!set) print line }' "${3:-$NEXT/.env}" > "${3:-$NEXT/.env}.new") 2>> "$LOG" \
+        && mv -f "${3:-$NEXT/.env}.new" "${3:-$NEXT/.env}"; then return 0; fi
+    rm -f "${3:-$NEXT/.env}.new"
+    return 1
 }
 
 # How many gigabytes of files members may store: half the space free now
@@ -992,28 +1013,42 @@ why_not() {
 # ---- What ran well last (good/) ----
 
 # Keeps what runs now as what to go back to. `ran` is there once it was
-# seen running well.
+# seen running well. Returns 1, with good/ as it was, if it can't.
 save_good() {
     local c id f version
     c="$(container moosed)"
     [ -n "$c" ] || return 0
     id="$(image_of moosed)" version="$(version_of "$(image_of moosed)")"
     if is_healthy "$c"; then
-        { versions_in "$DIR/.newest-ran"; echo "$version"; } | newest_of > "$DIR/.newest-ran.new"
-        mv "$DIR/.newest-ran.new" "$DIR/.newest-ran"
+        put_text "$DIR/.newest-ran" "$({ versions_in "$DIR/.newest-ran"; echo "$version"; } | newest_of)" || return 1
     fi
     rm -rf "${GOOD:?}.part"
-    mkdir -m 700 "$GOOD.part"
-    for f in $STATE; do [ ! -f "$DIR/$f" ] || cp -p "$DIR/$f" "$GOOD.part/$f"; done
-    printf '%s\n' "$id" > "$GOOD.part/image"
-    printf '%s\n' "$version" > "$GOOD.part/version"
-    ! is_healthy "$c" || date -u +%FT%TZ > "$GOOD.part/ran"
+    mkdir -m 700 "$GOOD.part" 2>> "$LOG" || return 1
+    for f in $STATE; do
+        [ ! -f "$DIR/$f" ] || copy_whole "$DIR/$f" "$GOOD.part/$f" || { rm -rf "${GOOD:?}.part"; return 1; }
+    done
+    { put_text "$GOOD.part/image" "$id" && put_text "$GOOD.part/version" "$version" \
+        && { ! is_healthy "$c" || put_text "$GOOD.part/ran" "$(date -u +%FT%TZ)"; }; } || { rm -rf "${GOOD:?}.part"; return 1; }
     # A name of its own, so cleaning up old images doesn't take it.
     docker tag "$id" moose-good:latest 2>> "$LOG" || :
     rm -rf "${GOOD:?}.old"
-    [ ! -d "$GOOD" ] || mv "$GOOD" "$GOOD.old"
-    mv "$GOOD.part" "$GOOD"
+    [ ! -d "$GOOD" ] || mv "$GOOD" "$GOOD.old" || return 1
+    mv "$GOOD.part" "$GOOD" || return 1
     rm -rf "${GOOD:?}.old"
+}
+
+# After a change that is in place. Where good/ can't be made anew, `late` says
+# in the one there that it holds what ran before. Renaming takes no room.
+keep_good() {
+    ! save_good || return 0
+    [ ! -d "$GOOD" ] || mv "$GOOD/ran" "$GOOD/late" 2>/dev/null || (: > "$GOOD/late") 2>/dev/null || :
+    warn "What runs now couldn't be kept as what to go back to. $(no_room) Make room: until then no other change is made"
+}
+
+# Before a change: what runs now is there to go back to.
+need_good() {
+    if [ -d "$GOOD" ] && [ ! -f "$GOOD/late" ]; then return 0; fi
+    save_good || fail "What runs now has to be kept first, to go back to. $(no_room) $SAFE"
 }
 
 # Puts next/ to work. Returns 1, with WHY set, when it didn't run and what
@@ -1021,20 +1056,29 @@ save_good() {
 switch() { # switch <domain> <whether HTTPS worked before: yes, here or no>
     local f
     no_interrupt
-    OWN_EDITS=""
-    if ! cmp -s "$DIR/.env" "$GOOD/.env"; then OWN_EDITS=1; cp -p "$DIR/.env" "$DIR/.env.failed"; fi
-    date -u +%FT%TZ > "$DIR/.changing"
-    for f in $STATE; do [ ! -f "$NEXT/$f" ] || mv -f "$NEXT/$f" "$DIR/$f"; done
+    OWN_EDITS="" WHY=""
+    if ! cmp -s "$DIR/.env" "$GOOD/.env"; then
+        OWN_EDITS=1
+        copy_whole "$DIR/.env" "$DIR/.env.failed" || WHY="$(no_room)"
+    fi
+    [ -n "$WHY" ] || put_text "$DIR/.changing" "$(date -u +%FT%TZ)" || WHY="$(no_room)"
+    if [ -n "$WHY" ]; then
+        # A restore has swapped the databases by now.
+        [ -f "$DIR/.restoring" ] || fail "$WHY $SAFE"
+        go_back "$1"
+        return 1
+    fi
+    for f in $STATE; do [ ! -f "$NEXT/$f" ] || mv -f "$NEXT/$f" "$DIR/$f" || WHY="$(no_room)"; done
     [ ! -f "$NEXT/.newest" ] || rm -f "${DIR:?}/.held"
-    WHY=""
-    if start_stack; then
+    if [ -n "$WHY" ]; then :
+    elif start_stack; then
         wait_https "$1" 120 || [ "$2" = no ] || WHY="https://$1 stopped answering: $(why_no_https)"
     else
         WHY="$(why_not)"
         WHY="${WHY:-Docker gave no reason}"
     fi
     if [ -z "$WHY" ]; then
-        save_good
+        keep_good
         if [ -f "$DIR/.restoring" ]; then drop_database moose_before || :; rm -f "${DIR:?}/.restoring"; fi
         rm -f "${DIR:?}/.changing" "${DIR:?}/.env.failed"
         return 0
@@ -1048,10 +1092,10 @@ switch() { # switch <domain> <whether HTTPS worked before: yes, here or no>
 go_back() { # go_back <domain>
     local want
     # There until all is back, so the next command goes on if this is cut off.
-    [ -f "$DIR/.changing" ] || date -u +%FT%TZ > "$DIR/.changing"
+    [ -f "$DIR/.changing" ] || put_text "$DIR/.changing" "$(date -u +%FT%TZ)" || go_back_later
     swap_back || fail "The restore was stopped, and the database from before it couldn't be put back yet, so the server is stopped. That database is still here, whole. To try again: sudo $MOOSE start. Why: $(last_line < "$LOG")"
     keep_door
-    good_files
+    good_files || go_back_later
     # Its image's name may mean the new version by now.
     want="$(image_name compose)"
     if [ "$(image_id "$want")" != "$(cat "$GOOD/image")" ]; then
@@ -1085,13 +1129,28 @@ keep_door() {
     esac
 }
 
-# Puts the files good/ holds back in place.
+# What says that a change isn't over stays, so `start` goes on with it.
+go_back_later() { fail "The server has to go back to what ran before, and can't yet. $(no_room) Nothing is lost. Make room, then: sudo $MOOSE start.${WHY:+ Why it has to go back: $WHY}"; }
+
+# Puts the files good/ holds back in place: all of them, or returns 1.
 good_files() {
     local f
-    rm -f "${DIR:?}/.held"
     for f in $STATE; do
-        [ ! -f "$GOOD/$f" ] || { cp -p "$GOOD/$f" "$DIR/$f.new" && mv -f "$DIR/$f.new" "$DIR/$f"; }
+        [ ! -f "$GOOD/$f" ] || copy_whole "$GOOD/$f" "$DIR/$f.new" || {
+            for f in $STATE; do rm -f "${DIR:?}/$f.new"; done
+            return 1
+        }
     done
+    rm -f "${DIR:?}/.held"
+    for f in $STATE; do [ ! -f "$GOOD/$f" ] || mv -f "$DIR/$f.new" "$DIR/$f" || return 1; done
+}
+
+# Whether good/ has all it is for. A script from before 0.10.0 may have left
+# files empty there, on a full disk.
+is_whole_good() {
+    local f
+    for f in $STACK .env image; do [ -s "$GOOD/$f" ] || return 1; done
+    [ -n "$(setting MOOSE_DOMAIN "$GOOD/.env")" ]
 }
 
 image_name() { # image_name <compose|compose_next>: the server image it names
@@ -1103,12 +1162,14 @@ image_name() { # image_name <compose|compose_next>: the server image it names
 recover() {
     local cut good
     if [ ! -d "$GOOD" ] && [ -d "$GOOD.old" ]; then mv "$GOOD.old" "$GOOD"; fi
+    # What there is now is all there is then.
+    if [ -d "$GOOD" ] && ! is_whole_good && [ -n "$(setting MOOSE_DOMAIN)" ]; then rm -rf "${GOOD:?}"; fi
     # A restore on a new machine has nothing to go back to: it's run again.
     ! is_half_restored && [ -d "$GOOD" ] || return 0
     [ -f "$DIR/.changing" ] || [ -f "$DIR/.restoring" ] || return 0
     if ! has_volume; then
         # Nothing to run: need_database says so, and a restore brings it back.
-        good_files
+        good_files || go_back_later
         rm -f "${DIR:?}/.changing" "${DIR:?}/.restoring"
         return 0
     fi
@@ -1419,7 +1480,7 @@ take_backup() {
             || fail "The backup of the database can't be read back. $(last_line < "$LOG") $SAFE"
     fi
     copy_files "$part"
-    keep_image "$part"
+    keep_image "$part" || fail "Couldn't finish the backup. $(no_room) $SAFE"
     list_files "$part" > "$part/files.list" && sum_up "$part" || fail "Couldn't finish the backup. $SAFE"
     # On the disk itself before anything is changed: only what's new here, as
     # flushing everything waits for other programs' writing too.
@@ -1445,7 +1506,7 @@ keep_image() { # keep_image <the backup's folder>
     local id digest
     id="$(image_of moosed)" || return 0
     [ -f "$GOOD/ran" ] && [ "$id" = "$(cat "$GOOD/image")" ] || return 0
-    cp "$GOOD/version" "$1/version"
+    copy_whole "$GOOD/version" "$1/version" || return 1
     # By its registry digest, which can be pulled again once gone here; else
     # (an image built or loaded here, whose name has no registry or account)
     # by a tag that keeps it.
@@ -1454,7 +1515,7 @@ keep_image() { # keep_image <the backup's folder>
         digest="moose-backup:$BACKUP"
         docker tag "$id" "$digest" >> "$LOG" 2>&1 || return 0
     fi
-    { printf '%s\n' "$digest"; ! runs_release || echo release; } > "$1/image"
+    put_text "$1/image" "$digest$(! runs_release || printf '\nrelease')"
 }
 
 # The newest backup of a version that ran well, other than the one running.
@@ -1539,7 +1600,7 @@ bound_old_files() {
     dropped=0
     for b in $(old_files $((${cap:-0} * 1000000000 / 4 / 1024)) "${lacks:-0}" | sed 1d); do
         # First, so that a backup cut off half way isn't taken for damaged.
-        date -u +%FT%TZ > "$DIR/backups/$b/files-not-kept"
+        date -u +%FT%TZ > "$DIR/backups/$b/files-not-kept" 2>/dev/null || [ -f "$DIR/backups/$b/files-not-kept" ] || continue
         rm -rf "${DIR:?}/backups/${b:?}/files"
         dropped=$((dropped + 1))
     done
@@ -1879,7 +1940,7 @@ run_installed() { # run_installed <domain> [restored]
     doing "Waiting for its HTTPS certificate (up to 2 minutes)"
     wait_https "$1" 120 || fail "The server runs, but https://$1 doesn't work yet: $(why_no_https) Check that ports 80 and 443 are open to the internet. $SAFE"
     say_https "$1"
-    save_good
+    keep_good
     add_command
     [ -n "${2:-}" ] || show_claim_link "$1"
     back_up_nightly
@@ -1915,7 +1976,7 @@ prepare_next() {
     local f
     rm -rf "${NEXT:?}"
     mkdir -m 700 "$NEXT"
-    for f in "$DIR"/*.yaml "$DIR/Caddyfile" "$DIR/.env"; do [ ! -f "$f" ] || cp -p "$f" "$NEXT/"; done
+    for f in "$DIR"/*.yaml "$DIR/Caddyfile" "$DIR/.env"; do [ ! -f "$f" ] || cp -p "$f" "$NEXT/" 2>> "$LOG" || fail "$(no_room) $SAFE"; done
 }
 
 # Whether next/ differs from what runs: in its files, in how Compose would
@@ -1978,7 +2039,7 @@ update() { # update [--newest] [--releases]
     domain="$(setting MOOSE_DOMAIN)"
     keep_domain "$domain"
     need_database
-    [ -d "$GOOD" ] || save_good
+    need_good
     if ! is_handed_over; then
         prepare_next
         if [ -n "$to_releases" ]; then
@@ -2029,7 +2090,7 @@ update() { # update [--newest] [--releases]
         # .env may have gained a setting written as it was, or comments.
         mv -f "$NEXT/.env" "$DIR/.env"
         https_now "$domain"
-        save_good
+        keep_good
         done_text=""
     fi
     say_https "$domain"
@@ -2066,12 +2127,12 @@ prepare_version() { # prepare_version <backup>
         '' | *[!A-Za-z0-9./:@_-]*) fail "The backup $1 doesn't say which version ran, so there's nothing to go back to in it. $SAFE" ;;
     esac
     prepare_next
-    for f in $STACK; do [ ! -f "$DIR/backups/$1/$f" ] || cp -p "$DIR/backups/$1/$f" "$NEXT/$f"; done
+    for f in $STACK; do [ ! -f "$DIR/backups/$1/$f" ] || cp -p "$DIR/backups/$1/$f" "$NEXT/$f" 2>> "$LOG" || fail "$(no_room) $SAFE"; done
     followed="$(sed -n '/^MOOSE_IMAGE=/p' "$DIR/.env" | tail -n 1)"
     [ ! -f "$DIR/.held" ] || followed="$(sed -n 2p "$DIR/.held")"
-    sed -i '/^MOOSE_IMAGE=/d' "$NEXT/.env"
-    printf 'MOOSE_IMAGE=%s\n' "$image" >> "$NEXT/.env"
-    { date -u '+%-d %b %Y'; printf '%s\n' "$followed"; sed -n 2p "$DIR/backups/$1/image"; } > "$NEXT/.held"
+    { sed -i '/^MOOSE_IMAGE=/d' "$NEXT/.env" && printf 'MOOSE_IMAGE=%s\n' "$image" >> "$NEXT/.env" \
+        && { date -u '+%-d %b %Y' && printf '%s\n' "$followed" && sed -n 2p "$DIR/backups/$1/image"; } > "$NEXT/.held"; } 2>> "$LOG" \
+        || fail "$(no_room) $SAFE"
     forget_environment
     if ! image_id "$image" >/dev/null; then
         doing "Downloading the earlier version"
@@ -2104,7 +2165,7 @@ rollback() { # rollback [<backup>] [--with-data] [--yes] [--visible] [--key-file
     domain="$(setting MOOSE_DOMAIN)"
     keep_domain "$domain"
     need_database
-    [ -d "$GOOD" ] || save_good
+    need_good
     if [ -z "$from" ]; then
         from="$(last_other_version)"
         [ -n "$from" ] || fail "There's no earlier version to go back to: no backup in $DIR/backups holds another one that ran well. An update makes one before it changes anything. $SAFE"
@@ -2332,7 +2393,7 @@ restore() { # restore [latest|<name>|<folder>] [--yes] [--key-file <file>] [--sk
     else
         untouched
         read_tls
-        [ -d "$GOOD" ] || save_good
+        need_good
         prepare_next
         forget_environment
         get_after_restore
@@ -2380,7 +2441,7 @@ restore_here() { # restore_here <folder>, with next/ holding what to run then
         [ "$answer" = yes ] || fail "Not done. $SAFE"
     fi
     no_interrupt
-    date -u +%FT%TZ > "$DIR/.restoring"
+    put_text "$DIR/.restoring" "$(date -u +%FT%TZ)" || fail "$(no_room) $SAFE"
     stop_server
     doing "Backing up what there is now"
     # In a process of its own, so a failure starts the server again.
@@ -2525,15 +2586,15 @@ restore_new() { # restore_new <folder>
     # shellcheck disable=SC2086 # a list of names
     put_in_place $STACK $TOOLS
     if [ -z "$keeps" ]; then rm -f "${DIR:?}/.held"
-    elif [ "$held" != "$DIR/.held" ]; then cp "$held" "$DIR/.held"; fi
-    [ -z "$ran" ] || printf '%s\n' "$ran" > "$DIR/.newest-ran"
+    elif [ "$held" != "$DIR/.held" ]; then put_text "$DIR/.held" "$(cat "$held")" || fail "$(no_room) $SAFE"; fi
+    [ -z "$ran" ] || put_text "$DIR/.newest-ran" "$ran" || fail "$(no_room) $SAFE"
     # From here a run that stopped can be finished by running it again.
     SAFE="Nothing is lost: the backup is untouched. Run the same command again to finish."
-    echo new > "$DIR/.restoring"
+    put_text "$DIR/.restoring" new || fail "$(no_room) $SAFE"
     rm -rf "${GOOD:?}" "${DIR:?}/.changing"
     was="$(backup_setting MOOSE_PUBLIC_IP)"
     # Both are this machine's own.
-    (umask 077; printf '%s\n' "$SETTINGS" | sed -e '/^MOOSE_PUBLIC_IP=/d' -e '/^MOOSE_MEMORY_MB=/d' > "$DIR/.env.new") && mv "$DIR/.env.new" "$DIR/.env"
+    put_text "$DIR/.env" "$(printf '%s\n' "$SETTINGS" | sed -e '/^MOOSE_PUBLIC_IP=/d' -e '/^MOOSE_MEMORY_MB=/d')" || fail "$(no_room) $SAFE"
     ensure_env "$domain" "$DIR/.env" "$IMAGE"
     check_door "$DIR"
     now="$(setting MOOSE_PUBLIC_IP)"
@@ -2607,7 +2668,7 @@ change_settings() {
     domain="$(setting MOOSE_DOMAIN)"
     keep_domain "$domain"
     need_database
-    [ -d "$GOOD" ] || save_good
+    need_good
     prepare_next
     changed=""
     for pair in "$@"; do
@@ -2622,7 +2683,7 @@ change_settings() {
         esac
         changed="${changed:+$changed, }$name"
         case "$value" in *[!A-Za-z0-9_.,:/#@+=-]*) fail "The value of $name holds a character that can't be in one. $SAFE" ;; esac
-        put_setting "$name" "$value"
+        put_setting "$name" "$value" || fail "$(no_room) $SAFE"
     done
     ensure_env "$domain" "$NEXT/.env"
     forget_environment
@@ -2632,7 +2693,7 @@ change_settings() {
         ok "The server runs with the new value of $changed"
     else
         mv -f "$NEXT/.env" "$DIR/.env"
-        save_good
+        keep_good
         ok "The server runs with that value of $changed already"
     fi
     add_command
@@ -2865,7 +2926,7 @@ change_private() { # change_private <what to call it> <name> <value>...
     [ "$(private_settings)" = "$were" ] || fail "Private mode or its links were changed meanwhile, so this stops here. Run it again to go on from there.${half:+ To see the link: sudo $MOOSE private link}"
     keep_domain "$domain"
     need_database
-    [ -d "$GOOD" ] || save_good
+    need_good
     prepare_next
     while [ "$#" -gt 0 ]; do
         if [ -n "$2" ]; then put_setting "$1" "$2"; else sed -i "/^$1=/d" "$NEXT/.env"; fi
