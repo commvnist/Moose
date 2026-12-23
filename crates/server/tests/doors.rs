@@ -1205,3 +1205,63 @@ async fn made_up_members_keep_no_real_ones_server_unreachable() {
     }
     assert_eq!(known, [false, true]);
 }
+
+/// A request brings the hello that is due sooner, but not a hello itself,
+/// or two servers would go on greeting each other, nor one past the
+/// allowance of its sender.
+#[tokio::test]
+async fn only_a_request_within_its_allowance_brings_a_hello_sooner() {
+    let front = Front::default();
+    // Its door leads nowhere, so A goes on being one to greet.
+    let Pair { a, b, space, .. } = pair(&front).await;
+    let b = b.restart_with(|c| c.door = Door::parse(FIRST)).await;
+    until_checked(&b, "server: a.example waiting").await;
+    let later = 1i64 << 40;
+    sqlx::query("UPDATE doors SET next_at = $1, asked_at = 0")
+        .bind(later)
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    // A round has noted since that A is one to greet.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let due = async || -> i64 {
+        sqlx::query_scalar("SELECT next_at FROM doors WHERE domain = $1")
+            .bind(A)
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(due().await, later);
+    let ask = async |path: &str| {
+        let time = moose_server::gateway::now_seconds();
+        let answer = reqwest::Client::new()
+            .get(format!("http://{}{path}", b.addr))
+            .header(
+                peer::HEADER,
+                peer::sign(&a.app, &host(B), "GET", path, &[], time),
+            )
+            .send();
+        answer.await.unwrap().status().as_u16()
+    };
+    let log = format!("/v1/peer/spaces/{space}/log");
+    assert_eq!(ask(doors::HELLO).await, 204);
+    assert_eq!(due().await, later, "a hello brought one");
+
+    let spent = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (app, spending) = (b.app.clone(), spent.clone());
+    let spender = std::thread::spawn(move || {
+        while spending.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = app.peer_limits.take(&host(A), Instant::now());
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let refused = ask(&log).await;
+    spent.store(false, std::sync::atomic::Ordering::SeqCst);
+    spender.join().unwrap();
+    assert_eq!(refused, 429);
+    assert_eq!(due().await, later, "one past its allowance brought one");
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(ask(&log).await, 200);
+    assert!(due().await < later);
+}

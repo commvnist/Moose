@@ -804,6 +804,62 @@ async fn a_conversation_that_moved_this_week_fails_over_while_every_other_member
     assert_eq!(log_head(a, moved.id).await, moved.last_move + 1);
 }
 
+/// Of the servers a failing over home asks and tells, those that are only
+/// there for someone banned at that home don't get its door.
+#[tokio::test]
+async fn a_failover_gives_the_door_to_no_home_only_someone_banned_has() {
+    let door = "00112233445566778899aabbccddeeff";
+    let (carols, doras) = (Recorder::start().await, Recorder::start().await);
+    let links = [(B, A)];
+    let (all, cut) = servers_linking_with(&[A, B, C], &links, |i, _, c| {
+        if i == 1 {
+            c.door = moose_server::doors::Door::parse(door);
+            for (home, at) in [("carols.example", &carols), ("doras.example", &doras)] {
+                at.between(c, home);
+            }
+        }
+    })
+    .await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let mut moved = moved_to_a(a, c, C).await;
+    let (carol, dora) = (Person::new(), Person::new());
+    for (person, address) in [
+        (&carol, "carol@carols.example"),
+        (&dora, "dora@doras.example"),
+    ] {
+        let alice = &moved.chat.alice;
+        join_by_invite(a, &mut moved.at_a_alice, alice, person, address).await;
+    }
+    banned_from(b, &dora).await;
+    let (mut at_b_bob, at_b) = kept_at(b, &moved.chat.bob, "bob@b.example", a, &moved).await;
+    cut.send_replace(true);
+    at_b_bob.open_space(at_b).await.unwrap();
+    until_out_of_reach(b, at_b).await;
+    let only = |path: &str, what: &str| {
+        for (home, expected) in [(&carols, Some(door.to_string())), (&doras, None)] {
+            let told = home.doors(path);
+            assert!(!told.is_empty(), "{what}: not asked");
+            assert!(told.iter().all(|d| *d == expected), "{what}: {told:?}");
+            home.forget();
+        }
+    };
+    at_b_bob
+        .request(Request::GatherReports(Default::default()))
+        .await
+        .unwrap();
+    only("/v1/peer/reach", "reports");
+    let failover = failover_entry(&mut at_b_bob, &moved.chat.bob, B, at_b).await;
+    at_b_bob.submit(failover).await.unwrap();
+    only("/v1/peer/reach", "whether others reach the hub");
+    tell_now(b).await;
+    until("both to be told", || async {
+        let told = |home: &Recorder| !home.doors("/v1/peer/failover").is_empty();
+        told(&carols) && told(&doras)
+    })
+    .await;
+    only("/v1/peer/failover", "the failover");
+}
+
 /// Within a week of the last move, the member's home takes no failover
 /// while another member's home answers that its replica still reaches the
 /// hub: here Carol's, which reaches a directly.

@@ -38,15 +38,13 @@ fn hub_request(
 }
 
 /// Sends `request`, signed for conversation `hub_space` on a.example, as a
-/// `ToHub` frame on the replica `client.space` at the client's home; the
-/// hub's reply. Frames the hub's stream passes on meanwhile are kept as
-/// the client's events.
-async fn through_home(
+/// `ToHub` frame on the replica `client.space` at the client's home; its id.
+async fn send_to_hub(
     client: &mut Client,
     person: &Person,
     hub_space: u64,
     request: Request,
-) -> Result<Reply, pb::Error> {
+) -> u64 {
     let id = client.next_id;
     client.next_id += 1;
     let inner = pb::ClientFrame {
@@ -68,6 +66,18 @@ async fn through_home(
         .send(WsMessage::Binary(frame.encode_to_vec().into()))
         .await
         .unwrap();
+    id
+}
+
+/// As [`send_to_hub`]; the hub's reply. Frames the hub's stream passes on
+/// meanwhile are kept as the client's events.
+async fn through_home(
+    client: &mut Client,
+    person: &Person,
+    hub_space: u64,
+    request: Request,
+) -> Result<Reply, pb::Error> {
+    let id = send_to_hub(client, person, hub_space, request).await;
     loop {
         match client.frame().await {
             Frame::FromHub(bytes) => {
@@ -118,6 +128,48 @@ fn entries_of(reply: Reply) -> Vec<Signed> {
     match reply {
         Reply::Entries(e) => e.entries,
         other => panic!("unexpected reply {other:?}"),
+    }
+}
+
+const DOOR: &str = "00112233445566778899aabbccddeeff";
+
+/// What a home asks of a conversation's hub for its own accounts carries its
+/// door, but not once the only one it asks for is banned there.
+#[tokio::test]
+async fn a_hub_gets_the_door_of_a_home_that_asks_for_someone_not_banned_there() {
+    let to_a = Recorder::start().await;
+    let mut all = servers_each(&[A, B], |i, _, c| {
+        if i == 1 {
+            c.door = moose_server::doors::Door::parse(DOOR);
+            to_a.between(c, A);
+        }
+    })
+    .await;
+    let (mut b, a) = (all.pop().unwrap(), all.pop().unwrap());
+    let chat = conversation(&a, pb::SpaceKind::Direct).await;
+    let mut at_b_bob = at_home(&b, &chat.bob, "bob@b.example").await;
+    let copy = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    let listen = format!("/v1/peer/spaces/{}/listen", chat.space);
+    for door in [Some(DOOR.to_string()), None] {
+        if door.is_none() {
+            banned_from(&b, &chat.bob).await;
+        }
+        to_a.forget();
+        b = b.restart_with(|_| {}).await;
+        // The copy's lease was the stopped server's.
+        sqlx::query("UPDATE spaces SET progress_at = NULL WHERE replica")
+            .execute(&b.pool)
+            .await
+            .unwrap();
+        let document = chat.bob.document_at("bob@b.example", 1);
+        let (mut at_b_bob, _) = Client::login_with(&b, &chat.bob, document).await;
+        at_b_bob.space = copy;
+        let open = Request::OpenSpace(pb::OpenSpace {});
+        send_to_hub(&mut at_b_bob, &chat.bob, chat.space, open).await;
+        // For him, and for the copy it follows.
+        for path in [listen.as_str(), "/v1/peer/heads"] {
+            until(path, || async { to_a.doors(path).last() == Some(&door) }).await;
+        }
     }
 }
 
