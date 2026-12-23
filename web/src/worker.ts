@@ -150,9 +150,9 @@ import {
 } from "./protocol";
 import { Sent } from "./changes";
 import { roomFor } from "./pictures";
-import { Reading } from "./reading";
+import { isRow, Reading } from "./reading";
 import { deletionKey, disappeared, emptied } from "./deletions";
-import { dueUntil, isDue, sweep, type Timed } from "./expiry";
+import { clockBehind, dueUntil, hadAt, hiddenUntil, isDue, sweep, type Timed } from "./expiry";
 import { editsMessage } from "./rich";
 import { SEALED_PLACEHOLDERS, claimedName, lacksNames, readable, unnamedGroup, withNames } from "./names";
 import { takesNaming } from "./threads";
@@ -205,6 +205,7 @@ import {
   type SavedSpace,
   type VerifiedEntry,
   type Gone,
+  type Expired,
   type Held,
   type WrittenBy,
   type WrittenChanges,
@@ -3250,7 +3251,7 @@ async function fetchPinned(c: Conn, channel: number) {
     if (engineOf(c) !== session) return;
     let added = false;
     for (const m of kept) {
-      if (c.dropped.has(`${channel}:${m.id}`) || isOver(c, m)) continue;
+      if (c.dropped.has(`${channel}:${m.id}`) || m.disappeared) continue;
       const held = session.held(m.sender, channel, m.title ?? "", m.text) ?? null;
       added = showBeside(c.host, c.screen, { ...m, held }) || added;
     }
@@ -3311,9 +3312,13 @@ interface Keeper extends Wakeful {
   /// The session whose messages that are due went, once it knew its server's
   /// time.
   sweptFor?: Session | null;
-  /// Kept messages that are due by this device's clock alone aren't shown
-  /// until the server's time is known: they may be.
-  withheld?: boolean;
+  /// How far that server's clock was ahead then.
+  sweptAhead?: number | null;
+  /// The time up to which messages weren't shown as they last went.
+  hidden?: number;
+  /// How far this device's clock is behind, in seconds, where that keeps
+  /// messages that are over from being deleted; else 0.
+  behind?: number;
 }
 
 /// Shown messages already judged by their keeper's current automod rules.
@@ -3420,11 +3425,20 @@ function received(
     ...rich(event),
     received: Math.floor(Date.now() / 1000),
   });
+  const session = m.disappearsAfter ? sessionIn(k) : null;
+  if (session) m.received = hadAt(clockOf(session).view, Date.now() / 1000, m.serverTime, m.sender === k.screen.view?.me);
   // One its server still gives after its time: at most its place, for the
-  // replies in its thread.
-  if (isOver(k, m) === true) {
-    if (!m.replies || m.deleted) {
-      wanted.delete(`${where}#${m.channel}:${m.id}`);
+  // replies in its thread. Where this device's clock doesn't say so too, it
+  // is kept whole, and not shown.
+  const over = isOver(k, m);
+  const whole = m;
+  // Until this device's clock says that it isn't over after all.
+  if (session && over === "hidden") k.hidden = Math.max(k.hidden ?? 0, clockOf(session).hidden);
+  if (over) {
+    const asked = wanted.delete(`${where}#${m.channel}:${m.id}`);
+    if (asked || !m.replies) {
+      const place = asked || over !== "hidden" ? null : placeOf(where, k, history ?? held);
+      if (place) (history ?? held)!.keep(place, m);
       return null;
     }
     m = disappeared(m);
@@ -3451,9 +3465,11 @@ function received(
   // Kept before it is shown, so that what goes wrong there loses nothing.
   const into = history ?? held;
   const place = there ? null : placeOf(where, k, into);
-  if (place) into!.keep(place, m);
+  if (place) into!.keep(place, over === "hidden" ? whole : m);
   if (!addMessage(k.screen, m, where)) {
-    if (unnamed?.hash) keepAgain(where, k, m.channel, m.id);
+    // Its replies, by the server's count, keep its place once it is over.
+    const counted = there?.disappearsAfter && m.replies !== undefined && m.replies !== there.replies;
+    if (unnamed?.hash || counted) keepAgain(where, k, m.channel, m.id);
     return null;
   }
   const target = m.edit && list.find((x) => x.id === m.edit!.target);
@@ -3648,8 +3664,8 @@ function markQueued(where: string, k: Emptying): boolean {
         // By its ref too: a server may answer the id with another message.
         const refused = keptEdits.get(key);
         const its = refused?.why && refused.ref === m.ref ? { text: refused.text, why: refused.why } : undefined;
-        // Its words went with the message.
-        if (its && m.deleted) keepEdit(key, null);
+        // Its words went with the message, but for one that is only not shown.
+        if (its && m.deleted && !m.disappeared) keepEdit(key, null);
         const kept = its && !saving && !m.deleted ? its : undefined;
         if (deleting !== !!m.deleting || !same(saving, m.saving) || !same(kept, m.unsaved)) {
           changeAt(list, at, { deleting, saving, unsaved: kept });
@@ -3926,7 +3942,8 @@ function keepAgain(where: string, k: Keeper, channel: number, id: number) {
   const m = k.screen.messages[channel]?.find((x) => x.id === id);
   const into = history ?? held;
   const place = placeOf(where, k, into);
-  if (!m || !place) return;
+  // Of one that disappeared more may be kept than is shown.
+  if (!m || !place || m.disappeared) return;
   const attachments = m.attachments.flatMap((a, index) => {
     const secret = fileSecrets.get(where, channel, id, index);
     return secret ? [{ ...a, readSecret: secret.readSecret, key: secret.key, paddedSize: secret.paddedSize ?? 0 }] : [];
@@ -3943,6 +3960,7 @@ function showKept(where: string, k: Keeper) {
   const place = placeOf(where, k);
   if (!place) return;
   k.keptFor = session;
+  k.hidden = Math.max(k.hidden ?? 0, overAt(place));
   void history.newest(place, KEPT_FIRST).then(
     ({ messages, earlier }) => {
       if (sessionIn(k) !== session) return;
@@ -3952,6 +3970,8 @@ function showKept(where: string, k: Keeper) {
       markQueued(where, k);
       push();
       countViewed();
+      // Only what isn't drawn, as reactions or replies in threads.
+      for (const channel of earlier) if (!k.screen.messages[channel]?.some(isRow)) void readingOf(where, k, channel, true)?.refresh();
     },
     () => {
       // Read again when the session next has something to show.
@@ -3964,9 +3984,6 @@ function showKept(where: string, k: Keeper) {
 /// can't be shown doesn't keep the others from it: it is read at each start.
 function addKept(where: string, k: Keeper, m: KeptMessage) {
   if (k.dropped.has(`${m.channel}:${m.id}`)) return;
-  const over = isOver(k, m);
-  if (over === "perhaps") k.withheld = true;
-  if (over) return;
   try {
     addMessage(k.screen, m, where);
   } catch (error) {
@@ -3987,7 +4004,8 @@ function countViewed() {
 /// are in: a session made anew starts a new one.
 const readings = new WeakMap<object, Map<number, Reading>>();
 
-function readingOf(where: string, k: Keeper, channel: number): Reading | null {
+/// `bare`: also of a list with none of the channel's own messages.
+function readingOf(where: string, k: Keeper, channel: number, bare = false): Reading | null {
   const messages = k.screen.messages;
   let all = readings.get(messages);
   if (!all) readings.set(messages, (all = new Map()));
@@ -3998,7 +4016,7 @@ function readingOf(where: string, k: Keeper, channel: number): Reading | null {
   // Kept pages go by the channel's own messages; a thread's replies are
   // newer than their root.
   const first = list?.find((m) => !m.thread);
-  if (!history || !place || !first) return null;
+  if (!history || !place || !(first || bare)) return null;
   const reading = new Reading(
     {
       history,
@@ -4017,7 +4035,7 @@ function readingOf(where: string, k: Keeper, channel: number): Reading | null {
         push();
       },
     },
-    first.id,
+    first?.id ?? Infinity,
   );
   all.set(channel, reading);
   return reading;
@@ -4027,102 +4045,181 @@ function readingOf(where: string, k: Keeper, channel: number): Reading | null {
 // -- Messages that disappear ----------------------------------------------------
 
 /// How often messages that are due go; servers too delete them by the hour.
+/// By the clock on the wall, looked at every `SWEEP_LOOK_MS`: a timer stands
+/// still while the device sleeps.
 const SWEEP_EVERY_MS = 3_600_000;
-/// Up to when messages are due (expiry.ts), and whether the server's time is
-/// known, by session: read once for all that arrive together.
-const clocks = new Map<Session, { until: number; known: boolean }>();
+const SWEEP_LOOK_MS = 60_000;
+let sweptAt = Date.now();
+/// A server's clock that moved by this many seconds has messages looked at
+/// again at once.
+const CLOCK_MOVED = 300;
 
-function clockOf(session: Session): { until: number; known: boolean } {
+/// What a session knows of its server's clock, and up to when messages are
+/// deleted and not shown by it (expiry.ts): read once for all that is asked
+/// together.
+interface Clock {
+  view: Pick<View, "serverAhead" | "newestSent">;
+  until: number;
+  hidden: number;
+}
+const clocks = new Map<Session, Clock>();
+
+function clockOf(session: Session): Clock {
   let clock = clocks.get(session);
   if (!clock) {
     if (clocks.size === 0) setTimeout(() => clocks.clear());
     const view = JSON.parse(session.view(Date.now())) as View;
-    clock = { until: dueUntil(view, Date.now() / 1000), known: view.serverAhead !== null };
+    const now = Date.now() / 1000;
+    clock = { view, until: dueUntil(view, now), hidden: hiddenUntil(view, now) };
     clocks.set(session, clock);
   }
   return clock;
 }
 
-/// Whether `m` is due at `k`: "perhaps" where this device's clock says so and
-/// the server's time isn't known.
-function isOver(k: Keeper, m: Timed): boolean | "perhaps" {
-  const session = sessionIn(k);
-  if (!session || !isDue(m, Date.now() / 1000)) return false;
-  const { until, known } = clockOf(session);
-  return isDue(m, until) || (!known && "perhaps");
+/// Whether `m` is over at `k`: "hidden" where it is kept still, and not
+/// shown, as this device's clock doesn't say so too or the server's time
+/// isn't known.
+function isOver(k: Keeper, m: Timed): boolean | "hidden" {
+  const session = m.disappearsAfter ? sessionIn(k) : null;
+  if (!session) return false;
+  const { until, hidden } = clockOf(session);
+  return isDue(m, until) || (isDue(m, hidden) && "hidden");
 }
+
+/// Up to when messages of `place` are over, for what reads those kept; by
+/// this device's clock where nothing there says more.
+function overAt({ where }: Place): number {
+  const now = Date.now() / 1000;
+  const view = placeKnown(where)?.screen.view;
+  return view ? hiddenUntil(view, now) : now;
+}
+
+type Sweeping = Keeper & { screen: { loaded?: Screen["loaded"]; pins?: Screen["pins"] } };
 
 /// Every place with messages, and what keeps them: a community followed at
 /// another server is its own connection's.
-function keepers(): [string, Keeper & { screen: { loaded?: Screen["loaded"] } }][] {
+function keepers(): [string, Sweeping][] {
   const rooms = allSpaces().filter((s) => s.of === null);
   return [...[...conns.values()].map((c) => [c.host, c] as [string, Conn]), ...rooms.map((s) => [s.key, s] as [string, Space])];
 }
 
 /// Has the messages at `of` that are due go, from the screen and from what
 /// this device kept.
-async function sweepDue(of = keepers()) {
+async function sweepDue(of?: [string, Sweeping][]) {
+  if (!of) sweptAt = Date.now();
   const places: (Place & { until: number })[] = [];
-  let shown = false;
-  const known: typeof of = [];
-  for (const [where, k] of of) {
+  const swept: { where: string; k: Sweeping; session: Session; until: number; hidden: number; channels: Set<number>; back: boolean }[] = [];
+  for (const [where, k] of of ?? keepers()) {
     const session = sessionIn(k);
     // It notices that this device's clock was set anew, before it says what
     // the server's is.
     if (!session || !apart(where, session, (s) => s.tick(Date.now()))) continue;
     clocks.delete(session);
-    const { until, known: heard } = clockOf(session);
-    k.sweptFor = heard ? session : null;
-    if (heard) known.push([where, k]);
-    shown = sweepShown(where, k, until) || shown;
+    const { view, until, hidden } = clockOf(session);
+    k.sweptFor = view.serverAhead === null ? null : session;
+    k.sweptAhead = view.serverAhead;
+    // Some that weren't shown aren't over after all.
+    const back = hidden < (k.hidden ?? 0);
+    k.hidden = hidden;
+    swept.push({ where, k, session, until, hidden, channels: sweepShown(where, k, until, hidden), back });
     const place = placeOf(where, k);
     if (place) places.push({ ...place, until });
   }
-  if (shown) push();
+  if (swept.some((s) => s.channels.size > 0)) push();
   for (const c of allConns()) after(c);
   if (!history || places.length === 0) return;
-  try {
-    for (const { where, channel, ids } of await history.expire(places)) {
-      for (const id of ids) if (keptEdits.has(editKey(where, channel, id))) keepEdit(editKey(where, channel, id), null);
-      const k = of.find(([place]) => place === where)?.[1];
-      if (k) void readings.get(k.screen.messages)?.get(channel)?.recount();
+  const live = swept.filter((s) => sessionIn(s.k) === s.session);
+  for (const { where, k, channels, back } of live) {
+    if (!back) {
+      await showLeft(where, k, channels);
+      continue;
     }
+    // Read again whole where they aren't over.
+    for (const lists of [k.screen.messages, k.screen.loaded ?? {}]) {
+      for (const channel of Object.keys(lists).map(Number)) lists[channel] = lists[channel].filter((m) => !m.disappeared);
+    }
+    await showLeft(where, k, Object.keys(k.screen.messages).map(Number));
+    k.keptFor = null;
+    showKept(where, k);
+    const c = conns.get(where);
+    if (c === k) for (const channel of Object.keys(c.screen.pins)) void fetchPinned(c, Number(channel));
+  }
+  const less = new Map<Sweeping, Set<number>>();
+  try {
+    await history.expire(places, (part) => {
+      const at = live.find((s) => s.where === part.where);
+      if (!at || sessionIn(at.k) !== at.session) return;
+      wentFromDisk(at.where, at.k, part);
+      less.set(at.k, (less.get(at.k) ?? new Set()).add(part.channel));
+    });
   } catch (error) {
     // They are looked for again at the next round.
     console.error(`moose: messages that are due weren't deleted: ${error instanceof Error ? error.name : typeof error}`);
   }
-  for (const [where, k] of known) {
-    if (!k.withheld) continue;
-    k.withheld = false;
-    k.keptFor = null;
-    showKept(where, k);
+  for (const { where, k, session, until, hidden } of live) {
+    if (sessionIn(k) !== session) continue;
+    await showLeft(where, k, less.get(k) ?? []);
+    const place = placeOf(where, k);
+    // A clock put right by less than that isn't noticed at once
+    // (`sweepIfTime`), and holds up nothing for longer than a round does.
+    const behind = hidden - Date.now() / 1000 >= SWEEP_EVERY_MS / 1000;
+    k.behind = behind && place && (await history?.keepsOver(place, until, hidden).catch(() => false)) ? hidden - until : 0;
+  }
+  push();
+}
+
+/// Has them go where that is an hour ago, or this device's clock was set
+/// back.
+function sweepIfTime() {
+  const since = Date.now() - sweptAt;
+  if (since >= SWEEP_EVERY_MS || since < 0) void sweepDue();
+}
+
+/// What is said while this device's clock is behind and that keeps messages
+/// from being deleted.
+function clockWarning(): string | null {
+  const behind = Math.max(0, ...keepers().map(([, k]) => k.behind ?? 0));
+  return behind > 0 ? clockBehind(behind) : null;
+}
+
+/// Shows what is left of `channels` once messages went.
+async function showLeft(where: string, k: Keeper, channels: Iterable<number>) {
+  for (const channel of channels) {
+    await readingOf(where, k, channel, true)
+      ?.refresh()
+      .catch((error: unknown) => console.error("moose: couldn't read what is left of a channel:", error));
   }
 }
 
-/// Has them go once `k`'s session knows its server's time.
-function sweepOnceKnown(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"] } }) {
+/// Has them go once `k`'s session knows its server's time, or that moved.
+function sweepOnceKnown(where: string, k: Sweeping) {
   const session = sessionIn(k);
-  if (!session || k.sweptFor === session || (k.screen.view?.serverAhead ?? null) === null) return;
+  const ahead = k.screen.view?.serverAhead ?? null;
+  if (!session || ahead === null) return;
+  if (k.sweptFor === session && Math.abs(ahead - (k.sweptAhead ?? ahead)) < CLOCK_MOVED) return;
   k.sweptFor = session;
+  k.sweptAhead = ahead;
   setTimeout(() => void sweepDue([[where, k]]));
 }
 
-/// Takes the messages due by `until` off `k`'s screen; answers whether there
-/// were any.
-function sweepShown(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"] } }, until: number): boolean {
-  let any = false;
+/// Takes the messages over by `hidden` off `k`'s screen, and drops what only
+/// this worker holds of those due by `until`. Answers the channels that had
+/// any.
+function sweepShown(where: string, k: Sweeping, until: number, hidden: number): Set<number> {
+  const channels = new Set<number>();
   for (const lists of [k.screen.messages, k.screen.loaded]) {
     for (const [of, list] of Object.entries(lists ?? {})) {
       const channel = Number(of);
-      if (!list.some((m) => isDue(m, until))) continue;
-      any = true;
-      const { gone, emptied: places } = sweep(list, until);
+      if (!list.some((m) => isDue(m, hidden))) continue;
+      channels.add(channel);
+      const { gone, emptied: places } = sweep(list, hidden);
       for (const m of list) {
         if (!gone.has(m.id) && !places.has(m.id)) continue;
         m.attachments.forEach((_, index) => fileSecrets.delete(where, channel, m.id, index));
         readings.get(k.screen.messages)?.get(channel)?.forget(m.id);
         if (m.reaction || m.edit) continue;
         postMessage({ type: "unnotify", place: where, message: m.id } satisfies Push);
+        if (!isDue(m, until)) continue;
         keepEdit(editKey(where, channel, m.id), null);
         // Until there is a history to look through.
         const place = history ? null : placeOf(where, k, held);
@@ -4138,10 +4235,27 @@ function sweepShown(where: string, k: Keeper & { screen: { loaded?: Screen["load
         });
     }
   }
-  return any;
+  return channels;
 }
 
-setInterval(() => void sweepDue(), SWEEP_EVERY_MS);
+/// Messages went from what this device kept, whether they were on screen or
+/// not: so do their words waiting here, their notifications and open files.
+function wentFromDisk(where: string, k: Sweeping, { root, channel, gone, left }: Expired) {
+  const places = new Map(left.map((m) => [m.id, m]));
+  for (const id of [...gone, ...places.keys()]) {
+    if (keptEdits.has(editKey(where, channel, id))) keepEdit(editKey(where, channel, id), null);
+    postMessage({ type: "unnotify", place: where, message: id } satisfies Push);
+    readings.get(k.screen.messages)?.get(channel)?.forget(id);
+  }
+  if (placeOf(where, k)?.root !== root) return;
+  const all = new Set(gone);
+  for (const lists of [k.screen.messages, k.screen.loaded]) {
+    if (!lists?.[channel]?.some((m) => all.has(m.id) || places.has(m.id))) continue;
+    lists[channel] = lists[channel].filter((m) => !all.has(m.id)).map((m) => (places.has(m.id) && !m.disappeared ? disappeared(m) : m));
+  }
+}
+
+setInterval(sweepIfTime, SWEEP_LOOK_MS);
 
 /// One place's part in a search: what of it may be shown, and by which
 /// names.
@@ -9106,7 +9220,7 @@ function signInAgain(): "again" | "anew" | null {
 /// signing in again, since the others may stay for as long as the app is
 /// open and would hide the way back in.
 function accountWarning(): string | null {
-  return storageWarning ?? (signInAgain() ? listWarning : null) ?? keepWarning ?? (asideNames.length > 0 ? ASIDE_SAID : null) ?? listWarning ?? olderWarning();
+  return storageWarning ?? (signInAgain() ? listWarning : null) ?? keepWarning ?? (asideNames.length > 0 ? ASIDE_SAID : null) ?? listWarning ?? olderWarning() ?? clockWarning();
 }
 
 async function lookForAside() {
@@ -12712,11 +12826,13 @@ const KEYS_WAIT_MS = 2_500;
 /// How long a start without an account waits for the kept messages.
 const HISTORY_WAIT_MS = 5000;
 
-function openHistory(): Promise<History> {
-  return globalStore().openHistory(stale, (failing) => {
+async function openHistory(): Promise<History> {
+  const opened = await globalStore().openHistory(stale, (failing) => {
     keepWarning = failing ? KEEP_FAILS : null;
     push();
   });
+  opened.over = overAt;
+  return opened;
 }
 
 /// The place the page's history names, until the device is unlocked.
@@ -13600,6 +13716,8 @@ async function serve(request: Request): Promise<unknown> {
         openedAt.set(`${request.place}#${request.channel}`, saved?.read?.[request.place]?.channels[request.channel] ?? null);
       }
       viewing = { place: request.place, channel: request.channel, visible: request.visible };
+      // Before the page is looked at after a while.
+      sweepIfTime();
       if (left.place !== null && left.channel !== null && (left.place !== viewing.place || left.channel !== viewing.channel)) {
         const k = left.place.includes("/") ? findSpace(left.place) : conns.get(left.place);
         // What was read back there needn't be held while it isn't shown.

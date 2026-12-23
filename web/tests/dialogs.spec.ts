@@ -324,3 +324,31 @@ test("someone whose scanned code didn't match can't be marked as verified", asyn
   await expect(page.getByText("This code doesn't match.")).toBeVisible();
   await expect(mark).toBeDisabled();
 });
+
+test("a browser from before popovers shows the app and its panels", async ({ page }) => {
+  await page.addInitScript(() => {
+    const proto = HTMLElement.prototype as unknown as Record<string, unknown>;
+    for (const name of ["popover", "showPopover", "hidePopover", "togglePopover"]) delete proto[name];
+    const { matches, setAttribute } = Element.prototype;
+    Element.prototype.matches = function (this: Element, selector: string) {
+      if (selector.includes(":popover-open")) throw new DOMException("not a valid selector", "SyntaxError");
+      return matches.call(this, selector);
+    } as typeof matches;
+    Element.prototype.setAttribute = function (name: string, value: string) {
+      if (name !== "popover") setAttribute.call(this, name, value);
+    };
+  });
+  await open(page);
+  await page.getByRole("button", { name: /^Notifications/ }).first().click();
+  const panel = page.getByRole("dialog", { name: /^Notifications of/ });
+  await expect(panel).toBeVisible();
+  // Over what it covers, so a press in its middle lands in it.
+  const onTop = () =>
+    panel.evaluate((at) => {
+      const { left, top, width, height } = at.getBoundingClientRect();
+      return at.contains(document.elementFromPoint(left + width / 2, top + height / 2));
+    });
+  await expect.poll(onTop).toBe(true);
+  await page.keyboard.press("Escape");
+  await expect(panel).toHaveCount(0);
+});

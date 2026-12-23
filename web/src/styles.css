@@ -336,9 +336,6 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
 .popover.place-menu {
   width: 17rem;
   padding: var(--space-12);
-}
-
-.place-menu:popover-open {
   display: grid;
   gap: var(--space-12);
 }

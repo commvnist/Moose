@@ -54,6 +54,9 @@ export interface Shelf {
 
 const rootKey = (id: number, hash: string) => `${id}:${hash}`;
 
+/// Whether the page draws a row for `m` in its channel (rich.ts `fold`).
+export const isRow = (m: ChatMessage) => !m.thread && !m.edit && !m.reaction && (!m.deleted || (!m.hidden && !!m.replies));
+
 export class Reading {
   /// The list is whole from this message on, but for the hole.
   private from: number;
@@ -198,14 +201,38 @@ export class Reading {
     for (const ids of this.replies.values()) ids.delete(id);
   }
 
-  /// Messages went from what is kept: counts what is left anew.
-  recount(): Promise<void> {
+  /// Messages went from what is kept, or may be shown again: shows all that
+  /// is kept where the list is whole, reads back where no row is left, which
+  /// is how the page asks for more, and counts anew.
+  refresh(): Promise<void> {
     return this.run(async () => {
       const { history, place, channel } = this.shelf;
+      if (this.from === Infinity) this.from = this.shelf.list().find((m) => !m.thread)?.id ?? Infinity;
+      if (this.gap && !this.shelf.list().some(isRow)) this.toNewest();
       const gap = this.gap;
+      for (const [from, before] of gap ? [[this.from, gap.after + 1], [gap.before, Infinity]] : [[this.from, Infinity]]) {
+        let after = from - 1;
+        for (let more = true; more; ) {
+          const page = await history.later(place, channel, after, before, SCAN);
+          if (!this.shelf.live()) return;
+          const have = new Set(this.shelf.list().map((m) => m.id));
+          await this.add(page.messages.filter((m) => !have.has(m.id)));
+          more = page.more && page.messages.length > 0;
+          after = page.messages.at(-1)?.id ?? after;
+        }
+      }
       if (gap) this.gap = { ...gap, count: await history.count(place, channel, gap.before, gap.after) };
-      if (this.before !== null) await this.countBefore();
-      this.tell();
+      const bare = () => !this.shelf.list().some(isRow);
+      if (this.before !== null || bare()) await this.countBefore();
+      while (this.shelf.live() && this.before && bare()) {
+        const { messages, more } = await history.earlier(place, channel, this.from, PAGE);
+        if (!this.shelf.live()) return;
+        await this.add(messages);
+        if (messages.length > 0) this.from = messages[0].id;
+        this.seenFrom = Math.min(this.seenFrom, this.from);
+        this.before = more && messages.length > 0 ? Math.max(this.before - messages.length, 1) : 0;
+      }
+      if (this.shelf.live()) this.tell();
     }, undefined);
   }
 

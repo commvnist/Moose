@@ -114,6 +114,8 @@ small.warning {
    composer, whose height it is told (clear.ts). */
 .sayings {
   position: fixed;
+  /* For browsers with no top layer, as with .popover. */
+  z-index: 120;
   inset: auto 0 calc(var(--space-16) + var(--clear, 0px));
   width: fit-content;
   max-width: calc(100vw - var(--space-32));
@@ -150,6 +152,7 @@ fieldset.choice label > span:has(> small) {
 
 .popover {
   position: fixed;
+  z-index: 110;
   inset: auto;
   margin: 0;
   padding: var(--space-4);
