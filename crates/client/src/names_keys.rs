@@ -188,6 +188,7 @@ impl Read {
         }
         let group = self.e.device.create_group(channel, 0, head).unwrap();
         (slot.group, slot.busy, slot.again) = (Some(group), true, false);
+        self.e.tell_in(channel);
         self.e.send_next(channel).unwrap();
         self.e.pump();
         let sent = self.requests().into_iter().find_map(|(_, r)| match r {
@@ -272,8 +273,9 @@ fn a_message_of_a_group_someone_gone_is_still_in_carries_no_newer_names_key() {
     assert_eq!(r.sent_at(without_bob), (Some(r.first), Some(key)));
 }
 
+/// Someone who names key after key, telling nobody, keeps no one waiting.
 #[test]
-fn a_name_waits_ten_minutes_for_a_key_nobody_brings_and_then_takes_a_new_one() {
+fn a_name_waits_for_nobodys_key_and_whoever_holds_both_joins_them() {
     let mut r = Read::joined();
     let me = r.e.identity();
     let nickname = |name: &str| {
@@ -286,53 +288,64 @@ fn a_name_waits_ten_minutes_for_a_key_nobody_brings_and_then_takes_a_new_one() {
     let lost = r.step("plans");
     assert_eq!(r.e.names_key(), None);
     assert!(r.names().contains(names::PLACEHOLDER));
-    let after = |seconds: u64| (T0 + seconds) * 1000;
-    assert!(!r.e.change(nickname("Al"), after(599)));
-    // Nor while a page that may bring it is still to come.
-    r.e.request(
-        Pending::History { channel: r.channel },
-        Request::GetHistory(pb::GetHistory::default()),
-    );
-    assert!(!r.e.change(nickname("Al"), after(600)));
-    r.e.requests.clear();
-    r.e.queue.clear();
-    assert!(r.e.change(nickname("Al"), after(600)));
-    let entry = r.submitted().pop().expect("the nickname is submitted");
-    let step = open_entry(&entry).unwrap().0.names_key;
-    assert!(step.is_some());
-    r.answer(
-        |p| matches!(p, Pending::Submit(_)),
-        Reply::EntryAccepted(pb::EntryAccepted::default()),
-    );
+    assert!(r.e.change(nickname("Al"), T0 * 1000));
+    let step = |entry: &Signed| open_entry(entry).unwrap().0.names_key;
+    let taken = |r: &mut Read| {
+        let entry = r.submitted().pop().expect("it is submitted");
+        r.answer(
+            |p| matches!(p, Pending::Submit(_)),
+            Reply::EntryAccepted(pb::EntryAccepted::default()),
+        );
+        entry
+    };
+    assert!(step(&taken(&mut r)).is_some());
     let mine = r.e.names_key().expect("this identity made it");
     let shown = r.e.shown_community().unwrap();
     assert_eq!(shown.members[&me].nickname, "Al");
-    // Whoever holds both joins them again with the next name they write.
+    // Whoever holds both joins them with their next entry, whatever it is,
+    // so one key given to someone who joins later opens every name.
     r.e.offer_names_key(lost);
     assert!(r.names().contains("plans"));
-    assert!(r.e.change(nickname("Ali"), after(601)));
-    let entry = r.submitted().pop().expect("the nickname is submitted");
-    let step = open_entry(&entry).unwrap().0.names_key.unwrap();
-    assert_eq!(step.older.len(), 2);
-    assert_ne!(r.e.names_key(), Some(lost));
-    assert_eq!(r.e.names_key(), Some(mine));
+    let invite = pb::CreateInvite {
+        code_hash: invite_code_hash(b"later").to_vec(),
+        ..Default::default()
+    };
+    assert!(r.e.change(Change::CreateInvite(invite), T0 * 1000));
+    let joined = step(&taken(&mut r)).expect("it names one");
+    assert_eq!(joined.older.len(), 2);
+    let key = r.e.newest_names_key_held().unwrap();
+    let opened = NamesKeys::of(r.log(), [key]);
+    assert!(opened.holds(&lost) && opened.holds(&mine));
+    assert_eq!(r.e.names_key(), Some(key));
 }
 
+/// Where nobody could be told a key, none is made: names stay as readable
+/// as they were.
 #[test]
-fn a_name_waits_for_no_key_where_a_new_one_is_due() {
-    let mut r = Read::joined();
-    let bob = SigningKey::generate();
+fn a_community_with_only_voice_channels_goes_on_under_its_key() {
+    let mut r = Read::owned();
+    let (bob, carol) = (SigningKey::generate(), SigningKey::generate());
     r.admit(&bob);
-    r.step("plans");
-    let nickname = Change::SetNickname(pb::SetNickname {
-        member: r.e.identity().to_vec(),
-        nickname: "Al".into(),
-        ..Default::default()
-    });
-    assert!(!r.e.change(nickname.clone(), T0 * 1000));
+    r.admit(&carol);
     let by = r.owner_key();
-    r.write(&by, kick(&bob), None);
-    assert!(r.e.change(nickname, T0 * 1000));
+    let text = r.channel;
+    let gone = Change::DeleteChannel(pb::DeleteChannel { channel: text });
+    r.write(&by, gone, None);
+    let submits = |r: &mut Read, change: Change| {
+        assert!(r.e.change(change, T0 * 1000));
+        let entry = r.submitted().pop().expect("it is submitted");
+        r.answer(
+            |p| matches!(p, Pending::Submit(_)),
+            Reply::EntryAccepted(pb::EntryAccepted::default()),
+        );
+        entry
+    };
+    let kicked = submits(&mut r, kick(&bob));
+    assert!(open_entry(&kicked).unwrap().0.names_key.is_none());
+    let made = submits(&mut r, channel("plans"));
+    assert_eq!(written(&made, &r.first).as_deref(), Some("plans"));
+    // One is made as soon as it can be told.
+    assert!(r.log().names_key_due);
 }
 
 #[test]
@@ -403,16 +416,20 @@ fn a_name_signed_again_after_someone_went_is_sealed_under_a_key_they_never_held(
     let key = r.e.names_key().unwrap();
     assert_eq!(written(&entry, &key).as_deref(), Some("plans"));
     // It is told in the channel's group, once that takes messages.
-    let outbox = &r.e.channels[&r.channel].outbox;
-    assert!(matches!(outbox.front(), Some(Outgoing::Control(c)) if c.kind.is_none()));
-    assert!(r.e.names_keys_told.is_empty());
     let id = r.log().names_key_newest.unwrap();
-    r.e.told_names_key(r.channel, id);
-    let telling = r.e.names_key_telling.iter();
-    let told: Vec<Id> = telling.flat_map(|(_, slots)| slots.clone()).collect();
-    for slot in told {
-        r.e.told_names_key(slot, id);
-    }
+    assert_eq!(r.e.names_key_to_tell(), None, "there is nobody else");
+    assert_eq!(r.e.names_keys_told, [id].into());
+    let carol = SigningKey::generate();
+    r.admit(&carol);
+    r.e.names_keys_told.clear();
+    r.e.plan_telling(0);
+    r.e.telling_tick();
+    let waits = |r: &Read| r.e.names_key_telling.as_ref().map(|t| t.waits.clone());
+    assert_eq!(waits(&r), Some([r.channel].into()));
+    assert!(r.e.names_keys_told.is_empty());
+    let head = r.log().head_sequence;
+    assert_eq!(r.sent_at(head).1, Some(key));
+    r.accept(1, T0);
     assert_eq!(r.e.names_keys_told, [id].into());
     // A restart tells it no second time.
     let state = r.e.snapshot();
@@ -448,6 +465,78 @@ fn a_key_this_device_made_is_told_though_another_is_the_newest_since() {
     assert_eq!(r.e.names_key_to_tell(), made);
 }
 
+/// Fifty go one after another while the channel's group can't follow.
+#[test]
+fn keys_named_while_a_channel_cannot_move_leave_one_message_for_all() {
+    let mut r = Read::owned();
+    r.admit(&SigningKey::generate());
+    let people: Vec<SigningKey> = (0..53).map(|_| SigningKey::generate()).collect();
+    for who in &people {
+        r.admit(who);
+    }
+    let submit = |r: &mut Read, change: Change, at: u64| {
+        assert!(r.e.change(change, T0 * 1000 + at));
+        r.answer(
+            |p| matches!(p, Pending::Submit(_)),
+            Reply::EntryAccepted(pb::EntryAccepted::default()),
+        );
+        r.requests();
+    };
+    let telling = |r: &Read| {
+        let outbox = &r.e.channels[&r.channel].outbox;
+        outbox
+            .iter()
+            .filter(|o| matches!(o, Outgoing::NamesKey))
+            .count()
+    };
+    for (n, who) in (1..).zip(&people[3..]) {
+        submit(&mut r, kick(who), 100 * n);
+    }
+    let first = r.log().names_ids[1];
+    assert_ne!(r.log().names_key_newest, Some(first));
+    let ch = r.e.channels.entry(r.channel).or_default();
+    assert!(ch.outbox.is_empty());
+    // Connecting again and again adds none.
+    for _ in 0..3 {
+        r.e.plan_telling(0);
+        r.e.telling_tick();
+    }
+    let key = r.e.names_key().unwrap();
+    let head = r.log().head_sequence;
+    assert_eq!(r.sent_at(head + 2).1, Some(key));
+    // One named while that is on its way goes after it.
+    submit(&mut r, kick(&people[0]), 5100);
+    submit(&mut r, channel("plans"), 5200);
+    assert_ne!(r.e.names_key(), Some(key));
+    assert_eq!(telling(&r), 1);
+    r.accept(1, T0);
+    assert_eq!(telling(&r), 1);
+    let key = r.e.names_key().unwrap();
+    assert_eq!(r.sent_at(head + 2).1, Some(key));
+    r.accept(2, T0);
+    assert_eq!(telling(&r), 0);
+    // Two more minutes apart are told with one, ten after the last.
+    submit(&mut r, kick(&people[1]), 60_000);
+    submit(&mut r, kick(&people[2]), 120_000);
+    assert_eq!(r.send_queued(head + 4).map(|(m, _)| m.channel), None);
+    r.e.tick(T0 * 1000 + 700_000);
+    assert_eq!(telling(&r), 1);
+    // A message of any kind that carries it first spares the one for it.
+    let newest = r.log().names_key_newest.unwrap();
+    r.e.told_names_key(r.channel, newest);
+    assert_eq!(r.send_queued(head + 4).map(|(m, _)| m.channel), None);
+    assert_eq!(telling(&r), 0);
+    let newest = r.log().names_key_newest.unwrap();
+    assert_eq!(r.e.names_keys_told, [newest].into());
+    // What was told where is kept.
+    r.e.names_keys_told.clear();
+    r.e.plan_telling(9);
+    r.e.told_names_key(r.channel, newest);
+    r.e = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
+    let telling = r.e.names_key_telling.as_ref().unwrap();
+    assert_eq!((telling.id, &telling.told), (newest, &[r.channel].into()));
+}
+
 /// The account's new identity derives none of the keys its old one made.
 #[test]
 fn names_stay_shown_after_a_key_change() {
@@ -474,17 +563,18 @@ fn a_message_cannot_put_in_a_names_key_the_log_does_not_name() {
     let mut r = Read::joined();
     let key = r.step("plans");
     let carried = |newest: NamesKey| CarriedNamesKeys {
-        device: SigningKey::generate().public(),
         first: Some([1; 32]),
         newest: Some(newest),
     };
     for n in 0..20 {
-        r.e.offer_carried_names_keys(&carried([n; 32]));
+        r.e.offer_carried_names_keys(r.channel, &carried([n; 32]));
     }
     assert_eq!(r.e.names_keys_waiting.len(), NAMES_KEYS_WAITING);
     assert_eq!(r.e.names_key(), None);
-    r.e.offer_carried_names_keys(&carried(key));
+    r.e.offer_carried_names_keys(r.channel, &carried(key));
     assert_eq!(r.e.names_key(), Some(key));
+    // Its maker reaches everyone, so there is no one to tell it on to.
+    r.e.tick((T0 + 60) * 1000);
     let newest = r.log().names_key_newest.unwrap();
     assert_eq!(r.e.names_keys_told, [newest].into());
 }
