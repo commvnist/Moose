@@ -158,7 +158,7 @@ All client contracts are Protocol Buffers messages in package `moose.v1`; fields
 
 | Table | Key | Main fields | Invariant and writer | Read index | Growth | Removal |
 |---|---|---|---|---|---|---|
-| `identities` | identity_key | document, version, recovery_key | version only increases; recovery key changes only by signed statement (`identity`) | key | one per known user | when nothing refers to it |
+| `identities` | identity_key | document, version, recovery_key, door_known (as in `account_sessions`, for someone from another server) | version only increases; recovery key changes only by signed statement (`identity`) | key | one per known user | when nothing refers to it |
 | `devices` | device_key | identity_key, certificate, revoked_at | chains to identity (`identity`) | identity_key | ~3 per identity | revocations kept 1 year |
 | `home_accounts` | name | identity_key, user_handle, OPAQUE record or null | home only; name canonical lowercase; identity_key unique (`account`) | name, user_handle | one per home user; `suspended_at` while the operator suspends it | account deletion |
 | `closed_names` | name | closed_at | names of deleted accounts, never registered again (`account`) | name | one per deleted account | never |
