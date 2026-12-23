@@ -1924,6 +1924,16 @@ test.describe.serial("a community from its setup link", () => {
     await owner.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(forged);
     await owner.getByRole("button", { name: "Continue" }).click();
     const join = owner.getByRole("dialog", { name: "Join Go club" });
+    // Signed out, the account can't save a key to take part there under.
+    await join.getByRole("button", { name: "Join Go club" }).click();
+    await expect(join.getByRole("alert")).toContainText("You're signed out on this device. Sign in again, then join this community.");
+    sql(`UPDATE account_sessions SET expires_at = now() + interval '30 days' WHERE name = 'ada'`);
+    await owner.reload();
+    await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
+    await expect(owner.getByRole("region", { name: "You're signed out" })).toHaveCount(0);
+    await rail.getByRole("button", { name: "Add a server" }).click();
+    await owner.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(forged);
+    await owner.getByRole("button", { name: "Continue" }).click();
     await join.getByRole("button", { name: "Join Go club" }).click();
     await expect(join.getByRole("alert")).toContainText("isn't serving the community your invite is for", { timeout: 30_000 });
     await join.getByRole("button", { name: "Cancel" }).click();

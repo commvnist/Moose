@@ -10401,7 +10401,9 @@ async function newMemberKey(root: string) {
   // One the recovery key can't replace goes when joining again.
   const has = () => present(saved?.members ?? []).some((m) => m.root === root && !isStuck(m));
   if (!saved || has()) return;
-  if (!saved.token || !saved.vaultKey) throw new Problem("Sign in again on this device to join this community.");
+  const signedOut = () => !saved?.token || !saved.vaultKey || signInAgain() !== null;
+  const again = () => new Problem("You're signed out on this device. Sign in again, then join this community.", "JOIN_WAITED");
+  if (signedOut()) throw again();
   const moved = movedTo();
   if (moved) throw new Problem(`Your account moved to ${moved.address}. Sign in there to join this community.`);
   const { home } = saved;
@@ -10412,10 +10414,11 @@ async function newMemberKey(root: string) {
   saved.members = JSON.parse(mark_entry(members, "root", root, true, Date.now(), JSON.stringify(made))) as MemberEntry[];
   for (const wait of [...KEY_SAVE_WAITS_MS, null]) {
     if ((await syncVault("members")) && has()) return;
-    if (wait === null || !saved) break;
+    if (wait === null || signedOut()) break;
     await new Promise((resolve) => setTimeout(resolve, wait));
   }
   if (saved) saved.members = [...(saved.members ?? []).filter((m) => m.root !== root), ...before];
+  if (signedOut()) throw again();
   throw new Problem(
     `You haven't joined yet: your account's own server, ${serverName(home)}, didn't save a change that joining needs. Try again in a moment.`,
     "JOIN_WAITED",
