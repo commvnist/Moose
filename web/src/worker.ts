@@ -6233,7 +6233,7 @@ function deliverMessage(pending: PendingMessage, request: SendRequest, where: st
 /// Sends a message that failed once more. Its files went with it, so they
 /// are uploaded again first.
 async function retrySend(key: string) {
-  // Another tab was pressed first: its row goes here.
+  // Another tab sent it again or removed it first: its row is gone here.
   if (elsewhere.has(key)) return push();
   const sent = outgoing.get(key);
   const screen = sent && sessionOf(sent.where)?.screen;
