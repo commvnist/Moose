@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use moose_core::address::Host;
 use moose_core::community::Hub;
 use moose_core::keys::Purpose;
+use moose_core::status::SEALED_BYTES;
 use moose_proto::Message;
 use moose_proto::v1::client_frame::Request;
 use moose_proto::v1::{self as pb, Signed};
@@ -14,7 +15,7 @@ use moose_server::servers::public_address;
 use moose_server::{calls, failover, fuzzing};
 
 use crate::log::{GROUP, start};
-use crate::people::{PEOPLE, people};
+use crate::people::{PEOPLE, Person, people};
 use crate::reach::reached;
 use crate::records::Records;
 
@@ -33,7 +34,9 @@ pub const CARD: u8 = 5;
 pub const LIST: u8 = 6;
 /// The header that says which door a request came through.
 pub const DOOR: u8 = 7;
-const PEER_KINDS: u8 = 8;
+/// What another process of this server says of a status it stored.
+pub const NOTICE: u8 = 8;
+const PEER_KINDS: u8 = 9;
 
 pub const HERE: &str = "home.example";
 pub const FROM: &str = "other.example";
@@ -90,6 +93,20 @@ pub fn peer(data: &[u8]) {
                     let hex = |b: &u8| b.is_ascii_digit() || (b'a'..=b'f').contains(b);
                     assert!(bytes.len() == 32 && bytes.iter().all(hex));
                     reached("door");
+                }
+            }
+            NOTICE => {
+                if let Some((here, again)) = fuzzing::status_notice(bytes) {
+                    // Its last byte is 1 or anything else.
+                    let whose = bytes.len() - usize::from(here.is_some());
+                    assert_eq!(again.len(), bytes.len());
+                    assert_eq!(again[..whose], bytes[..whose]);
+                    assert_eq!(here, bytes.get(whose).map(|&b| b == 1));
+                    reached(if here.is_some() {
+                        "notice"
+                    } else {
+                        "notice of all"
+                    });
                 }
             }
             GRANT_HEADER => {
@@ -220,12 +237,14 @@ pub fn client_frame(data: &[u8]) {
     for (tag, bytes) in Records(data).take(8) {
         match tag % FRAME_KINDS {
             FRAME => {
-                if let Ok(frame) = pb::ClientFrame::decode(bytes)
-                    && let Some(Request::SubmitCommitPart(part)) = &frame.request
-                    && fuzzing::sized(part, PART)
-                {
-                    assert!(part.bytes.len() == PART || part.last && part.bytes.len() < PART);
-                    reached("part");
+                let frame = pb::ClientFrame::decode(bytes).unwrap_or_default();
+                match &frame.request {
+                    Some(Request::SubmitCommitPart(part)) if fuzzing::sized(part, PART) => {
+                        assert!(part.bytes.len() == PART || part.last && part.bytes.len() < PART);
+                        reached("part");
+                    }
+                    Some(request) => statuses(request),
+                    None => {}
                 }
             }
             _ => {
@@ -239,10 +258,51 @@ pub fn client_frame(data: &[u8]) {
                     assert_eq!(device, who.device.public(), "taken as another device's");
                     assert_eq!(frame.space, SPACE);
                     reached("relayed");
+                    frame.request.iter().for_each(statuses);
                 }
                 fuzzing::relayed(bytes, &host(HERE), SPACE, NOW);
             }
         }
+    }
+}
+
+/// The tag of what the person `n` stored.
+pub fn status_tag(n: u8) -> Vec<u8> {
+    vec![n; 8]
+}
+
+fn statuses(request: &Request) {
+    match request {
+        Request::SetStatus(s) if fuzzing::status_set(s) => {
+            let size = s.sealed.as_ref().map(Vec::len);
+            assert!(match size {
+                None => s.hidden.is_some(),
+                Some(size) => size == 0 || size == SEALED_BYTES,
+            });
+            reached("status set");
+        }
+        Request::GetStatuses(g) => {
+            let row = |(n, who): (u8, &Person)| pb::StatusRow {
+                member: who.id(),
+                tag: status_tag(n),
+                sealed: vec![n; SEALED_BYTES],
+            };
+            let held: Vec<_> = (0..).zip(people()).map(row).collect();
+            let given = fuzzing::statuses(&held, &g.have);
+            // Each is either sent or said to be kept.
+            let has = |r: &pb::StatusRow| g.have.contains(&r.tag);
+            let lacked: Vec<_> = held.iter().filter(|r| !has(r)).cloned().collect();
+            assert_eq!(given.rows, lacked);
+            assert_eq!(given.kept.len(), g.have.len().div_ceil(8));
+            for (i, tag) in g.have.iter().enumerate() {
+                let kept = given.kept[i / 8] >> (i % 8) & 1 == 1;
+                assert_eq!(kept, held.iter().any(|r| r.tag == *tag));
+            }
+            if lacked.len() < held.len() {
+                reached("statuses kept");
+            }
+        }
+        _ => {}
     }
 }
 

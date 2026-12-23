@@ -1,5 +1,6 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use moose_core::status::SEALED_BYTES;
 use moose_proto::Message;
 use moose_proto::v1 as pb;
 
@@ -7,7 +8,7 @@ use super::{Seeds, input};
 use crate::people::{people, unsigned};
 use crate::requests::{
     BODY, GROUPS, HERE, IDS, INVITE, ITEM, KINDS, MESSAGES, NONCE, OTHER, PACKAGES, PAGE_KINDS,
-    PASSWORD, PAYMENT, POSTED, REFUSED, SIGN_IN, TICKET, TOLD, VAULT,
+    PASSWORD, PAYMENT, POSTED, REFUSED, SIGN_IN, STATUSES, TICKET, TOLD, VAULT,
 };
 use crate::server::NOW;
 
@@ -153,6 +154,16 @@ pub fn requests() -> Seeds {
             ),
         ),
         (
+            "quiet",
+            input(
+                &[],
+                &[
+                    (BODY, b"\x1d{\"until\":1800000000}".to_vec()),
+                    (BODY, b"\x1d{\"until\":18446744073709551615}".to_vec()),
+                ],
+            ),
+        ),
+        (
             "vault",
             one(
                 VAULT,
@@ -232,8 +243,24 @@ pub fn pages() -> Seeds {
             log_head: 6,
             messages_through: 9,
             groups: vec![group(5)],
-            ..Default::default()
+            statuses: vec![6; 32],
         }],
+    };
+    let status = |member, tag, hidden| pb::PeerStatus {
+        row: Some(pb::StatusRow {
+            member,
+            tag,
+            sealed: vec![1; SEALED_BYTES],
+        }),
+        hidden,
+    };
+    let statuses = pb::PeerStatuses {
+        statuses: vec![
+            status(people()[0].id(), vec![1; 8], false),
+            status(people()[1].id(), vec![], true),
+            status(vec![9; 32], vec![1; 8], false),
+        ],
+        more: true,
     };
     let reach = pb::PeerReach {
         out_of_reach: true,
@@ -283,6 +310,7 @@ pub fn pages() -> Seeds {
         ("told", one(TOLD, told.encode_to_vec())),
         ("refused", one(REFUSED, refused)),
         ("commits", one(OTHER, commits.encode_to_vec())),
+        ("statuses", one(STATUSES, statuses.encode_to_vec())),
         ("heads", one(OTHER, heads.encode_to_vec())),
         ("reach", one(OTHER, reach.encode_to_vec())),
         ("answer", one(OTHER, answer.encode_to_vec())),

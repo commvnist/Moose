@@ -1,5 +1,6 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use moose_core::status::SEALED_BYTES;
 use moose_proto::Message;
 use moose_proto::v1 as pb;
 use moose_proto::v1::client_frame::Request;
@@ -9,8 +10,8 @@ use super::{Seeds, input};
 use crate::people::people;
 use crate::server::{
     ADDRESS, BEARER, BLOB, CARD, CLAIMS, DOOR, FAILOVER, FRAME, FROM, GRANT, GRANT_HEADER, HEADER,
-    HERE, LIST, LIVEKIT, NETWORK, NOW, PART, PARTICIPANT, POST, RELAYED, ROOM, SPACE, SUBSCRIPTION,
-    TOKEN,
+    HERE, LIST, LIVEKIT, NETWORK, NOTICE, NOW, PART, PARTICIPANT, POST, RELAYED, ROOM, SPACE,
+    SUBSCRIPTION, TOKEN, status_tag,
 };
 
 /// The key of a browser, from RFC 8291's example.
@@ -83,6 +84,19 @@ pub fn peer() -> Seeds {
             input(
                 &[],
                 &[(HEADER, format!("other.example:8443 now {signature}"))],
+            ),
+        ),
+        (
+            "status stored",
+            input(
+                &[],
+                &[
+                    (
+                        NOTICE,
+                        [&[0, 0, 0, 0, 0, 0, 0, 5][..], &people()[1].id(), &[1]].concat(),
+                    ),
+                    (NOTICE, vec![0, 0, 0, 0, 0, 0, 0, 5]),
+                ],
             ),
         ),
         ("failover", input(&[], &[(FAILOVER, moved.encode_to_vec())])),
@@ -166,20 +180,55 @@ pub fn client_frame() -> Seeds {
             frame(Request::SubmitCommitPart(part)).encode_to_vec(),
         )
     };
-    let relayed = pb::HubRequest {
-        hub: HERE.into(),
-        space: SPACE,
-        frame: Some(frame(Request::GetHead(pb::GetHead::default()))),
-        time: NOW,
-        nonce: vec![1; 16],
-        device_key: people()[0].device.public().to_vec(),
+    let relayed = |request| {
+        let asked = pb::HubRequest {
+            hub: HERE.into(),
+            space: SPACE,
+            frame: Some(frame(request)),
+            time: NOW,
+            nonce: vec![1; 16],
+            device_key: people()[0].device.public().to_vec(),
+        };
+        (RELAYED, asked.encode_to_vec())
     };
+    let set = |sealed, hidden| {
+        Request::SetStatus(pb::SetStatus {
+            sealed,
+            replaces: status_tag(0),
+            hidden,
+        })
+    };
+    let get = Request::GetStatuses(pb::GetStatuses {
+        have: (0..9).map(status_tag).rev().collect(),
+        ..Default::default()
+    });
     vec![
         (
             "parts",
             input(&[], &[part(0, PART, false), part(1, 3, true)]),
         ),
-        ("relayed", input(&[], &[(RELAYED, relayed.encode_to_vec())])),
+        (
+            "relayed",
+            input(&[], &[relayed(Request::GetHead(pb::GetHead::default()))]),
+        ),
+        (
+            "own status",
+            input(
+                &[],
+                &[
+                    relayed(set(Some(vec![1; SEALED_BYTES]), None)),
+                    (FRAME, frame(set(None, Some(true))).encode_to_vec()),
+                    // Neither is taken.
+                    relayed(set(Some(vec![1; SEALED_BYTES + 1]), None)),
+                    (FRAME, frame(set(None, None)).encode_to_vec()),
+                ],
+            ),
+        ),
+        // A last byte of `kept` that holds one bit.
+        (
+            "statuses",
+            input(&[], &[(FRAME, frame(get).encode_to_vec())]),
+        ),
     ]
 }
 

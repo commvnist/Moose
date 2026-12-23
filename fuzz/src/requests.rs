@@ -5,12 +5,14 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_core::address::Host;
 use moose_core::encryption::{key_package_owner, key_package_ref};
-use moose_core::keys::Purpose;
+use moose_core::keys::{PublicKey, Purpose};
+use moose_core::status::SEALED_BYTES;
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, Signed};
 use moose_server::{delivery, failover, fuzzing, network};
 
 use crate::items::signed_item;
+use crate::log::{GROUP, start};
 use crate::people::{self, Person, people};
 use crate::reach::reached;
 use crate::records::Records;
@@ -81,6 +83,13 @@ pub fn requests(data: &[u8]) {
                     if let Some(written) = read(body) {
                         assert!(read(&written).is_some(), "{name} isn't read as written");
                         reached(name);
+                    }
+                    if name == "Quiet"
+                        && let Some(until) = fuzzing::quiet_ends(body)
+                    {
+                        // PostgreSQL's times end in the year 294276.
+                        assert!((0..9_224_318_016_000).contains(&until));
+                        reached("quiet until");
                     }
                 }
             }
@@ -182,7 +191,9 @@ pub const TOLD: u8 = 3;
 pub const REFUSED: u8 = 4;
 /// What is stored or compared as it came: every other page.
 pub const OTHER: u8 = 5;
-pub const PAGE_KINDS: u8 = 6;
+/// The members' statuses.
+pub const STATUSES: u8 = 6;
+pub const PAGE_KINDS: u8 = 7;
 
 pub fn pages(data: &[u8]) {
     for (tag, bytes) in Records(data).take(8) {
@@ -220,6 +231,11 @@ pub fn pages(data: &[u8]) {
                 }
             }
             TOLD => told(bytes),
+            STATUSES => {
+                if let Ok(page) = pb::PeerStatuses::decode(bytes) {
+                    statuses(page);
+                }
+            }
             REFUSED => {
                 if let Some((&status, body)) = bytes.split_first() {
                     let status = 400 + u16::from(status);
@@ -248,6 +264,31 @@ pub fn pages(data: &[u8]) {
                     reached("answer");
                 }
             }
+        }
+    }
+}
+
+fn statuses(page: pb::PeerStatuses) {
+    let state = &start(GROUP).state;
+    let said = page.clone().statuses;
+    for (member, hidden, tag, sealed) in fuzzing::copied_statuses(state, page) {
+        let whose = PublicKey::from_bytes(&member).expect("a member's key");
+        assert!(state.is_member(&whose), "a stranger's status is kept");
+        let row = pb::StatusRow {
+            member,
+            tag: tag.clone().unwrap_or_default(),
+            sealed: sealed.clone().unwrap_or_default(),
+        };
+        let of = |s: &&pb::PeerStatus| s.row.as_ref().is_some_and(|r| r.member == row.member);
+        if let (Some(tag), Some(sealed)) = (&tag, &sealed) {
+            assert!(tag.len() == 8 && sealed.len() == SEALED_BYTES);
+            let row = Some(row);
+            assert!(said.iter().any(|s| s.row == row && s.hidden == hidden));
+            reached("status copied");
+        } else {
+            assert!(tag.is_none() && sealed.is_none(), "half a status");
+            assert!(said.iter().filter(of).any(|s| s.hidden == hidden));
+            reached("only who appears offline");
         }
     }
 }
