@@ -151,7 +151,7 @@ import { deletionKey, emptied } from "./deletions";
 import { editsMessage } from "./rich";
 import { SEALED_PLACEHOLDERS, claimedName, readable, unnamedGroup, withNames } from "./names";
 import { takesNaming } from "./threads";
-import { highest, lacksAll, listingOf, lostFrom, olderIn, VaultSync, wholeVault, type Listing, type VaultDevice, type VaultItem, type VaultSeen } from "./vault";
+import { highest, indexOf, lacksAll, listingOf, lostFrom, olderIn, VaultSync, wholeVault, type Listing, type VaultDevice, type VaultItem, type VaultSeen } from "./vault";
 import { blockedKeys, blockedPeople, entriesOf, learnKeys } from "./blocked";
 import { channelPlace, FOR_GOOD, isMuted, levelIn, nextEnd, threadPlace, type PlaceEntry } from "./levels";
 import { communityKey, domainOf, hostNaming, originOf, parseCommunityKey, parseHost, serverName } from "./links";
@@ -5887,6 +5887,7 @@ function homeScreen(): HomeScreen | null {
     newSignIns: accountChange(saved, "sign-in"),
     heardMove: heardScreen(),
     listsChangedAt,
+    listsFrom: saved.listsFrom ?? null,
     heardKeys: saved.heardKeys === true,
     // One listed again since it was signed out is shown as listed only.
     signedOut: signedOut.filter((d) => !info(keysOf(saved!).document).devices.some((l) => l.device === d.device)),
@@ -10086,6 +10087,7 @@ async function signInWith(
   const root = entries.find((e) => e.server === host)?.root;
   const profileKey = held<{ key: string }>("profile")?.key;
   const members = held<MemberEntry[]>("members");
+  const listsFrom = seen ? 0 : (indexOf(JSON.stringify(held("index")))?.at ?? 0);
   // An invite to a community hosted here that isn't its own.
   const hosted = inviteCode ? hostedJoin(host, inviteCode) : null;
   const state: Saved = {
@@ -10123,6 +10125,7 @@ async function signInWith(
     ...(members ? { members: JSON.parse(merge_entries(JSON.stringify(members), "[]", ENTRY_KEY.members)) as MemberEntry[] } : {}),
     // What the other one saw, this one doesn't hold yet.
     ...(seen ? { vaultSeen: { ...seen, lacks: lacksAll(seen) } } : {}),
+    ...(listsFrom ? { listsFrom } : {}),
     // The person was told just now.
     ...(anyway ? { olderLists: { at: Date.now(), back: false, done: true }, listsAnyway: true } : {}),
   };
@@ -12025,6 +12028,11 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     case "warningDone":
       if (saved?.olderLists) saved.olderLists.done = true;
+      await persist();
+      push();
+      return null;
+    case "listsFromSeen":
+      delete saved?.listsFrom;
       await persist();
       push();
       return null;

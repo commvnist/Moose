@@ -7075,6 +7075,17 @@ test("a device given an older copy of a saved list puts the newer one back, and 
     await expect
       .poll(async () => ((await keptAccount(phone)).blocked as { name: string }[]).map((b) => b.name).sort(), { timeout: 30_000 })
       .toEqual(["Mallory", "Trudy"]);
+    // It says how recent they are, until that is read.
+    const recent = phone.getByRole("region", { name: "Your saved lists" });
+    await expect(recent).toContainText("Your saved lists last changed today at ");
+    await screen(phone, "66-lists-from");
+    await phones(phone, recent, "66-phone-lists-from");
+    await recent.getByRole("button", { name: "OK" }).click();
+    await expect(recent).toHaveCount(0);
+    await phone.reload();
+    await expect(phone.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    await expect(recent).toHaveCount(0);
+    await expect(page.getByRole("region", { name: "Your saved lists" })).toHaveCount(0);
     await expect(await devices(phone)).toHaveCount(2);
     await expect(phone.getByText(/^Your saved lists last changed today at /)).toBeVisible();
     await screen(phone, "62-lists-changed");

@@ -44,6 +44,24 @@ export function PasswordChanged({ change }: { change: AccountChange }) {
   );
 }
 
+/// When the lists this device signed in with last changed, for someone to see
+/// whether that is all they did.
+export function ListsFrom({ at }: { at: number }) {
+  return (
+    <div className="banner" role="region" aria-label="Your saved lists">
+      <p role="status" title={full(at)}>
+        <strong>{sentence(`Your saved lists last changed ${when(at)}`)}</strong> If you added friends or servers, or blocked
+        someone, after that, your server gave this device an older copy: open Moose on a device you already use.
+      </p>
+      <div className="row">
+        <button type="button" onClick={() => void client.request({ op: "listsFromSeen" })}>
+          OK
+        </button>
+      </div>
+    </div>
+  );
+}
+
 /// A sign-in from elsewhere, or a device linked by another one.
 export function NewSignIns({ change }: { change: AccountChange }) {
   const [changing, setChanging] = useState(false);

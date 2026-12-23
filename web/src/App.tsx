@@ -8,7 +8,7 @@ import {
   type FormEvent,
   type RefObject,
 } from "react";
-import { NewSignIns, PasswordChanged } from "./AccountNotices";
+import { ListsFrom, NewSignIns, PasswordChanged } from "./AccountNotices";
 import { BlockButton, BlockSetting, BlockedBanner, useBlocked } from "./Blocking";
 import { CallBar } from "./calls/CallBar";
 import { CallSide } from "./calls/CallStage";
@@ -1613,7 +1613,8 @@ function Shell({
       {screen.home?.passwordChanged ? (
         <PasswordChanged change={screen.home.passwordChanged} />
       ) : (
-        screen.home?.newSignIns && <NewSignIns change={screen.home.newSignIns} />
+        (screen.home?.newSignIns && <NewSignIns change={screen.home.newSignIns} />) ||
+        (!!screen.home?.listsFrom && <ListsFrom at={screen.home.listsFrom / 1000} />)
       )}
       <ServerRail screen={screen} onAdd={() => setAdding(true)} />
       {screen.atHome && screen.home ? (

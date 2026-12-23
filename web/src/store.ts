@@ -339,6 +339,9 @@ export interface Saved {
   /// The person signed in though the home left some of the lists out: nothing
   /// waits for those, until they are here.
   listsAnyway?: true;
+  /// When the lists this device signed in with last changed, until the person
+  /// has read so.
+  listsFrom?: number;
   /// What this device has read, by server host or conversation key.
   read?: Record<string, ReadMarks>;
   notify?: SavedNotify;

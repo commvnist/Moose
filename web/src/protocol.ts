@@ -311,6 +311,8 @@ export type Request =
   | { op: "viewing"; place: string | null; channel: number | null; visible: boolean }
   /// The account's warning came on screen.
   | { op: "warningSeen"; warning: string }
+  /// The person read when the lists this device signed in with changed.
+  | { op: "listsFromSeen" }
   /// The person has read the warning that `warningEnds` says ends so.
   | { op: "warningDone" }
   /// Changes this device's notification settings.
@@ -1407,6 +1409,8 @@ export interface HomeScreen {
   /// When the account's saved lists last changed, on any device (Unix ms);
   /// null until its home has said.
   listsChangedAt: number | null;
+  /// The same as this device signed in, while the person hasn't read it.
+  listsFrom: number | null;
   /// This device heard that the account's keys were changed, and no home of
   /// the account has word of it: the person is asked.
   heardKeys: boolean;
