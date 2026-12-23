@@ -2582,6 +2582,11 @@ img.avatar {
   white-space: nowrap;
 }
 
+/* Dimmed with the name already. */
+.member.offline .member-status {
+  color: inherit;
+}
+
 .profile-head,
 .profile-picture-row {
   display: flex;
