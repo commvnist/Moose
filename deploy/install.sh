@@ -74,6 +74,8 @@ RECIPIENT="$DIR/backup-recipient"
 # typed. No key is ever in a file, an argument or the environment: a name that
 # came from the environment would go on to each program, so it's unset first.
 unset BACKUP_KEY SETTINGS TYPING PROBE NEW_KEY
+# From .env alone: Compose would take these over it, and show a hidden server.
+unset MOOSE_PRIVATE MOOSE_DOOR MOOSE_DOOR_BEFORE
 BACKUP_KEY="" SETTINGS="" TYPING="" PROBE="" NEW_KEY=""
 # Whether a key is on the screen.
 KEY_SHOWS=""
@@ -278,6 +280,7 @@ need_server() {
 # ---- Settings (.env) ----
 
 random_hex() { od -An -N32 -tx1 /dev/urandom | tr -d ' \n'; }
+is_door() { printf '%s\n' "$1" | grep -qx '[0-9a-f]\{32\}'; }
 
 # The settings an owner may change: name, value when not set, what it does.
 settings_list() {
@@ -319,7 +322,7 @@ ensure_env() { # ensure_env <domain> <file> [<server image, if it's to be anothe
         touch "$env"
         {
             # A value given again replaces the one kept.
-            sed -e '' ${ip:+-e '/^MOOSE_PUBLIC_IP=/d'} ${image:+-e '/^MOOSE_IMAGE=/d'} "$env"
+            sed -e '/^MOOSE_DOOR=$/d' ${ip:+-e '/^MOOSE_PUBLIC_IP=/d'} ${image:+-e '/^MOOSE_IMAGE=/d'} "$env"
             # A file edited without a final newline would join the next line.
             [ -z "$(tail -c1 "$env")" ] || echo
             has MOOSE_DOMAIN || printf 'MOOSE_DOMAIN=%s\n' "$1"
@@ -328,6 +331,7 @@ ensure_env() { # ensure_env <domain> <file> [<server image, if it's to be anothe
             has LIVEKIT_API_SECRET || printf 'LIVEKIT_API_SECRET=%s\n' "$(random_hex)"
             has MOOSE_MEDIA_MAX_GB || printf 'MOOSE_MEDIA_MAX_GB=%s\n' "$(media_cap)"
             has MOOSE_MEMORY_MB || printf 'MOOSE_MEMORY_MB=%s\n' "$(memory_share)"
+            [ -n "$(setting MOOSE_DOOR "$env")" ] || printf 'MOOSE_DOOR=%s\n' "$(first_door)"
             [ -z "$image" ] || printf 'MOOSE_IMAGE=%s\n' "$image"
             [ -z "$ip" ] || printf 'MOOSE_PUBLIC_IP=%s\n' "$ip"
         } > "$env.new"
@@ -339,6 +343,27 @@ ensure_env() { # ensure_env <domain> <file> [<server image, if it's to be anothe
             done
         } >> "$env.new"
     ) && mv "$env.new" "$env" || fail "Couldn't write $env. $SAFE"
+}
+
+# The secret in this server's links (private mode): the one it last ran with,
+# if .env lost it, so that nobody is locked out.
+first_door() {
+    local door
+    door="$(setting MOOSE_DOOR "$GOOD/.env")"
+    is_door "$door" || door="$(random_hex | cut -c 1-32)"
+    printf '%s' "$door"
+}
+
+# Sets a value in next/, in place of the line that has it, so the file keeps
+# its order.
+put_setting() { # put_setting <name> <value>
+    (umask 077; name="$1" line="$1=$2" awk '
+        # Not as arguments, which everyone on the machine can read.
+        BEGIN { name = ENVIRON["name"]; line = ENVIRON["line"] }
+        index($0, name "=") == 1 { if (!set) print line; set = 1; next }
+        index($0, "#" name "=") == 1 && !set { print line; set = 1; next }
+        { print } END { if (!set) print line }' "$NEXT/.env" > "$NEXT/.env.new")
+    mv "$NEXT/.env.new" "$NEXT/.env"
 }
 
 # How many gigabytes of files members may store: half the space free now
@@ -365,7 +390,8 @@ free_kb() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print $4
 # nothing, and nothing else would say so.
 name_unknown_settings() { # name_unknown_settings <the folder .env is in>
     local known name plain meant k
-    known="$(grep -ho '\${MOOSE_[A-Z_]*' "$1"/*.yaml | cut -c 3- | sort -u)"
+    # A version from before private mode doesn't name its settings, which wait.
+    known="$({ grep -ho '\${MOOSE_[A-Z_]*' "$1"/*.yaml | cut -c 3-; printf 'MOOSE_%s\n' DOOR DOOR_BEFORE PRIVATE; } | sort -u)"
     sed -n 's/^\(MOOSE_[A-Za-z0-9_]*\)=.*/\1/p' "$1/.env" | sort -u | while read -r name; do
         ! printf '%s\n' "$known" | grep -qx "$name" || continue
         plain="$(printf '%s' "$name" | tr -d _ | tr '[:lower:]' '[:upper:]')"
@@ -380,12 +406,29 @@ name_unknown_settings() { # name_unknown_settings <the folder .env is in>
 # nothing.
 check_settings() {
     local said why
+    check_door "$NEXT"
     if said="$(compose_next run --rm --no-deps -T moosed check-config 2>&1)"; then return 0; fi
     printf '%s\n' "$said" >> "$LOG"
     why="$(printf '%s\n' "$said" | sed -n 's/^moosed: //p' | last_line)"
     [ -z "$why" ] || fail "The settings can't work: $why. $SAFE"
     fail "The server's program couldn't be run to check the settings. Docker said: $(printf '%s\n' "$said" | last_line) $SAFE"
 }
+
+# Refuses settings of private mode that aren't what the Caddyfile takes them
+# for: one could open the server to anyone. Doesn't show them.
+check_door() { # check_door <the folder .env is in>
+    local before
+    knows_door "$1" || return 0
+    is_door "$(setting MOOSE_DOOR "$1/.env")" || fail "MOOSE_DOOR in .env isn't 32 characters of 0-9 and a-f. It is the secret in this server's links, so put back what it was; $GOOD/.env has it as it last worked. $SAFE"
+    before="$(setting MOOSE_DOOR_BEFORE "$1/.env")"
+    [ -z "$before" ] || is_door "$before" || fail "MOOSE_DOOR_BEFORE in .env isn't 32 characters of 0-9 and a-f. Put back what it was, or take the line out. $SAFE"
+    case "$(setting MOOSE_PRIVATE "$1/.env")" in '' | true | false) ;; *) fail "MOOSE_PRIVATE in .env is neither true nor false. $SAFE" ;; esac
+}
+
+# Whether the version whose files a folder has knows private mode.
+knows_door() { grep -qs MOOSE_DOOR "$1/Caddyfile"; } # knows_door <folder>
+# Whether strangers get an empty page from what a folder has.
+hides() { knows_door "$1" && [ "$(setting MOOSE_PRIVATE "$1/.env")" = true ]; } # hides <folder>
 
 # ---- Addresses and ports ----
 
@@ -534,13 +577,22 @@ dns_fail() { # dns_fail <domain> <its address>
 # Sets HTTPS to yes, here (it answers on this machine, but not under its
 # public address from here, as behind some routers) or no.
 https_now() { # https_now <domain>
-    local insecure
-    insecure=""
-    [ "$TLS" != internal ] || insecure=-k
-    # shellcheck disable=SC2086 # $insecure is one option or none
-    if curl -fsS $insecure --max-time 5 "https://$1/healthz" >/dev/null 2>&1; then HTTPS=yes
-    elif HTTPS_SAID="$(curl -fsS $insecure --max-time 5 --resolve "$1:443:127.0.0.1" "https://$1/healthz" 2>&1 >/dev/null)"; then HTTPS=here
+    if healthz "$1" >/dev/null 2>&1; then HTTPS=yes
+    elif HTTPS_SAID="$(healthz "$1" --resolve "$1:443:127.0.0.1" 2>&1 >/dev/null)"; then HTTPS=here
     else HTTPS=no; fi
+}
+
+# Asked through the door of the Caddy that runs, if it has one: in private mode
+# there's no other way in, and .env may have another door by now. On standard
+# input, as others on this machine can read a program's arguments.
+healthz() { # healthz <domain> [<option of curl>...]
+    local domain door insecure
+    domain="$1" insecure=""
+    shift
+    [ "$TLS" != internal ] || insecure=-k
+    door="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$(container caddy)" 2>/dev/null | sed -n 's/^MOOSE_DOOR=//p')"
+    # shellcheck disable=SC2086 # $insecure is one option or none
+    printf 'url = "https://%s/%shealthz"\n' "$domain" "${door:+$door/}" | curl -fsS $insecure --max-time 5 "$@" -K -
 }
 
 wait_https() { # wait_https <domain> <seconds>
@@ -2471,14 +2523,7 @@ change_settings() {
         esac
         changed="${changed:+$changed, }$name"
         case "$value" in *[!A-Za-z0-9_.,:/#@+=-]*) fail "The value of $name holds a character that can't be in one. $SAFE" ;; esac
-        # In place of the line that has it, so the file keeps its order.
-        (umask 077; name="$name" line="$name=$value" awk '
-            # Not as arguments, which everyone on the machine can read.
-            BEGIN { name = ENVIRON["name"]; line = ENVIRON["line"] }
-            index($0, name "=") == 1 { if (!set) print line; set = 1; next }
-            index($0, "#" name "=") == 1 && !set { print line; set = 1; next }
-            { print } END { if (!set) print line }' "$NEXT/.env" > "$NEXT/.env.new")
-        mv "$NEXT/.env.new" "$NEXT/.env"
+        put_setting "$name" "$value"
     done
     ensure_env "$domain" "$NEXT/.env"
     forget_environment
@@ -2541,6 +2586,7 @@ start() {
     domain="$(setting MOOSE_DOMAIN)"
     need_database
     SAFE="Messages and files are untouched. What's wrong: sudo $MOOSE doctor"
+    check_door "$DIR"
     doing "Starting the server"
     start_stack || fail "The server didn't start. $(why_not) $SAFE"
     ok "The server runs"
