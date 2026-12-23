@@ -325,6 +325,13 @@ async fn valkey_restarted(server: &TestServer) -> Vec<(String, String)> {
         .query_async(&mut valkey)
         .await
         .unwrap();
+    let _: () = redis::cmd("EVAL")
+        .arg("for _, k in ipairs(redis.call('KEYS', ARGV[1])) do redis.call('DEL', k) end")
+        .arg(0)
+        .arg(format!("moose:*:{database}:upload-key"))
+        .query_async(&mut valkey)
+        .await
+        .unwrap();
     let mut held = Vec::new();
     for key in keys {
         let sum = redis::cmd("GETDEL")
@@ -858,8 +865,9 @@ async fn nothing_stored_tells_who_sent_a_file() {
     let before = rows_naming(&server, &guest).await;
     assert!(!before.is_empty());
     let file = uploaded(&server, &mut guests, chat).await.unwrap();
-    let unsent = rows_naming(&server, &guest).await;
-    assert!(unsent.len() > before.len(), "an unsent file names nobody");
+    // Nor does one that isn't sent, whose row PostgreSQL's old copies and
+    // log keep for a while.
+    assert_eq!(rows_naming(&server, &guest).await, before);
     post(&mut guests, text(chat, [7; 32], vec![file])).await;
     assert_eq!(rows_naming(&server, &guest).await, before);
 
@@ -879,6 +887,40 @@ async fn nothing_stored_tells_who_sent_a_file() {
     let compose = include_str!("../../../deploy/compose.yaml");
     let command = r#"["valkey-server", "--save", "", "--appendonly", "no", "--slowlog-log-slower-than", "-1"]"#;
     assert!(compose.contains(command));
+}
+
+/// An upload is its uploader's alone in every process, and is still sent when
+/// the Valkey, with the key that marked it, restarts, and the server too.
+#[tokio::test]
+async fn an_upload_is_sent_though_the_key_that_marks_it_is_lost() {
+    let (server, _, _community) = with_valkey().await;
+    let (host, guest) = (Person::new(), Person::new());
+    let (mut guests, _) = Client::login(&server, &guest).await;
+    let (_hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
+    guests.open_space(chat.space).await.unwrap();
+    let mut files = Vec::new();
+    for _ in 0..3 {
+        files.push(uploaded(&server, &mut guests, chat).await.unwrap());
+    }
+    // A process that knows the key sees whose they are.
+    let server = server.restart_with(|_| ()).await;
+    let (mut hosts, _) = Client::login(&server, &host).await;
+    hosts.open_space(chat.space).await.unwrap();
+    let hers = |file: &Vec<u8>| text(chat, [7; 32], vec![file.clone()]);
+    let send = Request::SendMessage(hers(&files[0]));
+    let refused = patient(&mut hosts, send).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotFound);
+    let (mut guests, _) = Client::login(&server, &guest).await;
+    guests.open_space(chat.space).await.unwrap();
+    post(&mut guests, hers(&files[0])).await;
+
+    valkey_restarted(&server).await;
+    post(&mut guests, hers(&files[1])).await;
+    let server = server.restart_with(|_| ()).await;
+    let (mut guests, _) = Client::login(&server, &guest).await;
+    guests.open_space(chat.space).await.unwrap();
+    post(&mut guests, hers(&files[2])).await;
+    settled(&server, &guest, 40).await;
 }
 
 /// The sum of the last 30 days, and that of the 30 before, count for what

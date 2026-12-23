@@ -17,6 +17,7 @@ use crate::error::ServerError;
 use crate::limits::Episodes;
 use crate::media::hex;
 use crate::sent::{Sent, megabytes};
+use crate::uploaders::Uploaders;
 
 /// The part of the cap files outside this server's community leave to it:
 /// a quarter, so an owner whose people mostly write each other directly
@@ -117,6 +118,8 @@ impl Sum {
 struct Sums {
     read_at: Option<Instant>,
     all: Sum,
+    /// By what the rows hold of them ([`crate::uploaders`]), and what was
+    /// taken since by the account.
     people: HashMap<Vec<u8>, Sum>,
     servers: HashMap<String, Sum>,
     accounts: HashMap<Vec<u8>, Sum>,
@@ -178,7 +181,8 @@ impl Sums {
 
     /// What `holder` holds, where what was held before the parts doesn't
     /// count if `spared`.
-    fn held(&self, holder: &Holder<'_>, spared: bool) -> Held {
+    /// `theirs`: what the rows hold of a person.
+    fn held(&self, holder: &Holder<'_>, theirs: &[Vec<u8>], spared: bool) -> Held {
         let of = |sum: Option<&Sum>| {
             let sum = sum.copied().unwrap_or_default();
             if spared {
@@ -191,7 +195,7 @@ impl Sums {
         Held {
             all: self.all.all,
             own: match holder {
-                Holder::Person(p, _) => of(self.people.get(p.as_bytes().as_slice())),
+                Holder::Person(..) => theirs.iter().map(|mark| of(self.people.get(mark))).sum(),
                 Holder::Server(s, _) => of(self.servers.get(*s)),
             },
             account: match holder {
@@ -209,8 +213,8 @@ pub struct Sending {
     shares: Arc<Shares>,
     who: PublicKey,
     size: u64,
-    /// What of it the sums held as unsent, as read then.
-    unsent: u64,
+    /// What of it the sums held as unsent, as read then, and by which mark.
+    unsent: Vec<(Vec<u8>, u64)>,
     read_at: Option<Instant>,
 }
 
@@ -239,8 +243,9 @@ impl Drop for Sending {
         self.shares.arrived(&self.who, self.size);
         let mut sums = self.shares.sums.lock().expect("sums lock");
         if sums.read_at == self.read_at {
-            let person = sums.people.entry(self.who.as_bytes().to_vec());
-            person.or_default().all += self.unsent;
+            for (mark, unsent) in std::mem::take(&mut self.unsent) {
+                sums.people.entry(mark).or_default().all += unsent;
+            }
         }
     }
 }
@@ -265,6 +270,8 @@ pub struct Shares {
     storing: Mutex<Storing>,
     /// What each person sent in conversations, whose files no longer say so.
     pub sent: Sent,
+    /// Whose the uploads are that aren't sent.
+    pub uploaders: Uploaders,
     /// Bytes of each person's on their way there ([`Sending`]). Changed and
     /// read under the lock of `sums`.
     on_the_way: Mutex<HashMap<PublicKey, u64>>,
@@ -290,7 +297,8 @@ impl Shares {
             since: parts_since(dir).await?,
             sums: Mutex::default(),
             storing: Mutex::default(),
-            sent: Sent::new(bus),
+            sent: Sent::new(bus.clone()),
+            uploaders: Uploaders::new(bus),
             on_the_way: Mutex::default(),
             judging: tokio::sync::RwLock::default(),
             reading: tokio::sync::Mutex::default(),
@@ -339,9 +347,16 @@ impl Shares {
     pub fn sending(self: &Arc<Self>, who: &PublicKey, size: u64) -> Sending {
         let mut sums = self.sums.lock().expect("sums lock");
         let read_at = sums.read_at;
-        let person = sums.people.entry(who.as_bytes().to_vec()).or_default();
-        let unsent = size.min(person.all.saturating_sub(person.before));
-        person.all -= unsent;
+        let mut left = size;
+        let mut unsent = Vec::new();
+        for mark in self.uploaders.known(who).theirs {
+            if let Some(sum) = sums.people.get_mut(&mark) {
+                let of_it = left.min(sum.all.saturating_sub(sum.before));
+                sum.all -= of_it;
+                left -= of_it;
+                unsent.push((mark, of_it));
+            }
+        }
         *self.way().entry(*who).or_default() += size;
         Sending {
             shares: self.clone(),
@@ -431,6 +446,10 @@ impl Shares {
                 }
                 _ => self.read(within.unwrap_or(SUMS_KEPT_TO_REFUSE)).await?,
             }
+            let theirs = match holder {
+                Holder::Person(p, _) => self.uploaders.marks(p).await.theirs,
+                Holder::Server(..) => Vec::new(),
+            };
             let _judging = self.judging.read().await;
             let sent = match holder {
                 Holder::Person(p, _) => self.sent.by(p, now).await,
@@ -438,7 +457,7 @@ impl Shares {
             };
             let mut sums = self.sums.lock().expect("sums lock");
             let past = self.was_past(&sums, holder.member(), now);
-            held = sums.held(holder, self.first_month(now));
+            held = sums.held(holder, &theirs, self.first_month(now));
             if let Holder::Person(p, _) = holder {
                 let way = self.way().get(*p).copied().unwrap_or_default();
                 held.own = held.own.saturating_add(sent).saturating_add(way);
@@ -668,8 +687,15 @@ mod tests {
         let key = who.as_bytes().to_vec();
         shares.sums.lock().unwrap().people.insert(key, sum);
         let sending = shares.sending(&who, 3);
-        assert_eq!(sending.unsent, 0);
-        let held = |sums: &Sums| sums.held(&Holder::Person(&who, false), true).own;
+        assert_eq!(sending.unsent, [(who.as_bytes().to_vec(), 0)]);
+        let held = |sums: &Sums| {
+            sums.held(
+                &Holder::Person(&who, false),
+                &[who.as_bytes().to_vec()],
+                true,
+            )
+            .own
+        };
         assert_eq!(held(&shares.sums.lock().unwrap()), 0);
     }
 

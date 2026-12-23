@@ -51,6 +51,7 @@ pub mod shares;
 pub mod spaces;
 pub mod tickets;
 mod turns;
+pub mod uploaders;
 pub mod web;
 pub mod webhooks;
 

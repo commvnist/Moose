@@ -1780,6 +1780,12 @@ impl Delivery {
         now: u64,
     ) -> Result<pb::MessageAccepted, Failure> {
         let files = &m.attachments;
+        let marks = match sender {
+            Sender::Signed(session) if community.is_conversation() && !files.is_empty() => {
+                Some(self.shares.uploaders.marks(&session.identity).await)
+            }
+            _ => None,
+        };
         let _turn = self.turn(community).await;
         // Shared with other senders, exclusive of a commit to the group in
         // any process, until the message is stored.
@@ -2010,7 +2016,7 @@ impl Delivery {
                 files,
                 id,
                 now,
-                community.is_conversation(),
+                marks.as_ref(),
             )
             .await?;
             if let Sender::Signed(session) = sender

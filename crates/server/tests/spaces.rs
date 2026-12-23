@@ -746,8 +746,10 @@ async fn a_conversation_s_files_are_kept_without_who_uploaded_them() {
         attachments: vec![ready.blob.clone()],
         ..Default::default()
     };
-    // Until it is sent it is Bob's, and only he can send it.
-    assert_eq!(uploader().await, bob.id().to_vec());
+    // Until it is sent only Bob can send it, and nothing says it is his.
+    let unsent = uploader().await;
+    assert_eq!(unsent.len(), 40);
+    assert!(!unsent.windows(32).any(|w| w == bob.id().as_bytes()));
     let hers = pb::SendMessage {
         send_id: vec![2; 16],
         ..with_file.clone()
@@ -756,6 +758,38 @@ async fn a_conversation_s_files_are_kept_without_who_uploaded_them() {
     assert_eq!(code(&refused), ErrorCode::NotFound);
     sent(&mut b, with_file).await.unwrap();
     assert_eq!(uploader().await, Vec::<u8>::new());
+}
+
+/// What an upload stores names nobody, and still takes no file for an
+/// account suspended meanwhile.
+#[tokio::test]
+async fn an_upload_to_a_conversation_ends_with_its_account_s_suspension() {
+    use moose_server::operator;
+    let (server, alice, mut a, bob, mut b, _) = group_with_bob().await;
+    make_home_account(&server, &bob, "bob").await;
+    let (channel, _) = channel_in(&mut a, &alice, 0).await;
+    let create = pb::CreateUpload {
+        channel,
+        size: 4,
+        read_hash: vec![1; 32],
+        payment: None,
+    };
+    let Reply::UploadReady(ready) = b.request(Request::CreateUpload(create)).await.unwrap() else {
+        panic!("no upload")
+    };
+    let name: String = ready.blob.iter().map(|b| format!("{b:02x}")).collect();
+    let put = async || {
+        let sent = reqwest::Client::new()
+            .put(format!("http://{}/v1/media/{name}", server.addr))
+            .bearer_auth(&ready.token)
+            .body(vec![1u8; 4])
+            .send();
+        sent.await.unwrap().status()
+    };
+    operator::suspend(&server.pool, "bob").await.unwrap();
+    assert_eq!(put().await, 403);
+    operator::resume(&server.pool, "bob").await.unwrap();
+    assert_eq!(put().await, 204);
 }
 
 type OldRow = (i64, i64, Vec<u8>, Option<Vec<u8>>);
