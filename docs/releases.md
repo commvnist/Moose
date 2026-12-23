@@ -157,7 +157,14 @@ diff -r web-release web-image && echo "The same web app."
 
 1. On `main`, a release commit sets the version (Cargo.toml, desktop,
    Android with a higher `versionCode`, `sdk/bot`) and dates the changelog's
-   section. Push it.
+   section. The fuzz targets' lock file follows the new `Cargo.lock`:
+
+   ```sh
+   cp Cargo.lock fuzz/Cargo.lock
+   cargo metadata --manifest-path fuzz/Cargo.toml --format-version 1 >/dev/null
+   ```
+
+   Push it.
 2. On the machine holding the private half of the key in
    `deploy/release-signers`, which needs what `scripts/check.sh` needs and
    no Moose server on it. The apps also need wine (on Ubuntu,

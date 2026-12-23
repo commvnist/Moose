@@ -1,5 +1,5 @@
 use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as URL};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_proto::Message;
 use moose_proto::v1 as pb;
 use moose_proto::v1::client_frame::Request;
@@ -8,8 +8,8 @@ use moose_proto::v1::community_entry::Change;
 use super::{Seeds, input};
 use crate::people::people;
 use crate::server::{
-    ADDRESS, BEARER, BLOB, CARD, CLAIMS, FAILOVER, FRAME, FROM, GRANT, GRANT_HEADER, HEADER, HERE,
-    LIST, LIVEKIT, NETWORK, NOW, PART, PARTICIPANT, POST, RELAYED, ROOM, SPACE, SUBSCRIPTION,
+    ADDRESS, BEARER, BLOB, CARD, CLAIMS, DOOR, FAILOVER, FRAME, FROM, GRANT, GRANT_HEADER, HEADER,
+    HERE, LIST, LIVEKIT, NETWORK, NOW, PART, PARTICIPANT, POST, RELAYED, ROOM, SPACE, SUBSCRIPTION,
     TOKEN,
 };
 
@@ -40,6 +40,11 @@ pub fn peer() -> Seeds {
         member: people()[0].id(),
     }
     .encode_to_vec();
+    let signed_grant = pb::Signed {
+        body: grant.clone(),
+        signature: vec![1; 64],
+    }
+    .encode_to_vec();
     let card = pb::ServerCard {
         domain: FROM.into(),
         server_key: people()[0].id(),
@@ -58,9 +63,13 @@ pub fn peer() -> Seeds {
                 &[],
                 &[
                     (GRANT, grant.clone()),
-                    (GRANT_HEADER, B64.encode(&grant).into()),
+                    (GRANT_HEADER, B64.encode(signed_grant).into()),
                 ],
             ),
+        ),
+        (
+            "door",
+            input(&[], &[(DOOR, b"0123456789abcdef0123456789abcdef")]),
         ),
         (
             "card",
@@ -98,7 +107,7 @@ pub fn http_in() -> Seeds {
     let claims = serde_json::json!({
         "iss": LIVEKIT, "exp": NOW + 60, "nbf": NOW, "sha256": "AAAA",
     });
-    let key = URL.encode(people()[0].id());
+    let key = B64.encode(people()[0].id());
     let participant = serde_json::json!({
         "identity": key, "name": key,
         "permission": { "can_publish_sources": ["microphone"] },

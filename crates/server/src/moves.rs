@@ -2572,6 +2572,15 @@ pub(crate) async fn pass(app: &App, source: &Source, copied: &mut Copied) -> Res
     pass_messages(app, source, copied).await
 }
 
+/// Leaves of `groups` those a log up to entry `head` can hold.
+pub(crate) fn keep_known(groups: &mut pb::PeerGroups, head: u64) {
+    let name = |name: u64| name <= head.saturating_mul(2);
+    groups.groups.retain(|g| name(g.name));
+    groups
+        .segments
+        .retain(|s| s.channel <= head && name(s.group_name));
+}
+
 /// Takes the groups as the old hub holds them now, and their commits
 /// since the last pass.
 pub(crate) async fn pass_groups(
@@ -2596,11 +2605,7 @@ pub(crate) async fn pass_groups(
         pass_log(app, source, copied).await?;
     }
     let head = copied.state.head_sequence;
-    let name = |name: u64| name <= head.saturating_mul(2);
-    groups.groups.retain(|g| name(g.name));
-    groups
-        .segments
-        .retain(|s| s.channel <= head && name(s.group_name));
+    keep_known(&mut groups, head);
     let mut tx = begin_write(app, source).await?;
     let names: Vec<i64> = groups.groups.iter().map(|g| i(g.name)).collect();
     // A group gone there goes here, with its commits.
@@ -2752,23 +2757,9 @@ pub(crate) async fn pass_messages(
     Ok(())
 }
 
-/// Stores a page of messages read after id `after` as they came, with a
-/// note of each file they carry, in one transaction, then fetches the
-/// files: a copy stopped anywhere knows which it lacks
-/// ([`fetch_missing`]). Refused unless its ids are in order, in
-/// (`after`, `through`], and within what this server gives out
-/// ([`id_ceiling`]): they keep their ids here, and the server's message
-/// id sequence is moved past them when the copy lands.
-async fn store_messages(
-    app: &App,
-    source: &Source,
-    copied: &mut Copied,
-    after: u64,
-    page: &pb::PeerMessages,
-) -> Result<(), Copying> {
-    let max_bytes = app.config.move_max_bytes;
-    let mut held = copied.held;
-    let mut tx = begin_write(app, source).await?;
+/// Refuses a page of messages asked for after id `after` whose ids are out
+/// of order or not after it, or a file in it that none of them carries.
+pub(crate) fn check_page(page: &pb::PeerMessages, after: u64) -> Result<(), Copying> {
     let ordered = page.messages.windows(2).all(|w| w[0].id < w[1].id)
         && page.messages.first().is_some_and(|m| m.id > after)
         && page.messages.last().map(|m| m.id) == Some(page.through);
@@ -2794,6 +2785,27 @@ async fn store_messages(
             "a file listed with a page of messages is malformed or none of them carries it".into(),
         ));
     }
+    Ok(())
+}
+
+/// Stores a page of messages read after id `after` as they came, with a
+/// note of each file they carry, in one transaction, then fetches the
+/// files: a copy stopped anywhere knows which it lacks
+/// ([`fetch_missing`]). Refused unless its ids are in order, in
+/// (`after`, `through`], and within what this server gives out
+/// ([`id_ceiling`]): they keep their ids here, and the server's message
+/// id sequence is moved past them when the copy lands.
+async fn store_messages(
+    app: &App,
+    source: &Source,
+    copied: &mut Copied,
+    after: u64,
+    page: &pb::PeerMessages,
+) -> Result<(), Copying> {
+    let max_bytes = app.config.move_max_bytes;
+    let mut held = copied.held;
+    let mut tx = begin_write(app, source).await?;
+    check_page(page, after)?;
     let ceiling = id_ceiling(&mut tx).await?;
     if page.through > ceiling {
         return Err(Copying::Refused(format!(
@@ -2927,6 +2939,13 @@ async fn store_messages(
     }
 }
 
+/// Whether a list of message ids asked for after id `after` is in order.
+pub(crate) fn ids_ordered(page: &pb::PeerMessageIds, after: u64) -> bool {
+    page.ids.windows(2).all(|w| w[0] < w[1])
+        && page.ids.first().is_some_and(|f| *f > after)
+        && page.ids.last() == Some(&page.through)
+}
+
 /// Fetches each message the old hub lists after `after`, through id
 /// `through`, that the copy lacks, moving `after` along. A hub can list
 /// ids without end, so nothing past `through`, the newest copied, is asked
@@ -2948,10 +2967,7 @@ pub(crate) async fn fill_gaps(
         if page.through <= *after {
             return Ok(());
         }
-        let ordered = page.ids.windows(2).all(|w| w[0] < w[1])
-            && page.ids.first().is_some_and(|f| *f > *after)
-            && page.ids.last() == Some(&page.through);
-        if !ordered {
+        if !ids_ordered(&page, *after) {
             return Err(Copying::Refused(
                 "the list of message ids isn't in order".into(),
             ));

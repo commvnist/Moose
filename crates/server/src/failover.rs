@@ -807,6 +807,26 @@ fn wins_against_held(service: &CommunityService, at_fork: &Community, side: &[Si
         && community::winning_side(at_fork, &held.entries, side) == Some(Side::Theirs)
 }
 
+/// The notice `peer` sent, its move's entry and the server that moved from.
+pub(crate) fn read_told(
+    body: &[u8],
+    peer: &Host,
+) -> Result<(pb::PeerFailover, Signed, Host), crate::account::Failure> {
+    let told = pb::PeerFailover::decode(body)
+        .map_err(|_| crate::account::Failure::bad_request("A failover notice couldn't be read."))?;
+    let entry = told.entry.clone().unwrap_or_default();
+    let named_peer = failover_move(&entry).is_some_and(|(_, m)| {
+        Host::parse(&m.to_domain).ok().as_ref() == Some(peer) && m.space == told.space
+    });
+    let from = Host::parse(&told.from_domain).ok();
+    let (true, Some(from)) = (named_peer, from) else {
+        return Err(crate::account::Failure::bad_request(
+            "A failover notice comes from the server its move names.",
+        ));
+    };
+    Ok((told, entry, from))
+}
+
 /// `POST /v1/peer/failover`: a failover that landed at the sending server,
 /// settled against this server's copy.
 pub async fn told(
@@ -819,18 +839,7 @@ pub async fn told(
     let ip = crate::gateway::client_ip(app.config.behind_proxy, addr, &headers);
     let path = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
     let peer = peer::authenticate(&app, ip, "POST", path, &headers, &body).await?;
-    let told = pb::PeerFailover::decode(body.as_ref())
-        .map_err(|_| crate::account::Failure::bad_request("A failover notice couldn't be read."))?;
-    let entry = told.entry.clone().unwrap_or_default();
-    let named_peer = failover_move(&entry).is_some_and(|(_, m)| {
-        Host::parse(&m.to_domain).ok().as_ref() == Some(&peer) && m.space == told.space
-    });
-    let from = Host::parse(&told.from_domain).ok();
-    let (true, Some(from)) = (named_peer, from) else {
-        return Err(crate::account::Failure::bad_request(
-            "A failover notice comes from the server its move names.",
-        ));
-    };
+    let (told, entry, from) = read_told(&body, &peer)?;
     if from == app.config.domain && told.from_space == 0 {
         // This server's own community, which has no row in `spaces`.
         return settle_told(&app, &app.community, 0, false, &peer, told, entry).await;

@@ -16,6 +16,7 @@ use moose_proto::v1::{self as pb, Signed};
 
 use crate::log::{Log, replays_the_same, same, start, take};
 use crate::people::{self, PEOPLE, people};
+use crate::reach::{reached, read};
 use crate::records::Records;
 
 /// What a record holds, by its tag's low bits; the person who signs it where
@@ -63,19 +64,23 @@ pub fn log(data: &[u8]) {
                     verify_attestation(&log.state, &signer, &signed(Purpose::Attestation))
                 {
                     attested.push((signer, a));
+                    reached("attestation");
                 }
             }
             VOUCH => {
-                let _ = verify_vouch(&log.state, &signer, &signed(Purpose::Vouch));
+                let vouch = signed(Purpose::Vouch);
+                let _ = read("vouch", verify_vouch(&log.state, &signer, &vouch));
             }
             REPORT => {
-                let _ = verify_reachability(&log.state, &signed(Purpose::Reachability));
+                let report = signed(Purpose::Reachability);
+                let _ = read("report", verify_reachability(&log.state, &report));
             }
             SIGNED => {
                 if let Ok(any) = Signed::decode(bytes) {
                     let _ = verify_attestation(&log.state, &signer, &any);
                     let _ = verify_reachability(&log.state, &any);
                     let _ = take(&mut log, any);
+                    reached("signed");
                 }
             }
             LATER_FIELD => {
@@ -118,7 +123,11 @@ pub fn log(data: &[u8]) {
             hear(fixed, &heard, ours, &passed_on);
         }
         for other in ours {
-            assert_eq!(equivocation(entry, other), equivocation(other, entry));
+            let both = equivocation(entry, other);
+            if both.is_some() {
+                reached("two sides");
+            }
+            assert_eq!(both, equivocation(other, entry));
         }
     }
     let _ = winning_side(&fixed.state, ours, &passed_on);
@@ -170,6 +179,7 @@ fn later_field(log: &mut Log, both: &Signed) {
     let with = |number| sign(with_field(&plain, timer, number, how >> 1, bytes));
     let known = with(if timer { MESSAGE_TIMER } else { NAMES_KEY });
     let skipped = with(UNKNOWN);
+    reached("later field");
     let after = |signed: &Signed| {
         let mut state = log.state.clone();
         let stands = state.apply(signed).is_ok();
@@ -285,6 +295,9 @@ fn hear(from: &Log, heard: &Heard, server: &[Signed], member: &[Signed]) {
     for signed in &caught.appended {
         again.apply(signed).expect("what was appended stands");
     }
+    if !caught.appended.is_empty() {
+        reached("caught up");
+    }
     assert!(
         same(&again, &caught.community),
         "caught up to another state"
@@ -294,6 +307,7 @@ fn hear(from: &Log, heard: &Heard, server: &[Signed], member: &[Signed]) {
     let _ = chain.reaches(heard);
     let mut again = from.state.clone();
     for signed in chain.entries() {
+        reached("chain");
         again.apply(signed).expect("a chain's entries stand");
     }
 }

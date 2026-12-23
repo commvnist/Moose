@@ -1720,7 +1720,7 @@ fn device_key(text: Option<&str>) -> Result<Option<PublicKey>, Failure> {
 
 /// Checks a whole vault sent at once (a new account's, or a key change's):
 /// valid item names, each once, within the item, count and total caps.
-fn parse_vault(vault: &[VaultWrite]) -> Result<Vec<(String, Vec<u8>)>, Failure> {
+pub(crate) fn parse_vault(vault: &[VaultWrite]) -> Result<Vec<(String, Vec<u8>)>, Failure> {
     let items = vault
         .iter()
         .map(|w| Ok((check_item(&w.item)?, decode_b64(&w.ciphertext)?)))

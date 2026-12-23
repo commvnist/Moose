@@ -321,6 +321,7 @@ async fn a_server_that_leaves_the_network_deletes_its_copies_at_its_next_recount
         config.recount_every = Duration::from_secs(2);
     });
     let b = b.await;
+    take_over(&b).await;
     until(
         "b deleting its replica",
         Duration::from_secs(30),
@@ -331,6 +332,61 @@ async fn a_server_that_leaves_the_network_deletes_its_copies_at_its_next_recount
                 .unwrap()
                 == 0
         },
+    )
+    .await;
+}
+
+/// Has `server`, started again, follow its replicas at once: the process
+/// before may have held them, for 90 seconds yet.
+async fn take_over(server: &TestServer) {
+    sqlx::query("UPDATE spaces SET progress_at = NULL WHERE replica")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+}
+
+/// A hub out of reach, perhaps for good, is no reason to delete a copy kept
+/// for the network, not even once the network's list is without it; but a
+/// server that leaves the network itself deletes its copies all the same.
+#[tokio::test]
+async fn a_server_that_leaves_the_network_deletes_its_copies_though_their_hub_is_gone() {
+    let mut all = network().await;
+    let (_, alice, mut client) = conversation(&all[0]).await;
+    name_servers(&mut client, &alice, &[B], &[]).await;
+    until(
+        "b keeping a complete replica",
+        Duration::from_secs(60),
+        || async { replicas_of_a(&all[1]).await == [3] },
+    )
+    .await;
+    let b = all.remove(1);
+    all.remove(0).stop().await;
+
+    // As a list without the hub: b keeps a network of its own.
+    let recount_every = Duration::from_secs(1);
+    let b = b.restart_with(|config| {
+        config.network = Some(NetworkConfig::Keep([host(C)].into()));
+        config.recount_every = recount_every;
+    });
+    let b = b.await;
+    take_over(&b).await;
+    let unreachable = || async {
+        sqlx::query_scalar::<_, bool>("SELECT hub_unreachable_since IS NOT NULL FROM spaces")
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    };
+    until("b missing the hub", Duration::from_secs(30), unreachable).await;
+    // Asked again after 2 seconds, then 4.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(replicas_of_a(&b).await, [3]);
+
+    let b = b.restart_with(|config| config.network = None).await;
+    take_over(&b).await;
+    until(
+        "b deleting its replica",
+        Duration::from_secs(30),
+        || async { replicas_of_a(&b).await.is_empty() },
     )
     .await;
 }

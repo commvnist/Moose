@@ -922,6 +922,33 @@ pub enum PullError {
     },
 }
 
+/// What `domain` said to a pull of `path` that it didn't grant.
+pub(crate) fn refusal(
+    domain: &Host,
+    path: &str,
+    status: reqwest::StatusCode,
+    body: &[u8],
+    retry_after: Option<u64>,
+) -> PullError {
+    let refusal: Option<crate::account::ErrorBody> = serde_json::from_slice(body).ok();
+    match refusal {
+        Some(r) => PullError::Refused {
+            domain: domain.to_string(),
+            code: r.code,
+            message: r.message,
+            retry_after,
+        },
+        // As a proxy before it answers.
+        None if status == reqwest::StatusCode::TOO_MANY_REQUESTS => PullError::Refused {
+            domain: domain.to_string(),
+            code: "RATE_LIMITED".into(),
+            message: format!("{path} answered {status}"),
+            retry_after,
+        },
+        None => PullError::Unreachable(format!("{domain}{path} answered {status}")),
+    }
+}
+
 /// `GET path` at `domain`, signed by this server, decoded as `T`; within
 /// `timeout`, and refused past `max_bytes`. It tells this server's door to
 /// nobody.
@@ -976,23 +1003,13 @@ pub async fn pull_bytes(
         .map_err(PullError::Unreachable)?;
     let status = answer.status;
     if status != reqwest::StatusCode::OK {
-        let refusal: Option<crate::account::ErrorBody> = serde_json::from_slice(&answer.body).ok();
-        return Err(match refusal {
-            Some(r) => PullError::Refused {
-                domain: domain.to_string(),
-                code: r.code,
-                message: r.message,
-                retry_after: answer.retry_after,
-            },
-            // As a proxy before it answers.
-            None if status == reqwest::StatusCode::TOO_MANY_REQUESTS => PullError::Refused {
-                domain: domain.to_string(),
-                code: "RATE_LIMITED".into(),
-                message: format!("{path} answered {status}"),
-                retry_after: answer.retry_after,
-            },
-            None => PullError::Unreachable(format!("{domain}{path} answered {status}")),
-        });
+        return Err(refusal(
+            domain,
+            path,
+            status,
+            &answer.body,
+            answer.retry_after,
+        ));
     }
     Ok(answer.body)
 }
