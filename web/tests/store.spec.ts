@@ -510,17 +510,22 @@ test("messages that are due go from the disk and from search with what names the
       // Had again later, its time is still from the first.
       history.keep(place, again);
       const before = [await texts(), await finds("secret")];
-      const early = await history.expire([{ ...place, until: 149 }]);
+      const sweep = async (at: any, until: number) => {
+        const parts: any[] = [];
+        await history.expire([{ ...at, until }], (part: any) => parts.push({ ...part, gone: part.gone.sort(), left: part.left.map((m: any) => m.id) }));
+        return parts;
+      };
+      const early = await sweep(place, 149);
       const still = await texts();
       const indexed = await words();
-      const changed = await history.expire([{ ...place, until: 150 }]);
+      const changed = await sweep(place, 150);
       const fewer = (await words()) < indexed;
-      const named = (await notes()).filter(([kind]) => kind === "names").map((key) => key.slice(4));
+      const named = (await notes()).filter(([kind]) => kind === "names" || kind === "answers").map((key) => key.slice(4));
       const after = [await texts(), await finds("secret"), await finds("newer"), await finds("stays")];
       const some = await words();
-      const later = await history.expire([{ ...place, until: 1000 }]);
+      const later = await sweep(place, 1000);
       const none = (await words()) < some;
-      return { before, early, still, fewer: fewer && none, named, changed, after, later, last: await texts(), other: await texts(other), again: await history.expire([{ ...place, until: 2000 }]), notes: await notes() };
+      return { before, early, still, fewer: fewer && none, named, changed, after, later, last: await texts(), other: await texts(other), again: await sweep(place, 2000), notes: await notes() };
     },
     [
       place,
@@ -537,17 +542,280 @@ test("messages that are due go from the disk and from search with what names the
       timed(1, "a secret", { serverTime: 900, received: 900 }),
     ] as const,
   );
-  const here = (...ids: number[]) => ({ ...place, channel: 1, ids });
+  const here = (gone: number[], left: number[] = []) => ({ ...place, channel: 1, gone, left });
   expect(found.before).toEqual([["a secret", "stays", "a newer secret", "", "a root of a secret", "a reply", "a secret answer"], 3]);
   expect([found.early, found.still]).toEqual([[], found.before[0]]);
-  expect(found.changed).toEqual([here(1, 7, 3, 4, 5)]);
+  expect(found.changed).toEqual([here([1, 3, 4, 7], [5])]);
   expect(found.fewer).toBe(true);
   expect(found.named).toEqual([[5, 6]]);
   expect(found.after).toEqual([["stays", "a place", "a reply"], 0, 0, 1]);
-  expect([found.later, found.last]).toEqual([[here(6, 5)], ["stays"]]);
+  expect([found.later, found.last]).toEqual([[here([5, 6])], ["stays"]]);
   expect([found.other, found.again]).toEqual([["a secret"], []]);
   // Nothing is left that says when they were due, but of the other place's.
-  expect(found.notes).toEqual([["due", 150, "there", "r", 1, 1]]);
+  expect(found.notes).toEqual([
+    ["due", 150, "there", "r", 1, 1],
+    ["linked", place.where, place.root, 1],
+  ]);
+});
+
+/// A message to stay from second 100 to second 150.
+const timed = (id: number, text: string, more = {}) => ({ ...message(id, text), sentAt: 100, serverTime: 100, received: 100, disappearsAfter: 50, ref: `r${id}`, hash: `h${id}`, ...more });
+/// A reply in the thread of `root`, to stay for good.
+const replyTo = (root: number, id: number, more = {}) => ({ ...message(id, `reply ${id}`), ref: `r${id}`, hash: `h${id}`, thread: { id: root, hash: `h${root}` }, ...more });
+
+/// Opens what is kept as `messages`, and says in the page what it holds, a
+/// place as "(id)".
+const sweeping = (page: Page) =>
+  page.evaluate(async (place) => {
+    await store.save({ an: "account" }, []);
+    const history = await store.openHistory(() => {});
+    const holds = async (h = history) => (await h.newest(place, 5000)).messages.map((m: any) => (m.disappeared ? `(${m.id})` : m.text));
+    const sweep = async (until: number, h = history) => {
+      let parts = 0;
+      await h.expire([{ ...place, until }], () => (parts += 1));
+      return parts;
+    };
+    Object.assign(globalThis, { messages: history, holds, sweep });
+  }, place);
+
+test("a reply that stays keeps the place of its thread, whichever came first, also after its timer was turned off", async ({ tab }) => {
+  const page = await tab();
+  await sweeping(page);
+  const found = await page.evaluate(
+    async ([place, first, late, second]) => {
+      const { messages: history, holds, sweep } = globalThis as any;
+      const keep = async (all: any[]) => {
+        for (const m of all) history.keep(place, m);
+        await holds();
+      };
+      // The first has its reply before it; the others after they went, one of
+      // which left its place for a reply that goes.
+      await keep([first[1]]);
+      await keep([first[0], ...second]);
+      await sweep(150);
+      const once = await holds();
+      await keep([late]);
+      await sweep(400);
+      const twice = await holds();
+      history.drop(place, 1, late.id);
+      await holds();
+      return { once, twice };
+    },
+    [place, [timed(1, "a root"), replyTo(1, 5)], replyTo(2, 8), [timed(2, "another"), replyTo(2, 6, { ...timed(6, "x"), sentAt: 300, serverTime: 300, received: 300, thread: { id: 2, hash: "h2" } }), timed(3, "no root")]] as const,
+  );
+  expect(found.once).toEqual(["(1)", "(2)", "reply 5", "x"]);
+  expect(found.twice).toEqual(["(1)", "(2)", "reply 5", "reply 8"]);
+});
+
+test("the place of a thread stays while its server counted replies this device doesn't have", async ({ tab }) => {
+  const page = await tab();
+  await sweeping(page);
+  const found = await page.evaluate(
+    async ([place, all]) => {
+      const { messages: history, holds, sweep } = globalThis as any;
+      for (const m of all) history.keep(place, m);
+      const at = [await sweep(150).then(() => holds())];
+      // It isn't shown whole either while it is over and not deleted.
+      at.push(await sweep(250).then(() => holds()));
+      return at;
+    },
+    [
+      place,
+      [
+        timed(1, "one more there", { replies: 2, lastReplyAt: 200 }),
+        timed(2, "none more there", { replies: 1, lastReplyAt: 200 }),
+        ...[1, 2].map((root) => replyTo(root, 4 + root, { ...timed(4 + root, "x"), sentAt: 200, serverTime: 200, received: 200, thread: { id: root, hash: `h${root}` } })),
+      ],
+    ] as const,
+  );
+  expect(found).toEqual([["(1)", "(2)", "x", "x"], ["(1)"]]);
+});
+
+test("what is over and not deleted yet is in nothing that is read, but for the places replies need", async ({ tab }) => {
+  const page = await tab();
+  await sweeping(page);
+  const found = await page.evaluate(
+    async ([place, all]) => {
+      const { messages: history } = globalThis as any;
+      for (const m of all) history.keep(place, m);
+      const say = (messages: any[] | null) => messages && messages.map((m) => (m.disappeared ? `(${m.id})` : m.text));
+      const search = async () => (await history.search([{ ...place, channels: [1] }], "secret", 9, () => true)).hits.map((h: any) => h.id);
+      const read = async () => ({
+        newest: say((await history.newest(place, 3)).messages),
+        more: (await history.newest(place, 3)).earlier,
+        earlier: say((await history.earlier(place, 1, 7, 2)).messages),
+        later: say((await history.later(place, 1, 1, 9, 9)).messages),
+        between: say(await history.between(place, 1, 3, 5, 9)),
+        some: say(await history.some(place, 1, [2, 3, 4])),
+        count: await history.count(place, 1, 7),
+        first: await history.idAt(place, 1, 1),
+        search: await search(),
+      });
+      // Looked for as it is handed over, before it is written.
+      const waiting = search();
+      history.over = () => 150;
+      const fresh = search();
+      const over = await read();
+      history.over = () => 149;
+      return { waiting: await waiting, fresh: await fresh, over, whole: await read() };
+    },
+    [place, [message(1, "a secret kept"), timed(2, "a secret root"), timed(3, "a secret"), timed(4, "a secret"), replyTo(2, 5), message(6, "last"), message(7, "very last")]] as const,
+  );
+  expect(found.waiting.sort()).toEqual([1, 2, 3, 4]);
+  expect(found.fresh).toEqual([1]);
+  expect(found.over).toEqual({
+    newest: ["reply 5", "last", "very last"], more: [1], earlier: ["reply 5", "last"], later: ["(2)", "reply 5", "last", "very last"],
+    between: [], some: ["(2)"], count: 4, first: 2, search: [1],
+  });
+  expect(found.whole).toEqual({
+    newest: ["reply 5", "last", "very last"], more: [1], earlier: ["reply 5", "last"], later: ["a secret root", "a secret", "a secret", "reply 5", "last", "very last"],
+    between: ["a secret", "a secret"], some: ["a secret root", "a secret", "a secret"], count: 6, first: 2, search: expect.arrayContaining([1, 2, 3, 4]),
+  });
+});
+
+test("whatever else is read takes its turn while many messages go", async ({ tab }) => {
+  const page = await tab();
+  await sweeping(page);
+  const found = await page.evaluate(
+    async ([place, one]) => {
+      const { messages: history, holds } = globalThis as any;
+      for (let id = 1; id <= 1500; id += 1) history.keep(place, { ...one, id, ref: `r${id}`, hash: `h${id}` });
+      await holds();
+      let parts = 0;
+      let read = 0;
+      await history.expire([{ ...place, until: 150 }], () => {
+        parts += 1;
+        if (parts === 1) void history.newest(place, 50).then(() => (read = parts));
+      });
+      return { parts, read, left: await holds() };
+    },
+    [place, timed(1, "over")] as const,
+  );
+  expect(found.parts).toBeGreaterThan(4);
+  expect(found.read).toBeGreaterThan(0);
+  expect(found.read).toBeLessThan(4);
+  expect(found.left).toEqual([]);
+});
+
+test("two tabs that delete at once lose nothing that one of them keeps meanwhile", async ({ tab }) => {
+  const page = await tab();
+  await sweeping(page);
+  const found = await page.evaluate(
+    async ([place, roots, reply, answer]) => {
+      const { messages: history, holds, sweep } = globalThis as any;
+      for (const m of roots) history.keep(place, m);
+      await holds();
+      // Another tab, on the same disk.
+      const other = await store.openHistory(() => {});
+      await sweep(120);
+      // Has it do `act` once this one has read all that goes, and before
+      // that goes.
+      const between = async (until: number, act: () => unknown) => {
+        const { open } = history;
+        let reads = 0;
+        history.open = async function (rows: any[]) {
+          const all = await open.call(this, rows);
+          if ((reads += 1) === 4) await act();
+          return all;
+        };
+        const parts = await sweep(until);
+        history.open = open;
+        return { parts, reads };
+      };
+      // It writes a reply.
+      const first = await between(150, () => (other.keep(place, reply), holds(other)));
+      const once = await holds();
+      history.keep(place, answer);
+      await holds();
+      // It deletes the same.
+      const second = await between(400, () => sweep(400, other));
+      await Promise.all([sweep(400), sweep(400, other), sweep(400)]);
+      const bytes = await new Promise<number[]>((done) => {
+        const asked = indexedDB.open("moose-history");
+        asked.onsuccess = () => {
+          const tx = asked.result.transaction(["messages", "meta"]);
+          const [rows, kept] = [tx.objectStore("messages").getAll(), tx.objectStore("meta").get("bytes")];
+          tx.oncomplete = () => (asked.result.close(), done([rows.result.reduce((sum: number, r: any) => sum + r.n, 0), kept.result]));
+        };
+      });
+      return { once, twice: await holds(), other: await holds(other), first, second, bytes };
+    },
+    [place, [timed(1, "a root"), timed(2, "over"), timed(3, "later", { sentAt: 300, serverTime: 300, received: 300 }), timed(4, "later too", { sentAt: 300, serverTime: 300, received: 300 }), timed(7, "early", { disappearsAfter: 10 })], replyTo(1, 5), { ...message(6, "an answer"), replyTo: 3, targetRef: "r3" }] as const,
+  );
+  // It looked again, for the one that was answered meanwhile.
+  expect(found.first).toEqual({ parts: 2, reads: 9 });
+  expect(found.once).toEqual(["(1)", "later", "later too", "reply 5"]);
+  expect(found.second.parts).toBe(0);
+  expect(found.twice).toEqual(["(1)", "(3)", "reply 5", "an answer"]);
+  expect(found.other).toEqual(found.twice);
+  expect(found.bytes[1]).toBe(found.bytes[0]);
+});
+
+test("after a while on 0.9.2, which knows no such messages, they go as before and take nothing along", async ({ tab }) => {
+  const page = await tab();
+  await sweeping(page);
+  const found = await page.evaluate(
+    async ([place, all, there, last]) => {
+      const { messages: history, holds, sweep } = globalThis as any;
+      for (const m of all) history.keep(place, m);
+      await holds();
+      // Everything named so far is noted.
+      await sweep(120);
+      const before = await import("/tests/data/store-0.9.2.js" as string);
+      const old = await (await before.Store.open()).openHistory(() => {});
+      for (const m of there) old.keep(place, m);
+      const shown = (await old.newest(place, 50)).messages.map((m: any) => m.shown?.text ?? m.text);
+      const now = await store.openHistory(() => {});
+      now.keep(place, last);
+      await holds(now);
+      await sweep(150, now);
+      return { shown, after: await holds(now) };
+    },
+    [
+      place,
+      [timed(1, "a root"), timed(2, "over"), timed(3, "gone early", { disappearsAfter: 10 }), message(4, "stays")],
+      // It keeps the first again, as an edit gives it other words.
+      [{ ...message(5, "a root, edited"), sender: 2, edit: { target: 1 }, targetRef: "r1", ref: "r5" }, replyTo(1, 6), message(7, "new there")],
+      message(8, "new here"),
+    ] as const,
+  );
+  expect(found.shown).toEqual(["a root, edited", "over", "stays", "a root, edited", "reply 6", "new there"]);
+  expect(found.after).toEqual(["(1)", "stays", "reply 6", "new there", "new here"]);
+});
+
+test("a tab that opened before another set a lock deletes nothing", async ({ tab }) => {
+  const page = await tab();
+  await sweeping(page);
+  const found = await page.evaluate(
+    async ([place, all]) => {
+      const { messages: history, holds, sweep } = globalThis as any;
+      for (const m of all) history.keep(place, m);
+      await holds();
+      await sweep(120);
+      const { open } = history;
+      // The lock is set once this tab has read all that goes.
+      let reads = 0;
+      history.open = async function (rows: any[]) {
+        const read = await open.call(this, rows);
+        if ((reads += 1) !== 4) return read;
+        await new Promise<void>((done) => {
+          const asked = indexedDB.open("moose-history");
+          asked.onsuccess = () => {
+            const tx = asked.result.transaction("meta", "readwrite");
+            tx.objectStore("meta").put("another", "generation");
+            tx.oncomplete = () => (asked.result.close(), done());
+          };
+        });
+        return read;
+      };
+      const said = await sweep(150).then(() => "went", (e: Error) => e.constructor.name);
+      history.open = open;
+      return { said, left: await holds() };
+    },
+    [place, [timed(1, "over"), timed(2, "early", { disappearsAfter: 10 })]] as const,
+  );
+  expect(found.said).not.toBe("went");
+  expect(found.left).toEqual(["over"]);
 });
 
 test("a deletion written beside the account after its message takes it at the next start", async ({ tab }) => {
