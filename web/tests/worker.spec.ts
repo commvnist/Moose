@@ -1024,6 +1024,21 @@ test("an edit goes on from an engine that has it, and one no engine has after a 
   expect(why).toContain("your account has new keys");
 });
 
+test("a message goes to the community it was written in, also where another was opened meanwhile", async ({ context }) => {
+  const community = { snapshot: snapshotOf(""), intent: null, inviteLink: null };
+  await device(context, false, { servers: { [HOME]: community, [HUB]: community } });
+  const app = await tab(context);
+  await ask(app, { op: "switch", host: HOME });
+  // Opened from a notification, say, before the page shows it.
+  await ask(app, { op: "switch", host: HUB });
+  await ask(app, { op: "send", key: "k1", channel: 1, text: "for those at home", community: HOME, conversation: undefined });
+  expect(await rows(app, HOME)).toEqual([["for those at home", "on its way"]]);
+  expect(await rows(app, HUB)).toEqual([]);
+  // What the page asks of no place in particular is asked of the one shown.
+  await ask(app, { op: "send", key: "k2", channel: 1, text: "for the others", conversation: undefined });
+  expect(await rows(app, HUB)).toEqual([["for the others", "on its way"]]);
+});
+
 test("a message whose file is gone isn't sent without it", async ({ context }) => {
   await device(context);
   const app = await tab(context);
@@ -1499,7 +1514,7 @@ test("what a community followed at another server says is kept, and its threads,
     for (const call of ["load_thread", "set_pins", "send_command", "report", "fetch_reports", "close_report"]) session[call] = () => void asked.push(call);
     await serve({ op: "openThread", channel: 1, root: 1 });
     await serve({ op: "setPins", channel: 1, pins: [] });
-    await serve({ op: "command", channel: 1, bot: "b", name: "n", args: "" });
+    await serve({ op: "command", community: home, channel: 1, bot: "b", name: "n", args: "" });
     await serve({ op: "report", channel: 1, id: 1, reason: "spam", comment: "" });
     await serve({ op: "fetchReports" });
     await serve({ op: "closeReport", id: 1 });

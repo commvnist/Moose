@@ -249,7 +249,7 @@ export function Composer({
     const sizes = await Promise.all(taken.map(sizeOf));
     taken.forEach((file, i) => {
       const size = sizes[i];
-      client.request<string>({ op: "attach", channel, conversation, file, ...(size ? { size } : {}) }).then(
+      client.request<string>({ op: "attach", channel, community: conversation ? undefined : where, conversation, file, ...(size ? { size } : {}) }).then(
         (id) => {
           if (IMAGE_TYPES.includes(file.type)) thumbs.set(id, URL.createObjectURL(file));
           setThumbs((n) => n + 1);

@@ -3729,7 +3729,7 @@ function Conversation({
   const [editing, setEditing] = useState<string | null>(null);
   /// The picture open over the window.
   const [picture, setPicture] = useState<FileRef | null>(null);
-  const place = { channel: channel.id, conversation };
+  const place = { channel: channel.id, conversation, community: conversation ? undefined : where };
 
   // Older and newer messages come a page at a time.
   const asking = useRef(false);
@@ -4264,7 +4264,7 @@ function Conversation({
           onCommand={(c, args) => {
             list.current?.toEnd();
             play("messageOut");
-            return client.request({ op: "command", channel: channel.id, bot: c.bot, name: c.name, args });
+            return client.request({ op: "command", community: where, channel: channel.id, bot: c.bot, name: c.name, args });
           }}
           onEditLast={editLast}
         />

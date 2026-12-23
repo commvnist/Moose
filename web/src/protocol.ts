@@ -127,7 +127,9 @@ export type Request =
   | { op: "passkeyStart"; displayName: string; admission: Admission; communityName?: string }
   | { op: "passkeyFinish"; credential: unknown; prfOutput: string; credentialId: string }
   | { op: "passwordRegister"; displayName: string; admission: Admission; communityName?: string; password: string }
-  /// Sends in the shown community's channel, or in a conversation's.
+  /// Sends in a community's channel, or in a conversation's. `community`,
+  /// here and below: the host of the one the page showed, where another may
+  /// have been opened since.
   /// `files`: uploads (ids `attach` answered) sent with the text, which
   /// may then be empty.
   /// `thread`: the root (as its message gave id and hash) of the thread
@@ -139,6 +141,7 @@ export type Request =
       key: string;
       channel: number;
       text: string;
+      community?: string;
       conversation?: string;
       files?: string[];
       thread?: ThreadRef;
@@ -167,6 +170,7 @@ export type Request =
   | {
       op: "react";
       channel: number;
+      community?: string;
       conversation?: string;
       target: number;
       targetRef: string;
@@ -179,6 +183,7 @@ export type Request =
   | {
       op: "edit";
       channel: number;
+      community?: string;
       conversation?: string;
       target: number;
       targetRef: string;
@@ -189,22 +194,22 @@ export type Request =
     }
   /// Forgets this member's edit of message `id` that wasn't taken
   /// (`ChatMessage.unsaved`).
-  | { op: "dropEdit"; channel: number; conversation?: string; id: number }
+  | { op: "dropEdit"; channel: number; community?: string; conversation?: string; id: number }
   /// Deletes this member's own message `id`, for everyone; or, `hide`, any
   /// message on this device only. `agreed`: the server may learn by it who
   /// wrote the message.
-  | { op: "deleteMessage"; channel: number; conversation?: string; id: number; hide?: boolean; agreed?: boolean }
+  | { op: "deleteMessage"; channel: number; community?: string; conversation?: string; id: number; hide?: boolean; agreed?: boolean }
   /// Whether deleting this member's own message `id` in the community shown
   /// tells the server who wrote it: boolean.
-  | { op: "deletingTells"; channel: number; id: number }
+  | { op: "deletingTells"; channel: number; community: string; id: number }
   /// Sends `/name args` sealed to the bot `bot` (hex identity).
-  | { op: "command"; channel: number; bot: string; name: string; args: string }
+  | { op: "command"; channel: number; community: string; bot: string; name: string; args: string }
   /// A bot card's name and commands, from its code: BotCard.
   | { op: "botCard"; code: string }
   /// Seals and uploads `file` for the channel; answers the upload's id at
   /// once, its progress showing in `uploads`.
   /// `size`: a picture's or video's, in pixels, where the page could tell.
-  | { op: "attach"; channel: number; conversation?: string; file: File; size?: { width: number; height: number } }
+  | { op: "attach"; channel: number; community?: string; conversation?: string; file: File; size?: { width: number; height: number } }
   /// Stores drafts as they now are, by key (drafts.ts); null erases one.
   | { op: "keepDrafts"; drafts: Record<string, Draft | null> }
   /// The emoji last used here, the newest first, to keep with the account.

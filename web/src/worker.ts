@@ -5944,18 +5944,23 @@ function drop(key: string) {
 const elsewhere = new Set<string>();
 
 /// Takes message `key`, which wasn't sent, for this tab to send again or
-/// remove; false where another tab has done either since it was shown here.
-async function claim(key: string): Promise<boolean> {
+/// `remove`, gone from the disk then too; false where another tab has done
+/// either since it was shown here.
+async function claim(key: string, remove = false): Promise<boolean> {
   const of = me?.identity;
   if (!unsent.has(key) || !store || !of || !KEEP_HISTORY) return true;
   await keepNow();
   // Not stored, as the disk is full: no other tab knows of it.
   if (carried.unsent[key]) return true;
   const taken = await store
-    .changeUnsent(of, (all) => {
+    .changeUnsent(of, (all, _drafts, gone) => {
       const kept = all[key];
       if (!kept?.pending.failed) return false;
-      all[key] = { ...kept, pending: { ...kept.pending, failed: false }, tab: TAB };
+      if (remove) {
+        delete all[key];
+        // An account another tab saved may still send it.
+        if (kept.request.sendId) gone[kept.request.sendId] = "removed";
+      } else all[key] = { ...kept, pending: { ...kept.pending, failed: false }, tab: TAB };
       return true;
     })
     .catch((error: unknown) => {
@@ -5963,7 +5968,7 @@ async function claim(key: string): Promise<boolean> {
       return true;
     });
   // The keys changed meanwhile: it is kept under the new ones.
-  if (taken === null && me?.identity !== of) return claim(key);
+  if (taken === null && me?.identity !== of) return claim(key, remove);
   if (taken !== false) unsentChannel.postMessage(key);
   return taken !== false;
 }
@@ -13365,6 +13370,10 @@ function shown(): Conn {
   return c;
 }
 
+/// Where what was written goes: where the page showed it, though another
+/// community may have been opened since.
+const writtenAt = (request: { community?: string; conversation?: string }) => request.conversation ?? request.community ?? active;
+
 /// The newest message read of each channel as it was last opened, by
 /// `place#channel`: opening it reads the rest.
 const openedAt = new Map<string, number | null>();
@@ -13786,7 +13795,7 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "send": {
       const text = request.text.trim();
-      const where = request.conversation ?? active;
+      const where = writtenAt(request);
       const asked = request.files ?? [];
       const files = asked.map((id) => uploads.get(id)).filter((u) => u !== undefined);
       if (!text && asked.length === 0) return null;
@@ -13852,14 +13861,14 @@ async function serve(request: Request): Promise<unknown> {
       // Only one that failed: the engine still sends the others.
       if (screen?.pending.some((p) => p.key === request.key && !p.failed)) return null;
       if (screen) screen.pending = screen.pending.filter((p) => p.key !== request.key);
-      if (await claim(request.key)) settled(request.key, "removed");
+      if (await claim(request.key, true)) settled(request.key, "removed");
       else drop(request.key);
       push();
       return null;
     }
     case "react":
     case "edit": {
-      const where = request.conversation ?? active;
+      const where = writtenAt(request);
       const target = sessionOf(where);
       if (!target) throw new Problem("Not connected yet.");
       const k = placeKnown(where);
@@ -13904,7 +13913,7 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     }
     case "dropEdit": {
-      const where = request.conversation ?? active;
+      const where = writtenAt(request);
       const k = placeKnown(where);
       keepEdit(editKey(where, request.channel, request.id), null);
       if (k) markQueued(where, k);
@@ -13912,11 +13921,11 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     }
     case "deletingTells": {
-      const k = conns.get(active);
-      return k ? deletingTells(active, k, request.channel, request.id) : false;
+      const k = conns.get(request.community);
+      return k ? deletingTells(request.community, k, request.channel, request.id) : false;
     }
     case "deleteMessage": {
-      const where = request.conversation ?? active;
+      const where = writtenAt(request);
       const target = sessionOf(where);
       const k = placeKnown(where);
       if (!target || !k) throw new Problem("Not connected yet.");
@@ -13946,7 +13955,8 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     }
     case "command": {
-      const c = shown();
+      const c = conns.get(request.community);
+      if (!c || !engineOf(c)) throw new Problem("Not connected yet.");
       orRefused(c.screen, () => {
         engineOf(c)!.send_command(request.channel, request.bot, request.name, request.args, Date.now());
         flush(c);
@@ -13977,7 +13987,7 @@ async function serve(request: Request): Promise<unknown> {
       await keepDrafts(request.drafts);
       return null;
     case "attach":
-      return attach(request.conversation ?? active, request.channel, request.file, request.size);
+      return attach(writtenAt(request), request.channel, request.file, request.size);
     case "contactCheck": {
       const theirs = contactKey(request.identity);
       return JSON.parse(contact_check(me!.identity, theirs)) as { number: string; qr: string };

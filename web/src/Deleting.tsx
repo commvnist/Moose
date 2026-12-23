@@ -31,10 +31,11 @@ const fromHere = {
 /// conversation's key), or (`hide`) takes any off this device, once agreed.
 export async function takeBack(client: Client, m: ChatMessage, where: string, hide: boolean) {
   const conversation = where.includes("/") ? where : undefined;
+  const community = conversation ? undefined : where;
   const agreed =
-    !hide && !conversation && (await client.request<boolean>({ op: "deletingTells", channel: m.channel, id: m.id }));
+    !hide && !conversation && (await client.request<boolean>({ op: "deletingTells", community: where, channel: m.channel, id: m.id }));
   if (!(await ask(hide ? fromHere : forEveryone(!conversation, agreed)))) return;
-  void client.request({ op: "deleteMessage", channel: m.channel, conversation, id: m.id, hide, agreed });
+  void client.request({ op: "deleteMessage", channel: m.channel, community, conversation, id: m.id, hide, agreed });
 }
 
 /// The tool that deletes a message; one's own asks how.

@@ -2205,12 +2205,12 @@ export class Store {
   /// between its reading and its writing, and answers what it answers. Null,
   /// changing nothing, where another identity's are kept by now: the
   /// account's keys changed.
-  changeUnsent<T>(of: string, act: (unsent: Record<string, KeptUnsent>, drafts: Record<string, Draft>) => T): Promise<T | null> {
+  changeUnsent<T>(of: string, act: (unsent: Record<string, KeptUnsent>, drafts: Record<string, Draft>, gone: Record<string, Gone>) => T): Promise<T | null> {
     return navigator.locks.request(DRAFTS_LOCK, async () => {
       const kept = (await this.take<KeptDrafts>(DRAFTS))?.value;
       if (kept && kept.of !== of) return null;
       const { drafts = {}, unsent = {}, gone = {} } = kept ?? {};
-      const answer = act(unsent, drafts);
+      const answer = act(unsent, drafts, gone);
       const left = [drafts, unsent, gone].some((by) => Object.keys(by).length > 0);
       if (left) await this.write(() => DRAFTS[this.lock ? 1 : 0], { of, drafts, unsent, gone } satisfies KeptDrafts);
       else await this.eraseDrafts();
