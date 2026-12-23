@@ -296,10 +296,15 @@ async fn whoever_is_alone_with_names_nobody_can_open_writes_them_again() {
     let at = before.clock();
     assert!(before.engine.change(channel("plans"), at));
     run("the channel", [&mut before], |[a]| shows(a, "plans")).await;
+    let claims = |r: &Request| matches!(r, Request::ClaimCommit(_));
+    assert!(
+        !before.sent.iter().any(claims),
+        "nobody to share a turn with"
+    );
     drop(before);
 
     let mut app = with_changed_keys(&server, &owner).await;
-    run("nobody else", [&mut app], |[a]| a.engine.names_lost()).await;
+    told("nobody else", [&mut app], Engine::names_lost).await;
     assert!(app.engine.newest_names_key_held().is_none());
     assert!(!shows(&app, "general") && !shows(&app, "plans"));
     let at = app.clock();
@@ -424,6 +429,21 @@ fn write_anew(app: &mut App, change: Change) {
     assert!(app.engine.change_anew(change, at));
 }
 
+/// Runs `apps` until the first one's `flag` holds and an event since says
+/// that what is shown changed.
+async fn told<const N: usize>(what: &str, apps: [&mut App; N], flag: impl Fn(&Engine) -> bool) {
+    let before = std::cell::Cell::new(0);
+    run(what, apps, |a| {
+        if !flag(&a[0].engine) {
+            before.set(a[0].events.len());
+            return false;
+        }
+        let mut since = a[0].events.iter().skip(before.get());
+        since.any(|e| matches!(e, Event::CommunityChanged))
+    })
+    .await;
+}
+
 /// Bob came before anyone wrote, by a link without the key.
 #[tokio::test]
 async fn names_are_written_anew_beside_a_friend_who_cannot_open_them_either() {
@@ -433,10 +453,8 @@ async fn names_are_written_anew_beside_a_friend_who_cannot_open_them_either() {
     run("Bob joined", both, |a| a.iter().all(|a| members(a) == 2)).await;
     drop(before);
     let mut app = with_changed_keys(&server, &owner).await;
-    run("in step", [&mut app, &mut bob], |[a, _]| {
-        members(a) == 2 && a.engine.may_name_anew()
-    })
-    .await;
+    told("in step", [&mut app, &mut bob], Engine::may_name_anew).await;
+    assert!(members(&app) == 2);
     assert!(!app.engine.names_lost() && !bob.engine.may_name_anew());
     // Not by an ordinary change, which says what helps.
     let at = app.clock();
