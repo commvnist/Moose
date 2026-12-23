@@ -11,6 +11,10 @@ publish = false
 name = "moosed"
 path = "src/main.rs"
 
+[features]
+# The readers the fuzz targets reach (src/fuzzing.rs). Never in a release.
+fuzzing = []
+
 [dependencies]
 moose-proto.workspace = true
 moose-core.workspace = true

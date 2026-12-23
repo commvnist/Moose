@@ -1,4 +1,10 @@
 /target
+# What `cargo fuzz` writes there when run by hand; an input that breaks
+# something is committed only with its fix.
+/fuzz/artifacts
+/fuzz/corpus
+/fuzz/coverage
+/fuzz/target
 node_modules/
 dist/
 *.local

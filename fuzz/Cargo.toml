@@ -1,0 +1,114 @@
+# Feeds the readers of what others send with changed input and watches for
+# panics and broken promises (scripts/check.sh fuzz). Nothing here ships.
+#
+# Cargo.lock keeps every crate at the version the root's Cargo.lock has. After
+# that one changed:
+#   cp Cargo.lock fuzz/Cargo.lock && cargo metadata --manifest-path fuzz/Cargo.toml --format-version 1 >/dev/null
+[package]
+name = "moose-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+libfuzzer-sys = "=0.4.13"
+moose-core = { path = "../crates/core" }
+moose-client = { path = "../crates/client" }
+moose-proto = { path = "../crates/proto" }
+moose-server = { path = "../crates/server", features = ["fuzzing"] }
+serde_json = "1"
+sha2 = "0.10"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+
+[[bin]]
+name = "log_entry"
+path = "fuzz_targets/log_entry.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "log_raw"
+path = "fuzz_targets/log_raw.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "identity"
+path = "fuzz_targets/identity.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "text_forms"
+path = "fuzz_targets/text_forms.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mls_in"
+path = "fuzz_targets/mls_in.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "message_open"
+path = "fuzz_targets/message_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keyring"
+path = "fuzz_targets/keyring.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sealed"
+path = "fuzz_targets/sealed.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "items"
+path = "fuzz_targets/items.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "engine"
+path = "fuzz_targets/engine.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer"
+path = "fuzz_targets/peer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_in"
+path = "fuzz_targets/http_in.rs"
+test = false
+doc = false
+bench = false
