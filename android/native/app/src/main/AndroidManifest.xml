@@ -45,6 +45,26 @@
                 android:name="android.app.shortcuts"
                 android:resource="@xml/shortcuts" />
         </activity>
+
+        <!-- Shown in place of the app while the phone is short of room, and
+             the look at it while the app is in the background, both in a
+             process that has no WebView (RoomWatch.java). -->
+        <activity
+            android:name=".RoomActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:process=":room"
+            android:theme="@style/AppTheme.Room" />
+        <receiver
+            android:name=".RoomWatch$Away"
+            android:exported="false"
+            android:process=":room" />
+
+        <!-- Runs only during a call, so that it goes on out of sight. -->
+        <service
+            android:name=".CallService"
+            android:exported="false"
+            android:foregroundServiceType="microphone|mediaPlayback" />
     </application>
 
     <uses-permission android:name="android.permission.INTERNET" />
@@ -52,6 +72,14 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- A server in the person's own network, from Android 17 on: asked only there. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
 </manifest>

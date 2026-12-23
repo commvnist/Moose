@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="room_canvas">#16161b</color>
+    <color name="room_ink">#ececf1</color>
+    <color name="room_muted">#a2a2b3</color>
+    <color name="room_accent">#8b8bf3</color>
+    <color name="room_on_accent">#16161b</color>
+    <color name="room_warning_soft">#33290f</color>
+</resources>

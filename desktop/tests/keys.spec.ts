@@ -2,12 +2,11 @@
 // with none, and with a real GNOME keyring where the machine has one
 // (gnome-keyring and dbus-daemon).
 
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { cpSync, mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
-import { _electron as electron, expect, test, type ElectronApplication, type Page } from "@playwright/test";
+import { execFileSync } from "node:child_process";
+import { cpSync } from "node:fs";
+import { expect, test, type Page } from "@playwright/test";
 import { DOMAIN_B, PORT, PORT_B } from "../playwright.config";
+import { has, keyring, launch, temp } from "./keyring";
 
 const ORIGIN = `http://localhost:${PORT}`;
 const ORIGIN_B = `http://${DOMAIN_B}:${PORT_B}`;
@@ -27,21 +26,6 @@ function call(page: Page, name: "keyStore" | "sealKey" | "openKey" | "freeSpace"
 }
 
 const secret = Array.from({ length: 32 }, (_, i) => i * 7);
-const temp = (name: string) => mkdtempSync(path.join(tmpdir(), `moose-${name}-`));
-
-/// The app with the keyring of `env`, or as with --password-store=basic,
-/// which Playwright adds and real-store.cjs takes away.
-async function launch(home: string, env: Record<string, string> = {}, basic = false): Promise<{ app: ElectronApplication; page: Page }> {
-  const { DBUS_SESSION_BUS_ADDRESS: _bus, ...rest } = process.env as Record<string, string>;
-  const app = await electron.launch({
-    args: basic ? ["."] : ["-r", "./tests/real-store.cjs", "."],
-    cwd: path.resolve(import.meta.dirname, ".."),
-    env: { ...rest, XDG_CONFIG_HOME: home, ...env },
-  });
-  const page = await app.firstWindow();
-  await page.waitForURL((url) => url.protocol !== "about:", { waitUntil: "domcontentloaded" });
-  return { app, page };
-}
 
 /// Opens an app page of `origin` from the setup page.
 async function enter(page: Page, origin = ORIGIN) {
@@ -49,38 +33,6 @@ async function enter(page: Page, origin = ORIGIN) {
   await page.getByRole("button", { name: "Continue" }).click();
   await page.waitForURL(`${origin}/**`);
 }
-
-/// A login's own message bus with a keyring on it, unlocked, its keys in `data`.
-async function keyring(data: string) {
-  const env = { ...process.env, XDG_DATA_HOME: data, XDG_RUNTIME_DIR: temp("run") } as Record<string, string>;
-  const running: ChildProcess[] = [];
-  const bus = spawn("dbus-daemon", ["--session", "--nofork", "--print-address=1"], { env, stdio: ["ignore", "pipe", "ignore"] });
-  running.push(bus);
-  const address = await new Promise<string>((done, failed) => {
-    bus.once("error", failed);
-    bus.stdout!.once("data", (text) => done(String(text).trim()));
-  });
-  env.DBUS_SESSION_BUS_ADDRESS = address;
-  const daemon = spawn("gnome-keyring-daemon", ["--foreground", "--unlock", "--components=secrets"], { env, stdio: ["pipe", "ignore", "ignore"] });
-  running.push(daemon);
-  daemon.stdin!.end("a password of this test");
-  await expect
-    .poll(() => {
-      const said = execFileSync("dbus-send", ["--session", "--print-reply", "--dest=org.freedesktop.DBus", "/", "org.freedesktop.DBus.ListNames"], { env });
-      return String(said).includes("org.freedesktop.secrets");
-    })
-    .toBe(true);
-  return { env: { DBUS_SESSION_BUS_ADDRESS: address, XDG_RUNTIME_DIR: env.XDG_RUNTIME_DIR }, stop: () => running.reverse().forEach((p) => p.kill()) };
-}
-
-const has = (program: string) => {
-  try {
-    execFileSync("which", [program]);
-    return true;
-  } catch {
-    return false;
-  }
-};
 
 test("without a keyring the page is told there is no store, and the setup page is told nothing", async () => {
   test.skip(process.platform !== "linux", "Linux's own case");
