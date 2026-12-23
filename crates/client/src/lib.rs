@@ -6801,6 +6801,7 @@ impl Engine {
             return Vec::new();
         }
         let opened = self.judge_opening(next, entry);
+        let blind = self.members_in_no_channel(&decoded);
         let applied = match &mut self.community {
             None => match Community::found(entry) {
                 Ok((c, _)) if self.wrong_root(&c.root_hash) => {
@@ -6829,6 +6830,7 @@ impl Engine {
         };
         self.log.push(entry.clone());
         let settled = self.openings_after(&decoded, &effect, opened);
+        self.telling_after(&blind);
         self.statuses_after(&decoded);
         let slots: Vec<Id> = self.slots.keys().copied().collect();
         for slot in slots {

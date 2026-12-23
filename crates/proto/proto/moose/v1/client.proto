@@ -106,6 +106,9 @@ message EmptyRows {
 message NamesKeyTelling {
   bytes key_id = 1;          // 16 bytes
   repeated uint64 told = 2;  // the channels it was told or heard in
+  // For members who see their first channel since: not even whoever named it
+  // reached them.
+  bool newcomers = 3;
 }
 
 message OpenedAnyway {
