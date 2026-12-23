@@ -136,12 +136,18 @@ export function Composer({
   const previewsFor = useLinkPreviews(maySend ? draft : "");
   const uploading = adding.length > 0 || files.some((f) => !f.ready);
 
+  const chosen = files.length + adding.length;
+
   // The draft stays with its channel or thread while another is shown, and
   // while the app is closed.
   const restored = useRef(false);
   useLayoutEffect(() => {
-    const kept = keptDraft(keptAt)?.text;
-    if (kept) setDraft(mentions.restore(kept));
+    const kept = keptDraft(keptAt);
+    if (kept?.text) setDraft(mentions.restore(kept.text));
+    // The page ended with files here: nothing says so but this.
+    if (kept?.files && files.length === 0) {
+      setProblem(kept.files === 1 ? "The file you added here has to be chosen again." : "The files you added here have to be chosen again.");
+    }
   }, []);
   useEffect(() => {
     // The first time, what was kept is not in the field yet.
@@ -153,8 +159,9 @@ export function Composer({
       text: draft ? mentions.sent(draft) : "",
       ...(title ? { title } : {}),
       ...(replying ? { replyTo: replying } : {}),
+      ...(chosen ? { files: chosen } : {}),
     });
-  }, [keptAt, draft, title, replying]);
+  }, [keptAt, draft, title, replying, chosen]);
 
   // A file is added once it was among `files`, also when removed since.
   const added = useRef(new Set<string>());
@@ -165,7 +172,7 @@ export function Composer({
 
   const typed = draft.startsWith("/") ? draft.slice(1).split(/\s/, 1)[0].toLowerCase() : null;
   const hints = typed === null || draft.includes(" ") ? [] : commands.filter((c) => c.name.startsWith(typed));
-  const nothing = (!draft.trim() && files.length + adding.length === 0) || (forum && !title.trim());
+  const nothing = (!draft.trim() && chosen === 0) || (forum && !title.trim());
 
   function send() {
     if (wait > 0 || !maySend) return;

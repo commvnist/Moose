@@ -1578,13 +1578,15 @@ export type CallEvent =
   /// of its devices. `at`: when, by the server's clock (Unix ms).
   | { type: "callDeclined"; channel: number; mine: boolean; at: number };
 
-/// What is written in a field and not yet sent, but for its files.
+/// What is written in a field and not yet sent. Of its files only how many
+/// there were: they are the person's own, and were never copied here.
 export interface Draft {
   /// With its mentions as a message carries them.
   text: string;
   /// A forum post's.
   title?: string;
   replyTo?: Pick<ChatMessage, "id" | "sender" | "ref" | "webhook">;
+  files?: number;
   /// Not a field's, but an edit not taken yet, or not at all: the worker's
   /// own (`KeptEdit`).
   ref?: string;
