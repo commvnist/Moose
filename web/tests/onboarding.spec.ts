@@ -7492,10 +7492,11 @@ test("a community isn't joined until the account's server saved the member key f
   }
 });
 
-test("a community joined on another device waits for its member key on a device in use, and on a new one signed in anyway doesn't", async ({ browser }) => {
+test("a community joined on another device waits for its member key on a device in use, and on a new one signed in anyway until a new invite brings it back", async ({ browser }) => {
   test.setTimeout(240_000);
-  const { page: laptop, signIn, sql, origin, rooks, joined, shown, keys, end } = await homeAndRooks(browser, 76, "mw");
+  const { page: laptop, signIn, sql, origin, rooks, invite, joined, shown, keys, end } = await homeAndRooks(browser, 76, "mw");
   const { context, page: tablet } = await person(browser);
+  const waitsHere = (page: Page) => page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: "mwb.localhost" });
   try {
     const vault = await vaultOf(laptop, sql);
     const phone = await signIn();
@@ -7519,6 +7520,7 @@ test("a community joined on another device waits for its member key on a device 
     expect(await sentTo(phone, rooks, identity)).toEqual({ all: 0, naming: 0 });
     await expect.poll(listed, { timeout: 30_000 }).toBe(true);
     await expect(shown(phone)).toHaveCount(0);
+    await expect(waitsHere(phone)).toBeVisible();
     // Also at the next start.
     await phone.reload();
     await expect(phone.getByRole("region", { name: "Warning" })).toContainText("the newest ones may not be back there yet", { timeout: 30_000 });
@@ -7533,7 +7535,23 @@ test("a community joined on another device waits for its member key on a device 
     await tablet.getByRole("button", { name: "Sign in", exact: true }).click();
     await tablet.getByRole("button", { name: "Sign in anyway" }).click({ timeout: 30_000 });
     await expect(tablet.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    // Going on without the lists doesn't open it under the identity, which
+    // isn't in it.
+    await waitsHere(tablet).click({ timeout: 30_000 });
+    await expect(tablet.getByRole("heading", { name: "mwb.localhost is waiting for its key" })).toBeVisible();
+    await screen(tablet, "69-waits-for-key");
+    await phones(tablet, tablet.getByRole("heading", { name: "mwb.localhost is waiting for its key" }), "69-phone-waits-for-key");
+    expect(await sentTo(tablet, rooks, identity)).toEqual({ all: 0, naming: 0 });
+    // The home hides the keys no longer, or it takes no new one.
+    await tablet.unroute("**/v1/account/vault");
+    sql("DELETE FROM vault_items WHERE item = 'members'");
+    await tablet.getByRole("button", { name: "Use an invite link…" }).click();
+    await tablet.getByLabel("Invite link").fill(invite);
+    await tablet.getByRole("button", { name: "Continue" }).click();
+    await tablet.getByRole("dialog", { name: "Join Rook club" }).getByRole("button", { name: "Join Rook club" }).click();
+    await expect(tablet.getByRole("heading", { name: "Rook club" })).toBeVisible({ timeout: 30_000 });
     await expect.poll(async () => (await sentTo(tablet, rooks, identity)).all, { timeout: 30_000 }).toBeGreaterThan(0);
+    expect((await sentTo(tablet, rooks, identity)).naming).toBe(0);
     await context.close();
 
     all();
@@ -7545,6 +7563,53 @@ test("a community joined on another device waits for its member key on a device 
     expect((await sentTo(phone, rooks, identity)).naming).toBe(0);
   } finally {
     await context.close();
+    await end();
+  }
+});
+
+test("a community an app up to 0.9 joined under a member key is marked so by a device that has the key, and waits elsewhere", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page: laptop, sql, origin, rooks, joined, keys, end } = await homeAndRooks(browser, 91, "ma");
+  const people = [await person(browser), await person(browser)];
+  try {
+    const vault = await vaultOf(laptop, sql);
+    await joined(laptop);
+    const identity = (await core()).public_key_of((await keys(laptop)).identitySeed);
+    type Listed = { server?: string; member?: boolean };
+    const marked = async () => (await vault.read<Listed[]>("servers"))!.find((e) => e.server === rooks)?.member;
+    await expect.poll(marked, { timeout: 30_000 }).toBe(true);
+    await expect.poll(async () => (await vault.index())?.items.members ?? 0, { timeout: 30_000 }).toBeGreaterThan(0);
+    // As an earlier app leaves both.
+    const unmarked = ({ member: _, ...e }: Listed) => e;
+    await laptop.route("**/*.js", (route) => route.abort());
+    await laptop.goto(origin);
+    const list = (await keptAccount(laptop)).list as Listed[];
+    await keptAccount(laptop, { set: { list: list.map(unmarked) } });
+    await vault.write("servers", (await vault.read<Listed[]>("servers"))!.map(unmarked));
+
+    // Without the lists, one that isn't marked is taken for the identity's.
+    const anyway = async (page: Page) => {
+      await overheard(page);
+      await page.route("**/v1/account/vault", withoutMembers);
+      await page.goto(origin);
+      await page.getByLabel("Your name here").fill("quinn");
+      await page.getByLabel("Password").fill("correct horse battery");
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+      await page.getByRole("button", { name: "Sign in anyway" }).click({ timeout: 30_000 });
+      await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    };
+    await anyway(people[0].page);
+    await expect.poll(async () => (await sentTo(people[0].page, rooks, identity)).naming, { timeout: 30_000 }).toBeGreaterThan(0);
+    await people[0].context.close();
+
+    await laptop.unroute("**/*.js");
+    await laptop.reload();
+    await expect.poll(marked, { timeout: 30_000 }).toBe(true);
+    await anyway(people[1].page);
+    await expect(people[1].page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: "mab.localhost" })).toBeVisible({ timeout: 30_000 });
+    expect(await sentTo(people[1].page, rooks, identity)).toEqual({ all: 0, naming: 0 });
+  } finally {
+    for (const { context } of people) await context.close();
     await end();
   }
 });

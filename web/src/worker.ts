@@ -889,10 +889,13 @@ function tabs(): ServerTab[] {
   if (!saved) return [];
   const listed = new Map(saved.list.map((e, i) => [e.server, i]));
   const order = (host: string) => (host === saved!.home ? -1 : (listed.get(host) ?? Infinity));
-  return [...conns.values()]
+  const without = [...waiting].filter((host) => !saved!.servers[host]).map((host): ServerTab => ({
+    ...{ host, name: null, connection: "connecting", unread: false, mentions: 0, heard: false },
+    ...{ home: false, member: false, confirmed: false, out: "waiting" },
+  }));
+  const open = [...conns.values()]
     .filter((c) => !c.closed && saved!.servers[c.host])
-    .sort((a, b) => order(a.host) - order(b.host))
-    .map((c) => {
+    .map((c): ServerTab => {
       const b = badges(c.host, c);
       return {
       host: c.host,
@@ -907,6 +910,7 @@ function tabs(): ServerTab[] {
       out: outOf(c),
     };
     });
+  return [...open, ...without].sort((a, b) => order(a.host) - order(b.host));
 }
 
 /// Whether the app writes what apps before 0.3.0 refuse in a community:
@@ -1148,7 +1152,7 @@ function pushNow() {
     warningEnds: accountWarning() !== null && accountWarning() === olderWarning(),
     startedOver: !!listWarning && startedOver && !inHome(),
     // With no community shown (none at home), Home is.
-    atHome: atHome || !saved?.servers[active],
+    atHome: atHome || !(saved?.servers[active] || waiting.has(active)),
     home,
     notify: saved?.notify ? { ...saved.notify, refused: refusedNames() } : null,
     contacts: contacts(),
@@ -3401,6 +3405,7 @@ function forget(host: string) {
   if (c) dropCommunity(c);
   else forgetKept(host);
   delete saved.servers[host];
+  waiting.delete(host);
   saved.list = JSON.parse(mark_server(JSON.stringify(saved.list), host, false, Date.now(), undefined)) as ListEntry[];
   void persist();
   void syncList();
@@ -8153,16 +8158,34 @@ function syncVault(item: VaultList, read?: Listing): Promise<boolean> {
 /// The communities of the shared list that wait for their member key.
 const waiting = new Set<string>();
 
-/// Whether the community of `e`, new on this device, may have a member key
-/// this device doesn't know of: opened now, it would learn which account is
-/// this one's. One listed without its root has none: a member key is made
+/// Whether the community of `e`, new on this device, has a member key this
+/// device doesn't, or may have one it doesn't know of: opened now, it would
+/// learn which account is this one's. Only the latter ends as the person goes
+/// on without the lists. One listed without its root has none: a member key is made
 /// only when joining by an invite that names the root, and what is joined so
 /// is listed with it (`addToList`). The entries without one are from before
 /// there were member keys, or of a home, which knows the account anyway.
 function waitsForKey(e: ListEntry): boolean {
   if (!saved || !e.root || memberOf(e.server)) return false;
-  const newest = vault.hasNewest("members");
-  return (newest || !saved.listsAnyway) && (e.member ?? !newest);
+  return e.member ?? !(vault.hasNewest("members") || saved.listsAnyway);
+}
+
+/// Says in the list that the account takes part under a member key, for each
+/// community this device holds one of and which an app up to 0.9.x listed:
+/// a device without the key then waits for it.
+function markMembers() {
+  if (!saved) return;
+  let list = saved.list;
+  for (const { server, addedAt: _added, removedAt: _removed, ...kept } of present(list)) {
+    if (kept.member !== undefined || !kept.root || !memberOf(server)) continue;
+    // As the next change after the last one, so that leaving, on another
+    // device meanwhile, counts.
+    list = JSON.parse(mark_entry(JSON.stringify(list), "server", server, true, 0, JSON.stringify({ ...kept, member: true }))) as ListEntry[];
+  }
+  if (list === saved.list) return;
+  saved.list = list;
+  void persist();
+  void syncList();
 }
 
 /// Opens those that needn't wait any more.
@@ -8186,6 +8209,7 @@ function readVault(): Promise<void> {
     if (!saved?.vaultKey || !saved.token || keysUnsettled || movedTo()) return;
     await vault.readAll();
     openWaiting();
+    markMembers();
   };
   vaultRead = once()
     .catch((error: unknown) => console.warn("moose: the vault wasn't read:", error))
@@ -11763,10 +11787,11 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     }
     case "switch": {
-      const c = conns.get(request.host);
-      if (!c || !saved?.servers[c.host]) throw new Problem("That server isn't in your list.");
+      if (!waiting.has(request.host) && (!conns.has(request.host) || !saved?.servers[request.host])) {
+        throw new Problem("That server isn't in your list.");
+      }
       atHome = false;
-      active = c.host;
+      active = request.host;
       push();
       return null;
     }

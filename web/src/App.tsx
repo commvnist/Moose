@@ -1868,9 +1868,11 @@ function OutOfCommunity({
     removed: "You were removed from this community. To come back, ask someone in it for an invite link.",
     banned: "You were banned from this community. No invite link works until someone who manages it lifts the ban.",
     out: "You're out of this community. To come back, ask someone in it for an invite link.",
+    waiting:
+      "This device doesn't have your key for this community. Open Moose on a device where you're in it, and it opens here too. If none of your devices has it any more, ask someone in the community for a new invite link: it brings you back.",
     never: "To join it, ask someone in it for an invite link.",
   };
-  const title = tab.out === "never" ? `You're not in ${serverName(screen.host)}'s community` : `You're no longer in ${name ?? `${serverName(screen.host)}'s community`}`;
+  const title = tab.out === "waiting" ? `${serverName(screen.host)} is waiting for its key` : tab.out === "never" ? `You're not in ${serverName(screen.host)}'s community` : `You're no longer in ${name ?? `${serverName(screen.host)}'s community`}`;
   return (
     <Centered>
       <Logo />

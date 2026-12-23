@@ -1047,7 +1047,8 @@ export interface ServerTab {
   confirmed: boolean;
   /// Why the account isn't in the community here, once that is known: it
   /// left, someone removed or banned it, it never joined, or it is out and
-  /// this device can't tell why. Null while it is a member, is joining, or
+  /// this device can't tell why. "waiting": it takes part there under a member
+  /// key that isn't on this device. Null while it is a member, is joining, or
   /// the server hasn't said.
   out: Out | null;
 }
@@ -1062,7 +1063,7 @@ export interface Span {
   gap: { after: number; before: number; count: number } | null;
 }
 
-export type Out = "left" | "removed" | "banned" | "never" | "out";
+export type Out = "left" | "removed" | "banned" | "never" | "out" | "waiting";
 
 /// Everything the page shows, pushed by the worker after each change:
 /// the server rail, and the shown server's community.
