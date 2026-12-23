@@ -160,6 +160,13 @@ keys_in() { sed -n 's/^[[:space:]]*\(AGE-SECRET-KEY-[0-9A-Za-z-]*\).*/\1/p'; }
 
 # ---- Docker ----
 
+# While nothing may interrupt this script (no_interrupt), nor may Ctrl-C end
+# what Docker does for it: Compose takes that signal even where it is ignored,
+# and gets it with all else that runs at the terminal. In a session of its own
+# it doesn't. HELD goes before a `docker` that xargs runs.
+HELD=""
+docker() { if [ -n "$HELD" ]; then setsid -w docker "$@"; else command docker "$@"; fi; }
+
 compose() { (cd "$DIR" && docker compose "$@"); }
 
 # As `compose`, for what next/ holds. Paths in it mean files in $DIR, as
@@ -207,7 +214,7 @@ setting() { sed -n "s/^$1=//p" "${2:-$DIR/.env}" 2>/dev/null | tail -n 1 | sed "
 need_tools() {
     local tool
     [ "$(id -u)" = 0 ] || fail "This needs root. Run the same command with sudo in front."
-    command -v docker >/dev/null 2>&1 \
+    (unset -f docker; command -v docker) >/dev/null 2>&1 \
         || fail "Docker isn't installed. Install it (https://docs.docker.com/engine/install/), then run this again."
     docker info >/dev/null 2>&1 \
         || fail "Docker isn't running. Start it (sudo systemctl start docker), then run this again."
@@ -216,6 +223,7 @@ need_tools() {
     for tool in curl flock; do
         command -v "$tool" >/dev/null 2>&1 || fail "$tool isn't installed. Install it, then run this again."
     done
+    setsid -w true 2>/dev/null || fail "setsid isn't installed, or is one that can't wait (-w). Install the package util-linux, then run this again."
 }
 
 # One change at a time: another run is told so. The lock ends with this
@@ -248,10 +256,10 @@ begin() { # begin [<seconds to wait for another run>]
     forget_loaded
 }
 
-let_interrupt() { trap 'restore_terminal; clear_line; say "Stopped. $SAFE"; exit 130' INT TERM HUP; }
+let_interrupt() { HELD=""; trap 'restore_terminal; clear_line; say "Stopped. $SAFE"; exit 130' INT TERM HUP; }
 # From here it goes on to its end, also when the terminal goes away or
 # Ctrl-C is pressed.
-no_interrupt() { trap '' INT TERM HUP; }
+no_interrupt() { HELD="setsid -w"; trap '' INT TERM HUP; }
 
 tidy_up() {
     local f
@@ -925,7 +933,8 @@ wait_healthy() {
 
 # How often Docker started the containers again because they stopped.
 count_restarts() {
-    compose ps -aq 2>/dev/null | xargs -r docker inspect -f '{{.RestartCount}}' 2>/dev/null \
+    # shellcheck disable=SC2086 # setsid and its option, or nothing
+    compose ps -aq 2>/dev/null | xargs -r $HELD docker inspect -f '{{.RestartCount}}' 2>/dev/null \
         | awk '{ n += $1 } END { print n + 0 }'
 }
 
@@ -1615,7 +1624,8 @@ swap_back() {
     rm -f "${DIR:?}/.restoring"
 }
 
-stop_server() { containers moosed | xargs -r docker stop -t 30 >> "$LOG" 2>&1 || :; }
+# shellcheck disable=SC2086 # setsid and its option, or nothing
+stop_server() { containers moosed | xargs -r $HELD docker stop -t 30 >> "$LOG" 2>&1 || :; }
 
 # Puts a backup's files back beside those there now. None are deleted:
 # what the database doesn't name, the server leaves alone.
