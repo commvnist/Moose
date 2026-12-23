@@ -113,7 +113,9 @@ final class InCall {
         if (activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return;
         SharedPreferences kept = activity.getSharedPreferences("moose", Context.MODE_PRIVATE);
         if (kept.getBoolean(ASKED, false)) return;
-        kept.edit().putBoolean(ASKED, true).apply();
-        questions.ask(new String[] { Manifest.permission.POST_NOTIFICATIONS }, this::allowed);
+        questions.ask(new String[] { Manifest.permission.POST_NOTIFICATIONS }, () -> {
+            if (questions.shown()) kept.edit().putBoolean(ASKED, true).apply();
+            allowed();
+        });
     }
 }
