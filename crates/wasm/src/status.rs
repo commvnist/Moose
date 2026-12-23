@@ -58,6 +58,7 @@ pub(crate) fn wish(text: &str) -> Option<Wish> {
                 text: words("text").to_owned(),
                 text_until: time("textUntil")?,
                 own_text: flag(s, "ownText"),
+                raised: 0,
             };
             Some(status).filter(Status::fits)
         }

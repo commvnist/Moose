@@ -209,17 +209,23 @@ impl TestServer {
     /// Stops this server, its background work included, and starts
     /// another on the same database, address and settings, changed by
     /// `configure`.
-    pub async fn restart_with(self, configure: impl FnOnce(&mut Config)) -> Self {
+    pub async fn restart_with(mut self, configure: impl FnOnce(&mut Config)) -> Self {
         let (addr, pool, mut config) = (self.addr, self.pool.clone(), self.app.config.clone());
-        self.stop().await;
+        self.end().await;
         config.media_dir = media_dir();
+        // Which may still read the files of this one.
         configure(&mut config);
+        drop(self);
         let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
         Self::start_listening(listener, pool, |c| *c = config).await
     }
 
     /// Stops this server, its background work included.
     pub async fn stop(mut self) {
+        self.end().await;
+    }
+
+    async fn end(&mut self) {
         let _ = self.stop.take().unwrap().send(());
         tokio::time::timeout(std::time::Duration::from_secs(10), &mut self.task)
             .await

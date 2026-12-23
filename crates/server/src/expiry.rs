@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 
 use crate::App;
 use crate::error::ServerError;
@@ -20,6 +20,8 @@ const HOUR: i64 = 3600;
 const AFTER_THE_HOUR: u64 = 5;
 /// How far this server's clock may get ahead of the time that passed.
 const JUMP: Duration = Duration::from_secs(3600);
+/// How often the clock's last look is kept for the next start.
+pub const NOTED_EVERY: Duration = Duration::from_secs(300);
 /// The rows marked at once.
 const BATCH: i64 = 5_000;
 
@@ -52,6 +54,28 @@ struct Kept {
     /// Unix seconds.
     at: u64,
     held_since: Option<u64>,
+}
+
+impl Kept {
+    /// What is kept, for nobody else to change before `tx` is over.
+    async fn locked(tx: &mut PgConnection) -> Result<Option<Self>, ServerError> {
+        let kept: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT value FROM server_settings WHERE name = $1 FOR UPDATE")
+                .bind(CLOCK)
+                .fetch_optional(tx)
+                .await?;
+        Ok(kept.and_then(|kept| serde_json::from_slice(&kept).ok()))
+    }
+}
+
+async fn kept_at(
+    tx: &mut PgConnection,
+    at: u64,
+    held_since: Option<u64>,
+) -> Result<(), ServerError> {
+    let kept = serde_json::to_vec(&Kept { at, held_since }).expect("plain JSON");
+    crate::db::set_setting(tx, CLOCK, &kept).await?;
+    Ok(())
 }
 
 /// This server's clock held against the time that really passed, also while
@@ -110,17 +134,27 @@ impl Clock {
             && !self.held(now)
     }
 
+    /// Keeps for the next start that the clock was looked at, `now`, so that
+    /// a short time off isn't taken for a long one. What it is held against
+    /// until the next sweep stays as it is.
+    pub async fn note(&self, pool: &PgPool, now: u64) -> Result<(), ServerError> {
+        if self.jumped(now) {
+            return Ok(());
+        }
+        let mut tx = pool.begin().await?;
+        if let Some(kept) = Kept::locked(&mut tx).await? {
+            kept_at(&mut tx, now, kept.held_since).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// [`Clock::jumped`], which holds deleting off for an hour from `now`;
     /// from here on the clock is taken as right. Kept for the next start,
     /// which a hold that isn't over outlasts, another process's too.
     async fn look(&self, pool: &PgPool, now: u64) -> Result<bool, ServerError> {
         let mut tx = pool.begin().await?;
-        let kept: Option<Vec<u8>> =
-            sqlx::query_scalar("SELECT value FROM server_settings WHERE name = $1 FOR UPDATE")
-                .bind(CLOCK)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let kept: Option<Kept> = kept.and_then(|kept| serde_json::from_slice(&kept).ok());
+        let kept = Kept::locked(&mut tx).await?;
         let jumped = self.jumped(now);
         let held_since = {
             let mut looked = self.0.lock().expect("clock lock");
@@ -137,14 +171,19 @@ impl Clock {
             };
             looked.held_since
         };
-        let kept = serde_json::to_vec(&Kept {
-            at: now,
-            held_since,
-        })
-        .expect("plain JSON");
-        crate::db::set_setting(&mut *tx, CLOCK, &kept).await?;
+        kept_at(&mut tx, now, held_since).await?;
         tx.commit().await?;
         Ok(jumped)
+    }
+
+    /// From the start, at `now`, until the first sweep: at once, for what was
+    /// due while the server was off, or once a hold is over.
+    pub fn first_sweep(&self, now: u64) -> Duration {
+        if self.held(now) {
+            self.next_sweep(now)
+        } else {
+            Duration::from_secs(AFTER_THE_HOUR)
+        }
     }
 
     /// From `now` until the next sweep: just after the next full hour, when
@@ -158,6 +197,14 @@ impl Clock {
             over.filter(|over| *over > 0)
                 .map_or(full, |over| over.min(full)),
         )
+    }
+}
+
+/// [`Clock::note`] now, every few minutes and at a stop.
+pub(crate) async fn note(app: &App) {
+    let now = crate::gateway::now_seconds();
+    if let Err(e) = app.delivery.clock.note(&app.pool, now).await {
+        tracing::warn!(error = %e, "keeping when the clock was last looked at failed; retrying in 5 minutes");
     }
 }
 
@@ -274,5 +321,8 @@ mod tests {
         assert_eq!(wait(Some(full + 600), full + 3605), 595);
         assert_eq!(wait(Some(full), full + 3600), 3605);
         assert_eq!(wait(Some(full + 3500), full + 3500), 105);
+        let first = |since, now| clock(since).first_sweep(now).as_secs();
+        assert_eq!(first(None, full + 10), 5);
+        assert_eq!(first(Some(full), full + 10), 3590);
     }
 }

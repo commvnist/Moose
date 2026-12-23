@@ -212,9 +212,10 @@ pub(crate) async fn delete_own(
     for d in deletions {
         // Locked first, as in `delete_message`: a reply being stored under
         // it is then seen below.
-        type Found = (Vec<u8>, Option<Vec<u8>>, bool);
+        type Found = (Vec<u8>, Option<Vec<u8>>, bool, i64, Option<i64>);
         let found: Option<Found> = sqlx::query_as(
-            "SELECT sender_device, delete_tag, deleted_hash IS NOT NULL FROM messages
+            "SELECT sender_device, delete_tag, deleted_hash IS NOT NULL, server_time, expires_at
+             FROM messages
              WHERE space = $1 AND channel = $2 AND id = $3 AND NOT control AND NOT pins AND deletes IS NULL
              FOR UPDATE",
         )
@@ -224,9 +225,10 @@ pub(crate) async fn delete_own(
         .fetch_optional(&mut *conn)
         .await
         .map_err(ServerError::from)?;
+        let times = found.as_ref().map(|(.., stored, goes)| (*stored, *goes));
         match found {
-            None | Some((_, _, true)) => {}
-            Some((device, Some(tag), _)) => {
+            None | Some((_, _, true, ..)) => {}
+            Some((device, Some(tag), ..)) => {
                 let shown = tag == moose_core::deletion::tag(&d.secret);
                 match own {
                     Own::Copy if !shown => continue,
@@ -242,7 +244,7 @@ pub(crate) async fn delete_own(
                     _ => {}
                 }
             }
-            Some((device, None, _)) => match own {
+            Some((device, None, ..)) => match own {
                 Own::Devices { this, .. } if device == this => {}
                 // Sent sealed by an app that gave no tag: nobody can show
                 // it to be theirs.
@@ -280,7 +282,7 @@ pub(crate) async fn delete_own(
             .await
             .map_err(ServerError::from)?;
         // All but those an open report keeps.
-        if !files.is_empty() {
+        if let Some((stored_at, expires_at)) = times.filter(|_| !files.is_empty()) {
             let gone_with_it: i64 = sqlx::query_scalar(
                 "SELECT coalesce(sum(size), 0)::bigint FROM blobs
                  WHERE id = ANY($1) AND message IS NULL",
@@ -289,7 +291,11 @@ pub(crate) async fn delete_own(
             .fetch_one(&mut *conn)
             .await
             .map_err(ServerError::from)?;
-            gone.bytes += gone_with_it as u64;
+            gone.files.push(crate::shares::Freed {
+                bytes: gone_with_it as u64,
+                stored_at: u(stored_at),
+                expires_at,
+            });
         }
     }
     Ok(gone)
@@ -395,6 +401,32 @@ async fn deleted_before(
     }))
 }
 
+/// Whether messages disappear in `community`, where an app that doesn't know
+/// of it would write one that stays among them: while there is a timer, and
+/// once it is off for as long as one sent under it can be and one that
+/// disappears is here. Asked of the log first: what others say of their own
+/// messages keeps nobody from writing, and costs no other place a question.
+async fn disappear_here(
+    tx: &mut sqlx::PgConnection,
+    community: &CommunityService,
+    now: u64,
+) -> Result<bool, ServerError> {
+    let (timed, may_be) = community
+        .inspect(|c| (c.message_timer != 0, c.has_timed_messages(now)))
+        .await
+        .unwrap_or_default();
+    if timed || !may_be {
+        return Ok(timed);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM messages
+         WHERE space = $1 AND expires_at IS NOT NULL AND deleted_hash IS NULL)",
+    )
+    .bind(sp(community))
+    .fetch_one(tx)
+    .await?)
+}
+
 /// What [`delete_own`] left.
 #[derive(Debug, Default)]
 pub(crate) struct Gone {
@@ -402,9 +434,9 @@ pub(crate) struct Gone {
     pub ids: Vec<u64>,
     /// How many this very deletion took away.
     pub now: u64,
-    /// The bytes of files of the asker's own that went with them, where the
-    /// file no longer named them.
-    pub bytes: u64,
+    /// The files of the asker's own that went with them, where the file no
+    /// longer named them.
+    pub files: Vec<crate::shares::Freed>,
 }
 
 /// Whose messages a deletion may name beside those its secrets show.
@@ -1774,6 +1806,12 @@ impl Delivery {
         now: u64,
     ) -> Result<pb::MessageAccepted, Failure> {
         let files = &m.attachments;
+        let marks = match sender {
+            Sender::Signed(session) if community.is_conversation() && !files.is_empty() => {
+                Some(self.shares.uploaders.marks(&session.identity).await)
+            }
+            _ => None,
+        };
         let _turn = self.turn(community).await;
         // Shared with other senders, exclusive of a commit to the group in
         // any process, until the message is stored.
@@ -1874,7 +1912,7 @@ impl Delivery {
                 Relay::Refused => return Err(ApiError::not_permitted().into()),
             }
         }
-        let mut freed = 0;
+        let mut freed = Vec::new();
         let deleted = if m.deletes.is_empty() {
             Vec::new()
         } else {
@@ -1911,19 +1949,13 @@ impl Delivery {
                     (Sender::Sealed(_), _) => return Err(nothing_deleted().into()),
                 }
             }
-            freed = gone.bytes;
+            freed = gone.files;
             gone.ids
         };
         let ordinary = !m.control && !m.pins && m.deletes.is_empty();
-        // An app that doesn't know of messages that disappear would write
-        // one that stays among them. Asked of the log alone: what others
-        // say of their own messages keeps nobody from writing.
         if ordinary
             && m.disappears_after.is_none()
-            && community
-                .inspect(|c| c.has_timed_messages(now))
-                .await
-                .unwrap_or_default()
+            && disappear_here(&mut tx, community, now).await?
         {
             drop(tx);
             if m.webhook_post != 0
@@ -2004,7 +2036,7 @@ impl Delivery {
                 files,
                 id,
                 now,
-                community.is_conversation(),
+                marks.as_ref(),
             )
             .await?;
             if let Sender::Signed(session) = sender
@@ -2029,12 +2061,12 @@ impl Delivery {
         }
         tx.commit().await.map_err(ServerError::from)?;
         if let Some(sending) = sending {
-            sending.stored();
+            sending.stored(expires_at, now);
         }
         if let Sender::Signed(session) = sender
-            && freed > 0
+            && !freed.is_empty()
         {
-            self.shares.deleted(&session.identity, freed);
+            self.shares.deleted(&session.identity, freed, now);
         }
         if !deleted.is_empty() {
             self.deleted.notify_one();
@@ -2162,11 +2194,12 @@ impl Delivery {
         // One plain filter per mode, so each reads its own index: the ids
         // asked for (`before` ignored), the deletions, the pin lists, one thread (`thread
         // <> 0` lets the planner read the partial index), or the channel.
+        // The rows with keys have an index of their own.
         // Replies are counted from the partial index of messages in
         // threads, which stays small however many top-level messages
         // there are.
         macro_rules! history_sql {
-            ($filter:literal) => {
+            ($($filter:tt)+) => {
                 concat!(
                     "SELECT m.id, m.sender_device, m.epoch,
                             CASE WHEN m.deleted_hash IS NULL THEN m.envelope ELSE '' END,
@@ -2182,11 +2215,27 @@ impl Delivery {
                      ) r ON m.thread = 0
                      WHERE m.space = $4 AND m.channel = $1
                        AND (m.deleted_hash IS NULL OR ($7 AND r.replies > 0)) AND ",
-                    $filter,
+                    $($filter)+,
                     " LIMIT $3"
                 )
             };
         }
+        // Asked for without the rows that carry keys, or for those alone.
+        let apart = h.control() != pb::ControlRows::With;
+        macro_rules! page_sql {
+            ($filter:literal) => {
+                match h.control() {
+                    pb::ControlRows::With => history_sql!($filter, " ORDER BY m.id DESC"),
+                    pb::ControlRows::Without => {
+                        history_sql!($filter, " AND NOT m.control ORDER BY m.id DESC")
+                    }
+                    pb::ControlRows::Only => {
+                        history_sql!($filter, " AND m.control ORDER BY m.id DESC")
+                    }
+                }
+            };
+        }
+        let mut control_apart = false;
         let before = if h.deletions { i(h.after) } else { before };
         let query = if h.deletions {
             // Ascending, so a device reads on from where it left off.
@@ -2196,9 +2245,11 @@ impl Delivery {
         } else if h.pins {
             history_sql!("m.pins AND m.id < $2 ORDER BY m.id DESC")
         } else if h.thread != 0 {
-            history_sql!("m.thread = $6 AND m.thread <> 0 AND m.id < $2 ORDER BY m.id DESC")
+            control_apart = apart;
+            page_sql!("m.thread = $6 AND m.thread <> 0 AND m.id < $2")
         } else {
-            history_sql!("m.thread = 0 AND NOT m.pins AND m.id < $2 ORDER BY m.id DESC")
+            control_apart = apart;
+            page_sql!("m.thread = 0 AND NOT m.pins AND m.id < $2")
         };
         let rows = sqlx::query(query)
             .bind(i(h.channel))
@@ -2232,7 +2283,7 @@ impl Delivery {
                     deleted_hash: r.get::<Option<Vec<u8>>, _>(11).unwrap_or_default(),
                 })
                 .collect(),
-            ..Default::default()
+            control_apart,
         })
     }
 

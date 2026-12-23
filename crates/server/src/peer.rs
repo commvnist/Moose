@@ -39,6 +39,7 @@ use sha2::{Digest, Sha256};
 
 use crate::account::Failure;
 use crate::community::CommunityService;
+use crate::doors::{self, Door};
 use crate::error::ServerError;
 use crate::gateway::{client_ip, now_seconds};
 use crate::servers::NoKey;
@@ -153,6 +154,8 @@ pub struct PeerHeader {
     signature: Vec<u8>,
     /// Where the request came from.
     ip: IpAddr,
+    /// The door the sender says is its own.
+    door: Option<Door>,
 }
 
 /// The server a request says it is from, which nothing shows yet.
@@ -207,6 +210,7 @@ impl PeerHeader {
             time,
             signature,
             ip,
+            door: doors::door_in(headers, doors::HEADER),
         })
     }
 
@@ -222,8 +226,21 @@ impl PeerHeader {
         self.key(app, false).await.map(|_| ())
     }
 
-    /// The sender's key as its card gives it, read again with `again`.
+    /// The door the request gives, if it isn't the one known already.
+    fn new_door(&self, app: &App) -> Option<&Door> {
+        let door = self.door.as_ref()?;
+        (app.peers.door_of(&self.from).as_ref() != Some(door)).then_some(door)
+    }
+
+    /// The sender's key as its card gives it, read again with `again`;
+    /// through the door the request gives first, since there may be no
+    /// other way to it.
     async fn key(&self, app: &App, again: bool) -> Result<PublicKey, Failure> {
+        if let Some(door) = self.new_door(app)
+            && let Some(key) = app.peers.behind(&self.from, door, self.ip).await
+        {
+            return Ok(key);
+        }
         let read = key_of(app, &self.from, again, self.ip).await?;
         read.map_err(|e| match e {
             NoKey::Unread(e) => unknown(&e.to_string()),
@@ -260,6 +277,14 @@ impl PeerHeader {
                 return Err(unknown("a peer request its sender's key didn't sign"));
             }
         }
+        // Its card was read through the door it gave, with the key that
+        // signed this.
+        if let Some(door) = self.new_door(app)
+            && app.peers.keep(&self.from, door)
+        {
+            doors::store(app, &self.from, door).await;
+        }
+        doors::heard(app, &self.from).await;
         app.waited.heard_of(&self.from);
         Ok(self.from.clone())
     }

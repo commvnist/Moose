@@ -1827,7 +1827,14 @@ async fn handle(
                 Err(f) => to.failure(id, f),
             }
         }
-        Request::RemoveUpload(r) => match app.media.remove(session.identity.as_bytes(), &r).await {
+        Request::RemoveUpload(r) => match app
+            .media
+            .remove(
+                &app.media.shares.uploaders.marks(&session.identity).await,
+                &r,
+            )
+            .await
+        {
             Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
             Err(f) => to.failure(id, f),
         },

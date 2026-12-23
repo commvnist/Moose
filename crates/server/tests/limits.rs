@@ -299,7 +299,7 @@ async fn sends(server: &TestServer, client: &mut Client, chat: Chat) -> usize {
         if let Err(e) = send_file(server, client, chat).await {
             assert_eq!(
                 e.message,
-                "You've used your share of this server's space for files. Delete some files you sent on it, or ask its owner for more room."
+                "You've used your share of this server's space for files. Files you sent in conversations count for up to 60 days, even if someone else deletes them. Delete some of them yourself, or ask its owner for more room."
             );
             return sent;
         }
@@ -322,6 +322,13 @@ async fn valkey_restarted(server: &TestServer) -> Vec<(String, String)> {
         .unwrap();
     let keys: Vec<String> = redis::cmd("KEYS")
         .arg(format!("moose:*:{database}:sent:*"))
+        .query_async(&mut valkey)
+        .await
+        .unwrap();
+    let _: () = redis::cmd("EVAL")
+        .arg("for _, k in ipairs(redis.call('KEYS', ARGV[1])) do redis.call('DEL', k) end")
+        .arg(0)
+        .arg(format!("moose:*:{database}:upload-key"))
         .query_async(&mut valkey)
         .await
         .unwrap();
@@ -452,6 +459,57 @@ async fn files_go_on_without_the_sums_of_what_was_sent_within_the_parts() {
         // beside it, by itself.
         assert_eq!(sent, 24, "restarts: {restarts}");
     }
+}
+
+/// The log says that one person has used their share, and not who.
+#[tokio::test]
+async fn the_log_names_nobody_who_used_their_share() {
+    let log = Log::of_all_threads();
+    let (server, _, _community) = with_valkey().await;
+    let (host, guest) = (Person::new(), Person::new());
+    let (mut guests, _) = Client::login(&server, &guest).await;
+    let (_hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
+    sends(&server, &mut guests, chat).await;
+    log.line("one person").await;
+    let id = guest.id();
+    let key: String = id.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    assert!(!log.text().contains(&key), "the log names them");
+}
+
+/// Where Valkey can't count what was sent, files go on being sent, and the
+/// log says so once, and not whose.
+#[tokio::test]
+async fn sums_that_fail_are_logged_once_and_name_nobody() {
+    let log = Log::of_all_threads();
+    let (server, _, _community) = with_valkey().await;
+    let sent = &server.app.media.shares.sent;
+    let who = Person::new().id();
+    sent.add(&who, 5, None, now_seconds()).await;
+    let mut valkey = redis::Client::open(valkey())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let id: String = who.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let keys: Vec<String> = redis::cmd("KEYS")
+        .arg(format!("*sent:*:{id}"))
+        .query_async(&mut valkey)
+        .await
+        .unwrap();
+    // Not a number.
+    let _: () = redis::cmd("SET")
+        .arg(&keys[0])
+        .arg("x")
+        .query_async(&mut valkey)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        assert_eq!(sent.by(&who, now_seconds()).await, 0);
+    }
+    let told = log.line("can't be counted in Valkey").await;
+    assert!(!told.contains(&id), "{told}");
+    let text = log.text();
+    assert_eq!(text.matches("can't be counted in Valkey").count(), 1);
 }
 
 /// A file leaves what its sender hasn't sent before it is in the sum of what
@@ -599,6 +657,181 @@ async fn deleting_a_message_of_one_s_own_gives_the_room_of_its_files_back() {
     settled(&server, &guest, 40).await;
 }
 
+/// What a message that disappears carried counts until it goes, and no
+/// longer; what was deleted before by its sender not at all, and what a
+/// report keeps, or its closing frees, no longer either.
+#[tokio::test]
+async fn files_that_disappear_count_only_while_they_stay() {
+    let (server, _, _community) = with_valkey().await;
+    let (host, guest) = (Person::new(), Person::new());
+    let (mut guests, _) = Client::login(&server, &guest).await;
+    let (_hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
+    guests.open_space(chat.space).await.unwrap();
+    let sent = &server.app.media.shares.sent;
+    let day = 24 * 3600;
+    let mut ids = Vec::new();
+    for stays in [day, day, 7 * day, 0] {
+        let file = uploaded(&server, &mut guests, chat).await.unwrap();
+        let m = pb::SendMessage {
+            disappears_after: Some(stays as u32),
+            ..text(chat, [7; 32], vec![file])
+        };
+        ids.push(post(&mut guests, m).await);
+    }
+    settled(&server, &guest, 80).await;
+    // One is deleted by the guest, one is under a report.
+    let deletes = pb::SendMessage {
+        deletes: vec![pb::Deletion {
+            id: ids[0],
+            secret: vec![7; 32],
+        }],
+        ..text(chat, [8; 32], vec![])
+    };
+    post(&mut guests, deletes).await;
+    settled(&server, &guest, 60).await;
+    sqlx::query(
+        "INSERT INTO reports (space, channel, message, created_at)
+         SELECT space, channel, id, 0 FROM messages WHERE id = $1",
+    )
+    .bind(ids[1] as i64)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let files = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM blobs WHERE message IS NOT NULL")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap()
+    };
+    let start = now_seconds();
+    assert_eq!(sent.by(&guest.id(), start + 20 * 3600).await, 60_000_000);
+    let later = start + day + 3600;
+    sqlx::query("UPDATE messages SET expires_at = 1 WHERE id = $1")
+        .bind(ids[1] as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    moose_server::expiry::sweep(&server.app, start)
+        .await
+        .unwrap();
+    assert_eq!(files().await, 3, "the report keeps its file");
+    assert_eq!(sent.by(&guest.id(), later).await, 40_000_000);
+    sqlx::query("DELETE FROM reports")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    moose_server::expiry::sweep(&server.app, start)
+        .await
+        .unwrap();
+    assert_eq!(files().await, 2);
+    assert_eq!(sent.by(&guest.id(), later).await, 40_000_000);
+    let week = start + 7 * day + 3600;
+    assert_eq!(sent.by(&guest.id(), week).await, 20_000_000);
+}
+
+/// Files others deleted go on counting, but never for more than there is.
+#[tokio::test]
+async fn files_that_are_gone_count_for_no_more_than_conversations_hold() {
+    let (server, _, _community) = with_valkey().await;
+    let (host, guest) = (Person::new(), Person::new());
+    let (mut guests, _) = Client::login(&server, &guest).await;
+    let (mut hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
+    guests.open_space(chat.space).await.unwrap();
+    let mut ids = Vec::new();
+    while let Ok(id) = send_file(&server, &mut guests, chat).await {
+        ids.push(id);
+    }
+    assert_eq!(ids.len(), 5);
+    settled(&server, &guest, 100).await;
+    for id in ids {
+        let gone = Change::DeleteMessage(pb::DeleteMessage {
+            channel: chat.channel,
+            message_id: id.to_be_bytes().to_vec(),
+        });
+        let entry = hosts.entry(&host.identity, gone).await;
+        hosts.submit(entry).await.unwrap();
+    }
+    server.app.media.sweep(now_seconds()).await.unwrap();
+    // Three more before those, gone as well.
+    let sent = &server.app.media.shares.sent;
+    sent.add(&guest.id(), 60, None, now_seconds()).await;
+    settled(&server, &guest, 160).await;
+    // The community's own files are nobody's share.
+    sqlx::query("UPDATE media_usage SET bytes = bytes + 200000000")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    uploaded(&server, &mut guests, chat).await.unwrap();
+}
+
+/// Whether `who`, not a member, may upload 20 MB more at `now`.
+async fn room_at(server: &TestServer, who: &Person, now: u64) -> bool {
+    let holder = moose_server::shares::Holder::Person(&who.id(), false);
+    let fits = server.app.media.shares.fit(&holder, FILE, now).await;
+    fits.unwrap()
+}
+
+/// A server that ran 0.9.2 until now: what was sent before counts against
+/// nobody, what waits to be sent then can be, and what is sent from now on
+/// counts, in the first month and after it.
+#[tokio::test]
+async fn an_upgraded_server_counts_what_is_sent_from_then_on() {
+    let (server, _, _community) = with_valkey().await;
+    let (host, guest) = (Person::new(), Person::new());
+    let (mut guests, _) = Client::login(&server, &guest).await;
+    let (_hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
+    guests.open_space(chat.space).await.unwrap();
+    for _ in 0..3 {
+        send_file(&server, &mut guests, chat).await.unwrap();
+    }
+    let waiting = uploaded(&server, &mut guests, chat).await.unwrap();
+    settled(&server, &guest, 60).await;
+    // As 0.9.2 stored them, which kept no sums.
+    sqlx::query("UPDATE blobs SET uploader = $1, created_at = created_at - 3600")
+        .bind(guest.id().as_bytes().as_slice())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    valkey_restarted(&server).await;
+    let server = server.restart_with(|_| ()).await;
+    let (mut guests, _) = Client::login(&server, &guest).await;
+    guests.open_space(chat.space).await.unwrap();
+    post(&mut guests, text(chat, [7; 32], vec![waiting])).await;
+    settled(&server, &guest, 20).await;
+    // Of 562 MB, with 80 there.
+    assert_eq!(sends(&server, &mut guests, chat).await, 4);
+    settled(&server, &guest, 100).await;
+    let now = now_seconds();
+    let shares = &server.app.media.shares;
+    shares.read(Duration::ZERO).await.unwrap();
+    assert!(!room_at(&server, &guest, now).await);
+    // The month over, what was there before still has no name to count for.
+    assert!(room_at(&server, &guest, now + 61 * 24 * 3600).await);
+}
+
+/// A period that ends while the server runs doesn't free a share at once.
+#[tokio::test]
+async fn a_share_stays_used_as_one_period_follows_another() {
+    use moose_server::sent::PERIOD_SECONDS;
+    let (server, _, _community) = with_valkey().await;
+    let (host, guest) = (Person::new(), Person::new());
+    let (mut guests, _) = Client::login(&server, &guest).await;
+    let (_hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
+    assert_eq!(sends(&server, &mut guests, chat).await, 5);
+    settled(&server, &guest, 100).await;
+    let next = (now_seconds() / PERIOD_SECONDS + 1) * PERIOD_SECONDS;
+    assert!(!room_at(&server, &guest, next - 1).await);
+    assert!(!room_at(&server, &guest, next).await);
+    assert!(room_at(&server, &guest, next + PERIOD_SECONDS / 2).await);
+    // Sent in the next one, they count until the one after it is under way.
+    let sent = &server.app.media.shares.sent;
+    sent.add(&guest.id(), 100, None, next + 1).await;
+    let after = next + PERIOD_SECONDS;
+    assert!(!room_at(&server, &guest, after - 1).await);
+    assert!(!room_at(&server, &guest, after).await);
+    assert!(room_at(&server, &guest, after + PERIOD_SECONDS / 2).await);
+}
+
 /// The rows of every table that name `person` or their device.
 async fn rows_naming(server: &TestServer, person: &Person) -> Vec<String> {
     let tables: Vec<String> = sqlx::query_scalar(
@@ -637,8 +870,9 @@ async fn nothing_stored_tells_who_sent_a_file() {
     let before = rows_naming(&server, &guest).await;
     assert!(!before.is_empty());
     let file = uploaded(&server, &mut guests, chat).await.unwrap();
-    let unsent = rows_naming(&server, &guest).await;
-    assert!(unsent.len() > before.len(), "an unsent file names nobody");
+    // Nor does one that isn't sent, whose row PostgreSQL's old copies and
+    // log keep for a while.
+    assert_eq!(rows_naming(&server, &guest).await, before);
     post(&mut guests, text(chat, [7; 32], vec![file])).await;
     assert_eq!(rows_naming(&server, &guest).await, before);
 
@@ -656,7 +890,42 @@ async fn nothing_stored_tells_who_sent_a_file() {
     assert!(key.ends_with(&format!(":{id}")), "{key}");
     assert_eq!(sum, "20");
     let compose = include_str!("../../../deploy/compose.yaml");
-    assert!(compose.contains(r#"["valkey-server", "--save", "", "--appendonly", "no"]"#));
+    let command = r#"["valkey-server", "--save", "", "--appendonly", "no", "--slowlog-log-slower-than", "-1"]"#;
+    assert!(compose.contains(command));
+}
+
+/// An upload is its uploader's alone in every process, and is still sent when
+/// the Valkey, with the key that marked it, restarts, and the server too.
+#[tokio::test]
+async fn an_upload_is_sent_though_the_key_that_marks_it_is_lost() {
+    let (server, _, _community) = with_valkey().await;
+    let (host, guest) = (Person::new(), Person::new());
+    let (mut guests, _) = Client::login(&server, &guest).await;
+    let (_hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
+    guests.open_space(chat.space).await.unwrap();
+    let mut files = Vec::new();
+    for _ in 0..3 {
+        files.push(uploaded(&server, &mut guests, chat).await.unwrap());
+    }
+    // A process that knows the key sees whose they are.
+    let server = server.restart_with(|_| ()).await;
+    let (mut hosts, _) = Client::login(&server, &host).await;
+    hosts.open_space(chat.space).await.unwrap();
+    let hers = |file: &Vec<u8>| text(chat, [7; 32], vec![file.clone()]);
+    let send = Request::SendMessage(hers(&files[0]));
+    let refused = patient(&mut hosts, send).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotFound);
+    let (mut guests, _) = Client::login(&server, &guest).await;
+    guests.open_space(chat.space).await.unwrap();
+    post(&mut guests, hers(&files[0])).await;
+
+    valkey_restarted(&server).await;
+    post(&mut guests, hers(&files[1])).await;
+    let server = server.restart_with(|_| ()).await;
+    let (mut guests, _) = Client::login(&server, &guest).await;
+    guests.open_space(chat.space).await.unwrap();
+    post(&mut guests, hers(&files[2])).await;
+    settled(&server, &guest, 40).await;
 }
 
 /// The sum of the last 30 days, and that of the 30 before, count for what
@@ -669,19 +938,19 @@ async fn what_someone_sent_counts_for_30_to_60_days() {
     let who = Person::new().id();
     let day = PERIOD_SECONDS / 30;
     let start = now_seconds() / PERIOD_SECONDS * PERIOD_SECONDS;
-    sent.add(&who, 60, start + 29 * day).await;
+    sent.add(&who, 60, None, start + 29 * day).await;
     assert_eq!(sent.by(&who, start + 29 * day).await, 60_000_000);
     let next = start + PERIOD_SECONDS;
     assert_eq!(sent.by(&who, next).await, 60_000_000);
     assert_eq!(sent.by(&who, next + 15 * day).await, 30_000_000);
     // Still sending doesn't make the older ones last.
-    sent.add(&who, 10, next + 15 * day).await;
+    sent.add(&who, 10, None, next + 15 * day).await;
     assert_eq!(sent.by(&who, next + 15 * day).await, 40_000_000);
     assert_eq!(sent.by(&who, next + PERIOD_SECONDS).await, 10_000_000);
     // Taken off this period's first, then the last one's, never past none.
-    sent.add(&who, -30, next).await;
+    sent.add(&who, -30, None, next).await;
     assert_eq!(sent.by(&who, next).await, 40_000_000);
-    sent.add(&who, -70, next).await;
+    sent.add(&who, -70, None, next).await;
     assert_eq!(sent.by(&who, next).await, 0);
     assert!(valkey_restarted(&server).await.is_empty());
 }

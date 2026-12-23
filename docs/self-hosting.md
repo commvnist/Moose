@@ -124,8 +124,11 @@ Some settings people look for (all are [below](#every-setting)):
   conversations are refused once their part is full, so raise the limit if
   your people mostly write each other directly. Of what is left, no one
   person or other server takes more than a share: what someone sent in
-  conversations counts for 30 to 60 days, until they delete it or Valkey,
-  which holds this in memory only, restarts. In the last quarter of the
+  conversations counts for 30 to 60 days, or until it disappears by itself
+  if that is sooner. It counts no longer once they delete it, or once
+  Valkey, which holds this in memory only, restarts. Files that others
+  delete, or that go when a report is closed, go on counting for that time,
+  since the server doesn't keep who sent them. In the last quarter of the
   limit, the 1 GB of files each person may start an hour shrinks as space
   runs out.
 
@@ -371,7 +374,7 @@ can show it to someone who helps.
 | Calls don't connect, text works | TCP 7881 or UDP 7882 is closed, or the machine's address changed | Open both in your provider's or router's firewall. Check `MOOSE_PUBLIC_IP` with `sudo moose set`. |
 | Nobody can send | The disk is full | Free some space or add a disk. The server goes on by itself then. Files members sent are kept; old backups in `/opt/moose/backups` can go. |
 | People read that their clock is off, and it isn't | The server's clock is wrong | `sudo timedatectl set-ntp true` |
-| Disappearing messages went too soon, or stay | The server's clock is wrong, or was when they were sent: one sent while it was days behind goes days early. After a jump ahead, and after more than an hour off, the server deletes none for an hour, so that you can set the clock right | `sudo timedatectl set-ntp true` |
+| Disappearing messages went too soon, or stay | The server's clock is wrong, or was when they were sent: one sent while it was days behind goes days early. After a jump ahead, and after more than an hour off, the server deletes none for an hour, so that you can set the clock right. A server that never runs for an hour at a stretch deletes none at all; up-to-date apps still clear theirs | `sudo timedatectl set-ntp true` |
 | Someone's right password is refused with "Slow down" | Others are guessing at it. The last 10 places they signed in from can still sign in; a new one can't until it stops, nor can a home connection whose IPv4 address changed | Sign in with a passkey, or go on with a device that is already signed in. |
 | `doctor` says another server changed its key | It was set up anew, or someone else answers under its name | [Ask its owner](other-servers.md#when-another-servers-key-changes) |
 | Someone can't send or get in after a restore | Their app is ahead of the server | [Putting a backup back](#putting-a-backup-back) |
@@ -786,9 +789,9 @@ Valkey, and updates keep the count.
 If you start the processes yourself, stop those of the old version before
 you start the first of a new one, or of an older one on the way back.
 They take turns bringing the database up to date. If you also run a Valkey
-of your own, turn its saving off (`--save "" --appendonly no`): it holds how
-many megabytes of files each person sent lately, which is meant to be on no
-disk.
+of your own, turn off its saving and its log of slow commands (`--save ""
+--appendonly no --slowlog-log-slower-than -1`): it holds how many megabytes
+of files each person sent lately, which is meant to be on no disk.
 
 Each open app or browser tab keeps a connection, and each connection holds
 an open file in the server process. As it starts, the server raises its

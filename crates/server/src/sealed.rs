@@ -438,7 +438,11 @@ pub async fn post(
         }
         Some(Request::RemoveUpload(r)) => match uploader_of(&r.attach_secret) {
             Err(e) => to.error(id, &e, "attach secret"),
-            Ok(uploader) => match app.media.remove(&uploader, &r).await {
+            Ok(uploader) => match app
+                .media
+                .remove(&crate::uploaders::Marks::sealed(uploader), &r)
+                .await
+            {
                 Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
                 Err(f) => to.failure(id, f),
             },

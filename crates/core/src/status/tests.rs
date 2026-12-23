@@ -91,12 +91,24 @@ fn every_status_is_of_one_size_and_reads_as_it_was_set() {
         text: "t".repeat(MAX_TEXT_BYTES),
         text_until: u64::MAX,
         own_text: true,
+        raised: 0,
     };
     for status in [Status::default(), holiday(), longest.clone()] {
         let sealed = place.seal(&status).unwrap();
         assert_eq!(sealed.len(), SEALED_BYTES);
         assert_eq!(place.open(&sealed), Some(status));
     }
+    // The longest there is in the years to come, with a choice of long ago.
+    let raised = Status {
+        changed_at: 4_000_000_000_000,
+        raised: 3_000_000_000_000,
+        state_until: 4_000_000_000,
+        text_until: 4_000_000_000,
+        ..longest
+    };
+    let sealed = place.seal(&raised).unwrap();
+    assert_eq!(sealed.len(), SEALED_BYTES);
+    assert_eq!(place.open(&sealed).unwrap().chosen_at(), 1_000_000_000_000);
     let long = |text: usize, emoji: usize| Status {
         text: "t".repeat(text),
         emoji: "e".repeat(emoji),

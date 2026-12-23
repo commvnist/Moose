@@ -1346,6 +1346,39 @@ async fn signed_document(http: &Http, name: &str) -> pb::Signed {
     pb::Signed::decode(bytes.as_ref()).unwrap()
 }
 
+/// A version that adds a device may name fewer removed ones than the one
+/// before it.
+#[tokio::test]
+async fn a_document_with_a_shortened_list_of_removed_devices_is_taken() {
+    use moose_core::identity::{add_device, next_document, revoke_device};
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let made = password_register(&http, "owner", "pw", &owner, claim(&server)).await;
+    let token = made.body["token"].as_str().unwrap().to_string();
+    let first = signed_document(&http, "owner").await;
+    let full = next_document(&owner.identity, &first, |content| {
+        for _ in 0..100 {
+            revoke_device(content, &SigningKey::generate().public());
+        }
+    })
+    .unwrap();
+    assert_eq!(put_identity(&http, &token, &full).await.status, 204);
+    assert_eq!(served_document(&http, "owner").await.revoked.len(), 100);
+    let phone = SigningKey::generate().public();
+    let added = next_document(&owner.identity, &full, |content| {
+        add_device(
+            content,
+            &issue_device_certificate(&owner.identity, phone, "Phone", 1),
+        );
+    })
+    .unwrap();
+    assert_eq!(put_identity(&http, &token, &added).await.status, 204);
+    let served = served_document(&http, "owner").await;
+    assert_eq!(served.revoked.len(), 75);
+    assert!(served.device(&phone).is_ok());
+}
+
 #[tokio::test]
 async fn the_home_stores_its_identity_document_one_version_at_a_time() {
     let server = server().await;

@@ -1,12 +1,17 @@
-//! A new names key soon after someone left. Whoever is removed goes by an
-//! entry that names one; whoever leaves names none, and until the next
-//! change they hold the newest. So one of the apps online writes its
-//! member's own nickname again, unchanged, in an entry that names one.
+//! A new names key without anyone changing anything. Whoever is removed goes
+//! by an entry that names one; whoever leaves names none, and until the next
+//! change they hold the newest. And two who each name one before hearing of
+//! the other's leave two that don't open each other, so whoever joins later
+//! reads only half of the names. In both cases one of the apps online writes
+//! its member's own nickname again, unchanged, in an entry that names one,
+//! which opens those its app holds.
 //!
 //! Every app draws a wait, and the first to write spares the others.
 
+use std::collections::BTreeSet;
+
 use moose_core::community::Community;
-use moose_core::names;
+use moose_core::names::{self, KeyId};
 use moose_core::permissions::Permissions;
 use moose_proto::v1::Signed;
 use moose_proto::v1::community_entry::Change;
@@ -31,9 +36,14 @@ impl Engine {
             self.names_key_due_at = None;
             return;
         };
-        if self.names_key_due_at.is_some() {
+        // Whatever this app, or another like it, names links one it held; one
+        // that links nothing puts nothing off.
+        let steps = c.names_steps.values().filter(|s| !s.older.is_empty());
+        let linked = steps.max_by_key(|s| s.order).map(|s| s.id);
+        if self.names_key_due_at.is_some() && self.names_key_due_after == linked {
             return;
         }
+        self.names_key_due_after = linked;
         let newest = c.names_key_newest;
         let step = newest.and_then(|id| c.names_steps.get(&names::check_of(&id)));
         let apart = step.map_or(0, |s| {
@@ -49,7 +59,7 @@ impl Engine {
     /// aren't.
     fn may_renew_names_key(&self, c: &Community) -> bool {
         let me = self.identity();
-        c.names_key_due
+        (c.names_key_due || self.names_keys_parted(c))
             && self.signed_in
             && self.member
             && !self.is_reading()
@@ -59,6 +69,34 @@ impl Engine {
             && c.base_permissions(&me)
                 .contains(Permissions::CHANGE_NICKNAME)
             && self.names_key_reaches(c)
+    }
+
+    /// Whether this device holds names keys that nobody has joined: no one
+    /// it holds opens the others. Where it lacks the newest and the log says
+    /// that one opens them, it only has yet to hear of it.
+    fn names_keys_parted(&self, c: &Community) -> bool {
+        let roots = self.names_keys.roots();
+        let Some(newest) = c.names_key_newest.filter(|_| roots.len() > 1) else {
+            return false;
+        };
+        if self.names_keys.get(&newest).is_some() {
+            return true;
+        }
+        let mut linked: BTreeSet<KeyId> = [newest].into();
+        let mut next = vec![newest];
+        while let Some(id) = next.pop() {
+            let step = c.names_steps.get(&names::check_of(&id));
+            for (older, _) in step.iter().flat_map(|s| &s.older) {
+                if linked.insert(*older) {
+                    next.push(*older);
+                }
+            }
+        }
+        let is_linked = |key| {
+            c.names_key(&names::check(key))
+                .is_some_and(|id| linked.contains(&id))
+        };
+        !roots.iter().all(is_linked)
     }
 
     pub(crate) fn names_key_due_wakeup(&self) -> Option<u64> {
@@ -96,15 +134,18 @@ impl Engine {
     }
 
     /// The change that names a key on top of `c` and shows nobody another
-    /// name; none where no key is due any more.
+    /// name; none where it is needed no more.
     pub(crate) fn nickname_again(&self, c: &Community) -> Option<Change> {
-        let due = c.names_key_due;
+        let due = c.names_key_due || self.names_keys_parted(c);
         due.then(|| names::nickname_again(c, &self.names_keys, &self.identity()))?
     }
 
     /// Whether `entry`, made of such a change, does what it is for.
     pub(crate) fn names_key_stands(&self, c: &Community, entry: &Signed) -> bool {
         let mut after = c.clone();
-        c.check_new(entry).is_ok() && after.apply(entry).is_ok() && !after.names_key_due
+        c.check_new(entry).is_ok()
+            && after.apply(entry).is_ok()
+            && !after.names_key_due
+            && after.names_key_newest != c.names_key_newest
     }
 }
