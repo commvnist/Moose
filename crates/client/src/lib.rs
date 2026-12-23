@@ -887,6 +887,10 @@ enum Pending {
         slot: Id,
     },
     Groups,
+    /// The newest rows of a channel that carry keys and show nothing.
+    ControlRows {
+        channel: Id,
+    },
     /// `back` where it reads the newest messages, however many pages back.
     History {
         channel: Id,
@@ -1006,6 +1010,8 @@ struct Back {
     pages: u32,
     shown: usize,
     newest: Option<u64>,
+    /// The run of rows it is in that show nothing, as [`Channel::empty`].
+    empty: Option<(u64, u64)>,
 }
 
 /// What a page of history held.
@@ -1468,6 +1474,9 @@ struct Channel {
     /// Texts and keyring messages waiting to be sealed and sent, oldest
     /// first.
     outbox: VecDeque<Outgoing>,
+    /// The longest run of rows read that show nothing: from below the first
+    /// id down to the second.
+    empty: Option<(u64, u64)>,
     /// The secrets that open the answers to this device's keyring
     /// requests on this connection, at most [`missing_keys::SAVED_UP`]: an
     /// answer to an earlier request may come after a later one is made.
@@ -2686,6 +2695,19 @@ impl Engine {
                     })
                 })
                 .collect(),
+            empty_rows: self
+                .channels
+                .iter()
+                .filter_map(|(&channel, ch)| {
+                    let (before, oldest) = ch.empty?;
+                    Some(pb::EmptyRows {
+                        channel,
+                        before,
+                        oldest,
+                    })
+                })
+                .collect(),
+            ..Default::default()
         }
         .encode_to_vec()
     }
@@ -2784,6 +2806,12 @@ impl Engine {
         }
         engine.fetching_entries = false;
         engine.measured = placement::Measured::restore(state.measurements, 0);
+        for rows in &state.empty_rows {
+            if rows.oldest < rows.before {
+                let ch = engine.channels.entry(rows.channel).or_default();
+                ch.empty = Some((rows.before, rows.oldest));
+            }
+        }
         engine.sent = state
             .sent
             .into_iter()
@@ -5337,11 +5365,14 @@ impl Engine {
                 moderators,
             }),
             (Pending::History { channel, back }, Reply::Messages(m)) => match back {
-                Some(back) => self.read_back(channel, m.messages, back),
+                Some(back) => self.read_back(channel, m, back),
                 None => {
                     self.history(channel, m.messages);
                 }
             },
+            (Pending::ControlRows { channel }, Reply::Messages(m)) => {
+                self.read_page(channel, m.messages);
+            }
             (
                 Pending::Deletions {
                     channel,
@@ -5580,7 +5611,7 @@ impl Engine {
                 self.fail(Some(channel), e.message);
             }
             // Asked for again on the next connection.
-            Pending::PinLists { .. } => {}
+            Pending::PinLists { .. } | Pending::ControlRows { .. } => {}
             Pending::Deletions { channel, from, .. } => {
                 if from.is_none() {
                     self.deletions_answered(channel);
@@ -6324,6 +6355,7 @@ impl Engine {
             heard.up_to = heard.up_to.min(side.messages_after);
             heard.from = heard.from.min(side.messages_after);
         }
+        state.empty_rows.retain(|r| r.before <= side.messages_after);
         state.space = to_space;
         let Ok(mut next) = Self::restore(&state.encode_to_vec(), &to_domain) else {
             return false;
@@ -8829,6 +8861,19 @@ impl Engine {
         self.ask_back(channel, 0, HISTORY_PAGE, Back::default());
     }
 
+    /// Asks for the rows a page without them left out.
+    fn ask_control_rows(&mut self, channel: Id) {
+        self.request(
+            Pending::ControlRows { channel },
+            Request::GetHistory(pb::GetHistory {
+                channel,
+                limit: BACK_PAGE,
+                control: pb::ControlRows::Only.into(),
+                ..Default::default()
+            }),
+        );
+    }
+
     fn ask_back(&mut self, channel: Id, before: u64, limit: u32, back: Back) {
         self.request(
             Pending::History {
@@ -8840,6 +8885,7 @@ impl Engine {
                 before,
                 limit,
                 deleted_roots: true,
+                control: pb::ControlRows::Without.into(),
                 ..Default::default()
             }),
         );
@@ -8847,8 +8893,18 @@ impl Engine {
 
     /// Reads a page of `channel` on the way back from its newest message:
     /// messages that show nothing (keys told, keyrings asked for) are
-    /// stored among the others and must not stand for them.
-    fn read_back(&mut self, channel: Id, messages: Vec<pb::StoredMessage>, mut back: Back) {
+    /// stored among the others and must not stand for them. A server from
+    /// 0.10 on leaves them out; past those of an older one, or deletions,
+    /// it reads on, and notes where nothing shows, to go past that at once
+    /// from then on.
+    fn read_back(&mut self, channel: Id, page: pb::Messages, mut back: Back) {
+        let pb::Messages {
+            messages,
+            control_apart,
+        } = page;
+        if control_apart && back.pages == 0 {
+            self.ask_control_rows(channel);
+        }
         let limit = if back.pages == 0 {
             HISTORY_PAGE
         } else {
@@ -8856,10 +8912,33 @@ impl Engine {
         };
         let full = messages.len() >= limit as usize;
         let oldest = messages.iter().map(|m| m.id).min();
-        back.newest = back.newest.max(messages.iter().map(|m| m.id).max());
-        back.shown += self.take_history(channel, messages).shown;
+        let newest = messages.iter().map(|m| m.id).max();
+        back.newest = back.newest.max(newest);
+        let shown = self.take_history(channel, messages).shown;
+        back.shown += shown;
         back.pages += 1;
-        match oldest {
+        if let (Some(newest), Some(oldest)) = (newest, oldest) {
+            back.empty = match back.empty {
+                _ if shown > 0 => None,
+                None => Some((newest + 1, oldest)),
+                Some((before, _)) => Some((before, oldest)),
+            };
+        }
+        let mut next = oldest;
+        let known = self.channels.entry(channel).or_default().empty;
+        if let (Some(before), Some((top, end))) = (&mut next, known)
+            && (end + 1..=top).contains(before)
+        {
+            back.empty = Some((back.empty.map_or(top, |(b, _)| b.max(top)), end));
+            *before = end;
+        }
+        if let Some((before, oldest)) = back.empty
+            && known.is_none_or(|(b, o)| before - oldest > b - o)
+        {
+            self.channels.entry(channel).or_default().empty = back.empty;
+            self.keep(Keep::Soon);
+        }
+        match next {
             Some(before)
                 if full && back.shown < HISTORY_PAGE as usize && back.pages < BACK_PAGES =>
             {

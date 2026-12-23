@@ -273,6 +273,97 @@ fn a_message_of_a_group_someone_gone_is_still_in_carries_no_newer_names_key() {
     assert_eq!(r.sent_at(without_bob), (Some(r.first), Some(key)));
 }
 
+/// What the server is asked for of `r`'s channel until nothing more is, of
+/// `rows`: the id of each, and whether it carries keys only. Answers how
+/// many times it was.
+fn history(r: &mut Read, rows: &[(u64, bool)], filters: bool) -> usize {
+    let mut asked = 0;
+    r.e.ask_newest(r.channel);
+    r.e.pump();
+    loop {
+        // More than the server allows at once waits its turn.
+        let now = r.e.now_ms + 1_000;
+        r.e.tick(now);
+        let requests = r.requests().into_iter();
+        let pages: Vec<_> = requests
+            .filter_map(|(id, request)| match request {
+                Request::GetHistory(g) if !g.pins && !g.deletions => Some((id, g)),
+                _ => None,
+            })
+            .collect();
+        if pages.is_empty() {
+            return asked;
+        }
+        for (request_id, g) in pages {
+            asked += 1;
+            let left_out = |control: bool| match pb::ControlRows::try_from(g.control) {
+                Ok(pb::ControlRows::Without) => control,
+                Ok(pb::ControlRows::Only) => !control,
+                _ => false,
+            };
+            let before = if g.before == 0 { u64::MAX } else { g.before };
+            let page = rows.iter().rev().filter(|(id, _)| *id < before);
+            let page = page.filter(|(_, control)| !filters || !left_out(*control));
+            let messages = page
+                .take(g.limit as usize)
+                .map(|&(id, control)| pb::StoredMessage {
+                    id,
+                    channel: g.channel,
+                    control,
+                    ..Default::default()
+                });
+            let answer = pb::Messages {
+                messages: messages.collect(),
+                control_apart: filters && g.control != 0,
+            };
+            let frame = pb::ServerFrame {
+                frame: Some(Frame::Response(pb::Response {
+                    request_id,
+                    result: Some(Reply::Messages(answer)),
+                })),
+                ..Default::default()
+            };
+            r.e.receive(&frame.encode_to_vec(), now).unwrap();
+        }
+    }
+}
+
+#[test]
+fn rows_that_show_nothing_cost_no_pages_or_only_once() {
+    let mut r = Read::owned();
+    let slot = r.e.slots.entry(r.channel).or_default();
+    let head = Head {
+        sequence: 0,
+        hash: [0; 32],
+    };
+    let group = r.e.device.create_group(r.channel, 0, head).unwrap();
+    slot.group = Some(group);
+    let mut rows: Vec<(u64, bool)> = (1..=60).map(|id| (id, false)).collect();
+    rows.extend((61..=4_860).map(|id| (id, true)));
+    // One that leaves them out: the page, and the newest of them apart.
+    assert_eq!(history(&mut r, &rows, true), 2);
+    assert_eq!(r.e.channels[&r.channel].empty, None);
+
+    // One from before.
+    assert_eq!(history(&mut r, &rows, false), BACK_PAGES as usize);
+    let restart = |r: &mut Read| {
+        let state = r.e.snapshot();
+        r.e = Engine::restore(&state, "chat.example").unwrap();
+        (r.e.signed_in, r.e.member) = (true, true);
+        r.e.set_time(T0 * 1_000);
+    };
+    let down_to = 4_860 - 50 - 39 * 100 + 1;
+    assert_eq!(r.e.channels[&r.channel].empty, Some((4_861, down_to)));
+    restart(&mut r);
+    // It goes on from there, to what there is to show.
+    rows.push((4_861, false));
+    rows.extend((4_862..4_900).map(|id| (id, true)));
+    let asked = history(&mut r, &rows, false);
+    assert!((2..=12).contains(&asked), "{asked}");
+    restart(&mut r);
+    assert!(history(&mut r, &rows, false) <= 3);
+}
+
 /// Someone who names key after key, telling nobody, keeps no one waiting.
 #[test]
 fn a_name_waits_for_nobodys_key_and_whoever_holds_both_joins_them() {
