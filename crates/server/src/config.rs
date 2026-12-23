@@ -5,6 +5,8 @@ use std::net::SocketAddr;
 use moose_core::address::Host;
 use webauthn_rs::prelude::Url;
 
+use crate::doors::Door;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     /// The domain clients address this server by, e.g. `chat.example.org`.
@@ -45,6 +47,13 @@ pub struct Config {
     pub valkey_url: Option<String>,
     /// The call service. Unset, calls are unavailable and text works.
     pub livekit: Option<LiveKitConfig>,
+    /// The secret first part of this server's addresses' path
+    /// (`MOOSE_DOOR`), which leads here whether private mode is on or not.
+    /// `MOOSE_DOOR_BEFORE`, the one before the last change, is Caddy's alone.
+    pub door: Option<Door>,
+    /// Whether nobody gets in without the door (`MOOSE_PRIVATE`), so that
+    /// links carry it. Caddy sees to it that nobody does.
+    pub private: bool,
     /// Whether calls may run on another server's call service, and this
     /// one's on others' behalf (`MOOSE_FEDERATED_CALLS`, default on):
     /// off, every call of this server's spaces uses its own LiveKit, and
@@ -239,6 +248,7 @@ impl Config {
             .into();
         let valkey_url = lookup("MOOSE_VALKEY_URL").filter(|url| !url.is_empty());
         let livekit = livekit(&lookup)?;
+        let (door, private) = private_mode(&lookup)?;
         let federated_calls = switch(&lookup, "MOOSE_FEDERATED_CALLS", true)?;
         let hub_moves = switch(&lookup, "MOOSE_HUB_MOVES", true)?;
         let replicas = switch(&lookup, "MOOSE_REPLICAS", true)?;
@@ -275,6 +285,8 @@ impl Config {
             move_wait: std::time::Duration::from_secs(600),
             move_answer_window: std::time::Duration::from_secs(120),
             livekit,
+            door,
+            private,
             federated_calls,
             hub_moves,
             replicas,
@@ -307,6 +319,59 @@ impl Config {
             group_mode,
         })
     }
+
+    /// `address`, one of this server's own, as whoever is to reach it has to
+    /// ask for it: through the door in private mode.
+    pub fn reached(&self, address: &str) -> String {
+        let Some(door) = self.door.as_ref().filter(|_| self.private) else {
+            return address.to_owned();
+        };
+        let start = address.find("://").map_or(0, |at| at + 3);
+        let end = address[start..]
+            .find('/')
+            .map_or(address.len(), |at| start + at);
+        let host = &address[start..end];
+        let host = host.split_once(':').map_or(host, |(host, _)| host);
+        if !host.eq_ignore_ascii_case(self.domain.as_str()) {
+            return address.to_owned();
+        }
+        format!("{}/{}{}", &address[..end], door.as_str(), &address[end..])
+    }
+}
+
+/// The door and whether private mode is on, as Caddy takes them: anything
+/// else is refused, without saying what was set, since the installer shows
+/// and logs it.
+fn private_mode(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<(Option<Door>, bool), ConfigError> {
+    let door = |name| match lookup(name).map(|value| Door::parse(&value)) {
+        None => Ok(None),
+        Some(Some(door)) => Ok(Some(door)),
+        Some(None) => Err(ConfigError::Invalid(
+            name,
+            "it is not 32 characters of 0-9 and a-f".into(),
+        )),
+    };
+    let now = door("MOOSE_DOOR")?;
+    let before = door("MOOSE_DOOR_BEFORE")?;
+    let private = match lookup("MOOSE_PRIVATE").as_deref() {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => {
+            return Err(ConfigError::Invalid(
+                "MOOSE_PRIVATE",
+                "it is neither true nor false".into(),
+            ));
+        }
+    };
+    if now.is_none() && (private || before.is_some()) {
+        return Err(ConfigError::Missing(
+            "MOOSE_DOOR",
+            "32 characters of 0-9 and a-f, which private mode needs",
+        ));
+    }
+    Ok((now, private))
 }
 
 /// On or off in the ways people write it (`true`, `yes`, `on`, `1` and
@@ -567,6 +632,66 @@ mod tests {
                 err.to_string().starts_with("MOOSE_MAX_FILE_MB is invalid"),
                 "{bad}: {err}"
             );
+        }
+    }
+
+    #[test]
+    fn a_door_is_taken_as_caddy_takes_it_and_never_told() {
+        const DOOR: &str = "0123456789abcdef0123456789abcdef";
+        let read = |settings: &[(&str, &str)]| {
+            let mut all = vec![
+                ("MOOSE_DOMAIN", "a.example"),
+                ("MOOSE_DATABASE_URL", "postgres://x"),
+            ];
+            all.extend_from_slice(settings);
+            Config::from_lookup(lookup(&all))
+        };
+        let open = read(&[]).unwrap();
+        assert!(open.door.is_none() && !open.private);
+        let private = read(&[
+            ("MOOSE_DOOR", DOOR),
+            ("MOOSE_DOOR_BEFORE", DOOR),
+            ("MOOSE_PRIVATE", "true"),
+        ])
+        .unwrap();
+        assert!(private.private);
+        assert!(!format!("{private:?}").contains(DOOR));
+        let through = format!("https://a.example/{DOOR}/claim#x");
+        assert_eq!(private.reached("https://a.example/claim#x"), through);
+        assert_eq!(
+            private.reached("wss://a.example:8443"),
+            format!("wss://a.example:8443/{DOOR}")
+        );
+        for other in ["wss://calls.example/x", "wss://a.example.com/x"] {
+            assert_eq!(private.reached(other), other);
+        }
+        let known = read(&[("MOOSE_DOOR", DOOR), ("MOOSE_PRIVATE", "false")]).unwrap();
+        assert!(known.door.is_some());
+        assert_eq!(known.reached("https://a.example/"), "https://a.example/");
+
+        let upper = DOOR.to_uppercase();
+        let longer = format!("{DOOR}0");
+        for (name, value) in [
+            ("MOOSE_DOOR", ""),
+            ("MOOSE_DOOR", &upper),
+            ("MOOSE_DOOR", &longer),
+            ("MOOSE_DOOR", &DOOR[1..]),
+            ("MOOSE_DOOR_BEFORE", &longer),
+            ("MOOSE_PRIVATE", ""),
+            ("MOOSE_PRIVATE", "yes"),
+            ("MOOSE_PRIVATE", "True"),
+        ] {
+            let mut settings = vec![(name, value)];
+            if name != "MOOSE_DOOR" {
+                settings.push(("MOOSE_DOOR", DOOR));
+            }
+            let e = read(&settings).unwrap_err().to_string();
+            assert!(e.starts_with(&format!("{name} is invalid: ")), "{e}");
+            assert!(value.is_empty() || !e.contains(value), "{e}");
+        }
+        for (name, value) in [("MOOSE_PRIVATE", "true"), ("MOOSE_DOOR_BEFORE", DOOR)] {
+            let e = read(&[(name, value)]).unwrap_err().to_string();
+            assert!(e.starts_with("MOOSE_DOOR is not set"), "{e}");
         }
     }
 

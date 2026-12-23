@@ -15,6 +15,7 @@ pub mod crashed_calls;
 pub mod db;
 pub mod delivery;
 pub mod device_lock;
+pub mod doors;
 pub mod error;
 pub mod expiry;
 pub mod failover;
@@ -68,7 +69,7 @@ use sqlx::PgPool;
 
 use crate::account::Accounts;
 use crate::community::CommunityService;
-use crate::config::Config;
+use crate::config::{Config, LiveKitConfig};
 use crate::error::ServerError;
 use crate::limits::{ClientLimiter, Limiter, Places};
 
@@ -326,8 +327,12 @@ impl Started {
     pub fn claim_link(&self) -> Option<String> {
         self.claim_token
             .as_ref()
-            .map(|t| format!("https://{}/claim#{}", self.app.config.domain, t))
+            .map(|t| claim_link(&self.app.config, t))
     }
+}
+
+fn claim_link(config: &Config, token: &str) -> String {
+    config.reached(&format!("https://{}/claim#{token}", config.domain))
 }
 
 /// A fresh link that finishes setting up the server, replacing any
@@ -337,7 +342,7 @@ pub async fn new_claim_link(config: &Config) -> Result<Option<String>, ServerErr
     let community =
         CommunityService::load(pool, bus::Events::local(1), config.domain.clone()).await?;
     let token = community.new_claim_token().await?;
-    Ok(token.map(|token| format!("https://{}/claim#{token}", config.domain)))
+    Ok(token.map(|token| claim_link(config, &token)))
 }
 
 pub async fn start(config: Config) -> Result<Started, ServerError> {
@@ -378,7 +383,11 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     let spaces =
         crate::spaces::Spaces::load(pool.clone(), events.clone(), config.domain.clone()).await?;
     let reports = reports::Reports::new(pool.clone(), events.clone());
-    let calls = calls::Calls::new(config.livekit.clone(), config.federated_calls);
+    let livekit = config.livekit.clone().map(|livekit| LiveKitConfig {
+        public_url: config.reached(&livekit.public_url),
+        ..livekit
+    });
+    let calls = calls::Calls::new(livekit, config.federated_calls);
     let server = servers::ServerIdentity::load(&pool, &config).await?;
     let peers = servers::Peers::new(config.peer_origins.clone());
     let network = network::Network::load(&pool, &config, &server).await?;

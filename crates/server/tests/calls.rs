@@ -613,6 +613,26 @@ async fn a_kicked_members_rejoin_is_removed_on_livekits_webhook() {
 }
 
 #[tokio::test]
+async fn a_private_servers_calls_are_joined_through_its_door() {
+    let port = free_port();
+    let door = "00112233445566778899aabbccddeeff";
+    let (server, owner, mut client) = founded_with(|c| {
+        c.door = moose_server::doors::Door::parse(door);
+        c.private = true;
+        let public_url = format!("wss://{DOMAIN}");
+        c.livekit = Some(moose_server::config::LiveKitConfig {
+            public_url,
+            ..LiveKit::config(port)
+        });
+    })
+    .await;
+    let _livekit = LiveKit::start(port, server.addr).await;
+    let lounge = create_voice(&mut client, &owner, "Lounge").await;
+    let token = join_voice(&mut client, lounge).await.unwrap();
+    assert_eq!(token.livekit_url, format!("wss://{DOMAIN}/{door}"));
+}
+
+#[tokio::test]
 async fn an_entry_rechecks_a_room_livekit_has_but_the_server_never_stored() {
     let port = free_port();
     let (server, owner, mut owner_client) =
