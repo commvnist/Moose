@@ -1596,3 +1596,33 @@ test("a page that signs out isn't emptied before it hears how that went", async 
   });
   expect(emptied).toEqual({ screens: 0, out: true });
 });
+
+const FIRST = "11111111111111111111111111111111";
+const SECOND = "22222222222222222222222222222222";
+/// Every server answers as a private one does to who comes without a door
+/// that leads in, as `doors` are; what was asked is kept.
+const walled = ({ worker }: Tab, ...doors: string[]) =>
+  worker.evaluate((doors) => {
+    const g = globalThis as any;
+    g.asked = [];
+    g.fetch = async (url: string, init: RequestInit = {}) => {
+      g.asked.push(`${url} ${init.body ?? ""}`);
+      if (doors.some((door) => url.includes(`/${door}/`))) return new Response(null, { status: 204 });
+      if (init.mode === "no-cors") return new Response("");
+      if (url.endsWith("/v1/account/doors")) return Response.json({ doors: {} });
+      throw new TypeError("closed");
+    };
+  }, doors);
+
+test("the home is asked for the door of a server a conversation leads to, and never hears of a community's", async ({ context }) => {
+  const talk = { conversation: "far.example/3", host: "far.example", space: "3", kind: "group", name: "Far", addedAt: 1 };
+  await device(context, false, { token: "a token", conversations: [talk] });
+  const app = await tab(context);
+  await walled(app);
+  for (const host of ["club.example", "far.example"])
+    await ask(app, { op: "preview", host, inviteCode: "code" }).catch(() => undefined);
+  const asked = (await app.worker.evaluate(() => (globalThis as any).asked)) as string[];
+  const doors = asked.filter((a) => a.includes("/v1/account/doors"));
+  expect(doors.join()).toContain("far.example");
+  expect(doors.join()).not.toContain("club.example");
+});

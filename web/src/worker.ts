@@ -306,9 +306,10 @@ async function api<T>(
 
 waysOf({
   /// Another server's door, which the home knows where the account's own
-  /// conversations lead there.
+  /// conversations lead there. It isn't asked about any other: it doesn't
+  /// know which communities the account is in.
   async ask(host) {
-    if (!saved?.token || movedTo()) return null;
+    if (!saved?.token || movedTo() || !talksTo(host)) return null;
     const answer = await authed(saved.token, "POST", "/v1/account/doors", { servers: [host] });
     return answer.ok ? (((await answer.json()) as { doors: Record<string, string> }).doors[host] ?? null) : null;
   },
@@ -317,6 +318,18 @@ waysOf({
     push();
   },
 });
+
+/// Whether a conversation of the account's is hosted at `host`, or has
+/// somebody in it who is at home there.
+function talksTo(host: string): boolean {
+  const there = serverName(host);
+  return present(saved!.conversations).some(({ conversation, host: hub }) => {
+    if (serverName(hub) === there || serverName(hostOf(conversation)) === there) return true;
+    const members = findSpace(conversation)?.screen.view?.community?.members ?? [];
+    const friend = present(saved!.friends).find((f) => f.dm === conversation);
+    return [...members, ...(friend ? [friend] : [])].some((m) => domainOf(m.address) === there);
+  });
+}
 
 /// Keeps the doors of other servers with the account, and in its list for its
 /// other devices: a new one gets into a private server only by that.
