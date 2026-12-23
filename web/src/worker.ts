@@ -6911,6 +6911,17 @@ function changeable(key: string, what: "group" | "conversation"): Space {
   return s;
 }
 
+/// Whether no server can take a change of the community of `c` now, which
+/// its screen then says as it says a refusal: one made offline would look
+/// done, and be lost. While a copy is read, the engine says why not.
+function cantTake(c: Conn): boolean {
+  if (c.screen.connection === "online" || c.screen.view?.reading) return false;
+  c.screen.notice = "This community can't be reached right now. Try again in a moment.";
+  c.screen.failures += 1;
+  push();
+  return true;
+}
+
 /// While `actIn` runs: a change refused then was refused by this device's
 /// engine, which keeps those it already holds.
 let acting = false;
@@ -14197,6 +14208,7 @@ async function serve(request: Request): Promise<unknown> {
     case "act": {
       const c = shown();
       const { failures } = c.screen;
+      if (cantTake(c)) return false;
       c.screen.notice = null;
       engineOf(c)!.act(JSON.stringify(request.action), Date.now());
       flush(c);
@@ -14212,6 +14224,7 @@ async function serve(request: Request): Promise<unknown> {
       if (m && isStuck(m)) {
         throw new Problem("Your recovery key was replaced by an older version of the app, so it can't hand over this community.");
       }
+      if (cantTake(c)) return false;
       const action = { kind: "offerCommunity", member: request.member, recovery, sealedRecovery: m?.sealedRecovery };
       try {
         engineOf(c)!.act(JSON.stringify(action), Date.now());

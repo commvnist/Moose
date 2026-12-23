@@ -1335,6 +1335,21 @@ test("a community followed elsewhere is shown as it is when its connection is lo
   await expect.poll(shown).toBe("no more");
 });
 
+test("a change of the community while its server can't be reached is refused, and says so", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const act = () => ask(app, { op: "act", action: { kind: "setMessageTimer", seconds: 86_400 } });
+  const why = "This community can't be reached right now. Try again in a moment.";
+  expect(await act()).toBe(false);
+  expect(await notice(app, HOME)).toBe(why);
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  expect(await act()).toBe(true);
+  expect(await notice(app, HOME)).toBeNull();
+  await app.worker.evaluate((home) => (globalThis as any).sockets.findLast((s: any) => s.host === home).onclose({ code: 1006, reason: "" }), HOME);
+  expect(await act()).toBe(false);
+  expect(await notice(app, HOME)).toBe(why);
+});
+
 test("a move still reaches the new server when the old one is signed in to again meanwhile", async ({ context }) => {
   await device(context);
   const app = await tab(context);

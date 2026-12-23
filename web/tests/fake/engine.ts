@@ -88,6 +88,9 @@ class Engine {
   audit() {
     return "[]";
   }
+  act(action: string) {
+    this.out.push(bytes({ acts: JSON.parse(action) }));
+  }
   set_document() {}
   set_sealed_sending() {}
   set_profile_key() {}

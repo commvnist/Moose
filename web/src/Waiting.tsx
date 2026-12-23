@@ -33,7 +33,7 @@ export function WaitingDialog({
             ? "Nobody is waiting. New members show here until a moderator approves them."
             : "They can read, and can write and speak once you approve them."}
         </p>
-        <Told fresh notice={screen.notice} />
+        <Told fresh notice={screen.notice} failures={screen.failures} />
         {waiting.length > 0 && (
           <ul className="plain">
             {waiting.map((m) => {
