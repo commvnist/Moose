@@ -768,8 +768,12 @@ test("after a while on 0.9.2, which knows no such messages, they go as before an
       const now = await store.openHistory(() => {});
       now.keep(place, last);
       await holds(now);
+      // Over and not deleted yet, as before a server says the time.
+      now.over = () => 150;
+      const read = [await now.count(place, 1, 7), (await now.newest(place, 50)).messages.map((m: any) => (m.disappeared ? `(${m.id})` : m.text))];
+      now.over = () => 0;
       await sweep(150, now);
-      return { shown, after: await holds(now) };
+      return { shown, read, after: await holds(now) };
     },
     [
       place,
@@ -780,6 +784,8 @@ test("after a while on 0.9.2, which knows no such messages, they go as before an
     ] as const,
   );
   expect(found.shown).toEqual(["a root, edited", "over", "stays", "a root, edited", "reply 6", "new there"]);
+  // The place of 1 is counted with 4, 5 and 6; the edit, which is no row of its own, goes with the sweep.
+  expect(found.read).toEqual([4, ["(1)", "stays", "a root, edited", "reply 6", "new there", "new here"]]);
   expect(found.after).toEqual(["(1)", "stays", "reply 6", "new there", "new here"]);
 });
 

@@ -3432,6 +3432,8 @@ function received(
   // is kept whole, and not shown.
   const over = isOver(k, m);
   const whole = m;
+  // Until this device's clock says that it isn't over after all.
+  if (session && over === "hidden") k.hidden = Math.max(k.hidden ?? 0, clockOf(session).hidden);
   if (over) {
     const asked = wanted.delete(`${where}#${m.channel}:${m.id}`);
     if (asked || !m.replies) {
@@ -3465,7 +3467,9 @@ function received(
   const place = there ? null : placeOf(where, k, into);
   if (place) into!.keep(place, over === "hidden" ? whole : m);
   if (!addMessage(k.screen, m, where)) {
-    if (unnamed?.hash) keepAgain(where, k, m.channel, m.id);
+    // Its replies, by the server's count, keep its place once it is over.
+    const counted = there?.disappearsAfter && m.replies !== undefined && m.replies !== there.replies;
+    if (unnamed?.hash || counted) keepAgain(where, k, m.channel, m.id);
     return null;
   }
   const target = m.edit && list.find((x) => x.id === m.edit!.target);
