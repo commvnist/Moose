@@ -39,7 +39,9 @@ So the app looks before it starts the WebView and every 10 seconds after
 With less than 500 MB to spare it warns; with less than 100 MB it ends, and a
 page without a WebView says how much to free and opens the app again once there
 is room. Out of sight, where Android may stop the app as it stands, a process
-beside it looks every 15 minutes.
+beside it looks every 15 minutes. `RoomOnPhoneTest` finds on an emulator
+whether a WebView still keeps to that rule; it fills the disk, so it runs only
+when asked for, as the file says.
 
 Saved data: the account is kept as the website keeps it, encrypted in the
 app's private storage, and excluded from backups and device transfers.
