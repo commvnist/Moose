@@ -489,7 +489,7 @@ async fn alice_writes_to_a(chat: &mut Conversation) {
 /// keeps following it.
 #[tokio::test]
 async fn an_old_hub_refuses_a_failover_whose_reporter_wrote_to_it_since() {
-    refuses_a_failover_after_a_message_since(false).await;
+    refuses_a_failover_after_a_message_since(false, false).await;
 }
 
 /// A conversation's messages are stored without their sender, so one that
@@ -497,10 +497,16 @@ async fn an_old_hub_refuses_a_failover_whose_reporter_wrote_to_it_since() {
 /// reporter's: it refuses the failover too, and nothing said there is lost.
 #[tokio::test]
 async fn an_old_hub_refuses_a_failover_once_anyone_wrote_to_it_since() {
-    refuses_a_failover_after_a_message_since(true).await;
+    refuses_a_failover_after_a_message_since(true, false).await;
 }
 
-async fn refuses_a_failover_after_a_message_since(anyone: bool) {
+/// Also where that message is gone since, its time over.
+#[tokio::test]
+async fn an_old_hub_refuses_a_failover_once_a_message_since_disappeared() {
+    refuses_a_failover_after_a_message_since(true, true).await;
+}
+
+async fn refuses_a_failover_after_a_message_since(anyone: bool, gone: bool) {
     let (all, cut) = three_linking(&[B]).await;
     let (a, b, c) = (&all[0], &all[1], &all[2]);
     let Split {
@@ -516,6 +522,18 @@ async fn refuses_a_failover_after_a_message_since(anyone: bool) {
         alice_writes_to_a(&mut chat).await;
     } else {
         bob_wrote_to_a(a, &chat).await;
+    }
+    if gone {
+        // As the hourly sweep leaves it once there is a newer one.
+        sqlx::query(
+            "WITH gone AS (DELETE FROM messages WHERE space = $1 RETURNING *)
+             INSERT INTO deleted_sends (space, mark, message, server_time)
+             SELECT space, sha256(send_id), id, server_time FROM gone",
+        )
+        .bind(chat.space as i64)
+        .execute(&a.pool)
+        .await
+        .unwrap();
     }
     at_b_bob.open_space(at_b).await.unwrap();
     until_out_of_reach(b, at_b).await;
@@ -547,7 +565,7 @@ async fn refuses_a_failover_after_a_message_since(anyone: bool) {
         .fetch_one(&a.pool)
         .await
         .unwrap();
-    assert_eq!(held, 1, "the message written meanwhile");
+    assert_eq!(held, i64::from(!gone), "the message written meanwhile");
 }
 
 /// A replica that followed a failover the old hub then refused (here

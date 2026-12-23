@@ -1324,7 +1324,8 @@ async fn reached_meanwhile(
 /// `signer` reached the copy `service` within `window` (Unix seconds,
 /// exclusive start, inclusive end): an entry after the split signed by
 /// anyone else, a message not from a device on record as the signer's
-/// (a conversation's are stored without their sender), or a span of
+/// (a conversation's are stored without their sender, and of one deleted
+/// since only its time is left), or a span of
 /// contact from the home of a member other than the signer (not
 /// `signer_home`, the server that took the failover, nor this one); for a
 /// community, from another server its log names to keep copies, which
@@ -1389,6 +1390,8 @@ async fn others_reached(
         "SELECT EXISTS (SELECT 1 FROM messages
                         WHERE space = $1 AND sender_device <> ALL($2)
                           AND server_time > $3 AND server_time <= $4)
+             OR EXISTS (SELECT 1 FROM deleted_sends
+                        WHERE space = $1 AND server_time > $3 AND server_time <= $4)
              OR EXISTS (SELECT 1 FROM {}
                         WHERE space = $1 AND domain = ANY($5)
                           AND last_at > to_timestamp($3) AND started_at <= to_timestamp($4))",
@@ -1428,7 +1431,7 @@ async fn server_reached(
 /// `service` after `after` (Unix seconds): an entry after the split they
 /// signed, a message from one of their devices, or one stored with no
 /// device on record, as a conversation's are and a community's sealed
-/// texts, which may be theirs, until `signed_by` (the failover's time and
+/// texts, or one deleted since, which may be theirs, until `signed_by` (the failover's time and
 /// the margin): such writes after it are other members' while the old hub
 /// hasn't heard of the failover yet.
 async fn wrote_after(
@@ -1472,7 +1475,9 @@ async fn wrote_after(
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM messages
          WHERE space = $1 AND server_time > $3
-           AND (sender_device = ANY($2) OR (sender_device = '' AND server_time <= $4)))",
+           AND (sender_device = ANY($2) OR (sender_device = '' AND server_time <= $4)))
+         OR EXISTS (SELECT 1 FROM deleted_sends
+                    WHERE space = $1 AND server_time > $3 AND server_time <= $4)",
     )
     .bind(space)
     .bind(&devices)
