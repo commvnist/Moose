@@ -3311,11 +3311,12 @@ export class History {
 
   /// Notes what names what in `channel`, unless that is noted: an app from
   /// before messages disappeared may have kept some of it since. It wrote no
-  /// time either beside a message it kept again.
-  private async link(place: Place, channel: number): Promise<void> {
+  /// time either beside a message it kept again. `run`: how each part of it
+  /// waits its turn.
+  private async link(place: Place, channel: number, run: <T>(what: string, job: () => Promise<T>) => Promise<T> = (what, job) => this.run(what, job)): Promise<void> {
     const at = (id: number): Key => [place.where, place.root, channel, id];
     const done = [LINKED, place.where, place.root, channel];
-    let after = await this.run("look for replies", () =>
+    let after = await run("look for replies", () =>
       transaction(this.db, "readonly", async (tx) => {
         const meta = tx.objectStore(META);
         const [bytes, was, linked] = await Promise.all([BYTES, NOTED, done].map((k) => request<unknown>(meta.get(k))));
@@ -3327,7 +3328,7 @@ export class History {
     );
     while (after !== null) {
       const from: number = after;
-      after = await this.run("look for replies", async () => {
+      after = await run("look for replies", async () => {
         const rows = await readAll<Row>(this.db, MESSAGES, IDBKeyRange.bound(at(from), at(Infinity), true), LOOKED);
         const messages = await this.open(rows);
         const iv = new Map(rows.map((row) => [row.k[3], row.iv]));
@@ -3357,6 +3358,22 @@ export class History {
     return this.run("look for messages that are over", () =>
       transaction(this.db, "readonly", async (tx) => (await dueKeys(tx, to)).some((k) => k[1] > from && k[2] === place.where && k[3] === place.root)),
     );
+  }
+
+  /// As a read begins: notes what names what in the channels at `place`, or
+  /// in one, that have messages which are over, so that none is read without
+  /// the place it belongs to.
+  private async linkOver(place: Place, channel?: number): Promise<void> {
+    const until = this.over(place);
+    const due = await transaction(this.db, "readonly", (tx) => dueKeys(tx, until));
+    const channels = new Set(due.filter((k) => k[2] === place.where && k[3] === place.root && (channel === undefined || k[4] === channel)).map((k) => k[4]));
+    try {
+      for (const of of channels) await this.link(place, of, (_, job) => job());
+    } catch (error) {
+      if (error instanceof StaleKey) throw error;
+      // The disk is full, say: what is there can still be read.
+      console.error("moose: couldn't look for replies kept on this device:", error);
+    }
   }
 
   /// What is over and still kept of the channels at `place`, or of one.
@@ -3441,6 +3458,7 @@ export class History {
       const range = IDBKeyRange.bound([place.where, place.root], [place.where, place.root, []]);
       const rows: Row[] = [];
       const earlier: number[] = [];
+      await this.linkOver(place);
       const hidden = await transaction(this.db, "readonly", async (tx) => {
         const hidden = await this.hidden(tx, place);
         const store = tx.objectStore(MESSAGES);
@@ -3486,6 +3504,7 @@ export class History {
   earlier(place: Place, channel: number, before: number, count: number): Promise<{ messages: KeptMessage[]; more: boolean }> {
     return this.run("read messages", async () => {
       const range = IDBKeyRange.bound([place.where, place.root, channel], [place.where, place.root, channel, before], false, true);
+      await this.linkOver(place, channel);
       const { rows, more, hidden } = await transaction(this.db, "readonly", async (tx) => {
         const hidden = await this.hidden(tx, place, channel);
         const its = hidden.get(channel);
@@ -3528,6 +3547,7 @@ export class History {
   /// The first `count` messages of `range` in `channel`, and whether there
   /// are more.
   private async first(place: Place, channel: number, range: IDBKeyRange, count: number): Promise<{ messages: KeptMessage[]; more: boolean }> {
+    await this.linkOver(place, channel);
     const { rows, more, hidden } = await transaction(this.db, "readonly", async (tx) => {
       const hidden = await this.hidden(tx, place, channel);
       const its = hidden.get(channel);
@@ -3542,6 +3562,7 @@ export class History {
   some(place: Place, channel: number, ids: number[]): Promise<KeptMessage[]> {
     return this.run("read messages", async () => {
       const rows: Row[] = [];
+      await this.linkOver(place, channel);
       const hidden = await transaction(this.db, "readonly", async (tx) => {
         const hidden = await this.hidden(tx, place, channel);
         const store = tx.objectStore(MESSAGES);
@@ -3561,6 +3582,7 @@ export class History {
       if (after >= before) return 0;
       const range = IDBKeyRange.bound([place.where, place.root, channel, after], [place.where, place.root, channel, before], true, true);
       let count = 0;
+      await this.linkOver(place, channel);
       await transaction(this.db, "readonly", async (tx) => {
         const its = (await this.hidden(tx, place, channel)).get(channel);
         const store = tx.objectStore(MESSAGES);
@@ -3576,6 +3598,7 @@ export class History {
     return this.run("find a message", async () => {
       const range = IDBKeyRange.bound([place.where, place.root, channel], [place.where, place.root, channel, Infinity]);
       let id: number | null = null;
+      await this.linkOver(place, channel);
       await transaction(this.db, "readonly", async (tx) => {
         const its = (await this.hidden(tx, place, channel)).get(channel);
         if (its) {

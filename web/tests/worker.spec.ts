@@ -489,6 +489,19 @@ test("messages kept from view by a clock that was ahead come back whole once the
   expect(await texts()).toEqual([...many(81, 200, (id) => message(id, `timed ${id}`)).map((m) => m.text), "a root", "a reply", "last"]);
 });
 
+test("one that came while a clock that was ahead kept it from view is shown once the server says its time", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await says(one, HOME, { space: "7", events: [message(1, "first")] });
+  await later(one, 86_400);
+  // Between two looks at what is due, and the only one there is.
+  await one.worker.evaluate(([home, room]) => ((globalThis as any).inside.conns.get(home).spaces.get(room).hidden = 0), [HOME, ROOM] as const);
+  await says(one, HOME, { space: "7", events: [day(2, "timed", 80_000)] });
+  expect(await shows(one)).toEqual(["first"]);
+  await says(one, HOME, { space: "7", clock: { serverAhead: -86_400 } });
+  await expect.poll(() => shows(one)).toEqual(["first", "timed"]);
+});
+
 test("messages go by the clock on the wall, also after a sleep, and before the page is looked at again", async ({ context }) => {
   await device(context);
   const one = await tab(context);
@@ -562,6 +575,22 @@ test("a pinned message that is over isn't shown among the pins", async ({ contex
   const pinned = () =>
     one.worker.evaluate((home) => ((globalThis as any).inside.conns.get(home).screen.loaded[1] ?? []).map((m: any) => m.text), HOME);
   await expect.poll(pinned).toEqual(["pinned"]);
+});
+
+test("a thread's place stays where its replies came while the app was closed, as its server counts them", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await says(one, HOME, { space: "7", clock: { serverAhead: 0 }, events: [day(1, "a root", 80_000), day(2, "alone", 80_000)] });
+  await save(one);
+  await one.page.close();
+  const two = await tab(context);
+  await expect.poll(() => shows(two)).toEqual(["a root", "alone"]);
+  // The page of history: the replies themselves aren't in it.
+  await says(two, HOME, { space: "7", clock: { serverAhead: 0 }, events: [day(1, "a root", 80_000, { replies: 2, lastReplyAt: ago(100) }), day(2, "alone", 80_000)] });
+  await save(two);
+  await later(two, 10_000);
+  await expect.poll(() => keeps(two)).toEqual([""]);
+  expect(await shows(two)).toEqual([""]);
 });
 
 test("a message its server still gives after its time is neither shown nor kept", async ({ context }) => {
