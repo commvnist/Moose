@@ -43,7 +43,10 @@ final class SystemKey {
         /** In how many runs in a row the key failed, never having worked since. */
         int failedRuns();
 
-        void setFailedRuns(int runs);
+        /** The last run it failed in (`run`), or null. */
+        String lastFailedRun();
+
+        void setFailedRuns(int runs, String last);
     }
 
     /** Why there is no answer: the words the page knows them by. */
@@ -67,12 +70,13 @@ final class SystemKey {
 
     private final Keys keys;
     private final Notes notes;
-    /** Whether this run is counted among those the key failed in. */
-    private boolean counted;
+    private final String run;
 
-    SystemKey(Keys keys, Notes notes) {
+    /** `run`: this run of the app, the same however often its window opens anew. */
+    SystemKey(Keys keys, Notes notes, String run) {
         this.keys = keys;
         this.notes = notes;
+        this.run = run;
     }
 
     /** The key, or null where there surely is none. */
@@ -84,8 +88,7 @@ final class SystemKey {
     }
 
     private void worked() {
-        counted = false;
-        if (notes.failedRuns() != 0) notes.setFailedRuns(0);
+        if (notes.failedRuns() != 0) notes.setFailedRuns(0, null);
     }
 
     /**
@@ -144,8 +147,7 @@ final class SystemKey {
             throw new Refusal(LOST);
         } catch (GeneralSecurityException | ProviderException e) {
             if (keys.isDead(e)) throw new Refusal(LOST);
-            if (!counted) notes.setFailedRuns(notes.failedRuns() + 1);
-            counted = true;
+            if (!run.equals(notes.lastFailedRun())) notes.setFailedRuns(notes.failedRuns() + 1, run);
             throw new Refusal(notes.failedRuns() >= GIVEN_UP ? LOST : LATER);
         }
     }

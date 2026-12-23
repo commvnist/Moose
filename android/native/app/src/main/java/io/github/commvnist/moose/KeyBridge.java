@@ -32,7 +32,7 @@ final class KeyBridge implements WebViewCompat.WebMessageListener {
      * has opened in another run. Android may make the activity again within
      * one.
      */
-    private static final String RUN = UUID.randomUUID().toString();
+    static final String RUN = UUID.randomUUID().toString();
     /** One at a time, so that two calls never both make a key. */
     private static final ExecutorService WORK = Executors.newSingleThreadExecutor();
     private static final Pattern MESSAGE = Pattern.compile("([A-Za-z0-9-]{1,64}) ([A-Za-z]{1,16})(?: ([A-Za-z0-9+/=]{0,8192}))?");

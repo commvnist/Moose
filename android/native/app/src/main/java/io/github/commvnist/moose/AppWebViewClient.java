@@ -70,7 +70,7 @@ final class AppWebViewClient extends BridgeWebViewClient {
         this.servers = servers;
         appOrigins.addAll(servers.list());
         PhoneKeys phone = new PhoneKeys(context);
-        keys = new KeyBridge(new SystemKey(phone, phone), appOrigins);
+        keys = new KeyBridge(new SystemKey(phone, phone, KeyBridge.RUN), appOrigins);
         keys.listen(bridge.getWebView());
     }
 

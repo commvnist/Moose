@@ -45,7 +45,7 @@ public class KeysOnPhoneTest {
 
     @Test
     public void theKeystoreOpensWhatItSealedAlsoInALaterRun() throws Exception {
-        SystemKey system = new SystemKey(new PhoneKeys(context), new PhoneKeys(context));
+        SystemKey system = new SystemKey(new PhoneKeys(context), new PhoneKeys(context), KeyBridge.RUN);
         Path kept = context.getFilesDir().toPath().resolve("keys-test");
         if (Files.exists(kept)) {
             assertArrayEquals(SECRET, system.open(ORIGIN, Files.readAllBytes(kept)));

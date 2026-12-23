@@ -39,6 +39,7 @@ public class SystemKeyTest {
         boolean sure = true;
         boolean noted;
         int failedRuns;
+        String lastFailedRun;
 
         @Override
         public boolean isSure() {
@@ -61,8 +62,14 @@ public class SystemKeyTest {
         }
 
         @Override
-        public void setFailedRuns(int runs) {
+        public String lastFailedRun() {
+            return lastFailedRun;
+        }
+
+        @Override
+        public void setFailedRuns(int runs, String last) {
             failedRuns = runs;
+            lastFailedRun = last;
         }
 
         @Override
@@ -93,7 +100,7 @@ public class SystemKeyTest {
     }
 
     private final Memory keys = new Memory();
-    private final SystemKey system = new SystemKey(keys, keys);
+    private final SystemKey system = new SystemKey(keys, keys, "a run");
 
     private static void refused(String word, org.junit.function.ThrowingRunnable run) {
         assertEquals(word, assertThrows(SystemKey.Refusal.class, run).getMessage());
@@ -164,14 +171,17 @@ public class SystemKeyTest {
         keys.fails = new GeneralSecurityException("broken");
         for (int run = 1; run <= SystemKey.GIVEN_UP; run++) {
             String word = run < SystemKey.GIVEN_UP ? "later" : "lost";
-            SystemKey its = new SystemKey(keys, keys);
-            for (int again = 0; again < 7; again++) refused(word, () -> its.open(ORIGIN, blob));
-            refused("later", () -> its.seal(ORIGIN, SECRET));
+            // Android makes the window, and this with it, anew within a run.
+            for (int window = 0; window < 7; window++) {
+                SystemKey its = new SystemKey(keys, keys, "run " + run);
+                for (int again = 0; again < 2; again++) refused(word, () -> its.open(ORIGIN, blob));
+                refused("later", () -> its.seal(ORIGIN, SECRET));
+            }
         }
         assertEquals(1, keys.made);
         // Once it works again, all is as before.
         keys.fails = null;
-        assertArrayEquals(SECRET, new SystemKey(keys, keys).open(ORIGIN, blob));
+        assertArrayEquals(SECRET, new SystemKey(keys, keys, "a later run").open(ORIGIN, blob));
         assertEquals(0, keys.failedRuns);
     }
 

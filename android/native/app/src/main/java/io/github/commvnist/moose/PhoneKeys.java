@@ -26,6 +26,7 @@ final class PhoneKeys implements SystemKey.Keys, SystemKey.Notes {
 
     private static final String MADE = "deviceKeyMade";
     private static final String FAILED = "deviceKeyFailedRuns";
+    private static final String LAST = "deviceKeyLastFailedRun";
 
     private final boolean strongBox;
     private final SharedPreferences prefs;
@@ -86,8 +87,13 @@ final class PhoneKeys implements SystemKey.Keys, SystemKey.Notes {
     }
 
     @Override
-    public void setFailedRuns(int runs) {
-        prefs.edit().putInt(FAILED, runs).apply();
+    public String lastFailedRun() {
+        return prefs.getString(LAST, null);
+    }
+
+    @Override
+    public void setFailedRuns(int runs, String last) {
+        prefs.edit().putInt(FAILED, runs).putString(LAST, last).apply();
     }
 
     private static KeyGenParameterSpec.Builder spec() {
