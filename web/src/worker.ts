@@ -164,6 +164,7 @@ import {
   History,
   LockGone,
   RemoteWrong,
+  NoRoom,
   StaleKey,
   isFull,
   Store,
@@ -576,17 +577,23 @@ async function roomToSeal(took?: number): Promise<{ used: number; short: number 
   return { used, short: Math.max(0, Math.ceil(needed - room)) };
 }
 
+/// The bytes to free before what began can go on; null where that isn't known.
+async function shortToFinish(took: number | undefined): Promise<number | null> {
+  const room = took === undefined ? "none" : await roomToSeal(took);
+  return typeof room === "string" ? null : room.short;
+}
+
 const ROOM_UNKNOWN = "The app couldn't tell how much room this device has left, so nothing was changed. Quit the app and open it again.";
 
 /// `Store.room` for this app.
 async function needRoom(took?: number): Promise<number | null> {
   const room = await roomToSeal(took);
-  // What began isn't held up by a missing answer: the device would stay shut.
+  // What began isn't held up by a missing answer, which may never come.
   if (room === "none" || (room === "later" && took !== undefined)) return null;
   if (room === "later") throw new Problem(ROOM_UNKNOWN);
   if (room.short === 0) return room.used;
   if (took === undefined) throw new Problem(`${freeUp(room.short)} on this device first. Nothing was changed.`);
-  throw new Problem(`${freeUp(room.short)} on this device, then open the app again.${await stillHere()}`, "FULL");
+  throw new NoRoom(`${freeUp(room.short)} on this device, then quit the app and open it again.`);
 }
 
 const stillHere = async () => ((await Store.holds()) ? " Your messages are still here." : "");
@@ -1199,7 +1206,7 @@ async function setLock(request: Extract<Request, { op: "lockSet" }>) {
     await store.relock(proof, { pin, passkey }, history ?? KEEP_HISTORY, remote ? homeLock() : null, homeLock());
   } catch (error) {
     if (isFull(error) && store.isUnfinished()) {
-      throw new Problem("This device is full. The lock is set, and what's stored here is sealed the rest of the way once you free up some space and open the app again.");
+      throw new Problem("This device is full. The lock is set, but part of what's stored here still opens without it. Free up some space, then open the app again.");
     }
     lockFailure(error, proof);
   }
@@ -1279,6 +1286,8 @@ async function stopSystem(current: { pin: string } | undefined) {
     const { salt, m, t, p } = typed;
     next.pin = { secret: pinSecret(current!.pin, typed), way: { kind: "pin", salt, m, t, p, digits: true } };
   }
+  // A move cut short is finished first, or nothing changes.
+  if (at.isUnfinished()) await needRoom(at.took());
   // Before the lock changes: the app ending in between mustn't have the next
   // runs move the key back.
   if (saved) {
@@ -12542,6 +12551,7 @@ async function serve(request: Request): Promise<unknown> {
         idle: store?.idle() ?? null,
         remote: !!store?.isRemote(),
         remoteOffered: !!saved?.token && saved.home === location.host,
+        ...(store?.isUnfinished() ? { short: await shortToFinish(store.took()) } : {}),
       } satisfies LockState;
     }
     case "systemState":

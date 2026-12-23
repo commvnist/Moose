@@ -792,6 +792,20 @@ const COPY_OPENS_NOTHING = {
   since: "What the app stored since then doesn't open from a copy of its files alone.",
 };
 
+/// What is said while part of what is stored here waits for room.
+function Unfinished({ short }: { short: number | null }) {
+  return (
+    <Notice kind="warning" still>
+      Part of what's stored here still opens from a copy of the app's files.{" "}
+      {short === null
+        ? "Free up some space on this device, then open the app again."
+        : short > 0
+          ? `${freeUp(short)} on this device, then quit the app and open it again.`
+          : "Quit the app and open it again to finish protecting it."}
+    </Notice>
+  );
+}
+
 /// How a device opens whose key the system's key store keeps: with nothing
 /// asked, or its own PIN or password each time; and the ways left where the
 /// store is lost.
@@ -887,6 +901,7 @@ function KeptDevice({ state, kind: told, onChanged }: { state: LockState; kind: 
   const alone = state.asks && !state.digits;
   return (
     <>
+      {state.short !== undefined && <Unfinished short={state.short} />}
       <p className="muted">
         {alone
           ? "What's stored here opens only with your device password"
@@ -1199,6 +1214,7 @@ function DeviceLock() {
       {form ??
         (locked ? (
           <>
+            {state.short !== undefined && <Unfinished short={state.short} />}
             <p className="muted">
               This device is locked with {ways}. It's asked for each time the app opens, before anything kept here can
               be read.

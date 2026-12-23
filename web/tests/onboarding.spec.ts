@@ -10303,7 +10303,7 @@ test("a device moves its key to the system's key store, or gets a lock, only wit
     expect(await lockOf(page)).toMatchObject({ ways: [], trial: true });
 
     // The disk fills up in the middle all the same: no message goes for it,
-    // and the start says what to do until there is room to go on.
+    // and the device opens with both keys until there is room to go on.
     store.free = 1e12;
     let failed = false;
     store.before = async () => {
@@ -10313,15 +10313,39 @@ test("a device moves its key to the system's key store, or gets a lock, only wit
     await again();
     await waysOf(page).toEqual(["account", "system"]);
     store.free = 10_000_000;
-    await startAgain(page, store);
-    await expect(page.getByText(/^Free up about 0\.\d GB on this device, then open the app again\. Your messages are still here\.$/)).toBeVisible({
-      timeout: 30_000,
-    });
-    await screen(page, "85-full-in-the-middle");
+    const finds = async (text: string) => {
+      await page.getByRole("button", { name: "Search messages" }).click();
+      const search = page.getByRole("dialog", { name: "Search Quilting" });
+      await search.getByRole("searchbox", { name: "Search messages" }).fill(text);
+      await expect(search.getByRole("list", { name: "Matches" }).getByRole("listitem").filter({ hasText: text })).toBeVisible({ timeout: 30_000 });
+      await search.getByRole("button", { name: "Close" }).click();
+    };
+    const offline = (url: URL) => url.pathname.startsWith("/v1/");
+    await page.context().route(offline, (route) => route.abort());
+    for (let i = 0; i < 2; i++) {
+      await again();
+      await expect(log(page).getByText("kept on this device")).toBeVisible({ timeout: 30_000 });
+      await finds("kept on this device");
+      expect((await lockOf(page))?.ways).toEqual(["account", "system"]);
+      const settings = await says("Part of what's stored here still opens from a copy of the app's files.");
+      await expect(settings.getByText(/Free up about 0\.\d GB on this device, then quit the app and open it again\./)).toBeVisible();
+      await screen(page, "85-keys-unfinished");
+      // What changes how it opens has to finish first.
+      await settings.getByRole("button", { name: "Stop using it… (Windows key storage)" }).click();
+      await settings.getByRole("button", { name: "Stop using it", exact: true }).click();
+      await expect(settings.getByRole("alert")).toHaveText(/^Free up about 0\.\d GB on this device, then quit the app and open it again\.$/, { timeout: 30_000 });
+      expect((await lockOf(page))?.ways).toEqual(["account", "system"]);
+    }
+    await page.context().unroute(offline);
+    await again();
+    await send(page, "written meanwhile");
+    await expect(log(page).locator(".message:not(.pending)", { hasText: "written meanwhile" })).toBeVisible({ timeout: 60_000 });
     store.free = 1e12;
-    await page.getByRole("button", { name: "Reload" }).click();
-    await quilting(page);
-    await expect(log(page).getByText("kept on this device")).toBeVisible({ timeout: 30_000 });
+    await again();
+    for (const text of ["kept on this device", "written meanwhile"]) {
+      await expect(log(page).getByText(text)).toBeVisible({ timeout: 30_000 });
+      await finds(text);
+    }
     await expect.poll(async () => (await storeShape(page)).cryptoKeys, { timeout: 30_000 }).toEqual([]);
 
     // Storage that doesn't open on a full disk: the messages are said to be

@@ -1605,6 +1605,9 @@ export interface LockState {
   remote: boolean;
   /// Remote wipe can be turned on here: signed in on the home's own site.
   remoteOffered: boolean;
+  /// Set while messages kept here still wait for room to be sealed under this
+  /// lock's key: the bytes to free, null where the app can't tell.
+  short?: number | null;
 }
 
 /// What `systemState` answers.

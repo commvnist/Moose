@@ -134,7 +134,7 @@ Not built. The app runs on its home's site, and its data belongs to that site's 
 
 ### The system's key store
 
-In the desktop and Android apps, Windows, Android or the Linux keyring can keep what opens the device, so that a copy of its files opens nothing though nothing is asked at a start. The website has no such store.
+In the desktop and Android apps, Windows, Android or the Linux keyring can keep what opens the device, so that a copy of its files alone doesn't open what is stored from then on, though nothing is asked at a start. Bytes the browser deleted, the old key's among them, can stay in its files for a while after the move. The website has no such store.
 
 The page passes the worker's calls on to the app: `keyStore` names the store and this run of the app, `sealKey` seals 32 bytes, `openKey` opens them again. An answer without them is `none` (this run has no store), `later` (it didn't answer properly this time) or `lost` (it works, and this doesn't open with it). Bytes whose SHA-256 isn't the one the device noted count as lost.
 
@@ -150,9 +150,30 @@ The sealed secret is in the lock once, as `lock.system = {blob, hash, next?: {bl
 
 **The move takes two runs of the app.** The first makes the secrets, has the store seal its own, puts the account's in the vault, sees each open, and notes them (`lock-try`) with nothing about the device changed. A later run sees both open again, and only then makes a new `K` and seals everything under it, as re-keying does. A store may give back in one run what it never wrote down. `K` itself changes since the old one lay beside the data. It starts only on the home's own site, signed in, with no recovery key unsaved and no passkey lock, once the person gave the account's password on this device or asked for it in Settings.
 
+**Only with room.** Sealing everything again writes about all of it once more
+before the old goes, and a browser whose disk fills up meanwhile can lose its
+databases whole. So the move, and a first lock set in the apps, ask the app
+for the free space first (`freeSpace`), and change nothing without 1.25 times
+what the databases take plus 200 MB. The lock notes what they took then
+(`took`), and a start that finds this cut short goes on only with room for
+what is left. Without it the device opens all the same: both keys stay, new
+messages are sealed under the new one, each kept message opens with the one
+that sealed it, and Settings says that this part isn't protected yet and how
+much to free. Where the room was seen to be there, no message goes to make
+some. The website can't ask: there the oldest tenth goes when the quota is
+reached, once for each new key.
+
+**A store that doesn't answer** is waited for with no time limit, as the
+system may be asking for a password. The person can open the device another
+way meanwhile. Once the store answers, the page starts again and opens with
+it, unless the device is open by then.
+
 **After the store lost its secret,** the app says so and the person opens the device another way. The new secret then takes the old one's place in the same run. It doesn't wait for a second one, as the way that just opened the device stays: if the new secret is lost too, the person signs in once more and nothing else is lost.
 
 **Stopping.** "Stop using…" wraps `K` without the store, as releases up to 0.9.2 need it. The choice is noted before the lock changes, so that the app ending in between doesn't have the next start move the key back.
+
+**Where neither the device nor the vault has the `account` way's secret,** the
+store proves the device's word for a new one, which takes its place in both.
 
 **The vault's items** are emptied (`{v: 1, gone: true}`), never deleted: one that is missing thus always means that the home left it out, which the unlock screen tells apart from a wrong password. A device empties another's item only once the person removed that device or changed the account's keys. A key change carries items it can't read as they are.
 
@@ -169,7 +190,7 @@ What this doesn't do: malware running as the person can ask the store as the app
 | failure | users get | contained by |
 |---|---|---|
 | page closed or crash while re-keying | next start unlocks and resumes | R5's steps, each safe to repeat |
-| browser quota reached while re-keying | the batch is retried after the oldest 10% go, as kept messages already are | `History.write`'s quota rule |
+| browser quota reached while re-keying | on the website the batch is retried after the oldest 10% go, as kept messages already are, once for each new key; in the apps nothing goes; either way the device opens and a later start goes on | `History.write`'s quota rule, `Store.room` |
 | another tab of this release open | it reloads to the unlock screen | `generation` check on each write |
 | a tab of an older release open | its writes after the lock are ignored | `account@2` key |
 | home down, remote wipe on | "can't be reached" and no access, including kept messages | the setting's text; turning it off needs the home once, or erase |
