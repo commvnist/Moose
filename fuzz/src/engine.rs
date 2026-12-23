@@ -2,10 +2,13 @@
 
 use std::collections::BTreeMap;
 
-use moose_client::{Engine, Event as Told, Intent, Keys};
+use moose_client::{
+    Engine, Event as Told, Intent, Keys, Lasting, Sending, Source, Status, Wish, rich,
+};
 use moose_core::community::ChannelKind;
 use moose_core::encryption::{GroupMode, HeldKey};
 use moose_core::keys::{Purpose, SigningKey};
+use moose_core::names;
 use moose_core::report;
 use moose_proto::Message;
 use moose_proto::v1::client_frame::Request;
@@ -24,6 +27,7 @@ use crate::patch::patched;
 use crate::people::{self, JOINER, Person, people};
 use crate::reach::{reached, variant};
 use crate::records::Records;
+use crate::seals::member_status;
 
 /// Who the engine is, and what it knows at first, by an input's first byte.
 /// It was away while others wrote and changed things, and signs in.
@@ -57,7 +61,8 @@ pub const AGAIN: u8 = 6;
 pub const WRITE: u8 = 7;
 /// The server answers all there is to answer.
 pub const SETTLE: u8 = 8;
-/// Its answer with the bytes' fields added.
+/// Its answer with the bytes' fields added, once the engine asks for what
+/// they are part of; till then it gets true ones.
 pub const WITH: u8 = 9;
 /// Its answer with [`patched`] bytes.
 pub const PATCH: u8 = 10;
@@ -69,7 +74,22 @@ pub const CALL: u8 = 12;
 /// bytes, about its sender or whom the tag names; the person looks at the
 /// reports.
 pub const REPORT: u8 = 13;
-pub const KINDS: u8 = 14;
+/// Who the tag names says something of themselves, the person in their app or
+/// another member on the server; the rest of it says how.
+pub const STATUS: u8 = 14;
+/// The person reacts to the newest message or edits it, or makes the change
+/// the bytes hold.
+pub const ACT: u8 = 15;
+pub const KINDS: u8 = 16;
+
+/// How the person sets their status, by its tag's choice / 4.
+pub const CHOSEN: u8 = 0;
+/// They appear offline.
+pub const HIDDEN: u8 = 1;
+/// Nobody used the device for a while, as their devices share.
+pub const AUTOMATIC: u8 = 2;
+/// What the app kept from before.
+pub const KEPT: u8 = 3;
 
 /// How a message record's content is sent, by its tag's choice / 4.
 pub const LIVE: u8 = 0;
@@ -278,6 +298,7 @@ impl Run {
                     .relay_through("replica.example", REPLICA)
                     .expect("a conversation can be relayed");
             }
+            engine.use_statuses();
             let founding = which == FOUNDING;
             let mut side = Side::new(who, engine);
             side.relayed = (which == RELAYED).then_some(CONVERSATION);
@@ -340,6 +361,17 @@ impl Run {
             kind @ (WITH | PATCH) => {
                 let part = pb::Response::decode(bytes).ok();
                 let part = part.filter(|_| kind == WITH).and_then(|r| r.result);
+                if let Some(part) = &part {
+                    let waits = |run: &Self| {
+                        let asked = &run.world.sides[0].asked;
+                        asked.iter().any(|(_, request)| answers(request, part))
+                    };
+                    for _ in 0..60 {
+                        if waits(self) || !self.world.answer_next(0) {
+                            break;
+                        }
+                    }
+                }
                 if let Some((id, request)) = self.asked(part.as_ref(), choice) {
                     self.answer_changed(id, request, kind, bytes);
                 }
@@ -399,6 +431,8 @@ impl Run {
                 while self.world.answer_next(first) {}
             }
             CALL => self.call(choice),
+            STATUS => self.status(choice, bytes),
+            ACT => self.act(choice, bytes),
             _ => self.report(choice, bytes),
         }
     }
@@ -406,6 +440,9 @@ impl Run {
     /// The hub's own answer, changed on its way.
     fn answer_changed(&mut self, id: u64, request: Request, how: u8, bytes: &[u8]) {
         let (answer, events) = self.world.ask(0, request);
+        if !bytes.is_empty() {
+            reached(format!("changed {}", variant(&answer)));
+        }
         let answer = pb::Response {
             request_id: id,
             result: Some(answer),
@@ -489,6 +526,89 @@ impl Run {
         self.world.sides[0].hear_back();
     }
 
+    fn status(&mut self, choice: usize, bytes: &[u8]) {
+        let (who, how) = (choice % 4, choice as u8 / 4);
+        let now = self.world.now;
+        let side = &mut self.world.sides[0];
+        if who == side.who {
+            let said = pb::MemberStatus::decode(bytes).unwrap_or_default();
+            let status = Status {
+                changed_at: said.changed_at,
+                state: said.state(),
+                state_until: said.state_until,
+                emoji: said.emoji,
+                text: said.text,
+                text_until: said.text_until,
+                own_text: said.own_text,
+            };
+            let wish = Wish {
+                status: (!bytes.is_empty()).then_some(status),
+                hidden: how == HIDDEN,
+                automatic: how == AUTOMATIC,
+            };
+            side.engine.set_idle(how == AUTOMATIC, now);
+            let from = match how {
+                AUTOMATIC => Source::Read,
+                KEPT => Source::Kept,
+                _ => Source::Chosen,
+            };
+            side.engine.set_status(wish, from, now);
+            side.hear_back();
+        } else if let (Some(log), Some(key)) =
+            (side.engine.community(), side.engine.newest_names_key_held())
+        {
+            let who = &people()[who];
+            let sealed = if bytes.is_empty() {
+                vec![]
+            } else {
+                member_status(log, &key, who, bytes)
+            };
+            let said = self.world.hub.say_status(who, sealed);
+            self.world.say(&[said]);
+        }
+    }
+
+    fn act(&mut self, choice: usize, bytes: &[u8]) {
+        let now = self.world.now;
+        let side = &mut self.world.sides[0];
+        if choice > 1 {
+            let entry = pb::CommunityEntry::decode(bytes).unwrap_or_default();
+            if let Some(change) = entry.change {
+                side.engine.change(change, now);
+            }
+        } else if let Some(newest) = side.told.iter().rev().find_map(|told| match told {
+            Told::Message(m) if m.kind == rich::Kind::Text => Some(m),
+            _ => None,
+        }) {
+            let body = String::from_utf8_lossy(bytes).into_owned();
+            let (target, target_ref) = (newest.id, newest.reference.to_vec());
+            let kind = if choice == 0 {
+                pb::content::Kind::Reaction(pb::Reaction {
+                    target,
+                    target_ref,
+                    emoji: body,
+                    ..Default::default()
+                })
+            } else {
+                pb::content::Kind::Edit(pb::Edit {
+                    target,
+                    target_ref,
+                    body,
+                    ..Default::default()
+                })
+            };
+            let mut sending = Sending::new(pb::Content { kind: Some(kind) });
+            // As the app does.
+            sending.lasting = Some(Lasting {
+                after: newest.disappears_after,
+                since: newest.server_time,
+            });
+            let channel = newest.channel;
+            side.engine.send(channel, sending, now);
+        }
+        side.hear_back();
+    }
+
     fn call(&mut self, choice: usize) {
         let kind = if self.world.sides[0].engine.space() != 0 {
             ChannelKind::Text
@@ -526,6 +646,7 @@ fn answers(request: &Request, answer: &Answer) -> bool {
                 | Request::CallPresence(_)
                 | Request::SetReportKey(_)
                 | Request::SetWake(_)
+                | Request::SetIdle(_)
         );
     }
     matches!(
@@ -556,6 +677,8 @@ fn answers(request: &Request, answer: &Answer) -> bool {
             | (Request::GatherReports(_), Answer::GatheredReports(_))
             | (Request::GetSendTokens(_), Answer::SendTokens(_))
             | (Request::CreateUpload(_), Answer::UploadReady(_))
+            | (Request::SetStatus(_), Answer::StatusKept(_))
+            | (Request::GetStatuses(_), Answer::Statuses(_))
     )
 }
 
@@ -576,6 +699,24 @@ pub fn engine(data: &[u8]) {
         {
             reached("report shown");
         }
+        if let Told::Message(message) = event
+            && message.disappears_after != 0
+        {
+            reached("told a message that goes");
+        }
+    }
+    if side.engine.door().is_some() {
+        reached("door");
+    }
+    let shown = |who: &Person| side.engine.status_of(&who.key.public());
+    for (n, who) in people().iter().enumerate() {
+        if shown(who).is_some() {
+            reached(if n == side.who {
+                "own status"
+            } else {
+                "status"
+            });
+        }
     }
     let places = ["other.example".to_owned(), HOME.to_owned()];
     let better = side.engine.hub_contenders(&places, now);
@@ -584,6 +725,23 @@ pub fn engine(data: &[u8]) {
         "it moves to where it is"
     );
     let saved = side.engine.snapshot();
+    let state = pb::ClientState::decode(saved.as_slice()).expect("it saves its state");
+    if state.names_key_telling.is_some() {
+        reached("a names key to tell");
+    }
+    let told = |id: &Vec<u8>| Some(names::check_of(id.as_slice().try_into().ok()?));
+    let told: Vec<_> = state.names_key_told.iter().filter_map(told).collect();
+    let named = side.engine.community().map(|c| &c.names_steps);
+    for (key, step) in named.into_iter().flatten() {
+        if told.contains(key) {
+            let own = step.by == people()[side.who].key.public();
+            reached(if own {
+                "its names key told"
+            } else {
+                "a names key told"
+            });
+        }
+    }
     let mut again = Engine::restore(&saved, HOME).expect("what was saved is restored");
     // Entries after one whose groups the server names wait to be sent again.
     assert!(side.engine.log().starts_with(again.log()), "another log");

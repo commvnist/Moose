@@ -1,6 +1,6 @@
 use moose_core::keys::verification_code;
 use moose_proto::Message;
-use moose_proto::v1 as pb;
+use moose_proto::v1::{self as pb, Signed};
 
 use super::{Seeds, input};
 use crate::identities::{CERTIFICATE, DOCUMENT, RECOVERY, ROTATION, SIGNED};
@@ -36,7 +36,35 @@ pub fn identity() -> Seeds {
         label: "Phone".into(),
         issued_at: 2,
     });
+    // A field of its own in what else is a certificate.
+    let start = pb::DeviceStart {
+        saved_lists: Some(vec![7; 48]),
+    };
+    let started = Signed {
+        body: [other.body.clone(), start.encode_to_vec()].concat(),
+        signature: vec![],
+    };
     vec![
+        (
+            "device start",
+            input(
+                &[],
+                &[(DOCUMENT, document(1, &|d| d.devices.push(started.clone())))],
+            ),
+        ),
+        (
+            "highest version",
+            input(
+                &[],
+                &[
+                    (DOCUMENT, document(u64::MAX, &|_| {})),
+                    (
+                        DOCUMENT,
+                        document(u64::MAX, &|d| d.display_name = "Else".into()),
+                    ),
+                ],
+            ),
+        ),
         (
             "versions",
             input(

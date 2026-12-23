@@ -45,7 +45,13 @@ fn sealed(body: pb::SealedBody) -> Vec<u8> {
 }
 
 pub fn holding(kind: Kind) -> Vec<u8> {
+    lasting(kind, 0)
+}
+
+/// One that goes `after` as many seconds.
+pub fn lasting(kind: Kind, after: u32) -> Vec<u8> {
     sealed(pb::SealedBody {
+        disappears_after: after,
         sent_at: 100_000,
         content: Some(pb::Content { kind: Some(kind) }),
         nonce: vec![1; 16],

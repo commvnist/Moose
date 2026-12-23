@@ -355,7 +355,7 @@ fn known_key(id: &mut Vec<u8>) -> Option<NamesKey> {
 }
 
 /// Seals each older key the step links and holds no seal of.
-fn complete_step(step: &mut pb::NamesKeyStep) {
+pub fn complete_step(step: &mut pb::NamesKeyStep) {
     let new = known_key(&mut step.key_id);
     for link in &mut step.older {
         if let (Some(older), Some(new)) = (known_key(&mut link.key_id), new)

@@ -1,11 +1,12 @@
 //! A server in memory that orders and keeps what the engines ask it to, so
 //! that an engine under test holds real groups and gets real answers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use moose_client::Engine;
 use moose_core::community::{
-    ChannelKind, Community, Effect, EntryError, decode_entry, entry_hash, invite_code_hash,
+    ChannelKind, Community, Effect, EntryError, MESSAGE_TIMER, decode_entry, entry_hash,
+    invite_code_hash,
 };
 use moose_core::encryption::{
     Assignment, GroupMode, ReaderTracker, commit_frame, key_package_ref, parse_call_group_id,
@@ -52,6 +53,10 @@ pub struct Hub {
     /// By the device a copy is for.
     pub reports: Vec<(Vec<u8>, pb::Report)>,
     report_keys: Vec<Signed>,
+    /// Each member's, sealed, after its tag, by their key.
+    statuses: BTreeMap<Vec<u8>, (u64, Vec<u8>)>,
+    hidden: BTreeSet<Vec<u8>>,
+    tags: u64,
 }
 
 fn refused(code: ErrorCode) -> Answer {
@@ -78,6 +83,9 @@ impl Hub {
             messages: vec![],
             reports: vec![],
             report_keys: vec![],
+            statuses: BTreeMap::new(),
+            hidden: BTreeSet::new(),
+            tags: 0,
         };
         for entry in log.iter().flat_map(|log| &log.entries) {
             hub.append(entry, None).expect("the fixed log stands");
@@ -180,6 +188,8 @@ impl Hub {
             last_resort_held: key_package_ref(&own.last_resort).unwrap_or_default(),
             key_packages_held: own.each.len() as u32,
             message_timer: true,
+            statuses: true,
+            hidden: self.hidden.contains(&who.id()),
             server_time: self.log.as_ref().map_or(0, |log| log.time),
             ..Default::default()
         }
@@ -288,6 +298,11 @@ impl Hub {
                 })
             }
             Request::SendMessage(m) => {
+                let gone_after = m.disappears_after.unwrap_or(0);
+                assert!(gone_after <= MESSAGE_TIMER.end() + 7_200, "kept too long");
+                if gone_after != 0 {
+                    reached("a message that goes");
+                }
                 let id = self.store(pb::StoredMessage {
                     channel: m.channel,
                     sender_device: who.device.public().to_vec(),
@@ -310,6 +325,11 @@ impl Hub {
                 })
             }
             Request::GetHistory(g) => {
+                let left_out = |control: bool| match g.control() {
+                    pb::ControlRows::With => false,
+                    pb::ControlRows::Without => control,
+                    pb::ControlRows::Only => !control,
+                };
                 let fits = |m: &&pb::StoredMessage| {
                     m.channel == g.channel
                         && if !g.ids.is_empty() {
@@ -319,6 +339,7 @@ impl Hub {
                         } else {
                             (g.before == 0 || m.id < g.before)
                                 && m.pins == g.pins
+                                && (g.pins || !left_out(m.control))
                                 && (g.pins || m.thread == g.thread)
                         }
                 };
@@ -327,7 +348,10 @@ impl Hub {
                     messages.reverse();
                 }
                 messages.truncate(100);
-                Answer::Messages(pb::Messages { messages })
+                Answer::Messages(pb::Messages {
+                    messages,
+                    control_apart: g.control() != pb::ControlRows::With,
+                })
             }
             Request::GetAttestations(_) => Answer::Attestations(Default::default()),
             Request::GetPresence(_) => Answer::Online(pb::Online {
@@ -360,6 +384,43 @@ impl Hub {
                 events.push(Event::ReportsChanged(Default::default()));
                 done()
             }
+            Request::SetStatus(s) => {
+                match s.hidden {
+                    Some(true) => drop(self.hidden.insert(who.id())),
+                    Some(false) => drop(self.hidden.remove(&who.id())),
+                    None => {}
+                }
+                let held = self.statuses.get(&who.id());
+                let tag = held.map_or_else(Vec::new, |(tag, _)| tag.to_be_bytes().to_vec());
+                let taken = s.sealed.is_none() || s.replaces == tag;
+                if taken && let Some(sealed) = s.sealed {
+                    events.push(self.say_status(who, sealed));
+                }
+                let (tag, sealed) = self.statuses.get(&who.id()).cloned().unwrap_or_default();
+                Answer::StatusKept(pb::StatusKept {
+                    taken,
+                    tag: tag.to_be_bytes().to_vec(),
+                    sealed,
+                })
+            }
+            Request::GetStatuses(g) => {
+                let within = |member: &Vec<u8>| {
+                    *member > g.after && (g.through.is_empty() || *member <= g.through)
+                };
+                let held = self.statuses.iter().filter(|(member, _)| within(member));
+                let rows = held.map(|(member, _)| self.status_row(member));
+                let (kept, rows): (Vec<_>, _) = rows.partition(|r| g.have.contains(&r.tag));
+                let mut bits = vec![0; g.have.len().div_ceil(8)];
+                for (n, tag) in g.have.iter().enumerate() {
+                    let still = kept.iter().any(|row| row.tag == *tag);
+                    bits[n / 8] |= u8::from(still) << (n % 8);
+                }
+                Answer::Statuses(pb::Statuses {
+                    rows,
+                    kept: bits,
+                    through: vec![],
+                })
+            }
             Request::GetWebhookPosts(_) => Answer::WebhookPosts(Default::default()),
             Request::GatherReports(_) => Answer::GatheredReports(Default::default()),
             Request::GetSendTokens(_) => refused(ErrorCode::Unavailable),
@@ -371,6 +432,28 @@ impl Hub {
             _ => done(),
         };
         (answer, events)
+    }
+
+    fn status_row(&self, member: &[u8]) -> pb::StatusRow {
+        let held = self.statuses.get(member);
+        pb::StatusRow {
+            member: member.to_vec(),
+            tag: held.map_or_else(Vec::new, |(tag, _)| tag.to_be_bytes().to_vec()),
+            sealed: held.map_or_else(Vec::new, |(_, sealed)| sealed.clone()),
+        }
+    }
+
+    /// Keeps `who`'s status, none where it is empty, and tells of it.
+    pub fn say_status(&mut self, who: &Person, sealed: Vec<u8>) -> Event {
+        self.tags += 1;
+        if sealed.is_empty() {
+            self.statuses.remove(&who.id());
+        } else {
+            self.statuses.insert(who.id(), (self.tags, sealed));
+        }
+        Event::StatusChanged(pb::StatusChanged {
+            row: Some(self.status_row(&who.id())),
+        })
     }
 
     fn publish(&mut self, who: &Person, p: pb::PublishKeyPackages) {

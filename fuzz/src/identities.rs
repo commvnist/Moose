@@ -1,8 +1,8 @@
 //! Identity documents, device certificates, rotations and recovery changes.
 
 use moose_core::identity::{
-    KnownIdentity, fork_winner, merge_fork, verify_device_certificate, verify_document,
-    verify_rotation,
+    KnownIdentity, device_starts, fork_winner, merge_fork, verify_device_certificate,
+    verify_document, verify_rotation,
 };
 use moose_core::keys::Purpose;
 use moose_proto::Message;
@@ -49,6 +49,11 @@ pub fn identity(data: &[u8]) {
             _ => {}
         }
         if let Ok(document) = verify_document(&signed) {
+            let starts = device_starts(&signed).expect("it verified before");
+            for (device, _) in &starts {
+                assert!(document.device(device).is_ok(), "of a device it lists");
+                reached("device start");
+            }
             let mut encoded_again = signed.clone();
             encoded_again.body = pb::IdentityDocument::decode(signed.body.as_slice())
                 .expect("it was read")

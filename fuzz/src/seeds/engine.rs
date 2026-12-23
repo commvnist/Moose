@@ -2,15 +2,16 @@ use moose_proto::Message;
 use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::content::Kind;
 use moose_proto::v1::event::Event;
+use moose_proto::v1::member_status::State;
 use moose_proto::v1::response::Result as Answer;
 use moose_proto::v1::{self as pb, Signed};
 
-use super::messages::holding;
+use super::messages::{holding, lasting};
 use super::{Seeds, input};
 use crate::engine::{
-    ADDED, AGAIN, ANSWER, CALL, CHANGE, CONTROL, EVENT, FOUNDING, FRAME, INVITED, JOINING, KINDS,
-    LATER, LIVE, MEMBER, MESSAGE, OTHER, PATCH, PINS, RELAYED, REPORT, SETTLE, STORED, TALKING,
-    WITH, WRITE,
+    ACT, ADDED, AGAIN, ANSWER, AUTOMATIC, CALL, CHANGE, CHOSEN, CONTROL, EVENT, FOUNDING, FRAME,
+    HIDDEN, INVITED, JOINING, KEPT, KINDS, LATER, LIVE, MEMBER, MESSAGE, OTHER, PATCH, PINS,
+    RELAYED, REPORT, SETTLE, STATUS, STORED, TALKING, WITH, WRITE,
 };
 use crate::log::{COMMUNITY, GROUP, ids, start};
 use crate::people::{people, unsigned};
@@ -161,14 +162,52 @@ pub fn engine() -> Seeds {
         envelope: vec![1; 40],
         ..Default::default()
     };
+    let more_commits = Answer::Commits(pb::Commits {
+        commits: vec![pb::GroupCommit {
+            channel: ids().general,
+            epoch: 2,
+            commit: vec![0, 1, 0, 2, 9],
+            head_sequence: 3,
+            has_welcome: true,
+            group: ids().general,
+            ..Default::default()
+        }],
+        epoch: 9,
+        ..Default::default()
+    });
+    let timer = change(Change::SetCommunity(pb::SetCommunity {
+        message_timer_seconds: Some(86_400),
+        ..Default::default()
+    }));
+    let busy = pb::MemberStatus {
+        changed_at: 200_000_000,
+        state: State::DoNotDisturb as i32,
+        text: "At lunch".into(),
+        own_text: true,
+        ..Default::default()
+    };
+    let away = pb::MemberStatus {
+        state: State::Away as i32,
+        ..busy.clone()
+    };
+    let said = |who: u8, how: u8, status: &pb::MemberStatus| {
+        (STATUS + (who + 4 * how) * KINDS, status.encode_to_vec())
+    };
+    let act = |choice: u8, bytes: &[u8]| (ACT + choice * KINDS, bytes.to_vec());
+    let went = change(Change::Kick(pb::Kick {
+        member: people()[2].id(),
+        ..Default::default()
+    }))
+    .1;
+    // A new key is due once someone who holds the last one went.
+    let gone = change(Change::Leave(pb::Leave {}));
+    let added = change(Change::CreateChannel(pb::CreateChannel {
+        name: "ours".into(),
+        ..Default::default()
+    }));
     // What an engine that was away asks first: entries, then commits, then
     // history, one step after another.
-    let step = |n: usize| (0..n).map(|_| (WITH, vec![]));
-    let steps = |start: u8, n: usize, last: (u8, Vec<u8>)| {
-        let mut all: Vec<_> = step(n).collect();
-        all.extend([last, settle(), later(3), settle()]);
-        input(&[start], &all)
-    };
+    let away_first = |n: usize| std::iter::repeat_n((WITH, vec![]), n);
     vec![
         (
             "signed in",
@@ -284,6 +323,7 @@ pub fn engine() -> Seeds {
                     settle(),
                     later(3),
                     settle(),
+                    (AGAIN, vec![]),
                     later(3),
                     settle(),
                 ],
@@ -317,6 +357,13 @@ pub fn engine() -> Seeds {
                     (WRITE, b"hello".to_vec()),
                     settle(),
                     other("hi"),
+                    settle(),
+                    (OTHER + KINDS, went),
+                    settle(),
+                    later(3),
+                    other("hello"),
+                    settle(),
+                    later(4),
                     settle(),
                 ],
             ),
@@ -371,13 +418,6 @@ pub fn engine() -> Seeds {
             ),
         ),
         (
-            "again",
-            input(
-                &[MEMBER],
-                &[settle(), (AGAIN, vec![]), settle(), renamed, settle()],
-            ),
-        ),
-        (
             "in a call",
             input(
                 &[MEMBER],
@@ -396,52 +436,111 @@ pub fn engine() -> Seeds {
         ),
         (
             "more entries",
-            steps(MEMBER, 1, with(Answer::Entries(more_entries))),
+            input(
+                &[MEMBER],
+                &[
+                    with(Answer::Ready(pb::Ready {
+                        head: Some(head(COMMUNITY)),
+                        door: "0123456789abcdef0123456789abcdef".into(),
+                        ..Default::default()
+                    })),
+                    with(Answer::Entries(more_entries)),
+                    settle(),
+                    later(3),
+                    settle(),
+                ],
+            ),
         ),
         (
             "more commits",
-            steps(
-                MEMBER,
-                3,
-                with(Answer::Commits(pb::Commits {
-                    commits: vec![pb::GroupCommit {
-                        channel: ids().general,
-                        epoch: 2,
-                        commit: vec![0, 1, 0, 2, 9],
-                        head_sequence: 3,
-                        has_welcome: true,
-                        group: ids().general,
+            input(
+                &[MEMBER],
+                &[
+                    with(more_commits),
+                    with(Answer::Messages(pb::Messages {
+                        messages: vec![stored],
                         ..Default::default()
-                    }],
-                    epoch: 9,
-                    ..Default::default()
-                })),
+                    })),
+                    settle(),
+                    later(3),
+                    settle(),
+                ],
             ),
         ),
         (
-            "more messages",
-            steps(
-                MEMBER,
-                9,
-                with(Answer::Messages(pb::Messages {
-                    messages: vec![stored],
-                })),
+            "disappearing",
+            input(
+                &[MEMBER],
+                &[
+                    settle(),
+                    timer,
+                    settle(),
+                    (MESSAGE, lasting(text("soon gone"), 86_400)),
+                    act(0, "\u{1f44d}".as_bytes()),
+                    (WRITE, b"hello".to_vec()),
+                    settle(),
+                    act(1, b"hallo"),
+                    settle(),
+                    (WRITE, b"too late".to_vec()),
+                    later(5),
+                    act(1, b"hello"),
+                    settle(),
+                ],
             ),
         ),
         (
-            "another head",
-            steps(
-                MEMBER,
-                0,
-                with(Answer::Ready(pb::Ready {
-                    head: Some(head(COMMUNITY)),
-                    ..Default::default()
-                })),
+            "statuses",
+            input(
+                &[MEMBER],
+                &[
+                    settle(),
+                    said(0, CHOSEN, &busy),
+                    said(1, CHOSEN, &busy),
+                    settle(),
+                    said(2, CHOSEN, &busy),
+                    said(1, AUTOMATIC, &away),
+                    later(3),
+                    settle(),
+                    said(1, KEPT, &busy),
+                    (AGAIN, vec![]),
+                    said(1, HIDDEN, &busy),
+                    settle(),
+                    later(3),
+                    settle(),
+                ],
+            ),
+        ),
+        (
+            "new names key",
+            input(
+                &[MEMBER],
+                &[
+                    settle(),
+                    later(3),
+                    settle(),
+                    (CHANGE + 2 * KINDS, gone.1),
+                    act(2, &added.1),
+                    settle(),
+                    later(3),
+                    settle(),
+                    later(4),
+                    settle(),
+                ],
             ),
         ),
         (
             "changed on the way",
-            steps(ADDED, 6, (PATCH, vec![60, 0, 0, 1, 200, 0, 0, 4])),
+            input(
+                &[ADDED],
+                &away_first(6)
+                    .chain([
+                        (PATCH, vec![60, 0, 0, 1, 200, 0, 0, 4]),
+                        settle(),
+                        later(3),
+                        settle(),
+                    ])
+                    .collect::<Vec<_>>(),
+            ),
         ),
     ]
 }

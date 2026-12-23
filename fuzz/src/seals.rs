@@ -4,14 +4,16 @@
 use std::sync::OnceLock;
 
 use moose_core::account::VaultKey;
+use moose_core::community::Community;
 use moose_core::keys::Purpose;
 use moose_core::names::{self, Field, KeyId, NamesKey, NamesKeys};
-use moose_core::{attachment, device_lock, link, member};
+use moose_core::status::Status;
+use moose_core::{attachment, device_lock, link, member, status};
 use moose_proto::Message;
 use moose_proto::v1 as pb;
 
-use crate::log::{COMMUNITY, start};
-use crate::people::{self, people};
+use crate::log::{COMMUNITY, complete_step, start};
+use crate::people::{self, PEOPLE, Person, people};
 use crate::reach::reached;
 use crate::records::Records;
 use crate::sealing::{boxed, public, with_nonce};
@@ -45,7 +47,12 @@ pub const SIZES: u8 = 7;
 pub const LOCK: u8 = 8;
 /// Sealed bytes as they are, for every opener.
 pub const SEALED: u8 = 9;
-pub const KINDS: u8 = 10;
+/// What a member says of themselves, by the member the tag names.
+pub const STATUS: u8 = 10;
+/// An invite's preview: the community's name, sealed under the names key its
+/// first byte means, and the steps back to that from the one the tag means.
+pub const STEPS: u8 = 11;
+pub const KINDS: u8 = 12;
 
 /// The first three bytes say which sealed byte changes, and how.
 pub fn sealed(data: &[u8]) {
@@ -144,6 +151,11 @@ pub fn sealed(data: &[u8]) {
                     }
                 }
             }
+            STATUS => {
+                let who = &people()[choice % PEOPLE];
+                try_both("status", said(who, bytes), &|s| status_of(who, s).is_some());
+            }
+            STEPS => steps(choice as u8, bytes),
             _ => {
                 for field in FIELDS {
                     let _ = names::open(&KEY, field, bytes);
@@ -179,6 +191,70 @@ pub fn name(key: &NamesKey, field: Field, plain: &[u8]) -> Vec<u8> {
     // A seal starts with what names its key.
     let named = names::check(key);
     [&named[..], &with_nonce(key, label, plain)].concat()
+}
+
+/// `text` as a names key seals it: its length before it, then nothing up to
+/// `size`.
+pub fn padded(text: &[u8], size: usize) -> Vec<u8> {
+    let mut plain = [&(text.len() as u32).to_be_bytes()[..], text].concat();
+    plain.resize(size.max(plain.len()), 0);
+    plain
+}
+
+/// A `MemberStatus` with what `who` leaves out: where they say it, their
+/// device and its signature. Sealed under `key`.
+pub fn member_status(log: &Community, key: &NamesKey, who: &Person, bytes: &[u8]) -> Vec<u8> {
+    let mut body = bytes.to_vec();
+    if let Ok(mut said) = pb::MemberStatus::decode(bytes) {
+        if said.place.is_empty() {
+            said.place = log.root_hash[..16].to_vec();
+        }
+        if said.device.is_empty() {
+            said.device = who.device.public().to_vec();
+        }
+        body = said.encode_to_vec();
+    }
+    let signed = who.device.sign(Purpose::MemberStatus, body);
+    name(key, Field::Status, &padded(&signed.encode_to_vec(), 512))
+}
+
+/// What the community that names [`KEY`] shows `who` to say.
+fn status_of(who: &Person, sealed: &[u8]) -> Option<Status> {
+    let log = &start(COMMUNITY).state;
+    status::open(log, names_keys(), &who.key.public(), sealed)
+}
+
+/// What `who` says there, sealed.
+fn said(who: &Person, bytes: &[u8]) -> Vec<u8> {
+    let log = &start(COMMUNITY).state;
+    let sealed = member_status(log, &KEY, who, bytes);
+    if let Some(status) = status_of(who, &sealed) {
+        let others = people().iter().filter(|p| p.id() != who.id());
+        for other in others {
+            assert!(status_of(other, &sealed).is_none(), "taken as another's");
+        }
+        let again = status::seal(log, &KEY, &who.device, &status).expect("it fitted before");
+        assert_eq!(status_of(who, &again).as_ref(), Some(&status));
+        for now in [0, status.state_until, status.text_until, u64::MAX] {
+            let _ = (status.state_at(now), status.words_at(now));
+        }
+    }
+    sealed
+}
+
+fn steps(from: u8, bytes: &[u8]) {
+    let Ok(mut preview) = pb::InvitePreview::decode(bytes) else {
+        return;
+    };
+    preview.names_steps.iter_mut().for_each(complete_step);
+    if let Some((&n, text)) = preview.sealed_name.split_first() {
+        let plain = padded(text, 64);
+        preview.sealed_name = name(&names_key(n).0, Field::CommunityName, &plain);
+    }
+    let (key, _) = names_key(from);
+    if names::open_name(&key, &preview.sealed_name, &preview.names_steps).is_some() {
+        reached("name over steps");
+    }
 }
 
 /// The names key an input means by `n`, and its id.
