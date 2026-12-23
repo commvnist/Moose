@@ -18,7 +18,7 @@ pub struct App {
     addr: SocketAddr,
     pub events: Vec<Event>,
     /// How far this device's clock runs ahead of the server's (ms).
-    pub ahead_ms: u64,
+    pub ahead_ms: i64,
     /// Every request it sent, in order.
     pub sent: Vec<Request>,
 }
@@ -34,8 +34,19 @@ pub fn keys_of(person: &Person, device: &SigningKey, document: Signed) -> Keys {
 
 impl App {
     pub async fn open(server: &TestServer, person: &Person, intent: Intent) -> Self {
+        Self::open_at(server, person, intent, 0).await
+    }
+
+    /// As [`App::open`], with a clock that far ahead of the server's.
+    pub async fn open_at(
+        server: &TestServer,
+        person: &Person,
+        intent: Intent,
+        ahead_ms: i64,
+    ) -> Self {
         let keys = keys_of(person, &person.device, person.document(1, vec![]));
-        Self::connect(server, Engine::new(keys, DOMAIN, intent).unwrap(), 0).await
+        let engine = Engine::new(keys, DOMAIN, intent).unwrap();
+        Self::connect(server, engine, ahead_ms).await
     }
 
     pub async fn joining(server: &TestServer, person: &Person) -> Self {
@@ -43,7 +54,7 @@ impl App {
         Self::open(server, person, Intent::Join { invite_code }).await
     }
 
-    pub async fn connect(server: &TestServer, engine: Engine, ahead_ms: u64) -> Self {
+    pub async fn connect(server: &TestServer, engine: Engine, ahead_ms: i64) -> Self {
         let url = format!("ws://{}/v1/gateway", server.addr);
         let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
         Self {
@@ -58,7 +69,7 @@ impl App {
 
     pub fn clock(&self) -> u64 {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        now.as_millis() as u64 + self.ahead_ms
+        (now.as_millis() as u64).saturating_add_signed(self.ahead_ms)
     }
 
     /// Sends what the engine queued, takes what comes within a moment, and
@@ -191,6 +202,14 @@ pub async fn say<const N: usize>(from: &mut App, channel: u64, body: &str, to: [
 /// A server whose owner's device founded its community from the setup link,
 /// with the invite code `welcome`, and its "#general" channel's id.
 pub async fn set_up(configure: impl FnOnce(&mut Config)) -> (TestServer, Person, App, u64) {
+    set_up_at(0, configure).await
+}
+
+/// As [`set_up`], where the owner's clock is that far ahead of the server's.
+pub async fn set_up_at(
+    ahead_ms: i64,
+    configure: impl FnOnce(&mut Config),
+) -> (TestServer, Person, App, u64) {
     let server = TestServer::start_configured(fresh_database().await, configure).await;
     let owner = Person::new();
     let intent = Intent::Found {
@@ -198,7 +217,7 @@ pub async fn set_up(configure: impl FnOnce(&mut Config)) -> (TestServer, Person,
         name: "Friends".into(),
         invite_code: b"welcome".to_vec(),
     };
-    let mut app = App::open(&server, &owner, intent).await;
+    let mut app = App::open_at(&server, &owner, intent, ahead_ms).await;
     let ready = |e: &Event| matches!(e, Event::ChannelReady { .. });
     run("the community", [&mut app], |[a]| {
         a.events.iter().any(ready)

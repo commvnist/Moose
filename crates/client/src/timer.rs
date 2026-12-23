@@ -15,6 +15,10 @@ const MARGIN_SECONDS: u64 = 300;
 /// The most of it, where the server's clock stands still or went back.
 const MOST_MARGIN_SECONDS: u32 = 7_200;
 
+/// How much further one clock of this device may move than the other before
+/// what was heard of the server's no longer counts.
+const JUMP_MS: u64 = 300_000;
+
 /// How long a message stays.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Lasting {
@@ -65,7 +69,7 @@ pub(crate) fn counted(after: u32) -> u32 {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ServerClock {
     /// How far it is ahead of this device's, in seconds; `None` before the
-    /// server said.
+    /// server said, and once this device's was set anew since.
     pub ahead: Option<i64>,
     /// The time two other members reached: each signed a message from here
     /// at it or later. It can't be earlier than that, and nobody says so
@@ -75,12 +79,31 @@ pub struct ServerClock {
     /// Who signed the newest, and when; and who the newest of the others.
     first: Option<(PublicKey, u64)>,
     second: Option<PublicKey>,
+    /// How far this device's clock is from one that nobody sets, in ms: now,
+    /// and when the server's was heard last.
+    offset: Option<i64>,
+    heard_at: Option<i64>,
 }
 
 impl ServerClock {
     pub(crate) fn heard(&mut self, server_time: u64, now: u64) {
         if server_time != 0 {
             self.ahead = Some(server_time.cast_signed().wrapping_sub(now.cast_signed()));
+            self.heard_at = self.offset;
+        }
+    }
+
+    /// This device's clock says `now_ms` where one that only runs says
+    /// `steady_ms`. Where that one stops while the device sleeps, a long
+    /// sleep counts as a jump: the server says its time again.
+    pub(crate) fn runs(&mut self, now_ms: u64, steady_ms: u64) {
+        let offset = now_ms.cast_signed().wrapping_sub(steady_ms.cast_signed());
+        self.offset = Some(offset);
+        if self
+            .heard_at
+            .is_some_and(|at| at.abs_diff(offset) > JUMP_MS)
+        {
+            (self.ahead, self.heard_at) = (None, None);
         }
     }
 
@@ -109,10 +132,12 @@ impl ServerClock {
 
     /// Whether what this device sent at `sent`, by its own clock, is due.
     /// Both clocks must say so: neither a server that lies about the time
-    /// nor a wrong clock here ends it early alone.
+    /// nor a wrong clock here ends it early alone, and where the server's
+    /// isn't known, what others signed must.
     pub(crate) fn is_due(&self, sent: u64, after: u32, now: u64) -> bool {
         let due = sent.saturating_add(after.into());
-        after != 0 && now >= due && self.at(now).max(self.newest_sent) >= due
+        let server = self.ahead.map_or(0, |_| self.at(now));
+        after != 0 && now >= due && server.max(self.newest_sent) >= due
     }
 }
 
@@ -154,6 +179,9 @@ mod tests {
         let sent = 1_750_000_000;
         let due = sent + u64::from(DAY);
         let mut clock = ServerClock::default();
+        // Nobody but this device says what time it is.
+        assert!(!clock.is_due(sent, DAY, due));
+        clock.heard(sent, sent);
         assert!(!clock.is_due(sent, DAY, due - 1));
         assert!(clock.is_due(sent, DAY, due));
         assert!(!clock.is_due(sent, 0, u64::MAX));
@@ -186,6 +214,38 @@ mod tests {
             clock.signed(people[who], at);
             assert_eq!(clock.newest_sent, newest);
         }
+    }
+
+    #[test]
+    fn a_clock_set_anew_ends_nothing_until_the_server_says_its_time_again() {
+        let (year, sent) = (31_536_000, 1_750_000_000);
+        let mut r = timed();
+        let (channel, now) = (r.channel, r.e.now);
+        r.e.steady(now * 1_000, 5_000);
+        r.e.server_clock.heard(now, now);
+        r.e.send_text(channel, "hello", now * 1_000);
+        r.send_queued(9).unwrap();
+        r.accept(1, now);
+        // Minutes pass, on both; then this device's is set a year on.
+        r.e.steady((now + 900) * 1_000, 905_000);
+        assert_eq!(r.e.server_clock.ahead, Some(0));
+        let jumped = (now + 900 + year) * 1_000;
+        r.e.steady(jumped, 905_000);
+        assert_eq!(r.e.server_clock.ahead, None);
+        r.e.tick(jumped);
+        assert_eq!(r.e.sent.len(), 1);
+        // The server's word is what counts from here.
+        r.e.server_clock.heard(now + 901, now + 900 + year);
+        r.e.steady(jumped + 60_000, 965_000);
+        assert_eq!(r.e.server_clock.ahead, Some(1 - year.cast_signed()));
+        r.e.tick(jumped + 60_000);
+        assert_eq!(r.e.sent.len(), 1);
+        // Set back, it is as unknown.
+        let mut clock = ServerClock::default();
+        clock.runs(sent * 1_000, 0);
+        clock.heard(sent, sent);
+        clock.runs((sent - year) * 1_000, 1_000);
+        assert_eq!(clock.ahead, None);
     }
 
     /// A device a year fast, whose texts would go as it reads its own.
@@ -376,6 +436,7 @@ mod tests {
     fn a_sent_text_is_forgotten_once_it_is_due() {
         let mut r = timed();
         let (channel, now) = (r.channel, r.e.now_ms / 1_000);
+        r.e.server_clock.heard(now, now);
         for (id, seconds) in [(1, DAY), (2, 0)] {
             let sending = Sending {
                 lasting: Some(Lasting::text(seconds)),
@@ -390,6 +451,10 @@ mod tests {
         r.e.tick((due - 1) * 1_000);
         assert_eq!(left(&r.e), [1, 2]);
         let mut kept = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
+        // Started again, it first hears what time its server has.
+        kept.tick(due * 1_000);
+        assert_eq!(left(&kept), [1, 2]);
+        kept.server_clock.heard(due, due);
         for e in [&mut r.e, &mut kept] {
             e.tick(due * 1_000);
             assert_eq!(left(e), [2]);

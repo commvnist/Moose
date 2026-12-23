@@ -1263,6 +1263,8 @@ message MemberStatus {
   uint64 text_until = 8;  // Unix seconds; 0: until changed
   // The text here counts, empty or not. False: the one in the profile does.
   bool own_text = 9;
+  // How much later changed_at is than when the person chose this (ms).
+  uint64 raised = 10;
 }
 
 // Sets the member's own in the frame's space; answered `status_kept`.
