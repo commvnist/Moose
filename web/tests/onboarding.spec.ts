@@ -6903,6 +6903,72 @@ test("a server only named as the account's next home makes no device delete what
   }
 });
 
+test("a device whose storage the browser deleted says so at the start and leads back in, and one signed out doesn't", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const { page, origin, end } = await oneHome(browser, 82, "gn");
+  try {
+    const gone = page.getByRole("heading", { name: "What Moose stored on this device was deleted" });
+    const first = page.getByRole("heading", { name: "Welcome to Moose" });
+    const quilting = page.getByRole("heading", { name: "Quilting" });
+    const erase = async () => {
+      await page.goto("about:blank");
+      const cdp = await page.context().newCDPSession(page);
+      await cdp.send("Storage.clearDataForOrigin", { origin, storageTypes: "indexeddb,cache_storage,service_workers,file_systems" });
+      await cdp.detach();
+    };
+    const signIn = async () => {
+      await page.getByLabel("Your name here").fill("quinn");
+      await page.getByLabel("Password").fill("correct horse battery");
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+      await expect(quilting).toBeVisible({ timeout: 30_000 });
+    };
+    // Nothing about who it was.
+    expect(await page.evaluate(() => localStorage.getItem("moose.hadAccount"))).toBe("1");
+
+    await erase();
+    await page.goto(origin);
+    await expect(gone).toBeVisible({ timeout: 30_000 });
+    await expect(first).toHaveCount(0);
+    await expect(page.getByText("the browser deleted it", { exact: false })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Use a signed-in device" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Use your recovery key" })).toBeVisible();
+    await screen(page, "91-storage-deleted");
+    await phones(page, page.locator("main, body").first(), "91-phone-storage-deleted");
+    // Until one is signed in, also at a link of someone else's.
+    await page.reload();
+    await expect(gone).toBeVisible({ timeout: 30_000 });
+    await page.goto(`${origin}/invite#AAAA`);
+    await page.reload();
+    await expect(gone).toBeVisible({ timeout: 30_000 });
+    await page.goto(origin);
+    await expect(gone).toBeVisible({ timeout: 30_000 });
+    await signIn();
+    await page.reload();
+    await expect(quilting).toBeVisible({ timeout: 30_000 });
+
+    // Gone on without: the first page, from then on.
+    await erase();
+    await page.goto(origin);
+    await page.getByRole("button", { name: "Go on without that account" }).click({ timeout: 30_000 });
+    await expect(first).toBeVisible();
+    await page.reload();
+    await expect(first).toBeVisible({ timeout: 30_000 });
+
+    // Signed out by the person: nothing was lost.
+    await signIn();
+    const account = await settingsOf(page, "Devices");
+    await account.getByRole("button", { name: /^Sign out/ }).first().click();
+    const asks = page.getByRole("dialog", { name: "Sign out of this device?" });
+    await asks.getByRole("button", { name: /^Sign out/ }).click();
+    await expect(first).toBeVisible({ timeout: 30_000 });
+    await page.reload();
+    await expect(first).toBeVisible({ timeout: 30_000 });
+    await expect(gone).toHaveCount(0);
+  } finally {
+    await end();
+  }
+});
+
 test("a device added later signs an earlier one out, and erases it with the recovery key", async ({ browser }) => {
   test.setTimeout(180_000);
   const { page: laptop, signIn, devices, end } = await oneHome(browser, 90, "qx");
