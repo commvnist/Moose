@@ -134,7 +134,7 @@ Not built. The app runs on its home's site, and its data belongs to that site's 
 
 ### The system's key store
 
-In the desktop and Android apps, Windows, Android or the Linux keyring can keep what opens the device, so that a copy of its files alone doesn't open what is stored from then on, though nothing is asked at a start. Bytes the browser deleted, the old key's among them, can stay in its files for a while after the move. The website has no such store.
+In the desktop and Android apps, Windows, Android or the Linux keyring can keep what opens the device, so that a copy of its files alone doesn't open what is stored from then on, though nothing is asked at a start. Bytes the browser deleted, the old key's among them, can stay in its files after the move, over many starts, until the database happens to write that file anew; a copy made before still opens with the old key. The website has no such store; a first lock there leaves the same traces.
 
 The page passes the worker's calls on to the app: `keyStore` names the store and this run of the app, `sealKey` seals 32 bytes, `openKey` opens them again. An answer without them is `none` (this run has no store), `later` (it didn't answer properly this time) or `lost` (it works, and this doesn't open with it). Bytes whose SHA-256 isn't the one the device noted count as lost.
 

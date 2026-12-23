@@ -9895,7 +9895,9 @@ test("in the apps the system's key store keeps a new device's key from its secon
     await quilting(page);
     await expect(log(page).getByText("kept on this device")).toBeVisible({ timeout: 30_000 });
     devices = await settingsOf(page, "Devices");
-    await expect(devices.getByText("Windows keeps the key to what's stored here.")).toBeVisible({ timeout: 30_000 });
+    await expect(devices.getByText("Windows keeps the key to what's stored here. A copy of the app's files can't be opened without it.")).toBeVisible({ timeout: 30_000 });
+    // What a browser may delete is said on the website alone.
+    await expect(devices.getByText("your browser may delete")).toHaveCount(0);
     await screen(page, "76-keys-kept");
     await phones(page, devices, "76-phone-keys-kept");
     await closeSettings(page);

@@ -791,8 +791,8 @@ const saveIdle = (idle: number | null) =>
 // What someone who copies the app's files can do: said only as far as it holds.
 const COPY_OPENS_ALL = "a copy of the app's files opens everything.";
 const COPY_OPENS_NOTHING = {
-  then: "What the app stores from then on doesn't open from a copy of its files alone.",
-  since: "What the app stored since then doesn't open from a copy of its files alone.",
+  then: "A copy of the app's files can't be opened without it, once traces of the old key are gone from them.",
+  now: "A copy of the app's files can't be opened without it. For a while after the change, traces of the old key can stay in the files.",
 };
 
 /// What is said while part of what is stored here waits for room.
@@ -911,7 +911,7 @@ function KeptDevice({ state, kind: told, onChanged }: { state: LockState; kind: 
           : state.asks
             ? `What's stored here opens only with your PIN, and only while ${keeper} has its part of the key`
             : `${upper(keeper)} keeps the key to what's stored here`}
-        {alone && state.account ? " or your account password" : ""}. {COPY_OPENS_NOTHING.since}
+        {alone && state.account ? " or your account password" : ""}.{state.short === undefined && ` ${COPY_OPENS_NOTHING.now}`}
       </p>
       <Setting
         name={state.asks ? `If you forget your ${own}` : `If ${keeper} can't open it`}
@@ -978,6 +978,7 @@ function KeyStoreOffer({ system, locked, onChanged }: { system: SystemState; loc
   const { busy, error, run } = useRun();
   const { state } = system;
   const kind = system.kind ?? likelyStore();
+  const keeper = kind ? KEEPER[kind] : "your system";
   const storage = kind ? KEY_STORAGE[kind] : "your system's key storage";
   const own = state === "own";
   if (asking) {
@@ -994,7 +995,7 @@ function KeyStoreOffer({ system, locked, onChanged }: { system: SystemState; loc
         }}
       >
         <p className="muted">
-          {own ? "Your device password" : "Your account password"} is the way back in if {kind ? KEEPER[kind] : "your system"} can't open this device one day.
+          {own ? "Your device password" : "Your account password"} is the way back in if {keeper} can't open this device one day.
         </p>
         <label>
           <span>{own ? "Device password" : "Account password"}</span>
@@ -1020,8 +1021,8 @@ function KeyStoreOffer({ system, locked, onChanged }: { system: SystemState; loc
         : `${freeUp(system.short)} on this device to use ${storage}, then quit the app and open it again.`,
     signedOut: "Sign in to finish protecting what's stored here.",
     recovery: "Save your recovery key first. It's the way back if you forget your password.",
-    password: `Enter your account password once to start using ${storage}. ${COPY_OPENS_NOTHING.then}`,
-    own: `Enter your device password once to start using ${storage}. ${COPY_OPENS_NOTHING.then}`,
+    password: `Enter your account password once, and ${keeper} keeps the key to what's stored here. ${COPY_OPENS_NOTHING.then}`,
+    own: `Enter your device password once, and ${keeper} keeps the key to what's stored here. ${COPY_OPENS_NOTHING.then}`,
     noPassword: `Set a device password to use ${storage}. Your account has no password that could open this device otherwise.`,
   };
   if (state === "used") return null;
@@ -1305,8 +1306,8 @@ function DeviceLock() {
         ) : (
           <>
             <p className="muted">
-              Ask for a PIN, a password or a passkey each time the app opens, so a copy of this device's files opens
-              nothing without it.
+              Ask for a PIN, a password or a passkey each time the app opens. A copy of this device's files then can't
+              be opened without it, once traces of the old key are gone from them.
             </p>
             {offered && (
               <Setting name="Passkey" about="Your fingerprint, face or security key.">
