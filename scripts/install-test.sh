@@ -501,7 +501,7 @@ cp -a "$WORK/by-092" "$WORK/stack/backups/20260101T000000Z"
 echo cut > "$WORK/stack/backups/20260101T000000Z/postgres.dump.age"
 cp -a "$by_092" "$WORK/stack/backups/20260102T000000Z"
 cp -a "$WORK/by-092/postgres.dump" "$WORK/by-092/.env" "$WORK/stack/backups/20260102T000000Z"
-moose_here restore 20260101T000000Z --yes > "$WORK/oute" 2>&1 || { cat "$WORK/oute"; exit 1; }
+moose_here restore 20260101T000000Z --yes > "$WORK/oute" 2>&1 || { cat "$WORK/oute"; echo "FAIL a backup that wasn't wholly encrypted yet isn't put back"; exit 1; }
 check "a backup that wasn't wholly encrypted yet is still put back" "[ \"\$(of_note)\" = findme-092 ]"
 rm -rf "$WORK"/stack/backups/2026010?T000000Z
 for n in 1 2; do # today's, or they would be deleted as old
