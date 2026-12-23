@@ -311,7 +311,7 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
 }
 
 /* Muted: it stands back, and says nothing is new but who mentions you. */
-.channel.quiet:not(.active) > :is(.sigil, .avatar) {
+.channel.quiet:not(.active) > :is(.sigil, .avatar, .marked) {
   opacity: 0.6;
 }
 
@@ -514,12 +514,28 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   background: var(--sunken);
 }
 
-.me > div {
+.me-open {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  min-width: 0;
+  min-height: var(--height-44);
+  margin-left: calc(-1 * var(--space-8));
+  padding: 0 var(--space-8);
+  border: none;
+  background: none;
+  text-align: left;
+  font-weight: var(--regular);
+}
+
+.me-open > span:last-child {
+  display: grid;
   min-width: 0;
   flex: 1;
 }
 
-.me .fine {
+.me-open .fine {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -790,7 +806,8 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   justify-content: flex-start;
   gap: var(--space-8);
   align-items: center;
-  padding: var(--space-4) var(--space-8);
+  /* So a row with a message under the name is as high as one without. */
+  padding: 0 var(--space-8);
   border: none;
   border-radius: var(--corner-8);
   background: none;
@@ -807,7 +824,8 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   transform: none;
 }
 
-.members .member.offline > :not(.badge) {
+.members .member.offline > :not(.badge, .marked),
+.member.offline > .marked > .avatar {
   /* 0.65 keeps names above 4.5:1 on every background in both themes; the
      owner badge stays undimmed, since dimmed it would fall below that. */
   opacity: 0.65;
@@ -880,7 +898,7 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   }
 }
 
-/* Your own picture, at the end of the rail: your settings. It is there
+/* Your own picture, at the end of the rail: your status and settings. It is there
    where the list and a conversation take turns, so from both. */
 .server.own {
   display: none;
@@ -2034,7 +2052,7 @@ button.link.start {
   padding: var(--space-4) var(--space-8);
 }
 
-.members-dialog .member.offline > :not(.badge) {
+.members-dialog .member.offline > :not(.badge, .marked) {
   opacity: 0.65;
 }
 
@@ -2644,7 +2662,7 @@ label.button-like:focus-within {
   gap: var(--space-12);
 }
 
-.group-people li > span:not(.avatar) {
+.group-people li > span:not(.avatar, .marked) {
   flex: 1;
   min-width: 0;
 }

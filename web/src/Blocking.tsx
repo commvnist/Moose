@@ -164,8 +164,9 @@ export function BlockedPeople({ screen }: { screen: Screen }) {
         and groups you share. It doesn't name them.
       </p>
       <p className="muted">
-        In communities and groups you share, they can still read what you write and see when you're online. It
-        doesn't cover another account they make.
+        In communities and groups you share, they can still read what you write and see when you're online, but not
+        your status, unless you choose otherwise there. In your direct chat you look offline. Blocking doesn't cover
+        another account they make.
       </p>
     </>
   );

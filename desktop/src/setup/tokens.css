@@ -27,6 +27,8 @@
   --on-success: #ffffff;
   --warning: #805200;
   --warning-soft: #fcf1d9;
+  --state-away: #b08000;
+  --state-dnd: #d03438;
   --alert: #c03535;
   --on-alert: #ffffff;
   --stage: #000000;
@@ -141,6 +143,8 @@
     --on-success: #16161b;
     --warning: #e3b55b;
     --warning-soft: #33290f;
+    --state-away: #f0b429;
+    --state-dnd: #f2656a;
     --shadow-raised: 0 1px 2px rgb(0 0 0 / 0.3);
     --shadow-overlay: 0 12px 32px rgb(0 0 0 / 0.5);
   }

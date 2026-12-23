@@ -185,6 +185,7 @@ async function showPush(event) {
     });
     return;
   }
+  const quiet = await placeOf("quiet");
   const title = wake.k === "mention" ? "You were mentioned" : "New message";
   // Locked, with message text off, the app keeps no name here.
   const body = where?.name ? `In ${where.name}` : "Open Moose to read it.";
@@ -195,12 +196,14 @@ async function showPush(event) {
     // Android keeps only its shape, for the bar at the top of the screen.
     badge: "/badge.png",
     // Muted for a time: listed, as a push must show something, but unheard.
-    silent: where?.until > Date.now(),
+    // So is everything while the account is at Do not disturb.
+    silent: where?.until > Date.now() || quiet?.until === 0 || quiet?.until > Date.now(),
     data: where ? { place: where.place, conversation: where.conversation } : null,
   });
 }
 
-/// The place a token id wakes, as the app named it, or null.
+/// The place a token id wakes, as the app named it, or null. Under "quiet":
+/// until when nothing may sound (0: until changed).
 function placeOf(id) {
   return new Promise((resolve) => {
     const open = indexedDB.open("moose-push", 1);

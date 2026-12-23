@@ -92,6 +92,19 @@ class Engine {
   set_sealed_sending() {}
   set_profile_key() {}
   set_member_profile() {}
+  set_idle() {}
+  use_statuses() {}
+  /// What it was told of its person's status, in order, with where from.
+  wishes: { wish: Record<string, any>; from: string }[] = [];
+  set_status(wish: string, from: string) {
+    this.wishes.push({ wish: JSON.parse(wish), from });
+  }
+  statuses() {
+    return "{}";
+  }
+  status_kept() {
+    return JSON.stringify({ served: true, hidden: null });
+  }
   sign_in_only() {}
   disconnected() {}
   open_space() {}

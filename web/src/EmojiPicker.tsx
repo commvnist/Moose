@@ -97,6 +97,8 @@ function toned(emoji: string, tone: string): string {
 
 // -- The picker ---------------------------------------------------------------------
 
+const NONE: CustomEmoji[] = [];
+
 /// How much is drawn beyond what shows, in lines.
 const SPARE = 3;
 
@@ -105,15 +107,19 @@ type Line = { head: string } | { choices: Choice[]; from: number };
 export function EmojiPicker({
   anchor,
   label,
+  standard,
   onPick,
   onClose,
 }: {
   anchor: RefObject<HTMLElement | null>;
   label: string;
+  /// Without this device's own.
+  standard?: boolean;
   onPick: (emoji: string, custom?: CustomEmoji) => void;
   onClose: () => void;
 }) {
-  const own = useEmojiLibrary();
+  const library = useEmojiLibrary();
+  const own = standard ? NONE : library;
   const [touch] = useState(() => matchMedia("(pointer: coarse)").matches);
   const [sections, setSections] = useState(whole);
   const [lost, setLost] = useState(false);

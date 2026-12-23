@@ -127,7 +127,7 @@ test("settings keep their size at every section, and ask before losing what was 
   const list = dialog.getByRole("navigation", { name: "Settings" });
   await page.waitForTimeout(400); // its opening animation
   const box = await dialog.boundingBox();
-  await dialog.getByLabel("Status").fill("On a train");
+  await dialog.getByLabel("About you").fill("On a train");
   const sections = await list.getByRole("button").all();
   expect(sections.length).toBeGreaterThan(5);
   for (const section of sections) {
@@ -139,7 +139,7 @@ test("settings keep their size at every section, and ask before losing what was 
   await expect(question.getByRole("button", { name: "Cancel" })).toBeFocused();
   await page.keyboard.press("Enter");
   await list.getByRole("button", { name: "Profile" }).click();
-  await expect(dialog.getByLabel("Status")).toHaveValue("On a train");
+  await expect(dialog.getByLabel("About you")).toHaveValue("On a train");
 });
 
 test("the app can load itself again as a dialog closes", async ({ page }) => {

@@ -19,12 +19,12 @@ import { useMuteKey, useTalkKey } from "./callHotkeys";
 import { seedSteps, useOnePane, usePlace } from "./steps";
 import { stepAtStart, useBack } from "./ui/back";
 import { goToMessage, Keyboard, lastChannel, useChannelKeys, useWantedChannel } from "./Keyboard";
-import { visible } from "./clean";
 import { useTitle } from "./title";
 import { APP } from "./name";
 import { lacksNames, namesClosed } from "./names";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
+import { watchUse } from "./activity";
 import { showUnreadOnIcon, unreadCount } from "./appBadge";
 import { WorkerError } from "./client";
 import { client, profiles } from "./session";
@@ -82,6 +82,8 @@ import {
 } from "./icons";
 import { play } from "./sounds";
 import { ProfileDetails, useProfile } from "./profiles";
+import { Foot, isDndNow, PeerStatus, RailFoot, StatusLine, StatusWords, useLine, useStateOf } from "./Status";
+import { stateOf, STATE_NAMES, type MemberStatus } from "./status";
 import { channelPlace } from "./levels";
 import { MutedMark, PlaceBell, PlaceMenu, isQuiet, placeRow, type Target } from "./PlaceMenu";
 import { FriendSetting } from "./Befriend";
@@ -147,6 +149,7 @@ import type {
 } from "./protocol";
 
 showUnreadOnIcon(client);
+watchUse(client, () => calls.snapshot().call !== null);
 
 /// Locks a locked device again after its chosen time without input, by
 /// reloading into the unlock screen; never during a call, and the time
@@ -1785,9 +1788,9 @@ function ElsewhereAccount({ code, onSignedIn }: { code: string; onSignedIn: () =
 // -- Servers ------------------------------------------------------------------
 
 /// The chime of a message arriving, unless this device is deafened in a
-/// call: deafened hears nothing.
+/// call, which hears nothing, or the account is at Do not disturb.
 function chime() {
-  if (!calls.snapshot().call?.deafened) play("messageIn");
+  if (!isDndNow() && !calls.snapshot().call?.deafened) play("messageIn");
 }
 
 /// How recent a message must be to chime: older ones arriving are history
@@ -1995,9 +1998,13 @@ function ServerRail({ screen, onAdd }: { screen: Screen; onAdd: () => void }) {
         <PlusIcon size={20} />
       </button>
       {/* Where the sidebar, with its foot, gives way to a conversation. */}
-      <button className="server own" onClick={() => openSettings()} aria-label="Settings" title="Settings">
-        {screen.home ? <Avatar name={screen.home.displayName} of={screen.home.address} /> : <SettingsIcon size={20} />}
-      </button>
+      {screen.home ? (
+        <RailFoot name={screen.home.displayName} address={screen.home.address} />
+      ) : (
+        <button className="server own" onClick={() => openSettings()} aria-label="Settings" title="Settings">
+          <SettingsIcon size={20} />
+        </button>
+      )}
     </nav>
   );
 }
@@ -2546,6 +2553,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
           community={community}
           channel={channel}
           contacts={screen.contacts}
+          me={screen.view?.me}
           onPick={(id) => setOpen({ dialog: "member", id })}
         />
       </aside>
@@ -2556,6 +2564,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
               community={community}
               channel={channel}
               contacts={screen.contacts}
+              me={screen.view?.me}
               onPick={(id) => setOpen({ dialog: "member", id })}
             />
           </div>
@@ -2618,7 +2627,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
               member={m}
               onRemove={() => setOpen({ dialog: "remove", id: m.id, name: m.nickname || m.name })}
               onClose={close}
-              profile={<MemberProfile member={m} />}
+              profile={<MemberProfile member={m} me={screen.view?.me} />}
               first={screen.home && <FriendSetting member={m} name={label(m)} home={screen.home} onClose={close} />}
               between={<BlockSetting person={{ identity: m.id, name: label(m), address: m.address }} />}
             />
@@ -2670,10 +2679,12 @@ function MemberList({
   community,
   channel,
   contacts,
+  me,
   onPick,
 }: {
   community: Community;
   channel: Channel | null;
+  me: string | undefined;
   contacts: Contacts;
   onPick: (id: string) => void;
 }) {
@@ -2695,8 +2706,7 @@ function MemberList({
                     title={m.address}
                     onClick={() => onPick(m.id)}
                   >
-                    <Avatar name={label(m)} of={m.address} />
-                    <MemberName member={m} />
+                    <MemberName member={m} me={me} />
                     <VerifiedBadge identity={m.id} contacts={contacts} />
                     {blocked.has(m.id) && <span className="badge">blocked</span>}
                     {m.owner && (
@@ -2715,17 +2725,29 @@ function MemberList({
   );
 }
 
-/// A member's name, with their status line beneath it where their profile
-/// has one.
-function MemberName({ member }: { member: Member }) {
-  const status = useProfile(profiles, member.address)?.profile.status;
+/// A member's picture with their state, and their name, with their status
+/// line beneath it where they have one.
+function MemberName({ member, me }: { member: Member; me: string | undefined }) {
+  const state = useStateOf(member, me);
+  const line = useLine(member);
   return (
-    <span className="member-text">
-      <span className="member-name">{label(member)}</span>
-      {member.alike && <small className="member-status">{member.address}</small>}
-      {status && <small className="member-status">{visible(status)}</small>}
-    </span>
+    <>
+      <Avatar name={label(member)} of={member.address} mark={state} />
+      <span className="member-text">
+        <span className="member-name">{label(member)}</span>
+        {(state === "away" || state === "dnd") && <span className="visually-hidden">, {STATE_NAMES[state]}</span>}
+        {member.alike && <small className="member-status">{member.address}</small>}
+        <StatusLine line={line} />
+      </span>
+    </>
   );
+}
+
+/// The direct conversation with a friend, and their state, as known there.
+const tabOf = (home: HomeScreen, f: HomeScreen["friends"][number]) => home.conversations.find((c) => c.key === f.conversation);
+function presenceOf(home: HomeScreen, f: HomeScreen["friends"][number]) {
+  const other = tabOf(home, f)?.other;
+  return other && stateOf(other);
 }
 
 /// Whose picture stands for a conversation: the friend's it is with, or
@@ -2800,33 +2822,34 @@ function Me({ screen, members }: { screen: Screen; members: Map<string, Member> 
   const me = screen.view ? members.get(screen.view.me) : undefined;
   // The address this device goes by: a log can name another, which the
   // person is asked about first.
-  return me ? <Account name={label(me)} address={screen.home?.address ?? me.address} /> : null;
+  return me ? <Foot name={label(me)} address={screen.home?.address ?? me.address} /> : null;
 }
 
 /// A member's picture, status line and description, atop their card.
-function MemberProfile({ member }: { member: Member }) {
+function MemberProfile({ member, me }: { member: Member; me: string | undefined }) {
   const shown = useProfile(profiles, member.address);
+  const line = useLine(member);
   return (
     <div className="profile-head">
-      <Avatar name={label(member)} of={member.address} size="large" />
-      <ProfileDetails shown={shown} />
+      <Avatar name={label(member)} of={member.address} size="large" mark={useStateOf(member, me)} />
+      <ProfileDetails shown={shown} line={line && <StatusWords line={line} />} />
     </div>
   );
 }
 
-/// A friend's name and address, with their status line where their profile
-/// has one, and what is still waited for; `children` (a verified mark, say)
+/// A friend's name and address, with their status line where they have
+/// one, and what is still waited for; `children` (a verified mark, say)
 /// follow the name.
 function FriendName({
   friend,
   waiting,
   children,
 }: {
-  friend: { name: string; address: string };
+  friend: { hex: string; name: string; address: string; status?: MemberStatus };
   waiting?: string;
   children?: React.ReactNode;
 }) {
-  const status = useProfile(profiles, friend.address)?.profile.status;
+  const line = useLine({ id: friend.hex, address: friend.address, status: friend.status });
   return (
     <span className="who">
       <strong>
@@ -2836,25 +2859,9 @@ function FriendName({
       <small className="muted address" title={friend.address}>
         {friend.address}
       </small>
-      {status && <small className="member-status">{status}</small>}
+      <StatusLine line={line} />
       {waiting && <small className="muted">{waiting}</small>}
     </span>
-  );
-}
-
-/// Who is signed in, at the foot of the sidebar, with this device's settings.
-function Account({ name, address }: { name: string; address: string }) {
-  return (
-    <footer className="me">
-      <Avatar name={name} of={address} />
-      <div>
-        <div className="member-name">{name}</div>
-        <div className="fine">{address}</div>
-      </div>
-      <button className="icon-button" onClick={() => openSettings()} aria-label="Settings" title="Settings">
-        <SettingsIcon size={16} />
-      </button>
-    </footer>
   );
 }
 
@@ -3508,7 +3515,8 @@ function Conversation({
   /// In a direct conversation: the other person (hex identity key), whom
   /// it offers to verify, and the notice that their key changed, until
   /// acknowledged.
-  peer?: { identity: string; name: string; contacts: Contacts; keyChange: KeyChange | null } | null;
+  /// `known`: whether they are online can be told now.
+  peer?: { identity: string; name: string; contacts: Contacts; keyChange: KeyChange | null; member: Member; known: boolean } | null;
   /// A community channel's threads and pins: `root` is the thread shown in
   /// place of the channel, `onThread` opens one (null: back to the channel).
   community?: {
@@ -4021,6 +4029,7 @@ function Conversation({
                 <span className="channel-name">{title ?? channel.name}</span>
                 {peer && <VerifiedBadge identity={peer.identity} contacts={peer.contacts} />}
               </h1>
+              {peer && <PeerStatus member={peer.member} known={peer.known} />}
               {channel.topic && <p className="muted">{channel.topic}</p>}
               {bots.length > 0 && (
                 <span className="channel-bots" title="Bots that can read this channel">
@@ -4512,20 +4521,25 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
                   onClick={() => show(c.key)}
                   {...placeRow({ kind: c.kind, where: c.key, name: c.name })}
                 >
-                  <Avatar name={c.name} of={addressOf(home, c)} size="small" />
+                  <Avatar name={c.name} of={addressOf(home, c)} size="small" mark={c.other && stateOf(c.other)} />
                   {/* Named by its content, not an aria-label, so the name
                       is the one shown plus its state, without the avatar's
                       letter. */}
                   <span className="channel-name" aria-hidden="true">
                     {c.name}
                   </span>
+                  {c.other?.status?.ownText && c.other.status.emoji && (
+                    <span className="row-emoji" aria-hidden="true" title={c.other.status.text || undefined}>
+                      {c.other.status.emoji}
+                    </span>
+                  )}
                   {c.replaced && (
                     <span className="fine" aria-hidden="true">
                       replaced
                     </span>
                   )}
                   <span className="visually-hidden">
-                    {`${c.name}${c.replaced ? ", replaced" : ""}${c.call && !c.call.mine ? ", call in progress" : ""}${c.unread ? `, ${plural(c.count, "unread message")}` : ""}${c.muted ? ", muted" : ""}`}
+                    {`${c.name}${c.other ? `, ${STATE_NAMES[stateOf(c.other)]}` : ""}${c.replaced ? ", replaced" : ""}${c.call && !c.call.mine ? ", call in progress" : ""}${c.unread ? `, ${plural(c.count, "unread message")}` : ""}${c.muted ? ", muted" : ""}`}
                   </span>
                   {c.call && (
                     <span className="in-call" aria-hidden="true" title="Call in progress">
@@ -4541,7 +4555,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
         </nav>
         <SetupCard screen={screen} />
         <CallBar />
-        <Account name={home.displayName} address={home.address} />
+        <Foot name={home.displayName} address={home.address} />
       </aside>
       <main className="conversation">
         <CallSide where={open?.key ?? null} />
@@ -4661,7 +4675,7 @@ function ConversationPane({
       unread={unread}
       peer={
         other
-          ? { identity: other.id, name: conversation.name, contacts, keyChange: conversation.keyChange }
+          ? { identity: other.id, name: conversation.name, contacts, keyChange: conversation.keyChange, member: other, known: conversation.connection === "online" }
           : null
       }
     />
@@ -5102,9 +5116,9 @@ function Friends({
             <ul className="people">
               {home.friends.map((f) => (
                 <li key={f.identity}>
-                  <Avatar name={f.name} of={f.address} />
+                  <Avatar name={f.name} of={f.address} mark={presenceOf(home, f)} />
                   <FriendName
-                    friend={f}
+                    friend={{ ...f, status: tabOf(home, f)?.other?.status }}
                     waiting={f.conversation ? undefined : f.waiting ? "Waiting to deliver" : "Setting up messages…"}
                   >
                     <VerifiedBadge identity={f.hex} contacts={contacts} />

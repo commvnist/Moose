@@ -133,3 +133,32 @@ test("a choice counts once it is saved, and a length of another app is shown as 
   await expect(choice.locator("option:checked")).toHaveText("2 days");
   await expect(dialog.getByText("This can't stop anyone from keeping a message", { exact: false })).toBeVisible();
 });
+
+test("on a phone, a direct conversation's header has room for the name, the person's status and every button", async ({ page }) => {
+  await shows(page, { timer: WEEK }, "direct");
+  await page.evaluate(() => {
+    const { fake } = window as unknown as { fake: Fake };
+    const home = structuredClone(fake.screen.home!);
+    const { conversation } = home;
+    const community = conversation!.view!.community!;
+    community.members = community.members.slice(0, 2);
+    const other = community.members.find((m) => m.id !== conversation!.view!.me)!;
+    other.online = true;
+    other.status = { state: "dnd", stateUntil: 0, textUntil: 0, emoji: "🌴", text: "On holiday until the third of January", ownText: true };
+    fake.set({ home: { ...home, conversation: { ...conversation!, name: "Anastasia Papadopoulou" } } });
+  });
+  await page.setViewportSize({ width: 360, height: 740 });
+  const header = page.locator(".channel-header");
+  await expect(header.getByRole("button", { name: "Disappearing messages" })).toBeInViewport({ ratio: 1 });
+  await expect(header.locator(".peer-status")).toContainText("Do not disturb");
+  if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/header-360.png` });
+  for (const button of await header.getByRole("button").all()) await expect(button).toBeInViewport({ ratio: 1 });
+  const sizes = await header.evaluate((h) => ({
+    over: h.scrollWidth - h.clientWidth,
+    name: h.querySelector("h1 .channel-name")!.getBoundingClientRect().width,
+    mark: h.querySelector(".peer-status")!.getBoundingClientRect().width,
+  }));
+  expect(sizes.over).toBeLessThanOrEqual(0);
+  expect(sizes.name).toBeGreaterThan(60);
+  expect(sizes.mark).toBeGreaterThan(10);
+});
