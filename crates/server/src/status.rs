@@ -53,10 +53,16 @@ async fn stored(pool: &PgPool, space: i64) -> Result<Hidden, ServerError> {
         .collect())
 }
 
+/// The sequence of the entry by which `member` joined, as stored.
+fn joined_by(state: &Community, member: &PublicKey) -> Option<i64> {
+    let member = state.members.get(member)?;
+    Some(member.joined_sequence as i64)
+}
+
 impl Kept {
     /// As stored for `space`, which isn't served if this can't be read.
-    /// Deletes what is left of those `state` holds as no members, whom a
-    /// version that keeps no statuses removed.
+    /// Deletes what is left of memberships that `state` doesn't hold, which
+    /// ended while a version ran that keeps no statuses.
     pub(crate) async fn load(
         pool: &PgPool,
         space: i64,
@@ -64,17 +70,27 @@ impl Kept {
     ) -> Result<Self, ServerError> {
         let mut hidden = stored(pool, space).await?;
         if let Some(state) = state {
-            let left = hidden.keys().filter(|m| !state.is_member(m));
-            let left: Vec<Vec<u8>> = left.map(PublicKey::to_vec).collect();
-            if !left.is_empty() {
+            let rows: Vec<(Vec<u8>, i64)> =
+                sqlx::query_as("SELECT member, joined FROM member_statuses WHERE space = $1")
+                    .bind(space)
+                    .fetch_all(pool)
+                    .await?;
+            let left = rows.into_iter().filter(|(member, joined)| {
+                let member = PublicKey::from_bytes(member).ok();
+                member.and_then(|m| joined_by(state, &m)) != Some(*joined)
+            });
+            let (members, joined): (Vec<Vec<u8>>, Vec<i64>) = left.unzip();
+            if !members.is_empty() {
                 // Unless the log went on since, and may have them back.
                 let deleted: Vec<Vec<u8>> = sqlx::query_scalar(
-                    "DELETE FROM member_statuses WHERE space = $1 AND member = ANY($2)
-                       AND (SELECT max(sequence) FROM governance_log WHERE space = $1) = $3
+                    "DELETE FROM member_statuses WHERE space = $1
+                       AND (member, joined) IN (SELECT * FROM unnest($2::bytea[], $3::bigint[]))
+                       AND (SELECT max(sequence) FROM governance_log WHERE space = $1) = $4
                      RETURNING member",
                 )
                 .bind(space)
-                .bind(&left)
+                .bind(&members)
+                .bind(&joined)
                 .bind(state.head_sequence as i64)
                 .fetch_all(pool)
                 .await?;
@@ -219,7 +235,8 @@ impl Kept {
 pub(crate) async fn digest(pool: &PgPool, space: u64) -> Result<Vec<u8>, sqlx::Error> {
     let digest: Option<Vec<u8>> = sqlx::query_scalar(
         "SELECT sha256(string_agg(
-             member || (CASE WHEN hidden THEN '\\x01' ELSE '\\x00' END)::bytea
+             member || int8send(joined)
+                 || (CASE WHEN hidden THEN '\\x01' ELSE '\\x00' END)::bytea
                  || coalesce(tag, ''::bytea), ''::bytea ORDER BY member))
          FROM member_statuses WHERE space = $1",
     )
@@ -329,17 +346,18 @@ pub(crate) async fn hide(
     let hidden = {
         let _gate = space.write_gate().await?;
         let state = space.held_state().await;
-        if !state.as_ref().is_some_and(|c| c.is_member(identity)) {
+        let Some(joined) = state.as_ref().and_then(|c| joined_by(c, identity)) else {
             return Err(ApiError::not_a_member().into());
-        }
+        };
         let mut tx = app.pool.begin().await?;
         space.hold_space(&mut tx).await?;
         sqlx::query(
-            "INSERT INTO member_statuses (space, member, hidden) VALUES ($1, $2, true)
+            "INSERT INTO member_statuses (space, member, joined, hidden) VALUES ($1, $2, $3, true)
              ON CONFLICT (space, member) DO NOTHING",
         )
         .bind(space.space() as i64)
         .bind(identity.as_bytes().as_slice())
+        .bind(joined)
         .execute(&mut *tx)
         .await?;
         let hidden: bool = sqlx::query_scalar(
@@ -426,18 +444,19 @@ async fn store(
     // Held until it is stored, so a removal, which deletes it, can't land
     // between the check and the insert.
     let state = space.held_state().await;
-    if !state.as_ref().is_some_and(|c| c.is_member(identity)) {
+    let Some(joined) = state.as_ref().and_then(|c| joined_by(c, identity)) else {
         return Err(ApiError::not_a_member().into());
-    }
+    };
     let (id, member) = (space.space() as i64, identity.as_bytes().as_slice());
     let mut tx = app.pool.begin().await?;
     space.hold_space(&mut tx).await?;
     sqlx::query(
-        "INSERT INTO member_statuses (space, member, hidden) VALUES ($1, $2, $3)
+        "INSERT INTO member_statuses (space, member, joined, hidden) VALUES ($1, $2, $3, $4)
          ON CONFLICT (space, member) DO NOTHING",
     )
     .bind(id)
     .bind(member)
+    .bind(joined)
     .bind(unknown)
     .execute(&mut *tx)
     .await?;
@@ -794,6 +813,7 @@ pub(crate) async fn peer_page(
 #[derive(Default)]
 pub(crate) struct Columns {
     pub(crate) members: Vec<Vec<u8>>,
+    joined: Vec<i64>,
     pub(crate) hidden: Vec<bool>,
     pub(crate) tags: Vec<Option<Vec<u8>>>,
     pub(crate) sealed: Vec<Option<Vec<u8>>>,
@@ -804,11 +824,13 @@ impl Columns {
     pub(crate) fn add(&mut self, state: &Community, rows: Vec<pb::PeerStatus>) {
         for status in rows {
             let Some(row) = status.row else { continue };
-            if !PublicKey::from_bytes(&row.member).is_ok_and(|m| state.is_member(&m)) {
+            let member = PublicKey::from_bytes(&row.member).ok();
+            let Some(joined) = member.and_then(|m| joined_by(state, &m)) else {
                 continue;
-            }
+            };
             let whole = row.tag.len() == 8 && row.sealed.len() == SEALED_BYTES;
             self.members.push(row.member);
+            self.joined.push(joined);
             self.hidden.push(status.hidden);
             self.tags.push(whole.then_some(row.tag));
             self.sealed.push(whole.then_some(row.sealed));
@@ -828,12 +850,14 @@ pub(crate) async fn replace(
         .execute(&mut *tx)
         .await?;
     sqlx::query(
-        "INSERT INTO member_statuses (space, member, hidden, tag, sealed)
-         SELECT $1, * FROM unnest($2::bytea[], $3::boolean[], $4::bytea[], $5::bytea[])
+        "INSERT INTO member_statuses (space, member, joined, hidden, tag, sealed)
+         SELECT $1, * FROM
+           unnest($2::bytea[], $3::bigint[], $4::boolean[], $5::bytea[], $6::bytea[])
          ON CONFLICT (space, member) DO NOTHING",
     )
     .bind(space as i64)
     .bind(&all.members)
+    .bind(&all.joined)
     .bind(&all.hidden)
     .bind(&all.tags)
     .bind(&all.sealed)

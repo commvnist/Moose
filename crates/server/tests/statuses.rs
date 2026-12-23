@@ -478,6 +478,16 @@ async fn what_is_left_of_former_members_and_conversations_goes() {
     at_left.submit(entry).await.unwrap();
     assert_eq!(rows(&server).await, kept);
     assert!(online(&mut at_owner).await.contains(&left.id().to_vec()));
+
+    // Nor where they were removed and are back, all of it before this ran.
+    hide(&mut at_left, true).await;
+    sqlx::query("UPDATE member_statuses SET joined = joined - 1 WHERE member = $1")
+        .bind(left.id().to_vec())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let server = server.restart_with(|_| {}).await;
+    assert_eq!(rows(&server).await, kept);
 }
 
 /// Two communities' operators who lay their databases side by side find
@@ -502,7 +512,10 @@ async fn nothing_kept_of_a_status_ties_its_member_to_another_community() {
         .fetch_all(&server.pool)
         .await
         .unwrap();
-        assert_eq!(columns, ["space", "member", "hidden", "sealed", "tag"]);
+        assert_eq!(
+            columns,
+            ["space", "member", "joined", "hidden", "sealed", "tag"]
+        );
     }
     assert_ne!(kept[0], kept[1]);
 }
@@ -640,12 +653,14 @@ async fn a_conversation_moves_with_its_statuses_and_who_appears_offline() {
 
 /// Stores that `person` appears offline in `space`, as its server would.
 async fn store(server: &TestServer, space: i64, person: &Person) {
-    sqlx::query("INSERT INTO member_statuses (space, member, hidden) VALUES ($1, $2, true)")
-        .bind(space)
-        .bind(person.id().to_vec())
-        .execute(&server.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO member_statuses (space, member, joined, hidden) VALUES ($1, $2, 0, true)",
+    )
+    .bind(space)
+    .bind(person.id().to_vec())
+    .execute(&server.pool)
+    .await
+    .unwrap();
 }
 
 /// A and B, B reaching A through one that answers for A when it is asked
@@ -832,6 +847,58 @@ async fn a_copy_takes_its_hubs_statuses() {
     )
     .await;
     assert!(pulled.is_err());
+}
+
+/// A copy follows someone who left, came back and hides again as before,
+/// though nothing else of what is kept of them differs: it tells their
+/// memberships apart too.
+#[tokio::test]
+async fn a_copy_takes_the_status_of_a_later_membership() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = chat(a).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let dave = Person::new();
+    let hides = async |chat: &mut Chat, code: &[u8]| {
+        let entry = chat
+            .at_a_alice
+            .entry(&chat.alice.identity, invite_for(code, &dave));
+        let entry = entry.await;
+        chat.at_a_alice.submit(entry).await.unwrap();
+        let (mut at_dave, _) = Client::login(a, &dave).await;
+        at_dave.open_space(chat.space).await.unwrap();
+        let entry = at_dave.entry(&dave.identity, join(&dave, code)).await;
+        at_dave.submit(entry).await.unwrap();
+        hide(&mut at_dave, true).await;
+        at_dave
+    };
+    async fn joined(server: &TestServer, dave: &Person) -> Option<i64> {
+        sqlx::query_scalar("SELECT joined FROM member_statuses WHERE member = $1 AND hidden")
+            .bind(dave.id().to_vec())
+            .fetch_optional(&server.pool)
+            .await
+            .unwrap()
+    }
+    let mut at_dave = hides(&mut chat, b"dave").await;
+    until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    until("the copy's taking it", || async {
+        joined(b, &dave).await.is_some()
+    })
+    .await;
+    let first = joined(a, &dave).await;
+    assert_eq!(joined(b, &dave).await, first);
+    let leave = at_dave.entry(&dave.identity, Change::Leave(pb::Leave {}));
+    let leave = leave.await;
+    at_dave.submit(leave).await.unwrap();
+    hides(&mut chat, b"dave again").await;
+    let second = joined(a, &dave).await;
+    assert!(second > first);
+    // It asks for them again at most every 30 seconds.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    until("the copy's taking the later one", || async {
+        joined(b, &dave).await == second
+    })
+    .await;
 }
 
 // -- The account's own devices ----------------------------------------------
