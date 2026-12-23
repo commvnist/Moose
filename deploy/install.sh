@@ -2201,7 +2201,7 @@ restore() { # restore [latest|<name>|<folder>] [--yes] [--key-file <file>] [--sk
     esac
     doing "Checking the backup"
     check_backup "$folder"
-    ok "The backup${NO_FILES:+'s database} is whole: $(backup_time "$folder")"
+    ok "The $([ -z "$NO_FILES" ] || echo "database of the ")backup is whole: $(backup_time "$folder")"
     open_backup "$folder"
     domain="$(backup_setting MOOSE_DOMAIN)"
     installed="$(setting MOOSE_DOMAIN)"
