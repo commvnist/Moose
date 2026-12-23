@@ -13,6 +13,7 @@ import { askToKeep, atRisk, canAsk, firefox, forgetsUnvisited } from "./keep";
 import { freeUp, KEEPER, KEY_STORAGE, KEYRING_AWAY, likelyStore, upper, type KeyStoreKind } from "./keyStore";
 import { originOf, serverName } from "./links";
 import { Setting } from "./Manage";
+import { OpenElsewhere } from "./OpenElsewhere";
 import { CustomEmojiSettings } from "./MessageParts";
 import { APP } from "./name";
 import { claimedName } from "./names";
@@ -200,9 +201,10 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
 /// and once that page says it is ready, hands this worker one end of a
 /// channel and that page the other, for the identity to cross. Returns
 /// false when the browser blocked the window.
-function startMove(host: string): boolean {
+async function startMove(host: string): Promise<boolean> {
   const origin = originOf(host);
-  const opened = window.open(`${origin}/move`, "_blank");
+  const { link } = await client.request<{ link: string }>({ op: "linkTo", host, path: "/move" });
+  const opened = window.open(link, "_blank");
   if (!opened) return false;
   const listener = (event: MessageEvent<{ type?: string }>) => {
     if (event.source !== opened || event.origin !== origin || event.data?.type !== "moose-move-ready") return;
@@ -241,7 +243,7 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
       act: "Hand over my account",
     });
     if (!yes) return;
-    if (!startMove(host)) {
+    if (!(await startMove(host))) {
       setError("Your browser blocked the new window. Allow pop-ups for this site, then try again.");
       return;
     }
@@ -575,6 +577,7 @@ function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
           </button>
         </Setting>
       )}
+      <OpenElsewhere />
       <Setting name="Link a device" about='On the new device, open this site and choose "Use a signed-in device".'>
         <button type="button" aria-label="Link a device…" onClick={() => setLinking(true)}>
           Link…

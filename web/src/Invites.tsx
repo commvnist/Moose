@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 import { Client } from "./client";
 import { full, time } from "./dates";
 import { act, can, type Community } from "./Manage";
+import { splitDoor } from "./links";
 import { P } from "./permissions";
 import { listed } from "./Moderate";
 import { ask } from "./ui/ask";
@@ -234,6 +235,9 @@ export function CopyLink({ link, label, main = false }: { link: string; label: s
         <CopyButton copying={copying} className={main ? "primary" : undefined} />
       </div>
       {copying.failure}
+      {splitDoor(link).door && (
+        <p className="muted">This link also opens the server. Share it only with people you want to know about it.</p>
+      )}
     </>
   );
 }
