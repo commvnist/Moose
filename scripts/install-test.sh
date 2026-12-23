@@ -399,10 +399,11 @@ moose_here restore "$(basename "$oldest")" --yes > "$WORK/outk2" 2>&1 || { cat "
 check "a restore says when a backup's files weren't kept" "grep -q \"weren't kept in this backup.* 1 aren't on this server\" '$WORK/outk2' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 
 # Encrypted backups. This test types at a terminal of its own: `asks` waits
-# until the script asks there, and `types` answers then.
+# until the script asks there, and `types` answers then. Ctrl-C works there, which
+# a shell has its background ignore.
 at_terminal() { # at_terminal <command of moose>
     rm -f "$WORK/typed" && mkfifo "$WORK/typed" && : > "$WORK/screen" && seen=1
-    MOOSE_DIR="$WORK/stack" script -qefc "sh '$WORK/stack/install.sh' $1" "$WORK/screen" < "$WORK/typed" > /dev/null 2>&1 &
+    MOOSE_DIR="$WORK/stack" env --default-signal=INT,QUIT script -qefc "sh '$WORK/stack/install.sh' $1" "$WORK/screen" < "$WORK/typed" > /dev/null 2>&1 &
     terminal=$!
     exec 7> "$WORK/typed"
 }
@@ -452,9 +453,12 @@ rm -rf "$(newest)"
 types "Do it now?" ""
 ends || { show_screen; echo "FAIL an update failed as no key was wanted"; exit 1; }
 mkdir "$WORK/stand-in"
-printf '%s\n' '#!/bin/sh' 'shift 2' "exec $(command -v timeout) --foreground 2 \"\$@\"" > "$WORK/stand-in/timeout"
+printf '%s\n' '#!/bin/sh' 'shift 4' "exec $(command -v timeout) --foreground 2 \"\$@\"" > "$WORK/stand-in/timeout"
 chmod +x "$WORK/stand-in/timeout"
-(PATH="$WORK/stand-in:$PATH"; at_terminal update; asks "Do it now?"; wait "$terminal") || { show_screen; echo "FAIL an update failed as nobody answered"; exit 1; }
+# Also after a change of version, which Ctrl-C can't cut off half way.
+(export MOOSE_IMAGE=moose:test-next; at_terminal update; asks "Do it now?"; printf '\003' >&7; asks "Stopped. The server runs"; ! ends) || exit 1
+check "Ctrl-C leaves the question about a key after a new version" "[ \"\$(runs)\" = \"\$(docker image inspect -f '{{.Id}}' moose:test-next)\" ]"
+(export PATH="$WORK/stand-in:$PATH" MOOSE_IMAGE="$IMAGE"; at_terminal update; asks "Do it now?"; asks "To do it later: "; wait "$terminal") || { show_screen; echo "FAIL an update failed as nobody answered"; exit 1; }
 rm "$WORK/stand-in/timeout"
 check "an update goes on where nobody answers about a key" "grep -aq 'To do it later: ' '$WORK/screen' && [ ! -e '$WORK/stack/backup-recipient' ] && [ ! -e '$WORK/stack/next' ]"
 
@@ -480,7 +484,7 @@ rm -rf "$hurt"
 
 # Nothing readable is written while a backup is made, and none is in it.
 note findme-new
-( while [ ! -e "$WORK/enough" ]; do ls -A "$WORK"/stack/backups/*.part 2>/dev/null || :; ps -eo args 2>/dev/null | grep -a '[A]GE-SECRET-KEY-PQ-1[0-9A-Z]' || :; done > "$WORK/names" ) &
+( while [ -d "$WORK" ] && [ ! -e "$WORK/enough" ]; do ls -A "$WORK"/stack/backups/*.part 2>/dev/null || :; ps -eo args 2>/dev/null | grep -a '[A]GE-SECRET-KEY-PQ-1[0-9A-Z]' || :; done > "$WORK/names" ) &
 watching=$!
 moose_here backup > "$WORK/oute" 2>&1 || { cat "$WORK/oute"; exit 1; }
 touch "$WORK/enough" && wait "$watching"
@@ -719,7 +723,7 @@ check "a rollback with the data of then takes the key" "runs_version 99.0.0 && [
 cp -a "$sealed" "$WORK/held"
 (cd "$WORK/stack" && docker compose down -v >/dev/null 2>&1)
 rm -rf "$WORK/stack" "$WORK/enough"
-( while [ ! -e "$WORK/enough" ]; do ps -eo args 2>/dev/null | grep -a '[A]GE-SECRET-KEY-PQ-1[0-9A-Z]' || :; cat /proc/[0-9]*/environ 2>/dev/null | grep -a '[A]GE-SECRET-KEY-PQ-1[0-9A-Z]' || :; done > "$WORK/names" ) &
+( while [ -d "$WORK" ] && [ ! -e "$WORK/enough" ]; do ps -eo args 2>/dev/null | grep -a '[A]GE-SECRET-KEY-PQ-1[0-9A-Z]' || :; cat /proc/[0-9]*/environ 2>/dev/null | grep -a '[A]GE-SECRET-KEY-PQ-1[0-9A-Z]' || :; done > "$WORK/names" ) &
 watching=$!
 (script="$WORK/r2/install.sh" stdin="$WORK/keyfile"; unattended "$WORK/r3" restore "$WORK/held" --yes --skip-dns-check --key-file -) || exit 1
 touch "$WORK/enough" && wait "$watching"

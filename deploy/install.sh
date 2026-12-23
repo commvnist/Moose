@@ -129,8 +129,9 @@ ask() { # ask <question>: the answer typed at the terminal, or fails without one
 # Not with `:`, whose failed redirection would end this script.
 has_terminal() { { true > /dev/tty; } 2>/dev/null; }
 
-# A line from the terminal. Fails after 5 minutes: nobody may be there.
-typed() { timeout --foreground 300 head -n 1 < /dev/tty; }
+# A line from the terminal. Fails after 5 minutes: nobody may be there. Killed
+# a second later where signals are ignored, as Ubuntu 26.04's timeout waits.
+typed() { timeout --foreground -k 1 300 head -n 1 < /dev/tty; }
 
 # Sets BACKUP_KEY to what is typed at the terminal, which doesn't show it.
 # Fails without a terminal or a key, or once `typed` gives up.
@@ -2098,6 +2099,9 @@ offer_key() {
     ! has_key && [ -t 1 ] && has_terminal || return 0
     unlock
     SAFE="The server runs, and backups go on as they were, readable."
+    # A change of version takes no interruption. This waits for someone, and
+    # what it starts would ignore signals too, the one that ends it included.
+    let_interrupt
     say ""
     say "Your backups can be encrypted, so that a copy of them tells nobody anything."
     say "You get a key to save in your password manager, which takes a minute."
