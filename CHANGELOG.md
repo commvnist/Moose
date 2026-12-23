@@ -8,6 +8,273 @@ doesn't exist.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-23
+
+To update a server from 0.9.0 or later, run `sudo moose update`. It backs up
+first and goes back by itself if the new version doesn't start. From 0.8.1,
+run `sudo moose update --newest --releases` once. Then update the apps: most
+of what is new needs both. **On an Android phone with less than about 3 GB
+free, update the app soon,** and link a second device or have your password
+and recovery key at hand: the app can only protect messages that are still
+there.
+
+"For whoever runs a server" and "Apps from before 0.10" below say what to
+know first.
+
+### Fixed
+
+- **Calls from the Android app have a microphone and camera again.** Since
+  0.8.1 you could only listen there. The app asks when you first use them,
+  and says where to allow them if Android no longer asks.
+- **The Android app stops before a full phone can cost you your messages.**
+  When a phone runs low on space, Android's browser part can delete all that
+  an app stored. Moose now warns before that. If space still runs out, it
+  closes, says how much to free, and opens by itself once there is room. With
+  less than about 6 GB free it also closes when you leave it, and takes a few
+  seconds longer to open.
+- **A change to a community that can't be made now says so,** as while its
+  server can't be reached, and what you chose stays there to save again. It
+  looked done before, and was lost.
+- **Changing your keys is safe with several tabs open.** Messages, drafts and
+  unsent messages stay, also where Moose was just saving. If the device can't
+  save at that moment, your communities stay too, and a further change waits
+  until the last one has reached all of them, and says for what.
+- **Signing out, or in again, in one tab holds for the others.** A tab left
+  open from before loads again and changes nothing.
+- **Channel names stay readable after "Change keys"** in a community where
+  nobody has written yet, instead of "Loading…". A community in that state
+  opens again by itself if this device made an invite link to it, or when you
+  open one. Otherwise Moose says what brings the names back.
+- **A device without room says so,** and how much to free where it can tell,
+  instead of "You're offline". A message it can't store is marked "Not sent"
+  and keeps its words, and Moose goes on by itself once there is room. A full
+  device no longer loses some of its oldest messages.
+- When the browser or the system deleted what Moose stored, Moose says so and
+  offers the ways to sign in again, instead of the page a new person sees. If
+  it happens while Moose is open, what you typed stays there to copy. Safari
+  can delete the note this needs as well.
+- In a community that moved to another server, or was read from a copy, new
+  messages are there again at the next start, mentions are marked, and
+  threads and pins work.
+- A message sent just as another community opened could go there. It now goes
+  to the one you wrote it in, and a change asked for in one community, such as
+  a ban, is never made in another.
+- A message that failed to send and was removed is no longer sent if the app
+  closes right after.
+- Search no longer misses a message that arrived while it was searching.
+- A device closed right after it was let into a community is less likely to
+  miss what others write until it is opened again.
+- After moving your home to another server, reloading at the wrong moment no
+  longer shows the community there as if you weren't in it.
+- In very rare cases, new messages in a conversation that had just moved to
+  another server could fail to send once, or not show as new.
+- On phones with an older Android System WebView, "Join" in the Android app did
+  nothing. It works there now, and the app never takes its own files from a
+  server.
+- Some Android WebViews and browsers older than version 114 showed a white
+  page. They work now; much older ones still don't.
+
+### Added
+
+- **Messages can disappear.** Choose 1, 7, 30 or 90 days, or 1 year: in a
+  community whoever may manage it, in its settings; in a group its owner, in
+  the group's details; in a direct conversation either of you, with the
+  hourglass at the top. It holds for messages sent from then on. A line above
+  the message box says how long they stay. When their time is over they go
+  from every device, with their edits, reactions, files and notifications,
+  and from search; servers delete their copies within about an hour, in a
+  channel with slow mode after 6 hours at the earliest. It can't stop anyone
+  from keeping a message with a screenshot, a saved file or a changed app,
+  and backups can keep it longer. A message someone reported stays on the
+  server until the report is closed. A device whose clock is behind hides
+  them, and deletes them once its clock is right; no server can have them
+  deleted from your devices early.
+- **Set your status.** Press your name at the foot of the list (on a phone,
+  your picture beside the servers) and choose Online, Away, Do not disturb or
+  Appear offline, on all your devices at once. A status message with an
+  emoji, such as "🌴 On holiday", is end-to-end encrypted and clears by itself
+  after the time you choose: today, unless you say otherwise.
+  - **Do not disturb** stops notifications, sounds, ringing and the number on
+    the app's icon, for a time you choose or until you change it. A call
+    still shows, without a sound. "New sign-in" and "Your password was
+    changed" still come. Where your account's server is older than 0.10,
+    a closed phone can stay silent after you end it on another device, until
+    you open the app there.
+  - **Appear offline** shows you as offline to members everywhere, on their
+    older apps too. The servers your conversations are on still know. Where a
+    server is older than 0.10 you still show as online, and Moose names it.
+  - You show as away once none of your devices was used for ten minutes, but
+    not in communities of more than 1,000 members. The desktop app goes by
+    the whole computer; under Linux with Wayland, and on the website, it goes
+    by the use of Moose. A phone with Android 15 or newer shows as offline a
+    few seconds after you leave the app, unless you are in a call.
+  - People you blocked don't see your status or message in a community or
+    group you share, unless you choose so. Someone who takes part under a key
+    your app hasn't learnt can't be recognised.
+- **On Android and Linux, the system keeps the key to what the app stores on
+  the device:** Android itself, or your keyring on Linux. A copy of the app's
+  files can't be opened without it, once traces of the old key are gone from
+  them, which can take a while; a copy made earlier can still be opened. It
+  asks for nothing and starts by itself, from the second start after you sign
+  in with a password. On a device that was signed in before, or was linked by
+  QR code, turn it on in Settings › Devices with "Use it…". On Windows and on
+  a Mac, nothing changes yet.
+- **Your password stays another way in there.** If the system can't open the
+  device one day, such as after the keyring was reset, your account password
+  does. If you forgot that too, the screen says how to set a new one with
+  your recovery key. Such a device can also have a password of its own, which
+  works while your server can't be reached, and "Ask each time the app opens"
+  for a password or a PIN. If you forget either, your account password opens
+  the device, and nothing has to be erased.
+- **Moose notices when your server hands out an older copy of your saved
+  lists,** such as friends, blocked people and servers, or leaves one out. A
+  device you already use puts the newer ones back and tells you once; this is
+  normal after a server was restored from a backup. A new device checks them
+  before it opens any community, and says what is missing. If a new device
+  was given an older copy all the same, your other device tells you, and so
+  does the new one. "Change keys" and "Move home" ask first when something
+  would be lost. If no device has the newest copy any more, "Use what this
+  device has" goes on with yours.
+- **Check a server's website,** in the desktop app under File. It compares
+  the code a server sends to browsers with the code that was released and
+  signed, and names what differs. It says what the server sent to your
+  computer at that moment, not what it sends to others. The server needs
+  0.10 too.
+- **On the website, Moose asks the browser to keep what it stores.** Settings
+  › Devices says where the browser didn't agree and what helps. Safari
+  deletes what a site stored after 7 days without a visit; adding Moose to
+  the Home Screen or Dock prevents that.
+- **Where names of channels, categories or roles can't be read on your
+  device,** the list says so and what brings them back, instead of staying at
+  "Loading…". If nothing does, whoever manages the community can give them
+  new names from there.
+- **Every app works with a private server** (see below for whoever runs
+  one). Opening the server's link, an invite or a setup link lets you in, and
+  the app keeps the link for next time. In the desktop and Android apps you
+  can also paste it, share it to the app, or open it as a `moose://` link.
+  When the owner makes a new link, apps opened since learn it by themselves
+  before the old one ends. One that is shut out says what to do, keeps
+  showing what it had, and goes on once it has the new link: paste it under
+  "Add a server".
+- **Settings › Devices › Open on another device** shows a private server's
+  link, also as a code to scan. A new device needs it before you can sign in
+  there. Invites to a private server contain its link, and the app says so
+  where you copy them. If you open such an invite in a browser but your
+  account is on another server, copy the whole link and paste it in your own
+  app under "Add a server".
+- **Friends on other servers reach someone on a private one.** Your app gives
+  theirs the link, encrypted for them alone, and tells them when it changes.
+  Someone on another server who wants to add you first needs the link, or you
+  add them.
+- Bots run at a private server with `moose-bot run --door <file>`.
+
+### Changed
+
+- **Your server no longer keeps who wrote each message in direct and group
+  conversations.** It still sees the sender as a message arrives, to check
+  that they may send, but the stored message, new backups and the copies on
+  other updated servers don't say who it was. Messages already stored are
+  cleared after the update, while the server runs. Whoever controls the
+  server while you write can still see it, and so can a server older than
+  0.10. In a channel with slow mode, and for apps older than 0.7, the sender
+  is still kept.
+- **Someone who left, was removed or was banned can't read names written
+  after they went:** of channels, roles and categories, topics, nicknames,
+  and the reason for their ban. Names from their time there stay readable to
+  them. One of the apps online makes a new key for names within a few minutes
+  after someone leaves, and the audit list shows who made each. A community
+  without a text channel goes on under its first key. This needs 0.10 for
+  everyone in the community.
+- **To let people into a channel or category you must be able to see it
+  yourself.** The owner and administrators see everything, as before, and
+  hiding a channel from more people still works.
+- What you sent in direct and group conversations counts against your share
+  of a server's space for files for 30 to 60 days, or until you delete it, as
+  stored files no longer say who sent them.
+- If a conversation moved because its server seemed to be gone, but people
+  could still write there, it now stays where it was. Texts written on the
+  other server meanwhile are sent again without their files, reactions and
+  edits: the newest 200 from each device.
+- You join a community on another server only once your own server has saved
+  the key you take part there under. If it can't, Moose tries again, says so
+  and keeps the invite open.
+- The device lock asks for a "PIN or password". A new password needs at least
+  12 characters and mustn't be a common one. Those set before still work.
+- The "Status" in your profile is now your status message. The old one shows
+  until you first change your status.
+- How long a server keeps messages is set for communities only; direct and
+  group conversations have their own setting for disappearing messages.
+
+### For whoever runs a server
+
+- **Before you update:** nothing has to be set. The update makes a backup
+  first, as each one does. That one is still of the old version, so it can be
+  read and says who wrote in conversations, as older ones do until they are
+  replaced.
+- **To go back,** run `sudo moose rollback`: the version before runs again
+  with your messages, files and settings as they are now, and
+  `sudo moose update --newest` brings 0.10 back. While the older one runs,
+  people who appear offline show as online, "Do not disturb" holds back
+  nothing on devices whose app is closed, and the server keeps senders and
+  deletes no disappearing messages. The next update puts that right. If
+  private mode is on, the rollback asks for `--visible` first, since
+  strangers would see the server.
+- **Before an app goes back to 0.9.2** on a device whose key the system
+  keeps, choose "Stop using it…" in its Settings › Devices. Otherwise 0.9.2
+  can't open what is stored there; it deletes nothing, and 0.10 opens it
+  again.
+- **Backups can be encrypted.** `sudo moose backup-key` makes a key that only
+  you keep, and encrypts the backups already there. An install or update at a
+  terminal offers it. Nightly backups, updates and rollbacks don't need the
+  key; putting a backup back does. **If you lose the key, nobody can open
+  those backups:** save it somewhere other than the server, and read
+  [Encrypted backups](docs/self-hosting.md#encrypted-backups) first. Copies
+  you made elsewhere before stay readable. `sudo moose doctor` says whether
+  backups are encrypted.
+- **Private mode** hides that your server is there: `sudo moose private on`
+  shows an empty page to anyone without its link. It is off unless you turn
+  it on. Update first, let people open their apps for some days, then turn it
+  on: it says how many devices would be shut out. Webhooks, bots and open
+  invites need the new address. It doesn't hide the server's name, its
+  address or that something runs there; read
+  [Private mode](docs/self-hosting.md#private-mode) for that, and for what to
+  do when the link gets out. Someone banned whose account is on another
+  server can still be given a new link by others.
+- **A full disk or an interrupted change leaves the settings whole.** An
+  update or a change of settings stops with what there was, and
+  `sudo moose start` goes on once there is room. Pressing Ctrl-C several
+  times no longer stops the server halfway.
+- `sudo moose restore` on a new machine says whether strangers will see the
+  server.
+- A server that leaves a network, or that a conversation's last member there
+  has left, deletes its copies within about 70 minutes also while the servers
+  hosting those conversations can't be reached.
+- If the server's clock jumps ahead, or it was off for more than an hour, no
+  disappearing message is deleted for the next hour, and the log says so.
+- When a request to another server fails, the log names that server and the
+  path, not the whole address.
+- The server image also holds [age](https://age-encryption.org) 1.4.0
+  (BSD-3-Clause), which encrypts backups. A release lists, signed, every file
+  of the web app and the headers it is sent with.
+
+### Apps from before 0.10
+
+They go on working with an updated server, and beside newer apps. Until they
+are updated:
+
+- they show "…" for names of channels, roles and categories written after
+  someone left, and no nickname where one was set since. Names they write can
+  still be read by people who left, and the reason for a ban made with one by
+  the person banned. Someone who joins with one through a link made by a newer
+  app sees "…" for every name until the first message;
+- they can read but not write where messages disappear, and are told to
+  update. Once the setting is off, they can write again as soon as no
+  disappearing message is left there. A message that disappears may stay on a
+  device that got it while it ran an older app;
+- they show no statuses, and no status message of people who changed theirs
+  in 0.10;
+- they can't get into a server in private mode.
+
 ## [0.9.2] - 2026-12-22
 
 ### Fixed
@@ -2125,6 +2392,7 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
+[0.10.0]: https://github.com/commvnist/Moose/releases/tag/v0.10.0
 [0.9.2]: https://github.com/commvnist/Moose/releases/tag/v0.9.2
 [0.9.1]: https://github.com/commvnist/Moose/releases/tag/v0.9.1
 [0.9.0]: https://github.com/commvnist/Moose/releases/tag/v0.9.0
