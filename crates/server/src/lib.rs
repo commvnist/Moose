@@ -891,9 +891,10 @@ pub async fn serve(
     });
     let disappearing = app.clone();
     let disappear = tokio::spawn(async move {
+        let clock = &disappearing.delivery.clock;
+        let mut wait = clock.first_sweep(gateway::now_seconds());
         loop {
-            let clock = &disappearing.delivery.clock;
-            tokio::time::sleep(clock.next_sweep(gateway::now_seconds())).await;
+            tokio::time::sleep(wait).await;
             match expiry::sweep(&disappearing, gateway::now_seconds()).await {
                 // Their files go with them.
                 Ok(()) => disappearing.delivery.deleted.notify_one(),
@@ -901,6 +902,14 @@ pub async fn serve(
                     tracing::warn!(error = %e, "deleting messages that disappear failed; retrying within the hour");
                 }
             }
+            wait = clock.next_sweep(gateway::now_seconds());
+        }
+    });
+    let looking = app.clone();
+    let looked = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(expiry::NOTED_EVERY).await;
+            expiry::note(&looking).await;
         }
     });
     // The files of messages people delete go at once, not within the hour.
@@ -980,8 +989,10 @@ pub async fn serve(
     .with_graceful_shutdown(shutdown)
     .await;
     bus::leave(&app_for_leave).await;
+    expiry::note(&app_for_leave).await;
     expiry.abort();
     disappear.abort();
+    looked.abort();
     ended.abort();
     emptied.abort();
     copies.abort();

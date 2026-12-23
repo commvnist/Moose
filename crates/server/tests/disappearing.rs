@@ -241,6 +241,63 @@ async fn a_clock_that_is_ahead_at_start_deletes_nothing_at_first() {
     }
 }
 
+/// Restarted within minutes, across a full hour too, the server deletes what
+/// was due meanwhile soon after its start.
+#[tokio::test]
+async fn a_short_restart_holds_nothing_off() {
+    let (server, _, mut a, channel, epoch) = chat(true).await;
+    let text = pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![1; 32],
+        disappears_after: Some(DAY),
+        ..Default::default()
+    };
+    let id = sent(&mut a, &text).await.unwrap().id;
+    sent(&mut a, &text).await.unwrap();
+    // Its last sweep an hour and three minutes ago.
+    let kept = format!(r#"{{"at":{}}}"#, now_seconds() - 3_780);
+    moose_server::db::set_setting(&server.pool, expiry::CLOCK, kept.as_bytes())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE messages SET expires_at = 1 WHERE id = $1")
+        .bind(id as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    // The stop is a look at the clock.
+    let server = server.restart_with(|_| ()).await;
+    for _ in 0..100 {
+        if stored(&server, id).await.is_none() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    panic!("held off");
+}
+
+/// Noted between sweeps, the clock's last look doesn't hide a jump, nor end
+/// a hold.
+#[tokio::test]
+async fn noting_the_clock_changes_no_hold() {
+    let (server, ..) = chat(true).await;
+    let clock = &server.app.delivery.clock;
+    let kept = async || -> String {
+        let kept = moose_server::db::setting(&server.pool, expiry::CLOCK).await;
+        String::from_utf8(kept.unwrap().unwrap()).unwrap()
+    };
+    let now = now_seconds();
+    let held = |at: u64| format!(r#"{{"at":{at},"held_since":{now}}}"#);
+    moose_server::db::set_setting(&server.pool, expiry::CLOCK, held(now).as_bytes())
+        .await
+        .unwrap();
+    clock.note(&server.pool, now + 300).await.unwrap();
+    let noted = kept().await;
+    assert_eq!(noted, held(now + 300));
+    clock.note(&server.pool, now + 7 * 86_400).await.unwrap();
+    assert_eq!(kept().await, noted, "a jump is kept as a look");
+}
+
 /// The last text of a member stays for as long as slow mode can go by it.
 #[tokio::test]
 async fn a_short_lifetime_doesn_t_end_slow_mode_s_wait() {
