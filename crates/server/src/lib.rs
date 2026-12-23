@@ -537,6 +537,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/account/notices/seen", post(account::notices_seen))
         .route("/v1/signup", get(account::signup))
         .route("/v1/account/me", get(account::me))
+        .route(
+            "/v1/account/quiet",
+            put(account::quiet).delete(account::quiet_over),
+        )
         .route("/v1/account/door", get(doors::own).post(doors::entered))
         .route("/v1/account/doors", post(doors::others))
         .route("/v1/account/sign-out", post(account::sign_out))

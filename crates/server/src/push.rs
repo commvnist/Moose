@@ -124,6 +124,11 @@ impl Kind {
         !matches!(self, Kind::All)
     }
 
+    /// About the account's safety: these go whatever else holds pushes back.
+    fn of_safety(self) -> bool {
+        matches!(self, Kind::Account | Kind::SignIn)
+    }
+
     fn name(self) -> &'static str {
         match self {
             Kind::Message => "message",
@@ -145,7 +150,8 @@ struct Job {
 }
 
 /// A stored subscription: its endpoint, browser key and auth secret.
-type StoredSubscription = (String, Vec<u8>, Vec<u8>);
+/// Then whether its account has pushes held back now.
+type StoredSubscription = (String, Vec<u8>, Vec<u8>, bool);
 
 /// A session, by its token's hash, and a place it is pushed for: a wake
 /// token's id, or empty for this server.
@@ -273,7 +279,7 @@ impl Push {
     fn wake(&self, account: &str, session: Vec<u8>, kind: Kind, token_id: Option<Vec<u8>>) {
         // One about the account always goes: a message sent just before
         // must not be able to hold it back.
-        if !matches!(kind, Kind::Account | Kind::SignIn) {
+        if !kind.of_safety() {
             // Charged first, so that one it refuses isn't kept as sent.
             let Ok(charge) = self.by_session.charge(&session, Instant::now()) else {
                 return;
@@ -305,10 +311,13 @@ impl Push {
         let sessions: Result<Vec<Vec<u8>>, _> = sqlx::query_scalar(
             "SELECT p.session FROM push_subscriptions p
              JOIN account_sessions s ON s.token_hash = p.session
-             WHERE s.name = $1 AND s.expires_at > now() AND p.session <> $2",
+             JOIN home_accounts a ON a.name = s.name
+             WHERE s.name = $1 AND s.expires_at > now() AND p.session <> $2
+               AND ($3 OR NOT coalesce(a.quiet_until > now(), false))",
         )
         .bind(name)
         .bind(but)
+        .bind(kind.of_safety())
         .fetch_all(pool)
         .await;
         match sessions {
@@ -353,15 +362,24 @@ impl Push {
     /// service says it is gone.
     async fn send(&self, pool: &PgPool, job: Job) {
         let row: Result<Option<StoredSubscription>, _> = sqlx::query_as(
-            "SELECT p.endpoint, p.p256dh, p.auth FROM push_subscriptions p
+            "SELECT p.endpoint, p.p256dh, p.auth, coalesce(a.quiet_until > now(), false)
+             FROM push_subscriptions p
              JOIN account_sessions s ON s.token_hash = p.session
+             JOIN home_accounts a ON a.name = s.name
              WHERE p.session = $1 AND s.expires_at > now()",
         )
         .bind(&job.session)
         .fetch_optional(pool)
         .await;
         let (endpoint, p256dh, auth) = match row {
-            Ok(Some(row)) => row,
+            // Asked for before the quiet time began: it isn't sent, nor
+            // counts as sent, so the first one after it goes.
+            Ok(Some((.., true))) if !job.kind.of_safety() => {
+                let place = (job.session, job.token_id.unwrap_or_default());
+                self.recent.lock().expect("recent lock").remove(&place);
+                return;
+            }
+            Ok(Some((endpoint, p256dh, auth, _))) => (endpoint, p256dh, auth),
             Ok(None) => return,
             Err(e) => {
                 tracing::warn!(error = %e, "reading a subscription to push failed; push dropped");
@@ -655,28 +673,30 @@ async fn wake_tokens(app: &App, tokens: &[(Vec<u8>, Kind)]) -> Result<Vec<usize>
         .iter()
         .map(|(t, _)| t[..TOKEN_ID_LEN].to_vec())
         .collect();
-    type Row = (Vec<u8>, Vec<u8>, Vec<u8>, String);
+    type Row = (Vec<u8>, Vec<u8>, Vec<u8>, String, bool);
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT t.id, t.hash, t.session, s.name FROM push_tokens t
+        "SELECT t.id, t.hash, t.session, s.name, coalesce(a.quiet_until > now(), false)
+         FROM push_tokens t
          JOIN account_sessions s ON s.token_hash = t.session
+         JOIN home_accounts a ON a.name = s.name
          WHERE t.id = ANY($1) AND s.expires_at > now()",
     )
     .bind(&ids)
     .fetch_all(&app.pool)
     .await?;
-    let known: HashMap<Vec<u8>, (Vec<u8>, Vec<u8>, String)> = rows
-        .into_iter()
-        .map(|(id, hash, session, account)| (id, (hash, session, account)))
-        .collect();
+    let known: HashMap<Vec<u8>, Row> = rows.into_iter().map(|row| (row.0.clone(), row)).collect();
     let mut gone = Vec::new();
     for (index, (token, kind)) in tokens.iter().enumerate() {
         let id = &token[..TOKEN_ID_LEN];
         match known.get(id) {
-            Some((hash, session, account))
+            Some((_, hash, session, account, quiet))
                 if hash.as_slice() == Sha256::digest(token).as_slice() =>
             {
-                app.push
-                    .wake(account, session.clone(), *kind, Some(id.to_vec()));
+                // Held back, and answered as any other: who asks isn't told.
+                if !quiet {
+                    app.push
+                        .wake(account, session.clone(), *kind, Some(id.to_vec()));
+                }
             }
             _ => gone.push(index),
         }

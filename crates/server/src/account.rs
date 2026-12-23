@@ -606,6 +606,15 @@ pub struct InvitePreview {
 pub struct Me {
     pub name: String,
     pub identity_key: String,
+    /// While the account's devices get no pushes.
+    pub quiet: Option<Quiet>,
+}
+
+/// The account's devices get no pushes, but those about its safety.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct Quiet {
+    /// Until then, Unix seconds; without it until the person ends it.
+    pub until: Option<u64>,
 }
 
 /// Deletes expired sessions and ceremonies; the server runs it hourly.
@@ -623,6 +632,7 @@ pub async fn expire(pool: &PgPool) -> Result<(), ServerError> {
     for lapsed in [
         "DELETE FROM removed_devices WHERE lapses_at < now()",
         "DELETE FROM announced_moves WHERE lapses_at < now()",
+        "UPDATE home_accounts SET quiet_until = NULL WHERE quiet_until <= now()",
         // Made by a version up to 0.8.1, which takes no note of a suspension.
         "DELETE FROM account_sessions s USING home_accounts a
          WHERE a.name = s.name AND a.suspended_at IS NOT NULL",
@@ -2756,14 +2766,57 @@ async fn claimed(pool: &PgPool) -> Result<bool, sqlx::Error> {
 
 pub async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Me>, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
-    let key: Vec<u8> = sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE name = $1")
-        .bind(&name)
-        .fetch_one(&app.pool)
-        .await?;
+    let (key, quiet, until): (Vec<u8>, bool, Option<i64>) = sqlx::query_as(
+        "SELECT identity_key, coalesce(quiet_until > now(), false),
+                CASE WHEN isfinite(quiet_until) THEN extract(epoch FROM quiet_until)::bigint END
+         FROM home_accounts WHERE name = $1",
+    )
+    .bind(&name)
+    .fetch_one(&app.pool)
+    .await?;
+    let until = until.and_then(|until| u64::try_from(until).ok());
     Ok(Json(Me {
         name,
         identity_key: B64.encode(key),
+        quiet: quiet.then_some(Quiet { until }),
     }))
+}
+
+/// `PUT /v1/account/quiet {until}`: the account's devices get no pushes
+/// until then, from this server or any that asks it; this server compares
+/// the time itself, so they start again with no device open. New sign-ins
+/// and a changed password are still told.
+pub async fn quiet(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(q): Json<Quiet>,
+) -> Result<StatusCode, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    // Past what a moment in the database can be, it is as good as for ever.
+    let until = q.until.filter(|&until| until < 1 << 40);
+    sqlx::query(
+        "UPDATE home_accounts SET quiet_until =
+             CASE WHEN $2::bigint IS NULL THEN 'infinity' ELSE to_timestamp($2) END
+         WHERE name = $1",
+    )
+    .bind(&name)
+    .bind(until.map(|until| until as i64))
+    .execute(&app.pool)
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /v1/account/quiet`: pushes go again.
+pub async fn quiet_over(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<StatusCode, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    sqlx::query("UPDATE home_accounts SET quiet_until = NULL WHERE name = $1")
+        .bind(&name)
+        .execute(&app.pool)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// The device a session is of, by its public key (unpadded base64url).
