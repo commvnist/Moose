@@ -345,6 +345,9 @@ export interface Saved {
   olderLists?: { at: number; back: boolean; kept?: true; done?: true; device?: string };
   /// The devices given older lists as they signed in that this one told of.
   olderStarts?: string[];
+  /// The account's other devices of which it was looked at whether they were
+  /// (starts.ts).
+  startsJudged?: string[];
   /// The person signed in though the home left some of the lists out: nothing
   /// waits for those, until they are here.
   listsAnyway?: true;
