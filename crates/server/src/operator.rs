@@ -555,6 +555,7 @@ pub(crate) async fn watch(app: &App) {
                 .ok()
                 .and_then(|k| PublicKey::from_bytes(&k).ok());
             if let Some(ended) = identity {
+                app.doors.changed();
                 app.events.shut_out(ended);
                 for (identity, keys) in connected(app).await {
                     if identity != ended && keys.contains(&ended) {

@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -88,38 +88,98 @@ pub(crate) fn newest(app: &App, way: Option<&Door>) -> bool {
     way.is_some() && way == app.config.door.as_ref()
 }
 
-/// Whether a request to another server carries this server's door. Each
-/// place that signs one says why it may: the door lets whoever holds it in,
-/// so it goes to no server that only a stranger named.
+/// What someone may be told: the door lets whoever holds it in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tell {
     Door,
     Nothing,
 }
 
-impl Tell {
-    /// The door where `host` is one of `told` ([`told_to`]).
-    pub(crate) fn among(told: &BTreeSet<Host>, host: &Host) -> Self {
-        if told.contains(host) {
-            Tell::Door
-        } else {
-            Tell::Nothing
+/// What a request to another server may carry of this server's door. Whether
+/// it does is decided as it is sent, by the server it goes to ([`given`]):
+/// who asks for it can only hold the door back, or show that someone here
+/// named that one server.
+#[derive(Clone, Copy)]
+pub enum Give<'a> {
+    Nothing,
+    /// The door, where that server is one of those told ([`told_to`]).
+    IfTold,
+    /// The same, or where someone here `Named` it.
+    Named(&'a Named),
+}
+
+/// `person`, signed in here, asks for something at `host`, which this server
+/// may not deal with yet. Good for requests to that server, while the person
+/// is one of this server's own.
+pub struct Named {
+    person: PublicKey,
+    host: Host,
+}
+
+impl Named {
+    pub fn new(person: PublicKey, host: Host) -> Self {
+        Self { person, host }
+    }
+}
+
+/// Whether a request that goes to `host` now carries this server's door. The
+/// one place that says so, for every request to another server.
+pub(crate) async fn given(app: &App, host: &Host, give: Give<'_>) -> bool {
+    if app.config.door.is_none() || matches!(give, Give::Nothing) {
+        return false;
+    }
+    let may = async || {
+        if told(app, host).await? {
+            return Ok(true);
+        }
+        match give {
+            Give::Named(named) if named.host == *host => {
+                let barred = barred(&app.pool, &app.community).await?;
+                any_of_ours(app, &barred, vec![named.person.to_vec()]).await
+            }
+            _ => Ok(false),
+        }
+    };
+    match may().await {
+        Ok(may) => may,
+        Err(e) => {
+            let e: ServerError = e;
+            tracing::warn!(error = %e, server = %host, "whether a server may be told this one's door couldn't be read; it isn't told now");
+            false
         }
     }
 }
 
-/// What `host` may be told: the door, if it is one of [`told_to`].
-pub(crate) async fn tell(app: &App, host: &Host) -> Tell {
-    if app.config.door.is_none() {
-        return Tell::Nothing;
+/// Whether `host` is one of those told the door ([`told_to`]), as worked out
+/// since anything it rests on last changed in this process, and within a
+/// round, for what another process or `moosed` changed.
+async fn told(app: &App, host: &Host) -> Result<bool, ServerError> {
+    // One works it out for all who wait.
+    let mut told = app.doors.told.lock().await;
+    let now = app.doors.changes(app);
+    if let Some(told) = told.as_ref()
+        && told.at.elapsed() < ROUND
+        && told.changes == now
+    {
+        return Ok(told.hosts.contains(host));
     }
-    match told_to(app).await {
-        Ok(told) => Tell::among(&told, host),
-        Err(e) => {
-            tracing::warn!(error = %e, server = %host, "whether a server may be told this one's door couldn't be read; it isn't told now");
-            Tell::Nothing
-        }
-    }
+    let at = Instant::now();
+    let hosts = told_to(app).await?;
+    let may = hosts.contains(host);
+    *told = Some(Told {
+        hosts,
+        changes: now,
+        at,
+    });
+    Ok(may)
+}
+
+/// The servers told the door, as last worked out.
+struct Told {
+    hosts: BTreeSet<Host>,
+    /// The changes it takes in ([`Doors::changes`]).
+    changes: (u64, u64),
+    at: Instant,
 }
 
 /// What may be told to `person`, someone let in here, or for them: the
@@ -239,7 +299,10 @@ pub(crate) async fn opened(app: &App, space: &CommunityService, person: &PublicK
     }
     match note().await {
         // Its hub is told of it now.
-        Ok(true) => app.doors.unnoted.store(true, Ordering::Relaxed),
+        Ok(true) => {
+            app.doors.changed();
+            app.doors.unnoted.store(true, Ordering::Relaxed);
+        }
         Ok(false) => {}
         Err(e) => {
             tracing::warn!(error = %e, space = space.space(), "that someone here opened a copy couldn't be stored; it is once they open it again");
@@ -292,7 +355,7 @@ async fn barred(
 /// for none of that, and a copy counts only once someone of this server's
 /// own asked for it or opened it: a stranger can bring an old log, or one of
 /// their own making, but nobody else to open it.
-pub(crate) async fn told_to(app: &App) -> Result<BTreeSet<Host>, ServerError> {
+async fn told_to(app: &App) -> Result<BTreeSet<Host>, ServerError> {
     let barred = barred(&app.pool, &app.community).await?;
     let accounts: Vec<Vec<u8>> =
         sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE suspended_at IS NULL")
@@ -397,6 +460,9 @@ pub struct Doors {
     /// A door came of a server not noted as dealt with, which it may be by
     /// now.
     unnoted: AtomicBool,
+    told: tokio::sync::Mutex<Option<Told>>,
+    /// Counts what changed here of who is told the door.
+    changes: AtomicU64,
     /// One of those sent a request: it may answer now.
     heard: tokio::sync::Notify,
     /// Questions for others' doors, per account.
@@ -411,10 +477,29 @@ impl Default for Doors {
         Self {
             unanswered: Mutex::default(),
             unnoted: AtomicBool::new(false),
+            told: tokio::sync::Mutex::default(),
+            changes: AtomicU64::new(0),
             heard: tokio::sync::Notify::new(),
             asked: Limiter::new(10.0 / 60.0, 30.0),
             confirmed: Mutex::default(),
         }
+    }
+}
+
+impl Doors {
+    /// A space here has another hub or someone else counts for it, or an
+    /// account here ended: who is told the door is worked out again before
+    /// it next goes to anyone.
+    pub(crate) fn changed(&self) {
+        self.changes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Those, and the changes to the members of any space served here.
+    fn changes(&self, app: &App) -> (u64, u64) {
+        (
+            self.changes.load(Ordering::SeqCst),
+            app.events.memberships(),
+        )
     }
 }
 
@@ -602,20 +687,21 @@ pub(crate) async fn settle(
 /// it answers. Whether its version knows no hello; `None` where it gave no
 /// answer to go by.
 async fn greet(app: &App, domain: &Host) -> Option<bool> {
-    // Only one not kept from the door is due, as noted within the minute.
     let signature = peer::sign(app, domain, "GET", HELLO, &[], now_seconds());
     let answer = app
         .peers
         .get(
             domain,
             HELLO,
-            (&signature, Tell::Door),
+            (&signature, Give::IfTold),
             None,
             HELLO_WITHIN,
             1024,
         )
         .await;
     match answer {
+        // Kept from the door since that was last noted.
+        Ok(a) if !a.door => None,
         Ok(a) if a.status == StatusCode::NO_CONTENT => Some(false),
         Ok(a) if no_such(a.status, &a.body) => Some(true),
         Ok(a) => {

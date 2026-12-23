@@ -63,7 +63,7 @@ use tokio::sync::Semaphore;
 
 use crate::App;
 use crate::community::Failure;
-use crate::doors::Tell;
+use crate::doors::{Give, Named};
 use crate::error::{ApiError, ServerError};
 use crate::identity::Session;
 use crate::limits::{Episodes, Place, Places};
@@ -581,8 +581,6 @@ impl Visit {
 pub(crate) struct Source {
     pub id: u64,
     pub from: Host,
-    /// Whether that server is told this one's door.
-    pub tell: Tell,
     pub space: u64,
     pub copier: [u8; 16],
     pub replica: bool,
@@ -599,7 +597,6 @@ impl Source {
         Source {
             id: self.id,
             from,
-            tell: self.tell,
             space,
             copier: self.copier,
             replica: self.replica,
@@ -762,22 +759,19 @@ pub(crate) async fn start(
         LOG_WITHIN_FOR_STRANGERS
     };
     // Named by whoever asks: a stranger's word tells no server the door,
-    // unless this one deals with it anyway.
-    let tell = match crate::doors::tell_for(app, &session.identity).await {
-        Tell::Door if known => Tell::Door,
-        _ => crate::doors::tell(app, &from).await,
-    };
+    // unless this one deals with it anyway. Once the copy is stored it says
+    // for itself whether its hub is told.
+    let named = Named::new(session.identity, from.clone());
     let source = Source {
         id: 0,
         from,
-        tell,
         space,
         copier: crate::random_bytes(),
         replica,
         grant,
         visit: Some(Visit::new(Pace::Log, Vec::new())),
     };
-    let (entries, state) = read_log_within(app, &source, root, within)
+    let (entries, state) = read_log_within(app, &source, Give::Named(&named), root, within)
         .await
         .map_err(|e| unread(e, &source))?;
     drop(stranger);
@@ -975,15 +969,14 @@ pub(crate) async fn keep_for_network(
     let source = Source {
         id: 0,
         from: peer.clone(),
-        // The operator put both in this network.
-        tell: Tell::Door,
         space,
         copier: crate::random_bytes(),
         replica: true,
         grant: None,
         visit: Some(Visit::new(Pace::Log, Vec::new())),
     };
-    let (entries, state) = match read_log_within(app, &source, root, LOG_WITHIN).await {
+    let (entries, state) = match read_log_within(app, &source, Give::IfTold, root, LOG_WITHIN).await
+    {
         Ok(read) => read,
         Err(e) => {
             let kept = match &e {
@@ -1213,11 +1206,8 @@ async fn begin(
     // A copy that someone of this server's own asked for counts from now
     // on, so its hub is one this server deals with. One a stranger asked
     // for doesn't, whoever its log names.
-    let tell = match source.tell {
-        Tell::Door => Tell::Door,
-        Tell::Nothing => crate::doors::tell(app, &source.from).await,
-    };
-    let source = Source { id, tell, ..source };
+    app.doors.changed();
+    let source = Source { id, ..source };
     tokio::spawn(run(app.clone(), source, Some(place), false));
     Ok(Asked {
         id,
@@ -1373,11 +1363,9 @@ pub async fn resume(app: &Arc<App>, id: u64) -> Result<(), ServerError> {
     if let Some((from, space, replica, grant)) = claimed {
         let from = Host::parse(&from)
             .map_err(|_| ServerError::Corrupt(format!("space {id} moves from a bad domain")))?;
-        let tell = crate::doors::tell(app, &from).await;
         let source = Source {
             id,
             from,
-            tell,
             space: u(space),
             copier,
             replica,
@@ -1564,6 +1552,7 @@ impl From<sqlx::Error> for Copying {
 async fn read_log_within(
     app: &App,
     source: &Source,
+    give: Give<'_>,
     root: [u8; 32],
     within: Duration,
 ) -> Result<(Vec<Signed>, Community), Copying> {
@@ -1577,7 +1566,7 @@ async fn read_log_within(
         }
     };
     tokio::select! {
-        read = read_log(app, source, root) => read,
+        read = read_log(app, source, give, root) => read,
         () = tokio::time::sleep(within) => {
             let within = within.as_secs();
             Err(Copying::Unreachable(format!(
@@ -1595,9 +1584,10 @@ async fn read_log_within(
 pub(crate) async fn read_log(
     app: &App,
     source: &Source,
+    give: Give<'_>,
     root: [u8; 32],
 ) -> Result<(Vec<Signed>, Community), Copying> {
-    let first: pb::PeerLog = pull(app, source, &source.path("log")).await?;
+    let first: pb::PeerLog = pull_giving(app, source, give, &source.path("log")).await?;
     let Some(founding) = first.entries.first() else {
         return Err(Copying::Invalid("the log is empty".into()));
     };
@@ -1630,7 +1620,9 @@ pub(crate) async fn read_log(
             return Ok((entries, state));
         }
         let path = format!("{}?after={}", source.path("log"), state.head_sequence);
-        page = pull::<pb::PeerLog>(app, source, &path).await?.entries;
+        page = pull_giving::<pb::PeerLog>(app, source, give, &path)
+            .await?
+            .entries;
     }
 }
 
@@ -1639,11 +1631,21 @@ async fn pull<T: moose_proto::Message + Default>(
     source: &Source,
     path: &str,
 ) -> Result<T, PullError> {
+    pull_giving(app, source, Give::IfTold, path).await
+}
+
+/// As [`pull`], with what `give` allows of this server's door.
+async fn pull_giving<T: moose_proto::Message + Default>(
+    app: &App,
+    source: &Source,
+    give: Give<'_>,
+    path: &str,
+) -> Result<T, PullError> {
     let pulled = peer::pull_granted(
         app,
         &source.from,
         path,
-        source.tell,
+        give,
         source.grant.as_ref(),
         PULL_TIMEOUT,
         PULL_BYTES,
@@ -3138,7 +3140,7 @@ async fn fetch_file(
         app,
         &source.from,
         &path,
-        source.tell,
+        Give::IfTold,
         source.grant.as_ref(),
         FILE_TIMEOUT,
         max,
@@ -3252,11 +3254,9 @@ async fn fetch_hosted(app: &App, id: i64) -> Result<Option<Duration>, ServerErro
     };
     let from = Host::parse(&from)
         .map_err(|_| ServerError::Corrupt(format!("space {id} came from a bad domain")))?;
-    let tell = crate::doors::tell(app, &from).await;
     let source = Source {
         id: u(id),
         from,
-        tell,
         space: u(space),
         copier: [0; 16],
         replica: false,
@@ -3890,9 +3890,9 @@ pub async fn check_ready(
     let path = format!("/v1/peer/moves/{}?from={space}", m.space);
     // Any member may name any server here: it gets the door only if this
     // one deals with it.
-    let tell = crate::doors::tell(app, &to).await;
+    let give = Give::IfTold;
     let ready =
-        peer::pull_granted::<pb::PeerMoveReady>(app, &to, &path, tell, None, PULL_TIMEOUT, 4096)
+        peer::pull_granted::<pb::PeerMoveReady>(app, &to, &path, give, None, PULL_TIMEOUT, 4096)
             .await;
     if state.is_conversation() && !conversation.is_member_home(&to).await {
         let granted = match &ready {

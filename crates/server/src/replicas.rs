@@ -41,7 +41,7 @@ use tokio::sync::Semaphore;
 use tokio::task::{JoinError, JoinSet};
 
 use crate::community::Failure;
-use crate::doors::Tell;
+use crate::doors::Give;
 use crate::error::{ApiError, ServerError};
 use crate::identity::Session;
 use crate::moves::{self, Copied, Copying, Lack, Pace, Source, Stage, Visit};
@@ -382,8 +382,6 @@ impl Follower {
         let ids: BTreeSet<u64> = claimed.iter().map(|c| c.0 as u64).collect();
         // Another process took over one whose lease lapsed here.
         followed.retain(|id, _| ids.contains(id));
-        // Read at most once, however many are new.
-        let mut told = None;
         for (id, from, space, checked, account, moving) in claimed {
             let id = id as u64;
             let Ok(from) = Host::parse(&from) else {
@@ -408,17 +406,9 @@ impl Follower {
             if pulled.contains(&id) {
                 continue;
             }
-            if told.is_none() {
-                told = Some(crate::doors::told_to(app).await.unwrap_or_else(|e| {
-                    tracing::warn!(error = %e, "which servers may be told this one's door couldn't be read; none is told now");
-                    Default::default()
-                }));
-            }
-            let tell = Tell::among(told.as_ref().expect("just read"), &from);
             let source = Source {
                 id,
                 from,
-                tell,
                 space: space as u64,
                 copier: token,
                 replica: true,
@@ -506,13 +496,12 @@ impl Follower {
                     .map(|id| self.followed[id].source.space.to_string())
                     .collect();
                 let path = format!("/v1/peer/heads?spaces={}", spaces.join(","));
-                // One hub's, so one answer for them all.
-                let tell = self.followed[&page[0]].source.tell;
                 let (app, to, page) = (self.app.clone(), name.clone(), page.to_vec());
                 let task = self.work.spawn(async move {
                     let asked = Instant::now();
+                    let give = Give::IfTold;
                     let heads =
-                        peer::pull_granted(&app, &to, &path, tell, None, PULL_TIMEOUT, 1 << 20)
+                        peer::pull_granted(&app, &to, &path, give, None, PULL_TIMEOUT, 1 << 20)
                             .await;
                     Done::Heads(page, heads, asked.elapsed())
                 });
@@ -883,6 +872,7 @@ async fn settle(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Fo
                 Ok(r) if r.rows_affected() == 0 => return None,
                 Ok(_) => {
                     tracing::info!(space = id, to = %hub.domain, "a replica follows its conversation to its new hub");
+                    app.doors.changed();
                     f.source = f.source.at(hub.domain, hub.space);
                 }
                 Err(e) => {

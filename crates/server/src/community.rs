@@ -841,6 +841,12 @@ impl CommunityService {
     /// group's new readers, that it must be committed at this head before
     /// messages in its channels open, ranking who commits it.
     fn track(&self, state: &Community, effect: &Effect) {
+        if !matches!(
+            effect,
+            Effect::ChannelsChanged(_) | Effect::MessageDeleted { .. }
+        ) {
+            self.events.membership_changed();
+        }
         self.rehold(state);
         let mut views = self.views.write().expect("views lock");
         let views = &mut *views;

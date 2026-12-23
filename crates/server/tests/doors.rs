@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use common::kept::{Recorder, move_there, until_ready_to_move};
 use common::*;
 use moose_core::address::Host;
-use moose_server::doors::{self, Door};
+use moose_server::doors::{self, Door, Give, Named};
 use moose_server::peer::{self, PullError};
 use sha2::{Digest, Sha256};
 
@@ -1015,34 +1016,8 @@ async fn a_copy_only_a_stranger_asked_for_tells_nobody_the_door() {
 
         let (mut at_a, _) = Client::login_with(&a, &mallory, document()).await;
         let copy = if moves {
-            let started = Instant::now();
-            let to = loop {
-                at_a.space = 0;
-                let ask = Request::MoveSpace(pb::MoveSpace {
-                    from: "c.example".into(),
-                    space,
-                    root_hash: root.clone(),
-                    grant: None,
-                });
-                let Reply::MoveState(state) = at_a.request(ask).await.unwrap() else {
-                    panic!("not how far the copy got");
-                };
-                if state.state == pb::move_state::State::Ready as i32 {
-                    break state.space;
-                }
-                assert!(started.elapsed() < Duration::from_secs(30), "{state:?}");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            };
-            let base_sequence = at_c.head().await.sequence;
-            let to_a = Change::HubMove(pb::HubMove {
-                space: to,
-                to_domain: A.into(),
-                reason: pb::MoveReason::Manual as i32,
-                base_sequence,
-                reachability: vec![],
-            });
-            let entry = at_c.entry(&mallory.identity, to_a).await;
-            at_c.submit(entry).await.unwrap();
+            let to = until_ready_to_move(&mut at_a, "c.example", space, &root).await;
+            move_there(&mut at_c, &mallory, A, to).await;
             until("it lands", async || {
                 sqlx::query_scalar::<_, bool>("SELECT landed FROM spaces WHERE id = $1")
                     .bind(to as i64)
@@ -1122,6 +1097,126 @@ async fn a_strangers_copy_counts_once_someone_here_asks_for_it() {
         told.push(hers.open_space(copy).await.unwrap().door);
     }
     assert_eq!(told, ["", FIRST]);
+}
+
+/// A copy that this server's own people don't count for follows its
+/// conversation to whatever server somebody moves it to: that one is told
+/// nothing, though the hub before it was told the door for others here.
+#[tokio::test]
+async fn a_copy_hands_no_door_to_the_server_its_conversation_moves_to() {
+    let (to_a, to_c) = (Recorder::start().await, Recorder::start().await);
+    let all = servers_each(&[A, "c.example", B], |i, _, c| {
+        if i == 2 {
+            c.door = Door::parse(FIRST);
+            to_a.between(c, A);
+            to_c.between(c, "c.example");
+        }
+    })
+    .await;
+    let (a, c, b) = (&all[0], &all[1], &all[2]);
+    let mut chat = common::kept::conversation(a, pb::SpaceKind::Group).await;
+    let mallory = Person::new();
+    let theirs = "mallory@c.example";
+    let alice = &chat.alice;
+    common::kept::join_by_invite(a, &mut chat.at_a_alice, alice, &mallory, theirs).await;
+    // Bob, at home on B, has another conversation with Alice, so A is told,
+    // and never opens this one there.
+    account(b, &chat.bob, "bob@b.example").await;
+    let (alice, bob) = ((alice, "alice@a.example"), (&chat.bob, "bob@b.example"));
+    conversation(b, bob, alice).await;
+    let document = || mallory.document_at(theirs, 1);
+    let (mut at_b, _) = Client::login_with(b, &mallory, document()).await;
+    let copy = common::kept::until_kept(&mut at_b, A, chat.space, &chat.root).await;
+    until("the hub is asked with the door", async || {
+        to_a.doors("/v1/peer/heads").last() == Some(&Some(FIRST.into()))
+    })
+    .await;
+
+    let mut at_c = common::kept::at_home(c, &mallory, theirs).await;
+    let to = until_ready_to_move(&mut at_c, A, chat.space, &chat.root).await;
+    let (mut at_a, _) = Client::login_with(a, &mallory, document()).await;
+    at_a.open_space(chat.space).await.unwrap();
+    move_there(&mut at_a, &mallory, "c.example", to).await;
+    until("the copy follows", async || {
+        to_c.doors("/v1/peer/heads").len() > 2
+    })
+    .await;
+    let told = to_c.doors("/");
+    assert!(told.iter().all(Option::is_none), "the door went out");
+
+    // Once Bob opens it, its hub is told, as any he deals with.
+    let (mut at_b, _) = Client::login_with(b, &chat.bob, bob.0.document_at(bob.1, 1)).await;
+    at_b.open_space(copy).await.unwrap();
+    until("its hub is told", async || {
+        to_c.doors("/v1/peer/heads").last() == Some(&Some(FIRST.into()))
+    })
+    .await;
+}
+
+/// Who may be told is looked at as each request goes out.
+#[tokio::test]
+async fn a_ban_or_a_suspension_keeps_the_door_from_the_next_request() {
+    for suspends in [false, true] {
+        let (to_a, to_c) = (Recorder::start().await, Recorder::start().await);
+        let all = servers_each(&[A, B], |i, _, c| {
+            if i == 1 {
+                c.door = Door::parse(FIRST);
+                to_a.between(c, A);
+                to_c.between(c, "c.example");
+            }
+        })
+        .await;
+        let (a, b) = (&all[0], &all[1]);
+        let chat = common::kept::conversation(a, pb::SpaceKind::Group).await;
+        let mut at_b = common::kept::at_home(b, &chat.bob, "bob@b.example").await;
+        common::kept::until_kept(&mut at_b, A, chat.space, &chat.root).await;
+        until("the hub is asked for its head", async || {
+            !to_a.doors("/v1/peer/heads").is_empty()
+        })
+        .await;
+        // From the first one on, which came before there was a copy.
+        assert!(to_a.doors("/v1/").iter().all(Option::is_some));
+
+        // Naming a server is good for that one alone.
+        for (named, door) in [(A, None), ("c.example", Some(FIRST.to_string()))] {
+            to_c.forget();
+            let named = Named::new(chat.bob.id(), host(named));
+            let (to, within) = (host("c.example"), Duration::from_secs(5));
+            let give = Give::Named(&named);
+            let asked = b.app.peers.get(&to, "/v1/x", ("", give), None, within, 99);
+            asked.await.unwrap();
+            assert_eq!(to_c.doors("/v1/x"), [door]);
+        }
+
+        if suspends {
+            moose_server::operator::suspend(&b.pool, "bob")
+                .await
+                .unwrap();
+        } else {
+            common::kept::banned_from(b, &chat.bob).await;
+        }
+        // One under way meanwhile may still carry it.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        to_a.forget();
+        until("the hub is asked again", async || {
+            !to_a.doors("/v1/peer/heads").is_empty()
+        })
+        .await;
+        let told = to_a.doors("/");
+        assert!(told.iter().all(Option::is_none), "suspends: {suspends}");
+
+        // What this process hears nothing of counts within seconds.
+        if suspends {
+            sqlx::query("UPDATE home_accounts SET suspended_at = NULL")
+                .execute(&b.pool)
+                .await
+                .unwrap();
+            until("the hub is asked with the door again", async || {
+                to_a.doors("/v1/peer/heads").last() == Some(&Some(FIRST.into()))
+            })
+            .await;
+        }
+    }
 }
 
 /// Someone banned can found a conversation, and be in it as somebody else

@@ -42,7 +42,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::account::Failure;
 use crate::community::CommunityService;
-use crate::doors::Tell;
+use crate::doors::Give;
 use crate::error::ApiError;
 use crate::gateway::{self, AssemblySlot, To, client_ip, now_seconds};
 use crate::identity::{self, Session};
@@ -982,7 +982,10 @@ impl Relays {
         // Only for a member, and refused as one not kept otherwise, so no
         // account learns which conversations others here are in.
         match self.app.spaces.get(space).await {
-            Ok(Some(replica)) if replica.is_member(&self.session.identity).await => {}
+            // It counts for them from now on: its hub is told the door.
+            Ok(Some(replica)) if replica.is_member(&self.session.identity).await => {
+                crate::doors::opened(&self.app, &replica, &self.session.identity).await;
+            }
             Ok(_) => return Some(to.error(id, &not_kept(), "not a member of the replica")),
             Err(e) => return Some(to.error(id, &ApiError::internal(), &e.to_string())),
         }
@@ -1007,11 +1010,7 @@ impl Relays {
         }
         .encode_to_vec();
         let (jobs, queue) = mpsc::channel(JOBS);
-        // The hub of a conversation this account is in here: one it deals
-        // with for them.
-        let tell = crate::doors::tell_for(&self.app, &self.session.identity).await;
         let link = Link {
-            tell,
             app: self.app.clone(),
             person: self.session.identity,
             space,
@@ -1049,8 +1048,6 @@ struct Link {
     space: u64,
     hub: Host,
     hub_space: u64,
-    /// Whether the hub is told this server's door.
-    tell: Tell,
     out: mpsc::Sender<ToDevice>,
 }
 
@@ -1068,7 +1065,7 @@ impl Link {
             .post_streaming(
                 &self.hub,
                 &path,
-                (&signature, self.tell),
+                (&signature, Give::IfTold),
                 open,
                 ANSWER_TIMEOUT,
                 STREAM_LASTS,
@@ -1195,7 +1192,7 @@ impl Link {
             .post_streaming(
                 &self.hub,
                 &path,
-                (&signature, self.tell),
+                (&signature, Give::IfTold),
                 body,
                 timeout,
                 timeout,

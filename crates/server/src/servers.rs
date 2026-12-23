@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, State};
@@ -28,7 +28,7 @@ use webauthn_rs::prelude::Url;
 
 use crate::account::Failure;
 use crate::config::Config;
-use crate::doors::{Door, Tell};
+use crate::doors::{Door, Give};
 use crate::error::ServerError;
 use crate::gateway::client_ip;
 use crate::limits::{Episodes, Limiter, Places};
@@ -352,8 +352,12 @@ pub struct Peers {
     /// For the origins `MOOSE_PEER_ORIGINS` names, as given.
     listed: reqwest::Client,
     origins: BTreeMap<Host, Url>,
-    /// This server's own door, which the ones it signs requests to are told.
+    /// This server's own door, which some of those it signs requests to are
+    /// told ([`crate::doors::given`]).
     door: Option<Door>,
+    /// Whose server this is, which knows who may be told; none is until it
+    /// is set.
+    app: OnceLock<Weak<App>>,
     /// The doors of others that gave one.
     ways: Mutex<HashMap<Host, Way>>,
     /// Cards read through doors that requests gave: `None` where that
@@ -515,6 +519,7 @@ impl Peers {
             listed: builder().build().expect("an HTTP client"),
             origins,
             door,
+            app: OnceLock::new(),
             ways: Mutex::default(),
             behind: Mutex::default(),
             trying: Mutex::default(),
@@ -845,16 +850,30 @@ impl Peers {
         Ok(other)
     }
 
-    /// `request` with the `Moose-Peer` header `signature`, and this server's
-    /// door where `tell` says so.
+    /// Set once, as the server starts.
+    pub(crate) fn belong_to(&self, app: &Arc<App>) {
+        let _ = self.app.set(Arc::downgrade(app));
+    }
+
+    /// This server's door, if a request going to `domain` now carries it.
+    async fn door_for(&self, domain: &Host, give: Give<'_>) -> Option<&Door> {
+        let door = self.door.as_ref()?;
+        let app = self.app.get()?.upgrade()?;
+        crate::doors::given(&app, domain, give)
+            .await
+            .then_some(door)
+    }
+
+    /// `request` with the `Moose-Peer` header `signature`, and `door`, as
+    /// [`Peers::door_for`] gave it for the server it goes to.
     fn signed(
         &self,
         request: reqwest::RequestBuilder,
         signature: &str,
-        tell: Tell,
+        door: Option<&Door>,
     ) -> reqwest::RequestBuilder {
         let request = request.header(crate::peer::HEADER, signature);
-        match self.door.as_ref().filter(|_| tell == Tell::Door) {
+        match door {
             Some(door) => {
                 let mut value = header::HeaderValue::from_str(door.as_str()).expect("hex digits");
                 value.set_sensitive(true);
@@ -865,7 +884,7 @@ impl Peers {
     }
 
     /// `GET path` at `domain` with the `Moose-Peer` header `signature`, and
-    /// this server's door if `tell` says so (and the `Moose-Grant` header
+    /// this server's door if that server is given it (and the `Moose-Grant` header
     /// `grant`, when given), under the same fetch rules as cards: HTTPS to a
     /// public address (or the origin `MOOSE_PEER_ORIGINS` names), no
     /// redirects. The whole call (connecting, the answer and its body) has `timeout`; a body
@@ -874,20 +893,25 @@ impl Peers {
         &self,
         domain: &Host,
         path: &str,
-        (signature, tell): (&str, Tell),
+        (signature, give): (&str, Give<'_>),
         grant: Option<&str>,
         timeout: Duration,
         max_bytes: usize,
     ) -> Result<Answer, String> {
+        let door = self.door_for(domain, give).await;
         let request = |client: &reqwest::Client, url| {
-            let request = self.signed(client.get(url).timeout(timeout), signature, tell);
+            let request = self.signed(client.get(url).timeout(timeout), signature, door);
             match grant {
                 Some(grant) => request.header(crate::peer::GRANT_HEADER, grant),
                 None => request,
             }
         };
         let answer = self.ask(domain, path, request).await;
-        body_within(answer, domain, path, max_bytes).await
+        let answer = body_within(answer, domain, path, max_bytes).await?;
+        Ok(Answer {
+            door: door.is_some(),
+            ..answer
+        })
     }
 
     /// `POST path` at `domain` with `body` and the `Moose-Peer` header
@@ -897,14 +921,15 @@ impl Peers {
         &self,
         domain: &Host,
         path: &str,
-        (signature, tell): (&str, Tell),
+        (signature, give): (&str, Give<'_>),
         body: Vec<u8>,
         timeout: Duration,
         max_bytes: usize,
     ) -> Result<(reqwest::StatusCode, Vec<u8>), String> {
         let body = axum::body::Bytes::from(body);
+        let door = self.door_for(domain, give).await;
         let request = |client: &reqwest::Client, url| {
-            self.signed(client.post(url), signature, tell)
+            self.signed(client.post(url), signature, door)
                 .header(header::CONTENT_TYPE, "application/x-protobuf")
                 .body(body.clone())
                 .timeout(timeout)
@@ -932,14 +957,15 @@ impl Peers {
         &self,
         domain: &Host,
         path: &str,
-        (signature, tell): (&str, Tell),
+        (signature, give): (&str, Give<'_>),
         body: Vec<u8>,
         timeout: Duration,
         lasting: Duration,
     ) -> Result<reqwest::Response, String> {
         let body = axum::body::Bytes::from(body);
+        let door = self.door_for(domain, give).await;
         let request = |client: &reqwest::Client, url| {
-            self.signed(client.post(url), signature, tell)
+            self.signed(client.post(url), signature, door)
                 .header(header::CONTENT_TYPE, "application/x-protobuf")
                 .body(body.clone())
                 .timeout(lasting)
@@ -1127,6 +1153,8 @@ pub struct Answer {
     /// `Retry-After`, in seconds, if it named one.
     pub retry_after: Option<u64>,
     pub body: Vec<u8>,
+    /// Whether the request carried this server's door.
+    pub door: bool,
 }
 
 /// What went wrong with a request for `path` at `domain`, without the
@@ -1167,6 +1195,7 @@ pub(crate) async fn body_within(
         status: response.status(),
         retry_after,
         body,
+        door: false,
     })
 }
 
@@ -1309,12 +1338,12 @@ mod tests {
         }
         answering.await.unwrap();
         errors.push(peers.key(&domain, false).await.unwrap_err().to_string());
-        let posted = peers.post(&domain, "/v1/x", ("", Tell::Nothing), Vec::new(), within, 5);
+        let posted = peers.post(&domain, "/v1/x", ("", Give::Nothing), Vec::new(), within, 5);
         errors.push(posted.await.unwrap_err());
         let streamed = peers.post_streaming(
             &domain,
             "/v1/x",
-            ("", Tell::Nothing),
+            ("", Give::Nothing),
             Vec::new(),
             within,
             within,

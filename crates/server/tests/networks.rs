@@ -220,6 +220,49 @@ async fn a_copy_kept_for_the_network_tells_its_members_homes_no_door() {
     );
 }
 
+/// The network's word is for its own servers, not for one outside it that a
+/// member moves the conversation to.
+#[tokio::test]
+async fn a_copy_kept_for_the_network_hands_no_door_to_a_server_outside_it() {
+    let door = moose_server::doors::Door::parse("00112233445566778899aabbccddeeff");
+    let (to_a, to_c) = (kept::Recorder::start().await, kept::Recorder::start().await);
+    let all = network_with(|c| {
+        if c.domain == host(B) {
+            c.door = door.clone();
+            to_a.between(c, A);
+            to_c.between(c, C);
+        }
+    })
+    .await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let mut chat = kept::conversation(a, pb::SpaceKind::Group).await;
+    // At home on b, which goes on keeping the copy, and never opens it there.
+    kept::at_home(b, &chat.bob, "bob@b.example").await;
+    let mallory = Person::new();
+    let theirs = "mallory@c.example";
+    let alice = &chat.alice;
+    kept::join_by_invite(a, &mut chat.at_a_alice, alice, &mallory, theirs).await;
+    name_servers(&mut chat.at_a_alice, alice, &[B], &[]).await;
+    let within = Duration::from_secs(60);
+    until("b asking a for its head", within, || async {
+        !to_a.doors("/v1/peer/heads").is_empty()
+    })
+    .await;
+    assert!(to_a.doors("/v1/peer/").iter().all(Option::is_some));
+
+    let mut at_c = kept::at_home(c, &mallory, theirs).await;
+    let to = kept::until_ready_to_move(&mut at_c, A, chat.space, &chat.root).await;
+    let (mut at_a, _) = Client::login_with(a, &mallory, mallory.document_at(theirs, 1)).await;
+    at_a.open_space(chat.space).await.unwrap();
+    kept::move_there(&mut at_a, &mallory, C, to).await;
+    until("b asking c", within, || async {
+        !to_c.doors("/v1/peer/").is_empty()
+    })
+    .await;
+    let told = to_c.doors("/");
+    assert!(told.iter().all(Option::is_none), "the door went out");
+}
+
 /// What a network peer had kept here takes none of the room for copies that
 /// people without an account here ask for.
 #[tokio::test]
