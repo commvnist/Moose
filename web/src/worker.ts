@@ -11109,11 +11109,15 @@ async function moveLoses(): Promise<string | null> {
   let lost = [...listsLacking, ...Object.keys(saved.vaultSeen?.lacks ?? {})];
   const { token } = saved;
   if (token && saved.vaultKey && !movedTo()) {
-    // As it is before this device puts anything back.
-    await vault.idle;
-    const listing = await within(vault.list(() => vaultItems(token)).catch(() => null), HOME_TIMEOUT_MS);
-    if (listing) lost = lostFrom(listing, holdsItem, isVaultList);
-    if (listing) await within(readVault(), HOME_TIMEOUT_MS);
+    const look = async () => {
+      // As it is before this device puts anything back.
+      await vault.idle;
+      const listing = await vault.list(() => vaultItems(token));
+      if (!listing) return;
+      lost = lostFrom(listing, holdsItem, isVaultList);
+      await readVault();
+    };
+    await within(look().catch(() => undefined), HOME_TIMEOUT_MS);
   }
   // What this app doesn't know stays behind in any case.
   const known = lost.filter((item) => item in ITEM_NAMES);

@@ -1615,7 +1615,8 @@ function Shell({
         <PasswordChanged change={screen.home.passwordChanged} />
       ) : (
         (screen.home?.newSignIns && <NewSignIns change={screen.home.newSignIns} />) ||
-        (!!screen.home?.listsFrom && <ListsFrom at={screen.home.listsFrom / 1000} />)
+        // One at a time over the chat: a warning there goes first.
+        (!!screen.home?.listsFrom && !screen.warning && <ListsFrom at={screen.home.listsFrom / 1000} />)
       )}
       <ServerRail screen={screen} onAdd={() => setAdding(true)} />
       {screen.atHome && screen.home ? (

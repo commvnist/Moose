@@ -155,6 +155,15 @@ test("the app can load itself again as a dialog closes", async ({ page }) => {
   await loaded;
 });
 
+test("of the notices about saved lists, the chat has one over it at a time, a warning first", async ({ page }) => {
+  const home = { ...screen.home!, listsFrom: 1_700_000_000_000 };
+  await open(page, { home, warning: "Your server gave this device an older copy.", warningEnds: true });
+  await expect(page.getByRole("region", { name: "Warning" })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Your saved lists" })).toHaveCount(0);
+  await open(page, { home });
+  await expect(page.getByRole("region", { name: "Your saved lists" })).toBeVisible();
+});
+
 test("a move that fails is told to whoever asked, with its settings closed or open", async ({ page }) => {
   const copies = { hub: "here.example", network: [], named: ["there.example"], revealing: 0, moveTo: ["there.example"] };
   await open(page, { copies });

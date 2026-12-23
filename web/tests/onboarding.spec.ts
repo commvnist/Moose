@@ -7716,6 +7716,15 @@ test("a move of home says first which saved lists it would lose", async ({ brows
     await vault.write("index", { ...index, items: { ...index.items, blocked: 5 } });
     const dialog = await opened();
     await expect(dialog).toContainText("Your server doesn't have the newest copy of: blocked people.");
+    // A home that doesn't answer holds a move away from it up only once.
+    await page.context().route(/\/v1\/account\/vault/, () => undefined);
+    await page.reload();
+    await (await settingsOf(page, "Account")).getByRole("button", { name: "Move home…" }).click();
+    await expect(dialog.getByRole("button", { name: "Make this my home" })).toBeEnabled({ timeout: 13_000 });
+    await expect(dialog).toContainText("Your server doesn't have the newest copy of: blocked people.");
+    await page.context().unrouteAll({ behavior: "ignoreErrors" });
+    await page.reload();
+    await opened();
     await screen(page, "74-move-loses-lists");
     await phones(page, dialog, "74-phone-move-loses-lists");
     await dialog.getByRole("button", { name: "Make this my home" }).click();
