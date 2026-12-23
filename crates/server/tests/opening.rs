@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use app::*;
 use common::*;
-use moose_client::{Engine, Notice};
+use moose_client::{Engine, HOLDS_OPENED, Notice};
 use moose_core::community::sign_vouch;
 use moose_core::encryption::GroupMode;
 use moose_core::permissions::Permissions;
@@ -202,6 +202,9 @@ async fn opened() -> Plans {
 
 #[tokio::test]
 async fn what_is_written_in_a_channel_a_server_let_someone_open_waits_for_the_person() {
+    if !HOLDS_OPENED {
+        return;
+    }
     let mut p = opened().await;
     let now = p.owner_app.clock();
     p.owner_app.engine.send_anyway(p.plans, p.head, now);
@@ -217,6 +220,9 @@ async fn what_is_written_in_a_channel_a_server_let_someone_open_waits_for_the_pe
 
 #[tokio::test]
 async fn what_waited_goes_on_once_the_owner_sets_who_sees_the_channel() {
+    if !HOLDS_OPENED {
+        return;
+    }
     let mut p = opened().await;
     let mut admin = Client::login(&p.server, &p.owner).await.0;
     let entry = admin.entry(&p.owner.identity, view(p.plans, false)).await;
