@@ -1626,3 +1626,16 @@ test("the home is asked for the door of a server a conversation leads to, and ne
   expect(doors.join()).toContain("far.example");
   expect(doors.join()).not.toContain("club.example");
 });
+
+test("a door that no longer leads in never takes another's place in the account's list, which is tried then", async ({ context }) => {
+  const entry = { server: HUB, addedAt: 1, door: SECOND };
+  await device(context, false, { list: [entry], doors: { [HUB]: { door: FIRST, hidden: true } } });
+  const app = await tab(context);
+  await walled(app);
+  await app.worker.evaluate(() => ((globalThis as any).marks = true));
+  const listed = () => app.worker.evaluate((host) => (globalThis as any).inside.saved().list.find((e: any) => e.server === host)?.door, HUB);
+  await ask(app, { op: "preview", host: HUB, inviteCode: "code" }).catch(() => undefined);
+  expect(await listed()).toBe(SECOND);
+  const asked = (await app.worker.evaluate(() => (globalThis as any).asked)) as string[];
+  expect(asked.join()).toContain(`/${SECOND}/enter`);
+});

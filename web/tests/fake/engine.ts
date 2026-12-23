@@ -233,4 +233,13 @@ export const member_identity = () => JSON.stringify({ document: "", profile: "BB
 export const public_key_of = () => "device";
 export const vault_seal = () => "AA";
 export const merge_servers = (list: string) => list;
+export const invite_id = (code: string) => `id of ${code}`;
+/// Only where a test has it (`marks`): one needs it to fail.
+export const mark_entry = (list: string, key: string, id: string, present: boolean, now: number, extra: string) => {
+  if (!(globalThis as { marks?: boolean }).marks) throw new Error("mark_entry: not in the stand-in");
+  return JSON.stringify([
+    ...JSON.parse(list).filter((e: Record<string, unknown>) => e[key] !== id),
+    { [key]: id, [present ? "addedAt" : "removedAt"]: now || 2, ...JSON.parse(extra) },
+  ]);
+};
 export const merge_entries = (_kind: string, list: string) => list;

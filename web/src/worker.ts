@@ -217,7 +217,7 @@ import { end, Saver, type Keep } from "./saver";
 import { MIN_PASSWORD, passwordProblem } from "./password";
 import { KEY_STORES_OFFERED, freeUp, keeperFailed, type KeyStoreAnswer, type KeyStoreCall, type KeyStoreError, type KeyStoreKind, } from "./keyStore";
 import { noAnswer, refusalOf } from "./refusal";
-import { ShutOut, afterFailing, asksFirst, doorOf, doubt, enter, fetch, isHidden, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./ways";
+import { ShutOut, afterFailing, asksFirst, doorOf, doubt, enter, fetch, isHidden, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./ways";
 
 /// How long this device keeps a recovery key nobody has saved yet. After
 /// it, the account can never have one: replacing it takes the old one.
@@ -342,7 +342,7 @@ function keepDoors() {
   }
   let list = saved.list;
   for (const { server, addedAt: _added, removedAt: _removed, ...kept } of present(list)) {
-    const door = doors[server.split("!")[0]]?.door;
+    const door = leadingTo(server.split("!")[0]);
     if (!door || kept.door === door) continue;
     // As in `markMembers`.
     list = JSON.parse(mark_entry(JSON.stringify(list), "server", server, true, 0, JSON.stringify({ ...kept, door }))) as ListEntry[];
@@ -12932,6 +12932,7 @@ async function openAccount(step?: string): Promise<Opened> {
       .catch((error: unknown) => console.error("moose: old device-lock shares not dropped:", error));
   }
   takeWays(saved.doors ?? {});
+  for (const { server, door } of present(saved.list)) if (door) spare(server.split("!")[0], door);
   await persist();
   active = saved.home;
   whoAmI(saved);

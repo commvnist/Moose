@@ -126,6 +126,13 @@ async function keep(host: string) {
   home.changed(host);
 }
 
+/// The door that let this device in at `host`, as last asked, or null: the
+/// only one worth telling the account's other devices.
+export const leadingTo = (host: string): string | null => {
+  const w = ways.get(host);
+  return w?.through ? w.door : null;
+};
+
 /// The door kept for `host`, or null.
 export const doorOf = (host: string): string | null => ways.get(host)?.door ?? null;
 
