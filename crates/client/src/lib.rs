@@ -8930,6 +8930,17 @@ impl Engine {
             messages,
             control_apart,
         } = page;
+        let slot = self.slot_of(channel);
+        let slot = slot.and_then(|slot| self.slots.get(&slot));
+        if slot.is_none_or(|s| s.group.is_none()) {
+            // Nothing opens, so this says nothing of what is there: it is
+            // read once the channel is ready again.
+            self.history(channel, messages);
+            return;
+        }
+        // Only of these is it sure that they show nothing, whatever this
+        // device knows by now.
+        let empty = messages.iter().all(|m| m.control || m.deletion);
         if control_apart && back.pages == 0 {
             self.ask_control_rows(channel);
         }
@@ -8947,7 +8958,7 @@ impl Engine {
         back.pages += 1;
         if let (Some(newest), Some(oldest)) = (newest, oldest) {
             back.empty = match back.empty {
-                _ if shown > 0 => None,
+                _ if shown > 0 || !empty => None,
                 None => Some((newest + 1, oldest)),
                 Some((before, _)) => Some((before, oldest)),
             };
