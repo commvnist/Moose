@@ -118,9 +118,14 @@ export interface RowProps {
 }
 
 /// How a message on its way stands.
-export type Going = "sending" | "waiting";
+export type Going = "sending" | "waiting" | "held";
+const EDITED: Record<Going, string> = {
+  sending: "(edited, sending…)",
+  waiting: "(edited, waiting for a connection)",
+  held: "(edited, waiting: read the notice below)",
+};
 /// "held": until the person answers the notice over what they type.
-export type State = Going | "held" | Failure;
+export type State = Going | Failure;
 
 /// How a message that wasn't sent stands: one "lost" hasn't got its files at
 /// hand any more, one "unsure" may have arrived all the same.
@@ -268,7 +273,7 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
                   {shown.edited && (
                     <small className="muted edited">
                       {" "}
-                      {props.saving ? (props.saving === "waiting" ? "(edited, waiting for a connection)" : "(edited, sending…)") : "(edited)"}
+                      {props.saving ? EDITED[props.saving] : "(edited)"}
                     </small>
                   )}
                 </div>

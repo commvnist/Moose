@@ -6,7 +6,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { CLOSED, hasUnread, namesClosed, readable } from "../src/names";
 import { permissionsOf } from "./fake/permissions";
 import type { Channel, LockState, Member, Role, Screen, View } from "../src/protocol";
-import { risen, startedOlder, type Rises } from "../src/starts";
+import { judgeStarts, risen, startedOlder, type Rises } from "../src/starts";
 import { watchConsole } from "./console";
 import { baseScreen } from "./fake/screen";
 
@@ -14,6 +14,7 @@ watchConsole();
 
 const me = "01".repeat(32);
 const sam = "02".repeat(32);
+const eve = "03".repeat(32);
 
 const channel = (id: number, name: string, kind: "text" | "voice" = "text"): Channel => ({
   ...{ id, name, topic: "", kind, forum: false, category: null, position: id },
@@ -75,7 +76,8 @@ async function look(page: Page, name: string, list = false) {
     if (width === 360 && list && (await back.isVisible())) await back.click();
     for (const colorScheme of ["light", "dark"] as const) {
       await page.emulateMedia({ colorScheme });
-      await page.waitForTimeout(300);
+      // The mark of what waits fades in after a second.
+      await page.waitForTimeout(1_300);
       if (dir) await page.screenshot({ path: `${dir}/${name}${width === 360 ? "-phone-360" : ""}${colorScheme === "dark" ? "-dark" : ""}.png` });
     }
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${name} at ${width}`).toBe(true);
@@ -93,6 +95,7 @@ test("everything is named anew beside others only from the dialog that says so",
   const dialog = page.getByRole("dialog", { name: "Give new names" });
   const save = dialog.getByRole("button", { name: "Save names" });
   await expect(save).toBeDisabled();
+  await expect(dialog.getByText("A new name replaces the old one for everyone, also for those who can still read it.")).toBeVisible();
   await expect(dialog.getByText("their next message brings back those you leave out")).toBeVisible();
   await dialog.getByLabel("Text channel 2").fill("Book Talk");
   await dialog.getByLabel("Voice channel").fill("Reading Room");
@@ -107,15 +110,21 @@ test("everything is named anew beside others only from the dialog that says so",
   ]);
 });
 
-test("where nobody else can bring the names back, or some are there, new ones are ordinary changes", async ({ page }) => {
-  for (const changed of [{ namesLost: true, mayNameAnew: true }, { namesLost: true, namesKey: "a2V5" }, { namesKey: "a2V5" }]) {
+for (const [when, changed] of [
+  ["nobody else can bring the names back", { namesLost: true, mayNameAnew: true }],
+  ["nobody can bring back those left", { namesLost: true, namesKey: "a2V5" }],
+  ["some names are there", { namesKey: "a2V5" }],
+] as const) {
+  test(`where ${when}, new ones are ordinary changes`, async ({ page }) => {
     await open(page, changed);
     await page.getByRole("button", { name: GIVE }).click();
+    const replaces = page.getByText("A new name replaces the old one for everyone", { exact: false });
+    await expect(replaces).toHaveCount("namesLost" in changed ? 0 : 1);
     await page.getByLabel("Text channel 1").fill("lobby");
     await page.getByRole("button", { name: "Save names" }).click();
     await expect.poll(() => asked(page, "act")).toEqual([expect.objectContaining({ action: { kind: "editChannel", channel: 1, name: "lobby" } })]);
-  }
-});
+  });
+}
 
 test("an ordinary edit of a channel whose name can't be read neither writes a name nor asks for new ones", async ({ page }) => {
   await open(page, { mayNameAnew: true });
@@ -125,6 +134,32 @@ test("an ordinary edit of a channel whose name can't be read neither writes a na
   await dialog.getByLabel("Topic").fill("What we read");
   await dialog.getByRole("button", { name: "Save" }).click();
   await expect.poll(() => asked(page, "act")).toEqual([expect.objectContaining({ action: { kind: "editChannel", channel: 1, topic: "What we read" } })]);
+});
+
+test("an ordinary edit of a category or role whose name can't be read opens with none and writes none", async ({ page }) => {
+  await open(page, { channels: [channel(1, "plans")], categories: [{ id: 7, name: CLOSED, position: 0 }, { id: 8, name: "Books", position: 1 }] });
+  await page.getByRole("button", { name: `Edit category ${CLOSED}` }).click();
+  const dialog = page.getByRole("dialog", { name: `Edit ${CLOSED}` });
+  await expect(dialog.getByLabel("Category name")).toHaveValue("");
+  await expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled();
+  await dialog.getByLabel("Category name").fill("Novels");
+  await dialog.getByRole("button", { name: "Save" }).click();
+  await expect.poll(() => asked(page, "act")).toEqual([expect.objectContaining({ action: { kind: "editCategory", category: 7, name: "Novels" } })]);
+
+  await page.getByRole("button", { name: "Community settings" }).click();
+  await page.getByRole("button", { name: "Roles", exact: true }).click();
+  await expect(page.getByLabel("Role name")).toHaveValue("");
+  await page.getByLabel("Role colour").fill("#112233");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect.poll(async () => (await asked(page, "act")).at(-1)).toEqual(expect.objectContaining({ action: { kind: "editRole", role: 5, color: 0x112233 } }));
+});
+
+test("who manages roles alone is offered new names for those alone", async ({ page }) => {
+  await open(page, { mayNameAnew: true, permissions: permissionsOf("manageServer", "manageRoles") });
+  await expect(page.getByText("or you can name the roles anew.")).toBeVisible();
+  await page.getByRole("button", { name: GIVE }).click();
+  await expect(page.getByRole("dialog", { name: "Give new names" }).getByRole("textbox")).toHaveCount(1);
+  await expect(page.getByLabel("Role", { exact: true })).toBeVisible();
 });
 
 test("who may not name the channels isn't told that they can", async ({ page }) => {
@@ -144,12 +179,14 @@ test("each name that can't be read says so, also beside those that can", () => {
 });
 
 test("a channel opened against the rules says who did it, and sends only once asked to", async ({ page }) => {
-  const opened = { ...channel(1, "plans"), opened: { by: sam, entry: 42 } };
+  const opened = { ...channel(1, "plans"), opened: { by: sam, entry: 42, seen: [eve], count: 1, everyone: false } };
+  const members = [member(me, "Ada"), member(sam, "Sam"), member(eve, "Eve")];
   const pending = [{ key: "k", channel: 1, text: "for us alone", at: 1_700_000_000, files: [], failed: false }];
-  await open(page, { channels: [opened, channel(2, "general")], roles: [role(0, "everyone")] }, { pending });
+  await open(page, { channels: [opened, channel(2, "general")], roles: [role(0, "everyone")], members }, { pending });
   const notice = page.getByText("Sam opened #plans to people who couldn't see it, without the right to.");
   await expect(notice).toBeVisible();
   await expect(page.getByRole("img", { name: "Waiting: read the notice below" })).toBeVisible();
+  await expect(page.getByText("Eve can see it now.")).toBeVisible();
   await look(page, "95-channel-opened");
   await page.getByRole("button", { name: "Who can see it…" }).click();
   await expect(page.getByRole("dialog", { name: "#plans" }).getByRole("heading", { name: "Permissions", exact: true })).toBeVisible();
@@ -160,7 +197,9 @@ test("a channel opened against the rules says who did it, and sends only once as
   await page.getByRole("button", { name: "general", exact: true }).click();
   await expect(notice).toHaveCount(0);
 
-  await open(page, { channels: [opened], permissions: 0 });
+  const wide = { ...opened, opened: { ...opened.opened, seen: [sam, eve], count: 5, everyone: true } };
+  await open(page, { channels: [wide], members, permissions: 0 });
+  await expect(page.getByText("Sam, Eve and 3 more can see it now. Everyone who joins will see it too.")).toBeVisible();
   await expect(page.getByText("Ask whoever runs this community")).toBeVisible();
   await expect(page.getByRole("button", { name: "Who can see it…" })).toHaveCount(0);
 });
@@ -180,4 +219,34 @@ test("a device started from older lists only where newer ones had been seen well
   expect([startedOlder({}, added(50), rises, now), startedOlder({ phone: 0 }, added(400), rises, now), startedOlder({ phone: 0 }, added(50), undefined, now)]).toEqual([[], [], []]);
   for (let n = 9; n < 200; n++) rises = risen(rises, n, now + n);
   expect(rises!.length).toBe(40);
+});
+
+/// The laptop at its clock and the phone at its: the lists are at 5 for an
+/// hour, the phone signs in with them, and somebody is blocked on it 5
+/// minutes later. The laptop looks each time its lists are saved.
+test("a device given the newest lists raises no alarm, however far the clocks are apart", () => {
+  const minute = 60_000;
+  const signIn = 1_700_000_000_000;
+  const seen = (phoneAhead: number, laptopAhead: number, n = 5) => {
+    const laptop = (after: number) => signIn + (after + laptopAhead) * minute;
+    const devices = [{ device: "phone", issuedAt: (signIn + phoneAhead * minute) / 1000 }];
+    let rises = risen(risen(undefined, 4, laptop(-120)), 5, laptop(-60));
+    let judged: string[] = judgeStarts(() => ({}), [], [], rises, laptop(-60)).judged;
+    const older: string[] = [];
+    for (const [after, counter] of [[0, 5], [5, 6], [30, 7], [90, 8], [24 * 60, 9]]) {
+      rises = risen(rises, counter, laptop(after));
+      const now = judgeStarts(() => ({ phone: n }), devices, judged, rises, laptop(after));
+      older.push(...now.older);
+      judged = now.judged;
+    }
+    expect(judged).toEqual(["phone"]);
+    return older;
+  };
+  expect(seen(0, 0), "right clocks").toEqual([]);
+  expect(seen(20, 0), "the phone 20 minutes ahead").toEqual([]);
+  expect(seen(60, 0), "the phone an hour ahead").toEqual([]);
+  expect(seen(0, -60), "the laptop an hour behind").toEqual([]);
+  // One given older lists is found, and once.
+  expect(seen(0, 0, 3)).toEqual(["phone"]);
+  expect(seen(20, 0, 4)).toEqual(["phone"]);
 });
