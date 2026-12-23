@@ -92,7 +92,11 @@ class Engine {
   set_sealed_sending() {}
   set_profile_key() {}
   set_member_profile() {}
-  set_idle() {}
+  /// What it was told of this device's use.
+  idles: boolean[] = [];
+  set_idle(idle: boolean) {
+    this.idles.push(idle);
+  }
   use_statuses() {}
   /// What it was told of its person's status, in order, with where from.
   wishes: { wish: Record<string, any>; from: string }[] = [];
@@ -200,7 +204,7 @@ function session(space: string): Session {
   const engine = new Engine(space);
   return new Proxy(engine, {
     get(_, name) {
-      if (name === "texts") return engine.texts;
+      if (name === "texts" || name === "idles") return engine[name];
       const call = (engine as unknown as Record<PropertyKey, unknown>)[name];
       return (...args: unknown[]) => {
         if (engine.broken) throw new Error("recursive use of an object detected");

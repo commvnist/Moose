@@ -3,6 +3,7 @@
 // stand-in for its worker. Between real apps: onboarding.spec.ts.
 
 import { test, expect, type Page } from "@playwright/test";
+import { readFileSync } from "node:fs";
 import type { ConversationTab, Member, Screen, View } from "../src/protocol";
 import { isIdle, type Use } from "../src/activity";
 import { chosenIn, DND_ENDINGS, isEmoji, LINE_ENDINGS, lineOf, stateOf, type OwnStatus, type StatusEntry } from "../src/status";
@@ -117,7 +118,9 @@ test("Do not disturb has the home hold pushes back until it ends, and says where
   a.statuses.choose("dnd", null);
   await a.done();
   expect(a.at.home).toEqual(['PUT {"until":null}']);
-  expect(a.at.quiet.at(-1)).toBe(0);
+  // The service worker silences only what was on its way.
+  expect(a.at.quiet.at(-1)! - Date.now()).toBeGreaterThan(100_000);
+  expect(a.at.quiet.at(-1)! - Date.now()).toBeLessThanOrEqual(120_000);
   expect(a.statuses.isDnd()).toBe(true);
   a.statuses.choose("online", null);
   await a.done();
@@ -133,6 +136,78 @@ test("Do not disturb has the home hold pushes back until it ends, and says where
   await b.connect();
   await b.done();
   expect(b.at.home).toEqual([]);
+});
+
+/// Whether the service worker shows a mention that comes in `after` ms
+/// without a sound, while no page is open and `until` is what it was left.
+async function silent(until: number | null | undefined, after: number): Promise<boolean> {
+  const source = readFileSync(new URL("../sw/sw.js", import.meta.url), "utf8").replace("__RELEASE__", '""').replace("__ASSETS__", "[]");
+  const on: Record<string, (event: object) => void> = {};
+  const shown: { silent: boolean }[] = [];
+  const self = {
+    addEventListener: (name: string, does: (event: object) => void) => void (on[name] = does),
+    clients: { matchAll: async () => [] },
+    registration: { showNotification: async (_: string, how: { silent: boolean }) => void shown.push(how) },
+  };
+  const asked = <T extends object>(request: T) => (queueMicrotask(() => (request as any).onsuccess()), request);
+  const get = (id: string) => asked({ result: id === "quiet" && until != null ? { id, until } : undefined });
+  const db = { transaction: () => ({ objectStore: () => ({ get }) }), close() {} };
+  new Function("self", "indexedDB", "Date", source)(self, { open: () => asked({ result: db }) }, { now: () => Date.now() + after });
+  await new Promise<void>((done) => on.push({ data: { json: () => ({ t: "a place", k: "mention" }) }, waitUntil: (all: Promise<void>) => void all.then(done) }));
+  return shown[0].silent;
+}
+
+test("a closed app sounds again once another device ends Do not disturb, and stays quiet where only it can", async () => {
+  const minute = 60_000;
+  const phone = account([entry("state", { state: "dnd", until: null })]);
+  phone.at.me = { quiet: { until: null } };
+  await phone.connect();
+  // The phone's app is closed from here on, and a laptop chooses Online.
+  expect(await silent(phone.at.quiet.at(-1), 1_000)).toBe(true);
+  expect(await silent(phone.at.quiet.at(-1), 3 * minute)).toBe(false);
+  // An end that comes sooner counts.
+  phone.statuses.choose("dnd", Date.now() + minute);
+  await phone.done();
+  expect(await silent(phone.at.quiet.at(-1), minute + 1_000)).toBe(false);
+
+  // A home that holds nothing back leaves it to the service worker.
+  const old = account([entry("state", { state: "dnd", until: null })]);
+  old.at.code = 404;
+  await old.connect();
+  await old.done();
+  expect(await silent(old.at.quiet.at(-1), 600 * minute)).toBe(true);
+  // Opened again without reaching its home, it leaves that as it was.
+  const again = account([entry("state", { state: "dnd", until: null })]);
+  await again.connect(false);
+  expect(again.at.quiet).toEqual([]);
+  // Once the home can, it does.
+  old.at.code = 200;
+  old.statuses.read(performance.now());
+  await old.done();
+  expect(await silent(old.at.quiet.at(-1), 3 * minute)).toBe(false);
+});
+
+test("a home that couldn't be told is told again until it was", async () => {
+  const real = globalThis.setTimeout;
+  globalThis.setTimeout = ((does: () => void, ms?: number) => real(does, ms === 30_000 ? 5 : ms)) as typeof setTimeout;
+  try {
+    const a = account();
+    await a.connect();
+    a.statuses.choose("dnd", null);
+    await a.done();
+    a.at.code = 503;
+    a.statuses.choose("online", null);
+    await expect.poll(() => a.at.home.length, { timeout: 2_000 }).toBeGreaterThan(3);
+    a.at.code = 200;
+    const failed = a.at.home.length;
+    await expect.poll(() => a.at.home.length, { timeout: 2_000 }).toBeGreaterThan(failed);
+    const told = a.at.home.length;
+    expect(a.at.home.at(-1)).toBe("DELETE");
+    await new Promise((r) => real(r, 50));
+    expect(a.at.home.length).toBe(told);
+  } finally {
+    globalThis.setTimeout = real;
+  }
 });
 
 test("the account shows as away while none of its devices is in use, and only its home hears of that", async () => {
@@ -328,6 +403,7 @@ test("one's own is chosen at the foot, with a message that clears by itself", as
   await page.getByRole("button", { name: /^Ada\b.*, Online$/ }).click();
   const panel = page.getByRole("dialog", { name: "Your status" });
   await expect(panel.getByRole("radio", { name: "Online" })).toBeFocused();
+  await expect(panel).toContainText("People still see you when you write, join a call or change your message.");
   await shot(page, "72-status-panel");
   await panel.getByRole("radio", { name: /^Do not disturb/ }).check();
   await expect.poll(() => asked(page, "status")).toEqual({ op: "status", choice: "dnd", until: null });

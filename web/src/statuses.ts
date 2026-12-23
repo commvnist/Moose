@@ -49,6 +49,10 @@ export interface Hands {
 const seconds = (ms: number | null) => (ms === null ? 0 : Math.ceil(ms / 1000));
 /// Signing in at many places at once reads the vault once.
 const READ_AFTER_MS = 1000;
+/// A home that couldn't be told of a quiet time is told again after this.
+const TELL_AGAIN_MS = 30_000;
+/// How long a push the home let go before it heard may be on its way.
+const ON_ITS_WAY_MS = 2 * 60_000;
 const LONGEST_TIMER_MS = 2 ** 31 - 1;
 
 export class Statuses {
@@ -66,8 +70,13 @@ export class Statuses {
   private home: string | undefined;
   private homeOld = false;
   private telling: Promise<void> = Promise.resolve();
-  /// What the service worker was left.
-  private quiet: number | null | undefined;
+  private tellAgain: ReturnType<typeof setTimeout> | undefined;
+  /// What the service worker was left goes by this.
+  private covered: string | undefined;
+  /// The home answered, or a quiet time was chosen here. Until then what an
+  /// earlier run left the service worker stays: at an old home nothing else
+  /// keeps the device quiet.
+  private mayCover = false;
   private dropping = false;
   /// This device is unused.
   private idle = false;
@@ -173,17 +182,29 @@ export class Statuses {
   /// Shows an end when it comes.
   private wait() {
     clearTimeout(this.ending);
-    const { ends, choice, until } = this.now();
+    const { ends } = this.now();
     if (ends !== null) {
       this.ending = setTimeout(() => {
         this.settle();
         this.hands.changed();
       }, Math.min(ends - Date.now() + 50, LONGEST_TIMER_MS));
     }
-    const quiet = choice === "dnd" ? (until ?? 0) : null;
-    if (quiet === this.quiet) return;
-    this.quiet = quiet;
-    this.hands.keepQuiet(quiet).catch(() => (this.quiet = undefined));
+    this.cover();
+  }
+
+  /// Leaves the service worker how long to be quiet: while pushes may still
+  /// be on their way, as the home holds back the rest and hears when another
+  /// device ends it; to the end where the home is too old. `again`: from now.
+  private cover(again = false) {
+    const { choice, until } = this.now();
+    const dnd = choice === "dnd";
+    if (dnd && !this.mayCover) return;
+    const covered = dnd ? `${until} ${this.homeOld}` : "none";
+    if (covered === this.covered && !(again && dnd)) return;
+    this.covered = covered;
+    const soon = Date.now() + ON_ITS_WAY_MS;
+    const quiet = !dnd ? null : this.homeOld ? (until ?? 0) : Math.min(until ?? soon, soon);
+    this.hands.keepQuiet(quiet).catch(() => (this.covered = undefined));
   }
 
   // -- In use, or not --------------------------------------------------------------
@@ -215,6 +236,7 @@ export class Statuses {
     this.keepOldLine();
     this.hands.mark("state", true, { state: choice, until });
     this.byItself = false;
+    this.mayCover = true;
     this.tellHome(true);
     this.chosen();
   }
@@ -263,37 +285,52 @@ export class Statuses {
   // -- The home's quiet time ---------------------------------------------------------------
 
   /// Has the home hold back pushes while nothing may notify, as chosen: just
-  /// `now`, or as the vault said.
+  /// `now`, or as the vault said. Tried again until the home has it.
   private tellHome(now = false) {
     this.telling = this.telling.then(async () => {
-      const { choice, until } = this.now();
+      clearTimeout(this.tellAgain);
       if (!now && this.hands.lacks()) return;
-      const wanted = choice === "dnd" ? String(seconds(until)) : "none";
-      if (wanted === this.home) return;
-      try {
-        if (!now) {
-          const me = await this.hands.account("GET", "/v1/account/me");
-          if (!me.ok) return;
-          const { quiet } = (await me.json()) as { quiet?: { until: number | null } | null };
-          const past = !!quiet?.until && quiet.until * 1000 <= Date.now();
-          this.home = quiet && !past ? String(quiet.until ?? 0) : "none";
-          if (wanted === this.home) return;
-        }
-        const told =
-          choice === "dnd"
-            ? await this.hands.account("PUT", "/v1/account/quiet", { until: until === null ? null : seconds(until) })
-            : await this.hands.account("DELETE", "/v1/account/quiet");
-        const old = told.status === 404 || told.status === 405;
-        this.home = told.ok || old ? wanted : undefined;
-        if (old !== this.homeOld) {
-          this.homeOld = old;
-          this.hands.changed();
-        }
-      } catch {
-        // Out of reach: told once the vault answers again.
-        this.home = undefined;
-      }
+      // Out of reach is one way of not having it.
+      await this.tell(now).catch(() => undefined);
+      if (this.home === undefined) this.tellAgain = setTimeout(() => this.tellHome(now), TELL_AGAIN_MS);
     });
+  }
+
+  /// Leaves `home` undefined where the home may not have it.
+  private async tell(now: boolean) {
+    const { choice, until } = this.now();
+    const wanted = choice === "dnd" ? String(seconds(until)) : "none";
+    if (wanted === this.home) return;
+    this.home = undefined;
+    if (!now) {
+      const me = await this.hands.account("GET", "/v1/account/me");
+      if (!me.ok) return;
+      const { quiet } = (await me.json()) as { quiet?: { until: number | null } | null };
+      const past = !!quiet?.until && quiet.until * 1000 <= Date.now();
+      const held = quiet && !past ? String(quiet.until ?? 0) : "none";
+      if (wanted === held) {
+        this.home = held;
+        if (choice === "dnd") this.answered(false);
+        return;
+      }
+    }
+    const told =
+      choice === "dnd"
+        ? await this.hands.account("PUT", "/v1/account/quiet", { until: until === null ? null : seconds(until) })
+        : await this.hands.account("DELETE", "/v1/account/quiet");
+    const old = told.status === 404 || told.status === 405;
+    if (!told.ok && !old) return;
+    this.home = wanted;
+    this.answered(old);
+  }
+
+  /// The home said whether it holds back pushes: one that is `old` doesn't.
+  private answered(old: boolean) {
+    this.mayCover = true;
+    const changed = old !== this.homeOld;
+    this.homeOld = old;
+    this.cover(true);
+    if (changed) this.hands.changed();
   }
 
   // -- For the page ----------------------------------------------------------------------

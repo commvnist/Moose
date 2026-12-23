@@ -163,7 +163,7 @@ const CHOICES: { choice: Choice; name: string; about?: string }[] = [
   { choice: "online", name: STATE_NAMES.online },
   { choice: "away", name: STATE_NAMES.away },
   { choice: "dnd", name: STATE_NAMES.dnd, about: "No notifications, sounds or ringing on any device." },
-  { choice: "offline", name: "Appear offline", about: "People still see you when you write or join a call." },
+  { choice: "offline", name: "Appear offline", about: "People still see you when you write, join a call or change your message." },
 ];
 
 /// "A", "A and B", "A, B and C".
