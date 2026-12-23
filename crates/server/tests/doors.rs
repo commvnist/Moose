@@ -863,6 +863,64 @@ async fn servers_that_dont_answer_hold_up_no_other() {
     assert!(started.elapsed() < Duration::from_secs(8));
 }
 
+/// What an app asks makes this server ask others: once each, however the
+/// question is put, and not again right after.
+#[tokio::test]
+async fn a_question_for_doors_asks_each_server_once() {
+    let far = Other::start(true, Duration::ZERO).await;
+    let server = servers_each(&[A], |_, _, c| {
+        c.peer_origins
+            .insert(host("far.example"), far.origin.clone());
+    })
+    .await
+    .remove(0);
+    let alice = Person::new();
+    let token = account(&server, &alice, "alice@a.example").await;
+    let bob = Person::new();
+    conversation(
+        &server,
+        (&alice, "alice@a.example"),
+        (&bob, "bob@far.example"),
+    )
+    .await;
+    // Its door, as if it had given it.
+    sqlx::query(
+        "INSERT INTO doors (domain, door) VALUES ('far.example', $1)
+         ON CONFLICT (domain) DO UPDATE SET door = $1",
+    )
+    .bind(FIRST)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let server = server.restart_with(|_| {}).await;
+    until("its door is known", async || {
+        let known = "/v1/x";
+        let _ = server
+            .app
+            .peers
+            .get_public(&host("far.example"), known, Duration::from_secs(5), 10)
+            .await;
+        far.doors(&format!("/{FIRST}")).len() > 1
+    })
+    .await;
+    let confirmed = || {
+        let asked = far.asked.lock().unwrap();
+        let asked = asked.iter().filter(|(at, _)| at.contains("/moose/id/bob"));
+        asked.count()
+    };
+    let before = confirmed();
+    let ways = ["far.example", "FAR.example", "Far.Example"];
+    let servers: Vec<&str> = (0..50).map(|n| ways[n % 3]).collect();
+    let ask = serde_json::json!({ "servers": servers });
+    for _ in 0..3 {
+        let known = post(&server, "/v1/account/doors", &token, ask.clone()).await;
+        assert_eq!(known, serde_json::json!({ "doors": {} }));
+    }
+    // Through the door, and without it, as where Moose doesn't answer.
+    let asked = confirmed() - before;
+    assert!((1..=2).contains(&asked), "asked {asked} times");
+}
+
 /// A ban names one key: the person's others count as banned too, those they
 /// changed to and the one they take part under with their account.
 #[tokio::test]

@@ -246,8 +246,9 @@ pub struct Doors {
     heard: tokio::sync::Notify,
     /// Questions for others' doors, per account.
     asked: Limiter<String>,
-    /// People their home confirmed as its own, and when.
-    confirmed: Mutex<HashMap<(Host, PublicKey), Instant>>,
+    /// People whose home was asked whether they are its own, what it said
+    /// and when.
+    confirmed: Mutex<HashMap<(Host, PublicKey), (bool, Instant)>>,
 }
 
 impl Default for Doors {
@@ -613,6 +614,8 @@ const ASKED_AT_ONCE: usize = 50;
 /// People of one server whose home is asked about them for one question.
 const CONFIRMED_OF_ONE: usize = 5;
 const CONFIRMED_FOR: Duration = Duration::from_secs(24 * 3600);
+/// How long one a home didn't confirm isn't asked about again.
+const DENIED_FOR: Duration = Duration::from_secs(60);
 const CONFIRMED_KEPT: usize = 4096;
 const CONFIRM_WITHIN: Duration = Duration::from_secs(3);
 
@@ -678,16 +681,24 @@ pub async fn others(
             .await;
     }
     let mut doors = BTreeMap::new();
+    // One server is asked once, however often and however it is written.
+    let mut answers: HashMap<Host, Option<String>> = HashMap::new();
     for server in &body.servers {
         let Ok(host) = Host::parse(server) else {
             continue;
         };
-        let Some(door) = app.peers.door_of(&host) else {
-            continue;
-        };
-        let people = living.get(&host).map_or(&[][..], Vec::as_slice);
-        if hosting.contains(&host) || confirmed(&app, &host, people).await {
-            doors.insert(server.clone(), door.as_str().to_owned());
+        if !answers.contains_key(&host) {
+            let people = living.get(&host).map_or(&[][..], Vec::as_slice);
+            let known = match app.peers.door_of(&host) {
+                Some(door) if hosting.contains(&host) || confirmed(&app, &host, people).await => {
+                    Some(door.as_str().to_owned())
+                }
+                _ => None,
+            };
+            answers.insert(host.clone(), known);
+        }
+        if let Some(door) = &answers[&host] {
+            doors.insert(server.clone(), door.clone());
         }
     }
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(Known { doors })))
@@ -696,13 +707,23 @@ pub async fn others(
 /// Whether `host` says that one of `people`, each a key and a name there,
 /// is at home there.
 async fn confirmed(app: &App, host: &Host, people: &[(PublicKey, String)]) -> bool {
-    let fresh = |at: &Instant| at.elapsed() < CONFIRMED_FOR;
-    {
+    let fresh = |(there, at): &(bool, Instant)| {
+        at.elapsed() < if *there { CONFIRMED_FOR } else { DENIED_FOR }
+    };
+    // Said within a day that one of them is, or within a minute that none is.
+    let said = {
         let confirmed = app.doors.confirmed.lock().expect("confirmed lock");
-        let known = |key: PublicKey| confirmed.get(&(host.clone(), key)).is_some_and(fresh);
-        if people.iter().any(|(key, _)| known(*key)) {
-            return true;
-        }
+        let said = people.iter().map(|(key, _)| {
+            let said = confirmed.get(&(host.clone(), *key));
+            said.filter(|said| fresh(said)).map(|(there, _)| *there)
+        });
+        said.collect::<Vec<_>>()
+    };
+    if said.contains(&Some(true)) {
+        return true;
+    }
+    if said.contains(&Some(false)) {
+        return false;
     }
     for (key, name) in people.iter().take(CONFIRMED_OF_ONE) {
         let path = format!("/.well-known/moose/id/{name}");
@@ -714,15 +735,17 @@ async fn confirmed(app: &App, host: &Host, people: &[(PublicKey, String)]) -> bo
             .and_then(|a| pb::Signed::decode(a.body.as_slice()).ok())
             .and_then(|signed| verify_document(&signed).ok())
             .is_some_and(|d| d.identity_key == *key && d.address.host() == host);
-        if there {
+        {
             let mut confirmed = app.doors.confirmed.lock().expect("confirmed lock");
             if confirmed.len() >= CONFIRMED_KEPT {
-                confirmed.retain(|_, at| fresh(at));
+                confirmed.retain(|_, said| fresh(said));
                 if confirmed.len() >= CONFIRMED_KEPT {
                     confirmed.clear();
                 }
             }
-            confirmed.insert((host.clone(), *key), Instant::now());
+            confirmed.insert((host.clone(), *key), (there, Instant::now()));
+        }
+        if there {
             return true;
         }
     }
