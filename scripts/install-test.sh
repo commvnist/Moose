@@ -45,6 +45,7 @@ WORK="$(mktemp -d)"
 cleanup() {
     rm -f "$WORK/full"
     umount "$WORK/stack" 2>/dev/null || true
+    ! grep -q ' /etc/cron.d tmpfs ' /proc/mounts || umount /etc/cron.d
     for stack in none away stack new old; do
         (cd "$WORK/$stack" 2>/dev/null && docker compose down -v >/dev/null 2>&1) || true
     done
@@ -1177,6 +1178,18 @@ does_private off
 # shellcheck disable=SC2086 # its options
 does_private on --yes $cut
 until_out "server: friend.example.net ok"
+
+# Nor does a full disk leave an empty file that would turn nightly backups off.
+if [ ! -d /run/systemd/system ]; then
+    mount -t tmpfs -o size=4k tmpfs /etc/cron.d
+    cat /dev/zero > /etc/cron.d/filler 2>/dev/null || true
+    does_here "$DOMAIN"
+    check "without room for it, nightly backups aren't set up, which is said" "[ ! -e /etc/cron.d/moose-backup ] && grep -q 'Nightly backups couldn.t be set up here' '$WORK/outv'"
+    rm /etc/cron.d/filler
+    does_here "$DOMAIN"
+    check "with room they are" "grep -q 'backup --nightly' /etc/cron.d/moose-backup && [ \"\$(stat -c %a /etc/cron.d/moose-backup)\" = 644 ]"
+    umount /etc/cron.d
+fi
 
 # Settings edited by hand. One that is lost is put back; one that would be no
 # secret is refused.

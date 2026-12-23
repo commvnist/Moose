@@ -2315,18 +2315,14 @@ back_up_nightly() {
     if [ -d /run/systemd/system ]; then
         ! is_our_nightly "$TIMER" || return 0
         if [ ! -e "$TIMER" ] && { [ ! -e "$TIMED" ] || is_our_nightly "$TIMED"; }; then
-            cat > "$TIMED" <<EOF
-[Unit]
+            if put_nightly "$TIMED" "[Unit]
 Description=Back up the server in $DIR
 After=docker.service
 
 [Service]
 Type=oneshot
 Environment=MOOSE_DIR=$DIR
-ExecStart=/bin/sh $DIR/install.sh backup --nightly
-EOF
-            cat > "$TIMER" <<EOF
-[Unit]
+ExecStart=/bin/sh $DIR/install.sh backup --nightly" && put_nightly "$TIMER" "[Unit]
 Description=Back up the server in $DIR each night
 
 [Timer]
@@ -2335,9 +2331,8 @@ RandomizedDelaySec=30min
 Persistent=true
 
 [Install]
-WantedBy=timers.target
-EOF
-            if systemctl daemon-reload >> "$LOG" 2>&1 && systemctl enable --now moose-backup.timer >> "$LOG" 2>&1; then
+WantedBy=timers.target" \
+                && systemctl daemon-reload >> "$LOG" 2>&1 && systemctl enable --now moose-backup.timer >> "$LOG" 2>&1; then
                 ok "It is backed up each night, to $DIR/backups"
                 return
             fi
@@ -2345,15 +2340,17 @@ EOF
         fi
     elif [ -d /etc/cron.d ]; then
         ! is_our_nightly "$CRON" || return 0
-        if [ ! -e "$CRON" ]; then
-            printf '%s\n' "# Backs up the server each night. Empty this file to turn that off." \
-                "30 3 * * * root MOOSE_DIR=$DIR sh $DIR/install.sh backup --nightly > $DIR/backup.log 2>&1" > "$CRON"
+        if [ ! -e "$CRON" ] && put_nightly "$CRON" "# Backs up the server each night. Empty this file to turn that off.
+30 3 * * * root MOOSE_DIR=$DIR sh $DIR/install.sh backup --nightly > $DIR/backup.log 2>&1"; then
             ok "It is backed up each night, to $DIR/backups"
             return
         fi
     fi
     warn "Nightly backups couldn't be set up here. Have 'sudo $MOOSE backup' run each night yourself."
 }
+
+# Whole or not at all: an empty one would count as turned off.
+put_nightly() { put_text "$1" "$2" && chmod 644 "$1"; } # put_nightly <file> <text>
 
 no_more_nightly() {
     local f
