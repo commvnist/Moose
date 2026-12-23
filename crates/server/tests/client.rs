@@ -642,10 +642,17 @@ impl Peer {
                 }
                 _ => {}
             }
-            self.socket
-                .send(WsMessage::Binary(frame.into()))
-                .await
-                .unwrap();
+            let sent = self.socket.send(WsMessage::Binary(frame.into())).await;
+            use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+            match sent {
+                // The server closed the connection, as the next read tells.
+                Err(tokio_tungstenite::tungstenite::Error::Io(e))
+                    if matches!(e.kind(), BrokenPipe | ConnectionReset) =>
+                {
+                    return;
+                }
+                sent => sent.unwrap(),
+            }
         }
     }
 
