@@ -35,7 +35,7 @@ globalThis.inside = { startDms, saved: () => saved, serve, sessionOf, conns, sav
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
 inside.warn = (w) => {
-  if (w) was.vaultKey = saved.vaultKey;
+  if (w?.signedOut) was.vaultKey = saved.vaultKey;
   listWarning = w?.signedOut ? LIST_UNSAVED : null;
   keepWarning = w?.storing ? KEEP_FAILS : null;
   saved.vaultKey = w?.signedOut ? "a vault key" : was.vaultKey;
@@ -606,9 +606,12 @@ test("an edit goes on from an engine that has it, and one no engine has after a 
   expect(await sends(next)).toEqual(["better 1"]);
   await next.worker.evaluate(() => (globalThis as any).inside.saver.settled());
   expect(await unsaved(next)).toEqual([null]);
-  await next.worker.evaluate(() => (globalThis as any).inside.takeNewKeys({ identity: JSON.stringify({ document: "" }), vaultKey: null }));
+  await next.worker.evaluate(() => (globalThis as any).inside.takeNewKeys({ identity: JSON.stringify({ document: "", changed: true }), vaultKey: null }));
   await expect.poll(() => unsaved(next)).toEqual(["better 1"]);
   expect(await notice(next, ROOM)).toContain("your account has new keys");
+  // The message's editor says why too: saved again, it would be refused.
+  const why = await next.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).screen.messages[1][0].unsaved.why, ROOM);
+  expect(why).toContain("your account has new keys");
 });
 
 test("a message whose file is gone isn't sent without it", async ({ context }) => {
@@ -772,10 +775,13 @@ test("the person is told once that drafts and messages not sent couldn't be open
   expect(await accountWarning(behind)).toContain("can't be stored");
   await ask(behind, { op: "warningSeen", warning: await accountWarning(behind) });
   await warn(null);
+  // What it saved while it stood in for signed out isn't what stays.
+  await save(behind);
   await behind.page.close();
   const seen = await tab(context);
   expect(await accountWarning(seen)).toContain("couldn't be opened");
   await ask(seen, { op: "warningSeen", warning: await accountWarning(seen) });
+  await expect.poll(() => seen.worker.evaluate(() => (globalThis as any).inside.store().untold())).toEqual([]);
   await seen.page.close();
   expect(await accountWarning(await tab(context))).not.toContain("couldn't be opened");
 });
