@@ -3311,8 +3311,9 @@ async fn take_share(app: &App, source: &Source, size: u64) -> Result<Option<Take
 }
 
 /// Replaces what the copy holds of its members' statuses with what its hub
-/// does; how many that are. A hub that keeps none, being older, has no such
-/// answer: what the copy holds stays.
+/// does; how many that are. A hub that keeps none, being older, knows no
+/// such path: what the copy holds stays. Any other refusal is one to ask
+/// again after, since the copy would show who appears offline.
 pub(crate) async fn pass_statuses(
     app: &App,
     source: &Source,
@@ -3327,8 +3328,8 @@ pub(crate) async fn pass_statuses(
         let pulled = pull::<pb::PeerStatuses>(app, source, &path);
         let page = match holding(app, source, copied, pulled).await? {
             Ok(page) => page,
-            Err(e @ PullError::Refused { .. }) if later(&e).is_none() => {
-                tracing::debug!(error = %e, space = source.id, "no statuses to copy");
+            Err(PullError::Refused { code, .. }) if code == "NOT_FOUND" => {
+                tracing::debug!(space = source.id, "no statuses to copy");
                 return Ok(0);
             }
             Err(e) => return Err(e.into()),

@@ -5,7 +5,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use common::kept::{at_home, until, until_kept};
@@ -611,10 +611,13 @@ async fn a_conversation_moves_with_its_statuses_and_who_appears_offline() {
     assert!(!online(&mut at_b_bob).await.contains(&id));
 }
 
-/// A server of a version that keeps no statuses has no such path.
-#[tokio::test]
-async fn a_conversation_moves_here_from_a_server_that_keeps_no_statuses() {
-    let asked = Arc::new(AtomicBool::new(false));
+/// A and B, B reaching A through one that answers for A when it is asked
+/// for statuses: `answers` says what, by how often it was asked before, and
+/// `None` leaves it to A. How often it was asked so far.
+async fn answering_for_a(
+    answers: impl Fn(usize) -> Option<(u16, &'static str)> + Clone + Send + Sync + 'static,
+) -> (Vec<TestServer>, Arc<AtomicUsize>) {
+    let asked = Arc::new(AtomicUsize::new(0));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let front = format!("http://{}", listener.local_addr().unwrap());
     let all = servers_each(&[A, B], |i, _, c| {
@@ -624,19 +627,20 @@ async fn a_conversation_moves_here_from_a_server_that_keeps_no_statuses() {
         }
     })
     .await;
-    let (a, b) = (&all[0], &all[1]);
-    let (behind, noted) = (a.addr, asked.clone());
-    let older = axum::Router::new().fallback(move |request: axum::extract::Request| {
-        let noted = noted.clone();
+    let (behind, noted) = (all[0].addr, asked.clone());
+    let before = axum::Router::new().fallback(move |request: axum::extract::Request| {
+        let (noted, answers) = (noted.clone(), answers.clone());
         async move {
             let (parts, _) = request.into_parts();
             let path = parts.uri.path_and_query().unwrap().as_str();
-            let path = if path.contains("/statuses") {
-                noted.store(true, Ordering::SeqCst);
-                "/v1/peer/no-such-path"
-            } else {
-                path
-            };
+            if path.contains("/statuses")
+                && let Some((status, code)) = answers(noted.fetch_add(1, Ordering::SeqCst))
+            {
+                let status = axum::http::StatusCode::from_u16(status).unwrap();
+                let body = serde_json::json!({ "code": code, "message": "", "reference": "" });
+                let headers = axum::http::HeaderMap::new();
+                return (status, headers, body.to_string().into());
+            }
             let mut headers = parts.headers;
             headers.remove(axum::http::header::HOST);
             let answer = reqwest::Client::new()
@@ -650,14 +654,76 @@ async fn a_conversation_moves_here_from_a_server_that_keeps_no_statuses() {
             (status, headers, answer.bytes().await.unwrap())
         }
     });
-    tokio::spawn(async move { axum::serve(listener, older).await.unwrap() });
+    tokio::spawn(async move { axum::serve(listener, before).await.unwrap() });
+    (all, asked)
+}
 
+/// A server of a version that keeps no statuses has no such path.
+#[tokio::test]
+async fn a_conversation_moves_here_from_a_server_that_keeps_no_statuses() {
+    let (all, asked) = answering_for_a(|_| Some((404, "NOT_FOUND"))).await;
+    let (a, b) = (&all[0], &all[1]);
     let mut chat = chat(a).await;
     let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
     let to = moved(&mut chat, b, &mut at_b_bob).await;
-    assert!(asked.load(Ordering::SeqCst));
+    assert!(asked.load(Ordering::SeqCst) > 0);
     assert!(at_b_bob.open_space(to).await.unwrap().member);
     assert_eq!(all_of(&mut at_b_bob).await, []);
+}
+
+/// A hub that fails when asked for statuses is asked again: the
+/// conversation doesn't open without who appears offline.
+#[tokio::test]
+async fn a_conversation_waits_for_its_statuses_when_its_old_server_fails() {
+    // For longer than a move takes otherwise.
+    let first = Arc::new(std::sync::OnceLock::new());
+    let failing = move |_| {
+        let since = first.get_or_init(std::time::Instant::now).elapsed();
+        (since < Duration::from_secs(4)).then_some((500, "INTERNAL"))
+    };
+    let (all, asked) = answering_for_a(failing).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = chat(a).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    set(&mut chat.at_a_alice, Some(sealed(1)), &[], Some(true))
+        .await
+        .unwrap();
+    let to = moved(&mut chat, b, &mut at_b_bob).await;
+    assert!(asked.load(Ordering::SeqCst) > 1);
+    let row = (to as i64, chat.alice.id().to_vec(), true, Some(sealed(1)));
+    assert!(rows(b).await.contains(&row));
+}
+
+/// Nor does a copy count what its hub refused to say as taken in: also a
+/// conversation set aside there for now.
+#[tokio::test]
+async fn a_copy_asks_again_for_statuses_its_hub_failed_to_give() {
+    let fails = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let failing = fails.clone();
+    let failing = move |_| {
+        let fails = failing.load(Ordering::SeqCst);
+        fails.then_some((503, "SPACE_SET_ASIDE"))
+    };
+    let (all, asked) = answering_for_a(failing).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = chat(a).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let copy = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    fails.store(true, Ordering::SeqCst);
+    let before = asked.load(Ordering::SeqCst);
+    set(&mut chat.at_a_alice, Some(sealed(1)), &[], Some(true))
+        .await
+        .unwrap();
+    until("the copy's asking", || async {
+        asked.load(Ordering::SeqCst) > before
+    })
+    .await;
+    fails.store(false, Ordering::SeqCst);
+    let row = (copy as i64, chat.alice.id().to_vec(), true, Some(sealed(1)));
+    until("the copy's taking it", || async {
+        rows(b).await.contains(&row)
+    })
+    .await;
 }
 
 /// A copy has them as its hub does, and shows nobody online: that is its
