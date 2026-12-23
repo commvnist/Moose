@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import AxeBuilder from "@axe-core/playwright";
-import { test, expect, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
+import { test, expect, type Browser, type BrowserContext, type Locator, type Page, type Route } from "@playwright/test";
 import { Encryption_Type, SignalResponse, type ParticipantInfo } from "@livekit/protocol";
 import { DOMAIN_B, LIVEKIT_API_PORT, LIVEKIT_PORT, PORT, PORT_B } from "../playwright.config";
 import { watchConsole } from "./console";
@@ -7301,6 +7301,187 @@ test("a vault from an app that knew no counters gets them at the first start, an
     await expect.poll(async () => ((await keptAccount(phone)).blocked as unknown[]).length, { timeout: 30_000 }).toBe(1);
     await expect.poll(async () => Object.keys((await vault.index())!.apps).length, { timeout: 30_000 }).toBe(2);
   } finally {
+    await end();
+  }
+});
+
+/// Quinn's home, and another server, at `rooks`, with the community Rook club:
+/// `joined` takes a page of Quinn's into it, and `shown` finds it in the rail.
+async function homeAndRooks(browser: Browser, port: number, name: string) {
+  const home = await oneHome(browser, port, name);
+  const s = { port: PORT + port + 1, domain: `${name}b.localhost`, db: `${DB}_${name}b` };
+  const origin = `http://${s.domain}:${s.port}`;
+  freshDatabase(s.db);
+  const server = await startServer(s.db, s.domain, s.port);
+  const contexts: BrowserContext[] = [];
+  const end = async () => {
+    for (const context of contexts) await context.close();
+    await home.end();
+    await stop(server);
+  };
+  try {
+    const { context, page } = await person(browser);
+    contexts.push(context);
+    await page.goto(setupLink(s.db, s.domain, origin));
+    await page.getByLabel("Community name").fill("Rook club");
+    await page.getByLabel("What should people call you?").fill("Ruth");
+    await page.getByLabel("Choose a password").fill("correct horse battery");
+    await page.getByRole("button", { name: "Create community" }).click();
+    await expect(page.getByRole("heading", { name: "Rook club" })).toBeVisible({ timeout: 30_000 });
+    await page.getByRole("button", { name: "Invite people" }).click();
+    const invite = await page.getByLabel("Community invite link").inputValue();
+    const shown = (p: Page) => p.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Rook club/ });
+    const joined = async (p: Page) => {
+      await p.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: "Add a server" }).click();
+      await p.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(invite);
+      await p.getByRole("dialog", { name: "Add a server" }).getByRole("button", { name: "Continue" }).click();
+      await p.getByRole("dialog", { name: "Join Rook club" }).getByRole("button", { name: "Join Rook club" }).click();
+      await expect(p.getByRole("heading", { name: "Rook club" })).toBeVisible({ timeout: 30_000 });
+    };
+    const rooks = `${s.domain}:${s.port}`;
+    return { ...home, rooks, joined, shown, end };
+  } catch (error) {
+    await end();
+    throw error;
+  }
+}
+
+/// Has the page's engine worker keep what it sends on each gateway
+/// connection, for `sentTo`.
+async function overheard(page: Page) {
+  const keep = `{
+    const send = WebSocket.prototype.send;
+    self.__sent = [];
+    WebSocket.prototype.send = function (data) {
+      const bytes = typeof data === "string" ? new TextEncoder().encode(data) : new Uint8Array(data.buffer ?? data);
+      self.__sent.push([this.url, Array.from(bytes, (b) => String.fromCharCode(b)).join("")]);
+      return send.call(this, data);
+    };
+  }
+  `;
+  await page.route(ENGINE_WORKER, async (route) => {
+    const response = await route.fetch({ url: route.request().url().replace(/\/\/[a-z]+\.localhost:/, "//127.0.0.1:") });
+    const headers = { ...response.headers() };
+    delete headers["content-encoding"];
+    delete headers["content-length"];
+    await route.fulfill({ status: response.status(), headers, body: keep + (await response.text()) });
+  });
+}
+
+/// The frames `page` sent to `host`: how many, and how many name `identity`.
+async function sentTo(page: Page, host: string, identity: string) {
+  const sent = await gatewayOf(page).evaluate(
+    (host) => (self as unknown as { __sent: [string, string][] }).__sent.filter(([url]) => url.includes(host)).map(([, frame]) => frame),
+    host,
+  );
+  const raw = Buffer.from(identity, "base64url").toString("latin1");
+  return { all: sent.length, naming: sent.filter((frame) => frame.includes(raw) || frame.includes(identity)).length };
+}
+
+/// Answers a reading of the vault with all but the member keys in it.
+async function withoutMembers(route: Route) {
+  try {
+    const response = await route.fetch({ url: route.request().url().replace(/\/\/[a-z]+\.localhost:/, "//127.0.0.1:") });
+    const { items } = (await response.json()) as { items: { item: string }[] };
+    await route.fulfill({ response, json: { items: items.filter((i) => i.item !== "members") } });
+  } catch {
+    // The page that asked was closed or opened again meanwhile.
+    await route.abort().catch(() => undefined);
+  }
+}
+
+for (const kind of ["leaves the member keys out", "fails now and then"] as const) {
+  test(`a community another device joined opens on a new one under its member key alone, where the server ${kind} after the sign-in`, async ({ browser }) => {
+    test.setTimeout(240_000);
+    const left = kind === "leaves the member keys out";
+    const { page: laptop, origin, rooks, joined, shown, keys, end } = await homeAndRooks(browser, left ? 72 : 74, left ? "mk" : "mf");
+    const { context, page: phone } = await person(browser);
+    try {
+      await joined(laptop);
+      const identity = (await core()).public_key_of((await keys(laptop)).identitySeed);
+      await expect.poll(async () => ((await keptAccount(laptop)).vaultSeen as { items: Record<string, number> }).items.members ?? 0, { timeout: 30_000 }).toBeGreaterThan(0);
+
+      await overheard(phone);
+      let readings = 0;
+      // Everything as the phone signs in, and not from then on.
+      await phone.route("**/v1/account/vault", async (route) => {
+        readings += 1;
+        if (readings === 1) return route.continue();
+        // Now and then the one that takes the member keys.
+        if (!left) return readings % 2 === 0 && readings < 20 ? route.abort() : route.continue();
+        await withoutMembers(route);
+      });
+      await phone.goto(origin);
+      await phone.getByLabel("Your name here").fill("quinn");
+      await phone.getByLabel("Password").fill("correct horse battery");
+      await phone.getByRole("button", { name: "Sign in", exact: true }).click();
+      await expect(phone.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+      await expect.poll(async () => (await sentTo(phone, rooks, identity)).all, { timeout: 30_000 }).toBeGreaterThan(0);
+      expect(readings).toBeGreaterThan(2);
+      expect((await sentTo(phone, rooks, identity)).naming).toBe(0);
+      await expect(shown(phone)).toBeVisible({ timeout: 30_000 });
+      // Its own home does learn it, so it would be seen.
+      expect((await sentTo(phone, new URL(origin).host, identity)).naming).toBeGreaterThan(0);
+    } finally {
+      await context.close();
+      await end();
+    }
+  });
+}
+
+test("a community joined on another device waits for its member key on a device in use, and on a new one signed in anyway doesn't", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page: laptop, signIn, sql, origin, rooks, joined, shown, keys, end } = await homeAndRooks(browser, 76, "mw");
+  const { context, page: tablet } = await person(browser);
+  try {
+    const vault = await vaultOf(laptop, sql);
+    const phone = await signIn();
+    await phone.goto("about:blank");
+    await joined(laptop);
+    const identity = (await core()).public_key_of((await keys(laptop)).identitySeed);
+    await expect.poll(async () => (await vault.index())?.items.members ?? 0, { timeout: 30_000 }).toBeGreaterThan(0);
+    await expect.poll(async () => (await vault.read<{ server?: string }[]>("servers"))!.some((e) => e.server === rooks), { timeout: 30_000 }).toBe(true);
+    await laptop.goto("about:blank");
+    const all = vault.copy("members_too", "'members'");
+    const withhold = (page: Page) => page.route("**/v1/account/vault", withoutMembers);
+
+    await overheard(phone);
+    await withhold(phone);
+    // Not put over by the phone, which has none.
+    await phone.route("**/v1/account/vault/members", (route) => route.fulfill({ status: 409, json: { code: "STALE_HEAD", message: "", current: null } }));
+    await phone.goto(origin);
+    const listed = async () => ((await keptAccount(phone)).list as { server: string }[]).some((e) => e.server === rooks);
+    await expect(phone.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    await phone.waitForTimeout(3_000);
+    expect(await sentTo(phone, rooks, identity)).toEqual({ all: 0, naming: 0 });
+    await expect.poll(listed, { timeout: 30_000 }).toBe(true);
+    await expect(shown(phone)).toHaveCount(0);
+    // Also at the next start.
+    await phone.reload();
+    await expect(phone.getByRole("region", { name: "Warning" })).toContainText("the newest ones may not be back there yet", { timeout: 30_000 });
+    await expect(shown(phone)).toHaveCount(0);
+
+    // The person who goes on without the lists was told what that means.
+    await overheard(tablet);
+    await withhold(tablet);
+    await tablet.goto(origin);
+    await tablet.getByLabel("Your name here").fill("quinn");
+    await tablet.getByLabel("Password").fill("correct horse battery");
+    await tablet.getByRole("button", { name: "Sign in", exact: true }).click();
+    await tablet.getByRole("button", { name: "Sign in anyway" }).click({ timeout: 30_000 });
+    await expect(tablet.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    await expect.poll(async () => (await sentTo(tablet, rooks, identity)).all, { timeout: 30_000 }).toBeGreaterThan(0);
+    await context.close();
+
+    all();
+    await phone.unroute("**/v1/account/vault/members");
+    await phone.unroute("**/v1/account/vault");
+    await phone.reload();
+    await expect(shown(phone)).toBeVisible({ timeout: 30_000 });
+    await expect.poll(async () => (await sentTo(phone, rooks, identity)).all, { timeout: 30_000 }).toBeGreaterThan(0);
+    expect((await sentTo(phone, rooks, identity)).naming).toBe(0);
+  } finally {
+    await context.close();
     await end();
   }
 });

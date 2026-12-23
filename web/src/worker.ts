@@ -3683,7 +3683,9 @@ function joinAt(c: Conn, domain: string, space: string) {
 
 function addToList(host: string, root?: string) {
   if (!saved) return;
-  saved.list = JSON.parse(mark_server(JSON.stringify(saved.list), host, true, Date.now(), root)) as ListEntry[];
+  const member = !!root && present(saved.members ?? []).some((m) => m.root === root);
+  const extra = JSON.stringify(root ? { root, member } : {});
+  saved.list = JSON.parse(mark_entry(JSON.stringify(saved.list), "server", host, true, Date.now(), extra)) as ListEntry[];
   void persist();
   void syncList();
 }
@@ -8104,7 +8106,29 @@ function vaultDevice(state: Saved): VaultDevice {
 /// whether this device's list now holds the vault's.
 function syncVault(item: VaultList, read?: Listing): Promise<boolean> {
   if (!saved?.vaultKey || !saved.token || movedTo()) return Promise.resolve(false);
-  return vault.sync(item, read);
+  const synced = vault.sync(item, read);
+  if (item !== "members") return synced;
+  return synced.then((done) => {
+    openWaiting();
+    return done;
+  });
+}
+
+/// The communities of the shared list that wait for their member key.
+const waiting = new Set<string>();
+
+/// Whether the community of `e`, new on this device, may have a member key
+/// this device doesn't know of: opened now, it would learn which account is
+/// this one's.
+function waitsForKey(e: ListEntry): boolean {
+  if (!saved || !e.root || memberOf(e.server)) return false;
+  const newest = vault.hasNewest("members");
+  return (newest || !saved.listsAnyway) && (e.member ?? !newest);
+}
+
+/// Opens those that needn't wait any more.
+function openWaiting() {
+  if (saved?.list.some((e) => waiting.has(e.server) && !waitsForKey(e))) apply(saved.list);
 }
 
 let vaultRead: Promise<void> | null = null;
@@ -8122,6 +8146,7 @@ function readVault(): Promise<void> {
   const once = async () => {
     if (!saved?.vaultKey || !saved.token || keysUnsettled || movedTo()) return;
     await vault.readAll();
+    openWaiting();
   };
   vaultRead = once()
     .catch((error: unknown) => console.warn("moose: the vault wasn't read:", error))
@@ -8213,6 +8238,7 @@ async function takeList(item: VaultList, merged: string, same: boolean) {
 function apply(list: ListEntry[]) {
   if (!saved) return;
   saved.list = list;
+  waiting.clear();
   const home = conns.get(saved.home);
   if (home) forgetLeft(home);
   for (const e of list) {
@@ -8221,6 +8247,10 @@ function apply(list: ListEntry[]) {
     if (e.server === saved.home || !named) continue;
     const c = conns.get(e.server);
     if (present && !saved.servers[e.server]) {
+      if (waitsForKey(e)) {
+        waiting.add(e.server);
+        continue;
+      }
       // Signed in only, and only to the community the list names.
       const intent = e.root ? JSON.stringify({ root: e.root }) : null;
       saved.servers[e.server] = {
@@ -10055,6 +10085,7 @@ async function signInWith(
   const entries = (list ?? []).filter((e) => e.server);
   const root = entries.find((e) => e.server === host)?.root;
   const profileKey = held<{ key: string }>("profile")?.key;
+  const members = held<MemberEntry[]>("members");
   // An invite to a community hosted here that isn't its own.
   const hosted = inviteCode ? hostedJoin(host, inviteCode) : null;
   const state: Saved = {
@@ -10088,6 +10119,8 @@ async function signInWith(
     recovery: null,
     recoveryMadeAt: 0,
     ...socialDefaults(),
+    // The first community opens before the lists are merged.
+    ...(members ? { members: JSON.parse(merge_entries(JSON.stringify(members), "[]", ENTRY_KEY.members)) as MemberEntry[] } : {}),
     // What the other one saw, this one doesn't hold yet.
     ...(seen ? { vaultSeen: { ...seen, lacks: lacksAll(seen) } } : {}),
     // The person was told just now.

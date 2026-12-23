@@ -83,6 +83,9 @@ export interface ListEntry {
   /// The account left this community, its home server's, which stays
   /// listed: its other devices, not told why they are out, can say so.
   left?: boolean;
+  /// Whether the account takes part there under a member key: a device that
+  /// hasn't got it yet waits for it. Apps up to 0.9.x don't say.
+  member?: boolean;
 }
 
 /// A member key the account takes part in one community under (decision
