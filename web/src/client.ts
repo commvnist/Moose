@@ -3,6 +3,7 @@
 import { apply } from "./changes";
 import type { CallEvent, Draft, Envelope, Profile, Push, ReplyEnvelope, Request, Screen } from "./protocol";
 import { askKeyStore } from "./system";
+import { say } from "./ui/Notice";
 
 export type Notice = Extract<Push, { type: "notify" | "unnotify" }>;
 
@@ -84,9 +85,13 @@ export class Client {
     return new Promise<T>((resolve, reject) => {
       this.waiting.set(id, (reply) => {
         if (reply.ok) resolve(reply.value as T);
-        else reject(new WorkerError(reply.message, reply.code));
+        else {
+          // Whatever asked is gone from the screen with its community.
+          if (reply.code === "MEANWHILE") say(reply.message);
+          reject(new WorkerError(reply.message, reply.code));
+        }
       });
-      this.worker.postMessage({ id, request } satisfies Envelope, transfer);
+      this.worker.postMessage({ id, request, on: this.last?.host } satisfies Envelope, transfer);
     });
   }
 

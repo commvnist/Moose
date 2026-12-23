@@ -32,6 +32,9 @@ export function ask(question: Question): Promise<boolean> {
   return new Promise((answer) => put({ question, answer }));
 }
 
+/// Takes the question away, unanswered: what it was about is no longer shown.
+export const withdraw = () => put(null);
+
 /// The question, over everything else. Focus starts on Cancel.
 export function ConfirmDialog({ title, about, act, keep, onAnswer }: Question & { onAnswer: (yes: boolean) => void }) {
   const id = useId();

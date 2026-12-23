@@ -1039,6 +1039,35 @@ test("a message goes to the community it was written in, also where another was 
   expect(await rows(app, HUB)).toEqual([["for the others", "on its way"]]);
 });
 
+test("a ban pressed as another community opens bans nobody there, and says so", async ({ context }) => {
+  const community = { snapshot: snapshotOf(""), intent: null, inviteLink: null };
+  await device(context, false, { servers: { [HOME]: community, [HUB]: community } });
+  const app = await tab(context);
+  const bans = await app.worker.evaluate(
+    async ([home, hub]) => {
+      const { conns, serve } = (globalThis as any).inside;
+      const acts: string[] = [];
+      for (const host of [home, hub]) {
+        const c = conns.get(host);
+        Object.assign(c, { signedIn: true });
+        c.screen.connection = "online";
+        c.session.act = (action: string) => void acts.push(`${JSON.parse(action).kind} at ${host}`);
+      }
+      const ban = { op: "act", action: { kind: "ban", member: "ab", reason: "" } };
+      await serve({ op: "switch", host: home });
+      await serve(ban, home);
+      await serve({ op: "switch", host: hub });
+      const removal = { member: "ab", ban: true, reason: "", invites: false, cameBy: false, webhooks: false, since: null };
+      const why = [];
+      for (const request of [ban, { op: "remove", removal }]) why.push(await serve(request, home).then(() => "done", (e: Error) => e.message));
+      return { acts, why };
+    },
+    [HOME, HUB] as const,
+  );
+  const meanwhile = "Another community was opened meanwhile. Nothing was changed.";
+  expect(bans).toEqual({ acts: [`ban at ${HOME}`], why: [meanwhile, meanwhile] });
+});
+
 test("a message whose file is gone isn't sent without it", async ({ context }) => {
   await device(context);
   const app = await tab(context);

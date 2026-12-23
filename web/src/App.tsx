@@ -32,7 +32,7 @@ import { WorkerError } from "./client";
 import { client, profiles } from "./session";
 import { takeBack } from "./Deleting";
 import { Avatar } from "./ui/Avatar";
-import { ask } from "./ui/ask";
+import { ask, withdraw } from "./ui/ask";
 import { Centered, Logo } from "./ui/Card";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { Dialog } from "./ui/Dialog";
@@ -2259,6 +2259,8 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   /// The community, by its root, whose owner's offer to hand it over was
   /// looked at.
   const [offerRead, setOfferRead] = useState<string | null>(null);
+  // What was asked of this community isn't answered in the next one.
+  useEffect(() => withdraw, []);
   const community = screen.view?.community ?? null;
   const manageChannels = community ? can(community.permissions, P.manageChannels) : false;
   const editChannels = community ? manageChannels || can(community.permissions, P.manageRoles) : false;

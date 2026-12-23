@@ -1731,6 +1731,9 @@ export type KeyStoreState = "used" | "waits" | "none" | "failed" | "signedOut" |
 export interface Envelope {
   id: number;
   request: Request;
+  /// The community the page showed as it asked, which another may have
+  /// taken the place of since.
+  on?: string;
 }
 
 export interface ReplyEnvelope {

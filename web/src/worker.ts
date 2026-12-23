@@ -2091,8 +2091,8 @@ function communityCopies(c: Conn | undefined): CommunityCopies | null {
 /// keep copies of communities in its log to keep copies of it (`on`), up
 /// to 16 named in all, or stops naming every server named. Copies wait
 /// until no invite link for anyone reveals its code.
-function setCommunityCopies(on: boolean) {
-  const c = shown();
+function setCommunityCopies(on: boolean, page?: string) {
+  const c = shown(page);
   const copies = communityCopies(c);
   if (!copies) throw new Problem("Copies of this community can't be kept on other servers from this app.");
   if (on && copies.revealing > 0) throw new Problem("Revoke the invite links for anyone first.");
@@ -2112,8 +2112,8 @@ function setCommunityCopies(on: boolean) {
 /// Moves the shown community to `to`, a server its log names to keep a
 /// copy: asks that server where its copy is, then signs the move at the
 /// community's server, and settles once this device follows it there.
-async function moveCommunity(to: string) {
-  const c = shown();
+async function moveCommunity(to: string, page?: string) {
+  const c = shown(page);
   const copies = communityCopies(c);
   if (!copies) throw new Problem("Communities can't be moved from this app.");
   if (!copies.moveTo.includes(to)) throw new Problem(`${to} keeps no copy of this community to move it to.`);
@@ -13453,7 +13453,12 @@ function atWork() {
 // -- Requests from the page ---------------------------------------------------
 
 /// The shown server's connection, once it has a session.
-function shown(): Conn {
+/// The open community, for what the page asked while it showed `on`. A
+/// change meant for one never lands in another.
+function shown(on: string | undefined, how: "changes" | "reads" = "changes"): Conn {
+  if (on !== undefined && on !== active) {
+    throw new Problem("Another community was opened meanwhile. Nothing was changed.", how === "changes" ? "MEANWHILE" : undefined);
+  }
   const c = conns.get(active);
   if (!c || !engineOf(c)) throw new Problem("Not connected yet.");
   return c;
@@ -13555,7 +13560,8 @@ function orRefused(screen: { notice: string | null; failures: number }, send: ()
   throw new Problem(why ?? "That couldn't be sent. Try again.");
 }
 
-async function serve(request: Request): Promise<unknown> {
+/// Does what the page asks; `on`: the community it showed then.
+async function serve(request: Request, on?: string): Promise<unknown> {
   if (!BEFORE_ENGINE.has(request.op)) await ready;
   if (storageWarning && needsStoring(request)) throw new Problem(`That wasn't done. ${storageWarning}`);
   switch (request.op) {
@@ -13789,7 +13795,7 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     }
     case "leave": {
-      const c = shown();
+      const c = shown(on);
       c.screen.notice = null;
       const failures = c.screen.failures;
       c.leaving = true;
@@ -14026,18 +14032,16 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     }
     case "openThread": {
-      const c = conns.get(active);
-      const session = c && engineOf(c);
-      if (!session) throw new Problem("Not connected yet.");
+      const c = shown(on, "reads");
+      const session = engineOf(c)!;
       readingOf(active, c, request.channel)?.open(request.root);
       session.load_thread(request.channel, request.root);
       flush(c);
       return null;
     }
     case "setPins": {
-      const c = conns.get(active);
-      const session = c && engineOf(c);
-      if (!session) throw new Problem("Not connected yet.");
+      const c = shown(on);
+      const session = engineOf(c)!;
       session.set_pins(request.channel, JSON.stringify(request.pins), Date.now());
       c.screen.notice = null;
       flush(c);
@@ -14398,16 +14402,16 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     }
     case "setCommunityCopies": {
-      setCommunityCopies(request.on);
+      setCommunityCopies(request.on, on);
       push();
       return null;
     }
     case "moveCommunity":
-      await moveCommunity(request.to);
+      await moveCommunity(request.to, on);
       push();
       return null;
     case "revokeRevealingInvites": {
-      const c = shown();
+      const c = shown(on);
       if (!communityCopies(c)) throw new Problem("Copies of this community can't be kept on other servers from this app.");
       c.screen.notice = null;
       const revoked = engineOf(c)!.revoke_revealing_invites(Date.now());
@@ -14497,7 +14501,7 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     }
     case "act": {
-      const c = shown();
+      const c = shown(on);
       const { failures } = c.screen;
       if (cantTake(c)) return false;
       c.screen.notice = null;
@@ -14507,14 +14511,14 @@ async function serve(request: Request): Promise<unknown> {
       return c.screen.failures === failures;
     }
     case "sendAnyway": {
-      const c = shown();
+      const c = shown(on);
       engineOf(c)!.send_anyway(request.channel, request.entry, Date.now());
       flush(c);
       push();
       return null;
     }
     case "offerCommunity": {
-      const c = shown();
+      const c = shown(on);
       const { failures } = c.screen;
       const recovery = request.recovery.trim() || unsavedRecovery();
       if (!recovery) throw new Problem("Enter your recovery key.");
@@ -14535,7 +14539,7 @@ async function serve(request: Request): Promise<unknown> {
       return c.screen.failures === failures;
     }
     case "report": {
-      const c = shown();
+      const c = shown(on);
       orRefused(c.screen, () => {
         engineOf(c)!.report(request.channel, request.id, request.reason, request.comment, Date.now());
         flush(c);
@@ -14544,13 +14548,13 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     }
     case "fetchReports": {
-      const c = shown();
+      const c = shown(on, "reads");
       engineOf(c)!.fetch_reports();
       flush(c);
       return null;
     }
     case "closeReport": {
-      const c = shown();
+      const c = shown(on);
       c.screen.notice = null;
       engineOf(c)!.close_report(request.id, Date.now());
       flush(c);
@@ -14558,7 +14562,7 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     }
     case "createInvite": {
-      const c = shown();
+      const c = shown(on);
       // Known before the link is made: one without the door opens nothing.
       await isHidden(c.community?.host ?? c.host);
       c.screen.notice = null;
@@ -14586,11 +14590,11 @@ async function serve(request: Request): Promise<unknown> {
       return linkFor(named);
     }
     case "invites":
-      return invitesOf(shown());
+      return invitesOf(shown(on, "reads"));
     case "recentOf":
-      return recentOf(handsOn(shown()), request.member, Math.floor(Date.now() / 1000));
+      return recentOf(handsOn(shown(on, "reads")), request.member, Math.floor(Date.now() / 1000));
     case "remove": {
-      const c = shown();
+      const c = shown(on);
       c.screen.notice = null;
       const removed = await remove(handsOn(c), request.removal);
       c.screen.notice = removed.problem;
@@ -14598,9 +14602,9 @@ async function serve(request: Request): Promise<unknown> {
       return removed;
     }
     case "viewAs":
-      return JSON.parse(engineOf(shown())!.view_as(request.role)) as RoleSees;
+      return JSON.parse(engineOf(shown(on, "reads"))!.view_as(request.role)) as RoleSees;
     case "audit": {
-      const engine = engineOf(shown())!;
+      const engine = engineOf(shown(on, "reads"))!;
       const page = JSON.parse(engine.audit_log(request.person, request.kind, request.limit)) as AuditPage;
       const name = (id: string) => nameOf(engine, id);
       page.entries = page.entries.map((e) => ({
@@ -14919,10 +14923,10 @@ function plainly(error: unknown): string {
 }
 
 onmessage = async (event: MessageEvent<Envelope>) => {
-  const { id, request } = event.data;
+  const { id, request, on } = event.data;
   let reply: ReplyEnvelope["reply"];
   try {
-    reply = { ok: true, value: await serve(request) };
+    reply = { ok: true, value: await serve(request, on) };
   } catch (error) {
     if (error instanceof Problem) {
       reply = { ok: false, message: error.message, code: error.code };
