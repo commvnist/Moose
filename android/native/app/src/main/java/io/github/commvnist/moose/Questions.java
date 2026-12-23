@@ -1,5 +1,6 @@
 package io.github.commvnist.moose;
 
+import android.os.SystemClock;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
@@ -15,6 +16,7 @@ final class Questions {
 
     private final Queue<Question> open = new ArrayDeque<>();
     private final ActivityResultLauncher<String[]> asks;
+    private long askedAt;
 
     /** Before the activity is started. */
     Questions(AppCompatActivity activity) {
@@ -30,7 +32,14 @@ final class Questions {
         if (open.size() == 1) next();
     }
 
+    /** Whether the question answered last was before the person at all: Android answers for them once they refused for good. */
+    boolean shown() {
+        return SystemClock.elapsedRealtime() - askedAt > 1_000;
+    }
+
     private void next() {
-        if (!open.isEmpty()) asks.launch(open.peek().permissions);
+        if (open.isEmpty()) return;
+        askedAt = SystemClock.elapsedRealtime();
+        asks.launch(open.peek().permissions);
     }
 }

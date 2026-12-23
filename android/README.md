@@ -41,8 +41,11 @@ warns if that isn't enough; with less than 100 MB it ends, and a page without
 a WebView says how much to free and opens the app again once there is room.
 Android may stop an app that is out of sight as it stands, and when it goes on
 the WebView looks first. So with less than 4 GB to spare the app ends 5 seconds
-after it is out of sight, unless there is a call, a file on its way, or one
-being picked. With more, a process beside it looks about every 15 minutes.
+after it is out of sight, a file on its way or not. With more, a process
+beside it looks about every 15 minutes. It stays in a call, which Android
+doesn't stop, and looks itself; while a file is picked, with that process
+looking each minute; and before it has a server. An invite the person was at
+is opened again.
 `RoomOnPhoneTest` finds on an emulator whether a WebView still keeps to that
 rule; it fills the disk, so it runs only when asked for, as the file says.
 
@@ -50,6 +53,11 @@ Microphone and camera: Capacitor gives them only to pages at its own address,
 and the app's pages have a server's, so `AppChromeClient` asks Android itself
 (`Captures.java` has who gets them). After an update of Capacitor or of the
 Android tools, make a call from an emulator to a browser.
+
+A call goes on while the person is in another app or the screen is locked:
+the page tells the app of it (`mooseCall`, `web/src/phoneCall.ts`), and
+`CallService` runs until it ends, with a notification that leads back and can
+leave the call. It says only that there is a call, as a locked screen shows it.
 
 Servers in the person's own network: from Android 17 on they don't answer an
 app without a permission. The app asks for it when such a server is opened,

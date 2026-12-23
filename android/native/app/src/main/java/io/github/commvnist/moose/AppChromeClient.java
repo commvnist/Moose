@@ -28,15 +28,20 @@ final class AppChromeClient extends BridgeWebChromeClient implements Captures.Ph
     private final Servers servers;
     private final Captures captures = new Captures(this);
     private final Questions questions;
+    /** What the person had refused once before Android asked this time. */
+    private final Set<String> refusedOnce = new HashSet<>();
+    /** Runs when the person answered Android. */
+    private final Runnable answered;
     /** Whether the person is picking a file, or taking a picture, for the page. */
     private boolean choosing;
 
-    AppChromeClient(Bridge bridge, AppCompatActivity activity, Servers servers, Questions questions) {
+    AppChromeClient(Bridge bridge, AppCompatActivity activity, Servers servers, Questions questions, Runnable answered) {
         super(bridge);
         this.activity = activity;
         this.view = bridge.getWebView();
         this.servers = servers;
         this.questions = questions;
+        this.answered = answered;
     }
 
     /** A page starts loading: what the one before it asked for is refused. */
@@ -103,12 +108,18 @@ final class AppChromeClient extends BridgeWebChromeClient implements Captures.Ph
 
     @Override
     public void ask(List<String> resources) {
-        questions.ask(resources.stream().map(AppChromeClient::permission).toArray(String[]::new), captures::answered);
+        refusedOnce.clear();
+        for (String each : resources) if (activity.shouldShowRequestPermissionRationale(permission(each))) refusedOnce.add(each);
+        questions.ask(resources.stream().map(AppChromeClient::permission).toArray(String[]::new), () -> {
+            answered.run();
+            captures.answered();
+        });
     }
 
     @Override
     public boolean asksAgain(String resource) {
-        return activity.shouldShowRequestPermissionRationale(permission(resource));
+        // Refused never or for good, Android says the same; put away, the question was shown.
+        return activity.shouldShowRequestPermissionRationale(permission(resource)) || (!refusedOnce.contains(resource) && questions.shown());
     }
 
     @Override

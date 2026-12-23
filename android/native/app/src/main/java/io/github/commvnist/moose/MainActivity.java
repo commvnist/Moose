@@ -12,16 +12,22 @@ public class MainActivity extends BridgeActivity {
     /** The launcher shortcut that shows the setup page and the saved servers. */
     static final String ACTION_SERVERS = "io.github.commvnist.moose.SERVERS";
 
+    /** In the saved state: the link of a page that has not done its job yet (an invite, say). */
+    private static final String UNFINISHED = "unfinished";
+
     private Servers servers;
     private AppWebViewClient client;
     private Updates updates;
     private RoomWatch room;
+    private InCall call;
     private HomeNetwork home;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
-        // A restored activity doesn't open its old link again (below).
-        RoomWatch.beforeStart(this, savedInstanceState == null ? getIntent() : null);
+        // A restored activity doesn't open its old link again, only one it
+        // wasn't done with.
+        Intent asked = savedInstanceState == null ? getIntent() : unfinished(savedInstanceState.getString(UNFINISHED));
+        RoomWatch.beforeStart(this, asked);
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
         servers = new Servers(this);
@@ -29,10 +35,11 @@ public class MainActivity extends BridgeActivity {
         client = new AppWebViewClient(bridge, this, servers);
         bridge.setWebViewClient(client);
         Questions questions = new Questions(this);
+        call = new InCall(this, bridge.getWebView(), questions, () -> room.left());
         home = new HomeNetwork(this, bridge.getWebView(), questions);
-        AppChromeClient chrome = new AppChromeClient(bridge, this, servers, questions);
+        AppChromeClient chrome = new AppChromeClient(bridge, this, servers, questions, call::allowed);
         bridge.getWebView().setWebChromeClient(chrome);
-        room = new RoomWatch(this, bridge.getWebView(), chrome::choosing);
+        room = new RoomWatch(this, bridge.getWebView(), chrome::choosing, () -> servers.list().isEmpty());
         // The page needs none of these: no files, no content providers, no
         // location, no windows opened by script.
         WebSettings settings = bridge.getWebView().getSettings();
@@ -46,13 +53,25 @@ public class MainActivity extends BridgeActivity {
         client.onPageStart(() -> {
             saves.abortAll();
             chrome.pageStarted();
+            call.end();
             home.opened(bridge.getWebView().getUrl());
         });
         bridge.getWebView().addJavascriptInterface(new FilesBridge(saves), "mooseFiles");
+        bridge.getWebView().addJavascriptInterface(call, "mooseCall");
         // Capacitor loads the bare setup page whenever the activity is made,
-        // also when Android recreates it; a restored activity reopens the
-        // latest server rather than replaying the intent's shared link.
-        open(savedInstanceState == null ? getIntent() : new Intent());
+        // also when Android recreates it.
+        open(asked);
+    }
+
+    /** What to open after the app ended: the link the person was at, or the latest server. */
+    static Intent unfinished(String link) {
+        return link == null ? new Intent() : new Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_TEXT, link);
+    }
+
+    @Override
+    public void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putString(UNFINISHED, Routes.linkToOpen(bridge.getWebView().getUrl()));
     }
 
     @Override
@@ -71,6 +90,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onDestroy() {
+        call.end();
         home.destroyed();
         super.onDestroy();
         room.destroyed();
@@ -85,6 +105,9 @@ public class MainActivity extends BridgeActivity {
         // Over a page of the app (a call, say), a link opens only once the
         // person agrees, as in the desktop app.
         String link = linkIn(intent);
+        // Asked for nothing (the app's icon, the notification of a call): the
+        // page stays, and a call in it.
+        if (link == null && !ACTION_SERVERS.equals(intent.getAction()) && Routes.isAppPage(bridge.getWebView().getUrl())) return;
         if (link != null && Routes.isAppPage(bridge.getWebView().getUrl())) {
             AppWebViewClient.askToLeave(this, link, () -> open(intent));
             return;

@@ -5,6 +5,12 @@
     <string name="package_name">io.github.commvnist.moose</string>
     <string name="custom_url_scheme">io.github.commvnist.moose</string>
     <string name="shortcut_servers">Servers and invites</string>
+    <string name="call_channel">Calls</string>
+    <string name="call_title">In a call on Moose</string>
+    <string name="call_leave">Leave</string>
+    <string name="call_ended_channel">Full phone</string>
+    <string name="call_ended">Your call ended</string>
+    <string name="call_ended_why">This phone is almost full, so Moose closed to protect your messages.</string>
     <string name="home_title">%s is in your own network</string>
     <string name="home_why">To reach it, Moose needs to be allowed to use the network you\'re in. Android asks next, and calls it devices nearby.</string>
     <string name="home_next">Continue</string>

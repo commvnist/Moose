@@ -36,6 +36,8 @@ final class Room {
     static final long STOP = 100 * MB;
     /** Stopped, it runs again only with this much: it takes some room itself, and would stop at once. */
     static final long GO = STOP + 200 * MB;
+    /** While a file is picked: more than a video recorded for it takes between two looks. */
+    static final long PICK = 1000 * MB;
     /** It warns from here on: a phone's video camera writes about 400 MB a minute. */
     static final long WARN = 500 * MB;
     /**
@@ -96,6 +98,11 @@ final class Room {
     boolean within(long margin) {
         long more = used / 4 + 20 * MB + (margin - STOP) / 4;
         return near(margin) && used + more >= (limit() - free) / LEAST_PART;
+    }
+
+    /** Warned of now, the next warning comes with less than this. */
+    long warnAgainBelow() {
+        return free - Math.max(50 * MB, (free - limit() - STOP) / 2);
     }
 
     /** What to free to be `margin` above the limit. */

@@ -7,8 +7,6 @@ import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
-import android.media.AudioManager;
-import android.net.TrafficStats;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
@@ -29,25 +27,35 @@ import java.util.function.BooleanSupplier;
  * (Room.java): the app's process ends before that, as the WebView deletes
  * only while its process runs, and RoomActivity, in a process without one,
  * says how much to free.
+ *
+ * While the app runs, it looks every 10 seconds, and ends at STOP. Out of
+ * sight Android stops the process where it stands, and once it goes on the
+ * WebView's look comes first: so there it ends at LEAVE, before Android stops
+ * it. `margin` alone says which of the two holds.
  */
 final class RoomWatch {
     private static final long EVERY_MS = 10_000;
     /** The page stores a draft within a second of the last key, and at once when it is hidden. */
     private static final long SAVED_MS = 1_500;
-    /** Out of sight this long, the app ends if room is near its end: Android 14 stops it where it stands after 10 seconds. */
+    /** Out of sight this long, the app ends if it is short of LEAVE: Android 14 stops it where it stands after 10 seconds. */
     private static final long LEAVE_MS = 5_000;
-    /** Bytes a second that a file on its way takes at the least, and the open connection alone doesn't. */
-    private static final long BUSY = 4_000;
     private static final long CACHES_MS = 10 * 60_000;
     private static final long AWAY_MS = AlarmManager.INTERVAL_FIFTEEN_MINUTES;
+    /** While a file is picked: a video taken for it may fill the phone. */
+    private static final long CHOOSING_MS = 60_000;
+    /** The margin for Away. */
+    private static final String MARGIN = "margin";
 
     /** Ends the process once no activity is left; the next one takes that back. */
     private static final Handler last = new Handler(Looper.getMainLooper());
+    private static int living;
 
     private final Activity activity;
     private final WebView page;
-    /** Whether the person is in another app to pick a file for the page. */
+    /** Whether the person is in another app to pick a file for the page, which gets it only if it is still there. */
     private final BooleanSupplier choosing;
+    /** Whether the app has no server yet, so nothing stored to lose. */
+    private final BooleanSupplier empty;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final HandlerThread thread = new HandlerThread("room");
     private final Handler looks;
@@ -55,7 +63,6 @@ final class RoomWatch {
     private volatile boolean shown;
     private boolean ending;
     private long hiddenAt = SystemClock.elapsedRealtime();
-    private Network network = new Network();
     private long cleared = -CACHES_MS;
     private View notice;
     /** Warned of again only once this little is left. */
@@ -67,15 +74,17 @@ final class RoomWatch {
      * with, or null.
      */
     static void beforeStart(Activity activity, Intent asked) {
+        living++;
         last.removeCallbacksAndMessages(null);
         Room room = Room.now(activity);
         if (room.within(Room.STOP)) end(activity, asked, room);
     }
 
-    RoomWatch(Activity activity, WebView page, BooleanSupplier choosing) {
+    RoomWatch(Activity activity, WebView page, BooleanSupplier choosing, BooleanSupplier empty) {
         this.activity = activity;
         this.page = page;
         this.choosing = choosing;
+        this.empty = empty;
         // Nobody is warned again of what RoomActivity just said.
         if (activity.getIntent().getBooleanExtra(RoomActivity.SAID, false)) warnBelow = Room.now(activity).limit() + Room.STOP + (Room.GO - Room.STOP) / 2;
         thread.start();
@@ -93,36 +102,47 @@ final class RoomWatch {
                 room = Room.now(activity);
             }
         }
-        Network before = network;
-        network = new Network();
-        boolean busy = network.busySince(before);
         Room seen = room;
-        main.post(() -> saw(seen, busy));
+        main.post(() -> saw(seen));
         looks.removeCallbacks(nextLook);
-        looks.postDelayed(nextLook, !shown && room.near(Room.LEAVE) ? LEAVE_MS / 2 : EVERY_MS);
+        looks.postDelayed(nextLook, shown || CallService.runs() ? EVERY_MS : LEAVE_MS);
     }
 
-    private void saw(Room room, boolean busy) {
+    /**
+     * The room the app needs to go on. STOP where it looks for itself: in
+     * sight, and in a call that Android keeps running. Else LEAVE, but for a
+     * file being picked, which Away watches more closely, and for an app with
+     * nothing to lose.
+     */
+    private long margin() {
+        return shown || CallService.runs() || choosing.getAsBoolean() || empty.getAsBoolean() ? Room.STOP : Room.LEAVE;
+    }
+
+    private void saw(Room room) {
         if (ending) return;
-        if (!shown && SystemClock.elapsedRealtime() - hiddenAt >= LEAVE_MS && room.near(Room.LEAVE)
-                && !busy && !inCall(activity) && !choosing.getAsBoolean()) {
-            endProcess(room);
+        long margin = margin();
+        if (margin != Room.STOP) {
+            if (room.within(margin) && SystemClock.elapsedRealtime() - hiddenAt >= LEAVE_MS) endProcess(room);
             return;
         }
-        if (room.within(Room.STOP)) {
+        if (room.within(margin)) {
             ending = true;
             // Hidden, the page stores what is written and not sent.
             page.setVisibility(View.INVISIBLE);
             page.onPause();
             main.postDelayed(() -> {
-                if (shown) end(activity, null, room);
-                else endProcess(room);
+                if (shown) {
+                    end(activity, MainActivity.unfinished(Routes.linkToOpen(page.getUrl())), room);
+                    return;
+                }
+                if (CallService.runs()) CallService.sayEnded(activity);
+                endProcess(room);
             }, SAVED_MS);
         } else if (!room.within(Room.WARN)) {
             warnBelow = Long.MAX_VALUE;
             hideNotice();
         } else if (notice != null || (shown && room.free < warnBelow)) {
-            warnBelow = room.free - (room.free - room.limit() - Room.STOP) / 2;
+            warnBelow = room.warnAgainBelow();
             showNotice(room);
         }
     }
@@ -138,25 +158,34 @@ final class RoomWatch {
 
     /**
      * Out of sight, Android may stop the process where it stands, and it looks
-     * at nothing until it goes on. So it ends before that where the room is
-     * near its end, and else Away looks, from a process of its own.
+     * at nothing until it goes on. What can happen from then on, Away looks
+     * at, from a process of its own.
      */
     void stopped() {
         shown = false;
+        left();
+        looks.post(() -> Room.remember(activity));
+        if (empty.getAsBoolean()) return;
+        boolean picks = choosing.getAsBoolean();
+        long every = picks ? CHOOSING_MS : AWAY_MS;
+        PendingIntent away = PendingIntent.getBroadcast(activity, 0,
+                new Intent(activity, Away.class).putExtra(MARGIN, picks ? Room.PICK : Room.LEAVE), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        activity.getSystemService(AlarmManager.class).setInexactRepeating(AlarmManager.ELAPSED_REALTIME, SystemClock.elapsedRealtime() + every, every, away);
+    }
+
+    /** From now on nothing may keep the app running out of sight: a call ended there, say. */
+    void left() {
+        if (shown) return;
         hiddenAt = SystemClock.elapsedRealtime();
         looks.removeCallbacks(nextLook);
-        looks.post(() -> Room.remember(activity));
-        // The network's use is told from two looks.
-        looks.postDelayed(nextLook, LEAVE_MS / 2);
-        activity.getSystemService(AlarmManager.class)
-                .setInexactRepeating(AlarmManager.ELAPSED_REALTIME, SystemClock.elapsedRealtime() + AWAY_MS, AWAY_MS, away(activity));
+        looks.postDelayed(nextLook, LEAVE_MS);
     }
 
     /** Without an activity nothing looks any more: the process ends with the last. */
     void destroyed() {
         thread.quitSafely();
         main.removeCallbacksAndMessages(null);
-        if (activity.isChangingConfigurations()) return;
+        if (--living > 0 || activity.isChangingConfigurations()) return;
         Context app = activity.getApplicationContext();
         last.postDelayed(() -> endProcess(Room.now(app)), SAVED_MS);
     }
@@ -197,31 +226,16 @@ final class RoomWatch {
         Process.killProcess(Process.myPid());
     }
 
-    /** A call goes on in the background for as long as it can. */
-    private static boolean inCall(Context context) {
-        return context.getSystemService(AudioManager.class).getMode() != AudioManager.MODE_NORMAL;
-    }
-
-    /** What the app had sent and received, and when. */
-    private static final class Network {
-        private final long bytes = TrafficStats.getUidTxBytes(Process.myUid()) + TrafficStats.getUidRxBytes(Process.myUid());
-        private final long at = SystemClock.elapsedRealtime();
-
-        boolean busySince(Network before) {
-            return (bytes - before.bytes) * 1000 > BUSY * (at - before.at);
-        }
-    }
-
     private static PendingIntent away(Context context) {
         return PendingIntent.getBroadcast(context, 0, new Intent(context, Away.class), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
     /**
      * Looks now and then while the app is in the background, in RoomActivity's
-     * process, and ends the app's where the room is near its end. The page
-     * stored its drafts when it was hidden. What it can't store goes with the
-     * process: files picked for a message and an edit not yet sent. A call, and a
-     * file on its way, it leaves alone.
+     * process, and ends the app's where it is short of the margin it was left
+     * with. The page stored its drafts when it was hidden. What it can't store
+     * goes with the process: files picked for a message, one on its way, and
+     * an edit not yet sent.
      */
     public static final class Away extends BroadcastReceiver {
         @Override
@@ -234,18 +248,9 @@ final class RoomWatch {
                 context.getSystemService(AlarmManager.class).cancel(away(context));
                 return;
             }
-            // Before the person again: it looks itself.
+            // Before the person again, or in a call (CallService): it runs, and looks itself.
             if (app.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE) return;
-            Room room = Room.now(context);
-            if (!room.near(Room.LEAVE)) return;
-            int pid = app.pid;
-            Network before = new Network();
-            PendingResult result = goAsync();
-            new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                boolean busy = inCall(context) || new Network().busySince(before);
-                if (!busy || room.within(Room.STOP)) Process.killProcess(pid);
-                result.finish();
-            }, 2_000);
+            if (Room.now(context).within(intent.getLongExtra(MARGIN, Room.LEAVE))) Process.killProcess(app.pid);
         }
     }
 }

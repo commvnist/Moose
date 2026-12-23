@@ -104,6 +104,14 @@ public class RoomTest {
     }
 
     @Test
+    public void aWarningClosedStaysAwayUntilThereIsLess() {
+        for (long free = 60 * MB; free < 3 * GB; free += 11 * MB) {
+            Room room = phone(free, 0);
+            assertTrue(room.warnAgainBelow() <= free - 50 * MB);
+        }
+    }
+
+    @Test
     public void amountsAreRoundedUp() {
         assertEquals("10 MB", Room.amount(0));
         assertEquals("10 MB", Room.amount(1));
