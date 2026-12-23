@@ -10716,6 +10716,8 @@ interface SignInWays {
   seen?: VaultSeen;
   /// Whatever the home left out.
   anyway?: boolean;
+  /// The person gave the account's password here.
+  byPassword?: true;
 }
 
 /// Goes on with the sign-in that was stopped, after reading the vault again.
@@ -10742,7 +10744,7 @@ async function signInWith(
   items: VaultItem[],
   how: SignInWays,
 ) {
-  const { inviteCode, seen, anyway } = how;
+  const { inviteCode, seen, anyway, byPassword } = how;
   const open = (item: string, ciphertext: string) => new TextDecoder().decode(vault_open(vaultKey, item, ciphertext));
   /// What `item` holds; null where the home left it out, or gave something
   /// that doesn't open.
@@ -10856,6 +10858,7 @@ async function signInWith(
     // What the other one saw, this one doesn't hold yet.
     ...(seen ? { vaultSeen: { ...seen, lacks: lacksAll(seen) } } : {}),
     ...(listsFrom ? { listsFrom } : {}),
+    ...(byPassword ? { keyStore: byPassword } : {}),
     // The person was told just now.
     ...(anyway ? { olderLists: { at: Date.now(), back: false, done: true }, listsAnyway: true } : {}),
   };
@@ -10921,7 +10924,7 @@ async function signInRecovery(name: string, recovery: string, password: string, 
     await setPassword(session.token, vaultKey, password, (upload) => ({
       recovery: recovery_order(recovery, location.hostname, "password", upload, session.token),
     }));
-    await signedInBy(session, device, vaultKey, items, { inviteCode });
+    await signedInBy(session, device, vaultKey, items, { inviteCode, byPassword: true });
   } catch (e) {
     if (!(e instanceof Problem && e.code === LISTS_OLDER)) void signOut(session.token);
     throw e;
@@ -12576,6 +12579,7 @@ async function serve(request: Request): Promise<unknown> {
           item: "wrap/password",
           ciphertext: wrap_for_password(made.vaultKey, finished.exportKey),
         });
+        made.state.keyStore = true;
         const signedIn = await api<{ token: string }>("/v1/account/password/register/finish", {
           ceremony: started.ceremony,
           upload: finished.upload,
@@ -13335,7 +13339,7 @@ async function serve(request: Request): Promise<unknown> {
         throw new Problem("This account has no password set. Sign in with its passkey.");
       }
       const vaultKey = unwrap_for_password(wrapped.ciphertext, exportKey);
-      await signedInBy(session, device!, vaultKey, items, { inviteCode: request.inviteCode });
+      await signedInBy(session, device!, vaultKey, items, { inviteCode: request.inviteCode, byPassword: true });
       return null;
     }
     case "signInGoOn":

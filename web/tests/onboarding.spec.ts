@@ -9608,3 +9608,536 @@ test.describe.serial("reading and writing in a busy channel", () => {
     expect(sql(`SELECT name FROM home_accounts WHERE identity_key = decode('${identity}', 'hex')`).trim()).toBe(address.split("@")[0]);
   });
 });
+
+/// A system's key store for the pages of one context, as the desktop app's
+/// bridge has it: `run` names the run of the app, and another `key` than the
+/// one that sealed opens nothing, but for `old`, whose secrets it asks to
+/// have sealed anew. `wrong` has it give another secret than it was given,
+/// and `fail` is answered to every call instead.
+interface StandInStore {
+  kind: string;
+  run: string;
+  key: number;
+  old: number | null;
+  wrong: boolean;
+  fail: string | null;
+  sealed: number;
+}
+
+async function withKeyStore(context: BrowserContext): Promise<StandInStore> {
+  const store: StandInStore = { kind: "windows", run: "run-1", key: 1, old: null, wrong: false, fail: null, sealed: 0 };
+  await context.exposeFunction("standInStore", (call: string, bytes: number[]) => {
+    if (store.fail) return { error: store.fail };
+    if (call === "keyStore") return { kind: store.kind, run: store.run };
+    if (call === "sealKey") {
+      store.sealed++;
+      return { blob: [store.key, ...bytes.map((b) => b ^ 0x5a)] };
+    }
+    if (bytes[0] !== store.key && bytes[0] !== store.old) return { error: "lost" };
+    return { secret: bytes.slice(1).map((b) => b ^ (store.wrong ? 0x5b : 0x5a)), again: bytes[0] === store.old };
+  });
+  await context.addInitScript(() => {
+    const ask = (globalThis as unknown as { standInStore: (call: string, bytes: number[]) => Promise<Record<string, unknown>> }).standInStore;
+    const call = (name: string) => async (bytes?: Uint8Array) =>
+      Object.fromEntries(Object.entries(await ask(name, [...(bytes ?? [])])).map(([k, v]) => [k, Array.isArray(v) ? new Uint8Array(v as number[]) : v]));
+    Object.assign(globalThis, {
+      mooseDesktop: { setMuteKey: async () => false, onMuteKey: () => () => {}, keyStore: call("keyStore"), sealKey: call("sealKey"), openKey: call("openKey") },
+    });
+  });
+  return store;
+}
+
+/// The lock record of `page`'s device: how it opens, and the item in the
+/// vault that opens it.
+function lockOf(page: Page): Promise<{ ways: string[]; item: string | null; trial: boolean; keys: string[] } | null> {
+  return page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const opening = indexedDB.open("moose");
+      opening.onsuccess = () => resolve(opening.result);
+      opening.onerror = () => reject(opening.error);
+    });
+    const read = <T,>(run: (s: IDBObjectStore) => IDBRequest) =>
+      new Promise<T>((resolve, reject) => {
+        const asked = run(db.transaction("kv").objectStore("kv"));
+        asked.onsuccess = () => resolve(asked.result as T);
+        asked.onerror = () => reject(asked.error);
+      });
+    const lock = await read<{ ways: { kind: string; item?: string }[] } | undefined>((s) => s.get("lock"));
+    const keys = await read<string[]>((s) => s.getAllKeys());
+    db.close();
+    return {
+      ways: lock?.ways.map((w) => w.kind).sort() ?? [],
+      item: lock?.ways.find((w) => w.kind === "account")?.item ?? null,
+      trial: keys.includes("lock-try"),
+      keys,
+    };
+  });
+}
+
+/// Starts the app of `page` again, as another run of it where `store` is given.
+async function startAgain(page: Page, store?: StandInStore) {
+  if (store) store.run = `run-${Number(store.run.slice(4)) + 1}`;
+  if (await page.getByRole("dialog", { name: "Settings", exact: true }).isVisible()) await closeSettings(page);
+  await dialogGone(page);
+  await page.reload();
+}
+
+const quilting = (page: Page) => expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+const waysOf = (page: Page) => expect.poll(async () => (await lockOf(page))?.ways, { timeout: 30_000 });
+
+test("in the apps the system's key store keeps a new device's key from its second run on, and the account's password opens it where the store is lost", async ({
+  browser,
+}) => {
+  test.setTimeout(300_000);
+  const stores: StandInStore[] = [];
+  // Made with a name and a password, and nothing else.
+  const home = await oneHome(browser, 97, "ks", async (context) => void stores.push(await withKeyStore(context)));
+  const { page, sql } = home;
+  try {
+    const store = stores[0];
+    await send(page, "kept on this device");
+    await expect(log(page).locator(".message:not(.pending)", { hasText: "kept on this device" })).toBeVisible({ timeout: 60_000 });
+    const items = () => sql("SELECT count(*) FROM vault_items WHERE item LIKE 'device-key/%'");
+
+    // Not while the recovery key is only here, whatever the run.
+    let devices = await settingsOf(page, "Devices");
+    await expect(devices.getByText("Save your recovery key first.")).toBeVisible({ timeout: 30_000 });
+    await startAgain(page, store);
+    await quilting(page);
+    devices = await settingsOf(page, "Devices");
+    await expect(devices.getByText("Save your recovery key first.")).toBeVisible({ timeout: 30_000 });
+    expect(await lockOf(page)).toMatchObject({ ways: [], trial: false });
+    expect([store.sealed, items()]).toEqual([0, "0"]);
+    await closeSettings(page);
+    await page.getByRole("region", { name: "Finish setting up" }).getByRole("button", { name: "Show key" }).click();
+    await page.getByRole("button", { name: "I've saved it" }).click();
+
+    // What opens it is made and tried; a reload is the same run of the app,
+    // and moves nothing.
+    await expect.poll(async () => (await lockOf(page))?.trial, { timeout: 30_000 }).toBe(true);
+    expect(items()).toBe("1");
+    for (let i = 0; i < 2; i++) {
+      await startAgain(page);
+      await quilting(page);
+      devices = await settingsOf(page, "Devices");
+      await expect(devices.getByText("Windows key storage starts the next time you open the app.")).toBeVisible({ timeout: 30_000 });
+      await screen(page, "75-keys-wait");
+      await closeSettings(page);
+    }
+    expect(await lockOf(page)).toMatchObject({ ways: [], trial: true });
+    expect([store.sealed, items()]).toEqual([1, "1"]);
+
+    // A store that gives another secret in the next run is given nothing.
+    store.wrong = true;
+    await startAgain(page, store);
+    await quilting(page);
+    await expect.poll(async () => (await lockOf(page))?.trial, { timeout: 30_000 }).toBe(false);
+    expect((await lockOf(page))?.ways).toEqual([]);
+    store.wrong = false;
+    await startAgain(page, store);
+    await quilting(page);
+    await expect.poll(async () => (await lockOf(page))?.trial, { timeout: 30_000 }).toBe(true);
+
+    // The run after the one that made it moves it, and nothing is ever asked.
+    await startAgain(page, store);
+    await quilting(page);
+    await waysOf(page).toEqual(["account", "system"]);
+    await expect.poll(async () => (await storeShape(page)).cryptoKeys, { timeout: 30_000 }).toEqual([]);
+    expect((await lockOf(page))!.keys).toEqual(expect.not.arrayContaining(["account", "key", "lock-try"]));
+    await startAgain(page, store);
+    await quilting(page);
+    await expect(log(page).getByText("kept on this device")).toBeVisible({ timeout: 30_000 });
+    devices = await settingsOf(page, "Devices");
+    await expect(devices.getByText("Windows keeps the key to what's stored here.")).toBeVisible({ timeout: 30_000 });
+    await screen(page, "76-keys-kept");
+    await phones(page, devices, "76-phone-keys-kept");
+    await closeSettings(page);
+
+    // Lost: said so, and only this account opens it.
+    const lost = page.getByRole("heading", { name: "Windows can't open this device's data" });
+    const open = async (name: string, password: string) => {
+      await page.getByLabel("Your name here").fill(name);
+      await page.getByLabel("Account password").fill(password);
+      await page.getByRole("button", { name: "Open", exact: true }).click();
+    };
+    store.key = 2;
+    await startAgain(page, store);
+    await expect(lost).toBeVisible({ timeout: 30_000 });
+    await screen(page, "77-keys-lost");
+    await phones(page, page.locator("body"), "77-phone-keys-lost");
+    await open("quinn", "not the password at all");
+    await expect(page.getByRole("alert")).toHaveText("That name and password don't match an account here.", { timeout: 30_000 });
+    // The store back as it was opens it, with nothing deleted meanwhile.
+    store.key = 1;
+    await page.getByRole("button", { name: "Try Windows again" }).click();
+    await quilting(page);
+
+    // Someone else's account opens nothing.
+    await page.getByRole("button", { name: "Invite people" }).click();
+    const invite = await page.getByLabel("Community invite link").inputValue();
+    await page.getByRole("button", { name: "Close" }).click();
+    const { context: elsewhere, page: wren } = await person(browser);
+    await wren.goto(invite);
+    await wren.getByLabel("What should people call you?").fill("Wren");
+    await wren.getByLabel("Choose a password").fill("correct horse battery");
+    await wren.getByRole("button", { name: "Join Quilting" }).click();
+    await expect(box(wren)).toBeVisible({ timeout: 60_000 });
+    await elsewhere.close();
+    store.key = 2;
+    await startAgain(page, store);
+    await expect(lost).toBeVisible({ timeout: 30_000 });
+    await open("wren", "correct horse battery");
+    await expect(page.getByRole("alert")).toHaveText("That account doesn't open this device.", { timeout: 30_000 });
+
+    // Its own does, as the device it was, and isn't told of as another's.
+    const before = sql("SELECT count(*) FROM account_sessions WHERE name = 'quinn'");
+    await open("quinn", "correct horse battery");
+    await quilting(page);
+    await expect(log(page).getByText("kept on this device")).toBeVisible({ timeout: 30_000 });
+    await expect.poll(() => sql("SELECT count(*) FROM account_sessions WHERE name = 'quinn'"), { timeout: 30_000 }).toBe(before);
+    expect(sql("SELECT count(*) FROM account_notices WHERE name = 'quinn' AND kind = 'sign-in'")).toBe("1");
+    await expect.poll(() => sql("SELECT count(*) FROM account_notices_seen"), { timeout: 30_000 }).toBe("1");
+    await expect(page.getByRole("region", { name: "New sign-in" })).toHaveCount(0);
+    expect(await devicesIn(await settingsOf(page, "Devices")).count()).toBe(1);
+    // The store keeps a new secret, so nothing is asked again.
+    await startAgain(page, store);
+    await quilting(page);
+    expect((await lockOf(page))?.ways).toEqual(["account", "system"]);
+
+    // What opens it is put back where the vault lost it.
+    const { item } = (await lockOf(page))!;
+    const length = () => sql(`SELECT length(ciphertext) FROM vault_items WHERE item = '${item}'`);
+    const full = length();
+    sql(`DELETE FROM vault_items WHERE item = '${item}'`);
+    await startAgain(page, store);
+    await quilting(page);
+    await expect.poll(length, { timeout: 30_000 }).toBe(full);
+
+    // A password of the device's own opens it with the store lost and the
+    // home gone.
+    devices = await settingsOf(page, "Devices");
+    await devices.getByRole("button", { name: "Set a device password…" }).click();
+    for (const [password, says] of [
+      ["482913", "A PIN has to be asked for each time the app opens. Use a password of at least 12 characters here."],
+      ["too short", "Use at least 12 characters, or a PIN of at least 6 digits."],
+      ["password12345", "That's one of the most common passwords. Choose one nobody would guess, such as a few unrelated words."],
+    ]) {
+      await devices.getByLabel("Device password").fill(password);
+      await devices.getByLabel("Again").fill(password);
+      await devices.getByRole("button", { name: "Set password" }).click();
+      await expect(devices.getByRole("alert")).toHaveText(says, { timeout: 30_000 });
+    }
+    await screen(page, "78-keys-password");
+    await devices.getByLabel("Device password").fill("seven quiet lanterns");
+    await devices.getByLabel("Again").fill("seven quiet lanterns");
+    await devices.getByRole("button", { name: "Set password" }).click();
+    await expect(devices.getByRole("button", { name: "Change device password…" })).toBeVisible({ timeout: 30_000 });
+    expect((await lockOf(page))?.ways).toEqual(["account", "pin", "system"]);
+    await startAgain(page, store);
+    await quilting(page);
+    const gone = (url: URL) => url.pathname.startsWith("/v1/");
+    await page.context().route(gone, (route) => route.abort());
+    store.key = 3;
+    await startAgain(page, store);
+    await expect(lost).toBeVisible({ timeout: 30_000 });
+    await open("quinn", "correct horse battery");
+    await expect(page.getByRole("alert")).toContainText("Can't reach the server", { timeout: 30_000 });
+    await page.getByRole("button", { name: "Use your device password instead" }).click();
+    await page.getByLabel("Your device password").fill("seven quiet lanterns");
+    await page.getByRole("button", { name: "Unlock" }).click();
+    await expect(log(page).getByText("kept on this device")).toBeVisible({ timeout: 30_000 });
+    await page.context().unroute(gone);
+
+    // A store that asks to seal anew: the new one takes over only once it
+    // opened in a run after the one that sealed it.
+    const opens = async (key: number, old: number | null, run: boolean) => {
+      Object.assign(store, { key, old });
+      await startAgain(page, run ? store : undefined);
+      await quilting(page);
+    };
+    await opens(4, 3, true);
+    await opens(4, 3, false);
+    await opens(3, null, false);
+    await opens(4, 3, true);
+    await opens(4, null, true);
+  } finally {
+    await home.end();
+  }
+});
+
+test("a PIN asked for each time needs the system's key store too, can be set anew by the account's password, and the store's part can be stopped and used again", async ({
+  browser,
+}) => {
+  test.setTimeout(300_000);
+  const stores: StandInStore[] = [];
+  const home = await oneHome(browser, 98, "kp", async (context) => void stores.push(await withKeyStore(context)));
+  const { sql, signIn } = home;
+  try {
+    // A device that signed in with the password; no recovery key waits here.
+    const page = await signIn();
+    const store = stores[1];
+    await expect.poll(async () => (await lockOf(page))?.trial, { timeout: 30_000 }).toBe(true);
+    await startAgain(page, store);
+    await quilting(page);
+    await waysOf(page).toEqual(["account", "system"]);
+    const unlock = async (pin: string, label = "Your PIN") => {
+      await page.getByLabel(label).fill(pin);
+      await page.getByRole("button", { name: "Unlock" }).click();
+    };
+
+    let devices = await settingsOf(page, "Devices");
+    await devices.getByLabel("Ask each time the app opens").click();
+    await devices.getByLabel("PIN or device password", { exact: true }).fill("482913");
+    await devices.getByLabel("Again").fill("482913");
+    await screen(page, "79-keys-ask");
+    await phones(page, devices, "79-phone-keys-ask");
+    await devices.getByRole("button", { name: "Set", exact: true }).click();
+    await expect(devices.getByLabel("Lock again after")).toBeVisible({ timeout: 30_000 });
+    expect((await lockOf(page))?.ways).toEqual(["account", "system-pin"]);
+    await screen(page, "80-keys-asked");
+    await phones(page, devices, "80-phone-keys-asked");
+    await startAgain(page, store);
+    await expect(page.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
+    await screen(page, "81-keys-locked");
+    await unlock("000000");
+    await expect(page.getByRole("alert")).toHaveText("That PIN isn't right.", { timeout: 30_000 });
+    await unlock("482913");
+    await quilting(page);
+
+    // The PIN opens nothing without the store.
+    store.key = 2;
+    await startAgain(page, store);
+    await expect(page.getByRole("heading", { name: "Windows can't open this device's data" })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByRole("button", { name: /^Use your PIN/ })).toHaveCount(0);
+    await page.getByLabel("Your name here").fill("quinn");
+    await page.getByLabel("Account password").fill("correct horse battery");
+    await page.getByRole("button", { name: "Open", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Set a new PIN or password?" })).toBeVisible({ timeout: 30_000 });
+    await screen(page, "82-keys-new-pin");
+    await phones(page, page.locator("body"), "82-phone-keys-new-pin");
+    await page.getByLabel("New PIN or password").fill("135791");
+    await page.getByLabel("Again").fill("135791");
+    await page.getByRole("button", { name: "Set", exact: true }).click();
+    await quilting(page);
+    await startAgain(page, store);
+    await unlock("135791");
+    await quilting(page);
+
+    // Not asked any more only with the PIN.
+    devices = await settingsOf(page, "Devices");
+    await devices.getByLabel("Ask each time the app opens").click();
+    await devices.getByLabel("Current PIN").fill("482913");
+    await devices.getByRole("button", { name: "Stop asking" }).click();
+    await expect(devices.getByRole("alert")).toHaveText("That isn't your current PIN or password.", { timeout: 30_000 });
+    expect((await lockOf(page))?.ways).toEqual(["account", "system-pin"]);
+    await devices.getByLabel("Current PIN").fill("135791");
+    await devices.getByRole("button", { name: "Stop asking" }).click();
+    await waysOf(page).toEqual(["account", "system"]);
+    await startAgain(page, store);
+    await quilting(page);
+
+    // Stopped: the key lies beside the data as before, and the vault's secret
+    // is emptied, not deleted.
+    const items = () => sql("SELECT count(*) || ' ' || max(length(ciphertext)) FROM vault_items WHERE item LIKE 'device-key/%'");
+    const full = items();
+    devices = await settingsOf(page, "Devices");
+    await devices.getByRole("button", { name: "Stop using it… (Windows key storage)" }).click();
+    await devices.getByRole("button", { name: "Stop using it", exact: true }).click();
+    await waysOf(page).toEqual(["device"]);
+    await expect.poll(items, { timeout: 30_000 }).not.toBe(full);
+    expect(items()).toMatch(/^1 /);
+    await startAgain(page, store);
+    await quilting(page);
+    await startAgain(page, store);
+    await quilting(page);
+    expect((await lockOf(page))?.ways).toEqual(["device"]);
+
+    // Used again only for someone who has the account's password.
+    devices = await settingsOf(page, "Devices");
+    await expect(devices.getByText("Enter your account password once")).toBeVisible({ timeout: 30_000 });
+    await screen(page, "83-keys-use");
+    await phones(page, devices, "83-phone-keys-use");
+    await devices.getByRole("button", { name: "Use it… (Windows key storage)" }).click();
+    await devices.getByLabel("Account password").fill("not the password at all");
+    await devices.getByRole("button", { name: "Use Windows key storage", exact: true }).click();
+    await expect(devices.getByRole("alert")).toHaveText("That isn't your account password.", { timeout: 30_000 });
+    expect((await lockOf(page))?.trial).toBe(false);
+    await devices.getByLabel("Account password").fill("correct horse battery");
+    await devices.getByRole("button", { name: "Use Windows key storage", exact: true }).click();
+    await expect(devices.getByText("Windows key storage starts the next time you open the app.")).toBeVisible({ timeout: 30_000 });
+    // The emptied item is used again.
+    expect(items()).toMatch(/^1 /);
+    await startAgain(page, store);
+    await quilting(page);
+    await waysOf(page).toEqual(["account", "system"]);
+    await startAgain(page, store);
+    await quilting(page);
+
+    // The keys changed here: the account's new password opens this device.
+    const { item } = (await lockOf(page))!;
+    const [first] = page.context().pages();
+    const recovery = (await keptAccount(home.page)).recovery as string;
+    const account = await settingsOf(first, "Account");
+    await account.getByRole("button", { name: "Change keys…" }).click();
+    const change = first.getByRole("dialog", { name: "Change keys" });
+    await change.getByLabel("New password").fill("staple horse battery");
+    await change.getByLabel("Recovery key").fill(recovery);
+    await change.getByRole("button", { name: "Change keys" }).click();
+    await expect(first.getByText("Your keys were changed.")).toBeVisible({ timeout: 60_000 });
+    store.key = 3;
+    await startAgain(page, store);
+    await page.getByLabel("Your name here").fill("quinn");
+    await page.getByLabel("Account password").fill("staple horse battery");
+    await page.getByRole("button", { name: "Open", exact: true }).click();
+    await quilting(page);
+    expect((await lockOf(page))?.item).toBe(item);
+  } finally {
+    await home.end();
+  }
+});
+
+test("a device linked by another one keeps its key as it was until the account's password is entered on it, and a PIN set before goes along", async ({ browser }) => {
+  test.setTimeout(300_000);
+  const stores: StandInStore[] = [];
+  const home = await oneHome(browser, 99, "kl", async (context) => void stores.push(await withKeyStore(context)));
+  const { page: laptop, origin, sql } = home;
+  const { context, page } = await person(browser);
+  try {
+    const store = await withKeyStore(context);
+    await page.goto(origin);
+    await page.getByRole("button", { name: "Use a signed-in device" }).click();
+    const link = page.getByLabel("Link to open on your signed-in device");
+    await expect(link).toHaveValue(/#/, { timeout: 30_000 });
+    await laptop.goto(await link.inputValue());
+    const dialog = laptop.getByRole("dialog", { name: "Link a device" });
+    const shown = page.locator(".link-code");
+    await expect(shown).toHaveText(/^\d{4}$/, { timeout: 30_000 });
+    await dialog.getByLabel("Code shown on the new device").fill((await shown.textContent())!);
+    await dialog.getByRole("button", { name: "Link device" }).click();
+    await expect(dialog.getByRole("status")).toContainText("The new device is signed in", { timeout: 30_000 });
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await quilting(page);
+    for (let i = 0; i < 2; i++) {
+      await startAgain(page, store);
+      await quilting(page);
+    }
+    let devices = await settingsOf(page, "Devices");
+    await expect(devices.getByText("Enter your account password once")).toBeVisible({ timeout: 30_000 });
+    expect(await lockOf(page)).toMatchObject({ ways: [], trial: false });
+    expect(store.sealed).toBe(0);
+
+    await devices.getByRole("button", { name: "Lock with a PIN or password…" }).click();
+    await devices.getByLabel("PIN or password").fill("482913");
+    await devices.getByLabel("Again").fill("482913");
+    await devices.getByRole("button", { name: "Lock", exact: true }).click();
+    await devices.getByRole("button", { name: "Use it… (Windows key storage)" }).click();
+    await devices.getByLabel("Account password").fill("correct horse battery");
+    await devices.getByRole("button", { name: "Use Windows key storage", exact: true }).click();
+    await expect(devices.getByText("Windows key storage starts the next time you open the app.")).toBeVisible({ timeout: 30_000 });
+    for (let i = 0; i < 2; i++) {
+      await startAgain(page, store);
+      await page.getByLabel("Your PIN").fill("482913");
+      await page.getByRole("button", { name: "Unlock" }).click();
+      await quilting(page);
+      await waysOf(page).toEqual(["account", "system-pin"]);
+    }
+
+    // With remote wipe the home's share is needed too, also by the account.
+    devices = await settingsOf(page, "Devices");
+    await devices.getByRole("button", { name: "Turn on remote wipe…" }).click();
+    await devices.getByLabel("Current PIN").fill("482913");
+    await devices.getByRole("button", { name: "Turn on remote wipe", exact: true }).click();
+    await expect(devices.getByRole("button", { name: "Turn off remote wipe…" })).toBeVisible({ timeout: 30_000 });
+    const byAccount = async () => {
+      await page.getByLabel("Your name here").fill("quinn");
+      await page.getByLabel("Account password").fill("correct horse battery");
+      await page.getByRole("button", { name: "Open", exact: true }).click();
+    };
+    await startAgain(page, store);
+    await page.getByRole("button", { name: "Use your account password instead" }).click();
+    await byAccount();
+    await page.getByRole("button", { name: "Not now" }).click({ timeout: 30_000 });
+    await quilting(page);
+    await waysOf(page).toEqual(["account", "system-pin"]);
+
+    // Taken off the account by the older device while closed, its secret goes
+    // there too, and neither its PIN nor the account opens it.
+    const item = (await lockOf(page))!.item!;
+    const length = () => Number(sql(`SELECT length(ciphertext) FROM vault_items WHERE item = '${item}'`));
+    const full = length();
+    await page.goto("about:blank");
+    await laptop.goto(origin);
+    await quilting(laptop);
+    const there = await settingsOf(laptop, "Devices");
+    await devicesIn(there).last().getByRole("button", { name: /^Remove/ }).click();
+    await agree(laptop);
+    await expect(devicesIn(there)).toHaveCount(1, { timeout: 30_000 });
+    await closeSettings(laptop);
+    await laptop.getByRole("region", { name: "Finish setting up" }).getByRole("button", { name: "Show key" }).click();
+    await laptop.getByRole("button", { name: "I've saved it" }).click();
+    await expect.poll(async () => (await lockOf(laptop))?.trial, { timeout: 30_000 }).toBe(true);
+    await startAgain(laptop, stores[0]);
+    await quilting(laptop);
+    await waysOf(laptop).toEqual(["account", "system"]);
+    await expect.poll(length, { timeout: 30_000 }).toBeLessThan(full);
+    await page.goto(origin);
+    await page.getByRole("button", { name: "Use your account password instead" }).click();
+    await byAccount();
+    await expect(page.getByRole("alert")).toHaveText("That account doesn't open this device.", { timeout: 30_000 });
+  } finally {
+    await context.close();
+    await home.end();
+  }
+});
+
+test("an account without a password never leaves a device to the system's key store alone: the device needs a password of its own", async ({ browser }) => {
+  test.setTimeout(300_000);
+  const stores: StandInStore[] = [];
+  const home = await oneHome(browser, 94, "kn", async (context) => void stores.push(await withKeyStore(context)));
+  const { page, sql } = home;
+  try {
+    const store = stores[0];
+    sql("DELETE FROM vault_items WHERE item = 'wrap/password'");
+    await page.getByRole("region", { name: "Finish setting up" }).getByRole("button", { name: "Show key" }).click();
+    await page.getByRole("button", { name: "I've saved it" }).click();
+    await expect(page.getByRole("dialog", { name: "Save your recovery key" })).toHaveCount(0, { timeout: 30_000 });
+    for (let i = 0; i < 2; i++) {
+      await startAgain(page, store);
+      await quilting(page);
+    }
+    let devices = await settingsOf(page, "Devices");
+    await expect(devices.getByText("Set a device password to use Windows key storage.")).toBeVisible({ timeout: 30_000 });
+    expect(await lockOf(page)).toMatchObject({ ways: [], trial: false });
+    expect(sql("SELECT count(*) FROM vault_items WHERE item LIKE 'device-key/%'")).toBe("0");
+
+    // The device's own password is the way in that the store has beside it.
+    await devices.getByRole("button", { name: "Lock with a PIN or password…" }).click();
+    await devices.getByLabel("PIN or password").fill("seven quiet lanterns");
+    await devices.getByLabel("Again").fill("seven quiet lanterns");
+    await devices.getByRole("button", { name: "Lock", exact: true }).click();
+    await expect(devices.getByLabel("Lock again after")).toBeVisible({ timeout: 30_000 });
+    const unlock = async () => {
+      await page.getByRole("textbox", { name: /password$/ }).fill("seven quiet lanterns");
+      await page.getByRole("button", { name: "Unlock" }).click();
+      await quilting(page);
+    };
+    for (const tried of [true, false]) {
+      await startAgain(page, store);
+      await unlock();
+      await expect.poll(async () => (await lockOf(page))?.trial, { timeout: 30_000 }).toBe(tried);
+    }
+    await waysOf(page).toEqual(["pin"]);
+    devices = await settingsOf(page, "Devices");
+    await expect(devices.getByText("Signing in to your account can't open this device.")).toBeVisible({ timeout: 30_000 });
+    await devices.getByLabel("Ask each time the app opens").click();
+    await devices.getByLabel("Current device password").fill("seven quiet lanterns");
+    await devices.getByRole("button", { name: "Stop asking" }).click();
+    await waysOf(page).toEqual(["pin", "system"]);
+    store.key = 2;
+    await startAgain(page, store);
+    await expect(page.getByRole("heading", { name: "Windows can't open this device's data" })).toBeVisible({ timeout: 30_000 });
+    await unlock();
+  } finally {
+    await home.end();
+  }
+});
