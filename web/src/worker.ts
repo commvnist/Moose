@@ -5403,8 +5403,10 @@ async function claim(key: string): Promise<boolean> {
       console.error("moose: a message not sent wasn't found in what is kept:", error);
       return true;
     });
-  if (taken) unsentChannel.postMessage(key);
-  return taken;
+  // The keys changed meanwhile: it is kept under the new ones.
+  if (taken === null && me?.identity !== of) return claim(key);
+  if (taken !== false) unsentChannel.postMessage(key);
+  return taken !== false;
 }
 
 /// Tabs whose end is waited for, for what they were sending.
@@ -5427,7 +5429,7 @@ async function ended(tab: string) {
   if (!store || !of) return;
   await keepNow();
   const edits = [...keptEdits].flatMap(([key, edit]) => (edit.tab === tab ? [key] : []));
-  const { unsent: now, drafts } = await store.changeUnsent(of, (all, drafts) => {
+  const left = await store.changeUnsent(of, (all, drafts) => {
     for (const [key, kept] of Object.entries(all)) if (kept.tab === tab) all[key] = failed(kept);
     for (const [key, edit] of Object.entries(drafts)) {
       if (edit.tab !== tab) continue;
@@ -5439,6 +5441,10 @@ async function ended(tab: string) {
     }
     return { unsent: all, drafts };
   });
+  // The keys changed meanwhile, which gave up what it was sending
+  // (`takeNewKeys`).
+  if (!left || me?.identity !== of) return;
+  const { unsent: now, drafts } = left;
   editsLeft([...new Set(edits)], drafts);
   for (const [key, was] of [...unsent]) {
     if (was.tab !== tab) continue;

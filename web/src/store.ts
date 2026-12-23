@@ -2065,22 +2065,27 @@ export class Store {
   }
 
   /// Changes the messages and drafts `of` hasn't sent as `act` does, no other tab
-  /// between its reading and its writing, and answers what it answers.
-  async changeUnsent<T>(of: string, act: (unsent: Record<string, KeptUnsent>, drafts: Record<string, Draft>) => T): Promise<T> {
-    let answer!: T;
-    await this.changing(
-      of,
-      (written) => (answer = act(written.unsent, written.drafts)),
-      (written) => (written ? this.write(() => DRAFTS[this.lock ? 1 : 0], written) : this.eraseDrafts()),
-    );
-    return answer;
+  /// between its reading and its writing, and answers what it answers. Null,
+  /// changing nothing, where another identity's are kept by now: the
+  /// account's keys changed.
+  changeUnsent<T>(of: string, act: (unsent: Record<string, KeptUnsent>, drafts: Record<string, Draft>) => T): Promise<T | null> {
+    return navigator.locks.request(DRAFTS_LOCK, async () => {
+      const kept = (await this.take<KeptDrafts>(DRAFTS))?.value;
+      if (kept && kept.of !== of) return null;
+      const { drafts = {}, unsent = {}, gone = {} } = kept ?? {};
+      const answer = act(unsent, drafts);
+      const left = [drafts, unsent, gone].some((by) => Object.keys(by).length > 0);
+      if (left) await this.write(() => DRAFTS[this.lock ? 1 : 0], { of, drafts, unsent, gone } satisfies KeptDrafts);
+      else await this.eraseDrafts();
+      return answer;
+    });
   }
 
   /// Gives `put` what `of` wrote with `changes` made to it, null for
   /// nothing, while no other tab changes it.
   private changing<T>(
     of: string,
-    changes: WrittenChanges | ((written: Written) => void),
+    changes: WrittenChanges,
     put: (written: KeptDrafts | null) => Promise<T>,
   ): Promise<T> {
     return navigator.locks.request(DRAFTS_LOCK, async () => {
@@ -2092,9 +2097,7 @@ export class Store {
         }
         return Object.keys(kept).length;
       };
-      if (typeof changes === "function") changes({ drafts, unsent, gone });
-      const by = typeof changes === "function" ? {} : changes;
-      const left = change(drafts, by.drafts) + change(unsent, by.unsent) + change(gone, by.gone);
+      const left = change(drafts, changes.drafts) + change(unsent, changes.unsent) + change(gone, changes.gone);
       return put(left > 0 ? { of, drafts, unsent, gone } : null);
     });
   }
