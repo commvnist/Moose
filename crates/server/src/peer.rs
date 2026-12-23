@@ -39,7 +39,7 @@ use sha2::{Digest, Sha256};
 
 use crate::account::Failure;
 use crate::community::CommunityService;
-use crate::doors::{self, Door, Tell};
+use crate::doors::{self, Door, Give};
 use crate::error::ServerError;
 use crate::gateway::{client_ip, now_seconds};
 use crate::servers::NoKey;
@@ -922,6 +922,33 @@ pub enum PullError {
     },
 }
 
+/// What `domain` said to a pull of `path` that it didn't grant.
+pub(crate) fn refusal(
+    domain: &Host,
+    path: &str,
+    status: reqwest::StatusCode,
+    body: &[u8],
+    retry_after: Option<u64>,
+) -> PullError {
+    let refusal: Option<crate::account::ErrorBody> = serde_json::from_slice(body).ok();
+    match refusal {
+        Some(r) => PullError::Refused {
+            domain: domain.to_string(),
+            code: r.code,
+            message: r.message,
+            retry_after,
+        },
+        // As a proxy before it answers.
+        None if status == reqwest::StatusCode::TOO_MANY_REQUESTS => PullError::Refused {
+            domain: domain.to_string(),
+            code: "RATE_LIMITED".into(),
+            message: format!("{path} answered {status}"),
+            retry_after,
+        },
+        None => PullError::Unreachable(format!("{domain}{path} answered {status}")),
+    }
+}
+
 /// `GET path` at `domain`, signed by this server, decoded as `T`; within
 /// `timeout`, and refused past `max_bytes`. It tells this server's door to
 /// nobody.
@@ -932,21 +959,21 @@ pub async fn pull<T: moose_proto::Message + Default>(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<T, PullError> {
-    pull_granted(app, domain, path, Tell::Nothing, None, timeout, max_bytes).await
+    pull_granted(app, domain, path, Give::Nothing, None, timeout, max_bytes).await
 }
 
-/// As [`pull`], telling this server's door where `tell` says so, and
+/// As [`pull`], with what `give` allows of this server's door, and
 /// carrying `grant` (a signed `CopyGrant`) when given.
 pub async fn pull_granted<T: moose_proto::Message + Default>(
     app: &App,
     domain: &Host,
     path: &str,
-    tell: Tell,
+    give: Give<'_>,
     grant: Option<&pb::Signed>,
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<T, PullError> {
-    let body = pull_bytes(app, domain, path, tell, grant, timeout, max_bytes).await?;
+    let body = pull_bytes(app, domain, path, give, grant, timeout, max_bytes).await?;
     T::decode(body.as_slice()).map_err(|e| PullError::Unreachable(format!("{domain}{path}: {e}")))
 }
 
@@ -955,7 +982,7 @@ pub async fn pull_bytes(
     app: &App,
     domain: &Host,
     path: &str,
-    tell: Tell,
+    give: Give<'_>,
     grant: Option<&pb::Signed>,
     timeout: Duration,
     max_bytes: usize,
@@ -967,7 +994,7 @@ pub async fn pull_bytes(
         .get(
             domain,
             path,
-            (&signature, tell),
+            (&signature, give),
             grant.as_deref(),
             timeout,
             max_bytes,
@@ -976,23 +1003,13 @@ pub async fn pull_bytes(
         .map_err(PullError::Unreachable)?;
     let status = answer.status;
     if status != reqwest::StatusCode::OK {
-        let refusal: Option<crate::account::ErrorBody> = serde_json::from_slice(&answer.body).ok();
-        return Err(match refusal {
-            Some(r) => PullError::Refused {
-                domain: domain.to_string(),
-                code: r.code,
-                message: r.message,
-                retry_after: answer.retry_after,
-            },
-            // As a proxy before it answers.
-            None if status == reqwest::StatusCode::TOO_MANY_REQUESTS => PullError::Refused {
-                domain: domain.to_string(),
-                code: "RATE_LIMITED".into(),
-                message: format!("{path} answered {status}"),
-                retry_after: answer.retry_after,
-            },
-            None => PullError::Unreachable(format!("{domain}{path} answered {status}")),
-        });
+        return Err(refusal(
+            domain,
+            path,
+            status,
+            &answer.body,
+            answer.retry_after,
+        ));
     }
     Ok(answer.body)
 }

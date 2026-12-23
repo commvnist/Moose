@@ -1,14 +1,15 @@
 //! Identity documents, device certificates, rotations and recovery changes.
 
 use moose_core::identity::{
-    KnownIdentity, fork_winner, merge_fork, verify_device_certificate, verify_document,
-    verify_rotation,
+    KnownIdentity, device_starts, fork_winner, merge_fork, verify_device_certificate,
+    verify_document, verify_rotation,
 };
 use moose_core::keys::Purpose;
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, Signed};
 
 use crate::people::{self, people, person};
+use crate::reach::{reached, read};
 use crate::records::Records;
 
 pub const DOCUMENT: u8 = 0;
@@ -48,6 +49,11 @@ pub fn identity(data: &[u8]) {
             _ => {}
         }
         if let Ok(document) = verify_document(&signed) {
+            let starts = device_starts(&signed).expect("it verified before");
+            for (device, _) in &starts {
+                assert!(document.device(device).is_ok(), "of a device it lists");
+                reached("device start");
+            }
             let mut encoded_again = signed.clone();
             encoded_again.body = pb::IdentityDocument::decode(signed.body.as_slice())
                 .expect("it was read")
@@ -63,18 +69,19 @@ pub fn identity(data: &[u8]) {
             }
             match &mut known {
                 Some(known) => {
-                    let _ = known.offer_document(&signed);
+                    let _ = read("next document", known.offer_document(&signed));
                     let _ = known.follows_from(&document);
                 }
-                None => known = KnownIdentity::first_seen(&signed).ok(),
+                None => known = read("document", KnownIdentity::first_seen(&signed)).ok(),
             }
             documents.push(signed.clone());
         }
-        let _ = verify_device_certificate(&people()[0].key.public(), &signed);
+        let owner = people()[0].key.public();
+        let _ = read("certificate", verify_device_certificate(&owner, &signed));
         if let Some(known) = &mut known {
-            let _ = verify_rotation(&known.recovery(), &signed);
+            let _ = read("rotation", verify_rotation(&known.recovery(), &signed));
             let _ = known.offer_rotation(&signed);
-            let _ = known.offer_recovery_change(&signed);
+            let _ = read("recovery change", known.offer_recovery_change(&signed));
             let _ = (known.key_history(), known.document_is_current());
         }
     }
@@ -87,6 +94,7 @@ pub fn identity(data: &[u8]) {
             && let Ok(merged) = merge_fork(&owner.key, a, b)
         {
             verify_document(&merged).expect("a merged document verifies");
+            reached("merged");
         }
     }
 }

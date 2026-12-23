@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use common::kept::{at_home, bring, servers_linking_with, stored_file, until_kept};
 use common::*;
 use moose_core::address::Host;
-use moose_server::doors::Tell;
+use moose_server::doors::Give;
 use moose_server::media::{CopiedFile, Noted};
 use moose_server::operator;
 use moose_server::peer::{self, PullError};
@@ -1158,7 +1158,7 @@ async fn a_server_all_members_belong_to_hosts_their_conversation_if_its_operator
                 &c.app,
                 &host_a,
                 &log,
-                Tell::Nothing,
+                Give::Nothing,
                 Some(&grant),
                 Duration::from_secs(10),
                 1 << 20,

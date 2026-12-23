@@ -202,9 +202,12 @@ but not what they say.
 
 To leave a network, run `sudo moose set MOOSE_NETWORK=` (or, on the
 keeping server, set `MOOSE_NETWORK_SERVERS` without that server): the
-copies kept for the network are deleted within about 70 minutes. Your server
-can't make other servers delete theirs. A server keeps no copies for its
-network while `MOOSE_REPLICAS=false`.
+copies kept for the network are deleted within about 70 minutes, whether or
+not the servers hosting those conversations can be reached then. A server
+that was taken off the list while it couldn't be reached is the exception:
+your copies of its conversations stay until it answers again, as they may be
+the only ones left. Your server can't make other servers delete theirs. A
+server keeps no copies for its network while `MOOSE_REPLICAS=false`.
 
 The servers of a network also keep copies of each other's communities once
 the community's log names them: a member with the "Manage community" permission

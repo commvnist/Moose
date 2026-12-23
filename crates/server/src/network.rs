@@ -410,7 +410,7 @@ async fn copy_from(app: &Arc<App>, peer: &Host, full: &Episodes<Host>) {
         app,
         peer,
         "/v1/peer/replicas",
-        crate::doors::Tell::Door,
+        crate::doors::Give::IfTold,
         None,
         READ_TIMEOUT,
         LIST_MAX_BYTES,

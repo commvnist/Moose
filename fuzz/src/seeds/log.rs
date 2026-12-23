@@ -53,6 +53,10 @@ pub fn entries() -> Seeds {
             COMMUNITY,
             vec![
                 owner(Change::SetCommunity(pb::SetCommunity {
+                    message_timer_seconds: Some(86_400),
+                    ..Default::default()
+                })),
+                owner(Change::SetCommunity(pb::SetCommunity {
                     name: Some("Moose".into()),
                     icon: Some(vec![7; 32]),
                     join_policy: Some(pb::JoinPolicy::Open as i32),

@@ -67,7 +67,7 @@ use tokio::sync::OnceCell;
 
 use crate::App;
 use crate::community::{CommunityService, Failure};
-use crate::doors::Tell;
+use crate::doors::Give;
 use crate::error::{ApiError, ServerError};
 use crate::peer;
 
@@ -298,14 +298,11 @@ async fn others_out_of_reach(
         old_hub.domain, old_hub.space
     );
     let path = &path;
-    // The door goes only to those among them it is for: a log says who a
-    // member's home is, and one banned here may be the only one there.
-    let told = &crate::doors::told_to(app).await.unwrap_or_default();
     let asked = homes.iter().map(|home| async move {
         let signature = peer::sign(app, home, "GET", path, &[], crate::gateway::now_seconds());
         let answer = app
             .peers
-            .get(home, path, (&signature, Tell::among(told, home)), None, ASK_TIMEOUT, 1024)
+            .get(home, path, (&signature, Give::IfTold), None, ASK_TIMEOUT, 1024)
             .await;
         let out_of_reach = match &answer {
             Err(_) => true,
@@ -517,8 +514,6 @@ async fn ask_reports(app: &App, state: &Community, old_hub: &community::Hub) -> 
         old_hub.domain, old_hub.space
     );
     let path = &path;
-    // As in `others_out_of_reach`.
-    let told = &crate::doors::told_to(app).await.unwrap_or_default();
     let asked = others.iter().map(|other| async move {
         let signature = peer::sign(app, other, "GET", path, &[], crate::gateway::now_seconds());
         match app
@@ -526,7 +521,7 @@ async fn ask_reports(app: &App, state: &Community, old_hub: &community::Hub) -> 
             .get(
                 other,
                 path,
-                (&signature, Tell::among(told, other)),
+                (&signature, Give::IfTold),
                 None,
                 ASK_TIMEOUT,
                 REACH_REPORTS_BYTES,
@@ -807,6 +802,26 @@ fn wins_against_held(service: &CommunityService, at_fork: &Community, side: &[Si
         && community::winning_side(at_fork, &held.entries, side) == Some(Side::Theirs)
 }
 
+/// The notice `peer` sent, its move's entry and the server that moved from.
+pub(crate) fn read_told(
+    body: &[u8],
+    peer: &Host,
+) -> Result<(pb::PeerFailover, Signed, Host), crate::account::Failure> {
+    let told = pb::PeerFailover::decode(body)
+        .map_err(|_| crate::account::Failure::bad_request("A failover notice couldn't be read."))?;
+    let entry = told.entry.clone().unwrap_or_default();
+    let named_peer = failover_move(&entry).is_some_and(|(_, m)| {
+        Host::parse(&m.to_domain).ok().as_ref() == Some(peer) && m.space == told.space
+    });
+    let from = Host::parse(&told.from_domain).ok();
+    let (true, Some(from)) = (named_peer, from) else {
+        return Err(crate::account::Failure::bad_request(
+            "A failover notice comes from the server its move names.",
+        ));
+    };
+    Ok((told, entry, from))
+}
+
 /// `POST /v1/peer/failover`: a failover that landed at the sending server,
 /// settled against this server's copy.
 pub async fn told(
@@ -819,18 +834,7 @@ pub async fn told(
     let ip = crate::gateway::client_ip(app.config.behind_proxy, addr, &headers);
     let path = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
     let peer = peer::authenticate(&app, ip, "POST", path, &headers, &body).await?;
-    let told = pb::PeerFailover::decode(body.as_ref())
-        .map_err(|_| crate::account::Failure::bad_request("A failover notice couldn't be read."))?;
-    let entry = told.entry.clone().unwrap_or_default();
-    let named_peer = failover_move(&entry).is_some_and(|(_, m)| {
-        Host::parse(&m.to_domain).ok().as_ref() == Some(&peer) && m.space == told.space
-    });
-    let from = Host::parse(&told.from_domain).ok();
-    let (true, Some(from)) = (named_peer, from) else {
-        return Err(crate::account::Failure::bad_request(
-            "A failover notice comes from the server its move names.",
-        ));
-    };
+    let (told, entry, from) = read_told(&body, &peer)?;
     if from == app.config.domain && told.from_space == 0 {
         // This server's own community, which has no row in `spaces`.
         return settle_told(&app, &app.community, 0, false, &peer, told, entry).await;
@@ -1522,6 +1526,7 @@ async fn follow_new_hub(app: &App, id: u64, hub: &Host, space: u64) -> Result<()
     .bind(space as i64)
     .execute(&app.pool)
     .await?;
+    app.doors.changed();
     tracing::info!(space = id, to = %hub, "a replica follows its conversation's failover to its new hub");
     Ok(())
 }
@@ -1665,14 +1670,12 @@ async fn tell_one(app: &App, id: u64, to: &Host) -> Result<bool, String> {
     let path = "/v1/peer/failover";
     let body = notice.encode_to_vec();
     let signature = peer::sign(app, to, "POST", path, &body, crate::gateway::now_seconds());
-    // Named by the log to hold a copy, which says nothing of who is there.
-    let tell = crate::doors::tell(app, to).await;
     let (status, answer) = app
         .peers
         .post(
             to,
             path,
-            (&signature, tell),
+            (&signature, Give::IfTold),
             body,
             TELL_TIMEOUT,
             ANSWER_BYTES,

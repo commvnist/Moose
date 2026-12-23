@@ -15,7 +15,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::kept::*;
 use common::*;
 use moose_core::address::Host;
-use moose_server::doors::Tell;
+use moose_server::doors::Give;
 use moose_server::media::CopiedFile;
 use moose_server::peer;
 
@@ -525,7 +525,7 @@ async fn a_conversation_moves_with_its_file_where_another_copy_holds_the_id() {
             assert_eq!(page.blobs.len(), 1);
             assert_eq!(page.blobs[0].id, [7; 16]);
             let path = format!("/v1/peer/spaces/{id}/blobs/{}", "07".repeat(16));
-            let copied = peer::pull_bytes(&a.app, &host, &path, Tell::Nothing, None, wait, 4).await;
+            let copied = peer::pull_bytes(&a.app, &host, &path, Give::Nothing, None, wait, 4).await;
             assert_eq!(copied.unwrap(), b"true", "gone: {gone}");
         }
     }

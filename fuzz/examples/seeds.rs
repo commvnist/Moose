@@ -9,7 +9,7 @@ use moose_fuzz::seeds;
 fn main() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds");
     let mut total = 0;
-    for (target, inputs) in seeds::all() {
+    for (target, inputs, _) in seeds::all() {
         assert!(inputs.len() <= 20, "{target} has {} seeds", inputs.len());
         let folder = root.join(target);
         let _ = std::fs::remove_dir_all(&folder);
@@ -18,6 +18,9 @@ fn main() {
             total += input.len();
             std::fs::write(folder.join(name), input).expect("a seed can be written");
         }
+    }
+    for (target, ..) in seeds::all() {
+        seeds::check(target);
     }
     assert!(total <= 200 * 1024, "the seeds take {total} bytes");
     println!("{total} bytes of seeds");

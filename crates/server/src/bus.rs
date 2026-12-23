@@ -104,6 +104,10 @@ pub struct Events {
     >,
     /// Bumped when connections must reconnect to catch up.
     resets: watch::Sender<u64>,
+    /// Counts the entries taken in here that may change who is in a space,
+    /// where they are at home, or which servers keep it, and the spaces that
+    /// came to be served here or no longer are.
+    memberships: std::sync::atomic::AtomicU64,
     /// Devices removed from their identities, whose connections close.
     revoked: broadcast::Sender<Arc<Revoked>>,
     /// Devices whose connections close so that they publish key packages.
@@ -224,10 +228,22 @@ impl Events {
             group_mode: std::sync::OnceLock::new(),
             connected: std::sync::Mutex::new(std::collections::HashMap::new()),
             resets,
+            memberships: std::sync::atomic::AtomicU64::new(0),
             revoked,
             rejoined,
             shared,
         }
+    }
+
+    /// A space's state here took in an entry that may change who is in it, or
+    /// the space came or went.
+    pub(crate) fn membership_changed(&self) {
+        self.memberships
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn memberships(&self) -> u64 {
+        self.memberships.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Sets how spaces loaded from now on give text channels groups; once,

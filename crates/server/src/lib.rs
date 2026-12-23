@@ -467,6 +467,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         gathered: failover::Gathered::default(),
         unable: health::Outage::default(),
     });
+    app.peers.belong_to(&app);
     Ok(Started { app, claim_token })
 }
 

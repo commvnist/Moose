@@ -131,6 +131,43 @@ pub async fn until_kept(client: &mut Client, from: &str, space: u64, root: &[u8]
     }
 }
 
+/// Asks by `MoveSpace` until the copy is complete, and may be moved to; its
+/// id at the client's server.
+pub async fn until_ready_to_move(client: &mut Client, from: &str, space: u64, root: &[u8]) -> u64 {
+    let started = Instant::now();
+    loop {
+        client.space = 0;
+        let ask = Request::MoveSpace(pb::MoveSpace {
+            from: from.into(),
+            space,
+            root_hash: root.to_vec(),
+            grant: None,
+        });
+        let Reply::MoveState(state) = client.request(ask).await.unwrap() else {
+            panic!("not how far the copy got");
+        };
+        if state.state == pb::move_state::State::Ready as i32 {
+            return state.space;
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "{state:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// `person`, on `client` with the conversation open, moves it to its copy
+/// `space` at `to`.
+pub async fn move_there(client: &mut Client, person: &Person, to: &str, space: u64) {
+    let moved = Change::HubMove(pb::HubMove {
+        space,
+        to_domain: to.into(),
+        reason: pb::MoveReason::Manual as i32,
+        base_sequence: client.head().await.sequence,
+        reachability: vec![],
+    });
+    let entry = client.entry(&person.identity, moved).await;
+    client.submit(entry).await.unwrap();
+}
+
 /// Waits until `check` holds, for at most 30 seconds.
 pub async fn until<F: std::future::Future<Output = bool>>(
     what: &str,
@@ -344,6 +381,13 @@ impl Recorder {
         *self.behind.lock().unwrap() = behind;
     }
 
+    /// The paths asked for, without what follows a `?`.
+    pub fn paths(&self) -> Vec<String> {
+        let asked = self.asked.lock().unwrap();
+        let path = |(at, _): &Asked| at.split('?').next().unwrap().to_owned();
+        asked.iter().map(path).collect()
+    }
+
     /// The doors that came with requests whose path begins with `path`.
     pub fn doors(&self, path: &str) -> Vec<Option<String>> {
         let asked = self.asked.lock().unwrap();
@@ -364,8 +408,7 @@ impl Recorder {
         let door = door.map(|door| door.to_str().unwrap().to_owned());
         self.asked.lock().unwrap().push((path.clone(), door));
         let behind = self.behind.lock().unwrap().clone();
-        // A stream would never end here.
-        let Some(behind) = behind.filter(|_| !path.ends_with("/listen")) else {
+        let Some(behind) = behind else {
             return StatusCode::BAD_GATEWAY.into_response();
         };
         let url = behind.join(&path).unwrap();
@@ -383,7 +426,12 @@ impl Recorder {
         };
         let (status, mut headers) = (answer.status(), answer.headers().clone());
         headers.remove(header::TRANSFER_ENCODING);
-        (status, headers, answer.bytes().await.unwrap()).into_response()
+        // As it comes: one that streams has no end to wait for.
+        let body = futures_util::stream::unfold(answer, async |mut answer| {
+            let chunk = answer.chunk().await.transpose()?;
+            Some((chunk, answer))
+        });
+        (status, headers, axum::body::Body::from_stream(body)).into_response()
     }
 }
 
