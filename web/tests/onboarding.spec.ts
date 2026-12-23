@@ -9787,7 +9787,7 @@ test("in the apps the system's key store keeps a new device's key from its secon
     await startAgain(page, store);
     await expect(lost).toBeVisible({ timeout: 30_000 });
     await open("wren", "correct horse battery");
-    await expect(page.getByRole("alert")).toHaveText("That account doesn't open this device.", { timeout: 30_000 });
+    await expect(page.getByRole("alert")).toContainText("has nothing in that account that opens this device", { timeout: 30_000 });
 
     // Its own does, as the device it was, and isn't told of as another's.
     const before = sql("SELECT count(*) FROM account_sessions WHERE name = 'quinn'");
@@ -10054,8 +10054,12 @@ test("a device linked by another one keeps its key as it was until the account's
       await page.getByRole("button", { name: "Open", exact: true }).click();
     };
     await startAgain(page, store);
+    await page.getByLabel("Your PIN").fill("000000");
+    await page.getByRole("button", { name: "Unlock" }).click();
+    await expect(page.getByRole("alert")).toContainText("That PIN isn't right.", { timeout: 30_000 });
     await page.getByRole("button", { name: "Use your account password instead" }).click();
     await byAccount();
+    await expect(page.getByRole("alert")).toContainText("1 wrong try was made on this device's lock", { timeout: 30_000 });
     await page.getByRole("button", { name: "Not now" }).click({ timeout: 30_000 });
     await quilting(page);
     await waysOf(page).toEqual(["account", "system-pin"]);
@@ -10083,7 +10087,7 @@ test("a device linked by another one keeps its key as it was until the account's
     await page.goto(origin);
     await page.getByRole("button", { name: "Use your account password instead" }).click();
     await byAccount();
-    await expect(page.getByRole("alert")).toHaveText("That account doesn't open this device.", { timeout: 30_000 });
+    await expect(page.getByRole("alert")).toContainText("has nothing in that account that opens this device", { timeout: 30_000 });
   } finally {
     await context.close();
     await home.end();
@@ -10137,6 +10141,78 @@ test("an account without a password never leaves a device to the system's key st
     await startAgain(page, store);
     await expect(page.getByRole("heading", { name: "Windows can't open this device's data" })).toBeVisible({ timeout: 30_000 });
     await unlock();
+  } finally {
+    await home.end();
+  }
+});
+
+test("what opens another device stays in the vault until the person removed it or changed the keys", async ({ browser }) => {
+  test.setTimeout(300_000);
+  const stores: StandInStore[] = [];
+  const home = await oneHome(browser, 92, "ko", async (context) => void stores.push(await withKeyStore(context)));
+  const { signIn, sql, document, store: publish, keys } = home;
+  try {
+    const kept = async (at: number) => {
+      const page = await signIn();
+      await expect.poll(async () => (await lockOf(page))?.trial, { timeout: 30_000 }).toBe(true);
+      const { deviceSeed, identitySeed } = await keys(page);
+      await startAgain(page, stores[at]);
+      await quilting(page);
+      await waysOf(page).toEqual(["account", "system"]);
+      return { page, deviceSeed, identitySeed, item: (await lockOf(page))!.item! };
+    };
+    const phone = await kept(1);
+    const laptop = await kept(2);
+    const recovery = (await keptAccount(home.page)).recovery as string;
+    await home.page.goto("about:blank");
+    await phone.page.goto("about:blank");
+    const length = (item: string) => Number(sql(`SELECT coalesce(max(length(ciphertext)), 0) FROM vault_items WHERE item = '${item}'`));
+    const full = length(phone.item);
+
+    // A document without the phone, which nobody said they removed.
+    const wasm = await core();
+    const left = wasm.without_device(phone.identitySeed, document(), wasm.public_key_of(phone.deviceSeed));
+    publish(left, (JSON.parse(wasm.document_info(left)) as { version: number }).version);
+    // The laptop sees to its own item first: once that is back, it has
+    // looked at the others too, but for what it asks the home of them.
+    sql(`DELETE FROM vault_items WHERE item = '${laptop.item}'`);
+    await startAgain(laptop.page, stores[2]);
+    await quilting(laptop.page);
+    await expect.poll(() => length(laptop.item), { timeout: 30_000 }).toBe(full);
+    await laptop.page.waitForTimeout(3_000);
+    expect(length(phone.item)).toBe(full);
+
+    const account = await settingsOf(laptop.page, "Account");
+    await account.getByRole("button", { name: "Change keys…" }).click();
+    const change = laptop.page.getByRole("dialog", { name: "Change keys" });
+    await change.getByLabel("New password").fill("staple horse battery");
+    await change.getByLabel("Recovery key").fill(recovery);
+    await change.getByRole("button", { name: "Change keys" }).click();
+    await expect(laptop.page.getByText("Your keys were changed.")).toBeVisible({ timeout: 60_000 });
+    expect(length(phone.item)).toBeGreaterThan(0);
+    expect(length(phone.item)).toBeLessThan(full);
+    expect(length(laptop.item)).toBe(full);
+  } finally {
+    await home.end();
+  }
+});
+
+test("a device whose recovery key was never saved and is gone starts to use the system's key store only when asked to", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const stores: StandInStore[] = [];
+  const home = await oneHome(browser, 91, "ke", async (context) => void stores.push(await withKeyStore(context)));
+  const { page } = home;
+  try {
+    await changeKept(page, { set: { recoveryMadeAt: Date.now() - 31 * 86_400_000 } });
+    await quilting(page);
+    for (let i = 0; i < 2; i++) {
+      await startAgain(page, stores[0]);
+      await quilting(page);
+    }
+    const devices = await settingsOf(page, "Devices");
+    await expect(devices.getByText("Enter your account password once")).toBeVisible({ timeout: 30_000 });
+    expect(await lockOf(page)).toMatchObject({ ways: [], trial: false });
+    expect(stores[0].sealed).toBe(0);
   } finally {
     await home.end();
   }

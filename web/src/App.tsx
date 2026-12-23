@@ -110,7 +110,7 @@ import { domainOf, invitedTo, joinLink, originOf, parseHost, parseInvite, server
 import { SearchDialog } from "./SearchDialog";
 import { mentionOptions } from "./mentions";
 import { KEEPER, upper } from "./keyStore";
-import { useKeyStoreSlow } from "./system";
+import { likelyStore, useKeyStoreSlow } from "./system";
 import { clearBrowser, useNotifications, useOpenedFor } from "./notify";
 import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./protocol";
 import { known, lastActivity, pinned, refOf, repliesOf, replyCount, replyCounts, topLevel } from "./threads";
@@ -849,7 +849,8 @@ function EraseDevice({ why, title, onBack }: { why: string; title: string; onBac
 
 /// The account form of the unlock screen: the account's password opens this
 /// device too, by what its vault keeps for it.
-function OpenByAccount({ main, onOpen }: { main: boolean; onOpen: (opened: OpenedByAccount) => void }) {
+function OpenByAccount(props: { main: boolean; onOpen: (opened: OpenedByAccount) => void; onGone: (why: string) => void }) {
+  const { main, onOpen, onGone } = props;
   const [name, setName] = useState("");
   const [password, setPassword] = useState("");
   const { busy, error, run } = useRun();
@@ -858,7 +859,12 @@ function OpenByAccount({ main, onOpen }: { main: boolean; onOpen: (opened: Opene
       className="stack"
       onSubmit={(e) => {
         e.preventDefault();
-        void run(() => client.request<OpenedByAccount>({ op: "unlockByAccount", name: name.trim(), password }).then(onOpen));
+        void run(() =>
+          client.request<OpenedByAccount>({ op: "unlockByAccount", name: name.trim(), password }).then(onOpen, (err: unknown) => {
+            if (err instanceof WorkerError && err.code === "GONE") onGone(err.message);
+            else throw err;
+          }),
+        );
       }}
     >
       <label>
@@ -895,7 +901,7 @@ function OpenByAccount({ main, onOpen }: { main: boolean; onOpen: (opened: Opene
 /// After the account's password opened a device that asks for a PIN or a
 /// password of its own each time: a new one, as that one was forgotten or
 /// can't be used any more.
-function NewPin({ onDone }: { onDone: () => void }) {
+function NewPin({ tries, total, onDone }: { tries: number; total: number; onDone: () => void }) {
   const [pin, setPin] = useState("");
   const [again, setAgain] = useState("");
   const { busy, error, run } = useRun();
@@ -907,6 +913,7 @@ function NewPin({ onDone }: { onDone: () => void }) {
         This device asks for one each time the app opens. A PIN needs at least 6 digits, a password at least 12
         characters. It isn't your account password, and your server never sees it.
       </p>
+      {(tries > 0 || total >= WARN_TRIES) && <Notice kind="error">{wrongTries(tries, total, "set a new one")}</Notice>}
       <form
         className="stack sign-in"
         onSubmit={(e) => {
@@ -940,8 +947,24 @@ function NewPin({ onDone }: { onDone: () => void }) {
   );
 }
 
+/// Of `tries` wrong tries since the last opening and `total` in all, as the
+/// home counted them: what they may mean, and that to `reset` starts the
+/// count again.
+function wrongTries(tries: number, total: number, reset: string): string {
+  const since =
+    tries > 0
+      ? `${tries} wrong ${tries === 1 ? "try was" : "tries were"} made on this device's lock since it was last opened. If they weren't yours, someone may have a copy of this device: remove it from your account on another device. `
+      : "";
+  const near =
+    total >= WARN_TRIES
+      ? `Your home server has counted ${total} wrong tries in all; at ${MAX_TRIES}, this device's data can't be opened. If they were yours, ${reset} to start the count again.`
+      : "";
+  return since + near;
+}
+
 /// What the person is told where the system's key store gave nothing.
-function storeFailure({ kind, error }: NonNullable<LockedInfo["store"]>): { title: string; about: string } {
+function storeFailure({ kind: told, error }: NonNullable<LockedInfo["store"]>): { title: string; about: string } {
+  const kind = told ?? likelyStore();
   const keeper = upper(kind ? KEEPER[kind] : "this device's key storage");
   if (error === "lost") {
     const why =
@@ -952,13 +975,14 @@ function storeFailure({ kind, error }: NonNullable<LockedInfo["store"]>): { titl
           : "This happens when the keyring was reset, or the app's files were moved from another computer. If you switched to another desktop, such as from GNOME to KDE, switching back may open it.";
     return { title: `${keeper} can't open this device's data`, about: `${why} Your messages are still here.` };
   }
-  if (error === "none" && kind !== "windows" && kind !== "android") {
+  if (error === "none" && kind === "keyring") {
     return {
       title: "Your keyring isn't available",
       about: "Your keyring wasn't available when the app started. Unlock it, quit the app and open it again. Your messages are still here.",
     };
   }
-  return { title: `${keeper} didn't open this device's data`, about: "It may the next time you try. Your messages are still here." };
+  const about = error === "none" ? "Quit the app and open it again." : "It may the next time you try.";
+  return { title: `${keeper} didn't open this device's data`, about: `${about} Your messages are still here.` };
 }
 
 /// The screen a locked device opens on: its PIN or password opens it, or its
@@ -990,7 +1014,7 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
   // The account's password comes first where nothing was to be asked for.
   const [byAccount, setByAccount] = useState(!!locked.account && (!!store || !locked.pin));
   // Opened by the account, on a device that asks for something each time.
-  const [askNew, setAskNew] = useState<boolean | null>(null);
+  const [askNew, setAskNew] = useState<OpenedByAccount | null>(null);
   const tryStore = () => {
     setBusy(true);
     setError(null);
@@ -1077,10 +1101,7 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
         <Logo />
         <h1>Wrong tries on this device</h1>
         <p role="alert">
-          {warned.tries > 0 &&
-            `${warned.tries} wrong ${warned.tries === 1 ? "try was" : "tries were"} made on this device's lock since it was last opened. If they weren't yours, someone may have a copy of this device: remove it from your account on another device. `}
-          {near &&
-            `Your home server has counted ${warned.total} wrong tries in all; at ${MAX_TRIES}, this device's data can't be opened. If they were yours, set the lock again to start the count again.`}
+          {wrongTries(warned.tries, warned.total, "set the lock again")}
         </p>
         {error && (
           <Notice kind="error">{error}</Notice>
@@ -1098,7 +1119,7 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
       </Centered>
     );
   }
-  if (askNew !== null) return <NewPin onDone={() => onOpen(askNew)} />;
+  if (askNew) return <NewPin tries={askNew.wrongTries} total={askNew.totalTries} onDone={() => onOpen(askNew.account)} />;
   if (forgot || gone) {
     const without = locked.account ? `your account password${pinOpens ? ` or your ${noun}` : ""}` : `your ${noun}`;
     return (
@@ -1128,9 +1149,10 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
             main={!!store}
             onOpen={(r) => {
               if (r.kept) seedSteps(r.kept);
-              if (r.ask) setAskNew(r.account);
+              if (r.ask) setAskNew(r);
               else onOpen(r.account);
             }}
+            onGone={setGone}
           />
         )}
         {pinOpens && withPin && !byAccount && (

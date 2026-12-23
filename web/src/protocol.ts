@@ -1578,7 +1578,7 @@ export interface LockedWays {
 
 /// How a device was opened with its account's password. `ask`: the PIN or
 /// password it asks for each time can be set anew now.
-export type OpenedByAccount = Opened & { ask: boolean };
+export type OpenedByAccount = Opened & { ask: boolean; wrongTries: number; totalTries: number };
 
 /// A passkey made to lock this device, with its PRF output.
 export interface LockPasskey {

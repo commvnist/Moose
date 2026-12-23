@@ -5,7 +5,7 @@
 
 import { useSyncExternalStore } from "react";
 import { desktop } from "./desktop";
-import type { KeyStoreAnswer, KeyStoreCall } from "./keyStore";
+import type { KeyStoreAnswer, KeyStoreCall, KeyStoreKind } from "./keyStore";
 
 interface MooseKeys {
   postMessage(message: string): void;
@@ -93,4 +93,12 @@ export function useKeyStoreSlow(): boolean {
     },
     () => slow > 0,
   );
+}
+
+/// The key store this system would have, where the app didn't say.
+export function likelyStore(): KeyStoreKind | null {
+  const { userAgent } = navigator;
+  if (/Android/.test(userAgent)) return "android";
+  if (/Windows/.test(userAgent)) return "windows";
+  return /Linux/.test(userAgent) ? "keyring" : null;
 }

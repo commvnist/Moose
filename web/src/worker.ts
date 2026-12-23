@@ -708,12 +708,19 @@ async function unlockByAccount(asTyped: string, password: string): Promise<Opene
     void signOut(session.token);
   }
   const proof: Proof = { kind: "account", secret };
-  await unlockWith(proof);
+  const { failures, total } = await unlockWith(proof).catch((error: unknown) => {
+    throw error instanceof Problem && error.code === "WRONG" ? new Problem(OPENS_NOTHING, "WRONG") : error;
+  });
   ownSignIn = signedInAt;
   const ask = at.asksProof();
   accountProof = ask ? proof : null;
-  return { ...(await openAccount(stepAsked).catch(staleThrows)), ask };
+  return { ...(await openAccount(stepAsked).catch(staleThrows)), ask, wrongTries: failures, totalTries: total };
 }
+
+/// Said once the password was right: whose device this is can't be told
+/// before it opens.
+const OPENS_NOTHING =
+  "Your password is right, but your server has nothing in that account that opens this device. Either this device belongs to another account, or your server was put back to an older copy: ask its owner about that before you erase anything.";
 
 /// The secret of this device's vault item `item`, among the `items` of the
 /// account whose password gave `exportKey`.
@@ -736,7 +743,7 @@ function deviceSecretIn(items: VaultItem[], item: string, exportKey: string): Ui
   if (!key && indexOf(held("index") ?? "")?.items[item]) {
     throw new Problem("Your server didn't give what opens this device, though your account has it. Try again later, or use another way to open it.");
   }
-  throw new Problem("That account doesn't open this device.", "WRONG");
+  throw new Problem(OPENS_NOTHING, "WRONG");
 }
 
 /// When the session `token` began, by the home's clock; null where it
@@ -806,7 +813,7 @@ function keepable(): KeyStoreState | null {
   const at = globalStore();
   if (!saved?.token || !saved.vaultKey || saved.keyChange || keysUnsettled || accountLost) return "signedOut";
   if (saved.home !== location.host || movedTo() || at.passkeyWay()) return "none";
-  if (unsavedRecovery()) return "recovery";
+  if (saved.recovery) return "recovery";
   const own = at.way("pin");
   if (passwordKnown === false && !(own && !own.digits)) return "noPassword";
   if (!saved.keyStore) return passwordKnown === false ? "own" : "password";
@@ -955,7 +962,10 @@ async function tendDeviceKeys() {
   for (const { item } of listing.items) {
     if (!item.startsWith(DEVICE_KEY) || item === way?.item || item === trial?.account?.item) continue;
     const key = deviceKeyIn(vaultText(listing, item));
-    if (!key?.secret || (key.device !== me && devices.includes(key.device))) continue;
+    if (!key?.secret) continue;
+    // Another device's is needed until the person removed it: a document
+    // without it may be one that they refuse.
+    if (key.device !== me && (devices.includes(key.device) || !(await wasRemoved(key.device)))) continue;
     await vault.change(item, (held) => (held && !held.gone && held.device === key.device ? { v: 1, gone: true } : null));
   }
   if (saved?.keyToEmpty && deviceKeyIn(vaultText((await vault.list()) ?? listing, saved.keyToEmpty))?.secret === null) {
@@ -1132,15 +1142,17 @@ async function stopSystem(current: { pin: string } | undefined) {
     const { salt, m, t, p } = typed;
     next.pin = { secret: pinSecret(current!.pin, typed), way: { kind: "pin", salt, m, t, p, digits: true } };
   }
-  await at
-    .relock(proof, next, history ?? KEEP_HISTORY, at.isRemote() ? homeLock() : null, homeLock(), null)
-    .catch((error: unknown) => lockFailure(error, proof));
+  // Before the lock changes: the app ending in between mustn't have the next
+  // runs move the key back.
   if (saved) {
     delete saved.keyStore;
     if (ownKey) saved.keyToEmpty = ownKey.item;
+    await persist();
   }
+  await at
+    .relock(proof, next, history ?? KEEP_HISTORY, at.isRemote() ? homeLock() : null, homeLock(), null)
+    .catch((error: unknown) => lockFailure(error, proof));
   noteOwnKey(null);
-  await persist();
   wakeAll();
   lockChannel.postMessage("changed");
   void tendKey();
@@ -10101,6 +10113,11 @@ async function finishKeyChange(
     const carried: Record<string, number> = {};
     for (const i of listing!.items) {
       if (i.item === "index" || i.item.startsWith("wrap/") || holdsItem(i.item) || i.item in texts) continue;
+      // The other devices are off the account, and theirs open nothing more.
+      if (i.item.startsWith(DEVICE_KEY)) {
+        texts[i.item] = JSON.stringify({ v: 1, gone: true } satisfies DeviceKeyItem);
+        continue;
+      }
       if (!listing!.counts.has(i.item)) continue;
       sealed.push({ item: i.item, ciphertext: vault_seal(vaultKey, i.item, vault_open(oldKey, i.item, i.ciphertext)) });
       const n = listing!.counts.get(i.item);
@@ -12088,6 +12105,9 @@ async function openAccount(step?: string): Promise<Opened> {
   await ready;
   saver.found(await store.loadQueued());
   saved = upgrade(raw, location.host);
+  // Never saved, and gone now: only the person has the system's key store take
+  // over then, by "Use it…".
+  if (saved.recovery && !unsavedRecovery()) delete saved.keyStore;
   saved.recovery = unsavedRecovery();
   noteOwnKey(
     store.way("account")
