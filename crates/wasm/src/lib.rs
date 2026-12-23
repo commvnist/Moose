@@ -2515,7 +2515,7 @@ impl Session {
     }
 
     /// What the screen shows, as JSON: `{me, member, removed, community:
-    /// {name, kind ("community", "direct" or "group"), root, namesKey, channels: [{id, name, topic, kind, category, position,
+    /// {name, kind ("community", "direct" or "group"), root, namesKey, namesLost, channels: [{id, name, topic, kind, category, position,
     /// canView, canSend, canMentionEveryone, canManageMessages, canConnect, canSpeak, canVideo,
     /// canShareScreen, overwrites, synced, viewers, voice: [{identity, device}],
     /// callStarted: Unix ms the call was seen to begin, or null}],
@@ -2642,6 +2642,9 @@ impl Session {
                 // The names key, base64url, for invites to carry; null
                 // while this device holds none the log names.
                 "namesKey": self.engine.newest_names_key_held().map(|k| b64(&k)),
+                // Names that show as placeholders can't be opened by anyone
+                // any more, and this member may write them again.
+                "namesLost": self.engine.names_lost(),
                 "channels": channels,
                 "categories": categories,
                 "members": members,

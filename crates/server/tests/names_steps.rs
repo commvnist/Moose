@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use app::*;
 use common::*;
-use moose_client::{Engine, Intent};
+use moose_client::{Engine, Event, Intent, Keys};
 use moose_core::community::Community;
 use moose_core::encryption::GroupMode;
 use moose_core::names::{self, NamesKeys, PLACEHOLDER};
@@ -220,6 +220,151 @@ async fn joining_with(server: &TestServer, person: &Person, key: names::NamesKey
     let mut engine = Engine::new(keys, DOMAIN, Intent::Join { invite_code }).unwrap();
     engine.offer_names_key(key);
     App::connect(server, engine, 0).await
+}
+
+/// `person`, whose keys were changed on a new device that was handed nothing
+/// of what the old one held.
+async fn with_changed_keys(server: &TestServer, person: &Person) -> App {
+    let (identity, device) = (SigningKey::generate(), SigningKey::generate());
+    let certificate = issue_device_certificate(&identity, device.public(), "Laptop", 1);
+    let (statement, document) = moose_core::identity::rotate_identity(
+        &person.recovery,
+        &person.document(1, vec![]),
+        &identity,
+        &certificate,
+        now(),
+    )
+    .unwrap();
+    let keys = Keys {
+        identity,
+        device,
+        document,
+        certificate,
+    };
+    let engine = Engine::new(keys, DOMAIN, Intent::Rotate { statement }).unwrap();
+    App::connect(server, engine, 0).await
+}
+
+fn renamed(channel: u64, name: &str) -> Change {
+    Change::EditChannel(pb::EditChannel {
+        channel,
+        name: Some(name.into()),
+        ..Default::default()
+    })
+}
+
+/// The owner changes their keys before anyone wrote or came: nobody is left
+/// who holds the key of the names.
+#[tokio::test]
+async fn whoever_is_alone_with_names_nobody_can_open_writes_them_again() {
+    let (server, owner, mut before, general) = set_up(|_| ()).await;
+    let first = before.engine.newest_names_key_held().unwrap();
+    let at = before.clock();
+    assert!(before.engine.change(channel("plans"), at));
+    run("the channel", [&mut before], |[a]| shows(a, "plans")).await;
+    drop(before);
+
+    let mut app = with_changed_keys(&server, &owner).await;
+    run("nobody else", [&mut app], |[a]| a.engine.names_lost()).await;
+    assert!(app.engine.newest_names_key_held().is_none());
+    assert!(!shows(&app, "general") && !shows(&app, "plans"));
+    let at = app.clock();
+    assert!(app.engine.change(renamed(general, "lobby"), at));
+    assert!(app.engine.change(channel("trips"), at));
+    run("the names", [&mut app], |[a]| {
+        shows(a, "lobby") && shows(a, "trips")
+    })
+    .await;
+    let log = app.engine.community().unwrap();
+    let steps: Vec<_> = log.names_steps.values().map(|s| s.older.len()).collect();
+    assert_eq!(steps, [0], "one new key, which opens none");
+    // Neither name reached the server.
+    let told = |name: &str| {
+        let holds = |e: &Signed| e.body.windows(name.len()).any(|w| w == name.as_bytes());
+        app.engine.log().iter().any(holds)
+    };
+    assert!(!told("lobby") && !told("trips"));
+    // "plans" shows no more to anyone, and may be written again.
+    run("ready again", [&mut app], |[a]| a.engine.names_lost()).await;
+
+    // Whoever comes by a link of now reads what can be read, and whoever
+    // comes by one from before brings the older key.
+    let link = app.engine.newest_names_key_held().unwrap();
+    let mut bob = joining_with(&server, &Person::new(), link).await;
+    run("Bob joined", [&mut app, &mut bob], |a| {
+        a.iter().all(|a| members(a) == 2) && shows(a[1], "lobby")
+    })
+    .await;
+    assert!(!app.engine.names_lost() && !bob.engine.names_lost());
+    let mut carol = joining_with(&server, &Person::new(), first).await;
+    let all = [&mut app, &mut bob, &mut carol];
+    run("Carol joined", all, |a| a.iter().all(|a| members(a) == 3)).await;
+    say(&mut carol, general, "hello", [&mut app, &mut bob]).await;
+    say(&mut app, general, "welcome", [&mut bob, &mut carol]).await;
+    let all = [&mut app, &mut bob, &mut carol];
+    run("every name", all, |a| {
+        let whole = |a: &App| ["lobby", "plans", "trips"].iter().all(|n| shows(a, n));
+        a.iter().all(|a| whole(a))
+    })
+    .await;
+}
+
+/// Bob holds the key the owner lacks, and wrote nothing.
+#[tokio::test]
+async fn names_someone_else_can_open_are_not_given_up() {
+    let (server, owner, mut before, general) = set_up(|_| ()).await;
+    let first = before.engine.newest_names_key_held().unwrap();
+    let mut bob = joining_with(&server, &Person::new(), first).await;
+    let both = [&mut before, &mut bob];
+    run("Bob joined", both, |a| a.iter().all(|a| members(a) == 2)).await;
+    drop(before);
+    let mut app = with_changed_keys(&server, &owner).await;
+    let both = [&mut app, &mut bob];
+    run_for(Duration::from_secs(5), both).await;
+    assert_eq!(members(&app), 2);
+    assert!(!app.engine.names_lost());
+    let at = app.clock();
+    assert!(!app.engine.change(renamed(general, "lobby"), at));
+    say(&mut bob, general, "hello", [&mut app]).await;
+    run("the key", [&mut app], |[a]| shows(a, "general")).await;
+}
+
+/// Bob comes with the key while the owner, alone until then, names another.
+#[tokio::test]
+async fn a_name_goes_out_neither_plain_nor_anew_once_someone_came_first() {
+    let (server, owner, before, general) = set_up(|_| ()).await;
+    let first = before.engine.newest_names_key_held().unwrap();
+    drop(before);
+    let mut app = with_changed_keys(&server, &owner).await;
+    run("nobody else", [&mut app], |[a]| a.engine.names_lost()).await;
+    // The server has him join, and the owner hasn't heard.
+    let mut bob = joining_with(&server, &Person::new(), first).await;
+    run("Bob joined", [&mut bob], |[a]| members(a) == 2).await;
+    assert_eq!(members(&app), 1);
+    let at = app.clock();
+    assert!(app.engine.change(renamed(general, "lobby"), at));
+    let failed = |a: &App| {
+        let failed = |e: &Event| matches!(e, Event::Failed { message, .. } if message.starts_with("Names here are sealed"));
+        a.events.iter().any(failed)
+    };
+    run("told so", [&mut app, &mut bob], |[a, _]| failed(a)).await;
+    let log = app.engine.community().unwrap();
+    assert!(log.is_member(&bob.engine.identity()) && log.names_steps.is_empty());
+    assert_ne!(log.channels[&general].name, "lobby");
+    let edits = |r: &&Request| matches!(r, Request::SubmitEntry(s) if matches!(open_change(s.entry.as_ref().unwrap()), Change::EditChannel(_)));
+    assert_eq!(
+        app.sent.iter().filter(edits).count(),
+        1,
+        "the first try alone"
+    );
+}
+
+fn open_change(entry: &Signed) -> Change {
+    moose_core::community::open_entry(entry)
+        .unwrap()
+        .0
+        .change
+        .unwrap()
 }
 
 #[tokio::test]

@@ -688,9 +688,9 @@ impl Device {
     }
 
     /// Carries `key`, the log's first names key, in every body sealed from
-    /// now on.
-    pub fn carry_names_key(&mut self, key: crate::names::NamesKey) {
-        self.names_key = Some(key);
+    /// now on. Returns whether it wasn't carried before.
+    pub fn carry_names_key(&mut self, key: crate::names::NamesKey) -> bool {
+        self.names_key.replace(key) != Some(key)
     }
 
     /// Carries `key`, the log's newest names key where that isn't its first,
