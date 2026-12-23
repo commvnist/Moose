@@ -626,3 +626,151 @@ test("a tab that opened before another set a lock writes nothing under the old k
   expect(saved, "the account's key").toBe("StaleKey");
   expect(await second.evaluate(() => is.records("account").then((r: any) => r.map(([name]: any) => name)))).toEqual(["account@2"]);
 });
+
+/// Everything the three databases hold.
+const all = () =>
+  Promise.all(
+    ["moose", "moose-history", "moose-search"].map(
+      (name) =>
+        new Promise<unknown[]>((resolve, reject) => {
+          const asked = indexedDB.open(name, 1);
+          asked.onupgradeneeded = () => asked.transaction!.abort();
+          asked.onerror = () => (asked.error?.name === "AbortError" ? resolve([]) : reject(asked.error));
+          asked.onsuccess = () => {
+            const db = asked.result;
+            const tx = db.transaction([...db.objectStoreNames]);
+            const read = [...db.objectStoreNames].flatMap((s) => [tx.objectStore(s).getAllKeys(), tx.objectStore(s).getAll()]);
+            tx.oncomplete = () => (db.close(), resolve([name, ...read.map((r) => r.result)]));
+          };
+        }),
+    ),
+  ).then((read) =>
+    JSON.stringify(read, (_, value) => (value instanceof ArrayBuffer ? [...new Uint8Array(value)] : ArrayBuffer.isView(value) ? [...(value as Uint8Array)] : value)),
+  );
+
+for (const since of ["signed out", "signed in again", "signed in again, with the messages emptied in their place", "changed the account's keys", "erased the device"] as const) {
+  test(`a tab that opened before another ${since} writes and deletes nothing`, async ({ tab }) => {
+    const [stale, own] = [await tab(), await tab()];
+    await stale.evaluate(
+      async ([place, m]) => {
+        await store.newHistory(() => store.openHistory(() => {}));
+        await store.save({ an: "account" }, [{ place: "a", text: "queued" }]);
+        const history = store.history;
+        history.keep(place, m);
+        await history.newest(place, 1);
+        Object.assign(globalThis, { kept: history });
+      },
+      [place, message(1, "of the first sign-in")] as const,
+    );
+    await own.close();
+    const next = await tab();
+    await next.evaluate(
+      async ([since, place, m]) => {
+        const history = await store.openHistory(() => {});
+        await store.load();
+        if (since === "changed the account's keys") return store.save({ another: "account" }, [], undefined, true);
+        if (since === "erased the device") return store.erase();
+        // Where they couldn't be deleted, what other tabs have open stays so,
+        // and this one's index is left behind.
+        const whole = indexedDB.deleteDatabase;
+        if (since.endsWith("in their place")) indexedDB.deleteDatabase = (() => undefined) as never;
+        await store.forget().catch(() => {});
+        indexedDB.deleteDatabase = whole;
+        if (since.endsWith("in their place")) await store.openHistory(() => {});
+        if (!since.startsWith("signed in again")) return;
+        await store.newHistory(() => store.openHistory(() => {}));
+        await store.save({ another: "account" }, []);
+        if (since.endsWith("in their place")) store.history.index.change = async () => {};
+        store.history.keep(place, m);
+        await store.history.newest(place, 1);
+        void history;
+      },
+      [since, place, message(1, "of the second sign-in")] as const,
+    );
+    // The index is made after the messages are there.
+    if (since !== "erased the device") await next.waitForTimeout(1000);
+    const before = await stale.evaluate(all);
+    const said = await stale.evaluate(
+      async ([place, m]) => {
+        const tries: Record<string, () => Promise<unknown>> = {
+          load: () => store.load(),
+          save: () => store.save({ an: "account" }, []),
+          "save with new keys": () => store.save({ an: "account" }, [], undefined, true),
+          queued: () => store.saveQueued([{ place: "a", text: "late" }]),
+          drafts: () => store.changeWritten("me", { drafts: { a: { text: "a" } } }),
+          unsent: () => store.changeUnsent("me", () => 1),
+          "no drafts": () => store.eraseDrafts(),
+          desk: () => store.changeDesk(() => ({ place: null, steps: [] })),
+          "signing in": () => store.saveSigningIn({ a: 1 }),
+          "signed in": () => store.saveSigningIn(null),
+          told: () => store.tell(["a"]),
+          lock: () => is.lock(),
+          "another account": () => store.newHistory(() => Promise.reject(new Error("none"))),
+          forget: () => store.forget(),
+          erase: () => store.erase(),
+        };
+        const said: Record<string, string> = {};
+        for (const [name, run] of Object.entries(tries)) said[name] = await run().then(() => "done", (e: Error) => e.constructor.name);
+        const history = (globalThis as any).kept;
+        history.keep(place, m);
+        history.drop?.(place, 1, 1);
+        history.forget(place.where);
+        history.index.catchUp();
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        return said;
+      },
+      [place, message(2, "late")] as const,
+    );
+    // Gone with the database itself, it opens and changes nothing.
+    const refused = since === "erased the device" ? /^(StaleKey|DOMException)$/ : /^StaleKey$/;
+    for (const [name, how] of Object.entries(said)) expect(how, name).toMatch(refused);
+    // Read in a tab of its own: the first one's are closed where they went.
+    const after = await stale.evaluate(all);
+    if (since === "changed the account's keys") {
+      // The messages are the same account's.
+      const [kv, wasKv] = [after, before].map((read) => JSON.stringify(JSON.parse(read)[0]));
+      expect(kv).toBe(wasKv);
+    } else expect(after).toBe(before);
+  });
+}
+
+test("what a release without sign-ins kept opens, takes one, and still opens there", async ({ tab }) => {
+  const page = await tab();
+  await page.evaluate(
+    async ([place, m]) => {
+      await store.newHistory(() => store.openHistory(() => {}));
+      await store.save({ an: "account" }, []);
+      store.history.keep(place, m);
+      await store.history.newest(place, 1);
+      const without = (name: string, at: string) =>
+        new Promise<void>((resolve) => {
+          const asked = indexedDB.open(name, 1);
+          asked.onsuccess = () => {
+            const tx = asked.result.transaction(at, "readwrite");
+            tx.objectStore(at).delete("signIn");
+            tx.oncomplete = () => (asked.result.close(), resolve());
+          };
+        });
+      await without("moose", "kv");
+      await without("moose-history", "meta");
+    },
+    [place, message(1, "from before")] as const,
+  );
+  await page.close();
+  for (const again of [false, true]) {
+    const next = await tab();
+    const read = await next.evaluate(
+      async ([place, m]) => {
+        const history = await store.openHistory(() => {});
+        const kept = { account: await store.load(), texts: (await history.newest(place, 9)).messages.map((m: any) => m.text), never: store.neverHeld() };
+        history.keep(place, m);
+        await history.newest(place, 9);
+        await store.save({ an: "account" }, []);
+        return { ...kept, marks: (await is.records("signIn")).length };
+      },
+      [place, message(2, "from after")] as const,
+    );
+    expect(read).toEqual({ account: { an: "account" }, texts: again ? ["from before", "from after"] : ["from before"], never: false, marks: 1 });
+    await next.close();
+  }
+});
