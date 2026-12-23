@@ -807,6 +807,7 @@ pub(crate) async fn opened_ready(
     id: Vec<u8>,
 ) -> pb::Ready {
     let member = community.is_member(&session.identity).await;
+    crate::doors::opened(app, community, &session.identity).await;
     let (last_resort_held, key_packages_held) =
         crate::delivery::key_packages_held(&app.pool, community.space(), &session.device).await;
     pb::Ready {
@@ -821,19 +822,25 @@ pub(crate) async fn opened_ready(
         key_packages_held,
         message_timer: true,
         server_time: now_seconds(),
-        door: door_for(app, member, &session.identity).await,
+        door: door_for(app, community, member, &session.identity).await,
         ..Default::default()
     }
 }
 
 /// This server's door, for a member: also where it isn't private, so that
 /// apps have it before they need it. None for someone banned from this
-/// server's community, in any conversation.
-async fn door_for(app: &App, member: bool, identity: &PublicKey) -> String {
+/// server's community, in any conversation, and for nobody in one that no
+/// one of this server's own is in.
+async fn door_for(
+    app: &App,
+    space: &CommunityService,
+    member: bool,
+    identity: &PublicKey,
+) -> String {
     let Some(door) = app.config.door.as_ref().filter(|_| member) else {
         return String::new();
     };
-    match crate::doors::tell_for(app, identity).await {
+    match crate::doors::tell_in(app, space, identity).await {
         crate::doors::Tell::Door => door.as_str().to_owned(),
         crate::doors::Tell::Nothing => String::new(),
     }
@@ -1029,7 +1036,7 @@ async fn run(
         key_packages_held,
         message_timer: true,
         server_time: now_seconds(),
-        door: door_for(&app, member, &session.identity).await,
+        door: door_for(&app, &app.community, member, &session.identity).await,
         ..Default::default()
     };
     if through_door

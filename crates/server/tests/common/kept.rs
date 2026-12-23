@@ -1,6 +1,7 @@
 //! Conversations whose members are at home on different servers, and
 //! the replicas their homes keep: shared by the replica and relay tests.
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use moose_core::address::Host;
@@ -303,4 +304,102 @@ pub async fn servers_linking_with(
     }
     until_networks_held(&all).await;
     (all, cut)
+}
+
+/// The path of a request, and the door that came with it.
+type Asked = (String, Option<String>);
+
+/// Stands between servers and notes what each request asks for, and the
+/// door that came with it.
+#[derive(Clone)]
+pub struct Recorder {
+    pub origin: webauthn_rs::prelude::Url,
+    asked: Arc<Mutex<Vec<Asked>>>,
+    /// Where requests go on to; without one, each is answered as by a proxy
+    /// whose server is off.
+    behind: Arc<Mutex<Option<webauthn_rs::prelude::Url>>>,
+}
+
+impl Recorder {
+    pub async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let recorder = Self {
+            origin: format!("http://{}", listener.local_addr().unwrap())
+                .parse()
+                .unwrap(),
+            asked: Arc::default(),
+            behind: Arc::default(),
+        };
+        let noting = recorder.clone();
+        let router = axum::Router::new()
+            .fallback(move |request: axum::extract::Request| noting.clone().pass(request));
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        recorder
+    }
+
+    /// Takes the way of `config`'s server to `domain`.
+    pub fn between(&self, config: &mut Config, domain: &str) {
+        let to = Host::parse(domain).unwrap();
+        let behind = config.peer_origins.insert(to, self.origin.clone());
+        *self.behind.lock().unwrap() = behind;
+    }
+
+    /// The doors that came with requests whose path begins with `path`.
+    pub fn doors(&self, path: &str) -> Vec<Option<String>> {
+        let asked = self.asked.lock().unwrap();
+        let asked = asked.iter().filter(|(at, _)| at.starts_with(path));
+        asked.map(|(_, door)| door.clone()).collect()
+    }
+
+    pub fn forget(&self) {
+        self.asked.lock().unwrap().clear();
+    }
+
+    async fn pass(self, request: axum::extract::Request) -> axum::response::Response {
+        use axum::http::{StatusCode, header};
+        use axum::response::IntoResponse;
+        let (parts, body) = request.into_parts();
+        let path = parts.uri.path_and_query().unwrap().to_string();
+        let door = parts.headers.get(moose_server::doors::HEADER);
+        let door = door.map(|door| door.to_str().unwrap().to_owned());
+        self.asked.lock().unwrap().push((path.clone(), door));
+        let behind = self.behind.lock().unwrap().clone();
+        // A stream would never end here.
+        let Some(behind) = behind.filter(|_| !path.ends_with("/listen")) else {
+            return StatusCode::BAD_GATEWAY.into_response();
+        };
+        let url = behind.join(&path).unwrap();
+        let mut headers = parts.headers;
+        headers.remove(header::HOST);
+        let body = axum::body::to_bytes(body, 1 << 24).await.unwrap();
+        let answer = reqwest::Client::new()
+            .request(parts.method, url)
+            .headers(headers)
+            .body(body)
+            .send()
+            .await;
+        let Ok(answer) = answer else {
+            return StatusCode::BAD_GATEWAY.into_response();
+        };
+        let (status, mut headers) = (answer.status(), answer.headers().clone());
+        headers.remove(header::TRANSFER_ENCODING);
+        (status, headers, answer.bytes().await.unwrap()).into_response()
+    }
+}
+
+/// Founds `server`'s own community and bans `person` from it.
+pub async fn banned_from(server: &TestServer, person: &Person) {
+    let owner = Person::new();
+    let (mut client, _) = Client::login(server, &owner).await;
+    let claim = server.claim_token.clone().unwrap();
+    client
+        .submit_with_token(found(&owner), &claim)
+        .await
+        .unwrap();
+    let ban = Change::Ban(pb::Ban {
+        member: person.id().to_vec(),
+        ..Default::default()
+    });
+    let entry = client.entry(&owner.identity, ban).await;
+    client.submit(entry).await.unwrap();
 }

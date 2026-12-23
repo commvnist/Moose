@@ -21,6 +21,7 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use moose_core::address::Host;
+use moose_core::community::Community;
 use moose_core::identity::verify_document;
 use moose_core::keys::PublicKey;
 use moose_core::member::MEMBER_DOMAIN;
@@ -119,15 +120,124 @@ pub(crate) async fn tell(app: &App, host: &Host) -> Tell {
 /// What may be told to `person`, someone let in here, or for them: the
 /// door, unless they are banned from this server's community.
 pub(crate) async fn tell_for(app: &App, person: &PublicKey) -> Tell {
+    let may = async || {
+        let barred = barred(&app.pool, &app.community).await?;
+        Ok(!barred.contains(person.as_bytes().as_slice()))
+    };
+    told_if(app, may).await
+}
+
+/// What may be told to `person`, a member of `space`, in it: as
+/// [`tell_for`], where someone of this server's own is in it too
+/// ([`told_to`]). Anyone may be in one that none of them is in any more, or
+/// that this server only copied for a stranger.
+pub(crate) async fn tell_in(app: &App, space: &CommunityService, person: &PublicKey) -> Tell {
+    let may = async || {
+        let barred = barred(&app.pool, &app.community).await?;
+        let person = person.as_bytes().as_slice();
+        if barred.contains(person) {
+            return Ok(false);
+        }
+        if space.space() == 0 || any_of_ours(app, &barred, vec![person.to_vec()]).await? {
+            return Ok(true);
+        }
+        let copy: Option<(Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
+            "SELECT creator, opened_by FROM spaces WHERE id = $1 AND moved_from IS NOT NULL",
+        )
+        .bind(space.space() as i64)
+        .fetch_optional(&app.pool)
+        .await?;
+        if let Some((creator, opened_by)) = copy {
+            let asked: Vec<_> = opened_by.into_iter().chain([creator]).collect();
+            if !any_of_ours(app, &barred, asked).await? {
+                return Ok(false);
+            }
+        }
+        let members = |c: &Community| c.members.keys().map(PublicKey::to_vec).collect::<Vec<_>>();
+        let members = space.inspect(members);
+        any_of_ours(app, &barred, members.await.unwrap_or_default()).await
+    };
+    told_if(app, may).await
+}
+
+async fn told_if(app: &App, may: impl AsyncFnOnce() -> Result<bool, ServerError>) -> Tell {
     if app.config.door.is_none() {
         return Tell::Nothing;
     }
-    match barred(&app.pool, &app.community).await {
-        Ok(barred) if barred.contains(person.as_bytes().as_slice()) => Tell::Nothing,
-        Ok(_) => Tell::Door,
+    match may().await {
+        Ok(true) => Tell::Door,
+        Ok(false) => Tell::Nothing,
         Err(e) => {
-            tracing::warn!(error = %e, "whether someone is banned couldn't be read; they aren't told the door now");
+            tracing::warn!(error = %e, "whether someone may be told the door couldn't be read; they aren't told it now");
             Tell::Nothing
+        }
+    }
+}
+
+/// Whether one of `keys` is someone of this server's own: with an account
+/// here that isn't suspended or in its community, and not banned from that.
+async fn any_of_ours(
+    app: &App,
+    barred: &HashSet<Vec<u8>>,
+    mut keys: Vec<Vec<u8>>,
+) -> Result<bool, ServerError> {
+    keys.retain(|key| !barred.contains(key));
+    let account: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM home_accounts
+                        WHERE identity_key = ANY($1) AND suspended_at IS NULL)",
+    )
+    .bind(&keys)
+    .fetch_one(&app.pool)
+    .await?;
+    if account {
+        return Ok(true);
+    }
+    let keys = keys
+        .iter()
+        .filter_map(|key| PublicKey::from_bytes(key).ok());
+    let members = app.community.members_of(&keys.collect::<Vec<_>>()).await;
+    Ok(!members.is_empty())
+}
+
+/// `person`, a member of `space`, opens it or asks for it: a copy counts
+/// from then on ([`told_to`]) if they are someone of this server's own. Who
+/// brought it here may be nobody known, with a log from before they were
+/// removed.
+pub(crate) async fn opened(app: &App, space: &CommunityService, person: &PublicKey) {
+    let note = async || -> Result<bool, ServerError> {
+        let copy: Option<(Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
+            "SELECT creator, opened_by FROM spaces WHERE id = $1 AND moved_from IS NOT NULL",
+        )
+        .bind(space.space() as i64)
+        .fetch_optional(&app.pool)
+        .await?;
+        let Some((creator, opened_by)) = copy else {
+            return Ok(false);
+        };
+        let barred = barred(&app.pool, &app.community).await?;
+        let asked = opened_by.into_iter().chain([creator]).collect();
+        let person = person.as_bytes().as_slice();
+        if any_of_ours(app, &barred, asked).await?
+            || !any_of_ours(app, &barred, vec![person.to_vec()]).await?
+        {
+            return Ok(false);
+        }
+        sqlx::query("UPDATE spaces SET opened_by = $2 WHERE id = $1")
+            .bind(space.space() as i64)
+            .bind(person)
+            .execute(&app.pool)
+            .await?;
+        Ok(true)
+    };
+    if space.space() == 0 || !space.is_member(person).await {
+        return;
+    }
+    match note().await {
+        // Its hub is told of it now.
+        Ok(true) => app.doors.unnoted.store(true, Ordering::Relaxed),
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, space = space.space(), "that someone here opened a copy couldn't be stored; it is once they open it again");
         }
     }
 }
@@ -142,19 +252,23 @@ async fn barred(
     if community.community_moved().await.is_some() {
         return Ok(HashSet::new());
     }
-    Ok(crate::operator::all_keys_of(pool, &community.banned().await).await?)
+    crate::operator::all_keys_of(pool, community.banned().await).await
 }
 
 /// The servers told this one's door, of those it deals with
-/// (`servers::dealt_with`): those of its network, and for each space here
-/// that someone of this server's is in, its hub, the servers that keep
-/// copies of it and the homes of the people in it. Someone banned from this
-/// server's community counts for none of that.
+/// (`servers::dealt_with`): those of its network, the homes of its
+/// community's members, and for each space here that someone of its own is
+/// in, its hub, the servers its log names to keep copies of it and the homes
+/// of the people in it. Someone banned from this server's community counts
+/// for none of that, and a copy counts only once someone of this server's
+/// own asked for it or opened it: a stranger can bring an old log, or one of
+/// their own making, but nobody else to open it.
 pub(crate) async fn told_to(app: &App) -> Result<BTreeSet<Host>, ServerError> {
     let barred = barred(&app.pool, &app.community).await?;
-    let accounts: Vec<Vec<u8>> = sqlx::query_scalar("SELECT identity_key FROM home_accounts")
-        .fetch_all(&app.pool)
-        .await?;
+    let accounts: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE suspended_at IS NULL")
+            .fetch_all(&app.pool)
+            .await?;
     let mut ours: HashSet<Vec<u8>> = accounts.into_iter().collect();
     let mut told: BTreeSet<Host> = app.network.listed(&app.config.domain).into_iter().collect();
     let community = |c: &moose_core::community::Community| {
@@ -168,45 +282,57 @@ pub(crate) async fn told_to(app: &App) -> Result<BTreeSet<Host>, ServerError> {
         told.insert(home);
     }
     ours.retain(|key| !barred.contains(key));
-    let others = app.spaces.others().await?;
-    let in_network: HashSet<u64> = others
-        .iter()
-        .filter(|(_, host)| app.network.lists(host))
-        .map(|(space, _)| *space)
+    type Copy = (i64, String, Vec<u8>, Option<Vec<u8>>);
+    let copies: Vec<Copy> = sqlx::query_as(
+        "SELECT id, moved_from, creator, opened_by FROM spaces WHERE moved_from IS NOT NULL",
+    )
+    .fetch_all(&app.pool)
+    .await?;
+    // The hub of each, where it counts.
+    let mut hubs: HashMap<u64, Option<Host>> = copies
+        .into_iter()
+        .map(|(space, hub, creator, opened_by)| {
+            let counts = ours.contains(&creator) || opened_by.is_some_and(|by| ours.contains(&by));
+            let hub = Host::parse(&hub).ok().filter(|_| counts);
+            (space as u64, hub)
+        })
         .collect();
-    let mut counted = HashSet::from([0]);
+    let keepers: Vec<(i64, String)> = sqlx::query_as("SELECT space, domain FROM space_replicas")
+        .fetch_all(&app.pool)
+        .await?;
+    let mut keeping: HashMap<u64, Vec<Host>> = HashMap::new();
+    for (space, domain) in keepers {
+        let there = keeping.entry(space as u64).or_default();
+        there.extend(Host::parse(&domain).ok());
+    }
     for space in app.spaces.all().await {
-        let homes = space
+        let hub = match hubs.remove(&space.space()) {
+            Some(None) => continue,
+            Some(hub) => hub,
+            None => None,
+        };
+        let keeping = keeping.remove(&space.space()).unwrap_or_default();
+        let theirs = space
             .inspect(|c| {
                 let mut members = c.members.keys();
-                let known = in_network.contains(&space.space())
-                    || members.any(|key| ours.contains(key.as_bytes().as_slice()));
+                let known = members.any(|key| ours.contains(key.as_bytes().as_slice()));
                 known.then(|| {
                     let members = c.members.iter();
-                    members
+                    let homes = members
                         .filter(|(key, _)| !barred.contains(key.as_bytes().as_slice()))
-                        .map(|(_, m)| m.identity.document().address.host().clone())
-                        .collect::<BTreeSet<_>>()
+                        .map(|(_, m)| m.identity.document().address.host().clone());
+                    homes.chain(keeping).collect::<Vec<_>>()
                 })
             })
             .await;
-        if let Some(Some(homes)) = homes {
-            counted.insert(space.space());
-            told.extend(homes);
+        if let Some(Some(theirs)) = theirs {
+            told.extend(theirs);
+            told.extend(hub);
         }
     }
-    // One still being copied isn't among those above: whoever it is charged
-    // to asked for it.
-    let asked: Vec<(i64, Vec<u8>)> =
-        sqlx::query_as("SELECT id, creator FROM spaces WHERE moved_from IS NOT NULL")
-            .fetch_all(&app.pool)
-            .await?;
-    let asked = asked.into_iter().filter(|(_, by)| ours.contains(by));
-    counted.extend(asked.map(|(space, _)| space as u64));
-    let others = others
-        .into_iter()
-        .filter(|(space, _)| counted.contains(space));
-    told.extend(others.map(|(_, host)| host));
+    // Those still being copied: whoever they count for was in the log read
+    // first.
+    told.extend(hubs.into_values().flatten());
     told.retain(|host| *host != app.config.domain && host.as_str() != MEMBER_DOMAIN);
     Ok(told)
 }
@@ -951,8 +1077,8 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
     .bind(since)
     .fetch_one(&pool)
     .await?;
-    let servers: Vec<(String, Option<Vec<u8>>, bool)> =
-        sqlx::query_as("SELECT domain, told, old FROM doors WHERE NOT kept_from ORDER BY domain")
+    let servers: Vec<(String, Option<Vec<u8>>, bool, bool)> =
+        sqlx::query_as("SELECT domain, told, old, kept_from FROM doors ORDER BY domain")
             .fetch_all(&pool)
             .await?;
     let mut lines = vec![
@@ -962,10 +1088,12 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
         format!("invites: {invites}"),
         format!("banned: {banned}"),
     ];
-    lines.extend(servers.into_iter().map(|(domain, told, old)| {
+    lines.extend(servers.into_iter().map(|(domain, told, old, kept_from)| {
         let state = match told {
             Some(told) if told == door && old => "old",
             Some(told) if told == door => "ok",
+            // Nor is it going to be.
+            _ if kept_from => "untold",
             _ => "waiting",
         };
         format!("server: {domain} {state}")

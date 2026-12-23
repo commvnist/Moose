@@ -415,20 +415,6 @@ impl Spaces {
         Ok(hosts)
     }
 
-    /// The hub each copy here came from, or follows, and the servers that
-    /// keep copies of a space hosted here, with the space.
-    pub(crate) async fn others(&self) -> Result<Vec<(u64, Host)>, ServerError> {
-        let stored: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT space, domain FROM space_replicas
-             UNION SELECT id, moved_from FROM spaces WHERE moved_from IS NOT NULL",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        let host =
-            |(space, domain): (i64, String)| Some((space as u64, Host::parse(&domain).ok()?));
-        Ok(stored.into_iter().filter_map(host).collect())
-    }
-
     /// Makes an empty space for a conversation of `kind` that only
     /// `creator`, a home account of this server, may found.
     pub async fn create(&self, creator: &PublicKey, kind: pb::SpaceKind) -> Result<u64, Failure> {
