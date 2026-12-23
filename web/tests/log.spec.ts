@@ -590,6 +590,8 @@ test("drafts are kept sealed, open again after a first lock, and go with the acc
       other.changeWritten("ada", { drafts: { design: { text: "from another tab" } } }),
     ]);
     const before = { mine: (await store.written("ada")).drafts, another: (await store.written("bea")).drafts, readable: await readable() };
+    // Whoever still looks for another identity's changes none of these.
+    const others = [await other.changeUnsent("bea", () => "changed"), (await store.written("ada")).drafts];
     const secret = crypto.getRandomValues(new Uint8Array(32));
     const way = { kind: "pin", salt: new Uint8Array(16), m: 1, t: 1, p: 1, digits: true } as const;
     await store.relock(null, { pin: { secret, way }, passkey: null }, false, null, null);
@@ -613,10 +615,11 @@ test("drafts are kept sealed, open again after a first lock, and go with the acc
     await tab.save({ home: "there" } as Saved, []);
     signs.push(await beside("arrived"), await kept());
     await locked.forget();
-    return { before, shut, names, after, left, signs, gone: Object.keys(await raw()).filter((k) => k.startsWith("drafts")) };
+    return { before, others, shut, names, after, left, signs, gone: Object.keys(await raw()).filter((k) => k.startsWith("drafts")) };
   });
   const both = { general: { text: "a secret plan", replyTo: { id: 7, sender: "bea", ref: "r" } }, design: { text: "from another tab" } };
   expect(seen.before).toEqual({ mine: both, another: {}, readable: false });
+  expect(seen.others).toEqual([null, both]);
   expect(seen.shut).toBe(true);
   expect(seen.names).toContain("drafts@2");
   expect(seen.names).not.toContain("drafts");
