@@ -21,6 +21,7 @@ import org.junit.Test;
 public class SystemKeyTest {
     private static final String ORIGIN = "https://chat.example";
     private static final byte[] SECRET = new byte[32];
+    private static final KeyBridge.Disk DISK = () -> 1;
 
     static {
         for (int i = 0; i < SECRET.length; i++) SECRET[i] = (byte) (i * 7);
@@ -226,29 +227,41 @@ public class SystemKeyTest {
     @Test
     public void messagesAreAnsweredUnderTheirId() {
         String secret = Base64.getEncoder().encodeToString(SECRET);
-        String store = KeyBridge.answer(system, ORIGIN, "a-1 keyStore");
+        String store = KeyBridge.answer(system, DISK, ORIGIN, "a-1 keyStore");
         assertTrue(store, store.matches("\\{\"id\":\"a-1\",\"kind\":\"android\",\"run\":\"[0-9a-f-]{36}\"\\}"));
-        assertEquals(store, KeyBridge.answer(system, ORIGIN, "a-1 keyStore"));
-        String sealed = KeyBridge.answer(system, ORIGIN, "2 sealKey " + secret);
+        assertEquals(store, KeyBridge.answer(system, DISK, ORIGIN, "a-1 keyStore"));
+        String sealed = KeyBridge.answer(system, DISK, ORIGIN, "2 sealKey " + secret);
         assertTrue(sealed, sealed.startsWith("{\"id\":\"2\",\"blob\":\""));
         String blob = sealed.substring(sealed.indexOf("blob\":\"") + 7, sealed.length() - 2);
-        assertEquals("{\"id\":\"3\",\"secret\":\"" + secret + "\",\"again\":false}", KeyBridge.answer(system, ORIGIN, "3 openKey " + blob));
-        assertEquals("{\"id\":\"4\",\"error\":\"lost\"}", KeyBridge.answer(system, "https://b.example", "4 openKey " + blob));
+        assertEquals("{\"id\":\"3\",\"secret\":\"" + secret + "\",\"again\":false}", KeyBridge.answer(system, DISK, ORIGIN, "3 openKey " + blob));
+        assertEquals("{\"id\":\"4\",\"error\":\"lost\"}", KeyBridge.answer(system, DISK, "https://b.example", "4 openKey " + blob));
+    }
+
+    @Test
+    public void theRoomOnTheDiskIsTheSystemsNumberOrNone() {
+        assertEquals("{\"id\":\"1\",\"bytes\":5000000000}", KeyBridge.answer(system, () -> 5_000_000_000L, ORIGIN, "1 freeSpace"));
+        assertEquals("{\"id\":\"1\",\"bytes\":0}", KeyBridge.answer(system, () -> 0, ORIGIN, "1 freeSpace"));
+        String later = "{\"id\":\"1\",\"error\":\"later\"}";
+        assertEquals(later, KeyBridge.answer(system, () -> -1, ORIGIN, "1 freeSpace"));
+        KeyBridge.Disk gone = () -> {
+            throw new IllegalArgumentException("Invalid path: /data/user/0/an.app");
+        };
+        assertEquals(later, KeyBridge.answer(system, gone, ORIGIN, "1 freeSpace"));
     }
 
     @Test
     public void whatIsntTheAppsPageOrACallGetsNothing() {
         String secret = Base64.getEncoder().encodeToString(SECRET);
         String refused = "{\"id\":\"1\",\"error\":\"refused\"}";
-        for (String call : new String[] {"keyStore", "sealKey " + secret, "openKey " + secret}) {
-            assertEquals(refused, KeyBridge.answer(system, null, "1 " + call));
+        for (String call : new String[] {"keyStore", "sealKey " + secret, "openKey " + secret, "freeSpace"}) {
+            assertEquals(refused, KeyBridge.answer(system, DISK, null, "1 " + call));
         }
-        for (String call : new String[] {"sealKey", "openKey", "sealKey a=b", "deleteKey " + secret, "keyStore " + secret}) {
-            assertEquals(call, refused, KeyBridge.answer(system, ORIGIN, "1 " + call));
+        for (String call : new String[] {"sealKey", "openKey", "sealKey a=b", "deleteKey " + secret, "keyStore " + secret, "freeSpace " + secret}) {
+            assertEquals(call, refused, KeyBridge.answer(system, DISK, ORIGIN, "1 " + call));
         }
         // Nothing to answer to, and nothing that could end the answer's text.
         for (String text : new String[] {null, "", "keyStore", "\"1 keyStore", "1\" keyStore", "1  keyStore", "x".repeat(65) + " keyStore"}) {
-            assertNull(text, KeyBridge.answer(system, ORIGIN, text));
+            assertNull(text, KeyBridge.answer(system, DISK, ORIGIN, text));
         }
         assertEquals(0, keys.made);
     }

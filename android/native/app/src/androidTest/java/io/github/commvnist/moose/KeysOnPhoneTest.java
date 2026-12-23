@@ -80,6 +80,10 @@ public class KeysOnPhoneTest {
             String blob = call(app, "window", "sealKey " + secret).getString("blob");
             assertEquals(secret, call(app, "window", "openKey " + blob).getString("secret"));
 
+            // As much room as Android tells the app itself, give or take what is written meanwhile.
+            long free = call(app, "window", "freeSpace").getLong("bytes");
+            assertEquals(context.getDataDir().getUsableSpace() / 1e6, free / 1e6, 100);
+
             // A frame within the page isn't given the object.
             run(app, "document.body.append(Object.assign(document.createElement('iframe'), { id: 'inner' }))");
             assertEquals("\"undefined\"", run(app, "typeof document.getElementById('inner').contentWindow.mooseKeys"));

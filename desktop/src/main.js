@@ -26,7 +26,7 @@ import {
 } from "electron";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, statfs, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -35,6 +35,7 @@ import { idleClock } from "./idle.js";
 import { keyStore } from "./keys.js";
 import { autostartEntry, LOGIN_ARG, refreshedEntry } from "./login.js";
 import { isAppOrigin, isAppPage, isAppRoot, linkFromAppLink, mayNavigate, pageOf } from "./setup/routes.js";
+import { freeSpace } from "./space.js";
 import { accelerator, mayCaptureScreen, mayCheck, mayRequest, pageOrigin } from "./permissions.js";
 import { makePreview, pinnedFetch } from "./preview.js";
 import { isNewer, newerVersion, releaseFile, RELEASES, versionAt } from "./update.js";
@@ -673,6 +674,7 @@ const forPage =
 ipcMain.handle("moose:key-store", forPage(async () => ({ kind: await keys.kind(), run: RUN })));
 ipcMain.handle("moose:seal-key", forPage(keys.seal));
 ipcMain.handle("moose:open-key", forPage(keys.open));
+ipcMain.handle("moose:free-space", forPage(() => freeSpace(statfs, app.getPath("userData"))));
 
 const idle = idleClock(powerMonitor, { wayland: process.platform === "linux" && (process.env.XDG_SESSION_TYPE === "wayland" || !!process.env.WAYLAND_DISPLAY) });
 ipcMain.handle("moose:system-idle", (event) => (pageOrigin(event.senderFrame, event.sender.mainFrame, appOrigins) === null ? null : idle.seconds()));

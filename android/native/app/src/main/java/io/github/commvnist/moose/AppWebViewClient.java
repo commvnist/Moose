@@ -7,6 +7,7 @@ import android.content.Intent;
 import android.content.res.AssetManager;
 import android.graphics.Bitmap;
 import android.net.Uri;
+import android.os.StatFs;
 import android.util.Log;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -70,7 +71,7 @@ final class AppWebViewClient extends BridgeWebViewClient {
         this.servers = servers;
         appOrigins.addAll(servers.list());
         PhoneKeys phone = new PhoneKeys(context);
-        keys = new KeyBridge(new SystemKey(phone, phone, KeyBridge.RUN), appOrigins);
+        keys = new KeyBridge(new SystemKey(phone, phone, KeyBridge.RUN), () -> new StatFs(context.getDataDir().getPath()).getAvailableBytes(), appOrigins);
         keys.listen(bridge.getWebView());
     }
 
