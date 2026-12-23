@@ -324,6 +324,84 @@ test("people of a private server sign up, link a device, share files and calls, 
   expect(told).toEqual([]);
 });
 
+const THIRD = "33333333333333333333333333333333";
+const toHome = (page: Page) =>
+  page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
+const chats = (page: Page) => page.getByRole("navigation", { name: "Conversations" });
+async function befriend(from: Page, to: Page, address: string, name: string) {
+  await toHome(from);
+  await from.getByLabel("Add a friend by their address").fill(address);
+  await from.getByRole("button", { name: "Send request" }).click();
+  await toHome(to);
+  await chats(to).getByRole("button", { name: /^Friends/ }).click();
+  const asks = to.getByRole("region", { name: "Friend requests" });
+  await expect(asks).toContainText(name, { timeout: 30_000 });
+  await asks.getByRole("button", { name: "Accept" }).click();
+  const friends = from.getByRole("region", { name: "Your friends" });
+  await chats(from).getByRole("button", { name: /^Friends/ }).click();
+  await friends.getByRole("button", { name: "Message" }).last().click({ timeout: 60_000 });
+}
+/// Says `text` to `whom`, who reads it in the conversation with `from`.
+async function direct([page, from]: [Page, string], [reader, whom]: [Page, string], text: string) {
+  const field = page.getByRole("textbox", { name: `Message ${whom}` });
+  await field.fill(text, { timeout: 60_000 });
+  await field.press("Enter");
+  const heads = chats(reader).getByRole("button", { name: new RegExp(`^${from}`) });
+  await heads.first().click({ timeout: 60_000 });
+  await expect(reader.getByRole("log", { name: `Messages in ${from}` }).getByText(text)).toBeVisible({ timeout: 60_000 });
+}
+
+test("a friend elsewhere answers someone on a private server, hears of its new link, and two private servers' people talk", async ({ browser }) => {
+  test.setTimeout(300_000);
+  await Promise.all([hidden.stop(), open.stop()]);
+  hidden = new Site("hidden.localhost", "127.0.0.1", PORT + 20);
+  open = new Site("open.localhost", "127.0.0.2", PORT + 21);
+  const [adas, eves, beas] = [await browserOf(browser), await browserOf(browser), await browserOf(browser)];
+  const [ada, eve, bea] = [await adas.newPage(), await eves.newPage(), await beas.newPage()];
+  const tried = new Set<string>();
+  eves.on("request", (r) => r.url().startsWith("https://hidden.localhost/") && tried.add(r.url()));
+  // What goes through the other server names no door.
+  adas.on("request", (r) => {
+    if (r.url().startsWith("https://open.localhost/") && /1{32}|2{32}/.test(r.postData() ?? "")) told.push(`sent ${r.url()}`);
+  });
+  await found(ada, await hidden.run({ door: FIRST, private: true }), "Night owls", "Ada");
+  await found(eve, await open.run({ door: THIRD, private: false }), "Day birds", "Eve");
+  const invite = await inviteFrom(ada);
+
+  // The one who accepts hosts the conversation: on Eve's server, so that
+  // she has only Ada's word for the way to Ada's.
+  await befriend(ada, eve, "eve@open.localhost", "Ada");
+  await direct([ada, "Ada"], [eve, "Eve"], "from behind the wall");
+  await direct([eve, "Eve"], [ada, "Ada"], "and back");
+  expect(tried).toContain(`https://hidden.localhost/${FIRST}/enter`);
+
+  await hidden.run({ door: SECOND, before: FIRST, private: true });
+  await expect.poll(() => tried.has(`https://hidden.localhost/${SECOND}/enter`), { timeout: 90_000 }).toBe(true);
+  await hidden.run({ door: SECOND, private: true });
+
+  // Eve's server turns private too, and Ada hears its door from her.
+  await open.run({ door: THIRD, private: true });
+  await direct([eve, "Eve"], [ada, "Ada"], "now behind one as well");
+  await direct([ada, "Ada"], [eve, "Eve"], "still here");
+
+  // Someone else of Ada's server has the link of Eve's, and asks her.
+  await bea.goto(invite.replace(FIRST, SECOND));
+  await bea.getByLabel("What should people call you?").fill("Bea");
+  await bea.getByLabel("Choose a password").fill("correct horse battery");
+  await bea.getByRole("button", { name: /^Join/ }).last().click();
+  await expect(box(bea)).toBeVisible({ timeout: 60_000 });
+  await bea.getByRole("button", { name: "Add a server" }).click();
+  const add = bea.getByRole("dialog", { name: "Add a server" });
+  await add.getByLabel("Invite link").fill(`https://open.localhost/${THIRD}/`);
+  await add.getByRole("button", { name: "Continue" }).click();
+  await expect(add).toContainText("You can now add friends there by their address.", { timeout: 15_000 });
+  await add.getByRole("button", { name: /Close|Cancel/ }).first().click();
+  await befriend(bea, eve, "eve@open.localhost", "Bea");
+  await direct([bea, "Bea"], [eve, "Eve"], "between two walls");
+  await direct([eve, "Eve"], [bea, "Bea"], "heard");
+  expect(told).toEqual([]);
+});
+
 /// The door the app keeps for its own server.
 const ownDoor = (page: Page) =>
   page.evaluate(
@@ -342,8 +420,9 @@ const ownDoor = (page: Page) =>
 
 test("a server that isn't private shows no door, and someone from another server still gets in once it is", async ({ browser }) => {
   test.setTimeout(240_000);
-  await hidden.stop();
+  await Promise.all([hidden.stop(), open.stop()]);
   hidden = new Site("hidden.localhost", "127.0.0.1", PORT + 20);
+  open = new Site("open.localhost", "127.0.0.2", PORT + 21);
   const setup = await hidden.run({ door: FIRST, private: false });
   const owner = await (await browserOf(browser)).newPage();
   await found(owner, setup, "Night owls", "Ada");

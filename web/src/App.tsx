@@ -2028,7 +2028,7 @@ function AddServer({ waits, onClose }: { waits: string | null; onClose: () => vo
       else
         setError(
           leads
-            ? `That link opens ${serverName(own.host)}. To join a community there, you need an invite link.`
+            ? `That link opens ${serverName(own.host)}. To join a community there, you need an invite link. You can now add friends there by their address.`
             : `${serverName(own.host)} didn't let this device in with that link. Ask its owner for the newest one.`,
         );
       return;
