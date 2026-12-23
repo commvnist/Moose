@@ -1,7 +1,7 @@
 // When a message that disappears is due, and what goes with it.
 
 import { test, expect } from "@playwright/test";
-import { dueAt, dueUntil, isDue, sweep, type Sweepable } from "../src/expiry";
+import { dueAt, dueUntil, hiddenUntil, isDue, strays, sweep, type Sweepable } from "../src/expiry";
 
 const DAY = 86_400;
 const YEAR = 365 * DAY;
@@ -45,9 +45,27 @@ test("a wrong clock of this device or of the sender takes no message early, nor 
   expect(due({ ...at(NOW - 8 * DAY), received: NOW - DAY })).toBe(true);
 });
 
+test("a message is over for the eye once two of the three clocks say so, and is never deleted before", () => {
+  const hidden = (serverAhead: number | null, newestSent: number, now = NOW) => hiddenUntil({ serverAhead, newestSent }, now);
+  // This device a year behind.
+  expect(hidden(YEAR, NOW + YEAR - 60)).toBe(NOW + YEAR - 60);
+  expect(hidden(YEAR, 0)).toBe(NOW);
+  expect(hidden(0, NOW + YEAR)).toBe(NOW);
+  // A year ahead.
+  expect(hidden(-YEAR, NOW - YEAR - 60)).toBe(NOW - YEAR);
+  expect(hidden(null, 0)).toBe(NOW);
+  for (const ahead of [null, -YEAR, -5, 0, 5, YEAR]) {
+    for (const newestSent of [0, NOW - YEAR, NOW - 9, NOW, NOW + 9, NOW + YEAR]) {
+      const clock = { serverAhead: ahead, newestSent };
+      expect(hiddenUntil(clock, NOW)).toBeGreaterThanOrEqual(dueUntil(clock, NOW));
+      expect(dueUntil(clock, NOW)).toBeLessThanOrEqual(NOW);
+    }
+  }
+});
+
 const m = (id: number, more: Partial<Sweepable> = {}): Sweepable => ({ id, sentAt: id, serverTime: id, received: id, disappearsAfter: 10, ref: `r${id}`, hash: `h${id}`, ...more });
-const swept = (list: Sweepable[], until: number, missing?: (id: number) => boolean) => {
-  const { gone, emptied } = sweep(list, until, missing);
+const swept = (list: Sweepable[], until: number, own?: (id: number) => boolean) => {
+  const { gone, emptied } = sweep(list, until, own);
   return { gone: [...gone].sort((a, b) => a - b), emptied: [...emptied] };
 };
 
@@ -65,11 +83,12 @@ test("edits and reactions go with their message, and with no other", () => {
 });
 
 test("an edit of a message that isn't here goes with the messages sent after that one", () => {
-  const edit = m(6, { edit: { target: 1 }, targetRef: "r1" });
-  expect(swept([m(3), edit], 13, (id) => id === 1).gone).toEqual([3, 6]);
-  expect(swept([m(3), edit], 13, () => false).gone).toEqual([3]);
-  expect(swept([m(3), { ...edit, disappearsAfter: 99 }], 13, () => true).gone).toEqual([3]);
-  expect(swept([m(3), m(6, { edit: { target: 4 }, targetRef: "r4" })], 13, () => true).gone).toEqual([3]);
+  const edit = (target: number, more = {}) => m(6, { edit: { target }, targetRef: `r${target}`, ...more });
+  const over = (e: Sweepable) => strays([e], m(3)).length > 0;
+  expect(over(edit(1))).toBe(true);
+  expect(over(edit(1, { disappearsAfter: 99 }))).toBe(false);
+  expect(over(edit(1, { disappearsAfter: undefined }))).toBe(false);
+  expect(over(edit(4))).toBe(false);
 });
 
 test("the place of a message stays for the replies that need it, and goes with the last of them", () => {
@@ -81,4 +100,20 @@ test("the place of a message stays for the replies that need it, and goes with t
   expect(swept([left, reply, answer], 15)).toEqual({ gone: [5], emptied: [] });
   expect(swept([left, reply, answer], 17)).toEqual({ gone: [1, 5, 7], emptied: [] });
   expect(swept([root, m(5, { thread: { id: 1, hash: "another" } }), m(6, { replyTo: 1, targetRef: "another" })], 11)).toEqual({ gone: [1], emptied: [] });
+});
+
+test("the place of a message stays while its server counted more replies in its thread than went from here", () => {
+  const root = m(1, { replies: 2, lastReplyAt: 6 });
+  const reply = (id: number) => m(id, { thread: { id: 1, hash: "h1" } });
+  expect(swept([root], 11)).toEqual({ gone: [], emptied: [1] });
+  expect(swept([root, reply(5)], 15)).toEqual({ gone: [5], emptied: [1] });
+  expect(sweep([root, reply(5)], 15).fewer).toEqual(new Map([[1, 1]]));
+  expect(swept([root, reply(5), reply(6)], 16)).toEqual({ gone: [1, 5, 6], emptied: [] });
+  // One that came after they were counted isn't one of them.
+  expect(swept([root, reply(5), reply(7)], 17)).toEqual({ gone: [5, 7], emptied: [1] });
+  const left = { ...root, disappearsAfter: undefined, disappeared: true, replies: 1 };
+  expect(swept([left, reply(6)], 16)).toEqual({ gone: [1, 6], emptied: [] });
+  // What isn't known whole stays for now, and is counted once.
+  expect(swept([root, reply(5), reply(6)], 16, (id) => id === 1)).toEqual({ gone: [1], emptied: [] });
+  expect(sweep([root, reply(5), reply(8)], 16, (id) => id === 1).fewer.size).toBe(0);
 });

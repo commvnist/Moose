@@ -27,10 +27,14 @@ globalThis.WebSocket = class {
   send(frame) { (this.sent ??= []).push(new TextDecoder().decode(frame)); }
   close() { this.closed = true; }
 };
+/// What the page was told to put away.
+globalThis.told = [];
+const { postMessage: tell } = globalThis;
+globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.message), tell(m, ...more));
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { startDms, saved: () => saved, serve, sessionOf, conns, saver, communityCards, finishAccount, takeNewKeys, sweepDue, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store };
+globalThis.inside = { startDms, saved: () => saved, serve, sessionOf, conns, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -182,11 +186,17 @@ const message = (id: number, text: string, more: Record<string, unknown> = {}) =
 /// The messages shown in `ROOM`.
 const shows = ({ worker }: Tab): Promise<string[]> =>
   worker.evaluate((room) => ((globalThis as any).inside.sessionOf(room).screen.messages[1] ?? []).map((m: any) => m.text), ROOM);
-/// The messages this device has of `ROOM` on its disk, once all it was told
-/// before is there.
+/// The messages this device has of `ROOM` on its disk, also those that aren't
+/// shown, once all it was told before is there.
 const keeps = ({ worker }: Tab): Promise<string[]> =>
   worker.evaluate(async (where) => {
-    const { messages } = await (globalThis as any).inside.kept().newest({ where, root: "root 7" }, 50);
+    const history = (globalThis as any).inside.kept();
+    const over = history.over;
+    // It reads what has come before it asks what is over.
+    await history.count({ where, root: "" }, 1, 0);
+    history.over = () => 0;
+    const { messages } = await history.newest({ where, root: "root 7" }, 500);
+    history.over = over;
     return messages.map((m: any) => m.text).sort();
   }, ROOM);
 /// Makes showing `text` fail, and taking anything off the screen.
@@ -262,12 +272,17 @@ const ago = (seconds: number) => Math.floor(Date.now() / 1000) - seconds;
 const day = (id: number, text: string, seconds: number, more: Record<string, unknown> = {}) =>
   message(id, text, { sentAt: ago(seconds), serverTime: ago(seconds), disappearsAfter: 86_400, ...more });
 /// Has the disk hold `events`' messages as had when they were sent.
-const kept = ({ worker }: Tab, events: ReturnType<typeof day>[]) =>
+const kept = ({ worker }: Tab, events: ReturnType<typeof day>[], where = ROOM, root = "root 7") =>
   worker.evaluate(
-    ([where, all]) => {
-      for (const { type, replyTo, targetRef, reaction, edit, thread, ...m } of all as any[]) (globalThis as any).inside.kept().keep({ where, root: "root 7" }, { ...m, received: m.sentAt });
+    async ([where, root, all]) => {
+      const history = (globalThis as any).inside.kept();
+      for (const { type, ...m } of all as any[]) {
+        for (const k of ["replyTo", "targetRef", "reaction", "edit", "thread"]) if (m[k] === null) delete m[k];
+        history.keep({ where, root }, { ...m, received: m.sentAt });
+      }
+      await history.count({ where, root }, 1, 1);
     },
-    [ROOM, events] as const,
+    [where, root, events] as const,
   );
 
 /// Has `seconds` pass, and what is due then go.
@@ -303,11 +318,6 @@ test("a message due while the app was closed isn't shown at the next start, and 
 test("a message on screen goes when it is due, with its edits and its notification, and its place stays for a reply", async ({ context }) => {
   await device(context);
   const one = await tab(context);
-  await one.worker.evaluate(() => {
-    const send = globalThis.postMessage;
-    (globalThis as any).told = [];
-    globalThis.postMessage = (m: any) => (m?.type === "unnotify" && (globalThis as any).told.push(m.message), send(m));
-  });
   await says(one, HOME, {
     space: "7",
     clock: { serverAhead: 0 },
@@ -322,7 +332,177 @@ test("a message on screen goes when it is due, with its edits and its notificati
   await later(one, 20);
   expect(await shows(one)).toEqual(["", "an answer"]);
   expect(await keeps(one)).toEqual(["", "an answer"]);
-  expect(await one.worker.evaluate(() => (globalThis as any).told)).toEqual([1, 2]);
+  expect(await told(one)).toEqual([1, 2, 3]);
+});
+
+/// The messages whose notifications and pictures were put away.
+const told = ({ worker }: Tab): Promise<number[]> => worker.evaluate(() => [...new Set<number>((globalThis as any).told)].sort((a, b) => a - b));
+const many = (from: number, to: number, make: (id: number) => ReturnType<typeof message>) => Array.from({ length: to - from + 1 }, (_, i) => make(from + i));
+
+test("messages that stay are shown once all those after them have gone, with a server and without", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  const events = [...many(1, 3, (id) => message(id, `stays ${id}`)), ...many(4, 63, (id) => day(id, "goes", 86_390))];
+  await kept(one, events);
+  await one.page.close();
+  // The newest are read, and what stays isn't among them.
+  const two = await tab(context);
+  await says(two, HOME, { space: "7", clock: { serverAhead: 0 } });
+  await expect.poll(() => shows(two)).toHaveLength(50);
+  expect(await shows(two)).not.toContain("stays 3");
+  await later(two, 20);
+  await expect.poll(() => shows(two)).toEqual(["stays 1", "stays 2", "stays 3"]);
+  await two.page.close();
+  const three = await tab(context);
+  // More of them that draw nothing, as reactions.
+  await kept(three, [...events, ...many(64, 123, (id) => day(id, "", 86_390, { reaction: { target: 3, emoji: "x", remove: false }, targetRef: "r3" }))]);
+  await three.page.close();
+  // With no word from the server, they aren't deleted, and not in the way.
+  const four = await tab(context);
+  await expect.poll(() => shows(four)).toContain("goes");
+  await four.worker.evaluate(() => (globalThis as any).inside.sweepDue());
+  await later(four, 20);
+  await expect.poll(() => shows(four)).toEqual(["stays 1", "stays 2", "stays 3"]);
+  expect(await keeps(four)).toContain("goes");
+  // Over already at the start.
+  await kept(four, many(4, 123, (id) => day(id, "goes", 90_000)));
+  await four.page.close();
+  const five = await tab(context);
+  await expect.poll(() => shows(five)).toEqual(["stays 1", "stays 2", "stays 3"]);
+});
+
+test("where this device's clock is behind, what is over isn't shown nor deleted, and it goes once the clock is right", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  const file = { blob: "b", readSecret: "s", key: "k", name: "f", size: 1, type: "text/plain", paddedSize: 0 };
+  const behind = 3 * 86_400;
+  await one.worker.evaluate((ms) => {
+    const { now } = Date;
+    Object.assign(globalThis, { was: now });
+    Date.now = () => now() - ms;
+  }, behind * 1000);
+  // Of a right clock's time.
+  await says(one, HOME, {
+    space: "7",
+    clock: { serverAhead: behind, newestSent: 0 },
+    events: [day(1, "over", 90_000, { sender: "me", attachments: [file] }), day(2, "a root", 90_000, { sender: "me" }), message(3, "a reply", { thread: { id: 2, hash: "h2" } }), day(4, "not yet", 100), message(5, "stays"), message(7, "a root, edited", { edit: { target: 2 }, targetRef: "r2", sender: "other", disappearsAfter: 86_400 })],
+  });
+  const wait = (words: string | null) =>
+    one.worker.evaluate(
+      ([room, words]) => {
+        const { keptEdits, keepEdit, editKey } = (globalThis as any).inside;
+        return [1, 2].map((id) => {
+          const key = editKey(room, 1, id);
+          if (words) keepEdit(key, { text: words, ref: `r${id}`, why: "Too late." });
+          return keptEdits.get(key)?.text ?? null;
+        });
+      },
+      [ROOM, words] as const,
+    );
+  await wait("better words");
+  // The server's word alone isn't enough.
+  await one.worker.evaluate(() => (globalThis as any).inside.sweepDue());
+  expect(await shows(one)).toEqual(["over", "a root", "a reply", "not yet", "stays"]);
+  await says(one, HOME, { space: "7", clock: { newestSent: ago(30) } });
+  await one.worker.evaluate(() => (globalThis as any).inside.sweepDue());
+  await expect.poll(() => shows(one)).toEqual(["", "a reply", "not yet", "stays"]);
+  expect(await keeps(one)).toEqual(["a reply", "a root", "not yet", "over", "stays"]);
+  expect(await told(one)).toEqual([1, 2]);
+  expect(await wait(null)).toEqual(["better words", "better words"]);
+  // One that comes now isn't shown either, and is kept.
+  await says(one, HOME, { space: "7", events: [day(6, "came late", 90_000)] });
+  expect(await shows(one)).not.toContain("came late");
+  expect(await keeps(one)).toContain("came late");
+  const search = () =>
+    one.worker.evaluate(
+      async (where) => (await (globalThis as any).inside.kept().search([{ where, root: "root 7", channels: [1] }], "over", 9, () => true)).hits.length,
+      ROOM,
+    );
+  expect(await search()).toBe(0);
+  // Put right, which is noticed by itself.
+  await one.worker.evaluate(() => (Date.now = (globalThis as any).was));
+  await says(one, HOME, { space: "7", clock: { serverAhead: 0 } });
+  await expect.poll(() => keeps(one)).toEqual(["", "a reply", "not yet", "stays"]);
+  expect(await shows(one)).toEqual(["", "a reply", "not yet", "stays"]);
+  expect(await wait(null)).toEqual([null, null]);
+});
+
+test("messages kept from view by a clock that was ahead come back whole once the server says its time", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await kept(one, [...many(1, 80, (id) => message(id, `stays ${id}`)), ...many(81, 200, (id) => day(id, `timed ${id}`, 80_000)), day(201, "a root", 80_000), message(202, "a reply", { thread: { id: 201, hash: "h201" } }), message(203, "last")]);
+  await one.page.close();
+  const two = await tab(context);
+  await expect.poll(async () => (await shows(two)).length).toBe(50);
+  const texts = async (all = false) => (await shows(two)).filter((t) => all || !t.startsWith("stays"));
+  await ask(two, { op: "earlier", channel: 1, around: { from: 200, to: 203 } });
+  expect(await texts()).toHaveLength(123);
+  // A day later by this clock, which nothing else says.
+  await later(two, 86_400);
+  await expect.poll(() => texts()).toEqual(["", "a reply", "last"]);
+  expect((await texts(true)).filter((t) => t.startsWith("stays"))).toHaveLength(80);
+  await says(two, HOME, { space: "7", clock: { serverAhead: -86_400 } });
+  await expect.poll(() => texts()).toHaveLength(123);
+  expect(await texts()).toEqual([...many(81, 200, (id) => message(id, `timed ${id}`)).map((m) => m.text), "a root", "a reply", "last"]);
+});
+
+test("a message that goes takes its file's secrets and the words of an edit that waits, also off the screen, and one deleted goes too", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  const file = { blob: "b", readSecret: "s", key: "k", name: "f", size: 1, type: "text/plain", paddedSize: 0 };
+  await kept(one, [day(1, "not on screen", 86_390, { sender: "me" }), ...many(2, 60, (id) => message(id, `stays ${id}`))]);
+  await one.page.close();
+  const two = await tab(context);
+  await says(two, HOME, { space: "7", clock: { serverAhead: 0 }, events: [day(61, "with a file", 86_390, { attachments: [file], sender: "me" }), day(62, "taken back", 86_390)] });
+  await says(two, HOME, { space: "7", events: [message(63, "", { targetRef: "r62", deletion: { target: 62 } })] });
+  const waits = () =>
+    two.worker.evaluate((room) => {
+      const { inside } = globalThis as any;
+      return [!!inside.fileSecrets.get(room, 1, 61, 0), ...[1, 61].map((id) => inside.keptEdits.has(inside.editKey(room, 1, id)))];
+    }, ROOM);
+  await two.worker.evaluate((room) => {
+    const { keepEdit, editKey } = (globalThis as any).inside;
+    for (const id of [1, 61]) keepEdit(editKey(room, 1, id), { text: "better", ref: `r${id}`, why: "Too late." });
+  }, ROOM);
+  expect(await waits()).toEqual([true, true, true]);
+  expect(await shows(two)).toContain("");
+  expect(await shows(two)).not.toContain("not on screen");
+  await later(two, 20);
+  expect(await waits()).toEqual([false, false, false]);
+  expect(await told(two)).toEqual([1, 61, 62]);
+  expect(await shows(two)).not.toContain("");
+  const left = await two.worker.evaluate((where) => (globalThis as any).inside.kept().count({ where, root: "root 7" }, 1, Infinity), ROOM);
+  expect(left).toBe(59);
+});
+
+test("what lies before the messages shown is counted anew once some of it went", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await kept(one, [...many(1, 20, (id) => message(id, `stays ${id}`)), ...many(21, 30, (id) => day(id, "goes", 86_390)), ...many(31, 90, (id) => message(id, `stays ${id}`))]);
+  await one.page.close();
+  const two = await tab(context);
+  await says(two, HOME, { space: "7", clock: { serverAhead: 0 } });
+  await expect.poll(() => shows(two)).toHaveLength(50);
+  await ask(two, { op: "viewing", place: ROOM, channel: 1, visible: true });
+  const before = () => two.worker.evaluate((room) => (globalThis as any).inside.spans(room)[1]?.before, ROOM);
+  await expect.poll(before).toBe(40);
+  await later(two, 20);
+  await expect.poll(before).toBe(30);
+});
+
+test("a pinned message that is over isn't shown among the pins", async ({ context }) => {
+  const times = { addedAt: 1, sealedRecovery: "" };
+  await device(context, true, {
+    list: [{ server: HOME, root: "root", ...times }],
+    members: [{ root: "root", seed: "", recovery: "", ...times }],
+  });
+  const one = await tab(context);
+  await expect.poll(() => connections(one, HUB)).toBe(1);
+  await kept(one, [day(1, "over", 90_000), message(2, "pinned"), day(3, "a root", 90_000), ...many(4, 60, (id) => message(id, "more", { thread: { id: 3, hash: "h3" } }))], HOME, "root 9");
+  await says(one, HUB, { space: "9", clock: { serverAhead: 0 }, events: [{ type: "pins", channel: 1, pins: [1, 2, 3].map((id) => ({ id, hash: `h${id}` })) }] });
+  const pinned = () =>
+    one.worker.evaluate((home) => ((globalThis as any).inside.conns.get(home).screen.loaded[1] ?? []).map((m: any) => m.text), HOME);
+  await expect.poll(pinned).toEqual(["pinned"]);
 });
 
 test("a message its server still gives after its time is neither shown nor kept", async ({ context }) => {
@@ -747,7 +927,7 @@ test("an edit goes on from an engine that has it, and one no engine has after a 
   const next = await tab(context);
   expect(await sends(next)).toEqual(["better 1"]);
   await next.worker.evaluate(() => (globalThis as any).inside.saver.settled());
-  expect(await unsaved(next)).toEqual([null]);
+  await expect.poll(() => unsaved(next)).toEqual([null]);
   await next.worker.evaluate(() => (globalThis as any).inside.takeNewKeys({ identity: JSON.stringify({ document: "", changed: true }), vaultKey: null }));
   await expect.poll(() => unsaved(next)).toEqual(["better 1"]);
   expect(await notice(next, ROOM)).toContain("your account has new keys");

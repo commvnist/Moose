@@ -14,7 +14,7 @@
 import type { PlaceEntry } from "./levels";
 import type { ChatMessage, Draft, FileInfo, PendingMessage, Remembered, Request } from "./protocol";
 import { disappeared, emptied } from "./deletions";
-import { dueAt, isDue, sweep } from "./expiry";
+import { changes, dueAt, isDue, strays, sweep } from "./expiry";
 import { plain } from "./markdown";
 import type { QueuedText } from "./saver";
 import { editsMessage } from "./rich";
@@ -2571,13 +2571,23 @@ interface Row extends Sealed {
   n: number;
   /// When it is due, for one that disappears.
   due?: number;
+  /// Only the place of one that disappeared.
+  left?: true;
 }
 
-/// A row to write, with the messages it names.
-type Writing = Row & { names?: number[] };
+/// A row to write, with what its message names.
+type Writing = Row & { links?: Link[] };
 
-/// The messages of one channel that disappeared.
-export type Expired = Place & { channel: number; ids: number[] };
+/// Messages of one channel that went, and what is left of those whose place
+/// stays.
+export type Expired = Place & { channel: number; gone: number[]; left: KeptMessage[] };
+
+/// A channel's messages that are over and still kept: those not shown, and
+/// those of which the place is, for the replies that need it.
+interface Hidden {
+  gone: Set<number>;
+  places: Set<number>;
+}
 
 /// A kept message's key: its place's `where` and `root`, its channel, its id.
 type Key = [string, string, number, number];
@@ -2596,11 +2606,29 @@ const DROPPED = "dropped";
 /// leave one behind, which goes when its time comes.
 const DUE = "due";
 type DueKey = [typeof DUE, number, ...Key];
-/// In `META`, by the message named: what edits, reacts to or replies to one
-/// that disappears, as `[NAMES, where, root, channel, named, id]`. They go
-/// with the one named, or keep its place.
+/// In `META`, by the message named: what edits or reacts to one that
+/// disappears (`NAMES`), and what replies to one (`ANSWERS`), as `[NAMES,
+/// where, root, channel, named, id]`. The first go with the one named, the
+/// others keep its place. A reply whose message isn't here, or only its
+/// place, is noted too: that one may come later. Id 0 stands for the replies
+/// its server counted, which may not be here.
 const NAMES = "names";
-type NamesKey = [typeof NAMES, string, string, number, number, number];
+const ANSWERS = "answers";
+/// What a message names, and the id that goes with it where that isn't its own.
+type Link = [kind: typeof NAMES | typeof ANSWERS, named: number, by?: 0];
+type LinkKey = [typeof NAMES | typeof ANSWERS, string, string, number, number, number];
+/// In `META`: the channels where all of those are noted, as `[LINKED, where,
+/// root, channel]`, and the bytes the rows took (`BYTES`) when an app that
+/// notes them last changed any. Any other figure means that an app from
+/// before messages disappeared did since: they are looked for anew.
+const LINKED = "linked";
+const NOTED = "noted";
+/// Messages that are due deleted at a time, so that whatever else is read or
+/// written takes its turn between; and those looked through for links.
+const SWEPT = 100;
+const LOOKED = 250;
+/// How often some that changed meanwhile are tried again at once.
+const SWEEP_TRIES = 3;
 
 export function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   return a.length === b.length && a.every((x, i) => x === b[i]);
@@ -2667,6 +2695,9 @@ export class History {
   carry: () => Promise<void> = () => Promise.resolve();
   /// Hears of what is handed over (`Store.hand`).
   handed: (all: Unwritten[]) => void = () => {};
+  /// Up to when the messages of a place are over (expiry.ts): whatever reads
+  /// what is kept leaves them out, though they may still be here.
+  over: (place: Place) => number = () => 0;
 
   /// Whether the search index is kept up here (not in `adoptAll`'s copy).
   private live = true;
@@ -2735,8 +2766,9 @@ export class History {
   async search(places: SearchPlace[], query: string, limit: number, shows: (hit: SearchHit) => boolean): Promise<SearchResult> {
     // Taken first: one indexed while the index is read is in both, and
     // found once.
-    const fresh = this.unindexedMatching(places, terms(query), shows);
-    const found = await this.index.search(places, query, limit, shows);
+    const over = new Map(places.map((p) => [p, this.over(p)]));
+    const fresh = this.unindexedMatching(over, terms(query), shows);
+    const found = await this.index.search(over, query, limit, shows);
     if (fresh.length === 0) return found;
     const indexed = new Set(found.hits.map((h) => `${h.where}:${h.channel}:${h.id}`));
     const hits = [...fresh.filter((h) => !indexed.has(`${h.where}:${h.channel}:${h.id}`)), ...found.hits];
@@ -2746,20 +2778,21 @@ export class History {
 
   /// The messages handed here and not yet indexed, less those dropped or
   /// emptied after, that `search` would find.
-  private unindexedMatching(places: SearchPlace[], wanted: string[], shows: (hit: SearchHit) => boolean): SearchHit[] {
+  private unindexedMatching(over: Map<SearchPlace, number>, wanted: string[], shows: (hit: SearchHit) => boolean): SearchHit[] {
     if (wanted.length === 0 || this.unindexed.size === 0) return [];
-    const latest = new Map<string, { where: string; keep: KeptMessage | null }>();
+    const places = [...over.keys()];
+    const latest = new Map<string, { place: SearchPlace; keep: KeptMessage | null }>();
     for (const each of this.unindexed) {
       const place = places.find((p) => p.where === each.place.where && p.root === each.place.root);
       if (!place) continue;
       const channel = "keep" in each ? each.keep.channel : each.channel;
       if (!place.channels.includes(channel)) continue;
       const id = "keep" in each ? each.keep.id : "drop" in each ? each.drop : each.empty;
-      latest.set(`${place.where}:${channel}:${id}`, { where: place.where, keep: "keep" in each ? each.keep : null });
+      latest.set(`${place.where}:${channel}:${id}`, { place, keep: "keep" in each ? each.keep : null });
     }
-    return [...latest.values()].flatMap(({ where, keep }) => {
-      if (!keep || !matches(wanted, messageWords(keep))) return [];
-      const hit = hitOf(where, keep);
+    return [...latest.values()].flatMap(({ place, keep }) => {
+      if (!keep || isDue(keep, over.get(place)!) || !matches(wanted, messageWords(keep))) return [];
+      const hit = hitOf(place.where, keep);
       return shows(hit) ? [hit] : [];
     });
   }
@@ -3039,7 +3072,7 @@ export class History {
       batch.map(async ({ row, message }) => {
         const sealed = await seal(this.key, message, row.k);
         // The sealed text, and about what its key and fields take.
-        return { ...row, ...sealed, n: sealed.data.byteLength + 64, ...dueOf(message), names: namesOf(message) };
+        return { ...row, ...sealed, n: sealed.data.byteLength + 64, ...noted(message), links: linksOf(message) };
       }),
     );
     const { replaced, dropped } = await this.put(rows);
@@ -3114,7 +3147,7 @@ export class History {
     }
     const message = emptied(kept, hidden);
     const sealed = await seal(this.key, message, at(id));
-    const { dropped } = await this.put([{ k: at(id), t: kept.serverTime, ...sealed, n: sealed.data.byteLength + 64, ...dueOf(message) }]);
+    const { dropped } = await this.put([{ k: at(id), t: kept.serverTime, ...sealed, n: sealed.data.byteLength + 64, ...noted(message) }]);
     return async () => {
       await told();
       await this.index.added([{ k: at(id), message, replaced: true }]);
@@ -3124,15 +3157,14 @@ export class History {
 
   /// Deletes the messages of `places` that disappear and are due by the time
   /// given for each (expiry.ts), with their edits and reactions, leaving
-  /// the place of one that replies need. Answers what went, by channel.
-  async expire(places: (Place & { until: number })[]): Promise<Expired[]> {
+  /// the place of one that replies need. `went` hears of each part as it is
+  /// done.
+  async expire(places: (Place & { until: number })[], went: (part: Expired) => void): Promise<void> {
     const until = new Map(places.map((p) => [JSON.stringify([p.where, p.root]), p.until]));
     const most = Math.max(0, ...until.values());
     const due = await this.run("look for messages that are due", async () => {
       await this.follow();
-      return transaction(this.db, "readonly", (tx) =>
-        request<DueKey[]>(tx.objectStore(META).getAllKeys(IDBKeyRange.bound([DUE, 0], [DUE, most, []]))),
-      );
+      return transaction(this.db, "readonly", (tx) => dueKeys(tx, most));
     });
     const channels = new Map<string, { place: Place; channel: number; until: number; due: DueKey[] }>();
     for (const key of due) {
@@ -3144,77 +3176,216 @@ export class History {
       of.due.push(key);
       channels.set(name, of);
     }
-    const expired: Expired[] = [];
-    // One at a time, so that what else is read or written takes its turn.
-    for (const each of channels.values()) {
-      const went = await this.run("delete messages that are due", () => this.expireIn(each));
-      if (went) expired.push(went);
+    for (const { place, channel, until, due } of channels.values()) {
+      await this.link(place, channel);
+      const part = async (keys: DueKey[], strays: number[]): Promise<KeptMessage | null> => {
+        for (let tries = 1; ; tries += 1) {
+          const { expired, newest, again } = await this.run("delete messages that are due", () => this.expireIn(place, channel, until, keys, strays));
+          if (expired.gone.length + expired.left.length > 0) went(expired);
+          if (!again || tries === SWEEP_TRIES) return newest;
+        }
+      };
+      let last: KeptMessage | null = null;
+      for (let i = 0; i < due.length; i += SWEPT) {
+        const newest = await part(due.slice(i, i + SWEPT), []);
+        if (newest && newest.id > (last?.id ?? -1)) last = newest;
+      }
+      const newest = last;
+      const rest = newest ? await this.run("look for edits of messages that went", () => this.straysOf(place, channel, newest)) : [];
+      for (let i = 0; i < rest.length; i += SWEPT) await part([], rest.slice(i, i + SWEPT));
     }
-    return expired;
   }
 
-  private async expireIn({ place, channel, until, due }: { place: Place; channel: number; until: number; due: DueKey[] }): Promise<Expired | null> {
+  /// Deletes those of `due` that are, and `others`. `newest`: the newest
+  /// message among them. `again`: some changed here meanwhile, and are left.
+  private async expireIn(
+    place: Place,
+    channel: number,
+    until: number,
+    due: DueKey[],
+    others: number[],
+  ): Promise<{ expired: Expired; newest: KeptMessage | null; again: boolean }> {
     const at = (id: number): Key => [place.where, place.root, channel, id];
-    const name = (named: number, id: number): NamesKey => [NAMES, place.where, place.root, channel, named, id];
+    const key = ([kind, named, by]: Link, id: number): LinkKey => [kind, place.where, place.root, channel, named, by ?? id];
+    const was = new Map<number, Row>();
     const get = async (ids: Iterable<number>) => {
       const rows = await transaction(this.db, "readonly", (tx) =>
         Promise.all([...ids].map((id) => request<Row | undefined>(tx.objectStore(MESSAGES).get(at(id))))),
       );
-      return this.open(rows.filter((r) => r !== undefined));
+      const found = rows.filter((r) => r !== undefined);
+      for (const row of found) was.set(row.k[3], row);
+      return this.open(found);
     };
     const ids = new Set(due.map((key) => key[5]));
     const over = (await get(ids)).filter((m) => isDue(m, until));
-    // The place of one that disappeared before may be needed no more.
-    const left = (await get(new Set(over.flatMap(namesOf).filter((id) => !ids.has(id))))).filter((m) => m.disappeared);
-    for (const m of left) ids.add(m.id);
-    const last = Math.max(0, ...over.map((m) => m.id));
-    // What names those, and what names one before them that isn't here.
-    const missing = new Set<number>();
-    const naming = await transaction(this.db, "readonly", async (tx) => {
-      const [store, meta] = [tx.objectStore(MESSAGES), tx.objectStore(META)];
-      const from = [NAMES, place.where, place.root, channel];
-      const before = await request<NamesKey[]>(meta.getAllKeys(IDBKeyRange.bound(from, [...from, last])));
-      for (const id of new Set(before.map((key) => key[4]))) if (!(await request(store.getKey(at(id))))) missing.add(id);
-      const their = await Promise.all([...ids].map((id) => request<NamesKey[]>(meta.getAllKeys(IDBKeyRange.bound([...from, id], [...from, id, []])))));
-      return [...before.filter((key) => missing.has(key[4]) && !ids.has(key[4])), ...their.flat()];
-    });
-    const have = new Set([...over, ...left].map((m) => m.id));
-    const list = [...over, ...left, ...(await get(new Set(naming.map((key) => key[5]).filter((id) => !have.has(id)))))];
-    const { gone, emptied: places } = sweep(list, until, (id) => missing.has(id));
+    // The place of one that disappeared before may be needed no more, and
+    // fewer of the replies counted at one are left.
+    const named = await get(new Set(over.flatMap(linksOf).map(([, id]) => id).filter((id) => !ids.has(id))));
+    const own = new Set([...over, ...named.filter((m) => m.disappeared)].map((m) => m.id));
+    const naming = new Map<number, Set<number>>();
+    await transaction(this.db, "readonly", (tx) =>
+      Promise.all([...own].map(async (id) => naming.set(id, new Set((await linksTo(tx, at(id))).map((l) => l[5]))))),
+    );
+    const list = [...over, ...named];
+    const have = new Set(list.map((m) => m.id));
+    list.push(...(await get(new Set([...naming.values()].flatMap((s) => [...s]).filter((id) => id !== 0 && !have.has(id))))));
+    const { gone, emptied: places, fewer } = sweep(list, until, (id) => own.has(id));
+    const more = await get(others);
+    for (const m of more) gone.add(m.id);
+    const byId = new Map([...list, ...more].map((m) => [m.id, m]));
     const stay = await Promise.all(
-      list
-        .filter((m) => places.has(m.id))
-        .map(async (m) => {
-          const message = disappeared(m);
-          const sealed = await seal(this.key, message, at(m.id));
-          return { message, row: { k: at(m.id), t: m.serverTime, ...sealed, n: sealed.data.byteLength + 64 } as Row };
+      [...new Set([...places, ...fewer.keys()])]
+        .filter((id) => !gone.has(id))
+        .map(async (id) => {
+          const m = byId.get(id)!;
+          const counted = m.replies ? { ...m, replies: Math.max(0, m.replies - (fewer.get(id) ?? 0)) } : m;
+          const message = places.has(id) ? disappeared(counted) : counted;
+          const sealed = await seal(this.key, message, at(id));
+          return { id, message, row: { k: at(id), t: m.serverTime, ...sealed, n: sealed.data.byteLength + 64, ...noted(message) } as Row };
         }),
     );
+    const expired: Expired = { ...place, channel, gone: [], left: [] };
+    /// Changed since they were read.
+    const moved = new Set<number>();
     await transaction(this.db, "readwrite", async (tx) => {
       await this.checkGeneration(tx);
-      const store = tx.objectStore(MESSAGES);
-      const meta = tx.objectStore(META);
-      let bytes = (await request<number | undefined>(meta.get(BYTES))) ?? 0;
-      for (const k of [...gone].map(at).concat(stay.map(({ row }) => row.k))) {
-        bytes -= (await request<Row | undefined>(store.get(k)))?.n ?? 0;
-        store.delete(k);
+      const [store, meta] = [tx.objectStore(MESSAGES), tx.objectStore(META)];
+      let bytes = await bytesIn(meta);
+      /// The row of `id`, where it is still as read: another tab may have
+      /// deleted it, or kept it or a reply to it since.
+      const still = async (id: number) => {
+        const row = await request<Row | undefined>(store.get(at(id)));
+        if (!row) return undefined;
+        const links = gone.has(id) && naming.has(id) ? await linksTo(tx, at(id)) : [];
+        if (sameBytes(row.iv, was.get(id)!.iv) && links.every((l) => naming.get(id)!.has(l[5]))) return row;
+        moved.add(id);
+        return undefined;
+      };
+      for (const id of gone) {
+        const row = await still(id);
+        if (!row) continue;
+        bytes -= row.n;
+        store.delete(row.k);
+        if (row.due !== undefined) meta.delete([DUE, row.due, ...row.k]);
+        for (const link of linksOf(byId.get(id)!)) meta.delete(key(link, id));
+        for (const kind of [NAMES, ANSWERS]) meta.delete(linkRange(kind, row.k));
+        expired.gone.push(id);
       }
-      for (const { row } of stay) {
+      for (const { id, message, row } of stay) {
+        const old = await still(id);
+        if (!old) continue;
+        bytes += row.n - old.n;
         store.put(row);
-        bytes += row.n;
+        if (!message.replies) meta.delete(key([ANSWERS, id, 0], id));
+        if (places.has(id)) expired.left.push(message);
       }
-      // Not of one that is still there: it didn't open now.
+      // Not of one that is still there: it changed, or didn't open now.
       for (const key of due) {
         const row = await request<Row | undefined>(store.get(at(key[5])));
-        if (row?.due !== key[1]) meta.delete(key);
+        if (row?.due !== key[1] && !moved.has(key[5])) meta.delete(key);
       }
-      for (const m of list) if (gone.has(m.id)) for (const id of namesOf(m)) meta.delete(name(id, m.id));
-      for (const key of naming) if (!(await request(store.getKey(at(key[4])))) || !(await request(store.getKey(at(key[5]))))) meta.delete(key);
-      meta.put(Math.max(0, bytes), BYTES);
+      countBytes(meta, bytes);
     });
-    await this.index.added(stay.map(({ row, message }) => ({ k: row.k, message, replaced: true })));
-    await this.index.removed([...gone].map(at));
-    return gone.size + stay.length > 0 ? { ...place, channel, ids: [...gone, ...places] } : null;
+    // Made again from what is kept now, without the words of either.
+    await this.index.removed([...expired.gone, ...expired.left.map((m) => m.id)].map(at));
+    const newest = over.reduce<KeptMessage | null>((last, m) => (changes(m) === undefined && m.id > (last?.id ?? -1) ? m : last), null);
+    return { expired, newest, again: moved.size > 0 };
+  }
+
+  /// The edits and reactions of `channel` that are over with `last` and
+  /// whose message isn't here (`strays`).
+  private async straysOf(place: Place, channel: number, last: KeptMessage): Promise<number[]> {
+    const at: Key = [place.where, place.root, channel, last.id];
+    const rows = await transaction(this.db, "readonly", async (tx) => {
+      const store = tx.objectStore(MESSAGES);
+      const links = await request<LinkKey[]>(tx.objectStore(META).getAllKeys(IDBKeyRange.bound([NAMES, ...at.slice(0, 3)], [NAMES, ...at])));
+      const named = [...new Set(links.map((l) => l[4]))];
+      const there = await Promise.all(named.map((id) => request<Key | undefined>(store.getKey([place.where, place.root, channel, id]))));
+      const missing = new Set(named.filter((_, i) => !there[i]));
+      return Promise.all(
+        links.filter((l) => missing.has(l[4])).map((l) => request<Row | undefined>(store.get([place.where, place.root, channel, l[5]]))),
+      );
+    });
+    return strays(await this.open(rows.filter((r) => r !== undefined)), last).map((m) => m.id);
+  }
+
+  /// Notes what names what in `channel`, unless that is noted: an app from
+  /// before messages disappeared may have kept some of it since. It wrote no
+  /// time either beside a message it kept again.
+  private async link(place: Place, channel: number): Promise<void> {
+    const at = (id: number): Key => [place.where, place.root, channel, id];
+    const done = [LINKED, place.where, place.root, channel];
+    let after = await this.run("look for replies", () =>
+      transaction(this.db, "readonly", async (tx) => {
+        const meta = tx.objectStore(META);
+        const [bytes, was, linked] = await Promise.all([BYTES, NOTED, done].map((k) => request<unknown>(meta.get(k))));
+        if (linked && bytes === was) return null;
+        // What names a message that disappears comes after it.
+        const ids = (await dueKeys(tx, Infinity)).filter((k) => k[2] === place.where && k[3] === place.root && k[4] === channel).map((k) => k[5]);
+        return ids.length > 0 ? ids.reduce((least, id) => Math.min(least, id)) - 1 : null;
+      }),
+    );
+    while (after !== null) {
+      const from: number = after;
+      after = await this.run("look for replies", async () => {
+        const rows = await readAll<Row>(this.db, MESSAGES, IDBKeyRange.bound(at(from), at(Infinity), true), LOOKED);
+        const messages = await this.open(rows);
+        const iv = new Map(rows.map((row) => [row.k[3], row.iv]));
+        const more = rows.length === LOOKED;
+        await transaction(this.db, "readwrite", async (tx) => {
+          await this.checkGeneration(tx);
+          const [store, meta] = [tx.objectStore(MESSAGES), tx.objectStore(META)];
+          for (const m of messages) {
+            const row = await request<Row | undefined>(store.get(at(m.id)));
+            if (!row || !sameBytes(row.iv, iv.get(m.id)!)) continue;
+            const say = noted(m);
+            if (row.due !== say.due || row.left !== say.left) store.put({ ...row, ...say });
+            await note(store, meta, { ...row, ...say }, linksOf(m));
+          }
+          if (more) return;
+          countBytes(meta, await bytesIn(meta));
+          meta.put(true, done);
+        });
+        return more ? rows[rows.length - 1].k[3] : null;
+      });
+    }
+  }
+
+  /// What is over and still kept of the channels at `place`, or of one.
+  private async hidden(tx: IDBTransaction, place: Place, channel?: number): Promise<Map<number, Hidden>> {
+    const found = new Map<number, Hidden>();
+    for (const [, , where, root, of, id] of await dueKeys(tx, this.over(place))) {
+      if (where !== place.where || root !== place.root || (channel !== undefined && of !== channel)) continue;
+      const hidden = found.get(of) ?? { gone: new Set(), places: new Set() };
+      hidden.gone.add(id);
+      found.set(of, hidden);
+    }
+    for (const [of, { gone, places }] of found) {
+      const from = [ANSWERS, place.where, place.root, of];
+      const links = await request<LinkKey[]>(tx.objectStore(META).getAllKeys(IDBKeyRange.bound(from, [...from, []])));
+      const store = tx.objectStore(MESSAGES);
+      const wanted = links.filter((l) => gone.has(l[4]) && !gone.has(l[5]));
+      const there = await Promise.all(wanted.map((l) => l[5] === 0 || request<Key | undefined>(store.getKey([place.where, place.root, of, l[5]]))));
+      wanted.forEach((l, i) => there[i] && places.add(l[4]));
+      for (const id of places) gone.delete(id);
+    }
+    return found;
+  }
+
+  /// The rows of `range`, within one channel: up to `count` from its start,
+  /// or its end where `last`, less what is `hidden`, and whether there are
+  /// more.
+  private async within(tx: IDBTransaction, range: IDBKeyRange, count: number, last: boolean, hidden: Hidden): Promise<{ rows: Row[]; more: boolean }> {
+    const store = tx.objectStore(MESSAGES);
+    const keys = (await request<Key[]>(store.getAllKeys(range))).filter((k) => !hidden.gone.has(k[3]));
+    const taken = last ? keys.slice(-count) : keys.slice(0, count);
+    const rows = await Promise.all(taken.map((k) => request<Row>(store.get(k))));
+    return { rows, more: keys.length > count };
+  }
+
+  /// As `open`, of one that is over only its place.
+  private async shown(rows: Row[], hidden: Map<number, Hidden>): Promise<KeptMessage[]> {
+    return (await this.open(rows)).map((m) => (hidden.get(m.channel)?.places.has(m.id) ? disappeared(m) : m));
   }
 
   /// Drops every message kept for `where`, under any root.
@@ -3229,7 +3400,7 @@ export class History {
         const meta = tx.objectStore(META);
         const due = await request<DueKey[]>(meta.getAllKeys(IDBKeyRange.bound([DUE], [DUE, []])));
         for (const key of due) if (key[2] === where) meta.delete(key);
-        meta.delete(IDBKeyRange.bound([NAMES, where], [NAMES, where, []]));
+        for (const kind of [NAMES, ANSWERS, LINKED]) meta.delete(IDBKeyRange.bound([kind, where], [kind, where, []]));
       });
       await this.index.forget(where);
     });
@@ -3245,8 +3416,8 @@ export class History {
       await transaction(this.db, "readwrite", async (tx) => {
         const meta = tx.objectStore(META);
         tx.objectStore(MESSAGES).clear();
-        meta.put(0, BYTES);
-        for (const kind of [DUE, NAMES]) meta.delete(IDBKeyRange.bound([kind], [kind, []]));
+        countBytes(meta, 0);
+        for (const kind of [DUE, NAMES, ANSWERS, LINKED]) meta.delete(IDBKeyRange.bound([kind], [kind, []]));
         // It may name a lock that went with that account.
         if (this.generation === null) meta.delete(GENERATION);
         else meta.put(this.generation, GENERATION);
@@ -3262,7 +3433,8 @@ export class History {
       const range = IDBKeyRange.bound([place.where, place.root], [place.where, place.root, []]);
       const rows: Row[] = [];
       const earlier: number[] = [];
-      await transaction(this.db, "readonly", async (tx) => {
+      const hidden = await transaction(this.db, "readonly", async (tx) => {
+        const hidden = await this.hidden(tx, place);
         const store = tx.objectStore(MESSAGES);
         let cursor = await request<IDBCursorWithValue | null>(store.openCursor(range, "prev"));
         let channel: number | null = null;
@@ -3273,6 +3445,16 @@ export class History {
           if (at !== channel) {
             channel = at;
             taken = 0;
+            const its = hidden.get(at);
+            if (its) {
+              const from = [place.where, place.root, at];
+              const page = await this.within(tx, IDBKeyRange.bound(from, [...from, Infinity]), count, true, its);
+              rows.push(...page.rows);
+              if (page.more) earlier.push(at);
+              cursor.continue([...from, -Infinity]);
+              cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
+              continue;
+            }
           }
           if (taken === count) {
             // More are kept here: skip to the channel before.
@@ -3285,8 +3467,9 @@ export class History {
           }
           cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
         }
+        return hidden;
       });
-      return { messages: await this.open(rows), earlier };
+      return { messages: await this.shown(rows, hidden), earlier };
     });
   }
 
@@ -3295,16 +3478,20 @@ export class History {
   earlier(place: Place, channel: number, before: number, count: number): Promise<{ messages: KeptMessage[]; more: boolean }> {
     return this.run("read messages", async () => {
       const range = IDBKeyRange.bound([place.where, place.root, channel], [place.where, place.root, channel, before], false, true);
-      const rows: Row[] = [];
-      await transaction(this.db, "readonly", async (tx) => {
+      const { rows, more, hidden } = await transaction(this.db, "readonly", async (tx) => {
+        const hidden = await this.hidden(tx, place, channel);
+        const its = hidden.get(channel);
+        if (its) return { ...(await this.within(tx, range, count, true, its)), hidden };
+        const rows: Row[] = [];
         let cursor = await request<IDBCursorWithValue | null>(tx.objectStore(MESSAGES).openCursor(range, "prev"));
         while (cursor && rows.length <= count) {
           rows.push(cursor.value as Row);
           cursor.continue();
           cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
         }
+        return { rows: rows.slice(0, count), more: rows.length > count, hidden };
       });
-      return { messages: await this.open(rows.slice(0, count)), more: rows.length > count };
+      return { messages: await this.shown(rows, hidden), more };
     });
   }
 
@@ -3314,8 +3501,8 @@ export class History {
   between(place: Place, channel: number, from: number, before: number, count: number): Promise<KeptMessage[] | null> {
     return this.run("read messages", async () => {
       const range = IDBKeyRange.bound([place.where, place.root, channel, from], [place.where, place.root, channel, before], false, true);
-      const rows = await readAll<Row>(this.db, MESSAGES, range, count + 1);
-      return rows.length > count ? null : this.open(rows);
+      const { messages, more } = await this.first(place, channel, range, count);
+      return more ? null : messages;
     });
   }
 
@@ -3326,21 +3513,36 @@ export class History {
     return this.run("read messages", async () => {
       if (after + 1 >= before) return { messages: [], more: false };
       const range = IDBKeyRange.bound([place.where, place.root, channel, after], [place.where, place.root, channel, before], true, true);
-      const rows = await readAll<Row>(this.db, MESSAGES, range, count + 1);
-      return { messages: await this.open(rows.slice(0, count)), more: rows.length > count };
+      return this.first(place, channel, range, count);
     });
+  }
+
+  /// The first `count` messages of `range` in `channel`, and whether there
+  /// are more.
+  private async first(place: Place, channel: number, range: IDBKeyRange, count: number): Promise<{ messages: KeptMessage[]; more: boolean }> {
+    const { rows, more, hidden } = await transaction(this.db, "readonly", async (tx) => {
+      const hidden = await this.hidden(tx, place, channel);
+      const its = hidden.get(channel);
+      if (its) return { ...(await this.within(tx, range, count, false, its)), hidden };
+      const rows = await request<Row[]>(tx.objectStore(MESSAGES).getAll(range, count + 1));
+      return { rows: rows.slice(0, count), more: rows.length > count, hidden };
+    });
+    return { messages: await this.shown(rows, hidden), more };
   }
 
   /// The messages `ids` of `channel` that are kept at `place`.
   some(place: Place, channel: number, ids: number[]): Promise<KeptMessage[]> {
     return this.run("read messages", async () => {
       const rows: Row[] = [];
-      await transaction(this.db, "readonly", async (tx) => {
+      const hidden = await transaction(this.db, "readonly", async (tx) => {
+        const hidden = await this.hidden(tx, place, channel);
         const store = tx.objectStore(MESSAGES);
-        const asked = ids.map((id) => request<Row | undefined>(store.get([place.where, place.root, channel, id])));
+        const shown = ids.filter((id) => !hidden.get(channel)?.gone.has(id));
+        const asked = shown.map((id) => request<Row | undefined>(store.get([place.where, place.root, channel, id])));
         for (const row of await Promise.all(asked)) if (row) rows.push(row);
+        return hidden;
       });
-      return this.open(rows);
+      return this.shown(rows, hidden);
     });
   }
 
@@ -3352,7 +3554,9 @@ export class History {
       const range = IDBKeyRange.bound([place.where, place.root, channel, after], [place.where, place.root, channel, before], true, true);
       let count = 0;
       await transaction(this.db, "readonly", async (tx) => {
-        count = await request(tx.objectStore(MESSAGES).count(range));
+        const its = (await this.hidden(tx, place, channel)).get(channel);
+        const store = tx.objectStore(MESSAGES);
+        count = its ? (await request<Key[]>(store.getAllKeys(range))).filter((k) => !its.gone.has(k[3])).length : await request(store.count(range));
       });
       return count;
     });
@@ -3365,6 +3569,12 @@ export class History {
       const range = IDBKeyRange.bound([place.where, place.root, channel], [place.where, place.root, channel, Infinity]);
       let id: number | null = null;
       await transaction(this.db, "readonly", async (tx) => {
+        const its = (await this.hidden(tx, place, channel)).get(channel);
+        if (its) {
+          const keys = await request<Key[]>(tx.objectStore(MESSAGES).getAllKeys(range));
+          id = keys.filter((k) => !its.gone.has(k[3]))[rank]?.[3] ?? null;
+          return;
+        }
         let cursor = await request<IDBCursor | null>(tx.objectStore(MESSAGES).openKeyCursor(range));
         if (cursor && rank > 0) {
           cursor.advance(rank);
@@ -3403,21 +3613,19 @@ export class History {
         await this.checkGeneration(tx);
         const store = tx.objectStore(MESSAGES);
         const meta = tx.objectStore(META);
-        let bytes = (await request<number | undefined>(meta.get(BYTES))) ?? 0;
-        for (const { names = [], ...row } of rows) {
+        let bytes = await bytesIn(meta);
+        for (const { links = [], ...row } of rows) {
           const old = await request<Row | undefined>(store.get(row.k));
           if (old) replaced.add(JSON.stringify(row.k));
           bytes += row.n - (old?.n ?? 0);
           store.put(row);
-          if (row.due !== undefined) meta.put(true, [DUE, row.due, ...row.k] satisfies DueKey);
-          for (const id of names) {
-            const [where, root, channel, own] = row.k;
-            const timed = row.due ?? (await request<Row | undefined>(store.get([where, root, channel, id])))?.due;
-            if (timed !== undefined) meta.put(true, [NAMES, where, root, channel, id, own] satisfies NamesKey);
-          }
+          if (old?.due !== undefined && old.due !== row.due) meta.delete([DUE, old.due, ...row.k]);
+          // What names it wasn't noted while it was to stay.
+          if (old && !old.left && old.due === undefined && row.due !== undefined) meta.delete([LINKED, ...row.k.slice(0, 3)]);
+          await note(store, meta, row, links);
         }
         bytes = await this.dropOldest(store, bytes, this.limit, dropped);
-        meta.put(bytes, BYTES);
+        countBytes(meta, bytes);
       });
       return { replaced, dropped };
     } catch (error) {
@@ -3436,8 +3644,8 @@ export class History {
     await transaction(this.db, "readwrite", async (tx) => {
       await this.checkGeneration(tx);
       const meta = tx.objectStore(META);
-      const bytes = (await request<number | undefined>(meta.get(BYTES))) ?? 0;
-      meta.put(await this.dropOldest(tx.objectStore(MESSAGES), bytes, Math.floor(bytes * 0.9), dropped), BYTES);
+      const bytes = await bytesIn(meta);
+      countBytes(meta, await this.dropOldest(tx.objectStore(MESSAGES), bytes, Math.floor(bytes * 0.9), dropped));
     });
     return dropped;
   }
@@ -3462,7 +3670,7 @@ export class History {
     await transaction(this.db, "readwrite", async (tx) => {
       await this.checkGeneration(tx);
       const meta = tx.objectStore(META);
-      let bytes = (await request<number | undefined>(meta.get(BYTES))) ?? 0;
+      let bytes = await bytesIn(meta);
       let cursor = await request<IDBCursorWithValue | null>(tx.objectStore(MESSAGES).openCursor(range));
       while (cursor) {
         bytes -= (cursor.value as Row).n;
@@ -3470,19 +3678,57 @@ export class History {
         cursor.continue();
         cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
       }
-      meta.put(Math.max(0, bytes), BYTES);
+      countBytes(meta, bytes);
     });
   }
 }
 
-/// What a row says of when `message` is due.
-const dueOf = (message: KeptMessage) => {
+/// What a row says of `message` for the sweep, beside the sealed text.
+const noted = (message: KeptMessage): Pick<Row, "due" | "left"> => {
   const due = dueAt(message);
-  return due === null ? {} : { due };
+  return { ...(due === null ? {} : { due }), ...(message.disappeared ? { left: true } : {}) };
 };
 
-/// The messages `m` names: what it edits, reacts to or replies to.
-const namesOf = (m: KeptMessage) => [m.edit?.target, m.reaction?.target, m.thread?.id, m.replyTo].filter((id) => id !== undefined);
+/// What `m` names: the message it edits or reacts to, those it replies to,
+/// and itself where its server counted replies.
+const linksOf = (m: KeptMessage): Link[] => {
+  const changed = changes(m);
+  if (changed !== undefined) return [[NAMES, changed]];
+  const links = [m.thread?.id, m.replyTo].filter((id) => id !== undefined).map((id): Link => [ANSWERS, id]);
+  return m.replies && (m.disappearsAfter || m.disappeared) ? [...links, [ANSWERS, m.id, 0]] : links;
+};
+
+/// Notes `row` in `META`: when it is due, and what of its `links` counts.
+async function note(store: IDBObjectStore, meta: IDBObjectStore, row: Row, links: Link[]) {
+  const [where, root, channel, own] = row.k;
+  if (row.due !== undefined) meta.put(true, [DUE, row.due, ...row.k] satisfies DueKey);
+  for (const [kind, id, by] of links) {
+    const named = row.due === undefined && by === undefined ? await request<Row | undefined>(store.get([where, root, channel, id])) : undefined;
+    const counts = row.due !== undefined || by !== undefined || named?.due !== undefined || (kind === ANSWERS && (!named || !!named.left));
+    if (counts) meta.put(true, [kind, where, root, channel, id, by ?? own] satisfies LinkKey);
+  }
+}
+
+/// The rows that are due by `until`.
+const dueKeys = (tx: IDBTransaction, until: number) =>
+  request<DueKey[]>(tx.objectStore(META).getAllKeys(IDBKeyRange.bound([DUE], [DUE, until, []])));
+
+const linkRange = (kind: string, k: Key) => IDBKeyRange.bound([kind, ...k], [kind, ...k, []]);
+/// What names the message kept under `k`.
+const linksTo = async (tx: IDBTransaction, k: Key) =>
+  (await Promise.all([NAMES, ANSWERS].map((kind) => request<LinkKey[]>(tx.objectStore(META).getAllKeys(linkRange(kind, k)))))).flat();
+
+/// The bytes all rows take, to be changed and counted anew (`countBytes`) in
+/// the same transaction.
+async function bytesIn(meta: IDBObjectStore): Promise<number> {
+  const [bytes, was] = await Promise.all([BYTES, NOTED].map((k) => request<number | undefined>(meta.get(k))));
+  if (bytes !== was) meta.delete(IDBKeyRange.bound([LINKED], [LINKED, []]));
+  return bytes ?? 0;
+}
+
+function countBytes(meta: IDBObjectStore, bytes: number) {
+  for (const k of [BYTES, NOTED]) meta.put(Math.max(0, bytes), k);
+}
 
 /// Opens `rows` with `key`, or `older` where there is one still, leaving out
 /// and reporting any that don't open (altered, or moved from another key).
@@ -3649,8 +3895,11 @@ class SearchIndex {
     return this.change("unindex messages", async (progress) => {
       const ops: Ops = { put: [], drop: [] };
       const done = new Set<string>();
+      const channels = new Map<string, ChunkKey[]>();
       for (const k of keys.filter((k) => covers(progress, k))) {
-        const chunks = await this.chunkKeys(k);
+        const channel = JSON.stringify(k.slice(0, 3));
+        const chunks = channels.get(channel) ?? (await this.chunkKeys(k));
+        channels.set(channel, chunks);
         const at = chunks.findLastIndex((c) => c[3] <= k[3]);
         if (at < 0 || done.has(JSON.stringify(chunks[at]))) continue;
         done.add(JSON.stringify(chunks[at]));
@@ -3740,7 +3989,8 @@ class SearchIndex {
   /// `limit`. Messages kept of other channels (deleted, or no longer
   /// viewable) are never opened.
   async search(
-    places: SearchPlace[],
+    /// Each with the time up to which its messages are over.
+    places: Map<SearchPlace, number>,
     query: string,
     limit: number,
     shows: (hit: SearchHit) => boolean,
@@ -3749,15 +3999,15 @@ class SearchIndex {
     const progress = await this.progress();
     const partial = !progress?.done;
     if (wanted.length === 0) return { hits: [], capped: false, partial };
-    const candidates: { k: ChunkKey; next: number | null; last: number }[] = [];
-    for (const place of places) {
+    const candidates: { k: ChunkKey; next: number | null; last: number; over: number }[] = [];
+    for (const [place, over] of places) {
       const rows = await readAll<ChunkRow>(this.db, CHUNKS, IDBKeyRange.bound([place.where, place.root], [place.where, place.root, []]));
       const chunks = await Promise.all(rows.map((row) => openEither<Chunk>(this.key, this.older, row, chunkPlace(row.k)).catch(() => null)));
       chunks.forEach((chunk, i) => {
         const k = rows[i].k;
         if (!chunk || !place.channels.includes(k[2]) || !matches(wanted, chunk.words)) return;
         const after = rows[i + 1]?.k;
-        candidates.push({ k, next: after && after[2] === k[2] ? after[3] : null, last: chunk.last });
+        candidates.push({ k, next: after && after[2] === k[2] ? after[3] : null, last: chunk.last, over });
       });
       if (chunks.includes(null)) console.warn("moose: some of the search index didn't open; searching without it");
     }
@@ -3768,7 +4018,7 @@ class SearchIndex {
       const [where, root, channel, start] = c.k;
       const range = IDBKeyRange.bound([where, root, channel, start], [where, root, channel, c.next ?? Infinity], false, c.next !== null);
       for (const m of await openRows(this.key, await readAll<Row>(this.history, MESSAGES, range), this.older)) {
-        if (!matches(wanted, messageWords(m))) continue;
+        if (isDue(m, c.over) || !matches(wanted, messageWords(m))) continue;
         const hit = hitOf(where, m);
         if (shows(hit)) hits.push(hit);
       }
