@@ -42,8 +42,19 @@
             android:textColor="@color/room_muted"
             android:textSize="16sp" />
 
+        <TextView
+            android:id="@+id/room_keep"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:lineSpacingMultiplier="1.2"
+            android:text="@string/room_keep"
+            android:textColor="@color/room_ink"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
         <Button
-            android:id="@+id/room_settings"
+            android:id="@+id/room_make"
             style="?android:attr/borderlessButtonStyle"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -51,9 +62,22 @@
             android:background="@drawable/room_button"
             android:minHeight="48dp"
             android:padding="12dp"
-            android:text="@string/room_settings"
+            android:text="@string/room_make"
             android:textAllCaps="false"
             android:textColor="@color/room_on_accent"
+            android:textSize="16sp" />
+
+        <Button
+            android:id="@+id/room_settings"
+            style="?android:attr/borderlessButtonStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:minHeight="48dp"
+            android:padding="12dp"
+            android:text="@string/room_settings"
+            android:textAllCaps="false"
+            android:textColor="@color/room_ink"
             android:textSize="16sp" />
     </LinearLayout>
 </ScrollView>

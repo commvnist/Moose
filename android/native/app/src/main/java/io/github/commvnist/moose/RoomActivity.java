@@ -7,6 +7,8 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.os.storage.StorageManager;
 import android.provider.Settings;
 import android.view.View;
 import android.widget.TextView;
@@ -25,10 +27,14 @@ public class RoomActivity extends AppCompatActivity {
     private static final String ACTION = "action";
     private static final String LINK = "link";
     private static final String TEXT = "text";
+    /** Tells the app that it comes from here. */
+    static final String SAID = "io.github.commvnist.moose.ROOM_SAID";
     private static final long EVERY_MS = 2_000;
+    private static final long CACHES_MS = 60_000;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable look = this::look;
+    private long cleared = -CACHES_MS;
 
     /** This page in place of the app, which was opened with `asked` (null: by itself). */
     static Intent insteadOf(Activity activity, Intent asked) {
@@ -41,7 +47,7 @@ public class RoomActivity extends AppCompatActivity {
         Intent held = getIntent();
         Intent asked = new Intent(held.getStringExtra(ACTION), null, this, MainActivity.class);
         if (held.getStringExtra(LINK) != null) asked.setData(Uri.parse(held.getStringExtra(LINK)));
-        return asked.putExtra(Intent.EXTRA_TEXT, held.getStringExtra(TEXT));
+        return asked.putExtra(SAID, true).putExtra(Intent.EXTRA_TEXT, held.getStringExtra(TEXT));
     }
 
     @Override
@@ -55,9 +61,8 @@ public class RoomActivity extends AppCompatActivity {
             view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
             return insets;
         });
-        findViewById(R.id.room_settings).setOnClickListener(v -> openSettings(this));
-        boolean account = !new Servers(this).list().isEmpty();
-        ((TextView) findViewById(R.id.room_why)).setText(account ? R.string.room_why : R.string.room_why_new);
+        findViewById(R.id.room_make).setOnClickListener(v -> makeRoom(this, Room.GO));
+        findViewById(R.id.room_settings).setOnClickListener(v -> open(this, storage(), new Intent(Settings.ACTION_SETTINGS)));
     }
 
     @Override
@@ -69,6 +74,11 @@ public class RoomActivity extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        boolean account = !new Servers(this).list().isEmpty();
+        Room.Kept kept = account ? Room.kept(this) : Room.Kept.UNKNOWN;
+        int why = kept == Room.Kept.YES ? R.string.room_why : kept == Room.Kept.NO ? R.string.room_why_gone : R.string.room_why_new;
+        ((TextView) findViewById(R.id.room_why)).setText(why);
+        findViewById(R.id.room_keep).setVisibility(account && kept != Room.Kept.NO ? View.VISIBLE : View.GONE);
         look();
     }
 
@@ -80,22 +90,35 @@ public class RoomActivity extends AppCompatActivity {
 
     private void look() {
         Room room = Room.now(this);
-        if (!room.within(Room.STOP)) {
+        if (!room.within(Room.GO)) {
             startActivity(asked());
             finish();
             return;
         }
         TextView title = findViewById(R.id.room_title);
-        String text = getString(R.string.room_title, Room.amount(room.toFree(Room.STOP)));
+        String text = getString(R.string.room_title, Room.amount(room.toFree(Room.GO)));
         if (!text.contentEquals(title.getText())) title.setText(text);
         main.postDelayed(look, EVERY_MS);
+        if (SystemClock.elapsedRealtime() - cleared < CACHES_MS) return;
+        cleared = SystemClock.elapsedRealtime();
+        new Thread(() -> room.clearCaches(getApplicationContext(), Room.GO)).start();
     }
 
-    /** Android's own page on storage, else its settings. */
-    static void openSettings(Activity activity) {
-        for (String page : new String[] { Settings.ACTION_INTERNAL_STORAGE_SETTINGS, Settings.ACTION_SETTINGS }) {
+    private static Intent storage() {
+        return new Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS);
+    }
+
+    /** Opens Android's own page of what could go, told how much is wanted, else the one on storage. */
+    static void makeRoom(Activity activity, long margin) {
+        Intent make = new Intent(StorageManager.ACTION_MANAGE_STORAGE).putExtra(StorageManager.EXTRA_REQUESTED_BYTES, Room.now(activity).limit() + margin);
+        open(activity, make, storage(), new Intent(Settings.ACTION_SETTINGS));
+    }
+
+    /** Opens the first of `pages` that the phone has. */
+    private static void open(Activity activity, Intent... pages) {
+        for (Intent page : pages) {
             try {
-                activity.startActivity(new Intent(page));
+                activity.startActivity(page);
                 return;
             } catch (ActivityNotFoundException e) {
                 // The next one.

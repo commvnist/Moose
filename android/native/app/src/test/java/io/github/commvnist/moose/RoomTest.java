@@ -47,7 +47,9 @@ public class RoomTest {
             for (long used = 0; used < 2 * GB; used += 13 * MB) {
                 Room room = phone(free, used);
                 if (room.deletes()) assertTrue(free + " free, " + used + " stored", room.within(Room.STOP));
-                if (room.within(Room.STOP)) assertTrue(room.within(Room.WARN));
+                if (room.within(Room.STOP)) assertTrue(room.within(Room.GO));
+                if (room.within(Room.GO)) assertTrue(room.within(Room.WARN));
+                if (room.within(Room.WARN)) assertTrue(room.near(Room.LEAVE));
             }
         }
     }
@@ -60,14 +62,43 @@ public class RoomTest {
     }
 
     @Test
+    public void theAppWarnsBeforeMoreThatIsStoredStopsIt() {
+        long limit = phone(0, 0).limit();
+        for (long missing = 0; missing < 1500 * MB; missing += 10 * MB) {
+            long stops = 0;
+            while (!phone(limit - missing, stops).within(Room.STOP)) stops += MB;
+            if (stops > 0) assertTrue(missing + " missing", phone(limit - missing, Math.max(0, stops - 75 * MB)).within(Room.WARN));
+        }
+    }
+
+    @Test
+    public void onceStoppedTheAppRunsOnlyWithRoomForItself() {
+        for (long used : new long[] { 0, 20 * MB, 300 * MB }) {
+            for (long free = 0; free < 3 * GB; free += 7 * MB) {
+                if (!phone(free, used).within(Room.GO)) assertFalse(phone(free - 30 * MB, used + 30 * MB).within(Room.STOP));
+            }
+        }
+    }
+
+    @Test
+    public void whatIsStoredIsSaidToBeThereOnlyIfItIs() {
+        assertEquals(Room.Kept.UNKNOWN, Room.kept(300 * MB, 0));
+        assertEquals(Room.Kept.YES, Room.kept(300 * MB, 300 * MB));
+        assertEquals(Room.Kept.YES, Room.kept(400 * MB, 300 * MB));
+        assertEquals(Room.Kept.UNKNOWN, Room.kept(100 * MB, 300 * MB));
+        assertEquals(Room.Kept.NO, Room.kept(MB, 300 * MB));
+        assertEquals(Room.Kept.NO, Room.kept(0, 2 * MB));
+    }
+
+    @Test
     public void whatIsAskedForIsEnoughAndLittleMore() {
         for (long free = 0; free < 3 * GB; free += 11 * MB) {
             for (long used : new long[] { 0, 50 * MB, 400 * MB, 2 * GB }) {
                 Room room = phone(free, used);
-                if (!room.within(Room.STOP)) continue;
-                long asked = room.toFree(Room.STOP);
-                assertFalse(phone(free + asked, used).within(Room.STOP));
-                assertTrue(asked <= 2 * (used + used / 4 + 20 * MB) + Room.STOP + 1);
+                if (!room.within(Room.GO)) continue;
+                long asked = room.toFree(Room.GO);
+                assertFalse(phone(free + asked, used).within(Room.GO));
+                assertTrue(asked <= 2 * (used + used / 4 + 20 * MB + (Room.GO - Room.STOP) / 4) + Room.GO + 1);
             }
         }
     }

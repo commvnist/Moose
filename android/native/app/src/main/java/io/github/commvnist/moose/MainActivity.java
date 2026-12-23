@@ -19,16 +19,17 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
-        RoomWatch.beforeStart(this);
+        // A restored activity doesn't open its old link again (below).
+        RoomWatch.beforeStart(this, savedInstanceState == null ? getIntent() : null);
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
         servers = new Servers(this);
         updates = new Updates(this);
-        room = new RoomWatch(this, bridge.getWebView());
         client = new AppWebViewClient(bridge, this, servers);
         bridge.setWebViewClient(client);
         AppChromeClient chrome = new AppChromeClient(bridge, this, servers);
         bridge.getWebView().setWebChromeClient(chrome);
+        room = new RoomWatch(this, bridge.getWebView(), chrome::choosing);
         // The page needs none of these: no files, no content providers, no
         // location, no windows opened by script.
         WebSettings settings = bridge.getWebView().getSettings();

@@ -36,13 +36,13 @@
             android:textSize="15sp" />
 
         <Button
-            android:id="@+id/room_settings"
+            android:id="@+id/room_make"
             style="?android:attr/borderlessButtonStyle"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:minHeight="48dp"
-            android:text="@string/room_settings"
+            android:text="@string/room_make"
             android:textAllCaps="false"
             android:textColor="@color/room_ink"
             android:textSize="15sp"

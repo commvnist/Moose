@@ -7,6 +7,7 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.provider.Settings;
 import android.webkit.PermissionRequest;
+import android.webkit.ValueCallback;
 import android.webkit.WebView;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
@@ -29,6 +30,8 @@ final class AppChromeClient extends BridgeWebChromeClient implements Captures.Ph
     private final Servers servers;
     private final Captures captures = new Captures(this);
     private final ActivityResultLauncher<String[]> asks;
+    /** Whether the person is picking a file, or taking a picture, for the page. */
+    private boolean choosing;
 
     AppChromeClient(Bridge bridge, AppCompatActivity activity, Servers servers) {
         super(bridge);
@@ -41,6 +44,19 @@ final class AppChromeClient extends BridgeWebChromeClient implements Captures.Ph
     /** A page starts loading: what the one before it asked for is refused. */
     void pageStarted() {
         captures.pageStarted();
+    }
+
+    boolean choosing() {
+        return choosing;
+    }
+
+    @Override
+    public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> chosen, FileChooserParams params) {
+        choosing = true;
+        return super.onShowFileChooser(view, (files) -> {
+            choosing = false;
+            chosen.onReceiveValue(files);
+        }, params);
     }
 
     @Override

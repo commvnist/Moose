@@ -36,10 +36,14 @@ has less free than 2 GB, or a tenth of a smaller disk, unless little is stored
 for what is missing. It does so while the app runs, also in the background.
 So the app looks before it starts the WebView and every 10 seconds after
 (`Room.java` has the rule and where it comes from, `RoomWatch.java` the looks).
-With less than 500 MB to spare it warns; with less than 100 MB it ends, and a
-page without a WebView says how much to free and opens the app again once there
-is room. Out of sight, where Android may stop the app as it stands, a process
-beside it looks every 15 minutes. `RoomOnPhoneTest` finds on an emulator
+With less than 500 MB to spare it has Android clear other apps' caches, and
+warns if that isn't enough; with less than 100 MB it ends, and a page without
+a WebView says how much to free and opens the app again once there is room.
+Android may stop an app that is out of sight as it stands, and when it goes on
+the WebView looks first. So with less than 4 GB to spare the app ends 5 seconds
+after it is out of sight, unless there is a call, a file on its way, or one
+being picked. With more, a process beside it looks about every 15 minutes.
+`RoomOnPhoneTest` finds on an emulator
 whether a WebView still keeps to that rule; it fills the disk, so it runs only
 when asked for, as the file says.
 
