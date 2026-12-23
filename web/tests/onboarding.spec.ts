@@ -7681,6 +7681,39 @@ test("a saved list no device has any more is given up on a device in use, and on
   }
 });
 
+test("a move of home says first which saved lists it would lose", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, sql, signIn, joined, end } = await homeAndRooks(browser, 94, "ml");
+  try {
+    const vault = await vaultOf(page, sql);
+    await joined(page);
+    await vault.write("blocked", [blockedAs("Mallory"), { vault: { n: 1 } }]);
+    await page.reload();
+    await expect.poll(async () => (await vault.index())?.items.blocked, { timeout: 30_000 }).toBe(1);
+    // Another device that could have what is missing.
+    await (await signIn()).goto("about:blank");
+    const opened = async () => {
+      await (await settingsOf(page, "Account")).getByRole("button", { name: "Move home…" }).click();
+      const dialog = page.getByRole("dialog", { name: "Move home" });
+      await expect(dialog.getByRole("button", { name: "Make this my home" })).toBeEnabled({ timeout: 30_000 });
+      return dialog;
+    };
+    await expect(await opened()).not.toContainText("the newest copy of");
+    await page.reload();
+
+    const index = (await vault.index())!;
+    await vault.write("index", { ...index, items: { ...index.items, blocked: 5 } });
+    const dialog = await opened();
+    await expect(dialog).toContainText("Your server doesn't have the newest copy of: blocked people.");
+    await screen(page, "74-move-loses-lists");
+    await phones(page, dialog, "74-phone-move-loses-lists");
+    await dialog.getByRole("button", { name: "Make this my home" }).click();
+    await expect(page.getByRole("alertdialog")).toContainText("What this device doesn't have of your saved lists (blocked people) is then gone for good.");
+  } finally {
+    await end();
+  }
+});
+
 test("the account's only device goes on with its lists by itself where its server lost the newest, and says so", async ({ browser }) => {
   test.setTimeout(240_000);
   const { page, sql, signIn, end } = await oneHome(browser, 84, "od");

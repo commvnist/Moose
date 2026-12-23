@@ -217,9 +217,12 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
   const [from] = useState(address);
   const [canTell, setCanTell] = useState(true);
   const [mayMove, setMayMove] = useState(true);
+  /// The saved lists that would be gone; undefined until that is known.
+  const [loses, setLoses] = useState<string | null | undefined>(undefined);
   useEffect(() => {
     client.request<boolean>({ op: "mayMove" }).then(setMayMove, () => undefined);
     client.request<boolean>({ op: "canTellHome" }).then(setCanTell, () => undefined);
+    client.request<string | null>({ op: "moveLoses" }).then(setLoses, () => setLoses(null));
   }, []);
   // The identity goes only to a server whose community this account is
   // known to be in: that server checks membership only once it holds it.
@@ -229,7 +232,7 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
     const there = serverName(host);
     const yes = await ask({
       title: `Make ${there} your home?`,
-      about: `Your account's key goes to ${there}. The people who run it could then act as you: write in your name, and read what you can read. Only changing your keys, in Settings › Account, takes that back.`,
+      about: `Your account's key goes to ${there}. The people who run it could then act as you: write in your name, and read what you can read. Only changing your keys, in Settings › Account, takes that back.${loses ? ` What this device doesn't have of your saved lists (${loses}) is then gone for good.` : ""}`,
       act: "Hand over my account",
     });
     if (!yes) return;
@@ -272,6 +275,12 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
               longest. If you no longer have it, change your keys first.
             </Notice>
           )}
+          {loses && (
+            <Notice kind="warning">
+              Your server doesn't have the newest copy of: {loses}. Open Moose on your other devices first: one that has it
+              brings it back. If you move without it, it's gone for good.
+            </Notice>
+          )}
           {others.length === 0 ? (
             <p>Join the community of the server you want as your home first, from its invite link.</p>
           ) : (
@@ -282,7 +291,7 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
                     <strong>{s.name ?? serverName(s.host)}</strong>
                     <small className="muted">{serverName(s.host)}</small>
                   </span>
-                  <button type="button" disabled={canTell && !mayMove} onClick={() => void moveTo(s.host)}>
+                  <button type="button" disabled={(canTell && !mayMove) || loses === undefined} onClick={() => void moveTo(s.host)}>
                     Make this my home
                   </button>
                 </li>

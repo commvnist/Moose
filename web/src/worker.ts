@@ -11098,6 +11098,25 @@ function movingHandover(): Handover {
   return moving.handover;
 }
 
+/// The lists that would be gone with a move, as people know them: the new
+/// home's vault is made from what this device holds. Where the home doesn't
+/// answer, as last known.
+async function moveLoses(): Promise<string | null> {
+  if (!saved) return null;
+  let lost = [...listsLacking, ...Object.keys(saved.vaultSeen?.lacks ?? {})];
+  const { token } = saved;
+  if (token && saved.vaultKey && !movedTo()) {
+    // As it is before this device puts anything back.
+    await vault.idle;
+    const listing = await within(vault.list(() => vaultItems(token)).catch(() => null), HOME_TIMEOUT_MS);
+    if (listing) lost = lostFrom(listing, holdsItem, isVaultList);
+    if (listing) await within(readVault(), HOME_TIMEOUT_MS);
+  }
+  // What this app doesn't know stays behind in any case.
+  const known = lost.filter((item) => item in ITEM_NAMES);
+  return known.length > 0 ? itemNames(known) : null;
+}
+
 /// On the account's page: hands the identity over on `port`. The move's
 /// document reaches this device as any other device's change does, through
 /// the log of the new home's community, of which it is a member; where
@@ -11810,6 +11829,8 @@ async function serve(request: Request): Promise<unknown> {
     case "forget":
       forget(request.host);
       return null;
+    case "moveLoses":
+      return moveLoses();
     case "moveHandover":
       handOver(request.port);
       return null;

@@ -208,6 +208,9 @@ export type Request =
   /// Whether this device may move the account: false where its home knows
   /// another that was on the account before it.
   | { op: "mayMove" }
+  /// Takes the newest of the account's saved lists from its home, and answers
+  /// the names of those a move would lose, as neither has them; null for none.
+  | { op: "moveLoses" }
   /// Replaces the account's recovery key with a new one, shown for saving
   /// once its home holds it. `recovery` is the current one; empty uses the
   /// one this device made and still shows.
