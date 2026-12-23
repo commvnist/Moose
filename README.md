@@ -219,7 +219,10 @@ cd web
 npm ci --ignore-scripts
 npx playwright install --with-deps chromium
 npm run build
-MOOSE_TEST_DATABASE_URL=postgres://… MOOSE_TEST_LIVEKIT=/tmp/livekit-server npm test
+caddy="$(sed -n 's|^ *image: *\(caddy:.*\)$|\1|p' ../deploy/compose.yaml)"
+docker pull -q "$caddy"
+id="$(docker create "$caddy")" && docker cp "$id:/usr/bin/caddy" /tmp/caddy && docker rm "$id"
+MOOSE_TEST_DATABASE_URL=postgres://… MOOSE_TEST_LIVEKIT=/tmp/livekit-server MOOSE_TEST_CADDY=/tmp/caddy npm test
 ```
 
 See [web/README.md](web/README.md) for what the browser tests start and

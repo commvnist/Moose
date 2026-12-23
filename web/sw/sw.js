@@ -21,6 +21,11 @@ const PICTURES = ["/favicon.svg", "/icon-192.png", "/badge.png"];
 const CACHE = `moose-${RELEASE}`;
 const PAGE = "/";
 const PAGE_WAIT_MS = 800;
+/// The paths the app is at (App.tsx `route()`).
+const PAGES = ["/", "/invite", "/claim", "/join", "/link", "/move"];
+/// A private server's link: its door comes first, and the server answers it
+/// with a cookie and sends the browser on.
+const THROUGH_DOOR = /^\/[0-9a-f]{32}(\/|$)/;
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -73,7 +78,7 @@ self.addEventListener("fetch", (event) => {
   const request = event.request;
   if (request.method !== "GET") return;
   const url = new URL(request.url);
-  if (url.origin !== self.location.origin) return;
+  if (url.origin !== self.location.origin || THROUGH_DOOR.test(url.pathname)) return;
   if (request.mode === "navigate") {
     event.respondWith(page(event));
   } else if (ASSETS.includes(url.pathname.slice(1)) || PICTURES.includes(url.pathname)) {
@@ -98,9 +103,18 @@ async function notOwnPage(response) {
   return missing ? `the page names ${missing}, which this release doesn't have` : null;
 }
 
+/// Whether `response`, to a page of the app, is what a private server gives
+/// whoever comes without its cookie: an empty page, and 404 elsewhere. It says
+/// nothing of the app, which then finds its own way in (src/ways.ts).
+async function shutOut(request, response) {
+  if (!PAGES.includes(new URL(request.url).pathname)) return false;
+  if (response.status === 404) return true;
+  return response.status === 200 && !/["'\/]assets\//.test(await response.clone().text());
+}
+
 /// The page from the network; this release's kept page when the network
 /// fails, answers with a server error (a proxy's 502 while the server is
-/// down, say) or hasn't sent all of it within 0.8 seconds, and then the
+/// down, say) or as a private server does to strangers, or hasn't sent all of it within 0.8 seconds, and then the
 /// request is given up. A path that isn't the app (`/healthz`, say) passes
 /// through as the server answers it, unless that answer is a server error
 /// or comes after 0.8 seconds. A page from the network is kept only when it
@@ -126,7 +140,7 @@ async function page(event) {
       .catch(() => undefined),
   );
   const late = new Promise((resolve) => setTimeout(() => resolve(null), PAGE_WAIT_MS));
-  const usable = fromNetwork.then((response) => (response.status >= 500 ? null : response)).catch(() => null);
+  const usable = fromNetwork.then(async (response) => response.status >= 500 || (await shutOut(event.request, response)) ? null : response).catch(() => null);
   const first = await Promise.race([usable, late]);
   if (first) return first;
   const kept = await cache.match(PAGE);

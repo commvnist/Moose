@@ -12,8 +12,12 @@ Needs Node 22, the `wasm32-unknown-unknown` Rust target and
 npm ci --ignore-scripts
 npm run build                       # engine to WebAssembly, type check, bundle into dist/
 cargo build -p moose-server       # the server the tests run
-MOOSE_TEST_DATABASE_URL=postgres://… MOOSE_TEST_LIVEKIT=/path/to/livekit-server npm test
+MOOSE_TEST_DATABASE_URL=postgres://… MOOSE_TEST_LIVEKIT=/path/to/livekit-server MOOSE_TEST_CADDY=/path/to/caddy npm test
 ```
+
+`tests/doors.spec.ts` runs that Caddy, of the version `deploy/compose.yaml`
+names, on port 443 of 127.0.0.1 and 127.0.0.2, so whoever runs the tests has
+to be allowed to use that port.
 
 The tests start two servers on fresh databases (`scripts/e2e-server.sh`)
 and a LiveKit server for calls (`scripts/e2e-livekit.sh`; the binary at the
