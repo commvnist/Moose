@@ -454,6 +454,21 @@ async fn files_go_on_without_the_sums_of_what_was_sent_within_the_parts() {
     }
 }
 
+/// The log says that one person has used their share, and not who.
+#[tokio::test]
+async fn the_log_names_nobody_who_used_their_share() {
+    let log = Log::of_all_threads();
+    let (server, _, _community) = with_valkey().await;
+    let (host, guest) = (Person::new(), Person::new());
+    let (mut guests, _) = Client::login(&server, &guest).await;
+    let (_hosts, chat) = chat(&server, &host, "host", &guest, &mut guests).await;
+    sends(&server, &mut guests, chat).await;
+    log.line("one person").await;
+    let id = guest.id();
+    let key: String = id.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    assert!(!log.text().contains(&key), "the log names them");
+}
+
 /// A file leaves what its sender hasn't sent before it is in the sum of what
 /// they did, and counts in between.
 #[tokio::test]

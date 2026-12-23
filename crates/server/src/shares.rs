@@ -67,10 +67,12 @@ impl Holder<'_> {
     }
 }
 
+/// As the log names them. Which person it is would tell, with what is
+/// stored, who sent the files there.
 impl std::fmt::Display for Holder<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Person(p, _) => write!(f, "person {}", hex(p.as_bytes())),
+            Self::Person(..) => f.write_str("one person"),
             Self::Server(s, _) => write!(f, "server {s}"),
         }
     }
@@ -263,6 +265,7 @@ pub struct Shares {
     judging: tokio::sync::RwLock<()>,
     reading: tokio::sync::Mutex<()>,
     /// Who was refused for holding their share, so the owner is told once.
+    /// Never logged.
     refused: Episodes<String>,
 }
 
@@ -434,12 +437,12 @@ impl Shares {
             }
         }
         let full = matches!(no, NoRoom::Full);
-        let whose = if full {
-            String::new()
-        } else {
-            holder.to_string()
+        let whose = match holder {
+            _ if full => String::new(),
+            Holder::Person(p, _) => hex(p.as_bytes()),
+            Holder::Server(s, _) => (*s).to_owned(),
         };
-        if self.refused.first(whose.clone(), Instant::now()) {
+        if self.refused.first(whose, Instant::now()) {
             if full {
                 tracing::warn!(
                     used = held.all,
@@ -448,7 +451,7 @@ impl Shares {
                 );
             } else {
                 tracing::warn!(
-                    holder = whose,
+                    %holder,
                     // Of a person, it would tell what they sent.
                     holds = matches!(holder, Holder::Server(..)).then_some(held.own),
                     used = held.all,
