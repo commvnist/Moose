@@ -102,3 +102,13 @@ test("what a wall turned away is sent through the new door", async () => {
   expect(await answer.text()).toBe("ok");
   expect(there.asked.filter((a) => a.startsWith("POST"))).toEqual([`POST /${FIRST}/v1/inbox/bea`, `POST /${SECOND}/v1/inbox/bea`]);
 });
+
+test("each door friends gave of a server is tried, and one from a stranger hides none of them", async () => {
+  const there = server("many.example", [SECOND]);
+  ways.spare("many.example", SECOND);
+  ways.spare("many.example", FIRST);
+  ways.spare("many.example", "33333333333333333333333333333333", true);
+  ways.spare("many.example", "44444444444444444444444444444444", true);
+  expect(await ways.enter("many.example")).toBe(SECOND);
+  expect(there.asked.join()).not.toMatch(/3{32}|4{32}/);
+});
