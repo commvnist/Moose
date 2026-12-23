@@ -81,6 +81,7 @@ public final class CallService extends Service {
             if (!InCall.leave()) stopSelf();
             return START_NOT_STICKY;
         }
+        getSystemService(NotificationManager.class).cancel(ENDED_ID);
         // Playing alone needs no permission of the person's: they may only listen.
         int plays = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK;
         boolean speaks = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;

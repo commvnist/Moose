@@ -41,8 +41,8 @@ final class RoomWatch {
     private static final long LEAVE_MS = 5_000;
     private static final long CACHES_MS = 10 * 60_000;
     private static final long AWAY_MS = AlarmManager.INTERVAL_FIFTEEN_MINUTES;
-    /** While a file is picked: a video taken for it may fill the phone. */
-    private static final long CHOOSING_MS = 60_000;
+    /** While a file is picked, as a video taken for it may fill the phone, and in a call, which stops it only at STOP. */
+    private static final long OFTEN_MS = 60_000;
     /** The margin for Away. */
     private static final String MARGIN = "margin";
 
@@ -167,7 +167,7 @@ final class RoomWatch {
         looks.post(() -> Room.remember(activity));
         if (empty.getAsBoolean()) return;
         boolean picks = choosing.getAsBoolean();
-        long every = picks ? CHOOSING_MS : AWAY_MS;
+        long every = picks || CallService.runs() ? OFTEN_MS : AWAY_MS;
         PendingIntent away = PendingIntent.getBroadcast(activity, 0,
                 new Intent(activity, Away.class).putExtra(MARGIN, picks ? Room.PICK : Room.LEAVE), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         activity.getSystemService(AlarmManager.class).setInexactRepeating(AlarmManager.ELAPSED_REALTIME, SystemClock.elapsedRealtime() + every, every, away);
@@ -248,9 +248,13 @@ final class RoomWatch {
                 context.getSystemService(AlarmManager.class).cancel(away(context));
                 return;
             }
-            // Before the person again, or in a call (CallService): it runs, and looks itself.
-            if (app.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE) return;
-            if (Room.now(context).within(intent.getLongExtra(MARGIN, Room.LEAVE))) Process.killProcess(app.pid);
+            // In a call (CallService) it runs and looks itself, unless the phone's maker has it stopped all the same.
+            boolean calls = app.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE;
+            // Before the person again it looks itself.
+            if (!calls && app.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE) return;
+            if (!Room.now(context).within(calls ? Room.STOP : intent.getLongExtra(MARGIN, Room.LEAVE))) return;
+            Process.killProcess(app.pid);
+            if (calls) CallService.sayEnded(context);
         }
     }
 }

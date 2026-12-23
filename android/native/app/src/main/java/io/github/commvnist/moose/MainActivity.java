@@ -79,6 +79,8 @@ public class MainActivity extends BridgeActivity {
         super.onStart();
         updates.check();
         room.started();
+        // The microphone may have been allowed in the settings meanwhile.
+        call.allowed();
         home.opened(bridge.getWebView().getUrl());
     }
 
@@ -108,6 +110,8 @@ public class MainActivity extends BridgeActivity {
         // Asked for nothing (the app's icon, the notification of a call): the
         // page stays, and a call in it.
         if (link == null && !ACTION_SERVERS.equals(intent.getAction()) && Routes.isAppPage(bridge.getWebView().getUrl())) return;
+        // The page already shown, as after it was opened again.
+        if (link != null && link.equals(bridge.getWebView().getUrl())) return;
         if (link != null && Routes.isAppPage(bridge.getWebView().getUrl())) {
             AppWebViewClient.askToLeave(this, link, () -> open(intent));
             return;
