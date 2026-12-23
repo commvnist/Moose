@@ -231,7 +231,7 @@ need_tools() {
 lock() { # lock [<seconds to wait>]
     mkdir -p "$DIR" 2>/dev/null || fail "Couldn't make the folder $DIR."
     exec 9>"$DIR/.lock" || fail "Couldn't write in $DIR."
-    flock -w "${1:-0}" 9 || fail "Another update, backup or change of this server is running. Wait until it's done, then run this again. Nothing was changed."
+    flock -w "${1:-0}" 9 || fail "Another update, backup or change of this server is running. Wait until it's done, then run this again. $SAFE"
 }
 
 # Lets other runs go ahead while someone is asked, who may not be there. From
@@ -362,16 +362,16 @@ first_door() {
     printf '%s' "$door"
 }
 
-# Sets a value in next/, in place of the line that has it, so the file keeps
+# Sets a value in next/, or in the file named, in place of the line that has it, so the file keeps
 # its order.
-put_setting() { # put_setting <name> <value>
+put_setting() { # put_setting <name> <value> [<file>]
     (umask 077; name="$1" line="$1=$2" awk '
         # Not as arguments, which everyone on the machine can read.
         BEGIN { name = ENVIRON["name"]; line = ENVIRON["line"] }
         index($0, name "=") == 1 { if (!set) print line; set = 1; next }
         index($0, "#" name "=") == 1 && !set { print line; set = 1; next }
-        { print } END { if (!set) print line }' "$NEXT/.env" > "$NEXT/.env.new")
-    mv "$NEXT/.env.new" "$NEXT/.env"
+        { print } END { if (!set) print line }' "${3:-$NEXT/.env}" > "${3:-$NEXT/.env}.new")
+    mv "${3:-$NEXT/.env}.new" "${3:-$NEXT/.env}"
 }
 
 # How many gigabytes of files members may store: half the space free now
@@ -1050,6 +1050,7 @@ go_back() { # go_back <domain>
     # There until all is back, so the next command goes on if this is cut off.
     [ -f "$DIR/.changing" ] || date -u +%FT%TZ > "$DIR/.changing"
     swap_back || fail "The restore was stopped, and the database from before it couldn't be put back yet, so the server is stopped. That database is still here, whole. To try again: sudo $MOOSE start. Why: $(last_line < "$LOG")"
+    keep_door
     good_files
     # Its image's name may mean the new version by now.
     want="$(image_name compose)"
@@ -1062,6 +1063,26 @@ go_back() { # go_back <domain>
     BACK=no
     if start_stack; then BACK=yes; wait_https "$1" 30 || :; fi
     rm -f "${DIR:?}/.changing"
+}
+
+# An app or a server that was told the link of the change that is undone would
+# be shut out without it. So it works on as the one before does, though it is
+# the newer: everyone who comes is told the one there is again, and nobody is
+# told this one any more. Sets KEPT to what the owner is to know of it. It
+# goes into good/ first, so that a run cut off here goes on with it. Not one
+# that a backup brought: its owner may have ended it since.
+keep_door() {
+    local made is before
+    KEPT=""
+    knows_door "$GOOD" || return 0
+    made="$(setting MOOSE_DOOR)" is="$(setting MOOSE_DOOR "$GOOD/.env")" before="$(setting MOOSE_DOOR_BEFORE "$GOOD/.env")"
+    is_door "$made" && is_door "$is" && [ "$made" != "$is" ] && [ "$(setting MOOSE_DOOR_BEFORE)" = "$is" ] || return 0
+    case "$before" in
+        '' | "$made")
+            [ -n "$before" ] || put_setting MOOSE_DOOR_BEFORE "$made" "$GOOD/.env"
+            KEPT="The link that change made works beside the one from before, as people's apps may have it already. To end it: sudo $MOOSE private forget-old." ;;
+        *) KEPT="People whose app was open during that change may be shut out, as it may have the link that change made. For them: sudo $MOOSE private link." ;;
+    esac
 }
 
 # Puts the files good/ holds back in place.
@@ -1095,10 +1116,22 @@ recover() {
     doing "Putting back $good, as a change was cut off half way"
     no_interrupt
     read_tls
+    if hides "$DIR" && ! hides "$GOOD"; then printf '%s\n' "$cut" > "$DIR/.shown"; fi
     go_back "$(setting MOOSE_DOMAIN "$GOOD/.env")"
     let_interrupt
-    [ "$BACK" = yes ] || fail "A change was cut off half way ($cut), and $good doesn't start either. Messages and files are untouched. Why: $(why_not)"
+    [ "$BACK" = yes ] || fail "A change was cut off half way ($cut), and $good doesn't start either. Messages and files are untouched. To start it: sudo $MOOSE start.${KEPT:+ $KEPT} Why: $(why_not)"
     ok "Back on $good, as a change was cut off half way ($cut)"
+    [ -z "$KEPT" ] || warn "$KEPT"
+    say_shown
+}
+
+# Where that change was to hide the server, strangers see it again. The run that
+# undid it may be the nightly backup, which nobody watches, so each command says
+# it until the owner decides.
+say_shown() {
+    [ -f "$DIR/.shown" ] || return 0
+    if hides "$DIR"; then rm -f "${DIR:?}/.shown" 2>/dev/null || :; return 0; fi
+    warn "STRANGERS CAN SEE THIS SERVER. The change that was to hide it was cut off half way ($(cat "$DIR/.shown" 2>/dev/null)) and is undone. To hide it: sudo $MOOSE private on. To leave it so: sudo $MOOSE private off"
 }
 
 # ---- Backups: $DIR/backups/<UTC time> ----
@@ -1925,8 +1958,8 @@ apply_next() { # apply_next <domain> <what to call the change: The update, say>
     ! switch "$1" "$before" || return 0
     good="$(cat "$GOOD/version")"
     [ -z "${ROLLBACK:-}" ] || WHY="$WHY If that version can't use the database as it is now, you can put back its own, which loses everything since $(backup_time "$DIR/backups/$ROLLBACK"): sudo $MOOSE rollback $ROLLBACK --with-data"
-    [ "$BACK" = yes ] || fail "$2 didn't work, and $good doesn't start again either, so the server is DOWN. Messages and files are untouched.${BACKUP:+ The database from before is in $DIR/backups/$BACKUP.} Why: $WHY. Now: $(why_not)"
-    fail "$2 didn't work, so your server is back on $good and runs. Nothing was lost.${OWN_EDITS:+ What you had changed in .env is in $DIR/.env.failed; .env is as it last worked.} Why: $WHY"
+    [ "$BACK" = yes ] || fail "$2 didn't work, and $good doesn't start again either, so the server is DOWN. Messages and files are untouched.${BACKUP:+ The database from before is in $DIR/backups/$BACKUP.} To start it: sudo $MOOSE start.${KEPT:+ $KEPT} Why: $WHY. Now: $(why_not)"
+    fail "$2 didn't work, so your server is back on $good and runs. Nothing was lost.${OWN_EDITS:+ What you had changed in .env is in $DIR/.env.failed; .env is as it last worked.}${KEPT:+ $KEPT} Why: $WHY"
 }
 
 # Whether a rollback holds this version, and this run doesn't end that.
@@ -2364,7 +2397,7 @@ restore_here() { # restore_here <folder>, with next/ holding what to run then
     rename_databases moose moose_before moose_restore moose || WHY="the databases couldn't be swapped: $(last_line < "$LOG")"
     [ -n "$WHY" ] || put_files_back "$1" || WHY="members' files couldn't be put back: $(last_line < "$LOG")"
     if [ -n "$WHY" ]; then go_back "$domain"; else switch "$domain" "$before" && return 0; fi
-    [ "$BACK" = yes ] || fail "The restore didn't work, and what ran before doesn't start again, so the server is DOWN. What there was is in $DIR/backups/$BACKUP. Why: $WHY. Now: $(why_not)"
+    [ "$BACK" = yes ] || fail "The restore didn't work, and what ran before doesn't start again, so the server is DOWN. What there was is in $DIR/backups/$BACKUP. To start it: sudo $MOOSE start. Why: $WHY. Now: $(why_not)"
     fail "The restore didn't work, so your server is back to how it was and runs. Nothing was lost. Why: $WHY"
 }
 
@@ -2655,6 +2688,8 @@ start() {
     check_door "$DIR"
     doing "Starting the server"
     start_stack || fail "The server didn't start. $(why_not) $SAFE"
+    # Without what ran before, `recover` left a change that was cut off as it is.
+    [ -d "$GOOD" ] || rm -f "${DIR:?}/.changing"
     ok "The server runs"
     wait_https "$domain" 30 || :
     say_https "$domain"
@@ -2666,7 +2701,7 @@ start() {
 # that lets people in; new-link: another one, beside the one there is;
 # forget-old: ends that one.
 private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] [--cut-off <server>]...
-    local what yes now cut domain link
+    local what yes now cut domain half were
     yes="" now="" cut="" what=""
     while [ "$#" -gt 0 ]; do
         case "$1" in
@@ -2680,11 +2715,16 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
     case "$what" in '' | on | off | link | new-link | forget-old) ;; *) fail "sudo $MOOSE private takes on, off, link, new-link or forget-old. Nothing was changed." ;; esac
     need_tools
     need_server
+    # After a change that was cut off, .env may not say what runs.
+    if [ -f "$DIR/.changing" ] || [ -f "$DIR/.restoring" ]; then
+        begin
+        [ ! -f "$DIR/.changing" ] && [ ! -f "$DIR/.restoring" ] || fail "A change of this server was cut off half way. First: sudo $MOOSE start. Nothing was changed."
+        unlock
+    fi
     read_tls
-    domain="$(setting MOOSE_DOMAIN)"
+    domain="$(setting MOOSE_DOMAIN)" half="" were="$(private_settings)"
     SAFE="Nothing was changed."
     knows_door "$DIR" || fail "This server runs $(cat "$GOOD/version" 2>/dev/null || echo "a version"), which has no private mode. To update it: sudo $MOOSE update$([ ! -f "$DIR/.held" ] || printf ' --newest'). $SAFE"
-    link="https://$domain/$(setting MOOSE_DOOR)/"
     case "$what" in
         '')
             if hides "$DIR"; then
@@ -2698,10 +2738,8 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
             say_old_link
             ;;
         link)
-            # The next command puts the settings from before that change back.
-            [ ! -f "$DIR/.changing" ] || fail "A change of this server hasn't finished, so this link may not stay. First: sudo $MOOSE start. $SAFE"
             hides "$DIR" || say "$domain isn't private, so people don't need this link: https://$domain will do."
-            say "$link"
+            say "$(link)"
             ;;
         on)
             if hides "$DIR"; then ok "$domain is private already"; return; fi
@@ -2726,10 +2764,11 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
             ok "$domain is private"
             say "To let in a device, or a person who already has an account, give them this link."
             say "Anyone who has it can see that this server exists:"
-            say "    $link"
+            say "    $(link)"
             back_up_change
             ;;
         off)
+            rm -f "${DIR:?}/.shown"
             if [ "$(setting MOOSE_PRIVATE)" != true ]; then ok "$domain isn't private"; return; fi
             change_private "Turning private mode off" MOOSE_PRIVATE false
             ok "Anyone can see $domain again. People's apps and links go on working"
@@ -2740,11 +2779,11 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
             [ -z "$now" ] || [ -n "$yes" ] || has_terminal || fail "This needs an answer typed at a terminal, or --yes. $SAFE"
             change_private "Changing the link" MOOSE_DOOR_BEFORE "$(setting MOOSE_DOOR)" MOOSE_DOOR "$(random_hex | cut -c 1-32)"
             ok "The new link works now:"
-            say "    https://$domain/$(setting MOOSE_DOOR)/"
+            say "    $(link)"
             if [ -z "$now" ]; then
                 say "The old one works too, until you end it. Once your people have opened the app:"
                 say "sudo $MOOSE private forget-old"
-                say_what_stops
+                say_what_stops old new
                 if ask_server; then
                     say_who_is_out banned "Banned account%s that won't get the new link, and can use the old one until it ends"
                     say_who_is_not_told
@@ -2752,9 +2791,10 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
             fi
             back_up_change
             [ -n "$now" ] || return 0
-            SAFE="Both links work. To try again: sudo $MOOSE private forget-old"
+            half=1 were="$(private_settings)"
             unlock
             let_interrupt
+            SAFE="Both links work. To try again: sudo $MOOSE private forget-old"
             doing "Telling the other servers, and letting apps that are open change over"
             forget_old
             ;;
@@ -2765,7 +2805,11 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
     esac
 }
 
-# Ends the link before the last change.
+link() { printf 'https://%s/%s/' "$domain" "$(setting MOOSE_DOOR)"; }
+private_settings() { printf '%s/%s/%s' "$(setting MOOSE_PRIVATE)" "$(setting MOOSE_DOOR)" "$(setting MOOSE_DOOR_BEFORE)"; }
+
+# Ends the other link than the one `private link` shows: the one before the last
+# change, or that of a change which was undone (keep_door).
 forget_old() {
     local i
     i=0
@@ -2776,20 +2820,21 @@ forget_old() {
     done
     clear_line
     refuse_cut_off_servers "private forget-old"
-    say_who_is_out devices "Signed-in device%s yet to use the new link, which has to be opened there"
-    say_who_is_out elsewhere "Member%s whose app hasn't come through the new link yet$(some_above)"
-    say_who_is_out banned "Banned account%s that won't get the new link"
+    say "The link that stays is the one that sudo $MOOSE private link shows."
+    say_who_is_out devices "Signed-in device%s yet to use that link, which has to be opened there"
+    say_who_is_out elsewhere "Member%s whose app hasn't come through that link yet$(some_above)"
+    say_who_is_out banned "Banned account%s that won't get that link"
     say_who_is_not_told
-    say_what_stops
-    agree "End the old link?"
-    change_private "Ending the old link" MOOSE_DOOR_BEFORE ""
-    ok "Only the new link works now. To see it: sudo $MOOSE private link"
+    say_what_stops other right
+    agree "End the other link?"
+    change_private "Ending the other link" MOOSE_DOOR_BEFORE ""
+    ok "Only one link works now. To see it: sudo $MOOSE private link"
     back_up_change
 }
 
-say_what_stops() {
-    say "Webhooks, bots and open invites that have the old link in their address stop with"
-    say "it. So first give webhooks and bots the new address, and make new invites."
+say_what_stops() { # say_what_stops <old or other> <new or right>
+    say "Webhooks, bots and open invites that have the $1 link in their address stop"
+    say "with it. So first give webhooks and bots the $2 address, and make new invites."
 }
 
 # After a change of private mode: a restore of the newest backup brings back
@@ -2813,8 +2858,11 @@ change_private() { # change_private <what to call it> <name> <value>...
     local what
     what="$1"
     shift
-    begin
-    untouched
+    # Between the halves of `new-link --now` another run may go first: the
+    # nightly backup, say.
+    begin ${half:+3600}
+    [ -n "$half" ] || untouched
+    [ "$(private_settings)" = "$were" ] || fail "Private mode or its links were changed meanwhile, so this stops here. Run it again to go on from there.${half:+ To see the link: sudo $MOOSE private link}"
     keep_domain "$domain"
     need_database
     [ -d "$GOOD" ] || save_good
@@ -2911,7 +2959,7 @@ stranger_sees() { # stranger_sees <domain>
 }
 
 say_old_link() {
-    [ -z "$(setting MOOSE_DOOR_BEFORE)" ] || say "The link before the last change still works too. To end it: sudo $MOOSE private forget-old"
+    [ -z "$(setting MOOSE_DOOR_BEFORE)" ] || say "Another link than that works too, from before or during a change. To end it: sudo $MOOSE private forget-old"
 }
 
 # ---- Looking the server over ----
@@ -3061,7 +3109,7 @@ look_at_private() { # look_at_private <domain>
         if stranger_sees "$1"; then wrong "Private mode is on, but a stranger can see this server" "To put its rules in use again: sudo $MOOSE start. If another program answers at https://$1, such as a proxy of yours, only it can hide the server."
         else ok "Private mode is on: strangers get an empty page"; fi
     fi
-    [ -z "$(setting MOOSE_DOOR_BEFORE)" ] || attention "The link before the last change still works too" "To end it: sudo $MOOSE private forget-old"
+    [ -z "$(setting MOOSE_DOOR_BEFORE)" ] || attention "A second link works too, from before or during a change" "To end it: sudo $MOOSE private forget-old"
 }
 
 look_at_disk() {
@@ -3335,6 +3383,7 @@ main() {
     # Nor does it stop where no one reads what it says.
     trap '' PIPE
     name_command
+    is_handed_over || say_shown
     command="${1:-help}"
     [ "$#" = 0 ] || shift
     case "${command#--}" in
