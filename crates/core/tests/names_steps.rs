@@ -71,7 +71,7 @@ fn entries() -> Vec<Signed> {
 fn a_log_with_names_key_steps_reads_as_the_release_before_them_reads_it() {
     let state = Community::replay(&entries()).unwrap();
     assert_eq!(summary(&state), READ_BY_0_9_2);
-    assert_eq!(state.names_steps.len(), 5);
+    assert_eq!(state.names_steps.len(), 6);
     // Its last entry removes a device.
     assert_eq!(state.rights, state.head_sequence);
 }
@@ -246,6 +246,29 @@ fn make() {
         };
         m.write(owner, change, extra);
     }
+    // The owner, who holds no key any more, names one that opens none before
+    // it, and writes a name again.
+    let log = m.state.as_ref().unwrap();
+    let (key, step) = names::next_step(owner, log, &NamesKeys::default());
+    assert_eq!(step.older, []);
+    let mut again = Change::EditChannel(pb::EditChannel {
+        channel: plans,
+        name: Some("lobby".into()),
+        ..Default::default()
+    });
+    names::seal_change(&mut again, &key, true);
+    let (next, head) = (log.head_sequence + 1, Some(log.head_hash));
+    let time = 1_760_000_000 + next * 60;
+    m.put(community::sign_naming_entry(
+        owner,
+        next,
+        head,
+        time,
+        again,
+        Some(step),
+    ));
+    m.held = NamesKeys::of(m.state.as_ref().unwrap(), [key]);
+    m.key = Some(key);
     // Someone with a long list of revoked keys adds a device and removes it.
     let device = |who: &SigningKey| {
         let device = SigningKey::generate().public();
