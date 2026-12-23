@@ -2840,13 +2840,13 @@ servers_out() {
         case " $cut " in *" $name "*) ;; *) printf '%s %s\n' "$name" "$state" ;; esac
     done
 }
-# The servers that aren't given the link, as nobody here deals with them.
+# The servers that aren't given the link, and hold nothing up.
 say_who_is_not_told() {
     local name
     printf '%s\n' "$OUT" | sed -n 's/^server: \([^ ]*\) untold$/\1/p' | while read -r name; do
-        say "  $name isn't given the link, as nobody on this server deals with it. If"
-        say "  its people have a conversation here, that will look abandoned to them, and"
-        say "  they could take it over"
+        say "  $name isn't given the link: nobody on this server has opened a"
+        say "  conversation shared with it. If its people have one here, that will look"
+        say "  abandoned to them, and they could take it over"
     done
 }
 refuse_cut_off_servers() { # refuse_cut_off_servers <the command to give again>
@@ -2863,7 +2863,8 @@ refuse_cut_off_servers() { # refuse_cut_off_servers <the command to give again>
         if [ "$state" = old ]; then say "  $name runs a version that can't reach a private server. Ask its owner to update, and try again a minute after"
         elif [ "$state" = unopened ]; then
             say "  Nobody here has opened the conversation shared with $name since the update."
-            say "  Have them open Moose once, or go on with --cut-off"
+            say "  Have them open Moose once, or go on with --cut-off. If nobody here knows"
+            say "  $name, leave it out with --cut-off $name"
         else say "  $name hasn't answered through the link yet. It is asked again each hour"; fi
     done
     fail "To go on without $([ "$(printf '%s\n' "$out" | wc -l)" = 1 ] && echo it || echo them): sudo $MOOSE $1$(for name in $cut; do printf ' --cut-off %s' "$name"; done). $SAFE"

@@ -193,10 +193,13 @@ one can't get in yet, and names it: its members would see those conversations
 as abandoned, and could take them over. Ask its owner to update and try again
 a minute after, or go on without it by adding `--cut-off` and its name. Where
 it says that nobody here has opened the conversation since the update, have one
-of its people here open Moose once. A
-server that none of your people deal with isn't given the link. The command
-names it and goes on: if its people have a conversation on your server, that
-will look abandoned to them, and they could take it over.
+of its people here open Moose once. If nobody here knows that server, leave it
+out with `--cut-off`: a stranger can have brought its conversation here.
+
+A server with which nobody of yours has opened a shared conversation may not be
+given the link at all. The command then names it and goes on: if its people
+have a conversation on your server, that will look abandoned to them, and they
+could take it over.
 
 **If the link got out,** `sudo moose private new-link` makes another, and
 people's apps change over the next time they are open. Webhooks, bots and

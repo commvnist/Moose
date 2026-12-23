@@ -722,7 +722,8 @@ friend_gets_in() {
 until_out "server: friend.example.net ok"
 until_out "server: old.example.net old"
 # One that is only there for a conversation that a stranger brought from it.
-query "INSERT INTO spaces (id, creator, kind, moved_from, moved_space) VALUES (1000000, sha256('stranger'), 2, 'gone.example.net', 1)" >/dev/null
+stranger=d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a # RFC 8032's first example key
+query "INSERT INTO spaces (id, creator, kind, moved_from, moved_space) VALUES (1000000, '\\x$stranger', 2, 'gone.example.net', 1)" >/dev/null
 (cd "$WORK/stack" && docker compose restart moosed >/dev/null 2>&1) && does_here start
 until_out "server: gone.example.net untold"
 # Makes an account that is signed in on one device, in the database, and a file
@@ -880,6 +881,16 @@ does_here start
 no_private "a third link" "there can't be three" new-link
 no_private "ending the old link before each server has the new one" "To go on without them: sudo .* private forget-old --cut-off off.example.net --cut-off old.example.net" forget-old --yes
 check "it names those that don't, and why" "grep -q 'old.example.net runs a version' '$WORK/outv' && grep -q \"off.example.net hasn't answered\" '$WORK/outv' && ! grep -q friend '$WORK/outv'"
+# A copy of a conversation that the community's owner is in, which a stranger
+# brought here and nobody opened.
+query "INSERT INTO spaces (id, creator, kind, moved_from, moved_space) VALUES (1000001, '\\x$stranger', 0, 'far.example.net', 1);
+    INSERT INTO governance_log (space, sequence, hash, entry) SELECT 1000001, 0, hash, entry FROM governance_log WHERE space = 0 AND sequence = 0" >/dev/null
+(cd "$WORK/stack" && docker compose restart moosed >/dev/null 2>&1) && does_here start
+until_out "server: far.example.net unopened"
+no_private "ending the old link while nobody here has opened what a server shares" "To go on without them: sudo .* --cut-off far.example.net --cut-off off.example.net --cut-off old.example.net" forget-old --yes
+check "it says who can help" "grep -q 'Nobody here has opened the conversation shared with far.example.net since the update' '$WORK/outv' && grep -q 'far.example.net, leave it out with --cut-off far.example.net\$' '$WORK/outv'"
+query "DELETE FROM governance_log WHERE space = 1000001; DELETE FROM spaces WHERE id = 1000001" >/dev/null
+(cd "$WORK/stack" && docker compose restart moosed >/dev/null 2>&1) && does_here start
 (export MOOSE_IMAGE=moose:test-next; does_here update) || exit 1
 check "both still work after an update" "by_door '$door' && by_door '$door2'"
 until_out "server: friend.example.net ok"
