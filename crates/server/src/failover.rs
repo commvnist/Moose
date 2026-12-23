@@ -1678,7 +1678,8 @@ async fn tell_one(app: &App, id: u64, to: &Host) -> Result<bool, String> {
             ANSWER_BYTES,
         )
         .await?;
-    if status == reqwest::StatusCode::NOT_FOUND {
+    // A private server whose door this one doesn't know yet answers 404 too.
+    if crate::doors::no_such(status, &answer) {
         // It holds no copy the log names it for: nothing to tell.
         return Ok(true);
     }

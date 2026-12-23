@@ -212,6 +212,13 @@ pub(crate) async fn told_to(app: &App) -> Result<BTreeSet<Host>, ServerError> {
     Ok(told)
 }
 
+/// Whether an answer is Moose's own 404: a private server's Caddy gives one
+/// with nothing in it to whoever comes without its door.
+pub(crate) fn no_such(status: StatusCode, body: &[u8]) -> bool {
+    status == StatusCode::NOT_FOUND
+        && serde_json::from_slice::<crate::account::ErrorBody>(body).is_ok()
+}
+
 /// How often what is due is looked for, and how often who this server deals
 /// with is.
 const ROUND: Duration = Duration::from_secs(5);
@@ -409,14 +416,7 @@ async fn greet(app: &App, domain: &Host) -> Option<bool> {
         .await;
     match answer {
         Ok(a) if a.status == StatusCode::NO_CONTENT => Some(false),
-        // Moose's own 404, and not that of a private server whose door
-        // this one doesn't know.
-        Ok(a)
-            if a.status == StatusCode::NOT_FOUND
-                && serde_json::from_slice::<crate::account::ErrorBody>(&a.body).is_ok() =>
-        {
-            Some(true)
-        }
+        Ok(a) if no_such(a.status, &a.body) => Some(true),
         Ok(a) => {
             tracing::debug!(server = %domain, status = %a.status, "a server took no hello; it is greeted again");
             None
