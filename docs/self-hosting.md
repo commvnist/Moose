@@ -201,6 +201,10 @@ time your people's apps are open, while the old one still works. Someone from
 elsewhere who wants to add one of your people first needs the link, pasted
 under "Add a server", or your member adds them instead.
 
+So a new link doesn't shut out your people's friends. If one of them gave the
+link away, whoever has them as a friend must remove or block them first, and
+you make the new link after that.
+
 **If the link got out,** `sudo moose private new-link` makes another, and
 people's apps change over the next time they are open. Webhooks, bots and
 open invites don't: those with the old link in their address stop when it

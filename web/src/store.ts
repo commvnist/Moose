@@ -129,8 +129,9 @@ export interface FriendEntry {
   /// The version of the friend's document whose home last confirmed
   /// `address` after a move: an address from an older one is never taken.
   addressVersion?: number;
-  /// The door of the friend's home, where that is private.
-  door?: string;
+  /// The door of the friend's home, where that is private, and which server
+  /// it is of: never tried at another, where the friend may have moved.
+  door?: { host: string; door: string };
   /// The door of this account's home that the friend was told last.
   toldDoor?: string;
 }

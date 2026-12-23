@@ -21,9 +21,11 @@ interface Way {
   /// The door that let this device in last.
   door: string | null;
   /// One a link or the server itself gave, which takes `door`'s place once it
-  /// lets this device in; and one from the account's list, tried last.
+  /// lets this device in; those from the account's list and its friends, the
+  /// newest first, tried where neither does; and one a stranger gave, last.
   offered: string | null;
-  spare: string | null;
+  spares: string[];
+  guest: string | null;
   /// Those last turned away.
   refused: Set<string>;
   hidden: boolean;
@@ -59,6 +61,8 @@ const ENTER_MS = 5_000;
 /// something speaks against it (`doubt`).
 const FRESH_MS = 10_000;
 const LOOK_AGAIN_MS = 30_000;
+/// The most spares kept of a server, each of which may be tried in turn.
+const SPARES = 8;
 
 const ways = new Map<string, Way>();
 
@@ -77,7 +81,7 @@ function wayTo(host: string): Way {
   let w = ways.get(host);
   if (!w) {
     w = {
-      ...{ door: null, offered: null, spare: null, refused: new Set<string>(), hidden: false, through: false, askedAt: 0, asking: null },
+      ...{ door: null, offered: null, spares: [], guest: null, refused: new Set<string>(), hidden: false, through: false, askedAt: 0, asking: null },
       ...{ shutOut: false, lookedAt: 0, looking: null },
     };
     ways.set(host, w);
@@ -173,7 +177,7 @@ async function answers(host: string): Promise<boolean> {
 /// Whether a door of `host` is to be tried before anything is sent there.
 export function asksFirst(host: string): boolean {
   const w = ways.get(host);
-  if (!w || !(w.door || w.offered || w.spare)) return false;
+  if (!w || !(w.door || w.offered || w.guest || w.spares.length > 0)) return false;
   return w.through ? w.askedAt === 0 : Date.now() - w.askedAt > FRESH_MS;
 }
 
@@ -190,7 +194,7 @@ export async function enter(host: string): Promise<string | null> {
     w.through = false;
     const tried = new Set<string>();
     // One given while another is tried has its turn before anyone is told.
-    const next = () => (w.through ? [w.offered] : [w.offered, w.door, w.spare]).find((door) => door && !tried.has(door));
+    const next = () => (w.through ? [w.offered] : [w.offered, w.door, ...w.spares, w.guest]).find((door) => door && !tried.has(door));
     for (;;) {
       for (let door = next(); door; door = next()) {
         tried.add(door);
@@ -207,7 +211,7 @@ export async function enter(host: string): Promise<string | null> {
         }
         w.refused.delete(door);
         // The one before is kept for as long as it may still be of use.
-        if (w.door && w.door !== door) w.spare = w.door;
+        if (w.door && w.door !== door) w.spares = [w.door, ...w.spares.filter((s) => s !== w.door)].slice(0, SPARES);
         w.door = door;
         w.through = true;
         w.shutOut = false;
@@ -240,12 +244,16 @@ export async function offer(host: string, door: string) {
   if (!w.door && host === own) await kept((ways) => ways.put({ door, hidden: false } satisfies KeptWay, own));
 }
 
-/// Takes a door the account's list has for `host`: older than this device's,
-/// perhaps, so tried only where that one no longer works.
-export function spare(host: string, door: string) {
+/// Takes a door the account's list or a friend has for `host`: older than
+/// this device's, perhaps, so tried only where that one no longer works.
+/// `guest`: from somebody who may be anyone, so it takes no other's place.
+export function spare(host: string, door: string, guest = false) {
   const w = wayTo(host);
-  if (!isDoor(door) || host === own || w.door === door || w.spare === door) return;
-  w.spare = door;
+  if (!isDoor(door) || host === own || w.door === door || w.spares.includes(door)) return;
+  if (guest) {
+    if (w.guest === door) return;
+    w.guest = door;
+  } else w.spares = [door, ...w.spares].slice(0, SPARES);
   if (!w.through) w.askedAt = 0;
 }
 
@@ -330,7 +338,7 @@ export async function afterFailing(host: string): Promise<"in" | "out" | "away">
 /// proxy answers then too.
 export function shutOut(host: string): boolean {
   const w = ways.get(host);
-  return !!w?.shutOut && (host === own || w.hidden || !!(w.door || w.spare));
+  return !!w?.shutOut && (host === own || w.hidden || !!(w.door || w.spares.length > 0));
 }
 
 // -- Requests --------------------------------------------------------------------

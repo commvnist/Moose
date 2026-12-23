@@ -144,7 +144,8 @@ pub fn open_inbox_item(identity: &str, item: &str) -> Result<String, JsError> {
 /// communityCopies}`: the server's name, its key and when it was made (Unix
 /// seconds; 0 where it doesn't say), whether it runs calls for spaces hosted elsewhere,
 /// whether it hosts conversations for the members of its community, and
-/// whether it keeps and serves copies of communities.
+/// whether it keeps and serves copies of communities, and whether apps there
+/// take the doors friends give.
 #[wasm_bindgen]
 pub fn server_card(card: &[u8]) -> Result<String, JsError> {
     use moose_core::keys::Purpose;
@@ -159,6 +160,7 @@ pub fn server_card(card: &[u8]) -> Result<String, JsError> {
         "calls": body.accepts.is_some_and(|a| a.calls),
         "members": body.accepts.is_some_and(|a| a.members),
         "communityCopies": body.accepts.is_some_and(|a| a.community_copies),
+        "doors": body.accepts.is_some_and(|a| a.friends_doors),
     })
     .to_string())
 }

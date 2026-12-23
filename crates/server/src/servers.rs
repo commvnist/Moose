@@ -151,6 +151,7 @@ impl ServerIdentity {
                 calls: config.federated_calls && config.livekit.is_some(),
                 members: config.hub_moves && config.host_for_members,
                 community_copies: config.replicas,
+                friends_doors: true,
             }),
             key_made_at: made_at.try_into().unwrap_or(0),
         };

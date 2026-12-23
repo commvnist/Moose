@@ -360,6 +360,9 @@ test("a friend elsewhere answers someone on a private server, hears of its new l
   const [ada, eve, bea] = [await adas.newPage(), await eves.newPage(), await beas.newPage()];
   const tried = new Set<string>();
   eves.on("request", (r) => r.url().startsWith("https://hidden.localhost/") && tried.add(r.url()));
+  // What Eve's app has read of its inbox, it deletes there.
+  let read = 0;
+  eves.on("request", (r) => void (r.method() === "DELETE" && /\/v1\/inbox\/\d+$/.test(r.url()) && read++));
   // What goes through the other server names no door.
   adas.on("request", (r) => {
     if (r.url().startsWith("https://open.localhost/") && /1{32}|2{32}/.test(r.postData() ?? "")) told.push(`sent ${r.url()}`);
@@ -375,9 +378,14 @@ test("a friend elsewhere answers someone on a private server, hears of its new l
   await direct([eve, "Eve"], [ada, "Ada"], "and back");
   expect(tried).toContain(`https://hidden.localhost/${FIRST}/enter`);
 
+  const before = read;
   await hidden.run({ door: SECOND, before: FIRST, private: true });
-  await expect.poll(() => tried.has(`https://hidden.localhost/${SECOND}/enter`), { timeout: 90_000 }).toBe(true);
+  await expect.poll(() => read, { timeout: 90_000 }).toBeGreaterThan(before);
+  // The door she has does until it ends; then she gets in by the new one.
+  expect([...tried].filter((url) => url.includes(SECOND))).toEqual([]);
   await hidden.run({ door: SECOND, private: true });
+  await eve.reload();
+  await expect.poll(() => tried.has(`https://hidden.localhost/${SECOND}/enter`), { timeout: 90_000 }).toBe(true);
 
   // A new device of Eve's has it from her account.
   const another = await browserOf(browser);
