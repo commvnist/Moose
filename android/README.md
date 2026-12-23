@@ -43,9 +43,13 @@ Android may stop an app that is out of sight as it stands, and when it goes on
 the WebView looks first. So with less than 4 GB to spare the app ends 5 seconds
 after it is out of sight, unless there is a call, a file on its way, or one
 being picked. With more, a process beside it looks about every 15 minutes.
-`RoomOnPhoneTest` finds on an emulator
-whether a WebView still keeps to that rule; it fills the disk, so it runs only
-when asked for, as the file says.
+`RoomOnPhoneTest` finds on an emulator whether a WebView still keeps to that
+rule; it fills the disk, so it runs only when asked for, as the file says.
+
+Microphone and camera: Capacitor gives them only to pages at its own address,
+and the app's pages have a server's, so `AppChromeClient` asks Android itself
+(`Captures.java` has who gets them). After an update of Capacitor or of the
+Android tools, make a call from an emulator to a browser.
 
 Saved data: the account is kept as the website keeps it, encrypted in the
 app's private storage, and excluded from backups and device transfers.
