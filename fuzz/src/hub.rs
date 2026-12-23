@@ -674,11 +674,14 @@ pub struct World {
     pub sides: Vec<Side>,
     /// Unix milliseconds.
     pub now: u64,
+    /// How much of that is from clocks set anew, not from time that passed.
+    pub set: u64,
 }
 
 impl World {
     pub fn connect(&mut self, side: usize) {
         let (now, side_) = (self.now, &mut self.sides[side]);
+        side_.engine.steady(now, now - self.set);
         side_.asked.clear();
         if side_.engine.space() == 0 {
             let challenge = pb::Challenge {
@@ -783,8 +786,15 @@ impl World {
     pub fn later(&mut self, by: u64) {
         self.now += by;
         for side in &mut self.sides {
+            side.engine.steady(self.now, self.now - self.set);
             side.engine.tick(self.now);
             side.hear_back();
         }
+    }
+
+    /// Everybody's clock is set `by` further on.
+    pub fn set_clock(&mut self, by: u64) {
+        self.set += by;
+        self.later(by);
     }
 }

@@ -187,6 +187,7 @@ pub fn engine() -> Seeds {
         ..Default::default()
     };
     let away = pb::MemberStatus {
+        raised: 60_000_000,
         state: State::Away as i32,
         ..busy.clone()
     };
@@ -484,6 +485,9 @@ pub fn engine() -> Seeds {
                     (WRITE, b"too late".to_vec()),
                     later(5),
                     act(1, b"hello"),
+                    settle(),
+                    // The clock is set ten minutes on.
+                    later(10),
                     settle(),
                 ],
             ),

@@ -169,6 +169,7 @@ impl Kept {
         let hub = Hub::new(Some(start(which)), mode);
         let mut world = World {
             now: start(which).time * 1000,
+            set: 0,
             hub,
             sides: vec![],
         };
@@ -312,6 +313,7 @@ impl Run {
                     hub,
                     sides: vec![side],
                     now: kept.now,
+                    set: 0,
                 },
                 channel: kept.channel,
                 keys: kept.keys.clone(),
@@ -402,7 +404,12 @@ impl Run {
             FRAME => self.world.receive(0, bytes),
             LATER => {
                 let steps = [1, 50, 1_000, 20_000, 600_000, 90_000_000];
-                self.world.later(steps[choice % steps.len()]);
+                let by = steps[choice % steps.len()];
+                if (choice / steps.len()).is_multiple_of(2) {
+                    self.world.later(by);
+                } else {
+                    self.world.set_clock(by);
+                }
             }
             AGAIN => {
                 self.world.sides[0].engine.disconnected();
@@ -534,6 +541,7 @@ impl Run {
             let said = pb::MemberStatus::decode(bytes).unwrap_or_default();
             let status = Status {
                 changed_at: said.changed_at,
+                raised: said.raised,
                 state: said.state(),
                 state_until: said.state_until,
                 emoji: said.emoji,
