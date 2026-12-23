@@ -42,6 +42,7 @@ use crate::gateway::now_seconds;
 use crate::identity::Session;
 use crate::limits::Limiter;
 use crate::shares::{Holder, NoRoom, Shares, Taken};
+use crate::uploaders::{MARK_BYTES, Marks, uploaded_by};
 
 /// Files a message may carry.
 pub const MAX_ATTACHMENTS: usize = 10;
@@ -64,7 +65,7 @@ const NEARLY_FULL: f64 = 0.8;
 const QUIET_AGAIN: f64 = 0.75;
 
 const OUT_OF_SPACE: &str = "This server is out of space for files. Ask its owner for more room.";
-const SHARE_USED: &str = "You've used your share of this server's space for files. Delete some files you sent on it, or ask its owner for more room.";
+const SHARE_USED: &str = "You've used your share of this server's space for files. Files you sent in conversations count for up to 60 days, even if someone else deletes them. Delete some of them yourself, or ask its owner for more room.";
 const GONE: &str = "That file is already gone.";
 
 /// Who starts an upload: a signed-in device, or (decision record 0006) an
@@ -180,6 +181,12 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .strip_prefix("Bearer ")
 }
 
+/// Who was given `token` for an upload to a conversation.
+fn uploader_in(token: &str) -> Option<PublicKey> {
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token);
+    PublicKey::from_bytes(token.ok()?.get(32..)?).ok()
+}
+
 fn sha256(bytes: &[u8]) -> Vec<u8> {
     Sha256::digest(bytes).to_vec()
 }
@@ -210,6 +217,7 @@ impl Media {
         max_file_mb: u64,
         cap_gb: u64,
         secret: [u8; 32],
+        bus: Option<Arc<crate::bus::Bus>>,
     ) -> Result<Self, ServerError> {
         let (max_sealed, cap) = limits(max_file_mb, cap_gb)?;
         // A name of its own, so processes starting together on one folder
@@ -228,7 +236,7 @@ impl Media {
                 dir.display()
             )));
         }
-        let shares = Shares::new(pool.clone(), &dir, cap).await?;
+        let shares = Shares::new(pool.clone(), &dir, cap, bus).await?;
         let per_hour = ALLOWANCE_BYTES.max(2.0 * max_sealed as f64);
         Ok(Self {
             pool,
@@ -283,7 +291,7 @@ impl Media {
         size: u64,
     ) -> Result<bool, ServerError> {
         let from = Holder::Server(from, account);
-        self.shares.fit(&from, size).await
+        self.shares.fit(&from, size, now_seconds()).await
     }
 
     /// As [`Media::takes_copies`], and counts them as held there, if they do.
@@ -294,7 +302,7 @@ impl Media {
         size: u64,
     ) -> Result<Option<Taken>, ServerError> {
         let from = Holder::Server(from, account);
-        Ok(self.shares.take(&from, size).await?.ok())
+        Ok(self.shares.take(&from, size, now_seconds()).await?.ok())
     }
 
     /// Tells the owner, once, that `used` bytes nearly fill the cap.
@@ -372,7 +380,7 @@ impl Media {
             && community.space() != 0
         {
             let holder = Holder::Person(&session.identity, member);
-            share = match self.shares.take(&holder, c.size).await? {
+            share = match self.shares.take(&holder, c.size, now).await? {
                 Ok(taken) => Some(taken),
                 Err(no) => {
                     let why = match no {
@@ -383,20 +391,25 @@ impl Media {
                 }
             };
         }
+        let marks = match who {
+            Uploader::Signed(session) => Some(self.shares.uploaders.marks(&session.identity).await),
+            Uploader::Sealed(_) => None,
+        };
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
         let used: i64 = sqlx::query_scalar("SELECT bytes FROM media_usage FOR UPDATE")
             .fetch_one(&mut *tx)
             .await
             .map_err(ServerError::from)?;
+        let mut token = crate::random_bytes::<32>().to_vec();
         // A sealed upload was paid for in full; its uploader is its secret.
-        let (uploader, attach_secret) = match who {
-            Uploader::Signed(session) => {
+        let (uploader, attach_secret) = match (who, &marks) {
+            (Uploader::Signed(session), Some(marks)) => {
                 let waiting: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM blobs
-                     WHERE uploader = $1 AND attached_at IS NULL AND NOT removed AND NOT doomed
+                     WHERE uploader = ANY($1) AND attached_at IS NULL AND NOT removed AND NOT doomed
                        AND (complete OR token_expires > $2)",
                 )
-                .bind(session.identity.as_bytes().as_slice())
+                .bind(&marks.theirs)
                 .bind(i(now))
                 .fetch_one(&mut *tx)
                 .await
@@ -408,11 +421,22 @@ impl Media {
                     )
                     .into());
                 }
-                (*session.identity.as_bytes(), Vec::new())
+                let uploader = if community.is_conversation() {
+                    // For `put`, which only has the token: of that, the row
+                    // keeps a hash.
+                    token.extend_from_slice(session.identity.as_bytes());
+                    marks.newest().to_vec()
+                } else {
+                    session.identity.to_vec()
+                };
+                (uploader, Vec::new())
             }
-            Uploader::Sealed(_) => {
+            _ => {
                 let secret: [u8; 32] = crate::random_bytes();
-                (crate::sealed::uploader_of(&secret)?, secret.to_vec())
+                (
+                    crate::sealed::uploader_of(&secret)?.to_vec(),
+                    secret.to_vec(),
+                )
             }
         };
         if (used as u64).saturating_add(c.size) > self.cap {
@@ -441,8 +465,7 @@ impl Media {
                 })?;
         }
         let blob: [u8; 16] = crate::random_bytes();
-        let token =
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(crate::random_bytes::<32>());
+        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token);
         sqlx::query(
             "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires, read_hash, created_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
@@ -450,7 +473,7 @@ impl Media {
         .bind(blob.as_slice())
         .bind(i(community.space()))
         .bind(i(c.channel))
-        .bind(uploader.as_slice())
+        .bind(&uploader)
         .bind(i(c.size))
         .bind(sha256(token.as_bytes()))
         .bind(i(now + TOKEN_SECONDS))
@@ -495,20 +518,23 @@ impl Media {
         )
     }
 
-    /// Gives up an upload of `uploader`'s (an identity's key, or a sealed
-    /// upload's [`crate::sealed::uploader_of`]) that isn't attached.
-    pub async fn remove(&self, uploader: &[u8; 32], r: &pb::RemoveUpload) -> Result<(), Failure> {
+    /// Gives up an upload that isn't attached, of the person with these
+    /// `marks`, or a sealed one ([`crate::sealed::uploader_of`]).
+    pub async fn remove(&self, marks: &Marks, r: &pb::RemoveUpload) -> Result<(), Failure> {
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
         sqlx::query("SELECT bytes FROM media_usage FOR UPDATE")
             .execute(&mut *tx)
             .await
             .map_err(ServerError::from)?;
-        let row = sqlx::query(
+        let row = sqlx::query(concat!(
             "SELECT size, removed, doomed, attached_at IS NOT NULL FROM blobs
-             WHERE id = $1 AND uploader = $2 FOR UPDATE",
-        )
+             WHERE id = $1 AND ",
+            uploaded_by!("$2", "$3"),
+            " FOR UPDATE"
+        ))
         .bind(&r.blob)
-        .bind(uploader.as_slice())
+        .bind(&marks.theirs)
+        .bind(&marks.keys)
         .fetch_optional(&mut *tx)
         .await
         .map_err(ServerError::from)?;
@@ -540,7 +566,10 @@ impl Media {
     }
 
     /// Attaches `blobs` to message `message`, inside the transaction that
-    /// stores it, each only if `uploaders` (in the same order) uploaded it.
+    /// stores it, each only if `uploaders` (in the same order) uploaded it,
+    /// or in a conversation the person with these `marks`. A conversation's
+    /// files no longer say who did. Answers with their bytes.
+    #[allow(clippy::too_many_arguments)]
     pub async fn attach(
         tx: &mut sqlx::PgConnection,
         space: u64,
@@ -549,16 +578,21 @@ impl Media {
         blobs: &[Vec<u8>],
         message: i64,
         now: u64,
-    ) -> Result<(), Failure> {
+        marks: Option<&Marks>,
+    ) -> Result<u64, Failure> {
         let uploaders: Vec<&[u8]> = uploaders.iter().map(|u| u.as_slice()).collect();
-        let attached = sqlx::query(
-            "UPDATE blobs SET message = $1, attached_at = $2
-             FROM unnest($3::bytea[], $4::bytea[]) AS a(id, uploader)
-             WHERE blobs.id = a.id AND blobs.uploader = a.uploader
+        let attached: Vec<i64> = sqlx::query_scalar(concat!(
+            "UPDATE blobs SET message = $1, attached_at = $2,
+               uploader = CASE WHEN $8 THEN '' ELSE uploader END
+             FROM unnest($3::bytea[], $4::bytea[]) AS a(blob, its)
+             WHERE id = a.blob AND CASE WHEN $8 THEN ",
+            uploaded_by!("$9", "$10"),
+            " ELSE uploader = a.its END
                AND space = $5 AND channel = $6
                AND complete AND attached_at IS NULL AND NOT removed AND NOT doomed
-               AND created_at > $7",
-        )
+               AND created_at > $7
+             RETURNING size"
+        ))
         .bind(message)
         .bind(i(now))
         .bind(blobs)
@@ -566,18 +600,20 @@ impl Media {
         .bind(i(space))
         .bind(i(channel))
         .bind(i(now.saturating_sub(ATTACH_WITHIN_SECONDS)))
-        .execute(&mut *tx)
+        .bind(marks.is_some())
+        .bind(marks.map_or(&[][..], |m| m.theirs.as_slice()))
+        .bind(marks.and_then(|m| m.keys.as_deref()))
+        .fetch_all(&mut *tx)
         .await
-        .map_err(ServerError::from)?
-        .rows_affected();
-        if attached as usize != blobs.len() {
+        .map_err(ServerError::from)?;
+        if attached.len() != blobs.len() {
             return Err(ApiError::new(
                 ErrorCode::NotFound,
                 "A file didn't finish uploading. Attach it again.",
             )
             .into());
         }
-        Ok(())
+        Ok(attached.iter().map(|size| *size as u64).sum())
     }
 
     /// Takes an upload's body, if its token is good, into a part file, and
@@ -608,7 +644,12 @@ impl Media {
         };
         // The account may have been suspended or deleted since. A sealed
         // upload names nobody.
-        if let Ok(uploader) = PublicKey::from_bytes(&uploader) {
+        let uploader = if uploader.len() == MARK_BYTES {
+            uploader_in(token)
+        } else {
+            PublicKey::from_bytes(&uploader).ok()
+        };
+        if let Some(uploader) = uploader {
             let keys = crate::operator::keys_anywhere(app, &uploader).await;
             match crate::operator::shut_out(&self.pool, &keys).await {
                 Ok(None) => {}

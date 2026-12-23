@@ -3,6 +3,7 @@
 
 mod common;
 
+use common::kept::stop;
 use common::*;
 
 /// A founded server whose owner, Alice, is a home account with a group
@@ -553,4 +554,446 @@ async fn one_conversation_the_sweep_fails_on_holds_up_no_other() {
     left.sort();
     unfounded.sort();
     assert_eq!(left, unfounded, "{last} is deleted");
+}
+
+/// Alice's text channel in the conversation she has open, with slow mode of
+/// `slowmode_seconds`.
+async fn text_channel(a: &mut Client, alice: &Person, slowmode_seconds: u32) -> u64 {
+    let create = Change::CreateChannel(pb::CreateChannel {
+        kind: pb::ChannelKind::Text.into(),
+        name: "chat".into(),
+        slowmode_seconds,
+        ..Default::default()
+    });
+    let entry = a.entry(&alice.identity, create).await;
+    a.submit(entry).await.unwrap().sequence
+}
+
+/// As [`text_channel`], with its group started; and the group's epoch.
+async fn channel_in(a: &mut Client, alice: &Person, slowmode_seconds: u32) -> (u64, u64) {
+    let channel = text_channel(a, alice, slowmode_seconds).await;
+    (channel, start_group(a, alice, channel).await)
+}
+
+async fn sent(client: &mut Client, m: pb::SendMessage) -> Result<pb::MessageAccepted, pb::Error> {
+    match client.request(Request::SendMessage(m)).await? {
+        Reply::MessageAccepted(accepted) => Ok(accepted),
+        other => panic!("unexpected reply {other:?}"),
+    }
+}
+
+/// The device a message is stored with.
+async fn stored_device(server: &TestServer, id: u64) -> Option<Vec<u8>> {
+    sqlx::query_scalar("SELECT sender_device FROM messages WHERE id = $1")
+        .bind(id as i64)
+        .fetch_optional(&server.pool)
+        .await
+        .unwrap()
+}
+
+fn deletion(id: u64, secret: [u8; 32]) -> Vec<pb::Deletion> {
+    vec![pb::Deletion {
+        id,
+        secret: secret.to_vec(),
+    }]
+}
+
+#[tokio::test]
+async fn a_conversation_s_messages_are_kept_and_passed_on_without_their_sender() {
+    let (server, alice, mut a, bob, mut b, _) = group_with_bob().await;
+    let (channel, epoch) = channel_in(&mut a, &alice, 0).await;
+    let of = |n: u8| pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![n; 32],
+        send_id: vec![n; 16],
+        ..Default::default()
+    };
+    let text = pb::SendMessage {
+        delete_tag: moose_core::deletion::tag(&[1; 32]).to_vec(),
+        ..of(1)
+    };
+    let keys = pb::SendMessage {
+        control: true,
+        ..of(2)
+    };
+    // As an app from before 0.7 sends one: nothing else shows it to be his.
+    let untagged = of(3);
+    let his = bob.device.public().to_vec();
+    let mut ids = Vec::new();
+    for (m, device) in [(&text, vec![]), (&keys, vec![]), (&untagged, his.clone())] {
+        let id = sent(&mut b, m.clone()).await.unwrap().id;
+        assert_eq!(stored_device(&server, id).await, Some(device.clone()));
+        let told = a
+            .event_where(|e| match e {
+                pb::event::Event::Message(m) if m.id == id => Some(m),
+                _ => None,
+            })
+            .await;
+        assert_eq!(told.sender_device, device);
+        ids.push((id, device));
+    }
+    let history = Request::GetHistory(pb::GetHistory {
+        channel,
+        ..Default::default()
+    });
+    let Reply::Messages(read) = a.request(history).await.unwrap() else {
+        panic!("no history")
+    };
+    let mut read: Vec<_> = read
+        .messages
+        .into_iter()
+        .map(|m| (m.id, m.sender_device))
+        .collect();
+    read.sort();
+    assert_eq!(read, ids);
+
+    // Each comes again, its answer lost: the one stored answers, also where
+    // it was stored with its sender, as before 0.10.
+    for (m, (id, _)) in [&text, &keys, &untagged].into_iter().zip(&ids) {
+        assert_eq!(sent(&mut b, m.clone()).await.unwrap().id, *id);
+    }
+    sqlx::query("UPDATE messages SET sender_device = $1, send_id = $2 WHERE id = $3")
+        .bind(&his)
+        .bind(&text.send_id)
+        .bind(ids[0].0 as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(sent(&mut b, text.clone()).await.unwrap().id, ids[0].0);
+    sqlx::query("UPDATE messages SET sender_device = '' WHERE id = $1")
+        .bind(ids[0].0 as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+
+    // Bob deletes his own and Alice can't; nor does a deletion say whose.
+    for (n, id) in [(1, ids[0].0), (3, ids[2].0)] {
+        let hers = pb::SendMessage {
+            deletes: deletion(id, [9; 32]),
+            ..of(10 + n)
+        };
+        let refused = sent(&mut a, hers).await.unwrap_err();
+        assert_eq!(code(&refused), ErrorCode::NotPermitted);
+        let own = pb::SendMessage {
+            deletes: deletion(id, [n; 32]),
+            ..of(20 + n)
+        };
+        let accepted = sent(&mut b, own.clone()).await.unwrap();
+        assert_eq!(accepted.deleted, [id]);
+        assert_eq!(stored_device(&server, id).await, None);
+        assert_eq!(stored_device(&server, accepted.id).await, Some(vec![]));
+        assert_eq!(sent(&mut b, own).await.unwrap(), accepted);
+    }
+    // The text, sent once more, is told of as deleted, not stored again.
+    assert_eq!(sent(&mut b, text).await.unwrap().deleted, [ids[0].0]);
+}
+
+/// Slow mode goes by who sent what is stored, so there the sender stays.
+#[tokio::test]
+async fn slow_mode_holds_a_conversation_s_member_back() {
+    let (server, alice, mut a, bob, mut b, _) = group_with_bob().await;
+    let (channel, epoch) = channel_in(&mut a, &alice, 3600).await;
+    let text = |n: u8| pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![n; 32],
+        send_id: vec![n; 16],
+        delete_tag: moose_core::deletion::tag(&[n; 32]).to_vec(),
+        ..Default::default()
+    };
+    let first = sent(&mut b, text(1)).await.unwrap();
+    let device = bob.device.public().to_vec();
+    assert_eq!(stored_device(&server, first.id).await, Some(device));
+    let refused = sent(&mut b, text(2)).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::RateLimited);
+}
+
+#[tokio::test]
+async fn a_conversation_s_files_are_kept_without_who_uploaded_them() {
+    let (server, alice, mut a, bob, mut b, _) = group_with_bob().await;
+    let (channel, epoch) = channel_in(&mut a, &alice, 0).await;
+    let create = pb::CreateUpload {
+        channel,
+        size: 4,
+        read_hash: vec![1; 32],
+        payment: None,
+    };
+    let Reply::UploadReady(ready) = b.request(Request::CreateUpload(create)).await.unwrap() else {
+        panic!("no upload")
+    };
+    let name: String = ready.blob.iter().map(|b| format!("{b:02x}")).collect();
+    let put = reqwest::Client::new()
+        .put(format!("http://{}/v1/media/{name}", server.addr))
+        .bearer_auth(&ready.token)
+        .body(vec![1u8; 4])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), 204);
+    let uploader = async || -> Vec<u8> {
+        sqlx::query_scalar("SELECT uploader FROM blobs")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap()
+    };
+    let with_file = pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![1; 32],
+        send_id: vec![1; 16],
+        delete_tag: moose_core::deletion::tag(&[1; 32]).to_vec(),
+        attachments: vec![ready.blob.clone()],
+        ..Default::default()
+    };
+    // Until it is sent only Bob can send it, and nothing says it is his.
+    let unsent = uploader().await;
+    assert_eq!(unsent.len(), 40);
+    assert!(!unsent.windows(32).any(|w| w == bob.id().as_bytes()));
+    let hers = pb::SendMessage {
+        send_id: vec![2; 16],
+        ..with_file.clone()
+    };
+    let refused = sent(&mut a, hers).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotFound);
+    sent(&mut b, with_file).await.unwrap();
+    assert_eq!(uploader().await, Vec::<u8>::new());
+}
+
+/// What an upload stores names nobody, and still takes no file for an
+/// account suspended meanwhile.
+#[tokio::test]
+async fn an_upload_to_a_conversation_ends_with_its_account_s_suspension() {
+    use moose_server::operator;
+    let (server, alice, mut a, bob, mut b, _) = group_with_bob().await;
+    make_home_account(&server, &bob, "bob").await;
+    let (channel, _) = channel_in(&mut a, &alice, 0).await;
+    let create = pb::CreateUpload {
+        channel,
+        size: 4,
+        read_hash: vec![1; 32],
+        payment: None,
+    };
+    let Reply::UploadReady(ready) = b.request(Request::CreateUpload(create)).await.unwrap() else {
+        panic!("no upload")
+    };
+    let name: String = ready.blob.iter().map(|b| format!("{b:02x}")).collect();
+    let put = async || {
+        let sent = reqwest::Client::new()
+            .put(format!("http://{}/v1/media/{name}", server.addr))
+            .bearer_auth(&ready.token)
+            .body(vec![1u8; 4])
+            .send();
+        sent.await.unwrap().status()
+    };
+    operator::suspend(&server.pool, "bob").await.unwrap();
+    assert_eq!(put().await, 403);
+    operator::resume(&server.pool, "bob").await.unwrap();
+    assert_eq!(put().await, 204);
+}
+
+type OldRow = (i64, i64, Vec<u8>, Option<Vec<u8>>);
+
+/// What an earlier version stored, also one run for a while after this one:
+/// cleared at the next start. Slow mode and texts without a tag keep their
+/// sender, and so does the community.
+#[tokio::test]
+async fn senders_stored_before_are_forgotten_at_the_next_start() {
+    let (mut server, alice, mut a, bob, _, space) = group_with_bob().await;
+    let chat = text_channel(&mut a, &alice, 0).await;
+    let slow = text_channel(&mut a, &alice, 3600).await;
+    let db = server.pool.clone();
+    let tag = moose_core::deletion::tag(&[1; 32]).to_vec();
+    let his = bob.device.public().to_vec();
+    let hers = alice.device.public().to_vec();
+    // Id, space, channel, device, control, send id, tag, what it deletes.
+    let rows = [
+        (1i64, space, chat, &his, false, Some(1u8), true, false),
+        // Another device's, with the same send id and tag.
+        (2, space, chat, &hers, false, Some(1), true, false),
+        (3, space, chat, &his, true, Some(3), false, false),
+        (4, space, chat, &his, false, Some(4), false, true),
+        (5, space, chat, &his, true, None, false, false),
+        (6, space, chat, &his, false, Some(6), false, false),
+        (7, space, slow, &his, false, Some(7), true, false),
+        (8, 0, chat, &his, false, Some(8), true, false),
+    ];
+    let start = async |round: u8| {
+        let server = TestServer::start_on(db.clone()).await;
+        let stored: Vec<OldRow> =
+            sqlx::query_as("SELECT id, space, sender_device, send_id FROM messages ORDER BY id")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        let sealed = |id: u8, tag: &[u8]| {
+            let all = [b"moose.v1 sealed-send-id", &[id; 16][..], tag].concat();
+            Some(<sha2::Sha256 as sha2::Digest>::digest(all)[..16].to_vec())
+        };
+        let s = space as i64;
+        let none = Vec::new;
+        assert_eq!(
+            stored,
+            [
+                (1, s, none(), sealed(1, &tag)),
+                (2, s, none(), None),
+                (3, s, none(), sealed(3, &[])),
+                (4, s, none(), sealed(4, &[])),
+                (5, s, none(), None),
+                (6, s, his.clone(), Some(vec![6; 16])),
+                (7, s, his.clone(), Some(vec![7; 16])),
+                (8, 0, his.clone(), Some(vec![8; 16])),
+            ],
+            "round {round}"
+        );
+        let files: Vec<Vec<u8>> = sqlx::query_scalar("SELECT uploader FROM blobs ORDER BY id")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+        // Sent in the conversation, waiting there, sent in the community.
+        assert_eq!(files, [vec![], vec![9], vec![9]], "round {round}");
+        let due: bool = sqlx::query_scalar("SELECT vacuum_due FROM senders_forgotten")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert!(!due, "round {round}");
+        server
+    };
+    stop(&mut server);
+    for (id, space, channel, device, control, send_id, tagged, deletes) in rows {
+        sqlx::query(
+            "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time, control,
+                                   send_id, delete_tag, deletes)
+             VALUES ($1, $2, $3, $4, 1, '\\x01', extract(epoch FROM now())::bigint, $5, $6, $7, $8)",
+        )
+        .bind(id)
+        .bind(space as i64)
+        .bind(channel as i64)
+        .bind(device)
+        .bind(control)
+        .bind(send_id.map(|n| vec![n; 16]))
+        .bind(tagged.then_some(&tag))
+        .bind(deletes.then_some(vec![1u8]))
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    for (id, space, message) in [(1u8, space, Some(1i64)), (2, space, None), (3, 0, Some(8))] {
+        sqlx::query(
+            "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires,
+                                read_hash, complete, created_at, attached_at, message)
+             VALUES ($1, $2, $3, '\\x09', 4, $1, 1, decode(repeat('00', 32), 'hex'), true,
+                     extract(epoch FROM now())::bigint, $4, $5)",
+        )
+        .bind(vec![id; 16])
+        .bind(space as i64)
+        .bind(chat as i64)
+        .bind(message.map(|_| 1i64))
+        .bind(message)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    let mut server = start(1).await;
+    stop(&mut server);
+    // 0.9.2, run again for a while, names them again.
+    sqlx::query("UPDATE messages SET sender_device = $1, send_id = $2 WHERE id = 3")
+        .bind(&his)
+        .bind(vec![3u8; 16])
+        .execute(&db)
+        .await
+        .unwrap();
+    start(2).await;
+}
+
+/// Stores `rows` messages of a device in `space` with ids from `first`, as
+/// 0.9.2 does.
+async fn named_messages(db: &sqlx::PgPool, space: u64, first: i64, rows: i64) {
+    sqlx::query(
+        "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time, control)
+         SELECT n, $1, 5, '\\x07', 1, '\\x01', 1700000000, true
+         FROM generate_series($2::bigint, $2 + $3 - 1) n",
+    )
+    .bind(space as i64)
+    .bind(first)
+    .bind(rows)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+async fn still_named(db: &sqlx::PgPool, space: u64) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM messages WHERE space = $1 AND sender_device <> ''")
+        .bind(space as i64)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+/// A large conversation is cleared in batches by id. A message in use is
+/// passed over and found by the next run, and so is what a stopped one left.
+#[tokio::test]
+async fn a_large_conversation_s_senders_are_forgotten_in_batches_with_none_left() {
+    let (server, .., space) = group_with_bob().await;
+    let db = &server.pool;
+    named_messages(db, space, 1, 12_000).await;
+    let mut used = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM messages WHERE id = 7 FOR UPDATE")
+        .execute(&mut *used)
+        .await
+        .unwrap();
+    assert!(!moose_server::senders::forget(&server.app).await.unwrap());
+    assert_eq!(still_named(db, space).await, 1);
+    used.commit().await.unwrap();
+    // PostgreSQL is told what the table holds meanwhile, not only after.
+    let started = std::time::Instant::now();
+    while sqlx::query_scalar::<_, i64>(
+        "SELECT analyze_count FROM pg_stat_user_tables WHERE relname = 'messages'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap()
+        < 3
+    {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "not analyzed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    sqlx::query("UPDATE messages SET sender_device = '\\x07' WHERE id IN (3, 6000, 11999)")
+        .execute(db)
+        .await
+        .unwrap();
+    assert!(moose_server::senders::forget(&server.app).await.unwrap());
+    assert_eq!(still_named(db, space).await, 0);
+}
+
+/// One conversation that can't be read keeps its own senders, and nothing of
+/// the others'.
+#[tokio::test]
+async fn an_unreadable_conversation_keeps_no_other_s_senders() {
+    let (mut server, _, mut a, .., space) = group_with_bob().await;
+    a.space = 0;
+    let broken = a.create_space(pb::SpaceKind::Group).await.unwrap();
+    let db = server.pool.clone();
+    stop(&mut server);
+    named_messages(&db, space, 1, 3).await;
+    named_messages(&db, broken, 11, 3).await;
+    sqlx::query(
+        "INSERT INTO governance_log (space, sequence, entry, hash) VALUES ($1, 0, '\\x00', decode(repeat('00', 32), 'hex'))",
+    )
+    .bind(broken as i64)
+    .execute(&db)
+    .await
+    .unwrap();
+    let server = TestServer::start_on(db.clone()).await;
+    assert_eq!(still_named(&db, space).await, 0);
+    assert_eq!(still_named(&db, broken).await, 3);
+    let due: bool = sqlx::query_scalar("SELECT vacuum_due FROM senders_forgotten")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(!due, "what was cleared is still in the table's files");
+    drop(server);
 }

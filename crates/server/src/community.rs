@@ -388,6 +388,10 @@ pub(crate) fn wide(ip: IpAddr) -> String {
     }
 }
 
+/// Of an identity document whose version is ahead of what changes lead to.
+pub(crate) const CLOCK_MAY_BE_WRONG: &str =
+    "This device's clock may be wrong, so its keys can't be saved. Set the clock and try again.";
+
 pub(crate) fn refused(e: &EntryError) -> ApiError {
     match e {
         EntryError::WrongSequence { .. } | EntryError::WrongPrevious => ApiError::new(
@@ -400,6 +404,11 @@ pub(crate) fn refused(e: &EntryError) -> ApiError {
             ErrorCode::NotPermitted,
             "That would change who can see the channel, which needs the “Manage roles” permission.",
         ),
+        EntryError::OpensHiddenChannel => ApiError::new(
+            ErrorCode::NotPermitted,
+            "That would let people into a channel you can't see. Ask someone who can see it.",
+        ),
+        EntryError::VersionLeaps => ApiError::new(ErrorCode::EntryRefused, CLOCK_MAY_BE_WRONG),
         EntryError::Invalid("banned") => ApiError::banned(),
         EntryError::Invalid("the invite is no longer valid") => ApiError::new(
             ErrorCode::EntryRefused,
@@ -419,9 +428,9 @@ pub(crate) fn refused(e: &EntryError) -> ApiError {
 /// Whether a stored entry is a `TakeOver`, or carries one from the losing
 /// side of a split: a release from before it refuses both.
 fn holds_take_over(entry: &Signed) -> bool {
-    match pb::CommunityEntry::decode(entry.body.as_slice()).map(|e| e.change) {
-        Ok(Some(Change::TakeOver(_))) => true,
-        Ok(Some(Change::LostBranch(lost))) => lost.entries.iter().any(holds_take_over),
+    match community::decode_entry(&entry.body).and_then(|e| e.change) {
+        Some(Change::TakeOver(_)) => true,
+        Some(Change::LostBranch(lost)) => lost.entries.iter().any(holds_take_over),
         _ => false,
     }
 }
@@ -515,6 +524,13 @@ impl CommunityService {
 
     pub fn space(&self) -> u64 {
         self.space
+    }
+
+    /// Whether this is a direct or group conversation, not a community or
+    /// a copy of one.
+    pub fn is_conversation(&self) -> bool {
+        self.creator
+            .is_some_and(|(_, kind)| kind != pb::SpaceKind::Community)
     }
 
     fn sql_space(&self) -> i64 {
@@ -1387,6 +1403,18 @@ impl CommunityService {
             .is_some_and(|c| c.slowmode_seconds > 0)
     }
 
+    /// The channels in slow mode now, as stored.
+    pub async fn slow_channels(&self) -> Vec<i64> {
+        let guard = self.state.read().await;
+        let held = self.held.read().expect("held lock");
+        let state = held.as_ref().map(|h| &h.access).or(guard.as_ref());
+        let channels = state.map(|c| &c.channels).into_iter().flatten();
+        channels
+            .filter(|(_, c)| c.slowmode_seconds > 0)
+            .map(|(id, _)| *id as i64)
+            .collect()
+    }
+
     /// Whether `member` may attach files in some channel now.
     pub async fn may_attach_somewhere(&self, member: &PublicKey, now: u64) -> bool {
         use moose_core::permissions::Permissions;
@@ -1654,12 +1682,14 @@ impl CommunityService {
         out
     }
 
-    /// The retention in days (0: forever).
+    /// The retention in days (0: forever). A conversation has none, whatever
+    /// its log says: apps set none there, and another server wrote its copy.
     pub async fn retention_days(&self) -> u32 {
         self.state
             .read()
             .await
             .as_ref()
+            .filter(|c| !c.is_conversation())
             .map(|c| c.retention_days)
             .unwrap_or(0)
     }
@@ -1896,6 +1926,7 @@ impl CommunityService {
             member_count: c.members.len() as u32,
             root_hash: c.root_hash.to_vec(),
             sealed_name: c.sealed_name.clone(),
+            names_steps: c.steps_to_name(),
         })
     }
 
@@ -2201,7 +2232,19 @@ impl CommunityService {
             // Vouched for by nobody: refused below.
             Ok(())
         };
-        by_rules.map_err(|e| Failure::from(refused(&e)))?;
+        if let Err(e) = by_rules {
+            // Apps from before these rules give such an entry back, and take
+            // any other refusal for a server hiding changes (put_off).
+            if !own && e.is_later_rule() {
+                self.remember_refused(hash, now);
+                return Err(ApiError::new(
+                    ErrorCode::RateLimited,
+                    "This server doesn't take this change. Try again later.",
+                )
+                .into());
+            }
+            return Err(refused(&e).into());
+        }
         // The hub a failover left can still take the community back, with
         // the owner it had then, until it answered the notice of it.
         if let Some(Change::TakeOver(_)) = &entry.change
@@ -3362,6 +3405,32 @@ fn vouches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A field added since 0.9.2 that doesn't decode hides nothing.
+    #[test]
+    fn a_take_over_is_told_by_what_every_release_reads() {
+        // Field 90, a message, as a number.
+        const MALFORMED: [u8; 3] = [0xd0, 0x05, 7];
+        let entry = |change| {
+            let entry = pb::CommunityEntry {
+                change: Some(change),
+                ..Default::default()
+            };
+            Signed {
+                body: [entry.encode_to_vec(), MALFORMED.to_vec()].concat(),
+                signature: vec![],
+            }
+        };
+        let taken = entry(Change::TakeOver(Default::default()));
+        assert!(pb::CommunityEntry::decode(taken.body.as_slice()).is_err());
+        assert!(holds_take_over(&taken));
+        assert!(holds_take_over(&entry(Change::LostBranch(
+            pb::LostBranch {
+                entries: vec![taken],
+            }
+        ))));
+        assert!(!holds_take_over(&entry(Change::Leave(Default::default()))));
+    }
 
     #[test]
     fn a_prefix_is_the_ipv4_address_or_the_ipv6_slash_64() {

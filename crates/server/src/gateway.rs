@@ -403,6 +403,16 @@ fn upload_bound(app: &App) -> Duration {
 /// for the encoding around the commit's fields.
 const MAX_PARTS_BYTES: usize = crate::delivery::MAX_COMMIT_BYTES + 64 * 1024;
 
+/// Whether `part` is as large as one in its place is, where each but the last
+/// holds `each` bytes.
+pub(crate) fn sized(part: &pb::SubmitCommitPart, each: usize) -> bool {
+    if part.last {
+        part.bytes.len() <= each
+    } else {
+        part.bytes.len() == each
+    }
+}
+
 /// Takes one part into the connection's assembly.
 fn take_part(
     app: &Arc<App>,
@@ -431,11 +441,7 @@ fn take_part(
     }
     // Every part but the last is full size, so an upload can't be
     // stretched out a few bytes at a time.
-    let sized = if part.last {
-        part.bytes.len() <= app.config.commit_part_bytes
-    } else {
-        part.bytes.len() == app.config.commit_part_bytes
-    };
+    let sized = sized(&part, app.config.commit_part_bytes);
     let Some(a) = assembly
         .as_mut()
         .filter(|a| sized && a.space == to.0 && a.next == part.index)
@@ -509,6 +515,7 @@ pub async fn upgrade(
         )
             .into_response();
     }
+    let through_door = crate::doors::came_through(&app, &headers);
     let Some(signing_in) = app.signing_in.take(ip) else {
         return (
             axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -532,7 +539,7 @@ pub async fn upgrade(
     ws.max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
-            if let Err(reason) = run(app, socket, ip, unsigned).await {
+            if let Err(reason) = run(app, socket, ip, unsigned, through_door).await {
                 tracing::debug!(reason, "gateway connection closed");
             }
         })
@@ -812,7 +819,19 @@ pub(crate) async fn opened_ready(
         lost_branch: community.lost_side_to_carry().filter(|_| member),
         last_resort_held,
         key_packages_held,
+        message_timer: true,
+        server_time: now_seconds(),
+        door: door_for(app, member),
+        ..Default::default()
     }
+}
+
+/// This server's door, for a member: also where it isn't private, so that
+/// apps have it before they need it.
+fn door_for(app: &App, member: bool) -> String {
+    let door = app.config.door.as_ref().filter(|_| member);
+    door.map(|door| door.as_str().to_owned())
+        .unwrap_or_default()
 }
 
 fn bots_off() -> ApiError {
@@ -858,6 +877,7 @@ async fn run(
     socket: WebSocket,
     ip: IpAddr,
     unsigned: Unsigned,
+    through_door: bool,
 ) -> Result<(), &'static str> {
     // The frame limit is the socket's, set at upgrade: until it signs in,
     // the connection under it reads only what an `Auth` frame needs (its
@@ -1002,7 +1022,17 @@ async fn run(
         lost_branch: None,
         last_resort_held,
         key_packages_held,
+        message_timer: true,
+        server_time: now_seconds(),
+        door: door_for(&app, member),
+        ..Default::default()
     };
+    if through_door
+        && member
+        && let Err(e) = crate::doors::let_in(&app, &session.identity).await
+    {
+        tracing::warn!(error = %e, "that a member's app came through the door couldn't be stored");
+    }
     tx.send(COMMUNITY.reply(request_id, Reply::Ready(ready)))
         .await
         .map_err(|_| "send failed")?;
@@ -1538,6 +1568,9 @@ async fn handle(
             to.error(id, &ApiError::malformed(), "commit part handled above")
         }
         Request::ToHub(_) => to.error(id, &ApiError::malformed(), "to hub handled above"),
+        Request::SetStatus(_) | Request::GetStatuses(_) | Request::SetIdle(_) => {
+            to.error(id, &ApiError::malformed(), "statuses aren't kept here")
+        }
         Request::MoveSpace(m) => {
             if to.0 != 0 {
                 return to.error(id, &ApiError::malformed(), "move space outside space 0");
@@ -1794,7 +1827,14 @@ async fn handle(
                 Err(f) => to.failure(id, f),
             }
         }
-        Request::RemoveUpload(r) => match app.media.remove(session.identity.as_bytes(), &r).await {
+        Request::RemoveUpload(r) => match app
+            .media
+            .remove(
+                &app.media.shares.uploaders.marks(&session.identity).await,
+                &r,
+            )
+            .await
+        {
             Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
             Err(f) => to.failure(id, f),
         },

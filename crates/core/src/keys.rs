@@ -38,6 +38,7 @@ pub enum Purpose {
     SessionProof,
     HandOver,
     RecoveryOrder,
+    MemberStatus,
 }
 
 impl Purpose {
@@ -72,6 +73,7 @@ impl Purpose {
             Purpose::SessionProof => b"moose.v1 session-proof",
             Purpose::HandOver => b"moose.v1 hand-over",
             Purpose::RecoveryOrder => b"moose.v1 recovery-order",
+            Purpose::MemberStatus => b"moose.v1 member-status",
         }
     }
 

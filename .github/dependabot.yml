@@ -1,5 +1,5 @@
 # Weekly update pull requests for every dependency the repository pins:
-# CI actions (pinned by commit), the Rust workspace, each npm project,
+# CI actions (pinned by commit), the Rust workspaces, each npm project,
 # the Android build, the server image's base images and the images the
 # server runs beside.
 version: 2
@@ -9,7 +9,9 @@ updates:
     schedule:
       interval: weekly
   - package-ecosystem: cargo
-    directory: /
+    directories:
+      - /
+      - /fuzz
     schedule:
       interval: weekly
   - package-ecosystem: npm

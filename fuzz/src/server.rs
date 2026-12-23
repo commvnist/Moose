@@ -1,0 +1,245 @@
+//! What reaches the server from other servers, browsers and services, up to
+//! the database.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use moose_core::address::Host;
+use moose_core::community::Hub;
+use moose_core::keys::Purpose;
+use moose_proto::Message;
+use moose_proto::v1::client_frame::Request;
+use moose_proto::v1::{self as pb, Signed};
+use moose_server::servers::public_address;
+use moose_server::{calls, failover, fuzzing};
+
+use crate::log::{GROUP, start};
+use crate::people::{PEOPLE, people};
+use crate::records::Records;
+
+/// A `Moose-Peer` header, whose `now` is the time it is read.
+pub const HEADER: u8 = 0;
+/// An entry that may be a failover.
+pub const FAILOVER: u8 = 1;
+/// An IP address, as 4 or 16 bytes.
+pub const ADDRESS: u8 = 2;
+/// A grant to copy a conversation, signed by its member.
+pub const GRANT: u8 = 3;
+pub const GRANT_HEADER: u8 = 4;
+/// A server's card, signed by the key it names.
+pub const CARD: u8 = 5;
+/// The list of a network, signed by its keeper.
+pub const LIST: u8 = 6;
+const PEER_KINDS: u8 = 7;
+
+pub const HERE: &str = "home.example";
+pub const FROM: &str = "other.example";
+pub const SPACE: u64 = 5;
+pub const NETWORK: &str = "network";
+
+fn host(name: &str) -> Host {
+    Host::parse(name).expect("a host")
+}
+
+fn now() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.expect("after 1970").as_secs()
+}
+
+pub fn peer(data: &[u8]) {
+    for (tag, bytes) in Records(data).take(8) {
+        match tag % PEER_KINDS {
+            HEADER => {
+                let header =
+                    String::from_utf8_lossy(bytes).replace(" now ", &format!(" {} ", now()));
+                if let Some((from, named)) = fuzzing::peer_header(header.as_bytes()) {
+                    assert_eq!(Some(from), named, "read as another server");
+                }
+            }
+            FAILOVER => {
+                let who = &people()[usize::from(tag / PEER_KINDS) % PEOPLE];
+                let entry = who.key.sign(Purpose::CommunityEntry, bytes.to_vec());
+                if let Some((entry, of)) = failover::failover_move(&entry) {
+                    assert_eq!(entry.change, Some(pb::community_entry::Change::HubMove(of)));
+                }
+                if let Ok(any) = Signed::decode(bytes) {
+                    failover::failover_move(&any);
+                }
+            }
+            GRANT => {
+                if let Ok(mut grant) = pb::CopyGrant::decode(bytes) {
+                    // Short of a day, as from now.
+                    grant.expires = grant.expires.min(1 << 32) + now();
+                    let who = &people()[usize::from(tag / PEER_KINDS) % PEOPLE];
+                    let signed = who.key.sign(Purpose::CopyGrant, grant.encode_to_vec());
+                    let me = people()[0].key.public();
+                    if fuzzing::own_grant(&signed, &me, &host(FROM), SPACE, &host(HERE)) {
+                        assert_eq!(grant.member, me.to_vec());
+                        assert_eq!(who.key.public(), me, "another's grant was taken");
+                    }
+                }
+            }
+            GRANT_HEADER => {
+                fuzzing::grant(bytes);
+            }
+            CARD => {
+                let who = &people()[usize::from(tag / PEER_KINDS) % PEOPLE];
+                let card = who.key.sign(Purpose::ServerCard, bytes.to_vec());
+                fuzzing::card(&card.encode_to_vec(), &host(FROM));
+            }
+            LIST => {
+                let who = &people()[usize::from(tag / PEER_KINDS) % PEOPLE];
+                let list = who.key.sign(Purpose::NetworkList, bytes.to_vec());
+                let keeper = people()[0].key.public();
+                let read = fuzzing::network_list(&list.encode_to_vec(), NETWORK, &keeper);
+                assert!(read.is_none() || who.key.public() == keeper);
+            }
+            _ => {
+                let v4 = <[u8; 4]>::try_from(bytes).map(Ipv4Addr::from);
+                let v6 = <[u8; 16]>::try_from(bytes).map(Ipv6Addr::from);
+                if let Ok(v4) = v4 {
+                    assert_eq!(
+                        public_address(IpAddr::V4(v4)),
+                        public_address(IpAddr::V6(v4.to_ipv6_mapped())),
+                    );
+                } else if let Ok(v6) = v6 {
+                    public_address(IpAddr::V6(v6));
+                }
+            }
+        }
+    }
+}
+
+/// What a LiveKit token says, signed with this server's secret.
+pub const CLAIMS: u8 = 0;
+/// A token as it is.
+pub const TOKEN: u8 = 1;
+pub const ROOM: u8 = 2;
+pub const SUBSCRIPTION: u8 = 3;
+pub const POST: u8 = 4;
+pub const BEARER: u8 = 5;
+pub const BLOB: u8 = 6;
+pub const PARTICIPANT: u8 = 7;
+const HTTP_KINDS: u8 = 8;
+
+pub const LIVEKIT: &str = "livekit";
+pub const NOW: u64 = 1_800_000_000;
+const SECRET: &str = "a secret of the call service";
+
+pub fn http_in(data: &[u8]) {
+    for (tag, bytes) in Records(data).take(8) {
+        let text = String::from_utf8_lossy(bytes);
+        match tag % HTTP_KINDS {
+            CLAIMS => {
+                if let Ok(claims) = serde_json::from_slice(bytes) {
+                    let token = calls::sign(SECRET, &claims);
+                    if let Some(read) = calls::verify(SECRET, LIVEKIT, &token, NOW) {
+                        assert_eq!(read["iss"], LIVEKIT);
+                    }
+                    let other = calls::verify("another secret", LIVEKIT, &token, NOW);
+                    assert!(other.is_none(), "taken without the secret");
+                }
+            }
+            TOKEN => {
+                let read = calls::verify(SECRET, LIVEKIT, &text, NOW);
+                assert!(read.is_none(), "taken without the secret");
+            }
+            ROOM => {
+                if let Some((space, channel)) = calls::parse_room(&text) {
+                    assert_eq!(format!("{space}.{channel}"), text);
+                }
+            }
+            SUBSCRIPTION => {
+                if let Some(subscription) = fuzzing::subscription(bytes)
+                    && let Some(url) = fuzzing::push_endpoint(&subscription)
+                {
+                    let host = url.host_str().expect("it was checked");
+                    let host = host.trim_matches(['[', ']']);
+                    assert!(host.parse::<IpAddr>().is_err(), "a push to an address");
+                }
+            }
+            POST => {
+                fuzzing::posted(bytes);
+            }
+            PARTICIPANT => {
+                fuzzing::participant(bytes);
+            }
+            BEARER => {
+                if let Some(hash) = fuzzing::bearer(bytes) {
+                    assert_eq!(hash.len(), 32);
+                }
+            }
+            _ => {
+                fuzzing::blob_id(&text);
+            }
+        }
+    }
+}
+
+/// A frame as it comes.
+pub const FRAME: u8 = 0;
+/// What a device asks this hub through its home, signed by it.
+pub const RELAYED: u8 = 1;
+const FRAME_KINDS: u8 = 2;
+
+/// The size of each part but the last, for the small ones of an input.
+pub const PART: usize = 16;
+
+pub fn client_frame(data: &[u8]) {
+    for (tag, bytes) in Records(data).take(8) {
+        match tag % FRAME_KINDS {
+            FRAME => {
+                if let Ok(frame) = pb::ClientFrame::decode(bytes)
+                    && let Some(Request::SubmitCommitPart(part)) = &frame.request
+                    && fuzzing::sized(part, PART)
+                {
+                    assert!(part.bytes.len() == PART || part.last && part.bytes.len() < PART);
+                }
+            }
+            _ => {
+                let who = &people()[usize::from(tag / FRAME_KINDS) % PEOPLE];
+                let relay = pb::PeerRelay {
+                    request: Some(who.device.sign(Purpose::HubRequest, bytes.to_vec())),
+                    identity_document: None,
+                };
+                let body = relay.encode_to_vec();
+                if let Some((device, frame)) = fuzzing::relayed(&body, &host(HERE), SPACE, NOW) {
+                    assert_eq!(device, who.device.public(), "taken as another device's");
+                    assert_eq!(frame.space, SPACE);
+                }
+                fuzzing::relayed(bytes, &host(HERE), SPACE, NOW);
+            }
+        }
+    }
+}
+
+/// A conversation's log as its hub sends it: each record a change by the
+/// member its tag names, the input's first byte how much a copy may hold.
+pub fn copy(data: &[u8]) {
+    let Some((&most, rest)) = data.split_first() else {
+        return;
+    };
+    let most = u64::from(most) * 64;
+    let begun = start(GROUP);
+    let mut log = begun.clone();
+    let mut entries = vec![];
+    for (tag, bytes) in Records(rest).take(16) {
+        if let Some(entry) = log.next(tag, bytes) {
+            let _ = log.state.apply(&entry);
+            entries.push(entry);
+        }
+    }
+    let here = Hub {
+        domain: host(HERE),
+        space: 9,
+    };
+    let (taken, state) = fuzzing::copied(&begun.state, here.clone(), &entries, most);
+    let holds: usize = entries[..taken].iter().map(Message::encoded_len).sum();
+    // Twice as much where the conversation is moving here.
+    let twice = if state.hub.as_ref() == Some(&here) {
+        2
+    } else {
+        1
+    };
+    assert!(holds as u64 <= most * twice, "a copy holds {holds} bytes");
+}

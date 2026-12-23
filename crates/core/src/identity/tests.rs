@@ -434,6 +434,103 @@ fn past_the_most_revoked_keys_the_oldest_are_dropped() {
 }
 
 #[test]
+fn a_version_that_removes_no_device_keeps_the_newest_75_revoked_keys() {
+    let f = Fixture::new();
+    let key = || SigningKey::generate().public();
+    let old: Vec<PublicKey> = (0..MAX_REVOKED).map(|_| key()).collect();
+    let list = |device: PublicKey| {
+        let certificate = issue_device_certificate(&f.identity, device, "", 200);
+        move |c: &mut DocumentContent| add_device(c, &certificate)
+    };
+    let next = |document: &Signed, change: &dyn Fn(&mut DocumentContent)| {
+        next_document(&f.identity, document, |c| change(c)).unwrap()
+    };
+    let revoked = |document: &Signed| {
+        let body: IdentityDocument = decode(&document.body).unwrap();
+        body.revoked_devices
+    };
+    let bytes = |keys: &[PublicKey]| keys.iter().map(PublicKey::to_vec).collect::<Vec<_>>();
+    let base = f.document(&f.identity, 1, old.clone());
+    let renamed = next(&base, &|c| c.display_name = "Al".into());
+    assert_eq!(revoked(&renamed), bytes(&old[25..]));
+
+    // As many devices as a document has room for, then each removed: every
+    // removal makes the list longer, and none is dropped from it.
+    let devices: Vec<PublicKey> = (0..18).map(|_| key()).collect();
+    let mut document = base;
+    for device in &devices {
+        document = next(&document, &list(*device));
+        assert_eq!(revoked(&document), bytes(&old[25..]));
+    }
+    for (n, device) in devices.iter().enumerate() {
+        document = next(&document, &|c| revoke_device(c, device));
+        assert_eq!(revoked(&document).len(), 76 + n);
+    }
+    let last = key();
+    document = next(&document, &list(last));
+    let kept: Vec<PublicKey> = [&old[43..], &devices[..]].concat();
+    assert_eq!(revoked(&document), bytes(&kept));
+}
+
+/// A device one side removed stays out, though the other side still lists it
+/// and either side's list was shortened since.
+#[test]
+fn merging_brings_no_removed_device_back_where_a_list_was_shortened() {
+    let f = Fixture::new();
+    let key = || SigningKey::generate().public();
+    let old: Vec<PublicKey> = (0..MAX_REVOKED).map(|_| key()).collect();
+    let (phone, tablet) = (key(), key());
+    let list = |c: &mut DocumentContent, device: PublicKey| {
+        add_device(c, &issue_device_certificate(&f.identity, device, "", 200));
+    };
+    let next = |document: &Signed, change: &dyn Fn(&mut DocumentContent)| {
+        next_document(&f.identity, document, |c| change(c)).unwrap()
+    };
+    let base = next(&f.document(&f.identity, 1, vec![]), &|c| list(c, phone));
+    // One side removes the phone, then lists others and removes them; the
+    // other only changes names meanwhile.
+    let mut removing = next(&base, &|c| {
+        c.revoked = old.clone();
+        revoke_device(c, &phone);
+    });
+    let mut renaming = next(&base, &|c| c.display_name = "0".into());
+    for n in 0..20 {
+        let other = key();
+        removing = next(&removing, &|c| list(c, other));
+        removing = next(&removing, &|c| revoke_device(c, &other));
+        renaming = next(&renaming, &|c| c.display_name = format!("a{n}"));
+        renaming = next(&renaming, &|c| c.display_name = format!("b{n}"));
+    }
+    renaming = next(&renaming, &|c| list(c, tablet));
+    removing = next(&removing, &|c| c.display_name = "Al".into());
+    assert!(verify_document(&renaming).unwrap().device(&phone).is_ok());
+    for (winner, loser) in [(&removing, &renaming), (&renaming, &removing)] {
+        let merged = merge_fork(&f.identity, winner, loser).unwrap();
+        let merged = verify_document(&merged).unwrap();
+        assert!(merged.device(&phone).is_err());
+        assert!(!merged.devices.iter().any(|d| d.device_key == phone));
+        assert!(merged.device(&tablet).is_ok());
+        assert!(merged.revoked.contains(&phone));
+    }
+
+    // The very oldest of a full list, dropped by the merge itself.
+    let mut content = DocumentContent {
+        recovery: f.recovery.public(),
+        address: f.address.clone(),
+        display_name: "Alice".into(),
+        devices: vec![],
+        revoked: [&[phone], &old[..74]].concat(),
+        version: 9,
+    };
+    let winner = sign_document(&f.identity, &content);
+    content.revoked = old[74..].to_vec();
+    list(&mut content, phone);
+    let loser = sign_document(&f.identity, &content);
+    let merged = verify_document(&merge_fork(&f.identity, &winner, &loser).unwrap()).unwrap();
+    assert!(!merged.devices.iter().any(|d| d.device_key == phone));
+}
+
+#[test]
 fn a_key_change_moves_the_identity_to_a_document_listing_only_the_new_device() {
     let f = Fixture::new();
     let current = f.document(&f.identity, 3, vec![]);
@@ -867,4 +964,91 @@ fn a_device_that_missed_a_recovery_change_sees_a_key_change_signed_by_the_new_re
         3,
     );
     assert!(!rotated_away(&first, &by_forger, Some(&forged)));
+}
+
+#[test]
+fn a_document_at_the_largest_version_has_no_next_one_but_a_new_key_does() {
+    let f = Fixture::new();
+    let last = f.document(&f.identity, u64::MAX, vec![]);
+    let next = next_document(&f.identity, &last, |_| {});
+    assert_eq!(next.unwrap_err(), IdentityError::Malformed);
+    let new = SigningKey::generate();
+    let certificate = issue_device_certificate(&new, f.device.public(), "Laptop", 200);
+    let (statement, first) = rotate_identity(&f.recovery, &last, &new, &certificate, 200).unwrap();
+    assert_eq!(verify_document(&first).unwrap().version, 1);
+    let mut known = KnownIdentity::first_seen(&last).unwrap();
+    known.offer_rotation(&statement).unwrap();
+    assert_eq!(known.offer_document(&first), Ok(Change::Updated));
+}
+
+#[test]
+fn a_version_leaps_above_the_time_in_milliseconds() {
+    let now = 1_800_000_000;
+    let most = (now + 600) * 1_000;
+    assert!(!version_leaps(most, now));
+    assert!(version_leaps(most + 1, now));
+    assert!(!version_leaps(most + 1, now + 1));
+    assert!(!version_leaps(u64::MAX, u64::MAX));
+}
+
+/// Every release reads a certificate as those before the field do.
+#[test]
+fn a_certificate_says_which_saved_lists_its_device_started_from() {
+    use crate::account::VaultKey;
+    let (identity, vault) = (SigningKey::generate(), VaultKey::generate());
+    let devices: Vec<PublicKey> = (0..5).map(|_| SigningKey::generate().public()).collect();
+    let started = |device: &PublicKey, start| {
+        issue_started_certificate(&identity, *device, "Laptop", 7, start)
+    };
+    // One whose field is of another type.
+    let mut odd = decode::<DeviceCertificate>(&started(&devices[3], vec![]).body)
+        .unwrap()
+        .encode_to_vec();
+    moose_proto::encoding::uint64::encode(90, &5, &mut odd);
+    let certificates = vec![
+        started(&devices[0], vault.seal_start(&devices[0], 41)),
+        issue_device_certificate(&identity, devices[1], "Phone", 7),
+        // Taken from another device's.
+        started(&devices[2], vault.seal_start(&devices[0], 41)),
+        identity.sign(Purpose::DeviceCertificate, odd),
+        started(&devices[4], vault.seal_start(&devices[4], u64::MAX)),
+    ];
+    let content = DocumentContent {
+        recovery: RecoveryKey::generate().public(),
+        address: Address::parse("ana@home.example").unwrap(),
+        display_name: "Ana".into(),
+        devices: certificates.clone(),
+        revoked: vec![],
+        version: 1,
+    };
+    let document = sign_document(&identity, &content);
+    let read = |document: &Signed, vault: &VaultKey| {
+        let starts = device_starts(document).unwrap().into_iter();
+        let open = |(device, sealed): (PublicKey, Vec<u8>)| {
+            assert_eq!(sealed.len(), 48);
+            Some((device, vault.open_start(&device, &sealed)?))
+        };
+        starts.filter_map(open).collect::<Vec<_>>()
+    };
+    let said = vec![(devices[0], 41), (devices[4], u64::MAX)];
+    assert_eq!(read(&document, &vault), said);
+    assert_eq!(read(&document, &VaultKey::generate()), []);
+    let verified = verify_document(&document).unwrap();
+    assert_eq!(verified.devices.len(), 5);
+    // Later versions, whoever makes them, carry the certificates as signed.
+    let next = next_document(&identity, &document, |c| {
+        revoke_device(c, &devices[4]);
+    })
+    .unwrap();
+    assert_eq!(read(&next, &vault), said[..1]);
+    let body: IdentityDocument = decode(&next.body).unwrap();
+    assert_eq!(body.devices, certificates[..4]);
+    // A member key's document says nothing of it.
+    let member = SigningKey::generate();
+    let as_member = crate::member::document(
+        &member,
+        RecoveryKey::generate().public(),
+        &verify_document(&next).unwrap(),
+    );
+    assert_eq!(device_starts(&as_member).unwrap(), []);
 }

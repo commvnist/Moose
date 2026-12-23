@@ -39,6 +39,7 @@ use sha2::{Digest, Sha256};
 
 use crate::account::Failure;
 use crate::community::CommunityService;
+use crate::doors::{self, Door};
 use crate::error::ServerError;
 use crate::gateway::{client_ip, now_seconds};
 use crate::servers::NoKey;
@@ -153,6 +154,8 @@ pub struct PeerHeader {
     signature: Vec<u8>,
     /// Where the request came from.
     ip: IpAddr,
+    /// The door the sender says is its own.
+    door: Option<Door>,
 }
 
 /// The server a request says it is from, which nothing shows yet.
@@ -207,6 +210,7 @@ impl PeerHeader {
             time,
             signature,
             ip,
+            door: doors::door_in(headers, doors::HEADER),
         })
     }
 
@@ -222,8 +226,21 @@ impl PeerHeader {
         self.key(app, false).await.map(|_| ())
     }
 
-    /// The sender's key as its card gives it, read again with `again`.
+    /// The door the request gives, if it isn't the one known already.
+    fn new_door(&self, app: &App) -> Option<&Door> {
+        let door = self.door.as_ref()?;
+        (app.peers.door_of(&self.from).as_ref() != Some(door)).then_some(door)
+    }
+
+    /// The sender's key as its card gives it, read again with `again`;
+    /// through the door the request gives first, since there may be no
+    /// other way to it.
     async fn key(&self, app: &App, again: bool) -> Result<PublicKey, Failure> {
+        if let Some(door) = self.new_door(app)
+            && let Some(key) = app.peers.behind(&self.from, door, self.ip).await
+        {
+            return Ok(key);
+        }
         let read = key_of(app, &self.from, again, self.ip).await?;
         read.map_err(|e| match e {
             NoKey::Unread(e) => unknown(&e.to_string()),
@@ -260,6 +277,14 @@ impl PeerHeader {
                 return Err(unknown("a peer request its sender's key didn't sign"));
             }
         }
+        // Its card was read through the door it gave, with the key that
+        // signed this.
+        if let Some(door) = self.new_door(app)
+            && app.peers.keep(&self.from, door)
+        {
+            doors::store(app, &self.from, door).await;
+        }
+        doors::heard(app, &self.from).await;
         app.waited.heard_of(&self.from);
         Ok(self.from.clone())
     }
@@ -370,7 +395,7 @@ pub async fn granted(
 
 /// The `Moose-Grant` header's grant, if it carries one; a header that
 /// isn't one counts as none.
-fn grant_of(headers: &HeaderMap) -> Option<pb::Signed> {
+pub(crate) fn grant_of(headers: &HeaderMap) -> Option<pb::Signed> {
     let value = headers.get(GRANT_HEADER)?.to_str().ok()?;
     pb::Signed::decode(B64.decode(value).ok()?.as_slice()).ok()
 }
@@ -655,10 +680,11 @@ pub async fn messages(
         Option<Vec<u8>>,
         Option<Vec<u8>>,
         Option<Vec<u8>>,
+        Option<i64>,
     );
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT id, channel, sender_device, epoch, CASE WHEN deleted_hash IS NULL THEN envelope ELSE '' END,
-                server_time, control, send_id, thread, pins, delete_tag, deletes, deleted_hash
+                server_time, control, send_id, thread, pins, delete_tag, deletes, deleted_hash, expires_at
          FROM messages WHERE space = $1 AND id > $2 ORDER BY id LIMIT $3",
     )
     .bind(space)
@@ -682,6 +708,7 @@ pub async fn messages(
         delete_tag,
         deletes,
         deleted_hash,
+        expires_at,
     ) in rows
     {
         if !messages.is_empty() && bytes + envelope.len() > PAGE_BYTES {
@@ -705,6 +732,7 @@ pub async fn messages(
                 .map(|d| d.deletions)
                 .unwrap_or_default(),
             deleted_hash: deleted_hash.unwrap_or_default(),
+            disappears_after: crate::expiry::lifetime(server_time, expires_at),
         });
     }
     // Rows are read in id order, so every message in (after, through] is
@@ -868,6 +896,7 @@ pub async fn heads(
                         start_epoch: 0,
                     })
                     .collect(),
+                statuses: Vec::new(),
             })
             .collect(),
     }))

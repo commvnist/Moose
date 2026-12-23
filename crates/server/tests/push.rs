@@ -554,45 +554,9 @@ async fn subscriptions_must_be_https_and_well_formed() {
     assert_eq!(answer, json!({ "gone": [0] }));
 }
 
-/// What the server logs, kept for the test to read.
-#[derive(Clone, Default)]
-struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Log {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Log {
-    /// The first line holding `text`, within 10 seconds.
-    async fn line(&self, text: &str) -> String {
-        for _ in 0..200 {
-            let log = String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned();
-            if let Some(line) = log.lines().find(|l| l.contains(text)) {
-                return line.to_owned();
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("nothing logged of {text:?} within 10 seconds");
-    }
-}
-
 #[tokio::test]
 async fn a_push_that_fails_is_logged_without_the_device_s_push_address() {
-    let log = Log::default();
-    let to = log.clone();
-    // This test's thread runs the whole server.
-    let _logged = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || to.clone())
-            .finish(),
-    );
+    let (log, _logged) = Log::kept();
     let server = push_server().await;
     let http = Http::new(&server);
     let token = session(&server, &Person::new(), "erin").await;
@@ -639,14 +603,7 @@ async fn push_to(server: &TestServer, subscription: Value) {
 /// server's own network.
 #[tokio::test]
 async fn a_push_service_s_name_is_reached_at_public_addresses_only() {
-    let log = Log::default();
-    let to = log.clone();
-    let _logged = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || to.clone())
-            .finish(),
-    );
+    let (log, _logged) = Log::kept();
     let server = TestServer::start_configured(fresh_database().await, |_| {}).await;
     let inside = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = inside.local_addr().unwrap().port();

@@ -53,11 +53,12 @@ use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use moose_core::address::Host;
-use moose_core::community::{self, Community, Effect, Hub};
+use moose_core::community::{self, Applied, Community, Effect, Hub};
 use moose_core::keys::{PublicKey, Purpose};
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, ErrorCode, Signed};
 use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
 use tokio::sync::Semaphore;
 
 use crate::App;
@@ -1203,7 +1204,13 @@ async fn begin(
 
 /// Whether `grant` is `identity`'s own, to copy the conversation `space`
 /// hosted at `from` to `here`, unexpired and running at most 8 days.
-fn own_grant(grant: &Signed, identity: &PublicKey, from: &Host, space: u64, here: &Host) -> bool {
+pub(crate) fn own_grant(
+    grant: &Signed,
+    identity: &PublicKey,
+    from: &Host,
+    space: u64,
+    here: &Host,
+) -> bool {
     let Ok(g) = pb::CopyGrant::decode(grant.body.as_slice()) else {
         return false;
     };
@@ -1977,6 +1984,34 @@ impl Copied {
         self.state.hub.as_ref() == Some(&self.here)
     }
 
+    /// Replays `signed` as the log's next entry and counts it.
+    pub(crate) fn take(&mut self, signed: &Signed, max_bytes: u64) -> Result<Applied, Copying> {
+        let applied = self.state.apply(signed).map_err(|e| {
+            Copying::Refused(format!(
+                "entry {} doesn't replay: {e}",
+                self.state.head_sequence + 1
+            ))
+        })?;
+        self.held = self.charge(self.held, max_bytes, signed.encoded_len() as u64, 0)?;
+        Ok(applied)
+    }
+
+    /// A copy that holds `state` and is to land at `here`.
+    #[cfg(feature = "fuzzing")]
+    pub(crate) fn of(state: Community, here: Hub) -> Self {
+        Copied {
+            state,
+            messages_after: 0,
+            commits_after: HashMap::new(),
+            held: Held::default(),
+            started: std::time::SystemTime::now(),
+            complete: false,
+            here,
+            lacks: false,
+            broken: false,
+        }
+    }
+
     /// `held` with `bytes` and `messages` more, for the caller to keep in
     /// `self.held` once they are stored. Refused past the bounds: those of a
     /// copy, or twice them once its move names this server, so writes
@@ -2444,17 +2479,11 @@ pub(crate) async fn pass_log(
         let mut next = copied.clone();
         let mut tx = begin_write(app, source).await?;
         for signed in &page.entries {
-            let applied = next.state.apply(signed).map_err(|e| {
-                Copying::Refused(format!(
-                    "entry {} doesn't replay: {e}",
-                    next.state.head_sequence + 1
-                ))
-            })?;
+            let applied = next.take(signed, max_bytes)?;
             if copied.broken {
                 replace_other(&mut tx, id, applied.sequence, signed).await?;
             }
             store_entry(&mut tx, id, applied.sequence, signed).await?;
-            next.held = next.charge(next.held, max_bytes, signed.encoded_len() as u64, 0)?;
             if let Effect::MessageDeleted {
                 channel,
                 message_id,
@@ -2746,27 +2775,66 @@ async fn store_messages(
             page.through
         )));
     }
+    let now = crate::gateway::now_seconds();
+    // Messages whose time was over before they came: only their places are
+    // kept, for the sweep here to clear like any.
+    let mut over: HashSet<u64> = HashSet::new();
     for m in &page.messages {
+        let ordinary = !m.control && !m.pins && m.deletes.is_empty();
+        let expires_at =
+            crate::expiry::expires_at(m.server_time, m.disappears_after).filter(|_| ordinary);
+        let mut envelope = m.envelope.as_slice();
+        let mut deleted_hash = (m.deleted_hash.len() == 32).then(|| m.deleted_hash.clone());
+        if app.delivery.clock.over(expires_at, now) {
+            over.insert(m.id);
+            deleted_hash.get_or_insert_with(|| Sha256::digest(envelope).to_vec());
+            envelope = &[];
+        }
+        // A hub from before 0.10 names the senders of a conversation's
+        // messages: they aren't kept here either.
+        let nameless = copied.state.is_conversation()
+            && !m.sender_device.is_empty()
+            && !crate::delivery::keeps_sender(
+                copied
+                    .state
+                    .channels
+                    .get(&m.channel)
+                    .is_some_and(|c| c.slowmode_seconds > 0),
+                ordinary,
+                &m.delete_tag,
+            );
+        let (sender_device, send_id) = if nameless {
+            let id = crate::delivery::sealed_send_id(&m.send_id, &m.delete_tag);
+            (&[][..], id)
+        } else {
+            (m.sender_device.as_slice(), m.send_id.clone())
+        };
+        // Two devices' messages may come to one send id once neither names
+        // its sender: the first keeps it, and both are stored.
         let stored = sqlx::query(
             "INSERT INTO messages (space, id, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins,
-                                   delete_tag, deletes, deleted_hash)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                                   delete_tag, deletes, deleted_hash, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
+                     CASE WHEN $4 <> '' OR NOT EXISTS (SELECT 1 FROM messages
+                               WHERE space = $1 AND sender_device = '' AND send_id = $9) THEN $9 END,
+                     $10, $11, $12, $13, $14, $15)
              ON CONFLICT (space, id) DO NOTHING",
         )
         .bind(i(source.id))
         .bind(i(m.id))
         .bind(i(m.channel))
-        .bind(&m.sender_device)
+        .bind(sender_device)
         .bind(i(m.epoch))
-        .bind(&m.envelope)
+        .bind(envelope)
         .bind(i(m.server_time))
         .bind(m.control)
-        .bind((!m.send_id.is_empty()).then_some(&m.send_id))
+        .bind((!m.send_id.is_empty()).then_some(send_id))
         .bind(i(m.thread))
         .bind(m.pins)
         .bind((m.delete_tag.len() == 32).then_some(&m.delete_tag))
         .bind(crate::delivery::stored_deletes(&m.deletes))
-        .bind((m.deleted_hash.len() == 32).then_some(&m.deleted_hash))
+        .bind(deleted_hash)
+        .bind(expires_at)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -2781,9 +2849,23 @@ async fn store_messages(
             .await
             .map_err(|e| Copying::Refused(format!("a deletion couldn't be copied: {e:?}")))?;
         }
-        held = copied.charge(held, max_bytes, m.envelope.len() as u64 * stored, stored)?;
+        held = copied.charge(held, max_bytes, envelope.len() as u64 * stored, stored)?;
     }
-    for blob in &page.blobs {
+    if !over.is_empty() {
+        let over: Vec<i64> = over.iter().map(|id| i(*id)).collect();
+        crate::delivery::mark_deleted(&mut tx, i(source.id), &over).await?;
+    }
+    for blob in page.blobs.iter().filter(|b| !over.contains(&b.message)) {
+        let nameless;
+        let blob = if copied.state.is_conversation() {
+            nameless = pb::PeerBlob {
+                uploader: Vec::new(),
+                ..blob.clone()
+            };
+            &nameless
+        } else {
+            blob
+        };
         match app.media.note_missing(&mut tx, source.id, blob).await? {
             Noted::Missing => held = copied.charge(held, max_bytes, blob.size, 0)?,
             Noted::Known => {}
@@ -3265,6 +3347,9 @@ const MAX_ID_JUMP: u64 = 1 << 32;
 
 /// The highest message id a copy may hold here now: `MAX_ID_JUMP` past
 /// the last id this server gave out, and at most `MAX_MESSAGE_ID`.
+///
+/// Read plainly, the sequence may show up to 32 more than was given
+/// ([`LAST_ID_GIVEN`]), which is nothing to a bound of this size.
 async fn id_ceiling(tx: &mut sqlx::PgConnection) -> Result<u64, ServerError> {
     let last: i64 = sqlx::query_scalar("SELECT last_value FROM messages_id_seq")
         .fetch_one(&mut *tx)
@@ -3287,6 +3372,12 @@ impl From<sqlx::Error> for MessageIds {
     }
 }
 
+/// The last message id given out; null before the first. PostgreSQL writes
+/// a value 32 ahead into a sequence's row for a moment, each time it logs
+/// it, which only this function's lock on the row hides: a plain read can
+/// show ids as given that are given later.
+pub const LAST_ID_GIVEN: &str = "SELECT pg_sequence_last_value('messages_id_seq')";
+
 /// Moves the server's message id sequence past the ids of space `space`'s
 /// copy as it lands here, in its transaction: new messages come after
 /// them. Refused, changing nothing, where they are past [`id_ceiling`].
@@ -3305,12 +3396,10 @@ pub async fn advance_message_ids(
     let Some(max) = max else {
         return Ok(());
     };
-    let past = "SELECT last_value >= $1 AND is_called FROM messages_id_seq";
-    let given: bool = sqlx::query_scalar(past)
-        .bind(max)
+    let given: Option<i64> = sqlx::query_scalar(LAST_ID_GIVEN)
         .fetch_one(&mut *tx)
         .await?;
-    if given {
+    if given.is_some_and(|given| given >= max) {
         return Ok(());
     }
     let ceiling = id_ceiling(tx).await?;

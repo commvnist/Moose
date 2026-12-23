@@ -450,25 +450,36 @@ async fn a_failover_by_a_member_kicked_on_the_cut_off_side_gives_way_to_that_sid
     .await;
 }
 
-/// A message from Bob's device that a took just now, in `chat`: sealed,
-/// with no sending device on record, where `sealed`.
-async fn bob_wrote_to_a(a: &TestServer, chat: &Conversation, sealed: bool) {
+/// A message from Bob's device that a took just now, in `chat`, stored with
+/// the device, as before 0.10.
+async fn bob_wrote_to_a(a: &TestServer, chat: &Conversation) {
     sqlx::query(
         "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time, control)
          VALUES (1000000, $1, $2, $3, 0, $4, $5, false)",
     )
     .bind(chat.space as i64)
     .bind(chat.channel as i64)
-    .bind(if sealed {
-        vec![]
-    } else {
-        chat.bob.device.public().to_vec()
-    })
+    .bind(chat.bob.device.public().to_vec())
     .bind(vec![1u8])
     .bind(now() as i64)
     .execute(&a.pool)
     .await
     .unwrap();
+}
+
+/// A text of Alice's that a takes now, as her app sends one.
+async fn alice_writes_to_a(chat: &mut Conversation) {
+    let epoch = start_group(&mut chat.at_a_alice, &chat.alice, chat.channel).await;
+    let text = pb::SendMessage {
+        channel: chat.channel,
+        epoch,
+        envelope: vec![1; 32],
+        send_id: vec![7; 16],
+        delete_tag: moose_core::deletion::tag(&[7; 32]).to_vec(),
+        ..Default::default()
+    };
+    let sent = chat.at_a_alice.request(Request::SendMessage(text)).await;
+    assert!(matches!(sent, Ok(Reply::MessageAccepted(_))), "{sent:?}");
 }
 
 /// A reachable old hub doesn't take a failover a member whose report says
@@ -478,18 +489,24 @@ async fn bob_wrote_to_a(a: &TestServer, chat: &Conversation, sealed: bool) {
 /// keeps following it.
 #[tokio::test]
 async fn an_old_hub_refuses_a_failover_whose_reporter_wrote_to_it_since() {
-    refuses_a_failover_after_a_message_since(false).await;
+    refuses_a_failover_after_a_message_since(false, false).await;
 }
 
-/// A message stored sealed (here a conversation's row standing in for a
-/// community's, where sealed texts are stored) may be any member's, the
-/// reporter's included, so it refuses the failover too.
+/// A conversation's messages are stored without their sender, so one that
+/// another member, who still reached the old hub, wrote there may be the
+/// reporter's: it refuses the failover too, and nothing said there is lost.
 #[tokio::test]
-async fn an_old_hub_refuses_a_failover_once_anyone_wrote_to_it_sealed_since() {
-    refuses_a_failover_after_a_message_since(true).await;
+async fn an_old_hub_refuses_a_failover_once_anyone_wrote_to_it_since() {
+    refuses_a_failover_after_a_message_since(true, false).await;
 }
 
-async fn refuses_a_failover_after_a_message_since(sealed: bool) {
+/// Also where that message is gone since, its time over.
+#[tokio::test]
+async fn an_old_hub_refuses_a_failover_once_a_message_since_disappeared() {
+    refuses_a_failover_after_a_message_since(true, true).await;
+}
+
+async fn refuses_a_failover_after_a_message_since(anyone: bool, gone: bool) {
     let (all, cut) = three_linking(&[B]).await;
     let (a, b, c) = (&all[0], &all[1], &all[2]);
     let Split {
@@ -501,7 +518,23 @@ async fn refuses_a_failover_after_a_message_since(sealed: bool) {
     } = split_conversation(&all).await;
 
     cut.send_replace(true);
-    bob_wrote_to_a(a, &chat, sealed).await;
+    if anyone {
+        alice_writes_to_a(&mut chat).await;
+    } else {
+        bob_wrote_to_a(a, &chat).await;
+    }
+    if gone {
+        // As the hourly sweep leaves it once there is a newer one.
+        sqlx::query(
+            "WITH gone AS (DELETE FROM messages WHERE space = $1 RETURNING *)
+             INSERT INTO deleted_sends (space, mark, message, server_time)
+             SELECT space, sha256(send_id), id, server_time FROM gone",
+        )
+        .bind(chat.space as i64)
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    }
     at_b_bob.open_space(at_b).await.unwrap();
     until_out_of_reach(b, at_b).await;
     let moved = failover_entry(&mut at_b_bob, &chat.bob, B, at_b).await;
@@ -527,6 +560,12 @@ async fn refuses_a_failover_after_a_message_since(sealed: bool) {
         .entry(&chat.alice.identity, invite(b"still here"))
         .await;
     chat.at_a_alice.submit(entry).await.unwrap();
+    let held: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE space = $1")
+        .bind(chat.space as i64)
+        .fetch_one(&a.pool)
+        .await
+        .unwrap();
+    assert_eq!(held, i64::from(!gone), "the message written meanwhile");
 }
 
 /// A replica that followed a failover the old hub then refused (here
@@ -545,7 +584,7 @@ async fn a_replica_that_followed_a_failover_the_old_hub_refused_is_deleted() {
     } = split_conversation(&all).await;
 
     cut.send_replace(true);
-    bob_wrote_to_a(a, &chat, false).await;
+    bob_wrote_to_a(a, &chat).await;
     at_b_bob.open_space(at_b).await.unwrap();
     until_out_of_reach(b, at_b).await;
     until_out_of_reach(c, at_c).await;
@@ -1042,11 +1081,16 @@ fn failover_at(log: &[Signed], base: usize, signer: &Person, space: u64, at: u64
 /// `from` posts a failover notice to `to` as its own: the status `to`
 /// answers.
 async fn tell_from(from: &TestServer, to: &str, notice: pb::PeerFailover) -> u16 {
+    answer_to(from, to, notice).await.0
+}
+
+/// As [`tell_from`], with what `to` answers beside its status.
+async fn answer_to(from: &TestServer, to: &str, notice: pb::PeerFailover) -> (u16, Vec<u8>) {
     let path = "/v1/peer/failover";
     let body = notice.encode_to_vec();
     let to = Host::parse(to).unwrap();
     let signature = moose_server::peer::sign(&from.app, &to, "POST", path, &body, now());
-    let (status, _) = from
+    let (status, answer) = from
         .app
         .peers
         .post(
@@ -1059,7 +1103,7 @@ async fn tell_from(from: &TestServer, to: &str, notice: pb::PeerFailover) -> u16
         )
         .await
         .unwrap();
-    status.as_u16()
+    (status.as_u16(), answer)
 }
 
 /// A replica still reaching its hub isn't deleted on another member's
@@ -2008,7 +2052,8 @@ async fn one_failover_notice_that_fails_holds_up_no_other() {
 }
 
 /// A hub takes no failover dated past what a device's clock may be ahead:
-/// contact and writes since would count as before it.
+/// contact and writes since would count as before it. Nothing else is
+/// wrong with it: the same one dated now is taken.
 #[tokio::test]
 async fn a_hub_takes_no_failover_signed_in_its_future() {
     let all = servers(&[A, B]).await;
@@ -2016,15 +2061,21 @@ async fn a_hub_takes_no_failover_signed_in_its_future() {
     let mut chat = conversation(a, pb::SpaceKind::Group).await;
     let log = chat.at_a_alice.entries().await.unwrap();
     let head = log.len() - 1;
-    let failover = failover_at(&log, head, &chat.bob, 4242, now() + 600);
-    let notice = pb::PeerFailover {
-        from_domain: A.into(),
-        from_space: chat.space,
-        space: 4242,
-        entry: Some(failover),
-        messages_through: 0,
-        superseded: None,
-    };
-    tell_from(b, A, notice).await;
-    assert_eq!(log_head(a, chat.space).await as usize, head);
+    for (ahead, refused) in [(600, true), (0, false)] {
+        let failover = failover_at(&log, head, &chat.bob, 4242, now() + ahead);
+        let notice = pb::PeerFailover {
+            from_domain: A.into(),
+            from_space: chat.space,
+            space: 4242,
+            entry: Some(failover),
+            messages_through: 0,
+            superseded: None,
+        };
+        let (status, answer) = answer_to(b, A, notice).await;
+        assert_eq!(status, 200);
+        let answer = pb::PeerFailoverAnswer::decode(answer.as_slice()).unwrap();
+        assert_eq!(answer.refused, refused, "dated {ahead} seconds ahead");
+        let taken = usize::from(!refused);
+        assert_eq!(log_head(a, chat.space).await as usize, head + taken);
+    }
 }

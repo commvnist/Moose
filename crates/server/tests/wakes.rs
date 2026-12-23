@@ -159,36 +159,6 @@ async fn change(client: &mut Client, author: &Person, change: Change) -> u64 {
     client.submit(entry).await.unwrap().sequence
 }
 
-/// Starts `channel`'s group as `owner`, committed at the server; the
-/// channel's epoch after.
-async fn group(client: &mut Client, owner: &Person, channel: u64) -> u64 {
-    let me = device(owner);
-    let entries = client.entries().await.unwrap();
-    let readers = readers_at(&entries, channel, entries.len() as u64 - 1);
-    let mut group = me
-        .create_group(channel, 0, readers_at(&entries, channel, 0).head)
-        .unwrap();
-    let commit = me
-        .reconcile(&mut group, &readers, &|_| None, false)
-        .unwrap()
-        .expect("the group needs a commit");
-    let submit = pb::SubmitCommit {
-        group: 0,
-        channel,
-        epoch: group.epoch(),
-        commit: commit.commit,
-        welcome: commit.welcome.unwrap_or_default(),
-        head_sequence: readers.head.sequence,
-        call: false,
-        tree: commit.tree.unwrap_or_default(),
-    };
-    let reply = client.request(Request::SubmitCommit(submit)).await.unwrap();
-    let Reply::CommitAccepted(accepted) = reply else {
-        panic!("unexpected reply {reply:?}")
-    };
-    accepted.epoch
-}
-
 async fn send(client: &mut Client, channel: u64, epoch: u64, wake: Option<pb::Wake>) {
     let reply = client
         .request(Request::SendMessage(pb::SendMessage {
@@ -196,6 +166,7 @@ async fn send(client: &mut Client, channel: u64, epoch: u64, wake: Option<pb::Wa
             epoch,
             envelope: vec![1, 2, 3],
             wake,
+            delete_tag: moose_core::deletion::tag(&[1; 32]).to_vec(),
             ..Default::default()
         }))
         .await
@@ -253,7 +224,7 @@ async fn community(level: pb::WakeLevel) -> Community {
         }),
     )
     .await;
-    let epoch = group(&mut at_bea, &bea, general).await;
+    let epoch = start_group(&mut at_bea, &bea, general).await;
     make_home_account(&server, &erin, "erin").await;
     let (erin_browser, erin_token) = subscribed(&server, "erin").await;
     set_wake(&mut at_erin, &erin_token, level).await.unwrap();
@@ -537,9 +508,39 @@ async fn a_relayed_conversation_wakes_its_member_through_the_hub_and_home() {
         async move { !app.events.is_connected(space, &device) }
     })
     .await;
-    let epoch = group(&mut chat.at_a_alice, &chat.alice, chat.channel).await;
+    // His tablet, connected to a.example itself.
+    let tablet = Person {
+        identity: SigningKey::from_seed(&chat.bob.identity.to_seed()),
+        device: SigningKey::generate(),
+        recovery: RecoveryKey::generate(),
+    };
+    let certificate =
+        |device: &SigningKey| issue_device_certificate(&tablet.identity, device.public(), "One", 1);
+    let document = sign_document(
+        &tablet.identity,
+        &DocumentContent {
+            recovery: chat.bob.recovery.public(),
+            address: Address::parse("bob@b.example").unwrap(),
+            display_name: "Bob".into(),
+            devices: vec![certificate(&chat.bob.device), certificate(&tablet.device)],
+            revoked: vec![],
+            version: 2,
+        },
+    );
+    let (mut at_a_tablet, _) = Client::login_with(a, &tablet, document.clone()).await;
+    at_a_tablet.open_space(chat.space).await.unwrap();
+    let listed = Change::UpdateIdentity(pb::UpdateIdentity {
+        document: Some(document),
+    });
+    change(&mut at_a_tablet, &chat.bob, listed).await;
+    let epoch = start_group(&mut chat.at_a_alice, &chat.alice, chat.channel).await;
+    // The sender isn't stored, and yet what he sends wakes none of his own
+    // devices, while what others send wakes each once.
+    send(&mut at_a_tablet, chat.channel, epoch, None).await;
+    browser.none().await;
     send(&mut chat.at_a_alice, chat.channel, epoch, None).await;
     assert_eq!(browser.next().await["k"], "message");
+    browser.none().await;
 }
 
 const A: &str = "a.example";
@@ -657,7 +658,7 @@ async fn an_endless_answer_from_a_member_s_home_is_read_no_further_than_an_answe
         ..Default::default()
     };
     let general = change(&mut at_bea, &bea, Change::CreateChannel(general)).await;
-    let epoch = group(&mut at_bea, &bea, general).await;
+    let epoch = start_group(&mut at_bea, &bea, general).await;
     set_wake(&mut at_erin, &[5; 40], pb::WakeLevel::All)
         .await
         .unwrap();

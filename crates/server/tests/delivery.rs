@@ -461,8 +461,22 @@ async fn members_exchange_sealed_messages_and_a_kick_holds_messages_until_the_gr
         .await
         .unwrap();
     carol_client.claim_keyring(general, id).await.unwrap();
+    // One that stands is kept, and one that doesn't is forgotten.
+    let expire = async || {
+        moose_server::delivery::expire_claims(&server.pool)
+            .await
+            .unwrap();
+        let left = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM keyring_answers");
+        left.fetch_one(&server.pool).await
+    };
+    assert_eq!(expire().await.unwrap(), 1);
     let err = owner_client.claim_keyring(general, id).await.unwrap_err();
     assert_eq!(code(&err), ErrorCode::AlreadyDone);
+    sqlx::query("UPDATE keyring_answers SET claimed_at = now() - interval '6 minutes'")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(expire().await.unwrap(), 0);
 
     // A timed-out member reads on but can't move the group.
     let by_carol = pb::SubmitCommit {
@@ -2437,7 +2451,8 @@ async fn processes_starting_together_on_one_media_folder_all_start() {
     let dir = media_dir();
     let pool = PgPool::connect_lazy("postgres://unused/unused").unwrap();
     for _ in 0..300 {
-        let open = || moose_server::media::Media::open(pool.clone(), dir.clone(), 100, 20, [0; 32]);
+        let open =
+            || moose_server::media::Media::open(pool.clone(), dir.clone(), 100, 20, [0; 32], None);
         let (a, b) = tokio::join!(tokio::spawn(open()), tokio::spawn(open()));
         a.unwrap().unwrap();
         b.unwrap().unwrap();
@@ -3606,6 +3621,71 @@ fn ids(messages: &[pb::StoredMessage]) -> Vec<u64> {
     messages.iter().map(|m| m.id).collect()
 }
 
+/// However many rows of keys lie over them, the newest messages come in one
+/// answer, and the newest keys in another.
+#[tokio::test]
+async fn the_rows_that_carry_keys_are_read_apart() {
+    let (server, owner, mut client) = founded_per_channel().await;
+    let (channel, ..) = channel_with_group(&owner, &mut client).await;
+    let insert = "INSERT INTO messages (space, channel, sender_device, epoch, envelope,
+                                        server_time, control, thread)
+         SELECT 0, $1, '\\x01', 1, '\\x02', 1700000000, $2, $4 FROM generate_series(1, $3)
+         RETURNING id";
+    let rows = async |control: bool, count: i32, thread: i64| -> Vec<u64> {
+        let ids: Vec<i64> = sqlx::query_scalar(insert)
+            .bind(channel as i64)
+            .bind(control)
+            .bind(count)
+            .bind(thread)
+            .fetch_all(&server.pool)
+            .await
+            .unwrap();
+        let mut ids: Vec<u64> = ids.into_iter().map(|id| id as u64).collect();
+        ids.sort_by(|a, b| b.cmp(a));
+        ids
+    };
+    let texts = rows(false, 60, 0).await;
+    let replies = rows(false, 2, texts[0] as i64).await;
+    let keys = rows(true, 4_800, 0).await;
+    let mut asked = async |h: pb::GetHistory| {
+        let request = Request::GetHistory(pb::GetHistory { channel, ..h });
+        match client.request(request).await.unwrap() {
+            Reply::Messages(m) => (ids(&m.messages), m.control_apart),
+            other => panic!("unexpected reply {other:?}"),
+        }
+    };
+    let of = |control: pb::ControlRows, limit| pb::GetHistory {
+        control: control.into(),
+        limit,
+        ..Default::default()
+    };
+    use pb::ControlRows::{Only, With, Without};
+    assert_eq!(
+        asked(of(Without, 50)).await,
+        (texts[..50].to_vec(), true),
+        "the newest messages"
+    );
+    assert_eq!(asked(of(Only, 100)).await, (keys[..100].to_vec(), true));
+    assert_eq!(asked(of(With, 50)).await, (keys[..50].to_vec(), false));
+    let older = pb::GetHistory {
+        before: texts[49],
+        ..of(Without, 50)
+    };
+    assert_eq!(asked(older).await, (texts[50..].to_vec(), true));
+    let thread = |control| pb::GetHistory {
+        thread: texts[0],
+        ..of(control, 0)
+    };
+    assert_eq!(asked(thread(Without)).await, (replies, true));
+    assert_eq!(asked(thread(Only)).await, (vec![], true));
+    // Not where messages are named.
+    let named = pb::GetHistory {
+        ids: vec![keys[0]],
+        ..of(Without, 0)
+    };
+    assert_eq!(asked(named).await, (vec![keys[0]], false));
+}
+
 /// Bob joins as a plain member and is added to `channel`'s group.
 async fn bob_in_channel(
     server: &TestServer,
@@ -3993,12 +4073,13 @@ async fn a_reply_stored_while_its_root_is_deleted_is_deleted_with_it() {
         }),
     );
     tokio::join!(delete, store_reply);
-    let left: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM messages WHERE id = $1 OR thread = $1")
-            .bind(root as i64)
-            .fetch_one(&server.pool)
-            .await
-            .unwrap();
+    let left: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM messages WHERE (id = $1 OR thread = $1) AND envelope <> ''",
+    )
+    .bind(root as i64)
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
     assert_eq!(left, 0);
 }
 
@@ -4148,6 +4229,37 @@ fn sealed_text(
         payment: Some(payment),
         ..Default::default()
     })
+}
+
+/// Told to update as one signed in is, and only a sender who paid is.
+#[tokio::test]
+async fn a_sealed_message_that_states_no_lifetime_is_refused_while_messages_disappear() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let timer = Change::SetCommunity(pb::SetCommunity {
+        message_timer_seconds: Some(86_400),
+        ..Default::default()
+    });
+    client.submit_change(&owner.identity, timer).await;
+    let (answer, tokens) = fetch_tokens(&mut client, &[(Class::Send, channel, 1)]).await;
+    let text = |payment, disappears_after| {
+        Request::SendMessage(pb::SendMessage {
+            channel,
+            epoch: group.epoch(),
+            envelope: vec![1; 100],
+            send_id: vec![7; 16],
+            payment: Some(payment),
+            disappears_after,
+            ..Default::default()
+        })
+    };
+    let unpaid = sealed(&server, text(pb::TokenPayment::default(), None)).await;
+    assert_ne!(code(&unpaid.unwrap_err()), ErrorCode::Unavailable);
+    let pay = payment(&answer, &tokens[0]);
+    let refused = sealed(&server, text(pay.clone(), None)).await;
+    assert_eq!(code(&refused.unwrap_err()), ErrorCode::Unavailable);
+    // The tokens still pay, for the same text from an app that knows.
+    sealed(&server, text(pay, Some(86_400))).await.unwrap();
 }
 
 async fn spent_tokens(server: &TestServer) -> i64 {

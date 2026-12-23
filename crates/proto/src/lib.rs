@@ -5,6 +5,8 @@ pub mod v1 {
 }
 
 pub use prost::Message;
+/// The parts of the wire format, for what reads it field by field.
+pub use prost::encoding;
 
 /// The size of every part of a `SubmitCommitPart` upload but the last:
 /// the server refuses any other, so clients split at exactly this.

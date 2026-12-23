@@ -50,6 +50,12 @@ folder holds the bot's private keys and encryption state, readable only by
 you: back it up, and don't share it. It is saved before the bot sends
 anything that changes it, so the bot can be stopped at any moment.
 
+For a private server, put the link its owner gives you
+(`https://chat.example.com/<...>/`) in a file and add `--door <file>` once.
+The bot keeps it in its folder and hears of a new one while the old one
+still works. The link is a secret: don't pass it on the command line, where
+other users of the machine can read it.
+
 The bot hands on what is said in a channel from when it first reads
 there. Messages sent while it was stopped are handed on when it starts
 again: the newest 50 in each channel, without replies in threads. A

@@ -19,6 +19,7 @@ use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt as _;
 use moose_core::address::Host;
 use moose_core::keys::{PublicKey, Purpose, SigningKey};
+use moose_core::member::MEMBER_DOMAIN;
 use moose_proto::Message as _;
 use moose_proto::v1 as pb;
 use sha2::{Digest, Sha256};
@@ -27,6 +28,7 @@ use webauthn_rs::prelude::Url;
 
 use crate::account::Failure;
 use crate::config::Config;
+use crate::doors::Door;
 use crate::error::ServerError;
 use crate::gateway::client_ip;
 use crate::limits::{Episodes, Limiter, Places};
@@ -350,6 +352,15 @@ pub struct Peers {
     /// For the origins `MOOSE_PEER_ORIGINS` names, as given.
     listed: reqwest::Client,
     origins: BTreeMap<Host, Url>,
+    /// This server's own door, which the ones it signs requests to are told.
+    door: Option<Door>,
+    /// The doors of others that gave one.
+    ways: Mutex<HashMap<Host, Way>>,
+    /// Cards read through doors that requests gave: `None` where that
+    /// didn't lead to one.
+    behind: Mutex<HashMap<Tried, (Option<Card>, Instant)>>,
+    /// The doors being tried for requests now.
+    trying: Mutex<HashMap<Tried, Weak<tokio::sync::Mutex<()>>>>,
     cards: Mutex<HashMap<Host, (Card, Instant)>>,
     /// Domains whose card read failed, and when.
     failed: Mutex<HashMap<Host, Instant>>,
@@ -362,6 +373,51 @@ pub struct Peers {
     waiting: Arc<Places<Host>>,
     strangers: Strangers,
     people: People,
+}
+
+/// A door a request gave as its sender's, and that sender.
+type Tried = (Host, Door);
+
+/// How to reach another server that gave its door.
+struct Way {
+    door: Door,
+    /// Whether it last answered through its door, and not without.
+    by_door: bool,
+}
+
+/// Others' doors held in memory at once; past it they start again, from
+/// those stored.
+const WAYS_KEPT: usize = 4096;
+/// How long what a door led to is kept: one that led nowhere only as long
+/// as the requests that come together, since the other server's Caddy may
+/// take a new door a moment after that server gives it.
+const BEHIND_KEPT: Duration = Duration::from_secs(60);
+const NOTHING_BEHIND_KEPT: Duration = Duration::from_secs(3);
+
+fn behind_serves(card: Option<&Card>, at: Instant) -> bool {
+    at.elapsed()
+        < match card {
+            Some(_) => BEHIND_KEPT,
+            None => NOTHING_BEHIND_KEPT,
+        }
+}
+
+/// Whether `response` is of something other than Moose in the way: a
+/// private server's Caddy, asked without the right door, answers 404 with
+/// nothing in it, and a server without that door may answer with its app's
+/// page.
+fn astray(response: &reqwest::Response) -> bool {
+    let is = |kind: &str| {
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|v| v.as_bytes().starts_with(kind.as_bytes()))
+    };
+    let missing = matches!(
+        response.status(),
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+    );
+    is("text/html") || (missing && !is("application/json"))
 }
 
 /// Requests that may wait at once for other servers' cards, where they give
@@ -395,6 +451,24 @@ struct Strangers {
     waiting: Arc<Places<String>>,
 }
 
+impl Strangers {
+    /// Takes one card read for a request from `ip`; else the seconds to wait.
+    fn may_have_read(&self, ip: IpAddr, now: Instant) -> Result<(), u64> {
+        self.by_site
+            .take(&crate::community::site(ip), now)
+            .and_then(|()| self.by_wide_network.take(&crate::community::wide(ip), now))
+            .and_then(|()| self.all.take(&(), now))
+            .inspect_err(|_| {
+                if self.refused.first((), now) {
+                    tracing::warn!(
+                        from = crate::community::site(ip),
+                        "a network named more servers unknown here than are looked up for one; more are refused for now"
+                    );
+                }
+            })
+    }
+}
+
 impl Default for Strangers {
     fn default() -> Self {
         Self {
@@ -424,7 +498,7 @@ pub enum NoKey {
 }
 
 impl Peers {
-    pub fn new(origins: BTreeMap<Host, Url>) -> Self {
+    pub fn new(origins: BTreeMap<Host, Url>, door: Option<Door>) -> Self {
         let builder = || {
             reqwest::Client::builder()
                 .timeout(CARD_TIMEOUT)
@@ -440,6 +514,10 @@ impl Peers {
                 .expect("an HTTP client"),
             listed: builder().build().expect("an HTTP client"),
             origins,
+            door,
+            ways: Mutex::default(),
+            behind: Mutex::default(),
+            trying: Mutex::default(),
             cards: Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
             reading: Mutex::default(),
@@ -464,21 +542,7 @@ impl Peers {
         again: bool,
         ip: IpAddr,
     ) -> Result<PublicKey, NoKey> {
-        let within = |now| {
-            let s = &self.strangers;
-            s.by_site
-                .take(&crate::community::site(ip), now)
-                .and_then(|()| s.by_wide_network.take(&crate::community::wide(ip), now))
-                .and_then(|()| s.all.take(&(), now))
-                .inspect_err(|_| {
-                    if s.refused.first((), now) {
-                        tracing::warn!(
-                            from = crate::community::site(ip),
-                            "a network named more servers unknown here than are looked up for one; more are refused for now"
-                        );
-                    }
-                })
-        };
+        let within = |now| self.strangers.may_have_read(ip, now);
         let waits = || self.strangers.waiting.take(crate::community::site(ip));
         self.key_within(domain, again, waits, within).await
     }
@@ -606,6 +670,12 @@ impl Peers {
                 });
             }
         };
+        self.hold(domain, card.clone());
+        Ok(card)
+    }
+
+    /// Keeps `card`, read from `domain` now, for the requests to come.
+    fn hold(&self, domain: &Host, card: Card) {
         self.failed.lock().expect("failed lock").remove(domain);
         let mut cards = self.cards.lock().expect("cards lock");
         // The ones read longest ago go, so names without end don't push out
@@ -616,8 +686,100 @@ impl Peers {
             let oldest = *oldest;
             cards.retain(|_, (_, at)| *at > oldest);
         }
-        cards.insert(domain.clone(), (card.clone(), Instant::now()));
-        Ok(card)
+        cards.insert(domain.clone(), (card, Instant::now()));
+    }
+
+    /// The door `domain` gave, if it gave one.
+    pub(crate) fn door_of(&self, domain: &Host) -> Option<Door> {
+        let ways = self.ways.lock().expect("ways lock");
+        ways.get(domain).map(|way| way.door.clone())
+    }
+
+    /// Takes the door stored for `domain`.
+    pub(crate) fn know(&self, domain: Host, door: Door) {
+        let mut ways = self.ways.lock().expect("ways lock");
+        if ways.get(&domain).is_none_or(|way| way.door != door) {
+            let by_door = true;
+            ways.insert(domain, Way { door, by_door });
+        }
+    }
+
+    /// The key on `domain`'s card, read through `door`, which a request from
+    /// `ip` gives as its own: `None` where that leads to no such card, or
+    /// where that network has had enough read.
+    pub(crate) async fn behind(&self, domain: &Host, door: &Door, ip: IpAddr) -> Option<PublicKey> {
+        let at = (domain.clone(), door.clone());
+        let tried = || {
+            let behind = self.behind.lock().expect("behind lock");
+            let (card, read) = behind.get(&at)?;
+            behind_serves(card.as_ref(), *read).then(|| card.as_ref().map(|card| card.key))
+        };
+        if let Some(key) = tried() {
+            return key;
+        }
+        let _waits = self.strangers.waiting.take(crate::community::site(ip))?;
+        // Once for all who come with it meanwhile, and apart from those who
+        // give another: a made-up door holds up nobody.
+        let trying = {
+            let mut trying = self.trying.lock().expect("trying lock");
+            match trying.get(&at).and_then(Weak::upgrade) {
+                Some(one) => one,
+                None => {
+                    trying.retain(|_, one| one.strong_count() > 0);
+                    let one = Arc::default();
+                    trying.insert(at.clone(), Arc::downgrade(&one));
+                    one
+                }
+            }
+        };
+        let _one = trying.lock().await;
+        if let Some(key) = tried() {
+            return key;
+        }
+        self.strangers.may_have_read(ip, Instant::now()).ok()?;
+        let (client, url) = self.locate(domain, CARD_PATH, Some(door));
+        let card = card_of(client.get(url).send().await, domain).await;
+        let card = card
+            .inspect_err(
+                |e| tracing::debug!(error = %e, "a door a server gave didn't lead to its card"),
+            )
+            .ok();
+        let key = card.as_ref().map(|card| card.key);
+        let mut behind = self.behind.lock().expect("behind lock");
+        if behind.len() >= CARDS_KEPT {
+            behind.retain(|_, (card, at)| behind_serves(card.as_ref(), *at));
+            if behind.len() >= CARDS_KEPT {
+                behind.clear();
+            }
+        }
+        behind.insert(at, (card, Instant::now()));
+        key
+    }
+
+    /// Keeps `door` for `domain`, whose key signed the request that gave it,
+    /// if its card was read through it. Whether it was.
+    pub(crate) fn keep(&self, domain: &Host, door: &Door) -> bool {
+        let card = {
+            let behind = self.behind.lock().expect("behind lock");
+            let at = (domain.clone(), door.clone());
+            behind.get(&at).and_then(|(card, _)| card.clone())
+        };
+        let Some(card) = card else {
+            return false;
+        };
+        {
+            let mut ways = self.ways.lock().expect("ways lock");
+            if ways.len() >= WAYS_KEPT && !ways.contains_key(domain) {
+                ways.clear();
+            }
+            let way = Way {
+                door: door.clone(),
+                by_door: true,
+            };
+            ways.insert(domain.clone(), way);
+        }
+        self.hold(domain, card);
+        true
     }
 
     /// The cards held of `domains`: whose, the key each gave, and when it
@@ -633,14 +795,67 @@ impl Peers {
             .collect()
     }
 
-    /// The client and URL that reach `path` (with its query) at `domain`.
-    pub(crate) fn locate(&self, domain: &Host, path: &str) -> (&reqwest::Client, String) {
+    /// The client and URL that reach `path` (with its query) at `domain`,
+    /// through `door` if given.
+    fn locate(&self, domain: &Host, path: &str, door: Option<&Door>) -> (&reqwest::Client, String) {
+        let door = door.map_or(String::new(), |door| format!("/{}", door.as_str()));
         match self.origins.get(domain) {
             Some(origin) => (
                 &self.listed,
-                format!("{}{}", origin.as_str().trim_end_matches('/'), path),
+                format!("{}{door}{path}", origin.as_str().trim_end_matches('/')),
             ),
-            None => (&self.public, format!("https://{domain}{path}")),
+            None => (&self.public, format!("https://{domain}{door}{path}")),
+        }
+    }
+
+    /// Sends what `request` makes for `path` at `domain`: the way that
+    /// server last answered, through its door or without, and where Moose
+    /// didn't answer that, the other way once. Nothing took the first then.
+    pub(crate) async fn ask(
+        &self,
+        domain: &Host,
+        path: &str,
+        request: impl Fn(&reqwest::Client, String) -> reqwest::RequestBuilder,
+    ) -> reqwest::Result<reqwest::Response> {
+        let way = {
+            let ways = self.ways.lock().expect("ways lock");
+            ways.get(domain).map(|way| (way.door.clone(), way.by_door))
+        };
+        let send = |door: Option<&Door>| {
+            let (client, url) = self.locate(domain, path, door);
+            request(client, url).send()
+        };
+        let Some((door, by_door)) = way else {
+            return send(None).await;
+        };
+        let first = send(by_door.then_some(&door)).await?;
+        if !astray(&first) {
+            return Ok(first);
+        }
+        let Ok(other) = send((!by_door).then_some(&door)).await else {
+            return Ok(first);
+        };
+        if astray(&other) {
+            return Ok(first);
+        }
+        let mut ways = self.ways.lock().expect("ways lock");
+        if let Some(way) = ways.get_mut(domain).filter(|way| way.door == door) {
+            way.by_door = !by_door;
+        }
+        Ok(other)
+    }
+
+    /// `request` with the `Moose-Peer` header `signature`, and this server's
+    /// door.
+    fn signed(&self, request: reqwest::RequestBuilder, signature: &str) -> reqwest::RequestBuilder {
+        let request = request.header(crate::peer::HEADER, signature);
+        match &self.door {
+            Some(door) => {
+                let mut value = header::HeaderValue::from_str(door.as_str()).expect("hex digits");
+                value.set_sensitive(true);
+                request.header(crate::doors::HEADER, value)
+            }
+            None => request,
         }
     }
 
@@ -659,12 +874,15 @@ impl Peers {
         timeout: Duration,
         max_bytes: usize,
     ) -> Result<Answer, String> {
-        let (client, url) = self.locate(domain, path);
-        let mut request = client.get(&url).header(crate::peer::HEADER, signature);
-        if let Some(grant) = grant {
-            request = request.header(crate::peer::GRANT_HEADER, grant);
-        }
-        body_within(request.timeout(timeout), &url, max_bytes).await
+        let request = |client: &reqwest::Client, url| {
+            let request = self.signed(client.get(url).timeout(timeout), signature);
+            match grant {
+                Some(grant) => request.header(crate::peer::GRANT_HEADER, grant),
+                None => request,
+            }
+        };
+        let answer = self.ask(domain, path, request).await;
+        body_within(answer, domain, path, max_bytes).await
     }
 
     /// `POST path` at `domain` with `body` and the `Moose-Peer` header
@@ -679,20 +897,23 @@ impl Peers {
         timeout: Duration,
         max_bytes: usize,
     ) -> Result<(reqwest::StatusCode, Vec<u8>), String> {
-        let (client, url) = self.locate(domain, path);
-        let mut response = client
-            .post(&url)
-            .header(crate::peer::HEADER, signature)
-            .header(header::CONTENT_TYPE, "application/x-protobuf")
-            .body(body)
-            .timeout(timeout)
-            .send()
+        let body = axum::body::Bytes::from(body);
+        let request = |client: &reqwest::Client, url| {
+            self.signed(client.post(url), signature)
+                .header(header::CONTENT_TYPE, "application/x-protobuf")
+                .body(body.clone())
+                .timeout(timeout)
+        };
+        let mut response = self
+            .ask(domain, path, request)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| said(domain, path, e))?;
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        while let Some(chunk) = response.chunk().await.map_err(|e| said(domain, path, e))? {
             if body.len() + chunk.len() > max_bytes {
-                return Err(format!("{url} answered more than {max_bytes} bytes"));
+                return Err(format!(
+                    "{domain}{path} answered more than {max_bytes} bytes"
+                ));
             }
             body.extend_from_slice(&chunk);
         }
@@ -711,18 +932,17 @@ impl Peers {
         timeout: Duration,
         lasting: Duration,
     ) -> Result<reqwest::Response, String> {
-        let (client, url) = self.locate(domain, path);
-        let sent = client
-            .post(&url)
-            .header(crate::peer::HEADER, signature)
-            .header(header::CONTENT_TYPE, "application/x-protobuf")
-            .body(body)
-            .timeout(lasting)
-            .send();
-        tokio::time::timeout(timeout, sent)
+        let body = axum::body::Bytes::from(body);
+        let request = |client: &reqwest::Client, url| {
+            self.signed(client.post(url), signature)
+                .header(header::CONTENT_TYPE, "application/x-protobuf")
+                .body(body.clone())
+                .timeout(lasting)
+        };
+        tokio::time::timeout(timeout, self.ask(domain, path, request))
             .await
-            .map_err(|_| format!("{url} didn't answer within {timeout:?}"))?
-            .map_err(|e| e.to_string())
+            .map_err(|_| format!("{domain}{path} didn't answer within {timeout:?}"))?
+            .map_err(|e| said(domain, path, e))
     }
 
     /// `GET path` at `domain`, unsigned, under the same fetch rules as
@@ -734,41 +954,58 @@ impl Peers {
         timeout: Duration,
         max_bytes: usize,
     ) -> Result<Answer, String> {
-        let (client, url) = self.locate(domain, path);
-        body_within(client.get(&url).timeout(timeout), &url, max_bytes).await
+        let request = |client: &reqwest::Client, url| client.get(url).timeout(timeout);
+        let answer = self.ask(domain, path, request).await;
+        body_within(answer, domain, path, max_bytes).await
     }
 
     async fn read(&self, domain: &Host) -> Result<Card, String> {
-        let path = "/.well-known/moose/server";
-        let (client, url) = self.locate(domain, path);
-        let Answer { status, body, .. } =
-            body_within(client.get(&url), &url, CARD_MAX_BYTES).await?;
-        if status != reqwest::StatusCode::OK {
-            return Err(format!("{url} answered {status}"));
-        }
-        let signed = pb::Signed::decode(body.as_slice()).map_err(|e| e.to_string())?;
-        let card = pb::ServerCard::decode(signed.body.as_slice()).map_err(|e| e.to_string())?;
-        let key = PublicKey::from_bytes(&card.server_key).map_err(|e| e.to_string())?;
-        key.verify(Purpose::ServerCard, &signed)
-            .map_err(|_| "the card isn't signed by the key it gives".to_string())?;
-        if Host::parse(&card.domain).ok().as_ref() != Some(domain) {
-            return Err(format!("the card names {:?}", card.domain));
-        }
-        Ok(Card {
-            key,
-            networks: card.networks,
-        })
+        let answer = self.ask(domain, CARD_PATH, |client, url| client.get(url));
+        card_of(answer.await, domain).await
     }
+}
+
+/// Where a server publishes its card.
+const CARD_PATH: &str = "/.well-known/moose/server";
+
+/// The card in `domain`'s `answer`.
+async fn card_of(
+    answer: reqwest::Result<reqwest::Response>,
+    domain: &Host,
+) -> Result<Card, String> {
+    let Answer { status, body, .. } =
+        body_within(answer, domain, CARD_PATH, CARD_MAX_BYTES).await?;
+    if status != reqwest::StatusCode::OK {
+        return Err(format!("{domain}{CARD_PATH} answered {status}"));
+    }
+    read_card(&body, domain)
+}
+
+/// The card in `body`, if it is `domain`'s, signed by the key it gives.
+pub(crate) fn read_card(body: &[u8], domain: &Host) -> Result<Card, String> {
+    let signed = pb::Signed::decode(body).map_err(|e| e.to_string())?;
+    let card = pb::ServerCard::decode(signed.body.as_slice()).map_err(|e| e.to_string())?;
+    let key = PublicKey::from_bytes(&card.server_key).map_err(|e| e.to_string())?;
+    key.verify(Purpose::ServerCard, &signed)
+        .map_err(|_| "the card isn't signed by the key it gives".to_string())?;
+    if Host::parse(&card.domain).ok().as_ref() != Some(domain) {
+        return Err(format!("the card names {:?}", card.domain));
+    }
+    Ok(Card {
+        key,
+        networks: card.networks,
+    })
 }
 
 /// The servers this one deals with: its network's, its members' homes, and
 /// those that keep copies of a space here or gave one. Strangers may have it
 /// read others' cards, which say nothing of anyone here.
-async fn dealt_with(app: &App) -> Result<BTreeSet<Host>, ServerError> {
+pub(crate) async fn dealt_with(app: &App) -> Result<BTreeSet<Host>, ServerError> {
     let mut hosts = app.spaces.dealt_with().await?;
     app.community.add_homes(&mut hosts).await;
     hosts.extend(app.network.listed(&app.config.domain));
-    hosts.remove(&app.config.domain);
+    // Nobody's: the addresses of members who joined with no account.
+    hosts.retain(|host| *host != app.config.domain && host.as_str() != MEMBER_DOMAIN);
     Ok(hosts)
 }
 
@@ -862,6 +1099,8 @@ pub async fn expire(app: &App) -> Result<(), ServerError> {
     for space in app.spaces.all_stored().await? {
         space.add_homes(&mut hosts).await;
     }
+    hosts.retain(|host| *host != app.config.domain && host.as_str() != MEMBER_DOMAIN);
+    crate::doors::settle(app, &hosts).await?;
     let kept: Vec<String> = hosts.iter().map(Host::to_string).collect();
     sqlx::query(
         "DELETE FROM peers
@@ -885,13 +1124,21 @@ pub struct Answer {
     pub body: Vec<u8>,
 }
 
-/// Sends `request` to `url`, failing past `max_bytes` of body.
+/// What went wrong with a request for `path` at `domain`, without the
+/// address it was sent to: a private server's has its secret in it.
+pub(crate) fn said(domain: &Host, path: &str, e: reqwest::Error) -> String {
+    format!("{domain}{path}: {}", e.without_url())
+}
+
+/// What `answer`, to a request for `path` at `domain`, says, failing past
+/// `max_bytes` of body.
 pub(crate) async fn body_within(
-    request: reqwest::RequestBuilder,
-    url: &str,
+    answer: reqwest::Result<reqwest::Response>,
+    domain: &Host,
+    path: &str,
     max_bytes: usize,
 ) -> Result<Answer, String> {
-    let mut response = request.send().await.map_err(|e| e.to_string())?;
+    let mut response = answer.map_err(|e| said(domain, path, e))?;
     let retry_after = response
         .headers()
         .get(header::RETRY_AFTER)
@@ -903,9 +1150,11 @@ pub(crate) async fn body_within(
         max_bytes.max(REFUSAL_BYTES)
     };
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+    while let Some(chunk) = response.chunk().await.map_err(|e| said(domain, path, e))? {
         if body.len() + chunk.len() > max_bytes {
-            return Err(format!("{url} answered more than {max_bytes} bytes"));
+            return Err(format!(
+                "{domain}{path} answered more than {max_bytes} bytes"
+            ));
         }
         body.extend_from_slice(&chunk);
     }
@@ -941,7 +1190,7 @@ mod tests {
             }
         });
         let domain = Host::parse("gone.example").unwrap();
-        let peers = Peers::new(BTreeMap::from([(domain.clone(), origin)]));
+        let peers = Peers::new(BTreeMap::from([(domain.clone(), origin)]), None);
         assert!(peers.key(&domain, false).await.is_err());
         assert!(peers.key(&domain, true).await.is_err());
         assert_eq!(asked.load(Ordering::SeqCst), 1);
@@ -952,7 +1201,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let domain = Host::parse("slow.example").unwrap();
-        let peers = Peers::new(BTreeMap::from([(domain.clone(), origin)]));
+        let peers = Peers::new(BTreeMap::from([(domain.clone(), origin)]), None);
         let asks = (0..WAITING_FOR_ONE + 5).map(|_| peers.key_known(&domain, false));
         let answers = futures_util::future::join_all(asks).await;
         let refused = answers
@@ -975,7 +1224,10 @@ mod tests {
         let names: Vec<Host> = (0..4)
             .map(|n| Host::parse(&format!("n{n}.example")).unwrap())
             .collect();
-        let peers = Peers::new(names.iter().map(|n| (n.clone(), origin.clone())).collect());
+        let peers = Peers::new(
+            names.iter().map(|n| (n.clone(), origin.clone())).collect(),
+            None,
+        );
         let key = SigningKey::generate().public();
         for name in &names[..3] {
             let card = Card {
@@ -1003,6 +1255,88 @@ mod tests {
             .iter()
             .filter(|a| matches!(a, Err(NoKey::Limited(_))));
         assert_eq!(refused.count(), 2);
+    }
+
+    /// Whether anything connects to `listener` within 200 ms.
+    async fn reached(listener: &tokio::net::TcpListener) -> bool {
+        tokio::time::timeout(Duration::from_millis(200), listener.accept())
+            .await
+            .is_ok()
+    }
+
+    /// Anyone can name a server, so the name could lead into this one's own
+    /// network.
+    #[tokio::test]
+    async fn a_server_s_name_is_reached_at_public_addresses_only() {
+        let inside = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = inside.local_addr().unwrap().port();
+        let domain = Host::parse(&format!("localhost:{port}")).unwrap();
+        let peers = Peers::new(BTreeMap::new(), None);
+        let asked = peers.get_public(&domain, "/", Duration::from_secs(10), 100);
+        assert!(asked.await.is_err());
+        assert!(!reached(&inside).await, "the server connected to itself");
+    }
+
+    /// What fails names the server and the path, never the address asked.
+    #[tokio::test]
+    async fn an_error_names_the_server_and_not_the_address_asked() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let origin = Url::parse(&format!("http://{address}")).unwrap();
+        let domain = Host::parse("far.example").unwrap();
+        let peers = Peers::new(BTreeMap::from([(domain.clone(), origin)]), None);
+        // One answer too long, then one cut short, then none.
+        let answering = tokio::spawn(async move {
+            for body in ["123456", "1"] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: 6\r\nconnection: close\r\n\r\n{body}"
+                );
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        let within = Duration::from_secs(1);
+        let mut errors = Vec::new();
+        for _ in 0..2 {
+            let asked = peers.get_public(&domain, "/v1/x", within, 5).await;
+            errors.push(asked.err().unwrap());
+        }
+        answering.await.unwrap();
+        errors.push(peers.key(&domain, false).await.unwrap_err().to_string());
+        let posted = peers.post(&domain, "/v1/x", "", Vec::new(), within, 5);
+        errors.push(posted.await.unwrap_err());
+        let streamed = peers.post_streaming(&domain, "/v1/x", "", Vec::new(), within, within);
+        errors.push(streamed.await.unwrap_err());
+        for error in errors {
+            assert!(error.contains("far.example"), "{error}");
+            assert!(!error.contains(&address.port().to_string()), "{error}");
+        }
+    }
+
+    /// An answer that sends the request on would choose where this server
+    /// connects.
+    #[tokio::test]
+    async fn a_request_is_not_sent_on_to_where_a_server_s_answer_points() {
+        use tokio::io::AsyncWriteExt;
+        let inside = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = inside.local_addr().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let answer = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://{to}/\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+            socket.write_all(answer.as_bytes()).await.unwrap();
+        });
+        let domain = Host::parse("points.example").unwrap();
+        let peers = Peers::new(BTreeMap::from([(domain.clone(), origin)]), None);
+        let answer = peers
+            .get_public(&domain, "/", Duration::from_secs(1), 100)
+            .await;
+        assert!(!reached(&inside).await, "the server followed the answer");
+        assert_eq!(answer.ok().map(|a| a.status.as_u16()), Some(307));
     }
 
     #[test]
