@@ -27,6 +27,10 @@ globalThis.WebSocket = class {
   send(frame) { (this.sent ??= []).push(new TextDecoder().decode(frame)); }
   close() { this.closed = true; }
 };
+/// The timers that go on, each with how often.
+globalThis.intervals = [];
+const { setInterval: every } = globalThis;
+globalThis.setInterval = (act, ms, ...more) => (intervals.push([act, ms]), every(act, ms, ...more));
 /// What the page was told to put away.
 globalThis.told = [];
 const { postMessage: tell } = globalThis;
@@ -337,6 +341,18 @@ test("a message on screen goes when it is due, with its edits and its notificati
 
 /// The messages whose notifications and pictures were put away.
 const told = ({ worker }: Tab): Promise<number[]> => worker.evaluate(() => [...new Set<number>((globalThis as any).told)].sort((a, b) => a - b));
+/// Has `seconds` pass by the clock on the wall, and the timers look once.
+const pass = ({ worker }: Tab, seconds: number, op: Record<string, unknown> | null = null) =>
+  worker.evaluate(
+    async ([ms, op]) => {
+      const { inside, intervals } = globalThis as any;
+      const now = Date.now;
+      Date.now = () => now() + ms;
+      if (op) await inside.serve(op);
+      else for (const [act, every] of intervals) if (every <= 60_000) act();
+    },
+    [seconds * 1000, op] as const,
+  );
 const many = (from: number, to: number, make: (id: number) => ReturnType<typeof message>) => Array.from({ length: to - from + 1 }, (_, i) => make(from + i));
 
 test("messages that stay are shown once all those after them have gone, with a server and without", async ({ context }) => {
@@ -464,6 +480,22 @@ test("messages kept from view by a clock that was ahead come back whole once the
   await says(two, HOME, { space: "7", clock: { serverAhead: -86_400 } });
   await expect.poll(() => texts()).toHaveLength(123);
   expect(await texts()).toEqual([...many(81, 200, (id) => message(id, `timed ${id}`)).map((m) => m.text), "a root", "a reply", "last"]);
+});
+
+test("messages go by the clock on the wall, also after a sleep, and before the page is looked at again", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await says(one, HOME, { space: "7", clock: { serverAhead: 0 }, events: [day(1, "over in an hour", 82_900), day(2, "over later", 72_000), message(3, "stays")] });
+  await expect.poll(() => shows(one)).toHaveLength(3);
+  await one.worker.evaluate(() => (globalThis as any).inside.sweepDue());
+  await pass(one, 3_000);
+  await new Promise((done) => setTimeout(done, 200));
+  expect(await shows(one)).toHaveLength(3);
+  await pass(one, 700);
+  await expect.poll(() => shows(one)).toEqual(["over later", "stays"]);
+  // The timers slept too; the page is looked at.
+  await pass(one, 14_400, { op: "viewing", place: ROOM, channel: 1, visible: true });
+  await expect.poll(() => shows(one)).toEqual(["stays"]);
 });
 
 test("a message that goes takes its file's secrets and the words of an edit that waits, also off the screen, and one deleted goes too", async ({ context }) => {

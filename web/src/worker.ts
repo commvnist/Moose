@@ -4019,7 +4019,11 @@ function readingOf(where: string, k: Keeper, channel: number, bare = false): Rea
 // -- Messages that disappear ----------------------------------------------------
 
 /// How often messages that are due go; servers too delete them by the hour.
+/// By the clock on the wall, looked at every `SWEEP_LOOK_MS`: a timer stands
+/// still while the device sleeps.
 const SWEEP_EVERY_MS = 3_600_000;
+const SWEEP_LOOK_MS = 60_000;
+let sweptAt = Date.now();
 /// A server's clock that moved by this many seconds has messages looked at
 /// again at once.
 const CLOCK_MOVED = 300;
@@ -4076,6 +4080,7 @@ function keepers(): [string, Sweeping][] {
 /// Has the messages at `of` that are due go, from the screen and from what
 /// this device kept.
 async function sweepDue(of?: [string, Sweeping][]) {
+  if (!of) sweptAt = Date.now();
   const places: (Place & { until: number })[] = [];
   const swept: { where: string; k: Sweeping; session: Session; until: number; hidden: number; channels: Set<number>; back: boolean }[] = [];
   for (const [where, k] of of ?? keepers()) {
@@ -4129,6 +4134,13 @@ async function sweepDue(of?: [string, Sweeping][]) {
     if (sessionIn(k) === session) await showLeft(where, k, less.get(k) ?? []);
   }
   push();
+}
+
+/// Has them go where that is an hour ago, or this device's clock was set
+/// back.
+function sweepIfTime() {
+  const since = Date.now() - sweptAt;
+  if (since >= SWEEP_EVERY_MS || since < 0) void sweepDue();
 }
 
 /// Shows what is left of `channels` once messages went.
@@ -4204,7 +4216,7 @@ function wentFromDisk(where: string, k: Sweeping, { root, channel, gone, left }:
   }
 }
 
-setInterval(() => void sweepDue(), SWEEP_EVERY_MS);
+setInterval(sweepIfTime, SWEEP_LOOK_MS);
 
 /// One place's part in a search: what of it may be shown, and by which
 /// names.
@@ -13469,6 +13481,8 @@ async function serve(request: Request): Promise<unknown> {
         openedAt.set(`${request.place}#${request.channel}`, saved?.read?.[request.place]?.channels[request.channel] ?? null);
       }
       viewing = { place: request.place, channel: request.channel, visible: request.visible };
+      // Before the page is looked at after a while.
+      sweepIfTime();
       if (left.place !== null && left.channel !== null && (left.place !== viewing.place || left.channel !== viewing.channel)) {
         const k = left.place.includes("/") ? findSpace(left.place) : conns.get(left.place);
         // What was read back there needn't be held while it isn't shown.
