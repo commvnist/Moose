@@ -708,6 +708,9 @@ pub(crate) async fn start(
         .filter(|g| own_grant(g, &session.identity, &from, space, &app.config.domain));
     charge_to_member(app, &from, space, &session.identity).await?;
     if let Some(state) = current(app, &from, space, &root, replica).await? {
+        if let Some(copy) = app.spaces.loaded(state.id).await {
+            crate::doors::opened(app, &copy, &session.identity).await;
+        }
         return Ok(state);
     }
     // Space 0 is `from`'s community, which only the servers its log names
@@ -1207,9 +1210,9 @@ async fn begin(
                 stage: Stage::Copying,
             }));
     };
-    // Someone here is in the conversation by an entry they signed, whoever
-    // asked: from now on this server deals with its hub, unless for one
-    // banned here.
+    // A copy that someone of this server's own asked for counts from now
+    // on, so its hub is one this server deals with. One a stranger asked
+    // for doesn't, whoever its log names.
     let tell = match source.tell {
         Tell::Door => Tell::Door,
         Tell::Nothing => crate::doors::tell(app, &source.from).await,

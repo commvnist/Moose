@@ -163,6 +163,63 @@ async fn a_network_peer_keeps_a_copy_once_named_and_deletes_it_once_removed() {
     .await;
 }
 
+/// The operator put the hub in this network, not whoever is in the
+/// conversations it keeps copies of for it.
+#[tokio::test]
+async fn a_copy_kept_for_the_network_tells_its_members_homes_no_door() {
+    let door = moose_server::doors::Door::parse("00112233445566778899aabbccddeeff");
+    let to_a = kept::Recorder::start().await;
+    let all = network_with(|c| {
+        if c.domain == host(B) {
+            c.door = door.clone();
+            to_a.between(c, A);
+        }
+    })
+    .await;
+    let (a, b) = (&all[0], &all[1]);
+    let (_, alice, mut client) = conversation(a).await;
+    let (bob, carol) = (Person::new(), Person::new());
+    kept::join_by_invite(a, &mut client, &alice, &bob, "bob@far.example").await;
+    // Carol is at home on b, and hasn't opened the copy there.
+    kept::join_by_invite(a, &mut client, &alice, &carol, "carol@b.example").await;
+    kept::at_home(b, &carol, "carol@b.example").await;
+    name_servers(&mut client, &alice, &[B], &[]).await;
+    let within = Duration::from_secs(60);
+    until("b keeping a complete replica", within, || async {
+        replicas_of_a(b).await == [3]
+    })
+    .await;
+    until("b's dealing with both", within, || {
+        let check = moose_server::doors::check_in(&b.app.config, b.pool.clone());
+        async {
+            check
+                .await
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("far.example"))
+        }
+    })
+    .await;
+    let lines = moose_server::doors::check_in(&b.app.config, b.pool.clone());
+    let lines = lines.await.unwrap();
+    assert!(
+        lines.contains(&"server: far.example untold".into()),
+        "{lines:?}"
+    );
+    for path in ["/v1/peer/replicas", "/v1/peer/spaces/"] {
+        let told = to_a.doors(path);
+        assert!(
+            !told.is_empty() && told.iter().all(Option::is_some),
+            "{path}"
+        );
+    }
+    // Told, though no such door leads to b.
+    assert!(
+        lines.contains(&"server: a.example waiting".into()),
+        "{lines:?}"
+    );
+}
+
 /// What a network peer had kept here takes none of the room for copies that
 /// people without an account here ask for.
 #[tokio::test]

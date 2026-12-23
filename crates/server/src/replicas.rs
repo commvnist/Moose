@@ -40,6 +40,7 @@ use tokio::sync::Semaphore;
 use tokio::task::{JoinError, JoinSet};
 
 use crate::community::Failure;
+use crate::doors::Tell;
 use crate::error::{ApiError, ServerError};
 use crate::identity::Session;
 use crate::moves::{self, Copied, Copying, Lack, Pace, Source, Stage, Visit};
@@ -380,6 +381,8 @@ impl Follower {
         let ids: BTreeSet<u64> = claimed.iter().map(|c| c.0 as u64).collect();
         // Another process took over one whose lease lapsed here.
         followed.retain(|id, _| ids.contains(id));
+        // Read at most once, however many are new.
+        let mut told = None;
         for (id, from, space, checked, account, moving) in claimed {
             let id = id as u64;
             let Ok(from) = Host::parse(&from) else {
@@ -404,7 +407,13 @@ impl Follower {
             if pulled.contains(&id) {
                 continue;
             }
-            let tell = crate::doors::tell(app, &from).await;
+            if told.is_none() {
+                told = Some(crate::doors::told_to(app).await.unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "which servers may be told this one's door couldn't be read; none is told now");
+                    Default::default()
+                }));
+            }
+            let tell = Tell::among(told.as_ref().expect("just read"), &from);
             let source = Source {
                 id,
                 from,

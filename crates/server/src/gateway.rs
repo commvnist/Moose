@@ -515,7 +515,7 @@ pub async fn upgrade(
         )
             .into_response();
     }
-    let through_door = crate::doors::came_through(&app, &headers);
+    let way = crate::doors::way(&headers);
     let Some(signing_in) = app.signing_in.take(ip) else {
         return (
             axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -539,7 +539,7 @@ pub async fn upgrade(
     ws.max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
-            if let Err(reason) = run(app, socket, ip, unsigned, through_door).await {
+            if let Err(reason) = run(app, socket, ip, unsigned, way).await {
                 tracing::debug!(reason, "gateway connection closed");
             }
         })
@@ -807,6 +807,7 @@ pub(crate) async fn opened_ready(
     id: Vec<u8>,
 ) -> pb::Ready {
     let member = community.is_member(&session.identity).await;
+    crate::doors::opened(app, community, &session.identity).await;
     let (last_resort_held, key_packages_held) =
         crate::delivery::key_packages_held(&app.pool, community.space(), &session.device).await;
     pb::Ready {
@@ -821,19 +822,25 @@ pub(crate) async fn opened_ready(
         key_packages_held,
         message_timer: true,
         server_time: now_seconds(),
-        door: door_for(app, member, &session.identity).await,
+        door: door_for(app, community, member, &session.identity).await,
         ..Default::default()
     }
 }
 
 /// This server's door, for a member: also where it isn't private, so that
 /// apps have it before they need it. None for someone banned from this
-/// server's community, in any conversation.
-async fn door_for(app: &App, member: bool, identity: &PublicKey) -> String {
+/// server's community, in any conversation, and for nobody in one that no
+/// one of this server's own is in.
+async fn door_for(
+    app: &App,
+    space: &CommunityService,
+    member: bool,
+    identity: &PublicKey,
+) -> String {
     let Some(door) = app.config.door.as_ref().filter(|_| member) else {
         return String::new();
     };
-    match crate::doors::tell_for(app, identity).await {
+    match crate::doors::tell_in(app, space, identity).await {
         crate::doors::Tell::Door => door.as_str().to_owned(),
         crate::doors::Tell::Nothing => String::new(),
     }
@@ -882,7 +889,7 @@ async fn run(
     socket: WebSocket,
     ip: IpAddr,
     unsigned: Unsigned,
-    through_door: bool,
+    way: Option<crate::doors::Door>,
 ) -> Result<(), &'static str> {
     // The frame limit is the socket's, set at upgrade: until it signs in,
     // the connection under it reads only what an `Auth` frame needs (its
@@ -940,7 +947,7 @@ async fn run(
     // Before the device is checked, so a removal stored from then on
     // closes this connection.
     let mut revocations = app.events.revocations();
-    let session = match identity::login(
+    let mut session = match identity::login(
         &app.pool,
         &app.events,
         &app.config.domain.to_string(),
@@ -965,6 +972,8 @@ async fn run(
             return Err("login failed");
         }
     };
+    session.way = way;
+    let through_door = crate::doors::newest(&app, session.way.as_ref());
     let mut account = AccountHere::default();
     let vouched = match account.vouches(&app, &session.identity).await {
         Ok(vouched) => vouched,
@@ -1029,7 +1038,7 @@ async fn run(
         key_packages_held,
         message_timer: true,
         server_time: now_seconds(),
-        door: door_for(&app, member, &session.identity).await,
+        door: door_for(&app, &app.community, member, &session.identity).await,
         ..Default::default()
     };
     if through_door
@@ -1961,15 +1970,7 @@ async fn handle(
         Request::JoinVoice(j) => {
             match app
                 .calls
-                .join(
-                    app,
-                    community,
-                    &session.identity,
-                    &session.device,
-                    j.channel,
-                    &j.via,
-                    now_seconds(),
-                )
+                .join(app, community, session, j.channel, &j.via, now_seconds())
                 .await
             {
                 Ok(crate::calls::Admission::Token(token)) => to.reply(id, Reply::VoiceToken(token)),

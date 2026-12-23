@@ -753,11 +753,10 @@ async fn someone_banned_gets_no_new_door_and_their_server_neither() {
         "the new door went out"
     );
     assert_eq!(far.doors(doors::HELLO).len(), greeted);
+    // It is named all the same: it loses its way in with the old one.
     let lines = checked(&server).await;
     assert!(
-        !lines
-            .iter()
-            .any(|l| l.contains("far.example") || l.contains("near.example")),
+        lines.contains(&"server: far.example untold".into()),
         "{lines:?}"
     );
     // Who has the door goes on using it.
@@ -954,9 +953,11 @@ async fn a_banned_persons_other_keys_get_no_new_door_either() {
         (Person::new(), Person::new(), Person::new(), Person::new());
     let with_changed = account(&server, &changed, &format!("carol@{DOMAIN}")).await;
     let with_member = account(&server, &dave, &format!("dave@{DOMAIN}")).await;
+    let (from, to) = (carol.id(), changed.id());
+    let statement = moose_core::identity::sign_rotation(&carol.recovery, from, to, now());
     sqlx::query("INSERT INTO identity_rotations (old_identity_key, statement) VALUES ($1, $2)")
         .bind(carol.id().to_vec())
-        .bind([b"to ", changed.id().as_bytes().as_slice()].concat())
+        .bind(statement.encode_to_vec())
         .execute(&server.pool)
         .await
         .unwrap();
@@ -987,4 +988,280 @@ async fn a_banned_persons_other_keys_get_no_new_door_either() {
         client.submit(entry).await.unwrap();
     }
     assert_eq!(doors().await, [None, None]);
+}
+
+/// Someone who once shared a conversation with a person here can bring its
+/// log from then, or have another server serve it: neither they nor its hub
+/// get the door by that, until the person here opens it.
+#[tokio::test]
+async fn a_copy_only_a_stranger_asked_for_tells_nobody_the_door() {
+    for moves in [false, true] {
+        let mut all = servers_each(&["c.example", A], |i, _, c| {
+            if i == 1 {
+                (c.door, c.private) = (Door::parse(FIRST), true);
+            }
+        })
+        .await;
+        let (a, c) = (all.pop().unwrap(), all.pop().unwrap());
+        let (alice, mallory) = (Person::new(), Person::new());
+        account(&a, &alice, "alice@a.example").await;
+        account(&c, &mallory, "mallory@c.example").await;
+        let who = ((&mallory, "mallory@c.example"), (&alice, "alice@a.example"));
+        let space = conversation(&c, who.0, who.1).await;
+        let document = || mallory.document_at("mallory@c.example", 1);
+        let (mut at_c, _) = Client::login_with(&c, &mallory, document()).await;
+        at_c.open_space(space).await.unwrap();
+        let root = entry_hash(&at_c.entries().await.unwrap()[0]).to_vec();
+
+        let (mut at_a, _) = Client::login_with(&a, &mallory, document()).await;
+        let copy = if moves {
+            let started = Instant::now();
+            let to = loop {
+                at_a.space = 0;
+                let ask = Request::MoveSpace(pb::MoveSpace {
+                    from: "c.example".into(),
+                    space,
+                    root_hash: root.clone(),
+                    grant: None,
+                });
+                let Reply::MoveState(state) = at_a.request(ask).await.unwrap() else {
+                    panic!("not how far the copy got");
+                };
+                if state.state == pb::move_state::State::Ready as i32 {
+                    break state.space;
+                }
+                assert!(started.elapsed() < Duration::from_secs(30), "{state:?}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
+            let base_sequence = at_c.head().await.sequence;
+            let to_a = Change::HubMove(pb::HubMove {
+                space: to,
+                to_domain: A.into(),
+                reason: pb::MoveReason::Manual as i32,
+                base_sequence,
+                reachability: vec![],
+            });
+            let entry = at_c.entry(&mallory.identity, to_a).await;
+            at_c.submit(entry).await.unwrap();
+            until("it lands", async || {
+                sqlx::query_scalar::<_, bool>("SELECT landed FROM spaces WHERE id = $1")
+                    .bind(to as i64)
+                    .fetch_one(&a.pool)
+                    .await
+                    .unwrap()
+            })
+            .await;
+            to
+        } else {
+            common::kept::until_kept(&mut at_a, "c.example", space, &root).await
+        };
+        until("it is served", async || {
+            a.app.spaces.loaded(copy).await.is_some()
+        })
+        .await;
+        let ready = at_a.open_space(copy).await.unwrap();
+        assert!(ready.member);
+        assert_eq!(ready.door, "", "moves: {moves}");
+        // Whom it deals with is looked at when it starts, and each minute.
+        let a = a.restart_with(|_| {}).await;
+        until_checked(&a, "server: c.example untold").await;
+
+        let mine = alice.document_at("alice@a.example", 1);
+        let (mut hers, _) = Client::login_with(&a, &alice, mine).await;
+        if moves {
+            // Her app asks for it before she opens it.
+            hers.space = 0;
+            let ask = Request::MoveSpace(pb::MoveSpace {
+                from: "c.example".into(),
+                space,
+                root_hash: root.clone(),
+                grant: None,
+            });
+            hers.request(ask).await.unwrap();
+        } else {
+            assert_eq!(hers.open_space(copy).await.unwrap().door, FIRST);
+        }
+        // Told, though no such door leads to A.
+        until_checked(&a, "server: c.example waiting").await;
+        // From now on it is a conversation with someone here.
+        let (mut at_a, _) = Client::login_with(&a, &mallory, document()).await;
+        assert_eq!(at_a.open_space(copy).await.unwrap().door, FIRST);
+    }
+}
+
+/// As above, but Alice's app asks for the copy, which it does each time it
+/// starts, and never opens it.
+#[tokio::test]
+async fn a_strangers_copy_counts_once_someone_here_asks_for_it() {
+    let mut all = servers_each(&["c.example", A], |i, _, c| {
+        if i == 1 {
+            (c.door, c.private) = (Door::parse(FIRST), true);
+        }
+    })
+    .await;
+    let (a, c) = (all.pop().unwrap(), all.pop().unwrap());
+    let (alice, mallory) = (Person::new(), Person::new());
+    account(&a, &alice, "alice@a.example").await;
+    account(&c, &mallory, "mallory@c.example").await;
+    let who = ((&mallory, "mallory@c.example"), (&alice, "alice@a.example"));
+    let space = conversation(&c, who.0, who.1).await;
+    let (mut at_c, _) = Client::login_with(&c, who.0.0, mallory.document_at(who.0.1, 1)).await;
+    at_c.open_space(space).await.unwrap();
+    let root = entry_hash(&at_c.entries().await.unwrap()[0]).to_vec();
+    let mut told = Vec::new();
+    for (person, address) in [who.0, who.1] {
+        let (mut at, _) = Client::login_with(&a, person, person.document_at(address, 1)).await;
+        let copy = common::kept::until_kept(&mut at, "c.example", space, &root).await;
+        until("it is served", async || {
+            a.app.spaces.loaded(copy).await.is_some()
+        })
+        .await;
+        common::kept::until_kept(&mut at, "c.example", space, &root).await;
+        let mallorys = mallory.document_at("mallory@c.example", 1);
+        let (mut hers, _) = Client::login_with(&a, &mallory, mallorys).await;
+        told.push(hers.open_space(copy).await.unwrap().door);
+    }
+    assert_eq!(told, ["", FIRST]);
+}
+
+/// Someone banned can found a conversation, and be in it as somebody else
+/// too, whom nobody here knows.
+#[tokio::test]
+async fn a_conversation_nobody_of_this_servers_own_is_in_tells_no_door() {
+    let (server, owner, mut client) = founded_with(|c| c.door = Door::parse(FIRST)).await;
+    let (mallory, other) = (Person::new(), Person::new());
+    let home = format!("mallory@{DOMAIN}");
+    account(&server, &mallory, &home).await;
+    let who = ((&mallory, home.as_str()), (&other, "other@far.example"));
+    let space = conversation(&server, who.0, who.1).await;
+    let door = async || {
+        let document = other.document_at("other@far.example", 1);
+        let (mut at, _) = Client::login_with(&server, &other, document).await;
+        at.open_space(space).await.unwrap().door
+    };
+    assert_eq!(door().await, FIRST);
+    let ban = Change::Ban(pb::Ban {
+        member: mallory.id().to_vec(),
+        ..Default::default()
+    });
+    let entry = client.entry(&owner.identity, ban).await;
+    client.submit(entry).await.unwrap();
+    assert_eq!(door().await, "");
+    let unban = Change::Unban(pb::Unban {
+        member: mallory.id().to_vec(),
+    });
+    let entry = client.entry(&owner.identity, unban).await;
+    client.submit(entry).await.unwrap();
+    assert_eq!(door().await, FIRST);
+    moose_server::operator::suspend(&server.pool, "mallory")
+        .await
+        .unwrap();
+    assert_eq!(door().await, "");
+}
+
+/// People whom a log makes up don't keep the others of a server from being
+/// asked about.
+#[tokio::test]
+async fn made_up_members_keep_no_real_ones_server_unreachable() {
+    let front = Front::default();
+    let Pair { a, b, .. } = pair(&front).await;
+    front.set(|gate| gate.doors = vec![FIRST]);
+    let b = b.restart_with(|c| c.door = Door::parse(FIRST)).await;
+    until_checked(&b, "server: a.example ok").await;
+
+    // The real one last, as a log has them.
+    let mut people: Vec<Person> = (0..8).map(|_| Person::new()).collect();
+    people.sort_by_key(Person::id);
+    let real = people.last().unwrap();
+    account(&b, real, "real@b.example").await;
+    let carol = Person::new();
+    let token = account(&a, &carol, "carol@a.example").await;
+    let (mut client, _) =
+        Client::login_with(&a, &carol, carol.document_at("carol@a.example", 1)).await;
+    let space = client.create_space(pb::SpaceKind::Group).await.unwrap();
+    client.open_space(space).await.unwrap();
+    let found = Change::Found(pb::Found {
+        name: "Chat".into(),
+        owner_document: Some(carol.document_at("carol@a.example", 1)),
+        kind: pb::SpaceKind::Group.into(),
+        ..Default::default()
+    });
+    let found = sign_entry(&carol.identity, 0, None, now(), found);
+    client.submit(found).await.unwrap();
+    for (n, person) in people.iter().enumerate() {
+        let name = if n == 7 {
+            "real".into()
+        } else {
+            format!("x{n}")
+        };
+        let address = format!("{name}@b.example");
+        common::kept::join_by_invite(&a, &mut client, &carol, person, &address).await;
+    }
+    let ask = serde_json::json!({ "servers": [B] });
+    let mut known = Vec::new();
+    for _ in 0..2 {
+        let doors = post(&a, "/v1/account/doors", &token, ask.clone()).await;
+        known.push(doors["doors"][B] == FIRST);
+    }
+    assert_eq!(known, [false, true]);
+}
+
+/// A request brings the hello that is due sooner, but not a hello itself,
+/// or two servers would go on greeting each other, nor one past the
+/// allowance of its sender.
+#[tokio::test]
+async fn only_a_request_within_its_allowance_brings_a_hello_sooner() {
+    let front = Front::default();
+    // Its door leads nowhere, so A goes on being one to greet.
+    let Pair { a, b, space, .. } = pair(&front).await;
+    let b = b.restart_with(|c| c.door = Door::parse(FIRST)).await;
+    until_checked(&b, "server: a.example waiting").await;
+    let later = 1i64 << 40;
+    sqlx::query("UPDATE doors SET next_at = $1, asked_at = 0")
+        .bind(later)
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    // A round has noted since that A is one to greet.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let due = async || -> i64 {
+        sqlx::query_scalar("SELECT next_at FROM doors WHERE domain = $1")
+            .bind(A)
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(due().await, later);
+    let ask = async |path: &str| {
+        let time = moose_server::gateway::now_seconds();
+        let answer = reqwest::Client::new()
+            .get(format!("http://{}{path}", b.addr))
+            .header(
+                peer::HEADER,
+                peer::sign(&a.app, &host(B), "GET", path, &[], time),
+            )
+            .send();
+        answer.await.unwrap().status().as_u16()
+    };
+    let log = format!("/v1/peer/spaces/{space}/log");
+    assert_eq!(ask(doors::HELLO).await, 204);
+    assert_eq!(due().await, later, "a hello brought one");
+
+    let spent = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (app, spending) = (b.app.clone(), spent.clone());
+    let spender = std::thread::spawn(move || {
+        while spending.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = app.peer_limits.take(&host(A), Instant::now());
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let refused = ask(&log).await;
+    spent.store(false, std::sync::atomic::Ordering::SeqCst);
+    spender.join().unwrap();
+    assert_eq!(refused, 429);
+    assert_eq!(due().await, later, "one past its allowance brought one");
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(ask(&log).await, 200);
+    assert!(due().await < later);
 }
