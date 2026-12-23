@@ -78,9 +78,14 @@ pub fn door_in(headers: &HeaderMap, name: &str) -> Option<Door> {
     Door::parse(headers.get(name)?.to_str().ok()?)
 }
 
-/// Whether a request came through this server's door.
-pub(crate) fn came_through(app: &App, headers: &HeaderMap) -> bool {
-    app.config.door.is_some() && door_in(headers, CAME_THROUGH) == app.config.door
+/// The door a request came through, as Caddy says.
+pub(crate) fn way(headers: &HeaderMap) -> Option<Door> {
+    door_in(headers, CAME_THROUGH)
+}
+
+/// Whether `way` is this server's door as it is now.
+pub(crate) fn newest(app: &App, way: Option<&Door>) -> bool {
+    way.is_some() && way == app.config.door.as_ref()
 }
 
 /// Whether a request to another server carries this server's door. Each
@@ -239,6 +244,30 @@ pub(crate) async fn opened(app: &App, space: &CommunityService, person: &PublicK
         Err(e) => {
             tracing::warn!(error = %e, space = space.space(), "that someone here opened a copy couldn't be stored; it is once they open it again");
         }
+    }
+}
+
+/// `address`, one of this server's own, for someone signed in here who may
+/// be told what `tell` says and came through the door `way`; `None` where
+/// they would need a door that they don't have.
+pub(crate) fn address_for(
+    config: &Config,
+    address: &str,
+    tell: Tell,
+    way: Option<&Door>,
+) -> Option<String> {
+    if !config.private || tell == Tell::Door {
+        return Some(config.reached(address));
+    }
+    // One of those Caddy lets in now.
+    let way = way.filter(|way| {
+        let doors = [&config.door, &config.door_before];
+        doors.into_iter().flatten().any(|door| door == *way)
+    });
+    let unchanged = config.reached(address) == address;
+    match way {
+        Some(way) => Some(config.through(way, address)),
+        None => unchanged.then(|| address.to_owned()),
     }
 }
 

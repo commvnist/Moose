@@ -70,7 +70,7 @@ use sqlx::PgPool;
 
 use crate::account::Accounts;
 use crate::community::CommunityService;
-use crate::config::{Config, LiveKitConfig};
+use crate::config::Config;
 use crate::error::ServerError;
 use crate::limits::{ClientLimiter, Limiter, Places};
 
@@ -387,11 +387,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     let spaces =
         crate::spaces::Spaces::load(pool.clone(), events.clone(), config.domain.clone()).await?;
     let reports = reports::Reports::new(pool.clone(), events.clone());
-    let livekit = config.livekit.clone().map(|livekit| LiveKitConfig {
-        public_url: config.reached(&livekit.public_url),
-        ..livekit
-    });
-    let calls = calls::Calls::new(livekit, config.federated_calls);
+    let calls = calls::Calls::new(config.livekit.clone(), config.federated_calls);
     let server = servers::ServerIdentity::load(&pool, &config).await?;
     let peers = servers::Peers::new(config.peer_origins.clone(), config.door.clone());
     let network = network::Network::load(&pool, &config, &server).await?;

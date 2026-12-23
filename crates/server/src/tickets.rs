@@ -45,6 +45,7 @@ use serde_json::json;
 use crate::App;
 use crate::account::Failure;
 use crate::calls::{self, TOKEN_SECONDS};
+use crate::doors::Tell;
 use crate::gateway::client_ip;
 use crate::servers::NoKey;
 
@@ -227,6 +228,23 @@ pub async fn redeem(
     if document.identity_key != identity || document.device(&device).is_err() {
         return Err(forged("a device its identity's document doesn't list"));
     }
+    // Someone who is nobody's here goes on by the door they came through.
+    let tell = if served {
+        crate::doors::tell_for(&app, &identity).await
+    } else {
+        Tell::Nothing
+    };
+    let way = crate::doors::way(&headers);
+    let livekit_url =
+        crate::doors::address_for(&app.config, &livekit.public_url, tell, way.as_ref())
+            .ok_or_else(|| {
+                refused(
+                    StatusCode::FORBIDDEN,
+                    ErrorCode::NotPermitted,
+                    calls::NO_WAY,
+                    "a ticket redeemed without a door that works",
+                )
+            })?;
     // Each presentation once: kept past the time it could be accepted.
     let fresh = sqlx::query(
         "INSERT INTO ticket_nonces (nonce, until)
@@ -267,7 +285,7 @@ pub async fn redeem(
     );
     tracing::info!(issuer = %issuer, "redeemed a call ticket");
     Ok(Json(Token {
-        livekit_url: livekit.public_url.clone(),
+        livekit_url,
         token,
         room,
     }))

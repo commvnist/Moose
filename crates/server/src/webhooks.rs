@@ -171,7 +171,7 @@ pub async fn post(
             );
         }
     }
-    if crate::doors::came_through(&app, &headers)
+    if crate::doors::newest(&app, crate::doors::way(&headers).as_ref())
         && let Err(e) = crate::doors::posted(&app, webhook).await
     {
         tracing::warn!(error = %e, webhook, "that a webhook's posts come through the door couldn't be stored");

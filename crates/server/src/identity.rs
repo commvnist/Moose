@@ -100,6 +100,8 @@ pub async fn expire(pool: &PgPool, spaces: &[&CommunityService]) -> Result<(), s
 pub struct Session {
     pub identity: PublicKey,
     pub device: PublicKey,
+    /// The door its own connection came through, where one is known.
+    pub way: Option<crate::doors::Door>,
 }
 
 fn bad_signature() -> ApiError {
@@ -172,6 +174,7 @@ pub async fn login(
             Ok(Session {
                 identity: document.identity_key,
                 device,
+                way: None,
             })
         }
         Err(_) => Err(LoginError::Api(ApiError {

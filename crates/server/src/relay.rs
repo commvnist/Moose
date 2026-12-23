@@ -428,6 +428,8 @@ async fn relayed(
         session: Session {
             identity: newest.identity_key,
             device,
+            // Its home's request came through that one's.
+            way: None,
         },
         frame: asked.frame,
         ip,

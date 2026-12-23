@@ -560,6 +560,7 @@ async fn an_app_from_before_timers_writes_only_where_messages_stay() {
         let session = moose_server::identity::Session {
             identity: alice.identity.public(),
             device: alice.device.public(),
+            way: None,
         };
         let off = now_seconds();
         let later = async |after| {

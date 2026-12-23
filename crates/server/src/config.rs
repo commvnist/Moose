@@ -49,8 +49,10 @@ pub struct Config {
     pub livekit: Option<LiveKitConfig>,
     /// The secret first part of this server's addresses' path
     /// (`MOOSE_DOOR`), which leads here whether private mode is on or not.
-    /// `MOOSE_DOOR_BEFORE`, the one before the last change, is Caddy's alone.
     pub door: Option<Door>,
+    /// The one before the last change (`MOOSE_DOOR_BEFORE`), which Caddy
+    /// lets in until the owner ends it.
+    pub door_before: Option<Door>,
     /// Whether nobody gets in without the door (`MOOSE_PRIVATE`), so that
     /// links carry it. Caddy sees to it that nobody does.
     pub private: bool,
@@ -248,7 +250,7 @@ impl Config {
             .into();
         let valkey_url = lookup("MOOSE_VALKEY_URL").filter(|url| !url.is_empty());
         let livekit = livekit(&lookup)?;
-        let (door, private) = private_mode(&lookup)?;
+        let (door, door_before, private) = private_mode(&lookup)?;
         let federated_calls = switch(&lookup, "MOOSE_FEDERATED_CALLS", true)?;
         let hub_moves = switch(&lookup, "MOOSE_HUB_MOVES", true)?;
         let replicas = switch(&lookup, "MOOSE_REPLICAS", true)?;
@@ -286,6 +288,7 @@ impl Config {
             move_answer_window: std::time::Duration::from_secs(120),
             livekit,
             door,
+            door_before,
             private,
             federated_calls,
             hub_moves,
@@ -326,6 +329,11 @@ impl Config {
         let Some(door) = self.door.as_ref().filter(|_| self.private) else {
             return address.to_owned();
         };
+        self.through(door, address)
+    }
+
+    /// `address`, one of this server's own, through `door`.
+    pub(crate) fn through(&self, door: &Door, address: &str) -> String {
         let start = address.find("://").map_or(0, |at| at + 3);
         let end = address[start..]
             .find('/')
@@ -348,7 +356,7 @@ impl Config {
 /// and logs it.
 fn private_mode(
     lookup: &impl Fn(&str) -> Option<String>,
-) -> Result<(Option<Door>, bool), ConfigError> {
+) -> Result<(Option<Door>, Option<Door>, bool), ConfigError> {
     let door = |name| match lookup(name).map(|value| Door::parse(&value)) {
         None => Ok(None),
         Some(Some(door)) => Ok(Some(door)),
@@ -375,7 +383,7 @@ fn private_mode(
             "32 characters of 0-9 and a-f, which private mode needs",
         ));
     }
-    Ok((now, private))
+    Ok((now, before, private))
 }
 
 /// On or off in the ways people write it (`true`, `yes`, `on`, `1` and
