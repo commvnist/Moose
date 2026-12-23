@@ -160,6 +160,7 @@ pub fn read(
             continue;
         };
         let Some(change) = entry.change else { continue };
+        let names_key = entry.names_key.is_some();
         let removed = match &change {
             Change::Kick(c) => Some(hex(&c.member)),
             // Someone removed may have come back and changed keys.
@@ -179,7 +180,7 @@ pub fn read(
             }
             _ => None,
         };
-        let line = describe(
+        let mut line = describe(
             &mut then,
             keys,
             &entry.author,
@@ -187,6 +188,9 @@ pub fn read(
             entry.created_at,
             change,
         );
+        if names_key {
+            line.parts.push(say(", with a new key for names"));
+        }
         let asked = match &query.kind {
             Some(kind) => kind == line.kind,
             None => line.kind != "devices",
@@ -885,6 +889,35 @@ mod tests {
             limit: 1,
         };
         assert_eq!(sentences(changes, &bens), ["people: left"]);
+    }
+
+    #[test]
+    fn a_new_names_key_is_told_with_who_made_it() {
+        let mut entry = CommunityEntry {
+            author: ANA.to_vec(),
+            change: Some(Change::Kick(pb::Kick {
+                member: BEN.to_vec(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let mut said = |step| {
+            entry.names_key = step;
+            let log = [Signed {
+                body: entry.encode_to_vec(),
+                ..Default::default()
+            }];
+            let query = Query {
+                person: vec![],
+                kind: None,
+                limit: 9,
+            };
+            read(&log, &BTreeMap::new(), &NamesKeys::default(), &query)["entries"][0].take()
+        };
+        assert_eq!(said(None)["parts"].as_array().unwrap().len(), 2);
+        let line = said(Some(pb::NamesKeyStep::default()));
+        assert_eq!(line["author"], hex(&ANA));
+        assert_eq!(line["parts"][2], ", with a new key for names");
     }
 
     #[test]
