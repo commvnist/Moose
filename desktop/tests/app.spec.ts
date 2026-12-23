@@ -111,11 +111,11 @@ test.describe.serial("the desktop app", () => {
           ?.submenu?.items.find((i) => i.label === "Keep Running in the Tray When Closed")?.checked,
     );
     expect(keptInTray).toBe(process.platform === "darwin" ? undefined : process.platform === "win32");
-    await page.getByLabel("Invite or setup link").fill("chat.example");
+    await page.getByLabel("Invite, server or setup link").fill("chat.example");
     await page.getByRole("button", { name: "Continue" }).click();
-    await expect(page.getByRole("alert")).toContainText("isn't an invite or setup link");
+    await expect(page.getByRole("alert")).toContainText("isn't a link from a Moose server");
 
-    await page.getByLabel("Invite or setup link").fill(setupLink());
+    await page.getByLabel("Invite, server or setup link").fill(setupLink());
     await page.getByRole("button", { name: "Continue" }).click();
     await page.getByLabel("Community name").fill("Book club");
     await page.getByLabel("What should people call you?").fill("Ada");
@@ -204,7 +204,7 @@ test.describe.serial("the desktop app", () => {
   test("a second person joins from the invite link and they chat", async () => {
     erin = await launch(mkdtempSync(path.join(tmpdir(), "moose-erin-")));
     const { page } = erin;
-    await page.getByLabel("Invite or setup link").fill(invite);
+    await page.getByLabel("Invite, server or setup link").fill(invite);
     await page.getByRole("button", { name: "Continue" }).click();
     await page.getByLabel("What should people call you?").fill("Erin");
     await page.getByLabel("Choose a password").fill("battery staple horse");
@@ -212,6 +212,14 @@ test.describe.serial("the desktop app", () => {
     await send(page, "hello from the desktop");
     await expect(log(owner.page).getByText("hello from the desktop")).toBeVisible({ timeout: 60_000 });
     await expect(log(page).getByText("the club starts here")).toBeVisible({ timeout: 60_000 });
+  });
+
+  test("the page learns for how long the computer wasn't used", async () => {
+    const idle = () => owner.page.evaluate(() => (globalThis as unknown as { mooseDesktop: { systemIdle(): Promise<number | null> } }).mooseDesktop.systemIdle());
+    // Nobody types at the test's display, so its count goes up.
+    await expect.poll(idle, { timeout: 10_000 }).toBeGreaterThan(0);
+    const before = (await idle())!;
+    await expect.poll(idle, { timeout: 10_000 }).toBeGreaterThan(before);
   });
 
   test("a mention that arrives while the app isn't looked at is counted on its icon until read", async () => {
@@ -266,13 +274,17 @@ test.describe.serial("the desktop app", () => {
 
   test("a link written in the app is previewed by the writer's device, and readers fetch nothing", async () => {
     // The page reaches the computer only through the preload's bridge
-    // (the mute key, previews and the unread count on the app's icon),
-    // whose preview call refuses links on this machine.
+    // (the mute key, previews, the unread count on the app's icon, how long
+    // the computer wasn't used and the system's key store), whose preview call refuses links on this machine.
     expect(await owner.page.evaluate(() => Object.keys((globalThis as { mooseDesktop?: object }).mooseDesktop ?? {}))).toEqual([
       "setMuteKey",
       "onMuteKey",
       "preview",
       "setBadge",
+      "systemIdle",
+      "keyStore",
+      "sealKey",
+      "openKey",
     ]);
     const local = await owner.page.evaluate(() =>
       (globalThis as unknown as { mooseDesktop: { preview(url: string): Promise<unknown> } }).mooseDesktop.preview(location.href),
@@ -330,7 +342,7 @@ test.describe.serial("the desktop app", () => {
   test("an account on a second server leaves the first one a menu item away", async () => {
     const { app, page } = owner;
     await fileMenu(app, "Open Invite Link…");
-    await page.getByLabel("Invite or setup link").fill(setupLink(`${DB}_b`, DOMAIN_B, ORIGIN_B));
+    await page.getByLabel("Invite, server or setup link").fill(setupLink(`${DB}_b`, DOMAIN_B, ORIGIN_B));
     await page.getByRole("button", { name: "Continue" }).click();
     await page.getByLabel("Community name").fill("Chess club");
     await page.getByLabel("What should people call you?").fill("Ada");

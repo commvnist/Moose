@@ -5,6 +5,9 @@
 // only on the app's own pages, the ones it shows from its own files
 // (main.js `appOrigins`). Everything else
 // is refused. Which screen is shared is the person's pick (main.js `pickScreen`).
+// And which pages reach the system's key store (keys.js).
+
+import { isAppPage } from "./setup/routes.js";
 
 /** @typedef {"audio" | "video" | "unknown"} MediaType */
 
@@ -60,6 +63,20 @@ export function mayCheck(
 export function mayCaptureScreen(/** @type {string} */ securityOrigin, /** @type {ReadonlySet<string>} */ appOrigins) {
   const origin = originOf(securityOrigin);
   return origin !== null && appOrigins.has(origin);
+}
+
+/// The origin of the app's own page in `frame`, or null: for a frame within
+/// the page, and for a page that isn't the app's or isn't one of those it
+/// shows from its own files.
+/** @returns {string | null} */
+export function pageOrigin(
+  /** @type {{ origin: string, url: string } | null} */ frame,
+  /** @type {object} */ mainFrame,
+  /** @type {ReadonlySet<string>} */ appOrigins,
+) {
+  if (!frame || frame !== mainFrame) return null;
+  const origin = originOf(frame.url);
+  return origin !== null && origin === frame.origin && appOrigins.has(origin) && isAppPage(new URL(frame.url)) ? origin : null;
 }
 
 /// The Electron accelerator for a mute key as the page stores it

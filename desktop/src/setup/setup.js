@@ -1,5 +1,5 @@
 // @ts-check
-import { isAppOrigin, linkToOpen } from "./routes.js";
+import { isAppOrigin, typedLink } from "./routes.js";
 
 const form = /** @type {HTMLFormElement} */ (document.querySelector("form"));
 const input = /** @type {HTMLInputElement} */ (document.getElementById("link"));
@@ -7,9 +7,9 @@ const error = /** @type {HTMLParagraphElement} */ (document.getElementById("erro
 
 form.addEventListener("submit", (event) => {
   event.preventDefault();
-  const url = linkToOpen(input.value);
+  const url = typedLink(input.value);
   if (!url) {
-    error.textContent = "That isn't an invite or setup link. An invite looks like https://chat.example/invite#…";
+    error.textContent = "That isn't a link from a Moose server. An invite looks like https://chat.example/invite#…";
     error.hidden = false;
     return;
   }

@@ -80,4 +80,60 @@ public class RoutesTest {
             assertNull(text, Routes.linkFromAppLink(text));
         }
     }
+
+    private static final String DOOR = "0123456789abcdef0123456789abcdef";
+
+    private static String behind(String text) {
+        return text.replace("{D}", DOOR).replace("{U}", DOOR.toUpperCase(java.util.Locale.ROOT));
+    }
+
+    /** The same lists as in routes.test.js. */
+    @Test
+    public void aLinkWithADoorOpensThePagesOwnAddress() {
+        for (String[] row : new String[][] {
+            {"https://chat.example/{D}/", "https://chat.example/#!{D}"},
+            {"https://chat.example/{D}", "https://chat.example/#!{D}"},
+            {"https://chat.example:8443/{D}/invite#AbC.r.7", "https://chat.example:8443/invite#AbC.r.7!{D}"},
+            {"https://chat.example/{D}/claim#tok", "https://chat.example/claim#tok!{D}"},
+            {"https://chat.example/invite#AbC!{D}", "https://chat.example/invite#AbC!{D}"},
+            {"https://chat.example/#!{D}", "https://chat.example/#!{D}"},
+        }) {
+            assertEquals(row[0], behind(row[1]), Routes.linkToOpen(behind(row[0])));
+            assertEquals(row[0], behind(row[1]), Routes.linkFromAppLink(behind(row[0]).replace("https:", "moose:")));
+        }
+        for (String text : new String[] {
+            "https://chat.example/{D}/invite",
+            "https://chat.example/{D}/invite#",
+            "https://chat.example/{D}/invite#AbC!{D}",
+            "https://chat.example/{D}/#x",
+            "https://chat.example/{D}/?x=1",
+            "https://chat.example/{D}/join?server=b.example#AbC",
+            "https://chat.example/{D}/link#x",
+            "https://chat.example/{D}/v1/x#y",
+            "https://chat.example/{D}//invite#AbC",
+            "https://chat.example/{D}/{D}/invite#AbC",
+            "https://chat.example/{D}0/invite#AbC",
+            "https://chat.example/{U}/invite#AbC",
+            "https://chat.example/invite#!{D}",
+            "https://chat.example/#x!{D}",
+            "http://chat.example/{D}/",
+            "https://user:pw@chat.example/{D}/",
+        }) {
+            assertNull(text, Routes.linkToOpen(behind(text)));
+        }
+    }
+
+    @Test
+    public void anotherServersRootOpensOnlyWithItsDoorAndIsKeptOnlyOnceTheDoorIsGone() {
+        String root = behind("https://b.example/#!{D}");
+        assertTrue(Routes.mayNavigate(HOME, root, SAVED));
+        assertTrue(Routes.mayNavigate(SETUP, root, SAVED));
+        assertTrue(Routes.asksFirst(HOME, root));
+        assertFalse(Routes.mayNavigate(HOME, behind("https://b.example/#x!{D}"), SAVED));
+        assertFalse(Routes.mayNavigate(HOME, behind("https://chat.example/{D}/"), SAVED));
+        assertFalse(Routes.isAppPage(behind("https://chat.example/{D}/")));
+        assertTrue(Routes.isAppRoot(HOME));
+        assertFalse(Routes.isAppRoot(root));
+        assertEquals("https://chat.example/v1/x", Routes.pageOf("https://chat.example/v1/x"));
+    }
 }

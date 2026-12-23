@@ -33,6 +33,24 @@ export function isNewer(version, current) {
  * @param {string} current
  */
 export function newerVersion(location, current) {
-  const version = TAG.exec(location)?.[1];
+  const version = versionAt(location);
   return version && isNewer(version, current) ? version : null;
+}
+
+/**
+ * The version `location` (where RELEASES leads) names, or null.
+ * @param {string} location
+ */
+export function versionAt(location) {
+  const version = TAG.exec(location)?.[1];
+  return version && numbers(version) ? version : null;
+}
+
+/**
+ * Where `file` of the release `version` is.
+ * @param {string} version
+ * @param {string} file
+ */
+export function releaseFile(version, file) {
+  return `https://github.com/commvnist/Moose/releases/download/v${version}/${file}`;
 }
