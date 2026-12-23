@@ -14395,7 +14395,7 @@ async function serve(request: Request): Promise<unknown> {
         connect(c);
       }
       if (!request.wait) return null;
-      return { leads: (await enter(request.host)) !== null, known: !!saved && hostNaming(Object.keys(saved.servers), serverName(request.host)) !== undefined };
+      return { leads: (await enter(request.host)) === request.door, known: !!saved && hostNaming(Object.keys(saved.servers), serverName(request.host)) !== undefined };
     }
     case "linkTo": {
       const hidden = await isHidden(request.host);

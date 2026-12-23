@@ -171,26 +171,32 @@ export async function enter(host: string): Promise<string | null> {
   if (w.asking) return w.asking;
   if (!asksFirst(host)) return w.through ? w.door : null;
   w.asking = (async () => {
-    const had = w.door;
+    let had = w.door;
     w.through = false;
-    for (const door of new Set([w.offered, w.door, w.spare])) {
-      if (!door) continue;
-      const leads = await enters(host, door);
-      // Kept to be tried again.
-      if (leads === null) break;
-      if (door === w.offered) w.offered = null;
-      if (!leads) continue;
-      w.door = door;
-      w.through = true;
-      w.shutOut = false;
-      break;
-    }
-    w.askedAt = Date.now();
-    if (w.door !== had) {
+    const tried = new Set<string>();
+    // One given while another is tried has its turn before anyone is told.
+    const next = () => (w.through ? [w.offered] : [w.offered, w.door, w.spare]).find((door) => door && !tried.has(door));
+    for (;;) {
+      for (let door = next(); door; door = next()) {
+        tried.add(door);
+        const leads = await enters(host, door);
+        // Not reached: kept to be tried again.
+        if (leads === null) {
+          if (w.offered && !tried.has(w.offered)) continue;
+          break;
+        }
+        if (door === w.offered) w.offered = null;
+        if (!leads) continue;
+        w.door = door;
+        w.through = true;
+        w.shutOut = false;
+      }
+      w.askedAt = Date.now();
+      if (w.door === had) return w.through ? w.door : null;
+      had = w.door;
       await keep(host);
       void look(host);
     }
-    return w.through ? w.door : null;
   })().finally(() => (w.asking = null));
   return w.asking;
 }
