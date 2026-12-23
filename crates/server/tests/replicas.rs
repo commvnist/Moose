@@ -1221,9 +1221,12 @@ async fn a_replica_lands_where_its_conversation_moved_though_the_old_hub_is_gone
                 assert!(started.elapsed() < Duration::from_secs(60), "{e:?}");
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            taken => break taken.unwrap(),
+            taken => {
+                taken.unwrap();
+                break;
+            }
         }
-    };
+    }
     assert_eq!(stored(&b, id).await, stored(a, chat.space).await);
     let highest = stored(&b, id).await.last().unwrap().0;
     assert!(store_message(&b, id, chat.channel, b"new").await > highest);
