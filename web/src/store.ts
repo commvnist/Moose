@@ -3351,6 +3351,14 @@ export class History {
     }
   }
 
+  /// Whether messages of `place` are kept that are over after `from`, up to
+  /// `to`.
+  keepsOver(place: Place, from: number, to: number): Promise<boolean> {
+    return this.run("look for messages that are over", () =>
+      transaction(this.db, "readonly", async (tx) => (await dueKeys(tx, to)).some((k) => k[1] > from && k[2] === place.where && k[3] === place.root)),
+    );
+  }
+
   /// What is over and still kept of the channels at `place`, or of one.
   private async hidden(tx: IDBTransaction, place: Place, channel?: number): Promise<Map<number, Hidden>> {
     const found = new Map<number, Hidden>();

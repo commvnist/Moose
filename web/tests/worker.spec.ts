@@ -407,7 +407,7 @@ test("one's own message keeps its time once a clock that was behind is put right
   expect(await keeps(one)).toEqual([]);
 });
 
-test("where this device's clock is behind, what is over isn't shown nor deleted, and it goes once the clock is right", async ({ context }) => {
+test("where this device's clock is behind, what is over isn't shown nor deleted, the person is told, and it goes once the clock is right", async ({ context }) => {
   await device(context);
   const one = await tab(context);
   const file = { blob: "b", readSecret: "s", key: "k", name: "f", size: 1, type: "text/plain", paddedSize: 0 };
@@ -417,6 +417,8 @@ test("where this device's clock is behind, what is over isn't shown nor deleted,
     Object.assign(globalThis, { was: now });
     Date.now = () => now() - ms;
   }, behind * 1000);
+  // Nothing else that stands with the account.
+  await one.worker.evaluate(() => (globalThis as any).inside.warn());
   // Of a right clock's time.
   await says(one, HOME, {
     space: "7",
@@ -439,12 +441,16 @@ test("where this device's clock is behind, what is over isn't shown nor deleted,
   // The server's word alone isn't enough.
   await one.worker.evaluate(() => (globalThis as any).inside.sweepDue());
   expect(await shows(one)).toEqual(["over", "a root", "a reply", "not yet", "stays"]);
+  expect(await accountWarning(one)).toBe("");
   await says(one, HOME, { space: "7", clock: { newestSent: ago(30) } });
   await one.worker.evaluate(() => (globalThis as any).inside.sweepDue());
   await expect.poll(() => shows(one)).toEqual(["", "a reply", "not yet", "stays"]);
   expect(await keeps(one)).toEqual(["a reply", "a root", "not yet", "over", "stays"]);
   expect(await told(one)).toEqual([1, 2]);
   expect(await wait(null)).toEqual(["better words", "better words"]);
+  expect(await accountWarning(one)).toBe(
+    "This device's clock is at least 2 days behind: set the right time in its settings, so that messages that have disappeared are deleted from it too.",
+  );
   // One that comes now isn't shown either, and is kept.
   await says(one, HOME, { space: "7", events: [day(6, "came late", 90_000)] });
   expect(await shows(one)).not.toContain("came late");
@@ -459,6 +465,7 @@ test("where this device's clock is behind, what is over isn't shown nor deleted,
   await one.worker.evaluate(() => (Date.now = (globalThis as any).was));
   await says(one, HOME, { space: "7", clock: { serverAhead: 0 } });
   await expect.poll(() => keeps(one)).toEqual(["", "a reply", "not yet", "stays"]);
+  await expect.poll(() => accountWarning(one)).toBe("");
   expect(await shows(one)).toEqual(["", "a reply", "not yet", "stays"]);
   expect(await wait(null)).toEqual([null, null]);
 });

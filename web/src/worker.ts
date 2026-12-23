@@ -152,7 +152,7 @@ import { Sent } from "./changes";
 import { roomFor } from "./pictures";
 import { isRow, Reading } from "./reading";
 import { deletionKey, disappeared, emptied } from "./deletions";
-import { dueUntil, hadAt, hiddenUntil, isDue, sweep, type Timed } from "./expiry";
+import { clockBehind, dueUntil, hadAt, hiddenUntil, isDue, sweep, type Timed } from "./expiry";
 import { editsMessage } from "./rich";
 import { SEALED_PLACEHOLDERS, claimedName, readable, unnamedGroup, withNames } from "./names";
 import { takesNaming } from "./threads";
@@ -3297,6 +3297,9 @@ interface Keeper extends Wakeful {
   sweptAhead?: number | null;
   /// The time up to which messages weren't shown as they last went.
   hidden?: number;
+  /// How far this device's clock is behind, in seconds, where that keeps
+  /// messages that are over from being deleted; else 0.
+  behind?: number;
 }
 
 /// Shown messages already judged by their keeper's current automod rules.
@@ -4130,8 +4133,14 @@ async function sweepDue(of?: [string, Sweeping][]) {
     // They are looked for again at the next round.
     console.error(`moose: messages that are due weren't deleted: ${error instanceof Error ? error.name : typeof error}`);
   }
-  for (const { where, k, session } of live) {
-    if (sessionIn(k) === session) await showLeft(where, k, less.get(k) ?? []);
+  for (const { where, k, session, until, hidden } of live) {
+    if (sessionIn(k) !== session) continue;
+    await showLeft(where, k, less.get(k) ?? []);
+    const place = placeOf(where, k);
+    // A clock put right by less than that isn't noticed at once
+    // (`sweepIfTime`), and holds up nothing for longer than a round does.
+    const behind = hidden - Date.now() / 1000 >= SWEEP_EVERY_MS / 1000;
+    k.behind = behind && place && (await history?.keepsOver(place, until, hidden).catch(() => false)) ? hidden - until : 0;
   }
   push();
 }
@@ -4141,6 +4150,13 @@ async function sweepDue(of?: [string, Sweeping][]) {
 function sweepIfTime() {
   const since = Date.now() - sweptAt;
   if (since >= SWEEP_EVERY_MS || since < 0) void sweepDue();
+}
+
+/// What is said while this device's clock is behind and that keeps messages
+/// from being deleted.
+function clockWarning(): string | null {
+  const behind = Math.max(0, ...keepers().map(([, k]) => k.behind ?? 0));
+  return behind > 0 ? clockBehind(behind) : null;
 }
 
 /// Shows what is left of `channels` once messages went.
@@ -9129,7 +9145,7 @@ function signInAgain(): "again" | "anew" | null {
 /// signing in again, since the others may stay for as long as the app is
 /// open and would hide the way back in.
 function accountWarning(): string | null {
-  return storageWarning ?? (signInAgain() ? listWarning : null) ?? keepWarning ?? (asideNames.length > 0 ? ASIDE_SAID : null) ?? listWarning ?? olderWarning();
+  return storageWarning ?? (signInAgain() ? listWarning : null) ?? keepWarning ?? (asideNames.length > 0 ? ASIDE_SAID : null) ?? listWarning ?? olderWarning() ?? clockWarning();
 }
 
 async function lookForAside() {

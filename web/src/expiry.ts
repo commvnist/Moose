@@ -51,6 +51,14 @@ export function hiddenUntil(clock: Clocks, now: number): number {
   return Math.max(Math.min(server, clock.newestSent), Math.min(now, Math.max(server, clock.newestSent)));
 }
 
+/// What is said where this device's clock is `seconds` or more behind and
+/// keeps messages from being deleted.
+export function clockBehind(seconds: number): string {
+  const hours = Math.floor(seconds / 3600);
+  const said = hours < 48 ? `${hours} hour${hours === 1 ? "" : "s"}` : `${Math.floor(hours / 24)} days`;
+  return `This device's clock is at least ${said} behind: set the right time in its settings, so that messages that have disappeared are deleted from it too.`;
+}
+
 export const isDue = (m: Timed, until: number) => (dueAt(m) ?? Infinity) <= until;
 
 /// What finding out what goes needs of a message.

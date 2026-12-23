@@ -1,7 +1,7 @@
 // When a message that disappears is due, and what goes with it.
 
 import { test, expect } from "@playwright/test";
-import { dueAt, dueUntil, hadAt, hiddenUntil, isDue, strays, sweep, type Sweepable } from "../src/expiry";
+import { clockBehind, dueAt, dueUntil, hadAt, hiddenUntil, isDue, strays, sweep, type Sweepable } from "../src/expiry";
 
 const DAY = 86_400;
 const YEAR = 365 * DAY;
@@ -74,6 +74,9 @@ test("a message is over for the eye once two of the three clocks say so, and is 
       expect(dueUntil(clock, NOW)).toBeLessThanOrEqual(NOW);
     }
   }
+  expect(clockBehind(3_700)).toContain("at least 1 hour behind");
+  expect(clockBehind(47 * 3_600)).toContain("at least 47 hours behind");
+  expect(clockBehind(3 * DAY + 5)).toContain("at least 3 days behind");
 });
 
 const m = (id: number, more: Partial<Sweepable> = {}): Sweepable => ({ id, sentAt: id, serverTime: id, received: id, disappearsAfter: 10, ref: `r${id}`, hash: `h${id}`, ...more });
