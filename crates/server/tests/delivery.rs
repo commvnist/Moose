@@ -4166,6 +4166,37 @@ fn sealed_text(
     })
 }
 
+/// Told to update as one signed in is, and only a sender who paid is.
+#[tokio::test]
+async fn a_sealed_message_that_states_no_lifetime_is_refused_while_messages_disappear() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let timer = Change::SetCommunity(pb::SetCommunity {
+        message_timer_seconds: Some(86_400),
+        ..Default::default()
+    });
+    client.submit_change(&owner.identity, timer).await;
+    let (answer, tokens) = fetch_tokens(&mut client, &[(Class::Send, channel, 1)]).await;
+    let text = |payment, disappears_after| {
+        Request::SendMessage(pb::SendMessage {
+            channel,
+            epoch: group.epoch(),
+            envelope: vec![1; 100],
+            send_id: vec![7; 16],
+            payment: Some(payment),
+            disappears_after,
+            ..Default::default()
+        })
+    };
+    let unpaid = sealed(&server, text(pb::TokenPayment::default(), None)).await;
+    assert_ne!(code(&unpaid.unwrap_err()), ErrorCode::Unavailable);
+    let pay = payment(&answer, &tokens[0]);
+    let refused = sealed(&server, text(pay.clone(), None)).await;
+    assert_eq!(code(&refused.unwrap_err()), ErrorCode::Unavailable);
+    // The tokens still pay, for the same text from an app that knows.
+    sealed(&server, text(pay, Some(86_400))).await.unwrap();
+}
+
 async fn spent_tokens(server: &TestServer) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM spent_tokens")
         .fetch_one(&server.pool)

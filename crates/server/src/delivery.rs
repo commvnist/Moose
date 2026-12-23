@@ -119,6 +119,8 @@ pub struct Delivery {
     /// delete.
     pub deleted: tokio::sync::Notify,
     pub clock: crate::expiry::Clock,
+    /// Webhook posts some devices may not relay for a while.
+    pub(crate) posts_kept_back: crate::webhooks::KeptBack,
 }
 
 fn stale_epoch(epoch: u64) -> ApiError {
@@ -600,6 +602,7 @@ impl Delivery {
             timed_out_refused: Episodes::default(),
             deleted: tokio::sync::Notify::new(),
             clock,
+            posts_kept_back: Default::default(),
         }
     }
 
@@ -1697,6 +1700,31 @@ impl Delivery {
         }
     }
 
+    /// Lets another relay webhook post `id`, which `device` holds and can't
+    /// post: it isn't given it again for a while, and the others are told.
+    async fn give_up_post(
+        &self,
+        community: &CommunityService,
+        device: &PublicKey,
+        id: u64,
+        now: u64,
+    ) -> Result<(), ServerError> {
+        let Some(webhook) = crate::webhooks::give_up(&self.pool, device, id).await? else {
+            return Ok(());
+        };
+        self.posts_kept_back.add(id, device, now);
+        let relayers = community
+            .inspect(|c| c.relayers(webhook, now))
+            .await
+            .unwrap_or_default();
+        self.events.send(crate::Outgoing::to_these(
+            0,
+            relayers,
+            pb::event::Event::WebhookPostsWaiting(pb::WebhookPostsWaiting {}),
+        ));
+        Ok(())
+    }
+
     /// Whether `session` may send `m`, with `files`, in its channel now.
     async fn may_send_signed(
         &self,
@@ -1887,6 +1915,29 @@ impl Delivery {
             gone.ids
         };
         let ordinary = !m.control && !m.pins && m.deletes.is_empty();
+        // An app that doesn't know of messages that disappear would write
+        // one that stays among them. Asked of the log alone: what others
+        // say of their own messages keeps nobody from writing.
+        if ordinary
+            && m.disappears_after.is_none()
+            && community
+                .inspect(|c| c.has_timed_messages(now))
+                .await
+                .unwrap_or_default()
+        {
+            drop(tx);
+            if m.webhook_post != 0
+                && let Sender::Signed(session) = sender
+            {
+                self.give_up_post(community, &session.device, m.webhook_post, now)
+                    .await?;
+            }
+            return Err(ApiError::new(
+                ErrorCode::Unavailable,
+                "Messages here disappear. Update Moose to write here.",
+            )
+            .into());
+        }
         let slow = community.slowmode_on(m.channel).await;
         // Slow mode goes by the last text's row, which stays as long as it
         // can count.

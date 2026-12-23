@@ -6,6 +6,7 @@ mod common;
 
 use common::*;
 use moose_core::community::entry_hash;
+use moose_server::community::Failure;
 use moose_server::expiry;
 use moose_server::gateway::now_seconds;
 
@@ -434,4 +435,175 @@ async fn the_newest_message_keeps_its_place_when_it_is_deleted() {
         server.app.delivery.expire(&service).await.unwrap();
         assert_eq!(stored(&server, newest).await, None);
     }
+}
+
+/// Sets the community's or conversation's timer.
+async fn set_timer(client: &mut Client, by: &Person, seconds: u32) {
+    let set = Change::SetCommunity(pb::SetCommunity {
+        message_timer_seconds: Some(seconds),
+        ..Default::default()
+    });
+    let entry = client.entry(&by.identity, set).await;
+    client.submit(entry).await.unwrap();
+}
+
+/// While messages disappear, an app that doesn't know of it is told to
+/// update, and by nothing but the log.
+#[tokio::test]
+async fn an_app_from_before_timers_writes_only_where_messages_stay() {
+    for conversation in [false, true] {
+        let (server, alice, mut a, channel, epoch) = chat(conversation).await;
+        let of = |n: u8, disappears_after| pb::SendMessage {
+            channel,
+            epoch,
+            envelope: vec![n; 32],
+            send_id: vec![n; 16],
+            delete_tag: moose_core::deletion::tag(&[n; 32]).to_vec(),
+            disappears_after,
+            ..Default::default()
+        };
+        // One message for a year, where no timer was ever set.
+        sent(&mut a, &of(1, Some(31_536_000))).await.unwrap();
+        let before = sent(&mut a, &of(2, None)).await.unwrap();
+
+        set_timer(&mut a, &alice, DAY).await;
+        let refused = sent(&mut a, &of(3, None)).await.unwrap_err();
+        assert_eq!(
+            (code(&refused), refused.message.as_str()),
+            (
+                ErrorCode::Unavailable,
+                "Messages here disappear. Update Moose to write here."
+            )
+        );
+        // One stored before is still answered, and what isn't a text of
+        // theirs still taken.
+        assert_eq!(sent(&mut a, &of(2, None)).await.unwrap(), before);
+        let keys = pb::SendMessage {
+            control: true,
+            ..of(4, None)
+        };
+        sent(&mut a, &keys).await.unwrap();
+        let deletion = pb::SendMessage {
+            deletes: vec![pb::Deletion {
+                id: before.id,
+                secret: vec![2; 32],
+            }],
+            ..of(5, None)
+        };
+        sent(&mut a, &deletion).await.unwrap();
+        for (n, stated) in [(6, 0), (7, DAY)] {
+            sent(&mut a, &of(n, Some(stated))).await.unwrap();
+        }
+
+        // Turned off, it holds for as long as the last message sent under
+        // it is there.
+        set_timer(&mut a, &alice, 0).await;
+        let space = server.app.spaces.get(a.space).await.unwrap();
+        let community = space.as_deref().unwrap_or(&server.app.community);
+        let session = moose_server::identity::Session {
+            identity: alice.identity.public(),
+            device: alice.device.public(),
+        };
+        let off = now_seconds();
+        let later = async |after| {
+            let sender = moose_server::delivery::Sender::Signed(&session);
+            let delivery = &server.app.delivery;
+            delivery
+                .send(community, sender, &of(3, None), off + after)
+                .await
+        };
+        let refused = later(u64::from(DAY) - 60).await.unwrap_err();
+        assert!(
+            matches!(refused, Failure::Refused(e) if e.code == ErrorCode::Unavailable),
+            "still there"
+        );
+        later(u64::from(DAY) + 60).await.unwrap();
+    }
+}
+
+/// A post an app from before timers can't pass on goes to one that can, and
+/// the first isn't given it again at once, or it would ask without end.
+#[tokio::test]
+async fn a_webhook_post_an_older_app_cant_relay_goes_to_a_newer_one() {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let (server, owner, mut old) = founded_with(|c| {
+        c.bots = true;
+        c.group_mode = moose_core::encryption::GroupMode::PerChannel;
+    })
+    .await;
+    let entry = old.entry(&owner.identity, invite(b"welcome")).await;
+    old.submit(entry).await.unwrap();
+    let alice = Person::new();
+    let (mut new, _) = Client::login(&server, &alice).await;
+    let entry = new.entry(&alice.identity, join(&alice, b"welcome")).await;
+    new.submit(entry).await.unwrap();
+    let create = Change::CreateChannel(pb::CreateChannel {
+        kind: pb::ChannelKind::Text.into(),
+        name: "chat".into(),
+        ..Default::default()
+    });
+    let entry = old.entry(&owner.identity, create).await;
+    let channel = old.submit(entry).await.unwrap().sequence;
+    let epoch = start_group(&mut old, &owner, channel).await;
+    let hook = Change::CreateWebhook(pb::CreateWebhook {
+        channel,
+        name: "CI".into(),
+        token_hash: sha2::Sha256::digest(b"token").to_vec(),
+        relay_bot: vec![],
+    });
+    let entry = old.entry(&owner.identity, hook).await;
+    let hook = old.submit(entry).await.unwrap().sequence;
+    set_timer(&mut old, &owner, DAY).await;
+
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"token");
+    let answer = reqwest::Client::new()
+        .post(format!("http://{}/v1/hooks/{hook}/{token}", server.addr))
+        .body(r#"{"content":"built"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status().as_u16(), 204);
+    waiting(&mut new).await;
+    let [post] = posts(&mut old).await[..] else {
+        panic!("not given the post")
+    };
+    assert_eq!(posts(&mut new).await, [0u64; 0], "it is the first one's");
+
+    let relay = |disappears_after| pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![1; 32],
+        webhook_post: post,
+        disappears_after,
+        ..Default::default()
+    };
+    // One that doesn't hold the post ends nothing.
+    let refused = sent(&mut new, &relay(None)).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::Unavailable);
+    assert_eq!(posts(&mut new).await, [0u64; 0]);
+    let refused = sent(&mut old, &relay(None)).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::Unavailable);
+    assert_eq!(posts(&mut old).await, [0u64; 0], "it would ask without end");
+    waiting(&mut new).await;
+    assert_eq!(posts(&mut new).await, [post]);
+    sent(&mut new, &relay(Some(DAY))).await.unwrap();
+}
+
+/// The posts `client` is given to relay.
+async fn posts(client: &mut Client) -> Vec<u64> {
+    let ask = Request::GetWebhookPosts(pb::GetWebhookPosts {});
+    match client.request(ask).await.unwrap() {
+        Reply::WebhookPosts(p) => p.posts.into_iter().map(|p| p.id).collect(),
+        other => panic!("unexpected reply {other:?}"),
+    }
+}
+
+/// Waits until `client` is told of posts to relay.
+async fn waiting(client: &mut Client) {
+    let told =
+        client.event_where(|e| matches!(e, pb::event::Event::WebhookPostsWaiting(_)).then_some(()));
+    tokio::time::timeout(std::time::Duration::from_secs(10), told)
+        .await
+        .expect("told of a post");
 }

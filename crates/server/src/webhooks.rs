@@ -6,7 +6,7 @@
 //! webhook and the SHA-256 of its token (moose-core `community`), so the
 //! server checks a token against its own replay of the log.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use axum::Json;
@@ -202,6 +202,47 @@ async fn queue(
     Ok(stored.rows_affected() == 1)
 }
 
+/// Posts not given to a device again for as long as a claim lasts, since it
+/// tried and can't post them: one from before messages could disappear
+/// would ask for them again at once, without end. In each process apart, as
+/// a device asks where it posts.
+#[derive(Default)]
+pub struct KeptBack(Mutex<Vec<(u64, moose_core::keys::PublicKey, u64)>>);
+
+impl KeptBack {
+    pub(crate) fn add(&self, post: u64, device: &moose_core::keys::PublicKey, now: u64) {
+        let mut kept = self.0.lock().expect("posts kept back lock");
+        kept.retain(|(_, _, until)| *until > now);
+        kept.push((post, *device, now + CLAIM_SECONDS));
+    }
+
+    fn of(&self, device: &moose_core::keys::PublicKey, now: u64) -> Vec<i64> {
+        let kept = self.0.lock().expect("posts kept back lock");
+        kept.iter()
+            .filter(|(_, d, until)| d == device && *until > now)
+            .map(|(post, _, _)| *post as i64)
+            .collect()
+    }
+}
+
+/// Ends `device`'s hold of post `id`; the post's webhook, or none where it
+/// doesn't hold it.
+pub async fn give_up(
+    pool: &PgPool,
+    device: &moose_core::keys::PublicKey,
+    id: u64,
+) -> Result<Option<u64>, ServerError> {
+    let webhook: Option<i64> = sqlx::query_scalar(
+        "UPDATE webhook_posts SET claimed_until = 0
+         WHERE space = 0 AND id = $1 AND claimed_by = $2 AND claimed_until > 0 RETURNING webhook",
+    )
+    .bind(id as i64)
+    .bind(device.as_bytes().as_slice())
+    .fetch_optional(pool)
+    .await?;
+    Ok(webhook.map(|w| w as u64))
+}
+
 /// The posts `member`'s device `device` may relay now, oldest first, each
 /// then held for it for a minute.
 pub async fn claim(
@@ -229,7 +270,7 @@ pub async fn claim(
          WHERE id IN (
              SELECT id FROM webhook_posts
              WHERE space = 0 AND webhook = ANY($3) AND received_at > $4
-               AND (claimed_until < $5 OR claimed_by = $1)
+               AND (claimed_until < $5 OR claimed_by = $1) AND id <> ALL($7)
              ORDER BY id LIMIT $6 FOR UPDATE SKIP LOCKED)
          RETURNING id, webhook, channel, content, received_at",
     )
@@ -239,6 +280,7 @@ pub async fn claim(
     .bind(now.saturating_sub(KEEP_SECONDS) as i64)
     .bind(now as i64)
     .bind(CLAIM_LIMIT)
+    .bind(app.delivery.posts_kept_back.of(device, now))
     .fetch_all(&app.pool)
     .await?;
     let mut posts: Vec<pb::WebhookPost> = rows
