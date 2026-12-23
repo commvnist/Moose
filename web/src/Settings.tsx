@@ -5,7 +5,7 @@
 import { useEffect, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { WorkerError } from "./client";
 import { setAppearance, useAppearance, type TextSize, type Theme } from "./appearance";
-import { date, time } from "./dates";
+import { date, sentence, time, when } from "./dates";
 import { BlockedPeople } from "./Blocking";
 import { CopyIcon, TrashIcon } from "./icons";
 import { ShortcutsList } from "./Keyboard";
@@ -23,6 +23,7 @@ import type { HomeScreen, LockState, Screen, ServerTab, SignedIn } from "./proto
 import { client, profiles } from "./session";
 import { play, setSoundSettings, useSoundSettings } from "./sounds";
 import { ask } from "./ui/ask";
+import { useListsHere } from "./ui/listsHere";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, say } from "./ui/Notice";
@@ -216,9 +217,12 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
   const [from] = useState(address);
   const [canTell, setCanTell] = useState(true);
   const [mayMove, setMayMove] = useState(true);
+  /// The saved lists that would be gone; undefined until that is known.
+  const [loses, setLoses] = useState<string | null | undefined>(undefined);
   useEffect(() => {
     client.request<boolean>({ op: "mayMove" }).then(setMayMove, () => undefined);
     client.request<boolean>({ op: "canTellHome" }).then(setCanTell, () => undefined);
+    client.request<string | null>({ op: "moveLoses" }).then(setLoses, () => setLoses(null));
   }, []);
   // The identity goes only to a server whose community this account is
   // known to be in: that server checks membership only once it holds it.
@@ -228,7 +232,7 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
     const there = serverName(host);
     const yes = await ask({
       title: `Make ${there} your home?`,
-      about: `Your account's key goes to ${there}. The people who run it could then act as you: write in your name, and read what you can read. Only changing your keys, in Settings › Account, takes that back.`,
+      about: `Your account's key goes to ${there}. The people who run it could then act as you: write in your name, and read what you can read. Only changing your keys, in Settings › Account, takes that back.${loses ? ` What this device doesn't have of your saved lists (${loses}) is then gone for good.` : ""}`,
       act: "Hand over my account",
     });
     if (!yes) return;
@@ -271,6 +275,12 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
               longest. If you no longer have it, change your keys first.
             </Notice>
           )}
+          {loses && (
+            <Notice kind="warning">
+              Your server doesn't have the newest copy of: {loses}. Open Moose on your other devices first: one that has it
+              brings it back. If you move without it, it's gone for good.
+            </Notice>
+          )}
           {others.length === 0 ? (
             <p>Join the community of the server you want as your home first, from its invite link.</p>
           ) : (
@@ -281,7 +291,7 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
                     <strong>{s.name ?? serverName(s.host)}</strong>
                     <small className="muted">{serverName(s.host)}</small>
                   </span>
-                  <button type="button" disabled={canTell && !mayMove} onClick={() => void moveTo(s.host)}>
+                  <button type="button" disabled={(canTell && !mayMove) || loses === undefined} onClick={() => void moveTo(s.host)}>
                     Make this my home
                   </button>
                 </li>
@@ -306,6 +316,9 @@ export function ChangeKeys({ onClose }: { onClose: () => void }) {
   const [needs, setNeeds] = useState<{ password: boolean; passkey: boolean; names: string[] } | null>(null);
   const [stage, setStage] = useState<"form" | "working" | "passkey">("form");
   const [error, setError] = useState<string | null>(null);
+  /// The server left out some of the account's lists: asked again, the
+  /// change goes on without them.
+  const [lost, setLost] = useState(false);
   useEffect(() => {
     Promise.all([client.request<{ password: boolean; names: string[] }>({ op: "keyChangeNeeds" }), passkeysLikely()])
       .then(([account, passkey]) => setNeeds({ password: account.password || !passkey, passkey, names: account.names }))
@@ -328,6 +341,7 @@ export function ChangeKeys({ onClose }: { onClose: () => void }) {
         recovery,
         passkey: needs.passkey,
         password: needs.password ? password : null,
+        anyway: lost,
       });
       let passkey = null;
       if (needs.passkey && options) {
@@ -340,6 +354,7 @@ export function ChangeKeys({ onClose }: { onClose: () => void }) {
       say("Your keys were changed. Every other device was signed out and deletes what it kept.");
     } catch (e) {
       setStage("form");
+      setLost(e instanceof WorkerError && e.code === "LISTS_OLDER");
       if (e instanceof NoPrf) {
         // A password replaces the passkey this browser can't use.
         setNeeds({ ...needs, password: true, passkey: false });
@@ -400,7 +415,7 @@ export function ChangeKeys({ onClose }: { onClose: () => void }) {
           <Notice kind="error">{error}</Notice>
         )}
         <FormEnd
-          action="Change keys"
+          action={lost ? "Go on anyway" : "Change keys"}
           busy={stage === "passkey" ? "Waiting…" : stage === "working" ? "Changing keys…" : busy && "Change keys"}
           disabled={!needs || !recovery.trim()}
           onCancel={onClose}
@@ -542,6 +557,19 @@ function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
         </>
       )}
       {error && <Notice kind="error">{error}</Notice>}
+      {home.listsChangedAt !== null && (
+        <p className="muted">{sentence(`Your saved lists last changed ${when(home.listsChangedAt / 1000)}`)}</p>
+      )}
+      {home.lacking && (
+        <Setting
+          name="Some saved lists aren't complete"
+          about={`Your server doesn't have the newest copy of: ${home.lacking.names}. Open Moose on your other devices: one that has it brings it back by itself. If none does, go on with what's here.`}
+        >
+          <button type="button" disabled={busy} onClick={() => void run(() => useListsHere(home.lacking!))}>
+            Use what this device has…
+          </button>
+        </Setting>
+      )}
       <Setting name="Link a device" about='On the new device, open this site and choose "Use a signed-in device".'>
         <button type="button" aria-label="Link a device…" onClick={() => setLinking(true)}>
           Link…

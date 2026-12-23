@@ -208,6 +208,9 @@ export type Request =
   /// Whether this device may move the account: false where its home knows
   /// another that was on the account before it.
   | { op: "mayMove" }
+  /// Takes the newest of the account's saved lists from its home, and answers
+  /// the names of those a move would lose, as neither has them; null for none.
+  | { op: "moveLoses" }
   /// Replaces the account's recovery key with a new one, shown for saving
   /// once its home holds it. `recovery` is the current one; empty uses the
   /// one this device made and still shows.
@@ -281,6 +284,11 @@ export type Request =
   | { op: "linkUse"; inviteCode?: string }
   | { op: "linkDecline" }
   | { op: "linkCancel" }
+  /** A sign-in that failed with `LISTS_OLDER`, as the server left out some
+   * of the account's lists: `signInGoOn` reads them again and goes on,
+   * with `anyway` whatever is missing; `signInStop` gives it up. */
+  | { op: "signInGoOn"; anyway: boolean }
+  | { op: "signInStop" }
   /** On a signed-in device: opens a new device's link (answers the
    * address it will sign in as), then sends the account once the code
    * typed matches. */
@@ -306,6 +314,13 @@ export type Request =
   | { op: "viewing"; place: string | null; channel: number | null; visible: boolean }
   /// The account's warning came on screen.
   | { op: "warningSeen"; warning: string }
+  /// The person read when the lists this device signed in with changed.
+  | { op: "listsFromSeen" }
+  /// The person has read the warning that `warningEnds` says ends so.
+  | { op: "warningDone" }
+  /// Has what this device holds of the vault's `items`, which `lacking`
+  /// named, count as the newest.
+  | { op: "useListsHere"; items: string[] }
   /// Changes this device's notification settings.
   | { op: "notify"; on?: boolean; text?: boolean }
   /// Sets what `place` (levels.ts) notifies of, on all the account's
@@ -430,7 +445,7 @@ export type Request =
   /// Starts a key change: checks the recovery key and asks the home for
   /// the new credentials' ceremonies; answers the passkey's creation
   /// options, or null when no passkey is made.
-  | { op: "changeKeysStart"; recovery: string; passkey: boolean; password: string | null }
+  | { op: "changeKeysStart"; recovery: string; passkey: boolean; password: string | null; anyway?: boolean }
   | {
       op: "changeKeysFinish";
       passkey: { credential: unknown; prfOutput: string; credentialId: string } | null;
@@ -1035,7 +1050,8 @@ export interface ServerTab {
   confirmed: boolean;
   /// Why the account isn't in the community here, once that is known: it
   /// left, someone removed or banned it, it never joined, or it is out and
-  /// this device can't tell why. Null while it is a member, is joining, or
+  /// this device can't tell why. "waiting": it takes part there under a member
+  /// key that isn't on this device. Null while it is a member, is joining, or
   /// the server hasn't said.
   out: Out | null;
 }
@@ -1050,7 +1066,7 @@ export interface Span {
   gap: { after: number; before: number; count: number } | null;
 }
 
-export type Out = "left" | "removed" | "banned" | "never" | "out";
+export type Out = "left" | "removed" | "banned" | "never" | "out" | "waiting";
 
 /// Everything the page shows, pushed by the worker after each change:
 /// the server rail, and the shown server's community.
@@ -1101,6 +1117,8 @@ export interface Screen {
   /// A standing problem with the account (not the server), shown until it
   /// clears.
   warning: string | null;
+  /// `warning` tells of something that is over, and goes once read.
+  warningEnds: boolean;
   /// What ends `warning`: signing in to the account on this device, or
   /// making it again at a home that doesn't have it any more.
   signIn: "again" | "anew" | null;
@@ -1395,6 +1413,15 @@ export interface HomeScreen {
   /// is asked. `address`, where it moves the account; `removed`, that it
   /// takes this device off the account.
   heardMove: { address: string | null; removed: boolean } | null;
+  /// When the account's saved lists last changed, on any device (Unix ms);
+  /// null until its home has said.
+  listsChangedAt: number | null;
+  /// The same as this device signed in, while the person hasn't read it.
+  listsFrom: number | null;
+  /// The vault's items of which neither the home nor this device has the
+  /// newest copy known, and what the person knows them as; null where there
+  /// are none.
+  lacking: { items: string[]; names: string } | null;
   /// This device heard that the account's keys were changed, and no home of
   /// the account has word of it: the person is asked.
   heardKeys: boolean;

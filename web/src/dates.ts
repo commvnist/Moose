@@ -62,3 +62,9 @@ export function time(seconds: number): string {
 export function date(seconds: number): string {
   return DATE.format(seconds * 1000);
 }
+
+/// When something was, inside a sentence.
+export const when = (at: number) => (sameDay(at, Date.now() / 1000) ? `today at ${clock(at)}` : `on ${time(at)}`);
+
+/// `text` as a sentence: a time may end in a stop of its own ("7:02 a.m.").
+export const sentence = (text: string) => (text.endsWith(".") ? text : `${text}.`);
