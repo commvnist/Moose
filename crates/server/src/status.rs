@@ -799,54 +799,44 @@ pub(crate) struct Columns {
     pub(crate) sealed: Vec<Option<Vec<u8>>>,
 }
 
-/// What is stored of `rows` in a copy whose log says `state`.
-pub(crate) fn columns(
-    state: &moose_core::community::Community,
-    rows: Vec<pb::PeerStatus>,
-) -> Columns {
-    let mut all = Columns::default();
-    for status in rows {
-        let Some(row) = status.row else { continue };
-        if !PublicKey::from_bytes(&row.member).is_ok_and(|m| state.is_member(&m)) {
-            continue;
+impl Columns {
+    /// Adds what is stored of `rows` in a copy whose log says `state`.
+    pub(crate) fn add(&mut self, state: &Community, rows: Vec<pb::PeerStatus>) {
+        for status in rows {
+            let Some(row) = status.row else { continue };
+            if !PublicKey::from_bytes(&row.member).is_ok_and(|m| state.is_member(&m)) {
+                continue;
+            }
+            let whole = row.tag.len() == 8 && row.sealed.len() == SEALED_BYTES;
+            self.members.push(row.member);
+            self.hidden.push(status.hidden);
+            self.tags.push(whole.then_some(row.tag));
+            self.sealed.push(whole.then_some(row.sealed));
         }
-        let whole = row.tag.len() == 8 && row.sealed.len() == SEALED_BYTES;
-        all.members.push(row.member);
-        all.hidden.push(status.hidden);
-        all.tags.push(whole.then_some(row.tag));
-        all.sealed.push(whole.then_some(row.sealed));
     }
-    all
 }
 
-/// Stores `rows`, as its hub gave them, as all that is said of statuses in
-/// the copy `space`, whose log says `state`.
+/// Stores `all` that a hub gave as all that is said of statuses in the copy
+/// `space`.
 pub(crate) async fn replace(
     tx: &mut sqlx::PgConnection,
     space: u64,
-    state: &Community,
-    rows: Vec<pb::PeerStatus>,
+    all: &Columns,
 ) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM member_statuses WHERE space = $1")
         .bind(space as i64)
         .execute(&mut *tx)
         .await?;
-    let Columns {
-        members,
-        hidden,
-        tags,
-        sealed,
-    } = columns(state, rows);
     sqlx::query(
         "INSERT INTO member_statuses (space, member, hidden, tag, sealed)
          SELECT $1, * FROM unnest($2::bytea[], $3::boolean[], $4::bytea[], $5::bytea[])
          ON CONFLICT (space, member) DO NOTHING",
     )
     .bind(space as i64)
-    .bind(&members)
-    .bind(&hidden)
-    .bind(&tags)
-    .bind(&sealed)
+    .bind(&all.members)
+    .bind(&all.hidden)
+    .bind(&all.tags)
+    .bind(&all.sealed)
     .execute(&mut *tx)
     .await?;
     Ok(())

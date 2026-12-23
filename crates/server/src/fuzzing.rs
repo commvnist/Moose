@@ -153,6 +153,11 @@ pub fn told(body: &[u8], peer: &Host) -> Option<Host> {
     failover::read_told(body, peer).ok().map(|(.., from)| from)
 }
 
+/// What another server answers in rows, unless it has too many.
+pub fn page<T: peer::Page>(body: &[u8]) -> Option<T> {
+    peer::read_page(body).ok()
+}
+
 /// Whether a page of messages asked for after id `after` is taken.
 pub fn messages_page(page: &pb::PeerMessages, after: u64) -> bool {
     moves::check_page(page, after).is_ok()
@@ -185,7 +190,8 @@ pub fn statuses(held: &[pb::StatusRow], have: &[Vec<u8>]) -> pb::Statuses {
 /// statuses: whose, whether they appear offline, and the tag and the sealed.
 pub type StoredStatus = (Vec<u8>, bool, Option<Vec<u8>>, Option<Vec<u8>>);
 pub fn copied_statuses(state: &Community, page: pb::PeerStatuses) -> Vec<StoredStatus> {
-    let all = status::columns(state, page.statuses);
+    let mut all = status::Columns::default();
+    all.add(state, page.statuses);
     let sealed = all.tags.into_iter().zip(all.sealed);
     let rows = all.members.into_iter().zip(all.hidden).zip(sealed);
     rows.map(|((member, hidden), (tag, sealed))| (member, hidden, tag, sealed))

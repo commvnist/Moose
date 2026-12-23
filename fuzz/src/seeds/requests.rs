@@ -311,6 +311,7 @@ pub fn pages() -> Seeds {
         ("refused", one(REFUSED, refused)),
         ("commits", one(OTHER, commits.encode_to_vec())),
         ("statuses", one(STATUSES, statuses.encode_to_vec())),
+        ("too many statuses", one(STATUSES, [0x0a, 0].repeat(601))),
         ("heads", one(OTHER, heads.encode_to_vec())),
         ("reach", one(OTHER, reach.encode_to_vec())),
         ("answer", one(OTHER, answer.encode_to_vec())),

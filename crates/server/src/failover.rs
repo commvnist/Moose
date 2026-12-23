@@ -90,6 +90,11 @@ const _: () = assert!(
 );
 /// The largest answer: the receiver's side of the split.
 const ANSWER_BYTES: usize = 4 << 20;
+
+impl peer::Page for pb::PeerFailoverAnswer {
+    /// Each entry has a signature of 64 bytes.
+    const ROWS: usize = ANSWER_BYTES / 64;
+}
 /// The most entries of a log read to settle a split; past it a copy is
 /// left as it is (a conversation's log is far smaller).
 const MAX_LOG: i64 = 200_000;
@@ -1689,7 +1694,7 @@ async fn tell_one(app: &App, id: u64, to: &Host) -> Result<bool, String> {
     if status != reqwest::StatusCode::OK {
         return Err(format!("{to} answered {status}"));
     }
-    let answer = pb::PeerFailoverAnswer::decode(answer.as_slice()).map_err(|e| e.to_string())?;
+    let answer: pb::PeerFailoverAnswer = peer::read_page(&answer)?;
     if answer.refused && superseded.is_none() && *to == from {
         let retell = named_servers(app, &state, &from);
         let hub = community::Hub {

@@ -460,14 +460,6 @@ async fn what_is_left_of_former_members_and_conversations_goes() {
     let (server, owner, mut at_owner) = founded().await;
     let (alice, mut at_alice) = member(&server, &owner, &mut at_owner).await;
     let left = Person::new();
-    let store = async |server: &TestServer, space: i64, person: &Person| {
-        sqlx::query("INSERT INTO member_statuses (space, member, hidden) VALUES ($1, $2, true)")
-            .bind(space)
-            .bind(person.id().to_vec())
-            .execute(&server.pool)
-            .await
-            .unwrap();
-    };
     hide(&mut at_alice, true).await;
     store(&server, 0, &left).await;
     store(&server, 77, &alice).await;
@@ -646,11 +638,21 @@ async fn a_conversation_moves_with_its_statuses_and_who_appears_offline() {
     assert!(!online(&mut at_b_bob).await.contains(&id));
 }
 
+/// Stores that `person` appears offline in `space`, as its server would.
+async fn store(server: &TestServer, space: i64, person: &Person) {
+    sqlx::query("INSERT INTO member_statuses (space, member, hidden) VALUES ($1, $2, true)")
+        .bind(space)
+        .bind(person.id().to_vec())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+}
+
 /// A and B, B reaching A through one that answers for A when it is asked
 /// for statuses: `answers` says what, by how often it was asked before, and
 /// `None` leaves it to A. How often it was asked so far.
 async fn answering_for_a(
-    answers: impl Fn(usize) -> Option<(u16, &'static str)> + Clone + Send + Sync + 'static,
+    answers: impl Fn(usize) -> Option<(u16, Vec<u8>)> + Clone + Send + Sync + 'static,
 ) -> (Vec<TestServer>, Arc<AtomicUsize>) {
     let asked = Arc::new(AtomicUsize::new(0));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -669,12 +671,10 @@ async fn answering_for_a(
             let (parts, _) = request.into_parts();
             let path = parts.uri.path_and_query().unwrap().as_str();
             if path.contains("/statuses")
-                && let Some((status, code)) = answers(noted.fetch_add(1, Ordering::SeqCst))
+                && let Some((status, body)) = answers(noted.fetch_add(1, Ordering::SeqCst))
             {
                 let status = axum::http::StatusCode::from_u16(status).unwrap();
-                let body = serde_json::json!({ "code": code, "message": "", "reference": "" });
-                let headers = axum::http::HeaderMap::new();
-                return (status, headers, body.to_string().into());
+                return (status, axum::http::HeaderMap::new(), body.into());
             }
             let mut headers = parts.headers;
             headers.remove(axum::http::header::HOST);
@@ -693,10 +693,15 @@ async fn answering_for_a(
     (all, asked)
 }
 
+fn refused(code: &str) -> Vec<u8> {
+    let body = serde_json::json!({ "code": code, "message": "", "reference": "" });
+    body.to_string().into()
+}
+
 /// A server of a version that keeps no statuses has no such path.
 #[tokio::test]
 async fn a_conversation_moves_here_from_a_server_that_keeps_no_statuses() {
-    let (all, asked) = answering_for_a(|_| Some((404, "NOT_FOUND"))).await;
+    let (all, asked) = answering_for_a(|_| Some((404, refused("NOT_FOUND")))).await;
     let (a, b) = (&all[0], &all[1]);
     let mut chat = chat(a).await;
     let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
@@ -714,7 +719,7 @@ async fn a_conversation_waits_for_its_statuses_when_its_old_server_fails() {
     let first = Arc::new(std::sync::OnceLock::new());
     let failing = move |_| {
         let since = first.get_or_init(std::time::Instant::now).elapsed();
-        (since < Duration::from_secs(4)).then_some((500, "INTERNAL"))
+        (since < Duration::from_secs(4)).then(|| (500, refused("INTERNAL")))
     };
     let (all, asked) = answering_for_a(failing).await;
     let (a, b) = (&all[0], &all[1]);
@@ -737,7 +742,7 @@ async fn a_copy_asks_again_for_statuses_its_hub_failed_to_give() {
     let failing = fails.clone();
     let failing = move |_| {
         let fails = failing.load(Ordering::SeqCst);
-        fails.then_some((503, "SPACE_SET_ASIDE"))
+        fails.then(|| (503, refused("SPACE_SET_ASIDE")))
     };
     let (all, asked) = answering_for_a(failing).await;
     let (a, b) = (&all[0], &all[1]);
@@ -759,6 +764,32 @@ async fn a_copy_asks_again_for_statuses_its_hub_failed_to_give() {
         rows(b).await.contains(&row)
     })
     .await;
+}
+
+/// A page with more rows than one has is no answer: the copy keeps what it
+/// held.
+#[tokio::test]
+async fn a_copy_takes_no_more_statuses_at_once_than_a_hub_gives() {
+    let page = |_| {
+        let page = pb::PeerStatuses {
+            statuses: vec![Default::default(); 501],
+            more: false,
+        };
+        Some((200, page.encode_to_vec()))
+    };
+    let (all, asked) = answering_for_a(page).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = chat(a).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let copy = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    let row = (copy as i64, chat.alice.id().to_vec(), true, None);
+    store(b, row.0, &chat.alice).await;
+    until("the copy's asking", || async {
+        asked.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(rows(b).await, [row]);
 }
 
 /// A copy has them as its hub does, and shows nobody online: that is its

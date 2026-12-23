@@ -75,6 +75,10 @@ fn of_one(pace: Pace) -> usize {
 const SLOW_FOR: Duration = Duration::from_secs(600);
 /// Spaces in one question to a hub.
 const HEADS_PAGE: usize = 100;
+
+impl peer::Page for pb::PeerHeads {
+    const ROWS: usize = HEADS_PAGE;
+}
 /// The longest wait before a hub that failed is asked again.
 const MOST_BACKOFF: Duration = Duration::from_secs(300);
 /// How soon after it failed a hub may be asked again once something says it

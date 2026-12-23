@@ -979,10 +979,61 @@ pub(crate) fn refusal(
     }
 }
 
+/// What another server answers in rows. They are counted before it is
+/// decoded: a row that says nothing is two bytes on the way, and up to a
+/// hundred times that in memory.
+pub trait Page: moose_proto::Message + Default {
+    /// The most bytes one is: 8 MiB of what it carries, with framing.
+    const BYTES: usize = 24 * 1024 * 1024;
+    /// The most rows one has.
+    const ROWS: usize;
+    /// The most fields all its rows have together, where a row has rows.
+    const IN_ROWS: usize = usize::MAX;
+}
+
+/// Fields besides its rows that a page may have, also of a later version.
+const BESIDE_ROWS: usize = 100;
+
+/// Decodes a page, unless it has more in it than one may.
+pub(crate) fn read_page<T: Page>(body: &[u8]) -> Result<T, String> {
+    let mut in_rows = 0;
+    let rows = fields(body, T::ROWS + BESIDE_ROWS, |row| {
+        if T::IN_ROWS < usize::MAX {
+            in_rows += fields(row, T::IN_ROWS.saturating_sub(in_rows), |_| {});
+        }
+    });
+    if rows > T::ROWS + BESIDE_ROWS || in_rows > T::IN_ROWS {
+        return Err("it has more rows than an answer may".into());
+    }
+    T::decode(body).map_err(|e| e.to_string())
+}
+
+/// How many fields `message` has, counted to one past `most` and up to
+/// where it can't be read; `each` is shown those that may hold fields.
+fn fields(mut message: &[u8], most: usize, mut each: impl FnMut(&[u8])) -> usize {
+    use moose_proto::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
+    let mut seen = 0;
+    while seen <= most
+        && let Ok((tag, wire)) = decode_key(&mut message)
+    {
+        seen += 1;
+        if wire == WireType::LengthDelimited {
+            let held = decode_varint(&mut message).ok();
+            let held = held.and_then(|len| message.split_at_checked(usize::try_from(len).ok()?));
+            let Some((held, rest)) = held else { break };
+            each(held);
+            message = rest;
+        } else if skip_field(wire, tag, &mut message, DecodeContext::default()).is_err() {
+            break;
+        }
+    }
+    seen
+}
+
 /// `GET path` at `domain`, signed by this server, decoded as `T`; within
 /// `timeout`, and refused past `max_bytes`. It tells this server's door to
 /// nobody.
-pub async fn pull<T: moose_proto::Message + Default>(
+pub async fn pull<T: Page>(
     app: &App,
     domain: &Host,
     path: &str,
@@ -994,7 +1045,7 @@ pub async fn pull<T: moose_proto::Message + Default>(
 
 /// As [`pull`], with what `give` allows of this server's door, and
 /// carrying `grant` (a signed `CopyGrant`) when given.
-pub async fn pull_granted<T: moose_proto::Message + Default>(
+pub async fn pull_granted<T: Page>(
     app: &App,
     domain: &Host,
     path: &str,
@@ -1004,7 +1055,7 @@ pub async fn pull_granted<T: moose_proto::Message + Default>(
     max_bytes: usize,
 ) -> Result<T, PullError> {
     let body = pull_bytes(app, domain, path, give, grant, timeout, max_bytes).await?;
-    T::decode(body.as_slice()).map_err(|e| PullError::Unreachable(format!("{domain}{path}: {e}")))
+    read_page(&body).map_err(|e| PullError::Unreachable(format!("{domain}{path}: {e}")))
 }
 
 /// As [`pull_granted`], the answer's bytes as they came.
@@ -1042,4 +1093,99 @@ pub async fn pull_bytes(
         ));
     }
     Ok(answer.body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The most a hub gives at once is taken; the same bytes of rows that
+    /// say nothing aren't, nor in a row that has rows.
+    #[test]
+    fn a_page_has_no_more_rows_than_a_hub_gives_at_once() {
+        fn page<T: Page + PartialEq>(full: &T) {
+            let body = full.encode_to_vec();
+            assert!(body.len() <= T::BYTES);
+            assert!(read_page::<T>(&body).is_ok_and(|read| read == *full));
+            let empty = [0x0a, 0].repeat(T::BYTES / 2);
+            assert!(read_page::<T>(&empty).is_err());
+        }
+        let deletion = pb::Deletion {
+            id: u64::MAX,
+            secret: vec![1; 32],
+        };
+        let message = pb::PeerMessage {
+            id: u64::MAX,
+            channel: u64::MAX,
+            sender_device: vec![1; 32],
+            epoch: u64::MAX,
+            envelope: vec![1; 8 * 1024],
+            server_time: u64::MAX,
+            control: true,
+            send_id: vec![1; 16],
+            thread: u64::MAX,
+            pins: true,
+            delete_tag: vec![1; 32],
+            deletes: vec![deletion; moose_core::deletion::MAX_DELETIONS],
+            deleted_hash: vec![1; 32],
+            disappears_after: u32::MAX,
+        };
+        let blob = pb::PeerBlob {
+            id: vec![1; 16],
+            channel: u64::MAX,
+            uploader: vec![1; 32],
+            size: u64::MAX,
+            read_hash: vec![1; 32],
+            message: u64::MAX,
+            attached_at: u64::MAX,
+            created_at: u64::MAX,
+        };
+        let messages = MESSAGES_PAGE as usize;
+        page(&pb::PeerMessages {
+            messages: vec![message; messages],
+            through: u64::MAX,
+            blobs: vec![blob; messages * crate::media::MAX_ATTACHMENTS],
+        });
+        // The rows of its rows.
+        let deletes = [0xea, 0x03, 0].repeat(<pb::PeerMessages as Page>::IN_ROWS + 1);
+        let message = pb::PeerMessage::decode(deletes.as_slice()).unwrap();
+        assert_eq!(
+            message.deletes.len(),
+            <pb::PeerMessages as Page>::IN_ROWS + 1
+        );
+        let hostile = pb::PeerMessages {
+            messages: vec![message],
+            ..Default::default()
+        };
+        assert!(read_page::<pb::PeerMessages>(&hostile.encode_to_vec()).is_err());
+
+        let status = pb::PeerStatus {
+            row: Some(pb::StatusRow {
+                member: vec![1; 32],
+                tag: vec![1; 8],
+                sealed: vec![1; moose_core::status::SEALED_BYTES],
+            }),
+            hidden: true,
+        };
+        page(&pb::PeerStatuses {
+            statuses: vec![status; crate::status::PAGE],
+            more: true,
+        });
+        page(&pb::PeerMessageIds {
+            ids: vec![u64::MAX; MESSAGE_IDS_PAGE as usize],
+            through: u64::MAX,
+        });
+        let segment = pb::PeerSegment {
+            channel: u64::MAX,
+            channel_start: u64::MAX,
+            group_name: u64::MAX,
+            group_start: u64::MAX,
+            ended: true,
+            ended_at_head: u64::MAX,
+        };
+        page(&pb::PeerGroups {
+            groups: vec![],
+            segments: vec![segment; <pb::PeerGroups as Page>::ROWS],
+        });
+    }
 }

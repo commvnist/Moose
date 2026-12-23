@@ -52,6 +52,11 @@ const READ_EVERY: Duration = Duration::from_secs(600);
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// A list's largest size: 1,000 servers' domains fit well within it.
 const LIST_MAX_BYTES: usize = 256 * 1024;
+
+impl peer::Page for pb::PeerReplicas {
+    /// Each names a conversation by a hash of 32 bytes.
+    const ROWS: usize = LIST_MAX_BYTES / 32;
+}
 /// Peers asked at once which conversations to copy, so a slow one doesn't
 /// hold up the copies from the rest.
 const PEERS_AT_ONCE: usize = 4;

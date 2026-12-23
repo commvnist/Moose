@@ -158,8 +158,34 @@ const PULL_TIMEOUT: Duration = Duration::from_secs(30);
 const FILE_TIMEOUT: Duration = Duration::from_secs(60);
 const _: () = assert!(FILE_TIMEOUT.as_secs() < LEASE_SECONDS as u64);
 const RENEWED_EVERY: Duration = Duration::from_secs(LEASE_SECONDS as u64 / 3);
-/// The most one answer may be: a page is at most 8 MiB, with framing.
-const PULL_BYTES: usize = 24 * 1024 * 1024;
+
+impl peer::Page for pb::PeerLog {
+    /// Its attestations too, one of a member at most.
+    const ROWS: usize = peer::LOG_PAGE as usize + MAX_ENTRIES as usize;
+}
+impl peer::Page for pb::PeerGroups {
+    const ROWS: usize = MAX_GROUP_ROWS;
+}
+impl peer::Page for pb::PeerCommits {
+    const ROWS: usize = peer::COMMITS_PAGE as usize;
+}
+impl peer::Page for pb::PeerMessages {
+    const ROWS: usize = peer::MESSAGES_PAGE as usize * (1 + crate::media::MAX_ATTACHMENTS);
+    /// 20 of each, and of a message its deletions.
+    const IN_ROWS: usize =
+        20 * Self::ROWS + peer::MESSAGES_PAGE as usize * moose_core::deletion::MAX_DELETIONS;
+}
+impl peer::Page for pb::PeerMessageIds {
+    const BYTES: usize = 128 * 1024;
+    const ROWS: usize = peer::MESSAGE_IDS_PAGE as usize;
+}
+impl peer::Page for pb::PeerStatuses {
+    const BYTES: usize = 2 * moose_core::status::SEALED_BYTES * crate::status::PAGE;
+    const ROWS: usize = crate::status::PAGE;
+}
+impl peer::Page for pb::PeerMoveReady {
+    const ROWS: usize = 0;
+}
 
 fn i(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
@@ -1626,16 +1652,12 @@ pub(crate) async fn read_log(
     }
 }
 
-async fn pull<T: moose_proto::Message + Default>(
-    app: &App,
-    source: &Source,
-    path: &str,
-) -> Result<T, PullError> {
+async fn pull<T: peer::Page>(app: &App, source: &Source, path: &str) -> Result<T, PullError> {
     pull_giving(app, source, Give::IfTold, path).await
 }
 
 /// As [`pull`], with what `give` allows of this server's door.
-async fn pull_giving<T: moose_proto::Message + Default>(
+async fn pull_giving<T: peer::Page>(
     app: &App,
     source: &Source,
     give: Give<'_>,
@@ -1648,7 +1670,7 @@ async fn pull_giving<T: moose_proto::Message + Default>(
         give,
         source.grant.as_ref(),
         PULL_TIMEOUT,
-        PULL_BYTES,
+        T::BYTES,
     );
     match &source.visit {
         Some(visit) => visit.pull(of(app), 1, pulled, T::encoded_len).await,
@@ -1658,7 +1680,7 @@ async fn pull_giving<T: moose_proto::Message + Default>(
 
 /// As [`pull`], for the copier: its lease renewed first, which the pull
 /// ends within.
-async fn pull_held<T: moose_proto::Message + Default>(
+async fn pull_held<T: peer::Page>(
     app: &App,
     source: &Source,
     copied: &Copied,
@@ -3319,11 +3341,11 @@ pub(crate) async fn pass_statuses(
     source: &Source,
     copied: &Copied,
 ) -> Result<usize, Copying> {
-    let mut rows: Vec<pb::PeerStatus> = Vec::new();
+    let members = copied.state.members.len();
+    let mut statuses = crate::status::Columns::default();
+    let mut after = String::new();
     // More than its members could have is no answer to go on reading.
-    for _ in 0..=copied.state.members.len().div_ceil(crate::status::PAGE) {
-        let after = rows.last().and_then(|r| r.row.as_ref());
-        let after = crate::media::hex(after.map_or(&[][..], |r| &r.member));
+    for _ in 0..=members.div_ceil(crate::status::PAGE) {
         let path = format!("{}?after={after}", source.path("statuses"));
         let pulled = pull::<pb::PeerStatuses>(app, source, &path);
         let page = match holding(app, source, copied, pulled).await? {
@@ -3334,14 +3356,22 @@ pub(crate) async fn pass_statuses(
             }
             Err(e) => return Err(e.into()),
         };
-        rows.extend(page.statuses);
-        if !page.more {
+        if page.statuses.len() > crate::status::PAGE {
+            return Err(Copying::Refused(format!(
+                "it lists more than {} statuses at once",
+                crate::status::PAGE
+            )));
+        }
+        let last = page.statuses.last().and_then(|s| s.row.as_ref());
+        after = crate::media::hex(last.map_or(&[][..], |r| &r.member));
+        statuses.add(&copied.state, page.statuses);
+        if !page.more || statuses.members.len() >= members {
             break;
         }
     }
-    let held = rows.len();
+    let held = statuses.members.len();
     let mut tx = begin_write(app, source).await?;
-    crate::status::replace(&mut tx, source.id, &copied.state, rows).await?;
+    crate::status::replace(&mut tx, source.id, &statuses).await?;
     tx.commit().await?;
     crate::status::heard_all(app, source.id).await;
     app.events.statuses_stored(source.id);

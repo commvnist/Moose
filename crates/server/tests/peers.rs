@@ -210,7 +210,7 @@ async fn with_hub_moves_and_replicas_off_a_server_answers_no_peer() {
     );
 }
 
-async fn pull<T: Message + Default>(from: &TestServer, path: &str) -> T {
+async fn pull<T: peer::Page>(from: &TestServer, path: &str) -> T {
     peer::pull(
         &from.app,
         &Host::parse(A).unwrap(),

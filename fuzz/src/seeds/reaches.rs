@@ -527,6 +527,7 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
         "statuses",
         &["status copied", "only who appears offline"],
     ),
+    ("pages", "too many statuses", &["too many rows"]),
     ("pages", "heads", &["heads"]),
     ("pages", "reach", &["reach"]),
     ("pages", "answer", &["answer"]),

@@ -200,7 +200,7 @@ pub fn pages(data: &[u8]) {
         let after = u64::from(tag / PAGE_KINDS);
         match tag % PAGE_KINDS {
             GROUPS => {
-                if let Ok(mut groups) = pb::PeerGroups::decode(bytes) {
+                if let Some(mut groups) = fuzzing::page::<pb::PeerGroups>(bytes) {
                     fuzzing::keep_known(&mut groups, after);
                     let known = |name: u64| name <= 2 * after;
                     assert!(groups.groups.iter().all(|g| known(g.name)));
@@ -210,7 +210,7 @@ pub fn pages(data: &[u8]) {
                 }
             }
             MESSAGES => {
-                if let Ok(page) = pb::PeerMessages::decode(bytes)
+                if let Some(page) = fuzzing::page::<pb::PeerMessages>(bytes)
                     && fuzzing::messages_page(&page, after)
                 {
                     let ids = || page.messages.iter().map(|m| m.id);
@@ -223,7 +223,7 @@ pub fn pages(data: &[u8]) {
                 }
             }
             IDS => {
-                if let Ok(page) = pb::PeerMessageIds::decode(bytes)
+                if let Some(page) = fuzzing::page::<pb::PeerMessageIds>(bytes)
                     && fuzzing::ids_page(&page, after)
                 {
                     assert!(page.ids.iter().all(|&id| after < id && id <= page.through));
@@ -232,8 +232,12 @@ pub fn pages(data: &[u8]) {
             }
             TOLD => told(bytes),
             STATUSES => {
-                if let Ok(page) = pb::PeerStatuses::decode(bytes) {
+                if let Some(page) = fuzzing::page::<pb::PeerStatuses>(bytes) {
+                    // A hub gives 500; a little is left for later versions.
+                    assert!(page.statuses.len() <= 600, "too many are taken");
                     statuses(page);
+                } else if pb::PeerStatuses::decode(bytes).is_ok() {
+                    reached("too many rows");
                 }
             }
             REFUSED => {
@@ -249,16 +253,16 @@ pub fn pages(data: &[u8]) {
                 }
             }
             _ => {
-                if pb::PeerCommits::decode(bytes).is_ok_and(|p| !p.commits.is_empty()) {
+                if fuzzing::page::<pb::PeerCommits>(bytes).is_some_and(|p| !p.commits.is_empty()) {
                     reached("commits");
                 }
-                if pb::PeerHeads::decode(bytes).is_ok_and(|p| !p.heads.is_empty()) {
+                if fuzzing::page::<pb::PeerHeads>(bytes).is_some_and(|p| !p.heads.is_empty()) {
                     reached("heads");
                 }
                 if pb::PeerReach::decode(bytes).is_ok_and(|r| r.out_of_reach) {
                     reached("reach");
                 }
-                if let Ok(answer) = pb::PeerFailoverAnswer::decode(bytes)
+                if let Some(answer) = fuzzing::page::<pb::PeerFailoverAnswer>(bytes)
                     && answer.lost
                 {
                     reached("answer");
