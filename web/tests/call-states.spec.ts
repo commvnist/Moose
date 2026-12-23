@@ -42,7 +42,7 @@ const screen: Screen = {
   home: {
     friends: [], requests: [], asked: [], dmsAtHome: false, devices: [], address: "ben@here.example", displayName: "Ben", moved: null, notice: null,
     passwordChanged: null, newSignIns: null, heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, signedOut: [],
-    conversations: [{ key: PLACE, name: "Ana", kind: "direct", replaced: false, unread: false, count: 0, mentions: 0, call: null, muted: false, heard: true }],
+    conversations: [{ key: PLACE, name: "Ana", kind: "direct", replaced: false, unread: false, count: 0, mentions: 0, call: null, muted: false, heard: true, other: null }],
     conversation: {
       key: PLACE, name: "Ana", kind: "direct", connection: "online", view, messages: {}, pending: [], uploads: [], ready: [1], waiting: [], earlier: [], spans: {},
       notice: null, banner: null, gone: false, replaced: false, joining: null, invited: [], people: {}, host: "here.example", moveTo: [],

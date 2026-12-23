@@ -213,6 +213,8 @@ import {
 import { legible } from "./legible";
 import { matches, terms, words } from "./search";
 import { Views } from "./views";
+import { isEmoji, oneLine, type MemberStatus, type Presence, type StatusEntry } from "./status";
+import { Statuses, type Place as StatusPlace } from "./statuses";
 import { end, Saver, type Keep } from "./saver";
 import { MIN_PASSWORD, passwordProblem } from "./password";
 import { KEY_STORES_OFFERED, freeUp, keeperFailed, type KeyStoreAnswer, type KeyStoreCall, type KeyStoreError, type KeyStoreKind, } from "./keyStore";
@@ -1500,6 +1502,7 @@ function emptyScreen(host: string): Screen {
     closedReports: [],
     atHome: false,
     home: null,
+    status: null,
     notify: null,
     contacts: { verified: [], changed: [] },
     blocked: { keys: [], people: [] },
@@ -2101,6 +2104,7 @@ function pushNow() {
     // With no community shown (none at home), Home is.
     atHome: atHome || !(saved?.servers[active] || waiting.has(active)),
     home,
+    status: saved && statuses.own(),
     notify: saved?.notify ? { ...saved.notify, refused: refusedNames() } : null,
     contacts: contacts(),
     places: placeChoices(),
@@ -2140,6 +2144,7 @@ function connect(c: Conn) {
   setConnection(c, "connecting");
   // Connected by `settleKeys`.
   if (keysUnsettled) return;
+  for (const session of sessionsOf(c)) apart(c.host, session, (session) => statuses.begin(session));
   const ws = new WebSocket(socketUrl(c.host));
   ws.binaryType = "arraybuffer";
   ws.onmessage = (event) => {
@@ -2565,6 +2570,7 @@ type EngineEvent =
   | { type: "notice"; notice: "equivocated"; identity: string }
   | { type: "notice"; notice: "trust"; trust: "fine" | "warn" | "paused" }
   | { type: "ownDocument"; document: string }
+  | { type: "statusesChanged" }
   | { type: "deviceRevoked" }
   | { type: "keysChanged"; statement: string }
   | { type: "memberKeysChanged"; old: string; new: string }
@@ -2749,6 +2755,7 @@ const COMMUNITY_EVENTS = new Set([
   "uploadReady",
   "uploadRefused",
   "memberKeysChanged",
+  "statusesChanged",
 ]);
 
 /// Shows the events of `c`'s sessions: its own, or with `elsewhere`, its
@@ -2797,6 +2804,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         follow(event.old, event.new, memberName(screen.view, event.old, event.new));
         break;
       case "signedIn":
+        if (!elsewhere && c.session) statuses.signedIn(c.session);
         // Only signing in here, the community's wake is for the other server.
         if (elsewhere || !c.community) wakeAgain(c.community ?? c);
         if (event.member) {
@@ -2908,6 +2916,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         void lookForRemoval();
         break;
       case "changed":
+      case "statusesChanged":
         changed = true;
         break;
       case "place":
@@ -3080,6 +3089,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
     }
   }
   forgetLeft(c);
+  statuses.settle();
   push();
 }
 
@@ -4315,6 +4325,7 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   session.set_sealed_sending(SEALED_SENDING);
   if (saved?.profileKey) session.set_profile_key(saved.profileKey);
   if (c.member) session.set_member_profile(communityKeys(c.via ?? c.host).profile ?? "");
+  statuses.begin(session);
   c.signedIn = false;
   spacesOffline(c);
   c.restored = fromSnapshot;
@@ -5284,6 +5295,66 @@ function placeChoices(): Screen["places"] {
   );
 }
 
+/// Every engine, as the account's status goes to it.
+function statusPlaces(): StatusPlace[] {
+  return allConns().flatMap((c): StatusPlace[] => {
+    const own = conns.get(c.host) === c && !c.community;
+    const name = (view: View | null) => view?.community?.name ?? serverName(c.host);
+    const first: StatusPlace[] = c.session
+      ? [{ place: c.host, name: own ? name(c.screen.view) : null, host: serverName(c.host), kind: own ? "community" : null, session: c.session, view: c.screen.view, copy: false }]
+      : [];
+    const spaces = [...c.spaces.values()].flatMap((s): StatusPlace[] => {
+      if (!s.session) return [];
+      const at = { place: keptAs(s), host: serverName(c.host), session: s.session, copy: readOnly(s) };
+      if (s.of !== null) {
+        const view = conns.get(s.of)?.screen.view ?? null;
+        return [{ ...at, name: name(view), kind: "community", view }];
+      }
+      const entry = saved?.conversations.find((e) => e.conversation === s.key);
+      return [{ ...at, name: entry ? title(entry, s) : null, kind: entry?.kind ?? null, view: s.screen.view }];
+    });
+    return [...first, ...spaces];
+  });
+}
+
+const statuses = new Statuses({
+  places: statusPlaces,
+  list: () => saved?.status ?? [],
+  mark(kind, on, fields) {
+    if (!saved) return;
+    saved.status = JSON.parse(mark_entry(JSON.stringify(saved.status ?? []), "kind", kind, on, Date.now(), JSON.stringify(fields))) as StatusEntry[];
+    void persist();
+    void syncVault("status");
+  },
+  act(at, act) {
+    if (!apart(at.place, at.session, act)) return;
+    for (const c of allConns()) {
+      if (c.session === at.session) after(c);
+      for (const s of c.spaces.values()) if (s.session === at.session) afterSpace(c, s);
+    }
+  },
+  blocked,
+  lacks: () => listsLacking.includes("status"),
+  readVault: () => void readVault(),
+  account,
+  oldLine() {
+    const own = saved && profiles.get(info(keysOf(saved).document).address);
+    return own ? (own.profile?.status ?? "") : undefined;
+  },
+  async dropOldLine() {
+    if (!saved) return;
+    // As the home has it now: another device may have changed the rest.
+    const address = info(keysOf(saved).document).address;
+    const before = profiles.get(address);
+    profiles.set(address, { at: 0, profile: before?.profile ?? null });
+    await readProfile(address);
+    const now = profiles.get(address);
+    if (now?.at && now.profile?.status) await storeProfile({ ...now.profile, status: "" });
+  },
+  keepQuiet: (until) => changePushNames((names) => (until === null ? names.delete("quiet") : names.put({ id: "quiet", until }))),
+  changed: push,
+});
+
 /// Shows a mute's end when it comes.
 let muteEnds: ReturnType<typeof setTimeout> | undefined;
 
@@ -5369,6 +5440,7 @@ function notifyOf(place: string, k: Keeper, m: KeptMessage, conversation: boolea
   const notify = saved?.notify;
   const view = k.screen.view;
   if (view && m.sender === view.me && m.thread) wroteIn(place, m);
+  if (statuses.isDnd()) return;
   if (!notify?.on || !view || m.sender === view.me || m.held || blocked().has(m.sender)) return;
   if (Date.now() / 1000 - m.serverTime > NOTIFY_FRESH_SECONDS) return;
   const level = levelIn((p) => placesNow().get(p), place, m.channel, levelOf(place, conversation), Date.now());
@@ -6180,6 +6252,7 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
   }
   if (saved?.profileKey) s.session.set_profile_key(saved.profileKey);
   if (keyed !== null) s.session.set_member_profile(communityKeys(keyed).profile ?? "");
+  statuses.begin(s.session);
   s.restored = restored !== null;
   s.began = restored ? null : intent;
   s.inIt = null;
@@ -6249,6 +6322,7 @@ function spaceGave(c: Conn, s: Space, session: Session) {
 }
 
 function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
+  if (s.session && events.some((e) => e.type === "signedIn")) statuses.signedIn(s.session);
   if (s.of !== null) {
     const owner = conns.get(s.of);
     if (owner?.community === s) handle(owner, events, true);
@@ -6409,6 +6483,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         changed = true;
         break;
       case "changed":
+      case "statusesChanged":
         changed = true;
         break;
       default:
@@ -6509,6 +6584,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   checkInvites(s, dropped);
   sendInvites(s);
   if (entry?.kind === "group" && screen.view) letMembersRename(s, screen.view);
+  statuses.settle();
   push();
 }
 
@@ -6993,6 +7069,14 @@ function lastWritten(e: ConversationEntry): number {
   return Math.max(e.addedAt / 1000, ...lists.map((l) => l.at(-1)?.serverTime ?? 0));
 }
 
+/// The other person in the direct conversation of `s`, while it is known
+/// whether they are online.
+function presenceIn(s: Space | null): Presence | null {
+  const { view } = s?.screen ?? {};
+  const other = s && connOf(s)?.signedIn ? view?.community?.members.find((m) => m.id !== view.me) : null;
+  return other ? { online: other.online, ...(other.status ? { status: other.status } : {}) } : null;
+}
+
 function homeScreen(): HomeScreen | null {
   if (!saved) return null;
   const waiting = new Set(saved.outbox.map((o) => o.recipient));
@@ -7060,6 +7144,7 @@ function homeScreen(): HomeScreen | null {
         replaced: e.replaced === true,
         ...conversationBadge(e.conversation, space),
         call: conversationCall(space?.screen.view ?? null),
+        other: e.kind === "direct" ? presenceIn(space) : null,
       };
     }),
     conversation,
@@ -7328,6 +7413,7 @@ function blockedChanged(before: Set<string>) {
   for (const s of allSpaces()) if (s.screen.view?.community) learnBlocked(s.screen.view);
   for (const c of allConns()) if (c.screen.view?.community) learnBlocked(c.screen.view);
   pushProfiles();
+  statuses.settle();
   for (const e of present(saved!.conversations)) {
     const s = e.kind === "direct" ? findSpace(e.conversation) : null;
     if (s?.screen.view?.member) void wake(s.key, s, true);
@@ -9172,7 +9258,7 @@ async function syncOnce() {
   await syncVault("servers", listing);
 }
 
-type VaultList = "servers" | "friends" | "conversations" | "verified" | "blocked" | "places" | "members";
+type VaultList = "servers" | "friends" | "conversations" | "verified" | "blocked" | "places" | "members" | "status";
 
 /// `items`, the account's vault as its home gave it just now.
 function noteVault(items: VaultItem[]): VaultItem[] {
@@ -9183,7 +9269,7 @@ function noteVault(items: VaultItem[]): VaultItem[] {
 /// In the order a reading takes them: the keys communities open with, then
 /// the conversations, as one another device took off the list is deleted
 /// here however soon this page closes again.
-const VAULT_LISTS: Exclude<VaultList, "servers">[] = ["members", "conversations", "friends", "verified", "blocked", "places"];
+const VAULT_LISTS: Exclude<VaultList, "servers">[] = ["members", "conversations", "friends", "verified", "blocked", "places", "status"];
 
 const ENTRY_KEY: Record<Exclude<VaultList, "servers">, string> = {
   friends: "identity",
@@ -9192,6 +9278,7 @@ const ENTRY_KEY: Record<Exclude<VaultList, "servers">, string> = {
   conversations: "conversation",
   members: "root",
   places: "place",
+  status: "kind",
 };
 
 /// Two copies of a list in one.
@@ -9200,10 +9287,15 @@ const mergeLists = (item: VaultList, one: string, other: string) =>
 
 const ownList = (item: VaultList) => JSON.stringify((item === "servers" ? saved!.list : saved![item]) ?? []);
 
+/// When the reading of the vault that the home last answered began.
+let vaultGiven = -1;
+
 const vault = new VaultSync<VaultList>({
   names: [...VAULT_LISTS, "servers"],
   async read() {
+    const began = performance.now();
     const listed = await account("GET", "/v1/account/vault");
+    if (listed.ok) vaultGiven = began;
     return listed.ok ? noteVault(((await listed.json()) as { items: VaultItem[] }).items) : null;
   },
   async save(item, text, over) {
@@ -9396,6 +9488,7 @@ function readVault(): Promise<void> {
     await vault.readAll();
     openWaiting();
     markMembers();
+    if (saved && vaultGiven >= 0) statuses.read(vaultGiven);
   };
   vaultRead = once()
     .catch((error: unknown) => console.warn("moose: the vault wasn't read:", error))
@@ -9466,6 +9559,9 @@ async function takeList(item: VaultList, merged: string, same: boolean) {
     const places = JSON.stringify(saved.places);
     saved.places = JSON.parse(merged) as PlaceEntry[];
     if (merged !== places) placesChanged();
+  } else if (item === "status") {
+    saved.status = JSON.parse(merged) as StatusEntry[];
+    statuses.settle();
   } else {
     saved.conversations = JSON.parse(merged) as ConversationEntry[];
     // One another device took off the list goes from this one too, with
@@ -9573,9 +9669,19 @@ function info(document: string): DocumentInfo {
 /// (`openNames`).
 const namesClosedIn = new WeakSet<Session>();
 
+/// `view` with what `session`'s members say of themselves, as it may be shown.
+function withStatuses(view: View, session: Session): View {
+  const said = JSON.parse(session.statuses()) as Record<string, MemberStatus>;
+  for (const m of view.community?.members ?? []) {
+    const status = said[m.id];
+    if (status) m.status = { ...status, text: visible(oneLine(status.text)), emoji: isEmoji(status.emoji) ? status.emoji : "" };
+  }
+  return view;
+}
+
 /// What `session` shows, its names as they may be shown.
 function viewOf(session: Session): View {
-  const view = cleaned(readable(JSON.parse(session.view(Date.now())) as View, namesClosedIn.has(session)));
+  const view = withStatuses(cleaned(readable(JSON.parse(session.view(Date.now())) as View, namesClosedIn.has(session))), session);
   learnBlocked(view);
   return view;
 }
@@ -11583,6 +11689,7 @@ async function signInWith(
   void syncVault("verified");
   void syncVault("blocked");
   void syncVault("places");
+  void syncVault("status");
   void syncVault("conversations");
 }
 
@@ -11669,6 +11776,7 @@ const ITEM_NAMES: Record<string, string> = {
   servers: "servers",
   conversations: "conversations",
   places: "notification choices",
+  status: "your status",
   profile: "your profile's key",
 };
 
@@ -12523,6 +12631,7 @@ function handOver(port: MessagePort) {
     verified: saved.verified,
     blocked: saved.blocked,
     places: saved.places,
+    status: saved.status,
     conversations: saved.conversations,
     profileKey: saved.profileKey,
     profile: profiles.get(info(keys.document).address)?.profile ?? null,
@@ -12567,12 +12676,12 @@ async function takeHandover(port: MessagePort, from: string): Promise<{ address:
 /// The vault of an account made from what a device holds of it, whose seed
 /// is `deviceSeed` and which had `seen` a vault with the same key.
 function sealedLists(vaultKey: string, held: Omit<Handover, "profile">, deviceSeed: string, seen?: VaultSeen) {
-  const { identitySeed, document, changedAt, list, friends, verified = [], blocked = [], places = [], conversations, profileKey, members } = held;
+  const { identitySeed, document, changedAt, list, friends, verified = [], blocked = [], places = [], status = [], conversations, profileKey, members } = held;
   return sealedVault(
     vaultKey,
     {
       identity: { identitySeed, document, ...(changedAt ? { changedAt } : {}) },
-      ...{ servers: list, friends, verified, blocked, places, conversations },
+      ...{ servers: list, friends, verified, blocked, places, status, conversations },
       ...(profileKey ? { profile: { key: profileKey } } : {}),
       ...(members ? { members } : {}),
     },
@@ -12663,6 +12772,7 @@ function accountMade(admission: Admission) {
   void syncVault("verified");
   void syncVault("blocked");
   void syncVault("places");
+  void syncVault("status");
   void syncVault("conversations");
 }
 
@@ -13629,6 +13739,20 @@ async function serve(request: Request): Promise<unknown> {
       await persist();
       wakeAll();
       push();
+      return null;
+    }
+    case "status": {
+      if (!saved) throw new Problem("Make an account first.");
+      statuses.choose(request.choice, request.until);
+      return null;
+    }
+    case "statusLine": {
+      if (!saved) throw new Problem("Make an account first.");
+      if (!statuses.say(request.emoji, request.text, request.until)) throw new Problem("That status is too long. Use fewer words.");
+      return null;
+    }
+    case "statusAnyway": {
+      if (saved) statuses.anyway(request.place, request.on);
       return null;
     }
     case "place": {

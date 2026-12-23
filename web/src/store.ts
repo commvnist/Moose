@@ -17,6 +17,7 @@ import { disappeared, emptied } from "./deletions";
 import { dueAt, isDue, sweep } from "./expiry";
 import { plain } from "./markdown";
 import type { QueuedText } from "./saver";
+import type { StatusEntry } from "./status";
 import { editsMessage } from "./rich";
 import { matches, terms, words } from "./search";
 import type { VaultSeen } from "./vault";
@@ -253,6 +254,8 @@ export interface Saved {
   blocked: BlockedEntry[];
   /// What each place notifies of.
   places: PlaceEntry[];
+  /// The account's status, absent until one was chosen.
+  status?: StatusEntry[];
   /// The threads this account wrote in, as `threadPlace`, newest last.
   inThreads?: string[];
   /// Key changes of friends and verified people, shown until

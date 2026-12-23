@@ -159,6 +159,7 @@ const shown = (m: Kept): ChatMessage => ({
 });
 
 const screen: Screen = {
+  status: null,
   blocked: { keys: [], people: [] },
   places: {},
   host: location.host,

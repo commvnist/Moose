@@ -46,6 +46,7 @@ export function baseScreen(): Screen {
     blocked: { keys: [], people: [] },
     places: {},
     home: null,
+    status: null,
     notify: null,
     copies: null,
   };

@@ -6,6 +6,7 @@
 import type { Change } from "./changes";
 import type { KeyStoreAnswer, KeyStoreCall, KeyStoreError, KeyStoreKind } from "./keyStore";
 import type { PlaceEntry } from "./levels";
+import type { Choice, MemberStatus, OwnStatus, Presence, StatusEntry } from "./status";
 import type { BlockedEntry, ConversationEntry, FriendEntry, ListEntry, MemberEntry, SearchHit, SearchResult, VerifiedEntry } from "./store";
 
 /// How many people a group holds, as its log counts them.
@@ -34,6 +35,7 @@ export interface Handover {
   blocked?: BlockedEntry[];
   /// Absent from a page of a release before levels by place.
   places?: PlaceEntry[];
+  status?: StatusEntry[];
   conversations: ConversationEntry[];
   /// The key the account's profile is sealed with, and the profile itself
   /// as last read, to seal again for the new address.
@@ -365,6 +367,14 @@ export type Request =
   | { op: "notify"; on?: boolean; text?: boolean }
   /// Sets what `place` (levels.ts) notifies of, on all the account's
   /// devices: what is given changes. `until` as `PlaceEntry.until`.
+  /// Chooses this account's state on all its devices, until then (Unix ms;
+  /// null: until changed).
+  | { op: "status"; choice: Choice; until: number | null }
+  /// Its status message, likewise; without emoji and text it has none.
+  | { op: "statusLine"; emoji: string; text: string; until: number | null }
+  /// Shows the status in `place`, or no longer, though someone blocked is
+  /// there.
+  | { op: "statusAnyway"; place: string; on: boolean }
   | { op: "place"; place: string; level?: WakeLevel | null; until?: number | null }
   /// The home's key for push subscriptions, base64url.
   | { op: "pushKey" }
@@ -809,6 +819,8 @@ export interface Member {
   roles: number[];
   timeoutUntil: number;
   online: boolean;
+  /// What they say of themselves, where they do.
+  status?: MemberStatus;
   /// When they joined, Unix seconds, by their join.
   joinedAt: number;
   /// Held back by the verification level: they may read but not send.
@@ -1217,6 +1229,8 @@ export interface Screen {
   /// The levels and mutes chosen, by place (levels.ts); none that ended.
   places: Record<string, PlaceChoice>;
   home: HomeScreen | null;
+  /// This account's own status.
+  status: OwnStatus | null;
   notify: NotifyState | null;
   /// Copies of the community shown on its server's network, offered to a
   /// member who may manage it where the app writes them and its server
@@ -1328,6 +1342,8 @@ export interface ConversationTab {
   heard: boolean;
   /// Its call, while one is under way.
   call: ConversationCall | null;
+  /// In a direct conversation: the other person, where it is known.
+  other: Presence | null;
 }
 
 export interface ConversationCall {
