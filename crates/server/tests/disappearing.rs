@@ -242,6 +242,34 @@ async fn a_conversation_s_messages_stay_whatever_retention_its_log_names() {
     assert!(stored(&server, id).await.is_some());
 }
 
+/// The last text of a member stays for as long as slow mode can go by it.
+#[tokio::test]
+async fn a_short_lifetime_doesn_t_end_slow_mode_s_wait() {
+    let (server, alice, mut a, channel, epoch) = chat(true).await;
+    let text = pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![1; 32],
+        disappears_after: Some(1),
+        ..Default::default()
+    };
+    let before = sent(&mut a, &text).await.unwrap();
+    let slow = Change::EditChannel(pb::EditChannel {
+        channel,
+        slowmode_seconds: Some(6 * 3600),
+        ..Default::default()
+    });
+    let entry = a.entry(&alice.identity, slow).await;
+    a.submit(entry).await.unwrap();
+    let during = sent(&mut a, &text).await.unwrap();
+    let stays = |id, server_time| {
+        let server = &server;
+        async move { stored(server, id).await.unwrap().2.unwrap() as u64 - server_time }
+    };
+    assert!(stays(before.id, before.server_time).await <= 3_600);
+    assert!(stays(during.id, during.server_time).await >= 6 * 3600);
+}
+
 /// What a sweep cut short had only marked goes with the next, though nobody
 /// opens the conversation.
 #[tokio::test]

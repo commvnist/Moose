@@ -1876,18 +1876,26 @@ impl Delivery {
             gone.ids
         };
         let ordinary = !m.control && !m.pins && m.deletes.is_empty();
+        let slow = community.slowmode_on(m.channel).await;
+        // Slow mode goes by the last text's row, which stays as long as it
+        // can count.
+        let least = if slow {
+            moose_core::community::MAX_SLOWMODE_SECONDS
+        } else {
+            0
+        };
+        let expires_at = m
+            .disappears_after
+            .filter(|after| ordinary && *after > 0)
+            .and_then(|after| crate::expiry::expires_at(now, after.max(least)));
         // From here on a conversation's message is stored and passed on
         // without its sender.
-        let stored_device = if community.is_conversation()
-            && !keeps_sender(
-                community.slowmode_on(m.channel).await,
-                ordinary,
-                &m.delete_tag,
-            ) {
-            &[]
-        } else {
-            sender_device
-        };
+        let stored_device =
+            if community.is_conversation() && !keeps_sender(slow, ordinary, &m.delete_tag) {
+                &[]
+            } else {
+                sender_device
+            };
         let id: Option<i64> = sqlx::query_scalar(
             "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins, delete_tag, deletes, expires_at)
              VALUES ($7, $1, $2, $3, $4, $5, $6, $8, $9, $10, $11, $12, $13)
@@ -1906,11 +1914,7 @@ impl Delivery {
         .bind(m.pins)
         .bind((!m.delete_tag.is_empty()).then_some(m.delete_tag.as_slice()))
         .bind(stored_deletes(&m.deletes))
-        .bind(
-            m.disappears_after
-                .filter(|_| ordinary)
-                .and_then(|after| crate::expiry::expires_at(now, after)),
-        )
+        .bind(expires_at)
         .fetch_optional(&mut *tx)
         .await
         .map_err(ServerError::from)?;
