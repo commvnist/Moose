@@ -4,7 +4,9 @@ import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.ConnectivityManager;
+import android.net.LinkAddress;
 import android.net.LinkProperties;
+import android.net.Network;
 import android.net.RouteInfo;
 import android.net.Uri;
 import android.provider.Settings;
@@ -92,9 +94,11 @@ final class HomeNetwork {
     }
 
     private boolean atHome(String host) {
+        // Android asks the network itself for these names, and that alone needs the permission.
+        if (host.endsWith(".local")) return true;
         try {
             for (InetAddress address : InetAddress.getAllByName(host)) {
-                if (isPrivate(address) || isLinked(address)) return true;
+                if (isLocal(address)) return true;
             }
         } catch (UnknownHostException e) {
             // Nothing to reach at all just now.
@@ -102,26 +106,56 @@ final class HomeNetwork {
         return false;
     }
 
-    /** Whether `address` is in the network this phone is in, whatever its number. */
-    private boolean isLinked(InetAddress address) {
+    /**
+     * Whether Android takes `address` for the local network of one this phone
+     * is in, as its ConnectivityService does (getEffectiveLocalPrefixes): the
+     * subnets of the phone's own addresses, and in a network with a router
+     * also the routes that hold them, and those to private IPv6 addresses by
+     * another router. So what a VPN leads to isn't limited, but for the VPN's
+     * own subnet.
+     */
+    private boolean isLocal(InetAddress address) {
         ConnectivityManager networks = activity.getSystemService(ConnectivityManager.class);
-        LinkProperties links = networks.getLinkProperties(networks.getActiveNetwork());
-        if (links == null) return false;
-        for (RouteInfo route : links.getRoutes()) {
-            if (!route.hasGateway() && !route.isDefaultRoute() && route.matches(address)) return true;
+        for (Network network : networks.getAllNetworks()) {
+            LinkProperties links = networks.getLinkProperties(network);
+            if (links == null || links.getHttpProxy() != null) continue;
+            for (LinkAddress own : links.getLinkAddresses()) {
+                if (isLimited(own.getAddress(), own.getPrefixLength(), address)) return true;
+            }
+            Set<InetAddress> routers = new HashSet<>();
+            boolean routed = false;
+            for (RouteInfo route : links.getRoutes()) {
+                routed |= route.hasGateway();
+                if (route.isDefaultRoute()) routers.add(route.getGateway());
+            }
+            if (!routed) continue;
+            for (RouteInfo route : links.getRoutes()) {
+                if (route.isDefaultRoute() || !route.matches(address)) continue;
+                if (isPrivate6(address) && !routers.contains(route.getGateway())) return true;
+                for (LinkAddress own : links.getLinkAddresses()) if (route.matches(own.getAddress())) return true;
+            }
         }
         return false;
     }
 
     /**
-     * The addresses Android takes for the local network: 10/8, 172.16/12,
-     * 192.168/16, 169.254/16, 100.64/10, fe80::/10, and fc00::/7, which are
-     * never on the internet. This phone itself isn't one.
+     * Whether `address` is in the subnet of the phone's address `own`, and
+     * Android limits that one: any for IPv6, and for IPv4 10/8, 172.16/12,
+     * 192.168/16, 169.254/16 and 100.64/10.
      */
-    static boolean isPrivate(InetAddress address) {
+    static boolean isLimited(InetAddress own, int length, InetAddress address) {
+        byte[] a = own.getAddress(), b = address.getAddress();
+        if (a.length != b.length || length == 0) return false;
+        for (int bit = 0; bit < length; bit++) {
+            if (((a[bit / 8] ^ b[bit / 8]) & (0x80 >> bit % 8)) != 0) return false;
+        }
+        boolean shared = (a[0] & 0xff) == 100 && (a[1] & 0xc0) == 64;
+        return a.length == 16 || shared || own.isSiteLocalAddress() || own.isLinkLocalAddress();
+    }
+
+    /** fc00::/7, IPv6's own private addresses. */
+    private static boolean isPrivate6(InetAddress address) {
         byte[] bytes = address.getAddress();
-        if (bytes.length == 4 && (bytes[0] & 0xff) == 100 && (bytes[1] & 0xc0) == 64) return true;
-        if (bytes.length == 16 && (bytes[0] & 0xfe) == 0xfc) return true;
-        return address.isSiteLocalAddress() || address.isLinkLocalAddress();
+        return bytes.length == 16 && (bytes[0] & 0xfe) == 0xfc;
     }
 }
