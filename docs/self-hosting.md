@@ -93,6 +93,7 @@ machine has another public address, or its address changes, set it:
 | `sudo moose set` | see the settings, and `set NAME=value` to change one |
 | `sudo moose start` | start the server, after it or a part of it stopped |
 | `sudo moose logs` | read what the server wrote in the last 2 days |
+| `sudo moose private` | [hide the server](#private-mode) from anyone without its link |
 | `sudo moose accounts` | see the accounts here, and [suspend or delete one](#suspending-or-deleting-an-account) |
 | `sudo moose uninstall` | stop the server and keep its data |
 
@@ -146,6 +147,78 @@ has answered, or a week later.
 
 Notifications need no setting up.
 
+## Private mode
+
+Anyone who opens your server's address sees that it is a Moose server. In
+private mode they get an empty page instead, and "not found" at every other
+address, as from a web server with nothing on it. Only someone with your
+server's link gets further. It is off unless you turn it on.
+
+| Type | To |
+|---|---|
+| `sudo moose private on` | hide the server; it first says who would be shut out |
+| `sudo moose private link` | see the link |
+| `sudo moose private new-link` | make another link; the old one goes on working beside it |
+| `sudo moose private forget-old` | end the old link |
+| `sudo moose private off` | let anyone see the server again |
+
+The link looks like `https://chat.example.org/`, with 32 letters and digits
+and a `/` after it. It signs nobody in, and lets nobody make an account who
+couldn't before: it only shows that the server is there. Invites and the
+setup link have it in them.
+
+**Who gets in.** People who are signed in stay signed in, if their app has
+been open since the server was updated to a version with private mode: each
+app learns the link by itself then. So update first, and turn private mode on
+some days later. `private on` says how many devices haven't learned it, and
+asks before it goes on. For each of those, and for each new device, open the
+link there; in the desktop and Android apps, paste it where they ask for an
+invite. The same goes for a browser whose data was cleared. An app put on an
+iPhone's home screen takes it along from the browser from iOS 17.2.
+
+Invite links made before stop working, so make new ones. So do the addresses
+of webhooks: give each service the new one, with what stands after the `/` in
+your link right after the server's name
+(`https://chat.example.org/<the 32 characters>/v1/…`). A bot needs the same.
+
+**Other servers.** If your people share conversations with people on another
+server, that server has to get in too. The two tell each other by themselves,
+once both run a version that knows private mode. `private on` refuses while
+one can't get in yet, and names it: its members would see those conversations
+as abandoned, and could take them over. Ask its owner to update, or go on
+without it by adding `--cut-off` and its name.
+
+**If the link got out,** `sudo moose private new-link` makes another, and
+people's apps change over the next time they are open. Give them some days,
+then type `sudo moose private forget-old`. To do both at once, add `--now` to
+`new-link`: whoever's app isn't open at that moment then has to open the new
+link. If you see your own server's empty page, `sudo moose private link` on
+its machine always shows the way in.
+
+**What stays visible.** Private mode hides what the server is, not that a
+machine is there:
+
+- Its name: in DNS, in the public logs of certificates (for good, also those
+  from before), and in each connection to it.
+- That it runs Caddy, a web server many sites use, and that TCP port 7881 is
+  open, for calls.
+- Traffic: who connects, when and how much. A call looks like a call.
+- What search engines, archives or people saw before you turned it on.
+- To the services that deliver notifications, the server's name; to GitHub,
+  that it fetches updates.
+- To everyone who ever had the link, that the server is there. A new link
+  doesn't make them forget.
+- On a device that opened the link: the browser may keep it in its history,
+  and so does the chat it was sent in.
+
+On the server's machine the link is in `/opt/moose/.env`, in backups that
+aren't [encrypted](#encrypted-backups), and in the configuration Caddy saves
+for itself, in its volume `moose_caddy_config`. Whoever can read those has it.
+
+If another web server or proxy of yours stands in front, only that one can
+hide what it answers by itself. `sudo moose doctor` asks as a stranger would
+and says when something shows.
+
 ## Updating
 
 ```sh
@@ -191,6 +264,11 @@ This runs the version before again, with your messages, files and settings
 as they are now. Updates then stay on that version, and say so, until you
 run `sudo moose update --newest`. To go back to another version, name its
 backup: `sudo moose rollback 20261219T101500Z`.
+
+A version before 0.10 has no private mode. If yours is on, the rollback
+stops and says so, since strangers would see the server; `--visible` goes back
+all the same. The next `sudo moose update --newest` hides it again, with the
+same link.
 
 If the earlier version can't use the database as it is now, the rollback
 says so and leaves the server as it was. Then you can go back with that
@@ -416,6 +494,12 @@ It sets up the newest release. If the old machine ran an image you built, it
 says so and stops: add `--releases` to go over to the signed releases, or
 [build it here](#building-it-yourself) first. After a rollback, it sets up
 the release you went back to, or the newest one if that was a build of yours.
+
+If the server was in [private mode](#private-mode) when the backup was made,
+it is on the new machine too, and the command ends with its link. If you made
+another link after the backup, that one stops working. If it wasn't private
+then, strangers will see the server as soon as it starts, so the command asks
+first; without a terminal, add `--visible`.
 
 People's apps carry on by themselves once DNS points at the new machine. The
 same command brings a server back after its machine is lost. If the backup was

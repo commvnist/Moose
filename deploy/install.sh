@@ -2026,13 +2026,14 @@ prepare_version() { # prepare_version <backup>
 
 need_key_file() { [ "$1" -gt 1 ] || fail "--key-file takes the name of the file with the backup's key after it (- to read the key from standard input). Nothing was changed."; }
 
-rollback() { # rollback [<backup>] [--with-data] [--yes] [--key-file <file>]
-    local from with_data yes domain was
-    from="" with_data="" yes=""
+rollback() { # rollback [<backup>] [--with-data] [--yes] [--visible] [--key-file <file>]
+    local from with_data yes visible domain was shown
+    from="" with_data="" yes="" visible="" shown=""
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --with-data) with_data=1 ;;
             --yes) yes=1 ;;
+            --visible) visible=1 ;;
             --key-file) need_key_file "$#"; KEY_FILE="$2"; shift ;;
             *) from="$(basename "$1")" ;;
         esac
@@ -2052,6 +2053,10 @@ rollback() { # rollback [<backup>] [--with-data] [--yes] [--key-file <file>]
     fi
     backups | grep -qxF "$from" || no_such_backup "$from"
     was="$(cat "$GOOD/version")"
+    if hides "$DIR" && ! knows_door "$DIR/backups/$from"; then
+        [ -n "$visible" ] || fail "$(cat "$DIR/backups/$from/version" 2>/dev/null || echo "That version") has no private mode: strangers would see this server. To go back all the same: sudo $MOOSE rollback $from${with_data:+ --with-data} --visible. $SAFE"
+        shown=1
+    fi
     if [ -n "$with_data" ]; then
         # The settings stay those of now: only its key and database are used.
         check_backup "$DIR/backups/$from"
@@ -2074,6 +2079,9 @@ rollback() { # rollback [<backup>] [--with-data] [--yes] [--key-file <file>]
     [ -z "$with_data" ] || say_restored "$DIR/backups/$from"
     say ""
     say "Your server runs $TO again, and stays on it until you run: sudo $MOOSE update --newest"
+    [ -z "$shown" ] || say "Until then strangers can see it, and a link with its secret in it only opens the
+front page. After it the server is private again: a device that signed in
+meanwhile needs the link then (sudo $MOOSE private link)."
 }
 
 no_such_backup() {
@@ -2228,12 +2236,13 @@ is_our_nightly() {
 
 # Puts a backup's messages, accounts and files back, on the version that
 # runs here now; on a new machine, sets the server up again from it.
-restore() { # restore [latest|<name>|<folder>] [--yes] [--key-file <file>] [--skip-dns-check] [--releases]
-    local which yes folder domain installed to_releases
-    which=latest yes="" to_releases=""
+restore() { # restore [latest|<name>|<folder>] [--yes] [--visible] [--key-file <file>] [--skip-dns-check] [--releases]
+    local which yes visible folder domain installed to_releases
+    which=latest yes="" visible="" to_releases=""
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --yes) yes=1 ;;
+            --visible) visible=1 ;;
             --key-file) need_key_file "$#"; KEY_FILE="$2"; shift ;;
             --skip-dns-check) SKIP_DNS_CHECK=1 ;;
             --releases) to_releases=1 ;;
@@ -2400,7 +2409,7 @@ say_restored() { # say_restored <folder>
 # a new one, or this one after its disk was lost. It runs the newest version
 # unless the server kept to one.
 restore_new() { # restore_new <folder>
-    local f was now image follows held keeps ran
+    local f was now image follows held keeps ran hidden
     held="$1/.held"
     # A folder copied whole from the old machine has the settings already,
     # and they may be newer than the backup's.
@@ -2425,13 +2434,21 @@ restore_new() { # restore_new <folder>
     if ! is_handed_over; then
         # shellcheck disable=SC2086 # a version or nothing
         get_newest $ran
-        hand_over restore "$1" ${yes:+--yes} ${SKIP_DNS_CHECK:+--skip-dns-check} ${to_releases:+--releases}
+        hand_over restore "$1" ${yes:+--yes} ${visible:+--visible} ${SKIP_DNS_CHECK:+--skip-dns-check} ${to_releases:+--releases}
     fi
     get_rest
     clear_line
     [ -n "$ran$SOURCE" ] || warn "The backup doesn't say which version ran, so whether $VERSION, which it gets now, is older couldn't be told. If $RELEASES shows a newer one, stop this now with Ctrl-C"
     if [ -n "$keeps" ]; then
         for f in $STACK; do cp "$1/$f" "$NEXT/$f" || fail "The backup has no $f. $SAFE"; done
+    fi
+    hidden=""
+    ! knows_door "$NEXT" || [ "$(backup_setting MOOSE_PRIVATE)" != true ] || hidden=1
+    # With .env here, what it says is what the server was last.
+    if [ -z "$hidden$visible" ] && [ ! -f "$DIR/.env" ]; then
+        say "The server wasn't private when this backup was made, so strangers will see it."
+        say "If you turned private mode on after that, do it again once this is done."
+        [ "$(ask "Go on? Type yes:" || echo "?")" = yes ] || { has_terminal || fail "This needs an answer typed at a terminal, or --visible. $SAFE"; fail "Not done. $SAFE"; }
     fi
     if ! is_half_restored; then
         say "Setting up $domain on this machine from the backup. If it ran on another"
@@ -2483,6 +2500,13 @@ restore_new() { # restore_new <folder>
     SAFE="What the backup held is in place on this machine. To go on from here: sudo sh $DIR/install.sh $domain"
     run_installed "$domain" restored
     say_restored "$1"
+    if [ -n "$hidden" ]; then
+        say ""
+        say "The server is private, as when the backup was made. The link that lets people in:"
+        say "    https://$domain/$(setting MOOSE_DOOR)/"
+        say "If you made another link after the backup, that one doesn't work any more:"
+        say "whoever got in by it needs this one."
+    fi
     offer_key
 }
 

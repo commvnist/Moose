@@ -96,8 +96,9 @@ under `/`:
 
 It is the path, a space, the header's name in small letters, a colon, a space
 and its value. A server of that release, installed as it comes, sends each of
-them exactly so over HTTPS. It sends others too, which say how and when it was
-sent (`date`, `content-length`, `content-encoding`, `etag`, `vary` and the
+them exactly so over HTTPS. In [private mode](self-hosting.md#private-mode)
+it does so only for who came by its link. It sends others too, which say how
+and when it was sent (`date`, `content-length`, `content-encoding`, `etag`, `vary` and the
 like). None of those makes a browser load or open anything, as `refresh`,
 `link`, `location`, `content-location` or a second `content-security-policy`
 could: a server that sends one of these with a file isn't as it was released.

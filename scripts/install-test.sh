@@ -622,7 +622,7 @@ sed -i 's/^MOOSE_/OLDNAME_/' "$WORK/copy-old/.env"
 MOOSE_DIR="$WORK/new" sh deploy/install.sh restore "$WORK/copy-old" > "$WORK/outb4c" 2>&1 && { echo "FAIL a backup from before 0.8.0 was accepted"; exit 1; }
 check "a backup from 0.7.0 or earlier is refused in plain words" "grep -q 'is from 0.7.0 or earlier' '$WORK/outb4c' && [ ! -e '$WORK/new/.env' ] && ! docker volume inspect moose_postgres >/dev/null 2>&1"
 # A restored server that doesn't start leaves the backup's data in place.
-if MOOSE_IMAGE=moose:test-broken MOOSE_DIR="$WORK/new" sh deploy/install.sh restore "$WORK/copy" > "$WORK/outb5a" 2>&1; then
+if MOOSE_IMAGE=moose:test-broken MOOSE_DIR="$WORK/new" sh deploy/install.sh restore "$WORK/copy" --visible > "$WORK/outb5a" 2>&1; then
     echo "FAIL a restored server that doesn't start reported success"; exit 1
 fi
 check "a restored server that doesn't start says how to go on" "grep -q 'To go on from here' '$WORK/outb5a' && [ \"\$(docker exec moose-postgres-1 psql -U moose -Atqc \"SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'\")\" = before ]"
@@ -743,13 +743,13 @@ rm -rf "$WORK/stack" "$WORK/enough"
 ( while [ -d "$WORK" ] && [ ! -e "$WORK/enough" ]; do ps -eo args 2>/dev/null | grep -a '[A]GE-SECRET-KEY-PQ-1[0-9A-Z]' || :; cat /proc/[0-9]*/environ 2>/dev/null | grep -a '[A]GE-SECRET-KEY-PQ-1[0-9A-Z]' || :; done > "$WORK/names" ) &
 watching=$!
 # The power goes as that script has just got the key. The same again goes on.
-env -u MOOSE_SOURCE -u MOOSE_PULL MOOSE_RELEASE="$WORK/r3" MOOSE_DIR="$WORK/stack" setsid sh "$WORK/r2/install.sh" restore "$WORK/held" --yes --skip-dns-check --key-file "$WORK/keyfile" > "$WORK/outs" 2>&1 < /dev/null &
+env -u MOOSE_SOURCE -u MOOSE_PULL MOOSE_RELEASE="$WORK/r3" MOOSE_DIR="$WORK/stack" setsid sh "$WORK/r2/install.sh" restore "$WORK/held" --yes --visible --skip-dns-check --key-file "$WORK/keyfile" > "$WORK/outs" 2>&1 < /dev/null &
 cut=$! i=0
 until [ -p "$WORK/stack/next/.key" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || { cat "$WORK/outs"; echo "FAIL no key was handed on"; exit 1; }; sleep 0.1; done
 kill -KILL "-$cut"
 wait "$cut" 2>/dev/null || :
 [ -p "$WORK/stack/next/.key" ]
-(script="$WORK/r2/install.sh" stdin="$WORK/keyfile"; unattended "$WORK/r3" restore "$WORK/held" --yes --skip-dns-check --key-file -) || { echo "FAIL a restore that was cut off doesn't go on"; exit 1; }
+(script="$WORK/r2/install.sh" stdin="$WORK/keyfile"; unattended "$WORK/r3" restore "$WORK/held" --yes --visible --skip-dns-check --key-file -) || { echo "FAIL a restore that was cut off doesn't go on"; exit 1; }
 touch "$WORK/enough" && wait "$watching"
 check "an encrypted backup of a held server sets it up on a new machine" "runs_version 99.0.0 && [ \"\$(of_note)\" = 'while held' ] && cmp -s '$WORK/r3/install.sh' '$WORK/stack/install.sh' && [ -s '$WORK/stack/.held' ] && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 check "the key showed in no process, output or file there" "[ ! -s '$WORK/names' ] && ! grep -rqaF '$key' '$WORK/stack' '$WORK/outs'"
