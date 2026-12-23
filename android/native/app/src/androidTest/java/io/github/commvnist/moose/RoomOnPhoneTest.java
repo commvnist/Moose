@@ -62,7 +62,8 @@ public class RoomOnPhoneTest {
         long seconds = Long.parseLong(InstrumentationRegistry.getArguments().getString("seconds", "340"));
         // Before anything of the WebView runs.
         Room room = Room.now(context);
-        long half = room.limit() - Room.LEAST_PART * room.used;
+        // Room itself counts what is stored only where there is little room.
+        long half = room.limit() - Room.LEAST_PART * Room.size(new File(context.getDataDir(), "app_webview"));
         switch (step) {
             case "fill" -> {
                 assertTrue("room for the test: " + room.free, room.free > room.limit() + 500 * MB);
@@ -84,7 +85,9 @@ public class RoomOnPhoneTest {
         assertEquals(deletes, room.deletes());
         // Another site has the WebView look, as it passes over what is in use just then.
         open("https://other.example/");
-        assertEquals("\"0\"", ask("count()"));
+        String first = ask("count()");
+        // A look that deletes may break off this first use of the storage.
+        if (!deletes) assertEquals("\"0\"", first);
         Thread.sleep(seconds * 1000);
         page("https://room.example/");
         return ask("count()");

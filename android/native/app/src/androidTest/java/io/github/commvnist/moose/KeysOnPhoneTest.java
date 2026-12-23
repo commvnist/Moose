@@ -84,9 +84,16 @@ public class KeysOnPhoneTest {
             long free = call(app, "window", "freeSpace").getLong("bytes");
             assertEquals(context.getDataDir().getUsableSpace() / 1e6, free / 1e6, 100);
 
-            // A frame within the page isn't given the object.
+            // A frame within the page is refused. Some WebViews give it the object, as it has the page's origin.
             run(app, "document.body.append(Object.assign(document.createElement('iframe'), { id: 'inner' }))");
-            assertEquals("\"undefined\"", run(app, "typeof document.getElementById('inner').contentWindow.mooseKeys"));
+            String frame = "document.getElementById('inner').contentWindow";
+            String given = run(app, "typeof " + frame + ".mooseKeys");
+            Log.i("Moose", "keys-test: a frame's mooseKeys: " + given);
+            if (!given.equals("\"undefined\"")) {
+                for (String asked : new String[] {"keyStore", "sealKey " + secret, "openKey " + blob, "freeSpace"}) {
+                    assertEquals("{\"id\":\"1\",\"error\":\"refused\"}", call(app, frame, asked).toString());
+                }
+            }
 
             // Another server's page, which the app hasn't shown before: a page of the app may go to its link.
             run(app, "location.assign('https://b.example/invite#nothing')");
@@ -96,8 +103,9 @@ public class KeysOnPhoneTest {
 
             // The same run where Android makes the activity again.
             app.recreate();
-            at(app, Routes.SETUP_ORIGIN + "/");
-            app.onActivity(a -> a.onNewIntent(link));
+            // It opens the invite it was at.
+            at(app, "https://b.example/invite");
+            run(app, "location.assign('" + ORIGIN + "/invite#nothing')");
             at(app, ORIGIN + "/invite");
             assertEquals(first.getString("run"), call(app, "window", "keyStore").getString("run"));
             assertEquals(secret, call(app, "window", "openKey " + blob).getString("secret"));
