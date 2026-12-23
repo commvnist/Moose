@@ -191,7 +191,10 @@ server, that server has to get in too. The two tell each other by themselves,
 once both run a version that knows private mode. `private on` refuses while
 one can't get in yet, and names it: its members would see those conversations
 as abandoned, and could take them over. Ask its owner to update and try again
-a minute after, or go on without it by adding `--cut-off` and its name.
+a minute after, or go on without it by adding `--cut-off` and its name. A
+server that nobody here deals with any more isn't given the link. If a
+conversation of its people is still on yours, the command names it and goes on:
+that conversation will look abandoned to them, and they could take it over.
 
 **If the link got out,** `sudo moose private new-link` makes another, and
 people's apps change over the next time they are open. Webhooks, bots and
@@ -202,11 +205,19 @@ at once, add `--now` to `new-link`: whoever's app isn't open at that moment
 then has to open the new link, and webhooks, bots and open invites stop until
 you have done the same for them.
 
-If someone shouldn't have the new link, see to that before you make it. Whoever
-is banned from the community doesn't get it. Whoever was only removed still has
-an account here, and does: ban them, or type
-`sudo moose accounts suspend <name>` first. If you see your own server's empty page,
-`sudo moose private link` on its machine always shows the way in.
+If someone shouldn't have the new link, see to that before you make it:
+
+- **With an account on this server,** ban them from the community, or type
+  `sudo moose accounts suspend <name>`. A banned account doesn't get the new
+  link, and is out once the old one ends; lifting the ban gives it the link.
+  Removing someone without a ban isn't enough.
+- **With an account on another server,** a ban isn't enough. They still get the
+  link while they share a conversation with your people here, and a friend's
+  server may pass it on to them. To keep them out for sure, take them out of
+  those conversations too.
+
+If you see your own server's empty page, `sudo moose private link` on its
+machine always shows the way in.
 
 **Backups.** Each of these changes ends with a backup, so that restoring the
 newest one brings the server back as it is now, and not with a link you ended.

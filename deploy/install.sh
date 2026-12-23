@@ -2690,6 +2690,7 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
             say_who_is_out elsewhere "Member%s whose app hasn't come through the link yet$(some_above)"
             say_who_is_out webhooks "Webhook%s that stop until the services get the new address"
             say_who_is_out invites "Invite link%s made before now that stop working"
+            say_who_is_not_told
             say "To undo it: sudo $MOOSE private off"
             say ""
             agree "Turn it on?"
@@ -2720,7 +2721,10 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
                 say "The old one works too, until you end it. Once your people have opened the app:"
                 say "sudo $MOOSE private forget-old"
                 say_what_stops
-                ! ask_server || say_banned
+                if ask_server; then
+                    say_who_is_out banned "Banned account%s that won't get the new link, and can use the old one until it ends"
+                    say_who_is_not_told
+                fi
             fi
             back_up_change
             [ -n "$now" ] || return 0
@@ -2750,7 +2754,8 @@ forget_old() {
     refuse_cut_off_servers "private forget-old"
     say_who_is_out devices "Signed-in device%s yet to use the new link, which has to be opened there"
     say_who_is_out elsewhere "Member%s whose app hasn't come through the new link yet$(some_above)"
-    say_banned
+    say_who_is_out banned "Banned account%s that won't get the new link"
+    say_who_is_not_told
     say_what_stops
     agree "End the old link?"
     change_private "Ending the old link" MOOSE_DOOR_BEFORE ""
@@ -2824,15 +2829,25 @@ say_who_is_out() { # say_who_is_out <what> <text, with %s for the plural>
 
 # Someone who is signed in here may be counted as a member too.
 some_above() { [ "$(who_is_out devices)" = 0 ] || printf ' (some may be on the devices above)'; }
-say_banned() { say_who_is_out banned "Account%s banned from the community, which won't get the new link by itself"; }
 
 # The servers this one deals with that wouldn't get in, but for those the owner
-# leaves out: "<name> <old or waiting>", a line each.
+# leaves out: "<name> <old or waiting>", a line each. One that isn't to get in
+# (untold) holds nothing up.
 servers_out() {
     local name state
     printf '%s\n' "$OUT" | sed -n 's/^server: //p' | while read -r name state; do
-        [ "$state" != ok ] || continue
+        case "$state" in ok | untold) continue ;; esac
         case " $cut " in *" $name "*) ;; *) printf '%s %s\n' "$name" "$state" ;; esac
+    done
+}
+# The servers that aren't given the link, as nobody here deals with them any
+# more.
+say_who_is_not_told() {
+    local name
+    printf '%s\n' "$OUT" | sed -n 's/^server: \([^ ]*\) untold$/\1/p' | while read -r name; do
+        say "  $name isn't given the link, as nobody here deals with it any more. A"
+        say "  conversation of its people is on this server: it will look abandoned to them,"
+        say "  and they could take it over"
     done
 }
 refuse_cut_off_servers() { # refuse_cut_off_servers <the command to give again>
