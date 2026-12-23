@@ -31,6 +31,8 @@ message ServerAccepts {
   // Keeps and serves copies of communities, its own and other servers', and
   // reads the entries they bring (keyed invites, proven joins).
   bool community_copies = 90;
+  // Its people's apps take the door a friend's item brings (InboxItem).
+  bool friends_doors = 91;
 }
 
 // GET https://{domain}/.well-known/moose/network answers a `Signed`
