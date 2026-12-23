@@ -852,7 +852,7 @@ test.describe.serial("a community from its setup link", () => {
 
     // "Later" puts what is left to do off for a week, across visits.
     const setup = owner.getByRole("region", { name: "Finish setting up" });
-    await expect(setup).toContainText("1 of 3");
+    await expect(setup).toContainText("1 of 4");
     await setup.getByRole("button", { name: "Later" }).click();
     await expect(setup).toHaveCount(0);
     await owner.reload();
@@ -866,7 +866,7 @@ test.describe.serial("a community from its setup link", () => {
     await setup.getByRole("button", { name: "Show key" }).click({ timeout: 30_000 });
     ownerRecovery = (await owner.locator("code.recovery-key").textContent())!;
     await owner.getByRole("button", { name: "I've saved it" }).click();
-    await expect(setup).toContainText("2 of 3");
+    await expect(setup).toContainText("2 of 4");
 
     // The owner checks that calls reach the server, with no microphone.
     // Closing it part way tests nothing and leaves no call behind.
@@ -891,6 +891,9 @@ test.describe.serial("a community from its setup link", () => {
     await expect(check.getByRole("status")).toHaveText("Calls work on this server.", { timeout: 30_000 });
     await expect(owner.getByRole("button", { name: "Leave call" })).toHaveCount(0);
     await check.getByRole("button", { name: "Done" }).click();
+    // This browser didn't agree to keep what is stored.
+    await expect(setup).toContainText("3 of 4");
+    await setup.getByRole("button", { name: "Hide" }).click();
     // What is left until someone joins.
     await expect(setup).toContainText("Nobody else is here yet");
     await dialogGone(owner);
@@ -6069,6 +6072,8 @@ test("someone makes an account by open sign-up with a password, a friend sees th
     expect(recoveryOf()).not.toBe(pinned);
     await bob.getByRole("button", { name: "I've saved it" }).click();
     await closeSettings(bob);
+    // Only what this browser may delete is left of it.
+    await bob.getByRole("region", { name: "Finish setting up" }).getByRole("button", { name: "Hide" }).click();
     await expect(bob.getByRole("region", { name: "Finish setting up" })).toHaveCount(0);
 
     // Now it asks for the current key, and the replaced one opens nothing.
@@ -7556,6 +7561,7 @@ for (const pin of [null, "482913"]) {
       await expect(log(other).locator(".message", { hasText: "never sent" })).toBeVisible();
       await box(other).fill("half a thought");
       await other.waitForTimeout(2_000);
+      await expect(log(page).getByText("never sent")).toHaveCount(0);
       const kept = await keptMessages(page);
       expect(kept).toBeGreaterThan(0);
 

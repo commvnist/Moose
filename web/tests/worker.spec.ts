@@ -1347,7 +1347,7 @@ test("signing out again after its deletion failed deletes the account", async ({
   await ask(one, out);
   await one.page.close();
   const next = await loaded(context);
-  expect(await next.worker.evaluate(() => (globalThis as any).inside.serve({ op: "init" }))).toEqual({ account: false });
+  expect(await next.worker.evaluate(() => (globalThis as any).inside.serve({ op: "init" }))).toEqual({ account: false, fresh: false });
 });
 
 test("a profile just saved isn't replaced by an answer from before", async ({ context }) => {

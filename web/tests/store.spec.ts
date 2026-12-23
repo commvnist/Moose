@@ -604,9 +604,10 @@ test("an account forgotten leaves none of the messages waiting beside it", async
 });
 
 test("a tab that opened before another set a lock writes nothing under the old key", async ({ tab }) => {
-  const [first, second] = [await tab(), await tab()];
+  const first = await tab();
   await first.evaluate(
     async ([place, m]) => {
+      await store.begin();
       const history = await store.openHistory(() => {});
       history.keep(place, m);
       await history.newest(place, 1);
@@ -615,6 +616,7 @@ test("a tab that opened before another set a lock writes nothing under the old k
     },
     [place, message(1, "before")] as const,
   );
+  const second = await tab();
   await second.evaluate(async () => {
     const seen = { stale: false };
     Object.assign(globalThis, { seen, messages: await store.openHistory(() => (seen.stale = true)) });

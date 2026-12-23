@@ -1326,8 +1326,11 @@ export class Store {
       ]);
       const queued = texts.length > 0 ? await seal(this.key!, { after: mark(sealed), texts } satisfies Beside) : null;
       const epoch = anew ? randomId() : this.epoch;
+      // No account is kept without one: there was no room for it at first.
+      const signIn = this.signIn ?? randomId();
       await this.guarded(this.lock?.generation ?? null, (s) => {
         if (anew) s.put(epoch, EPOCH);
+        if (!this.signIn) s.put(signIn, SIGN_IN);
         if (queued) s.put(queued, QUEUED[name]);
         else s.delete(QUEUED[name]);
         if (rest) s.put({ ...rest, of: mark(sealed) } satisfies Unkept, UNKEPT[at]);
@@ -1341,6 +1344,7 @@ export class Store {
         return s.put(sealed, name);
       });
       this.epoch = epoch;
+      this.signIn = signIn;
       this.saved = mark(sealed);
       this.carrying = rest && this.saved;
       // Written meanwhile: nothing else would bring it up to date.
