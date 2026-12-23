@@ -86,23 +86,30 @@ message ClientState {
   repeated EmptyRows empty_rows = 70;
 }
 
-// A channel an entry opened against the rules for new entries.
+// What was granted in a channel against the rules for new entries, the
+// newest last.
 message ChannelOpening {
   uint64 channel = 1;
-  uint64 sequence = 2;        // of the entry
-  bytes by = 3;               // its author
-  repeated bytes entitled = 4; // who saw it before, or came to see it first by an entry of one who did
-  repeated bytes outside = 5; // who else sees it now; nobody: it is over, unless `unused`
-  bool unused = 6;            // nobody else has seen it yet
-  repeated bytes gone = 7;    // who else saw it, now or for a while
-  bool everyone = 8;          // it let everyone see it, also who joins later
-  repeated OpeningGrant granted = 9;
+  repeated OpeningGrant grants = 2;
 }
 
-// Whom an opening let in and one who is entitled has newly allowed since.
+// Who may see the channel by an entry of someone who wasn't entitled to let
+// them in.
 message OpeningGrant {
-  bytes member = 1;
-  optional uint64 role = 2;   // by this role; none: for themselves
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_SET = 1;         // set for `role`, or else `member`, in the channel
+    KIND_SET_DENIED = 2;  // the same, where they were kept out before
+    KIND_PERMISSIONS = 3; // `role` may do `permissions` more
+    KIND_GIVEN = 4;       // `member` got `role`, which sees it
+    KIND_TAKEN = 5;       // `member` lost `role`, which is kept out
+  }
+  uint64 sequence = 1;    // of the entry
+  bytes by = 2;           // its author
+  Kind kind = 3;
+  bytes member = 4;
+  optional uint64 role = 5;
+  uint64 permissions = 6;
 }
 
 // Of `channel`, the messages with ids from `oldest` to below `before`.

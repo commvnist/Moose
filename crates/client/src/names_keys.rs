@@ -220,7 +220,7 @@ impl Read {
 }
 
 /// The document `e`'s own identity has, or one for another.
-fn document_for(e: &Engine, identity: &SigningKey) -> Signed {
+pub(crate) fn document_for(e: &Engine, identity: &SigningKey) -> Signed {
     use moose_core::address::Address;
     use moose_core::identity::{DocumentContent, RecoveryKey, sign_document};
     if e.identity() == identity.public() {
