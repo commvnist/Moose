@@ -756,6 +756,11 @@ async fn files_that_are_gone_count_for_no_more_than_conversations_hold() {
     let sent = &server.app.media.shares.sent;
     sent.add(&guest.id(), 60, None, now_seconds()).await;
     settled(&server, &guest, 160).await;
+    // The community's own files are nobody's share.
+    sqlx::query("UPDATE media_usage SET bytes = bytes + 200000000")
+        .execute(&server.pool)
+        .await
+        .unwrap();
     uploaded(&server, &mut guests, chat).await.unwrap();
 }
 
