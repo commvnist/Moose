@@ -206,6 +206,8 @@ export async function enter(host: string): Promise<string | null> {
           continue;
         }
         w.refused.delete(door);
+        // The one before is kept for as long as it may still be of use.
+        if (w.door && w.door !== door) w.spare = w.door;
         w.door = door;
         w.through = true;
         w.shutOut = false;
