@@ -143,12 +143,19 @@ type LiveKit = typeof import("livekit-client");
 let livekit: Promise<LiveKit> | null = null;
 
 function loadLiveKit(): Promise<LiveKit> {
-  livekit ??= import("livekit-client").catch((e: unknown) => {
-    // Fetched again by the next call.
-    livekit = null;
-    loadFailed();
-    throw e;
-  });
+  livekit ??= import("livekit-client").then(
+    (lk) => {
+      // Below this it writes the call server's whole address to the console.
+      lk.setLogLevel("warn");
+      return lk;
+    },
+    (e: unknown) => {
+      // Fetched again by the next call.
+      livekit = null;
+      loadFailed();
+      throw e;
+    },
+  );
   return livekit;
 }
 
