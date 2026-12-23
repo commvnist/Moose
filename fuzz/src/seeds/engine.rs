@@ -489,6 +489,12 @@ pub fn engine() -> Seeds {
                     // The clock is set ten minutes on.
                     later(10),
                     settle(),
+                    // The server's says the end of time.
+                    later(12),
+                    (MESSAGE, lasting(text("the last"), 86_400)),
+                    act(0, "\u{1f44d}".as_bytes()),
+                    act(1, b"the very last"),
+                    settle(),
                 ],
             ),
         ),

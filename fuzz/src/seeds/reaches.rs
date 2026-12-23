@@ -400,6 +400,7 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
         &[
             "a message that goes",
             "told a message that goes",
+            "told a message of a far-off clock",
             "told EditRefused",
         ],
     ),

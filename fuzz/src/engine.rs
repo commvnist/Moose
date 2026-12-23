@@ -267,6 +267,8 @@ struct Run {
     keys: HeldKeys,
     /// The first member's engine, until it is wanted.
     first: Vec<u8>,
+    /// Whether the server gives messages the last time there is.
+    far: bool,
 }
 
 impl Run {
@@ -318,6 +320,7 @@ impl Run {
                 channel: kept.channel,
                 keys: kept.keys.clone(),
                 first: if founding { vec![] } else { kept.first.clone() },
+                far: false,
             };
             told.world.connect(0);
             told
@@ -405,10 +408,10 @@ impl Run {
             LATER => {
                 let steps = [1, 50, 1_000, 20_000, 600_000, 90_000_000];
                 let by = steps[choice % steps.len()];
-                if (choice / steps.len()).is_multiple_of(2) {
-                    self.world.later(by);
-                } else {
-                    self.world.set_clock(by);
+                match choice / steps.len() {
+                    0 => self.world.later(by),
+                    1 => self.world.set_clock(by),
+                    _ => self.far = true,
                 }
             }
             AGAIN => {
@@ -486,7 +489,11 @@ impl Run {
             sender_device: who.device.public().to_vec(),
             epoch,
             envelope: envelope(place, &key, &signed(who, place, &key, bytes)),
-            server_time: self.world.now / 1000,
+            server_time: if self.far {
+                u64::MAX
+            } else {
+                self.world.now / 1000
+            },
             control: how == CONTROL,
             pins: how == PINS,
             ..Default::default()
@@ -711,6 +718,11 @@ pub fn engine(data: &[u8]) {
             && message.disappears_after != 0
         {
             reached("told a message that goes");
+        }
+        if let Told::Message(message) = event
+            && message.server_time == u64::MAX
+        {
+            reached("told a message of a far-off clock");
         }
     }
     if side.engine.door().is_some() {
