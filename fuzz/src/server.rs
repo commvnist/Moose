@@ -10,6 +10,7 @@ use moose_server::servers::public_address;
 use moose_server::{calls, failover, fuzzing};
 
 use crate::people::{PEOPLE, people};
+use crate::reach::reached;
 use crate::records::Records;
 
 /// A `Moose-Peer` header, whose `now` is the time it is read.
@@ -29,6 +30,7 @@ pub fn peer(data: &[u8]) {
                 let header = String::from_utf8_lossy(bytes).replace(" now ", &format!(" {now} "));
                 if let Some((from, named)) = fuzzing::peer_header(header.as_bytes()) {
                     assert_eq!(Some(from), named, "read as another server");
+                    reached("header");
                 }
             }
             FAILOVER => {
@@ -38,6 +40,7 @@ pub fn peer(data: &[u8]) {
                     .sign(moose_core::keys::Purpose::CommunityEntry, bytes.to_vec());
                 if let Some((entry, of)) = failover::failover_move(&entry) {
                     assert_eq!(entry.change, Some(pb::community_entry::Change::HubMove(of)));
+                    reached("failover");
                 }
                 if let Ok(any) = Signed::decode(bytes) {
                     failover::failover_move(&any);
@@ -53,6 +56,7 @@ pub fn peer(data: &[u8]) {
                     );
                 } else if let Ok(v6) = v6 {
                     public_address(IpAddr::V6(v6));
+                    reached("address");
                 }
             }
         }
@@ -83,6 +87,7 @@ pub fn http_in(data: &[u8]) {
                     let token = calls::sign(SECRET, &claims);
                     if let Some(read) = calls::verify(SECRET, LIVEKIT, &token, NOW) {
                         assert_eq!(read["iss"], LIVEKIT);
+                        reached("claims");
                     }
                     let other = calls::verify("another secret", LIVEKIT, &token, NOW);
                     assert!(other.is_none(), "taken without the secret");
@@ -95,21 +100,29 @@ pub fn http_in(data: &[u8]) {
             ROOM => {
                 if let Some((space, channel)) = calls::parse_room(&text) {
                     assert_eq!(format!("{space}.{channel}"), text);
+                    reached("room");
                 }
             }
             SUBSCRIPTION => {
-                fuzzing::subscription(bytes);
+                if fuzzing::subscription(bytes).is_some() {
+                    reached("subscription");
+                }
             }
             POST => {
-                fuzzing::posted(bytes);
+                if fuzzing::posted(bytes) {
+                    reached("post");
+                }
             }
             BEARER => {
                 if let Some(hash) = fuzzing::bearer(bytes) {
                     assert_eq!(hash.len(), 32);
+                    reached("bearer");
                 }
             }
             _ => {
-                fuzzing::blob_id(&text);
+                if fuzzing::blob_id(&text).is_some() {
+                    reached("blob");
+                }
             }
         }
     }

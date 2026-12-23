@@ -13,6 +13,7 @@ use moose_proto::v1 as pb;
 
 use crate::patch::patched;
 use crate::people::people;
+use crate::reach::reached;
 use crate::records::Records;
 
 /// The channel the group carries from its start.
@@ -229,9 +230,13 @@ impl Handed {
             .second
             .process_commit(&mut small.seconds, commit, |_| Ok(said));
         if taken.is_ok() {
-            small.go_back();
+            reached("commit");
         } else {
             small.still_opens();
+        }
+        // Reading one uses up the secret it was sealed with, taken or not.
+        if commit_frame(commit).is_some() {
+            small.go_back();
         }
     }
 
@@ -248,6 +253,7 @@ impl Handed {
             joiner.join_at(welcome, tree, hint, |_| Ok(said));
         if let Ok(group) = joined {
             assert!(group.is_active());
+            reached("joined");
             joiner
                 .seal(&group, text("hello"), None, 0)
                 .expect("who joined can send");
@@ -257,12 +263,15 @@ impl Handed {
     fn package(&mut self, package: &[u8]) {
         let _ = (key_package_ref(package), key_package_owner(package));
         let small = &mut self.small;
-        let _ = small.first.reconcile(
+        let added = small.first.reconcile(
             &mut small.firsts,
             &readers(2, &[0, 1, 2, 3]),
             &|_| Some(package.to_vec()),
             false,
         );
+        if added.is_ok_and(|commit| commit.is_some_and(|c| c.welcome.is_some())) {
+            reached("added");
+        }
         let _ = small.firsts.discard_own_commit(&small.first);
         small.still_opens();
     }

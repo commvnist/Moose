@@ -1,3 +1,4 @@
+use moose_core::keys::Purpose;
 use moose_proto::Message;
 use moose_proto::v1::content::Kind;
 use moose_proto::v1::{self as pb, Signed};
@@ -129,7 +130,16 @@ pub fn messages() -> Seeds {
         newest_names_key: vec![7; 32],
         profile: pb::MemberProfile {
             identity_document: Some(people()[1].signed_document(1)),
-            binding: None,
+            binding: Some(
+                people()[1].key.sign(
+                    Purpose::MemberBinding,
+                    pb::MemberBinding {
+                        identity_key: people()[1].id(),
+                        member_key: people()[1].id(),
+                    }
+                    .encode_to_vec(),
+                ),
+            ),
         }
         .encode_to_vec(),
         token_key: vec![6; 32],

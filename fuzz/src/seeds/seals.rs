@@ -23,10 +23,16 @@ pub fn sealed() -> Seeds {
     };
     let sizes = [1000, moose_core::attachment::padme(1000)].map(u64::to_le_bytes);
     let lock = [&8u32.to_le_bytes()[..], &[1, 0, 0, 0, 1, 0, 0, 0], &[7; 16]].concat();
+    let all = |fields: &[u8]| {
+        let records = fields.iter().map(|f| (NAME + f * KINDS, name("one")));
+        input(&[30, 0, 1], &records.collect::<Vec<_>>())
+    };
     let one = |tag: u8, bytes: Vec<u8>| input(&[30, 0, 1], &[(tag, bytes)]);
     vec![
         ("channel name", one(NAME + 2 * KINDS, name("general"))),
         ("nickname", one(NAME + 5 * KINDS, name("Ada"))),
+        ("other names", all(&[0, 1, 3, 4])),
+        ("reasons and keys", all(&[6, 7, 8, 9])),
         ("name too long", one(NAME, name("a")[..4].to_vec())),
         ("profile", one(PROFILE, profile.encode_to_vec())),
         ("vault item", one(ITEM, b"{}".to_vec())),

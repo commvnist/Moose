@@ -131,6 +131,7 @@ pub fn texts() -> Seeds {
         ("address", text(" Ada.L-1@Chat.example.org:8443")),
         ("host", text("xn--bcher-kva.example:443")),
         ("name", text("Ada Lovelace \u{e9}\u{4e2d}")),
+        ("account name", text("ada.l-1")),
         ("recovery key", text(&people()[0].recovery.to_display())),
         ("safety code", text(&verification_code(&a, &b))),
         (

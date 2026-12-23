@@ -6,6 +6,7 @@
 
 pub mod engine;
 pub mod group;
+pub mod hub;
 pub mod identities;
 pub mod items;
 pub mod log;
@@ -14,6 +15,7 @@ pub mod mutate;
 pub mod patch;
 pub mod people;
 pub mod raw;
+pub mod reach;
 pub mod records;
 pub mod sealing;
 pub mod seals;
@@ -26,9 +28,12 @@ pub mod texts;
 #[macro_export]
 macro_rules! target {
     ($shape:ident $(($head:expr))?, $run:path) => {
-        libfuzzer_sys::fuzz_target!(|data: &[u8]| {
-            $run(data);
-        });
+        libfuzzer_sys::fuzz_target!(
+            init: $crate::seeds::check(env!("CARGO_BIN_NAME")),
+            |data: &[u8]| {
+                $run(data);
+            }
+        );
         libfuzzer_sys::fuzz_mutator!(|data: &mut [u8], size: usize, max: usize, seed: u32| {
             let shape = $crate::mutate::Shape::$shape $(($head))?;
             $crate::mutate::mutate(shape, data, size, max, seed, libfuzzer_sys::fuzzer_mutate)

@@ -14,6 +14,7 @@ use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::{self as pb, Signed};
 
 use crate::people::{self, BOT, PEOPLE, Person, people};
+use crate::reach::{reached, variant};
 use crate::records::{Records, push};
 use crate::seals::{NAMES_KEYS, name, names_key};
 
@@ -411,6 +412,9 @@ fn complete(state: &Community, change: &mut Change, time: u64) {
             }
         }
         Change::HubMove(c) => {
+            if c.base_sequence == 0 {
+                c.base_sequence = state.head_sequence;
+            }
             for report in &mut c.reachability {
                 people::by_identity(report, Purpose::Reachability, |r: &pb::Reachability| {
                     &r.member
@@ -549,14 +553,19 @@ pub fn take(log: &mut Log, signed: Signed) -> Result<(), EntryError> {
     } else {
         log.state.check_vouched(&signed, &second).map(|_| ())
     };
+    let mut changed = String::new();
     if let Ok(entry) = pb::CommunityEntry::decode(signed.body.as_slice()) {
         let _ = check_lengths(&entry, signed.body.len());
+        changed = entry.change.as_ref().map(variant).unwrap_or_default();
     }
     log.state.apply(&signed)?;
     if new.is_ok() {
         opens_nothing_unseen(&before, &log.state, &signed, log.time);
     }
     log.entries.push(signed);
+    if new.is_ok() {
+        reached(changed);
+    }
     new
 }
 

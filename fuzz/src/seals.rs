@@ -12,6 +12,7 @@ use moose_proto::v1 as pb;
 
 use crate::log::{COMMUNITY, start};
 use crate::people::{self, people};
+use crate::reach::reached;
 use crate::records::Records;
 use crate::sealing::{boxed, public, with_nonce};
 
@@ -52,8 +53,10 @@ pub fn sealed(data: &[u8]) {
     };
     let at = usize::from(u16::from_le_bytes([low, high]));
     // Opens what was sealed, and never once a byte of it changed.
-    let try_both = |mut sealed: Vec<u8>, open: &dyn Fn(&[u8]) -> bool| {
-        open(&sealed);
+    let try_both = |what: &str, mut sealed: Vec<u8>, open: &dyn Fn(&[u8]) -> bool| {
+        if open(&sealed) {
+            reached(what);
+        }
         if flip != 0 {
             let at = at % sealed.len();
             sealed[at] ^= flip;
@@ -74,7 +77,7 @@ pub fn sealed(data: &[u8]) {
                 let field = FIELDS[choice % FIELDS.len()];
                 let own = names::seal(&KEY, field, bytes);
                 assert_eq!(names::open(&KEY, field, &own).as_deref(), Some(bytes));
-                try_both(name(&KEY, field, bytes), &|s| {
+                try_both(&format!("{field:?}"), name(&KEY, field, bytes), &|s| {
                     let _ = names::open_text(&KEY, field, s);
                     let _ = names::show(keys, field, "", s);
                     let _ = names::open_nickname(keys, "", s);
@@ -82,23 +85,27 @@ pub fn sealed(data: &[u8]) {
                 });
             }
             PROFILE => profile(bytes),
-            ITEM => try_both(with_nonce(&KEY, b"item", bytes), &|s| {
+            ITEM => try_both("vault item", with_nonce(&KEY, b"item", bytes), &|s| {
                 VaultKey::from_bytes(KEY).open("item", s).is_ok()
             }),
             VAULT_RECOVERY => try_both(
+                "vault key",
                 boxed(b"moose.v1 vault-wrap recovery", &recovery_key, bytes),
                 &|s| VaultKey::open_with_recovery(recovery, s).is_ok(),
             ),
             MEMBER_RECOVERY => try_both(
+                "member key",
                 boxed(b"moose.v1 member-recovery", &recovery_key, bytes),
                 &|s| member::open_recovery(recovery, s).is_some(),
             ),
             LINK => {
                 let to = public(&KEY);
                 let up = boxed(b"moose link v1: to the signed-in device", &to, bytes);
-                try_both(up, &|s| link::open_as_signed_in(&KEY, s).is_ok());
+                try_both("link up", up, &|s| link::open_as_signed_in(&KEY, s).is_ok());
                 let down = boxed(b"moose link v1: to the new device", &to, bytes);
-                try_both(down, &|s| link::open_as_new_device(&KEY, s).is_ok());
+                try_both("link down", down, &|s| {
+                    link::open_as_new_device(&KEY, s).is_ok()
+                });
             }
             FILE => {
                 let sealed = attachment::seal(&KEY, bytes);
@@ -107,7 +114,7 @@ pub fn sealed(data: &[u8]) {
                     attachment::sealed_len(bytes.len() as u64)
                 );
                 assert_eq!(attachment::open(&KEY, &sealed).as_deref(), Ok(bytes));
-                try_both(sealed, &|s| attachment::open(&KEY, s).is_ok());
+                try_both("file", sealed, &|s| attachment::open(&KEY, s).is_ok());
             }
             SIZES => {
                 let numbers = bytes.as_chunks::<8>().0;
@@ -116,6 +123,7 @@ pub fn sealed(data: &[u8]) {
                 for padded in [padded, attachment::padme(size)] {
                     if let Some(fetched) = attachment::fetch_len(size, padded) {
                         assert!(fetched > size, "a file's tags take room");
+                        reached("size");
                     }
                 }
                 let mut chunk = bytes.to_vec();
@@ -130,7 +138,9 @@ pub fn sealed(data: &[u8]) {
                 // What the bounds let through is slow by design.
                 if memory <= 1024 || memory > 256 * 1024 {
                     let salt = bytes.get(12..).unwrap_or_default();
-                    let _ = device_lock::pin_secret(b"1234", salt, memory, passes, lanes);
+                    if device_lock::pin_secret(b"1234", salt, memory, passes, lanes).is_ok() {
+                        reached("lock");
+                    }
                 }
             }
             _ => {
@@ -206,5 +216,6 @@ fn profile(bytes: &[u8]) {
     let named = member::read_profile(&bytes);
     if member::open_profile(&bytes, &member).is_ok() {
         assert_eq!(named.expect("it opened").0, member);
+        reached("profile");
     }
 }
