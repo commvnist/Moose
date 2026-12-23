@@ -25,6 +25,9 @@ pub const MAX_EMOJI_BYTES: usize = 34;
 pub struct Status {
     /// Unix milliseconds; of two the newer counts.
     pub changed_at: u64,
+    /// How much later that is than when the person chose it: a device that
+    /// changes a status by itself puts it above the one there.
+    pub raised: u64,
     pub state: State,
     /// Until when the state holds, Unix seconds; 0: until changed.
     pub state_until: u64,
@@ -40,6 +43,7 @@ impl Default for Status {
     fn default() -> Self {
         Self {
             changed_at: 0,
+            raised: 0,
             state: State::Online,
             state_until: 0,
             emoji: String::new(),
@@ -63,12 +67,17 @@ impl Status {
 
     /// Whether it says what `other` does, whenever each was set.
     pub fn says(&self, other: &Self) -> bool {
-        let changed_at = self.changed_at;
         *self
             == Self {
-                changed_at,
+                changed_at: self.changed_at,
+                raised: self.raised,
                 ..other.clone()
             }
+    }
+
+    /// When the person chose it, Unix milliseconds.
+    pub fn chosen_at(&self) -> u64 {
+        self.changed_at.saturating_sub(self.raised)
     }
 
     /// Its state at `now` (Unix seconds).
@@ -114,6 +123,7 @@ pub fn seal(
         text: status.text.clone(),
         text_until: status.text_until,
         own_text: status.own_text,
+        raised: status.raised,
     };
     let signed = device.sign(Purpose::MemberStatus, body.encode_to_vec());
     let sealed = names::seal(key, Field::Status, &signed.encode_to_vec());
@@ -153,6 +163,7 @@ pub fn open_signed(
     }
     let status = Status {
         changed_at: said.changed_at,
+        raised: said.raised,
         state: State::try_from(said.state).ok()?,
         state_until: said.state_until,
         emoji: said.emoji,

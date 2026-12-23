@@ -356,7 +356,10 @@ impl Engine {
         if *from == Source::Kept || *from == Source::Read && s.owed.is_none() {
             return;
         }
-        if let (Some(status), Some((at, _))) = (&mut wish.status, s.newest.get(&me)) {
+        let there = s.rows.get(&me).and_then(|r| r.opened.as_ref());
+        let there = there.map(Status::chosen_at);
+        let there = there.or_else(|| Some(s.newest.get(&me)?.0));
+        if let (Some(status), Some(at)) = (&mut wish.status, there) {
             status.changed_at = status.changed_at.max(at.saturating_add(1));
         }
     }
@@ -628,7 +631,7 @@ impl Engine {
         };
         let settled = settled(wanted, now);
         if same || only_lapsed(&settled, &shown) {
-            wanted.changed_at = wanted.changed_at.max(shown.changed_at);
+            wanted.changed_at = wanted.changed_at.max(shown.chosen_at());
         }
         if same_words(&settled, &shown) {
             s.owed = None;
@@ -745,11 +748,14 @@ impl Engine {
             return None;
         }
         let newest = s.newest.get(&me).map_or(0, |(at, _)| *at);
-        if there.is_some_and(|t| t.changed_at > wanted.changed_at) {
-            // Another device's choice is newer; this one hears of it.
+        if there.is_some_and(|t| t.chosen_at() > wanted.changed_at) {
+            // Another device's choice is newer; this one hears of it. What
+            // changed by itself since the choice counts as of the choice.
             return None;
         }
-        wanted.changed_at = wanted.changed_at.max(newest.saturating_add(1));
+        let chosen_at = wanted.changed_at;
+        wanted.changed_at = chosen_at.max(newest.saturating_add(1));
+        wanted.raised = wanted.changed_at - chosen_at;
         Some(Some(wanted))
     }
 
@@ -914,7 +920,7 @@ mod tests {
     use crate::names_keys::Read;
 
     /// What a server does with statuses, for devices that are connected.
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     struct Server {
         rows: BTreeMap<Vec<u8>, pb::StatusRow>,
         hidden: BTreeSet<Vec<u8>>,
@@ -1465,6 +1471,54 @@ mod tests {
         assert_eq!(server.asked, 1);
         let me = r.e.identity().to_vec();
         assert!(server.rows[&me].sealed.starts_with(&names::check(&second)));
+    }
+
+    /// Each change by itself puts the row above the one before.
+    #[test]
+    fn a_choice_counts_by_when_it_was_made_not_by_what_changed_by_itself_since() {
+        let (mut r, mut server) = (Read::owned(), Server::default());
+        let me = r.e.identity();
+        connect(&mut r, false);
+        give(&mut r, wish(State::Online, "lunch"), true);
+        server.serve(&mut [&mut r]);
+        let chosen = server.status(&r, &me).unwrap().changed_at;
+        for state in [State::Away, State::Online, State::Away] {
+            let automatic = Wish {
+                automatic: true,
+                ..wish(state, "lunch")
+            };
+            give(&mut r, automatic, false);
+            pass(&mut r, TURN_MS);
+            server.serve(&mut [&mut r]);
+        }
+        let there = server.status(&r, &me).unwrap();
+        assert!(there.changed_at > chosen + 1);
+        assert_eq!(there.chosen_at(), chosen);
+        // Another device's, made since, from the vault: here, and by an app
+        // started after that.
+        for restarted in [false, true] {
+            let (mut r, mut server) = (twin(&r), server.clone());
+            connect(&mut r, false);
+            if restarted {
+                r = twin(&r);
+                connect(&mut r, false);
+            }
+            let mut older = wish(State::DoNotDisturb, "early");
+            older.status.as_mut().unwrap().changed_at = chosen - 1;
+            give(&mut r, older, false);
+            pass(&mut r, TURN_MS);
+            server.serve(&mut [&mut r]);
+            assert_eq!(server.status(&r, &me).unwrap().text, "lunch");
+            let mut newer = wish(State::DoNotDisturb, "in a meeting");
+            newer.status.as_mut().unwrap().changed_at = chosen + 1;
+            give(&mut r, newer, false);
+            pass(&mut r, TURN_MS);
+            server.serve(&mut [&mut r]);
+            let shown = server.status(&r, &me).unwrap();
+            assert_eq!(shown.text, "in a meeting");
+            assert!(shown.changed_at > there.changed_at);
+            assert_eq!(shown.chosen_at(), chosen + 1);
+        }
     }
 
     #[test]
