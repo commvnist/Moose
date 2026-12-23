@@ -1,7 +1,7 @@
 // Which of the app's keys names a server itself.
 
 import { test, expect } from "@playwright/test";
-import { hostNaming } from "../src/links";
+import { hasDoor, hostNaming, joinLink, parseInvite, parseServerLink, splitDoor } from "../src/links";
 import { claimedName, withNames } from "../src/names";
 import type { View } from "../src/protocol";
 import { watchConsole } from "./console";
@@ -22,6 +22,34 @@ test("a community hosted at a server is never taken for the server itself", () =
   // connection, as it does when the hub is first opened for that community.
   expect(hostNaming(["home.example", "b.example!7", "b.example:8443"], "b.example")).toBe("b.example:8443");
   expect(hostNaming(["home.example", "b.example!7"], "b.example")).toBeUndefined();
+});
+
+const DOOR = "0123456789abcdef0123456789abcdef";
+
+test("a private server's door is read from either place in a link, and nothing else is taken for one", () => {
+  const code = { host: "b.example", code: "code.root" };
+  expect(parseInvite("http://b.example/invite#code.root")).toEqual({ ...code, door: null });
+  expect(parseInvite(` http://b.example/${DOOR}/invite#code.root `)).toEqual({ ...code, door: DOOR });
+  expect(parseInvite(`http://b.example/invite#code.root!${DOOR}`)).toEqual({ ...code, door: DOOR });
+  for (const link of [
+    `http://b.example/${DOOR}/invite#code!${DOOR}`,
+    `http://b.example/${DOOR.toUpperCase()}/invite#code`,
+    `http://b.example/${DOOR}0/invite#code`,
+    `http://b.example/${DOOR}/invite`,
+    `http://b.example/invite#!${DOOR}`,
+    `http://b.example/${DOOR}/`,
+  ])
+    expect(parseInvite(link), link).toBeNull();
+  expect(parseServerLink(`http://b.example/${DOOR}`)).toEqual({ host: "b.example", door: DOOR });
+  expect(parseServerLink("http://b.example/")).toBeNull();
+  expect(splitDoor(`http://b.example/#!${DOOR}`)).toEqual({ url: "http://b.example/", door: DOOR });
+  expect(joinLink("a.example", "b.example", "code", DOOR)).toBe(`http://a.example/join?server=b.example#code!${DOOR}`);
+});
+
+test("a link with a door is told from others, so that it gets no preview", () => {
+  expect(hasDoor(`https://b.example/${DOOR}/invite#x`)).toBe(true);
+  expect(hasDoor("https://c.example/a")).toBe(false);
+  expect(hasDoor("www.example.org")).toBe(false);
 });
 
 test("an invite link carries the names key after the #, once, and only beside a root", () => {
