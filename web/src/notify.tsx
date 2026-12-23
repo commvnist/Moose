@@ -4,6 +4,7 @@
 // token, which the worker maps to a place's name (design 0011).
 
 import { useEffect, useState, useSyncExternalStore } from "react";
+import { askToKeep, forgetHadAccount } from "./keep";
 import { APP } from "./name";
 import type { Client, Notice } from "./client";
 import type { NotifyState, Screen, ServerTab, WakeLevel } from "./protocol";
@@ -155,6 +156,7 @@ async function subscribe(client: Client) {
 /// places, and the push subscription. The worker deletes the rest.
 export async function clearBrowser() {
   try {
+    forgetHadAccount();
     localStorage.clear();
     await unsubscribe();
   } catch (error) {
@@ -189,6 +191,8 @@ export function NotificationSettings({ client }: { client: Client }) {
         setWanted(null);
         return;
       }
+      // Some browsers keep the data of a site that may notify.
+      void askToKeep(false);
       await client.request({ op: "notify", on: true });
       await subscribe(client);
     } else {

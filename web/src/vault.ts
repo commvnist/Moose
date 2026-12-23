@@ -475,6 +475,25 @@ export class VaultSync<Item extends string> {
     return this.next(item, () => this.once(item, async (held) => (held === null ? { text, same: false } : { text: held, same: true })));
   }
 
+  /// Saves what `make` makes of `item`, which is no list, from what the vault
+  /// holds of it (null: nothing that opens); where it makes null, the item
+  /// stays. Resolves whether the vault has it so.
+  change(item: string, make: (held: Record<string, unknown> | null) => Record<string, unknown> | null): Promise<boolean> {
+    return this.next(item, () =>
+      this.once(item, async (text) => {
+        const made = make(text === null ? null : (JSON.parse(text) as Record<string, unknown>));
+        return made && { text: JSON.stringify(made), same: false };
+      }),
+    );
+  }
+
+  /// Has this device keep `item`, which is no list, in the vault as `own` says
+  /// (`VaultLists.kept`); null: no more.
+  hold(item: string, own: VaultLists<Item>["kept"][string] | null) {
+    if (own) this.lists.kept[item] = own;
+    else delete this.lists.kept[item];
+  }
+
   /// Gives up the copies of `item` that neither the vault nor this device
   /// has: what this device holds of it is the newest from now on. A device
   /// that turns up later with one of them still merges it in. Resolves

@@ -2,6 +2,7 @@
 
 import { apply } from "./changes";
 import type { CallEvent, Draft, Envelope, Profile, Push, ReplyEnvelope, Request, Screen } from "./protocol";
+import { askKeyStore } from "./system";
 
 export type Notice = Extract<Push, { type: "notify" | "unnotify" }>;
 
@@ -39,6 +40,9 @@ export class Client {
           for (const listener of this.callListeners) listener(data.where, data.event);
         } else if (data.type === "reload") {
           location.reload();
+        } else if (data.type === "system") {
+          const { id, call, bytes } = data;
+          void askKeyStore(call, bytes).then((answer) => this.request({ op: "systemAnswer", id, answer }));
         } else if (data.type === "removed") {
           for (const listener of this.removedListeners) listener(data.keysChanged);
         } else if (data.type === "profiles") {

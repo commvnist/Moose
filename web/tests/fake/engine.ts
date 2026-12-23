@@ -10,6 +10,8 @@ interface Text {
   edits?: { target: number; targetRef: string };
   /// The message it deletes, where it is a deletion.
   deletes?: number;
+  disappearsAfter?: number;
+  targetTime?: number;
 }
 
 /// What one engine takes of a frame. A test sends a list of these down a
@@ -25,6 +27,13 @@ export interface Part {
   /// The engine breaks off as it takes this, or as it is asked what to show
   /// of it, as at a Rust panic: it answers nothing from then on.
   breaks?: "taking" | "shown";
+  /// What it knows of its server's clock from here on.
+  clock?: Partial<Clock>;
+}
+
+interface Clock {
+  serverAhead: number | null;
+  newestSent: number;
 }
 
 const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
@@ -40,6 +49,8 @@ class Engine {
   broken = false;
   /// What it is to send the server, besides texts.
   out: Uint8Array[] = [];
+
+  clock: Clock = { serverAhead: null, newestSent: 0 };
 
   constructor(readonly space: string) {}
 
@@ -126,8 +137,8 @@ class Engine {
     kept.push(this.space);
   }
   send_content(channel: number, json: string) {
-    const { kind, target, targetRef, text = "", sendId = b64(crypto.getRandomValues(new Uint8Array(16))) } = JSON.parse(json);
-    const made = { ref: sendId, sendId, text, channel, ...(kind === "edit" ? { edits: { target, targetRef } } : {}) };
+    const { kind, target, targetRef, disappearsAfter, targetTime, text = "", sendId = b64(crypto.getRandomValues(new Uint8Array(16))) } = JSON.parse(json);
+    const made = { ref: sendId, sendId, text, channel, disappearsAfter, targetTime, ...(kind === "edit" ? { edits: { target, targetRef } } : {}) };
     this.texts.push(made);
     this.fresh.push(bytes(made));
     this.keep = "queued";
@@ -139,6 +150,10 @@ class Engine {
     if (part.breaks === "taking") this.breakOff();
     if (part.breaks === "shown") {
       this.view = () => this.breakOff();
+      this.events.push({ type: "changed" });
+    }
+    if (part.clock) {
+      Object.assign(this.clock, part.clock);
       this.events.push({ type: "changed" });
     }
     this.events.push(...(part.events ?? []));
@@ -161,7 +176,7 @@ class Engine {
   }
   view() {
     const none = { channels: [], categories: [], members: [], roles: [], bans: [], invited: [], replicaServers: [], automod: [], webhooks: [] };
-    return JSON.stringify({ me: "me", member: true, removed: false, reading: false, community: { name: "", root: `root ${this.space}`, permissions: "0", ...none } });
+    return JSON.stringify({ me: "me", member: true, removed: false, reading: false, ...this.clock, community: { name: "", messageTimer: 0, root: `root ${this.space}`, permissions: "0", ...none } });
   }
 }
 
@@ -203,7 +218,11 @@ export class Session {
 export const snapshotOf = (space: string) => b64(bytes({ space, texts: [] }));
 
 export default async () => undefined;
-export const identity_of = () => JSON.stringify({ identity: "me", hex: "me" });
+/// The document after a key change, which isn't empty, is another identity's.
+export const identity_of = (document?: Uint8Array) => {
+  const identity = document?.length ? "me, new keys" : "me";
+  return JSON.stringify({ identity, hex: identity });
+};
 export const document_info = () =>
   JSON.stringify({ identity: "me", version: 1, displayName: "Ada", address: "ada@here.example", devices: [], recovery: "" });
 export const member_identity = () => JSON.stringify({ document: "", profile: "BB" });

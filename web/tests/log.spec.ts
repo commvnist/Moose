@@ -542,6 +542,35 @@ test("a message that may have arrived says so, and is sent again only once that 
   await expect.poll(() => tell(page, (fake) => fake.again)).toEqual(["a"]);
 });
 
+test("a picture open over the window is put away, and not kept, once its message is gone", async ({ page }) => {
+  await open(page, "n=60");
+  const row = page.locator("[data-message]", { has: page.locator(".picture-open") }).last();
+  await row.scrollIntoViewIfNeeded();
+  await row.locator(".picture-open").first().click();
+  const viewer = page.locator(".viewer");
+  const url = await viewer.locator("img").getAttribute("src");
+  await page.evaluate(() => {
+    const [revoke, all] = [URL.revokeObjectURL, ((window as any).revoked = [] as string[])];
+    URL.revokeObjectURL = (url) => {
+      all.push(url);
+      revoke.call(URL, url);
+    };
+  });
+  const kept = () => page.evaluate((url) => !(window as any).revoked.includes(url), url);
+  const id = Number(/\d+/.exec((await viewer.getAttribute("aria-label"))!));
+  const gone = (message: number) =>
+    page.evaluate((message) => {
+      const { fake } = window as unknown as { fake: Fake };
+      fake.notice({ type: "unnotify", place: fake.screen.host, message });
+    }, message);
+  await gone(id + 1);
+  await expect(viewer).toBeVisible();
+  expect(await kept()).toBe(true);
+  await gone(id);
+  await expect(viewer).toHaveCount(0);
+  await expect.poll(kept).toBe(false);
+});
+
 test("a sound plays in place", async ({ page }) => {
   await open(page, "n=24");
   const row = page.locator("[data-message]", { hasText: "voice-22.mp3" });
@@ -590,6 +619,8 @@ test("drafts are kept sealed, open again after a first lock, and go with the acc
       other.changeWritten("ada", { drafts: { design: { text: "from another tab" } } }),
     ]);
     const before = { mine: (await store.written("ada")).drafts, another: (await store.written("bea")).drafts, readable: await readable() };
+    // Whoever still looks for another identity's changes none of these.
+    const others = [await other.changeUnsent("bea", () => "changed"), (await store.written("ada")).drafts];
     const secret = crypto.getRandomValues(new Uint8Array(32));
     const way = { kind: "pin", salt: new Uint8Array(16), m: 1, t: 1, p: 1, digits: true } as const;
     await store.relock(null, { pin: { secret, way }, passkey: null }, false, null, null);
@@ -613,10 +644,11 @@ test("drafts are kept sealed, open again after a first lock, and go with the acc
     await tab.save({ home: "there" } as Saved, []);
     signs.push(await beside("arrived"), await kept());
     await locked.forget();
-    return { before, shut, names, after, left, signs, gone: Object.keys(await raw()).filter((k) => k.startsWith("drafts")) };
+    return { before, others, shut, names, after, left, signs, gone: Object.keys(await raw()).filter((k) => k.startsWith("drafts")) };
   });
   const both = { general: { text: "a secret plan", replyTo: { id: 7, sender: "bea", ref: "r" } }, design: { text: "from another tab" } };
   expect(seen.before).toEqual({ mine: both, another: {}, readable: false });
+  expect(seen.others).toEqual([null, both]);
   expect(seen.shut).toBe(true);
   expect(seen.names).toContain("drafts@2");
   expect(seen.names).not.toContain("drafts");

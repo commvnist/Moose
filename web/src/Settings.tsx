@@ -9,9 +9,12 @@ import { date, sentence, time, when } from "./dates";
 import { BlockedPeople } from "./Blocking";
 import { CopyIcon, TrashIcon } from "./icons";
 import { ShortcutsList } from "./Keyboard";
+import { askToKeep, atRisk, canAsk, firefox, forgetsUnvisited } from "./keep";
+import { freeUp, KEEPER, KEY_STORAGE, KEYRING_AWAY, likelyStore, upper, type KeyStoreKind } from "./keyStore";
 import { originOf, serverName } from "./links";
 import { Setting } from "./Manage";
 import { CustomEmojiSettings } from "./MessageParts";
+import { APP } from "./name";
 import { claimedName } from "./names";
 import { NotificationSettings } from "./notify";
 import { Cancelled, NoPrf, lockPasskeyPrf, lockSalt, makeLockPasskey, makePasskey, passkeysLikely } from "./passkey";
@@ -19,8 +22,9 @@ import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
 import { canPreview, setPreviewSetting, usePreviewSetting } from "./previews";
 import { NewRecoveryKey, ProfileSettings } from "./profiles";
-import type { HomeScreen, LockState, Screen, ServerTab, SignedIn } from "./protocol";
+import type { HomeScreen, KeyStoreState, LockState, Request, Screen, ServerTab, SignedIn, SystemState } from "./protocol";
 import { client, profiles } from "./session";
+import { inApp } from "./system";
 import { play, setSoundSettings, useSoundSettings } from "./sounds";
 import { ask } from "./ui/ask";
 import { useListsHere } from "./ui/listsHere";
@@ -85,6 +89,7 @@ export function OwnSettings({ screen }: { screen: Screen }) {
             <Devices home={h} screen={screen} />
           ))}
           <DeviceLock />
+          <KeptByBrowser />
         </>
       ),
     },
@@ -737,8 +742,343 @@ export function LinkDevice({ link, onClose }: { link?: string; onClose: () => vo
   );
 }
 
+/// The two fields of a new PIN or password.
+function NewPinFields(props: { name: string; pin: string; again: string; busy: boolean; onPin: (pin: string) => void; onAgain: (again: string) => void }) {
+  const { name, pin, again, busy, onPin, onAgain } = props;
+  return (
+    <>
+      <label>
+        <span>{name}</span>
+        <input type="password" value={pin} onChange={(e) => onPin(e.target.value)} autoComplete="new-password" disabled={busy} />
+      </label>
+      <label>
+        <span>Again</span>
+        <input type="password" value={again} onChange={(e) => onAgain(e.target.value)} autoComplete="new-password" disabled={busy} />
+      </label>
+    </>
+  );
+}
+
+/// When a device that asks for something each time asks again.
+function LockAgain({ idle, onIdle }: { idle: number | null; onIdle: (idle: number | null) => void }) {
+  return (
+    <label>
+      <span>Lock again after</span>
+      <select value={idle === null ? "close" : String(idle)} onChange={(e) => onIdle(e.target.value === "close" ? null : Number(e.target.value))}>
+        <option value="5">5 minutes without use</option>
+        <option value="15">15 minutes without use</option>
+        <option value="60">1 hour without use</option>
+        <option value="close">Only when the app closes</option>
+      </select>
+      <small className="muted">
+        While locked, the app connects to nothing: calls don't ring and messages wait until you unlock. Never during a
+        call.
+      </small>
+    </label>
+  );
+}
+
+const REMOTE_ABOUT = "Once a device you've had as long as this one, or longer, removes it from your account, it can't be unlocked.";
+const REMOTE_ON =
+  "Your home server then keeps a share this device needs to unlock, so a copy of its files opens nothing once a device you've had as long, or longer, removes this one from your account, and after 10 wrong tries since the lock was set. This device can't unlock while your home server can't be reached.";
+const REMOTE_OFF =
+  "This device then unlocks without asking your home server. A copy of its files can be guessed at without limit, at the cost of the PIN's slow check.";
+
+/// Saves an idle time and has the idle lock read it.
+const saveIdle = (idle: number | null) =>
+  client.request({ op: "lockIdle", idle }).then(() => void dispatchEvent(new Event(LOCK_CHANGED)));
+
+// What someone who copies the app's files can do: said only as far as it holds.
+const COPY_OPENS_ALL = "a copy of the app's files opens everything.";
+const COPY_OPENS_NOTHING = {
+  then: "A copy of the app's files can't be opened without it, once traces of the old key are gone from them.",
+  now: "A copy of the app's files can't be opened without it. For a while after the change, traces of the old key can stay in the files.",
+};
+
+/// What is said while part of what is stored here waits for room.
+function Unfinished({ short }: { short: number | null }) {
+  return (
+    <Notice kind="warning" still>
+      Part of what's stored here still opens from a copy of the app's files.{" "}
+      {short === null
+        ? "Free up some space on this device, then open the app again."
+        : short > 0
+          ? `${freeUp(short)} on this device, then quit the app and open it again.`
+          : "Quit the app and open it again to finish protecting it."}
+    </Notice>
+  );
+}
+
+/// How a device opens whose key the system's key store keeps: with nothing
+/// asked, or its own PIN or password each time; and the ways left where the
+/// store is lost.
+function KeptDevice({ state, kind: told, onChanged }: { state: LockState; kind: KeyStoreKind | null; onChanged: () => Promise<void> }) {
+  const [mode, setMode] = useState<"set" | "ask" | "unask" | "remote" | "stop" | null>(null);
+  const [current, setCurrent] = useState("");
+  const [pin, setPin] = useState("");
+  const [again, setAgain] = useState("");
+  const { busy, error, run } = useRun();
+  const kind = told ?? likelyStore();
+  const keeper = kind ? KEEPER[kind] : "your system";
+  const storage = kind ? KEY_STORAGE[kind] : "your system's key storage";
+  const own = state.digits ? "PIN" : "device password";
+  const close = () => {
+    setMode(null);
+    setCurrent("");
+    setPin("");
+    setAgain("");
+  };
+  const send = (request: Request) =>
+    run(async () => {
+      await client.request(request);
+      await onChanged();
+      close();
+    });
+  const news = mode === "set" || mode === "ask";
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    const proof = state.asks ? { current: { pin: current } } : {};
+    if (mode === "stop") return void send({ op: "systemStop", ...proof });
+    if (news && pin !== again) return void run(() => Promise.reject(new Error("The two don't match.")));
+    void send({
+      op: "systemSet",
+      ...proof,
+      // A PIN opens nothing where it isn't asked for each time.
+      pin: news ? { pin } : mode === "unask" && state.digits ? null : "keep",
+      asks: mode === "ask" || (state.asks && mode !== "unask"),
+      ...(mode === "remote" ? { remote: !state.remote } : {}),
+    });
+  };
+  const either = mode === "ask" || state.asks;
+  const field = either ? "PIN or device password" : "device password";
+  const form = mode && (
+    <form onSubmit={submit} className="stack">
+      <p className="muted">
+        {news
+          ? `${either ? "Use a PIN of at least 6 digits, or a password of at least 12 characters." : "Use at least 12 characters."} It isn't your account password, and your server never sees it.`
+          : mode === "unask"
+            ? `${upper(keeper)} then opens this device with nothing asked.${state.digits ? " Your PIN goes." : ""}`
+            : mode === "remote"
+              ? state.remote
+                ? REMOTE_OFF
+                : REMOTE_ON
+              : state.asks
+                ? `Your ${own} is then all that opens this device, on version 0.9.2 too.`
+                : `The key then lies beside your data again, so ${COPY_OPENS_ALL}${state.pin ? " Your device password goes." : ""}`}
+      </p>
+      {state.asks && (
+        <label>
+          <span>Current {own}</span>
+          <input type="password" value={current} onChange={(e) => setCurrent(e.target.value)} autoComplete="off" disabled={busy} autoFocus data-autofocus />
+        </label>
+      )}
+      {news && (
+        <NewPinFields name={state.pin ? `New ${field}` : upper(field)} {...{ pin, again, busy }} onPin={setPin} onAgain={setAgain} />
+      )}
+      {error && <Notice kind="error">{error}</Notice>}
+      <FormEnd
+        action={
+          news
+            ? mode === "ask"
+              ? "Set"
+              : state.pin
+                ? "Change"
+                : "Set password"
+            : mode === "unask"
+              ? "Stop asking"
+              : mode === "remote"
+                ? state.remote
+                  ? "Turn off remote wipe"
+                  : "Turn on remote wipe"
+                : "Stop using it"
+        }
+        busy={busy && "Saving…"}
+        danger={mode === "stop" || (mode === "remote" && state.remote)}
+        disabled={(state.asks && !current) || (news && (!pin || !again))}
+        onCancel={close}
+      />
+    </form>
+  );
+  if (form) return form;
+  // A password asked for each time opens what is here without the store.
+  const alone = state.asks && !state.digits;
+  return (
+    <>
+      {state.short !== undefined && <Unfinished short={state.short} />}
+      <p className="muted">
+        {alone
+          ? "What's stored here opens only with your device password"
+          : state.asks
+            ? `What's stored here opens only with your PIN, and only while ${keeper} has its part of the key`
+            : `${upper(keeper)} keeps the key to what's stored here`}
+        {alone && state.account ? " or your account password" : ""}.{state.short === undefined && ` ${COPY_OPENS_NOTHING.now}`}
+      </p>
+      <Setting
+        name={state.asks ? `If you forget your ${own}` : `If ${keeper} can't open it`}
+        about={
+          state.account
+            ? "Your account password can open this device, while your server is reachable."
+            : `Signing in to your account can't open this device.${state.pin ? "" : " Set a device password."}`
+        }
+      />
+      <Setting
+        name={state.digits ? "PIN" : "Device password"}
+        about={
+          state.asks
+            ? "Opens the app."
+            : `${state.pin ? "Opens" : "Another way in: opens"} this device even if ${keeper} and your server both can't.`
+        }
+      >
+        <button type="button" aria-label={state.pin ? `Change ${state.digits ? "PIN" : "device password"}…` : "Set a device password…"} onClick={() => setMode("set")}>
+          {state.pin ? "Change…" : "Set…"}
+        </button>
+      </Setting>
+      <label className="toggle">
+        <input
+          type="checkbox"
+          checked={state.asks}
+          disabled={busy}
+          onChange={() => {
+            if (state.asks) setMode("unask");
+            else if (state.pin) void send({ op: "systemSet", pin: "keep", asks: true });
+            else setMode("ask");
+          }}
+        />
+        <span>
+          <strong>Ask each time the app opens</strong>
+          <small className="muted">For a password or a PIN, before anything here can be read.</small>
+        </span>
+      </label>
+      {state.asks && <LockAgain idle={state.idle} onIdle={(idle) => void run(() => saveIdle(idle).then(onChanged))} />}
+      {state.asks && (state.remote || state.remoteOffered) && (
+        <Setting name="Remote wipe" about={REMOTE_ABOUT}>
+          <button type="button" aria-label={state.remote ? "Turn off remote wipe…" : "Turn on remote wipe…"} onClick={() => setMode("remote")}>
+            {state.remote ? "Turn off…" : "Turn on…"}
+          </button>
+        </Setting>
+      )}
+      {error && <Notice kind="error">{error}</Notice>}
+      <Setting
+        name={`Stop using ${storage}`}
+        about={`Needed before going back to version 0.9.2.${state.asks ? "" : ` Then ${COPY_OPENS_ALL}`}`}
+      >
+        <button type="button" aria-label={`Stop using it… (${storage})`} onClick={() => setMode("stop")}>
+          Stop using it…
+        </button>
+      </Setting>
+    </>
+  );
+}
+
+/// Why the system's key store doesn't keep this device's key yet, and what
+/// the person can do about it.
+function KeyStoreOffer({ system, locked, onChanged }: { system: SystemState; locked: boolean; onChanged: () => Promise<void> }) {
+  const [asking, setAsking] = useState(false);
+  const [typed, setTyped] = useState("");
+  const { busy, error, run } = useRun();
+  const { state } = system;
+  const kind = system.kind ?? likelyStore();
+  const keeper = kind ? KEEPER[kind] : "your system";
+  const storage = kind ? KEY_STORAGE[kind] : "your system's key storage";
+  const own = state === "own";
+  if (asking) {
+    return (
+      <form
+        className="stack"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void run(async () => {
+            await client.request(own ? { op: "systemUse", current: { pin: typed } } : { op: "systemUse", password: typed });
+            await onChanged();
+            setAsking(false);
+          });
+        }}
+      >
+        <p className="muted">
+          {own ? "Your device password" : "Your account password"} is the way back in if {keeper} can't open this device one day.
+        </p>
+        <label>
+          <span>{own ? "Device password" : "Account password"}</span>
+          <input type="password" value={typed} onChange={(e) => setTyped(e.target.value)} autoComplete={own ? "off" : "current-password"} disabled={busy} autoFocus data-autofocus />
+        </label>
+        {error && <Notice kind="error">{error}</Notice>}
+        <FormEnd action={`Use ${storage}`} busy={busy && "Checking…"} disabled={!typed} onCancel={() => setAsking(false)} />
+      </form>
+    );
+  }
+  const about: Record<Exclude<KeyStoreState, "used">, string> = {
+    waits: `${upper(storage)} starts after you quit the app and open it again.`,
+    none:
+      kind === "keyring"
+        ? `${KEYRING_AWAY}${locked ? "" : ` Until then ${COPY_OPENS_ALL}`}`
+        : `This system has no key storage the app can use${locked ? "." : `, so ${COPY_OPENS_ALL} Set a password and have it asked each time.`}`,
+    failed: `${upper(storage)} didn't start this time. The app tries again after you quit it and open it again.`,
+    moved: "Your account moved to another server. What's stored here is what it left behind.",
+    passkey: `Your passkey locks this device, so ${storage} isn't used.`,
+    room:
+      system.short == null
+        ? `${upper(storage)} can't start yet: the app couldn't tell how much room this device has left. Update the app, or quit it and open it again.`
+        : `${freeUp(system.short)} on this device to use ${storage}, then quit the app and open it again.`,
+    signedOut: "Sign in to finish protecting what's stored here.",
+    recovery: "Save your recovery key first. It's the way back if you forget your password.",
+    password: `Enter your account password once, and ${keeper} keeps the key to what's stored here. ${COPY_OPENS_NOTHING.then}`,
+    own: `Enter your device password once, and ${keeper} keeps the key to what's stored here. ${COPY_OPENS_NOTHING.then}`,
+    noPassword: `Set a device password to use ${storage}. Your account has no password that could open this device otherwise.`,
+  };
+  if (state === "used") return null;
+  if (state !== "password" && state !== "own") return <p className="muted">{about[state]}</p>;
+  return (
+    <Setting name={upper(storage)} about={about[state]}>
+      <button type="button" aria-label={`Use it… (${storage})`} onClick={() => setAsking(true)}>
+        Use it…
+      </button>
+    </Setting>
+  );
+}
+
+/// Where the browser didn't say that it keeps what the app stores: what can
+/// happen, what helps, and asking it again.
+function KeptByBrowser() {
+  const [kept, setKept] = useState(true);
+  const [refused, setRefused] = useState(false);
+  useEffect(() => void atRisk().then((risk) => setKept(!risk)), []);
+  if (kept) return null;
+  const again = async () => {
+    const now = await askToKeep(true);
+    setKept(now);
+    setRefused(!now);
+    if (now) say(`Your browser keeps what ${APP} stores now.`);
+  };
+  return (
+    <>
+      <h4 className="dialog-section">This device's data</h4>
+      <p className="muted">
+        {forgetsUnvisited
+          ? `This browser deletes everything ${APP} stored here, your messages too, after 7 days without a visit. To keep it, add ${APP} to your Home Screen or Dock from the Share menu, and sign in there.`
+          : `When this device's disk is nearly full, your browser may delete everything ${APP} stored here, your messages too. Keep more than 2 GB free, and link another device or use the desktop app.`}
+      </p>
+      {canAsk && !forgetsUnvisited && (
+        <Setting
+          name="Keep it on this device"
+          about={
+            firefox
+              ? "Choose Allow when Firefox asks. If you blocked it, change it in the site's permissions."
+              : refused
+              ? `Your browser didn't agree. It may once ${APP} is installed as an app or may show notifications.`
+              : `Your browser can agree not to delete it, more likely once ${APP} is installed as an app or may show notifications.`
+          }
+        >
+          <button type="button" aria-label="Ask the browser to keep this device's data" onClick={() => void again()}>
+            Ask
+          </button>
+        </Setting>
+      )}
+    </>
+  );
+}
+
 /// Whether this device's stored keys are locked, and setting, changing
-/// or turning off the lock: a PIN or passphrase, a passkey, or both (the
+/// or turning off the lock: a PIN or password, a passkey, or both (the
 /// PIN then the fallback). Changing it asks for the current PIN or
 /// passkey, so an unlocked device left alone doesn't give its lock away.
 function DeviceLock() {
@@ -752,20 +1092,34 @@ function DeviceLock() {
   const [busy, setBusy] = useState(false);
   // With both ways set, the passkey can prove the change instead of the PIN.
   const [byPasskey, setByPasskey] = useState(false);
-  const read = () => client.request<LockState>({ op: "lockState" }).then(setState, () => setState(null));
+  // In the apps, how the system's key store and this device stand.
+  const [system, setSystem] = useState<SystemState | null>(null);
+  const read = async () => {
+    if (inApp) setSystem(await client.request<SystemState>({ op: "systemState" }).catch(() => null));
+    await client.request<LockState>({ op: "lockState" }).then(setState, () => setState(null));
+  };
   useEffect(() => {
     void read();
     void passkeysLikely().then(setOffered);
   }, []);
   if (!state) return null;
+  const heading = <h4 className="dialog-section">{inApp ? "This device's data" : "Lock this device"}</h4>;
+  if (system?.state === "used") {
+    const changed = async () => {
+      await read();
+      dispatchEvent(new Event(LOCK_CHANGED));
+    };
+    return (
+      <>
+        {heading}
+        <KeptDevice state={state} kind={system.kind} onChanged={changed} />
+      </>
+    );
+  }
   const locked = state.pin || !!state.passkey;
   const setIdle = (idle: number | null) => {
-    client
-      .request({ op: "lockIdle", idle })
-      .then(() => {
-        setState({ ...state, idle });
-        dispatchEvent(new Event(LOCK_CHANGED));
-      })
+    saveIdle(idle)
+      .then(() => setState({ ...state, idle }))
       .catch((err: Error) => setError(err.message));
   };
   const close = () => {
@@ -824,27 +1178,25 @@ function DeviceLock() {
     <form onSubmit={(e) => void submit(e)} className="stack">
       {mode === "pin" && (
         <p className="muted">
-          Use a PIN of at least 6 digits, or a passphrase of at least 8 characters. A passphrase is much harder to
-          guess for someone who copies this device's files. If you forget it, this device has to be erased and signed in
-          again.
+          Use a PIN of at least 6 digits, or a password of at least 12 characters. A password is much harder to guess for
+          someone who copies this device's files. It isn't your account password, and your server never sees it. If you
+          forget it, this device has to be erased and signed in again.
         </p>
       )}
       {mode === "remote" && (
         <p className="muted">
-          {state.remote
-            ? "This device then unlocks without asking your home server. A copy of its files can be guessed at without limit, at the cost of the PIN's slow check."
-            : "Your home server then keeps a share this device needs to unlock, so a copy of its files opens nothing once a device you've had as long, or longer, removes this one from your account, and after 10 wrong tries since the lock was set. This device can't unlock while your home server can't be reached."}
+          {state.remote ? REMOTE_OFF : REMOTE_ON}
         </p>
       )}
       {mode === "passkey" && (
         <p className="muted">
           Your browser makes a passkey for this device's lock and asks for it each time the app opens.
-          {state.pin ? " Your PIN or passphrase stays as the other way in." : " If you lose it, this device has to be erased and signed in again."}
+          {state.pin ? " Your PIN or password stays as the other way in." : " If you lose it, this device has to be erased and signed in again."}
         </p>
       )}
       {state.pin && !byPasskey ? (
         <label>
-          <span>Current PIN or passphrase</span>
+          <span>Current PIN or password</span>
           <input
             type="password"
             value={current}
@@ -862,28 +1214,7 @@ function DeviceLock() {
         </button>
       )}
       {mode === "pin" && (
-        <>
-          <label>
-            <span>{state.pin ? "New PIN or passphrase" : "PIN or passphrase"}</span>
-            <input
-              type="password"
-              value={pin}
-              onChange={(e) => setPin(e.target.value)}
-              autoComplete="new-password"
-              disabled={busy}
-            />
-          </label>
-          <label>
-            <span>Again</span>
-            <input
-              type="password"
-              value={again}
-              onChange={(e) => setAgain(e.target.value)}
-              autoComplete="new-password"
-              disabled={busy}
-            />
-          </label>
-        </>
+        <NewPinFields name={state.pin ? "New PIN or password" : "PIN or password"} {...{ pin, again, busy }} onPin={setPin} onAgain={setAgain} />
       )}
       {error && (
         <Notice kind="error">{error}</Notice>
@@ -917,16 +1248,18 @@ function DeviceLock() {
   );
   const ways =
     state.pin && state.passkey
-      ? "a passkey, with your PIN or passphrase as the other way in"
+      ? "a passkey, with your PIN or password as the other way in"
       : state.passkey
         ? "a passkey"
-        : "a PIN or passphrase";
+        : "a PIN or password";
   return (
     <>
-      <h4 className="dialog-section">Lock this device</h4>
+      {heading}
+      {system && !mode && <KeyStoreOffer system={system} locked={locked} onChanged={read} />}
       {form ??
         (locked ? (
           <>
+            {state.short !== undefined && <Unfinished short={state.short} />}
             <p className="muted">
               This device is locked with {ways}. It's asked for each time the app opens, before anything kept here can
               be read.
@@ -937,32 +1270,17 @@ function DeviceLock() {
                 device you've had as long as this one, or longer, removes it from your account.
               </p>
             )}
-            <label>
-              <span>Lock again after</span>
-              <select
-                value={state.idle === null ? "close" : String(state.idle)}
-                onChange={(e) => setIdle(e.target.value === "close" ? null : Number(e.target.value))}
-              >
-                <option value="5">5 minutes without use</option>
-                <option value="15">15 minutes without use</option>
-                <option value="60">1 hour without use</option>
-                <option value="close">Only when the app closes</option>
-              </select>
-              <small className="muted">
-                While locked, the app connects to nothing: calls don't ring and messages wait until you unlock. Never
-                during a call.
-              </small>
-            </label>
+            <LockAgain idle={state.idle} onIdle={setIdle} />
             {error && (
               <Notice kind="error">{error}</Notice>
             )}
-            <Setting name="PIN or passphrase" about={state.pin ? "Opens the app." : "Another way in, beside your passkey."}>
-              <button type="button" aria-label={state.pin ? "Change PIN or passphrase…" : "Add a PIN or passphrase…"} onClick={() => setMode("pin")}>
+            <Setting name="PIN or password" about={state.pin ? "Opens the app." : "Another way in, beside your passkey."}>
+              <button type="button" aria-label={state.pin ? "Change PIN or password…" : "Add a PIN or password…"} onClick={() => setMode("pin")}>
                 {state.pin ? "Change…" : "Add…"}
               </button>
             </Setting>
             {state.passkey && state.pin && (
-              <Setting name="Passkey" about="Opens the app, with your PIN or passphrase as the other way in.">
+              <Setting name="Passkey" about="Opens the app, with your PIN or password as the other way in.">
                 <button type="button" aria-label="Remove the passkey…" onClick={() => setMode("removePasskey")}>
                   Remove…
                 </button>
@@ -976,7 +1294,7 @@ function DeviceLock() {
               </Setting>
             )}
             {(state.remote || state.remoteOffered) && (
-              <Setting name="Remote wipe" about="Once a device you've had as long as this one, or longer, removes it from your account, it can't be unlocked.">
+              <Setting name="Remote wipe" about={REMOTE_ABOUT}>
                 <button type="button" aria-label={state.remote ? "Turn off remote wipe…" : "Turn on remote wipe…"} onClick={() => setMode("remote")}>
                   {state.remote ? "Turn off…" : "Turn on…"}
                 </button>
@@ -991,8 +1309,8 @@ function DeviceLock() {
         ) : (
           <>
             <p className="muted">
-              Ask for a PIN, a passphrase or a passkey each time the app opens, so a copy of this device's files opens
-              nothing without it.
+              Ask for a PIN, a password or a passkey each time the app opens. A copy of this device's files then can't
+              be opened without it, once traces of the old key are gone from them.
             </p>
             {offered && (
               <Setting name="Passkey" about="Your fingerprint, face or security key.">
@@ -1001,8 +1319,8 @@ function DeviceLock() {
                 </button>
               </Setting>
             )}
-            <Setting name="PIN or passphrase" about="Typed each time the app opens.">
-              <button type="button" aria-label="Lock with a PIN or passphrase…" onClick={() => setMode("pin")}>
+            <Setting name="PIN or password" about="Typed each time the app opens.">
+              <button type="button" aria-label="Lock with a PIN or password…" onClick={() => setMode("pin")}>
                 Lock…
               </button>
             </Setting>

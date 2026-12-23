@@ -22,6 +22,7 @@ import { goToMessage, Keyboard, lastChannel, useChannelKeys, useWantedChannel } 
 import { visible } from "./clean";
 import { useTitle } from "./title";
 import { APP } from "./name";
+import { lacksNames, namesClosed } from "./names";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
 import { showUnreadOnIcon, unreadCount } from "./appBadge";
@@ -106,9 +107,12 @@ import type { FileRef } from "./log/opened";
 import { foldBlocked, keepSame, pendingShown, rowKey } from "./log/rows";
 import { Viewer } from "./log/Viewer";
 import { MentionOptions } from "./log/writing";
+import { askToKeep, forgetHadAccount, forgetsUnvisited, hadAccount, noteAccount, notingFirst } from "./keep";
 import { domainOf, invitedTo, joinLink, originOf, parseHost, parseInvite, serverName } from "./links";
 import { SearchDialog } from "./SearchDialog";
 import { mentionOptions } from "./mentions";
+import { KEEPER, KEYRING_AWAY, likelyStore, upper } from "./keyStore";
+import { inApp, useKeyStoreSlow } from "./system";
 import { clearBrowser, useNotifications, useOpenedFor } from "./notify";
 import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./protocol";
 import { known, lastActivity, pinned, refOf, repliesOf, replyCount, replyCounts, topLevel } from "./threads";
@@ -124,6 +128,7 @@ import type {
   HomeScreen,
   InitReply,
   Opened,
+  OpenedByAccount,
   KeyChange,
   LinkPreview,
   LockState,
@@ -152,7 +157,7 @@ function useIdleLock() {
     let last = Date.now();
     const read = () =>
       client.request<LockState>({ op: "lockState" }).then(
-        (s) => (idle = s.pin || s.passkey ? s.idle : null),
+        (s) => (idle = s.asks ? s.idle : null),
         () => (idle = null),
       );
     void read();
@@ -203,7 +208,7 @@ function forgetLink() {
 export function App() {
   const [account, setAccount] = useState<boolean | null>(null);
   const [screen, setScreen] = useState<Screen | null>(null);
-  const [failure, setFailure] = useState<string | null>(null);
+  const [failure, setFailure] = useState<Error | null>(null);
   const [removed, setRemoved] = useState<{ keysChanged: boolean } | null>(null);
   const [moved, setMoved] = useState(false);
   const [signup, setSignup] = useState<"closed" | "open" | "making">("closed");
@@ -213,11 +218,14 @@ export function App() {
   // The page was opened with an account here already: one made or signed in
   // to on an invite page joins with that invite itself.
   const [arrived, setArrived] = useState(false);
+  // No account is here, and the person didn't take it away.
+  const [lost, setLost] = useState(false);
   // Whether the account is one kept from before this server was set up anew,
   // which a setup or invite link waits to know (null until then), and
   // whether the person went on to the app with it all the same.
   const [before, setBefore] = useState<boolean | null>(null);
   const [oldKept, setOldKept] = useState(false);
+  const keyStoreSlow = useKeyStoreSlow();
   useNotifications(client, screen?.notify);
   useOpenedFor(client, screen);
 
@@ -237,6 +245,7 @@ export function App() {
           return;
         }
         if (r.kept) seedSteps(r.kept);
+        setLost(!r.account && !!r.fresh && hadAccount());
         setAccount(r.account);
         setArrived(r.account);
         if (!r.account) {
@@ -245,12 +254,18 @@ export function App() {
             .then((open) => setSignup((now) => (open && now === "closed" ? "open" : now)));
         }
       })
-      .catch((e: Error) => setFailure(e.message));
+      .catch(setFailure);
     return () => {
       stop();
       stopRemoved();
     };
   }, []);
+
+  useEffect(() => {
+    if (!account) return;
+    noteAccount();
+    void askToKeep(false);
+  }, [account]);
 
   useEffect(() => {
     if (!arrived || (here.page !== "claim" && here.page !== "invite")) return;
@@ -301,8 +316,8 @@ export function App() {
     return (
       <Centered>
         <Logo />
-        <h1>Something went wrong</h1>
-        <p className="muted">{failure}</p>
+        <h1>{failure instanceof WorkerError && failure.code === "FULL" ? "This device is out of space" : "Something went wrong"}</h1>
+        <p className="muted">{failure.message}</p>
         <button className="primary" onClick={() => location.reload()}>
           Reload
         </button>
@@ -313,7 +328,23 @@ export function App() {
     return (
       <Centered>
         <p className="muted">Loading…</p>
+        {keyStoreSlow && <KeyStoreSlow />}
       </Centered>
+    );
+  }
+  if (!account && lost) {
+    return (
+      <Lost
+        onDone={() => {
+          setLost(false);
+          setArrived(true);
+          setAccount(true);
+        }}
+        onWithout={() => {
+          forgetHadAccount();
+          setLost(false);
+        }}
+      />
     );
   }
   if (here.page === "move") {
@@ -434,7 +465,32 @@ export function App() {
         </p>
       )}
       <h2>Already have an account here?</h2>
+      {forgetsUnvisited && (
+        <p className="muted">
+          This browser deletes what {APP} stored after 7 days without a visit. If your account was here, sign in to use it again.
+        </p>
+      )}
       <SignIn second={signup === "open"} onDone={() => setAccount(true)} />
+    </Centered>
+  );
+}
+
+/// In place of the first page, where this device had an account and what the
+/// app stored is gone: what happened, and the ways back in.
+function Lost({ onDone, onWithout }: { onDone: () => void; onWithout: () => void }) {
+  return (
+    <Centered>
+      <Logo />
+      <h1>What {APP} stored on this device was deleted</h1>
+      <p className="muted">
+        You weren't signed out: {inApp ? "the system" : "the browser"} deleted it, as it{" "}
+        {forgetsUnvisited ? "does after 7 days without a visit, or when the disk is nearly full" : "can when the disk is nearly full"}
+        . Sign in to use your account here again. Messages that were only on this device can't be brought back.
+      </p>
+      <SignIn onDone={onDone} />
+      <button type="button" className="link" onClick={onWithout}>
+        Go on without that account
+      </button>
     </Centered>
   );
 }
@@ -809,7 +865,7 @@ function EraseDevice({ why, title, onBack }: { why: string; title: string; onBac
               type="button"
               className="danger"
               disabled={busy}
-              onClick={() => void run(() => client.request({ op: "eraseDevice" }).then(clearBrowser).then(() => location.reload()))}
+              onClick={() => void run(() => notingFirst(() => client.request({ op: "eraseDevice" })).then(clearBrowser).then(() => location.reload()))}
             >
               {busy ? "Erasing…" : "Erase and sign in again"}
             </button>
@@ -838,12 +894,169 @@ function EraseDevice({ why, title, onBack }: { why: string; title: string; onBac
   );
 }
 
-/// The screen a locked device opens on: its PIN or passphrase opens it;
-/// "Forgot your PIN?" leads to erasing it.
-function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: boolean) => void }) {
+/// The account form of the unlock screen: the account's password opens this
+/// device too, by what its vault keeps for it.
+function OpenByAccount(props: { main: boolean; onOpen: (opened: OpenedByAccount) => void; onGone: (why: string) => void }) {
+  const { main, onOpen, onGone } = props;
+  const [name, setName] = useState("");
+  const [password, setPassword] = useState("");
+  const { busy, error, run } = useRun();
+  return (
+    <form
+      className="stack"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void run(() =>
+          client.request<OpenedByAccount>({ op: "unlockByAccount", name: name.trim(), password }).then(onOpen, (err: unknown) => {
+            if (err instanceof WorkerError && err.code === "GONE") onGone(err.message);
+            else throw err;
+          }),
+        );
+      }}
+    >
+      <label>
+        <span>Your name here</span>
+        <input
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder={`you@${location.hostname}`}
+          autoComplete="username"
+          autoCapitalize="none"
+          spellCheck={false}
+          autoFocus={!main}
+          disabled={busy}
+        />
+      </label>
+      <label>
+        <span>Account password</span>
+        <input
+          type="password"
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          autoComplete="current-password"
+          disabled={busy}
+        />
+      </label>
+      {error && <Notice kind="error">{error}</Notice>}
+      <button className="primary" type="submit" disabled={busy || !name.trim() || !password}>
+        {busy ? "Opening…" : "Open"}
+      </button>
+    </form>
+  );
+}
+
+/// After the account's password opened a device that asks for a PIN or a
+/// password of its own each time: a new one, as that one was forgotten or
+/// can't be used any more.
+function NewPin({ tries, total, onDone }: { tries: number; total: number; onDone: () => void }) {
+  const [pin, setPin] = useState("");
+  const [again, setAgain] = useState("");
+  const { busy, error, run } = useRun();
+  return (
+    <Centered>
+      <Logo />
+      <h1>Set a new PIN or password?</h1>
+      <p className="muted">
+        This device asks for one each time the app opens. A PIN needs at least 6 digits, a password at least 12
+        characters. It isn't your account password, and your server never sees it.
+      </p>
+      {(tries > 0 || total >= WARN_TRIES) && <Notice kind="error">{wrongTries(tries, total, "set a new one")}</Notice>}
+      <form
+        className="stack sign-in"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void run(async () => {
+            if (pin !== again) throw new Error("The two don't match.");
+            await client.request({ op: "systemSet", current: { byAccount: true }, pin: { pin }, asks: true });
+            onDone();
+          });
+        }}
+      >
+        <label>
+          <span>New PIN or password</span>
+          <input type="password" value={pin} onChange={(e) => setPin(e.target.value)} autoComplete="new-password" autoFocus disabled={busy} />
+        </label>
+        <label>
+          <span>Again</span>
+          <input type="password" value={again} onChange={(e) => setAgain(e.target.value)} autoComplete="new-password" disabled={busy} />
+        </label>
+        {error && <Notice kind="error">{error}</Notice>}
+        <div className="row">
+          <button type="button" disabled={busy} onClick={() => void run(() => client.request({ op: "unlockedAsIs" }).then(onDone))}>
+            Not now
+          </button>
+          <button type="submit" className="primary" disabled={busy || !pin || !again}>
+            {busy ? "Saving…" : "Set"}
+          </button>
+        </div>
+      </form>
+    </Centered>
+  );
+}
+
+/// Of `tries` wrong tries since the last opening and `total` in all, as the
+/// home counted them: what they may mean, and that to `reset` starts the
+/// count again.
+function wrongTries(tries: number, total: number, reset: string): string {
+  const since =
+    tries > 0
+      ? `${tries} wrong ${tries === 1 ? "try was" : "tries were"} made on this device's lock since it was last opened. If they weren't yours, someone may have a copy of this device: remove it from your account on another device. `
+      : "";
+  const near =
+    total >= WARN_TRIES
+      ? `Your home server has counted ${total} wrong tries in all; at ${MAX_TRIES}, this device's data can't be opened. If they were yours, ${reset} to start the count again.`
+      : "";
+  return since + near;
+}
+
+/// Shown while the system's key store takes its time. The ways that don't
+/// need it are a press away, and it is waited for all the same.
+function KeyStoreSlow() {
+  const kind = likelyStore();
+  return (
+    <>
+      <p className="muted" role="status">
+        Waiting for {kind ? KEEPER[kind] : "this device's key storage"}. If you're asked for a password, enter it there.
+      </p>
+      <button type="button" className="link" onClick={() => void client.request({ op: "unlockOther" })}>
+        Open another way
+      </button>
+    </>
+  );
+}
+
+/// What the person is told where the system's key store gave nothing.
+function storeFailure({ kind: told, error }: NonNullable<LockedInfo["store"]>): { title: string; about: string } {
+  const kind = told ?? likelyStore();
+  const keeper = upper(kind ? KEEPER[kind] : "this device's key storage");
+  if (error === "lost") {
+    const why =
+      kind === "windows"
+        ? "This happens after a Windows password reset, or when the app's files were moved from another computer."
+        : kind === "android"
+          ? "This happens when the phone's own key storage was reset or failed."
+          : "This happens when the keyring was reset, or the app's files were moved from another computer. If you switched to another desktop, such as from GNOME to KDE, switching back may open it.";
+    return { title: `${keeper} can't open this device's data`, about: `${why} Your messages are still here.` };
+  }
+  if (error === "none" && kind === "keyring") {
+    return {
+      title: "Your keyring isn't available",
+      about: `${KEYRING_AWAY} Your messages are still here.`,
+    };
+  }
+  const about = error === "none" ? "Quit the app and open it again." : "It may the next time you try.";
+  return { title: `${keeper} didn't open this device's data`, about: `${about} Your messages are still here.` };
+}
+
+/// The screen a locked device opens on: its PIN or password opens it, or its
+/// account's password where that can; what is left is erasing it.
+function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (account: boolean) => void }) {
+  const [locked, setLocked] = useState(before);
   const [pin, setPin] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [trying, setTrying] = useState(false);
+  const slow = useKeyStoreSlow();
   const [forgot, setForgot] = useState(false);
   // The home deleted this device's share: nothing here opens again.
   const [gone, setGone] = useState<string | null>(null);
@@ -859,7 +1072,33 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
   // With a passkey, the PIN is the fallback, shown on request.
   const [withPin, setWithPin] = useState(!passkey);
   const digits = locked.pin?.digits ?? false;
-  const noun = locked.pin ? (digits ? "PIN" : "passphrase") : "passkey";
+  const noun = locked.pin ? (digits ? "PIN" : locked.kept ? "device password" : "password") : "passkey";
+  const { store } = locked;
+  // A PIN opens nothing without the system's key store.
+  const pinOpens = !!locked.pin && !(store && digits);
+  // The account's password comes first where nothing was to be asked for.
+  const [byAccount, setByAccount] = useState(!!locked.account && (!!store || !locked.pin));
+  // Opened by the account, on a device that asks for something each time.
+  const [askNew, setAskNew] = useState<OpenedByAccount | null>(null);
+  const tryStore = () => {
+    setBusy(true);
+    setTrying(true);
+    setError(null);
+    client
+      .request<InitReply>({ op: "unlockAgain" })
+      .then((r) => {
+        if ("locked" in r) setLocked(r.locked);
+        else {
+          if (r.kept) seedSteps(r.kept);
+          onOpen(r.account);
+        }
+      })
+      .catch((err: Error) => setError(err.message))
+      .finally(() => {
+        setBusy(false);
+        setTrying(false);
+      });
+  };
   const open = (request: { op: "unlock"; pin: string } | { op: "unlock"; prf: string }) =>
     client
       .request<Opened & { wrongTries: number; totalTries: number }>(request)
@@ -910,12 +1149,16 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
       setBusy(true);
       setError(null);
       client
-        .request({
-          op: "lockSet",
-          current: warned.proof,
-          pin: locked.pin ? "keep" : null,
-          passkey: locked.passkey ? "keep" : null,
-        })
+        .request(
+          locked.kept && "pin" in warned.proof
+            ? { op: "systemSet", current: warned.proof, pin: "keep", asks: true }
+            : {
+                op: "lockSet",
+                current: warned.proof,
+                pin: locked.pin ? "keep" : null,
+                passkey: locked.passkey ? "keep" : null,
+              },
+        )
         .then(() => onOpen(warned.account))
         .catch((err: Error) => {
           setError(err.message);
@@ -927,10 +1170,7 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
         <Logo />
         <h1>Wrong tries on this device</h1>
         <p role="alert">
-          {warned.tries > 0 &&
-            `${warned.tries} wrong ${warned.tries === 1 ? "try was" : "tries were"} made on this device's lock since it was last opened. If they weren't yours, someone may have a copy of this device: remove it from your account on another device. `}
-          {near &&
-            `Your home server has counted ${warned.total} wrong tries in all; at ${MAX_TRIES}, this device's data can't be opened. If they were yours, set the lock again to start the count again.`}
+          {wrongTries(warned.tries, warned.total, "set the lock again")}
         </p>
         {error && (
           <Notice kind="error">{error}</Notice>
@@ -948,10 +1188,12 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
       </Centered>
     );
   }
+  if (askNew) return <NewPin tries={askNew.wrongTries} total={askNew.totalTries} onDone={() => onOpen(askNew.account)} />;
   if (forgot || gone) {
+    const without = locked.account ? `your account password${pinOpens ? ` or your ${noun}` : ""}` : `your ${noun}`;
     return (
       <EraseDevice
-        why={gone ?? `Without your ${noun}, nothing kept on this device can be opened.`}
+        why={gone ?? `Without ${without}, nothing kept on this device can be opened.`}
         title={gone ? "This device's data can't be opened" : "Erase this device?"}
         onBack={gone ? undefined : () => setForgot(false)}
       />
@@ -960,7 +1202,8 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
   return (
     <Centered>
       <Logo />
-      <h1>This device is locked</h1>
+      <h1>{store ? storeFailure(store).title : "This device is locked"}</h1>
+      {store && <p className="muted">{storeFailure(store).about}</p>}
       {locked.remote && (
         <p className="muted">Remote wipe is on: unlocking asks your home server, {locked.remote}.</p>
       )}
@@ -970,7 +1213,24 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
             {busy && !withPin ? "Unlocking…" : "Unlock with your passkey"}
           </button>
         )}
-        {locked.pin && withPin && (
+        {byAccount && (
+          <OpenByAccount
+            main={!!store}
+            onOpen={(r) => {
+              if (r.kept) seedSteps(r.kept);
+              if (r.ask) setAskNew(r);
+              else onOpen(r.account);
+            }}
+            onGone={setGone}
+          />
+        )}
+        {store && locked.account && (
+          <p className="muted">
+            Forgot your account password? Go to {location.host} in a browser and set a new one with your recovery key.
+            Then open this device with it.
+          </p>
+        )}
+        {pinOpens && withPin && !byAccount && (
           <form onSubmit={unlock} className="stack">
             <label>
               <span>Your {noun}</span>
@@ -992,14 +1252,35 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
         {error && (
           <Notice kind="error">{error}</Notice>
         )}
-        {locked.pin && !withPin && (
-          <button type="button" className="link" onClick={() => setWithPin(true)} disabled={busy}>
+        {pinOpens && (byAccount || !withPin) && (
+          <button
+            type="button"
+            className="link"
+            onClick={() => {
+              setByAccount(false);
+              setWithPin(true);
+            }}
+            disabled={busy}
+          >
             Use your {noun} instead
           </button>
         )}
-        <button type="button" className="link" onClick={() => setForgot(true)} disabled={busy}>
-          {locked.pin ? `Forgot your ${noun}?` : "Lost your passkey?"}
-        </button>
+        {locked.account && !byAccount && (
+          <button type="button" className="link" onClick={() => setByAccount(true)} disabled={busy}>
+            Use your account password instead
+          </button>
+        )}
+        {store && (
+          <button type="button" className="link" onClick={tryStore} disabled={busy}>
+            {busy ? "Trying…" : `Try ${store.kind ? KEEPER[store.kind] : "again"}${store.kind ? " again" : ""}`}
+          </button>
+        )}
+        {trying && slow && <KeyStoreSlow />}
+        {(byAccount || !locked.account) && (
+          <button type="button" className="link" onClick={() => setForgot(true)} disabled={busy}>
+            {locked.account || store ? "Erase this device…" : locked.pin ? `Forgot your ${noun}?` : "Lost your passkey?"}
+          </button>
+        )}
       </div>
     </Centered>
   );
@@ -1021,7 +1302,7 @@ function StartFresh({ screen, next, onKeep, keep }: { screen: Screen; next: stri
   const elsewhere = screen.servers.filter((s) => !s.home || s.confirmed).map((s) => s.name ?? serverName(s.host));
   const moved = screen.home?.moved;
   const fresh = async () => {
-    await client.request({ op: "signOutHere", anyway: true });
+    await notingFirst(() => client.request({ op: "signOutHere", anyway: true }));
     await clearBrowser();
     // The app may have taken a setup or invite link out of the address bar.
     history.replaceState(null, "", next ?? "/");
@@ -1596,7 +1877,10 @@ function Shell({
   useEffect(() => {
     // Not before the server says so: an account taken out while the app
     // was closed still counts as a member here until then.
-    if (invited?.confirmed && !taken) setJoining(null);
+    if (!invited?.confirmed || taken) return;
+    // It may hold the key of the names here, for one who lacks it.
+    if (joining && lacksNames(screen.view)) void client.request({ op: "join", host: joining.host, inviteCode: joining.code }).catch(() => {});
+    setJoining(null);
   }, [invited?.confirmed, taken]);
   useUnreadSound(screen);
   useCallSounds();
@@ -1615,7 +1899,8 @@ function Shell({
         <PasswordChanged change={screen.home.passwordChanged} />
       ) : (
         (screen.home?.newSignIns && <NewSignIns change={screen.home.newSignIns} />) ||
-        (!!screen.home?.listsFrom && <ListsFrom at={screen.home.listsFrom / 1000} />)
+        // One at a time over the chat: a warning there goes first.
+        (!!screen.home?.listsFrom && !screen.warning && <ListsFrom at={screen.home.listsFrom / 1000} />)
       )}
       <ServerRail screen={screen} onAdd={() => setAdding(true)} />
       {screen.atHome && screen.home ? (
@@ -2023,7 +2308,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   const banners = (
     <>
       {/* Each server its own: a lost connection is one that server had. */}
-      <ConnectionBanner key={screen.host} connection={screen.connection} />
+      {!screen.storageFails && <ConnectionBanner key={screen.host} connection={screen.connection} />}
       {screen.renamed && <RenamedBanner {...screen.renamed} />}
       <MoveNotices home={screen.home} />
       <AccountBanner screen={screen} />
@@ -2099,6 +2384,12 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
               </li>
             )}
           </ul>
+        )}
+        {namesClosed(screen.view) && (
+          <p className="muted names-closed">
+            The names here can't be read on this device yet. A message from another member or an invite link to this
+            community brings them back.
+          </p>
         )}
         <nav aria-label="Channels">
           {(manageChannels || groups[0]?.id === null) && (
@@ -4121,7 +4412,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
   const banners = (
     <>
       {/* Without its messages yet, its page says so itself. */}
-      {open?.view?.community && <ConnectionBanner key={open.key} connection={open.connection} />}
+      {open?.view?.community && !screen.storageFails && <ConnectionBanner key={open.key} connection={open.connection} />}
       {screen.renamed && <RenamedBanner {...screen.renamed} />}
       <MoveNotices home={screen.home} />
       <AccountBanner screen={screen} />

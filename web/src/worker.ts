@@ -116,8 +116,12 @@ import type {
   Spot,
   KeyChange,
   LockPasskey,
+  InitReply,
   LockState,
   LockedWays,
+  OpenedByAccount,
+  KeyStoreState,
+  SystemState,
   SignedIn,
   Deleted,
   PendingMessage,
@@ -147,9 +151,10 @@ import {
 import { Sent } from "./changes";
 import { roomFor } from "./pictures";
 import { Reading } from "./reading";
-import { deletionKey, emptied } from "./deletions";
+import { deletionKey, disappeared, emptied } from "./deletions";
+import { dueUntil, isDue, sweep, type Timed } from "./expiry";
 import { editsMessage } from "./rich";
-import { SEALED_PLACEHOLDERS, claimedName, readable, unnamedGroup, withNames } from "./names";
+import { SEALED_PLACEHOLDERS, claimedName, lacksNames, readable, unnamedGroup, withNames } from "./names";
 import { takesNaming } from "./threads";
 import { highest, indexOf, lacksAll, listingOf, lostFrom, olderIn, VaultSync, wholeVault, type Listing, type VaultDevice, type VaultItem, type VaultSeen } from "./vault";
 import { blockedKeys, blockedPeople, entriesOf, learnKeys } from "./blocked";
@@ -160,12 +165,20 @@ import {
   History,
   LockGone,
   RemoteWrong,
+  NoRoom,
   StaleKey,
+  StorageClosed,
+  isFull,
+  storageFailed,
+  wasAborted,
   Store,
   WrongUnlock,
   changePushNames,
   edits,
+  sameBytes,
+  sha256,
   socialDefaults,
+  systemPinSecret,
   upgrade,
   type ConversationEntry,
   type FriendEntry,
@@ -173,8 +186,13 @@ import {
   type KeptMessage,
   type ListEntry,
   type MemberEntry,
+  type DeviceKey,
   type LockInfo,
   type NewWay,
+  type NextWays,
+  type PinWay,
+  type SystemSeal,
+  type Trial,
   type KeptUnsent,
   type Place,
   type Proof,
@@ -196,7 +214,8 @@ import { legible } from "./legible";
 import { matches, terms, words } from "./search";
 import { Views } from "./views";
 import { end, Saver, type Keep } from "./saver";
-import { passwordProblem } from "./password";
+import { MIN_PASSWORD, passwordProblem } from "./password";
+import { KEY_STORES_OFFERED, freeUp, keeperFailed, type KeyStoreAnswer, type KeyStoreCall, type KeyStoreError, type KeyStoreKind, } from "./keyStore";
 import { noAnswer, refusalOf } from "./refusal";
 
 /// How long this device keeps a recovery key nobody has saved yet. After
@@ -303,6 +322,9 @@ let history: History | null = null;
 /// the next start's.
 let held: Held | null = null;
 let saved: Saved | null = null;
+/// Set where the account's keys change, or are about to: the next save says
+/// so to the other tabs, which start again from it.
+let keysAnew: object | null = null;
 const views = new Views(viewOf, (session) => session.view_pending());
 const saver = new Saver(
   {
@@ -310,12 +332,16 @@ const saver = new Saver(
       const [account, at] = [saved, store];
       if (!account || !at) return;
       const kept = texts.filter(({ place }) => account.servers[place] ?? account.spaces[place]);
-      await withWritten(true, (by) => at.save(account, kept, by).then(() => true));
+      const anew = keysAnew;
+      await storing(() => withWritten(true, (by) => at.save(account, kept, by, anew !== null).then(() => true)));
+      if (!anew) return;
+      if (keysAnew === anew) keysAnew = null;
+      lockChannel.postMessage("keys");
     },
     saveTexts: async (texts) => {
       const at = store;
       if (!saved || !at) return true;
-      return !writtenAs && withWritten(true, (by) => at.saveQueued(texts, by));
+      return !writtenAs && storing(() => withWritten(true, (by) => at.saveQueued(texts, by)));
     },
   },
   (error) => {
@@ -323,6 +349,150 @@ const saver = new Saver(
     else console.error("moose: couldn't save; trying again with the next change:", error);
   },
 );
+
+// -- While storing fails --------------------------------------------------------
+
+/// What the person is told while nothing can be stored on this device; null
+/// while it can. Until then no server is connected to: what this device
+/// takes or sends rests on what it stored.
+let storageWarning: string | null = null;
+/// What was written here and sent, whose words no write holds yet: messages
+/// by key and edits by `editKey`, each as it is to be kept.
+const unstored = new Map<string, KeptUnsent | KeptEdit>();
+let storeAgain: ReturnType<typeof setTimeout> | null = null;
+/// The waits before storing is tried again, each twice the last. One that
+/// works and soon fails again goes on from where they were.
+const STORE_AGAIN_MS = [1_000, 15_000] as const;
+const STORES_WELL_MS = 60_000;
+let storeWait: number = STORE_AGAIN_MS[0];
+let storedAt = 0;
+const COPY_FIRST = "Copy what you haven't sent before you close the app.";
+const NOT_STORED = "Your message wasn't sent, because this device can't store it. Your words are still here.";
+const EDIT_NOT_STORED = "Your edit wasn't sent, because this device can't store it. Copy your words, or save it again later.";
+
+/// Runs `write`, which keeps what engines and the person rest on, once more
+/// where the browser's storage broke off, and has the app wait while it fails.
+/// One broken off twice is storage failing, though the browser doesn't say so.
+async function storing(write: () => Promise<boolean>): Promise<boolean> {
+  try {
+    return await write().catch((error: unknown) => {
+      if (isFull(error) || !(storageFailed(error) || wasAborted(error))) throw error;
+      return write().catch((again: unknown) => {
+        if (wasAborted(again)) notStored(again);
+        throw again;
+      });
+    });
+  } catch (error) {
+    if (storageFailed(error)) notStored(error);
+    throw error;
+  }
+}
+
+function notStored(error: unknown) {
+  if (!storageWarning) {
+    if (Date.now() - storedAt > STORES_WELL_MS) storeWait = STORE_AGAIN_MS[0];
+    storageWarning = whyNotStored(error, null);
+    console.error("moose: this device's storage fails; nothing is sent until it works:", error);
+  }
+  giveUpUnstored();
+  push();
+  void freeBytes().then((free) => {
+    if (!storageWarning) return;
+    storageWarning = whyNotStored(error, typeof free === "string" ? null : free);
+    push();
+  });
+  // What the browser deleted doesn't come back.
+  if (!(error instanceof StorageClosed && error.gone)) tryStoringSoon();
+}
+
+/// Only what this saves ends the wait, however soon another write works: a
+/// device that stores one thing and not the next would connect and break off
+/// over and over.
+function tryStoringSoon() {
+  if (storeAgain) return;
+  storeAgain = setTimeout(() => {
+    storeAgain = null;
+    saver.save().then(stored, () => tryStoringSoon());
+  }, storeWait);
+  storeWait = Math.min(storeWait * 2, STORE_AGAIN_MS[1]);
+}
+
+/// `free`: the bytes the disk has left, null where that isn't known.
+function whyNotStored(error: unknown, free: number | null): string {
+  if (error instanceof StorageClosed && error.gone) {
+    return `What the app stored on this device was deleted, so nothing is sent or received. ${COPY_FIRST}`;
+  }
+  if (isFull(error) || (free !== null && free < FULL_BYTES)) {
+    const room = free !== null && free < 2 * FULL_BYTES ? freeUp(2 * FULL_BYTES - free) : "Free up some space";
+    return `This device is full. ${room} on it: until then nothing is sent or received. ${COPY_FIRST}`;
+  }
+  return `The app can't store anything on this device right now, so nothing is sent or received. It keeps trying. ${COPY_FIRST}`;
+}
+
+// A save nobody waits for fails with the rest: `notStored` said so.
+addEventListener("unhandledrejection", (event) => {
+  if (storageWarning && (storageFailed(event.reason) || wasAborted(event.reason))) event.preventDefault();
+});
+
+/// Storing works: where it didn't, the app goes on as before.
+function stored() {
+  if (!storageWarning) return;
+  storageWarning = null;
+  storedAt = Date.now();
+  history?.tryNow();
+  // What wasn't sent says so itself.
+  for (const c of allConns()) {
+    for (const { screen } of [c, ...c.spaces.values()]) {
+      if (screen.notice === NOT_STORED || screen.notice === EDIT_NOT_STORED) screen.notice = null;
+    }
+  }
+  for (const c of allConns()) if (!c.socket && !c.retryTimer && !c.closed && !c.halted) connect(c);
+  push();
+}
+
+/// Takes back from the engines what was written here and couldn't be stored:
+/// it would be gone without a word if the app ended now. The person has its
+/// words, and sends it again.
+function giveUpUnstored() {
+  for (const [key, kept] of [...unstored]) {
+    unstored.delete(key);
+    const edit = "pending" in kept ? null : kept;
+    const where = "pending" in kept ? kept.where : placeOfKey(key);
+    const sendId = "pending" in kept ? kept.request.sendId : kept.sendId;
+    const at = sessionOf(where);
+    if (!at || !sendId) continue;
+    const done = at.session.forget_queued(unb64(sendId));
+    // Gone already, or taken back.
+    if (!done) continue;
+    saver.found([{ place: where, text: b64(done) }]);
+    at.screen.notice = edit ? EDIT_NOT_STORED : NOT_STORED;
+    if (edit) {
+      keepEdit(key, notSent(edit, EDIT_NOT_STORED));
+      const k = placeKnown(where);
+      if (k) markQueued(where, k);
+      continue;
+    }
+    const row = at.screen.pending.find((p) => p.key === key);
+    const sent = outgoing.get(key);
+    if (!row || !sent) continue;
+    row.failed = true;
+    keepUnsent(where, row, sent.request);
+  }
+}
+
+/// Whether `kept`, written now under `key`, has the words that `unstored`
+/// waits for, as on their way.
+function holdsUnstored(key: string, kept: KeptUnsent | Draft): boolean {
+  const waits = unstored.get(key);
+  if (!waits) return false;
+  if ("pending" in kept) return "pending" in waits && !kept.pending.failed && kept.request.sendId === waits.request.sendId;
+  return !("pending" in waits) && !(kept as KeptEdit).why && (kept as KeptEdit).sendId === waits.sendId;
+}
+
+/// What is refused while storing fails: it has no words to give back, and
+/// would seem done.
+const needsStoring = (request: Request) => request.op === "react" || request.op === "deleteMessage";
+
 /// Conversations read from a copy a server keeps for the hub's network,
 /// by key: that server's host and the copy's space there.
 const readCopies = new Map<string, { host: string; space: string }>();
@@ -332,21 +502,28 @@ const seeking = new Map<string, { at: string; left: string[] }>();
 /// Connections opened only to look for or read such copies, by host.
 const copyConns = new Set<string>();
 
-/// Another tab set this device's lock: this one's key is gone, so the
-/// page reloads into the unlock screen rather than writing what the new
-/// key can't open.
+/// Another tab set this device's lock or changed the account's keys: this
+/// one's are gone, so the page reloads rather than writing what the new key
+/// can't open, or the account as it was.
 function stale() {
   postMessage({ type: "reload" } satisfies Push);
 }
 
+// Whatever ran into another tab's change, though nothing waits for it.
+addEventListener("unhandledrejection", (event) => {
+  if (!(event.reason instanceof StaleKey)) return;
+  event.preventDefault();
+  stale();
+});
+
 /// Rethrows `error`, reloading this tab first when it is another tab's
-/// change of the lock that refused it.
+/// change that refused it.
 function staleThrows(error: unknown): never {
   if (error instanceof StaleKey) stale();
   throw error;
 }
 
-/// Tells other tabs the lock was set or changed, so they reload at once
+/// Tells other tabs the lock or the account's keys were changed, so they reload at once
 /// rather than at their next write.
 const lockChannel = new BroadcastChannel("moose-lock");
 lockChannel.onmessage = () => stale();
@@ -370,12 +547,11 @@ unsentChannel.onmessage = ({ data: key }: MessageEvent<string>) => {
 /// lock again.
 const IDLE_CHOICES = [5, 15, 60];
 
-/// The shortest PIN (digits only) and passphrase a lock takes.
+/// The shortest PIN (digits only) a lock takes.
 const PIN_DIGITS = 6;
-const PASSPHRASE_CHARS = 8;
 
-/// A PIN or passphrase as a lock reads it: canonically equivalent Unicode
-/// forms (NFC) are one passphrase, and spaces at either end don't count.
+/// A PIN or password as a lock reads it: canonically equivalent Unicode
+/// forms (NFC) are one password, and spaces at either end don't count.
 /// Locks already set depend on this form.
 function normalPin(pin: string): string {
   return pin.normalize("NFC").trim();
@@ -398,24 +574,30 @@ function lockBytes(text: string, what: string): Uint8Array<ArrayBuffer> {
 }
 
 /// The secret `given` proves, for the lock of `store`.
-function lockProof(store: Store, given: { pin: string } | { prf: string }): Proof {
+async function lockProof(store: Store, given: { pin: string } | { prf: string }): Promise<Proof> {
   if ("prf" in given) return { kind: "passkey", secret: lockBytes(given.prf, "answer") };
-  const way = store.way("pin");
-  if (!way) throw new Problem("This device has no PIN or passphrase. Use your passkey.");
-  return { kind: "pin", secret: pinSecret(given.pin, way) };
+  const way = store.typedWay();
+  if (!way) throw new Problem("This device has no PIN or password. Use your passkey.");
+  const typed = pinSecret(given.pin, way);
+  if (way.kind === "pin") return { kind: "pin", secret: typed };
+  const system = await systemSecret();
+  if (typeof system === "string") throw new Problem(keeperFailed(keeper, system));
+  return { kind: "system-pin", secret: await systemPinSecret(typed, system) };
 }
 
-/// A new PIN or passphrase way, refusing one too short.
-function newPinWay(given: string): NewWay {
+const isPin = (given: string) => /^[0-9]+$/.test(normalPin(given));
+
+/// A new PIN or password way, refusing one that is easy to guess. Those set
+/// before the rule for passwords still open their device.
+async function newPinWay(given: string): Promise<NewWay> {
   const pin = normalPin(given);
-  const digits = /^[0-9]+$/.test(pin);
-  if (digits ? pin.length < PIN_DIGITS : [...pin].length < PASSPHRASE_CHARS) {
-    throw new Problem(
-      digits
-        ? `Use at least ${PIN_DIGITS} digits.`
-        : `Use at least ${PASSPHRASE_CHARS} characters, or a PIN of at least ${PIN_DIGITS} digits.`,
-    );
+  const digits = isPin(pin);
+  if (digits && pin.length < PIN_DIGITS) throw new Problem(`Use at least ${PIN_DIGITS} digits.`);
+  if (!digits && [...pin].length < MIN_PASSWORD) {
+    throw new Problem(`Use at least ${MIN_PASSWORD} characters, or a PIN of at least ${PIN_DIGITS} digits.`);
   }
+  const problem = digits ? null : await passwordProblem(pin, saved ? ownNames(saved) : []);
+  if (problem) throw new Problem(problem);
   const [m, t, p] = lock_pin_cost();
   const way = { kind: "pin" as const, salt: crypto.getRandomValues(new Uint8Array(16)), m, t, p, digits };
   return { secret: pinSecret(pin, way), way };
@@ -498,7 +680,9 @@ function homeLock(): Remote {
 function lockFailure(error: unknown, proof: Proof | null): never {
   if (error instanceof WrongUnlock) {
     throw new Problem(
-      proof?.kind === "pin" && !/tries? left/.test(error.message) ? "That isn't your current PIN or passphrase." : error.message,
+      (proof?.kind === "pin" || proof?.kind === "system-pin") && !/tries? left/.test(error.message)
+        ? "That isn't your current PIN or password."
+        : error.message,
       "WRONG",
     );
   }
@@ -513,7 +697,768 @@ function lockedWays(info: LockInfo): LockedWays {
     ...(info.remote ? { remote: location.host } : {}),
     ...(info.pin ? { pin: info.pin } : {}),
     ...(info.passkey ? { passkey: { credentialId: info.passkey.credentialId, salt: b64(info.passkey.salt) } } : {}),
+    ...(info.account ? { account: true } : {}),
+    ...(info.kept ? { kept: true } : {}),
+    ...(systemWhy ? { store: { kind: keeper, error: systemWhy } } : {}),
   };
+}
+
+// -- The room on the disk -------------------------------------------------------
+
+// Sealing everything here again under a new key writes about all of it once
+// more before the old goes, and a browser whose disk fills up meanwhile may
+// lose its databases whole.
+
+/// How many times over what is there is written, and what stays free beside.
+const WRITTEN_AGAIN = 1.25;
+const SPARE_BYTES = 200_000_000;
+/// Less free than this, and the disk counts as full.
+const FULL_BYTES = 50_000_000;
+
+/// The bytes this user may still write, "none" where the app has no way to
+/// tell (the website, desktop apps up to 0.9.2), "later" where it gave none.
+async function freeBytes(): Promise<number | "none" | "later"> {
+  const { bytes, error } = await askSystem("freeSpace");
+  if (error === "none") return "none";
+  return typeof bytes === "number" && bytes >= 0 ? bytes : "later";
+}
+
+/// Whether there is room to seal everything again: how many bytes are
+/// `short`, 0 where none are. `took` as in `Store.room`.
+async function roomToSeal(took?: number): Promise<{ used: number; short: number } | "none" | "later"> {
+  const free = await freeBytes();
+  if (typeof free === "string") return free;
+  const { usage, quota, usageDetails } = (await navigator.storage.estimate()) as StorageEstimate & { usageDetails?: { indexedDB?: number } };
+  const used = usageDetails?.indexedDB ?? usage;
+  if (used === undefined) return "later";
+  // What was written since it began takes its room already. Half the spare is
+  // let go then: a little written by others mustn't keep the device shut.
+  const needed =
+    took === undefined ? used * WRITTEN_AGAIN + SPARE_BYTES : Math.max(0, took * WRITTEN_AGAIN - Math.max(0, used - took)) + SPARE_BYTES / 2;
+  const room = Math.min(free, quota === undefined ? Infinity : quota - (usage ?? 0));
+  return { used, short: Math.max(0, Math.ceil(needed - room)) };
+}
+
+/// The bytes to free before what began can go on; null where that isn't known.
+async function shortToFinish(took: number | undefined): Promise<number | null> {
+  const room = took === undefined ? "none" : await roomToSeal(took);
+  return typeof room === "string" ? null : room.short;
+}
+
+const ROOM_UNKNOWN = "The app couldn't tell how much room this device has left, so nothing was changed. Quit the app and open it again.";
+
+/// `Store.room` for this app.
+async function needRoom(took?: number): Promise<number | null> {
+  const room = await roomToSeal(took);
+  // What began isn't held up by a missing answer, which may never come.
+  if (room === "none" || (room === "later" && took !== undefined)) return null;
+  if (room === "later") throw new Problem(ROOM_UNKNOWN);
+  if (room.short === 0) return room.used;
+  if (took === undefined) throw new Problem(`${freeUp(room.short)} on this device first. Nothing was changed.`);
+  throw new NoRoom(`${freeUp(room.short)} on this device, then quit the app and open it again.`);
+}
+
+const stillHere = async () => ((await Store.holds()) ? " Your messages are still here." : "");
+
+/// Runs `job`, which opens this device; where the disk is too full for it,
+/// says so in place of what the browser says.
+async function opening<T>(job: () => Promise<T>): Promise<T> {
+  try {
+    return await job();
+  } catch (error) {
+    if (!storageFailed(error) && !wasAborted(error)) throw error;
+    const free = isFull(error) ? 0 : await freeBytes();
+    if (typeof free === "string" || free >= FULL_BYTES) throw error;
+    console.error("moose: the disk is full:", error);
+    throw new Problem(`This device is full, so the app can't open. Free up some space, then open the app again.${await stillHere()}`, "FULL");
+  }
+}
+
+// -- The system's key store -----------------------------------------------------
+
+/// The calls the page makes for the worker (system.ts), until it answers.
+const systemAsked = new Map<number, (answer: KeyStoreAnswer) => void>();
+let systemCalls = 0;
+
+function askSystem(call: KeyStoreCall, bytes?: Uint8Array): Promise<KeyStoreAnswer> {
+  const id = systemCalls++;
+  return new Promise((resolve) => {
+    systemAsked.set(id, resolve);
+    postMessage({ type: "system", id, call, bytes } satisfies Push);
+  });
+}
+
+/// Why `answer` holds nothing of use. One this app doesn't know, a later
+/// app's, is as none yet.
+const systemError = ({ error }: KeyStoreAnswer): KeyStoreError =>
+  error === "refused" || error === "none" || error === "lost" ? error : "later";
+
+/// What keeps the key in this run of the app, as last told.
+let keeper: KeyStoreKind | null = null;
+
+/// The system's key store in this run of the app, or why there is none.
+async function systemHere(): Promise<{ kind: KeyStoreKind; run: string } | KeyStoreError> {
+  const { kind, run, error } = await askSystem("keyStore");
+  if (error !== undefined) return systemError({ error });
+  if (kind === "none") return "none";
+  if ((kind !== "windows" && kind !== "android" && kind !== "keyring") || !run) return "later";
+  keeper = kind;
+  return { kind, run };
+}
+
+/// Opens `blob`, which holds the secret whose hash is `hash`.
+async function openSealed(blob: Uint8Array, hash: Uint8Array): Promise<{ secret: Uint8Array<ArrayBuffer>; again: boolean } | KeyStoreError> {
+  const answer = await askSystem("openKey", blob);
+  if (!(answer.secret instanceof Uint8Array)) return systemError(answer);
+  const secret = new Uint8Array(answer.secret);
+  if (!sameBytes(await sha256(secret), hash)) return "lost";
+  return { secret, again: answer.again === true };
+}
+
+/// A new secret sealed by the system's key store, seen to open.
+async function sealNew(): Promise<{ secret: Uint8Array<ArrayBuffer>; system: SystemSeal } | KeyStoreError> {
+  const secret = crypto.getRandomValues(new Uint8Array(32));
+  const answer = await askSystem("sealKey", secret);
+  if (!(answer.blob instanceof Uint8Array)) return systemError(answer);
+  const system = { blob: new Uint8Array(answer.blob), hash: await sha256(secret) };
+  const opened = await openSealed(system.blob, system.hash);
+  if (typeof opened === "string") return opened === "lost" ? "later" : opened;
+  return { secret, system };
+}
+
+/// The secret the system's key store keeps for this device, or why it gives
+/// none. What it asks to have sealed anew is, beside the one there, whose
+/// place it takes once it opened in another run of the app: that it opens
+/// in the run that sealed it shows little.
+async function systemSecret(): Promise<Uint8Array<ArrayBuffer> | KeyStoreError> {
+  const at = globalStore();
+  const seal = at.system();
+  if (!seal) return "none";
+  const here = await systemHere();
+  if (typeof here === "string") return here;
+  const change = (to: (now: SystemSeal) => SystemSeal) =>
+    at
+      .changeSystem((now) => (sameBytes(now.hash, seal.hash) ? to(now) : now))
+      .catch((error: unknown) => console.warn("moose: what the system's key store sealed anew wasn't kept:", error));
+  const next = seal.next?.run === here.run ? null : seal.next;
+  if (next) {
+    const opened = await openSealed(next.blob, seal.hash);
+    if (typeof opened !== "string") {
+      await change(({ hash }) => ({ blob: next.blob, hash }));
+      return opened.secret;
+    }
+    if (opened === "lost") await change(({ blob, hash }) => ({ blob, hash }));
+  }
+  const opened = await openSealed(seal.blob, seal.hash);
+  if (typeof opened === "string") return opened;
+  if (opened.again && !seal.next) {
+    const { blob } = await askSystem("sealKey", opened.secret);
+    if (blob instanceof Uint8Array) await change((now) => ({ ...now, next: { blob: new Uint8Array(blob), run: here.run } }));
+  }
+  return opened.secret;
+}
+
+/// The proof this run was unlocked with, while the lock is as it was then
+/// and a trial waits: the move to the system's key store, some time after the
+/// start, takes the PIN or password there along.
+let unlockedBy: Proof | null = null;
+/// The proof that the person who opened this device with its account's
+/// password may give it a new PIN or password, until they did or didn't.
+let accountProof: Proof | null = null;
+
+/// Once another way opened this device, whose key the system's key store
+/// lost: has it keep a new secret in place of that one. The other ways stay.
+/// That is safe in this same run, unlike the first move (`keepBySystem`): a
+/// way that needs no key store is always among them, as `takeTrial` and
+/// `setKept` refuse the store alone, so a new secret lost too costs nothing
+/// but this once more.
+async function mendSystem(proof: Proof, why: KeyStoreError | null) {
+  const at = globalStore();
+  if (why !== "lost" || !at.way("system")) return;
+  const made = await sealNew();
+  if (typeof made === "string") return;
+  const next: NextWays = {
+    system: { secret: made.secret, way: { kind: "system" } },
+    pin: at.way("pin") ? "keep" : null,
+    account: at.way("account") ? "keep" : null,
+  };
+  await at.relock(proof, next, KEEP_HISTORY, null, null, made.system);
+}
+
+/// Why the system's key store didn't open this device at its start.
+let systemWhy: KeyStoreError | null = null;
+
+/// Goes on to the other ways while the system's key store is waited for.
+let dontWait: (() => void) | null = null;
+
+/// What the system's key store gives at a start, or "later" once the person
+/// chose not to wait. An answer that still comes then has the page start
+/// again, for as long as nothing else opened this device.
+async function secretAtStart(): Promise<Uint8Array<ArrayBuffer> | KeyStoreError> {
+  const asked = systemSecret();
+  const other = new Promise<"other">((resolve) => (dontWait = () => resolve("other")));
+  const first = await Promise.race([asked, other]);
+  dontWait = null;
+  if (first !== "other") return first;
+  void asked.then(
+    (late) => typeof late !== "string" && globalStore().locked() && stale(),
+    (error: unknown) => console.warn("moose: the system's key store failed:", error),
+  );
+  return "later";
+}
+
+/// Opens the account this device keeps, or says how it opens.
+async function openOrLocked(): Promise<InitReply> {
+  const at = globalStore();
+  const locked = at.locked();
+  // Another tab may set a lock meanwhile.
+  if (!locked) return openAccount(stepAsked).catch(staleThrows);
+  systemWhy = null;
+  if (at.way("system") || at.way("system-pin")) {
+    const secret = await secretAtStart();
+    if (typeof secret === "string") systemWhy = secret;
+    else if (at.way("system")) {
+      const opened = await at.unlock({ kind: "system", secret }, KEEP_HISTORY, null).catch((error: unknown) => {
+        if (error instanceof WrongUnlock) return null;
+        throw error;
+      });
+      if (opened) {
+        if (opened.rekeyed) lockChannel.postMessage("locked");
+        return openAccount(stepAsked).catch(staleThrows);
+      }
+      systemWhy = "lost";
+    }
+  }
+  return { locked: lockedWays(locked) };
+}
+
+/// Opens this device with `proof`.
+async function unlockWith(proof: Proof) {
+  const at = globalStore();
+  try {
+    const opened = await at.unlock(proof, KEEP_HISTORY, homeLock());
+    if (opened.rekeyed) lockChannel.postMessage("locked");
+    if (await at.trial()) unlockedBy = proof;
+    await mendSystem(proof, systemWhy).catch((error: unknown) => console.warn("moose: the system's key store keeps no new key:", error));
+    return opened;
+  } catch (error) {
+    if (error instanceof WrongUnlock) throw new Problem(error.message, "WRONG");
+    if (error instanceof LockGone) throw new Problem(error.message, "GONE");
+    throw error;
+  }
+}
+
+/// Opens this device by its account: signs in without naming a device, so
+/// that none is added, for the secret the vault keeps for this one.
+async function unlockByAccount(asTyped: string, password: string): Promise<OpenedByAccount> {
+  const at = globalStore();
+  const way = at.way("account");
+  if (!at.locked() || !way) throw new Problem("This device isn't locked.");
+  const name = nameHere(asTyped);
+  const { session, exportKey } = await signInByPassword(name, password);
+  let secret: Uint8Array<ArrayBuffer>;
+  let signedInAt: number | null;
+  try {
+    const items = await vaultItems(session.token);
+    secret = deviceSecretIn(items, way.item, exportKey);
+    signedInAt = await startOf(session.token);
+  } finally {
+    void signOut(session.token);
+  }
+  const proof: Proof = { kind: "account", secret };
+  const { failures, total } = await unlockWith(proof).catch((error: unknown) => {
+    throw error instanceof Problem && error.code === "WRONG" ? new Problem(OPENS_NOTHING, "WRONG") : error;
+  });
+  ownSignIn = signedInAt;
+  const ask = at.asksProof();
+  accountProof = ask ? proof : null;
+  return { ...(await openAccount(stepAsked).catch(staleThrows)), ask, wrongTries: failures, totalTries: total };
+}
+
+/// Said once the password was right: whose device this is can't be told
+/// before it opens.
+const OPENS_NOTHING =
+  "Your password is right, but your server has nothing in that account that opens this device. Either this device belongs to another account, or your server was put back to an older copy: ask its owner about that before you erase anything.";
+
+/// The secret of this device's vault item `item`, among the `items` of the
+/// account whose password gave `exportKey`.
+function deviceSecretIn(items: VaultItem[], item: string, exportKey: string): Uint8Array<ArrayBuffer> {
+  const wrapped = items.find((i) => i.item === "wrap/password");
+  if (!wrapped) throw new Problem("Your server didn't give what your password opens. Try again in a moment.");
+  const vaultKey = unwrap_for_password(wrapped.ciphertext, exportKey);
+  const held = (name: string) => {
+    const found = items.find((i) => i.item === name);
+    if (!found) return null;
+    try {
+      return new TextDecoder().decode(vault_open(vaultKey, name, found.ciphertext));
+    } catch {
+      return null;
+    }
+  };
+  const key = deviceKeyIn(held(item));
+  if (key?.secret) return key.secret;
+  // The index names what the server left out.
+  if (!key && indexOf(held("index") ?? "")?.items[item]) {
+    throw new Problem("Your server didn't give what opens this device, though your account has it. Try again later, or use another way to open it.");
+  }
+  throw new Problem(OPENS_NOTHING, "WRONG");
+}
+
+/// When the session `token` began, by the home's clock; null where it
+/// doesn't say.
+async function startOf(token: string): Promise<number | null> {
+  try {
+    const response = await authed(token, "GET", "/v1/account/sessions");
+    const { sessions } = (await response.json()) as { sessions: { current: boolean; created: number }[] };
+    return sessions.find((s) => s.current)?.created ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/// When this device signed in to be opened by its account, by the home's
+/// clock: the person isn't told of that sign-in here.
+let ownSignIn: number | null = null;
+
+// Vault items `device-key/<32 hex>`: each device's own holds the secret of its
+// `account` way, for a sign-in to open it where nothing else does. One no
+// longer needed is emptied, never deleted, so that one missing always means
+// that the home left it out, and is used again.
+
+const DEVICE_KEY = "device-key/";
+
+interface DeviceKeyItem {
+  v: 1;
+  device?: string;
+  secret?: string;
+  gone?: true;
+}
+
+/// What `text`, such an item's, holds; null where it is none.
+function deviceKeyIn(text: string | null): { device: string; secret: Uint8Array<ArrayBuffer> | null } | null {
+  try {
+    const { device, secret, gone } = JSON.parse(text!) as Partial<DeviceKeyItem>;
+    const bytes = !gone && secret ? new Uint8Array(unb64(secret)) : null;
+    return { device: device ?? "", secret: bytes?.length === 32 ? bytes : null };
+  } catch {
+    return null;
+  }
+}
+
+/// The secret in the vault that opens this device, once it is known here.
+let ownKey: DeviceKey | null = null;
+
+const thisDevice = () => public_key_of(keysOf(saved!).deviceSeed);
+const deviceKeyItem = (secret: Uint8Array): DeviceKeyItem => ({ v: 1, device: thisDevice(), secret: b64(secret) });
+
+/// Notes `key` as this device's own, which it puts back where the vault has
+/// an older one or none.
+function noteOwnKey(key: DeviceKey | null) {
+  if (ownKey) vault.hold(ownKey.item, null);
+  ownKey = key;
+  if (key) vault.hold(key.item, () => ({ ...deviceKeyItem(key.secret) }));
+}
+
+/// The one job at a time that changes how this device's key is kept, also of
+/// this app's other tabs.
+function keeping<T>(job: () => Promise<T>): Promise<T> {
+  return navigator.locks.request("moose-key-store", job) as Promise<T>;
+}
+
+/// Whether the system's key store may be given this device's key to keep, or
+/// what stands in the way, but for the store itself.
+function keepable(): KeyStoreState | null {
+  const at = globalStore();
+  if (!saved?.token || !saved.vaultKey || saved.keyChange || keysUnsettled || accountLost) return "signedOut";
+  if (saved.home !== location.host || movedTo()) return "moved";
+  if (at.passkeyWay()) return "passkey";
+  if (saved.recovery) return "recovery";
+  const own = at.way("pin");
+  if (passwordKnown === false && !(own && !own.digits)) return "noPassword";
+  if (!saved.keyStore) return passwordKnown === false ? "own" : "password";
+  return null;
+}
+
+/// Whether the account has a password, by its vault as last read; null
+/// before that.
+let passwordKnown: boolean | null = null;
+/// The last try to have the system's key store keep the key failed.
+let keepFailed = false;
+
+/// Has the system's key store keep this device's key, in two runs of the
+/// app. The first makes what will open it, and sees each part open, with
+/// nothing changed yet. A later one sees them open again, as a store may
+/// give back in one run what it never wrote down, and only then puts the key
+/// under them. Anything that is missing leaves the device as it is.
+async function keepBySystem() {
+  const at = globalStore();
+  if (at.isKept() || keepable()) return;
+  const here = await systemHere();
+  if (typeof here === "string" || !KEY_STORES_OFFERED.includes(here.kind)) return;
+  const room = await roomToSeal();
+  if (typeof room === "string" || room.short > 0) return;
+  keepFailed = true;
+  const trial = await at.trial();
+  if (trial?.run !== here.run && !(trial && (await takeTrial(trial)))) await makeTrial(here.run);
+  keepFailed = !at.isKept() && !(await at.trial());
+}
+
+/// Makes a trial in this `run`.
+async function makeTrial(run: string) {
+  const at = globalStore();
+  await at.setTrial(null);
+  unlockedBy = null;
+  const made = await sealNew();
+  if (typeof made === "string") return;
+  const listing = await vault.list();
+  if (!listing) return;
+  const hasPassword = listing.items.some((i) => i.item === "wrap/password");
+  const own = at.way("pin");
+  // Never by the store alone.
+  if (!hasPassword && (!own || own.digits)) return;
+  const account = hasPassword ? await putDeviceKey(listing) : null;
+  if (hasPassword && !account) return;
+  await at.setTrial({ system: made.system, account, run });
+}
+
+/// The name of an emptied item, or of a new one.
+async function unusedItem(listing: Listing): Promise<string> {
+  const emptied = listing.items.find(({ item }) => item.startsWith(DEVICE_KEY) && deviceKeyIn(vaultText(listing, item))?.secret === null);
+  return emptied?.item ?? DEVICE_KEY + (await hexDigest(crypto.getRandomValues(new Uint8Array(32)))).slice(0, 32);
+}
+
+/// Puts a new secret in the vault for this device, and reads it back.
+async function putDeviceKey(listing: Listing): Promise<Trial["account"]> {
+  const secret = crypto.getRandomValues(new Uint8Array(32));
+  const item = await unusedItem(listing);
+  await vault.change(item, (held) => (held && !held.gone ? null : { ...deviceKeyItem(secret) }));
+  const kept = await readDeviceKey(item);
+  return kept && kept !== "unread" && sameBytes(kept, secret) ? { item, hash: await sha256(secret) } : null;
+}
+
+/// This device's secret in the vault's `item`: null where it holds none for
+/// this device, "unread" where the home doesn't answer.
+async function readDeviceKey(item: string): Promise<Uint8Array<ArrayBuffer> | null | "unread"> {
+  const listing = await vault.list().catch(() => null);
+  if (!listing || !saved) return "unread";
+  const key = deviceKeyIn(vaultText(listing, item));
+  return key?.device === thisDevice() ? key.secret : null;
+}
+
+/// The text of `item` in `listing`; null where it isn't there or doesn't open.
+function vaultText(listing: Listing, item: string): string | null {
+  const found = listing.items.find((i) => i.item === item);
+  try {
+    return found ? new TextDecoder().decode(vault_open(saved!.vaultKey!, item, found.ciphertext)) : null;
+  } catch {
+    return null;
+  }
+}
+
+/// Puts this device's key under what `trial` made in an earlier run of the
+/// app, once all of it opened again. Resolves false where another trial is
+/// to be made, and true also where it goes on in a later run.
+async function takeTrial(trial: Trial): Promise<boolean> {
+  const at = globalStore();
+  const opened = await openSealed(trial.system.blob, trial.system.hash);
+  if (typeof opened === "string") return opened !== "lost";
+  const system = opened.secret;
+  const news: NewWay[] = [];
+  if (trial.account) {
+    const { item, hash } = trial.account;
+    const secret = await readDeviceKey(item);
+    if (secret === "unread") return true;
+    if (!secret || !sameBytes(await sha256(secret), hash)) return false;
+    news.push({ secret, way: { kind: "account", item } });
+  }
+  const typed = at.way("pin");
+  // A PIN or password goes along, by what it was typed as at this start.
+  const proof = typed && unlockedBy?.kind === "pin" ? unlockedBy : null;
+  if (!typed) news.push({ secret: system, way: { kind: "system" } });
+  else if (!proof) return true;
+  else if (typed.digits) {
+    const { salt, m, t, p } = typed;
+    news.push({ secret: await systemPinSecret(proof.secret, system), way: { kind: "system-pin", salt, m, t, p } });
+  } else {
+    const { salt, m, t, p } = typed;
+    news.push({ secret: proof.secret, way: { kind: "pin", salt, m, t, p, digits: false } });
+  }
+  if (!news.some(({ way }) => way.kind === "account" || way.kind === "pin")) return false;
+  const first = !at.isLockSet();
+  try {
+    await at.startKeeping(news, { blob: trial.system.blob, hash: trial.system.hash }, history ?? KEEP_HISTORY, at.isRemote() ? homeLock() : null, proof, homeLock());
+  } finally {
+    // Also where it failed with the messages still to be sealed again, which
+    // the next start goes on with: the lock is the new one then.
+    if (at.isKept()) {
+      unlockedBy = null;
+      noteOwnKey(await at.deviceKey());
+    }
+  }
+  // Other tabs reload: what they hold is the old key.
+  lockChannel.postMessage(first ? "locked" : "changed");
+  return true;
+}
+
+/// Gives this device's `account` way a new secret, whose place in the vault
+/// is `item`, as nothing holds the one it had.
+async function renewAccountWay(item: string) {
+  const at = globalStore();
+  const system = await systemSecret();
+  if (typeof system === "string") return;
+  const secret = crypto.getRandomValues(new Uint8Array(32));
+  const next: NextWays = {
+    system: "keep",
+    pin: at.way("pin") ? "keep" : null,
+    account: { secret, way: { kind: "account", item } },
+  };
+  await at.relock({ kind: "system", secret: system }, next, history ?? KEEP_HISTORY, null, homeLock());
+  noteOwnKey({ item, secret });
+  lockChannel.postMessage("changed");
+}
+
+/// Sees that the vault still holds this device's secret, for this device, and
+/// empties the items of devices that are off the account, and those this one
+/// made and doesn't use.
+async function tendDeviceKeys() {
+  const at = globalStore();
+  if (!saved?.token || !saved.vaultKey || saved.home !== location.host || keysUnsettled || saved.keyChange || movedTo()) return;
+  // Read before the account's devices are: one added meanwhile, whose item
+  // this holds, is on them then.
+  const listing = await vault.list();
+  const newest = listing && (await homeDocument(homeName(saved)));
+  if (!newest || !saved) return;
+  const known = info(keysOf(saved).document).version;
+  if (info(newest).version < known) return;
+  const me = thisDevice();
+  const devices = info(newest).devices.map((d) => d.device);
+  if (!devices.includes(me)) return;
+  let way = at.way("account");
+  if (way && ownKey?.item !== way.item) {
+    // Closed before this device kept its own copy.
+    const secret = deviceKeyIn(vaultText(listing, way.item))?.secret;
+    if (secret && (await at.check({ kind: "account", secret }, homeLock()).then(() => true, () => false))) {
+      await at.keepDeviceKey({ item: way.item, secret });
+      noteOwnKey({ item: way.item, secret });
+    } else if (at.way("system")) {
+      await renewAccountWay(await unusedItem(listing));
+      way = at.way("account");
+    }
+  }
+  const own = ownKey;
+  if (way && own) {
+    const there = deviceKeyIn(vaultText(listing, own.item));
+    if (there?.device !== me || !there.secret || !sameBytes(there.secret, own.secret)) {
+      await vault.change(own.item, () => ({ ...deviceKeyItem(own.secret) }));
+    }
+  }
+  const trial = await at.trial();
+  for (const { item } of listing.items) {
+    if (!item.startsWith(DEVICE_KEY) || item === way?.item || item === trial?.account?.item) continue;
+    const key = deviceKeyIn(vaultText(listing, item));
+    if (!key?.secret) continue;
+    // Another device's is needed until the person removed it: a document
+    // without it may be one that they refuse.
+    if (key.device !== me && (devices.includes(key.device) || !(await wasRemoved(key.device)))) continue;
+    await vault.change(item, (held) => (held && !held.gone && held.device === key.device ? { v: 1, gone: true } : null));
+  }
+  if (saved?.keyToEmpty && deviceKeyIn(vaultText((await vault.list()) ?? listing, saved.keyToEmpty))?.secret === null) {
+    delete saved.keyToEmpty;
+    await persist();
+  }
+}
+
+/// What this device does about its key each time it starts, and whenever
+/// something that stood in the way of it may be gone.
+function tendKey(): Promise<void> {
+  return keeping(async () => {
+    await keepBySystem();
+    const at = globalStore();
+    if (at.isKept() || saved?.keyToEmpty || (await at.trial())) await tendDeviceKeys();
+  }).catch((error: unknown) => {
+    if (error instanceof StaleKey) stale();
+    else console.warn("moose: how this device's key is kept wasn't seen to; the next start tries again:", error);
+  });
+}
+
+/// How the system's key store and this device stand, for the settings.
+async function systemState(): Promise<SystemState> {
+  const at = globalStore();
+  if (at.isKept()) return { kind: keeper, state: "used" };
+  const here = await systemHere();
+  if (here === "none" || (typeof here !== "string" && !KEY_STORES_OFFERED.includes(here.kind))) return { kind: null, state: "none" };
+  if (typeof here === "string") return { kind: keeper, state: "failed" };
+  const { kind } = here;
+  if (passwordKnown === null && saved?.token) await vault.list().catch(() => null);
+  const trial = await at.trial();
+  const waitsFor = trial ? null : keepable();
+  if (waitsFor && waitsFor !== "password" && waitsFor !== "own") return { kind, state: waitsFor };
+  const room = await roomToSeal();
+  if (typeof room === "string") return { kind, state: "room", short: null };
+  if (room.short > 0) return { kind, state: "room", short: room.short };
+  return { kind, state: waitsFor ?? (keepFailed && !trial ? "failed" : "waits") };
+}
+
+/// Throws unless `password` is the account's, by the home's own answer to it,
+/// which only that opens, and by the vault key it unwraps.
+async function provePassword(password: string) {
+  if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device first.");
+  const wrong = "That isn't your account password.";
+  const login = new PasswordLogin(password);
+  try {
+    const started = await api<{ response: string }>("/v1/account/password/login/start", { name: homeName(saved), request: login.request });
+    let exportKey: string;
+    try {
+      exportKey = (JSON.parse(login.finish(password, started.response)) as { exportKey: string }).exportKey;
+    } catch {
+      throw new Problem(wrong, "WRONG");
+    }
+    const wrapped = (await vaultItems(saved.token)).find((i) => i.item === "wrap/password");
+    let vaultKey = "";
+    try {
+      vaultKey = unwrap_for_password(wrapped?.ciphertext ?? "", exportKey);
+    } catch {
+      // As another one.
+    }
+    if (vaultKey !== saved.vaultKey) throw new Problem("Your server didn't give what your password opens. Try again in a moment.");
+  } finally {
+    login.free();
+  }
+}
+
+/// Starts to have the system's key store keep this device's key, for someone
+/// who asked for it.
+async function useSystem(given: { password: string } | { current: { pin: string } }) {
+  if (unsavedRecovery()) throw new Problem("Save your recovery key first.");
+  if ((await needRoom()) === null) throw new Problem(ROOM_UNKNOWN);
+  if ("password" in given) await provePassword(given.password);
+  else {
+    const proof = await lockProof(globalStore(), given.current);
+    await globalStore()
+      .check(proof, homeLock())
+      .catch((error: unknown) => lockFailure(error, proof));
+  }
+  if (!saved) return;
+  saved.keyStore = true;
+  await persist();
+  await keepBySystem();
+  if (!globalStore().isKept() && !(await globalStore().trial())) {
+    throw new Problem("That didn't work this time. The app tries again after you quit it and open it again.");
+  }
+}
+
+/// Sets, changes or turns off the lock of a device that keeps its own key.
+async function setLock(request: Extract<Request, { op: "lockSet" }>) {
+  if (!store || !saved) throw new Problem("Make an account first.");
+  if (store.isKept()) throw new Problem("This device's lock changed. Try again.");
+  if (store.asksProof() && !request.current) throw new Problem("Enter your current PIN or use your passkey.");
+  const proof = request.current ? await lockProof(store, request.current) : null;
+  if ((request.pin === "keep" && !store.hasPin()) || (request.passkey === "keep" && !store.passkeyWay())) {
+    throw new Problem("This device's lock changed. Try again.");
+  }
+  const pin = request.pin && request.pin !== "keep" ? await newPinWay(request.pin.pin) : request.pin;
+  const passkey = request.passkey && request.passkey !== "keep" ? newPasskeyWay(request.passkey) : request.passkey;
+  const firstLock = !store.isLockSet();
+  // Remote wipe stays as it is unless asked, and goes with the lock.
+  const remote = (request.remote ?? store.isRemote()) && !!(pin || passkey);
+  try {
+    await store.relock(proof, { pin, passkey }, history ?? KEEP_HISTORY, remote ? homeLock() : null, homeLock());
+  } catch (error) {
+    if (isFull(error) && store.isUnfinished()) {
+      throw new Problem("This device is full. The lock is set, but part of what's stored here still opens without it. Free up some space, then open the app again.");
+    }
+    lockFailure(error, proof);
+  }
+  unlockedBy = null;
+  wakeAll();
+  // Other tabs reload, so none keeps offering what this one changed.
+  lockChannel.postMessage(firstLock && (pin || passkey) ? "locked" : "changed");
+}
+
+/// The proof for a change of a kept device's lock: what is asked for each
+/// time, or else the secrets this open device keeps itself.
+async function keptProof(current: { pin: string } | { byAccount: true } | undefined): Promise<Proof> {
+  const at = globalStore();
+  if (at.asksProof()) {
+    if (current && "pin" in current) return lockProof(at, current);
+    if (current && accountProof) return accountProof;
+    throw new Problem("Enter your current PIN or password.");
+  }
+  if (at.way("account") && ownKey) return { kind: "account", secret: ownKey.secret };
+  const secret = await systemSecret();
+  if (typeof secret === "string") throw new Problem(keeperFailed(keeper, secret));
+  return { kind: "system", secret };
+}
+
+/// Changes how a device whose key the system's key store keeps opens.
+async function setKept({ current, pin, asks, remote: wanted }: Extract<Request, { op: "systemSet" }>) {
+  const at = globalStore();
+  if (!at.isKept()) throw new Problem("This device's lock changed. Try again.");
+  const typed = at.typedWay();
+  if (pin === "keep" && !typed) throw new Problem("Choose a PIN or a password first.");
+  const set = pin && pin !== "keep" ? await newPinWay(pin.pin) : null;
+  const digits = set ? isPin(pin && pin !== "keep" ? pin.pin : "") : typed?.kind === "system-pin" || !!(typed as PinWay | null)?.digits;
+  const account = at.way("account") ? "keep" : null;
+  if (asks && !set && pin !== "keep") throw new Problem("Choose a PIN or a password first.");
+  if (!asks && set && digits) throw new Problem(`A PIN has to be asked for each time the app opens. Use a password of at least ${MIN_PASSWORD} characters here.`);
+  // Never by the system's key store alone.
+  if (!account && (digits || (!set && pin !== "keep"))) {
+    throw new Problem("Use a password instead: your account can't open this device, so nothing else would if its key storage were lost.");
+  }
+  const proof = await keptProof(current);
+  const next: NextWays = { account };
+  let seal: SystemSeal | undefined;
+  if (asks ? digits && set : !at.way("system")) {
+    let secret = await systemSecret();
+    if (secret === "lost") {
+      const made = await sealNew();
+      if (typeof made !== "string") ({ secret, system: seal } = made);
+    }
+    if (typeof secret === "string") throw new Problem(keeperFailed(keeper, secret));
+    if (!asks) next.system = { secret, way: { kind: "system" } };
+    else {
+      const { salt, m, t, p } = set!.way as PinWay;
+      next["system-pin"] = { secret: await systemPinSecret(set!.secret, secret), way: { kind: "system-pin", salt, m, t, p } };
+    }
+  } else if (!asks) next.system = "keep";
+  if (set && !digits) next.pin = set;
+  else if (!set && typed && pin === "keep" && (asks || typed.kind === "pin")) next[typed.kind] = "keep";
+  const remote = asks && (wanted ?? at.isRemote());
+  await at
+    .relock(proof, next, history ?? KEEP_HISTORY, remote ? homeLock() : null, homeLock(), seal)
+    .catch((error: unknown) => lockFailure(error, proof));
+  accountProof = null;
+  wakeAll();
+  lockChannel.postMessage("changed");
+}
+
+/// Goes on without the system's key store, as apps up to 0.9.2 need it. What
+/// is asked for each time stays asked for.
+async function stopSystem(current: { pin: string } | undefined) {
+  const at = globalStore();
+  if (!at.isKept()) throw new Problem("This device's lock changed. Try again.");
+  const proof = await keptProof(current);
+  const next: NextWays = {};
+  const typed = at.asksProof() ? at.typedWay() : null;
+  if (typed?.kind === "pin") next.pin = "keep";
+  else if (typed) {
+    const { salt, m, t, p } = typed;
+    next.pin = { secret: pinSecret(current!.pin, typed), way: { kind: "pin", salt, m, t, p, digits: true } };
+  }
+  // Before the lock changes: the app ending in between mustn't have the next
+  // runs move the key back.
+  if (saved) {
+    delete saved.keyStore;
+    if (ownKey) saved.keyToEmpty = ownKey.item;
+    await persist();
+  }
+  await at
+    .relock(proof, next, history ?? KEEP_HISTORY, at.isRemote() ? homeLock() : null, homeLock(), null)
+    .catch((error: unknown) => lockFailure(error, proof));
+  noteOwnKey(null);
+  wakeAll();
+  lockChannel.postMessage("changed");
+  void tendKey();
 }
 
 function emptyScreen(host: string): Screen {
@@ -542,6 +1487,7 @@ function emptyScreen(host: string): Screen {
     stuckIn: [],
     warning: null,
     warningEnds: false,
+    storageFails: false,
     signIn: null,
     startedOver: false,
     notice: null,
@@ -1149,6 +2095,7 @@ function pushNow() {
     stuckIn: stuckIn(),
     warning: accountWarning(),
     signIn: signInAgain(),
+    storageFails: storageWarning !== null,
     warningEnds: accountWarning() !== null && accountWarning() === olderWarning(),
     startedOver: !!listWarning && startedOver && !inHome(),
     // With no community shown (none at home), Home is.
@@ -1188,6 +2135,8 @@ function connect(c: Conn) {
   if (!c.session || c.closed) return;
   c.retryTimer = null;
   c.turnedAway = false;
+  // Connected by `stored`.
+  if (storageWarning) return setConnection(c, "offline");
   setConnection(c, "connecting");
   // Connected by `settleKeys`.
   if (keysUnsettled) return;
@@ -1222,6 +2171,11 @@ function connect(c: Conn) {
       // server is busy, not this network.
       const busy = closed.code === 1013 && !OWN_NETWORK.test(closed.reason);
       void keepJoining(c, c.joining, busy);
+      return;
+    }
+    if (closedUnstored.has(ws)) {
+      setConnection(c, "offline");
+      if (!c.closed && !c.halted) connect(c);
       return;
     }
     c.failedAt = Date.now();
@@ -1469,9 +2423,15 @@ const READ_AGAIN_MS = 10 * 60_000;
 /// after a reload; reconnecting retries from a clean state.
 function unsaved(ws: WebSocket | null, error: unknown) {
   if (error instanceof StaleKey) stale();
-  else console.error("moose: couldn't save; reconnecting instead of sending:", error);
+  else if (storageFailed(error)) {
+    // `stored` connects again: the server is there, so nothing says it isn't.
+    if (ws) closedUnstored.add(ws);
+  } else console.error("moose: couldn't save; reconnecting instead of sending:", error);
   ws?.close();
 }
+
+/// The connections closed as what rested on them couldn't be stored.
+const closedUnstored = new WeakSet<WebSocket>();
 
 /// A request the engine sends with no session (decision record 0006).
 type Sealed = { id: number; frame: Uint8Array<ArrayBuffer> };
@@ -1530,6 +2490,7 @@ type Unsent = Pick<ChatMessage, "channel" | "text"> & {
   sendId: string;
   /// Unix seconds, 0 where that isn't known.
   queuedAt: number;
+  disappearsAfter: number;
   thread: ThreadRef | null;
   title: string;
   attachments: ArrivedFile[];
@@ -2071,6 +3032,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
   if (c.community) c.community.screen.view = screen.view;
   wakeDue(c.host, c.community ?? c, false);
   showKept(c.host, c);
+  sweepOnceKnown(c.host, c);
   judgeHeld(c);
   markQueued(c.host, c);
   nameFormer(c);
@@ -2087,6 +3049,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
     delete kept.banned;
     void persist();
   }
+  if (screen.connection === "online" && lacksNames(screen.view)) lookForNames(c);
   if (kept?.setup && screen.view.member && engine.is_set_up(kept.setup)) {
     delete kept.setup;
     void persist();
@@ -2275,7 +3238,7 @@ const wanted = new Set<string>();
 /// from the server, once the channel's first page is here, so none of that
 /// page is taken for one asked for.
 async function fetchPinned(c: Conn, channel: number) {
-  const session = c.session;
+  const session = engineOf(c);
   if (!session) return;
   const missing = () => {
     const have = new Set([...(c.screen.messages[channel] ?? []), ...(c.screen.loaded[channel] ?? [])].map((m) => m.id));
@@ -2284,10 +3247,10 @@ async function fetchPinned(c: Conn, channel: number) {
   const place = placeOf(c.host, c);
   if (place && missing().length > 0) {
     const kept = await history!.some(place, channel, missing()).catch(() => []);
-    if (c.session !== session) return;
+    if (engineOf(c) !== session) return;
     let added = false;
     for (const m of kept) {
-      if (c.dropped.has(`${channel}:${m.id}`)) continue;
+      if (c.dropped.has(`${channel}:${m.id}`) || isOver(c, m)) continue;
       const held = session.held(m.sender, channel, m.title ?? "", m.text) ?? null;
       added = showBeside(c.host, c.screen, { ...m, held }) || added;
     }
@@ -2345,6 +3308,12 @@ interface Keeper extends Wakeful {
   dropped: Set<string>;
   /// The automod rules the shown messages were last judged by, as JSON.
   heldBy?: string;
+  /// The session whose messages that are due went, once it knew its server's
+  /// time.
+  sweptFor?: Session | null;
+  /// Kept messages that are due by this device's clock alone aren't shown
+  /// until the server's time is known: they may be.
+  withheld?: boolean;
 }
 
 /// Shown messages already judged by their keeper's current automod rules.
@@ -2354,7 +3323,7 @@ let judged = new WeakSet<ChatMessage>();
 /// on this device and shown again, and all of them once the rules change,
 /// since the engine judges only what arrives.
 function judgeHeld(k: Keeper) {
-  const session = k.session;
+  const session = sessionIn(k);
   if (!session) return;
   const rules = JSON.stringify(k.screen.view?.community?.automod ?? []);
   const again = k.heldBy !== rules;
@@ -2375,14 +3344,15 @@ function judgeHeld(k: Keeper) {
 /// Where `k`'s messages are kept: under its log's root, read from the
 /// session where the shown view has none yet.
 function placeOf(where: string, k: Keeper, kept: History | Held | null = history): Place | null {
-  if (!kept || !k.session) return null;
-  const root = k.screen.view?.community?.root ?? viewOf(k.session).community?.root;
+  const session = sessionIn(k);
+  if (!kept || !session) return null;
+  const root = k.screen.view?.community?.root ?? viewOf(session).community?.root;
   return root ? { where, root } : null;
 }
 
 /// A message event as the engine gives it (crates/wasm `event_json`): what
 /// a message lacks is null there.
-type ArrivedMessage = Omit<ChatMessage, "attachments" | "replyTo" | "targetRef" | "reaction" | "edit" | "deletion"> & {
+type ArrivedMessage = Omit<ChatMessage, "attachments" | "replyTo" | "targetRef" | "reaction" | "edit" | "deletion" | "received"> & {
   attachments: ArrivedFile[];
   replyTo: number | null;
   targetRef: string | null;
@@ -2428,7 +3398,7 @@ function received(
     if (event.targetRef) takeDeletion(where, k, event.channel, event.deletion.target, event.sender, event.targetRef);
     return null;
   }
-  const m: KeptMessage = asLeft({
+  let m: KeptMessage = asLeft({
     id: event.id,
     channel: event.channel,
     sender: event.sender,
@@ -2448,7 +3418,17 @@ function received(
     })),
     ...placement(event),
     ...rich(event),
+    received: Math.floor(Date.now() / 1000),
   });
+  // One its server still gives after its time: at most its place, for the
+  // replies in its thread.
+  if (isOver(k, m) === true) {
+    if (!m.replies || m.deleted) {
+      wanted.delete(`${where}#${m.channel}:${m.id}`);
+      return null;
+    }
+    m = disappeared(m);
+  }
   const loaded = k.screen.loaded;
   if (wanted.delete(`${where}#${m.channel}:${m.id}`) && loaded && !k.screen.messages[m.channel]?.some((x) => x.id === m.id)) {
     showBeside(where, { loaded }, m);
@@ -2479,7 +3459,7 @@ function received(
   const target = m.edit && list.find((x) => x.id === m.edit!.target);
   if (target && edits(m, target)) change(list, target.id, { shown: { text: m.text, by: m.id } });
   readings.get(k.screen.messages)?.get(m.channel)?.arrived(m);
-  return m.deleted ? null : m;
+  return m.deleted || m.disappeared ? null : m;
 }
 
 /// The messages remembered as deleted, for everyone or here alone; the
@@ -2889,7 +3869,10 @@ function rich(m: {
   previews?: LinkPreview[];
   reaction?: ChatMessage["reaction"] | null;
   edit?: ChatMessage["edit"] | null;
-}): Partial<Pick<ChatMessage, "ref" | "replyTo" | "targetRef" | "emoji" | "previews" | "reaction" | "edit">> {
+  disappearsAfter?: number;
+  received?: number;
+  disappeared?: boolean;
+}): Partial<Pick<ChatMessage, "ref" | "replyTo" | "targetRef" | "emoji" | "previews" | "reaction" | "edit" | "disappearsAfter" | "received" | "disappeared">> {
   const out: ReturnType<typeof rich> = {};
   if (m.ref) out.ref = m.ref;
   if (m.replyTo != null) out.replyTo = m.replyTo;
@@ -2901,6 +3884,9 @@ function rich(m: {
     out.reaction = { target, emoji, remove, ...(custom ? { custom } : {}) };
   }
   if (m.edit) out.edit = { target: m.edit.target };
+  if (m.disappearsAfter) out.disappearsAfter = m.disappearsAfter;
+  if (m.received !== undefined) out.received = m.received;
+  if (m.disappeared) out.disappeared = true;
   return out;
 }
 
@@ -2952,14 +3938,14 @@ function keepAgain(where: string, k: Keeper, channel: number, id: number) {
 /// Shows what this device kept for `k`'s current session, once its root
 /// is known: the newest of each channel, beside what the server sends.
 function showKept(where: string, k: Keeper) {
-  const session = k.session;
+  const session = sessionIn(k);
   if (!history || !session || k.keptFor === session) return;
   const place = placeOf(where, k);
   if (!place) return;
   k.keptFor = session;
   void history.newest(place, KEPT_FIRST).then(
     ({ messages, earlier }) => {
-      if (k.session !== session) return;
+      if (sessionIn(k) !== session) return;
       for (const m of messages) addKept(where, k, m);
       k.screen.earlier = earlier;
       judgeHeld(k);
@@ -2978,6 +3964,9 @@ function showKept(where: string, k: Keeper) {
 /// can't be shown doesn't keep the others from it: it is read at each start.
 function addKept(where: string, k: Keeper, m: KeptMessage) {
   if (k.dropped.has(`${m.channel}:${m.id}`)) return;
+  const over = isOver(k, m);
+  if (over === "perhaps") k.withheld = true;
+  if (over) return;
   try {
     addMessage(k.screen, m, where);
   } catch (error) {
@@ -3035,6 +4024,125 @@ function readingOf(where: string, k: Keeper, channel: number): Reading | null {
 }
 
 
+// -- Messages that disappear ----------------------------------------------------
+
+/// How often messages that are due go; servers too delete them by the hour.
+const SWEEP_EVERY_MS = 3_600_000;
+/// Up to when messages are due (expiry.ts), and whether the server's time is
+/// known, by session: read once for all that arrive together.
+const clocks = new Map<Session, { until: number; known: boolean }>();
+
+function clockOf(session: Session): { until: number; known: boolean } {
+  let clock = clocks.get(session);
+  if (!clock) {
+    if (clocks.size === 0) setTimeout(() => clocks.clear());
+    const view = JSON.parse(session.view(Date.now())) as View;
+    clock = { until: dueUntil(view, Date.now() / 1000), known: view.serverAhead !== null };
+    clocks.set(session, clock);
+  }
+  return clock;
+}
+
+/// Whether `m` is due at `k`: "perhaps" where this device's clock says so and
+/// the server's time isn't known.
+function isOver(k: Keeper, m: Timed): boolean | "perhaps" {
+  const session = sessionIn(k);
+  if (!session || !isDue(m, Date.now() / 1000)) return false;
+  const { until, known } = clockOf(session);
+  return isDue(m, until) || (!known && "perhaps");
+}
+
+/// Every place with messages, and what keeps them: a community followed at
+/// another server is its own connection's.
+function keepers(): [string, Keeper & { screen: { loaded?: Screen["loaded"] } }][] {
+  const rooms = allSpaces().filter((s) => s.of === null);
+  return [...[...conns.values()].map((c) => [c.host, c] as [string, Conn]), ...rooms.map((s) => [s.key, s] as [string, Space])];
+}
+
+/// Has the messages at `of` that are due go, from the screen and from what
+/// this device kept.
+async function sweepDue(of = keepers()) {
+  const places: (Place & { until: number })[] = [];
+  let shown = false;
+  const known: typeof of = [];
+  for (const [where, k] of of) {
+    const session = sessionIn(k);
+    // It notices that this device's clock was set anew, before it says what
+    // the server's is.
+    if (!session || !apart(where, session, (s) => s.tick(Date.now()))) continue;
+    clocks.delete(session);
+    const { until, known: heard } = clockOf(session);
+    k.sweptFor = heard ? session : null;
+    if (heard) known.push([where, k]);
+    shown = sweepShown(where, k, until) || shown;
+    const place = placeOf(where, k);
+    if (place) places.push({ ...place, until });
+  }
+  if (shown) push();
+  for (const c of allConns()) after(c);
+  if (!history || places.length === 0) return;
+  try {
+    for (const { where, channel, ids } of await history.expire(places)) {
+      for (const id of ids) if (keptEdits.has(editKey(where, channel, id))) keepEdit(editKey(where, channel, id), null);
+      const k = of.find(([place]) => place === where)?.[1];
+      if (k) void readings.get(k.screen.messages)?.get(channel)?.recount();
+    }
+  } catch (error) {
+    // They are looked for again at the next round.
+    console.error(`moose: messages that are due weren't deleted: ${error instanceof Error ? error.name : typeof error}`);
+  }
+  for (const [where, k] of known) {
+    if (!k.withheld) continue;
+    k.withheld = false;
+    k.keptFor = null;
+    showKept(where, k);
+  }
+}
+
+/// Has them go once `k`'s session knows its server's time.
+function sweepOnceKnown(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"] } }) {
+  const session = sessionIn(k);
+  if (!session || k.sweptFor === session || (k.screen.view?.serverAhead ?? null) === null) return;
+  k.sweptFor = session;
+  setTimeout(() => void sweepDue([[where, k]]));
+}
+
+/// Takes the messages due by `until` off `k`'s screen; answers whether there
+/// were any.
+function sweepShown(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"] } }, until: number): boolean {
+  let any = false;
+  for (const lists of [k.screen.messages, k.screen.loaded]) {
+    for (const [of, list] of Object.entries(lists ?? {})) {
+      const channel = Number(of);
+      if (!list.some((m) => isDue(m, until))) continue;
+      any = true;
+      const { gone, emptied: places } = sweep(list, until);
+      for (const m of list) {
+        if (!gone.has(m.id) && !places.has(m.id)) continue;
+        m.attachments.forEach((_, index) => fileSecrets.delete(where, channel, m.id, index));
+        readings.get(k.screen.messages)?.get(channel)?.forget(m.id);
+        if (m.reaction || m.edit) continue;
+        postMessage({ type: "unnotify", place: where, message: m.id } satisfies Push);
+        keepEdit(editKey(where, channel, m.id), null);
+        // Until there is a history to look through.
+        const place = history ? null : placeOf(where, k, held);
+        if (place) held!.dropAnswered(place, channel, m.id);
+      }
+      const fewer = new Map<number, number>();
+      for (const m of list) if (m.thread && !m.deleted && gone.has(m.id)) fewer.set(m.thread.id, (fewer.get(m.thread.id) ?? 0) + 1);
+      lists![channel] = list
+        .filter((m) => !gone.has(m.id))
+        .map((m) => {
+          const left = places.has(m.id) ? disappeared(m) : m;
+          return fewer.has(m.id) && left.replies ? { ...left, replies: Math.max(0, left.replies - fewer.get(m.id)!) } : left;
+        });
+    }
+  }
+  return any;
+}
+
+setInterval(() => void sweepDue(), SWEEP_EVERY_MS);
+
 /// One place's part in a search: what of it may be shown, and by which
 /// names.
 function searchable(where: string, conversation: boolean) {
@@ -3048,9 +4156,9 @@ function searchable(where: string, conversation: boolean) {
   if (!k || !place || shown.length === 0) return null;
   // What automod hides is found only by those who may show it.
   const moderated = new Set(shown.filter((c) => c.canManageMessages).map((c) => c.id));
-  const session = k.session;
+  const session = sessionIn(k);
   // Gone from view already, and found again only if the server refuses.
-  const queued = JSON.parse(sessionIn(k)?.deletions_queued() || "[]") as [number, number][];
+  const queued = JSON.parse(session?.deletions_queued() || "[]") as [number, number][];
   const deleting = new Set(queued.map(([channel, id]) => `${channel}:${id}`));
   const entry = conversation ? saved?.conversations.find((e) => e.conversation === where) : undefined;
   const channels = shown.map((c) => c.id);
@@ -3254,6 +4362,58 @@ function rejoin(c: Conn, kept: SavedServer, intent: string): Promise<void> {
   else restart(c, intent);
   push();
   return done;
+}
+
+/// How long the key of a community's names may take to come with what this
+/// device still reads of its messages, before the page says that it lacks it.
+const NAMES_WAIT_MS = 10_000;
+const namesLookedFor = new WeakSet<Session>();
+
+/// Finds the key of the names of `c`'s community, or says that others have
+/// to bring it.
+function lookForNames(c: Conn) {
+  const session = engineOf(c);
+  if (!session || namesLookedFor.has(session)) return;
+  namesLookedFor.add(session);
+  setTimeout(() => {
+    if (engineOf(c) !== session || openNames(c)) return;
+    setTimeout(() => {
+      if (engineOf(c) !== session || !lacksNames(c.screen.view)) return;
+      namesClosedIn.add(session);
+      c.screen.view = viewOf(session);
+      if (c.community) c.community.screen.view = c.screen.view;
+      push();
+    }, NAMES_WAIT_MS);
+  }, 0);
+}
+
+/// Opens the community of `c` anew with the key its names are sealed with
+/// where this device lacks it: from `names`, an invite link's, or else from
+/// one this device made. Only for somebody alone there: whoever else is in
+/// it brings the key with their first message. Whether it did.
+function openNames(c: Conn, names: string | null = null): boolean {
+  const kept = keptOf(c);
+  const k = c.community ?? c;
+  const view = c.screen.view;
+  if (!kept || kept.intent !== null || !k.session || !view?.member || !lacksNames(view)) return false;
+  if (view.community?.members.length !== 1 || queuedIn(k.session).length > 0) return false;
+  const root = view.community.root;
+  if (!names) {
+    const secrets = Object.values(kept.links ?? {}).map((link) => new URL(link).hash.slice(1));
+    names = secrets.map((secret) => secret.split(".")).find((parts) => parts[1] === root && KEY32.test(parts.at(-1)!) && parts.length > 2)?.at(-1) ?? null;
+  }
+  if (!names) return false;
+  const intent = JSON.stringify({ root, names });
+  // What it could read stays readable, as after a key change.
+  kept.inherit = k.session.epoch_keys();
+  kept.snapshot = null;
+  kept.intent = intent;
+  void persist();
+  const at = c.community && connOf(c.community);
+  if (c.community && at) startSpace(at, c.community, null, intent);
+  else restart(c, intent);
+  push();
+  return true;
 }
 
 function restart(c: Conn, intent: string) {
@@ -3750,7 +4910,11 @@ async function withWritten(saves: boolean, write: (by?: WrittenBy) => Promise<bo
   along = nothing();
   carried = nothing();
   const of = KEEP_HISTORY ? me?.identity : undefined;
-  if (!of) return write();
+  if (!of) {
+    const wrote = await write();
+    if (wrote) unstored.clear();
+    return wrote;
+  }
   // This tab's engines hold none of these, so once it saved, nothing does,
   // but for another tab, which may save its own over it. A message that
   // arrived, the server knows again.
@@ -3766,6 +4930,9 @@ async function withWritten(saves: boolean, write: (by?: WrittenBy) => Promise<bo
       writtenAs = null;
       for (const [id] of done) gone.delete(id);
       tellErased(changes);
+      for (const [key, kept] of Object.entries({ ...changes.unsent, ...changes.drafts })) {
+        if (kept && holdsUnstored(key, kept)) unstored.delete(key);
+      }
     } else {
       carried = over(changes, carried);
     }
@@ -3819,6 +4986,7 @@ async function keepNow(): Promise<void> {
     })
     .catch((error: unknown) => {
       if (error instanceof StaleKey) stale();
+      else if (storageFailed(error)) notStored(error);
       else console.error("moose: drafts not kept:", error);
     });
 }
@@ -4006,7 +5174,7 @@ function badges(place: string, k: Keeper): { channels: Record<number, Badge>; co
   const me = k.screen.view?.me;
   const marks = me ? marksOf(place) : null;
   if (!me || !marks) return out;
-  const known = !!k.screen.view?.community && !!k.session;
+  const session = k.screen.view?.community ? sessionIn(k) : null;
   const now = Date.now();
   // A conversation's own mute is shown on its row (`conversationBadge`).
   const all = conns.has(place) && isMuted(placesNow().get(place), now);
@@ -4014,10 +5182,10 @@ function badges(place: string, k: Keeper): { channels: Record<number, Badge>; co
     const channel = Number(key);
     const last = marks.channels[channel];
     const muted = all || isMuted(placesNow().get(channelPlace(place, channel)), now);
-    if (known) {
+    if (session) {
       list.forEach((m, i) => {
         if (m.mention !== undefined) return;
-        const mention = m.sender !== me && k.session!.mentions_me(channel, m.sender, m.text, Date.now());
+        const mention = m.sender !== me && session.mentions_me(channel, m.sender, m.text, Date.now());
         list[i] = { ...m, mention };
         if (judged.has(m)) judged.add(list[i]);
       });
@@ -4205,7 +5373,7 @@ function notifyOf(place: string, k: Keeper, m: KeptMessage, conversation: boolea
   if (Date.now() / 1000 - m.serverTime > NOTIFY_FRESH_SECONDS) return;
   const level = levelIn((p) => placesNow().get(p), place, m.channel, levelOf(place, conversation), Date.now());
   if (level === "none") return;
-  const mention = k.session?.mentions_me(m.channel, m.sender, m.text, Date.now()) ?? false;
+  const mention = sessionIn(k)?.mentions_me(m.channel, m.sender, m.text, Date.now()) ?? false;
   const answer = !mention && !!m.thread && follows(place, k, m.channel, m.thread);
   if (!mention && !answer && m.thread) {
     const key = threadPlace(place, m.channel, m.thread.id);
@@ -4460,8 +5628,10 @@ async function claim(key: string): Promise<boolean> {
       console.error("moose: a message not sent wasn't found in what is kept:", error);
       return true;
     });
-  if (taken) unsentChannel.postMessage(key);
-  return taken;
+  // The keys changed meanwhile: it is kept under the new ones.
+  if (taken === null && me?.identity !== of) return claim(key);
+  if (taken !== false) unsentChannel.postMessage(key);
+  return taken !== false;
 }
 
 /// Tabs whose end is waited for, for what they were sending.
@@ -4484,7 +5654,7 @@ async function ended(tab: string) {
   if (!store || !of) return;
   await keepNow();
   const edits = [...keptEdits].flatMap(([key, edit]) => (edit.tab === tab ? [key] : []));
-  const { unsent: now, drafts } = await store.changeUnsent(of, (all, drafts) => {
+  const left = await store.changeUnsent(of, (all, drafts) => {
     for (const [key, kept] of Object.entries(all)) if (kept.tab === tab) all[key] = failed(kept);
     for (const [key, edit] of Object.entries(drafts)) {
       if (edit.tab !== tab) continue;
@@ -4496,6 +5666,10 @@ async function ended(tab: string) {
     }
     return { unsent: all, drafts };
   });
+  // The keys changed meanwhile, which gave up what it was sending
+  // (`takeNewKeys`).
+  if (!left || me?.identity !== of) return;
+  const { unsent: now, drafts } = left;
   editsLeft([...new Set(edits)], drafts);
   for (const [key, was] of [...unsent]) {
     if (was.tab !== tab) continue;
@@ -4564,6 +5738,7 @@ function rowOf(where: string, u: Unsent): PendingMessage {
     ...(u.emoji.length ? { emoji: u.emoji } : {}),
     ...(u.previews.length ? { previews: u.previews } : {}),
     sendId: u.sendId,
+    disappearsAfter: u.disappearsAfter,
   };
   outgoing.set(row.key, { request, where, files: u.attachments.length ? null : [] });
   return row;
@@ -4644,11 +5819,15 @@ function deliverMessage(pending: PendingMessage, request: SendRequest, where: st
     previews: request.previews ?? [],
     thread: request.thread ? { id: request.thread.id, hash: request.thread.hash } : null,
     title: request.title?.trim() ?? "",
+    disappearsAfter: request.disappearsAfter,
   };
+  // Tried again, it stays as long as it was to at first.
+  request.disappearsAfter ??= placeKnown(where)?.screen.view?.community?.messageTimer;
   pending.ref = target.session.send_content(request.channel, JSON.stringify(message), Date.now());
   // The engine has it: it is no draft any more, and is kept as on its way
   // in the same write.
   keepUnsent(where, pending, request);
+  unstored.set(pending.key, unsent.get(pending.key)!);
   delete request.draft;
   target.flush();
 }
@@ -5245,6 +6424,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   notePeople(s);
   wakeDue(s.key, s, true);
   showKept(s.key, s);
+  sweepOnceKnown(s.key, s);
   judgeHeld(s);
   markQueued(s.key, s);
   askReplica(s);
@@ -7926,7 +9106,7 @@ function signInAgain(): "again" | "anew" | null {
 /// signing in again, since the others may stay for as long as the app is
 /// open and would hide the way back in.
 function accountWarning(): string | null {
-  return (signInAgain() ? listWarning : null) ?? keepWarning ?? (asideNames.length > 0 ? ASIDE_SAID : null) ?? listWarning ?? olderWarning();
+  return storageWarning ?? (signInAgain() ? listWarning : null) ?? keepWarning ?? (asideNames.length > 0 ? ASIDE_SAID : null) ?? listWarning ?? olderWarning();
 }
 
 async function lookForAside() {
@@ -7974,7 +9154,7 @@ async function syncOnce() {
     const listed = await authed(token, "GET", "/v1/account/vault");
     if (listed.status === 401) return null;
     if (!listed.ok) throw new Error(`listing the vault answered ${listed.status}`);
-    return ((await listed.json()) as { items: VaultItem[] }).items;
+    return noteVault(((await listed.json()) as { items: VaultItem[] }).items);
   });
   if (saved?.token !== token) return;
   if (!listing) {
@@ -7993,6 +9173,12 @@ async function syncOnce() {
 }
 
 type VaultList = "servers" | "friends" | "conversations" | "verified" | "blocked" | "places" | "members";
+
+/// `items`, the account's vault as its home gave it just now.
+function noteVault(items: VaultItem[]): VaultItem[] {
+  passwordKnown = items.some((i) => i.item === "wrap/password");
+  return items;
+}
 
 /// In the order a reading takes them: the keys communities open with, then
 /// the conversations, as one another device took off the list is deleted
@@ -8018,7 +9204,7 @@ const vault = new VaultSync<VaultList>({
   names: [...VAULT_LISTS, "servers"],
   async read() {
     const listed = await account("GET", "/v1/account/vault");
-    return listed.ok ? ((await listed.json()) as { items: VaultItem[] }).items : null;
+    return listed.ok ? noteVault(((await listed.json()) as { items: VaultItem[] }).items) : null;
   },
   async save(item, text, over) {
     const ciphertext = vault_seal(saved!.vaultKey!, item, new TextEncoder().encode(text));
@@ -8383,9 +9569,13 @@ function info(document: string): DocumentInfo {
   return { ...read, displayName: legible(read.displayName) };
 }
 
+/// The sessions of communities whose names no key on this device opens
+/// (`openNames`).
+const namesClosedIn = new WeakSet<Session>();
+
 /// What `session` shows, its names as they may be shown.
 function viewOf(session: Session): View {
-  const view = cleaned(readable(JSON.parse(session.view(Date.now())) as View));
+  const view = cleaned(readable(JSON.parse(session.view(Date.now())) as View, namesClosedIn.has(session)));
   learnBlocked(view);
   return view;
 }
@@ -8638,7 +9828,7 @@ async function adopt(document: string, from: "heard" | "home" | "own" = "home") 
   const listed = next.devices.some((d) => d.device === device);
   if (next.version < mine.version || document === keys.document) return;
   if (!listed) {
-    if (await wasRemoved(device)) await removed();
+    if (await wasRemoved(device)) await removedByOther();
     else await holdMove(document);
     return;
   }
@@ -9045,7 +10235,7 @@ async function lookForRemoval() {
   if (!saved) return;
   // Whatever the versions: a refusal may have put this device's document
   // above the one the person removed it with.
-  if (await wasRemoved(public_key_of(keysOf(saved).deviceSeed))) return removed();
+  if (await wasRemoved(public_key_of(keysOf(saved).deviceSeed))) return removedByOther();
   const document = saved && (await homeDocument(homeName(saved)));
   if (document) await adopt(document);
   if (saved?.heardMove) await adopt(saved.heardMove, "heard");
@@ -9058,11 +10248,19 @@ function removed(keysChanged = false): Promise<void> {
   return (removing ??= removeAll(keysChanged).finally(() => (removing = null)));
 }
 
+/// As `removed`, once the home says that the account's keys weren't changed
+/// from here.
+async function removedByOther() {
+  if (saved?.keyChange && (await lookForKeyChange())) return;
+  await removed();
+}
+
 /// The removal under way: whoever asks for another waits for this one.
 let removing: Promise<void> | null = null;
 
 async function removeAll(keysChanged: boolean) {
-  if (!saved) return;
+  const was = saved;
+  if (!was) return;
   saved = null;
   for (const c of allConns()) close(c);
   if (inboxTimer) clearTimeout(inboxTimer);
@@ -9073,9 +10271,37 @@ async function removeAll(keysChanged: boolean) {
   await saver.settled();
   history = null;
   held = null;
-  await store?.forget();
+  // Another tab may have changed the keys, or signed in, since this one
+  // read the account: what is there now isn't what was removed.
+  const same = !store || (await isStill(store, was).catch((error: unknown) => {
+    console.error("moose: what is kept couldn't be read; nothing of it is deleted:", error);
+    return false;
+  }));
+  if (!same) {
+    signingOut = false;
+    return stale();
+  }
+  await store?.forget().catch(staleThrows);
+  lockChannel.postMessage("signed out");
   // Signed out from here, the page knows.
   if (!signingOut) postMessage({ type: "removed", keysChanged } satisfies Push);
+}
+
+/// Whether the account `at` keeps is `was`, by its device's key, with no
+/// change of keys that `was` doesn't know of. None is: it is deleted
+/// already.
+async function isStill(at: Store, was: Saved): Promise<boolean> {
+  const now = (await at.load()) as Saved | null;
+  if (!now) return true;
+  const known = new Set(changesOf(was).map((c) => c.statement));
+  return keysOf(now).deviceSeed === keysOf(was).deviceSeed && changesOf(now).every((c) => known.has(c.statement));
+}
+
+/// The changes of keys made here that `s` holds, whose end isn't known.
+function changesOf(s: Saved): KeptKeyChange[] {
+  const all: KeptKeyChange[] = [];
+  for (let c = s.keyChange; c; c = c.earlier) all.push(c);
+  return all;
 }
 
 // -- Signing out, and the password --------------------------------------------
@@ -9279,6 +10505,12 @@ async function readNotices() {
     const response = await account("GET", "/v1/account/notices");
     if (!response.ok) return;
     accountNotices = ((await response.json()) as { notices: AccountNotice[] }).notices;
+    // The first of that second, should there be more: the others are told.
+    const own = accountNotices.filter((n) => n.kind === "sign-in" && !n.device_key && n.at === ownSignIn).at(-1);
+    if (own) {
+      ownSignIn = null;
+      void noticesSeen([own.id]).catch((error: unknown) => console.warn("moose: this device's own sign-in is told of here:", error));
+    }
     push();
   } catch (error) {
     console.warn("moose: the account's notices weren't read:", error);
@@ -9385,8 +10617,7 @@ async function keysChangedTo(old: string, statement: string, said: boolean): Pro
     away = false;
   }
   if (!away) return false;
-  let mine = saved.keyChange;
-  while (mine && mine.statement !== statement) mine = mine.earlier;
+  const mine = changesOf(saved).find((c) => c.statement === statement);
   if (mine) {
     await takeNewKeys(mine);
   } else if (said) {
@@ -9414,6 +10645,26 @@ let keyChange: {
   password: { registration: PasswordRegistration; password: string; response: string } | null;
 } | null = null;
 
+/// Whether the home took a change of keys whose answer didn't come.
+const CHANGE_UNKNOWN =
+  "Your server can't be reached right now, so Moose doesn't know yet whether it took your new keys. Try again in a moment.";
+/// The home had taken an earlier change after all when the next was begun,
+/// so there is nothing left to finish.
+let keysTaken = false;
+
+/// Where the last change of keys hasn't reached yet, as the person knows
+/// them: another one now would leave them behind.
+function unfinishedIn(s: Saved): string[] {
+  const waits = (kept: { intent: string | null }) => /"rotate"/.test(kept.intent ?? "");
+  const servers = Object.entries(s.servers).filter(([, kept]) => waits(kept));
+  const names = servers.map(([host]) => conns.get(host)?.screen.view?.community?.name ?? serverName(host));
+  const rooms = Object.values(s.spaces).filter(waits).length;
+  return [...names, ...(rooms > 0 ? [rooms === 1 ? "one conversation" : `${rooms} conversations`] : [])];
+}
+
+/// The places taking the keys of the last change, while they do.
+let settling: Promise<void> | null = null;
+
 /// Sends the key change `change` started, with the passkey the page made
 /// for it, if any. Runs after any vault sync under way and holds the next
 /// ones, since it seals every vault item again under a new vault key: the
@@ -9424,6 +10675,9 @@ async function finishKeyChange(
 ) {
   const run = vault.idle.then(async () => {
     const s = saved;
+    // Until its places have the keys too, though this answers before.
+    settling = null;
+    void navigator.locks.request(KEYS_LOCK, () => run.then(() => settling, () => undefined));
     if (!s?.token || !s.vaultKey) throw new Problem("Sign in again on this device to change keys.");
     const { token, vaultKey: oldKey } = s;
     const listing = await vault.list(() => vaultItems(token));
@@ -9452,11 +10706,23 @@ async function finishKeyChange(
     if (profile || s.profileKey) {
       texts.profile = JSON.stringify({ ...(profile ? (JSON.parse(profile) as object) : {}), ...(s.profileKey ? { key: s.profileKey } : {}) });
     }
+    // Under this device's new key: its old one is off the account. The secret
+    // is the one in memory (`keepKeys`), or else the one read back from the
+    // vault; and the loop below never marks this device's own as gone.
+    const own = globalStore().way("account")?.item;
+    const there = own ? deviceKeyIn(held(own)) : null;
+    const ownSecret = ownKey?.item === own ? ownKey?.secret : there?.device === thisDevice() ? there.secret : null;
+    if (own && ownSecret) texts[own] = JSON.stringify({ ...deviceKeyItem(ownSecret), device: public_key_of(keys.deviceSeed) });
     // What this app doesn't know goes along as it is, and the old ways in go.
     const sealed: { item: string; ciphertext: string }[] = [];
     const carried: Record<string, number> = {};
     for (const i of listing!.items) {
       if (i.item === "index" || i.item.startsWith("wrap/") || holdsItem(i.item) || i.item in texts) continue;
+      // The other devices are off the account, and theirs open nothing more.
+      if (i.item !== own && i.item.startsWith(DEVICE_KEY) && deviceKeyIn(held(i.item))?.secret) {
+        texts[i.item] = JSON.stringify({ v: 1, gone: true } satisfies DeviceKeyItem);
+        continue;
+      }
       if (!listing!.counts.has(i.item)) continue;
       sealed.push({ item: i.item, ciphertext: vault_seal(vaultKey, i.item, vault_open(oldKey, i.item, i.ciphertext)) });
       const n = listing!.counts.get(i.item);
@@ -9493,7 +10759,15 @@ async function finishKeyChange(
       earlier: s.keyChange,
     };
     s.keyChange = kept;
-    await persist();
+    keysAnew = {};
+    try {
+      await persist();
+    } catch (error) {
+      // Nothing was asked of the home.
+      if (kept.earlier) s.keyChange = kept.earlier;
+      else delete s.keyChange;
+      throw error;
+    }
     let response: Response;
     try {
       response = await authed(token, "POST", "/v1/account/rotate/finish", {
@@ -9504,22 +10778,24 @@ async function finishKeyChange(
         document: keys.document,
         vault: sealed,
       });
-    } catch (error) {
+    } catch {
       // The answer was lost: the home may have taken the change.
       if (await lookForKeyChange()) return;
-      throw error;
+      throw new Problem(CHANGE_UNKNOWN);
     }
     if (response.status >= 500) {
       // A failure that may follow a commit (a proxy losing the answer, say):
       // look for the change, and keep it whatever the look finds.
       if (await lookForKeyChange()) return;
-      await refusal(response);
+      throw new Problem(CHANGE_UNKNOWN);
     }
     if (!response.ok) {
+      // Sent twice, as a browser may, only the second is refused.
+      if (await lookForKeyChange()) return;
       // Refused: nothing of it stands.
       if (kept.earlier) s.keyChange = kept.earlier;
       else delete s.keyChange;
-      await persist();
+      await persist().catch((error: unknown) => console.error("moose: a refused change of keys is still kept:", error));
       await refusal(response);
     }
     await takeNewKeys(kept);
@@ -9533,17 +10809,106 @@ async function finishKeyChange(
   await run;
 }
 
+/// Held by the tab that changes the account's keys.
+const KEYS_LOCK = "moose-keys";
+/// How long other tabs wait for it as they start, and it for its places.
+const KEYS_CHANGE_MS = 20_000;
+
+/// Whether every place that is reached has the new keys, and what this
+/// device reads there is saved.
+async function keysArrived(s: Saved) {
+  const until = Date.now() + KEYS_CHANGE_MS;
+  const waits = ({ screen }: { screen: Pick<Screen, "view" | "ready" | "waiting"> }, kept?: { intent: string | null }) => {
+    const open = (channel: { id: number; kind: string; canView: boolean }) => channel.kind === "voice" || !channel.canView || screen.ready.includes(channel.id) || screen.waiting.includes(channel.id);
+    return !!kept && (/"rotate"/.test(kept.intent ?? "") || !screen.view?.community?.channels.every(open));
+  };
+  while (saved === s && Date.now() < until) {
+    const at = [...conns.values()];
+    const reached = at.filter((c) => c.screen.connection === "online");
+    const left = at.some((c) => c.screen.connection === "connecting") || reached.some((c) => waits(c, keptOf(c)) || [...c.spaces.values()].some((k) => waits(k, s.spaces[k.key])));
+    if (!left) break;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  if (saved === s) await persist();
+}
+
 /// Moves this device to the keys of the key change it kept, once its home
 /// holds the change: every engine starts afresh with the new keys, and in
 /// each community and conversation this identity was a member of, signs
-/// the `RotateIdentity` entry that moves the membership to them.
+/// the `RotateIdentity` entry that moves the membership to them. The home
+/// has them by now, so nothing that fails here stops the rest.
 async function takeNewKeys(change: KeptKeyChange) {
   const s = saved;
   if (!s) return;
+  // Between two saves: one under way takes the drafts and the messages not
+  // sent as the old identity's, and its end would pass for that of the save
+  // that hands them to the new one.
+  let changed = false;
+  await saver.also(async () => {
+    if (saved !== s || s.identity === change.identity) return;
+    changeKeys(s, change);
+    keysAnew = {};
+    changed = true;
+  });
+  if (!changed) return;
+  const edits = [...keptEdits].filter(([, edit]) => edit.tab);
+  for (const [key, edit] of edits) keepEdit(key, notSent(edit, EDIT_OLD_KEYS));
+  try {
+    await persist();
+  } catch (error) {
+    // Another tab has them already: this one starts again from there.
+    if (error instanceof StaleKey) return;
+    // Saved again by itself; until then a start takes the change it kept.
+    console.error("moose: the new keys couldn't be saved yet:", error);
+  }
+  if (saved !== s) return;
+  const each = (keys: string[], start: (key: string) => unknown) => {
+    for (const key of keys) {
+      try {
+        start(key);
+      } catch (error) {
+        console.error("moose: a place didn't open under the new keys; the next start tries again:", error);
+      }
+    }
+  };
+  each(Object.keys(s.servers), open);
+  each(Object.keys(s.spaces), openSpace);
+  settling = keysArrived(s).catch((error: unknown) => console.error("moose: the new keys' groups aren't saved yet:", error));
+  for (const [key] of edits) {
+    const k = placeKnown(placeOfKey(key));
+    if (k) k.screen.notice = EDIT_OLD_KEYS;
+  }
+  push();
+  // The home's session names the new device now.
+  void proveSession();
+  void lockToRecovery();
+}
+
+/// Whether `intent` opens a place this account is in already, on a device
+/// that hasn't been there yet.
+function onlyOpens(intent: string): boolean {
+  return Object.keys(JSON.parse(intent) as object).every((k) => k === "root" || k === "names");
+}
+
+/// Puts the keys of `change` in `s`, with every engine ended.
+function changeKeys(s: Saved, change: KeptKeyChange) {
   const roots = new Map<string, string | undefined>();
   // The epoch keys this browser held, so history it could read stays
   // readable to its new device.
   const keys = new Map<string, string>();
+  // The keys that open the communities' names, which the new identity can't
+  // derive: with no message read yet, nothing else brings them.
+  const names = new Map<string, string>();
+  const take = (key: string, session: Session) => {
+    try {
+      const { community } = JSON.parse(session.view(Date.now())) as View;
+      if (community?.namesKey) names.set(key, community.namesKey);
+      keys.set(key, session.epoch_keys());
+    } catch (error) {
+      // One that broke off: from what it saved, below.
+      console.error("moose: an engine didn't give its keys:", error);
+    }
+  };
   for (const c of allConns()) {
     // A connection that only signs in (for a member key, or the identity
     // beside one) keeps no community of the server's own.
@@ -9551,10 +10916,10 @@ async function takeNewKeys(change: KeptKeyChange) {
     if (own) roots.set(c.host, c.screen.view?.community?.root);
     // One whose community is followed elsewhere only signs in: that
     // session (among `spaces`) holds its keys.
-    if (own && c.session && !c.community) keys.set(c.host, c.session.epoch_keys());
+    if (own && c.session && !c.community) take(c.host, c.session);
     for (const space of c.spaces.values()) {
       roots.set(space.key, space.screen.view?.community?.root);
-      if (space.session) keys.set(space.key, space.session.epoch_keys());
+      if (space.session) take(space.key, space.session);
     }
   }
   // Not running (the app is starting): from what it saved.
@@ -9562,7 +10927,7 @@ async function takeNewKeys(change: KeptKeyChange) {
     if (keys.has(key) || !snapshot) return;
     try {
       const session = Session.restore(unb64(snapshot), serverName(host));
-      keys.set(key, session.epoch_keys());
+      take(key, session);
       session.free();
     } catch {
       // Unreadable: its history goes with it.
@@ -9571,8 +10936,9 @@ async function takeNewKeys(change: KeptKeyChange) {
   for (const [host, kept] of Object.entries(s.servers)) fromSnapshot(host, kept.at?.host ?? host, kept.snapshot);
   for (const [key, kept] of Object.entries(s.spaces)) fromSnapshot(key, kept.at?.host ?? key.slice(0, key.lastIndexOf("/")), kept.snapshot);
   for (const c of allConns()) close(c);
-  const rotate = (root: string | undefined) =>
-    JSON.stringify({ rotate: { statement: change.statement }, ...(root ? { root } : {}) });
+  const named = (key: string) => (names.has(key) ? { names: names.get(key) } : {});
+  const rotate = (key: string, root: string | undefined) =>
+    JSON.stringify({ rotate: { statement: change.statement }, ...(root ? { root } : {}), ...named(key) });
   // Where a community knows this account by a member key, the new member
   // key takes its membership over, by the statement its member recovery
   // key signed.
@@ -9584,19 +10950,19 @@ async function takeNewKeys(change: KeptKeyChange) {
     kept.snapshot = null;
     kept.inherit = keys.get(host);
     // A join still under way goes on as the new identity's own.
-    if (kept.intent === null) {
-      if (!member) kept.intent = rotate(root);
+    if (kept.intent === null || onlyOpens(kept.intent)) {
+      if (!member) kept.intent = rotate(host, root);
       // One whose member key couldn't be replaced is signed in to under
       // it, as a new device is.
-      else kept.intent = JSON.stringify({ ...(statement ? { rotate: { statement } } : {}), root: member.root });
+      else kept.intent = JSON.stringify({ ...(statement ? { rotate: { statement } } : {}), root: member.root, ...named(host) });
     }
   }
   if (change.members) s.members = change.members;
   for (const [key, kept] of Object.entries(s.spaces)) {
     kept.snapshot = null;
     kept.inherit = keys.get(key);
-    if (kept.intent === null) {
-      kept.intent = rotate(roots.get(key) ?? s.conversations.find((e) => e.conversation === key)?.root);
+    if (kept.intent === null || onlyOpens(kept.intent)) {
+      kept.intent = rotate(key, roots.get(key) ?? s.conversations.find((e) => e.conversation === key)?.root);
     }
   }
   s.identity = change.identity;
@@ -9607,19 +10973,6 @@ async function takeNewKeys(change: KeptKeyChange) {
   whoAmI(s);
   confirmed.clear();
   if (was && KEEP_HISTORY) writtenAs = was;
-  const edits = [...keptEdits].filter(([, edit]) => edit.tab);
-  for (const [key, edit] of edits) keepEdit(key, notSent(edit, EDIT_OLD_KEYS));
-  await persist();
-  for (const host of Object.keys(s.servers)) open(host);
-  for (const key of Object.keys(s.spaces)) openSpace(key);
-  for (const [key] of edits) {
-    const k = placeKnown(placeOfKey(key));
-    if (k) k.screen.notice = EDIT_OLD_KEYS;
-  }
-  push();
-  // The home's session names the new device now.
-  void proveSession();
-  void lockToRecovery();
 }
 
 /// The account's name at this device's home, from its document until the
@@ -10016,15 +11369,39 @@ async function signingIn(): Promise<{ deviceKey: string; pending: PendingDevice 
   return { deviceKey: pending.deviceKey, pending };
 }
 
+/// Signs in to the account `name` here by its password, for the device `of`
+/// gives, asked once the password is known to be right, or for none.
+async function signInByPassword(name: string, password: string, of?: () => ReturnType<typeof signingIn>) {
+  const login = new PasswordLogin(password);
+  try {
+    const started = await api<{ ceremony: string; response: string }>("/v1/account/password/login/start", { name, request: login.request });
+    let finished: { finalization: string; exportKey: string };
+    try {
+      finished = JSON.parse(login.finish(password, started.response)) as typeof finished;
+    } catch {
+      throw new Problem("That name and password don't match an account here.");
+    }
+    const device = await of?.();
+    const session = await api<{ token: string; name: string }>("/v1/account/password/login/finish", {
+      ceremony: started.ceremony,
+      finalization: finished.finalization,
+      ...(device ? { device_key: device.deviceKey } : {}),
+    });
+    return { session, exportKey: finished.exportKey, device };
+  } finally {
+    login.free();
+  }
+}
+
 /// Ends a sign-in for `device`, once its session and vault key are at hand.
 async function signedInBy(
   session: { token: string; name: string },
   device: { pending: PendingDevice | null },
   vaultKey: string,
   items: VaultItem[],
-  inviteCode?: string,
+  how: SignInWays,
 ) {
-  if (device.pending) return signInWith(session, device.pending, vaultKey, items, { inviteCode });
+  if (device.pending) return signInWith(session, device.pending, vaultKey, items, how);
   const here = await accountHere(session.name);
   if (!saved || !here) {
     signOut(session.token);
@@ -10048,6 +11425,8 @@ interface SignInWays {
   seen?: VaultSeen;
   /// Whatever the home left out.
   anyway?: boolean;
+  /// The person gave the account's password here.
+  byPassword?: true;
 }
 
 /// Goes on with the sign-in that was stopped, after reading the vault again.
@@ -10074,7 +11453,7 @@ async function signInWith(
   items: VaultItem[],
   how: SignInWays,
 ) {
-  const { inviteCode, seen, anyway } = how;
+  const { inviteCode, seen, anyway, byPassword } = how;
   const open = (item: string, ciphertext: string) => new TextDecoder().decode(vault_open(vaultKey, item, ciphertext));
   /// What `item` holds; null where the home left it out, or gave something
   /// that doesn't open.
@@ -10188,6 +11567,7 @@ async function signInWith(
     // What the other one saw, this one doesn't hold yet.
     ...(seen ? { vaultSeen: { ...seen, lacks: lacksAll(seen) } } : {}),
     ...(listsFrom ? { listsFrom } : {}),
+    ...(byPassword ? { keyStore: byPassword } : {}),
     // The person was told just now.
     ...(anyway ? { olderLists: { at: Date.now(), back: false, done: true }, listsAnyway: true } : {}),
   };
@@ -10253,7 +11633,7 @@ async function signInRecovery(name: string, recovery: string, password: string, 
     await setPassword(session.token, vaultKey, password, (upload) => ({
       recovery: recovery_order(recovery, location.hostname, "password", upload, session.token),
     }));
-    await signedInBy(session, device, vaultKey, items, inviteCode);
+    await signedInBy(session, device, vaultKey, items, { inviteCode, byPassword: true });
   } catch (e) {
     if (!(e instanceof Problem && e.code === LISTS_OLDER)) void signOut(session.token);
     throw e;
@@ -10274,6 +11654,7 @@ const LISTS_OLDER = "LISTS_OLDER";
 /// Whether this device has its own copy of the vault's `item`.
 function holdsItem(item: string): boolean {
   if (item === "profile") return !!saved?.profileKey;
+  if (item === ownKey?.item) return true;
   return item === "identity" || isVaultList(item);
 }
 
@@ -11109,11 +12490,15 @@ async function moveLoses(): Promise<string | null> {
   let lost = [...listsLacking, ...Object.keys(saved.vaultSeen?.lacks ?? {})];
   const { token } = saved;
   if (token && saved.vaultKey && !movedTo()) {
-    // As it is before this device puts anything back.
-    await vault.idle;
-    const listing = await within(vault.list(() => vaultItems(token)).catch(() => null), HOME_TIMEOUT_MS);
-    if (listing) lost = lostFrom(listing, holdsItem, isVaultList);
-    if (listing) await within(readVault(), HOME_TIMEOUT_MS);
+    const look = async () => {
+      // As it is before this device puts anything back.
+      await vault.idle;
+      const listing = await vault.list(() => vaultItems(token));
+      if (!listing) return;
+      lost = lostFrom(listing, holdsItem, isVaultList);
+      await readVault();
+    };
+    await within(look().catch(() => undefined), HOME_TIMEOUT_MS);
   }
   // What this app doesn't know stays behind in any case.
   const known = lost.filter((item) => item in ITEM_NAMES);
@@ -11288,6 +12673,7 @@ function whoAmI(state: Saved) {
 }
 
 async function finishAccount(state: Saved, session: { token: string }) {
+  if (!saved && !KEEP_HISTORY) await globalStore().begin().catch(staleThrows);
   if (!saved && KEEP_HISTORY) {
     history = await globalStore().newHistory(openHistory).catch(staleThrows);
     keepWarning = history ? null : KEEPS_NONE;
@@ -11300,6 +12686,7 @@ async function finishAccount(state: Saved, session: { token: string }) {
   await persist();
   void proveSession();
   void lockToRecovery();
+  void tendKey();
   active = state.home;
   openHome();
   for (const key of Object.keys(state.servers)) {
@@ -11406,12 +12793,23 @@ async function openAccount(step?: string): Promise<Opened> {
   if (!KEEP_HISTORY) await store.eraseDrafts();
   if (!raw) {
     push();
-    return { account: false };
+    return { account: false, fresh: store.neverHeld() };
   }
   await ready;
   saver.found(await store.loadQueued());
   saved = upgrade(raw, location.host);
+  // Never saved, and gone now: only the person has the system's key store take
+  // over then, by "Use it…".
+  if (saved.recovery && !unsavedRecovery()) delete saved.keyStore;
   saved.recovery = unsavedRecovery();
+  noteOwnKey(
+    store.way("account")
+      ? await store.deviceKey().catch((error: unknown) => {
+          console.warn("moose: this device's copy of its secret in the vault didn't open:", error);
+          return null;
+        })
+      : null,
+  );
   // Shares a lock change left at the home go once it is reached.
   if (store.isRemote() || store.hasStale()) {
     void store
@@ -11468,6 +12866,7 @@ function atWork() {
   // The server list at once, as it says when it can't be saved.
   void syncList();
   void readVault();
+  void tendKey();
   void flushOutbox();
   void signedInAtHome()
     .then(lookForRemoval)
@@ -11521,7 +12920,7 @@ function reading(request: { conversation?: string; channel: number }): Reading |
 
 /// Requests that begin without the engine and wait for it where they need
 /// it: what a first visit shows doesn't wait for a megabyte to arrive.
-const BEFORE_ENGINE: ReadonlySet<Request["op"]> = new Set(["init", "preview", "signupOpen"]);
+const BEFORE_ENGINE: ReadonlySet<Request["op"]> = new Set(["init", "preview", "signupOpen", "systemAnswer"]);
 
 /// The shown community's invites, each with its link where this device made
 /// it. Links that no longer work are forgotten.
@@ -11598,6 +12997,7 @@ function orRefused(screen: { notice: string | null; failures: number }, send: ()
 
 async function serve(request: Request): Promise<unknown> {
   if (!BEFORE_ENGINE.has(request.op)) await ready;
+  if (storageWarning && needsStoring(request)) throw new Problem(`That wasn't done. ${storageWarning}`);
   switch (request.op) {
     case "joinCall":
     case "callRoom":
@@ -11636,27 +13036,39 @@ async function serve(request: Request): Promise<unknown> {
       return Object.fromEntries(members.map((m) => [m.id, { name: m.nickname || m.name, address: m.address }]));
     }
     case "init": {
-      store = await Store.open();
-      const locked = store.locked();
+      // A change of keys another tab makes starts groups anew, which this
+      // one has only from what that tab saves.
+      await within(navigator.locks.request(KEYS_LOCK, { mode: "shared" }, () => undefined), KEYS_CHANGE_MS);
       stepAsked = request.step;
-      if (locked) return { locked: lockedWays(locked) };
-      // Another tab may set a lock meanwhile.
-      return openAccount(stepAsked).catch(staleThrows);
+      return opening(async () => {
+        store = await Store.open();
+        store.room = needRoom;
+        store.onClosed = (error) => saved && notStored(error);
+        return openOrLocked();
+      });
     }
+    case "systemAnswer":
+      systemAsked.get(request.id)?.(request.answer);
+      systemAsked.delete(request.id);
+      return null;
+    case "unlockAgain":
+      if (!store?.locked()) throw new Problem("This device isn't locked.");
+      return opening(openOrLocked);
+    case "unlockOther":
+      dontWait?.();
+      return null;
+    case "unlockByAccount":
+      return opening(() => unlockByAccount(request.name, request.password));
+    case "unlockedAsIs":
+      accountProof = null;
+      return null;
     case "unlock": {
       if (!store || !store.locked()) throw new Problem("This device isn't locked.");
-      let failures = 0;
-      let total = 0;
-      try {
-        const opened = await store.unlock(lockProof(store, request), KEEP_HISTORY, homeLock());
-        if (opened.rekeyed) lockChannel.postMessage("locked");
-        ({ failures, total } = opened);
-      } catch (error) {
-        if (error instanceof WrongUnlock) throw new Problem(error.message, "WRONG");
-        if (error instanceof LockGone) throw new Problem(error.message, "GONE");
-        throw error;
-      }
-      return { ...(await openAccount(stepAsked).catch(staleThrows)), wrongTries: failures, totalTries: total };
+      const at = store;
+      return opening(async () => {
+        const { failures, total } = await unlockWith(await lockProof(at, request));
+        return { ...(await openAccount(stepAsked).catch(staleThrows)), wrongTries: failures, totalTries: total };
+      });
     }
     case "remember":
       // Nothing is kept for a page that outlives its account.
@@ -11664,44 +13076,41 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     case "lockState": {
       const passkey = store?.passkeyWay();
+      const typed = store?.typedWay();
       return {
         pin: !!store?.hasPin(),
+        digits: typed?.kind === "system-pin" || !!typed?.digits,
         passkey: passkey ? { credentialId: passkey.credentialId, salt: b64(passkey.salt) } : null,
+        asks: !!store?.asksProof(),
+        account: !!store?.way("account") && saved?.home === location.host && !movedTo(),
         idle: store?.idle() ?? null,
         remote: !!store?.isRemote(),
         remoteOffered: !!saved?.token && saved.home === location.host,
+        ...(store?.isUnfinished() ? { short: await shortToFinish(store.took()) } : {}),
       } satisfies LockState;
     }
+    case "systemState":
+      return systemState();
+    case "systemUse":
+      await keeping(() => useSystem(request));
+      return null;
+    case "systemSet":
+      await keeping(() => setKept(request));
+      return null;
+    case "systemStop":
+      await keeping(() => stopSystem(request.current));
+      return null;
     case "lockIdle":
       if (request.idle !== null && !IDLE_CHOICES.includes(request.idle)) throw new Problem("That isn't one of the choices.");
       await store?.setIdle(request.idle).catch(staleThrows);
       lockChannel.postMessage("changed");
       return null;
-    case "lockSet": {
-      if (!store || !saved) throw new Problem("Make an account first.");
-      if (store.asksProof() && !request.current) throw new Problem("Enter your current PIN or use your passkey.");
-      const proof = request.current ? lockProof(store, request.current) : null;
-      if ((request.pin === "keep" && !store.hasPin()) || (request.passkey === "keep" && !store.passkeyWay())) {
-        throw new Problem("This device's lock changed. Try again.");
-      }
-      const pin = request.pin && request.pin !== "keep" ? newPinWay(request.pin.pin) : request.pin;
-      const passkey = request.passkey && request.passkey !== "keep" ? newPasskeyWay(request.passkey) : request.passkey;
-      const firstLock = !store.isLockSet();
-      // Remote wipe stays as it is unless asked, and goes with the lock.
-      const remote = (request.remote ?? store.isRemote()) && !!(pin || passkey);
-      try {
-        await store.relock(proof, { pin, passkey }, history ?? KEEP_HISTORY, remote ? homeLock() : null, homeLock());
-      } catch (error) {
-        lockFailure(error, proof);
-      }
-      wakeAll();
-      // Other tabs reload, so none keeps offering what this one changed.
-      lockChannel.postMessage(firstLock && (pin || passkey) ? "locked" : "changed");
+    case "lockSet":
+      await keeping(() => setLock(request));
       return null;
-    }
     case "lockCheck": {
       if (!store) throw new Problem("Make an account first.");
-      const proof = lockProof(store, request.current);
+      const proof = await lockProof(store, request.current);
       try {
         await store.check(proof, homeLock());
       } catch (error) {
@@ -11722,7 +13131,8 @@ async function serve(request: Request): Promise<unknown> {
       saved = null;
       saver.forget();
       await saver.settled();
-      await Store.erase();
+      await (store ? store.erase() : Store.erase()).catch(staleThrows);
+      lockChannel.postMessage("signed out");
       return null;
     }
     case "preview": {
@@ -11771,6 +13181,7 @@ async function serve(request: Request): Promise<unknown> {
         active = key;
         atHome = false;
         if (!c || !outOf(c)) {
+          if (c && intent.names && intent.root === c.screen.view?.community?.root) openNames(c, intent.names);
           push();
           return null;
         }
@@ -11898,6 +13309,7 @@ async function serve(request: Request): Promise<unknown> {
           item: "wrap/password",
           ciphertext: wrap_for_password(made.vaultKey, finished.exportKey),
         });
+        made.state.keyStore = true;
         const signedIn = await api<{ token: string }>("/v1/account/password/register/finish", {
           ceremony: started.ceremony,
           upload: finished.upload,
@@ -12011,12 +13423,17 @@ async function serve(request: Request): Promise<unknown> {
               previews: request.previews ?? [],
             };
       const thread = request.thread ? { id: request.thread.id, hash: request.thread.hash } : null;
+      // It goes with its message, on every device and server.
+      const its = k ? withEdits(k, request.channel, request.target)[0] : undefined;
+      const lasting = its ? { disappearsAfter: its.disappearsAfter ?? 0, targetTime: its.serverTime } : {};
       orRefused(target.screen, () => {
         const sendId = request.op === "edit" ? b64(crypto.getRandomValues(new Uint8Array(16))) : undefined;
-        const sent = target.session.send_content(request.channel, JSON.stringify({ ...message, thread, sendId }), Date.now());
+        const sent = target.session.send_content(request.channel, JSON.stringify({ ...message, ...lasting, thread, sendId }), Date.now());
         // In place of one that wasn't taken before.
         if (request.op === "edit") {
-          keepEdit(editKey(where, request.channel, request.target), { text: request.text.trim(), ref: request.targetRef, sent, sendId, tab: TAB });
+          const key = editKey(where, request.channel, request.target);
+          keepEdit(key, { text: request.text.trim(), ref: request.targetRef, sent, sendId, tab: TAB });
+          unstored.set(key, keptEdits.get(key)!);
         }
         target.flush();
       });
@@ -12050,25 +13467,27 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "openThread": {
       const c = conns.get(active);
-      if (!c?.session) throw new Problem("Not connected yet.");
+      const session = c && engineOf(c);
+      if (!session) throw new Problem("Not connected yet.");
       readingOf(active, c, request.channel)?.open(request.root);
-      c.session.load_thread(request.channel, request.root);
-      after(c);
+      session.load_thread(request.channel, request.root);
+      flush(c);
       return null;
     }
     case "setPins": {
       const c = conns.get(active);
-      if (!c?.session) throw new Problem("Not connected yet.");
-      c.session.set_pins(request.channel, JSON.stringify(request.pins), Date.now());
+      const session = c && engineOf(c);
+      if (!session) throw new Problem("Not connected yet.");
+      session.set_pins(request.channel, JSON.stringify(request.pins), Date.now());
       c.screen.notice = null;
-      after(c);
+      flush(c);
       return null;
     }
     case "command": {
       const c = shown();
       orRefused(c.screen, () => {
-        c.session!.send_command(request.channel, request.bot, request.name, request.args, Date.now());
-        after(c);
+        engineOf(c)!.send_command(request.channel, request.bot, request.name, request.args, Date.now());
+        flush(c);
       });
       push();
       return null;
@@ -12523,23 +13942,23 @@ async function serve(request: Request): Promise<unknown> {
     case "report": {
       const c = shown();
       orRefused(c.screen, () => {
-        c.session!.report(request.channel, request.id, request.reason, request.comment, Date.now());
-        after(c);
+        engineOf(c)!.report(request.channel, request.id, request.reason, request.comment, Date.now());
+        flush(c);
       });
       push();
       return null;
     }
     case "fetchReports": {
       const c = shown();
-      c.session!.fetch_reports();
-      after(c);
+      engineOf(c)!.fetch_reports();
+      flush(c);
       return null;
     }
     case "closeReport": {
       const c = shown();
       c.screen.notice = null;
-      c.session!.close_report(request.id, Date.now());
-      after(c);
+      engineOf(c)!.close_report(request.id, Date.now());
+      flush(c);
       push();
       return null;
     }
@@ -12636,7 +14055,7 @@ async function serve(request: Request): Promise<unknown> {
           "NO_PRF",
         );
       }
-      await signedInBy(session, device, vaultKey, items, request.inviteCode);
+      await signedInBy(session, device, vaultKey, items, { inviteCode: request.inviteCode });
       return null;
     }
     case "signUpAgain":
@@ -12646,36 +14065,18 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     case "signInPassword": {
       const name = nameHere(request.name);
-      const login = new PasswordLogin(request.password);
-      try {
-        const started = await api<{ ceremony: string; response: string }>("/v1/account/password/login/start", {
-          name,
-          request: login.request,
-        });
-        let finished: { finalization: string; exportKey: string };
-        try {
-          finished = JSON.parse(login.finish(request.password, started.response)) as typeof finished;
-        } catch {
-          throw new Problem("That name and password don't match an account here.");
-        }
+      const { session, exportKey, device } = await signInByPassword(name, request.password, async () => {
         await dropPendingUnlessFor(name);
-        const device = await signingIn();
-        const session = await api<{ token: string; name: string }>("/v1/account/password/login/finish", {
-          ceremony: started.ceremony,
-          finalization: finished.finalization,
-          device_key: device.deviceKey,
-        });
-        const items = await vaultItems(session.token);
-        const wrapped = items.find((i) => i.item === "wrap/password");
-        if (!wrapped) {
-          void signOut(session.token);
-          throw new Problem("This account has no password set. Sign in with its passkey.");
-        }
-        const vaultKey = unwrap_for_password(wrapped.ciphertext, finished.exportKey);
-        await signedInBy(session, device, vaultKey, items, request.inviteCode);
-      } finally {
-        login.free();
+        return signingIn();
+      });
+      const items = await vaultItems(session.token);
+      const wrapped = items.find((i) => i.item === "wrap/password");
+      if (!wrapped) {
+        void signOut(session.token);
+        throw new Problem("This account has no password set. Sign in with its passkey.");
       }
+      const vaultKey = unwrap_for_password(wrapped.ciphertext, exportKey);
+      await signedInBy(session, device!, vaultKey, items, { inviteCode: request.inviteCode, byPassword: true });
       return null;
     }
     case "signInGoOn":
@@ -12723,11 +14124,19 @@ async function serve(request: Request): Promise<unknown> {
       }
       keyChange?.password?.registration.free();
       keyChange = null;
+      keysTaken = false;
       const own = keysOf(saved).document;
       const current = (await homeDocument(homeName(saved))) ?? own;
       if (info(current).identity !== info(own).identity) {
-        if (await lookForKeyChange()) return null;
+        keysTaken = await lookForKeyChange();
+        if (keysTaken) return null;
         throw new Problem("Your server holds other keys for this account than this device. Try again in a moment.");
+      }
+      const unfinished = unfinishedIn(saved);
+      if (unfinished.length > 0) {
+        throw new Problem(
+          `Your last change of keys hasn't reached ${unfinished.join(", ")} yet. It goes on by itself once the server there answers. If that server is gone, leave what was on it, then change your keys.`,
+        );
       }
       if (!request.anyway) {
         // As it is before this device puts anything back, which would hide
@@ -12796,6 +14205,10 @@ async function serve(request: Request): Promise<unknown> {
     case "changeKeysFinish": {
       const change = keyChange;
       keyChange = null;
+      if (!change && keysTaken) {
+        keysTaken = false;
+        return null;
+      }
       if (!change || change.passkey !== (request.passkey !== null)) {
         change?.password?.registration.free();
         throw new Problem("Start again: the key change was interrupted.");
@@ -12871,6 +14284,7 @@ async function serve(request: Request): Promise<unknown> {
       if (saved) {
         saved.recovery = null;
         await persist();
+        void tendKey();
       }
       push();
       return null;

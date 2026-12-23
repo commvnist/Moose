@@ -13,11 +13,11 @@ const at = (path) => fileURLToPath(new URL(`../../${path}`, import.meta.url));
 /// these, wherever they stand. Adding a use adds its line here.
 const PROTOCOL = [
   // Signatures (crates/core/src/keys.rs).
-  ..."device-certificate,identity-document,rotation-statement,recovery-change,login-challenge,community-entry,attestation,vouch,message,inbox-item,move-proof,server-card,load-card,call-ticket,ticket-presentation,peer-request,copy-grant,hub-request,network-list,reachability,invite-proof,member-binding,report-key,bot-card,session-proof,hand-over,recovery-order,safety-number"
+  ..."device-certificate,identity-document,rotation-statement,recovery-change,login-challenge,community-entry,attestation,vouch,message,inbox-item,move-proof,server-card,load-card,call-ticket,ticket-presentation,peer-request,copy-grant,hub-request,network-list,reachability,invite-proof,member-binding,report-key,bot-card,session-proof,hand-over,recovery-order,safety-number,device-start,member-status"
     // Vaults, recovery, messages, names, tokens, reports, bots and files.
     .concat(",vault-wrap passkey,vault-wrap password,vault-wrap recovery,recovery sign,recovery seal,member-device,member-recovery")
     .concat(",epoch-key,channel-key,envelope,key-commitment,keyring,head,message ref,committer,names-key,names-key derive")
-    .concat(",name community,name category,name channel,name topic,name role,name nickname,name ban-reason,name reason,name profile")
+    .concat(",name community,name category,name channel,name topic,name role,name nickname,name ban-reason,name reason,name profile,name older-key,name status")
     .concat(",bot command,invite code key,report seal,report,send-token,token-key,attach-secret,delete-secret,delete-tag,sealed-send-id")
     // The web app's passkeys and device lock.
     .concat(",vault prf salt 000001,device-lock kek,device-lock auth,device-lock share,device-lock wrap,device-lock system-pin")
@@ -43,11 +43,14 @@ const KEPT = {
   "web/src/worker.ts": ["server", "load", "id/", "profile/", "rotation/"]
     .map((path) => `/.well-known/moose/${path}`)
     // Between two tabs.
-    .concat(`"moose-lock"`),
+    .concat(`"moose-lock"`, `"moose-key-store"`)
+    // In the account's vault, which every device of it reads.
+    .concat(`"device-key/"`),
   "web/src/App.tsx": [`"moose-move"`, `"moose-move-ready"`],
   "web/src/Settings.tsx": [`"moose-move"`, `"moose-move-ready"`],
   // In the browser: a new name opens an empty database, or forgets a choice.
-  "web/src/store.ts": [`"moose"`, `"moose-history"`, `"moose-search"`, `"moose-push"`, `"moose-search-index"`],
+  "web/src/store.ts": [`"moose"`, `"moose-history"`, `"moose-search"`, `"moose-push"`, `"moose-search-index"`, `DUE = "due"`, `NAMES = "names"`],
+  "web/src/keep.ts": [`"moose.hadAccount"`],
   "web/src/voice.ts": [`"moose.voice"`],
   "web/src/sounds.ts": [`"moose.sounds"`],
   "web/src/emoji.ts": [`"moose.emoji"`],
@@ -63,6 +66,11 @@ const KEPT = {
   "android/native/app/src/main/AndroidManifest.xml": [`android:scheme="moose"`],
   // The servers saved in the Android app, and the links it opens.
   [`${JAVA}/Servers.java`]: [`getSharedPreferences("moose"`],
+  // The page's way to the system's key store, and the key there: under
+  // another alias nothing sealed before opens.
+  [`${JAVA}/KeyBridge.java`]: [`"mooseKeys"`],
+  [`${JAVA}/PhoneKeys.java`]: [`"moose-device-key"`],
+  "desktop/src/preload.cjs": [`"mooseDesktop"`],
   [`${JAVA}/Routes.java`]: [`"moose".equalsIgnoreCase(`],
   // The desktop app's: Electron names its data folder and its keychain
   // entry after `productName` here, and Linux its package after `name`.

@@ -1,8 +1,10 @@
 // Messages between the page and the worker that holds the keys. The page
-// never sees a secret other than a passkey's PRF output, which only the
-// page can obtain and which it hands straight to the worker.
+// never sees a secret other than a passkey's PRF output and what the
+// system's key store keeps for this device, which only the page can obtain
+// and which it hands straight to the worker.
 
 import type { Change } from "./changes";
+import type { KeyStoreAnswer, KeyStoreCall, KeyStoreError, KeyStoreKind } from "./keyStore";
 import type { PlaceEntry } from "./levels";
 import type { BlockedEntry, ConversationEntry, FriendEntry, ListEntry, MemberEntry, SearchHit, SearchResult, VerifiedEntry } from "./store";
 
@@ -47,15 +49,27 @@ export type Request =
   | { op: "init"; step?: string }
   /// Keeps where the person is, by that step.
   | { op: "remember"; step: string; place: Spot }
-  /// Opens a locked device with its PIN or passphrase, or its passkey's
+  /// Opens a locked device with its PIN or password, or its passkey's
   /// PRF output (base64url) for the lock's salt.
   | { op: "unlock"; pin: string }
   | { op: "unlock"; prf: string }
+  /// Asks the system's key store again; answers as `init` does.
+  | { op: "unlockAgain" }
+  /// Goes on to the other ways while the system's key store hasn't answered;
+  /// once it opens the device, the page starts again.
+  | { op: "unlockOther" }
+  /// Opens it with its account's name and password, by the secret the
+  /// account's vault keeps for it.
+  | { op: "unlockByAccount"; name: string; password: string }
+  /// The person sets no new PIN or password after that.
+  | { op: "unlockedAsIs" }
+  /// The system's key store's answer to the worker's call `id` (`Push`).
+  | { op: "systemAnswer"; id: number; answer: KeyStoreAnswer }
   | { op: "lockState" }
   /// Minutes without input after which a locked device locks again, or
   /// null for only when the app closes.
   | { op: "lockIdle"; idle: number | null }
-  /// Sets how this device unlocks: each of the PIN or passphrase and the
+  /// Sets how this device unlocks: each of the PIN or password and the
   /// passkey (its credential, the lock's salt and the PRF output for it,
   /// base64url) set anew, kept, or dropped (null); neither turns the lock
   /// off. `current` proves a way set now, when one is.
@@ -67,6 +81,30 @@ export type Request =
       /// Remote wipe on or off; left out, as it is.
       remote?: boolean;
     }
+  /// How the system's key store and this device stand. The system may ask the
+  /// person for a password first.
+  | { op: "systemState" }
+  /// Has the system's key store keep this device's key from its next start
+  /// on: `password` is the account's, or `current` proves the device's own
+  /// where the account has none.
+  | { op: "systemUse"; password: string }
+  | { op: "systemUse"; current: { pin: string } }
+  /// Changes how a device whose key the system's key store keeps opens: its
+  /// own PIN or password set anew, kept, or dropped (null), and whether it
+  /// is asked for each time the app opens. `current` proves it where it is
+  /// asked for now; `byAccount` stands for the account's password this run
+  /// was opened with.
+  | {
+      op: "systemSet";
+      current?: { pin: string } | { byAccount: true };
+      pin: { pin: string } | "keep" | null;
+      asks: boolean;
+      /// Remote wipe on or off; left out, as it is.
+      remote?: boolean;
+    }
+  /// Puts the device's key back beside its data, or under its PIN or
+  /// password alone where that is asked for each time.
+  | { op: "systemStop"; current?: { pin: string } }
   /// Checks the proof a lock change will carry, before a passkey is made
   /// for it, so a wrong one leaves no passkey behind.
   | { op: "lockCheck"; current: { pin: string } | { prf: string } }
@@ -111,6 +149,8 @@ export type Request =
       /// Set by the worker as it first goes: 16 random bytes (base64url)
       /// that make every try of it one message to its server.
       sendId?: string;
+      /// Set with it: how long it was to stay then, in seconds.
+      disappearsAfter?: number;
     }
   /// Sends a message that failed once more, or forgets it.
   | { op: "sendAgain" | "discard"; key: string; conversation?: string }
@@ -799,6 +839,14 @@ export interface View {
   removed: boolean;
   /// Read from a replica, read-only, while its hub can't be reached.
   reading: boolean;
+  /// Whether the server deletes messages that disappear.
+  hubClears: boolean;
+  /// How far its clock is ahead of this device's, in seconds; null while
+  /// that isn't known.
+  serverAhead: number | null;
+  /// A time two other members have reached, by what they signed (Unix
+  /// seconds): the server's clock can't be before it.
+  newestSent: number;
   community: {
     name: string;
     /// The founding entry's hash, base64url: invite links carry it.
@@ -828,6 +876,10 @@ export interface View {
     revealingInvites: number;
     /// The member the owner offers the community to, hex.
     offeredTo: string | null;
+    /// How long messages stay that are sent from now on, in seconds; 0: for
+    /// good.
+    messageTimer: number;
+    mayChangeTimer: boolean;
     /// This member's permissions across the community.
     permissions: number;
     webhooks: Webhook[];
@@ -892,6 +944,15 @@ export interface ChatMessage {
   deleted?: boolean;
   /// Deleted on this device only.
   hidden?: boolean;
+  /// How long it stays, in seconds, as its sender signed it (expiry.ts);
+  /// absent for one that stays for good.
+  disappearsAfter?: number;
+  /// When this device first had it (Unix seconds, its own clock); absent
+  /// where an app kept it that knew no such messages.
+  received?: number;
+  /// What is left of one that disappeared: only its place, for the replies
+  /// that need it.
+  disappeared?: boolean;
   /// This member's deletion of it waits to be sent.
   deleting?: boolean;
   /// This member's edit of it that waits to be sent, shown in its place.
@@ -1119,6 +1180,9 @@ export interface Screen {
   warning: string | null;
   /// `warning` tells of something that is over, and goes once read.
   warningEnds: boolean;
+  /// `warning` says that nothing can be stored on this device, so the app
+  /// connects to no server for now.
+  storageFails: boolean;
   /// What ends `warning`: signing in to the account on this device, or
   /// making it again at a home that doesn't have it any more.
   signIn: "again" | "anew" | null;
@@ -1483,7 +1547,10 @@ export type Push =
   /// were changed on another device, and it kept nothing.
   | { type: "removed"; keysChanged: boolean }
   /// Another tab locked this device: reload into the unlock screen.
-  | { type: "reload" };
+  | { type: "reload" }
+  /// Asks the page to call the system's key store, and answer by
+  /// `systemAnswer`.
+  | { type: "system"; id: number; call: KeyStoreCall; bytes?: Uint8Array };
 
 /// What `init` answers: whether an account is kept here, or how to
 /// unlock the device that keeps it.
@@ -1510,7 +1577,9 @@ export interface SearchReply extends SearchResult {
 export type InitReply = Opened | { locked: LockedWays };
 
 /// `kept`: what this device remembers of where the person was.
-export type Opened = { account: boolean; kept?: Remembered };
+/// `fresh`, without an account: none was ever here since the browser made this
+/// device's storage.
+export type Opened = { account: boolean; kept?: Remembered; fresh?: boolean };
 
 /// What the app shows: a community's channel, or Home with a conversation
 /// (null: friends).
@@ -1530,7 +1599,17 @@ export interface LockedWays {
   remote?: string;
   pin?: { digits: boolean };
   passkey?: { credentialId: string; salt: string };
+  /// Signing in to the account does.
+  account?: true;
+  /// The system's key store had a part in opening it, and gave nothing.
+  store?: { kind: KeyStoreKind | null; error: KeyStoreError };
+  /// The system's key store keeps its key, or did when it was locked.
+  kept?: true;
 }
+
+/// How a device was opened with its account's password. `ask`: the PIN or
+/// password it asks for each time can be set anew now.
+export type OpenedByAccount = Opened & { ask: boolean; wrongTries: number; totalTries: number };
 
 /// A passkey made to lock this device, with its PRF output.
 export interface LockPasskey {
@@ -1542,13 +1621,45 @@ export interface LockPasskey {
 /// What `lockState` answers.
 export interface LockState {
   pin: boolean;
+  /// That is a PIN, of digits only.
+  digits: boolean;
   passkey: { credentialId: string; salt: string } | null;
+  /// Something is asked for each time the app opens.
+  asks: boolean;
+  /// Signing in to the account opens this device too.
+  account: boolean;
   idle: number | null;
   /// Remote wipe is on.
   remote: boolean;
   /// Remote wipe can be turned on here: signed in on the home's own site.
   remoteOffered: boolean;
+  /// Set while messages kept here still wait for room to be sealed under this
+  /// lock's key: the bytes to free, null where the app can't tell.
+  short?: number | null;
 }
+
+/// What `systemState` answers.
+export interface SystemState {
+  kind: KeyStoreKind | null;
+  state: KeyStoreState;
+  /// With `room`: the bytes to free, null where the app can't tell the room.
+  short?: number | null;
+}
+
+/// Whether the system's key store keeps this device's key:
+///   used        it does
+///   waits       from the next start of the app on
+///   none        there is none here
+///   failed      it, or the account's server, didn't do its part this time
+///   signedOut   not before the person signed in again
+///   recovery    not before they saved their recovery key
+///   password    not before they entered their account's password here
+///   own         not before they entered the device's own, as the account has none
+///   noPassword  not before they set one, as neither has any
+///   moved       not here: the account is another server's now
+///   passkey     not while a passkey locks this device
+///   room        not before the disk has more room
+export type KeyStoreState = "used" | "waits" | "none" | "failed" | "signedOut" | "recovery" | "password" | "own" | "noPassword" | "moved" | "passkey" | "room";
 
 export interface Envelope {
   id: number;

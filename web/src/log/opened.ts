@@ -85,6 +85,16 @@ function letGo() {
   }
 }
 
+/// The files of a message that was deleted or disappeared aren't kept.
+client.onNotice((n) => {
+  if (n.type !== "unnotify") return;
+  for (const [key, e] of opened) {
+    if (!key.startsWith(`${n.place}|`) || key.split("|").at(-2) !== `${n.message}`) continue;
+    opened.delete(key);
+    void e.url.then((url) => URL.revokeObjectURL(url)).catch(() => {});
+  }
+});
+
 export function sizeText(bytes: number): string {
   if (bytes < 1000) return `${bytes} B`;
   if (bytes < 1_000_000) return `${(bytes / 1000).toFixed(1)} KB`;

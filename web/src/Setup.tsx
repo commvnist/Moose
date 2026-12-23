@@ -5,14 +5,16 @@ import { useEffect, useRef, useState } from "react";
 import { calls, useCall } from "./calls/live";
 import { date } from "./dates";
 import { CopyIcon } from "./icons";
+import { atRisk } from "./keep";
 import type { Screen } from "./protocol";
 import { client } from "./session";
+import { openSettings } from "./Settings";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice } from "./ui/Notice";
 
-type Step = "recovery" | "call" | "invite";
+type Step = "recovery" | "call" | "data" | "invite";
 
 const WORDS: Record<Step, { about: string; open: string }> = {
   recovery: {
@@ -20,6 +22,10 @@ const WORDS: Record<Step, { about: string; open: string }> = {
     open: "Show key",
   },
   call: { about: "Check that people can call each other here.", open: "Test a call" },
+  data: {
+    about: "Your browser may delete the messages kept on this device. See how to keep them.",
+    open: "See how",
+  },
   invite: { about: "Nobody else is here yet. Send someone a link to join.", open: "Invite…" },
 };
 
@@ -27,9 +33,19 @@ const WORDS: Record<Step, { about: string; open: string }> = {
 /// the steps it has shown, so it can say how many there are.
 const KEPT = "moose.setup";
 const LATER_MS = 7 * 24 * 60 * 60 * 1000;
+/// Set once the step about this device's data was opened or put away.
+const DATA_SEEN = "moose.dataSeen";
 /// How long a community is new: one its owner keeps to themself isn't
 /// unfinished for ever.
 const NEW_MS = 30 * 24 * 60 * 60 * 1000;
+
+function dataWasSeen(): boolean {
+  try {
+    return localStorage.getItem(DATA_SEEN) !== null;
+  } catch {
+    return false;
+  }
+}
 
 function kept(): { until: number; steps: Step[] } {
   try {
@@ -60,11 +76,24 @@ export function SetupCard({ screen, onInvite }: { screen: Screen; onInvite?: () 
     screen.callCheck && screen.view?.member
       ? (screen.view.community?.channels.find((c) => c.kind === "voice" && c.canConnect) ?? null)
       : null;
+  const [data, setData] = useState(false);
+  useEffect(() => {
+    if (!dataWasSeen()) void atRisk().then(setData);
+  }, []);
+  const dataSeen = () => {
+    setData(false);
+    try {
+      localStorage.setItem(DATA_SEEN, "1");
+    } catch {
+      // Storage may be off: the step then comes back at the next visit.
+    }
+  };
   const left: Step[] = [];
   if (screen.recovery) left.push("recovery");
   if (voice) left.push("call");
   const people = screen.view?.member ? (screen.view.community?.members.filter((m) => !m.bot) ?? []) : [];
   const alone = people.length === 1 && people[0].owner && people[0].joinedAt * 1000 > Date.now() - NEW_MS;
+  if (data) left.push("data");
   if (alone) left.push("invite");
   const step = left[0];
   const all = new Set([...(left.length > 0 ? steps : []), ...left]).size;
@@ -85,6 +114,13 @@ export function SetupCard({ screen, onInvite }: { screen: Screen; onInvite?: () 
     keep(next);
     setKept(next);
   };
+  const act = () => {
+    if (step === "invite") onInvite?.();
+    else if (step === "data") {
+      dataSeen();
+      openSettings("devices");
+    } else setOpen(step);
+  };
   return (
     <section className="setup" aria-label="Finish setting up">
       <p className="setup-head">
@@ -96,7 +132,7 @@ export function SetupCard({ screen, onInvite }: { screen: Screen; onInvite?: () 
         )}
       </p>
       <p className="muted">{WORDS[step].about}</p>
-      <FormEnd quiet action={WORDS[step].open} onAction={() => (step === "invite" ? onInvite?.() : setOpen(step))} cancel="Later" onCancel={later} />
+      <FormEnd quiet action={WORDS[step].open} onAction={act} cancel={step === "data" ? "Hide" : "Later"} onCancel={step === "data" ? dataSeen : later} />
       {open === "recovery" && screen.recovery && <SaveRecoveryKey recovery={screen.recovery} until={screen.recoveryUntil} onClose={() => setOpen(null)} />}
       {open === "call" && voice && <CallCheck host={screen.host} voice={voice} onClose={() => setOpen(null)} />}
     </section>

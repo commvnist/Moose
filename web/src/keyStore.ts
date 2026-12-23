@@ -1,0 +1,63 @@
+// What the page and the worker say to each other of the system's key store
+// (desktop/src/keys.js, android/.../KeyBridge.java), and its names.
+
+export type KeyStoreKind = "windows" | "android" | "keyring";
+
+/// Why a call to it gave nothing:
+///   refused  a call the app wouldn't take, which is a fault of the app's
+///   none     this run of the app has no such store
+///   later    it didn't answer properly this time
+///   lost     it works, and what it is given doesn't open with it
+export type KeyStoreError = "refused" | "none" | "later" | "lost";
+
+/// `freeSpace` isn't about keys: the room on the disk, by the same bridge.
+export type KeyStoreCall = "keyStore" | "sealKey" | "openKey" | "freeSpace";
+
+/// Its answer to any of the calls.
+export interface KeyStoreAnswer {
+  kind?: string;
+  run?: string;
+  blob?: Uint8Array;
+  secret?: Uint8Array;
+  again?: boolean;
+  bytes?: number;
+  error?: string;
+}
+
+/// The kinds a device starts to use. One that is left out still opens the
+/// devices that use it.
+export const KEY_STORES_OFFERED: readonly KeyStoreKind[] = ["windows", "android", "keyring"];
+
+/// Who keeps the key, as in "Windows keeps the key".
+export const KEEPER: Record<KeyStoreKind, string> = { windows: "Windows", android: "Android", keyring: "your keyring" };
+/// The store itself, as in "Stop using Windows key storage".
+export const KEY_STORAGE: Record<KeyStoreKind, string> = {
+  windows: "Windows key storage",
+  android: "Android key storage",
+  keyring: "keyring storage",
+};
+
+/// The key store this system would have, where the app didn't say.
+export function likelyStore(): KeyStoreKind | null {
+  const { userAgent } = navigator;
+  if (/Android/.test(userAgent)) return "android";
+  if (/Windows/.test(userAgent)) return "windows";
+  return /Linux/.test(userAgent) ? "keyring" : null;
+}
+
+/// The app looks for a keyring once, as it starts.
+export const KEYRING_AWAY = "Your keyring wasn't available when the app started. Unlock it, quit the app and open it again.";
+
+/// What a person is told of a store that has to answer first.
+export function keeperFailed(told: KeyStoreKind | null, error: KeyStoreError): string {
+  const kind = told ?? likelyStore();
+  const keeper = kind ? KEEPER[kind] : "this device's key storage";
+  if (error === "lost") return `${upper(keeper)} can't open this device's data any more. Quit the app and open it again to choose another way.`;
+  if (error === "none") return kind === "keyring" ? KEYRING_AWAY : `${upper(keeper)} didn't answer. Quit the app and open it again.`;
+  return `${upper(keeper)} didn't answer. Try again in a moment.`;
+}
+
+/// "Free up about 2.3 GB", for `bytes` that are missing.
+export const freeUp = (bytes: number) => `Free up about ${(Math.ceil(bytes / 1e8) / 10).toLocaleString()} GB`;
+
+export const upper = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);

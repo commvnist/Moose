@@ -61,11 +61,11 @@ const screen: Screen = {
     me,
     member: true,
     removed: false,
-    reading: false,
+    reading: false, hubClears: true, serverAhead: 0, newestSent: 0,
     community: {
       name: "Book club", root: "", namesKey: null, channels: [channel(1, "general"), channel(2, "design")], categories: [], members: [member], roles: [],
       bans: [], invited: [], replicasOnHomes: true, replicaServers: [], verification: "none", automod: [], verifyWait: 0, moderates: true,
-      revealingInvites: 0, offeredTo: null, permissions: 1, webhooks: [],
+      revealingInvites: 0, messageTimer: 0, mayChangeTimer: false, offeredTo: null, permissions: 1, webhooks: [],
     },
   },
   ready: [1, 2],
@@ -153,6 +153,15 @@ test("the app can load itself again as a dialog closes", async ({ page }) => {
     location.reload();
   });
   await loaded;
+});
+
+test("of the notices about saved lists, the chat has one over it at a time, a warning first", async ({ page }) => {
+  const home = { ...screen.home!, listsFrom: 1_700_000_000_000 };
+  await open(page, { home, warning: "Your server gave this device an older copy.", warningEnds: true });
+  await expect(page.getByRole("region", { name: "Warning" })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Your saved lists" })).toHaveCount(0);
+  await open(page, { home });
+  await expect(page.getByRole("region", { name: "Your saved lists" })).toBeVisible();
 });
 
 test("a move that fails is told to whoever asked, with its settings closed or open", async ({ page }) => {

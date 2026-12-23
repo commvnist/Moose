@@ -464,6 +464,12 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
 }
 
 /* What is left to do after signing up, at the foot of the lists. */
+.names-closed {
+  margin: 0;
+  padding: var(--space-8) var(--space-16);
+  font-size: var(--text-sm);
+}
+
 .setup {
   flex: none;
   display: flex;

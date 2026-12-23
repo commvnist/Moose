@@ -1,6 +1,8 @@
 // What the desktop app's preload script (desktop/src/preload.cjs) adds to
 // the page: absent on the website and in the Android app.
 
+import type { KeyStoreError } from "./keyStore";
+
 export interface DesktopBridge {
   /// Makes `hotkey` (voice.ts) a shortcut that works across the whole
   /// computer, the app in the background too, in place of any before; null
@@ -18,7 +20,19 @@ export interface DesktopBridge {
   /// (Windows still shows it in the tray). Absent from desktop apps from
   /// before the tray.
   setBadge?(count: number): Promise<boolean>;
+  /// The system's key store in this run of the app, and the run's own id.
+  /// This and the next two are absent from desktop apps up to 0.9.2.
+  keyStore?(): Promise<{ kind: "windows" | "keyring" | "none"; run: string } | KeyError>;
+  /// `secret`, 32 bytes, sealed by the system for this origin.
+  sealKey?(secret: Uint8Array): Promise<{ blob: Uint8Array } | KeyError>;
+  /// What `sealKey` sealed; `again` when it should be sealed anew.
+  openKey?(blob: Uint8Array): Promise<{ secret: Uint8Array; again: boolean } | KeyError>;
+  /// The room on the disk that holds this app's data.
+  freeSpace?(): Promise<{ bytes: number } | KeyError>;
 }
+
+/// What went wrong with the system's key store (desktop/src/keys.js).
+export type KeyError = { error: KeyStoreError };
 
 /// A page's title, description, site name and image, as a link preview
 /// shows them.
