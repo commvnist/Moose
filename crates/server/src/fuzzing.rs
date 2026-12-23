@@ -13,8 +13,8 @@ use moose_proto::v1 as pb;
 use crate::peer::{self, PeerHeader};
 use crate::webhooks::Posted;
 use crate::{
-    account, calls, doors, failover, gateway, identity, inbox, link, media, moves, network, push,
-    relay, sealed, servers, tickets,
+    account, calls, device_lock, doors, failover, gateway, identity, inbox, link, media, moves,
+    network, push, relay, sealed, servers, tickets,
 };
 
 fn with(name: HeaderName, value: &[u8]) -> Option<HeaderMap> {
@@ -232,4 +232,6 @@ bodies! {
         AccountDeletion, NoticesSeen, InviteCode, SessionDevice, SessionProof, DeviceRemoval,
         Move, VaultPut, SessionRequest, IdentityPut, RotateStart, RotateFinish;
     inbox: Contact, Settings;
+    device_lock: LockPut, LockOpen;
+    push: Wakes, WakesAnswer;
 }

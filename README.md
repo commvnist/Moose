@@ -171,9 +171,12 @@ scripts/check.sh rust        # or fuzz, web, desktop, android, install, advisori
 
 `fuzz` feeds what reads other people's data with changed input, about 20
 seconds a reader (`MOOSE_FUZZ_SECONDS` for another time) and fails on a panic
-or a broken promise, keeping the input in `target/fuzz/found`. It needs Linux
-and a C++ compiler, installs `cargo-fuzz`, and builds for about four minutes
-on four cores. `install` installs a server on
+or a broken promise, keeping the input in `target/fuzz/found`. It doesn't feed
+what only runs in a browser, what needs two servers or a second loss of a
+group in a row, or a member's app that puts devices out of a group they belong
+in. It needs Linux and a C++ compiler, installs `cargo-fuzz`, and builds for
+about four minutes on four cores.
+`install` installs a server on
 the machine and removes it again, and stops if there is one already.
 `advisories` looks for known vulnerabilities in the dependencies
 ([deny.toml](deny.toml), `scripts/npm-audit.mjs`), for which it asks npm and

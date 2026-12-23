@@ -21,7 +21,7 @@ use moose_proto::v1::{self as pb};
 use crate::group::older_key;
 use crate::hub::{HOME, Hub, Side, World};
 use crate::items::reported;
-use crate::log::{COMMUNITY, GROUP, PROVEN_CODE, ids, start};
+use crate::log::{COMMUNITY, GROUP, Log, PROVEN_CODE, ids, start};
 use crate::messages::{envelope, signed};
 use crate::patch::patched;
 use crate::people::{self, JOINER, Person, people};
@@ -66,7 +66,9 @@ pub const SETTLE: u8 = 8;
 pub const WITH: u8 = 9;
 /// Its answer with [`patched`] bytes.
 pub const PATCH: u8 = 10;
-/// Another member's app writes the bytes or makes the change they hold.
+/// Another member's app writes the bytes or makes the change they hold, or
+/// the first member's knows of that change while the server hides it
+/// ([`REFUSALS`]): the messages that member then sends say so.
 pub const OTHER: u8 = 11;
 /// The person joins a call, sees who is in it, leaves it.
 pub const CALL: u8 = 12;
@@ -77,8 +79,9 @@ pub const REPORT: u8 = 13;
 /// Who the tag names says something of themselves, the person in their app or
 /// another member on the server; the rest of it says how.
 pub const STATUS: u8 = 14;
-/// The person reacts to the newest message or edits it, or makes the change
-/// the bytes hold.
+/// The person reacts to the newest message or edits it, makes the change the
+/// bytes hold, or writes them where a channel was opened against the rules
+/// and sends them anyway.
 pub const ACT: u8 = 15;
 pub const KINDS: u8 = 16;
 
@@ -98,6 +101,18 @@ pub const CONTROL: u8 = 1;
 /// Under the oldest key, stored for whoever asks for history.
 pub const STORED: u8 = 2;
 pub const PINS: u8 = 3;
+
+/// What a server that hides a change says once it is given it, by the tag's
+/// choice / 2 - 1.
+pub const REFUSALS: [Option<pb::ErrorCode>; 6] = [
+    None,
+    Some(pb::ErrorCode::EntryRefused),
+    Some(pb::ErrorCode::StaleHead),
+    Some(pb::ErrorCode::Internal),
+    // And from then on it gives nobody any entries.
+    Some(pb::ErrorCode::EntryRefused),
+    Some(pb::ErrorCode::RateLimited),
+];
 
 const CONVERSATION: u64 = 5;
 /// The replica's id at the home, for a relayed conversation.
@@ -269,6 +284,10 @@ struct Run {
     first: Vec<u8>,
     /// Whether the server gives messages the last time there is.
     far: bool,
+    /// Whether it doesn't say which device sent them.
+    unnamed: bool,
+    /// The log as the first member knows it, with what the server hides.
+    hidden: Option<Log>,
 }
 
 impl Run {
@@ -321,6 +340,8 @@ impl Run {
                 keys: kept.keys.clone(),
                 first: if founding { vec![] } else { kept.first.clone() },
                 far: false,
+                unnamed: false,
+                hidden: None,
             };
             told.world.connect(0);
             told
@@ -411,7 +432,8 @@ impl Run {
                 match choice / steps.len() {
                     0 => self.world.later(by),
                     1 => self.world.set_clock(by),
-                    _ => self.far = true,
+                    _ if choice % 2 == 0 => self.far = true,
+                    _ => self.unnamed = true,
                 }
             }
             AGAIN => {
@@ -426,6 +448,7 @@ impl Run {
                 side.hear_back();
             }
             SETTLE => self.world.settle(60),
+            OTHER if choice > 1 && !choice.is_multiple_of(2) => self.hide(choice / 2 - 1, bytes),
             OTHER => {
                 let now = self.world.now;
                 let Some(first) = self.first() else { return };
@@ -445,6 +468,64 @@ impl Run {
             ACT => self.act(choice, bytes),
             _ => self.report(choice, bytes),
         }
+    }
+
+    /// The server hides the change the bytes hold, by the author and at the
+    /// time they name.
+    fn hide(&mut self, refusal: usize, bytes: &[u8]) {
+        let Some(known) = &self.world.hub.log else {
+            return;
+        };
+        let head = known.state.head_sequence;
+        if self
+            .hidden
+            .as_ref()
+            .is_none_or(|log| log.state.head_sequence <= head)
+        {
+            self.hidden = Some(known.clone());
+        }
+        let log = self.hidden.as_mut().expect("just made");
+        let said = pb::CommunityEntry::decode(bytes).unwrap_or_default();
+        let who = people().iter().position(|p| p.id() == said.author);
+        // Short of where milliseconds would overflow here.
+        log.time = log.time.max(said.created_at.min(1 << 50));
+        let Some(entry) = log.next(who.unwrap_or(0) as u8, bytes) else {
+            return;
+        };
+        if log.state.apply(&entry).is_err() {
+            return;
+        }
+        log.entries.push(entry);
+        let refusal = refusal % REFUSALS.len();
+        self.world.hub.refuses = REFUSALS[refusal];
+        self.world.hub.fails = refusal == 4;
+    }
+
+    /// What the first member's app sends, naming the newest entry it knows
+    /// of. A delivered entry of one byte stands for the one that many places
+    /// after the server's newest.
+    fn knowing(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        let log = self.hidden.as_ref()?;
+        let head = self.world.hub.log.as_ref()?.entries.len();
+        let mut all = pb::Sealed::decode(bytes).ok()?;
+        let body = all.body.as_mut()?;
+        let mut inner = pb::SealedBody::decode(body.body.as_slice()).ok()?;
+        if inner.gossip.is_none() {
+            inner.gossip = log.entries.last().cloned();
+        }
+        if let Some(pb::content::Kind::EntriesDelivery(brought)) =
+            inner.content.as_mut().and_then(|c| c.kind.as_mut())
+        {
+            for entry in &mut brought.entries {
+                if let [n] = entry.body[..]
+                    && let Some(known) = log.entries.get(head + usize::from(n))
+                {
+                    *entry = known.clone();
+                }
+            }
+        }
+        body.body = inner.encode_to_vec();
+        Some(all.encode_to_vec())
     }
 
     /// The hub's own answer, changed on its way.
@@ -473,6 +554,11 @@ impl Run {
     fn message(&mut self, choice: u8, bytes: &[u8]) {
         let who = &people()[usize::from(choice % 4)];
         let how = choice / 4;
+        let knowing = choice
+            .is_multiple_of(4)
+            .then(|| self.knowing(bytes))
+            .flatten();
+        let bytes = knowing.as_deref().unwrap_or(bytes);
         let own = self.world.sides[0].engine.epoch_keys();
         let keys = [&own, &self.keys].map(|k| k.get(&self.channel));
         let mut keys: Vec<&HeldKey> = keys.into_iter().flatten().flatten().collect();
@@ -486,7 +572,11 @@ impl Run {
         let place = (self.channel, epoch);
         self.world.hub.store(pb::StoredMessage {
             channel: place.0,
-            sender_device: who.device.public().to_vec(),
+            sender_device: if self.unnamed {
+                vec![]
+            } else {
+                who.device.public().to_vec()
+            },
             epoch,
             envelope: envelope(place, &key, &signed(who, place, &key, bytes)),
             server_time: if self.far {
@@ -561,6 +651,10 @@ impl Run {
                 hidden: how == HIDDEN,
                 automatic: how == AUTOMATIC,
             };
+            // The app checks that first.
+            if wish.status.as_ref().is_some_and(|s| !s.fits()) {
+                return;
+            }
             side.engine.set_idle(how == AUTOMATIC, now);
             let from = match how {
                 AUTOMATIC => Source::Read,
@@ -586,7 +680,17 @@ impl Run {
     fn act(&mut self, choice: usize, bytes: &[u8]) {
         let now = self.world.now;
         let side = &mut self.world.sides[0];
-        if choice > 1 {
+        if choice > 2 {
+            let community = side.engine.community();
+            let channels = community.iter().flat_map(|c| c.channels.keys());
+            let opened = channels.filter_map(|&c| Some((c, side.engine.opening(c)?.sequence)));
+            for (channel, sequence) in opened.collect::<Vec<_>>() {
+                reached("opened against the rules");
+                let text = String::from_utf8_lossy(bytes);
+                side.engine.send_text(channel, &text, now);
+                side.engine.send_anyway(channel, sequence, now);
+            }
+        } else if choice > 1 {
             let entry = pb::CommunityEntry::decode(bytes).unwrap_or_default();
             if let Some(change) = entry.change {
                 side.engine.change(change, now);
@@ -709,6 +813,9 @@ pub fn engine(data: &[u8]) {
     let side = &mut told.world.sides[0];
     for event in &side.told {
         reached(format!("told {}", variant(event)));
+        if let Told::Notice(notice) = event {
+            reached(format!("told of {}", variant(notice)));
+        }
         if let Told::Reports(reports) = event
             && reports.iter().any(|r| r.reported.is_some())
         {
