@@ -1368,7 +1368,7 @@ take_backup() {
     # On the disk itself before anything is changed: only what's new here, as
     # flushing everything waits for other programs' writing too.
     find "$part" -type f -links 1 -exec sync {} + 2>> "$LOG" || fail "Couldn't write the backup to the disk. $(last_line < "$LOG") $SAFE"
-    mv "$part" "$DIR/backups/$BACKUP"
+    mv "$part" "$DIR/backups/$BACKUP" 2>> "$LOG" || fail "Couldn't finish the backup. $(last_line < "$LOG") $SAFE"
     umask "$old_umask"
 }
 
