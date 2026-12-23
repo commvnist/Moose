@@ -576,6 +576,13 @@ const GATEWAY_CUT = `(() => {
       super.send(data);
     }
   };
+  // A sealed message goes by a request of its own.
+  const fetch = self.fetch.bind(self);
+  self.fetch = (input, init) => {
+    const { cut, mute } = self.__gateway;
+    const sealed = String(input.url ?? input).endsWith("/v1/sealed");
+    return sealed && (cut || mute) ? Promise.reject(new TypeError("Failed to fetch")) : fetch(input, init);
+  };
 })();
 `;
 const ENGINE_WORKER = /\/assets\/worker-[\w-]+\.js$/;
