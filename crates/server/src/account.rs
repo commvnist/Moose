@@ -617,6 +617,15 @@ pub struct Quiet {
     pub until: Option<u64>,
 }
 
+impl Quiet {
+    /// As stored. Past what a moment in the database can be, it is as good
+    /// as for ever.
+    pub(crate) fn ends(&self) -> Option<i64> {
+        let until = self.until.filter(|&until| until < 1 << 40);
+        until.map(|until| until as i64)
+    }
+}
+
 /// Deletes expired sessions and ceremonies; the server runs it hourly.
 pub async fn expire(pool: &PgPool) -> Result<(), ServerError> {
     sqlx::query("DELETE FROM account_sessions WHERE expires_at < now()")
@@ -2792,15 +2801,13 @@ pub async fn quiet(
     Json(q): Json<Quiet>,
 ) -> Result<StatusCode, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
-    // Past what a moment in the database can be, it is as good as for ever.
-    let until = q.until.filter(|&until| until < 1 << 40);
     sqlx::query(
         "UPDATE home_accounts SET quiet_until =
              CASE WHEN $2::bigint IS NULL THEN 'infinity' ELSE to_timestamp($2) END
          WHERE name = $1",
     )
     .bind(&name)
-    .bind(until.map(|until| until as i64))
+    .bind(q.ends())
     .execute(&app.pool)
     .await?;
     Ok(StatusCode::NO_CONTENT)

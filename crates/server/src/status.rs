@@ -247,6 +247,12 @@ pub(crate) async fn hide(
     Ok(hidden)
 }
 
+/// Whether `s` says something, and seals it in the one size there is.
+pub(crate) fn well_formed(s: &pb::SetStatus) -> bool {
+    let whole = |sealed: &Vec<u8>| sealed.is_empty() || sealed.len() == SEALED_BYTES;
+    s.sealed.as_ref().map_or(s.hidden.is_some(), whole)
+}
+
 /// Answers `SetStatus`: a member's own, in `space`.
 pub(crate) async fn set(
     app: &App,
@@ -254,8 +260,7 @@ pub(crate) async fn set(
     identity: &PublicKey,
     s: pb::SetStatus,
 ) -> Result<pb::StatusKept, Failure> {
-    let whole = |sealed: &Vec<u8>| sealed.is_empty() || sealed.len() == SEALED_BYTES;
-    if !s.sealed.as_ref().map_or(s.hidden.is_some(), whole) {
+    if !well_formed(&s) {
         return Err(ApiError::malformed().into());
     }
     if !space.is_member(identity).await {
@@ -500,7 +505,7 @@ pub(crate) async fn read_all_again(app: &App) {
 
 /// A member, the tag of what is stored of them, and that, but where the
 /// asker holds it.
-type Row = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+pub(crate) type Row = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
 
 /// Answers `GetStatuses`: the statuses of the members in the range asked
 /// for, but those the asker holds.
@@ -541,13 +546,18 @@ pub(crate) async fn page(
         }
     };
     let rows = space.inspect(members(rows)).await.unwrap_or_default();
-    let mut kept = vec![0u8; g.have.len().div_ceil(8)];
+    Ok(but_held(rows, &g.have, through.unwrap_or_default()))
+}
+
+/// `rows` for one who holds those tagged as `have` says.
+pub(crate) fn but_held(rows: Vec<Row>, have: &[Vec<u8>], through: Vec<u8>) -> pb::Statuses {
+    let mut kept = vec![0u8; have.len().div_ceil(8)];
     let there: std::collections::HashSet<&[u8]> = rows
         .iter()
         .filter(|r| r.2.is_none())
         .map(|r| r.1.as_slice())
         .collect();
-    for (i, tag) in g.have.iter().enumerate() {
+    for (i, tag) in have.iter().enumerate() {
         if there.contains(tag.as_slice()) {
             kept[i / 8] |= 1 << (i % 8);
         }
@@ -559,11 +569,11 @@ pub(crate) async fn page(
             sealed: sealed?,
         })
     });
-    Ok(pb::Statuses {
+    pb::Statuses {
         rows: rows.collect(),
         kept,
-        through: through.unwrap_or_default(),
-    })
+        through,
+    }
 }
 
 /// The rows of `space` after `after`, for a server that keeps a copy.
@@ -598,6 +608,35 @@ pub(crate) async fn peer_page(
     })
 }
 
+/// What a copy stores of its members' statuses, a row across.
+#[derive(Default)]
+pub(crate) struct Columns {
+    pub(crate) members: Vec<Vec<u8>>,
+    pub(crate) hidden: Vec<bool>,
+    pub(crate) tags: Vec<Option<Vec<u8>>>,
+    pub(crate) sealed: Vec<Option<Vec<u8>>>,
+}
+
+/// What is stored of `rows` in a copy whose log says `state`.
+pub(crate) fn columns(
+    state: &moose_core::community::Community,
+    rows: Vec<pb::PeerStatus>,
+) -> Columns {
+    let mut all = Columns::default();
+    for status in rows {
+        let Some(row) = status.row else { continue };
+        if !PublicKey::from_bytes(&row.member).is_ok_and(|m| state.is_member(&m)) {
+            continue;
+        }
+        let whole = row.tag.len() == 8 && row.sealed.len() == SEALED_BYTES;
+        all.members.push(row.member);
+        all.hidden.push(status.hidden);
+        all.tags.push(whole.then_some(row.tag));
+        all.sealed.push(whole.then_some(row.sealed));
+    }
+    all
+}
+
 /// Stores `rows`, as its hub gave them, as all that is said of statuses in
 /// the copy `space`, whose log says `state`.
 pub(crate) async fn replace(
@@ -610,19 +649,12 @@ pub(crate) async fn replace(
         .bind(space as i64)
         .execute(&mut *tx)
         .await?;
-    let (mut members, mut hidden) = (Vec::new(), Vec::new());
-    let (mut tags, mut sealed) = (Vec::new(), Vec::new());
-    for status in rows {
-        let Some(row) = status.row else { continue };
-        if !PublicKey::from_bytes(&row.member).is_ok_and(|m| state.is_member(&m)) {
-            continue;
-        }
-        let whole = row.tag.len() == 8 && row.sealed.len() == SEALED_BYTES;
-        members.push(row.member);
-        hidden.push(status.hidden);
-        tags.push(whole.then_some(row.tag));
-        sealed.push(whole.then_some(row.sealed));
-    }
+    let Columns {
+        members,
+        hidden,
+        tags,
+        sealed,
+    } = columns(state, rows);
     sqlx::query(
         "INSERT INTO member_statuses (space, member, hidden, tag, sealed)
          SELECT $1, * FROM unnest($2::bytea[], $3::boolean[], $4::bytea[], $5::bytea[])
