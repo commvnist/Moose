@@ -23,8 +23,8 @@ use moose_core::attachment;
 use moose_core::community::Id;
 use moose_core::encryption::HeldKey;
 use moose_core::identity::{
-    DocumentContent, RecoveryKey, add_device, issue_device_certificate, next_document,
-    revoke_device, sign_document, verify_document,
+    DocumentContent, RecoveryKey, add_device, issue_device_certificate, issue_started_certificate,
+    next_document, revoke_device, sign_document, verify_document,
 };
 use moose_core::keys::{self, CodeCheck, PublicKey, SigningKey};
 use moose_core::permissions::Permissions;
@@ -422,10 +422,61 @@ pub fn public_key_of(seed: &str) -> Result<String, JsError> {
     Ok(b64(signing_key(seed)?.public().as_bytes()))
 }
 
+/// What a certificate says of the saved lists its device started from.
+fn lists_start(
+    device: &PublicKey,
+    vault_key: Option<String>,
+    counter: Option<f64>,
+) -> Result<Option<Vec<u8>>, JsError> {
+    let (Some(key), Some(counter)) = (vault_key, counter) else {
+        return Ok(None);
+    };
+    let key = VaultKey::from_bytes(key32(&key)?);
+    Ok(Some(key.seal_start(device, counter as u64)))
+}
+
+/// A certificate for `device`, and what `document` makes with it: one that
+/// says no `start` where the document has no room for it.
+fn listing(
+    identity: &SigningKey,
+    device: &PublicKey,
+    label: &str,
+    now_ms: f64,
+    start: Option<Vec<u8>>,
+    document: impl Fn(&Signed) -> Result<Signed, moose_core::identity::IdentityError>,
+) -> Result<(Signed, Signed), JsError> {
+    let now = (now_ms / 1000.0) as u64;
+    if let Some(start) = start {
+        let certificate = issue_started_certificate(identity, *device, label, now, start);
+        if let Ok(next) = document(&certificate) {
+            return Ok((certificate, next));
+        }
+    }
+    let certificate = issue_device_certificate(identity, *device, label, now);
+    let next = document(&certificate).map_err(err)?;
+    Ok((certificate, next))
+}
+
+/// From which of the account's saved lists its devices started, as JSON:
+/// `{<device key, base64url>: counter}`, without those that don't say or
+/// said it under another vault key.
+#[wasm_bindgen]
+pub fn device_starts(document: &str, vault_key: &str) -> Result<String, JsError> {
+    let key = VaultKey::from_bytes(key32(vault_key)?);
+    let starts = moose_core::identity::device_starts(&signed(document)?).map_err(err)?;
+    let counters = starts.iter().filter_map(|(device, sealed)| {
+        let counter = key.open_start(device, sealed)?;
+        Some((b64(device.as_bytes()), json!(counter)))
+    });
+    Ok(Value::Object(counters.collect()).to_string())
+}
+
 /// This browser's device `device_seed` added to the identity whose seed
 /// is `identity_seed`: its certificate labelled `label`, and `document`'s
-/// next version listing it. Returns JSON: `certificate` and `document`
-/// (encoded, signed).
+/// next version listing it. With `vault_key` and `lists_counter`, the
+/// counter of the saved lists this device was given, the certificate says
+/// that counter to the account's other devices ([`device_starts`]). Returns
+/// JSON: `certificate` and `document` (encoded, signed).
 #[wasm_bindgen]
 pub fn add_this_device(
     identity_seed: &str,
@@ -433,15 +484,21 @@ pub fn add_this_device(
     document: &str,
     label: &str,
     now_ms: f64,
+    vault_key: Option<String>,
+    lists_counter: Option<f64>,
 ) -> Result<String, JsError> {
     let identity = signing_key(identity_seed)?;
     let device = signing_key(device_seed)?;
-    let certificate =
-        issue_device_certificate(&identity, device.public(), label, (now_ms / 1000.0) as u64);
-    let next = next_document(&identity, &signed(document)?, |c| {
-        add_device(c, &certificate)
-    })
-    .map_err(err)?;
+    let current = signed(document)?;
+    let start = lists_start(&device.public(), vault_key, lists_counter)?;
+    let (certificate, next) = listing(
+        &identity,
+        &device.public(),
+        label,
+        now_ms,
+        start,
+        |certificate| next_document(&identity, &current, |c| add_device(c, certificate)),
+    )?;
     Ok(json!({
         "certificate": b64(&certificate.encode_to_vec()),
         "document": b64(&next.encode_to_vec()),
@@ -451,9 +508,11 @@ pub fn add_this_device(
 
 /// The document that moves the identity's home: `document`'s next version
 /// naming `address` and listing this browser's device `device_seed`,
-/// certified with `label`. Returns JSON: `certificate` and `document`,
-/// encoded and signed.
+/// certified with `label`; `vault_key` and `lists_counter` as for
+/// [`add_this_device`]. Returns JSON: `certificate` and `document`, encoded
+/// and signed.
 #[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
 pub fn moved_document(
     identity_seed: &str,
     device_seed: &str,
@@ -461,17 +520,27 @@ pub fn moved_document(
     address: &str,
     label: &str,
     now_ms: f64,
+    vault_key: Option<String>,
+    lists_counter: Option<f64>,
 ) -> Result<String, JsError> {
     let identity = signing_key(identity_seed)?;
     let device = signing_key(device_seed)?;
     let address = Address::parse(address).map_err(err)?;
-    let certificate =
-        issue_device_certificate(&identity, device.public(), label, (now_ms / 1000.0) as u64);
-    let next = next_document(&identity, &signed(document)?, |c| {
-        c.address = address;
-        add_device(c, &certificate)
-    })
-    .map_err(err)?;
+    let current = signed(document)?;
+    let start = lists_start(&device.public(), vault_key, lists_counter)?;
+    let (certificate, next) = listing(
+        &identity,
+        &device.public(),
+        label,
+        now_ms,
+        start,
+        |certificate| {
+            next_document(&identity, &current, |c| {
+                c.address = address.clone();
+                add_device(c, certificate)
+            })
+        },
+    )?;
     Ok(json!({
         "certificate": b64(&certificate.encode_to_vec()),
         "document": b64(&next.encode_to_vec()),
