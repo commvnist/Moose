@@ -14082,6 +14082,8 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "createInvite": {
       const c = shown();
+      // Known before the link is made: one without the door opens nothing.
+      await isHidden(c.community?.host ?? c.host);
       c.screen.notice = null;
       let code: string | null = null;
       try {

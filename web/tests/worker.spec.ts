@@ -1639,3 +1639,16 @@ test("a door that no longer leads in never takes another's place in the account'
   const asked = (await app.worker.evaluate(() => (globalThis as any).asked)) as string[];
   expect(asked.join()).toContain(`/${SECOND}/enter`);
 });
+
+test("an invite made before the server was found private has its door", async ({ context }) => {
+  const here = { snapshot: snapshotOf("0"), intent: null, inviteLink: null };
+  await device(context, false, { servers: { [HOME]: here }, doors: { [HOME]: { door: FIRST, hidden: false } } });
+  const app = await tab(context);
+  await walled(app, FIRST);
+  const link = await app.worker.evaluate((home) => {
+    const { conns, serve } = (globalThis as any).inside;
+    conns.get(home).session.create_invite = () => "code";
+    return serve({ op: "createInvite", hours: null, maxUses: null });
+  }, HOME);
+  expect(link).toContain(`/${FIRST}/invite#code`);
+});
