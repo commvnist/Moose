@@ -2,9 +2,12 @@
 //! server holding the log sees placeholders instead of what members call
 //! things.
 //!
-//! A log names its key by [`key_id`] (in `Found` or `SetCommunity`); the
-//! key itself travels only between members (inside sealed messages, invites
-//! and links). The key is derived from the identity key of whoever named
+//! A log names its first key by [`key_id`] (in `Found` or `SetCommunity`),
+//! and a new one in the entry that writes the first name after someone who
+//! holds the key is gone (`NamesKeyStep`); each new key's step holds the one
+//! before it, sealed, so whoever has the newest reads every name
+//! ([`NamesKeys`]). The keys themselves travel only between members (inside
+//! sealed messages, invites and links). A key is derived from the identity key of whoever named
 //! it and the id's random salt, so every device of that identity can derive
 //! it again ([`recover`]) even if the device that made it is lost before
 //! sending anything. A sealed value is `check (8) ‖ nonce (24) ‖
@@ -16,6 +19,8 @@
 //! The replay never judges sealed values: [`shown`] applies the display
 //! rules, so apps of every version agree on what the log holds.
 
+use std::collections::BTreeMap;
+
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use moose_proto::v1::{self as pb, community_entry::Change};
@@ -24,7 +29,7 @@ use sha2::{Digest, Sha256};
 use hkdf::Hkdf;
 
 use crate::community::Community;
-use crate::keys::{SigningKey, random_bytes};
+use crate::keys::{PublicKey, SigningKey, random_bytes};
 
 /// A names key.
 pub type NamesKey = [u8; 32];
@@ -54,6 +59,8 @@ const KEY_ID_LABEL: &[u8] = b"moose.v1 names-key";
 const DERIVE_LABEL: &[u8] = b"moose.v1 names-key derive";
 const SALT: usize = 8;
 const CHECK: usize = 8;
+/// The most older keys one step links ([`next_step`]).
+pub const MAX_OLDER: usize = 4;
 const NONCE: usize = 24;
 const TAG: usize = 16;
 const MIN_PLAIN: usize = 32;
@@ -95,12 +102,136 @@ pub fn names(id: &KeyId, key: &NamesKey) -> bool {
     id[SALT..] == check(key)
 }
 
-fn check(key: &NamesKey) -> [u8; CHECK] {
+/// The half of a key's id that tells it from others, which a value sealed
+/// under it starts with.
+pub type Check = [u8; CHECK];
+
+/// The check of the key `id` names.
+pub fn check_of(id: &KeyId) -> Check {
+    id[SALT..].try_into().expect("8 of 16 bytes")
+}
+
+/// The check of `key`.
+pub fn check(key: &NamesKey) -> Check {
     let digest = Sha256::new()
         .chain_update(KEY_ID_LABEL)
         .chain_update(key)
         .finalize();
     digest[..CHECK].try_into().expect("8 of 32 bytes")
+}
+
+/// The keys one log names that a member holds: those given to them, and
+/// every older one these open.
+#[derive(Clone, Debug, Default)]
+pub struct NamesKeys {
+    keys: BTreeMap<Check, NamesKey>,
+    /// Those held that no other one held opens.
+    roots: Vec<NamesKey>,
+}
+
+impl NamesKeys {
+    /// What `given` opens in `log`; keys it doesn't name are left out.
+    pub fn of(log: &Community, given: impl IntoIterator<Item = NamesKey>) -> Self {
+        let mut keys = Self::default();
+        for key in given {
+            keys.learn(log, key);
+        }
+        keys
+    }
+
+    /// Takes `key` in, and each older one it opens. False, changing
+    /// nothing, where `log` doesn't name it or it is held.
+    pub fn learn(&mut self, log: &Community, key: NamesKey) -> bool {
+        if self.holds(&key) || log.names_key(&check(&key)).is_none() {
+            return false;
+        }
+        let mut opened = vec![key];
+        while let Some(next) = opened.pop() {
+            let check = check(&next);
+            if self.keys.insert(check, next).is_some() {
+                self.roots.retain(|root| *root != next);
+                continue;
+            }
+            let Some(step) = log.names_steps.get(&check) else {
+                continue;
+            };
+            opened.extend(step.older.iter().filter_map(|(id, sealed)| {
+                let older = open(&next, Field::OlderKey, sealed)?.try_into().ok()?;
+                (names(id, &older) && log.names_key(&check_of(id)).is_some()).then_some(older)
+            }));
+        }
+        self.roots.push(key);
+        true
+    }
+
+    pub fn holds(&self, key: &NamesKey) -> bool {
+        self.keys.get(&check(key)) == Some(key)
+    }
+
+    /// The key `id` names, if held.
+    pub fn get(&self, id: &KeyId) -> Option<NamesKey> {
+        self.keys.get(&check_of(id)).copied()
+    }
+
+    /// The fewest of the keys held that open all of them, in the order
+    /// they came.
+    pub fn roots(&self) -> &[NamesKey] {
+        &self.roots
+    }
+
+    /// The newest key held of those `log` names.
+    pub fn newest(&self, log: &Community) -> Option<NamesKey> {
+        self.newest_first(log).into_iter().next()
+    }
+
+    /// The one that is the log's newest, or opens it, before the others: a
+    /// failover's losing side names keys that come later in the order and
+    /// seal nothing new.
+    fn newest_first(&self, log: &Community) -> Vec<NamesKey> {
+        let mut roots = self.roots.clone();
+        let newest = log.names_key_newest.and_then(|id| self.get(&id));
+        let opens_newest = |key: &NamesKey| {
+            newest.is_some_and(|n| n == *key || NamesKeys::of(log, [*key]).holds(&n))
+        };
+        let named = |key: &NamesKey| log.names_steps.get(&check(key)).map(|s| s.order);
+        roots.sort_by_cached_key(|key| std::cmp::Reverse((opens_newest(key), named(key))));
+        roots
+    }
+
+    /// The key that opens `sealed`, by the check it starts with.
+    fn opening(&self, sealed: &[u8]) -> Option<&NamesKey> {
+        self.keys.get(sealed.first_chunk::<CHECK>()?)
+    }
+
+    /// [`open`], under whichever key held opens it.
+    pub fn open(&self, field: Field, sealed: &[u8]) -> Option<Vec<u8>> {
+        open(self.opening(sealed)?, field, sealed)
+    }
+
+    fn open_text(&self, field: Field, sealed: &[u8]) -> Option<String> {
+        open_text(self.opening(sealed)?, field, sealed)
+    }
+}
+
+/// A new key by `identity` for the names `log` is given from the next entry
+/// on, and the step that names it, linking what `held` holds.
+pub fn next_step(
+    identity: &SigningKey,
+    log: &Community,
+    held: &NamesKeys,
+) -> (NamesKey, pb::NamesKeyStep) {
+    let (key, id) = new_key(identity);
+    let linked = held.newest_first(log).into_iter().take(MAX_OLDER);
+    let older = linked
+        .filter_map(|older| {
+            Some(pb::OlderKey {
+                key_id: log.names_key(&check(&older))?.to_vec(),
+                sealed: seal(&key, Field::OlderKey, &older),
+            })
+        })
+        .collect();
+    let key_id = id.to_vec();
+    (key, pb::NamesKeyStep { key_id, older })
 }
 
 /// The kind of field a sealed value fills, bound into its seal.
@@ -118,6 +249,10 @@ pub enum Field {
     /// A member's profile (identity document and binding) behind a member
     /// key.
     Profile,
+    /// An older names key, under a newer one.
+    OlderKey,
+    /// A member's status ([`crate::status`]).
+    Status,
 }
 
 impl Field {
@@ -132,11 +267,14 @@ impl Field {
             Field::BanReason => b"moose.v1 name ban-reason",
             Field::Reason => b"moose.v1 name reason",
             Field::Profile => b"moose.v1 name profile",
+            Field::OlderKey => b"moose.v1 name older-key",
+            Field::Status => b"moose.v1 name status",
         }
     }
 
     /// The most characters a shown value of this field may hold, as the
-    /// log's limits for the plain field; none for profiles, which are bytes.
+    /// log's limits for the plain field; none for profiles and keys, which
+    /// are bytes.
     fn max_chars(self) -> Option<usize> {
         match self {
             Field::CommunityName | Field::CategoryName | Field::ChannelName | Field::RoleName => {
@@ -144,27 +282,35 @@ impl Field {
             }
             Field::ChannelTopic | Field::BanReason | Field::Reason => Some(1024),
             Field::Nickname => Some(32),
-            Field::Profile => None,
+            Field::Profile | Field::OlderKey | Field::Status => None,
         }
     }
 
     /// The most bytes [`seal`] makes of a value this field allows (four to
     /// a character at most); none for profiles.
     pub fn max_sealed(self) -> Option<usize> {
-        self.max_chars()
-            .map(|chars| CHECK + NONCE + padded(4 * chars) + TAG)
+        let bytes = match self {
+            Field::OlderKey => 32,
+            _ => 4 * self.max_chars()?,
+        };
+        Some(CHECK + NONCE + self.padded(bytes) + TAG)
     }
-}
 
-/// The bytes a value of `len` bytes is padded to, its length before it.
-fn padded(len: usize) -> usize {
-    (4 + len).next_power_of_two().max(MIN_PLAIN)
+    /// The bytes a value of `len` bytes is padded to, its length before it.
+    /// Statuses are all of one size, so none is told by it.
+    fn padded(self, len: usize) -> usize {
+        let least = match self {
+            Field::Status => 512,
+            _ => MIN_PLAIN,
+        };
+        (4 + len).next_power_of_two().max(least)
+    }
 }
 
 /// Seals `value` for `field` under `key`.
 pub fn seal(key: &NamesKey, field: Field, value: &[u8]) -> Vec<u8> {
     let len = u32::try_from(value.len()).expect("a name is far below 4 GiB");
-    let padded = padded(value.len());
+    let padded = field.padded(value.len());
     let mut plain = Vec::with_capacity(padded);
     plain.extend_from_slice(&len.to_be_bytes());
     plain.extend_from_slice(value);
@@ -216,54 +362,78 @@ pub fn open_text(key: &NamesKey, field: Field, sealed: &[u8]) -> Option<String> 
     fits.then_some(text)
 }
 
+/// Opens a community's or conversation's sealed name with `key`, from a
+/// link, or with one `steps` lead back to from it
+/// ([`Community::steps_to_name`]).
+pub fn open_name(key: &NamesKey, sealed: &[u8], steps: &[pb::NamesKeyStep]) -> Option<String> {
+    let mut key = *key;
+    for step in steps {
+        if check(&key) == sealed.get(..CHECK)? {
+            break;
+        }
+        let id = KeyId::try_from(step.key_id.as_slice()).ok()?;
+        if !names(&id, &key) {
+            continue;
+        }
+        let mut links = step.older.iter();
+        key = links.find_map(|older| {
+            let opened = open(&key, Field::OlderKey, &older.sealed)?;
+            opened.try_into().ok()
+        })?;
+    }
+    open_text(&key, Field::CommunityName, sealed)
+}
+
 /// What a field shows: the plain text where nothing is sealed, the sealed
-/// text where it opens under `key`, and [`PLACEHOLDER`] otherwise.
-pub fn show(key: Option<&NamesKey>, field: Field, plain: &str, sealed: &[u8]) -> String {
+/// text where one of `keys` opens it, and [`PLACEHOLDER`] otherwise.
+pub fn show(keys: &NamesKeys, field: Field, plain: &str, sealed: &[u8]) -> String {
     if sealed.is_empty() {
         return plain.to_owned();
     }
-    key.and_then(|key| open_text(key, field, sealed))
+    keys.open_text(field, sealed)
         .unwrap_or_else(|| PLACEHOLDER.to_owned())
 }
 
 /// A nickname as last set, plain or sealed; empty when it can't be read.
-pub fn open_nickname(key: Option<&NamesKey>, plain: &str, sealed: &[u8]) -> String {
+pub fn open_nickname(keys: &NamesKeys, plain: &str, sealed: &[u8]) -> String {
     if sealed.is_empty() {
         return plain.to_owned();
     }
-    key.and_then(|key| open_text(key, Field::Nickname, sealed))
-        .unwrap_or_default()
+    keys.open_text(Field::Nickname, sealed).unwrap_or_default()
 }
 
-/// `community` with every name as [`show`] gives it, opened with `key`
-/// where the log names that key.
-pub fn shown(community: &Community, key: Option<&NamesKey>) -> Community {
-    let key = key.filter(|k| community.names_key_id.is_some_and(|id| names(&id, k)));
+/// `community` with every name as [`show`] gives it, opened with `keys`.
+pub fn shown(community: &Community, keys: &NamesKeys) -> Community {
     let mut c = community.clone();
-    c.name = show(key, Field::CommunityName, &c.name, &c.sealed_name);
+    c.name = show(keys, Field::CommunityName, &c.name, &c.sealed_name);
     for category in c.categories.values_mut() {
         category.name = show(
-            key,
+            keys,
             Field::CategoryName,
             &category.name,
             &category.sealed_name,
         );
     }
     for channel in c.channels.values_mut() {
-        channel.name = show(key, Field::ChannelName, &channel.name, &channel.sealed_name);
+        channel.name = show(
+            keys,
+            Field::ChannelName,
+            &channel.name,
+            &channel.sealed_name,
+        );
         channel.topic = show(
-            key,
+            keys,
             Field::ChannelTopic,
             &channel.topic,
             &channel.sealed_topic,
         );
     }
     for role in c.roles.values_mut() {
-        role.name = show(key, Field::RoleName, &role.name, &role.sealed_name);
+        role.name = show(keys, Field::RoleName, &role.name, &role.sealed_name);
     }
     for member in c.members.values_mut() {
         member.nickname = show(
-            key,
+            keys,
             Field::Nickname,
             &member.nickname,
             &member.sealed_nickname,
@@ -274,7 +444,7 @@ pub fn shown(community: &Community, key: Option<&NamesKey>) -> Community {
             .sealed_ban_reasons
             .get(member)
             .map_or(&[][..], Vec::as_slice);
-        *reason = show(key, Field::BanReason, reason, sealed);
+        *reason = show(keys, Field::BanReason, reason, sealed);
     }
     c
 }
@@ -338,6 +508,32 @@ pub fn seal_change(change: &mut Change, key: &NamesKey, community: bool) {
         Change::SetNickname(c) => fill(Field::Nickname, &mut c.nickname, &mut c.sealed_nickname),
         _ => {}
     }
+}
+
+/// Whether `change` sets a name that [`seal_change`] seals.
+pub fn writes_name(change: &Change, community: bool) -> bool {
+    let mut sealed = change.clone();
+    seal_change(&mut sealed, &[0; 32], community);
+    sealed != *change
+}
+
+/// `who`'s own nickname written again, for an entry that names a key and
+/// shows nobody another name: sealed as it is, or, where it was written
+/// plain or there is none, under the log's first key, which every release
+/// opens. None where `held` lacks that.
+pub fn nickname_again(log: &Community, held: &NamesKeys, who: &PublicKey) -> Option<Change> {
+    let member = log.members.get(who)?;
+    let sealed_nickname = if member.sealed_nickname.is_empty() {
+        let first = held.get(&log.names_key_id?)?;
+        seal(&first, Field::Nickname, member.nickname.as_bytes())
+    } else {
+        member.sealed_nickname.clone()
+    };
+    Some(Change::SetNickname(pb::SetNickname {
+        member: who.to_vec(),
+        nickname: other_placeholder(&member.nickname).to_owned(),
+        sealed_nickname,
+    }))
 }
 
 /// A `SetCommunity` naming a key by `id` for a log whose founding named

@@ -62,6 +62,58 @@ message ClientState {
   // `deletions` is whole. Unset in a state an app before 0.9 saved, which
   // forgot it as it restored one: every deletion is asked for once more.
   bool deletions_whole = 62;
+  // The ids of the names keys this device told others or heard from them,
+  // 16 bytes each, of those no other key it holds opens; the log's first is
+  // never among them.
+  repeated bytes names_key_told = 63;
+  // The log sequence from which this device judges by the rules for new
+  // entries what an entry opens; 0: not set yet.
+  uint64 judges_from = 64;
+  // Where the person chose to send although an entry opened the channel
+  // against those rules.
+  repeated OpenedAnyway opened_anyway = 65;
+  // A text of this member's own was seen here, so the others know who they
+  // are and may be shown their status.
+  bool introduced = 66;
+  // The names key being told to others.
+  NamesKeyTelling names_key_telling = 67;
+  // The log sequence up to which entries were judged so (exclusive), and
+  // what stands of what they opened: a restart judges only what came since.
+  uint64 judged_to = 68;
+  repeated ChannelOpening openings = 69;
+  // Where rows that show nothing fill a channel's history, so that reading
+  // back passes them at once.
+  repeated EmptyRows empty_rows = 70;
+}
+
+// A channel an entry opened against the rules for new entries.
+message ChannelOpening {
+  uint64 channel = 1;
+  uint64 sequence = 2;        // of the entry
+  bytes by = 3;               // its author
+  repeated bytes entitled = 4; // who saw it before, or has since been let in by one who did
+  repeated bytes outside = 5; // who else sees it now
+  bool unused = 6;            // nobody else has seen it yet
+}
+
+// Of `channel`, the messages with ids from `oldest` to below `before`.
+message EmptyRows {
+  uint64 channel = 1;
+  uint64 before = 2;
+  uint64 oldest = 3;
+}
+
+message NamesKeyTelling {
+  bytes key_id = 1;          // 16 bytes
+  repeated uint64 told = 2;  // the channels it was told or heard in
+  // For members who see their first channel since: not even whoever named it
+  // reached them.
+  bool newcomers = 3;
+}
+
+message OpenedAnyway {
+  uint64 channel = 1;
+  uint64 sequence = 2; // of the entry that opened it
 }
 
 message HeardDeletions {
@@ -86,6 +138,9 @@ message SentText {
   uint64 id = 3;      // the message's id there
   uint64 channel = 4;
   QueuedText text = 5;
+  // When this device heard that the hub took it, by its own clock, Unix
+  // seconds; 0 where an older app kept it.
+  uint64 taken_at = 6;
 }
 
 message KeptMeasurements {
@@ -236,6 +291,11 @@ message QueuedText {
   uint64 thread = 10;
   bytes thread_hash = 11;
   string title = 12;
+  // As SealedBody.disappears_after, fixed when it was queued.
+  uint32 disappears_after = 13;
+  // For an edit or reaction: the server time of the message it belongs to,
+  // Unix seconds, which its server's copy goes with.
+  uint64 target_time = 14;
   // A webhook post it relays (its webhook, and the post's id), or 0.
   uint64 webhook = 40;
   uint64 webhook_post = 41;

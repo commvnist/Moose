@@ -812,6 +812,7 @@ pub(crate) async fn opened_ready(
         lost_branch: community.lost_side_to_carry().filter(|_| member),
         last_resort_held,
         key_packages_held,
+        ..Default::default()
     }
 }
 
@@ -1002,6 +1003,7 @@ async fn run(
         lost_branch: None,
         last_resort_held,
         key_packages_held,
+        ..Default::default()
     };
     tx.send(COMMUNITY.reply(request_id, Reply::Ready(ready)))
         .await
@@ -1538,6 +1540,9 @@ async fn handle(
             to.error(id, &ApiError::malformed(), "commit part handled above")
         }
         Request::ToHub(_) => to.error(id, &ApiError::malformed(), "to hub handled above"),
+        Request::SetStatus(_) | Request::GetStatuses(_) | Request::SetIdle(_) => {
+            to.error(id, &ApiError::malformed(), "statuses aren't kept here")
+        }
         Request::MoveSpace(m) => {
             if to.0 != 0 {
                 return to.error(id, &ApiError::malformed(), "move space outside space 0");

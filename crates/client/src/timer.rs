@@ -1,0 +1,398 @@
+//! Messages that disappear: how long what this device sends stays, and when
+//! something is due.
+//!
+//! A message carries its own lifetime, inside what its sender signs. An edit
+//! or reaction carries that of the message it belongs to, so devices clear
+//! both together; the server, which can't tell what belongs to what, is told
+//! how much is left of it.
+
+use moose_core::community::MESSAGE_TIMER;
+use moose_core::keys::PublicKey;
+
+/// How much longer than its message a server may keep an edit or reaction,
+/// so that it never goes first.
+const MARGIN_SECONDS: u64 = 300;
+/// The most of it, where the server's clock stands still or went back.
+const MOST_MARGIN_SECONDS: u32 = 7_200;
+
+/// How long a message stays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lasting {
+    /// In seconds ([`crate::Message::disappears_after`]); 0: for good.
+    pub after: u32,
+    /// For an edit or reaction, whose `after` is its message's: that
+    /// message's [`crate::Message::server_time`]. 0 for any other.
+    pub since: u64,
+}
+
+impl Lasting {
+    /// A text's own.
+    pub(crate) fn text(after: u32) -> Self {
+        Self {
+            after: counted(after),
+            since: 0,
+        }
+    }
+
+    /// Whether the message it belongs to is due by the server's clock.
+    pub(crate) fn is_over(self, server_now: u64) -> bool {
+        self.after != 0
+            && self.since != 0
+            && server_now >= self.since.saturating_add(self.after.into())
+    }
+
+    /// What the server is told (SendMessage.disappears_after).
+    pub(crate) fn told(self, server_now: u64) -> u32 {
+        if self.after == 0 || self.since == 0 {
+            return self.after;
+        }
+        let until = self.since.saturating_add(self.after.into()) + MARGIN_SECONDS;
+        let most = self.after + MOST_MARGIN_SECONDS;
+        u32::try_from(until.saturating_sub(server_now)).map_or(most, |left| left.clamp(1, most))
+    }
+}
+
+/// `after` as it counts: outside its limits a message stays.
+pub(crate) fn counted(after: u32) -> u32 {
+    if MESSAGE_TIMER.contains(&after) {
+        after
+    } else {
+        0
+    }
+}
+
+/// What this device knows of its server's clock.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ServerClock {
+    /// How far it is ahead of this device's, in seconds; `None` before the
+    /// server said.
+    pub ahead: Option<i64>,
+    /// The time two other members reached: each signed a message from here
+    /// at it or later. It can't be earlier than that, and nobody says so
+    /// alone. In a place with only one other member it stays 0, so where
+    /// that server's clock is behind, messages stay until it says otherwise.
+    pub newest_sent: u64,
+    /// Who signed the newest, and when; and who the newest of the others.
+    first: Option<(PublicKey, u64)>,
+    second: Option<PublicKey>,
+}
+
+impl ServerClock {
+    pub(crate) fn heard(&mut self, server_time: u64, now: u64) {
+        if server_time != 0 {
+            self.ahead = Some(server_time.cast_signed().wrapping_sub(now.cast_signed()));
+        }
+    }
+
+    /// `sender`, another member, signed a message at `sent_at`.
+    pub(crate) fn signed(&mut self, sender: PublicKey, sent_at: u64) {
+        match self.first {
+            Some((first, at)) if first == sender => {
+                self.first = Some((sender, at.max(sent_at)));
+            }
+            Some((first, at)) if sent_at > at => {
+                (self.second, self.newest_sent) = (Some(first), at);
+                self.first = Some((sender, sent_at));
+            }
+            Some(_) if self.second.is_none() || sent_at > self.newest_sent => {
+                (self.second, self.newest_sent) = (Some(sender), sent_at);
+            }
+            Some(_) => {}
+            None => self.first = Some((sender, sent_at)),
+        }
+    }
+
+    /// The server's time where this device's is `now`, as the server has it.
+    pub(crate) fn at(&self, now: u64) -> u64 {
+        now.saturating_add_signed(self.ahead.unwrap_or(0))
+    }
+
+    /// Whether what this device sent at `sent`, by its own clock, is due.
+    /// Both clocks must say so: neither a server that lies about the time
+    /// nor a wrong clock here ends it early alone.
+    pub(crate) fn is_due(&self, sent: u64, after: u32, now: u64) -> bool {
+        let due = sent.saturating_add(after.into());
+        after != 0 && now >= due && self.at(now).max(self.newest_sent) >= due
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use moose_proto::Message as _;
+    use moose_proto::v1 as pb;
+
+    use super::*;
+    use crate::names_keys::Read;
+    use crate::{Engine, Event, Sending};
+
+    const DAY: u32 = 86_400;
+
+    #[test]
+    fn an_edit_is_kept_by_the_server_for_what_is_left_of_its_message() {
+        let of = |since| Lasting { after: DAY, since };
+        assert_eq!(Lasting::text(DAY).told(5_000_000), DAY);
+        assert_eq!(Lasting::default().told(5_000_000), 0);
+        assert_eq!(of(1_000).told(1_000), DAY + 300);
+        assert_eq!(of(1_000).told(1_000 + 80_000), 6_700);
+        // A server whose clock went back or stands still.
+        assert_eq!(of(1_000_000).told(1_000), DAY + 7_200);
+        assert_eq!(of(1_000).told(u64::MAX), 1);
+        assert!(!of(1_000).is_over(1_000 + 86_399));
+        assert!(of(1_000).is_over(1_000 + 86_400));
+        assert!(!Lasting::text(DAY).is_over(u64::MAX));
+    }
+
+    #[test]
+    fn a_length_outside_its_limits_is_none() {
+        for (said, counts) in [(1, 0), (86_399, 0), (DAY, DAY), (31_536_001, 0)] {
+            assert_eq!(counted(said), counts);
+        }
+    }
+
+    #[test]
+    fn a_sent_text_is_due_once_both_clocks_say_so() {
+        let sent = 1_750_000_000;
+        let due = sent + u64::from(DAY);
+        let mut clock = ServerClock::default();
+        assert!(!clock.is_due(sent, DAY, due - 1));
+        assert!(clock.is_due(sent, DAY, due));
+        assert!(!clock.is_due(sent, 0, u64::MAX));
+        // The server's a year ahead: this device's own still counts.
+        clock.heard(sent + 31_536_000, sent);
+        assert!(!clock.is_due(sent, DAY, due - 1));
+        // This device's a year ahead, its server's right.
+        clock.heard(sent, sent + 31_536_000);
+        assert!(!clock.is_due(sent, DAY, sent + 31_536_000));
+        assert!(clock.is_due(sent, DAY, due + 31_536_000));
+        // The server's a year behind, while people go on writing.
+        clock.heard(sent - 31_536_000, sent);
+        assert!(!clock.is_due(sent, DAY, due));
+        let people: [PublicKey; 3] =
+            std::array::from_fn(|_| moose_core::keys::SigningKey::generate().public());
+        // Not by the word of one, however often and however far ahead.
+        clock.signed(people[0], due);
+        clock.signed(people[0], u64::MAX);
+        assert!(!clock.is_due(sent, DAY, due));
+        clock.signed(people[1], due - 1);
+        assert!(!clock.is_due(sent, DAY, due));
+        clock.signed(people[2], due);
+        assert!(clock.is_due(sent, DAY, due));
+        clock.signed(people[1], due + 5);
+        clock.signed(people[2], due + 3);
+        assert_eq!(clock.newest_sent, due + 5);
+        // Two others, the second of whom comes to be the newest.
+        let mut clock = ServerClock::default();
+        for (who, at, newest) in [(0, 5, 0), (1, 3, 3), (1, 9, 5), (0, 7, 7), (1, 8, 7)] {
+            clock.signed(people[who], at);
+            assert_eq!(clock.newest_sent, newest);
+        }
+    }
+
+    /// A device a year fast, whose texts would go as it reads its own.
+    #[test]
+    fn a_device_whose_clock_is_ahead_keeps_its_texts_until_the_server_says_so() {
+        let year = 31_536_000;
+        let mut r = timed();
+        let channel = r.channel;
+        let server = r.e.now;
+        r.e.set_time((server + year) * 1_000);
+        r.e.server_clock.heard(server, r.e.now);
+        let now = r.e.now_ms;
+        r.e.send_text(channel, "hello", now);
+        r.send_queued(9).unwrap();
+        r.accept(1, server);
+        // Its own text again, from the server, as it is signed.
+        let head = r.log().head_sequence;
+        r.e.send_text(channel, "again", now);
+        let (sent, _) = r.send_queued(head).unwrap();
+        r.accept(2, server);
+        let stored = |id, server_time| pb::StoredMessage {
+            id,
+            channel,
+            sender_device: vec![],
+            epoch: 0,
+            envelope: sent.envelope.clone(),
+            server_time,
+            ..Default::default()
+        };
+        let group = r.e.slots.get_mut(&channel).unwrap().group.as_mut();
+        let opened = group.unwrap().open(&sent.envelope).unwrap();
+        assert!(opened.sent_at >= server + year);
+        r.e.opened_content(&stored(2, server), &opened, false)
+            .unwrap();
+        assert_eq!(r.e.server_clock.newest_sent, 0);
+        assert_eq!(r.e.server_clock.first, None);
+        r.e.tick(now + u64::from(DAY) * 1_000 - 1_000);
+        assert_eq!(r.e.sent.len(), 2);
+
+        // Each message that comes says what time the server has.
+        let live = |id, server_time| {
+            let message = pb::event::Event::Message(stored(id, server_time));
+            let event = pb::Event {
+                event: Some(message),
+            };
+            let frame = Some(pb::server_frame::Frame::Event(event));
+            pb::ServerFrame { space: 0, frame }.encode_to_vec()
+        };
+        let now = r.e.now_ms;
+        r.e.receive(&live(3, server + 50), now).unwrap();
+        assert_eq!(r.e.server_clock.at(r.e.now), server + 50);
+    }
+
+    fn set(seconds: u32) -> pb::community_entry::Change {
+        pb::community_entry::Change::SetCommunity(pb::SetCommunity {
+            message_timer_seconds: Some(seconds),
+            ..Default::default()
+        })
+    }
+
+    fn text(body: &str) -> pb::Content {
+        pb::Content {
+            kind: Some(pb::content::Kind::Text(pb::Text {
+                body: body.into(),
+                ..Default::default()
+            })),
+        }
+    }
+
+    fn edit(body: &str) -> pb::Content {
+        pb::Content {
+            kind: Some(pb::content::Kind::Edit(pb::Edit {
+                target: 7,
+                body: body.into(),
+                target_ref: vec![1; 16],
+                ..Default::default()
+            })),
+        }
+    }
+
+    /// A community whose timer is a day.
+    fn timed() -> Read {
+        let mut r = Read::owned();
+        let by = r.owner_key();
+        r.write(&by, set(DAY), None);
+        r
+    }
+
+    fn shown(r: &mut Read) -> Vec<(String, u32)> {
+        let events = r.e.take().1.into_iter();
+        let texts = events.filter_map(|e| match e {
+            Event::Message(m) => Some((m.text, m.disappears_after)),
+            _ => None,
+        });
+        texts.collect()
+    }
+
+    #[test]
+    fn a_text_keeps_the_lifetime_the_timer_gave_it_as_it_was_queued() {
+        let mut r = timed();
+        let (channel, now) = (r.channel, r.e.now_ms);
+        r.e.send_text(channel, "hello", now);
+        assert_eq!(r.e.queued()[0].disappears_after, DAY);
+        // Longer from now on, and restarted before it went.
+        let by = r.owner_key();
+        r.write(&by, set(7 * DAY), None);
+        let state = pb::ClientState::decode(r.e.snapshot().as_slice()).unwrap();
+        let kept = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
+        assert_eq!(kept.queued()[0].disappears_after, DAY);
+
+        let (sent, opened) = r.send_queued(9).unwrap();
+        assert_eq!(sent.disappears_after, Some(DAY));
+        assert_eq!(opened.disappears_after, DAY);
+        r.accept(1, now / 1_000);
+        assert_eq!(shown(&mut r), [("hello".to_owned(), DAY)]);
+
+        r.write(&by, set(0), None);
+        r.e.send_text(channel, "stays", now);
+        let (sent, opened) = r.send_queued(9).unwrap();
+        assert_eq!(sent.disappears_after, Some(0));
+        assert_eq!(opened.disappears_after, 0);
+    }
+
+    #[test]
+    fn a_text_sent_again_keeps_what_its_first_try_said() {
+        let mut r = timed();
+        let (channel, now) = (r.channel, r.e.now_ms);
+        let sending = Sending {
+            send_id: Some([3; 16]),
+            again: true,
+            lasting: Some(Lasting::text(30 * DAY)),
+            ..Sending::new(text("again"))
+        };
+        r.e.send(channel, sending, now);
+        let (sent, opened) = r.send_queued(9).unwrap();
+        assert_eq!(sent.disappears_after, Some(30 * DAY));
+        assert_eq!(opened.disappears_after, 30 * DAY);
+    }
+
+    #[test]
+    fn an_edit_says_its_messages_lifetime_to_readers_and_what_is_left_of_it_to_the_server() {
+        let mut r = timed();
+        let (channel, now) = (r.channel, r.e.now_ms / 1_000);
+        // The server's clock is an hour ahead of this device's.
+        r.e.server_clock.heard(now + 3_600, now);
+        let of = |lasting| Sending {
+            lasting,
+            ..Sending::new(edit("better"))
+        };
+        let since = now + 3_600 - 80_000;
+        let after = 30 * DAY;
+        r.e.send(channel, of(Some(Lasting { after, since })), now * 1_000);
+        let (sent, opened) = r.send_queued(9).unwrap();
+        assert_eq!(sent.disappears_after, Some(after - 80_000 + 300));
+        assert_eq!(opened.disappears_after, after);
+        r.accept(1, now + 3_600);
+        // One of a message that stays, though the timer is on.
+        r.e.send(channel, of(None), now * 1_000);
+        let (sent, opened) = r.send_queued(9).unwrap();
+        assert_eq!(
+            (sent.disappears_after, opened.disappears_after),
+            (Some(0), 0)
+        );
+    }
+
+    #[test]
+    fn an_edit_of_a_message_gone_by_now_is_not_sent() {
+        let mut r = timed();
+        let (channel, now) = (r.channel, r.e.now_ms / 1_000);
+        r.e.server_clock.heard(now, now);
+        let sending = Sending {
+            lasting: Some(Lasting {
+                after: DAY,
+                since: now - u64::from(DAY) + 60,
+            }),
+            ..Sending::new(edit("late"))
+        };
+        r.e.send(channel, sending, now * 1_000);
+        r.e.take();
+        r.e.set_time((now + 60) * 1_000);
+        // Its group is formed only now.
+        assert!(r.send_queued(9).is_none());
+        assert!(r.e.edits_queued().is_empty());
+        assert!(r.e.queued.iter().any(|q| q.done));
+    }
+
+    #[test]
+    fn a_sent_text_is_forgotten_once_it_is_due() {
+        let mut r = timed();
+        let (channel, now) = (r.channel, r.e.now_ms / 1_000);
+        for (id, seconds) in [(1, DAY), (2, 0)] {
+            let sending = Sending {
+                lasting: Some(Lasting::text(seconds)),
+                ..Sending::new(text("words"))
+            };
+            r.e.send(channel, sending, now * 1_000);
+            r.send_queued(9).unwrap();
+            r.accept(id, now);
+        }
+        let left = |e: &Engine| e.sent.iter().map(|t| t.id).collect::<Vec<_>>();
+        let due = now + u64::from(DAY);
+        r.e.tick((due - 1) * 1_000);
+        assert_eq!(left(&r.e), [1, 2]);
+        let mut kept = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
+        for e in [&mut r.e, &mut kept] {
+            e.tick(due * 1_000);
+            assert_eq!(left(e), [2]);
+        }
+    }
+}

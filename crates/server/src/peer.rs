@@ -705,6 +705,7 @@ pub async fn messages(
                 .map(|d| d.deletions)
                 .unwrap_or_default(),
             deleted_hash: deleted_hash.unwrap_or_default(),
+            ..Default::default()
         });
     }
     // Rows are read in id order, so every message in (after, through] is
@@ -868,6 +869,7 @@ pub async fn heads(
                         start_epoch: 0,
                     })
                     .collect(),
+                statuses: Vec::new(),
             })
             .collect(),
     }))

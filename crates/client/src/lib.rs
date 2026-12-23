@@ -12,20 +12,30 @@
 
 mod call;
 mod catch_up;
+mod leaving;
 pub mod mentions;
 mod missing_keys;
 mod moderation;
+mod opened;
 mod place;
 mod placement;
 mod restored;
 pub mod rich;
 mod sealed;
+mod status;
+mod telling;
+mod timer;
 mod trust;
 
 pub use call::{ADD_WAIT_MS, COMMIT_WAIT_MS, FrameKey, LEFT_GRACE_MS, UPDATE_EVERY_MS};
 pub use catch_up::MAX_MEMBER_ENTRIES;
+pub use moose_core::status::Status;
 pub use sealed::Signing;
 use sealed::{DeletionPlan, Pay};
+use status::Statuses;
+pub use status::{Source, Wish};
+use telling::Telling;
+pub use timer::{Lasting, ServerClock};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -33,13 +43,17 @@ use catch_up::Gossip;
 use missing_keys::{Answered, LateAnswers, MissingKeys};
 pub use moderation::{Report, Reported};
 pub use moose_core::gossip::Trust;
+pub use opened::Opening;
+use opened::Openings;
 pub use place::Place;
 use place::{Outside, Restarts};
 pub use restored::Restored;
 use restored::Restoring;
 use trust::Attestations;
 
-use moose_core::community::{Community, Effect, EntryError, Id, entry_hash, sign_entry};
+use moose_core::community::{
+    Community, Effect, EntryError, Id, entry_hash, sign_entry, sign_naming_entry,
+};
 use moose_core::deletion::{self, MAX_DELETIONS};
 use moose_core::encryption::{
     Assignment, AssignmentChange, Device, EncryptionError, Group, GroupMode, Head, HeldKey,
@@ -48,7 +62,7 @@ use moose_core::encryption::{
 use moose_core::identity::Document;
 use moose_core::keys::{PublicKey, Purpose, SigningKey};
 use moose_core::member;
-use moose_core::names::{self, NamesKey};
+use moose_core::names::{self, KeyId, NamesKey, NamesKeys};
 use moose_core::permissions::Permissions;
 use moose_core::tokens::Class;
 use moose_proto::COMMIT_PART_BYTES;
@@ -84,9 +98,16 @@ const SETS_KEPT_FOR: u64 = 30 * 24 * 60 * 60;
 const ENTRIES_PAGE: u32 = 500;
 /// Messages of history loaded when a channel opens.
 pub const HISTORY_PAGE: u32 = 50;
+/// The rows asked for at a time further back, and the most pages read, where
+/// the newest shows less than [`HISTORY_PAGE`] messages.
+const BACK_PAGE: u32 = 100;
+const BACK_PAGES: u32 = 40;
 /// The most recently opened messages whose body ids a snapshot keeps
 /// (about 200 KiB), so a reload still shows a message once.
 const OPENED_KEPT: usize = 4096;
+/// Names keys kept that the log doesn't name: a link's or a message's, from
+/// before the entry that names it was seen.
+const NAMES_KEYS_WAITING: usize = 8;
 /// Requests sent per second at most, and in a burst: below the server's
 /// per-connection limit (20 a second, bursts of 60), so a sign-in to a
 /// community with many channels is paced rather than refused.
@@ -169,6 +190,9 @@ fn change_refused(e: &EntryError) -> String {
             "That would change who can see the channel, which needs the “Manage roles” permission."
                 .into()
         }
+        EntryError::OpensHiddenChannel => {
+            "That would let people into a channel you can't see. Ask someone who can see it.".into()
+        }
         EntryError::Hierarchy => {
             "Your highest role has to be above theirs (and above any role you give or take).".into()
         }
@@ -224,6 +248,8 @@ const LOST_PART_BYTES: usize = 12 * 1024;
 const READING: &str = "This conversation's server can't be reached, so its history is read from a copy and nothing can be sent. Try again once it is back.";
 const NO_NAMES_KEY: &str = "Names here are sealed, and this device hasn't got their key yet. It comes with the next message anyone sends here; try again then.";
 const REMOVED: &str = "You're no longer a member of this community.";
+/// Why an edit or reaction isn't sent once its message is due.
+const DISAPPEARED: &str = "That message has disappeared.";
 /// Why nothing is sent once the server refuses changes other members hold.
 const HIDING: &str = "This server may be hiding changes, so sending is paused. Reconnect later, or ask the server's owner.";
 
@@ -286,6 +312,12 @@ pub enum Event {
     /// This identity's home inbox changed (an item arrived or another
     /// device cleared one): fetch it again.
     InboxChanged,
+    /// What members say of themselves changed, or its time ended
+    /// ([`Engine::status_of`]).
+    StatusesChanged,
+    /// Whether any device of this account is in use
+    /// ([`Engine::set_idle`]).
+    AccountActivity { active: bool },
     /// A server pushed a document of this device's own identity, or the
     /// log holds a newer one than this device's, which another device
     /// changed (a device added, say): the app keeps the highest version
@@ -544,6 +576,9 @@ pub struct Message {
     pub sent_at: u64,
     /// When the server stored it, Unix seconds.
     pub server_time: u64,
+    /// How long it stays, in seconds, as its sender signed it: a day to a
+    /// year, or 0 for good. An edit or reaction has its message's.
+    pub disappears_after: u32,
     /// What it is: a message to show, or a reaction or edit naming one.
     pub kind: rich::Kind,
     /// Its text, or an edit's new text.
@@ -608,6 +643,36 @@ pub struct Unsent {
     pub queued_at: u64,
     pub thread: Option<ThreadRef>,
     pub text: pb::Text,
+    /// How long it stays, fixed as it was first queued.
+    pub disappears_after: u32,
+}
+
+/// A message to send ([`Engine::send`]).
+#[derive(Clone, Debug)]
+pub struct Sending {
+    pub content: pb::Content,
+    /// As [`Engine::send_content`] takes it.
+    pub thread: Option<ThreadRef>,
+    /// 16 random bytes that make later tries of it one message.
+    pub send_id: Option<[u8; 16]>,
+    /// This is a later try ([`Engine::send_again`]).
+    pub again: bool,
+    /// How long it stays: for an edit or reaction, what its message says;
+    /// for a text sent again, what its first try said. `None`: a text stays
+    /// as the community's timer says now, anything else for good.
+    pub lasting: Option<Lasting>,
+}
+
+impl Sending {
+    pub fn new(content: pb::Content) -> Self {
+        Self {
+            content,
+            thread: None,
+            send_id: None,
+            again: false,
+            lasting: None,
+        }
+    }
 }
 
 /// An edit of this member's that its server hasn't taken: one queued
@@ -616,6 +681,8 @@ pub struct Unsent {
 pub struct UnsentEdit {
     pub channel: Id,
     pub edit: pb::Edit,
+    /// As it was sent ([`Sending::lasting`]).
+    pub lasting: Lasting,
 }
 
 /// A message named by its server id and the SHA-256 of its envelope: a
@@ -651,6 +718,7 @@ struct Sent {
     device: PublicKey,
     sent_at: u64,
     server_time: u64,
+    disappears_after: u32,
     /// The sealed body's nonce.
     nonce: Vec<u8>,
     /// The SHA-256 of its envelope.
@@ -666,6 +734,7 @@ impl Message {
             device: at.device,
             sent_at: at.sent_at,
             server_time: at.server_time,
+            disappears_after: timer::counted(at.disappears_after),
             reference: moose_core::encryption::message_ref(&at.sender, &at.nonce),
             kind: shown.kind,
             text: shown.text,
@@ -756,6 +825,19 @@ enum Pending {
     Attestations,
     Attest(Signed),
     Presence,
+    /// The statuses after one key through another, of which `held` were
+    /// named as held.
+    Statuses {
+        after: Vec<u8>,
+        through: Vec<u8>,
+        held: Vec<PublicKey>,
+    },
+    /// This member's own status, and whether they appear offline.
+    Status {
+        sealed: Option<Vec<u8>>,
+        hidden: Option<bool>,
+    },
+    Idle,
     Voice,
     Publish,
     /// This identity's newest document, sent for the server to push.
@@ -788,6 +870,8 @@ enum Pending {
         repeat: bool,
         /// It says nothing: an edit whose message was deleted.
         emptied: bool,
+        /// The newest names key, where it carried one that isn't the first.
+        names_key: Option<KeyId>,
     },
     Segments {
         slot: Id,
@@ -803,8 +887,14 @@ enum Pending {
         slot: Id,
     },
     Groups,
+    /// The newest rows of a channel that carry keys and show nothing.
+    ControlRows {
+        channel: Id,
+    },
+    /// `back` where it reads the newest messages, however many pages back.
     History {
         channel: Id,
+        back: Option<Back>,
     },
     /// A page of a channel's pin lists; `page` counts from 1.
     PinLists {
@@ -914,6 +1004,28 @@ enum Turn {
     Claiming,
 }
 
+/// How far a channel was read back from its newest message.
+#[derive(Clone, Copy, Debug, Default)]
+struct Back {
+    pages: u32,
+    shown: usize,
+    newest: Option<u64>,
+    /// The run of rows it is in that show nothing, as [`Channel::empty`].
+    empty: Option<(u64, u64)>,
+}
+
+/// What a page of history held.
+#[derive(Default)]
+struct PageRead {
+    /// A pin list in it counted.
+    pins_counted: bool,
+    /// Some message in it couldn't be opened.
+    unopened: bool,
+    /// The messages in it that show something, here before or to come once
+    /// they open.
+    shown: usize,
+}
+
 /// Something to seal and send in a channel.
 enum Outgoing {
     /// A person's text, shown once the server accepts it.
@@ -922,6 +1034,8 @@ enum Outgoing {
     Control(pb::Content),
     /// A pin list (`Content.pins`), sent marked as one.
     Pins(pb::Content),
+    /// Nothing but the names key being told (telling.rs).
+    NamesKey,
 }
 
 /// A queued message (a text, reaction or edit, as [`rich::check`] allows)
@@ -959,6 +1073,8 @@ struct Queued {
     /// It shows nothing, so the server wakes no one for it. Not kept over a
     /// restart.
     quiet: bool,
+    /// How long it stays, fixed as it was queued.
+    lasting: Lasting,
     /// An older app queued it, and may have sent it with no deletion tag:
     /// it goes with none, as that app's try did, and so finds that try and
     /// no other. Known again after a restart from `queued_at`.
@@ -984,6 +1100,7 @@ impl Queued {
             signing: Signing::Never,
             pay: Pay::Control,
             quiet: false,
+            lasting: Lasting::default(),
             untagged: false,
         }
     }
@@ -1016,6 +1133,7 @@ impl Queued {
             signing: Signing::Never,
             pay: Pay::Control,
             quiet: false,
+            lasting: Lasting::default(),
             untagged: false,
         }
     }
@@ -1044,6 +1162,7 @@ impl Queued {
             Some(pb::content::Kind::Edit(edit)) if !edit.deleted => Some(UnsentEdit {
                 channel,
                 edit: edit.clone(),
+                lasting: self.lasting,
             }),
             _ => None,
         }
@@ -1093,6 +1212,8 @@ impl Queued {
             thread: self.thread().map_or(0, |t| t.id),
             thread_hash: self.thread().map_or_else(Vec::new, |t| t.hash.to_vec()),
             title: self.title().to_owned(),
+            disappears_after: self.lasting.after,
+            target_time: self.lasting.since,
             content: Some(self.content.clone()),
             webhook: self.relay.map_or(0, |(w, _)| w),
             webhook_post: self.relay.map_or(0, |(_, p)| p),
@@ -1152,7 +1273,26 @@ impl Queued {
                 .collect(),
             edit: q.edit.map(Box::new),
             quiet: false,
+            lasting: Lasting {
+                after: timer::counted(q.disappears_after),
+                since: q.target_time,
+            },
             untagged: older,
+        }
+    }
+}
+
+/// The names keys a message carried, and the device that sent it.
+struct CarriedNamesKeys {
+    first: Option<NamesKey>,
+    newest: Option<NamesKey>,
+}
+
+impl CarriedNamesKeys {
+    fn of(opened: &Opened) -> Self {
+        Self {
+            first: opened.names_key,
+            newest: opened.newest_names_key,
         }
     }
 }
@@ -1186,6 +1326,9 @@ fn kept_for(request: &Request) -> Keep {
         | Request::GetHistory(_)
         | Request::GetPresence(_)
         | Request::GetVoice(_)
+        | Request::GetStatuses(_)
+        | Request::SetStatus(_)
+        | Request::SetIdle(_)
         | Request::GetSendTokens(_)
         | Request::GetWebhookPosts(_)
         | Request::PreviewInvite(_)
@@ -1232,6 +1375,8 @@ struct SentText {
     id: u64,
     channel: Id,
     text: Queued,
+    /// When that was heard, by this device's clock.
+    taken_at: u64,
 }
 
 /// Files a message may carry, as the server allows.
@@ -1329,6 +1474,9 @@ struct Channel {
     /// Texts and keyring messages waiting to be sealed and sent, oldest
     /// first.
     outbox: VecDeque<Outgoing>,
+    /// The longest run of rows read that show nothing: from below the first
+    /// id down to the second.
+    empty: Option<(u64, u64)>,
     /// The secrets that open the answers to this device's keyring
     /// requests on this connection, at most [`missing_keys::SAVED_UP`]: an
     /// answer to an earlier request may come after a later one is made.
@@ -1409,9 +1557,27 @@ pub struct Engine {
     /// starts anywhere else is serving another community, and nothing of
     /// it is taken.
     pinned_root: Option<moose_core::community::Hash>,
-    /// Names keys offered (made here, carried by a message, an invite or a
-    /// link); the one whose id the log names opens its names.
-    names_keys: Vec<NamesKey>,
+    /// The names keys held of those the log names.
+    names_keys: NamesKeys,
+    /// Keys offered (by an invite, a link or a message) that the log doesn't
+    /// name, or not yet; at most [`NAMES_KEYS_WAITING`] but for those
+    /// restored, until the log is replayed.
+    names_keys_waiting: Vec<NamesKey>,
+    /// How many names keys the log named when `names_keys` was last brought
+    /// in step with it.
+    names_keys_named: usize,
+    /// The names keys this device told others, or heard from them, of those
+    /// no other opens.
+    names_keys_told: BTreeSet<KeyId>,
+    /// The one being told.
+    names_key_telling: Option<Telling>,
+    /// When to name a new key after someone left, unless another app has
+    /// by then (Unix ms; [`leaving`]).
+    names_key_due_at: Option<u64>,
+    /// When this device last told one by a message for that alone, Unix ms.
+    names_key_row_at: Option<u64>,
+    /// Whether that was looked at on this connection.
+    names_key_looked: bool,
     /// A key was made for a log that names none, on this connection.
     naming_sent: bool,
     /// What changed and what went out since [`Engine::take_keep`].
@@ -1500,6 +1666,9 @@ pub struct Engine {
     /// Changes to sign and submit, one at a time, on top of the log.
     changes: VecDeque<Change>,
     submitting: bool,
+    /// The change submitted last, its names plain: signed again, they are
+    /// sealed under the key the log names by then.
+    submitted: Option<Change>,
     /// The change at the front was refused once and is being signed again.
     retried: bool,
     /// Times in a row the entry sent last was told STALE_HEAD and is signed
@@ -1535,6 +1704,12 @@ pub struct Engine {
     /// This device's texts hubs took lately, newest last, at most
     /// `SENT_KEPT`: sent again if a split drops them.
     sent: VecDeque<SentText>,
+    /// As this server's last Ready said.
+    hub_clears: bool,
+    door: String,
+    openings: Box<Openings>,
+    statuses: Box<Statuses>,
+    server_clock: ServerClock,
     /// The messages opened lately, by channel and body id, newest last, at
     /// most [`OPENED_KEPT`]: the ones whose ids a snapshot keeps.
     opened_recent: VecDeque<(Id, [u8; 32])>,
@@ -1587,7 +1762,14 @@ impl Engine {
             member: false,
             removed: false,
             pinned_root: None,
-            names_keys: Vec::new(),
+            names_keys: NamesKeys::default(),
+            names_keys_waiting: Vec::new(),
+            names_keys_named: 0,
+            names_keys_told: BTreeSet::new(),
+            names_key_telling: None,
+            names_key_due_at: None,
+            names_key_row_at: None,
+            names_key_looked: false,
             naming_sent: false,
             keep: Keep::default(),
             queued: Vec::new(),
@@ -1630,6 +1812,7 @@ impl Engine {
             next_id: 1,
             changes: VecDeque::new(),
             submitting: false,
+            submitted: None,
             retried: false,
             races: 0,
             offered: None,
@@ -1645,6 +1828,11 @@ impl Engine {
             attestations: Attestations::default(),
             measured: placement::Measured::default(),
             sent: VecDeque::new(),
+            hub_clears: false,
+            door: String::new(),
+            openings: Box::default(),
+            statuses: Box::default(),
+            server_clock: ServerClock::default(),
             opened_recent: VecDeque::new(),
             lost_branch: Vec::new(),
             pending_side: None,
@@ -2199,7 +2387,7 @@ impl Engine {
             .as_ref()?
             .hub_moved_at
             .and_then(|sequence| self.log.get(usize::try_from(sequence).ok()?))
-            .and_then(|signed| pb::CommunityEntry::decode(signed.body.as_slice()).ok())
+            .and_then(decode_entry)
             .map(|entry| entry.created_at);
         Some(then(&moose_core::placement::Placement {
             hub: &hub,
@@ -2386,7 +2574,7 @@ impl Engine {
                             Outgoing::Text(text) => Some(text.saved()),
                             // A pin change still queued isn't kept across a
                             // restart: the moderator makes it again.
-                            Outgoing::Control(_) | Outgoing::Pins(_) => None,
+                            Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => None,
                         })
                         .collect(),
                     inherited: ch.inherited,
@@ -2434,7 +2622,7 @@ impl Engine {
             } else {
                 Vec::new()
             };
-        pb::ClientState {
+        let mut state = pb::ClientState {
             identity_seed: self.keys.identity.to_seed().to_vec(),
             device_seed: self.keys.device.to_seed().to_vec(),
             document: Some(self.keys.document.clone()),
@@ -2448,7 +2636,7 @@ impl Engine {
                 .collect(),
             groups,
             pinned_root: self.pinned_root.map(|r| r.to_vec()).unwrap_or_default(),
-            names_keys: self.names_keys.iter().map(|k| k.to_vec()).collect(),
+            names_keys: self.kept_names_keys().map(|k| k.to_vec()).collect(),
             member_profiles: self
                 .member_profiles
                 .values()
@@ -2479,6 +2667,9 @@ impl Engine {
                 .collect(),
             deletions_kept: !self.deletions_missed,
             deletions_whole: true,
+            names_key_told: self.names_keys_told.iter().map(|id| id.to_vec()).collect(),
+            names_key_telling: self.names_key_telling.as_ref().map(Telling::saved),
+            introduced: self.statuses.introduced,
             sent: self
                 .sent
                 .iter()
@@ -2488,6 +2679,7 @@ impl Engine {
                     id: t.id,
                     channel: t.channel,
                     text: Some(t.text.saved()),
+                    taken_at: t.taken_at,
                 })
                 .collect(),
             opened: self
@@ -2501,8 +2693,22 @@ impl Engine {
                     })
                 })
                 .collect(),
-        }
-        .encode_to_vec()
+            empty_rows: self
+                .channels
+                .iter()
+                .filter_map(|(&channel, ch)| {
+                    let (before, oldest) = ch.empty?;
+                    Some(pb::EmptyRows {
+                        channel,
+                        before,
+                        oldest,
+                    })
+                })
+                .collect(),
+            ..Default::default()
+        };
+        self.openings.save(&mut state);
+        state.encode_to_vec()
     }
 
     /// The oldest log sequence a commit or welcome this device may yet
@@ -2545,6 +2751,7 @@ impl Engine {
     /// before this device was a member restores as a non-member.
     pub fn restore(state: &[u8], server_name: &str) -> Result<Self, ClientError> {
         let state = pb::ClientState::decode(state).map_err(|_| ClientError::Malformed)?;
+        let openings = Openings::restored(&state);
         let seed = |bytes: &[u8]| -> Result<SigningKey, ClientError> {
             let seed: [u8; 32] = bytes.try_into().map_err(|_| ClientError::Malformed)?;
             Ok(SigningKey::from_seed(&seed))
@@ -2580,7 +2787,7 @@ impl Engine {
                 .map_err(|_| ClientError::Malformed)?;
             engine.pin_root(root);
         }
-        engine.names_keys = state
+        engine.names_keys_waiting = state
             .names_keys
             .iter()
             .filter_map(|k| k.as_slice().try_into().ok())
@@ -2591,11 +2798,19 @@ impl Engine {
         engine
             .device
             .import_store(state.store.into_iter().map(|e| (e.key, e.value)).collect());
+        engine.statuses.introduced = state.introduced;
+        *engine.openings = openings;
         for entry in &state.log {
             let _ = engine.take_entry(entry);
         }
         engine.fetching_entries = false;
         engine.measured = placement::Measured::restore(state.measurements, 0);
+        for rows in &state.empty_rows {
+            if rows.oldest < rows.before {
+                let ch = engine.channels.entry(rows.channel).or_default();
+                ch.empty = Some((rows.before, rows.oldest));
+            }
+        }
         engine.sent = state
             .sent
             .into_iter()
@@ -2608,6 +2823,7 @@ impl Engine {
                     id: t.id,
                     channel: t.channel,
                     text: Queued::restored(text, send_id),
+                    taken_at: t.taken_at,
                 })
             })
             .collect();
@@ -2616,7 +2832,13 @@ impl Engine {
         engine.deletions_missed = !(state.deletions_kept && state.deletions_whole);
         let me = engine.identity();
         engine.member = engine.community.as_ref().is_some_and(|c| c.is_member(&me));
-        engine.carry_names_key();
+        engine.learn_names_keys();
+        engine.names_keys_waiting.truncate(NAMES_KEYS_WAITING);
+        engine.names_key_telling = state.names_key_telling.as_ref().and_then(Telling::of);
+        let told = state.names_key_told.iter();
+        engine.names_keys_told = told
+            .filter_map(|id| id.as_slice().try_into().ok())
+            .collect();
         // Kept keys as `snapshot` splits them: each epoch's first confirmed
         // key, else its first key held, which more_keys lists too (read
         // as listed there), and every other. A state saved before keys
@@ -2839,41 +3061,73 @@ impl Engine {
     }
 
     /// The community with its names as members see them: sealed names
-    /// opened with the names key, placeholders where they don't open.
+    /// opened with the names keys held, placeholders where they don't open.
     pub fn shown_community(&self) -> Option<Community> {
-        let key = self.names_key();
         self.community
             .as_ref()
-            .map(|c| names::shown(c, key.as_ref()))
+            .map(|c| names::shown(c, &self.names_keys))
     }
 
-    /// The names key the log names, if this device was given it.
+    /// The names key that seals what is written now, if this device was
+    /// given it.
     pub fn names_key(&self) -> Option<NamesKey> {
-        let id = self.community.as_ref()?.names_key_id?;
         self.names_keys
-            .iter()
-            .find(|k| names::names(&id, k))
-            .copied()
+            .get(&self.community.as_ref()?.names_key_newest?)
     }
 
-    /// Offers a names key (from an invite or a link): kept, and used once
-    /// the log names its id.
+    /// The newest names key this device holds, for a link to carry: whoever
+    /// joins reads the names it and the older ones opens, and the rest from
+    /// the first message.
+    pub fn newest_names_key_held(&self) -> Option<NamesKey> {
+        self.names_keys.newest(self.community.as_ref()?)
+    }
+
+    /// The names keys this device holds, for [`names::show`].
+    pub fn names_keys(&self) -> &NamesKeys {
+        &self.names_keys
+    }
+
+    /// The names keys to keep: the log's first, the one releases before it
+    /// had others read, the fewest that open the rest, and those the log
+    /// doesn't name. Offered to another engine for this log
+    /// ([`Engine::offer_names_key`]), they open there what they open here.
+    pub fn kept_names_keys(&self) -> impl Iterator<Item = NamesKey> {
+        let first = self.first_names_key();
+        let roots = self.names_keys.roots().iter().copied();
+        let waiting = self.names_keys_waiting.iter().copied();
+        let others = roots.filter(move |k| Some(*k) != first);
+        first.into_iter().chain(others).chain(waiting)
+    }
+
+    fn first_names_key(&self) -> Option<NamesKey> {
+        self.names_keys.get(&self.community.as_ref()?.names_key_id?)
+    }
+
+    /// Offers a names key (from an invite, a link or an engine before this
+    /// one): kept, and used once the log names its id.
     pub fn offer_names_key(&mut self, key: NamesKey) {
-        self.keep_names_key(key);
-        self.carry_names_key();
-    }
-
-    fn keep_names_key(&mut self, key: NamesKey) {
-        if !self.names_keys.contains(&key) {
-            // A handful at most: one real key, and whatever a link or a
-            // message carried before the log was known.
-            if self.names_keys.len() >= 8 {
-                self.names_keys.remove(0);
-            }
-            self.names_keys.push(key);
+        if self.take_names_key(key) {
             self.names_moved = true;
             self.keep(Keep::State);
         }
+    }
+
+    /// Takes a names key in, among those held where the log names it and
+    /// those waiting otherwise; false where this device has it.
+    fn take_names_key(&mut self, key: NamesKey) -> bool {
+        if self.names_keys.holds(&key) || self.names_keys_waiting.contains(&key) {
+            return false;
+        }
+        let community = self.community.as_ref();
+        if !community.is_some_and(|c| self.names_keys.learn(c, key)) {
+            if self.names_keys_waiting.len() >= NAMES_KEYS_WAITING {
+                self.names_keys_waiting.remove(0);
+            }
+            self.names_keys_waiting.push(key);
+        }
+        self.carry_names_key();
+        self.statuses.reopen();
+        true
     }
 
     /// What the app must save, and whether before sending what
@@ -2962,10 +3216,7 @@ impl Engine {
         if sealed.is_empty() {
             return;
         }
-        let Some(plain) = self
-            .names_key()
-            .and_then(|key| names::open(&key, names::Field::Profile, sealed))
-        else {
+        let Some(plain) = self.names_keys.open(names::Field::Profile, sealed) else {
             return;
         };
         if member::open_profile(&plain, member).is_ok() {
@@ -2990,32 +3241,64 @@ impl Engine {
         self.keep(Keep::State);
     }
 
-    /// A names key a member's message carried: taken only when the log
-    /// names its id and this device holds no key it names, so a member
-    /// can't swap in another key.
-    fn offer_carried_names_key(&mut self, key: NamesKey) {
-        let named = self
-            .community
-            .as_ref()
-            .and_then(|c| c.names_key_id)
-            .is_some_and(|id| names::names(&id, &key));
-        if named && self.names_key().is_none() {
+    /// The names keys a member's message carried: used only where the log
+    /// names their ids, so a member can't swap in another key. The newest
+    /// may be one an entry not seen here yet names: it waits for that.
+    fn offer_carried_names_keys(&mut self, channel: Id, heard: &CarriedNamesKeys) {
+        if let Some(key) = heard
+            .first
+            .filter(|key| self.names_key_id_of(key).is_some())
+        {
             self.offer_names_key(key);
+        }
+        let Some(key) = heard.newest else { return };
+        match self.names_key_id_of(&key) {
+            Some(id) => {
+                self.offer_names_key(key);
+                self.heard_names_key(channel, id);
+            }
+            None => {
+                self.take_names_key(key);
+            }
         }
     }
 
-    /// Every body sealed from now on carries the log's names key, once
-    /// known.
-    fn carry_names_key(&mut self) {
-        if self.names_key().is_none() {
-            // A key this identity named is derived again here, so it
-            // outlives the device that made it.
-            let id = self.community.as_ref().and_then(|c| c.names_key_id);
-            if let Some(key) = id.and_then(|id| names::recover(&self.keys.identity, &id)) {
-                self.keep_names_key(key);
+    /// The id the log names `key` by, if it does.
+    fn names_key_id_of(&self, key: &NamesKey) -> Option<KeyId> {
+        self.community.as_ref()?.names_key(&names::check(key))
+    }
+
+    /// Brings the names keys held in step with the log: those waiting are
+    /// tried where it named another, and one this identity made is derived
+    /// again, so it outlives the device that made it.
+    fn learn_names_keys(&mut self) {
+        let Some(c) = &self.community else { return };
+        let named = c.names_ids.len();
+        let before = std::mem::replace(&mut self.names_keys_named, named);
+        if named == before {
+            return;
+        }
+        let new = c.names_ids[before..].iter();
+        let made = new.filter_map(|id| names::recover(&self.keys.identity, id));
+        for key in made {
+            self.names_keys.learn(c, key);
+        }
+        for key in std::mem::take(&mut self.names_keys_waiting) {
+            if c.names_key(&names::check(&key)).is_none() {
+                self.names_keys_waiting.push(key);
+            } else {
+                self.names_keys.learn(c, key);
             }
         }
-        if let Some(key) = self.names_key() {
+        self.names_moved = true;
+        self.statuses.reopen();
+        self.carry_names_key();
+    }
+
+    /// Every body sealed from now on carries the log's first names key, once
+    /// known.
+    fn carry_names_key(&mut self) {
+        if let Some(key) = self.first_names_key() {
             self.device.carry_names_key(key);
         }
     }
@@ -3096,7 +3379,6 @@ impl Engine {
         let Some(c) = &self.community else {
             return Vec::new();
         };
-        let key = self.names_key();
         let me = self.identity();
         let mut list: Vec<_> = c
             .channels
@@ -3108,7 +3390,7 @@ impl Engine {
             })
             .map(|(id, ch)| {
                 let name = names::show(
-                    key.as_ref(),
+                    &self.names_keys,
                     names::Field::ChannelName,
                     &ch.name,
                     &ch.sealed_name,
@@ -3145,6 +3427,7 @@ impl Engine {
         // An announcement may have been missed while away.
         self.unclaimable.clear();
         self.signed_in = false;
+        self.door.clear();
         self.online.clear();
         self.voice.clear();
         self.voice_known = false;
@@ -3156,9 +3439,11 @@ impl Engine {
         self.retried = false;
         self.fetching_entries = false;
         self.published = false;
+        self.names_key_looked = false;
         // Heads are heard again from the next messages.
         self.gossip = Gossip::default();
         self.attestations.reconnected();
+        self.statuses.disconnected();
         self.calls_disconnected();
         self.restoring.disconnected();
         for slot in self.slots.values_mut() {
@@ -3255,8 +3540,11 @@ impl Engine {
         thread: Option<ThreadRef>,
         now_ms: u64,
     ) -> [u8; 16] {
-        let queued = Queued::placed(content, thread);
-        self.send_queued(channel, queued, now_ms)
+        let sending = Sending {
+            thread,
+            ..Sending::new(content)
+        };
+        self.send(channel, sending, now_ms)
     }
 
     /// As [`Engine::send_content`], for the first try of a message whose
@@ -3270,11 +3558,12 @@ impl Engine {
         send_id: [u8; 16],
         now_ms: u64,
     ) -> [u8; 16] {
-        let queued = Queued {
-            send_id,
-            ..Queued::placed(content, thread)
+        let sending = Sending {
+            thread,
+            send_id: Some(send_id),
+            ..Sending::new(content)
         };
-        self.send_queued(channel, queued, now_ms)
+        self.send(channel, sending, now_ms)
     }
 
     /// Sends the same message once more, by the `send_id` it had
@@ -3289,17 +3578,33 @@ impl Engine {
         send_id: [u8; 16],
         now_ms: u64,
     ) -> [u8; 16] {
-        let queued = Queued {
-            send_id,
-            tried: true,
-            signed: true,
-            ..Queued::placed(content, thread)
+        let sending = Sending {
+            thread,
+            send_id: Some(send_id),
+            again: true,
+            ..Sending::new(content)
         };
-        self.send_queued(channel, queued, now_ms)
+        self.send(channel, sending, now_ms)
     }
 
-    fn send_queued(&mut self, channel: Id, mut queued: Queued, now_ms: u64) -> [u8; 16] {
+    /// [`Engine::send_content`], with everything that may be said of a
+    /// message.
+    pub fn send(&mut self, channel: Id, sending: Sending, now_ms: u64) -> [u8; 16] {
         self.set_time(now_ms);
+        let mut queued = Queued::placed(sending.content, sending.thread);
+        if let Some(send_id) = sending.send_id {
+            queued.send_id = send_id;
+        }
+        queued.tried = sending.again;
+        queued.signed = sending.again;
+        queued.lasting = match (&queued.content.kind, sending.lasting) {
+            (_, Some(lasting)) => Lasting {
+                after: timer::counted(lasting.after),
+                ..lasting
+            },
+            (Some(pb::content::Kind::Text(_)), None) => self.text_lasting(),
+            _ => Lasting::default(),
+        };
         let thread = queued.thread;
         if let Some(pb::content::Kind::Text(t)) = &mut queued.content.kind {
             t.thread = thread.map_or(0, |t| t.id);
@@ -3317,6 +3622,29 @@ impl Engine {
             None => self.queue_text(channel, queued),
         }
         reference
+    }
+
+    /// How long a text written here now stays.
+    fn text_lasting(&self) -> Lasting {
+        Lasting::text(self.community.as_ref().map_or(0, |c| c.message_timer))
+    }
+
+    /// Whether this server deletes messages by their timer, as it said when
+    /// this device signed in.
+    pub fn hub_clears(&self) -> bool {
+        self.hub_clears
+    }
+
+    /// The secret path a private server's addresses start with, as it said
+    /// when this device signed in; none anywhere else. Kept out of logs and
+    /// of this engine's saved state.
+    pub fn door(&self) -> Option<&str> {
+        Some(self.door.as_str()).filter(|door| !door.is_empty())
+    }
+
+    /// What is known here of the server's clock.
+    pub fn server_clock(&self) -> ServerClock {
+        self.server_clock
     }
 
     /// Why `content` can't be sent in `channel` as it is made.
@@ -3357,7 +3685,7 @@ impl Engine {
             .flat_map(|(&channel, ch)| ch.outbox.iter().map(move |o| (channel, o)))
             .filter_map(|(channel, o)| match o {
                 Outgoing::Text(text) => self.as_unsent(channel, text),
-                Outgoing::Control(_) | Outgoing::Pins(_) => None,
+                Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => None,
             })
             .collect()
     }
@@ -3378,6 +3706,7 @@ impl Engine {
             queued_at: text.queued_at,
             thread: text.thread(),
             text: t.clone(),
+            disappears_after: text.lasting.after,
         })
     }
 
@@ -3391,7 +3720,7 @@ impl Engine {
             .filter_map(|(channel, o)| match o {
                 Outgoing::Text(text) if self.deletion_waits(channel, text) => None,
                 Outgoing::Text(text) => text.as_edit(channel),
-                Outgoing::Control(_) | Outgoing::Pins(_) => None,
+                Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => None,
             })
             .collect()
     }
@@ -3403,6 +3732,7 @@ impl Engine {
         self.set_time(now_ms);
         let mut queued = Queued::new(content);
         queued.quiet = true;
+        queued.lasting = self.text_lasting();
         let reference = self.reference_of(&queued);
         match rich::check(&queued.content) {
             Ok(()) => self.queue_text(channel, queued),
@@ -3478,7 +3808,7 @@ impl Engine {
     /// One that did may be stored, so it stays before the deletion, which
     /// then names it too ([`Engine::name_in_deletion`]). Answers the newest,
     /// for the deletion to keep.
-    fn drop_new_edits(&mut self, channel: Id, named: (Id, [u8; 16])) -> Option<pb::Edit> {
+    fn drop_new_edits(&mut self, channel: Id, named: (Id, [u8; 16])) -> Option<UnsentEdit> {
         let outbox = self.channels.get(&channel).map(|ch| &ch.outbox);
         let newest = outbox.into_iter().flatten().rev().find_map(|o| match o {
             Outgoing::Text(t) if t.edits() == Some(named) => t.as_edit(channel),
@@ -3486,7 +3816,7 @@ impl Engine {
         });
         self.recall(channel, |t| t.edits() == Some(named));
         self.drop_queued(channel, |t| t.edits() == Some(named) && !t.tried);
-        newest.map(|e| e.edit)
+        newest
     }
 
     /// Takes back the oldest item queued in `channel`, where `which` picks
@@ -3526,8 +3856,13 @@ impl Engine {
     /// became of an earlier try, whose id the deletion behind it names.
     fn taken_back(&self, channel: Id) -> bool {
         let front = self.channels.get(&channel).and_then(|ch| ch.outbox.front());
-        matches!(front, Some(Outgoing::Text(t))
-            if t.content.kind.is_none() || self.deletion_waits(channel, t))
+        matches!(front, Some(Outgoing::Text(t)) if self.says_nothing(channel, t))
+    }
+
+    /// Whether `text`, queued in `channel`, is an edit of a message deleted
+    /// since.
+    fn says_nothing(&self, channel: Id, text: &Queued) -> bool {
+        text.content.kind.is_none() || self.deletion_waits(channel, text)
     }
 
     /// Whether the send `pending`, to go again, carries an edit's words
@@ -3729,8 +4064,12 @@ impl Engine {
         if let Some(why) = refused {
             return self.give_up_text(channel, &text, why);
         }
-        if let Some(&named) = text.deletes.first() {
-            text.edit = self.drop_new_edits(channel, named).map(Box::new);
+        if let Some(&named) = text.deletes.first()
+            && let Some(waiting) = self.drop_new_edits(channel, named)
+        {
+            // Both belong to one message, and last as long as it.
+            text.lasting = waiting.lasting;
+            text.edit = Some(Box::new(waiting.edit));
         }
         text.queued_at = self.now;
         self.keep_queued(channel, text.saved());
@@ -3851,7 +4190,10 @@ impl Engine {
     pub fn load_thread(&mut self, channel: Id, root: u64) {
         self.ask_older_deletions(channel, root);
         self.request(
-            Pending::History { channel },
+            Pending::History {
+                channel,
+                back: None,
+            },
             Request::GetHistory(pb::GetHistory {
                 channel,
                 thread: root,
@@ -3872,7 +4214,10 @@ impl Engine {
         };
         self.ask_older_deletions(channel, oldest);
         self.request(
-            Pending::History { channel },
+            Pending::History {
+                channel,
+                back: None,
+            },
             Request::GetHistory(pb::GetHistory {
                 channel,
                 ids,
@@ -3953,7 +4298,7 @@ impl Engine {
         // Not after one that brings nothing past `after`: a server that
         // gives the same page again would be asked without end.
         let full = known && page.len() >= DELETIONS_PAGE as usize && last > Some(after);
-        let unopened = self.read_page(channel, page).1;
+        let unopened = self.read_page(channel, page).unopened;
         let stuck = match stuck {
             0 => u8::from(unopened),
             DELETIONS_STUCK_PAGES => 0,
@@ -4085,13 +4430,17 @@ impl Engine {
                 .webhooks
                 .get(&post.webhook)
                 .is_some_and(|w| w.channel == post.channel)
+                && self.openings.of(post.channel).is_none()
                 && community.may_relay(&me, post.webhook, self.now);
             let ch = self.channels.entry(post.channel).or_default();
             let queued = ch.outbox.iter().any(
                 |o| matches!(o, Outgoing::Text(t) if t.relay.is_some_and(|(_, id)| id == post.id)),
             );
             if ours && !queued {
-                ch.outbox.push_back(Outgoing::Text(Queued::relaying(&post)));
+                ch.outbox.push_back(Outgoing::Text(Queued {
+                    lasting: Lasting::text(community.message_timer),
+                    ..Queued::relaying(&post)
+                }));
                 touched.insert(post.channel);
             }
         }
@@ -4155,9 +4504,13 @@ impl Engine {
     /// kept from going out.
     fn undeleted(&mut self, channel: Id, deletion: &Queued, why: impl Into<String>, ask: bool) {
         if let Some(edit) = &deletion.edit {
-            let edit = pb::Edit::clone(edit);
+            let edit = UnsentEdit {
+                channel,
+                edit: pb::Edit::clone(edit),
+                lasting: deletion.lasting,
+            };
             self.events.push(Event::EditRefused {
-                edit: Box::new(UnsentEdit { channel, edit }),
+                edit: Box::new(edit),
                 message: EDIT_HELD.into(),
             });
         }
@@ -4256,15 +4609,9 @@ impl Engine {
             self.fail(None, READING);
             return false;
         }
-        // A name written while the log seals names but this device holds
-        // no key would reach the server plain: it waits for the key.
-        if c.names_key_id.is_some() && self.names_key().is_none() {
-            let mut probe = change.clone();
-            names::seal_change(&mut probe, &[0; 32], c.kind == pb::SpaceKind::Community);
-            if probe != change {
-                self.fail(None, NO_NAMES_KEY);
-                return false;
-            }
+        if self.waits_for_names_key(&c, &change) {
+            self.fail(None, NO_NAMES_KEY);
+            return false;
         }
         let entry = sign_entry(
             &self.keys.identity,
@@ -4311,8 +4658,11 @@ impl Engine {
             .chain(self.restoring_wakeup())
             .chain(self.missing_keys_wakeup())
             .chain(self.trust_wakeup())
+            .chain(self.statuses_wakeup())
             .chain(self.calls_wakeup())
             .chain(self.names_retry_at)
+            .chain(self.telling_wakeup())
+            .chain(self.names_key_due_wakeup())
             .chain(self.slots.values().filter_map(|s| s.turn_at))
             .chain(self.slots.values().filter_map(|s| s.outside.look_at))
             .chain(self.verification_wakeup())
@@ -4337,7 +4687,13 @@ impl Engine {
             self.names_retry_at = None;
             self.ask_names();
         }
+        self.telling_tick();
+        self.names_key_due_tick();
         self.look_outside();
+        // One that is due isn't sent again after a split that dropped it.
+        let (clock, now) = (self.server_clock, self.now);
+        self.sent
+            .retain(|t| !clock.is_due(t.taken_at, t.text.lasting.after, now));
         let now_ms = self.now_ms;
         let turns: Vec<Id> = self
             .slots
@@ -4436,7 +4792,9 @@ impl Engine {
                     Some(Reply::Error(e))
                         if e.code == ErrorCode::RateLimited as i32
                             && (!matches!(pending, Pending::Auth) || self.opens_own_space())
-                            && !self.refusal_stands(&request) =>
+                            && !self.refusal_stands(&request)
+                            // Made anew: there may be a newer one by then.
+                            && !matches!(request, Request::SetStatus(_)) =>
                     {
                         // Sent again once the server's allowance refills; an
                         // upload in parts waits longer each time no place is
@@ -4501,6 +4859,7 @@ impl Engine {
                     | Request::GetHistory(_)
                     | Request::GetPresence(_)
                     | Request::GetVoice(_)
+                    | Request::GetStatuses(_)
                     | Request::GatherReports(_)
                     | Request::LeaveReport(_)
             )
@@ -4518,6 +4877,7 @@ impl Engine {
 
     /// Sends queued requests, oldest first, as the rate allows.
     fn pump(&mut self) {
+        self.statuses_due();
         self.sealing_tick();
         let elapsed = self.now_ms.saturating_sub(self.refilled_ms) as f64 / 1000.0;
         self.tokens = (self.tokens + elapsed * REQUESTS_PER_SECOND).min(REQUEST_BURST);
@@ -4696,6 +5056,7 @@ impl Engine {
                 identity_document: Some(self.keys.document.clone()),
                 device_key: self.keys.device.public().to_vec(),
                 challenge_signature: Some(signature),
+                hidden: self.hidden_said().into(),
             }),
         );
         Ok(())
@@ -4750,7 +5111,9 @@ impl Engine {
                 self.retried = false;
                 self.races = 0;
                 self.offered = None;
+                let plain = self.submitted.take();
                 let changed = self.take_entry(&entry);
+                self.named_names_key(&entry, plain.as_ref());
                 self.after_entry(changed);
             }
             (Pending::Relay(entry), Reply::EntryAccepted(_)) => self.relayed(&entry),
@@ -4769,6 +5132,18 @@ impl Engine {
                 self.online_changed();
                 self.events.push(Event::CommunityChanged);
             }
+            (
+                Pending::Statuses {
+                    after,
+                    through,
+                    held,
+                },
+                Reply::Statuses(s),
+            ) => self.statuses_read(after, through, held, s),
+            (Pending::Status { sealed, hidden }, Reply::StatusKept(kept)) => {
+                self.status_kept(sealed, hidden, kept);
+            }
+            (Pending::Idle, Reply::Ok(_)) => {}
             (Pending::Voice, Reply::Voice(v)) => {
                 // As for presence: events before the answer are in it.
                 self.voice.clear();
@@ -4824,12 +5199,14 @@ impl Engine {
                     hash,
                     sealed,
                     repeat,
+                    names_key,
                     ..
                 },
                 Reply::MessageAccepted(a),
             ) => {
                 self.slots.entry(slot).or_default().busy = false;
                 self.moved_on(slot);
+                self.server_clock.heard(a.server_time, self.now);
                 if sealed
                     && let Some(Outgoing::Text(text)) =
                         self.channels.get(&channel).and_then(|ch| ch.outbox.front())
@@ -4846,6 +5223,11 @@ impl Engine {
                 }
                 let ch = self.channels.entry(channel).or_default();
                 let sent = ch.outbox.pop_front();
+                if let Some(id) = names_key {
+                    self.told_names_key(slot, id);
+                }
+                // One named since that was sealed is still to be told.
+                self.tell_in(slot);
                 if let Some(Outgoing::Text(text)) = &sent {
                     self.done_with(channel, text);
                     if !a.deleted.contains(&a.id) {
@@ -4894,6 +5276,7 @@ impl Engine {
                             id: a.id,
                             channel,
                             text: queued.clone(),
+                            taken_at: self.now,
                         });
                     }
                     if repeat && !deleted {
@@ -4906,6 +5289,7 @@ impl Engine {
                             device: self.keys.device.public(),
                             sent_at: self.now,
                             server_time: a.server_time,
+                            disappears_after: queued.lasting.after,
                             nonce: queued.send_id.to_vec(),
                             hash,
                         };
@@ -4920,6 +5304,7 @@ impl Engine {
                                 message.command.clone_from(&t.command);
                             }
                         }
+                        self.seen_from(&message.sender);
                         self.events.push(Event::Message(Box::new(message)));
                     }
                     if deleted {
@@ -4983,8 +5368,14 @@ impl Engine {
                 reached,
                 moderators,
             }),
-            (Pending::History { channel }, Reply::Messages(m)) => {
-                self.history(channel, m.messages);
+            (Pending::History { channel, back }, Reply::Messages(m)) => match back {
+                Some(back) => self.read_back(channel, m, back),
+                None => {
+                    self.history(channel, m.messages);
+                }
+            },
+            (Pending::ControlRows { channel }, Reply::Messages(m)) => {
+                self.read_page(channel, m.messages);
             }
             (
                 Pending::Deletions {
@@ -4999,7 +5390,8 @@ impl Engine {
                 // A full page with none that counts: read further back.
                 let full = m.messages.len() >= PIN_PAGE as usize;
                 let oldest = m.messages.iter().map(|m| m.id).min();
-                let (counted, unopened) = self.history(channel, m.messages);
+                let read = self.history(channel, m.messages);
+                let (counted, unopened) = (read.pins_counted, read.unopened);
                 if counted || unopened {
                     // Shown, or older than the list shown; or a list this
                     // device can't open yet, read again once a keyring
@@ -5162,8 +5554,20 @@ impl Engine {
                 };
                 let racing = code == ErrorCode::StaleHead && self.races < tries;
                 self.races = if racing { self.races + 1 } else { 0 };
-                let change =
-                    open_change(&entry).filter(|_| self.member && (!self.retried || racing));
+                let submitted = self.submitted.take();
+                if submitted.as_ref().is_some_and(|c| self.renews_names_key(c)) {
+                    // Another entry landed first, or this server takes none
+                    // like it: nobody asked for it, so nobody is told.
+                    self.retried = false;
+                    if code == ErrorCode::StaleHead {
+                        self.fetch_entries();
+                    } else {
+                        self.submit_next();
+                    }
+                    return Ok(());
+                }
+                let submitted = submitted.or_else(|| open_change(&entry));
+                let change = submitted.filter(|_| self.member && (!self.retried || racing));
                 if let (Some(change), ErrorCode::EntryRefused | ErrorCode::StaleHead) =
                     (change, code)
                 {
@@ -5204,14 +5608,14 @@ impl Engine {
                 self.idle(slot);
                 self.group_refused(slot, code, e.message);
             }
-            Pending::History { channel } => {
+            Pending::History { channel, .. } => {
                 if let Some(slot) = self.slot_of(channel) {
                     self.idle(slot);
                 }
                 self.fail(Some(channel), e.message);
             }
             // Asked for again on the next connection.
-            Pending::PinLists { .. } => {}
+            Pending::PinLists { .. } | Pending::ControlRows { .. } => {}
             Pending::Deletions { channel, from, .. } => {
                 if from.is_none() {
                     self.deletions_answered(channel);
@@ -5227,6 +5631,10 @@ impl Engine {
             Pending::Attest(_) => self.attest_failed(),
             // Shown as offline until the next connection asks again.
             Pending::Presence => {}
+            Pending::Statuses { .. } => self.statuses_refused(code),
+            Pending::Status { .. } => self.status_refused(code),
+            // Told again when it changes, or on the next connection.
+            Pending::Idle => {}
             // Shown as empty until the next connection asks again.
             Pending::Voice => {}
             // Each server also takes the document at sign-in and from the
@@ -5351,6 +5759,10 @@ impl Engine {
                             Some(Outgoing::Control(_)) => {
                                 ch.outbox.pop_front();
                             }
+                            Some(Outgoing::NamesKey) => {
+                                ch.outbox.pop_front();
+                                self.names_key_untold(slot);
+                            }
                             None => {}
                         }
                         self.sync_slot(slot);
@@ -5409,6 +5821,7 @@ impl Engine {
     // -- Signing in and the log ---------------------------------------------
 
     fn ready(&mut self, ready: pb::Ready) {
+        self.statuses_ready(ready.statuses, ready.hidden);
         if self.only_signs_in {
             self.signed_in = true;
             self.events.push(Event::SignedIn { member: false });
@@ -5424,6 +5837,9 @@ impl Engine {
             self.offered_lost_branch(side);
         }
         self.signed_in = true;
+        self.hub_clears = ready.message_timer;
+        self.door = ready.door;
+        self.server_clock.heard(ready.server_time, self.now);
         self.sealing_reached();
         self.compare_heads(ready.head.as_ref());
         self.packages_held = (ready.last_resort_held, ready.key_packages_held);
@@ -5603,6 +6019,7 @@ impl Engine {
             _ => None,
         };
         self.submitting = true;
+        self.submitted = None;
         self.request(
             Pending::Submit(entry.clone()),
             Request::SubmitEntry(pb::SubmitEntry {
@@ -5684,9 +6101,22 @@ impl Engine {
             }),
             other => other,
         };
+        let renews = self.renews_names_key(&change);
+        let change = if renews {
+            // Another app has named a key, or the nickname is another.
+            let Some(change) = self.nickname_again(c) else {
+                return self.submit_next();
+            };
+            change
+        } else {
+            change
+        };
+        let community = c.kind == pb::SpaceKind::Community;
+        let plain = change.clone();
         let mut change = change;
-        if let Some(key) = self.names_key() {
-            names::seal_change(&mut change, &key, c.kind == pb::SpaceKind::Community);
+        let (key, step) = self.names_key_for(c, &change);
+        if let Some(key) = key {
+            names::seal_change(&mut change, &key, community);
         }
         // Apps from before sealed names compare plain nicknames alone, and
         // refuse one equal to the member's current one as changing
@@ -5703,18 +6133,71 @@ impl Engine {
             }
         }
         let carrying = matches!(change, Change::LostBranch(_));
-        let entry = sign_entry(
-            &self.keys.identity,
-            c.head_sequence + 1,
-            Some(c.head_hash),
-            self.now,
-            change,
-        );
+        let sign = |change, step| {
+            sign_naming_entry(
+                &self.keys.identity,
+                c.head_sequence + 1,
+                Some(c.head_hash),
+                self.now,
+                change,
+                step,
+            )
+        };
+        let entry = if step.is_none() || names::writes_name(&plain, community) {
+            sign(change, step)
+        } else {
+            // One that writes no name goes without where it has no room.
+            Some(sign(change.clone(), step))
+                .filter(|e| e.body.len() <= moose_core::community::MAX_ENTRY_BYTES)
+                .unwrap_or_else(|| sign(change, None))
+        };
         if carrying && c.clone().apply(&entry).is_err() {
             // Another member's device carried it meanwhile.
             return self.submit_next();
         }
+        if renews && !self.names_key_stands(c, &entry) {
+            return self.submit_next();
+        }
         self.submit(entry, String::new());
+        self.submitted = Some(plain);
+    }
+
+    /// The key that seals the names `change` writes on top of `c`, and the
+    /// step naming it where it is new: someone who holds the one before went,
+    /// or goes by this change, whether or not it writes a name; or it writes
+    /// one, and this device was never given the newest key; or it holds
+    /// others that one doesn't open, which any entry joins.
+    fn names_key_for(
+        &self,
+        c: &Community,
+        change: &Change,
+    ) -> (Option<NamesKey>, Option<pb::NamesKeyStep>) {
+        let key = self.names_key();
+        let removes = matches!(change, Change::Kick(_) | Change::Ban(_));
+        let held = self.names_keys.roots().len();
+        // Whoever leaves names no key, nor whoever could tell it to nobody.
+        let due = (c.names_key_due || removes || held > 1)
+            && !matches!(change, Change::Leave(_))
+            && self.names_key_reaches(c);
+        let community = c.kind == pb::SpaceKind::Community;
+        let lacks = key.is_none() && names::writes_name(change, community);
+        if held > 0 && (due || lacks) {
+            let (key, step) = names::next_step(&self.keys.identity, c, &self.names_keys);
+            (Some(key), Some(step))
+        } else {
+            (key, None)
+        }
+    }
+
+    /// Whether `change` writes a name this device can't seal, holding no
+    /// names key: any message brings the log's first. One that lacks only
+    /// the newest names another on top of what it holds, so nobody's key
+    /// keeps anyone waiting.
+    fn waits_for_names_key(&self, c: &Community, change: &Change) -> bool {
+        let community = c.kind == pb::SpaceKind::Community;
+        c.names_key_newest.is_some()
+            && names::writes_name(change, community)
+            && self.names_keys.roots().is_empty()
     }
 
     fn fetch_entries(&mut self) {
@@ -5859,6 +6342,12 @@ impl Engine {
             return false;
         };
         state.log.truncate(base + 1);
+        // What the winning side holds is new here.
+        state.judges_from = state.judges_from.min(base as u64 + 1);
+        // What stood there by then, the log says again.
+        state.judged_to = 0;
+        state.openings.clear();
+        state.opened_anyway.retain(|o| o.sequence <= base as u64);
         state.log.extend(side.entries.iter().cloned());
         if !lost.is_empty() {
             state.replay_from = state.replay_from.min(base as u64);
@@ -5873,6 +6362,7 @@ impl Engine {
             heard.up_to = heard.up_to.min(side.messages_after);
             heard.from = heard.from.min(side.messages_after);
         }
+        state.empty_rows.retain(|r| r.before <= side.messages_after);
         state.space = to_space;
         let Ok(mut next) = Self::restore(&state.encode_to_vec(), &to_domain) else {
             return false;
@@ -6021,6 +6511,7 @@ impl Engine {
             return self.all_outside_ended();
         }
         self.removed = false;
+        self.openings.start(c.head_sequence);
         self.carry_lost_branch();
         // The join or founding is done; a later sign-in only signs in. A
         // founding goes on to what the log lacks of its setup, judged on
@@ -6043,6 +6534,12 @@ impl Engine {
             self.offer_names_key(key);
             self.changes.push_back(names::naming(&id));
         }
+        // One this device made may have landed as it closed, untold.
+        if self.signed_in && !std::mem::replace(&mut self.names_key_looked, true) {
+            self.plan_telling(telling::PAGES_COME_MS);
+        }
+        self.names_key_due_at = None;
+        self.plan_names_key();
         if !self.presence_asked && self.signed_in {
             self.presence_asked = true;
             self.request(Pending::Presence, Request::GetPresence(pb::GetPresence {}));
@@ -6244,6 +6741,7 @@ impl Engine {
         let newer = moose_core::identity::verify_document(&document).is_ok_and(|d| {
             d.identity_key == self.keys.identity.public()
                 && d.version > self.document_version()
+                && !moose_core::identity::version_leaps(d.version, self.now)
                 && d.device(&self.keys.device.public()).is_ok()
         });
         if !newer {
@@ -6302,6 +6800,8 @@ impl Engine {
             self.fetch_entries();
             return Vec::new();
         }
+        let opened = self.judge_opening(next, entry);
+        let blind = self.members_in_no_channel(&decoded);
         let applied = match &mut self.community {
             None => match Community::found(entry) {
                 Ok((c, _)) if self.wrong_root(&c.root_hash) => {
@@ -6329,11 +6829,14 @@ impl Engine {
             }
         };
         self.log.push(entry.clone());
+        let settled = self.openings_after(&decoded, &effect, opened);
+        self.telling_after(&blind);
+        self.statuses_after(&decoded);
         let slots: Vec<Id> = self.slots.keys().copied().collect();
         for slot in slots {
             self.moved_on(slot);
         }
-        self.carry_names_key();
+        self.learn_names_keys();
         self.log_moved = true;
         self.offer_logged_document(&decoded);
         if let Effect::IdentityRotated { old, new } = &effect
@@ -6396,6 +6899,8 @@ impl Engine {
             }
         }
         self.events.push(Event::CommunityChanged);
+        // What waited there goes on.
+        changed.extend(settled);
         changed
     }
 
@@ -6490,6 +6995,7 @@ impl Engine {
         // Who may be in a call may have changed.
         self.sync_calls();
         self.submit_next();
+        self.plan_names_key();
         // Who moderates may have changed.
         self.update_trust();
     }
@@ -6594,8 +7100,20 @@ impl Engine {
                 self.voice_changed(v, true);
                 self.events.push(Event::CommunityChanged);
             }
-            Some(E::Message(m)) => self.arrived(m, true),
+            Some(E::Message(m)) => {
+                self.server_clock.heard(m.server_time, self.now);
+                self.arrived(m, true);
+            }
             Some(E::InboxChanged(_)) => self.events.push(Event::InboxChanged),
+            Some(E::StatusChanged(s)) => {
+                if let Some(row) = s.row {
+                    self.status_changed(row);
+                }
+            }
+            Some(E::AccountActivity(a)) => {
+                self.events
+                    .push(Event::AccountActivity { active: a.active });
+            }
             Some(E::ReportsChanged(_)) => self.fetch_reports(true),
             Some(E::WebhookPostsWaiting(_)) => self.ask_posts(),
             Some(E::IdentityUpdated(document)) => {
@@ -7474,19 +7992,7 @@ impl Engine {
             if !ch.ready {
                 ch.ready = true;
                 self.events.push(Event::ChannelReady { channel });
-                self.request(
-                    Pending::History { channel },
-                    Request::GetHistory(pb::GetHistory {
-                        ids: vec![],
-                        pins: false,
-                        thread: 0,
-                        channel,
-                        before: 0,
-                        limit: HISTORY_PAGE,
-                        deleted_roots: true,
-                        ..Default::default()
-                    }),
-                );
+                self.ask_newest(channel);
                 self.ask_pins(channel, 0, 1);
                 self.forget_old_packages();
                 self.ask_deletions(channel);
@@ -7496,6 +8002,7 @@ impl Engine {
                 self.arrived(m, false);
             }
         }
+        self.tell_in(slot);
         self.send_next(slot)
     }
 
@@ -7649,10 +8156,17 @@ impl Engine {
             self.idle(slot);
             return Ok(());
         }
+        for channel in self.slot_channels(slot) {
+            self.pass_waiting(channel);
+        }
         let group = self.slots.get(&slot).and_then(|s| s.group.as_ref());
         let queued = self.slot_channels(slot).into_iter().find(|c| {
             group.is_some_and(|g| g.channel_epoch(*c).is_some())
-                && self.channels.get(c).is_some_and(|ch| !ch.outbox.is_empty())
+                && self
+                    .channels
+                    .get(c)
+                    .and_then(|ch| ch.outbox.front())
+                    .is_some_and(|next| !self.waits_for_person(*c, next))
         });
         let Some(channel) = queued else {
             self.idle(slot);
@@ -7678,6 +8192,11 @@ impl Engine {
                 // The server refused the only try, or no deletion here
                 // waits to name it.
                 Some(String::new())
+            }
+            Some(Outgoing::Text(text))
+                if !taken_back && text.lasting.is_over(self.server_clock.at(self.now)) =>
+            {
+                Some(DISAPPEARED.into())
             }
             Some(Outgoing::Text(text)) if text.deletes.is_empty() && !taken_back => {
                 // A forum post's title is judged on its own, so no term
@@ -7750,11 +8269,45 @@ impl Engine {
             None
         };
         let gossip = self.log.last().cloned();
-        let held = self.sending_held();
+        let on_hold = self.sending_held();
         let paused = self.paused_for_moderator(channel);
         let awaiting = self.awaiting_trust(channel);
-        let names_key = self.names_key();
+        let names_key = self.first_names_key();
         let group = self.slots[&slot].group.as_ref().expect("checked above");
+        // Whoever went since the newest key was named, or before, must be out
+        // of the group: its messages would tell them the key, even one the
+        // server refuses and keeps.
+        let log = self.community.as_ref();
+        let telling = self.names_key_telling.as_ref();
+        let telling = telling.filter(|t| t.waits.contains(&slot)).map(|t| t.id);
+        let held = |id: &KeyId| self.names_keys.get(id).is_some();
+        // The log's newest; where this device lacks it, the newest it holds.
+        let newest = || {
+            let c = log?;
+            c.names_key_newest.filter(held).or_else(|| {
+                let key = self.names_keys.newest(c)?;
+                c.names_key(&names::check(&key))
+            })
+        };
+        let carried_names_key = telling
+            .filter(held)
+            .or_else(newest)
+            .filter(|id| log.is_some_and(|c| c.names_key_id != Some(*id)))
+            .filter(|_| {
+                let newest = self.slot_newest(slot);
+                group.head().is_some_and(|head| head.sequence >= newest)
+            });
+        if matches!(
+            self.channels[&channel].outbox.front(),
+            Some(Outgoing::NamesKey)
+        ) && (telling.is_none() || carried_names_key != telling)
+        {
+            // Told since by another message, or not to be told here yet.
+            let ch = self.channels.get_mut(&channel).expect("checked above");
+            ch.outbox.pop_front();
+            return self.send_next(slot);
+        }
+        let newest_names_key = carried_names_key.and_then(|id| self.names_keys.get(&id));
         let ch = self.channels.get_mut(&channel).expect("checked above");
         let next = ch.outbox.front().expect("checked above");
         if self.gossip.hiding {
@@ -7769,12 +8322,12 @@ impl Engine {
             }
             return self.send_next(slot);
         }
-        if held || awaiting {
+        if on_hold || awaiting {
             // Sent once the server's state is settled.
             self.idle(slot);
             return Ok(());
         }
-        let control = matches!(next, Outgoing::Control(_));
+        let control = matches!(next, Outgoing::Control(_) | Outgoing::NamesKey);
         let pins = matches!(next, Outgoing::Pins(_));
         let quiet = taken_back || matches!(next, Outgoing::Text(text) if text.quiet);
         let thread = match next {
@@ -7800,10 +8353,11 @@ impl Engine {
                 )
             }
             Outgoing::Control(content) | Outgoing::Pins(content) => (content.clone(), vec![], 0),
+            Outgoing::NamesKey => (pb::Content::default(), vec![], 0),
         };
         let attachments = match next {
             Outgoing::Text(text) => text.files().iter().map(|a| a.blob.clone()).collect(),
-            Outgoing::Control(_) | Outgoing::Pins(_) => vec![],
+            Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => vec![],
         };
         let (delete_tag, deletes) = match next {
             // Nothing deletes a deletion; a relayed post isn't the relaying
@@ -7823,11 +8377,11 @@ impl Engine {
                 };
                 (vec![], text.deletes.iter().map(deletion).collect())
             }
-            Outgoing::Control(_) | Outgoing::Pins(_) => (vec![], vec![]),
+            Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => (vec![], vec![]),
         };
         let wake_hints = match next {
             Outgoing::Text(text) => mentions::wake_hints(text.body()),
-            Outgoing::Control(_) | Outgoing::Pins(_) => None,
+            Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => None,
         };
         // A member key's profile rides its first text in each channel at
         // each epoch, sealed under the names key.
@@ -7844,6 +8398,15 @@ impl Engine {
         };
         let carries_profile = !profile.is_empty();
         self.device.carry_profile(profile);
+        self.device.carry_newest_names_key(newest_names_key);
+        // Said of everything a person sends, for good too; a control message
+        // or a pin list is never timed.
+        let lasting = match next {
+            Outgoing::Text(text) => text.lasting,
+            Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => Lasting::default(),
+        };
+        let disappears_after = Some(lasting.told(self.server_clock.at(self.now)));
+        self.device.disappear_after(lasting.after);
         // Every try of a person's message seals its send id as the body's
         // nonce, so its reference is the same whichever try is stored.
         let sealed = match next {
@@ -7851,11 +8414,13 @@ impl Engine {
                 self.device
                     .seal_once(group, channel, content, gossip, self.now, text.send_id)
             }
-            Outgoing::Control(_) | Outgoing::Pins(_) => self
+            Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => self
                 .device
                 .seal_in(group, channel, content, gossip, self.now),
         };
         self.device.carry_profile(Vec::new());
+        self.device.carry_newest_names_key(None);
+        self.device.disappear_after(0);
         if carries_profile && sealed.is_ok() {
             self.profile_sent.insert(channel, epoch);
         }
@@ -7910,6 +8475,7 @@ impl Engine {
                 sealed,
                 repeat,
                 emptied: taken_back,
+                names_key: carried_names_key,
             },
             Request::SendMessage(pb::SendMessage {
                 pins,
@@ -7927,6 +8493,7 @@ impl Engine {
                 attach_secrets: Vec::new(),
                 delete_tag,
                 deletes,
+                disappears_after,
             }),
         );
         Ok(())
@@ -8050,6 +8617,7 @@ impl Engine {
         let log = std::mem::take(&mut self.log);
         let events = self.events.len();
         self.community = None;
+        self.names_keys_named = 0;
         self.tracker = ReaderTracker::with_history();
         self.assignment = Assignment::new(mode);
         self.naming = None;
@@ -8152,9 +8720,7 @@ impl Engine {
                 if !first_opening(ch, &mut self.opened_recent, channel, opened.body_id, m.id) {
                     return;
                 }
-                if let Some(key) = opened.names_key {
-                    self.offer_carried_names_key(key);
-                }
+                self.offer_carried_names_keys(channel, &CarriedNamesKeys::of(&opened));
                 self.offer_profile(&opened.identity, &opened.profile);
                 if opened.identity != self.identity() {
                     self.token_key_heard(opened.token_key);
@@ -8177,6 +8743,7 @@ impl Engine {
                         &message.title,
                         &message.text,
                     );
+                    self.seen_from(&message.sender);
                     self.events.push(Event::Message(Box::new(message)));
                 }
             }
@@ -8226,6 +8793,7 @@ impl Engine {
     fn keyring_content(&mut self, channel: Id, id: u64, opened: &Opened, newest: u64) {
         let readers = self.current_readers(channel);
         let mine = self.keys.device.public();
+        let let_in = self.openings.let_in(channel, &opened.identity);
         let group = self
             .slot_of(channel)
             .and_then(|slot| self.slots.get_mut(&slot))
@@ -8239,7 +8807,7 @@ impl Engine {
         }
         match &opened.content.kind {
             Some(pb::content::Kind::KeyringRequest(_))
-                if opened.device != mine && !ch.keyring_claimed.contains(&id) =>
+                if opened.device != mine && !let_in && !ch.keyring_claimed.contains(&id) =>
             {
                 // Not entitled, behind the log, or named as a member whose
                 // keys failed: another reader answers, or the requester
@@ -8297,19 +8865,7 @@ impl Engine {
                     for ids in opens.chunks(MAX_PINS) {
                         self.load_messages(channel, ids.to_vec());
                     }
-                    self.request(
-                        Pending::History { channel },
-                        Request::GetHistory(pb::GetHistory {
-                            ids: vec![],
-                            pins: false,
-                            thread: 0,
-                            channel,
-                            before: 0,
-                            limit: HISTORY_PAGE,
-                            deleted_roots: true,
-                            ..Default::default()
-                        }),
-                    );
+                    self.ask_newest(channel);
                     // Pin lists and deletions sealed before this device's
                     // keys open now too.
                     self.ask_pins(channel, 0, 1);
@@ -8320,10 +8876,112 @@ impl Engine {
         }
     }
 
+    /// Asks for `channel`'s newest page, and further back while what came
+    /// shows less than a page ([`Engine::read_back`]).
+    fn ask_newest(&mut self, channel: Id) {
+        self.ask_back(channel, 0, HISTORY_PAGE, Back::default());
+    }
+
+    /// Asks for the rows a page without them left out.
+    fn ask_control_rows(&mut self, channel: Id) {
+        self.request(
+            Pending::ControlRows { channel },
+            Request::GetHistory(pb::GetHistory {
+                channel,
+                limit: BACK_PAGE,
+                control: pb::ControlRows::Only.into(),
+                ..Default::default()
+            }),
+        );
+    }
+
+    fn ask_back(&mut self, channel: Id, before: u64, limit: u32, back: Back) {
+        self.request(
+            Pending::History {
+                channel,
+                back: Some(back),
+            },
+            Request::GetHistory(pb::GetHistory {
+                channel,
+                before,
+                limit,
+                deleted_roots: true,
+                control: pb::ControlRows::Without.into(),
+                ..Default::default()
+            }),
+        );
+    }
+
+    /// Reads a page of `channel` on the way back from its newest message:
+    /// messages that show nothing (keys told, keyrings asked for) are
+    /// stored among the others and must not stand for them. A server from
+    /// 0.10 on leaves them out; past those of an older one, or deletions,
+    /// it reads on, and notes where nothing shows, to go past that at once
+    /// from then on.
+    fn read_back(&mut self, channel: Id, page: pb::Messages, mut back: Back) {
+        let pb::Messages {
+            messages,
+            control_apart,
+        } = page;
+        if control_apart && back.pages == 0 {
+            self.ask_control_rows(channel);
+        }
+        let limit = if back.pages == 0 {
+            HISTORY_PAGE
+        } else {
+            BACK_PAGE
+        };
+        let full = messages.len() >= limit as usize;
+        let oldest = messages.iter().map(|m| m.id).min();
+        let newest = messages.iter().map(|m| m.id).max();
+        back.newest = back.newest.max(newest);
+        let shown = self.take_history(channel, messages).shown;
+        back.shown += shown;
+        back.pages += 1;
+        if let (Some(newest), Some(oldest)) = (newest, oldest) {
+            back.empty = match back.empty {
+                _ if shown > 0 => None,
+                None => Some((newest + 1, oldest)),
+                Some((before, _)) => Some((before, oldest)),
+            };
+        }
+        let mut next = oldest;
+        let known = self.channels.entry(channel).or_default().empty;
+        if let (Some(before), Some((top, end))) = (&mut next, known)
+            && (end + 1..=top).contains(before)
+        {
+            back.empty = Some((back.empty.map_or(top, |(b, _)| b.max(top)), end));
+            *before = end;
+        }
+        if let Some((before, oldest)) = back.empty
+            && known.is_none_or(|(b, o)| before - oldest > b - o)
+        {
+            self.channels.entry(channel).or_default().empty = back.empty;
+            self.keep(Keep::Soon);
+        }
+        match next {
+            Some(before)
+                if full && back.shown < HISTORY_PAGE as usize && back.pages < BACK_PAGES =>
+            {
+                self.ask_back(channel, before, BACK_PAGE, back)
+            }
+            _ => self.events.push(Event::HistoryRead {
+                channel,
+                newest: back.newest,
+            }),
+        }
+    }
+
     /// Opens a page of `channel`'s history (any thread, pin lists or ids
-    /// asked for) and shows what it holds. Answers whether a pin list in
-    /// it counted, and whether any message in it couldn't be opened.
-    fn history(&mut self, channel: Id, messages: Vec<pb::StoredMessage>) -> (bool, bool) {
+    /// asked for) and shows what it holds.
+    fn history(&mut self, channel: Id, messages: Vec<pb::StoredMessage>) -> PageRead {
+        let newest = messages.iter().map(|m| m.id).max();
+        let read = self.take_history(channel, messages);
+        self.events.push(Event::HistoryRead { channel, newest });
+        read
+    }
+
+    fn take_history(&mut self, channel: Id, messages: Vec<pb::StoredMessage>) -> PageRead {
         let newest = messages.iter().map(|m| m.id).max();
         let read = self.read_page(channel, messages);
         // What this device reads from here on, it hears the deletion of.
@@ -8333,22 +8991,25 @@ impl Engine {
             ch.deletions_from = newest.unwrap_or(0);
             ch.deletions_caught_up = true;
         }
-        self.events.push(Event::HistoryRead { channel, newest });
         read
     }
 
-    fn read_page(&mut self, channel: Id, messages: Vec<pb::StoredMessage>) -> (bool, bool) {
+    fn read_page(&mut self, channel: Id, messages: Vec<pb::StoredMessage>) -> PageRead {
         let slot = self.slot_of(channel);
         let Some(group) = slot
             .and_then(|slot| self.slots.get_mut(&slot))
             .and_then(|s| s.group.as_mut())
         else {
-            return (false, !messages.is_empty());
+            return PageRead {
+                unopened: !messages.is_empty(),
+                ..Default::default()
+            };
         };
         let community = self.community.as_ref();
         let now_epoch = group.channel_epoch(channel);
         let ch = self.channels.entry(channel).or_default();
         let mut unopened = false;
+        let mut shown = 0;
         // Opened texts and pin lists, shown once the page is read.
         let mut pages = Vec::new();
         // Some text was sealed before this device's oldest key, so only
@@ -8372,9 +9033,11 @@ impl Engine {
         let mut profiles = Vec::new();
         for m in messages {
             if ch.seen.contains(&m.id) {
+                shown += usize::from(!m.control && !m.deletion);
                 continue;
             }
             if let Ok(hash) = <[u8; 32]>::try_from(m.deleted_hash.as_slice()) {
+                shown += 1;
                 self.events.push(Event::DeletedRoot {
                     channel,
                     id: m.id,
@@ -8392,6 +9055,7 @@ impl Engine {
                     && o.channel == channel
                     && sent_by_member(community, &o, m.server_time)
                 {
+                    carried_keys.push(CarriedNamesKeys::of(&o));
                     match &o.content.kind {
                         Some(pb::content::Kind::KeyringRequest(_)) => {
                             // Copies others store count against whoever
@@ -8436,6 +9100,7 @@ impl Engine {
                         ch.missing.note(m.id, epoch, false);
                     }
                     unopened = true;
+                    shown += 1;
                     continue;
                 }
                 Err(EncryptionError::BadMessage) => {
@@ -8452,10 +9117,12 @@ impl Engine {
                         ch.missing.done_with(m.id);
                     }
                     unopened = true;
+                    shown += 1;
                     continue;
                 }
                 Err(_) => {
                     unopened = true;
+                    shown += 1;
                     continue;
                 }
             };
@@ -8464,9 +9131,7 @@ impl Engine {
             if !first_opening(ch, &mut self.opened_recent, channel, o.body_id, m.id) {
                 continue;
             }
-            if let Some(key) = o.names_key {
-                carried_keys.push(key);
-            }
+            carried_keys.push(CarriedNamesKeys::of(&o));
             if !o.profile.is_empty() {
                 profiles.push((o.identity, o.profile.clone()));
             }
@@ -8487,11 +9152,13 @@ impl Engine {
                 }
                 message.held =
                     self.automod_hold_post(&message.sender, channel, &message.title, &message.text);
+                self.seen_from(&message.sender);
+                shown += 1;
                 self.events.push(Event::Message(Box::new(message)));
             }
         }
-        for key in carried_keys {
-            self.offer_carried_names_key(key);
+        for keys in carried_keys {
+            self.offer_carried_names_keys(channel, &keys);
         }
         for (member, sealed) in profiles {
             self.offer_profile(&member, &sealed);
@@ -8508,7 +9175,11 @@ impl Engine {
             }
         }
         self.ask_keyring(channel, missing_older, wrong_key, failed_from);
-        (pins_counted, unopened)
+        PageRead {
+            pins_counted,
+            unopened,
+            shown,
+        }
     }
 
     /// What an opened, non-control message shows: a text, placed by its
@@ -8542,6 +9213,11 @@ impl Engine {
             _ if m.deletion => return None,
             _ => {}
         }
+        // A bot is no other person: whoever runs it may be one already.
+        let of_bot = |c: &Community| c.is_bot(&o.identity);
+        if o.identity != self.identity() && !self.community.as_ref().is_some_and(of_bot) {
+            self.server_clock.signed(o.identity, o.sent_at);
+        }
         let at = Sent {
             channel: m.channel,
             id: m.id,
@@ -8549,6 +9225,7 @@ impl Engine {
             device: o.device,
             sent_at: o.sent_at,
             server_time: m.server_time,
+            disappears_after: o.disappears_after,
             nonce: o.nonce.clone(),
             hash: o.id,
         };
@@ -8857,9 +9534,11 @@ fn decode_entry(entry: &Signed) -> Option<pb::CommunityEntry> {
     if entry.body.len() > moose_core::community::MAX_ENTRY_BYTES {
         return None;
     }
-    pb::CommunityEntry::decode(entry.body.as_slice()).ok()
+    moose_core::community::decode_entry(&entry.body)
 }
 
+#[cfg(test)]
+mod names_keys;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9169,6 +9848,24 @@ mod tests {
             certificate,
         };
         Engine::new(keys, "chat.example", Intent::SignIn).unwrap()
+    }
+
+    #[test]
+    fn a_document_above_what_changes_lead_to_is_not_taken() {
+        let mut e = engine();
+        let now = 1_750_000_000;
+        // The highest a version may be: 10 minutes ahead, in milliseconds.
+        let most = (now + 600) * 1_000;
+        for (version, taken) in [(most + 1, false), (most, true)] {
+            let mut body = pb::IdentityDocument::decode(e.keys.document.body.as_slice()).unwrap();
+            body.version = version;
+            let document = e
+                .keys
+                .identity
+                .sign(Purpose::IdentityDocument, body.encode_to_vec());
+            e.set_document(document, now * 1_000);
+            assert_eq!(e.document_version() == version, taken);
+        }
     }
 
     /// An old invite redeemed at a community's founding server once it
@@ -9794,7 +10491,9 @@ mod tests {
             .iter()
             .map(|o| match o {
                 Outgoing::Text(t) => (t.body().to_owned(), t.send_id),
-                Outgoing::Control(_) | Outgoing::Pins(_) => panic!("a control message was kept"),
+                Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => {
+                    panic!("a control message was kept")
+                }
             })
             .collect();
         assert_eq!(
@@ -9815,7 +10514,7 @@ mod tests {
             .iter()
             .filter_map(|o| match o {
                 Outgoing::Text(t) => Some(t),
-                Outgoing::Control(_) | Outgoing::Pins(_) => None,
+                Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => None,
             })
             .collect();
         assert_eq!(
@@ -10119,6 +10818,7 @@ mod tests {
                 id,
                 channel: 1,
                 text: Queued::text(body),
+                taken_at: 0,
             });
         }
         e.take();
@@ -10150,7 +10850,7 @@ mod tests {
             .iter()
             .filter_map(|o| match o {
                 Outgoing::Text(t) => Some(t.body()),
-                Outgoing::Control(_) | Outgoing::Pins(_) => None,
+                Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => None,
             })
             .collect();
         assert_eq!(resent, ["dropped"]);
@@ -10225,6 +10925,7 @@ mod tests {
                 id: 8,
                 channel: 1,
                 text: Queued::text("written at b"),
+                taken_at: 0,
             });
             e.take();
             e
@@ -10295,7 +10996,7 @@ mod tests {
             .iter()
             .filter_map(|o| match o {
                 Outgoing::Text(t) => Some(t.body()),
-                Outgoing::Control(_) | Outgoing::Pins(_) => None,
+                Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => None,
             })
             .collect();
         assert_eq!(resent, ["written at b"]);
@@ -10646,6 +11347,7 @@ mod tests {
                 sealed: false,
                 repeat: false,
                 emptied: false,
+                names_key: None,
             },
             Request::GetHead(pb::GetHead::default()),
         );
@@ -10696,6 +11398,7 @@ mod tests {
                 sealed: false,
                 repeat: false,
                 emptied: false,
+                names_key: None,
             },
             Request::GetHead(pb::GetHead::default()),
         );
@@ -10710,6 +11413,7 @@ mod tests {
             id: 9,
             channel: 1,
             text,
+            taken_at: 0,
         });
         // Another device's deletion; the server may keep the first edit.
         assert!(e.forget_sent(1, &[4; 16]));
@@ -10777,6 +11481,7 @@ mod tests {
                 sealed: false,
                 repeat: false,
                 emptied: false,
+                names_key: None,
             },
             Request::GetHead(pb::GetHead::default()),
         );
@@ -10799,7 +11504,7 @@ mod tests {
             .iter()
             .map(|o| match o {
                 Outgoing::Text(t) => t.body(),
-                Outgoing::Control(_) => "control",
+                Outgoing::Control(_) | Outgoing::NamesKey => "control",
                 Outgoing::Pins(_) => "pins",
             })
             .collect();
