@@ -2687,7 +2687,7 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
             ask_who_is_out
             refuse_cut_off_servers "private on"
             say_who_is_out devices "Signed-in device%s that won't get in until the link is opened there"
-            say_who_is_out elsewhere "Member%s from other servers whose app may not get in"
+            say_who_is_out elsewhere "Member%s whose app hasn't come through the link yet$(some_above)"
             say_who_is_out webhooks "Webhook%s that stop until the services get the new address"
             say_who_is_out invites "Invite link%s made before now that stop working"
             say "To undo it: sudo $MOOSE private off"
@@ -2720,6 +2720,7 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
                 say "The old one works too, until you end it. Once your people have opened the app:"
                 say "sudo $MOOSE private forget-old"
                 say_what_stops
+                ! ask_server || say_banned
             fi
             back_up_change
             [ -n "$now" ] || return 0
@@ -2748,7 +2749,8 @@ forget_old() {
     clear_line
     refuse_cut_off_servers "private forget-old"
     say_who_is_out devices "Signed-in device%s yet to use the new link, which has to be opened there"
-    say_who_is_out elsewhere "Member%s from other servers whose app may need the new link"
+    say_who_is_out elsewhere "Member%s whose app hasn't come through the new link yet$(some_above)"
+    say_banned
     say_what_stops
     agree "End the old link?"
     change_private "Ending the old link" MOOSE_DOOR_BEFORE ""
@@ -2807,9 +2809,11 @@ ask_who_is_out() {
     local c
     c="$(container moosed)"
     is_healthy "$c" || fail "The server isn't running, so it can't say who would be shut out. Start it: sudo $MOOSE start. $SAFE"
-    OUT="$(docker exec "$c" moosed private-check 2>> "$LOG")" && [ -n "$(who_is_out devices)" ] \
-        || fail "The server couldn't say who would be shut out. $(last_line < "$LOG") $SAFE"
+    ask_server || fail "The server couldn't say who would be shut out. $(last_line < "$LOG") $SAFE"
 }
+# Sets OUT to a line for each. One this script doesn't know is passed over, and
+# one that a version doesn't give counts as 0.
+ask_server() { OUT="$(docker exec "$(container moosed)" moosed private-check 2>> "$LOG")" && [ -n "$(who_is_out devices)" ]; }
 who_is_out() { printf '%s\n' "$OUT" | sed -n "s/^$1: \([0-9][0-9]*\)\$/\1/p"; } # who_is_out <what>
 say_who_is_out() { # say_who_is_out <what> <text, with %s for the plural>
     local n
@@ -2817,6 +2821,10 @@ say_who_is_out() { # say_who_is_out <what> <text, with %s for the plural>
     # shellcheck disable=SC2059 # the text is this script's own
     [ "${n:-0}" = 0 ] || say "  $(printf "$2" "$(s_if "$n")"): $n"
 }
+
+# Someone who is signed in here may be counted as a member too.
+some_above() { [ "$(who_is_out devices)" = 0 ] || printf ' (some may be on the devices above)'; }
+say_banned() { say_who_is_out banned "Account%s banned from the community, which won't get the new link by itself"; }
 
 # The servers this one deals with that wouldn't get in, but for those the owner
 # leaves out: "<name> <old or waiting>", a line each.
@@ -2838,7 +2846,7 @@ refuse_cut_off_servers() { # refuse_cut_off_servers <the command to give again>
     say "Conversations shared with a server that can't get in would look abandoned there,"
     say "and its members could take them over. These can't:"
     printf '%s\n' "$out" | while read -r name state; do
-        if [ "$state" = old ]; then say "  $name runs a version that can't reach a private server. Ask its owner to update"
+        if [ "$state" = old ]; then say "  $name runs a version that can't reach a private server. Ask its owner to update, and try again a minute after"
         else say "  $name hasn't answered through the link yet. It is asked again each hour"; fi
     done
     fail "To go on without $([ "$(printf '%s\n' "$out" | wc -l)" = 1 ] && echo it || echo them): sudo $MOOSE $1$(for name in $cut; do printf ' --cut-off %s' "$name"; done). $SAFE"

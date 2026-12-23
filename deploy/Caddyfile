@@ -83,6 +83,7 @@
 		respond 405
 	}
 	handle_path /livekit/* {
+		request_header -Moose-Way
 		reverse_proxy livekit:7880
 	}
 	handle {
@@ -123,6 +124,10 @@
 # signs nobody in. With private mode off it leads to the same server as the
 # plain address, so that apps can learn it before it is needed.
 #
+# The server learns in the Moose-Way header which door a request came through,
+# and so who gets in by the one there is now. Only what is set here reaches it:
+# one that came with a request is replaced, or taken off where there is no door.
+#
 # Nothing here may fail for a stranger: failures are logged, some with the
 # path. So their 404 is `respond`, and not a folder without files.
 (door) {
@@ -149,6 +154,7 @@
 			redir {uri} 303
 		}
 		handle {
+			request_header Moose-Way {args[0]}
 			import app
 		}
 	}
@@ -164,6 +170,7 @@
 
 (gate_false) {
 	handle {
+		request_header -Moose-Way
 		import app
 	}
 }
@@ -171,6 +178,7 @@
 (gate_true) {
 	@known header_regexp Cookie "(?:^|;\s*)__Host-way=(?:{$MOOSE_DOOR}|{$MOOSE_DOOR_BEFORE})(?:;|$)"
 	handle @known {
+		request_header -Moose-Way
 		import app
 	}
 	handle / {
