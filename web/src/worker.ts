@@ -169,6 +169,7 @@ import {
   StorageClosed,
   isFull,
   storageFailed,
+  wasAborted,
   Store,
   WrongUnlock,
   changePushNames,
@@ -366,7 +367,7 @@ const EDIT_NOT_STORED = "Your edit wasn't sent, because this device can't store 
 async function storing(write: () => Promise<boolean>): Promise<boolean> {
   try {
     return await write().catch((error: unknown) => {
-      if (!storageFailed(error) || isFull(error)) throw error;
+      if (isFull(error) || !(storageFailed(error) || wasAborted(error))) throw error;
       return write();
     });
   } catch (error) {
@@ -734,16 +735,13 @@ async function needRoom(took?: number): Promise<number | null> {
 
 const stillHere = async () => ((await Store.holds()) ? " Your messages are still here." : "");
 
-/// What a browser says of its databases as the disk fills up, among others.
-const STORAGE_FAILED = ["UnknownError", "AbortError", "InvalidStateError"];
-
 /// Runs `job`, which opens this device; where the disk is too full for it,
 /// says so in place of what the browser says.
 async function opening<T>(job: () => Promise<T>): Promise<T> {
   try {
     return await job();
   } catch (error) {
-    if (!isFull(error) && !(error instanceof StorageClosed) && !(error instanceof DOMException && STORAGE_FAILED.includes(error.name))) throw error;
+    if (!storageFailed(error) && !wasAborted(error)) throw error;
     const free = isFull(error) ? 0 : await freeBytes();
     if (typeof free === "string" || free >= FULL_BYTES) throw error;
     console.error("moose: the disk is full:", error);

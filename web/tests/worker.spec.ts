@@ -663,6 +663,42 @@ test("a request the browser's storage fails is answered in a plain sentence", as
   expect(reply).toEqual({ ok: false, message: "This browser couldn't do that just now. Try again, and reload the app if it goes on." });
 });
 
+test("only an error of the browser's storage says that this device can't store", async ({ context }) => {
+  await device(context);
+  for (const [name, storage] of [
+    ["OperationError", false],
+    ["DataCloneError", false],
+    ["AbortError", false],
+    ["UnknownError", true],
+    ["NotReadableError", true],
+    ["InvalidStateError", true],
+    ["TransactionInactiveError", true],
+    ["QuotaExceededError", true],
+  ] as const) {
+    const app = await tab(context);
+    const warns = () => app.worker.evaluate(() => /nothing is sent or received/.test((globalThis as any).inside.accountWarning()));
+    const [said, warned, dials] = await app.worker.evaluate(async (name) => {
+      const g = globalThis as any;
+      const encrypt = SubtleCrypto.prototype.encrypt;
+      SubtleCrypto.prototype.encrypt = () => Promise.reject(new DOMException("Not this time.", name));
+      const said = await g.inside.saver.save().then(() => null, (error: Error) => error.name);
+      SubtleCrypto.prototype.encrypt = encrypt;
+      const warned = /nothing is sent or received/.test(g.inside.accountWarning());
+      // Whether a connection lost now is made again.
+      const c = [...g.inside.conns.values()].find((c) => c.socket);
+      const before = g.sockets.length;
+      c.socket.onclose({ code: 1006, reason: "" });
+      for (let i = 0; i < 40 && g.sockets.length === before; i++) await new Promise((r) => setTimeout(r, 100));
+      return [said, warned, g.sockets.length > before];
+    }, name);
+    expect(said).toBe(name);
+    expect(warned, name).toBe(storage);
+    expect(dials, name).toBe(true);
+    await expect.poll(warns, { timeout: 10_000 }).toBe(false);
+    await app.page.close();
+  }
+});
+
 test("a message received is shown once it is on the disk, not before", async ({ context }) => {
   // The conversation is listed at home, where the page shows it.
   const listed = { conversation: ROOM, host: HOME, space: "7", kind: "direct", name: "Bea", root: "root 7", addedAt: 1 };

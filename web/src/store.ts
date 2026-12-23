@@ -631,8 +631,14 @@ export class StorageClosed extends Error {
   }
 }
 
-/// Whether what failed is the browser's storage.
-export const storageFailed = (error: unknown) => error instanceof StorageClosed || error instanceof DOMException;
+/// What browsers say where their databases fail, by the disk, the quota or
+/// a connection they closed, and not what was asked of them.
+const STORAGE_FAILS = ["QuotaExceededError", "UnknownError", "NotReadableError", "InvalidStateError", "TransactionInactiveError"];
+export const storageFailed = (error: unknown) =>
+  error instanceof StorageClosed || (error instanceof DOMException && STORAGE_FAILS.includes(error.name));
+/// Whether a transaction was ended before it was done: as its connection
+/// closed, which the next one finds, or by an error in what it ran.
+export const wasAborted = (error: unknown) => error instanceof DOMException && error.name === "AbortError";
 
 /// There isn't room to seal everything again.
 export class NoRoom extends Error {}

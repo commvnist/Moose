@@ -362,7 +362,7 @@ test("a record that doesn't open when a device moves is set aside, and an accoun
     const said = await page.evaluate(async (name) => {
       await at.make("off");
       const store = await at.open();
-      const db: IDBDatabase = store.db;
+      const db: IDBDatabase = store.db.now;
       await new Promise<void>((done) => {
         const kv = db.transaction("kv", "readwrite").objectStore("kv");
         const asked = kv.get(name);
