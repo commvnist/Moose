@@ -115,6 +115,12 @@ test.beforeAll(() => {
   hidden = new Site("hidden.localhost", "127.0.0.1", PORT + 20);
   open = new Site("open.localhost", "127.0.0.2", PORT + 21);
 });
+// Pages left open go on connecting to the servers of the next test, where
+// they are strangers, of whom a server lets few in from one address.
+test.afterEach(async ({ browser }) => {
+  for (const context of browser.contexts()) await context.close();
+});
+
 test.afterAll(async () => {
   calls?.kill();
   await Promise.all([hidden?.stop(), open?.stop()]);
@@ -385,7 +391,13 @@ test("a friend elsewhere answers someone on a private server, hears of its new l
   expect([...tried].filter((url) => url.includes(SECOND))).toEqual([]);
   await hidden.run({ door: SECOND, private: true });
   await eve.reload();
-  await expect.poll(() => tried.has(`https://hidden.localhost/${SECOND}/enter`), { timeout: 90_000 }).toBe(true);
+  // Her app asks Ada's server only once it needs it: here, for an address.
+  await toHome(eve);
+  await chats(eve).getByRole("button", { name: /^Friends/ }).click();
+  await eve.getByLabel("Add a friend by their address").fill("ada@hidden.localhost");
+  await eve.getByRole("button", { name: "Send request" }).click();
+  await expect.poll(() => tried.has(`https://hidden.localhost/${SECOND}/enter`), { timeout: 30_000 }).toBe(true);
+  await chats(eve).getByRole("button", { name: /^Ada/ }).first().click();
 
   // A new device of Eve's has it from her account.
   const another = await browserOf(browser);
