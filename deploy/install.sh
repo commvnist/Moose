@@ -277,10 +277,10 @@ begin() { # begin [<seconds to wait for another run>]
     forget_loaded
 }
 
-let_interrupt() { HELD=""; trap 'restore_terminal; clear_line; say "Stopped. $SAFE"; exit 130' INT TERM HUP; }
+let_interrupt() { HELD=""; trap 'restore_terminal; clear_line; say "Stopped. $SAFE"; exit 130' INT TERM HUP QUIT; }
 # From here it goes on to its end, also when the terminal goes away or
 # Ctrl-C is pressed.
-no_interrupt() { HELD="setsid -w"; trap '' INT TERM HUP; }
+no_interrupt() { HELD="setsid -w"; trap '' INT TERM HUP QUIT; }
 
 tidy_up() {
     local f
