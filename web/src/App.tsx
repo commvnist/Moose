@@ -105,6 +105,7 @@ import type { FileRef } from "./log/opened";
 import { foldBlocked, keepSame, pendingShown, rowKey } from "./log/rows";
 import { Viewer } from "./log/Viewer";
 import { MentionOptions } from "./log/writing";
+import { askToKeep } from "./keep";
 import { domainOf, invitedTo, joinLink, originOf, parseHost, parseInvite, serverName } from "./links";
 import { SearchDialog } from "./SearchDialog";
 import { mentionOptions } from "./mentions";
@@ -250,6 +251,10 @@ export function App() {
       stopRemoved();
     };
   }, []);
+
+  useEffect(() => {
+    if (account) void askToKeep(false);
+  }, [account]);
 
   useEffect(() => {
     if (!arrived || (here.page !== "claim" && here.page !== "invite")) return;
