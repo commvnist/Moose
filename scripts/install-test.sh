@@ -626,6 +626,9 @@ no_private() { # no_private <what> <why> <argument>...
 }
 does_private() { private "$@" || { hide "$WORK/outv"; echo "FAIL private $1"; exit 1; }; }
 hide() { sed 's/[0-9a-f]\{32\}/(a door)/g' "$1"; }
+# What the newest backup has of a setting.
+backed_up() { printf '%s\n' "$other_key" | "$WORK/stack/.age/age" -d -i - "$(newest)/env.age" | sed -n "s/^$1=//p"; }
+names_what_stops() { grep -q '^Webhooks, bots and open invites' "$1"; }
 printf '%s {\n\ttls internal\n\trespond / 200\n\trespond 404\n}\n' "$DOMAIN" > "$WORK/empty"
 docker run -d --name moose-test-port -v "$WORK/empty:/etc/caddy/Caddyfile:ro" "$CADDY" >/dev/null
 control="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' moose-test-port)"
@@ -682,8 +685,15 @@ check "private mode takes a yes" "! looks_empty"
     done
 done > "$WORK/names" ) &
 watching=$!
+# Two of one day long ago, of which the nightly backup would keep the newer.
+cp -a "$WORK/by-092" "$WORK/stack/backups/20260103T000000Z"
+cp -a "$WORK/by-092" "$WORK/stack/backups/20260103T010000Z"
+kept="$(ls "$WORK/stack/backups")"
+sleep 1
 does_private on --yes
 check "private mode gives its link" "grep -qx '    https://$DOMAIN/$door/' '$WORK/outv'"
+check "the newest backup knows of private mode at once, and none goes for it" "[ \"\$(backed_up MOOSE_PRIVATE)\" = true ] && [ \"\$(ls '$WORK/stack/backups' | sed '\$d')\" = '$kept' ]"
+rm -rf "$WORK"/stack/backups/20260103T0?0000Z
 check "a stranger gets what a Caddy without a site gives, at every path" looks_empty
 check "the door leads in" "by_door '$door'"
 check "a page behind the door leaves the cookie and goes on without it" "page /$door/join?server=a.example > '$WORK/page' && grep -qx 'HTTP/2 303 ' '$WORK/page' && grep -qx 'location: /join?server=a.example' '$WORK/page' && grep -qx 'referrer-policy: no-referrer' '$WORK/page' && grep -qx 'cache-control: no-store' '$WORK/page' && grep -qx 'set-cookie: __Host-way=$door; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=34560000' '$WORK/page' && page /$door | grep -qx 'location: /'"
@@ -722,18 +732,33 @@ does_private new-link
 door2="$(sed -n 's/^MOOSE_DOOR=//p' "$WORK/stack/.env")"
 printf '%s\n' "$door2" >> "$WORK/doors"
 check "another link works beside the old one, and each keeps to itself" "[ '$door' != '$door2' ] && by_door '$door' && by_door '$door2' && looks_empty && ! page /$door/enter | grep -qF '$door2'"
+both="$(newest)"
+check "it says what will stop with the old one, and is in the newest backup" "names_what_stops '$WORK/outv' && ! grep -q 'nobody is locked out' '$WORK/outv' && [ \"\$(backed_up MOOSE_DOOR)\" = '$door2' ] && [ \"\$(backed_up MOOSE_DOOR_BEFORE)\" = '$door' ]"
+date > "$WORK/stack/.changing"
+no_private "giving a link while a change isn't finished" "sudo .* start" link
+check "no link shows then" "! grep -q '[0-9a-f]\{32\}' '$WORK/outv'"
+rm "$WORK/stack/.changing"
 no_private "a third link" "there can't be three" new-link
 no_private "ending the old link before each server has the new one" "off.example.net hasn't answered" forget-old --yes
 (export MOOSE_IMAGE=moose:test-next; does_here update) || exit 1
 check "both still work after an update" "by_door '$door' && by_door '$door2'"
+who_is_out "devices: 1" "server: off.example.net ok"
+at_terminal "private forget-old"
+types "End the old link? Type yes:" no
+if ends; then echo "FAIL a link was ended without a yes"; exit 1; fi
+sed '/End the old link/,$d' "$WORK/screen" > "$WORK/outv"
+check "what stops with the old link is said before the question" "names_what_stops '$WORK/outv' && grep -q 'Signed-in device yet to use the new link.*: 1' '$WORK/outv' && by_door '$door'"
+who_is_out "devices: 3" "server: off.example.net waiting"
 does_private forget-old --yes --cut-off off.example.net
 check "the old link ends when its owner says so" "! by_door '$door' && by_door '$door2' && looks_empty"
+check "the newest backup has only the new one" "[ \"\$(backed_up MOOSE_DOOR)\" = '$door2' ] && [ -z \"\$(backed_up MOOSE_DOOR_BEFORE)\" ]"
 who_is_out "devices: 0" "server: off.example.net ok"
 no_private "ending a link at once without an answer" "answer typed at a terminal, or --yes" new-link --now
 does_private new-link --now --yes
 door3="$(sed -n 's/^MOOSE_DOOR=//p' "$WORK/stack/.env")"
 printf '%s\n' "$door3" >> "$WORK/doors"
 check "a link can be replaced at once" "! by_door '$door2' && by_door '$door3'"
+check "that says what stops too, and is in the newest backup" "names_what_stops '$WORK/outv' && [ \"\$(backed_up MOOSE_DOOR)\" = '$door3' ] && [ -z \"\$(backed_up MOOSE_DOOR_BEFORE)\" ]"
 
 # Settings edited by hand. One that is lost is put back; one that would be no
 # secret is refused.
@@ -744,7 +769,7 @@ check "a door that .env lost is the one from before" "grep -qx 'MOOSE_DOOR=$door
 for wrong in 'MOOSE_DOOR=.*' 'MOOSE_DOOR_BEFORE=.*' 'MOOSE_PRIVATE=yes'; do
     cp "$WORK/stack/.env" "$WORK/env"
     sed -i "/^${wrong%%=*}=/d" "$WORK/stack/.env" && echo "$wrong" >> "$WORK/stack/.env"
-    for command in start update; do
+    for command in start update "$DOMAIN"; do
         if moose_here "$command" > "$WORK/outv" 2>&1; then echo "FAIL ${wrong%%=*} may be anything"; exit 1; fi
         check "$command refuses a ${wrong%%=*} that can't be one" "grep -q '${wrong%%=*} in .env' '$WORK/outv'"
     done
@@ -760,15 +785,30 @@ printf '%s\n' "$IMAGE" > "$early/image" && echo 0.9.2 > "$early/version"
 for how in "" "--with-data --yes"; do
     # shellcheck disable=SC2086 # its options
     if moose_here rollback "$(basename "$early")" $how > "$WORK/outv" 2>&1 < /dev/null; then echo "FAIL a rollback showed a private server"; exit 1; fi
-    check "a rollback ${how:+with its data }to a version without private mode is refused" "grep -q '0.9.2 has no private mode: strangers would see this server.*--visible' '$WORK/outv' && looks_empty && by_door '$door3'"
+    check "a rollback ${how:+with its data }to a version without private mode is refused" "grep -q '0.9.2 has no private mode: strangers would see this server, and webhooks and bots .*--visible' '$WORK/outv' && looks_empty && by_door '$door3'"
 done
 moose_here rollback "$(basename "$early")" --visible > "$WORK/outv" 2>&1 || { hide "$WORK/outv"; exit 1; }
-check "one that is wanted all the same works, and says what it means" "grep -q 'Until then strangers can see it' '$WORK/outv' && curl -fsSk https://$DOMAIN/healthz >/dev/null && moose_here doctor | grep -q 'Strangers can see this server'"
+check "one that is wanted all the same works, and says what it means" "grep -q 'Until then strangers can see it' '$WORK/outv' && grep -q 'Webhooks and bots on addresses with the secret stop' '$WORK/outv' && curl -fsSk https://$DOMAIN/healthz >/dev/null && moose_here doctor | grep -q 'Strangers can see this server'"
 no_private "private mode on that version" "has no private mode" on --yes
 (export MOOSE_IMAGE=moose:test-next; does_here update --newest) || exit 1
 check "after it the server is private again, with the same link" "looks_empty && by_door '$door3'"
+note findme-private
+moose_here rollback "$(basename "$early")" --with-data --yes --visible > "$WORK/outv" 2>&1 || { hide "$WORK/outv"; exit 1; }
+check "with its data too" "[ \"\$(of_note)\" = findme-092 ] && grep -q 'Webhooks and bots on addresses with the secret stop' '$WORK/outv' && curl -fsSk https://$DOMAIN/healthz >/dev/null && grep -qx 'MOOSE_DOOR=$door3' '$WORK/stack/.env'"
+(export MOOSE_IMAGE=moose:test-next; does_here update --newest) || exit 1
+check "and the server is private again after that" "[ \"\$(of_note)\" = findme-092 ] && looks_empty && by_door '$door3'"
 
+# A change of private mode stays also where no backup can be made.
+who_is_out "devices: 0"
+cp "$WORK/stack/backup-recipient" "$WORK/recipient2"
+: > "$WORK/stack/backup-recipient"
+kept="$(ls "$WORK/stack/backups")"
 does_private off
+check "a backup that fails takes nothing back, and is told of" "! looks_empty && by_door '$door3' && grep -q 'is damaged, so backups can.t be encrypted' '$WORK/outv' && grep -q 'The newest backup .*sudo .* backup\$' '$WORK/outv' && [ \"\$(ls '$WORK/stack/backups')\" = '$kept' ]"
+cp "$WORK/recipient2" "$WORK/stack/backup-recipient"
+does_private on --yes
+does_private off
+check "the newest backup knows that private mode is off" "[ \"\$(backed_up MOOSE_PRIVATE)\" = false ]"
 check "private mode off shows the server again, and the link goes on working" "! looks_empty && by_door '$door3' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 touch "$WORK/enough-doors" && wait "$watching"
 check "the door showed in no process the script ran, nor in one that stays" "[ ! -s '$WORK/names' ] && ! ps -eo args | grep -qFf '$WORK/doors'"
@@ -790,21 +830,39 @@ rm -f "$WORK/copy-old/SHA256SUMS"
 sed -i 's/^MOOSE_/OLDNAME_/' "$WORK/copy-old/.env"
 MOOSE_DIR="$WORK/new" sh deploy/install.sh restore "$WORK/copy-old" > "$WORK/outb4c" 2>&1 && { echo "FAIL a backup from before 0.8.0 was accepted"; exit 1; }
 check "a backup from 0.7.0 or earlier is refused in plain words" "grep -q 'is from 0.7.0 or earlier' '$WORK/outb4c' && [ ! -e '$WORK/new/.env' ] && ! docker volume inspect moose_postgres >/dev/null 2>&1"
-# One made while the server was private: it is private there too.
+# An encrypted one of a private server, alone on a machine that has nothing
+# else: it is private there too, and a link ended since is said to work again.
+cp -a "$hidden" "$WORK/usb"
+cp -a "$both" "$WORK/usb-both"
+rm -rf "$WORK/stack"
 printf '%s\n' "$other_key" > "$WORK/keyfile2"
-MOOSE_IMAGE=moose:test-next MOOSE_DIR="$WORK/new" setsid -w sh deploy/install.sh restore "$hidden" --key-file "$WORK/keyfile2" > "$WORK/outv" 2>&1 < /dev/null || { hide "$WORK/outv"; exit 1; }
-check "a private server is private on a new machine, and its link is said" "stranger_gets_nothing && by_door '$door' && grep -qx '    https://$DOMAIN/$door/' '$WORK/outv'"
-(cd "$WORK/new" && docker compose down -v >/dev/null 2>&1)
-rm -rf "$WORK/new"
-# Whether one that wasn't may be seen is asked, before anything is changed.
-if MOOSE_IMAGE="$IMAGE" MOOSE_DIR="$WORK/new" setsid -w sh deploy/install.sh restore "$WORK/copy" > "$WORK/outv" 2>&1 < /dev/null; then echo "FAIL a restore showed a server without a word"; exit 1; fi
-check "a restore says that strangers will see the server" "grep -q 'or --visible. Nothing was changed' '$WORK/outv' && [ ! -e '$WORK/new/.env' ] && ! docker volume inspect moose_postgres >/dev/null 2>&1"
+new_here() { MOOSE_DIR="$WORK/new" setsid -w sh "$@" > "$WORK/outv" 2>&1 < /dev/null; }
+gone() { (cd "$WORK/new" && docker compose down -v >/dev/null 2>&1) || true; rm -rf "$WORK/new"; }
+(export MOOSE_IMAGE=moose:test-next; new_here deploy/install.sh restore "$WORK/usb" --key-file "$WORK/keyfile2") || { hide "$WORK/outv"; exit 1; }
+check "a private server is private on a new machine, and its link is said" "[ ! -e '$WORK/usb/.env' ] && stranger_gets_nothing && by_door '$door' && grep -qx '    https://$DOMAIN/$door/' '$WORK/outv'"
+check "its data is there, and its backups go on being encrypted" "[ \"\$(docker exec moose-postgres-1 psql -U moose -Atqc \"SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'\")\" = findme-092 ] && cmp -s '$WORK/recipient2' '$WORK/new/backup-recipient'"
+check "it says how to end a link that was ended after the backup" "grep -q 'you ended .*works again' '$WORK/outv' && grep -q 'sudo .* private new-link --now\$' '$WORK/outv' && ! grep -q 'private forget-old' '$WORK/outv'"
+gone
+# One made while two links worked. --visible changes nothing.
+(export MOOSE_IMAGE=moose:test-next; new_here deploy/install.sh restore "$WORK/usb-both" --visible --key-file "$WORK/keyfile2") || { hide "$WORK/outv"; exit 1; }
+check "where two links came back, it says how to end the older" "stranger_gets_nothing && by_door '$door' && by_door '$door2' && grep -q 'you ended .*works again' '$WORK/outv' && grep -q 'sudo .* private forget-old\$' '$WORK/outv' && ! grep -q 'new-link --now' '$WORK/outv'"
+new_here "$WORK/new/install.sh" private forget-old --yes || { hide "$WORK/outv"; exit 1; }
+check "and that ends it" "! by_door '$door' && by_door '$door2'"
+gone
+# A backup whose settings of private mode can't be right starts nothing.
+cp -a "$WORK/copy" "$WORK/copy-wrong"
+echo 'MOOSE_DOOR_BEFORE=.*' >> "$WORK/copy-wrong/.env"
+(cd "$WORK/copy-wrong" && sed -i '/ .env$/d' SHA256SUMS && sha256sum .env >> SHA256SUMS)
+if (export MOOSE_IMAGE="$IMAGE"; new_here deploy/install.sh restore "$WORK/copy-wrong"); then echo "FAIL a restore took any MOOSE_DOOR_BEFORE"; exit 1; fi
+check "a restore refuses a MOOSE_DOOR_BEFORE that can't be one" "grep -q 'MOOSE_DOOR_BEFORE in .env' '$WORK/outv' && [ -z \"\$(docker ps -q --filter name=moose)\" ]"
+gone
 # A restored server that doesn't start leaves the backup's data in place.
-if MOOSE_IMAGE=moose:test-broken MOOSE_DIR="$WORK/new" sh deploy/install.sh restore "$WORK/copy" --visible > "$WORK/outb5a" 2>&1; then
+if MOOSE_IMAGE=moose:test-broken MOOSE_DIR="$WORK/new" setsid -w sh deploy/install.sh restore "$WORK/copy" > "$WORK/outb5a" 2>&1 < /dev/null; then
     echo "FAIL a restored server that doesn't start reported success"; exit 1
 fi
 check "a restored server that doesn't start says how to go on" "grep -q 'To go on from here' '$WORK/outb5a' && [ \"\$(docker exec moose-postgres-1 psql -U moose -Atqc \"SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'\")\" = before ]"
 MOOSE_IMAGE="$IMAGE" MOOSE_DIR="$WORK/new" sh "$WORK/new/install.sh" "$DOMAIN" > "$WORK/outb5" 2>&1 || { cat "$WORK/outb5"; exit 1; }
+check "a restore asks nothing about private mode, but says that strangers will see the server" "grep -q 'strangers will see it' '$WORK/outb5a' && grep -q 'sudo .* private on' '$WORK/outb5a'"
 check "a new machine gets the server back" "(cd '$WORK/new' && docker compose exec -T moosed cat /var/lib/moose/media/kept) | grep -qx sealed && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 rm -rf "$WORK/stack" && mv "$WORK/new" "$WORK/stack"
 
@@ -921,16 +979,17 @@ rm -rf "$WORK/stack" "$WORK/enough"
 ( while [ -d "$WORK" ] && [ ! -e "$WORK/enough" ]; do ps -eo args 2>/dev/null | grep -a '[A]GE-SECRET-KEY-PQ-1[0-9A-Z]' || :; cat /proc/[0-9]*/environ 2>/dev/null | grep -a '[A]GE-SECRET-KEY-PQ-1[0-9A-Z]' || :; done > "$WORK/names" ) &
 watching=$!
 # The power goes as that script has just got the key. The same again goes on.
-env -u MOOSE_SOURCE -u MOOSE_PULL MOOSE_RELEASE="$WORK/r3" MOOSE_DIR="$WORK/stack" setsid sh "$WORK/r2/install.sh" restore "$WORK/held" --yes --visible --skip-dns-check --key-file "$WORK/keyfile" > "$WORK/outs" 2>&1 < /dev/null &
+env -u MOOSE_SOURCE -u MOOSE_PULL MOOSE_RELEASE="$WORK/r3" MOOSE_DIR="$WORK/stack" setsid sh "$WORK/r2/install.sh" restore "$WORK/held" --yes --skip-dns-check --key-file "$WORK/keyfile" > "$WORK/outs" 2>&1 < /dev/null &
 cut=$! i=0
 until [ -p "$WORK/stack/next/.key" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || { cat "$WORK/outs"; echo "FAIL no key was handed on"; exit 1; }; sleep 0.1; done
 kill -KILL "-$cut"
 wait "$cut" 2>/dev/null || :
 [ -p "$WORK/stack/next/.key" ]
-(script="$WORK/r2/install.sh" stdin="$WORK/keyfile"; unattended "$WORK/r3" restore "$WORK/held" --yes --visible --skip-dns-check --key-file -) || { echo "FAIL a restore that was cut off doesn't go on"; exit 1; }
+(script="$WORK/r2/install.sh" stdin="$WORK/keyfile"; unattended "$WORK/r3" restore "$WORK/held" --yes --skip-dns-check --key-file -) || { echo "FAIL a restore that was cut off doesn't go on"; exit 1; }
 touch "$WORK/enough" && wait "$watching"
 check "an encrypted backup of a held server sets it up on a new machine" "runs_version 99.0.0 && [ \"\$(of_note)\" = 'while held' ] && cmp -s '$WORK/r3/install.sh' '$WORK/stack/install.sh' && [ -s '$WORK/stack/.held' ] && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 check "the key showed in no process, output or file there" "[ ! -s '$WORK/names' ] && ! grep -rqaF '$key' '$WORK/stack' '$WORK/outs'"
+check "it says that strangers can see it" "grep -q 'Strangers can see this server' '$WORK/outs' && grep -q 'sudo .* private on' '$WORK/outs'"
 check "backups go on being encrypted with it" "cmp -s '$WORK/recipient' '$WORK/stack/backup-recipient'"
 (export MOOSE_IMAGE="$IMAGE"; refused "an unchecked image after a rollback" "moose update --newest" "$WORK/r2") || exit 1
 (export MOOSE_IMAGE=moose:test-broken; does "$WORK/r2" start; does "$WORK/r2" set MOOSE_BOTS=yes) || exit 1

@@ -419,7 +419,7 @@ check_settings() {
 check_door() { # check_door <the folder .env is in>
     local before
     knows_door "$1" || return 0
-    is_door "$(setting MOOSE_DOOR "$1/.env")" || fail "MOOSE_DOOR in .env isn't 32 characters of 0-9 and a-f. It is the secret in this server's links, so put back what it was; $GOOD/.env has it as it last worked. $SAFE"
+    is_door "$(setting MOOSE_DOOR "$1/.env")" || fail "MOOSE_DOOR in .env isn't 32 characters of 0-9 and a-f. It is the secret in this server's links, so put back what it was$([ ! -f "$GOOD/.env" ] || printf '; %s has it as it last worked' "$GOOD/.env"). $SAFE"
     before="$(setting MOOSE_DOOR_BEFORE "$1/.env")"
     [ -z "$before" ] || is_door "$before" || fail "MOOSE_DOOR_BEFORE in .env isn't 32 characters of 0-9 and a-f. Put back what it was, or take the line out. $SAFE"
     case "$(setting MOOSE_PRIVATE "$1/.env")" in '' | true | false) ;; *) fail "MOOSE_PRIVATE in .env is neither true nor false. $SAFE" ;; esac
@@ -1805,6 +1805,7 @@ finish_install() { # finish_install <domain>
     [ -z "$IMAGE" ] || choose_software "" ""
     SAFE="Nothing is lost: run the same command again to finish."
     ensure_env "$1" "$DIR/.env" "$IMAGE"
+    check_door "$DIR"
     forget_environment
     image="$(setting MOOSE_IMAGE)"
     case "$image" in moose-release:*) image_id "$image" >/dev/null || bring_back "$image" "${image#*:}" ;; esac
@@ -2054,7 +2055,7 @@ rollback() { # rollback [<backup>] [--with-data] [--yes] [--visible] [--key-file
     backups | grep -qxF "$from" || no_such_backup "$from"
     was="$(cat "$GOOD/version")"
     if hides "$DIR" && ! knows_door "$DIR/backups/$from"; then
-        [ -n "$visible" ] || fail "$(cat "$DIR/backups/$from/version" 2>/dev/null || echo "That version") has no private mode: strangers would see this server. To go back all the same: sudo $MOOSE rollback $from${with_data:+ --with-data} --visible. $SAFE"
+        [ -n "$visible" ] || fail "$(cat "$DIR/backups/$from/version" 2>/dev/null || echo "That version") has no private mode: strangers would see this server, and webhooks and bots on addresses with its secret would stop. To go back all the same: sudo $MOOSE rollback $from${with_data:+ --with-data} --visible. $SAFE"
         shown=1
     fi
     if [ -n "$with_data" ]; then
@@ -2080,8 +2081,9 @@ rollback() { # rollback [<backup>] [--with-data] [--yes] [--visible] [--key-file
     say ""
     say "Your server runs $TO again, and stays on it until you run: sudo $MOOSE update --newest"
     [ -z "$shown" ] || say "Until then strangers can see it, and a link with its secret in it only opens the
-front page. After it the server is private again: a device that signed in
-meanwhile needs the link then (sudo $MOOSE private link)."
+front page. Webhooks and bots on addresses with the secret stop until then.
+After it the server is private again: a device that signed in meanwhile needs
+the link then (sudo $MOOSE private link)."
 }
 
 no_such_backup() {
@@ -2236,13 +2238,13 @@ is_our_nightly() {
 
 # Puts a backup's messages, accounts and files back, on the version that
 # runs here now; on a new machine, sets the server up again from it.
-restore() { # restore [latest|<name>|<folder>] [--yes] [--visible] [--key-file <file>] [--skip-dns-check] [--releases]
-    local which yes visible folder domain installed to_releases
-    which=latest yes="" visible="" to_releases=""
+restore() { # restore [latest|<name>|<folder>] [--yes] [--key-file <file>] [--skip-dns-check] [--releases]
+    local which yes folder domain installed to_releases
+    which=latest yes="" to_releases=""
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --yes) yes=1 ;;
-            --visible) visible=1 ;;
+            --visible) ;; # as rollback takes it; a restore needs no such word
             --key-file) need_key_file "$#"; KEY_FILE="$2"; shift ;;
             --skip-dns-check) SKIP_DNS_CHECK=1 ;;
             --releases) to_releases=1 ;;
@@ -2409,11 +2411,14 @@ say_restored() { # say_restored <folder>
 # a new one, or this one after its disk was lost. It runs the newest version
 # unless the server kept to one.
 restore_new() { # restore_new <folder>
-    local f was now image follows held keeps ran hidden
-    held="$1/.held"
+    local f was now image follows held keeps ran older
+    held="$1/.held" older=1
     # A folder copied whole from the old machine has the settings already,
     # and they may be newer than the backup's.
-    if [ -f "$DIR/.env" ]; then SETTINGS="$(cat "$DIR/.env")" held="$DIR/.held"; fi
+    if [ -f "$DIR/.env" ]; then
+        SETTINGS="$(cat "$DIR/.env")" held="$DIR/.held"
+        is_half_restored || older=""
+    fi
     TLS="${MOOSE_TLS:-$(backup_setting MOOSE_TLS)}"
     TLS="${TLS:-public}"
     SAFE="Nothing was changed."
@@ -2434,7 +2439,7 @@ restore_new() { # restore_new <folder>
     if ! is_handed_over; then
         # shellcheck disable=SC2086 # a version or nothing
         get_newest $ran
-        hand_over restore "$1" ${yes:+--yes} ${visible:+--visible} ${SKIP_DNS_CHECK:+--skip-dns-check} ${to_releases:+--releases}
+        hand_over restore "$1" ${yes:+--yes} ${SKIP_DNS_CHECK:+--skip-dns-check} ${to_releases:+--releases}
     fi
     get_rest
     clear_line
@@ -2442,13 +2447,10 @@ restore_new() { # restore_new <folder>
     if [ -n "$keeps" ]; then
         for f in $STACK; do cp "$1/$f" "$NEXT/$f" || fail "The backup has no $f. $SAFE"; done
     fi
-    hidden=""
-    ! knows_door "$NEXT" || [ "$(backup_setting MOOSE_PRIVATE)" != true ] || hidden=1
-    # With .env here, what it says is what the server was last.
-    if [ -z "$hidden$visible" ] && [ ! -f "$DIR/.env" ]; then
-        say "The server wasn't private when this backup was made, so strangers will see it."
-        say "If you turned private mode on after that, do it again once this is done."
-        [ "$(ask "Go on? Type yes:" || echo "?")" = yes ] || { has_terminal || fail "This needs an answer typed at a terminal, or --visible. $SAFE"; fail "Not done. $SAFE"; }
+    if ! knows_door "$NEXT" || [ "$(backup_setting MOOSE_PRIVATE)" != true ]; then
+        say "The server won't be private, so strangers will see it. You can hide it once"
+        say "this is done: sudo $MOOSE private on"
+        say ""
     fi
     if ! is_half_restored; then
         say "Setting up $domain on this machine from the backup. If it ran on another"
@@ -2476,6 +2478,7 @@ restore_new() { # restore_new <folder>
     # Both are this machine's own.
     (umask 077; printf '%s\n' "$SETTINGS" | sed -e '/^MOOSE_PUBLIC_IP=/d' -e '/^MOOSE_MEMORY_MB=/d' > "$DIR/.env.new") && mv "$DIR/.env.new" "$DIR/.env"
     ensure_env "$domain" "$DIR/.env" "$IMAGE"
+    check_door "$DIR"
     now="$(setting MOOSE_PUBLIC_IP)"
     [ -z "$was" ] || [ "$was" = "$now" ] || ok "Calls go to $now from now on, not to $was"
     forget_environment
@@ -2500,14 +2503,28 @@ restore_new() { # restore_new <folder>
     SAFE="What the backup held is in place on this machine. To go on from here: sudo sh $DIR/install.sh $domain"
     run_installed "$domain" restored
     say_restored "$1"
-    if [ -n "$hidden" ]; then
-        say ""
-        say "The server is private, as when the backup was made. The link that lets people in:"
-        say "    https://$domain/$(setting MOOSE_DOOR)/"
-        say "If you made another link after the backup, that one doesn't work any more:"
-        say "whoever got in by it needs this one."
-    fi
+    say ""
+    say_seen "$domain" "$older"
     offer_key
+}
+
+# Whether strangers see a server that was set up from a backup, and which
+# links let people in.
+say_seen() { # say_seen <domain> <1 if its settings are as old as the backup, or nothing>
+    if hides "$DIR"; then
+        say "The server is private. The link that lets people in:"
+        say "    https://$1/$(setting MOOSE_DOOR)/"
+    else
+        say "Strangers can see this server. To hide it: sudo $MOOSE private on"
+    fi
+    # To others than those who used private mode, links say nothing.
+    hides "$DIR" || [ -n "$(setting MOOSE_DOOR_BEFORE)" ] || return 0
+    if [ -z "$2" ]; then say_old_link; return; fi
+    say "If you made another link after the backup, that one doesn't work any more:"
+    say "whoever got in by it needs the one there is now."
+    say "A link you ended after the backup works again."
+    if [ -n "$(setting MOOSE_DOOR_BEFORE)" ]; then say_old_link
+    else say "To end it, with a new link in its place: sudo $MOOSE private new-link --now"; fi
 }
 
 # set: lists the settings. set NAME=value ...: checks and applies them.
@@ -2619,8 +2636,6 @@ start() {
     say_https "$domain"
 }
 
-# ---- Looking the server over ----
-
 # ---- Private mode ----
 
 # private: whether strangers get an empty page. on, off; link: the address
@@ -2659,6 +2674,8 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
             say_old_link
             ;;
         link)
+            # The next command puts the settings from before that change back.
+            [ ! -f "$DIR/.changing" ] || fail "A change of this server hasn't finished, so this link may not stay. First: sudo $MOOSE start. $SAFE"
             hides "$DIR" || say "$domain isn't private, so people don't need this link: https://$domain will do."
             say "$link"
             ;;
@@ -2677,16 +2694,21 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
             say ""
             agree "Turn it on?"
             change_private "Turning private mode on" MOOSE_PRIVATE true
-            ! stranger_sees "$domain" || fail "Private mode is on, but a stranger who opens https://$domain still sees something. Another program may answer there, such as a proxy of yours: only this server's own Caddy hides it. See: sudo $MOOSE doctor"
+            if stranger_sees "$domain"; then
+                back_up_change
+                fail "Private mode is on, but a stranger who opens https://$domain still sees something. Another program may answer there, such as a proxy of yours: only this server's own Caddy hides it. See: sudo $MOOSE doctor"
+            fi
             ok "$domain is private"
             say "To let in a device, or a person who already has an account, give them this link."
             say "Anyone who has it can see that this server exists:"
             say "    $link"
+            back_up_change
             ;;
         off)
             if [ "$(setting MOOSE_PRIVATE)" != true ]; then ok "$domain isn't private"; return; fi
             change_private "Turning private mode off" MOOSE_PRIVATE false
             ok "Anyone can see $domain again. People's apps and links go on working"
+            back_up_change
             ;;
         new-link)
             [ -z "$(setting MOOSE_DOOR_BEFORE)" ] || fail "The link before this one still works, and there can't be three. To end it first: sudo $MOOSE private forget-old. $SAFE"
@@ -2695,10 +2717,12 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
             ok "The new link works now:"
             say "    https://$domain/$(setting MOOSE_DOOR)/"
             if [ -z "$now" ]; then
-                say "The old one works too, so nobody is locked out. Once your people have opened the"
-                say "app: sudo $MOOSE private forget-old"
-                return
+                say "The old one works too, until you end it. Once your people have opened the app:"
+                say "sudo $MOOSE private forget-old"
+                say_what_stops
             fi
+            back_up_change
+            [ -n "$now" ] || return 0
             SAFE="Both links work. To try again: sudo $MOOSE private forget-old"
             unlock
             let_interrupt
@@ -2723,11 +2747,33 @@ forget_old() {
     done
     clear_line
     refuse_cut_off_servers "private forget-old"
-    say_who_is_out devices "Signed-in device%s that haven't used the new link, and will need to open it"
+    say_who_is_out devices "Signed-in device%s yet to use the new link, which has to be opened there"
     say_who_is_out elsewhere "Member%s from other servers whose app may need the new link"
+    say_what_stops
     agree "End the old link?"
     change_private "Ending the old link" MOOSE_DOOR_BEFORE ""
     ok "Only the new link works now. To see it: sudo $MOOSE private link"
+    back_up_change
+}
+
+say_what_stops() {
+    say "Webhooks, bots and open invites that have the old link in their address stop with"
+    say "it. So first give webhooks and bots the new address, and make new invites."
+}
+
+# After a change of private mode: a restore of the newest backup brings back
+# the links there are now, not one that was ended. It deletes no older
+# backup, and where it fails the change stays.
+back_up_change() {
+    SAFE="The change is in place, and the server runs."
+    let_interrupt
+    doing "Backing up, so that a restore keeps to this"
+    # In a process of its own, so a failure ends only that.
+    if (take_backup); then
+        ok "The newest backup has this change"
+    else
+        warn "The newest backup in $DIR/backups doesn't have this change, so a restore of it on a new machine would undo it. To make one: sudo $MOOSE backup"
+    fi
 }
 
 # Has the server run with other settings of private mode, or none for one
@@ -2818,6 +2864,8 @@ stranger_sees() { # stranger_sees <domain>
 say_old_link() {
     [ -z "$(setting MOOSE_DOOR_BEFORE)" ] || say "The link before the last change still works too. To end it: sudo $MOOSE private forget-old"
 }
+
+# ---- Looking the server over ----
 
 # doctor: one line for each part, with what to do where one needs it. It
 # changes nothing, and prints no secret and nobody's address, so an owner

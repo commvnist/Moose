@@ -189,11 +189,18 @@ as abandoned, and could take them over. Ask its owner to update, or go on
 without it by adding `--cut-off` and its name.
 
 **If the link got out,** `sudo moose private new-link` makes another, and
-people's apps change over the next time they are open. Give them some days,
-then type `sudo moose private forget-old`. To do both at once, add `--now` to
-`new-link`: whoever's app isn't open at that moment then has to open the new
-link. If you see your own server's empty page, `sudo moose private link` on
-its machine always shows the way in.
+people's apps change over the next time they are open. Webhooks, bots and
+open invites don't: those with the old link in their address stop when it
+ends. So give webhooks and bots the new address and make new invites, give
+people's apps some days, then type `sudo moose private forget-old`. To do both
+at once, add `--now` to `new-link`: whoever's app isn't open at that moment
+then has to open the new link, and webhooks, bots and open invites stop until
+you have done the same for them. If you see your own server's empty page,
+`sudo moose private link` on its machine always shows the way in.
+
+**Backups.** Each of these changes ends with a backup, so that restoring the
+newest one brings the server back as it is now, and not with a link you ended.
+If that backup can't be made, the change stays and the command says so.
 
 **What stays visible.** Private mode hides what the server is, not that a
 machine is there:
@@ -267,8 +274,9 @@ backup: `sudo moose rollback 20261219T101500Z`.
 
 A version before 0.10 has no private mode. If yours is on, the rollback
 stops and says so, since strangers would see the server; `--visible` goes back
-all the same. The next `sudo moose update --newest` hides it again, with the
-same link.
+all the same. Webhooks and bots on addresses with your link's 32 characters
+stop meanwhile. The next `sudo moose update --newest` hides the server again,
+with the same link, and they work again.
 
 If the earlier version can't use the database as it is now, the rollback
 says so and leaves the server as it was. Then you can go back with that
@@ -496,10 +504,11 @@ says so and stops: add `--releases` to go over to the signed releases, or
 the release you went back to, or the newest one if that was a build of yours.
 
 If the server was in [private mode](#private-mode) when the backup was made,
-it is on the new machine too, and the command ends with its link. If you made
-another link after the backup, that one stops working. If it wasn't private
-then, strangers will see the server as soon as it starts, so the command asks
-first; without a terminal, add `--visible`.
+it is on the new machine too, and the command ends with its link. If it wasn't,
+strangers see the server as soon as it starts; the command says so, and
+`sudo moose private on` hides it. A backup older than your last change of
+links brings back the links of then: a newer one doesn't work any more, and one
+you ended works again. The command says how to end it.
 
 People's apps carry on by themselves once DNS points at the new machine. The
 same command brings a server back after its machine is lost. If the backup was
