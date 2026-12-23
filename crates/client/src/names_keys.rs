@@ -109,8 +109,13 @@ impl Read {
             ..Default::default()
         };
         self.write(&by, Change::CreateInvite(invite), None);
+        self.join(who);
+    }
+
+    /// `who` comes in by the invite [`Read::admit`] made for them.
+    pub(crate) fn join(&mut self, who: &SigningKey) {
         let join = pb::Join {
-            invite_code: code,
+            invite_code: who.public().to_vec(),
             identity_document: Some(document_for(&self.e, who)),
             ..Default::default()
         };

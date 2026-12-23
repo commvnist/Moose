@@ -1707,8 +1707,8 @@ pub struct Engine {
     /// As this server's last Ready said.
     hub_clears: bool,
     door: String,
-    openings: Openings,
-    statuses: Statuses,
+    openings: Box<Openings>,
+    statuses: Box<Statuses>,
     server_clock: ServerClock,
     /// The messages opened lately, by channel and body id, newest last, at
     /// most [`OPENED_KEPT`]: the ones whose ids a snapshot keeps.
@@ -1830,8 +1830,8 @@ impl Engine {
             sent: VecDeque::new(),
             hub_clears: false,
             door: String::new(),
-            openings: Openings::default(),
-            statuses: Statuses::default(),
+            openings: Box::default(),
+            statuses: Box::default(),
             server_clock: ServerClock::default(),
             opened_recent: VecDeque::new(),
             lost_branch: Vec::new(),
@@ -2622,7 +2622,7 @@ impl Engine {
             } else {
                 Vec::new()
             };
-        pb::ClientState {
+        let mut state = pb::ClientState {
             identity_seed: self.keys.identity.to_seed().to_vec(),
             device_seed: self.keys.device.to_seed().to_vec(),
             document: Some(self.keys.document.clone()),
@@ -2669,8 +2669,6 @@ impl Engine {
             deletions_whole: true,
             names_key_told: self.names_keys_told.iter().map(|id| id.to_vec()).collect(),
             names_key_telling: self.names_key_telling.as_ref().map(Telling::saved),
-            judges_from: self.openings.judges_from,
-            opened_anyway: self.openings.saved(),
             introduced: self.statuses.introduced,
             sent: self
                 .sent
@@ -2708,8 +2706,9 @@ impl Engine {
                 })
                 .collect(),
             ..Default::default()
-        }
-        .encode_to_vec()
+        };
+        self.openings.save(&mut state);
+        state.encode_to_vec()
     }
 
     /// The oldest log sequence a commit or welcome this device may yet
@@ -2752,6 +2751,7 @@ impl Engine {
     /// before this device was a member restores as a non-member.
     pub fn restore(state: &[u8], server_name: &str) -> Result<Self, ClientError> {
         let state = pb::ClientState::decode(state).map_err(|_| ClientError::Malformed)?;
+        let openings = Openings::restored(&state);
         let seed = |bytes: &[u8]| -> Result<SigningKey, ClientError> {
             let seed: [u8; 32] = bytes.try_into().map_err(|_| ClientError::Malformed)?;
             Ok(SigningKey::from_seed(&seed))
@@ -2798,9 +2798,8 @@ impl Engine {
         engine
             .device
             .import_store(state.store.into_iter().map(|e| (e.key, e.value)).collect());
-        // The log says again what it opened since this device judges it.
         engine.statuses.introduced = state.introduced;
-        engine.openings = Openings::restored(state.judges_from, &state.opened_anyway);
+        *engine.openings = openings;
         for entry in &state.log {
             let _ = engine.take_entry(entry);
         }
@@ -3857,8 +3856,13 @@ impl Engine {
     /// became of an earlier try, whose id the deletion behind it names.
     fn taken_back(&self, channel: Id) -> bool {
         let front = self.channels.get(&channel).and_then(|ch| ch.outbox.front());
-        matches!(front, Some(Outgoing::Text(t))
-            if t.content.kind.is_none() || self.deletion_waits(channel, t))
+        matches!(front, Some(Outgoing::Text(t)) if self.says_nothing(channel, t))
+    }
+
+    /// Whether `text`, queued in `channel`, is an edit of a message deleted
+    /// since.
+    fn says_nothing(&self, channel: Id, text: &Queued) -> bool {
+        text.content.kind.is_none() || self.deletion_waits(channel, text)
     }
 
     /// Whether the send `pending`, to go again, carries an edit's words
@@ -6340,6 +6344,9 @@ impl Engine {
         state.log.truncate(base + 1);
         // What the winning side holds is new here.
         state.judges_from = state.judges_from.min(base as u64 + 1);
+        // What stood there by then, the log says again.
+        state.judged_to = 0;
+        state.openings.clear();
         state.opened_anyway.retain(|o| o.sequence <= base as u64);
         state.log.extend(side.entries.iter().cloned());
         if !lost.is_empty() {
@@ -6821,7 +6828,7 @@ impl Engine {
             }
         };
         self.log.push(entry.clone());
-        let settled = self.openings_after(&decoded, opened);
+        let settled = self.openings_after(&decoded, &effect, opened);
         self.statuses_after(&decoded);
         let slots: Vec<Id> = self.slots.keys().copied().collect();
         for slot in slots {
@@ -8146,6 +8153,9 @@ impl Engine {
             // queued for the hub.
             self.idle(slot);
             return Ok(());
+        }
+        for channel in self.slot_channels(slot) {
+            self.pass_waiting(channel);
         }
         let group = self.slots.get(&slot).and_then(|s| s.group.as_ref());
         let queued = self.slot_channels(slot).into_iter().find(|c| {
