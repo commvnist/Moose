@@ -575,6 +575,11 @@ interface Lock {
   /// The old storage key while the data is sealed again under the new
   /// one, which reads try first.
   rekeying?: CryptoKey;
+  /// The same while a device whose data was already under the second names
+  /// gets a new storage key (`renewWith`). A field of its own: under
+  /// `rekeying`, an app that doesn't know it would look at the first names,
+  /// find nothing there and drop the old key.
+  renewing?: CryptoKey;
   /// With remote wipe on: the share's id at this site's home.
   server?: { id: string };
   /// Shares the home may still hold that this lock no longer uses, to be
@@ -1005,10 +1010,10 @@ export class Store {
     if (!this.lock) throw new Error("This device has no lock to open.");
     const opened = await this.openWith(proof, false, remote);
     if (!opened) throw new Error("This device has no such way to open.");
-    const rekeyed = !!this.lock.rekeying;
+    const rekeyed = this.isUnfinished();
     // Open only once re-keying is done, so a failure there can be tried
     // again with the PIN or passkey.
-    if (rekeyed) await this.rekey(opened.key, history);
+    await this.finish(opened.key, history);
     this.key = opened.key;
     const id = this.lock.server?.id;
     // A record that doesn't open only loses the count told before: the
@@ -1140,10 +1145,73 @@ export class Store {
     for (const { secret, way } of news) if (way.kind === "account") await this.keepDeviceKey({ item: way.item, secret });
   }
 
-  /// Has the system's key store open this device, for one with no lock set:
-  /// `news` are the ways it then has, `system` what the store sealed.
-  async startKeeping(news: NewWay[], system: SystemSeal, history: History | boolean, remote: Remote | null): Promise<void> {
-    await this.lockWith(news, history, remote, system);
+  /// Has the system's key store open this device: `news` are the ways it
+  /// then has, `system` what the store sealed. The storage key is new either
+  /// way, so nothing kept of the old one opens what is written from here on.
+  /// `current` proves a way set now, where one is asked for, and `home`
+  /// reaches the home for that and to delete the old share.
+  async startKeeping(
+    news: NewWay[],
+    system: SystemSeal,
+    history: History | boolean,
+    remote: Remote | null,
+    current: Proof | null = null,
+    home: Remote | null = null,
+  ): Promise<void> {
+    if (this.lock) await this.renewWith(news, system, history, remote, current, home);
+    else await this.lockWith(news, history, remote, system);
+  }
+
+  /// `lockWith` for a device that has a lock record, set or turned off: its
+  /// records keep their names, and each is sealed again where it is. Until
+  /// that is done the lock keeps both keys, and reads try the new one first.
+  private async renewWith(
+    news: NewWay[],
+    system: SystemSeal,
+    history: History | boolean,
+    remote: Remote | null,
+    current: Proof | null,
+    home: Remote | null,
+  ): Promise<void> {
+    if (!this.key) throw new Error("This device is locked.");
+    await this.finish(this.key, history);
+    const lock = this.lock!;
+    if (!lock.ways.some((w) => w.kind === "device")) {
+      if (!current) throw new WrongUnlock("Enter your current PIN or use your passkey.");
+      await this.check(current, home);
+    }
+    const fresh = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
+    const key = await crypto.subtle.importKey("raw", await crypto.subtle.exportKey("raw", fresh), "AES-GCM", false, [
+      "encrypt",
+      "decrypt",
+    ]);
+    const auths = await authsOf(news);
+    let ways = await wrapEach(news, fresh);
+    let server: { id: string } | undefined;
+    if (remote) {
+      // As in `relock`: the home keeps the current share beside the new one
+      // until the lock below names the new one.
+      const share = crypto.getRandomValues(new Uint8Array(32));
+      server = { id: randomId() };
+      await remote.put(server.id, share, Object.values(auths), lock.server?.id ?? null);
+      ways = await Promise.all(ways.map((w) => shareWay(w, share)));
+    }
+    await this.exclusive(async () => {
+      this.lock = await this.replaceLock(lock, (stored, s) => {
+        const next: Lock = { ...stored, generation: randomId(), ways, system, renewing: this.key! };
+        if (server) next.server = server;
+        else delete next.server;
+        if (stored.server) next.stale = [...(stored.stale ?? []), stored.server.id];
+        // Sealed under the old key, and about the old lock.
+        for (const name of [AUTHS, RECOVERY, TRIAL]) s.delete(name);
+        return next;
+      });
+      this.key = key;
+    });
+    await this.renew(key, history);
+    await this.noteAuths(auths);
+    await this.keepKeys(news);
+    if (home) await this.dropStale(home);
   }
 
   /// This device's copy of the secret in its vault item, or null.
@@ -1222,7 +1290,7 @@ export class Store {
     // A first lock cut short is finished first: the record written below
     // would otherwise keep the old key's data unread on a device that
     // opens with no prompt.
-    if (this.lock.rekeying) await this.rekey(this.key!, history);
+    await this.finish(this.key!, history);
     const lock = this.lock;
     // The storage key, this once in a form that can be wrapped again.
     let key: CryptoKey;
@@ -1315,28 +1383,120 @@ export class Store {
   /// Writes `change` of the stored lock record, only while its ways are
   /// still those of `lock` (as this tab read them): another tab's change
   /// makes this one stale rather than undone.
-  private async changeLock(lock: Lock, change: (stored: Lock, s: IDBObjectStore) => Lock): Promise<Lock> {
+  private changeLock(lock: Lock, change: (stored: Lock, s: IDBObjectStore) => Lock): Promise<Lock> {
+    return this.exclusive(() => this.replaceLock(lock, change));
+  }
+
+  /// `changeLock` for a job that has its turn already.
+  private async replaceLock(lock: Lock, change: (stored: Lock, s: IDBObjectStore) => Lock): Promise<Lock> {
     let changed: Lock | null = null;
     let moved = false;
-    await this.exclusive(() =>
-      this.guarded(lock.generation, (s) => {
-        const read = s.get("lock");
-        read.onsuccess = () => {
-          const stored = read.result as Lock;
-          if (!sameWays(stored.ways, lock.ways)) {
-            moved = true;
-            s.transaction.abort();
-            return;
-          }
-          changed = change(stored, s);
-          s.put(changed, "lock");
-        };
-        return read;
-      }),
-    ).catch((error: unknown) => {
+    await this.guarded(lock.generation, (s) => {
+      const read = s.get("lock");
+      read.onsuccess = () => {
+        const stored = read.result as Lock;
+        if (!sameWays(stored.ways, lock.ways)) {
+          moved = true;
+          s.transaction.abort();
+          return;
+        }
+        changed = change(stored, s);
+        s.put(changed, "lock");
+      };
+      return read;
+    }).catch((error: unknown) => {
       throw moved ? new StaleKey() : error;
     });
     return changed!;
+  }
+
+  /// Whether a closed tab left data under the old key.
+  private isUnfinished(): boolean {
+    return !!(this.lock?.rekeying || this.lock?.renewing);
+  }
+
+  /// Goes on with that, where there is any, for the storage key `key`.
+  private async finish(key: CryptoKey, history: History | boolean): Promise<void> {
+    if (this.lock?.rekeying) await this.rekey(key, history);
+    if (this.lock?.renewing) await this.renew(key, history);
+  }
+
+  /// As `rekey`, for records that keep their names.
+  private async renew(key: CryptoKey, history: History | boolean): Promise<void> {
+    const lock = this.lock!;
+    const old = lock.renewing!;
+    for (const [, name] of [ACCOUNT, SIGNING_IN, DESK, DRAFTS]) await this.exclusive(() => this.sealAgain(name, key, old));
+    if (history instanceof History) await history.adopt(key, lock.generation, old);
+    else if (history) await History.adoptAll(key, lock.generation, old);
+    this.lock = await this.changeLock(lock, (stored) => {
+      const done: Lock = { ...stored };
+      delete done.renewing;
+      return done;
+    });
+  }
+
+  /// Seals the record `name` again under `key` where `old` sealed it, and
+  /// what goes with it if it is the account. Only in this tab's order, so
+  /// that nothing here writes in between.
+  private async sealAgain(name: string, key: CryptoKey, old: CryptoKey): Promise<void> {
+    const isAccount = name === ACCOUNT[1];
+    const beside = QUEUED[ACCOUNT[1]];
+    const [sealed, queued, unkept] = await this.peek([name, beside, UNKEPT[1]]);
+    if (!sealed || (await unseal(key, sealed).then(() => true, () => false))) return;
+    const value = await unseal<unknown>(old, sealed).catch((error: unknown) => {
+      // It stays where it is: moved away, the next start would find none.
+      if (isAccount) throw error;
+      console.error(`moose: ${name} didn't open while re-keying; set aside:`, error);
+      return undefined;
+    });
+    const again = value === undefined ? null : await seal(key, value);
+    let texts: Sealed | null = null;
+    let waiting: Unkept | null = null;
+    const lost: [string, Sealed][] = [];
+    let size = 0;
+    if (isAccount && again) {
+      // Either may be newer than the account, and under the new key then.
+      const either = <T>(at: string, record: Sealed | undefined) =>
+        record && openEither<T>(key, old, record).catch(() => void lost.push([at, record]));
+      const kept = await either<Beside>(beside, queued);
+      if (kept && kept.after === mark(sealed)) texts = await seal(key, { ...kept, after: mark(again) } satisfies Beside);
+      const rest = await either<Unwritten[]>(UNKEPT[1], unkept);
+      const parts = await this.handedParts(UNKEPT[1], key, old);
+      const moving = [
+        ...(rest && (unkept as Unkept).of === mark(sealed) ? rest : []),
+        ...handedAgain(parts.filter((part) => part.of === mark(sealed))),
+      ];
+      if (moving.length > 0) waiting = { ...(await seal(key, moving)), of: mark(again) };
+      size = moving.reduce((sum, each) => sum + weight(each), 0);
+    }
+    let done = false;
+    await this.guarded(this.lock!.generation, (s) => {
+      const now = s.get(name);
+      now.onsuccess = () => {
+        // Changed or deleted since it was read, by another tab.
+        if (!now.result || mark(now.result as Sealed) !== mark(sealed)) return;
+        done = true;
+        if (again) s.put(again, name);
+        else {
+          s.put(sealed, aside(name, sealed));
+          s.delete(name);
+        }
+        if (!isAccount) return;
+        for (const [at, record] of lost) s.put(record, aside(at, record));
+        if (texts) s.put(texts, beside);
+        else s.delete(beside);
+        if (waiting) s.put(waiting, UNKEPT[1]);
+        else s.delete(UNKEPT[1]);
+        s.delete(since(UNKEPT[1]));
+      };
+      return now;
+    });
+    if (!done || !isAccount || !again) return;
+    // The account this tab saved last is this one, under its new mark.
+    if (this.saved === mark(sealed)) this.saved = mark(again);
+    if (this.carrying === mark(sealed)) this.carrying = waiting && mark(again);
+    this.parts = [];
+    this.besideWeight = size;
   }
 
   /// Seals what the old key sealed again under the current one, then
@@ -1807,9 +1967,10 @@ export class Store {
   }
 
   /// The parts handed to the history that were written beside the account
-  /// `name` since it was saved, in order, opened with `key`. One that
-  /// doesn't open is passed over: the account doesn't rest on it.
-  private async handedParts(name: string, key: CryptoKey): Promise<{ name: string; of: string; value: Unwritten[] }[]> {
+  /// `name` since it was saved, in order, opened with `key`, or with `old`
+  /// where that is given. One that doesn't open is passed over: the account
+  /// doesn't rest on it.
+  private async handedParts(name: string, key: CryptoKey, old: CryptoKey | null = null): Promise<{ name: string; of: string; value: Unwritten[] }[]> {
     const [names, kept] = await new Promise<[string[], Unkept[]]>((resolve, reject) => {
       const tx = this.db.transaction(STORE, "readonly");
       const names = tx.objectStore(STORE).getAllKeys(since(name));
@@ -1821,7 +1982,7 @@ export class Store {
     const parts: { name: string; of: string; value: Unwritten[] }[] = [];
     for (const [i, sealed] of kept.entries()) {
       try {
-        parts.push({ name: names[i], of: sealed.of, value: await unseal<Unwritten[]>(key, sealed) });
+        parts.push({ name: names[i], of: sealed.of, value: await openEither<Unwritten[]>(key, old, sealed) });
       } catch (error) {
         console.error("moose: messages handed to the history don't open:", error);
       }
@@ -1871,6 +2032,7 @@ export class Store {
     const places: [string, CryptoKey | undefined][] = [[(this.lock && second) ?? first, this.key]];
     // While what the old key sealed is being sealed again, both are used.
     if (this.lock && second) places.push([first, this.lock.rekeying]);
+    const old = this.lock?.renewing ?? null;
     const kept = await this.peek(places.map(([name]) => name));
     let value: Opened<T> | null = null;
     const failed: Unopened[] = [];
@@ -1879,7 +2041,7 @@ export class Store {
       if (!sealed) continue;
       try {
         if (!key) throw new Error("The key it was sealed under is gone.");
-        const opened = await unseal<T>(key, sealed);
+        const opened = await openEither<T>(key, old, sealed);
         value ??= { value: opened, sealed };
       } catch (error) {
         failed.push({ name, sealed, error, newest: !value && failed.length === 0 });
@@ -2048,6 +2210,14 @@ async function unseal<T>(key: CryptoKey, sealed: Sealed, place?: unknown): Promi
     sealed.data,
   );
   return JSON.parse(new TextDecoder().decode(plain)) as T;
+}
+
+/// Opens `sealed` with `key`, or with `old` where there is one still.
+async function openEither<T>(key: CryptoKey, old: CryptoKey | null, sealed: Sealed): Promise<T> {
+  return unseal<T>(key, sealed).catch((error: unknown) => {
+    if (!old) throw error;
+    return unseal<T>(old, sealed);
+  });
 }
 
 function bound(place: unknown): { additionalData?: BufferSource } {
