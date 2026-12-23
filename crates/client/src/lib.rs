@@ -33,7 +33,7 @@ pub use moose_core::status::Status;
 pub use sealed::Signing;
 use sealed::{DeletionPlan, Pay};
 use status::Statuses;
-pub use status::Wish;
+pub use status::{Source, Wish};
 use telling::Telling;
 pub use timer::{Lasting, ServerClock};
 
