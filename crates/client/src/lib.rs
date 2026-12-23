@@ -3096,16 +3096,18 @@ impl Engine {
         &self.names_keys
     }
 
-    /// The names keys to keep: the log's first, the one releases before it
-    /// had others read, the fewest that open the rest, and those the log
-    /// doesn't name. Offered to another engine for this log
-    /// ([`Engine::offer_names_key`]), they open there what they open here.
+    /// The names keys to keep: those the log doesn't name, then the fewest
+    /// that open the rest, and last the log's first, the one releases before
+    /// it had others read. Offered in this order to another engine for this
+    /// log ([`Engine::offer_names_key`]), they open there what they open
+    /// here: where that hasn't the log yet and keeps only the newest
+    /// offered, those no entry names make room.
     pub fn kept_names_keys(&self) -> impl Iterator<Item = NamesKey> {
         let first = self.first_names_key();
         let roots = self.names_keys.roots().iter().copied();
         let waiting = self.names_keys_waiting.iter().copied();
         let others = roots.filter(move |k| Some(*k) != first);
-        first.into_iter().chain(others).chain(waiting)
+        waiting.chain(others).chain(first)
     }
 
     fn first_names_key(&self) -> Option<NamesKey> {
@@ -3437,6 +3439,7 @@ impl Engine {
         }
         self.requests.clear();
         self.queue.clear();
+        self.submitted = None;
         // An announcement may have been missed while away.
         self.unclaimable.clear();
         self.signed_in = false;
