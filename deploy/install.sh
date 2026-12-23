@@ -420,7 +420,7 @@ free_kb() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print $4
 name_unknown_settings() { # name_unknown_settings <the folder .env is in>
     local known name plain meant k
     # A version from before private mode doesn't name its settings, which wait.
-    known="$({ grep -ho '\${MOOSE_[A-Z_]*' "$1"/*.yaml | cut -c 3-; printf 'MOOSE_%s\n' DOOR DOOR_BEFORE PRIVATE; } | sort -u)"
+    known="$({ grep -ho '\${MOOSE_[A-Z_]*' "$1"/*.yaml | cut -c 3-; printf 'MOOSE_%s\n' DOOR DOOR_BEFORE DOOR_UNDONE PRIVATE; } | sort -u)"
     sed -n 's/^\(MOOSE_[A-Za-z0-9_]*\)=.*/\1/p' "$1/.env" | sort -u | while read -r name; do
         ! printf '%s\n' "$known" | grep -qx "$name" || continue
         plain="$(printf '%s' "$name" | tr -d _ | tr '[:lower:]' '[:upper:]')"
@@ -1112,9 +1112,10 @@ go_back() { # go_back <domain>
 # An app or a server that was told the link of the change that is undone would
 # be shut out without it. So it works on as the one before does, though it is
 # the newer: everyone who comes is told the one there is again, and nobody is
-# told this one any more. Sets KEPT to what the owner is to know of it. It
-# goes into good/ first, so that a run cut off here goes on with it. Not one
-# that a backup brought: its owner may have ended it since.
+# told this one any more. MOOSE_DOOR_UNDONE says so in .env, where a backup has
+# it too. Sets KEPT to what the owner is to know of it. All that goes into good/
+# first, so that a run cut off here goes on with it. Not one that a backup
+# brought: its owner may have ended it since.
 keep_door() {
     local made is before
     KEPT=""
@@ -1123,8 +1124,8 @@ keep_door() {
     is_door "$made" && is_door "$is" && [ "$made" != "$is" ] && [ "$(setting MOOSE_DOOR_BEFORE)" = "$is" ] || return 0
     case "$before" in
         '' | "$made")
-            [ -n "$before" ] || put_setting MOOSE_DOOR_BEFORE "$made" "$GOOD/.env"
-            KEPT="The link that change made works beside the one from before, as people's apps may have it already. To end it: sudo $MOOSE private forget-old." ;;
+            { put_setting MOOSE_DOOR_UNDONE true "$GOOD/.env" && put_setting MOOSE_DOOR_BEFORE "$made" "$GOOD/.env"; } || go_back_later
+            KEPT="$(undone_link)" ;;
         *) KEPT="People whose app was open during that change may be shut out, as it may have the link that change made. For them: sudo $MOOSE private link." ;;
     esac
 }
@@ -1177,7 +1178,7 @@ recover() {
     doing "Putting back $good, as a change was cut off half way"
     no_interrupt
     read_tls
-    if hides "$DIR" && ! hides "$GOOD"; then printf '%s\n' "$cut" > "$DIR/.shown"; fi
+    if hides "$DIR" && ! hides "$GOOD"; then put_text "$DIR/.shown" "$cut" || go_back_later; fi
     go_back "$(setting MOOSE_DOMAIN "$GOOD/.env")"
     let_interrupt
     [ "$BACK" = yes ] || fail "A change was cut off half way ($cut), and $good doesn't start either. Messages and files are untouched. To start it: sudo $MOOSE start.${KEPT:+ $KEPT} Why: $(why_not)"
@@ -1190,9 +1191,21 @@ recover() {
 # undid it may be the nightly backup, which nobody watches, so each command says
 # it until the owner decides.
 say_shown() {
+    local hide
     [ -f "$DIR/.shown" ] || return 0
     if hides "$DIR"; then rm -f "${DIR:?}/.shown" 2>/dev/null || :; return 0; fi
-    warn "STRANGERS CAN SEE THIS SERVER. The change that was to hide it was cut off half way ($(cat "$DIR/.shown" 2>/dev/null)) and is undone. To hide it: sudo $MOOSE private on. To leave it so: sudo $MOOSE private off"
+    hide="private on"
+    # A version from before private mode, which a rollback brought: the next
+    # one hides it by itself.
+    knows_door "$DIR" || hide="update --newest"
+    warn "STRANGERS CAN SEE THIS SERVER. The change that was to hide it was cut off half way ($(cat "$DIR/.shown" 2>/dev/null)) and is undone. To hide it: sudo $MOOSE $hide. To leave it so: sudo $MOOSE private off"
+}
+
+# Whoever made another link because one got out may take that one for ended. So
+# each command says that it isn't, until the links are changed again.
+is_undone() { knows_door "$DIR" && [ "$(setting MOOSE_DOOR_UNDONE)" = true ] && [ -n "$(setting MOOSE_DOOR_BEFORE)" ]; }
+undone_link() {
+    printf '%s' "The new link was undone. The link from before is still the one that counts, and both work. If that one got out: sudo $MOOSE private new-link, which makes the new one count and shuts nobody out, and once your people have opened the app: sudo $MOOSE private forget-old. If it didn't, forget-old alone ends the new one."
 }
 
 # ---- Backups: $DIR/backups/<UTC time> ----
@@ -2762,7 +2775,7 @@ start() {
 # that lets people in; new-link: another one, beside the one there is;
 # forget-old: ends that one.
 private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] [--cut-off <server>]...
-    local what yes now cut domain half were
+    local what yes now cut domain half were new
     yes="" now="" cut="" what=""
     while [ "$#" -gt 0 ]; do
         case "$1" in
@@ -2785,6 +2798,10 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
     read_tls
     domain="$(setting MOOSE_DOMAIN)" half="" were="$(private_settings)"
     SAFE="Nothing was changed."
+    if [ "$what" = off ] && [ -f "$DIR/.shown" ]; then
+        rm -f "${DIR:?}/.shown"
+        if ! knows_door "$DIR"; then ok "Strangers go on seeing $domain until its next update, which hides it again"; return; fi
+    fi
     knows_door "$DIR" || fail "This server runs $(cat "$GOOD/version" 2>/dev/null || echo "a version"), which has no private mode. To update it: sudo $MOOSE update$([ ! -f "$DIR/.held" ] || printf ' --newest'). $SAFE"
     case "$what" in
         '')
@@ -2796,7 +2813,8 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
                 say "$domain isn't private: anyone who opens it sees that it is a Moose server."
                 say "To hide it from people without its link: sudo $MOOSE private on"
             fi
-            say_old_link
+            # That has been said.
+            is_undone || say_old_link
             ;;
         link)
             hides "$DIR" || say "$domain isn't private, so people don't need this link: https://$domain will do."
@@ -2829,16 +2847,18 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
             back_up_change
             ;;
         off)
-            rm -f "${DIR:?}/.shown"
             if [ "$(setting MOOSE_PRIVATE)" != true ]; then ok "$domain isn't private"; return; fi
             change_private "Turning private mode off" MOOSE_PRIVATE false
             ok "Anyone can see $domain again. People's apps and links go on working"
             back_up_change
             ;;
         new-link)
-            [ -z "$(setting MOOSE_DOOR_BEFORE)" ] || fail "The link before this one still works, and there can't be three. To end it first: sudo $MOOSE private forget-old. $SAFE"
+            # One that was undone is made to count now. It works already.
+            new=""
+            if is_undone; then new="$(setting MOOSE_DOOR_BEFORE)"
+            elif [ -n "$(setting MOOSE_DOOR_BEFORE)" ]; then fail "The link before this one still works, and there can't be three. To end it first: sudo $MOOSE private forget-old. $SAFE"; fi
             [ -z "$now" ] || [ -n "$yes" ] || has_terminal || fail "This needs an answer typed at a terminal, or --yes. $SAFE"
-            change_private "Changing the link" MOOSE_DOOR_BEFORE "$(setting MOOSE_DOOR)" MOOSE_DOOR "$(random_hex | cut -c 1-32)"
+            change_private "Changing the link" MOOSE_DOOR_BEFORE "$(setting MOOSE_DOOR)" MOOSE_DOOR "${new:-$(random_hex | cut -c 1-32)}" MOOSE_DOOR_UNDONE ""
             ok "The new link works now:"
             say "    $(link)"
             if [ -z "$now" ]; then
@@ -2872,8 +2892,9 @@ private_settings() { printf '%s/%s/%s' "$(setting MOOSE_PRIVATE)" "$(setting MOO
 # Ends the other link than the one `private link` shows: the one before the last
 # change, or that of a change which was undone (keep_door).
 forget_old() {
-    local i
-    i=0
+    local i undone
+    i=0 undone=""
+    ! is_undone || undone=1
     # After a change, a minute for servers to answer and apps to come back.
     while ask_who_is_out; [ -n "$now" ] && [ "$i" -lt 20 ] && { [ -n "$(servers_out)" ] || [ "$(who_is_out devices)" != 0 ]; }; do
         i=$((i + 1))
@@ -2881,15 +2902,17 @@ forget_old() {
     done
     clear_line
     refuse_cut_off_servers "private forget-old"
-    say "The link that stays is the one that sudo $MOOSE private link shows."
+    if [ -n "$undone" ]; then warn "This ends the new link, which was undone. The one from before stays, for whoever has it"
+    else say "The link that stays is the one that sudo $MOOSE private link shows."; fi
     say_who_is_out devices "Signed-in device%s yet to use that link, which has to be opened there"
     say_who_is_out elsewhere "Member%s whose app hasn't come through that link yet$(some_above)"
     say_who_is_out banned "Banned account%s that won't get that link"
     say_who_is_not_told
     say_what_stops other right
     agree "End the other link?"
-    change_private "Ending the other link" MOOSE_DOOR_BEFORE ""
-    ok "Only one link works now. To see it: sudo $MOOSE private link"
+    change_private "Ending the other link" MOOSE_DOOR_BEFORE "" MOOSE_DOOR_UNDONE ""
+    if [ -n "$undone" ]; then ok "Only the link from before the undone change works now. If it got out: sudo $MOOSE private new-link"
+    else ok "Only one link works now. To see it: sudo $MOOSE private link"; fi
     back_up_change
 }
 
@@ -2929,7 +2952,7 @@ change_private() { # change_private <what to call it> <name> <value>...
     need_good
     prepare_next
     while [ "$#" -gt 0 ]; do
-        if [ -n "$2" ]; then put_setting "$1" "$2"; else sed -i "/^$1=/d" "$NEXT/.env"; fi
+        if [ -n "$2" ]; then put_setting "$1" "$2"; else sed -i "/^$1=/d" "$NEXT/.env" 2>> "$LOG"; fi || fail "$(no_room) $SAFE"
         shift 2
     done
     ensure_env "$domain" "$NEXT/.env"
@@ -3020,6 +3043,7 @@ stranger_sees() { # stranger_sees <domain>
 }
 
 say_old_link() {
+    if is_undone; then warn "$(undone_link)"; return; fi
     [ -z "$(setting MOOSE_DOOR_BEFORE)" ] || say "Another link than that works too, from before or during a change. To end it: sudo $MOOSE private forget-old"
 }
 
@@ -3170,7 +3194,8 @@ look_at_private() { # look_at_private <domain>
         if stranger_sees "$1"; then wrong "Private mode is on, but a stranger can see this server" "To put its rules in use again: sudo $MOOSE start. If another program answers at https://$1, such as a proxy of yours, only it can hide the server."
         else ok "Private mode is on: strangers get an empty page"; fi
     fi
-    [ -z "$(setting MOOSE_DOOR_BEFORE)" ] || attention "A second link works too, from before or during a change" "To end it: sudo $MOOSE private forget-old"
+    if is_undone; then attention "The new link was undone, so the link from before is still the one that counts" "If that one got out: sudo $MOOSE private new-link, then sudo $MOOSE private forget-old. If it didn't, forget-old alone."
+    elif [ -n "$(setting MOOSE_DOOR_BEFORE)" ]; then attention "A second link works too, from before or during a change" "To end it: sudo $MOOSE private forget-old"; fi
 }
 
 look_at_disk() {
@@ -3444,8 +3469,8 @@ main() {
     # Nor does it stop where no one reads what it says.
     trap '' PIPE
     name_command
-    is_handed_over || say_shown
     command="${1:-help}"
+    is_handed_over || { say_shown; [ "$command" = doctor ] || ! is_undone || warn "$(undone_link)"; }
     [ "$#" = 0 ] || shift
     case "${command#--}" in
         help | -h) usage ;;

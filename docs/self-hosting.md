@@ -210,6 +210,11 @@ at once, add `--now` to `new-link`: whoever's app isn't open at that moment
 then has to open the new link, and webhooks, bots and open invites stop until
 you have done the same for them.
 
+If the server doesn't run with the new link, that change is undone: both links
+work, and the old one is still the one that counts. Each command says so. Type
+`sudo moose private new-link` again, which makes that same new link count, and
+end the old one as above.
+
 If someone shouldn't have the new link, see to that before you make it:
 
 - **With an account on this server,** ban them from the community, or type
