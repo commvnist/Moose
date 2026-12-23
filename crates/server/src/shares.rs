@@ -215,16 +215,15 @@ pub struct Sending {
 }
 
 impl Sending {
-    /// The message is stored. Nobody waits for the sum to be added to.
-    pub fn stored(mut self) {
+    /// The message is stored, at `now`, and goes at `expires_at`. Nobody
+    /// waits for the sum to be added to.
+    pub fn stored(mut self, expires_at: Option<i64>, now: u64) {
         let size = std::mem::take(&mut self.size);
         let (shares, who) = (self.shares.clone(), self.who);
         tokio::spawn(async move {
             let sum = megabytes(size, u64::from_le_bytes(crate::random_bytes()));
-            shares
-                .sent
-                .add(&who, sum, crate::gateway::now_seconds())
-                .await;
+            let goes = crate::sent::goes(now, expires_at);
+            shares.sent.add(&who, sum, goes, now).await;
             // Whoever read the sum before this has judged by it first.
             let _alone = shares.judging.write().await;
             shares.arrived(&who, size);
@@ -244,6 +243,15 @@ impl Drop for Sending {
             person.or_default().all += self.unsent;
         }
     }
+}
+
+/// The files of a message its sender deleted.
+#[derive(Debug)]
+pub struct Freed {
+    pub bytes: u64,
+    /// When the message was stored, and when it would have gone by itself.
+    pub stored_at: u64,
+    pub expires_at: Option<i64>,
 }
 
 /// The shares, and what is held of them.
@@ -291,14 +299,15 @@ impl Shares {
     }
 
     /// Counts `size` more bytes outside the community as `holder`'s, if they
-    /// fit beside what is there and within what `holder` may hold of it:
+    /// fit at `now` beside what is there and within what `holder` may hold of it:
     /// from now on, so that of many at once no more are taken than fit.
     pub async fn take(
         self: &Arc<Self>,
         holder: &Holder<'_>,
         size: u64,
+        now: u64,
     ) -> Result<Result<Taken, NoRoom>, ServerError> {
-        self.room(holder, size, |sums| self.count(sums, holder, size))
+        self.room(holder, size, now, |sums| self.count(sums, holder, size))
             .await
     }
 
@@ -358,15 +367,15 @@ impl Shares {
         }
     }
 
-    /// `who` deleted `size` bytes they had sent in a conversation.
-    pub fn deleted(self: &Arc<Self>, who: &PublicKey, size: u64) {
+    /// `who` deleted `files` they had sent in a conversation, at `now`.
+    pub fn deleted(self: &Arc<Self>, who: &PublicKey, files: Vec<Freed>, now: u64) {
         let (shares, who) = (self.clone(), *who);
         tokio::spawn(async move {
-            let sum = megabytes(size, u64::from_le_bytes(crate::random_bytes()));
-            shares
-                .sent
-                .add(&who, -sum, crate::gateway::now_seconds())
-                .await;
+            for file in files {
+                let sum = megabytes(file.bytes, u64::from_le_bytes(crate::random_bytes()));
+                let goes = crate::sent::goes(file.stored_at, file.expires_at);
+                shares.sent.add(&who, -sum, goes, now).await;
+            }
         });
     }
 
@@ -375,8 +384,9 @@ impl Shares {
         self: &Arc<Self>,
         holder: &Holder<'_>,
         size: u64,
+        now: u64,
     ) -> Result<bool, ServerError> {
-        Ok(self.room(holder, size, |_| ()).await?.is_ok())
+        Ok(self.room(holder, size, now, |_| ()).await?.is_ok())
     }
 
     /// Reads without the `media_usage` row's lock, so uploads never wait for
@@ -385,6 +395,7 @@ impl Shares {
         self: &Arc<Self>,
         holder: &Holder<'_>,
         size: u64,
+        now: u64,
         take: impl Fn(&mut Sums) -> T,
     ) -> Result<Result<T, NoRoom>, ServerError> {
         // Most uploads stop here: were every file here this holder's, they
@@ -409,31 +420,42 @@ impl Shares {
         }
         let mut no = NoRoom::Full;
         let mut held = Held::default();
+        let mut gone = false;
         // A refusal goes by sums as they are now.
-        for to_refuse in [false, true] {
-            match self.age() {
-                Some(age) if !to_refuse => {
+        for within in [None, Some(SUMS_KEPT_TO_REFUSE), Some(Duration::ZERO)] {
+            match (within, self.age()) {
+                (None, Some(age)) => {
                     if age >= SUMS_KEPT {
                         self.read_behind();
                     }
                 }
-                _ => self.read(SUMS_KEPT_TO_REFUSE).await?,
+                _ => self.read(within.unwrap_or(SUMS_KEPT_TO_REFUSE)).await?,
             }
             let _judging = self.judging.read().await;
             let sent = match holder {
-                Holder::Person(p, _) => self.sent.by(p, crate::gateway::now_seconds()).await,
+                Holder::Person(p, _) => self.sent.by(p, now).await,
                 Holder::Server(..) => 0,
             };
             let mut sums = self.sums.lock().expect("sums lock");
-            let past = self.was_past(&sums, holder.member());
-            held = sums.held(holder, self.first_month());
+            let past = self.was_past(&sums, holder.member(), now);
+            held = sums.held(holder, self.first_month(now));
             if let Holder::Person(p, _) = holder {
                 let way = self.way().get(*p).copied().unwrap_or_default();
                 held.own = held.own.saturating_add(sent).saturating_add(way);
+                // What they sent may be gone, deleted by others: they are
+                // refused for no more than conversations hold just now.
+                let most = held.all.saturating_add(way);
+                gone = held.own > most;
+                if within == Some(Duration::ZERO) {
+                    held.own = held.own.min(most);
+                }
             }
             match self.fits(holder, size, used, held, past) {
                 Ok(()) => return Ok(Ok(take(&mut sums))),
                 Err(e) => no = e,
+            }
+            if within.is_some() && !gone {
+                break;
             }
         }
         let full = matches!(no, NoRoom::Full);
@@ -476,14 +498,14 @@ impl Shares {
 
     /// Whether the first month with parts is still under way: what anyone
     /// held before it doesn't count against them until it is over.
-    fn first_month(&self) -> bool {
-        since_epoch() < self.since + FIRST_MONTH
+    fn first_month(&self, now: u64) -> bool {
+        Duration::from_secs(now) < self.since + FIRST_MONTH
     }
 
     /// Whether the files outside the community filled more than the part
     /// for members, or for others, before there was one, and still may.
-    fn was_past(&self, sums: &Sums, member: bool) -> bool {
-        self.first_month() && sums.all.before > self.part(member)
+    fn was_past(&self, sums: &Sums, member: bool, now: u64) -> bool {
+        self.first_month(now) && sums.all.before > self.part(member)
     }
 
     /// Whether `size` more bytes of `holder`'s fit beside what is `held`
@@ -594,7 +616,10 @@ impl Shares {
         self.read(SUMS_KEPT).await?;
         let (all, past) = {
             let sums = self.sums.lock().expect("sums lock");
-            (sums.all.all, self.was_past(&sums, false))
+            (
+                sums.all.all,
+                self.was_past(&sums, false, crate::gateway::now_seconds()),
+            )
         };
         let of = self.part(false);
         if past && all > of {
@@ -664,7 +689,7 @@ mod tests {
         let shares = shares().await;
         let who = moose_core::keys::SigningKey::from_seed(&[1; 32]).public();
         let judging = shares.judging.read().await;
-        shares.sending(&who, 20_000_000).stored();
+        shares.sending(&who, 20_000_000).stored(None, 0);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(shares.way().get(&who), Some(&20_000_000));
         drop(judging);

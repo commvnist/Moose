@@ -212,9 +212,10 @@ pub(crate) async fn delete_own(
     for d in deletions {
         // Locked first, as in `delete_message`: a reply being stored under
         // it is then seen below.
-        type Found = (Vec<u8>, Option<Vec<u8>>, bool);
+        type Found = (Vec<u8>, Option<Vec<u8>>, bool, i64, Option<i64>);
         let found: Option<Found> = sqlx::query_as(
-            "SELECT sender_device, delete_tag, deleted_hash IS NOT NULL FROM messages
+            "SELECT sender_device, delete_tag, deleted_hash IS NOT NULL, server_time, expires_at
+             FROM messages
              WHERE space = $1 AND channel = $2 AND id = $3 AND NOT control AND NOT pins AND deletes IS NULL
              FOR UPDATE",
         )
@@ -224,9 +225,10 @@ pub(crate) async fn delete_own(
         .fetch_optional(&mut *conn)
         .await
         .map_err(ServerError::from)?;
+        let times = found.as_ref().map(|(.., stored, goes)| (*stored, *goes));
         match found {
-            None | Some((_, _, true)) => {}
-            Some((device, Some(tag), _)) => {
+            None | Some((_, _, true, ..)) => {}
+            Some((device, Some(tag), ..)) => {
                 let shown = tag == moose_core::deletion::tag(&d.secret);
                 match own {
                     Own::Copy if !shown => continue,
@@ -242,7 +244,7 @@ pub(crate) async fn delete_own(
                     _ => {}
                 }
             }
-            Some((device, None, _)) => match own {
+            Some((device, None, ..)) => match own {
                 Own::Devices { this, .. } if device == this => {}
                 // Sent sealed by an app that gave no tag: nobody can show
                 // it to be theirs.
@@ -280,7 +282,7 @@ pub(crate) async fn delete_own(
             .await
             .map_err(ServerError::from)?;
         // All but those an open report keeps.
-        if !files.is_empty() {
+        if let Some((stored_at, expires_at)) = times.filter(|_| !files.is_empty()) {
             let gone_with_it: i64 = sqlx::query_scalar(
                 "SELECT coalesce(sum(size), 0)::bigint FROM blobs
                  WHERE id = ANY($1) AND message IS NULL",
@@ -289,7 +291,11 @@ pub(crate) async fn delete_own(
             .fetch_one(&mut *conn)
             .await
             .map_err(ServerError::from)?;
-            gone.bytes += gone_with_it as u64;
+            gone.files.push(crate::shares::Freed {
+                bytes: gone_with_it as u64,
+                stored_at: u(stored_at),
+                expires_at,
+            });
         }
     }
     Ok(gone)
@@ -402,9 +408,9 @@ pub(crate) struct Gone {
     pub ids: Vec<u64>,
     /// How many this very deletion took away.
     pub now: u64,
-    /// The bytes of files of the asker's own that went with them, where the
-    /// file no longer named them.
-    pub bytes: u64,
+    /// The files of the asker's own that went with them, where the file no
+    /// longer named them.
+    pub files: Vec<crate::shares::Freed>,
 }
 
 /// Whose messages a deletion may name beside those its secrets show.
@@ -1874,7 +1880,7 @@ impl Delivery {
                 Relay::Refused => return Err(ApiError::not_permitted().into()),
             }
         }
-        let mut freed = 0;
+        let mut freed = Vec::new();
         let deleted = if m.deletes.is_empty() {
             Vec::new()
         } else {
@@ -1911,7 +1917,7 @@ impl Delivery {
                     (Sender::Sealed(_), _) => return Err(nothing_deleted().into()),
                 }
             }
-            freed = gone.bytes;
+            freed = gone.files;
             gone.ids
         };
         let ordinary = !m.control && !m.pins && m.deletes.is_empty();
@@ -2029,12 +2035,12 @@ impl Delivery {
         }
         tx.commit().await.map_err(ServerError::from)?;
         if let Some(sending) = sending {
-            sending.stored();
+            sending.stored(expires_at, now);
         }
         if let Sender::Signed(session) = sender
-            && freed > 0
+            && !freed.is_empty()
         {
-            self.shares.deleted(&session.identity, freed);
+            self.shares.deleted(&session.identity, freed, now);
         }
         if !deleted.is_empty() {
             self.deleted.notify_one();

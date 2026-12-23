@@ -124,8 +124,11 @@ Some settings people look for (all are [below](#every-setting)):
   conversations are refused once their part is full, so raise the limit if
   your people mostly write each other directly. Of what is left, no one
   person or other server takes more than a share: what someone sent in
-  conversations counts for 30 to 60 days, until they delete it or Valkey,
-  which holds this in memory only, restarts. In the last quarter of the
+  conversations counts for 30 to 60 days, or until it disappears by itself
+  if that is sooner. It counts no longer once they delete it, or once
+  Valkey, which holds this in memory only, restarts. Files that others
+  delete, or that go when a report is closed, go on counting for that time,
+  since the server doesn't keep who sent them. In the last quarter of the
   limit, the 1 GB of files each person may start an hour shrinks as space
   runs out.
 

@@ -64,7 +64,7 @@ const NEARLY_FULL: f64 = 0.8;
 const QUIET_AGAIN: f64 = 0.75;
 
 const OUT_OF_SPACE: &str = "This server is out of space for files. Ask its owner for more room.";
-const SHARE_USED: &str = "You've used your share of this server's space for files. Delete some files you sent on it, or ask its owner for more room.";
+const SHARE_USED: &str = "You've used your share of this server's space for files. Files you sent in conversations count for up to 60 days, even if someone else deletes them. Delete some of them yourself, or ask its owner for more room.";
 const GONE: &str = "That file is already gone.";
 
 /// Who starts an upload: a signed-in device, or (decision record 0006) an
@@ -284,7 +284,7 @@ impl Media {
         size: u64,
     ) -> Result<bool, ServerError> {
         let from = Holder::Server(from, account);
-        self.shares.fit(&from, size).await
+        self.shares.fit(&from, size, now_seconds()).await
     }
 
     /// As [`Media::takes_copies`], and counts them as held there, if they do.
@@ -295,7 +295,7 @@ impl Media {
         size: u64,
     ) -> Result<Option<Taken>, ServerError> {
         let from = Holder::Server(from, account);
-        Ok(self.shares.take(&from, size).await?.ok())
+        Ok(self.shares.take(&from, size, now_seconds()).await?.ok())
     }
 
     /// Tells the owner, once, that `used` bytes nearly fill the cap.
@@ -373,7 +373,7 @@ impl Media {
             && community.space() != 0
         {
             let holder = Holder::Person(&session.identity, member);
-            share = match self.shares.take(&holder, c.size).await? {
+            share = match self.shares.take(&holder, c.size, now).await? {
                 Ok(taken) => Some(taken),
                 Err(no) => {
                     let why = match no {
