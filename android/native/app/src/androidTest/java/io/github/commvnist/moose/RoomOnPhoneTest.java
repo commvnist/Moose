@@ -33,9 +33,7 @@ import org.junit.runner.RunWith;
  * A step takes 6 minutes, or 40 seconds with `-e seconds 40`, enough up to
  * WebView 131. "above" and "half" fail if a WebView deletes earlier than
  * Room.java says: then its numbers have to change. "under" fails if it doesn't
- * delete where Room.java says so; then the two before it show nothing. (Up to
- * version 113 a WebView can pass over storage that is in use at that moment:
- * run it again.)
+ * delete where Room.java says so; then the two before it show nothing.
  */
 @RunWith(AndroidJUnit4.class)
 public class RoomOnPhoneTest {
@@ -68,7 +66,7 @@ public class RoomOnPhoneTest {
         switch (step) {
             case "fill" -> {
                 assertTrue("room for the test: " + room.free, room.free > room.limit() + 500 * MB);
-                open();
+                open("https://room.example/");
                 assertEquals("\"100\"", ask("fill()"));
             }
             case "above" -> assertEquals("above the limit", "\"100\"", left(room.limit() + 20 * MB, false, seconds));
@@ -84,26 +82,20 @@ public class RoomOnPhoneTest {
         Room room = Room.now(context);
         assertTrue("nothing stored: the step before failed", room.used > 90 * MB);
         assertEquals(deletes, room.deletes());
-        open();
-        return after(seconds);
+        // Another site has the WebView look, as it passes over what is in use just then.
+        open("https://other.example/");
+        assertEquals("\"0\"", ask("count()"));
+        Thread.sleep(seconds * 1000);
+        page("https://room.example/");
+        return ask("count()");
     }
 
-    private void open() throws Exception {
+    private void open(String site) throws Exception {
         InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
             view = new WebView(context);
             view.getSettings().setJavaScriptEnabled(true);
         });
-        page();
-    }
-
-    /** What the page finds of the 100 once the WebView had `seconds` for its look. */
-    private String after(long seconds) throws Exception {
-        String found = "";
-        for (long i = 0; i < seconds; i += 5) {
-            found = ask("count()");
-            Thread.sleep(5000);
-        }
-        return found;
+        page(site);
     }
 
     private void leave(long bytes) throws Exception {
@@ -115,7 +107,7 @@ public class RoomOnPhoneTest {
         assertEquals(bytes, Room.now(context).free, 5 * MB);
     }
 
-    private void page() throws Exception {
+    private void page(String site) throws Exception {
         String script = "const done = (r) => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });"
                 + "const open = () => { const r = indexedDB.open('room', 1); r.onupgradeneeded = () => r.result.createObjectStore('s'); return done(r); };"
                 + "async function count() { const db = await open(); try { return await done(db.transaction('s').objectStore('s').count()); } finally { db.close(); } }"
@@ -124,8 +116,10 @@ public class RoomOnPhoneTest {
                 + " await done(db.transaction('s', 'readwrite').objectStore('s').put(v, i)); } db.close(); return count(); }"
                 + "function ask(what) { window.said = ''; what().then((v) => { window.said = String(v); }, (e) => { window.said = String(e); }); }";
         InstrumentationRegistry.getInstrumentation().runOnMainSync(() ->
-                view.loadDataWithBaseURL("https://room.example/", "<!doctype html><script>" + script + "</script>", "text/html", "utf-8", null));
-        for (int i = 0; i < 300 && !run("typeof ask").equals("\"function\""); i++) Thread.sleep(100);
+                view.loadDataWithBaseURL(site, "<!doctype html><script>" + script + "</script>", "text/html", "utf-8", null));
+        String there = "document.baseURI == '" + site + "' && typeof ask";
+        for (int i = 0; i < 300 && !run(there).equals("\"function\""); i++) Thread.sleep(100);
+        assertEquals("\"function\"", run(there));
     }
 
     private String ask(String call) throws Exception {
