@@ -428,6 +428,12 @@ function stored() {
   storageWarning = null;
   storedAt = Date.now();
   history?.tryNow();
+  // What wasn't sent says so itself.
+  for (const c of allConns()) {
+    for (const { screen } of [c, ...c.spaces.values()]) {
+      if (screen.notice === NOT_STORED || screen.notice === EDIT_NOT_STORED) screen.notice = null;
+    }
+  }
   for (const c of allConns()) if (!c.socket && !c.retryTimer && !c.closed && !c.halted) connect(c);
   push();
 }

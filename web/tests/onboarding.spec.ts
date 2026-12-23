@@ -10675,8 +10675,11 @@ test("a message that can't be stored is said not to be sent, with why, and the a
     await send(page, "a write that failed");
     await expect(notSent("a write that failed")).toContainText("Not sent", { timeout: 30_000 });
     await expect(page.getByText("This device is full. Free up some space on it:", { exact: false })).toBeVisible();
+    const said = page.getByText("Your message wasn't sent, because this device can't store it.", { exact: false });
+    await expect(said).toBeVisible();
     await failWrites(page, "QuotaExceededError", 0, "kv");
     await expect(page.getByText("This device is full.", { exact: false })).toHaveCount(0, { timeout: 60_000 });
+    await expect(said).toHaveCount(0);
     await notSent("a write that failed").getByRole("button", { name: "Try again" }).click();
     await sent(page, "a write that failed");
 
