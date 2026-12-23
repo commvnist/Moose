@@ -870,3 +870,96 @@ async fn senders_stored_before_are_forgotten_at_the_next_start() {
         .unwrap();
     start(2).await;
 }
+
+/// Stores `rows` messages of a device in `space` with ids from `first`, as
+/// 0.9.2 does.
+async fn named_messages(db: &sqlx::PgPool, space: u64, first: i64, rows: i64) {
+    sqlx::query(
+        "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time, control)
+         SELECT n, $1, 5, '\\x07', 1, '\\x01', 1700000000, true
+         FROM generate_series($2::bigint, $2 + $3 - 1) n",
+    )
+    .bind(space as i64)
+    .bind(first)
+    .bind(rows)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+async fn still_named(db: &sqlx::PgPool, space: u64) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM messages WHERE space = $1 AND sender_device <> ''")
+        .bind(space as i64)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+/// A large conversation is cleared in batches by id. A message in use is
+/// passed over and found by the next run, and so is what a stopped one left.
+#[tokio::test]
+async fn a_large_conversation_s_senders_are_forgotten_in_batches_with_none_left() {
+    let (server, .., space) = group_with_bob().await;
+    let db = &server.pool;
+    named_messages(db, space, 1, 12_000).await;
+    let mut used = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM messages WHERE id = 7 FOR UPDATE")
+        .execute(&mut *used)
+        .await
+        .unwrap();
+    assert!(!moose_server::senders::forget(&server.app).await.unwrap());
+    assert_eq!(still_named(db, space).await, 1);
+    used.commit().await.unwrap();
+    // PostgreSQL is told what the table holds meanwhile, not only after.
+    let started = std::time::Instant::now();
+    while sqlx::query_scalar::<_, i64>(
+        "SELECT analyze_count FROM pg_stat_user_tables WHERE relname = 'messages'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap()
+        < 3
+    {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "not analyzed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    sqlx::query("UPDATE messages SET sender_device = '\\x07' WHERE id IN (3, 6000, 11999)")
+        .execute(db)
+        .await
+        .unwrap();
+    assert!(moose_server::senders::forget(&server.app).await.unwrap());
+    assert_eq!(still_named(db, space).await, 0);
+}
+
+/// One conversation that can't be read keeps its own senders, and nothing of
+/// the others'.
+#[tokio::test]
+async fn an_unreadable_conversation_keeps_no_other_s_senders() {
+    let (mut server, _, mut a, .., space) = group_with_bob().await;
+    a.space = 0;
+    let broken = a.create_space(pb::SpaceKind::Group).await.unwrap();
+    let db = server.pool.clone();
+    stop(&mut server);
+    named_messages(&db, space, 1, 3).await;
+    named_messages(&db, broken, 11, 3).await;
+    sqlx::query(
+        "INSERT INTO governance_log (space, sequence, entry, hash) VALUES ($1, 0, '\\x00', decode(repeat('00', 32), 'hex'))",
+    )
+    .bind(broken as i64)
+    .execute(&db)
+    .await
+    .unwrap();
+    let server = TestServer::start_on(db.clone()).await;
+    assert_eq!(still_named(&db, space).await, 0);
+    assert_eq!(still_named(&db, broken).await, 3);
+    let due: bool = sqlx::query_scalar("SELECT vacuum_due FROM senders_forgotten")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(!due, "what was cleared is still in the table's files");
+    drop(server);
+}
