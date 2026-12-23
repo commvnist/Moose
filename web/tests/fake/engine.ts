@@ -92,6 +92,7 @@ class Engine {
   set_sealed_sending() {}
   set_profile_key() {}
   set_member_profile() {}
+  set_idle() {}
   use_statuses() {}
   /// What it was told of its person's status, in order, with where from.
   wishes: { wish: Record<string, any>; from: string }[] = [];

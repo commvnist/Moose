@@ -375,6 +375,8 @@ export type Request =
   /// Shows the status in `place`, or no longer, though someone blocked is
   /// there.
   | { op: "statusAnyway"; place: string; on: boolean }
+  /// Whether this device is unused (activity.ts).
+  | { op: "idle"; idle: boolean }
   | { op: "place"; place: string; level?: WakeLevel | null; until?: number | null }
   /// The home's key for push subscriptions, base64url.
   | { op: "pushKey" }

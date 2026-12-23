@@ -24,6 +24,7 @@ import { APP } from "./name";
 import { lacksNames, namesClosed } from "./names";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
+import { watchUse } from "./activity";
 import { showUnreadOnIcon, unreadCount } from "./appBadge";
 import { WorkerError } from "./client";
 import { client, profiles } from "./session";
@@ -146,6 +147,7 @@ import type {
 } from "./protocol";
 
 showUnreadOnIcon(client);
+watchUse(client, () => calls.snapshot().call !== null);
 
 /// Locks a locked device again after its chosen time without input, by
 /// reloading into the unlock screen; never during a call, and the time

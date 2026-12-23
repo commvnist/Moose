@@ -6085,6 +6085,11 @@ test("someone makes an account by open sign-up with a password, a friend sees th
     await own.getByRole("radio", { name: "Online" }).check();
     await expect(friends.locator(".status-mark.online")).toBeVisible({ timeout: 30_000 });
     await alice.keyboard.press("Escape");
+    // Away by herself, as her only device goes unused, and back with it.
+    await alice.clock.setSystemTime(Date.now() + 11 * 60_000);
+    await expect(friends.locator(".status-mark.away")).toBeVisible({ timeout: 45_000 });
+    await alice.mouse.move(300, 300);
+    await expect(friends.locator(".status-mark.online")).toBeVisible({ timeout: 30_000 });
     await expect(friends.locator("img.avatar")).toBeVisible();
     await screen(bob, "22-friend-profile");
 

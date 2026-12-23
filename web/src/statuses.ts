@@ -23,6 +23,8 @@ export interface Place {
 
 export interface Hands {
   places(): Place[];
+  /// The account's own session at its home, which counts its devices in use.
+  home(): Session | null;
   list(): StatusEntry[];
   /// Changes the entry `kind` of the list, or takes it off, and keeps that
   /// here and in the vault.
@@ -67,6 +69,12 @@ export class Statuses {
   /// What the service worker was left.
   private quiet: number | null | undefined;
   private dropping = false;
+  /// This device is unused.
+  private idle = false;
+  /// Some device of the account is in use, as its home says.
+  private inUse = true;
+  /// What shows changed by itself, and nothing was chosen since.
+  private byItself = false;
   /// Which places hold someone blocked, by the view they were found in.
   private met = new WeakMap<View, { of: string; found: boolean }>();
 
@@ -87,6 +95,8 @@ export class Statuses {
     this.since.delete(session);
     this.given.delete(session);
     session.use_statuses();
+    // Only the home is told, no other server.
+    if (session === this.hands.home()) session.set_idle(this.idle, Date.now());
     const at = this.hands.places().find((p) => p.session === session);
     this.give(session, this.wishIn(at ?? null), "kept");
   }
@@ -135,14 +145,16 @@ export class Statuses {
   private wishIn(at: Place | null): string {
     const { choice, until, emoji, text, textUntil, ownText, changedAt } = this.now();
     const met = at !== null && this.meets(at);
-    const state = choice === "offline" ? "online" : choice;
+    // Only what shows as online changes by itself.
+    if (choice !== "online") this.byItself = false;
+    const state = choice === "offline" ? "online" : choice === "online" && !this.inUse ? "away" : choice;
     return JSON.stringify({
       status:
         met && (at.kind === "direct" || !isAnyway(this.hands.list(), at.place))
           ? null
           : { changedAt, state, stateUntil: seconds(until), emoji, text, textUntil: seconds(textUntil), ownText },
       hidden: choice === "offline" || (met && at.kind === "direct"),
-      automatic: false,
+      automatic: this.byItself,
     });
   }
 
@@ -174,11 +186,35 @@ export class Statuses {
     this.hands.keepQuiet(quiet).catch(() => (this.quiet = undefined));
   }
 
+  // -- In use, or not --------------------------------------------------------------
+
+  /// Whether this device is unused, which the home is told.
+  setIdle(idle: boolean) {
+    if (idle === this.idle) return;
+    this.idle = idle;
+    const session = this.hands.home();
+    const at = this.hands.places().find((p) => p.session === session);
+    if (at) this.hands.act(at, (home) => home.set_idle(idle, Date.now()));
+    // One in use is enough: no need to hear it from the home.
+    if (!idle) this.setInUse(true);
+  }
+
+  /// Whether any device of the account is in use, as the home says.
+  setInUse(inUse: boolean) {
+    // It may have said so before it heard of this device.
+    if (inUse === this.inUse || (!inUse && !this.idle)) return;
+    this.inUse = inUse;
+    this.byItself = true;
+    this.settle();
+    this.hands.changed();
+  }
+
   // -- Choosing ----------------------------------------------------------------------
 
   choose(choice: Choice, until: number | null) {
     this.keepOldLine();
     this.hands.mark("state", true, { state: choice, until });
+    this.byItself = false;
     this.tellHome(true);
     this.chosen();
   }
@@ -268,7 +304,7 @@ export class Statuses {
     const own: OwnStatus = {
       choice,
       until,
-      away: false,
+      away: choice === "online" && !this.inUse,
       line: line.emoji || line.text ? { ...line, until: ownText ? seconds(textUntil) : 0 } : null,
       ownText,
       old: [],

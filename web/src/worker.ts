@@ -2571,6 +2571,7 @@ type EngineEvent =
   | { type: "notice"; notice: "trust"; trust: "fine" | "warn" | "paused" }
   | { type: "ownDocument"; document: string }
   | { type: "statusesChanged" }
+  | { type: "accountActivity"; active: boolean }
   | { type: "deviceRevoked" }
   | { type: "keysChanged"; statement: string }
   | { type: "memberKeysChanged"; old: string; new: string }
@@ -2796,6 +2797,9 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         break;
       case "deviceRevoked":
         void lookForRemoval();
+        break;
+      case "accountActivity":
+        if (c.host === saved?.home && !elsewhere) statuses.setInUse(event.active);
         break;
       case "keysChanged":
         void keysChangedElsewhere(event.statement);
@@ -5319,6 +5323,7 @@ function statusPlaces(): StatusPlace[] {
 
 const statuses = new Statuses({
   places: statusPlaces,
+  home: () => (saved ? conns.get(saved.home)?.session : null) ?? null,
   list: () => saved?.status ?? [],
   mark(kind, on, fields) {
     if (!saved) return;
@@ -13751,6 +13756,9 @@ async function serve(request: Request): Promise<unknown> {
       if (!statuses.say(request.emoji, request.text, request.until)) throw new Problem("That status is too long. Use fewer words.");
       return null;
     }
+    case "idle":
+      statuses.setIdle(request.idle);
+      return null;
     case "statusAnyway": {
       if (saved) statuses.anyway(request.place, request.on);
       return null;

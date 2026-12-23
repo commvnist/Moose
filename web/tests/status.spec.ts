@@ -4,6 +4,7 @@
 
 import { test, expect, type Page } from "@playwright/test";
 import type { ConversationTab, Member, Screen, View } from "../src/protocol";
+import { isIdle, type Use } from "../src/activity";
 import { chosenIn, DND_ENDINGS, isEmoji, LINE_ENDINGS, lineOf, stateOf, type OwnStatus, type StatusEntry } from "../src/status";
 import { Statuses, type Place } from "../src/statuses";
 import { watchConsole } from "./console";
@@ -24,9 +25,11 @@ interface Told {
 /// with `others`.
 function account(list: StatusEntry[] = [], others: string[] = ["bea"]) {
   const told = new Map<string, [Told, string][]>();
+  const idles: [string, boolean][] = [];
   const engine = (place: string) =>
     ({
       use_statuses() {},
+      set_idle: (idle: boolean) => void idles.push([place, idle]),
       set_status: (wish: string, from: string) => void (told.get(place) ?? told.set(place, []).get(place)!).push([JSON.parse(wish), from]),
       status_kept: () => JSON.stringify({ served: place !== "old", hidden: false }),
     }) as unknown as Place["session"];
@@ -38,6 +41,7 @@ function account(list: StatusEntry[] = [], others: string[] = ["bea"]) {
   const at = { list, blocked: new Set<string>(), old: "" as string | undefined, home: [] as string[], quiet: [] as (number | null)[], me: {} as object, code: 200 };
   const statuses = new Statuses({
     places: () => places,
+    home: () => places[0].session,
     list: () => at.list,
     mark(kind, on, fields) {
       const before = at.list.find((e) => e.kind === kind);
@@ -68,7 +72,7 @@ function account(list: StatusEntry[] = [], others: string[] = ["bea"]) {
     if (read) statuses.read(performance.now());
     await done();
   };
-  return { at, statuses, places, last, done, connect, told };
+  return { at, statuses, places, last, done, connect, idles };
 }
 
 const entry = (kind: StatusEntry["kind"], fields: Partial<StatusEntry>): StatusEntry => ({ kind, addedAt: 1000, ...fields });
@@ -129,6 +133,45 @@ test("Do not disturb has the home hold pushes back until it ends, and says where
   await b.connect();
   await b.done();
   expect(b.at.home).toEqual([]);
+});
+
+test("the account shows as away while none of its devices is in use, and only its home hears of that", async () => {
+  const a = account();
+  await a.connect();
+  // Its other device is left; this one isn't.
+  a.statuses.setInUse(false);
+  await a.done();
+  expect(a.last("group")![0]).toMatchObject({ status: { state: "online" }, automatic: false });
+  a.statuses.setIdle(true);
+  await a.done();
+  expect(a.last("group")![0].status).toMatchObject({ state: "online" });
+  a.statuses.setInUse(false);
+  await a.done();
+  expect(a.last("group")![0]).toMatchObject({ status: { state: "away" }, automatic: true });
+  expect(a.statuses.own()).toMatchObject({ choice: "online", away: true });
+  a.statuses.setIdle(false);
+  await a.done();
+  expect(a.last("group")![0]).toMatchObject({ status: { state: "online" }, automatic: true });
+  expect([...new Set(a.idles.map(([place]) => place))]).toEqual(["community"]);
+  expect(a.idles.map(([, idle]) => idle)).toEqual([false, true, false]);
+  // What someone chose stays, used or not.
+  a.statuses.choose("dnd", null);
+  a.statuses.setIdle(true);
+  a.statuses.setInUse(false);
+  await a.done();
+  expect(a.last("group")![0]).toMatchObject({ status: { state: "dnd" }, automatic: false });
+});
+
+test("a device is idle by the computer's use, else by the app's, and never in a call", () => {
+  const minute = 60_000;
+  const use: Use = { phone: false, visible: true, inCall: false, since: 0, system: null };
+  expect(isIdle({ ...use, since: 9 * minute })).toBe(false);
+  expect(isIdle({ ...use, since: 10 * minute })).toBe(true);
+  expect(isIdle({ ...use, since: 30 * minute, system: 5 })).toBe(false);
+  expect(isIdle({ ...use, system: 600 })).toBe(true);
+  expect(isIdle({ ...use, since: 30 * minute, system: 1800, inCall: true })).toBe(false);
+  expect(isIdle({ ...use, phone: true, since: 30 * minute })).toBe(false);
+  expect(isIdle({ ...use, phone: true, visible: false, since: minute })).toBe(true);
 });
 
 test("a quiet time ends by itself", async () => {
