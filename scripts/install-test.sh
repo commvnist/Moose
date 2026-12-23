@@ -43,6 +43,8 @@ fi
 DOMAIN=chat.moose.test
 WORK="$(mktemp -d)"
 cleanup() {
+    rm -f "$WORK/full"
+    umount "$WORK/stack" 2>/dev/null || true
     for stack in none away stack new old; do
         (cd "$WORK/$stack" 2>/dev/null && docker compose down -v >/dev/null 2>&1) || true
     done
@@ -968,17 +970,17 @@ until_out "server: friend.example.net ok"
 check "a server that was off meanwhile and left out is told of the new link too" "friend_has '$door3' && friend_gets_in"
 check "that says what stops too, and is in the newest backup" "names_what_stops '$WORK/outv' && [ \"\$(backed_up MOOSE_DOOR)\" = '$door3' ] && [ -z \"\$(backed_up MOOSE_DOOR_BEFORE)\" ]"
 
-# Ctrl-C pressed all through a change: at a terminal it reaches whatever runs
-# there.
+# Ctrl-C and Ctrl-\ pressed all through a change: at a terminal they reach
+# whatever runs there.
 at_terminal "private new-link"
 until [ -e "$WORK/stack/.changing" ]; do kill -0 "$terminal" 2>/dev/null || { hide "$WORK/screen"; echo "FAIL the change never began"; exit 1; }; sleep 0.05; done
 pressed=0
-while [ -e "$WORK/stack/.changing" ]; do printf '\003' >&7; pressed=$((pressed + 1)); sleep 0.1; done
+while [ -e "$WORK/stack/.changing" ]; do printf '\003\034' >&7; pressed=$((pressed + 1)); sleep 0.1; done
 ends || grep -aq 'Stopped. The change is in place' "$WORK/screen" || { hide "$WORK/screen"; echo "FAIL Ctrl-C ended a change half way"; exit 1; }
 of_env() { sed -n "s/^MOOSE_$1=//p" "$WORK/stack/.env"; } # of_env <PRIVATE, DOOR or DOOR_BEFORE>
 note_doors() { { of_env DOOR; of_env DOOR_BEFORE; } | grep . >> "$WORK/doors"; }
 note_doors
-check "Ctrl-C, pressed again and again, doesn't end a change half way" "[ '$pressed' -gt 20 ] && ! grep -aq 'so your server is back\|DOWN' '$WORK/screen' && [ \"\$(of_env DOOR_BEFORE)\" = '$door3' ] && by_door '$door3' && by_door \"\$(of_env DOOR)\" && looks_empty"
+check "Ctrl-C and Ctrl-\\, pressed again and again, don't end a change half way" "[ '$pressed' -gt 20 ] && ! grep -aq 'so your server is back\|DOWN' '$WORK/screen' && [ \"\$(of_env DOOR_BEFORE)\" = '$door3' ] && by_door '$door3' && by_door \"\$(of_env DOOR)\" && looks_empty"
 cut="$cut --cut-off friend.example.net"
 # shellcheck disable=SC2086 # its options
 does_private forget-old --yes $cut
@@ -1009,8 +1011,8 @@ door3="$(of_env DOOR)"
 
 # A change cut off half way, as by a power cut: all that runs for it is killed
 # once the settings are replaced. Then each command, from the state it left.
-cut_off() { # cut_off <argument of private>...
-    CUT_ME=1 private "$@" &
+cut_off() { # cut_off <command of moose>...
+    CUT_ME=1 moose_here "$@" > "$WORK/outv" 2>&1 < /dev/null &
     cutting=$!
     until [ -e "$WORK/stack/.changing" ] && [ ! -e "$WORK/stack/next/.env" ]; do kill -0 "$cutting" 2>/dev/null || { hide "$WORK/outv"; echo "FAIL the change wasn't cut off in time"; exit 1; }; sleep 0.02; done
     for again in 1 2 3; do
@@ -1044,22 +1046,30 @@ after_cut() {
 }
 strangers="STRANGERS CAN SEE THIS SERVER"
 
-cut_off new-link
+cut_off private new-link
 made="$(of_env DOOR)"
 after_cut new-link "" true 1 "is private: without its link"
-check "the link that change made works too, and the one from before is the one there is" "[ '$made' != '$door3' ] && [ \"\$(of_env DOOR)\" = '$door3' ] && [ \"\$(of_env DOOR_BEFORE)\" = '$made' ] && by_door '$made' && grep -q 'The link that change made works beside the one from before.*private forget-old' '$WORK/outv'"
+check "the link that change made works too, and the one from before is the one there is" "[ '$made' != '$door3' ] && [ \"\$(of_env DOOR)\" = '$door3' ] && [ \"\$(of_env DOOR_BEFORE)\" = '$made' ] && by_door '$made' && grep -q 'The new link was undone. The link from before is still the one that counts.*private new-link' '$WORK/outv'"
 check "a device that has it learns the one from before by it" "[ \"\$(device 'https://$DOMAIN/$made/v1/account/door')\" = '{\"door\":\"$door3\",\"private\":true}' ] && device_opens '$made' && [ \"\$learned\" = '$door3' ]"
 after_cut new-link link true 1 "^https://$DOMAIN/$door3/\$"
 after_cut new-link "on --yes $cut" true 1 "is private already"
 after_cut new-link off false 1 "Anyone can see"
-after_cut new-link new-link true 1 "there can't be three"
+undone="The new link was undone. The link from before is still the one that counts"
+says_undone() { moose_here "$@" > "$WORK/outv" 2>&1 || true; grep -q "$undone" "$WORK/outv"; } # says_undone <command>
 after_cut new-link "backup --nightly" true 1 "Backup taken"
-after_cut new-link "forget-old --yes $cut" true 0 "Only one link works now"
-check "that ends the link the change made" "! by_door '$made' && [ \"\$(of_env DOOR)\" = '$door3' ]"
+check "the commands after a nightly backup say that the new link was undone" "says_undone accounts && says_undone private && moose_here doctor | grep -q 'The new link was undone, so the link from before is still the one that counts'"
+check "the backup knows of it too" "[ \"\$(backed_up MOOSE_DOOR_UNDONE)\" = true ]"
+after_cut new-link new-link true 1 "The new link works now"
+check "another new-link makes that one count, and shuts nobody out" "[ \"\$(of_env DOOR)\" = '$made' ] && [ \"\$(of_env DOOR_BEFORE)\" = '$door3' ] && by_door '$door3' && by_door '$made' && ! says_undone accounts"
+after_cut new-link "forget-old --yes $cut" true 0 "This ends the new link, which was undone"
+check "forget-old ends the link the change made, and says which one stays" "! by_door '$made' && [ \"\$(of_env DOOR)\" = '$door3' ] && grep -q 'Only the link from before the undone change works now. If it got out: sudo .* private new-link' '$WORK/outv' && ! says_undone accounts"
+after_cut new-link "new-link --now --yes $cut" true 0 "Only one link works now"
+check "new-link --now ends the one from before in one go" "! by_door '$door3' && by_door '$made' && [ \"\$(of_env DOOR)\" = '$made' ] && ! says_undone accounts"
+door3="$made"
 
 does_private off
 # shellcheck disable=SC2086 # its options
-cut_off on --yes $cut
+cut_off private on --yes $cut
 after_cut "private on" "" false 0 "$strangers"
 after_cut "private on" link false 0 "^https://$DOMAIN/$door3/\$"
 after_cut "private on" new-link false 1 "The new link works now"
@@ -1077,7 +1087,7 @@ check "nor once the server is hidden" "! grep -q '$strangers' '$WORK/outv'"
 does_private new-link
 made="$(of_env DOOR)"
 # shellcheck disable=SC2086 # its options
-cut_off forget-old --yes $cut
+cut_off private forget-old --yes $cut
 after_cut forget-old "" true 1 "is private: without its link"
 after_cut forget-old link true 1 "^https://$DOMAIN/$made/\$"
 after_cut forget-old "on --yes $cut" true 1 "is private already"
@@ -1095,6 +1105,77 @@ does_here start
 check "start ends that" "[ ! -e '$WORK/stack/.changing' ]"
 after_cut forget-old "forget-old --yes $cut" true 0 "Only one link works now"
 door3="$(of_env DOOR)"
+
+# On a full disk, with another program that takes what room there is: a small
+# one of its own under the server's folder.
+mv "$WORK/stack" "$WORK/roomy" && mkdir -m 700 "$WORK/stack" && mount -t tmpfs -o size=4m,mode=700 tmpfs "$WORK/stack"
+(cd "$WORK/roomy" && tar cf - --exclude=./backups --exclude=./.age .) | tar xf - -C "$WORK/stack"
+does_here start
+fill() {
+    : > "$WORK/full"
+    (while [ -e "$WORK/full" ]; do cat /dev/zero >> "$WORK/stack/filler" 2>/dev/null || true; sleep 0.01; done) &
+    until [ "$(df -Pk "$WORK/stack" | awk 'NR == 2 { print $4 }')" = 0 ]; do sleep 0.05; done
+}
+empty() { rm -f "$WORK/full"; wait $! || true; rm -f "$WORK/stack/filler"; }
+at_the_switch() { until [ -e "$WORK/stack/.changing" ] && [ ! -e "$WORK/stack/next/.env" ]; do kill -0 "$changing" 2>/dev/null || { hide "$WORK/outv"; echo "FAIL the change ended before the disk was full"; exit 1; }; sleep 0.02; done; }
+same() { cmp -s "$WORK/before.env" "$WORK/stack/good/.env"; }
+whole() { grep -q '^MOOSE_DOMAIN=' "$WORK/stack/.env" && [ "$(of_env DOOR)" = "$made" ] && [ "$(grep -c '^[A-Z]' "$WORK/stack/.env")" -ge "$names" ]; }
+names="$(grep -c '^[A-Z]' "$WORK/stack/.env")"
+# A change that doesn't run is undone.
+cp "$WORK/stack/good/.env" "$WORK/before.env"
+private new-link &
+changing=$!
+at_the_switch
+made="$(of_env DOOR)"
+fill
+while kill -0 "$changing" 2>/dev/null; do docker rm -f moose-moosed-1 >/dev/null 2>&1 || true; sleep 0.3; done
+if wait "$changing"; then echo "FAIL a change that can't be undone yet ended well"; exit 1; fi
+note_doors
+check "a change that can't be undone on a full disk leaves what it had, and says what to do" "same && whole && [ -e '$WORK/stack/.changing' ] && grep -q 'has to go back to what ran before.*Make room, then: sudo .* start' '$WORK/outv'"
+if moose_here start > "$WORK/outv" 2>&1; then echo "FAIL start undid a change without room for it"; exit 1; fi
+check "start says so as well, and changes nothing" "same && whole && [ -e '$WORK/stack/.changing' ] && grep -q 'Make room, then: sudo .* start' '$WORK/outv'"
+empty
+does_here start
+check "once there is room, start undoes it" "[ ! -e '$WORK/stack/.changing' ] && [ \"\$(of_env DOOR)\" = '$door3' ] && [ \"\$(of_env DOOR_BEFORE)\" = '$made' ] && by_door '$door3' && by_door '$made' && says_undone accounts"
+# One that runs stays. The disk fills up just as good/ is made anew, which this
+# mkdir waits for.
+cp "$WORK/stack/good/.env" "$WORK/before.env"
+mkdir "$WORK/waits"
+cat > "$WORK/waits/mkdir" <<EOF
+#!/bin/sh
+case "\$*" in *good.part) : > "$WORK/asked"; until [ -e "$WORK/filled" ]; do sleep 0.05; done ;; esac
+exec $(command -v mkdir) "\$@"
+EOF
+chmod +x "$WORK/waits/mkdir"
+(PATH="$WORK/waits:$PATH"; private new-link) &
+changing=$!
+until [ -e "$WORK/asked" ]; do kill -0 "$changing" 2>/dev/null || { hide "$WORK/outv"; echo "FAIL the change ended before the disk was full"; exit 1; }; sleep 0.05; done
+fill
+: > "$WORK/filled"
+wait "$changing" || true
+note_doors
+check "what a change that runs on a full disk leaves is whole, and it says what it couldn't keep" "same && whole && [ ! -e '$WORK/stack/.changing' ] && [ -e '$WORK/stack/good/late' ] && grep -q 'The new link works now' '$WORK/outv' && grep -q 'couldn.t be kept as what to go back to' '$WORK/outv' && by_door '$door3' && by_door '$made'"
+# shellcheck disable=SC2086 # its options
+no_private "another change meanwhile" "Couldn't write in .* whose disk has 0 MB free" forget-old --yes $cut
+check "it leaves all as it was" "same && whole && by_door '$door3' && by_door '$made'"
+empty
+does_here start
+check "once there is room, what runs is what to go back to" "[ ! -e '$WORK/stack/good/late' ] && cmp -s '$WORK/stack/.env' '$WORK/stack/good/.env' && [ -s '$WORK/stack/good/ran' ]"
+# A good/ that was left with an empty file is made anew.
+: > "$WORK/stack/good/.env"
+date > "$WORK/stack/.changing"
+does_here start
+check "settings aren't replaced by empty ones" "whole && [ ! -e '$WORK/stack/.changing' ]"
+# shellcheck disable=SC2086 # its options
+private forget-old --yes $cut || true
+check "and the next change keeps what runs again" "cmp -s '$WORK/stack/.env' '$WORK/stack/good/.env' && ! by_door '$door3' && by_door '$made'"
+door3="$made"
+(cd "$WORK/stack" && tar cf - .) | tar xf - -C "$WORK/roomy"
+umount "$WORK/stack" && rmdir "$WORK/stack" && mv "$WORK/roomy" "$WORK/stack"
+does_here start
+does_private off
+# shellcheck disable=SC2086 # its options
+does_private on --yes $cut
 until_out "server: friend.example.net ok"
 
 # Settings edited by hand. One that is lost is put back; one that would be no
@@ -1135,6 +1216,27 @@ check "with its data too" "[ \"\$(of_note)\" = findme-092 ] && grep -q 'Webhooks
 (export MOOSE_IMAGE=moose:test-next; does_here update --newest) || exit 1
 check "the empty page is the same through updates, rollbacks and restores" "[ \"\$(stat -c '%Y %s %a' '$WORK/stack/page/index.html')\" = '$page_time' ]"
 check "and the server is private again after that" "[ \"\$(of_note)\" = findme-092 ] && looks_empty && by_door '$door3'"
+
+# The first command after a change was cut off goes back a version, which has
+# no private mode; then the way forward is cut off too.
+cut_off private new-link
+made="$(of_env DOOR)"
+if moose_here rollback "$(basename "$early")" > "$WORK/outv" 2>&1 < /dev/null; then echo "FAIL a rollback showed a private server"; exit 1; fi
+check "after a change was cut off, a rollback goes by what runs" "grep -q 'Back on .*, as a change was cut off half way' '$WORK/outv' && grep -q 'strangers would see this server' '$WORK/outv' && looks_empty && as_it_says && [ \"\$(of_env DOOR)\" = '$door3' ]"
+cut_again
+moose_here rollback "$(basename "$early")" --visible > "$WORK/outv" 2>&1 < /dev/null || { hide "$WORK/outv"; exit 1; }
+check "and one that is wanted all the same works" "grep -q 'Back on .*, as a change was cut off half way' '$WORK/outv' && [ ! -e '$WORK/stack/.changing' ] && curl -fsSk https://$DOMAIN/healthz >/dev/null && ! grep -q MOOSE_DOOR '$WORK/stack/Caddyfile' && [ \"\$(of_env DOOR)\" = '$door3' ] && [ \"\$(of_env DOOR_BEFORE)\" = '$made' ]"
+(export MOOSE_IMAGE=moose:test-next; cut_off update --newest) || exit 1
+moose_here start > "$WORK/outv" 2>&1 || { hide "$WORK/outv"; exit 1; }
+check "where the version has no private mode, it says that an update hides the server" "grep -q '$strangers.*To hide it: sudo .* update --newest' '$WORK/outv' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
+does_private off
+moose_here accounts > "$WORK/outv" 2>&1 || true
+check "and private off ends that notice there too" "! grep -q '$strangers' '$WORK/outv'"
+(export MOOSE_IMAGE=moose:test-next; does_here update --newest) || exit 1
+check "the update hides it, and still says which link counts" "looks_empty && by_door '$door3' && by_door '$made' && says_undone accounts"
+# shellcheck disable=SC2086 # its options
+does_private forget-old --yes $cut
+until_out "server: friend.example.net ok"
 
 # A change of private mode stays also where no backup can be made.
 cp "$WORK/stack/backup-recipient" "$WORK/recipient2"
