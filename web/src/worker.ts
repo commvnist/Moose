@@ -400,11 +400,12 @@ function doorFor(identity: string, address: string): string | null {
 const givesDoor = async () => !!saved && !movedTo() && !!doorOf(saved.home) && (await isHidden(saved.home));
 
 /// Reads the vault, and answers whether this device now knows whom the
-/// account's others befriended, removed and blocked.
-async function knowsFriends(): Promise<boolean> {
+/// account's others befriended, removed and blocked. `anyway`: what the home
+/// is known to lack doesn't count, but it has to answer.
+async function knowsFriends(anyway = false): Promise<boolean> {
   const from = Date.now();
   await readVault();
-  return vaultReadAt >= from && vault.hasNewest("friends") && vault.hasNewest("blocked");
+  return vaultReadAt >= from && (anyway || (vault.hasNewest("friends") && vault.hasNewest("blocked")));
 }
 
 /// Whether apps at each server take a friend's door, as its card says, with
@@ -9223,7 +9224,7 @@ async function flushOnce() {
   const held = new Set<string>();
   // Read once, and only where a door is to be given.
   let known: Promise<boolean> | null = null;
-  const knows = () => (known ??= knowsFriends().then((newest) => newest || saved?.listsAnyway === true));
+  const knows = () => (known ??= knowsFriends(saved?.listsAnyway === true));
   for (const item of [...saved.outbox]) {
     const now = Date.now();
     if (held.has(item.recipient) || item.nextAt > now) {

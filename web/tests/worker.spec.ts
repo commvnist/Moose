@@ -1755,6 +1755,14 @@ test("no friend is told the door while the home doesn't say who is one", async (
   expect(await posted(app)).toEqual([]);
 });
 
+test("what waits for a friend stays while the home doesn't say who is one, though the account goes on without older lists", async ({ context }) => {
+  const waits = { id: key(101), address: "ann@ann.example", recipient: key(1), kind: { type: "friendAccept", dmsAtHome: true }, firstAt: Date.now(), nextAt: 0, tries: 1 };
+  const app = await amongFriends(context, { friends: [friendOf(1, "Ann")], outbox: [waits], listsAnyway: true }, null);
+  await tells(app);
+  expect(await posted(app)).toEqual([]);
+  expect(await app.worker.evaluate(() => (globalThis as any).inside.saved().outbox.length)).toBe(1);
+});
+
 test("the door of a friend's home is never tried at the home they moved to", async ({ context }) => {
   const app = await amongFriends(context, { friends: [friendOf(1, "Ann")] });
   await app.worker.evaluate(
