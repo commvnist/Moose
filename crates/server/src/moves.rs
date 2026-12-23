@@ -53,7 +53,7 @@ use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use moose_core::address::Host;
-use moose_core::community::{self, Community, Effect, Hub};
+use moose_core::community::{self, Applied, Community, Effect, Hub};
 use moose_core::keys::{PublicKey, Purpose};
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, ErrorCode, Signed};
@@ -1204,7 +1204,13 @@ async fn begin(
 
 /// Whether `grant` is `identity`'s own, to copy the conversation `space`
 /// hosted at `from` to `here`, unexpired and running at most 8 days.
-fn own_grant(grant: &Signed, identity: &PublicKey, from: &Host, space: u64, here: &Host) -> bool {
+pub(crate) fn own_grant(
+    grant: &Signed,
+    identity: &PublicKey,
+    from: &Host,
+    space: u64,
+    here: &Host,
+) -> bool {
     let Ok(g) = pb::CopyGrant::decode(grant.body.as_slice()) else {
         return false;
     };
@@ -1978,6 +1984,34 @@ impl Copied {
         self.state.hub.as_ref() == Some(&self.here)
     }
 
+    /// Replays `signed` as the log's next entry and counts it.
+    pub(crate) fn take(&mut self, signed: &Signed, max_bytes: u64) -> Result<Applied, Copying> {
+        let applied = self.state.apply(signed).map_err(|e| {
+            Copying::Refused(format!(
+                "entry {} doesn't replay: {e}",
+                self.state.head_sequence + 1
+            ))
+        })?;
+        self.held = self.charge(self.held, max_bytes, signed.encoded_len() as u64, 0)?;
+        Ok(applied)
+    }
+
+    /// A copy that holds `state` and is to land at `here`.
+    #[cfg(feature = "fuzzing")]
+    pub(crate) fn of(state: Community, here: Hub) -> Self {
+        Copied {
+            state,
+            messages_after: 0,
+            commits_after: HashMap::new(),
+            held: Held::default(),
+            started: std::time::SystemTime::now(),
+            complete: false,
+            here,
+            lacks: false,
+            broken: false,
+        }
+    }
+
     /// `held` with `bytes` and `messages` more, for the caller to keep in
     /// `self.held` once they are stored. Refused past the bounds: those of a
     /// copy, or twice them once its move names this server, so writes
@@ -2445,17 +2479,11 @@ pub(crate) async fn pass_log(
         let mut next = copied.clone();
         let mut tx = begin_write(app, source).await?;
         for signed in &page.entries {
-            let applied = next.state.apply(signed).map_err(|e| {
-                Copying::Refused(format!(
-                    "entry {} doesn't replay: {e}",
-                    next.state.head_sequence + 1
-                ))
-            })?;
+            let applied = next.take(signed, max_bytes)?;
             if copied.broken {
                 replace_other(&mut tx, id, applied.sequence, signed).await?;
             }
             store_entry(&mut tx, id, applied.sequence, signed).await?;
-            next.held = next.charge(next.held, max_bytes, signed.encoded_len() as u64, 0)?;
             if let Effect::MessageDeleted {
                 channel,
                 message_id,

@@ -182,7 +182,7 @@ struct LiveKit {
 pub struct CallError(String);
 
 /// One participant as LiveKit lists it, read for what the server needs.
-struct Participant {
+pub(crate) struct Participant {
     identity: PublicKey,
     device: PublicKey,
     /// The device key as LiveKit names the participant.
@@ -1284,7 +1284,7 @@ fn tell(app: &App, community: &CommunityService, channel: Id, participants: &[Pa
     ));
 }
 
-fn read_participant(value: &Value) -> Option<Participant> {
+pub(crate) fn read_participant(value: &Value) -> Option<Participant> {
     let name = value["identity"].as_str()?;
     let device = PublicKey::from_bytes(&URL_SAFE_NO_PAD.decode(name).ok()?).ok()?;
     let identity =

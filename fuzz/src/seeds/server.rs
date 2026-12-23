@@ -1,13 +1,21 @@
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as B64;
+use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as URL};
 use moose_proto::Message;
 use moose_proto::v1 as pb;
+use moose_proto::v1::client_frame::Request;
+use moose_proto::v1::community_entry::Change;
 
 use super::{Seeds, input};
 use crate::people::people;
 use crate::server::{
-    ADDRESS, BEARER, BLOB, CLAIMS, FAILOVER, HEADER, LIVEKIT, NOW, POST, ROOM, SUBSCRIPTION, TOKEN,
+    ADDRESS, BEARER, BLOB, CARD, CLAIMS, FAILOVER, FRAME, FROM, GRANT, GRANT_HEADER, HEADER, HERE,
+    LIST, LIVEKIT, NETWORK, NOW, PART, PARTICIPANT, POST, RELAYED, ROOM, SPACE, SUBSCRIPTION,
+    TOKEN,
 };
+
+/// The key of a browser, from RFC 8291's example.
+const BROWSER_KEY: &str =
+    "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4";
 
 pub fn peer() -> Seeds {
     let signature = B64.encode([1; 64]);
@@ -24,7 +32,43 @@ pub fn peer() -> Seeds {
         })),
         ..Default::default()
     };
+    let grant = pb::CopyGrant {
+        hub: FROM.into(),
+        space: SPACE,
+        to: HERE.into(),
+        expires: 60,
+        member: people()[0].id(),
+    }
+    .encode_to_vec();
+    let card = pb::ServerCard {
+        domain: FROM.into(),
+        server_key: people()[0].id(),
+        networks: vec![NETWORK.into()],
+        ..Default::default()
+    };
+    let list = pb::Network {
+        id: NETWORK.into(),
+        servers: vec![HERE.into(), FROM.into()],
+        version: 3,
+    };
     vec![
+        (
+            "grant",
+            input(
+                &[],
+                &[
+                    (GRANT, grant.clone()),
+                    (GRANT_HEADER, B64.encode(&grant).into()),
+                ],
+            ),
+        ),
+        (
+            "card",
+            input(
+                &[],
+                &[(CARD, card.encode_to_vec()), (LIST, list.encode_to_vec())],
+            ),
+        ),
         (
             "header",
             input(
@@ -54,8 +98,13 @@ pub fn http_in() -> Seeds {
     let claims = serde_json::json!({
         "iss": LIVEKIT, "exp": NOW + 60, "nbf": NOW, "sha256": "AAAA",
     });
+    let key = URL.encode(people()[0].id());
+    let participant = serde_json::json!({
+        "identity": key, "name": key,
+        "permission": { "can_publish_sources": ["microphone"] },
+    });
     let subscription = serde_json::json!({
-        "endpoint": "https://push.example/send/1", "p256dh": "BAAA", "auth": "AAAA",
+        "endpoint": "https://push.example/send/1", "p256dh": BROWSER_KEY, "auth": "AAAAAAAAAAAAAAAAAAAAAA",
     });
     vec![
         (
@@ -76,6 +125,7 @@ pub fn http_in() -> Seeds {
                 &[
                     (SUBSCRIPTION, subscription.to_string()),
                     (BEARER, format!("Bearer {}", B64.encode([1; 32]))),
+                    (PARTICIPANT, participant.to_string()),
                     (BLOB, "0123456789abcdef".repeat(2)),
                 ],
             ),
@@ -87,5 +137,62 @@ pub fn http_in() -> Seeds {
                 &[(POST, r#"{"content":"hi","text":null,"n":[1.5e3]}"#)],
             ),
         ),
+    ]
+}
+
+pub fn client_frame() -> Seeds {
+    let frame = |request| pb::ClientFrame {
+        request_id: 1,
+        space: SPACE,
+        request: Some(request),
+    };
+    let part = |index, bytes, last| {
+        let part = pb::SubmitCommitPart {
+            index,
+            bytes: vec![1; bytes],
+            last,
+        };
+        (
+            FRAME,
+            frame(Request::SubmitCommitPart(part)).encode_to_vec(),
+        )
+    };
+    let relayed = pb::HubRequest {
+        hub: HERE.into(),
+        space: SPACE,
+        frame: Some(frame(Request::GetHead(pb::GetHead::default()))),
+        time: NOW,
+        nonce: vec![1; 16],
+        device_key: people()[0].device.public().to_vec(),
+    };
+    vec![
+        (
+            "parts",
+            input(&[], &[part(0, PART, false), part(1, 3, true)]),
+        ),
+        ("relayed", input(&[], &[(RELAYED, relayed.encode_to_vec())])),
+    ]
+}
+
+pub fn copy() -> Seeds {
+    let change = |change| {
+        let entry = pb::CommunityEntry {
+            change: Some(change),
+            ..Default::default()
+        };
+        entry.encode_to_vec()
+    };
+    let moved = change(Change::HubMove(pb::HubMove {
+        to_domain: HERE.into(),
+        space: 9,
+        ..Default::default()
+    }));
+    let left = change(Change::Leave(pb::Leave {}));
+    vec![
+        (
+            "moved",
+            input(&[20], &[(0, moved.clone()), (2, left.clone())]),
+        ),
+        ("full", input(&[3], &[(1, left), (0, moved)])),
     ]
 }

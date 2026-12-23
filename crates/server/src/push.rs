@@ -488,19 +488,17 @@ pub struct Subscription {
     pub auth: String,
 }
 
-/// `PUT /v1/push/subscription`: replaces the session's subscription.
-pub async fn subscribe(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    Json(s): Json<Subscription>,
-) -> Result<StatusCode, Failure> {
-    let session = session_of(&app, &headers).await?;
-    let bad = || Failure::bad_request("That push subscription isn't valid.");
+/// `s` as it is stored, its endpoint, key and secret, if pushes may go there:
+/// over HTTPS to a host given by name, unless `any_endpoint`.
+pub(crate) fn checked(
+    s: &Subscription,
+    any_endpoint: bool,
+) -> Option<(reqwest::Url, Vec<u8>, Vec<u8>)> {
     if s.endpoint.len() > MAX_ENDPOINT {
-        return Err(bad());
+        return None;
     }
-    let url = reqwest::Url::parse(&s.endpoint).map_err(|_| bad())?;
-    let scheme_ok = url.scheme() == "https" || (app.push.any_endpoint && url.scheme() == "http");
+    let url = reqwest::Url::parse(&s.endpoint).ok()?;
+    let scheme_ok = url.scheme() == "https" || (any_endpoint && url.scheme() == "http");
     // A host given as an IP address is connected to without the resolver
     // that keeps pushes to public addresses: only names are taken.
     let named = url.host_str().is_some_and(|h| {
@@ -511,18 +509,28 @@ pub async fn subscribe(
     });
     if !scheme_ok
         || url.host_str().is_none()
-        || !(named || app.push.any_endpoint)
+        || !(named || any_endpoint)
         || !url.username().is_empty()
         || url.password().is_some()
     {
-        return Err(bad());
+        return None;
     }
-    let p256dh = B64.decode(&s.p256dh).map_err(|_| bad())?;
-    let auth = B64.decode(&s.auth).map_err(|_| bad())?;
-    if auth.len() != 16 || p256dh.len() != 65 || p256::PublicKey::from_sec1_bytes(&p256dh).is_err()
-    {
-        return Err(bad());
-    }
+    let p256dh = B64.decode(&s.p256dh).ok()?;
+    let auth = B64.decode(&s.auth).ok()?;
+    let whole =
+        auth.len() == 16 && p256dh.len() == 65 && p256::PublicKey::from_sec1_bytes(&p256dh).is_ok();
+    whole.then_some((url, p256dh, auth))
+}
+
+/// `PUT /v1/push/subscription`: replaces the session's subscription.
+pub async fn subscribe(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(s): Json<Subscription>,
+) -> Result<StatusCode, Failure> {
+    let session = session_of(&app, &headers).await?;
+    let (url, p256dh, auth) = checked(&s, app.push.any_endpoint)
+        .ok_or_else(|| Failure::bad_request("That push subscription isn't valid."))?;
     sqlx::query(
         "INSERT INTO push_subscriptions (session, endpoint, p256dh, auth, updated_at)
          VALUES ($1, $2, $3, $4, now())

@@ -11,3 +11,5 @@ items 16384
 engine 16384
 peer 8192
 http_in 8192
+client_frame 8192
+copy 16384

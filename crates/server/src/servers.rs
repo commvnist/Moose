@@ -746,19 +746,24 @@ impl Peers {
         if status != reqwest::StatusCode::OK {
             return Err(format!("{url} answered {status}"));
         }
-        let signed = pb::Signed::decode(body.as_slice()).map_err(|e| e.to_string())?;
-        let card = pb::ServerCard::decode(signed.body.as_slice()).map_err(|e| e.to_string())?;
-        let key = PublicKey::from_bytes(&card.server_key).map_err(|e| e.to_string())?;
-        key.verify(Purpose::ServerCard, &signed)
-            .map_err(|_| "the card isn't signed by the key it gives".to_string())?;
-        if Host::parse(&card.domain).ok().as_ref() != Some(domain) {
-            return Err(format!("the card names {:?}", card.domain));
-        }
-        Ok(Card {
-            key,
-            networks: card.networks,
-        })
+        read_card(&body, domain)
     }
+}
+
+/// The card in `body`, if it is `domain`'s, signed by the key it gives.
+pub(crate) fn read_card(body: &[u8], domain: &Host) -> Result<Card, String> {
+    let signed = pb::Signed::decode(body).map_err(|e| e.to_string())?;
+    let card = pb::ServerCard::decode(signed.body.as_slice()).map_err(|e| e.to_string())?;
+    let key = PublicKey::from_bytes(&card.server_key).map_err(|e| e.to_string())?;
+    key.verify(Purpose::ServerCard, &signed)
+        .map_err(|_| "the card isn't signed by the key it gives".to_string())?;
+    if Host::parse(&card.domain).ok().as_ref() != Some(domain) {
+        return Err(format!("the card names {:?}", card.domain));
+    }
+    Ok(Card {
+        key,
+        networks: card.networks,
+    })
 }
 
 /// The servers this one deals with: its network's, its members' homes, and

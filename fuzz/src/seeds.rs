@@ -28,6 +28,8 @@ pub fn all() -> Vec<(&'static str, Seeds)> {
         ("engine", engine::engine()),
         ("peer", server::peer()),
         ("http_in", server::http_in()),
+        ("client_frame", server::client_frame()),
+        ("copy", server::copy()),
     ]
 }
 

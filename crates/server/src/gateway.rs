@@ -403,6 +403,16 @@ fn upload_bound(app: &App) -> Duration {
 /// for the encoding around the commit's fields.
 const MAX_PARTS_BYTES: usize = crate::delivery::MAX_COMMIT_BYTES + 64 * 1024;
 
+/// Whether `part` is as large as one in its place is, where each but the last
+/// holds `each` bytes.
+pub(crate) fn sized(part: &pb::SubmitCommitPart, each: usize) -> bool {
+    if part.last {
+        part.bytes.len() <= each
+    } else {
+        part.bytes.len() == each
+    }
+}
+
 /// Takes one part into the connection's assembly.
 fn take_part(
     app: &Arc<App>,
@@ -431,11 +441,7 @@ fn take_part(
     }
     // Every part but the last is full size, so an upload can't be
     // stretched out a few bytes at a time.
-    let sized = if part.last {
-        part.bytes.len() <= app.config.commit_part_bytes
-    } else {
-        part.bytes.len() == app.config.commit_part_bytes
-    };
+    let sized = sized(&part, app.config.commit_part_bytes);
     let Some(a) = assembly
         .as_mut()
         .filter(|a| sized && a.space == to.0 && a.next == part.index)

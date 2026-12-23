@@ -370,7 +370,7 @@ pub async fn granted(
 
 /// The `Moose-Grant` header's grant, if it carries one; a header that
 /// isn't one counts as none.
-fn grant_of(headers: &HeaderMap) -> Option<pb::Signed> {
+pub(crate) fn grant_of(headers: &HeaderMap) -> Option<pb::Signed> {
     let value = headers.get(GRANT_HEADER)?.to_str().ok()?;
     pb::Signed::decode(B64.decode(value).ok()?.as_slice()).ok()
 }

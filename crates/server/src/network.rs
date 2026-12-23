@@ -120,10 +120,10 @@ pub async fn invite(config: &Config) -> Result<Option<String>, ServerError> {
 }
 
 /// A list this server holds: as signed, and what it says.
-struct Held {
+pub(crate) struct Held {
     signed: Vec<u8>,
     version: u64,
-    servers: BTreeSet<Host>,
+    pub servers: BTreeSet<Host>,
 }
 
 /// Whether another server is a network peer of this one.
@@ -348,7 +348,7 @@ async fn keep(
 }
 
 /// The list in `signed`, if `key` signed it for the network `id`.
-fn read_list(signed: &[u8], id: &str, key: &PublicKey) -> Result<Held, String> {
+pub(crate) fn read_list(signed: &[u8], id: &str, key: &PublicKey) -> Result<Held, String> {
     let outer = pb::Signed::decode(signed).map_err(|e| e.to_string())?;
     key.verify(Purpose::NetworkList, &outer)
         .map_err(|_| "the list isn't signed by the network's key".to_string())?;
