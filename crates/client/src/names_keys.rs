@@ -1265,9 +1265,34 @@ fn what_was_said_of_one_change_holds_for_no_later_one() {
     r.e.pump();
     assert_eq!(r.submitted().len(), 1);
     // The connection goes before an answer: the same words, said plainly.
-    (r.e.submitting, r.e.submitted) = (false, None);
+    r.e.disconnected();
+    r.e.signed_in = true;
+    let ch = r.e.channels.get_mut(&r.channel).unwrap();
+    (ch.ready, ch.newest_read) = (true, true);
+    r.e.slots.get_mut(&r.channel).unwrap().unordered = false;
+    assert!(r.e.may_name_anew());
     assert!(!r.e.change(change, now));
     assert_eq!(r.submitted(), []);
+}
+
+/// As many keys that no entry names as wait at most, then new keys for the
+/// account: its new session gets the log only after the keys.
+#[test]
+fn the_keys_that_open_names_outlast_those_no_entry_names_at_a_change_of_keys() {
+    let mut r = Read::owned();
+    for n in 1..=NAMES_KEYS_WAITING {
+        r.e.offer_names_key([n as u8; 32]);
+    }
+    let kept: Vec<_> = r.e.kept_names_keys().collect();
+    assert_eq!(kept.len(), NAMES_KEYS_WAITING + 1);
+    let mut next = engine();
+    for key in kept {
+        next.offer_names_key(key);
+    }
+    let log = r.log().clone();
+    next.community = Some(log);
+    next.learn_names_keys();
+    assert!(next.names_keys.holds(&r.first));
 }
 
 /// The log's first key is gone, and two named one each since.
