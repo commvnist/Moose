@@ -53,15 +53,21 @@
 	tls internal
 }
 
-{$MOOSE_DOMAIN} {
-	import tls_{$MOOSE_TLS:public}
-	encode zstd gzip
+(headers) {
 	header {
 		Strict-Transport-Security "max-age=31536000"
 		X-Content-Type-Options nosniff
 		Referrer-Policy no-referrer
 		-Server
 	}
+}
+
+# The server and LiveKit, for whoever may reach them.
+(app) {
+	encode zstd gzip
+	# The only cookie there is holds the door, which nobody else needs.
+	request_header -Cookie
+	import headers
 	# LiveKit's webhook reaches the server inside the deployment only.
 	handle /v1/livekit/* {
 		respond 404
@@ -107,10 +113,87 @@
 			}
 		}
 	}
+}
+
+# Private mode (sudo moose private). A server's link has a secret in it, its
+# door: https://<name>/<door>/. In private mode, someone who came through
+# neither that nor the cookie it leaves gets what a Caddy without a site has:
+# an empty page, and 404 at every other address. That comes from here, so the
+# server never sees them, and it's the same while the server is away. The door
+# signs nobody in. With private mode off it leads to the same server as the
+# plain address, so that apps can learn it before it is needed.
+#
+# Nothing here may fail for a stranger: failures are logged, some with the
+# path. So their 404 is `respond`, and not a folder without files.
+(door) {
+	handle /{args[0]} {
+		import way {args[0]}
+		redir * / 303
+	}
+	handle_path /{args[0]}/* {
+		# The app asks for this at each start. Other servers' pages may read
+		# the answer, which holds nothing.
+		handle /enter {
+			import way {args[0]}
+			header Access-Control-Allow-Origin *
+			respond 204
+		}
+		# A page goes on at its plain address. The browser adds what follows
+		# the # in the link by itself, and never sends it.
+		@page {
+			method GET HEAD
+			path / /invite /claim /join /link /move
+		}
+		handle @page {
+			import way {args[0]}
+			redir {uri} 303
+		}
+		handle {
+			import app
+		}
+	}
+}
+
+# The cookie is for the door that was used: with a newer one, whoever has a
+# link that was replaced would get the link that replaced it.
+(way) {
+	import headers
+	header Cache-Control no-store
+	header Set-Cookie "__Host-way={args[0]}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=34560000"
+}
+
+(gate_false) {
+	handle {
+		import app
+	}
+}
+
+(gate_true) {
+	@known header_regexp Cookie "(?:^|;\s*)__Host-way=(?:{$MOOSE_DOOR}|{$MOOSE_DOOR_BEFORE})(?:;|$)"
+	handle @known {
+		import app
+	}
+	handle / {
+		respond 200
+	}
+	handle {
+		respond 404
+	}
+}
+
+{$MOOSE_DOMAIN} {
+	import tls_{$MOOSE_TLS:public}
+	route {
+		import door {$MOOSE_DOOR}
+		# The one before the last change, until its owner ends it.
+		import door {$MOOSE_DOOR_BEFORE}
+		import gate_{$MOOSE_PRIVATE}
+	}
 
 	# The server doesn't answer, as while it starts. Apps get the bare
 	# status and try again by themselves; a browser opening the page gets
-	# this, which loads the app once it can.
+	# this, which loads the app once it can. In private mode only someone
+	# with the door gets here.
 	handle_errors 502 503 504 {
 		@page {
 			method GET

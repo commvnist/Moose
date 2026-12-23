@@ -163,6 +163,106 @@ async fn a_network_peer_keeps_a_copy_once_named_and_deletes_it_once_removed() {
     .await;
 }
 
+/// The operator put the hub in this network, not whoever is in the
+/// conversations it keeps copies of for it.
+#[tokio::test]
+async fn a_copy_kept_for_the_network_tells_its_members_homes_no_door() {
+    let door = moose_server::doors::Door::parse("00112233445566778899aabbccddeeff");
+    let to_a = kept::Recorder::start().await;
+    let all = network_with(|c| {
+        if c.domain == host(B) {
+            c.door = door.clone();
+            to_a.between(c, A);
+        }
+    })
+    .await;
+    let (a, b) = (&all[0], &all[1]);
+    let (_, alice, mut client) = conversation(a).await;
+    let (bob, carol) = (Person::new(), Person::new());
+    kept::join_by_invite(a, &mut client, &alice, &bob, "bob@far.example").await;
+    // Carol is at home on b, and hasn't opened the copy there.
+    kept::join_by_invite(a, &mut client, &alice, &carol, "carol@b.example").await;
+    kept::at_home(b, &carol, "carol@b.example").await;
+    name_servers(&mut client, &alice, &[B], &[]).await;
+    let within = Duration::from_secs(60);
+    until("b keeping a complete replica", within, || async {
+        replicas_of_a(b).await == [3]
+    })
+    .await;
+    until("b's dealing with both", within, || {
+        let check = moose_server::doors::check_in(&b.app.config, b.pool.clone());
+        async {
+            check
+                .await
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("far.example"))
+        }
+    })
+    .await;
+    let lines = moose_server::doors::check_in(&b.app.config, b.pool.clone());
+    let lines = lines.await.unwrap();
+    assert!(
+        lines.contains(&"server: far.example untold".into()),
+        "{lines:?}"
+    );
+    for path in ["/v1/peer/replicas", "/v1/peer/spaces/"] {
+        let told = to_a.doors(path);
+        assert!(
+            !told.is_empty() && told.iter().all(Option::is_some),
+            "{path}"
+        );
+    }
+    // Told, though no such door leads to b.
+    assert!(
+        lines.contains(&"server: a.example waiting".into()),
+        "{lines:?}"
+    );
+}
+
+/// The network's word is for its own servers, not for one outside it that a
+/// member moves the conversation to.
+#[tokio::test]
+async fn a_copy_kept_for_the_network_hands_no_door_to_a_server_outside_it() {
+    let door = moose_server::doors::Door::parse("00112233445566778899aabbccddeeff");
+    let (to_a, to_c) = (kept::Recorder::start().await, kept::Recorder::start().await);
+    let all = network_with(|c| {
+        if c.domain == host(B) {
+            c.door = door.clone();
+            to_a.between(c, A);
+            to_c.between(c, C);
+        }
+    })
+    .await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let mut chat = kept::conversation(a, pb::SpaceKind::Group).await;
+    // At home on b, which goes on keeping the copy, and never opens it there.
+    kept::at_home(b, &chat.bob, "bob@b.example").await;
+    let mallory = Person::new();
+    let theirs = "mallory@c.example";
+    let alice = &chat.alice;
+    kept::join_by_invite(a, &mut chat.at_a_alice, alice, &mallory, theirs).await;
+    name_servers(&mut chat.at_a_alice, alice, &[B], &[]).await;
+    let within = Duration::from_secs(60);
+    until("b asking a for its head", within, || async {
+        !to_a.doors("/v1/peer/heads").is_empty()
+    })
+    .await;
+    assert!(to_a.doors("/v1/peer/").iter().all(Option::is_some));
+
+    let mut at_c = kept::at_home(c, &mallory, theirs).await;
+    let to = kept::until_ready_to_move(&mut at_c, A, chat.space, &chat.root).await;
+    let (mut at_a, _) = Client::login_with(a, &mallory, mallory.document_at(theirs, 1)).await;
+    at_a.open_space(chat.space).await.unwrap();
+    kept::move_there(&mut at_a, &mallory, C, to).await;
+    until("b asking c", within, || async {
+        !to_c.doors("/v1/peer/").is_empty()
+    })
+    .await;
+    let told = to_c.doors("/");
+    assert!(told.iter().all(Option::is_none), "the door went out");
+}
+
 /// What a network peer had kept here takes none of the room for copies that
 /// people without an account here ask for.
 #[tokio::test]
@@ -264,6 +364,7 @@ async fn a_server_that_leaves_the_network_deletes_its_copies_at_its_next_recount
         config.recount_every = Duration::from_secs(2);
     });
     let b = b.await;
+    take_over(&b).await;
     until(
         "b deleting its replica",
         Duration::from_secs(30),
@@ -274,6 +375,61 @@ async fn a_server_that_leaves_the_network_deletes_its_copies_at_its_next_recount
                 .unwrap()
                 == 0
         },
+    )
+    .await;
+}
+
+/// Has `server`, started again, follow its replicas at once: the process
+/// before may have held them, for 90 seconds yet.
+async fn take_over(server: &TestServer) {
+    sqlx::query("UPDATE spaces SET progress_at = NULL WHERE replica")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+}
+
+/// A hub out of reach, perhaps for good, is no reason to delete a copy kept
+/// for the network, not even once the network's list is without it; but a
+/// server that leaves the network itself deletes its copies all the same.
+#[tokio::test]
+async fn a_server_that_leaves_the_network_deletes_its_copies_though_their_hub_is_gone() {
+    let mut all = network().await;
+    let (_, alice, mut client) = conversation(&all[0]).await;
+    name_servers(&mut client, &alice, &[B], &[]).await;
+    until(
+        "b keeping a complete replica",
+        Duration::from_secs(60),
+        || async { replicas_of_a(&all[1]).await == [3] },
+    )
+    .await;
+    let b = all.remove(1);
+    all.remove(0).stop().await;
+
+    // As a list without the hub: b keeps a network of its own.
+    let recount_every = Duration::from_secs(1);
+    let b = b.restart_with(|config| {
+        config.network = Some(NetworkConfig::Keep([host(C)].into()));
+        config.recount_every = recount_every;
+    });
+    let b = b.await;
+    take_over(&b).await;
+    let unreachable = || async {
+        sqlx::query_scalar::<_, bool>("SELECT hub_unreachable_since IS NOT NULL FROM spaces")
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    };
+    until("b missing the hub", Duration::from_secs(30), unreachable).await;
+    // Asked again after 2 seconds, then 4.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(replicas_of_a(&b).await, [3]);
+
+    let b = b.restart_with(|config| config.network = None).await;
+    take_over(&b).await;
+    until(
+        "b deleting its replica",
+        Duration::from_secs(30),
+        || async { replicas_of_a(&b).await.is_empty() },
     )
     .await;
 }

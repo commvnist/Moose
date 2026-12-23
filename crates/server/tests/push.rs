@@ -554,45 +554,9 @@ async fn subscriptions_must_be_https_and_well_formed() {
     assert_eq!(answer, json!({ "gone": [0] }));
 }
 
-/// What the server logs, kept for the test to read.
-#[derive(Clone, Default)]
-struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Log {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Log {
-    /// The first line holding `text`, within 10 seconds.
-    async fn line(&self, text: &str) -> String {
-        for _ in 0..200 {
-            let log = String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned();
-            if let Some(line) = log.lines().find(|l| l.contains(text)) {
-                return line.to_owned();
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("nothing logged of {text:?} within 10 seconds");
-    }
-}
-
 #[tokio::test]
 async fn a_push_that_fails_is_logged_without_the_device_s_push_address() {
-    let log = Log::default();
-    let to = log.clone();
-    // This test's thread runs the whole server.
-    let _logged = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || to.clone())
-            .finish(),
-    );
+    let (log, _logged) = Log::kept();
     let server = push_server().await;
     let http = Http::new(&server);
     let token = session(&server, &Person::new(), "erin").await;
@@ -639,14 +603,7 @@ async fn push_to(server: &TestServer, subscription: Value) {
 /// server's own network.
 #[tokio::test]
 async fn a_push_service_s_name_is_reached_at_public_addresses_only() {
-    let log = Log::default();
-    let to = log.clone();
-    let _logged = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || to.clone())
-            .finish(),
-    );
+    let (log, _logged) = Log::kept();
     let server = TestServer::start_configured(fresh_database().await, |_| {}).await;
     let inside = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = inside.local_addr().unwrap().port();
@@ -698,4 +655,113 @@ async fn wakes_are_limited_by_the_request_and_by_the_network() {
     let limits = &server.app.push.wake_limits;
     while limits.take([127, 0, 0, 1].into(), later).is_ok() {}
     assert_eq!(wake(1).await, 429);
+}
+
+/// While someone doesn't want to be disturbed, no device of theirs is
+/// woken, whichever server asks, and none of those is told. What is about
+/// the account's safety goes. It ends by itself, with no device open.
+#[tokio::test]
+async fn a_quiet_account_is_pushed_only_what_is_about_its_safety() {
+    use moose_server::push::Kind;
+    let server = push_server().await;
+    let http = Http::new(&server);
+    let token = session(&server, &Person::new(), "erin").await;
+    let (endpoint, mut pushes) = push_service(201).await;
+    let browser = Browser::new();
+    let subscription = browser.subscription(&endpoint);
+    let put = reqwest::Method::PUT;
+    http.call(
+        put.clone(),
+        "/v1/push/subscription",
+        Some(&token),
+        Some(subscription),
+    )
+    .await;
+    let mut places = Vec::new();
+    for _ in 0..4 {
+        let made = http.call(reqwest::Method::POST, "/v1/push/tokens", Some(&token), None);
+        places.push(made.await.1);
+    }
+    let wake = async |place: &Value| {
+        let body = json!({ "wakes": [{ "token": place["token"], "kind": "mention" }] });
+        let path = "/v1/push/wake";
+        let answer = http
+            .call(reqwest::Method::POST, path, None, Some(body))
+            .await;
+        assert_eq!(answer, (200, json!({ "gone": [] })));
+    };
+    let quiet = async |until: Value| {
+        let body = Some(json!({ "until": until }));
+        let set = http.call(put.clone(), "/v1/account/quiet", Some(&token), body);
+        assert_eq!(set.await.0, 204);
+    };
+    let me = async || {
+        let path = "/v1/account/me";
+        let me = http.call(reqwest::Method::GET, path, Some(&token), None);
+        me.await.1["quiet"].clone()
+    };
+    let safety = async |pushes: &mut mpsc::UnboundedReceiver<Received>| {
+        for (kind, name) in [(Kind::SignIn, "sign-in"), (Kind::Account, "account")] {
+            let account = server.app.push.wake_account(&server.pool, "erin", kind);
+            account.await;
+            let told = payload(&browser.open(&next(pushes).await.body));
+            assert_eq!(told, json!({ "t": "", "k": name }));
+        }
+    };
+    assert_eq!(me().await, Value::Null);
+
+    quiet(Value::Null).await;
+    assert_eq!(me().await, json!({ "until": null }));
+    for kind in [Kind::Message, Kind::Mention] {
+        server
+            .app
+            .push
+            .wake_account(&server.pool, "erin", kind)
+            .await;
+    }
+    wake(&places[0]).await;
+    none(&mut pushes).await;
+    safety(&mut pushes).await;
+
+    let soon = now() + 3;
+    quiet(json!(soon)).await;
+    assert_eq!(me().await, json!({ "until": soon }));
+    wake(&places[1]).await;
+    none(&mut pushes).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(me().await, Value::Null);
+    // Held back, they count as sent nowhere: the same place goes at once.
+    wake(&places[1]).await;
+    next(&mut pushes).await;
+
+    quiet(Value::Null).await;
+    let over = http.call(
+        reqwest::Method::DELETE,
+        "/v1/account/quiet",
+        Some(&token),
+        None,
+    );
+    assert_eq!(over.await.0, 204);
+    wake(&places[2]).await;
+    next(&mut pushes).await;
+
+    // One asked for just before, and not sent yet.
+    let mut held = server.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE push_subscriptions IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    wake(&places[3]).await;
+    quiet(Value::Null).await;
+    held.commit().await.unwrap();
+    none(&mut pushes).await;
+    let (status, _) = http
+        .call(
+            put,
+            "/v1/account/quiet",
+            None,
+            Some(json!({ "until": null })),
+        )
+        .await;
+    assert_eq!(status, 401);
 }

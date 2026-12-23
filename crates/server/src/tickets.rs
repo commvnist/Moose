@@ -45,6 +45,7 @@ use serde_json::json;
 use crate::App;
 use crate::account::Failure;
 use crate::calls::{self, TOKEN_SECONDS};
+use crate::doors::Tell;
 use crate::gateway::client_ip;
 use crate::servers::NoKey;
 
@@ -110,6 +111,73 @@ fn unavailable(cause: &str) -> Failure {
     )
 }
 
+/// A ticket presented to this server, of which steps 1 to 3 hold.
+pub(crate) struct Presented {
+    presentation: pb::TicketPresentation,
+    ticket: pb::CallTicket,
+    signed_ticket: pb::Signed,
+    pub identity: PublicKey,
+    pub device: PublicKey,
+    pub issuer: Host,
+    document: pb::Signed,
+}
+
+/// Reads a `RedeemTicket` sent to `here` at `now`.
+pub(crate) fn read_presented(body: &[u8], here: &Host, now: u64) -> Result<Presented, Failure> {
+    let malformed =
+        || Failure::bad_request("The app sent a ticket this server can't read. Update the app.");
+    let redeem = pb::RedeemTicket::decode(body).map_err(|_| malformed())?;
+    let presented = redeem.presentation.ok_or_else(malformed)?;
+    let presentation =
+        pb::TicketPresentation::decode(presented.body.as_slice()).map_err(|_| malformed())?;
+    let signed_ticket = presentation.ticket.clone().ok_or_else(malformed)?;
+    let ticket = pb::CallTicket::decode(signed_ticket.body.as_slice()).map_err(|_| malformed())?;
+    let identity = PublicKey::from_bytes(&ticket.identity).map_err(|_| malformed())?;
+    let device = PublicKey::from_bytes(&ticket.device).map_err(|_| malformed())?;
+    let issuer = Host::parse(&ticket.issuer).map_err(|_| malformed())?;
+    if presentation.nonce.len() != 16 {
+        return Err(malformed());
+    }
+
+    // 1. The ticket's own device presented it, here, now.
+    device
+        .verify(Purpose::TicketPresentation, &presented)
+        .map_err(|_| forged("a presentation the ticket's device didn't sign"))?;
+    let here = here.to_string();
+    if presentation.via != here {
+        return Err(not_served("a presentation naming another server"));
+    }
+    if presentation.time.abs_diff(now) > PRESENTED_WITHIN {
+        return Err(expired("a presentation more than 5 minutes from now"));
+    }
+    // 2. For this server, still current.
+    if ticket.via != here {
+        return Err(not_served("a ticket for another server"));
+    }
+    if ticket.expires < now {
+        return Err(expired("an expired ticket"));
+    }
+    // 3. Presented by its identity, whose own document lists the device.
+    // Read only: nothing is stored yet.
+    let document = redeem
+        .identity_document
+        .ok_or_else(|| forged("no identity document"))?;
+    let shown = verify_document(&document)
+        .map_err(|_| forged("an identity document that doesn't verify"))?;
+    if shown.identity_key != identity || shown.device(&device).is_err() {
+        return Err(forged("a device its identity's document doesn't list"));
+    }
+    Ok(Presented {
+        presentation,
+        ticket,
+        signed_ticket,
+        identity,
+        device,
+        issuer,
+        document,
+    })
+}
+
 /// `POST /v1/calls/ticket`: a `RedeemTicket`, answered with a LiveKit
 /// token for the ticket's call, as JSON.
 pub async fn redeem(
@@ -132,50 +200,15 @@ pub async fn redeem(
         ));
     };
     let now = crate::gateway::now_seconds();
-    let malformed =
-        || Failure::bad_request("The app sent a ticket this server can't read. Update the app.");
-    let redeem = pb::RedeemTicket::decode(body).map_err(|_| malformed())?;
-    let presented = redeem.presentation.ok_or_else(malformed)?;
-    let presentation =
-        pb::TicketPresentation::decode(presented.body.as_slice()).map_err(|_| malformed())?;
-    let signed_ticket = presentation.ticket.clone().ok_or_else(malformed)?;
-    let ticket = pb::CallTicket::decode(signed_ticket.body.as_slice()).map_err(|_| malformed())?;
-    let identity = PublicKey::from_bytes(&ticket.identity).map_err(|_| malformed())?;
-    let device = PublicKey::from_bytes(&ticket.device).map_err(|_| malformed())?;
-    let issuer = Host::parse(&ticket.issuer).map_err(|_| malformed())?;
-    if presentation.nonce.len() != 16 {
-        return Err(malformed());
-    }
-
-    // 1. The ticket's own device presented it, here, now.
-    device
-        .verify(Purpose::TicketPresentation, &presented)
-        .map_err(|_| forged("a presentation the ticket's device didn't sign"))?;
-    let here = app.config.domain.to_string();
-    if presentation.via != here {
-        return Err(not_served("a presentation naming another server"));
-    }
-    if presentation.time.abs_diff(now) > PRESENTED_WITHIN {
-        return Err(expired("a presentation more than 5 minutes from now"));
-    }
-    // 2. For this server, still current.
-    if ticket.via != here {
-        return Err(not_served("a ticket for another server"));
-    }
-    if ticket.expires < now {
-        return Err(expired("an expired ticket"));
-    }
-    // 3. Presented by its identity, whose own document lists the device.
-    // Read only: nothing is stored yet.
-    let document = redeem
-        .identity_document
-        .as_ref()
-        .ok_or_else(|| forged("no identity document"))?;
-    let shown = verify_document(document)
-        .map_err(|_| forged("an identity document that doesn't verify"))?;
-    if shown.identity_key != identity || shown.device(&device).is_err() {
-        return Err(forged("a device its identity's document doesn't list"));
-    }
+    let Presented {
+        presentation,
+        ticket,
+        signed_ticket,
+        identity,
+        device,
+        issuer,
+        document,
+    } = read_presented(&body, &app.config.domain, now)?;
     // 4. An identity this server serves, or an issuer in its network.
     let home: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = $1)")
@@ -221,12 +254,29 @@ pub async fn redeem(
     }
     // 7. Not removed since, by a newer document known here.
     let (document, _) =
-        crate::identity::accept_document(&app.pool, &app.events, document, known, None)
+        crate::identity::accept_document(&app.pool, &app.events, &document, known, None)
             .await
             .map_err(|_| forged("an identity document that doesn't verify"))?;
     if document.identity_key != identity || document.device(&device).is_err() {
         return Err(forged("a device its identity's document doesn't list"));
     }
+    // Someone who is nobody's here goes on by the door they came through.
+    let tell = if served {
+        crate::doors::tell_for(&app, &identity).await
+    } else {
+        Tell::Nothing
+    };
+    let way = crate::doors::way(&headers);
+    let livekit_url =
+        crate::doors::address_for(&app.config, &livekit.public_url, tell, way.as_ref())
+            .ok_or_else(|| {
+                refused(
+                    StatusCode::FORBIDDEN,
+                    ErrorCode::NotPermitted,
+                    calls::NO_WAY,
+                    "a ticket redeemed without a door that works",
+                )
+            })?;
     // Each presentation once: kept past the time it could be accepted.
     let fresh = sqlx::query(
         "INSERT INTO ticket_nonces (nonce, until)
@@ -267,7 +317,7 @@ pub async fn redeem(
     );
     tracing::info!(issuer = %issuer, "redeemed a call ticket");
     Ok(Json(Token {
-        livekit_url: livekit.public_url.clone(),
+        livekit_url,
         token,
         room,
     }))

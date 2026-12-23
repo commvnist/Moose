@@ -100,6 +100,8 @@ pub async fn expire(pool: &PgPool, spaces: &[&CommunityService]) -> Result<(), s
 pub struct Session {
     pub identity: PublicKey,
     pub device: PublicKey,
+    /// The door its own connection came through, where one is known.
+    pub way: Option<crate::doors::Door>,
 }
 
 fn bad_signature() -> ApiError {
@@ -107,6 +109,33 @@ fn bad_signature() -> ApiError {
         ErrorCode::BadSignature,
         "This device's sign-in could not be verified. Sign in again on this device.",
     )
+}
+
+/// The document and the device `auth` signs in with, if that device signed
+/// `nonce` as this server's challenge and the document verifies.
+pub(crate) fn read_login<'a>(
+    server_name: &str,
+    nonce: &[u8],
+    auth: &'a pb::Auth,
+) -> Result<(&'a Signed, Document, PublicKey), ApiError> {
+    let presented = auth
+        .identity_document
+        .as_ref()
+        .ok_or(ApiError::malformed())?;
+    let device = PublicKey::from_bytes(&auth.device_key).map_err(|_| ApiError::malformed())?;
+    let signed = auth
+        .challenge_signature
+        .as_ref()
+        .ok_or(ApiError::malformed())?;
+    let body = device
+        .verify(Purpose::LoginChallenge, signed)
+        .map_err(|_| bad_signature())?;
+    let challenge = pb::LoginChallenge::decode(body).map_err(|_| ApiError::malformed())?;
+    if challenge.nonce != nonce || challenge.server_name != server_name {
+        return Err(bad_signature());
+    }
+    let claimed = identity::verify_document(presented).map_err(|_| bad_signature())?;
+    Ok((presented, claimed, device))
 }
 
 /// Checks a login: the document verifies, the device signed this server's
@@ -123,26 +152,8 @@ pub async fn login(
     known: Option<KnownIdentity>,
     keeps: impl FnOnce() -> bool,
 ) -> Result<Session, LoginError> {
-    let presented = auth
-        .identity_document
-        .as_ref()
-        .ok_or(LoginError::Api(ApiError::malformed()))?;
-    let device = PublicKey::from_bytes(&auth.device_key)
-        .map_err(|_| LoginError::Api(ApiError::malformed()))?;
-    let signed = auth
-        .challenge_signature
-        .as_ref()
-        .ok_or(LoginError::Api(ApiError::malformed()))?;
-    let body = device
-        .verify(Purpose::LoginChallenge, signed)
-        .map_err(|_| LoginError::Api(bad_signature()))?;
-    let challenge =
-        pb::LoginChallenge::decode(body).map_err(|_| LoginError::Api(ApiError::malformed()))?;
-    if challenge.nonce != nonce || challenge.server_name != server_name {
-        return Err(LoginError::Api(bad_signature()));
-    }
-    let claimed =
-        identity::verify_document(presented).map_err(|_| LoginError::Api(bad_signature()))?;
+    let (presented, claimed, device) =
+        read_login(server_name, nonce, auth).map_err(LoginError::Api)?;
     // Before anything of it is stored.
     let keys = crate::operator::keys_of(&claimed.identity_key, known.as_ref());
     if let Some(why) = crate::operator::shut_out(pool, &keys).await? {
@@ -172,6 +183,7 @@ pub async fn login(
             Ok(Session {
                 identity: document.identity_key,
                 device,
+                way: None,
             })
         }
         Err(_) => Err(LoginError::Api(ApiError {
@@ -212,7 +224,7 @@ async fn signed_form(pool: &PgPool, document: &Document) -> Result<Option<Signed
     while let Some(entry) = entries.try_next().await? {
         let carried = Signed::decode(entry.as_slice())
             .ok()
-            .and_then(|s| pb::CommunityEntry::decode(s.body.as_slice()).ok())
+            .and_then(|s| moose_core::community::decode_entry(&s.body))
             .and_then(|e| match e.change {
                 Some(Change::UpdateIdentity(u)) => u.document,
                 Some(Change::Join(j)) => j.identity_document,
@@ -308,6 +320,7 @@ async fn accept_over_stored(
 ) -> Result<Option<(Document, Option<Signed>)>, LoginError> {
     let document =
         identity::verify_document(presented).map_err(|_| LoginError::Api(bad_signature()))?;
+    let leaps = identity::version_leaps(document.version, crate::gateway::now_seconds());
     let stored = stored_document(pool, &document.identity_key).await?;
     // What the stored document revokes; all is new against one that no
     // longer verifies.
@@ -333,10 +346,21 @@ async fn accept_over_stored(
         (None, Some(s)) => {
             KnownIdentity::first_seen(s).map_err(|e| ServerError::Corrupt(e.to_string()))?
         }
+        (None, None) if leaps => {
+            return Err(LoginError::Api(ApiError::new(
+                ErrorCode::EntryRefused,
+                crate::community::CLOCK_MAY_BE_WRONG,
+            )));
+        }
         (None, None) => {
             KnownIdentity::first_seen(presented).map_err(|_| LoginError::Api(bad_signature()))?
         }
     };
+    // One whose version leaps is passed over like an older one, unless it is
+    // held already.
+    if leaps && known.document().digest != document.digest {
+        return Ok(Some((known.document().clone(), None)));
+    }
     match known.offer_document(presented) {
         Ok(_) | Err(IdentityError::StaleVersion) | Err(IdentityError::VersionConflict) => {}
         Err(IdentityError::Disputed) => {

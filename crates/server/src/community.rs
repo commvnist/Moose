@@ -8,6 +8,7 @@
 //! catches up from the table before appending, when another process says it
 //! appended, and after any fan-out it may have missed.
 
+use std::collections::HashSet;
 use std::net::IpAddr;
 
 use moose_core::address::Host;
@@ -244,6 +245,7 @@ pub struct CommunityService {
     /// lock, so it never runs ahead of or behind the state for long.
     views: std::sync::RwLock<Views>,
     events: Arc<Events>,
+    pub(crate) statuses: crate::status::Kept,
     /// Set, under the state's write lock, once the sweep deleted this
     /// space; a request that still holds the service finds it gone.
     deleted: std::sync::atomic::AtomicBool,
@@ -388,6 +390,10 @@ pub(crate) fn wide(ip: IpAddr) -> String {
     }
 }
 
+/// Of an identity document whose version is ahead of what changes lead to.
+pub(crate) const CLOCK_MAY_BE_WRONG: &str =
+    "This device's clock may be wrong, so its keys can't be saved. Set the clock and try again.";
+
 pub(crate) fn refused(e: &EntryError) -> ApiError {
     match e {
         EntryError::WrongSequence { .. } | EntryError::WrongPrevious => ApiError::new(
@@ -400,6 +406,11 @@ pub(crate) fn refused(e: &EntryError) -> ApiError {
             ErrorCode::NotPermitted,
             "That would change who can see the channel, which needs the “Manage roles” permission.",
         ),
+        EntryError::OpensHiddenChannel => ApiError::new(
+            ErrorCode::NotPermitted,
+            "That would let people into a channel you can't see. Ask someone who can see it.",
+        ),
+        EntryError::VersionLeaps => ApiError::new(ErrorCode::EntryRefused, CLOCK_MAY_BE_WRONG),
         EntryError::Invalid("banned") => ApiError::banned(),
         EntryError::Invalid("the invite is no longer valid") => ApiError::new(
             ErrorCode::EntryRefused,
@@ -419,9 +430,9 @@ pub(crate) fn refused(e: &EntryError) -> ApiError {
 /// Whether a stored entry is a `TakeOver`, or carries one from the losing
 /// side of a split: a release from before it refuses both.
 fn holds_take_over(entry: &Signed) -> bool {
-    match pb::CommunityEntry::decode(entry.body.as_slice()).map(|e| e.change) {
-        Ok(Some(Change::TakeOver(_))) => true,
-        Ok(Some(Change::LostBranch(lost))) => lost.entries.iter().any(holds_take_over),
+    match community::decode_entry(&entry.body).and_then(|e| e.change) {
+        Some(Change::TakeOver(_)) => true,
+        Some(Change::LostBranch(lost)) => lost.entries.iter().any(holds_take_over),
         _ => false,
     }
 }
@@ -489,6 +500,7 @@ impl CommunityService {
             (Some(c), Some(lost)) => Held::of(space, c, lost),
             _ => None,
         };
+        let statuses = crate::status::Kept::load(&pool, space as i64, state.as_ref()).await?;
         Ok(Self {
             pool,
             space,
@@ -499,6 +511,7 @@ impl CommunityService {
             written: std::sync::atomic::AtomicU64::new(0),
             views: std::sync::RwLock::new(views),
             events,
+            statuses,
             deleted: std::sync::atomic::AtomicBool::new(false),
             purged: std::sync::atomic::AtomicBool::new(false),
             landed: std::sync::atomic::AtomicBool::new(landed),
@@ -515,6 +528,13 @@ impl CommunityService {
 
     pub fn space(&self) -> u64 {
         self.space
+    }
+
+    /// Whether this is a direct or group conversation, not a community or
+    /// a copy of one.
+    pub fn is_conversation(&self) -> bool {
+        self.creator
+            .is_some_and(|(_, kind)| kind != pb::SpaceKind::Community)
     }
 
     fn sql_space(&self) -> i64 {
@@ -641,6 +661,16 @@ impl CommunityService {
     /// the kept lost side holds out: as `Ready` does, only members are
     /// told of what the split's sides hold.
     async fn announce_split(&self, event: pb::event::Event) {
+        self.tell_members(event, |out| self.events.send(out)).await;
+    }
+
+    /// Hands `send` the `event`, to every member now but those the kept lost
+    /// side holds out, before the next change of who they are.
+    pub(crate) async fn tell_members(
+        &self,
+        event: pb::event::Event,
+        send: impl FnOnce(std::sync::Arc<Outgoing>),
+    ) {
         let guard = self.state.read().await;
         let members = {
             let held = self.held.read().expect("held lock");
@@ -651,8 +681,7 @@ impl CommunityService {
                 .copied()
                 .collect()
         };
-        self.events
-            .send(Outgoing::to_these(self.space, members, event));
+        send(Outgoing::to_these(self.space, members, event));
     }
 
     /// Takes the lost side another process kept, if this one doesn't hold
@@ -802,6 +831,7 @@ impl CommunityService {
             "DELETE FROM key_packages WHERE space = $1",
             "DELETE FROM attestations WHERE space = $1",
             "DELETE FROM member_presence WHERE space = $1",
+            "DELETE FROM member_statuses WHERE space = $1",
             "DELETE FROM call_rooms WHERE space = $1",
             "DELETE FROM call_groups WHERE space = $1",
             "DELETE FROM call_servers WHERE space = $1",
@@ -824,7 +854,20 @@ impl CommunityService {
     /// Takes in a state after one more entry and announces, to each
     /// group's new readers, that it must be committed at this head before
     /// messages in its channels open, ranking who commits it.
-    fn track(&self, state: &Community, effect: &Effect) {
+    /// `gone`: who was a member before it, and isn't now.
+    fn track(&self, state: &Community, effect: &Effect, gone: &[PublicKey]) {
+        if !matches!(
+            effect,
+            Effect::ChannelsChanged(_) | Effect::MessageDeleted { .. }
+        ) {
+            self.events.membership_changed();
+        }
+        if let Effect::IdentityRotated { old, new } = effect {
+            self.statuses.rotated(old, new);
+        }
+        for member in gone {
+            self.statuses.removed(member);
+        }
         self.rehold(state);
         let mut views = self.views.write().expect("views lock");
         let views = &mut *views;
@@ -899,6 +942,10 @@ impl CommunityService {
             .iter()
             .filter(|(device, owner)| before.devices.get(device) == Some(owner))
             .filter(|(device, _)| self.events.is_connected(self.space, device))
+            // Naming someone who appears offline would tell that they are here.
+            .filter(|(_, owner)| {
+                !self.events.withheld(owner) && self.statuses.hidden(owner) != Some(true)
+            })
             .map(|(device, owner)| {
                 let order =
                     moose_core::encryption::committer_order(group, state.head_sequence, device);
@@ -972,17 +1019,14 @@ impl CommunityService {
 
     /// Sends `event` to every member now, wherever they are connected.
     pub async fn announce(&self, event: pb::event::Event) {
-        let guard = self.state.read().await;
-        self.events
-            .send(Outgoing::to_members(self.space, guard.iter(), event));
+        self.tell_members(event, |out| self.events.send(out)).await;
     }
 
     /// Sends `event` to every member connected to this process: for events
     /// each process makes itself, such as presence that Valkey announced.
     pub async fn announce_here(&self, event: pb::event::Event) {
-        let guard = self.state.read().await;
-        self.events
-            .send_here(Outgoing::to_members(self.space, guard.iter(), event));
+        self.tell_members(event, |out| self.events.send_here(out))
+            .await;
     }
 
     /// Takes in the entries other processes stored since this one's head,
@@ -1052,6 +1096,7 @@ impl CommunityService {
             "DELETE FROM key_packages WHERE space = $1",
             "DELETE FROM attestations WHERE space = $1",
             "DELETE FROM member_presence WHERE space = $1",
+            "DELETE FROM member_statuses WHERE space = $1",
             "DELETE FROM call_rooms WHERE space = $1",
             "DELETE FROM call_groups WHERE space = $1",
             "DELETE FROM call_servers WHERE space = $1",
@@ -1102,6 +1147,7 @@ impl CommunityService {
             "DELETE FROM commit_leases WHERE space = $1",
             "DELETE FROM key_packages WHERE space = $1",
             "DELETE FROM member_presence WHERE space = $1",
+            "DELETE FROM member_statuses WHERE space = $1",
             "DELETE FROM call_rooms WHERE space = $1",
             "DELETE FROM call_groups WHERE space = $1",
             "DELETE FROM call_servers WHERE space = $1",
@@ -1162,6 +1208,7 @@ impl CommunityService {
         .bind(self.sql_space())
         .fetch_all(&self.pool)
         .await?;
+        let mut removed = Vec::new();
         for (sequence, row, stored_at) in rows {
             let corrupt = |e: EntryError| {
                 ServerError::Corrupt(format!(
@@ -1174,7 +1221,7 @@ impl CommunityService {
             let event = match guard {
                 None => {
                     let (community, _) = Community::found(&signed).map_err(corrupt)?;
-                    self.track(&community, &Effect::AccessChanged);
+                    self.track(&community, &Effect::AccessChanged, &[]);
                     let event = Outgoing::to_members(
                         self.space,
                         [&community],
@@ -1196,12 +1243,27 @@ impl CommunityService {
                         [&*c, &next],
                         pb::event::Event::EntryAppended(signed),
                     );
+                    let gone = gone_from(c, &next);
                     *c = next;
-                    self.track(c, &applied.effect);
+                    self.track(c, &applied.effect, &gone);
+                    removed.extend(gone);
+                    if let Effect::IdentityRotated { old, .. } = &applied.effect {
+                        removed.push(*old);
+                    }
                     event
                 }
             };
             self.events.send_here(event);
+        }
+        removed.retain(|m| guard.as_ref().is_none_or(|c| !c.is_member(m)));
+        if !removed.is_empty() {
+            // What this process stored of them since the other deleted it.
+            let removed: Vec<Vec<u8>> = removed.iter().map(PublicKey::to_vec).collect();
+            sqlx::query("DELETE FROM member_statuses WHERE space = $1 AND member = ANY($2)")
+                .bind(self.sql_space())
+                .bind(&removed)
+                .execute(&self.pool)
+                .await?;
         }
         Ok(())
     }
@@ -1385,6 +1447,18 @@ impl CommunityService {
             .or(guard.as_ref())
             .and_then(|c| c.channels.get(&channel))
             .is_some_and(|c| c.slowmode_seconds > 0)
+    }
+
+    /// The channels in slow mode now, as stored.
+    pub async fn slow_channels(&self) -> Vec<i64> {
+        let guard = self.state.read().await;
+        let held = self.held.read().expect("held lock");
+        let state = held.as_ref().map(|h| &h.access).or(guard.as_ref());
+        let channels = state.map(|c| &c.channels).into_iter().flatten();
+        channels
+            .filter(|(_, c)| c.slowmode_seconds > 0)
+            .map(|(id, _)| *id as i64)
+            .collect()
     }
 
     /// Whether `member` may attach files in some channel now.
@@ -1654,12 +1728,14 @@ impl CommunityService {
         out
     }
 
-    /// The retention in days (0: forever).
+    /// The retention in days (0: forever). A conversation has none, whatever
+    /// its log says: apps set none there, and another server wrote its copy.
     pub async fn retention_days(&self) -> u32 {
         self.state
             .read()
             .await
             .as_ref()
+            .filter(|c| !c.is_conversation())
             .map(|c| c.retention_days)
             .unwrap_or(0)
     }
@@ -1718,6 +1794,25 @@ impl CommunityService {
             .filter(|k| c.is_member(k))
             .copied()
             .collect()
+    }
+
+    /// Which of `identities` [`Self::is_member`] says yes of.
+    pub(crate) async fn members_among(&self, identities: &HashSet<PublicKey>) -> Vec<PublicKey> {
+        let guard = self.state.read().await;
+        let Some(c) = guard.as_ref() else {
+            return Vec::new();
+        };
+        let among: Vec<PublicKey> = if c.members.len() < identities.len() {
+            let members = c.members.keys();
+            members
+                .filter(|k| identities.contains(k))
+                .copied()
+                .collect()
+        } else {
+            let asked = identities.iter();
+            asked.filter(|k| c.is_member(k)).copied().collect()
+        };
+        among.into_iter().filter(|k| !self.held_out(k)).collect()
     }
 
     /// Whether this space is a conversation and `host` is the home of one
@@ -1804,8 +1899,11 @@ impl CommunityService {
             .is_some_and(|c| c.replica_servers.contains(host))
     }
 
-    /// Whether `identity` is a member, and not held out
-    /// ([`CommunityService::keep_lost_side`]).
+    /// The state, which no entry changes until this is dropped.
+    pub(crate) async fn held_state(&self) -> tokio::sync::RwLockReadGuard<'_, Option<Community>> {
+        self.state.read().await
+    }
+
     /// The state, to be written; [`Self::written`] counts it.
     async fn write_state(&self) -> tokio::sync::RwLockWriteGuard<'_, Option<Community>> {
         let guard = self.state.write().await;
@@ -1820,9 +1918,20 @@ impl CommunityService {
         self.written.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Whether `identity` is a member, and not held out
+    /// ([`CommunityService::keep_lost_side`]).
     pub async fn is_member(&self, identity: &PublicKey) -> bool {
         let guard = self.state.read().await;
         guard.as_ref().is_some_and(|c| c.is_member(identity)) && !self.held_out(identity)
+    }
+
+    /// The keys banned, as [`Self::is_banned`] tells of each.
+    pub(crate) async fn banned(&self) -> Vec<Vec<u8>> {
+        let guard = self.state.read().await;
+        let held = self.held.read().expect("held lock");
+        let held = held.iter().flat_map(|h| h.access.bans.keys());
+        let bans = guard.iter().flat_map(|c| c.bans.keys());
+        held.chain(bans).map(PublicKey::to_vec).collect()
     }
 
     pub async fn is_banned(&self, identity: &PublicKey) -> bool {
@@ -2202,7 +2311,19 @@ impl CommunityService {
             // Vouched for by nobody: refused below.
             Ok(())
         };
-        by_rules.map_err(|e| Failure::from(refused(&e)))?;
+        if let Err(e) = by_rules {
+            // Apps from before these rules give such an entry back, and take
+            // any other refusal for a server hiding changes (put_off).
+            if !own && e.is_later_rule() {
+                self.remember_refused(hash, now);
+                return Err(ApiError::new(
+                    ErrorCode::RateLimited,
+                    "This server doesn't take this change. Try again later.",
+                )
+                .into());
+            }
+            return Err(refused(&e).into());
+        }
         // The hub a failover left can still take the community back, with
         // the owner it had then, until it answered the notice of it.
         if let Some(Change::TakeOver(_)) = &entry.change
@@ -2245,7 +2366,7 @@ impl CommunityService {
         .await?;
         let submitted = own.then(|| (device, packages.filter(|_| next.is_member(author))));
         match self
-            .store_entry(signed, &applied, &next, author, submitted, ip)
+            .store_entry(signed, &applied, (c, &next), author, submitted, ip)
             .await
         {
             Err(Failure::Refused(e)) => Err(e.into()),
@@ -2257,8 +2378,9 @@ impl CommunityService {
                     [&*c, &next],
                     pb::event::Event::EntryAppended(signed.clone()),
                 );
+                let gone = gone_from(c, &next);
                 *c = next;
-                self.track(c, &applied.effect);
+                self.track(c, &applied.effect, &gone);
                 self.events.send_here(event);
                 self.events.log_advanced(self.space);
                 // Who joined, not who wrote it: an admin adds a bot.
@@ -2526,8 +2648,9 @@ impl CommunityService {
             [&*c, &next],
             pb::event::Event::EntryAppended(signed.clone()),
         );
+        let gone = gone_from(c, &next);
         *c = next;
-        self.track(c, &applied.effect);
+        self.track(c, &applied.effect, &gone);
         self.events.send_here(event);
         self.events.log_advanced(self.space);
         Ok(pb::EntryAccepted {
@@ -2554,7 +2677,7 @@ impl CommunityService {
         let Ok(applied) = next.apply(signed) else {
             return Ok(false);
         };
-        self.store_entry(signed, &applied, &next, &applied.author, None, None)
+        self.store_entry(signed, &applied, (c, &next), &applied.author, None, None)
             .await?;
         self.count(c, signed, None, &applied.effect, now_seconds());
         let event = Outgoing::to_members(
@@ -2562,8 +2685,9 @@ impl CommunityService {
             [&*c, &next],
             pb::event::Event::EntryAppended(signed.clone()),
         );
+        let gone = gone_from(c, &next);
         *c = next;
-        self.track(c, &applied.effect);
+        self.track(c, &applied.effect, &gone);
         self.events.send_here(event);
         self.events.log_advanced(self.space);
         Ok(true)
@@ -2678,15 +2802,15 @@ impl CommunityService {
     /// Stores an applied entry and what it implies (ban prefixes, the
     /// removed member's attestation, a joiner's network and key packages of
     /// an earlier membership, the submitting device's key packages) in one
-    /// transaction. `next` is the state after the entry; `submitted`, of an
-    /// entry its author's device submitted, that device and the packages it
-    /// sent. Returns the joined member's other devices whose packages it
+    /// transaction. `next` is the state after `before` and the entry;
+    /// `submitted`, of an entry its author's device submitted, that device
+    /// and the packages it sent. Returns the joined member's other devices whose packages it
     /// dropped.
     async fn store_entry(
         &self,
         signed: &Signed,
         applied: &community::Applied,
-        next: &Community,
+        (before, next): (&Community, &Community),
         author: &PublicKey,
         submitted: Option<(&PublicKey, Option<&pb::PublishKeyPackages>)>,
         ip: Option<IpAddr>,
@@ -2754,6 +2878,22 @@ impl CommunityService {
                     .bind(self.sql_space())
                     .execute(&mut *tx)
                     .await?;
+                // Who appeared offline still does. What they said of
+                // themselves was signed by a device of the old key.
+                sqlx::query("DELETE FROM member_statuses WHERE space = $2 AND member = $1")
+                    .bind(new)
+                    .bind(self.sql_space())
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(
+                    "UPDATE member_statuses SET member = $2, sealed = NULL, tag = NULL
+                     WHERE space = $3 AND member = $1",
+                )
+                .bind(old)
+                .bind(new)
+                .bind(self.sql_space())
+                .execute(&mut *tx)
+                .await?;
                 if let (true, Some(ip)) = (new == author.as_bytes().as_slice(), ip) {
                     record_presence(&mut tx, self.space, author, ip).await?;
                 }
@@ -2788,6 +2928,23 @@ impl CommunityService {
                 }
             }
             _ => {}
+        }
+        // What is kept of the status of whoever the entry takes out; and of
+        // a joiner's, from an earlier membership that ended while a version
+        // ran that keeps none.
+        let mut without: Vec<Vec<u8>> = gone_from(before, next)
+            .iter()
+            .map(PublicKey::to_vec)
+            .collect();
+        if let Effect::MemberJoined(member) = &applied.effect {
+            without.push(member.to_vec());
+        }
+        if !without.is_empty() {
+            sqlx::query("DELETE FROM member_statuses WHERE space = $1 AND member = ANY($2)")
+                .bind(self.sql_space())
+                .bind(&without)
+                .execute(&mut *tx)
+                .await?;
         }
         // Only a member publishes packages, so any a joiner's devices have
         // here are from an earlier membership, whose app state may be gone
@@ -2941,7 +3098,7 @@ impl CommunityService {
             .map_err(ServerError::from)?;
         }
         tx.commit().await.map_err(ServerError::from)?;
-        self.track(&community, &Effect::AccessChanged);
+        self.track(&community, &Effect::AccessChanged, &[]);
         let event = Outgoing::to_members(
             self.space,
             [&community],
@@ -2956,7 +3113,7 @@ impl CommunityService {
     /// Holds a conversation's row shared until `tx` ends, so the sweep on
     /// any process can't delete the space under an entry being stored.
     /// Refused, and marked deleted here, once the space is gone.
-    async fn hold_space(&self, tx: &mut sqlx::PgConnection) -> Result<(), Failure> {
+    pub(crate) async fn hold_space(&self, tx: &mut sqlx::PgConnection) -> Result<(), Failure> {
         if self.space == 0 {
             return Ok(());
         }
@@ -3308,6 +3465,16 @@ pub fn moved_space(hub: &Hub, what: &str) -> ApiError {
     }
 }
 
+/// The members of `before` who are none in `next`, one entry later; none
+/// where a member only changed their key.
+fn gone_from(before: &Community, next: &Community) -> Vec<PublicKey> {
+    if next.members.len() >= before.members.len() {
+        return Vec::new();
+    }
+    let members = before.members.keys();
+    members.filter(|k| !next.is_member(k)).copied().collect()
+}
+
 fn gone() -> ApiError {
     ApiError::new(ErrorCode::NotFound, "This conversation no longer exists.")
 }
@@ -3363,6 +3530,32 @@ fn vouches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A field added since 0.9.2 that doesn't decode hides nothing.
+    #[test]
+    fn a_take_over_is_told_by_what_every_release_reads() {
+        // Field 90, a message, as a number.
+        const MALFORMED: [u8; 3] = [0xd0, 0x05, 7];
+        let entry = |change| {
+            let entry = pb::CommunityEntry {
+                change: Some(change),
+                ..Default::default()
+            };
+            Signed {
+                body: [entry.encode_to_vec(), MALFORMED.to_vec()].concat(),
+                signature: vec![],
+            }
+        };
+        let taken = entry(Change::TakeOver(Default::default()));
+        assert!(pb::CommunityEntry::decode(taken.body.as_slice()).is_err());
+        assert!(holds_take_over(&taken));
+        assert!(holds_take_over(&entry(Change::LostBranch(
+            pb::LostBranch {
+                entries: vec![taken],
+            }
+        ))));
+        assert!(!holds_take_over(&entry(Change::Leave(Default::default()))));
+    }
 
     #[test]
     fn a_prefix_is_the_ipv4_address_or_the_ipv6_slash_64() {

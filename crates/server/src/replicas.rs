@@ -18,7 +18,8 @@
 //! neither reason holds: kept for members, until the log turns copies on
 //! homes off (`ReplicaSet`) or no member is at home here any more; kept
 //! for the network, until the log stops naming this server or the hub is
-//! no longer a network peer (asked hourly, and whenever the log moves).
+//! no longer a network peer (asked hourly, and whenever the log moves;
+//! while the hub can't be reached, only whether this server left).
 //! Either way it goes once this server stops keeping replicas
 //! (`MOOSE_REPLICAS`).
 //!
@@ -40,12 +41,18 @@ use tokio::sync::Semaphore;
 use tokio::task::{JoinError, JoinSet};
 
 use crate::community::Failure;
+use crate::doors::Give;
 use crate::error::{ApiError, ServerError};
 use crate::identity::Session;
 use crate::moves::{self, Copied, Copying, Lack, Pace, Source, Stage, Visit};
 use crate::peer::{self, PullError};
 use crate::{App, failover};
 
+/// How often a copy takes in its members' statuses, once they changed, and
+/// how often where they are more than `MANY_STATUSES`, since it takes all.
+const STATUSES_EVERY: Duration = Duration::from_secs(30);
+const MANY_STATUSES_EVERY: Duration = Duration::from_secs(600);
+const MANY_STATUSES: usize = 100;
 /// How often each process asks the hubs it follows how far they got.
 pub const FOLLOW_EVERY: Duration = Duration::from_secs(1);
 /// Messages stored at a hub this long ago are in its list of ids for
@@ -68,6 +75,13 @@ fn of_one(pace: Pace) -> usize {
 const SLOW_FOR: Duration = Duration::from_secs(600);
 /// Spaces in one question to a hub.
 const HEADS_PAGE: usize = 100;
+/// The most bytes of its answer, and the only bound on its rows' groups: at
+/// two bytes each that is half a million, 17 MB once read.
+const HEADS_BYTES: usize = 1 << 20;
+
+impl peer::Page for pb::PeerHeads {
+    const ROWS: usize = HEADS_PAGE;
+}
 /// The longest wait before a hub that failed is asked again.
 const MOST_BACKOFF: Duration = Duration::from_secs(300);
 /// How soon after it failed a hub may be asked again once something says it
@@ -150,6 +164,10 @@ struct Followed {
     failures: u32,
     failed_at: Instant,
     retry_at: Option<Instant>,
+    /// What the hub said of its statuses when they were last taken in, and
+    /// when they may be again.
+    statuses: Vec<u8>,
+    statuses_at: Instant,
     /// How far the hub said it got when last asked, if it said.
     head: Option<pb::PeerHead>,
     /// Whether it waits for its turn to be pulled (`Hub::due`).
@@ -162,7 +180,14 @@ struct Followed {
 impl Followed {
     /// Whether the hub holds what this copy doesn't, by its heads.
     fn behind(&self, head: &pb::PeerHead) -> bool {
-        self.log_behind(head) || self.groups_behind(head) || self.messages_behind(head)
+        self.log_behind(head)
+            || self.groups_behind(head)
+            || self.messages_behind(head)
+            || self.statuses_behind(head)
+    }
+
+    fn statuses_behind(&self, head: &pb::PeerHead) -> bool {
+        head.statuses != self.statuses && self.statuses_at <= Instant::now()
     }
 
     /// Whether its log names another hub than the one it follows, or this
@@ -420,6 +445,7 @@ impl Follower {
                     continue;
                 }
             };
+            let statuses = crate::status::digest(&app.pool, id).await?;
             let now = Instant::now();
             followed.insert(
                 id,
@@ -437,6 +463,8 @@ impl Follower {
                     head: None,
                     due: false,
                     reached: None,
+                    statuses,
+                    statuses_at: now,
                 },
             );
         }
@@ -497,7 +525,10 @@ impl Follower {
                 let (app, to, page) = (self.app.clone(), name.clone(), page.to_vec());
                 let task = self.work.spawn(async move {
                     let asked = Instant::now();
-                    let heads = peer::pull(&app, &to, &path, PULL_TIMEOUT, 1 << 20).await;
+                    let give = Give::IfTold;
+                    let heads =
+                        peer::pull_granted(&app, &to, &path, give, None, PULL_TIMEOUT, HEADS_BYTES)
+                            .await;
                     Done::Heads(page, heads, asked.elapsed())
                 });
                 let hub = name.clone();
@@ -601,7 +632,11 @@ impl Follower {
                         Some(wait) => f.later(wait),
                         None => f.failed(now),
                     }
-                    continue;
+                    if f.counted_at.elapsed() < self.app.config.recount_every {
+                        continue;
+                    }
+                    // Whether it is still kept is asked again all the same.
+                    true
                 }
             };
             let wanted = behind
@@ -677,6 +712,8 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
     let now = Instant::now();
     // What the hub said moved, unless the copy is counted again first.
     let mut moved = f.head.take();
+    let statuses = moved.as_ref().filter(|h| f.statuses_behind(h));
+    let statuses = statuses.map(|h| h.statuses.clone());
     let recount = f.counted_at.elapsed() >= app.config.recount_every;
     if f.elsewhere() {
         moved = None;
@@ -697,6 +734,15 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
     let head = f.copied.state.head_sequence;
     let messages = f.copied.messages_after;
     let broken = f.copied.broken;
+    if recount && f.retry_at.is_some_and(|at| at > now) {
+        // Its hub isn't asked for more before then, but this server may have
+        // left the network, or its members this server.
+        return if broken {
+            Some(f)
+        } else {
+            settle(app, landing, f).await
+        };
+    }
     let pulled = async {
         // Only what the hub said moved, so following a quiet conversation
         // costs the hub one question shared with its others.
@@ -713,6 +759,16 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
                 }
             }
             _ => moves::pass(app, &f.source, &mut f.copied).await?,
+        }
+        if let Some(statuses) = statuses.filter(|_| !f.elsewhere()) {
+            let held = moves::pass_statuses(app, &f.source, &f.copied).await?;
+            f.statuses = statuses;
+            f.statuses_at = Instant::now()
+                + if held > MANY_STATUSES {
+                    MANY_STATUSES_EVERY
+                } else {
+                    STATUSES_EVERY
+                };
         }
         if let Some(settled) = f.settled(now) {
             moves::fill_gaps(app, &f.source, &mut f.copied, &mut f.checked, settled).await?;
@@ -854,6 +910,7 @@ async fn settle(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Fo
                 Ok(r) if r.rows_affected() == 0 => return None,
                 Ok(_) => {
                     tracing::info!(space = id, to = %hub.domain, "a replica follows its conversation to its new hub");
+                    app.doors.changed();
                     f.source = f.source.at(hub.domain, hub.space);
                 }
                 Err(e) => {
@@ -918,14 +975,20 @@ async fn next(app: &App, f: &Followed) -> Result<Next, sqlx::Error> {
     }
     let state = &f.copied.state;
     // Kept for the hub's network while its log names this server among
-    // those keeping copies; a hub whose card can't be read now (down,
-    // perhaps for good) is no reason to delete it.
+    // those keeping copies; a hub that can't be reached now (down, perhaps
+    // for good) is no reason to delete it, even one taken off the network's
+    // list for that. This server's own leaving is.
     let hub = state.hub.as_ref().map_or(&f.source.from, |h| &h.domain);
     let named = state.replica_servers.contains(&app.config.domain);
-    let for_network = named && app.network.shares(app, hub).await != crate::network::Shared::No;
+    let for_network = named
+        && if f.reached == Some(false) {
+            app.network.lists(&app.config.domain)
+        } else {
+            app.network.shares(app, hub).await != crate::network::Shared::No
+        };
     if !for_network && let Some(why) = not_kept_at_home(app, state).await? {
         return Ok(Next::Drop(if named {
-            "its hub is no longer in this server's network"
+            "this server and its hub are no longer in one network"
         } else {
             why
         }));

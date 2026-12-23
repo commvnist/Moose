@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use common::kept::{at_home, bring, servers_linking_with, stored_file, until_kept};
 use common::*;
 use moose_core::address::Host;
+use moose_server::doors::Give;
 use moose_server::media::{CopiedFile, Noted};
 use moose_server::operator;
 use moose_server::peer::{self, PullError};
@@ -212,6 +213,16 @@ async fn messages(server: &TestServer, space: u64) -> Vec<MessageRow> {
     .unwrap()
 }
 
+/// What a copy of `space`'s messages at `server` holds: all of them, but
+/// not who sent those whose sender nothing needs, here the control message.
+async fn copied(server: &TestServer, space: u64) -> Vec<MessageRow> {
+    let mut rows = messages(server, space).await;
+    for row in rows.iter_mut().filter(|row| row.6) {
+        row.2.clear();
+    }
+    rows
+}
+
 type CommitRow = (i64, i64, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>, i64);
 
 async fn commits(server: &TestServer, space: u64) -> Vec<CommitRow> {
@@ -265,7 +276,7 @@ async fn a_conversation_moves_to_a_members_home_with_its_history_and_members() {
     assert!(ready.member);
     let old_log = chat.at_a_alice.entries().await.unwrap();
     assert_eq!(at_b_bob.entries().await.unwrap(), old_log);
-    assert_eq!(messages(b, id).await, messages(a, chat.space).await);
+    assert_eq!(messages(b, id).await, copied(a, chat.space).await);
     assert_eq!(messages(b, id).await.len(), 3);
     assert_eq!(commits(b, id).await, commits(a, chat.space).await);
     let file: Vec<u8> =
@@ -550,6 +561,38 @@ async fn a_message_stored_out_of_id_order_is_copied() {
     assert_eq!(ids(messages(b, id).await), [low, high]);
 }
 
+/// Where every message of a conversation is gone, a server that gave out
+/// fewer ids than the old hub goes on from there all the same: a device
+/// takes a message with a lower id for one it read.
+#[tokio::test]
+async fn ids_go_on_where_a_conversation_moves_with_no_message_left() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a).await;
+    stored_traffic(a, chat.space, 5_000, 7).await;
+    sqlx::query("UPDATE messages SET expires_at = 1 WHERE space = $1")
+        .bind(chat.space as i64)
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    let now = moose_server::gateway::now_seconds();
+    moose_server::expiry::sweep(&a.app, now).await.unwrap();
+    let left = messages(a, chat.space).await;
+    assert_eq!(left.len(), 1);
+    assert_eq!((left[0].0, left[0].4.len()), (5_002, 0));
+
+    let mut at_b_bob = bob_at_home(b, &chat).await;
+    let id = until_ready(&mut at_b_bob, A, chat.space, &chat.root).await;
+    let moved = move_entry(&mut chat.at_a_bob, &chat.bob.identity, B, id).await;
+    chat.at_a_bob.submit(moved).await.unwrap();
+    open_once_landed(&mut at_b_bob, id).await;
+    let next: i64 = sqlx::query_scalar("SELECT nextval('messages_id_seq')")
+        .fetch_one(&b.pool)
+        .await
+        .unwrap();
+    assert!(next > 5_002, "{next}");
+}
+
 /// A copy stops at this server's bounds, and asking again is answered
 /// with why rather than copied again.
 #[tokio::test]
@@ -593,9 +636,10 @@ async fn a_copy_past_the_servers_bounds_is_refused() {
 }
 
 /// A copy whose old hub lists more groups than a conversation may have is
-/// given up, however little else it holds.
+/// given up for that, however little else it holds.
 #[tokio::test]
 async fn a_copy_of_too_many_groups_is_given_up() {
+    let (log, _logged) = Log::kept();
     let all = servers(&[A, B]).await;
     let (a, b) = (&all[0], &all[1]);
     let chat = conversation(a).await;
@@ -620,7 +664,7 @@ async fn a_copy_of_too_many_groups_is_given_up() {
                 .await
                 .unwrap();
         match complete {
-            None => return,
+            None => break,
             Some(complete) => assert!(!complete, "the copy was completed"),
         }
         assert!(
@@ -629,6 +673,7 @@ async fn a_copy_of_too_many_groups_is_given_up() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    log.line("groups and segments").await;
 }
 
 /// A copy whose log, within the entries a copy may have, is larger than
@@ -774,7 +819,7 @@ async fn a_conversation_opens_where_it_moved_though_its_old_server_is_gone() {
     }
     cut.send_replace(true);
     landed(b, id).await;
-    assert_eq!(messages(b, id).await, messages(a, chat.space).await);
+    assert_eq!(messages(b, id).await, copied(a, chat.space).await);
     open_once_landed(&mut at_b_bob, id).await;
     let entry = at_b_bob
         .entry(&chat.bob.identity, invite(b"after the move"))
@@ -942,7 +987,7 @@ async fn the_sweep_resumes_a_copy_whose_copier_stopped() {
     moose_server::moves::sweep(&b.app).await.unwrap();
     landed(b, id).await;
     assert!(at_b_bob.open_space(id).await.unwrap().member);
-    assert_eq!(messages(b, id).await, messages(a, chat.space).await);
+    assert_eq!(messages(b, id).await, copied(a, chat.space).await);
 }
 
 /// A copier whose copy another copier took over while it waited on the
@@ -1113,6 +1158,7 @@ async fn a_server_all_members_belong_to_hosts_their_conversation_if_its_operator
                 &c.app,
                 &host_a,
                 &log,
+                Give::Nothing,
                 Some(&grant),
                 Duration::from_secs(10),
                 1 << 20,
@@ -1501,7 +1547,7 @@ async fn a_conversation_lands_while_other_copies_take_every_place() {
     chat.at_a_bob.submit(moved).await.unwrap();
 
     landed(b, id).await;
-    assert_eq!(messages(b, id).await, messages(a, chat.space).await);
+    assert_eq!(messages(b, id).await, copied(a, chat.space).await);
     assert_eq!(b.app.media.lacking(id).await.unwrap().0, 0);
 }
 
@@ -1564,6 +1610,55 @@ async fn message_ids_are_given_once_while_conversations_land() {
     }
     landing.await.unwrap();
     assert_eq!(twice, 0, "ids given twice, of {}", given.len());
+}
+
+/// Where a landing reads how far ids were given, it never reads further than
+/// they were: it would leave ids to be given that the conversation holds.
+#[tokio::test]
+async fn the_last_id_given_never_goes_back_while_ids_are_given() {
+    let server = TestServer::start().await;
+    let last = sqlx::query_scalar::<_, Option<i64>>(moose_server::moves::LAST_ID_GIVEN);
+    assert_eq!(last.fetch_one(&server.pool).await.unwrap(), None);
+    // Read in the database, as often as it can: PostgreSQL shows a value
+    // ahead for less than a microsecond.
+    sqlx::raw_sql(
+        "CREATE FUNCTION went_back(read text, times int) RETURNS bigint LANGUAGE plpgsql AS $$
+         DECLARE last bigint := 0; now bigint; back bigint := 0;
+         BEGIN
+             FOR n IN 1..times LOOP
+                 EXECUTE read INTO now;
+                 IF now < last THEN back := back + 1; END IF;
+                 last := now;
+             END LOOP;
+             RETURN back;
+         END $$",
+    )
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let mut giving = Vec::new();
+    for _ in 0..4 {
+        let pool = server.pool.clone();
+        giving.push(tokio::spawn(async move {
+            sqlx::raw_sql(
+                "DO $$ BEGIN
+                     FOR n IN 1..1500000 LOOP PERFORM nextval('messages_id_seq'); END LOOP;
+                 END $$",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+        }));
+    }
+    let back: i64 = sqlx::query_scalar("SELECT went_back($1, 500000)")
+        .bind(moose_server::moves::LAST_ID_GIVEN)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(back, 0);
+    for given in giving {
+        given.await.unwrap();
+    }
 }
 
 /// While a landing moves the id sequence, a message waits for its id.

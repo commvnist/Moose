@@ -49,7 +49,7 @@ Thread replies, forum posts and pin lists are ordinary sealed messages of the ch
   - `pins` needs Manage Messages in the channel, else `NOT_PERMITTED`.
   - `MALFORMED`: `thread` or `pins` in a conversation (a space other than the community), `control` with `thread` or `pins`, `pins` with `thread`, or `pins` with attachments. Thread replies may carry files.
 - `StoredMessage`: `thread` (50), `pins` (51), `replies` (52, messages in the thread this message roots, history answers only), `last_reply_at` (53, the newest one's server time).
-- `GetHistory`: `thread` (50) lists one thread (0, the default, the channel itself without pin lists, as before); `pins` (51) lists only pin lists, newest first, paged by `before`; `ids` (52, at most 50) returns those messages of the channel whatever their thread, ignoring the other filters. Readers of the channel only, as before; `limit` as before.
+- `GetHistory`: `thread` (50) lists one thread (0, the default, the channel itself without pin lists, as before); `pins` (51) lists only pin lists, newest first, paged by `before`; `ids` (52, at most 50) returns those messages of the channel whatever their thread, ignoring the other filters; `control` (70, `ControlRows`) leaves out the rows that carry keys and show nothing, or lists those alone, in the channel or a thread, and `Messages.control_apart` (70) says that the answer went by it. Readers of the channel only, as before; `limit` as before.
 - `peers.proto` `PeerMessage`: `thread` (50), `pins` (51), so moves and replicas keep the indexes. A server without them stores replies and pin lists as plain channel messages, which new apps still place by sealed content.
 
 ### Client rules

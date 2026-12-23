@@ -87,11 +87,13 @@ machine has another public address, or its address changes, set it:
 | `sudo moose update` | start a newer version (see [Updating](#updating)) |
 | `sudo moose rollback` | go back to the version before |
 | `sudo moose backup` | back up now; it also happens each night |
+| `sudo moose backup-key` | have backups [encrypted](#encrypted-backups) |
 | `sudo moose restore` | put a backup back, here or on a new machine |
 | `sudo moose restored yes` (or `no`) | after you put a database in place by hand: say whether it went back in time |
 | `sudo moose set` | see the settings, and `set NAME=value` to change one |
 | `sudo moose start` | start the server, after it or a part of it stopped |
 | `sudo moose logs` | read what the server wrote in the last 2 days |
+| `sudo moose private` | [hide the server](#private-mode) from anyone without its link |
 | `sudo moose accounts` | see the accounts here, and [suspend or delete one](#suspending-or-deleting-an-account) |
 | `sudo moose uninstall` | stop the server and keep its data |
 
@@ -123,7 +125,12 @@ Some settings people look for (all are [below](#every-setting)):
   quarter of the rest for your members' conversations. Files in
   conversations are refused once their part is full, so raise the limit if
   your people mostly write each other directly. Of what is left, no one
-  person or other server takes more than a share. In the last quarter of the
+  person or other server takes more than a share: what someone sent in
+  conversations counts for 30 to 60 days, or until it disappears by itself
+  if that is sooner. It counts no longer once they delete it, or once
+  Valkey, which holds this in memory only, restarts. Files that others
+  delete, or that go when a report is closed, go on counting for that time,
+  since the server doesn't keep who sent them. In the last quarter of the
   limit, the 1 GB of files each person may start an hour shrinks as space
   runs out.
 
@@ -144,6 +151,85 @@ because its own was out of reach can change hands there once its old server
 has answered, or a week later.
 
 Notifications need no setting up.
+
+## Private mode
+
+Anyone who opens your server's address sees that it is a Moose server. In
+private mode they get an empty page instead, and "not found" at every other
+address, as from a web server with nothing on it. Only someone with your
+server's link gets further. It is off unless you turn it on.
+
+| Type | To |
+|---|---|
+| `sudo moose private on` | hide the server; it first says who would be shut out |
+| `sudo moose private link` | see the link |
+| `sudo moose private new-link` | make another link; the old one goes on working beside it |
+| `sudo moose private forget-old` | end the old link |
+| `sudo moose private off` | let anyone see the server again |
+
+The link looks like `https://chat.example.org/`, with 32 letters and digits
+and a `/` after it. It signs nobody in, and lets nobody make an account who
+couldn't before: it only shows that the server is there. Invites and the
+setup link have it in them.
+
+**Who gets in.** People who are signed in stay signed in, if their app has
+been open since the server was updated to a version with private mode: each
+app learns the link by itself then. So update first, and turn private mode on
+some days later. `private on` says how many devices haven't learned it, and
+asks before it goes on. For each of those, and for each new device, open the
+link there; in the desktop and Android apps, paste it where they ask for an
+invite. The same goes for a browser whose data was cleared. An app put on an
+iPhone's home screen takes it along from the browser from iOS 17.2.
+
+Invite links made before stop working, so make new ones. So do the addresses
+of webhooks: give each service the new one, with what stands after the `/` in
+your link right after the server's name
+(`https://chat.example.org/<the 32 characters>/v1/…`). A bot needs the same.
+
+**Other servers.** If your people share conversations with people on another
+server, that server has to get in too. The two tell each other by themselves,
+once both run a version that knows private mode. `private on` refuses while
+one can't get in yet, and names it: its members would see those conversations
+as abandoned, and could take them over. Ask its owner to update, or go on
+without it by adding `--cut-off` and its name.
+
+**If the link got out,** `sudo moose private new-link` makes another, and
+people's apps change over the next time they are open. Webhooks, bots and
+open invites don't: those with the old link in their address stop when it
+ends. So give webhooks and bots the new address and make new invites, give
+people's apps some days, then type `sudo moose private forget-old`. To do both
+at once, add `--now` to `new-link`: whoever's app isn't open at that moment
+then has to open the new link, and webhooks, bots and open invites stop until
+you have done the same for them. If you see your own server's empty page,
+`sudo moose private link` on its machine always shows the way in.
+
+**Backups.** Each of these changes ends with a backup, so that restoring the
+newest one brings the server back as it is now, and not with a link you ended.
+If that backup can't be made, the change stays and the command says so.
+
+**What stays visible.** Private mode hides what the server is, not that a
+machine is there:
+
+- Its name: in DNS, in the public logs of certificates (for good, also those
+  from before), and in each connection to it.
+- That it runs Caddy, a web server many sites use, and that TCP port 7881 is
+  open, for calls.
+- Traffic: who connects, when and how much. A call looks like a call.
+- What search engines, archives or people saw before you turned it on.
+- To the services that deliver notifications, the server's name; to GitHub,
+  that it fetches updates.
+- To everyone who ever had the link, that the server is there. A new link
+  doesn't make them forget.
+- On a device that opened the link: the browser may keep it in its history,
+  and so does the chat it was sent in.
+
+On the server's machine the link is in `/opt/moose/.env`, in backups that
+aren't [encrypted](#encrypted-backups), and in the configuration Caddy saves
+for itself, in its volume `moose_caddy_config`. Whoever can read those has it.
+
+If another web server or proxy of yours stands in front, only that one can
+hide what it answers by itself. `sudo moose doctor` asks as a stranger would
+and says when something shows.
 
 ## Updating
 
@@ -190,6 +276,17 @@ This runs the version before again, with your messages, files and settings
 as they are now. Updates then stay on that version, and say so, until you
 run `sudo moose update --newest`. To go back to another version, name its
 backup: `sudo moose rollback 20261219T101500Z`.
+
+While a version before 0.10 runs, people who set themselves to appear
+offline show as online, and "Do not disturb" holds back no notifications on
+devices whose app is closed. Both work again after the next update; nobody
+has to set anything anew.
+
+A version before 0.10 has no private mode. If yours is on, the rollback
+stops and says so, since strangers would see the server; `--visible` goes back
+all the same. Webhooks and bots on addresses with your link's 32 characters
+stop meanwhile. The next `sudo moose update --newest` hides the server again,
+with the same link, and they work again.
 
 If the earlier version can't use the database as it is now, the rollback
 says so and leaves the server as it was. Then you can go back with that
@@ -240,11 +337,74 @@ losing the backups here doesn't empty the copy too. Delete old ones
 there yourself now and then.
 
 Whoever can read a copy can't read messages or files, which are end-to-end
-encrypted, but can see who is in what and when they wrote, and can pretend
-to be your server. Keep it where only you can read it.
+encrypted, but can see who is in what, when they wrote, who has set
+themselves to appear offline and until when they don't want to be disturbed,
+and can pretend to be your server. So have your backups
+[encrypted](#encrypted-backups), or keep copies where only you can read them.
 
 `sudo moose doctor` says when the last one was made. To turn them off:
 `sudo systemctl disable --now moose-backup.timer`.
+
+### Encrypted backups
+
+```sh
+sudo moose backup-key
+```
+
+It shows a key, once. Save it in your password manager or on paper, and not
+only on this machine, then paste it back to show that you have it. From then
+on each backup's database and settings are encrypted, and so are those already
+here. An install or update at a terminal offers this too.
+
+Making backups, updating and `moose rollback` go on without the key. It is
+needed to put a backup back: `sudo moose restore` and `rollback --with-data`
+ask for it. A script gives it on standard input, which leaves no copy of it
+on the server: `sudo moose restore --yes --key-file - < /media/usb/key`.
+`--key-file /root/key` reads it from a file on the server. Delete that file
+afterwards: whoever copies it with the backups can open them.
+
+**If you lose the key,** nobody can open those backups. The server runs on,
+so make another: `sudo moose backup-key new`. That also helps if someone else
+may have seen it, for the backups made from then on. The older ones still
+need the old key, so keep that for as long as any of them is left, here or
+elsewhere: the file `key` in a backup's folder names the key that opens it.
+Only if the key and the machine are both lost is everything lost. To see
+whether the key you saved is the right one: `sudo moose backup-key check`.
+
+What this does and doesn't do:
+
+- A copy tells how big the database is, how many files members sent, their
+  sizes and dates, which version ran and when. Not who is on the server, nor
+  its name.
+- The server's own disk still holds the database as it is, and its settings.
+  Someone who takes that disk needs no backup. Only encrypting the whole disk
+  helps there.
+- Copies you made elsewhere before stay readable. The line above copies the
+  encrypted files beside them and deletes nothing: delete `postgres.dump` and
+  `.env` in each folder there yourself. What is deleted can be recovered from
+  a disk for a while, here too.
+- Put back only copies that nobody else could write to: whoever has
+  `/opt/moose/backup-recipient` can make a false one that opens with your key.
+- The key stays on the screen until you press Enter, and is cleared from it
+  and from what scrolled by where the terminal allows that. If yours keeps a
+  log, delete it.
+
+The encryption is [age](https://age-encryption.org)'s, with keys that also
+hold against quantum computers. So a backup opens without Moose, on any
+computer with age 1.3 or later and a file `key` that holds your key:
+
+```sh
+age -d -i key -o postgres.dump postgres.dump.age
+```
+
+A version of `install.sh` before 0.10 doesn't see encrypted backups. It
+deletes none, and can't put one back: use the newest. The one your server has
+is that of the newest version it ever ran, also after a `rollback`. So use
+only `sudo moose …` then: an older `install.sh` that you download and run
+becomes the server's own, and the nightly backups are readable again.
+`sudo moose update --newest` puts that right.
+
+To go back to readable backups, delete `/opt/moose/backup-recipient`.
 
 ## Putting a backup back
 
@@ -341,7 +501,8 @@ notice when a copy or snapshot of the whole disk is put back: say
 2. Copy the newest folder in `/opt/moose/backups` to the new machine, with
    everything in it (`rsync -aH`).
 3. Point your domain's DNS record at the new machine.
-4. On the new machine, with Docker installed:
+4. On the new machine, with Docker installed and, if the backup is encrypted,
+   its key at hand:
 
 ```sh
 curl -fLO https://github.com/commvnist/Moose/releases/latest/download/install.sh
@@ -353,8 +514,16 @@ says so and stops: add `--releases` to go over to the signed releases, or
 [build it here](#building-it-yourself) first. After a rollback, it sets up
 the release you went back to, or the newest one if that was a build of yours.
 
+If the server was in [private mode](#private-mode) when the backup was made,
+it is on the new machine too, and the command ends with its link. If it wasn't,
+strangers see the server as soon as it starts; the command says so, and
+`sudo moose private on` hides it. A backup older than your last change of
+links brings back the links of then: a newer one doesn't work any more, and one
+you ended works again. The command says how to end it.
+
 People's apps carry on by themselves once DNS points at the new machine. The
-same command brings a server back after its machine is lost.
+same command brings a server back after its machine is lost. If the backup was
+encrypted, those made on the new machine are too, with the same key.
 
 ## When something is wrong
 
@@ -369,6 +538,7 @@ can show it to someone who helps.
 | Calls don't connect, text works | TCP 7881 or UDP 7882 is closed, or the machine's address changed | Open both in your provider's or router's firewall. Check `MOOSE_PUBLIC_IP` with `sudo moose set`. |
 | Nobody can send | The disk is full | Free some space or add a disk. The server goes on by itself then. Files members sent are kept; old backups in `/opt/moose/backups` can go. |
 | People read that their clock is off, and it isn't | The server's clock is wrong | `sudo timedatectl set-ntp true` |
+| Disappearing messages went too soon, or stay | The server's clock is wrong, or was when they were sent: one sent while it was days behind goes days early. After a jump ahead, and after more than an hour off, the server deletes none for an hour, so that you can set the clock right. A server that never runs for an hour at a stretch deletes none at all; up-to-date apps still clear theirs | `sudo timedatectl set-ntp true` |
 | Someone's right password is refused with "Slow down" | Others are guessing at it. The last 10 places they signed in from can still sign in; a new one can't until it stops, nor can a home connection whose IPv4 address changed | Sign in with a passkey, or go on with a device that is already signed in. |
 | `doctor` says another server changed its key | It was set up anew, or someone else answers under its name | [Ask its owner](other-servers.md#when-another-servers-key-changes) |
 | Someone can't send or get in after a restore | Their app is ahead of the server | [Putting a backup back](#putting-a-backup-back) |
@@ -428,7 +598,8 @@ in [Your server and other servers](other-servers.md).
 
 Everything is in `/opt/moose`: `compose.yaml`, `Caddyfile`, `livekit.yaml`,
 `.env` with the settings, the database's password and the call server's key,
-and `backups`. Only root can read the last two. The data is in Docker
+and `backups`. Only root can read the last two. `.age` holds the program that
+encrypts backups, once that was needed. The data is in Docker
 volumes: `moose_postgres` holds the database, `moose_media` the files
 members attach, and `moose_caddy_data` the HTTPS certificates. Messages and
 files are end-to-end encrypted: the server can't read them.
@@ -788,7 +959,10 @@ Valkey, and updates keep the count.
 
 If you start the processes yourself, stop those of the old version before
 you start the first of a new one, or of an older one on the way back.
-They take turns bringing the database up to date.
+They take turns bringing the database up to date. If you also run a Valkey
+of your own, turn off its saving and its log of slow commands (`--save ""
+--appendonly no --slowlog-log-slower-than -1`): it holds how many megabytes
+of files each person sent lately, which is meant to be on no disk.
 
 Each open app or browser tab keeps a connection, and each connection holds
 an open file in the server process. As it starts, the server raises its

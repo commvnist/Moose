@@ -11,6 +11,7 @@ use std::time::Duration;
 use common::kept::*;
 use common::*;
 use moose_core::address::Host;
+use moose_server::doors::Give;
 use moose_server::peer;
 
 const A: &str = "a.example";
@@ -37,15 +38,13 @@ fn hub_request(
 }
 
 /// Sends `request`, signed for conversation `hub_space` on a.example, as a
-/// `ToHub` frame on the replica `client.space` at the client's home; the
-/// hub's reply. Frames the hub's stream passes on meanwhile are kept as
-/// the client's events.
-async fn through_home(
+/// `ToHub` frame on the replica `client.space` at the client's home; its id.
+async fn send_to_hub(
     client: &mut Client,
     person: &Person,
     hub_space: u64,
     request: Request,
-) -> Result<Reply, pb::Error> {
+) -> u64 {
     let id = client.next_id;
     client.next_id += 1;
     let inner = pb::ClientFrame {
@@ -67,6 +66,18 @@ async fn through_home(
         .send(WsMessage::Binary(frame.encode_to_vec().into()))
         .await
         .unwrap();
+    id
+}
+
+/// As [`send_to_hub`]; the hub's reply. Frames the hub's stream passes on
+/// meanwhile are kept as the client's events.
+async fn through_home(
+    client: &mut Client,
+    person: &Person,
+    hub_space: u64,
+    request: Request,
+) -> Result<Reply, pb::Error> {
+    let id = send_to_hub(client, person, hub_space, request).await;
     loop {
         match client.frame().await {
             Frame::FromHub(bytes) => {
@@ -118,6 +129,178 @@ fn entries_of(reply: Reply) -> Vec<Signed> {
         Reply::Entries(e) => e.entries,
         other => panic!("unexpected reply {other:?}"),
     }
+}
+
+const DOOR: &str = "00112233445566778899aabbccddeeff";
+
+/// What a home asks of a conversation's hub for its own accounts carries its
+/// door, but not once the only one it asks for is banned there.
+#[tokio::test]
+async fn a_hub_gets_the_door_of_a_home_that_asks_for_someone_not_banned_there() {
+    let to_a = Recorder::start().await;
+    let mut all = servers_each(&[A, B], |i, _, c| {
+        if i == 1 {
+            c.door = moose_server::doors::Door::parse(DOOR);
+            to_a.between(c, A);
+        }
+    })
+    .await;
+    let (mut b, a) = (all.pop().unwrap(), all.pop().unwrap());
+    let chat = conversation(&a, pb::SpaceKind::Direct).await;
+    let mut at_b_bob = at_home(&b, &chat.bob, "bob@b.example").await;
+    let copy = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    let listen = format!("/v1/peer/spaces/{}/listen", chat.space);
+    for door in [Some(DOOR.to_string()), None] {
+        if door.is_none() {
+            banned_from(&b, &chat.bob).await;
+        }
+        to_a.forget();
+        b = b.restart_with(|_| {}).await;
+        // The copy's lease was the stopped server's.
+        sqlx::query("UPDATE spaces SET progress_at = NULL WHERE replica")
+            .execute(&b.pool)
+            .await
+            .unwrap();
+        let document = chat.bob.document_at("bob@b.example", 1);
+        let (mut at_b_bob, _) = Client::login_with(&b, &chat.bob, document).await;
+        at_b_bob.space = copy;
+        let open = Request::OpenSpace(pb::OpenSpace {});
+        send_to_hub(&mut at_b_bob, &chat.bob, chat.space, open).await;
+        // For him, and for the copy it follows.
+        for path in [listen.as_str(), "/v1/peer/heads"] {
+            until(path, || async { to_a.doors(path).last() == Some(&door) }).await;
+        }
+    }
+}
+
+/// Bob's app reads through his home a conversation that only Carol, a
+/// stranger there, asked it to copy: it counts for him from then on.
+#[tokio::test]
+async fn a_hub_gets_the_door_once_someone_at_home_reads_through_it() {
+    let to_a = Recorder::start().await;
+    let all = servers_each(&[A, B], |i, _, c| {
+        if i == 1 {
+            c.door = moose_server::doors::Door::parse(DOOR);
+            to_a.between(c, A);
+        }
+    })
+    .await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    let carol = Person::new();
+    let theirs = "carol@c.example";
+    join_by_invite(a, &mut chat.at_a_alice, &chat.alice, &carol, theirs).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let (mut at_b, _) = Client::login_with(b, &carol, carol.document_at(theirs, 1)).await;
+    at_b_bob.space = until_kept(&mut at_b, A, chat.space, &chat.root).await;
+    let open = Request::OpenSpace(pb::OpenSpace::default());
+    through_home(&mut at_b_bob, &chat.bob, chat.space, open)
+        .await
+        .unwrap();
+    let listen = format!("/v1/peer/spaces/{}/listen", chat.space);
+    assert_eq!(to_a.doors(&listen), [Some(DOOR.into())]);
+    assert!(to_a.doors("/").contains(&None), "it was told before");
+}
+
+/// Every kind of request that a server sends another, to one that isn't told
+/// its door: only someone banned there deals with it.
+#[tokio::test]
+async fn no_kind_of_request_gives_the_door_to_a_server_that_isnt_told() {
+    let to_a = Recorder::start().await;
+    let all = servers_each(&[A, B], |i, _, c| {
+        if i == 1 {
+            c.door = moose_server::doors::Door::parse(DOOR);
+            to_a.between(c, A);
+        }
+    })
+    .await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    let carol = Person::new();
+    let theirs = "carol@c.example";
+    join_by_invite(a, &mut chat.at_a_alice, &chat.alice, &carol, theirs).await;
+    stored_file(a, chat.space).await;
+    // Bob has a conversation at home, which he would move to A.
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let mine = at_b_bob.create_space(pb::SpaceKind::Group).await.unwrap();
+    at_b_bob.open_space(mine).await.unwrap();
+    let found = Change::Found(pb::Found {
+        name: "Mine".into(),
+        owner_document: Some(chat.bob.document_at("bob@b.example", 1)),
+        kind: pb::SpaceKind::Group.into(),
+        ..Default::default()
+    });
+    let found = sign_entry(&chat.bob.identity, 0, None, now(), found);
+    at_b_bob.submit(found).await.unwrap();
+    banned_from(b, &chat.bob).await;
+    // Carol, a stranger there, asks for a copy of the one on A.
+    let (mut at_b, _) = Client::login_with(b, &carol, carol.document_at(theirs, 1)).await;
+    let copy = until_kept(&mut at_b, A, chat.space, &chat.root).await;
+    let document = chat.bob.document_at("bob@b.example", 1);
+    let (mut at_b_bob, _) = Client::login_with(b, &chat.bob, document).await;
+    at_b_bob.space = copy;
+    let open = Request::OpenSpace(pb::OpenSpace::default());
+    through_home(&mut at_b_bob, &chat.bob, chat.space, open)
+        .await
+        .unwrap();
+    let read = Request::GetEntries(pb::GetEntries::default());
+    through_home(&mut at_b_bob, &chat.bob, chat.space, read)
+        .await
+        .unwrap();
+    at_b_bob.open_space(mine).await.unwrap();
+    let away = Change::HubMove(pb::HubMove {
+        space: 9,
+        to_domain: A.into(),
+        reason: pb::MoveReason::Manual as i32,
+        base_sequence: 0,
+        reachability: vec![],
+    });
+    let entry = at_b_bob.entry(&chat.bob.identity, away).await;
+    at_b_bob.submit(entry).await.unwrap_err();
+    // And this one, which lands on B.
+    let (mut at_a, _) =
+        Client::login_with(a, &chat.bob, chat.bob.document_at("bob@b.example", 1)).await;
+    at_a.open_space(chat.space).await.unwrap();
+    until("the hub is asked for its head", || async {
+        !to_a.doors("/v1/peer/heads").is_empty()
+    })
+    .await;
+    move_there(&mut at_a, &chat.bob, B, copy).await;
+
+    // What this server answers to others is what it asks them for.
+    let routes = include_str!("../src/lib.rs").split('"');
+    let kinds: std::collections::BTreeSet<&str> =
+        routes.filter(|r| r.starts_with("/v1/peer/")).collect();
+    assert!(kinds.len() > 10, "{kinds:?}");
+    let elsewhere = [
+        // Asked of a network peer alone, which is told (networks.rs).
+        "/v1/peer/replicas",
+        // a_failover_gives_the_door_to_no_home_only_someone_banned_has.
+        "/v1/peer/failover",
+        "/v1/peer/reach",
+    ];
+    for kind in kinds {
+        let mut parts = kind.split("{space}");
+        let (before, after) = (parts.next().unwrap(), parts.next().unwrap_or_default());
+        let after = after.split('{').next().unwrap();
+        let asked = || {
+            let paths = to_a.paths();
+            let mut paths = paths.iter().filter_map(|path| path.strip_prefix(before));
+            paths.any(|rest| {
+                let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+                if after.ends_with('/') {
+                    rest.starts_with(after)
+                } else {
+                    rest == after
+                }
+            })
+        };
+        if !elsewhere.contains(&kind) {
+            until(kind, || async { asked() }).await;
+        }
+    }
+    let told = to_a.doors("/");
+    assert!(told.iter().all(Option::is_none), "the door went out");
 }
 
 /// Bob, at home on b.example, reads and changes the conversation on
@@ -287,7 +470,7 @@ async fn post_relayed(
         .post(
             &to,
             &path,
-            &signature,
+            (&signature, Give::Nothing),
             body,
             Duration::from_secs(10),
             1 << 20,
@@ -475,7 +658,7 @@ async fn a_newer_stream_for_a_device_and_conversation_ends_the_older() {
             .post_streaming(
                 &to,
                 &path,
-                &signature,
+                (&signature, Give::Nothing),
                 body,
                 Duration::from_secs(10),
                 Duration::from_secs(60),
@@ -487,7 +670,14 @@ async fn a_newer_stream_for_a_device_and_conversation_ends_the_older() {
         streams.push(response);
     }
     let bob = chat.bob.id();
-    let connections = || a.app.presence.lock().unwrap().get(&bob).copied();
+    let connections = || {
+        a.app
+            .presence
+            .lock()
+            .unwrap()
+            .get(&bob)
+            .map(|h| h.connections())
+    };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while connections() != Some(1) {
         assert!(
@@ -829,7 +1019,7 @@ async fn a_removed_devices_stream_ends_and_its_members_other_ones_go_on() {
         let posted = b.app.peers.post_streaming(
             &to,
             &path,
-            &signature,
+            (&signature, Give::Nothing),
             body,
             limit,
             Duration::from_secs(60),
@@ -908,7 +1098,7 @@ async fn a_member_suspended_at_the_hub_is_shut_out_through_their_home_too() {
     let mut stream = b
         .app
         .peers
-        .post_streaming(&to, &path, &signature, body, limit, lasts)
+        .post_streaming(&to, &path, (&signature, Give::Nothing), body, limit, lasts)
         .await
         .unwrap();
     assert_eq!(stream.status(), 200);
@@ -955,6 +1145,7 @@ async fn a_hub_notes_a_homes_contact_on_each_request_a_failed_over_copy_never_ma
             &b.app,
             &Host::parse(A).unwrap(),
             &path,
+            Give::Nothing,
             None,
             within,
             1 << 20,

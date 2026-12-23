@@ -20,8 +20,10 @@ release of that tag and made by `scripts/release.sh`:
 | `SHA256SUMS.sig` | `SHA256SUMS` signed with the release key |
 | `moose-image-linux-amd64.tar.gz` | the server image, for `docker load`: what a server downloads |
 | `install.sh`, `compose.yaml`, `Caddyfile`, `livekit.yaml`, `after-restore.sql` | what installs a server and runs it, from `deploy/` |
+| `moose-age.tar.gz` | [age](https://age-encryption.org) 1.4.0, which encrypts backups and opens them, as it is in the image ([below](#the-copy-of-age)) |
 | `moosed-linux-amd64` | the server alone, as it is in the image |
 | `moose-web.tar.gz` | the web app alone, as it is in the image |
+| `moose-web.files`, `moose-web.headers` | what a server of this release sends of the web app ([below](#what-a-server-sends-of-the-web-app)) |
 | `moose-windows-x64.exe` | the desktop app's installer for Windows |
 | `moose-linux-x64.AppImage`, `moose-linux-amd64.deb` | the desktop app for Linux: for any distribution, and for Debian and Ubuntu |
 | `moose-android.apk` | the Android app, signed with its own key as well |
@@ -53,10 +55,11 @@ size 98765 install.sh
 It is UTF-8 text whose lines end in a line feed. The first is `Moose v` and
 the version: three numbers with dots between, compared number by number.
 Each other line is a word, a space and the rest: `commit`; `date`, the day
-of the release as in the changelog; and one `size` for each file, in bytes,
+of the release as in the changelog; `previous`, the version of the release
+before it; and one `size` for each file, in bytes,
 then the file's name, which has no space in it. Skip a line whose first word
 you don't know: later releases may add some. `date` and `size` are there
-since 0.9.0.
+since 0.9.0, `previous` since 0.10.0.
 
 Before using any of it, check in this order, and use nothing if one fails:
 
@@ -70,6 +73,36 @@ Before using any of it, check in this order, and use nothing if one fails:
    controls the page can offer it again.
 4. The SHA-256 of each file you take is the one `SHA256SUMS` gives.
 
+### What a server sends of the web app
+
+For a program that checks whether a server sends a release's web app, and
+nothing else. Both files are UTF-8 text, there since 0.10.0.
+
+`moose-web.files` has a line for each file: its SHA-256 in 64 hexadecimal
+digits, two spaces, and its path, without a slash in front. A server sends
+`assets/x.js` at `/assets/x.js`, and `index.html`, the page, at `/` and at
+every path that is neither another file's, nor under `/assets/`, nor the
+server's own, `/invite` for one. Where a file has a copy that ends in `.gz`, a browser is sent that one's
+bytes, and a program that doesn't ask for `gzip` the other's: look at both.
+Caddy compresses the rest on the way, so compare those once unpacked.
+
+`moose-web.headers` has a line for each header of each path, the page's
+under `/`:
+
+```
+/ content-type: text/html
+/assets/index-3f2a.js cache-control: public, max-age=31536000, immutable
+```
+
+It is the path, a space, the header's name in small letters, a colon, a space
+and its value. A server of that release, installed as it comes, sends each of
+them exactly so over HTTPS. In [private mode](self-hosting.md#private-mode)
+it does so only for who came by its link. It sends others too, which say how
+and when it was sent (`date`, `content-length`, `content-encoding`, `etag`, `vary` and the
+like). None of those makes a browser load or open anything, as `refresh`,
+`link`, `location`, `content-location` or a second `content-security-policy`
+could: a server that sends one of these with a file isn't as it was released.
+
 ## Checking a release
 
 From a checkout of the repository, with the release's files in a folder:
@@ -81,8 +114,10 @@ scripts/verify-release.sh path/to/release-files
 It checks the signature on `SHA256SUMS` against `deploy/release-signers`
 and each file against `SHA256SUMS`, and says which commit the release was
 built from. It needs all of the release's files in the folder and no others.
-For a release before 0.9.0, use the script of that release's tag. To check
-the tag:
+A release before 0.10.0 has no
+`moose-web.files`, `moose-web.headers` and `moose-age.tar.gz`, and the script
+doesn't ask for them there. For a release before 0.9.0, use the script of
+that release's tag. To check the tag:
 
 ```sh
 git -c gpg.ssh.allowedSignersFile=deploy/release-signers tag -v vX.Y.Z
@@ -153,11 +188,44 @@ docker rm "$id"
 diff -r web-release web-image && echo "The same web app."
 ```
 
+## The copy of age
+
+`moose-age.tar.gz` holds the two programs `age` and `age-keygen` and their
+licence (BSD-3-Clause), byte for byte as in the archive their maker published.
+`deploy/Dockerfile` takes that archive by its SHA-256. The one for 1.4.0 was
+checked on 22 December 2026, for amd64 and arm64: the hashes are those its
+release page gives, and its [Sigsum](https://www.sigsum.org) proofs are valid,
+so its maker signed these files and that is on public record. To check again,
+with Go installed:
+
+```sh
+u=https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz
+curl -fLO "$u" && curl -fLO "$u.proof"
+printf '%s\n' \
+  'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIM1WpnEswJLPzvXJDiswowy48U+G+G1kmgwUE2eaRHZG' \
+  'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAz2WM5CyPLqiNjk7CLl4roDXwKhQ0QExXLebukZEZFS' > age-keys
+go run sigsum.org/sigsum-go/cmd/sigsum-verify@v0.13.1 -k age-keys -P sigsum-generic-2025-1 \
+  "${u##*/}.proof" < "${u##*/}" && sha256sum "${u##*/}"
+```
+
+The keys are those in age's own
+[SIGSUM.md](https://github.com/FiloSottile/age/blob/v1.4.0/SIGSUM.md). Whoever
+moves the Dockerfile to another version does this first, for both archives,
+and changes the version and date here.
+
 ## Making a release (maintainers)
 
 1. On `main`, a release commit sets the version (Cargo.toml, desktop,
-   Android with a higher `versionCode`, `sdk/bot`) and dates the changelog's
-   section. Push it.
+   Android with a higher `versionCode`, `sdk/bot`, `OWN_VERSION` in
+   `deploy/install.sh`) and dates the changelog's section. The fuzz targets'
+   lock file follows the new `Cargo.lock`:
+
+   ```sh
+   cp Cargo.lock fuzz/Cargo.lock
+   cargo metadata --manifest-path fuzz/Cargo.toml --format-version 1 >/dev/null
+   ```
+
+   Push it.
 2. On the machine holding the private half of the key in
    `deploy/release-signers`, which needs what `scripts/check.sh` needs and
    no Moose server on it. The apps also need wine (on Ubuntu,

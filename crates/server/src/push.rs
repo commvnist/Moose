@@ -124,6 +124,11 @@ impl Kind {
         !matches!(self, Kind::All)
     }
 
+    /// About the account's safety: these go whatever else holds pushes back.
+    fn of_safety(self) -> bool {
+        matches!(self, Kind::Account | Kind::SignIn)
+    }
+
     fn name(self) -> &'static str {
         match self {
             Kind::Message => "message",
@@ -145,7 +150,8 @@ struct Job {
 }
 
 /// A stored subscription: its endpoint, browser key and auth secret.
-type StoredSubscription = (String, Vec<u8>, Vec<u8>);
+/// Then whether its account has pushes held back now.
+type StoredSubscription = (String, Vec<u8>, Vec<u8>, bool);
 
 /// A session, by its token's hash, and a place it is pushed for: a wake
 /// token's id, or empty for this server.
@@ -175,6 +181,8 @@ pub struct Push {
     /// When each device was last woken from each space here, and whether
     /// that wake was urgent.
     woken: Mutex<HashMap<(u64, PublicKey), (Instant, bool)>>,
+    /// The wakes other servers asked for that wait to be made ([`Held`]).
+    held: Held,
     /// Wakes to post, each with its device's home.
     outbound: mpsc::Sender<(String, Outbound)>,
     outbound_jobs: Mutex<Option<mpsc::Receiver<(String, Outbound)>>>,
@@ -182,6 +190,38 @@ pub struct Push {
 
 /// A wake to post to a device's home: its token and kind.
 type Outbound = (Vec<u8>, Kind);
+
+/// By token, when a wake was last held back as its account was quiet, and of
+/// what kind: the first urgent one's. Each is waited for ([`rested`]) and
+/// made then.
+type Held = Mutex<HashMap<Vec<u8>, (tokio::time::Instant, Kind)>>;
+
+/// Notes that a wake of `kind` was held back now; whether none waits yet.
+fn note_held(held: &Held, token: &[u8], kind: Kind) -> bool {
+    let mut held = held.lock().expect("held lock");
+    let before = held.get(token).map(|(_, kind)| *kind);
+    let kind = before.filter(|k| k.urgent()).unwrap_or(kind);
+    held.insert(token.to_vec(), (tokio::time::Instant::now(), kind));
+    before.is_none()
+}
+
+/// Waits until the server that asked for `token`'s last held wake may ask
+/// for another, and takes it: until then its device's messages come to
+/// nothing here.
+async fn rested(held: &Held, token: &[u8]) -> Kind {
+    loop {
+        let until = {
+            let mut held = held.lock().expect("held lock");
+            let (at, kind) = held[token];
+            if at.elapsed() >= PUSH_EVERY {
+                held.remove(token);
+                return kind;
+            }
+            at + PUSH_EVERY
+        };
+        tokio::time::sleep_until(until).await;
+    }
+}
 
 /// Whether a wake of `kind` for `key` goes now: none went within 30
 /// seconds, or the last was not urgent and this one is. Records it if so.
@@ -261,6 +301,7 @@ impl Push {
             jobs: Mutex::new(Some(jobs)),
             wake_limits: ClientLimiter::new(WAKE_PER_SECOND, WAKE_BURST),
             woken: Mutex::new(HashMap::new()),
+            held: Mutex::new(HashMap::new()),
             outbound,
             outbound_jobs: Mutex::new(Some(outbound_jobs)),
         })
@@ -273,7 +314,7 @@ impl Push {
     fn wake(&self, account: &str, session: Vec<u8>, kind: Kind, token_id: Option<Vec<u8>>) {
         // One about the account always goes: a message sent just before
         // must not be able to hold it back.
-        if !matches!(kind, Kind::Account | Kind::SignIn) {
+        if !kind.of_safety() {
             // Charged first, so that one it refuses isn't kept as sent.
             let Ok(charge) = self.by_session.charge(&session, Instant::now()) else {
                 return;
@@ -305,10 +346,13 @@ impl Push {
         let sessions: Result<Vec<Vec<u8>>, _> = sqlx::query_scalar(
             "SELECT p.session FROM push_subscriptions p
              JOIN account_sessions s ON s.token_hash = p.session
-             WHERE s.name = $1 AND s.expires_at > now() AND p.session <> $2",
+             JOIN home_accounts a ON a.name = s.name
+             WHERE s.name = $1 AND s.expires_at > now() AND p.session <> $2
+               AND ($3 OR NOT coalesce(a.quiet_until > now(), false))",
         )
         .bind(name)
         .bind(but)
+        .bind(kind.of_safety())
         .fetch_all(pool)
         .await;
         match sessions {
@@ -353,15 +397,24 @@ impl Push {
     /// service says it is gone.
     async fn send(&self, pool: &PgPool, job: Job) {
         let row: Result<Option<StoredSubscription>, _> = sqlx::query_as(
-            "SELECT p.endpoint, p.p256dh, p.auth FROM push_subscriptions p
+            "SELECT p.endpoint, p.p256dh, p.auth, coalesce(a.quiet_until > now(), false)
+             FROM push_subscriptions p
              JOIN account_sessions s ON s.token_hash = p.session
+             JOIN home_accounts a ON a.name = s.name
              WHERE p.session = $1 AND s.expires_at > now()",
         )
         .bind(&job.session)
         .fetch_optional(pool)
         .await;
         let (endpoint, p256dh, auth) = match row {
-            Ok(Some(row)) => row,
+            // Asked for before the quiet time began: it isn't sent, nor
+            // counts as sent, so the first one after it goes.
+            Ok(Some((.., true))) if !job.kind.of_safety() => {
+                let place = (job.session, job.token_id.unwrap_or_default());
+                self.recent.lock().expect("recent lock").remove(&place);
+                return;
+            }
+            Ok(Some((endpoint, p256dh, auth, _))) => (endpoint, p256dh, auth),
             Ok(None) => return,
             Err(e) => {
                 tracing::warn!(error = %e, "reading a subscription to push failed; push dropped");
@@ -488,19 +541,17 @@ pub struct Subscription {
     pub auth: String,
 }
 
-/// `PUT /v1/push/subscription`: replaces the session's subscription.
-pub async fn subscribe(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    Json(s): Json<Subscription>,
-) -> Result<StatusCode, Failure> {
-    let session = session_of(&app, &headers).await?;
-    let bad = || Failure::bad_request("That push subscription isn't valid.");
+/// `s` as it is stored, its endpoint, key and secret, if pushes may go there:
+/// over HTTPS to a host given by name, unless `any_endpoint`.
+pub(crate) fn checked(
+    s: &Subscription,
+    any_endpoint: bool,
+) -> Option<(reqwest::Url, Vec<u8>, Vec<u8>)> {
     if s.endpoint.len() > MAX_ENDPOINT {
-        return Err(bad());
+        return None;
     }
-    let url = reqwest::Url::parse(&s.endpoint).map_err(|_| bad())?;
-    let scheme_ok = url.scheme() == "https" || (app.push.any_endpoint && url.scheme() == "http");
+    let url = reqwest::Url::parse(&s.endpoint).ok()?;
+    let scheme_ok = url.scheme() == "https" || (any_endpoint && url.scheme() == "http");
     // A host given as an IP address is connected to without the resolver
     // that keeps pushes to public addresses: only names are taken.
     let named = url.host_str().is_some_and(|h| {
@@ -511,18 +562,28 @@ pub async fn subscribe(
     });
     if !scheme_ok
         || url.host_str().is_none()
-        || !(named || app.push.any_endpoint)
+        || !(named || any_endpoint)
         || !url.username().is_empty()
         || url.password().is_some()
     {
-        return Err(bad());
+        return None;
     }
-    let p256dh = B64.decode(&s.p256dh).map_err(|_| bad())?;
-    let auth = B64.decode(&s.auth).map_err(|_| bad())?;
-    if auth.len() != 16 || p256dh.len() != 65 || p256::PublicKey::from_sec1_bytes(&p256dh).is_err()
-    {
-        return Err(bad());
-    }
+    let p256dh = B64.decode(&s.p256dh).ok()?;
+    let auth = B64.decode(&s.auth).ok()?;
+    let whole =
+        auth.len() == 16 && p256dh.len() == 65 && p256::PublicKey::from_sec1_bytes(&p256dh).is_ok();
+    whole.then_some((url, p256dh, auth))
+}
+
+/// `PUT /v1/push/subscription`: replaces the session's subscription.
+pub async fn subscribe(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(s): Json<Subscription>,
+) -> Result<StatusCode, Failure> {
+    let session = session_of(&app, &headers).await?;
+    let (url, p256dh, auth) = checked(&s, app.push.any_endpoint)
+        .ok_or_else(|| Failure::bad_request("That push subscription isn't valid."))?;
     sqlx::query(
         "INSERT INTO push_subscriptions (session, endpoint, p256dh, auth, updated_at)
          VALUES ($1, $2, $3, $4, now())
@@ -636,44 +697,78 @@ pub async fn wake(
         tokens.push((token, wake.kind));
     }
     Ok(Json(WakesAnswer {
-        gone: wake_tokens(&app, &tokens).await?,
+        gone: {
+            let woken = wake_tokens(&app, &tokens).await?;
+            for index in woken.held {
+                wake_later(&app, tokens[index].clone());
+            }
+            woken.gone
+        },
     }))
 }
 
-/// Wakes each token's device; answers the places of tokens this server
-/// doesn't know (never made, or their session ended).
-async fn wake_tokens(app: &App, tokens: &[(Vec<u8>, Kind)]) -> Result<Vec<usize>, ServerError> {
+/// Wakes the device of `token`, held back now as its account is quiet, once
+/// the server that asked may ask for it again, if it isn't quiet by then:
+/// what it had to say meanwhile it kept to itself, as it isn't told.
+fn wake_later(app: &Arc<App>, (token, kind): (Vec<u8>, Kind)) {
+    if !note_held(&app.push.held, &token, kind) {
+        return;
+    }
+    let app = app.clone();
+    tokio::spawn(async move {
+        let kind = rested(&app.push.held, &token).await;
+        if let Err(e) = wake_tokens(&app, &[(token, kind)]).await {
+            tracing::warn!(error = %e, "waking a device after its quiet time failed");
+        }
+    });
+}
+
+/// The places of tokens that weren't woken.
+#[derive(Default)]
+struct Unwoken {
+    /// This server doesn't know them (never made, or their session ended).
+    gone: Vec<usize>,
+    /// Their account is quiet.
+    held: Vec<usize>,
+}
+
+/// Wakes each token's device.
+async fn wake_tokens(app: &App, tokens: &[(Vec<u8>, Kind)]) -> Result<Unwoken, ServerError> {
     let ids: Vec<Vec<u8>> = tokens
         .iter()
         .map(|(t, _)| t[..TOKEN_ID_LEN].to_vec())
         .collect();
-    type Row = (Vec<u8>, Vec<u8>, Vec<u8>, String);
+    type Row = (Vec<u8>, Vec<u8>, Vec<u8>, String, bool);
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT t.id, t.hash, t.session, s.name FROM push_tokens t
+        "SELECT t.id, t.hash, t.session, s.name, coalesce(a.quiet_until > now(), false)
+         FROM push_tokens t
          JOIN account_sessions s ON s.token_hash = t.session
+         JOIN home_accounts a ON a.name = s.name
          WHERE t.id = ANY($1) AND s.expires_at > now()",
     )
     .bind(&ids)
     .fetch_all(&app.pool)
     .await?;
-    let known: HashMap<Vec<u8>, (Vec<u8>, Vec<u8>, String)> = rows
-        .into_iter()
-        .map(|(id, hash, session, account)| (id, (hash, session, account)))
-        .collect();
-    let mut gone = Vec::new();
+    let known: HashMap<Vec<u8>, Row> = rows.into_iter().map(|row| (row.0.clone(), row)).collect();
+    let mut unwoken = Unwoken::default();
     for (index, (token, kind)) in tokens.iter().enumerate() {
         let id = &token[..TOKEN_ID_LEN];
         match known.get(id) {
-            Some((hash, session, account))
+            Some((_, hash, session, account, quiet))
                 if hash.as_slice() == Sha256::digest(token).as_slice() =>
             {
-                app.push
-                    .wake(account, session.clone(), *kind, Some(id.to_vec()));
+                // Held back, and answered as any other: who asks isn't told.
+                if *quiet {
+                    unwoken.held.push(index);
+                } else {
+                    app.push
+                        .wake(account, session.clone(), *kind, Some(id.to_vec()));
+                }
             }
-            _ => gone.push(index),
+            _ => unwoken.gone.push(index),
         }
     }
-    Ok(gone)
+    Ok(unwoken)
 }
 
 // -- Gateway: devices' wakes here -----------------------------------------------
@@ -775,7 +870,7 @@ pub async fn after_message(
     let here = app.config.domain.to_string();
     // This server's own devices are woken without a place in the queue to
     // other homes: it may be the home of most of a community.
-    let mut own = Vec::new();
+    let (mut own, mut places) = (Vec::new(), Vec::new());
     let hints = m.wake.clone().unwrap_or_default();
     let mentioned = community.mentioned(sender, m.channel, &hints, now).await;
     for (device, home, token, level) in rows {
@@ -800,6 +895,7 @@ pub async fn after_message(
         }
         if home == here {
             own.push((token, kind));
+            places.push((space, device));
             continue;
         }
         if let Err(e) = app.push.outbound.try_send((home, (token, kind))) {
@@ -809,18 +905,27 @@ pub async fn after_message(
     if !own.is_empty() {
         let app = app.clone();
         tokio::spawn(async move {
-            for batch in own.chunks(OWN_AT_ONCE) {
-                wake_own(&app, batch).await;
+            for (batch, places) in own.chunks(OWN_AT_ONCE).zip(places.chunks(OWN_AT_ONCE)) {
+                wake_own(&app, batch, places).await;
             }
         });
     }
 }
 
-/// Wakes devices whose home is this server, and forgets the rows of tokens
-/// it doesn't know.
-async fn wake_own(app: &App, batch: &[(Vec<u8>, Kind)]) {
+/// Wakes devices whose home is this server, each in its space of `places`,
+/// and forgets the rows of tokens it doesn't know. One held back doesn't
+/// count as woken, so the first message after the quiet time wakes it.
+async fn wake_own(app: &App, batch: &[(Vec<u8>, Kind)], places: &[(u64, PublicKey)]) {
     match wake_tokens(app, batch).await {
-        Ok(gone) => forget_gone(app, batch, &gone).await,
+        Ok(unwoken) => {
+            {
+                let mut woken = app.push.woken.lock().expect("recent lock");
+                for index in unwoken.held {
+                    woken.remove(&places[index]);
+                }
+            }
+            forget_gone(app, batch, &unwoken.gone).await;
+        }
         Err(e) => tracing::warn!(error = %e, "waking this server's own devices failed"),
     }
 }
@@ -844,7 +949,7 @@ async fn post_wakes(app: &App, home: &str, batch: &[(Vec<u8>, Kind)]) {
         tracing::warn!(%home, "a stored wake names no valid home; skipped");
         return;
     };
-    let (client, url) = app.peers.locate(&host, "/v1/push/wake");
+    let path = "/v1/push/wake";
     let body = Wakes {
         wakes: batch
             .iter()
@@ -854,8 +959,10 @@ async fn post_wakes(app: &App, home: &str, batch: &[(Vec<u8>, Kind)]) {
             })
             .collect(),
     };
-    let request = client.post(&url).timeout(WAKE_TIMEOUT).json(&body);
-    let answer = match body_within(request, &url, WAKES_ANSWER_BYTES).await {
+    let request =
+        |client: &reqwest::Client, url| client.post(url).timeout(WAKE_TIMEOUT).json(&body);
+    let answer = app.peers.ask(&host, path, request).await;
+    let answer = match body_within(answer, &host, path, WAKES_ANSWER_BYTES).await {
         Ok(a) if a.status.is_success() => a.body,
         Ok(a) => {
             tracing::warn!(%home, status = %a.status, "a home refused wakes; dropped");
@@ -1003,5 +1110,22 @@ mod tests {
             );
             assert_eq!(Push::payload(kind, None).len(), PAYLOAD_LEN);
         }
+    }
+
+    /// A server that asks again just before the first wake is due waits its
+    /// 30 seconds from then on, and so does its device.
+    #[tokio::test(start_paused = true)]
+    async fn a_wake_held_back_again_is_made_30_seconds_after_the_last() {
+        let held = Held::default();
+        assert!(note_held(&held, b"token", Kind::All));
+        let first = tokio::time::Instant::now();
+        let again = async {
+            tokio::time::sleep(Duration::from_millis(29_900)).await;
+            assert!(!note_held(&held, b"token", Kind::Mention));
+        };
+        let (kind, ()) = tokio::join!(rested(&held, b"token"), again);
+        assert_eq!(kind, Kind::Mention);
+        assert!(first.elapsed() >= Duration::from_millis(59_900));
+        assert!(note_held(&held, b"token", Kind::All));
     }
 }

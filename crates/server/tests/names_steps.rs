@@ -10,11 +10,13 @@ mod common;
 use std::time::Duration;
 
 use app::*;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use common::*;
 use moose_client::{Engine, Intent};
 use moose_core::community::Community;
 use moose_core::encryption::GroupMode;
-use moose_core::names::{self, NamesKeys, PLACEHOLDER};
+use moose_core::names::{self, Field, NamesKeys, PLACEHOLDER};
 use moose_core::permissions::Permissions;
 
 fn channel(name: &str) -> Change {
@@ -68,6 +70,19 @@ async fn names_written_after_a_ban_are_read_by_all_who_stay_and_not_by_who_went(
     let away = carol_app.engine.snapshot();
     drop(carol_app);
     let now = owner.clock();
+    // Sealed under the key from before the ban, as apps don't yet.
+    let key = owner.engine.newest_names_key_held().unwrap();
+    let named = Change::SetCommunity(pb::SetCommunity {
+        name: Some(PLACEHOLDER.into()),
+        sealed_name: Some(names::seal(&key, Field::CommunityName, b"Close friends")),
+        ..Default::default()
+    });
+    assert!(owner.engine.change(named, now));
+    run("the new name", [&mut owner, &mut bob_app], |[a, _]| {
+        !a.engine.community().unwrap().sealed_name.is_empty()
+    })
+    .await;
+    let now = owner.clock();
     assert!(owner.engine.change(ban(&bob, "spam"), now));
     assert!(owner.engine.change(channel("plans"), now));
     run("the channel", [&mut owner, &mut bob_app], |[a, _]| {
@@ -102,6 +117,25 @@ async fn names_written_after_a_ban_are_read_by_all_who_stay_and_not_by_who_went(
     let log = owner.engine.community().unwrap();
     let shown = names::shown(log, &NamesKeys::of(log, [key]));
     assert!(shown.channels.values().all(|c| c.name != PLACEHOLDER));
+    // And the page it opens is given the way to the community's name.
+    let page = reqwest::Client::new()
+        .post(format!("http://{}/v1/invite", server.addr))
+        .json(&serde_json::json!({ "invite_code": B64.encode(b"welcome") }));
+    let preview = page.send().await.unwrap().json().await.unwrap();
+    let preview: moose_server::account::InvitePreview = serde_json::from_value(preview).unwrap();
+    let sealed = B64.decode(&preview.sealed_name).unwrap();
+    let steps: Vec<_> = preview
+        .names_steps
+        .iter()
+        .map(|step| B64.decode(step).unwrap())
+        .map(|step| pb::NamesKeyStep::decode(step.as_slice()).unwrap())
+        .collect();
+    assert_eq!(steps.len(), 1);
+    let key = owner.engine.newest_names_key_held().unwrap();
+    assert_eq!(
+        names::open_name(&key, &sealed, &steps).as_deref(),
+        Some("Close friends")
+    );
 }
 
 #[tokio::test]

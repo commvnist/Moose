@@ -15,8 +15,13 @@ pub mod crashed_calls;
 pub mod db;
 pub mod delivery;
 pub mod device_lock;
+pub mod doors;
 pub mod error;
+pub mod expiry;
 pub mod failover;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing;
 pub mod gateway;
 pub mod health;
 pub mod identity;
@@ -32,6 +37,7 @@ pub mod network;
 pub mod open_files;
 pub mod operator;
 pub mod peer;
+pub mod presence;
 pub mod profile;
 pub mod push;
 pub mod relay;
@@ -39,11 +45,15 @@ pub mod replicas;
 pub mod reports;
 pub mod requests;
 pub mod sealed;
+pub mod senders;
+pub mod sent;
 pub mod servers;
 pub mod shares;
 pub mod spaces;
+pub mod status;
 pub mod tickets;
 mod turns;
+pub mod uploaders;
 pub mod web;
 pub mod webhooks;
 
@@ -224,7 +234,14 @@ pub struct App {
     /// Valkey, when several processes serve the community.
     pub bus: Option<Arc<bus::Bus>>,
     /// Signed-in connections to this process per identity, for presence.
-    pub presence: std::sync::Mutex<std::collections::HashMap<moose_core::keys::PublicKey, usize>>,
+    pub presence:
+        std::sync::Mutex<std::collections::HashMap<moose_core::keys::PublicKey, presence::Here>>,
+    /// Devices of each account at home here that are in use, on this
+    /// process.
+    pub(crate) in_use:
+        std::sync::Mutex<std::collections::HashMap<moose_core::keys::PublicKey, usize>>,
+    /// What each member sets of their status in a space.
+    pub(crate) statuses: Limiter<(u64, moose_core::keys::PublicKey)>,
     /// Gateway sign-ins per client network (an IPv4 address or IPv6 /64)
     /// and per site (`community::site`).
     pub sign_ins: gateway::SignInLimits,
@@ -297,6 +314,8 @@ pub struct App {
     pub waited: replicas::Waited,
     /// The server network this server is in, if any.
     pub network: network::Network,
+    /// Who was told this server's door, and who may ask for others'.
+    pub doors: doors::Doors,
     /// Content-free pushes to this server's account's devices.
     pub push: push::Push,
     /// The token key and free batches for sealed sending.
@@ -320,8 +339,12 @@ impl Started {
     pub fn claim_link(&self) -> Option<String> {
         self.claim_token
             .as_ref()
-            .map(|t| format!("https://{}/claim#{}", self.app.config.domain, t))
+            .map(|t| claim_link(&self.app.config, t))
     }
+}
+
+fn claim_link(config: &Config, token: &str) -> String {
+    config.reached(&format!("https://{}/claim#{token}", config.domain))
 }
 
 /// A fresh link that finishes setting up the server, replacing any
@@ -331,7 +354,7 @@ pub async fn new_claim_link(config: &Config) -> Result<Option<String>, ServerErr
     let community =
         CommunityService::load(pool, bus::Events::local(1), config.domain.clone()).await?;
     let token = community.new_claim_token().await?;
-    Ok(token.map(|token| format!("https://{}/claim#{token}", config.domain)))
+    Ok(token.map(|token| claim_link(config, &token)))
 }
 
 pub async fn start(config: Config) -> Result<Started, ServerError> {
@@ -363,6 +386,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     }
     let community =
         CommunityService::load(pool.clone(), events.clone(), config.domain.clone()).await?;
+    doors::note_links(&pool, &config).await?;
     let claim_token = if community.is_founded().await {
         None
     } else {
@@ -371,11 +395,10 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     let accounts = Accounts::load(&pool, &config.web_origin).await?;
     let spaces =
         crate::spaces::Spaces::load(pool.clone(), events.clone(), config.domain.clone()).await?;
-    let delivery = crate::delivery::Delivery::new(pool.clone(), events.clone());
     let reports = reports::Reports::new(pool.clone(), events.clone());
     let calls = calls::Calls::new(config.livekit.clone(), config.federated_calls);
     let server = servers::ServerIdentity::load(&pool, &config).await?;
-    let peers = servers::Peers::new(config.peer_origins.clone());
+    let peers = servers::Peers::new(config.peer_origins.clone(), config.door.clone());
     let network = network::Network::load(&pool, &config, &server).await?;
     let push = push::Push::load(&pool, &config).await?;
     let tokens = sealed::Tokens::load(&pool).await?;
@@ -391,8 +414,12 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         config.max_file_mb,
         config.media_max_gb,
         beside,
+        bus.clone(),
     )
     .await?;
+    let shares = media.shares.clone();
+    let clock = expiry::Clock::start(&pool, gateway::now_seconds()).await?;
+    let delivery = delivery::Delivery::new(pool.clone(), events.clone(), shares, clock);
     let app = Arc::new(App {
         config,
         pool,
@@ -409,6 +436,8 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         assembling_by: std::sync::Mutex::new(std::collections::HashSet::new()),
         large_by_member: std::sync::Mutex::new(std::collections::HashMap::new()),
         presence: std::sync::Mutex::new(std::collections::HashMap::new()),
+        in_use: std::sync::Mutex::new(std::collections::HashMap::new()),
+        statuses: Limiter::new(status::SET_PER_SECOND, status::SET_BURST),
         events,
         bus,
         sign_ins: gateway::SignInLimits::default(),
@@ -443,11 +472,13 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         pulls: moves::Pulls::default(),
         waited: replicas::Waited::default(),
         network,
+        doors: doors::Doors::default(),
         push,
         tokens,
         gathered: failover::Gathered::default(),
         unable: health::Outage::default(),
     });
+    app.peers.belong_to(&app);
     Ok(Started { app, claim_token })
 }
 
@@ -506,6 +537,12 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/account/notices/seen", post(account::notices_seen))
         .route("/v1/signup", get(account::signup))
         .route("/v1/account/me", get(account::me))
+        .route(
+            "/v1/account/quiet",
+            put(account::quiet).delete(account::quiet_over),
+        )
+        .route("/v1/account/door", get(doors::own).post(doors::entered))
+        .route("/v1/account/doors", post(doors::others))
         .route("/v1/account/sign-out", post(account::sign_out))
         .route("/v1/account/identity", put(account::identity_put))
         .route("/v1/account/session", put(account::session_put))
@@ -683,14 +720,16 @@ const BODY_IDLE: Duration = Duration::from_secs(30);
 /// both hub moves and replicas are off (`MOOSE_HUB_MOVES`,
 /// `MOOSE_REPLICAS`), and those only while relaying is on
 /// (`MOOSE_RELAY`), so the other paths are unknown here; whether a copy
-/// is ready for a move only while moves are on.
+/// is ready for a move only while moves are on. A hello always, by which a
+/// server tells its door.
 fn peer_routes(config: &Config) -> Router<Arc<App>> {
+    let relayed = Router::new().route(doors::HELLO, get(doors::hello));
     let relayed = if config.relay {
-        Router::new()
+        relayed
             .route("/v1/peer/spaces/{space}/submit", post(relay::submit))
             .route("/v1/peer/spaces/{space}/listen", post(relay::listen))
     } else {
-        Router::new()
+        relayed
     };
     if !config.hub_moves && !config.replicas {
         return relayed;
@@ -700,6 +739,7 @@ fn peer_routes(config: &Config) -> Router<Arc<App>> {
         .route("/v1/peer/spaces/{space}/groups", get(peer::groups))
         .route("/v1/peer/spaces/{space}/events", get(peer::events))
         .route("/v1/peer/spaces/{space}/messages", get(peer::messages))
+        .route("/v1/peer/spaces/{space}/statuses", get(peer::statuses))
         .route(
             "/v1/peer/spaces/{space}/message-ids",
             get(peer::message_ids),
@@ -784,6 +824,7 @@ pub async fn serve(
     let expiry = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(3600));
         let mut told: Option<std::time::Instant> = None;
+        let mut senders = senders::Looks::default();
         loop {
             tick.tick().await;
             if let Err(e) = expiring.community.expire().await {
@@ -828,6 +869,9 @@ pub async fn serve(
             if let Err(e) = expiring.spaces.sweep().await {
                 tracing::warn!(error = %e, "deleting emptied conversations failed; retrying in an hour");
             }
+            if let Err(e) = delivery::expire_claims(&expiring.pool).await {
+                tracing::warn!(error = %e, "forgetting who answered requests for keys failed; retrying in an hour");
+            }
             for space in expiring.spaces.all().await {
                 if let Err(e) = expiring.delivery.expire(&space).await {
                     tracing::warn!(error = %e, space = space.space(), "expiring a conversation's messages failed; retrying in an hour");
@@ -846,7 +890,39 @@ pub async fn serve(
                     tracing::warn!(error = %e, "reading what files outside the community hold failed; retrying tomorrow");
                 }
             }
+            if senders.due(std::time::Instant::now()) {
+                match senders::forget(&expiring).await {
+                    Ok(done) => senders.found(done),
+                    Err(e) => {
+                        senders.found(false);
+                        tracing::warn!(error = %e, "forgetting who sent what in conversations failed; retrying in an hour");
+                    }
+                }
+            }
             expiring.swept.send_replace(true);
+        }
+    });
+    let disappearing = app.clone();
+    let disappear = tokio::spawn(async move {
+        let clock = &disappearing.delivery.clock;
+        let mut wait = clock.first_sweep(gateway::now_seconds());
+        loop {
+            tokio::time::sleep(wait).await;
+            match expiry::sweep(&disappearing, gateway::now_seconds()).await {
+                // Their files go with them.
+                Ok(()) => disappearing.delivery.deleted.notify_one(),
+                Err(e) => {
+                    tracing::warn!(error = %e, "deleting messages that disappear failed; retrying within the hour");
+                }
+            }
+            wait = clock.next_sweep(gateway::now_seconds());
+        }
+    });
+    let looking = app.clone();
+    let looked = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(expiry::NOTED_EVERY).await;
+            expiry::note(&looking).await;
         }
     });
     // The files of messages people delete go at once, not within the hour.
@@ -906,6 +982,7 @@ pub async fn serve(
     let files = tokio::spawn(open_files::watch());
     let watching = tokio::spawn(health::watch(app.clone()));
     let reading = tokio::spawn(servers::read_keys(app.clone()));
+    let greeting = tokio::spawn(doors::follow(app.clone()));
     // Streams never finish by themselves: they end as the server stops,
     // so its graceful shutdown doesn't wait on them.
     let stopping = app.clone();
@@ -925,7 +1002,10 @@ pub async fn serve(
     .with_graceful_shutdown(shutdown)
     .await;
     bus::leave(&app_for_leave).await;
+    expiry::note(&app_for_leave).await;
     expiry.abort();
+    disappear.abort();
+    looked.abort();
     ended.abort();
     emptied.abort();
     copies.abort();
@@ -936,6 +1016,7 @@ pub async fn serve(
     load.abort();
     watching.abort();
     reading.abort();
+    greeting.abort();
     pushing.abort();
     waking.abort();
     files.abort();

@@ -166,13 +166,22 @@ the databases and fetches the call server with Docker. Name one to run it
 alone:
 
 ```sh
-scripts/check.sh rust        # or web, desktop, android, install, advisories
+scripts/check.sh rust        # or fuzz, web, desktop, android, install, advisories
 ```
 
-`install` installs a server on the machine and removes it again, and stops
-if there is one already. `advisories` looks for known vulnerabilities in the
-dependencies ([deny.toml](deny.toml), `scripts/npm-audit.mjs`), for which it
-asks npm and downloads the RustSec database. The parts by hand:
+`fuzz` feeds what reads other people's data with changed input, about 20
+seconds a reader (`MOOSE_FUZZ_SECONDS` for another time) and fails on a panic
+or a broken promise, keeping the input in `target/fuzz/found`. A server's
+readers are fed up to where they ask the database. Not fed is what only runs
+in a browser, what needs two servers or a second loss of a group in a row, or
+a member's app that puts devices out of a group they belong in. It needs Linux
+and a C++ compiler, installs `cargo-fuzz`, and builds for about four minutes
+on four cores.
+`install` installs a server on
+the machine and removes it again, and stops if there is one already.
+`advisories` looks for known vulnerabilities in the dependencies
+([deny.toml](deny.toml), `scripts/npm-audit.mjs`), for which it asks npm and
+downloads the RustSec database. The parts by hand:
 
 ### Rust workspace
 
@@ -292,10 +301,20 @@ interrupted test left.
   woken by one, and an open app still shows a mention that an older or
   changed app sent so. An edit goes as a plain text does, whatever it
   names, and its mentions notify nobody. The server is also told the
-  sender of a message with files, of any text in a channel with slow
-  mode, and of every message in direct and group conversations. By the
-  time and the network address, whoever runs a server can often tell the
-  sender of the others too.
+  sender of a message with files and of any text in a channel with slow
+  mode. By the time and the network address, whoever runs a server can
+  often tell the sender of the others too.
+
+  In direct and group conversations the server sees who sends each
+  message as it arrives, and uses that to check that they may. It doesn't
+  keep it: the stored message, the copies other servers hold and new
+  backups don't say who wrote it. Someone who controls the server while
+  you write can still see it, and so can a server running a version
+  before 0.10. A channel in slow mode is the exception, and so is a
+  message from an app older than 0.7: there the sender is kept with it.
+  So that nobody fills the server's space for files alone, it remembers, in
+  memory only, how many megabytes of files each person sent in the last 30
+  to 60 days.
 
 The design and its threat model are in
 [docs/design/0001-architecture-services-and-ux.md](docs/design/0001-architecture-services-and-ux.md),

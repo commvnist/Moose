@@ -250,7 +250,18 @@ impl Spaces {
             return Ok(None);
         };
         let service = self.replay(row).await?;
+        // Another process may have stored who appears offline since it was
+        // read, and told of it before this one serves the space: read again
+        // once it does, and nobody is shown until then.
+        let shared = self.events.is_shared();
+        if shared {
+            service.statuses.unread();
+        }
         self.map.write().await.insert(space, service.clone());
+        self.events.membership_changed();
+        if shared {
+            crate::status::read_again(&self.pool, &service).await;
+        }
         Ok(Some(service))
     }
 
@@ -273,6 +284,7 @@ impl Spaces {
         let _turn = turn.lock().await;
         self.mended(space);
         let served = self.map.write().await.remove(&space);
+        self.events.membership_changed();
         if let Some(service) = served {
             service.forget().await;
         }
@@ -478,6 +490,7 @@ impl Spaces {
         )
         .await?;
         self.map.write().await.insert(space, Arc::new(service));
+        self.events.membership_changed();
         Ok(space)
     }
 
@@ -524,6 +537,7 @@ impl Spaces {
             match service.delete_if_unused(unfounded).await {
                 Ok(true) => {
                     self.map.write().await.remove(&space);
+                    self.events.membership_changed();
                 }
                 Ok(false) => {}
                 Err(e) => {
@@ -531,6 +545,7 @@ impl Spaces {
                 }
             }
         }
+        crate::status::sweep(&self.pool).await?;
         Ok(())
     }
 }

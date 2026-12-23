@@ -596,12 +596,34 @@ pub struct InvitePreview {
     /// when not sealed (`name` is then a placeholder).
     #[serde(default)]
     pub sealed_name: String,
+    /// The steps from the newest names key to the one that seals the name,
+    /// each a `NamesKeyStep`, base64url.
+    #[serde(default)]
+    pub names_steps: Vec<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
 pub struct Me {
     pub name: String,
     pub identity_key: String,
+    /// While the account's devices get no pushes.
+    pub quiet: Option<Quiet>,
+}
+
+/// The account's devices get no pushes, but those about its safety.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct Quiet {
+    /// Until then, Unix seconds; without it until the person ends it.
+    pub until: Option<u64>,
+}
+
+impl Quiet {
+    /// As stored. Past what a moment in the database can be, it is as good
+    /// as for ever.
+    pub(crate) fn ends(&self) -> Option<i64> {
+        let until = self.until.filter(|&until| until < 1 << 40);
+        until.map(|until| until as i64)
+    }
 }
 
 /// Deletes expired sessions and ceremonies; the server runs it hourly.
@@ -619,6 +641,7 @@ pub async fn expire(pool: &PgPool) -> Result<(), ServerError> {
     for lapsed in [
         "DELETE FROM removed_devices WHERE lapses_at < now()",
         "DELETE FROM announced_moves WHERE lapses_at < now()",
+        "UPDATE home_accounts SET quiet_until = NULL WHERE quiet_until <= now()",
         // Made by a version up to 0.8.1, which takes no note of a suspension.
         "DELETE FROM account_sessions s USING home_accounts a
          WHERE a.name = s.name AND a.suspended_at IS NOT NULL",
@@ -712,6 +735,15 @@ pub async fn is_here(pool: &PgPool, identity: &PublicKey) -> Result<bool, sqlx::
     .bind(identity.as_bytes().as_slice())
     .fetch_one(pool)
     .await
+}
+
+/// Whether `identity` is that of an account at home here, however it was
+/// made.
+pub(crate) async fn at_home(pool: &PgPool, identity: &PublicKey) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = $1)")
+        .bind(identity.as_bytes().as_slice())
+        .fetch_one(pool)
+        .await
 }
 
 /// Open sign-ups, counted once a name is found free, so trying taken names
@@ -1483,6 +1515,9 @@ async fn store_moved(
         let _ = known.offer_document(&stored);
     }
     let before = known.document().version;
+    if identity::version_leaps(document.version, now_seconds()) {
+        return Err(Failure::bad_request(crate::community::CLOCK_MAY_BE_WRONG));
+    }
     match known.offer_document(signed) {
         Ok(_) if document.version > before => {}
         Err(IdentityError::NotCurrentIdentity | IdentityError::RecoveryMismatch) => {
@@ -1713,7 +1748,7 @@ fn device_key(text: Option<&str>) -> Result<Option<PublicKey>, Failure> {
 
 /// Checks a whole vault sent at once (a new account's, or a key change's):
 /// valid item names, each once, within the item, count and total caps.
-fn parse_vault(vault: &[VaultWrite]) -> Result<Vec<(String, Vec<u8>)>, Failure> {
+pub(crate) fn parse_vault(vault: &[VaultWrite]) -> Result<Vec<(String, Vec<u8>)>, Failure> {
     let items = vault
         .iter()
         .map(|w| Ok((check_item(&w.item)?, decode_b64(&w.ciphertext)?)))
@@ -2670,6 +2705,11 @@ pub async fn invite_preview(
             name: p.name,
             member_count: p.member_count,
             sealed_name: B64.encode(&p.sealed_name),
+            names_steps: p
+                .names_steps
+                .iter()
+                .map(|step| B64.encode(step.encode_to_vec()))
+                .collect(),
         })),
         Err(error) => Err(Failure {
             status: StatusCode::FORBIDDEN,
@@ -2735,14 +2775,55 @@ async fn claimed(pool: &PgPool) -> Result<bool, sqlx::Error> {
 
 pub async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Me>, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
-    let key: Vec<u8> = sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE name = $1")
-        .bind(&name)
-        .fetch_one(&app.pool)
-        .await?;
+    let (key, quiet, until): (Vec<u8>, bool, Option<i64>) = sqlx::query_as(
+        "SELECT identity_key, coalesce(quiet_until > now(), false),
+                CASE WHEN isfinite(quiet_until) THEN extract(epoch FROM quiet_until)::bigint END
+         FROM home_accounts WHERE name = $1",
+    )
+    .bind(&name)
+    .fetch_one(&app.pool)
+    .await?;
+    let until = until.and_then(|until| u64::try_from(until).ok());
     Ok(Json(Me {
         name,
         identity_key: B64.encode(key),
+        quiet: quiet.then_some(Quiet { until }),
     }))
+}
+
+/// `PUT /v1/account/quiet {until}`: the account's devices get no pushes
+/// until then, from this server or any that asks it; this server compares
+/// the time itself, so they start again with no device open. New sign-ins
+/// and a changed password are still told.
+pub async fn quiet(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(q): Json<Quiet>,
+) -> Result<StatusCode, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    sqlx::query(
+        "UPDATE home_accounts SET quiet_until =
+             CASE WHEN $2::bigint IS NULL THEN 'infinity' ELSE to_timestamp($2) END
+         WHERE name = $1",
+    )
+    .bind(&name)
+    .bind(q.ends())
+    .execute(&app.pool)
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /v1/account/quiet`: pushes go again.
+pub async fn quiet_over(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<StatusCode, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    sqlx::query("UPDATE home_accounts SET quiet_until = NULL WHERE name = $1")
+        .bind(&name)
+        .execute(&app.pool)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// The device a session is of, by its public key (unpadded base64url).

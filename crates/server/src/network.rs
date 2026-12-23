@@ -52,6 +52,11 @@ const READ_EVERY: Duration = Duration::from_secs(600);
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// A list's largest size: 1,000 servers' domains fit well within it.
 const LIST_MAX_BYTES: usize = 256 * 1024;
+
+impl peer::Page for pb::PeerReplicas {
+    /// Each names a conversation by a hash of 32 bytes.
+    const ROWS: usize = LIST_MAX_BYTES / 32;
+}
 /// Peers asked at once which conversations to copy, so a slow one doesn't
 /// hold up the copies from the rest.
 const PEERS_AT_ONCE: usize = 4;
@@ -120,10 +125,10 @@ pub async fn invite(config: &Config) -> Result<Option<String>, ServerError> {
 }
 
 /// A list this server holds: as signed, and what it says.
-struct Held {
+pub(crate) struct Held {
     signed: Vec<u8>,
     version: u64,
-    servers: BTreeSet<Host>,
+    pub servers: BTreeSet<Host>,
 }
 
 /// Whether another server is a network peer of this one.
@@ -348,7 +353,7 @@ async fn keep(
 }
 
 /// The list in `signed`, if `key` signed it for the network `id`.
-fn read_list(signed: &[u8], id: &str, key: &PublicKey) -> Result<Held, String> {
+pub(crate) fn read_list(signed: &[u8], id: &str, key: &PublicKey) -> Result<Held, String> {
     let outer = pb::Signed::decode(signed).map_err(|e| e.to_string())?;
     key.verify(Purpose::NetworkList, &outer)
         .map_err(|_| "the list isn't signed by the network's key".to_string())?;
@@ -405,10 +410,13 @@ pub async fn follow(app: Arc<App>) {
 /// (`full`).
 async fn copy_from(app: &Arc<App>, peer: &Host, full: &Episodes<Host>) {
     let began = Instant::now();
-    let listed = peer::pull::<pb::PeerReplicas>(
+    // The operator put both in this network.
+    let listed = peer::pull_granted::<pb::PeerReplicas>(
         app,
         peer,
         "/v1/peer/replicas",
+        crate::doors::Give::IfTold,
+        None,
         READ_TIMEOUT,
         LIST_MAX_BYTES,
     )

@@ -85,6 +85,13 @@ const KIND_REVOKED: u8 = 7;
 /// device key (32 bytes each). A process that doesn't know it keeps their
 /// connections.
 const KIND_REJOINED: u8 = 8;
+/// What a space holds of whether a member appears offline was stored
+/// (status.rs): space (8 bytes), then identity (32 bytes) and whether they
+/// are connected and shown (1 byte), or nothing for all of the space's.
+const KIND_STATUS: u8 = 9;
+/// Before an identity, in the sets and the messages of the presence script:
+/// its account is in use, not only connected.
+const IN_USE: u8 = b'a';
 /// Removals a connection may fall behind on before it checks its own
 /// device against the stored document instead; or returns it may fall
 /// behind on before it closes to catch up.
@@ -102,8 +109,15 @@ pub struct Events {
     connected: std::sync::Mutex<
         std::collections::HashMap<u64, std::collections::HashMap<PublicKey, usize>>,
     >,
+    /// Identities connected to this process that members aren't told of yet
+    /// (presence.rs).
+    withheld: std::sync::RwLock<std::collections::HashSet<PublicKey>>,
     /// Bumped when connections must reconnect to catch up.
     resets: watch::Sender<u64>,
+    /// Counts the entries taken in here that may change who is in a space,
+    /// where they are at home, or which servers keep it, and the spaces that
+    /// came to be served here or no longer are.
+    memberships: std::sync::atomic::AtomicU64,
     /// Devices removed from their identities, whose connections close.
     revoked: broadcast::Sender<Arc<Revoked>>,
     /// Devices whose connections close so that they publish key packages.
@@ -223,11 +237,24 @@ impl Events {
             local,
             group_mode: std::sync::OnceLock::new(),
             connected: std::sync::Mutex::new(std::collections::HashMap::new()),
+            withheld: std::sync::RwLock::default(),
             resets,
+            memberships: std::sync::atomic::AtomicU64::new(0),
             revoked,
             rejoined,
             shared,
         }
+    }
+
+    /// A space's state here took in an entry that may change who is in it, or
+    /// the space came or went.
+    pub(crate) fn membership_changed(&self) {
+        self.memberships
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn memberships(&self) -> u64 {
+        self.memberships.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Sets how spaces loaded from now on give text channels groups; once,
@@ -276,6 +303,42 @@ impl Events {
             .expect("connected lock")
             .get(&space)
             .is_some_and(|d| d.contains_key(device))
+    }
+
+    /// Notes whether members aren't told yet that `identity` is connected.
+    pub(crate) fn withhold(&self, identity: PublicKey, withheld: bool) {
+        let mut all = self.withheld.write().expect("withheld lock");
+        if withheld {
+            all.insert(identity);
+        } else {
+            all.remove(&identity);
+        }
+    }
+
+    pub(crate) fn withheld(&self, identity: &PublicKey) -> bool {
+        let all = self.withheld.read().expect("withheld lock");
+        all.contains(identity)
+    }
+
+    /// Tells the other processes that `identity`'s was stored in `space`,
+    /// and whether members there are shown them `here`.
+    pub(crate) fn status_stored(&self, space: u64, identity: &PublicKey, here: bool) {
+        if let Some(shared) = &self.shared {
+            shared.publish(KIND_STATUS, &status_notice(space, Some((identity, here))));
+        }
+    }
+
+    /// As [`Self::status_stored`], for everyone in `space`.
+    pub(crate) fn statuses_stored(&self, space: u64) {
+        if let Some(shared) = &self.shared {
+            shared.publish(KIND_STATUS, &status_notice(space, None));
+        }
+    }
+
+    /// The number the next message to other processes gets; 0 without any.
+    fn next_number(&self) -> u64 {
+        let shared = self.shared.as_ref();
+        shared.map_or(0, |s| s.queue.lock().expect("publish queue lock").0)
     }
 
     /// Whether other processes serve this community too.
@@ -506,8 +569,10 @@ pub struct Bus {
     process_name: String,
     health: Mutex<Health>,
     /// Presence changes in the order they happened, made by one task.
-    presence_queue: mpsc::Sender<(PresenceOp, PublicKey)>,
-    presence_changes: Mutex<Option<mpsc::Receiver<(PresenceOp, PublicKey)>>>,
+    presence_queue: mpsc::Sender<PresenceChange>,
+    presence_changes: Mutex<Option<mpsc::Receiver<PresenceChange>>>,
+    /// The number of the last message published, or given up.
+    published: watch::Sender<u64>,
     outbox: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
     /// Made before the process serves anyone, so no event published after
     /// its connections open is missed.
@@ -567,6 +632,7 @@ if op == 'list' then
   if #keys == 0 then return {} end
   return redis.call('SUNION', unpack(keys))
 end
+if op == 'held' then return held(ARGV[5], nil) and 1 or 0 end
 redis.call('ZADD', processes, now, me)
 if op == 'open' then
   local id = ARGV[5]
@@ -605,6 +671,19 @@ return {}
 enum PresenceOp {
     Open,
     Close,
+}
+
+struct PresenceChange {
+    op: PresenceOp,
+    /// An identity, after [`IN_USE`] where it is about that.
+    of: Vec<u8>,
+    /// Made once every message numbered below this is published: others
+    /// know by then who appears offline.
+    after: u64,
+}
+
+fn in_use(identity: &PublicKey) -> Vec<u8> {
+    [&[IN_USE], identity.as_bytes().as_slice()].concat()
 }
 
 fn manager_config() -> redis::aio::ConnectionManagerConfig {
@@ -665,10 +744,16 @@ impl Bus {
             }),
             presence_queue,
             presence_changes: Mutex::new(Some(presence_changes)),
+            published: watch::channel(0).0,
             outbox: Mutex::new(Some(rx)),
             subscription: Mutex::new(subscription),
         };
         Ok((Arc::new(bus), Arc::new(events)))
+    }
+
+    /// The key `name` has in Valkey for this community.
+    pub(crate) fn key(&self, name: &str) -> String {
+        format!("{}{name}", self.prefix)
     }
 
     fn channel(&self) -> String {
@@ -721,7 +806,7 @@ impl Bus {
         call
     }
 
-    async fn run_script<T: redis::FromRedisValue>(
+    pub(crate) async fn run_script<T: redis::FromRedisValue>(
         &self,
         call: redis::ScriptInvocation<'_>,
     ) -> Result<T, String> {
@@ -732,22 +817,33 @@ impl Bus {
         }
     }
 
-    /// Queues the record that `identity` opened its first connection to
-    /// this process (`Open`) or closed its last (`Close`).
-    fn presence(&self, op: PresenceOp, identity: PublicKey) {
-        if let Err(e) = self.presence_queue.try_send((op, identity)) {
-            tracing::warn!(error = %e, ?op, "presence change not queued; the next beat repairs it within 5 seconds");
+    /// Queues the record that this process holds `of` from now (`Open`) or
+    /// no longer (`Close`).
+    fn presence(&self, app: &App, op: PresenceOp, of: Vec<u8>) {
+        let after = app.events.next_number();
+        let change = PresenceChange { op, of, after };
+        if let Err(e) = self.presence_queue.try_send(change) {
+            tracing::warn!(error = %e, "presence change not queued; the next beat repairs it within 5 seconds");
         }
+    }
+
+    /// Waits until every message numbered below `number` is published, for
+    /// as long as publishing one may take.
+    async fn published_before(&self, number: u64) {
+        let mut published = self.published.subscribe();
+        let all = published.wait_for(|last| last + 1 >= number);
+        let _ = tokio::time::timeout(CALL_TIMEOUT * 2, all).await;
     }
 
     /// Makes one presence change: members hear of it if no other process
     /// holds the identity.
-    async fn change_presence(&self, op: PresenceOp, identity: PublicKey) {
-        let mut call = self.script(match op {
+    async fn change_presence(&self, change: PresenceChange) {
+        self.published_before(change.after).await;
+        let mut call = self.script(match change.op {
             PresenceOp::Open => "open",
             PresenceOp::Close => "close",
         });
-        call.arg(identity.as_bytes().as_slice());
+        call.arg(change.of);
         if let Err(error) = self.run_script::<()>(call).await {
             tracing::warn!(%error, "presence change not shared; the next beat repairs it within 5 seconds");
         }
@@ -762,13 +858,24 @@ impl Bus {
             .collect())
     }
 
+    /// Whether any live process holds `of`.
+    async fn holds(&self, of: &[u8]) -> Result<bool, String> {
+        let mut call = self.script("held");
+        call.arg(of);
+        self.run_script(call).await
+    }
+
     /// Refreshes this process's liveness, makes its set match its
     /// connections, and drops processes that stopped refreshing theirs.
     async fn refresh_presence(&self, app: &App) {
         let mut call = self.script("beat");
-        for identity in app.presence.lock().expect("presence lock").keys() {
+        for identity in shown_here(app) {
             call.arg(identity.as_bytes().as_slice());
         }
+        for identity in crate::presence::in_use(app) {
+            call.arg(in_use(&identity));
+        }
+        self.published_before(app.events.next_number()).await;
         if let Err(error) = self.run_script::<()>(call).await {
             tracing::warn!(%error, "presence refresh failed; retrying in 5 seconds");
         }
@@ -777,6 +884,8 @@ impl Bus {
     /// Tells connections here to reconnect and catch up.
     async fn reset(&self, app: &App) {
         self.health.lock().expect("health lock").reset = tokio::time::Instant::now();
+        // Before anyone reconnects, and is told who is here.
+        crate::status::read_all_again(app).await;
         app.events.reset();
         catch_up(app).await;
     }
@@ -786,8 +895,22 @@ impl Bus {
 /// share the community, without holding up the connection, else at once.
 pub async fn connection_opened(app: &Arc<App>, identity: PublicKey) {
     match &app.bus {
-        Some(bus) => bus.presence(PresenceOp::Open, identity),
-        None => crate::gateway::announce_presence(app, identity, true, false).await,
+        Some(bus) => bus.presence(app, PresenceOp::Open, identity.to_vec()),
+        None => crate::presence::announce(app, identity, true).await,
+    }
+}
+
+/// Records that `identity`'s account came into use on this process, or is
+/// no longer: its devices hear of it where no other process says otherwise.
+pub(crate) fn use_changed(app: &App, identity: PublicKey, used: bool) {
+    let op = if used {
+        PresenceOp::Open
+    } else {
+        PresenceOp::Close
+    };
+    match &app.bus {
+        Some(bus) => bus.presence(app, op, in_use(&identity)),
+        None => crate::presence::tell_use(app, identity, used),
     }
 }
 
@@ -808,22 +931,24 @@ pub async fn ping(url: &str) -> Result<(), String> {
 /// Records the last connection to this process closing.
 pub async fn connection_closed(app: &Arc<App>, identity: PublicKey) {
     match &app.bus {
-        Some(bus) => bus.presence(PresenceOp::Close, identity),
-        None => crate::gateway::announce_presence(app, identity, false, false).await,
+        Some(bus) => bus.presence(app, PresenceOp::Close, identity.to_vec()),
+        None => crate::presence::announce(app, identity, false).await,
     }
 }
 
-/// Identities with a connection open: to any process when they share the
-/// community. Falls back to this process's own when Valkey can't answer.
+/// Identities connected to this process, but those members aren't told of
+/// yet.
+fn shown_here(app: &App) -> Vec<PublicKey> {
+    let all = app.presence.lock().expect("presence lock");
+    let shown = all.iter().filter(|(_, here)| here.shown());
+    shown.map(|(identity, _)| *identity).collect()
+}
+
+/// Identities with a connection open, but those members aren't told of
+/// yet: to any process when they share the community. Falls back to this
+/// process's own when Valkey can't answer.
 pub async fn connected(app: &App) -> Vec<PublicKey> {
-    let here = || -> Vec<PublicKey> {
-        app.presence
-            .lock()
-            .expect("presence lock")
-            .keys()
-            .copied()
-            .collect()
-    };
+    let here = || shown_here(app);
     match &app.bus {
         Some(bus) => match bus.online().await {
             Ok(online) => online,
@@ -834,6 +959,34 @@ pub async fn connected(app: &App) -> Vec<PublicKey> {
         },
         None => here(),
     }
+}
+
+/// Whether [`connected`] names `identity`, without reading all it names.
+pub(crate) async fn is_connected(app: &App, identity: &PublicKey) -> bool {
+    if let Some(bus) = &app.bus {
+        match bus.holds(identity.as_bytes()).await {
+            Ok(held) => return held,
+            Err(error) => {
+                tracing::warn!(%error, "whether someone is connected couldn't be read from Valkey; answering for this process only");
+            }
+        }
+    }
+    let all = app.presence.lock().expect("presence lock");
+    all.get(identity).is_some_and(|here| here.shown())
+}
+
+/// Whether `identity`'s account is in use on any process; on this one where
+/// Valkey can't answer.
+pub(crate) async fn is_used(app: &App, identity: &PublicKey) -> bool {
+    if let Some(bus) = &app.bus {
+        match bus.holds(&in_use(identity)).await {
+            Ok(held) => return held,
+            Err(error) => {
+                tracing::warn!(%error, "whether an account is in use couldn't be read from Valkey; answering for this process only");
+            }
+        }
+    }
+    crate::presence::in_use(app).contains(identity)
 }
 
 /// Runs the bus until aborted: publishes this process's events, delivers
@@ -937,6 +1090,9 @@ async fn publish(bus: Arc<Bus>, mut outbox: mpsc::Receiver<Vec<u8>>) {
                 _ => {}
             }
         }
+        if let Some(sent) = parse(&message) {
+            bus.published.send_replace(sent.number);
+        }
     }
 }
 
@@ -1028,6 +1184,27 @@ async fn receive(app: Arc<App>, bus: Arc<Bus>) {
     }
 }
 
+/// The body of a `KIND_STATUS` message: whose status was stored in `space`
+/// and whether they are shown here, or none for everyone's.
+pub(crate) fn status_notice(space: u64, of: Option<(&PublicKey, bool)>) -> Vec<u8> {
+    let mut body = space.to_be_bytes().to_vec();
+    if let Some((identity, here)) = of {
+        body.extend_from_slice(identity.as_bytes());
+        body.push(u8::from(here));
+    }
+    body
+}
+
+/// Reads [`status_notice`].
+pub(crate) fn read_status_notice(body: &[u8]) -> Option<(u64, Option<(PublicKey, bool)>)> {
+    let (space, of) = body.split_first_chunk()?;
+    let of = match of {
+        [] => None,
+        [identity @ .., here] => Some((PublicKey::from_bytes(identity).ok()?, *here == 1)),
+    };
+    Some((u64::from_be_bytes(*space), of))
+}
+
 /// Acts on one bus message.
 async fn deliver(app: &App, bus: &Bus, publishers: &mut Publishers, payload: &[u8]) {
     let Some(received) = parse(payload) else {
@@ -1054,7 +1231,7 @@ async fn deliver(app: &App, bus: &Bus, publishers: &mut Publishers, payload: &[u
     }
     match received.kind {
         KIND_EVENT => match decode_event(received.body) {
-            Some(out) => app.events.send_here(out),
+            Some(out) => crate::status::pass_on(app, out).await,
             None => tracing::warn!("undecodable event from another process ignored"),
         },
         KIND_LOG => match received.body.try_into().map(u64::from_be_bytes) {
@@ -1087,13 +1264,25 @@ async fn deliver(app: &App, bus: &Bus, publishers: &mut Publishers, payload: &[u
             Some(rejoined) => app.events.rejoined_here(Arc::new(rejoined)),
             None => tracing::warn!("unreadable return from another process ignored"),
         },
+        KIND_STATUS => match read_status_notice(received.body) {
+            Some((space, None)) => crate::status::heard_all(app, space).await,
+            Some((space, Some((identity, here)))) => {
+                crate::status::heard(app, space, identity, here).await;
+            }
+            None => tracing::warn!("unreadable status notice from another process ignored"),
+        },
         KIND_LEAVE => {
             publishers.remove(&received.publisher);
         }
         KIND_PRESENCE => match received.body {
             [identity @ .., online] if identity.len() == 32 => {
                 if let Ok(identity) = PublicKey::from_bytes(identity) {
-                    crate::gateway::announce_presence(app, identity, *online == 1, true).await;
+                    crate::presence::announce(app, identity, *online == 1).await;
+                }
+            }
+            [IN_USE, identity @ .., used] if identity.len() == 32 => {
+                if let Ok(identity) = PublicKey::from_bytes(identity) {
+                    crate::presence::tell_use(app, identity, *used == 1);
                 }
             }
             _ => tracing::warn!("unreadable presence from Valkey ignored"),
@@ -1260,16 +1449,12 @@ async fn others_live(app: &App, bus: &Bus) -> Result<bool, sqlx::Error> {
 /// Makes presence changes one at a time, in order, and refreshes this
 /// process's set every 5 seconds between them, so a refresh never undoes a
 /// later change.
-async fn keep_presence(
-    app: Arc<App>,
-    bus: Arc<Bus>,
-    mut changes: mpsc::Receiver<(PresenceOp, PublicKey)>,
-) {
+async fn keep_presence(app: Arc<App>, bus: Arc<Bus>, mut changes: mpsc::Receiver<PresenceChange>) {
     let mut tick = tokio::time::interval(BEAT);
     loop {
         tokio::select! {
             change = changes.recv() => match change {
-                Some((op, identity)) => bus.change_presence(op, identity).await,
+                Some(change) => bus.change_presence(change).await,
                 None => return,
             },
             _ = tick.tick() => bus.refresh_presence(&app).await,
