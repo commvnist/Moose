@@ -30,7 +30,7 @@ globalThis.WebSocket = class {
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { startDms, saved: () => saved, serve, sessionOf, conns, saver, communityCards, finishAccount, takeNewKeys, sweepDue, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store };
+globalThis.inside = { startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -1010,6 +1010,24 @@ test("a conversation whose engine breaks twice ends, says so, and loses nothing 
   const next = await tab(context);
   expect(await sends(next)).toEqual(["kept", "kept too"]);
   expect((await rows(next)).map(([text]) => text).sort()).toEqual(["kept", "kept too"]);
+});
+
+test("the home hears whether this device is used from the account itself, not from its member key there", async ({ context }) => {
+  const community = { snapshot: snapshotOf(""), intent: null, inviteLink: null };
+  const root = "root of the home's";
+  await device(context, false, {
+    list: [{ server: HOME, root, addedAt: 1 }],
+    members: [{ root, seed: "AA", recovery: "AA", addedAt: 1 }],
+    servers: { [HOME]: community },
+  });
+  const app = await tab(context);
+  await ask(app, { op: "idle", idle: true });
+  const heard = await app.worker.evaluate((home) => {
+    const { conns, spaceConn } = (globalThis as any).inside;
+    const [member, own] = [conns.get(home), spaceConn(home)];
+    return { apart: member !== own, member: member.member && member.session.idles, own: own.session.idles.at(-1) };
+  }, HOME);
+  expect(heard).toEqual({ apart: true, member: [], own: true });
 });
 
 test("a community followed elsewhere starts again when its engine breaks, and goes on when the one signing in at home does", async ({ context }) => {

@@ -5323,7 +5323,12 @@ function statusPlaces(): StatusPlace[] {
 
 const statuses = new Statuses({
   places: statusPlaces,
-  home: () => (saved ? conns.get(saved.home)?.session : null) ?? null,
+  // The home counts by the account's identity, and is to learn of no member
+  // key when its person is there.
+  home() {
+    const c = saved && spaceConn(saved.home);
+    return c && !c.member ? c.session : null;
+  },
   list: () => saved?.status ?? [],
   mark(kind, on, fields) {
     if (!saved) return;
