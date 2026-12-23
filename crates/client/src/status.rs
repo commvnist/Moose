@@ -83,7 +83,7 @@ pub(crate) struct Statuses {
     posting: bool,
     again_at: u64,
     /// Whether the server says this member is offline, where it told.
-    hidden: Option<bool>,
+    pub(crate) hidden: Option<bool>,
     /// Since when this connection is signed in (ms).
     since: Option<u64>,
     /// A text of this member's own was seen here.

@@ -56,6 +56,7 @@ struct Then {
     /// Allowed and denied, by the channel's or category's entry and who.
     overwrites: HashMap<(u64, Who), (u64, u64)>,
     invites: HashMap<[u8; 32], Vec<u8>>,
+    nicknames: HashMap<Vec<u8>, String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -180,6 +181,19 @@ pub fn read(
             }
             _ => None,
         };
+        // One written again only for the key it names.
+        let again = match &change {
+            Change::SetNickname(c) => {
+                let nickname = show(keys, Field::Nickname, &c.nickname, &c.sealed_nickname);
+                let before = then.nicknames.insert(c.member.clone(), nickname.clone());
+                names_key && c.member == entry.author && before.unwrap_or_default() == nickname
+            }
+            Change::Join(_) => {
+                then.nicknames.remove(&entry.author);
+                false
+            }
+            _ => false,
+        };
         let mut line = describe(
             &mut then,
             keys,
@@ -188,7 +202,9 @@ pub fn read(
             entry.created_at,
             change,
         );
-        if names_key {
+        if again {
+            line.parts = vec![say("made a new key for names")];
+        } else if names_key {
             line.parts.push(say(", with a new key for names"));
         }
         let asked = match &query.kind {
@@ -918,6 +934,45 @@ mod tests {
         let line = said(Some(pb::NamesKeyStep::default()));
         assert_eq!(line["author"], hex(&ANA));
         assert_eq!(line["parts"][2], ", with a new key for names");
+    }
+
+    #[test]
+    fn a_nickname_written_again_for_a_names_key_is_told_as_the_key() {
+        let entry = |member: &[u8], nickname: &str, key: bool| Signed {
+            body: CommunityEntry {
+                author: ANA.to_vec(),
+                change: Some(Change::SetNickname(pb::SetNickname {
+                    member: member.to_vec(),
+                    nickname: nickname.into(),
+                    ..Default::default()
+                })),
+                names_key: key.then(pb::NamesKeyStep::default),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            ..Default::default()
+        };
+        let log = [
+            entry(&ANA, "", true),
+            entry(&ANA, "Al", true),
+            entry(&ANA, "Al", true),
+            entry(&BEN, "Al", true),
+            entry(&BEN, "Al", true),
+        ];
+        let query = Query {
+            person: vec![],
+            kind: None,
+            limit: 9,
+        };
+        let told = read(&log, &BTreeMap::new(), &NamesKeys::default(), &query);
+        let lines = told["entries"].as_array().unwrap();
+        let first = |line: &Value| line["parts"][0].as_str().unwrap().to_owned();
+        let said: Vec<String> = lines.iter().map(first).collect();
+        let (key, own) = ("made a new key for names", "changed their nickname to ");
+        let bens = "changed the nickname of ";
+        // The newest first.
+        assert_eq!(said, [bens, bens, key, own, key]);
+        assert_eq!(lines[2]["parts"].as_array().unwrap().len(), 1);
     }
 
     #[test]

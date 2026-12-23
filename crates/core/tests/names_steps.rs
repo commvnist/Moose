@@ -71,7 +71,7 @@ fn entries() -> Vec<Signed> {
 fn a_log_with_names_key_steps_reads_as_the_release_before_them_reads_it() {
     let state = Community::replay(&entries()).unwrap();
     assert_eq!(summary(&state), READ_BY_0_9_2);
-    assert_eq!(state.names_steps.len(), 3);
+    assert_eq!(state.names_steps.len(), 5);
 }
 
 struct Maker {
@@ -122,8 +122,8 @@ impl Maker {
 #[test]
 #[ignore = "makes the log this file reads"]
 fn make() {
-    let people: [SigningKey; 5] = std::array::from_fn(|_| SigningKey::generate());
-    let [owner, ana, bob, carol, dan] = &people;
+    let people: [SigningKey; 7] = std::array::from_fn(|_| SigningKey::generate());
+    let [owner, ana, bob, carol, dan, erin, finn] = &people;
     let document = |who: &SigningKey| {
         let content = DocumentContent {
             recovery: RecoveryKey::generate().public(),
@@ -156,7 +156,7 @@ fn make() {
         ..Default::default()
     };
     m.write(owner, Change::CreateInvite(invite), &[]);
-    for who in [ana, bob, carol, dan] {
+    for who in [ana, bob, carol, dan, erin, finn] {
         let join = pb::Join {
             invite_code: b"welcome".to_vec(),
             identity_document: document(who),
@@ -218,6 +218,14 @@ fn make() {
         ..Default::default()
     };
     m.write(owner, Change::SetCommunity(timed), &[]);
+    // An own nickname written again for the key it names, by one who has
+    // one and one who has none.
+    for (leaves, who) in [(erin, carol), (finn, owner)] {
+        m.write(leaves, Change::Leave(pb::Leave {}), &[]);
+        let log = m.state.as_ref().unwrap();
+        let again = names::nickname_again(log, &m.held, &who.public()).unwrap();
+        m.write(who, again, &[]);
+    }
     // Field 90 as a number, as no message, and with a key id of 1 byte;
     // field 24 of the settings (field 11) as bytes.
     let broken: [&[u8]; 4] = [

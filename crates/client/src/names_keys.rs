@@ -86,7 +86,7 @@ impl Read {
     ) -> Signed {
         let c = self.log();
         let (next, head) = (c.head_sequence + 1, Some(c.head_hash));
-        sign_naming_entry(author, next, head, T0, change, step)
+        sign_naming_entry(author, next, head, self.e.now.max(T0), change, step)
     }
 
     pub(crate) fn write(
@@ -438,6 +438,119 @@ fn a_name_signed_again_after_someone_went_is_sealed_under_a_key_they_never_held(
     assert_eq!(r.names(), ["general", "plans"].map(String::from).into());
     r.e.names_keys_told.clear();
     assert_eq!(r.e.names_key_to_tell(), Some(id));
+}
+
+/// The entry that goes out once the wait this app drew is over.
+fn after_the_wait(r: &mut Read) -> Option<Signed> {
+    r.requests();
+    let at = r.e.names_key_due_at?;
+    r.e.tick(at - 1);
+    assert_eq!(r.submitted(), []);
+    r.e.tick(at);
+    assert_eq!(r.e.names_key_due_at, None);
+    r.submitted().pop()
+}
+
+#[test]
+fn once_someone_left_an_app_writes_its_own_nickname_again_with_a_new_names_key() {
+    let mut r = Read::owned();
+    let people: [SigningKey; 6] = std::array::from_fn(|_| SigningKey::generate());
+    for who in &people {
+        r.admit(who);
+    }
+    let me = r.e.identity();
+    let leave = |r: &mut Read, who: &SigningKey| {
+        r.write(who, Change::Leave(pb::Leave {}), None);
+        r.e.after_entry(vec![]);
+    };
+    let nickname = |r: &Read| r.e.shown_community().unwrap().members[&me].nickname.clone();
+    let accept = |r: &mut Read| {
+        r.answer(
+            |p| matches!(p, Pending::Submit(_)),
+            Reply::EntryAccepted(pb::EntryAccepted::default()),
+        );
+    };
+    r.e.after_entry(vec![]);
+    assert_eq!(r.e.names_key_due_at, None, "nobody left");
+
+    // One with no nickname stays without.
+    leave(&mut r, &people[0]);
+    let wait = r.e.names_key_due_at.unwrap() - r.e.now_ms;
+    assert!((5_000..35_000).contains(&wait), "{wait}");
+    let entry = after_the_wait(&mut r).expect("it is submitted");
+    assert!(open_entry(&entry).unwrap().0.names_key.is_some());
+    accept(&mut r);
+    assert!(!r.log().names_key_due);
+    assert_ne!(r.e.names_key(), Some(r.first));
+    assert_eq!(nickname(&r), "");
+    assert_eq!(r.e.names_key_due_at, None);
+
+    // One with a nickname keeps it, and the next key comes no sooner than
+    // ten minutes after this one.
+    let named = Change::SetNickname(pb::SetNickname {
+        member: me.to_vec(),
+        nickname: "Al".into(),
+        ..Default::default()
+    });
+    assert!(r.e.change(named, r.e.now_ms));
+    accept(&mut r);
+    leave(&mut r, &people[1]);
+    let wait = r.e.names_key_due_at.unwrap() - r.e.now_ms;
+    assert!((500_000..635_000).contains(&wait), "{wait}");
+    let before = r.log().members[&me].sealed_nickname.clone();
+    after_the_wait(&mut r).expect("it is submitted");
+    // Another entry lands first: nothing is said, and it is seen again
+    // whether a key is due.
+    r.e.events.clear();
+    r.answer(
+        |p| matches!(p, Pending::Submit(_)),
+        Reply::Error(pb::Error {
+            code: ErrorCode::StaleHead.into(),
+            ..Default::default()
+        }),
+    );
+    assert!(r.e.events.is_empty() && r.e.changes.is_empty());
+    assert!(r.e.fetching_entries);
+    r.answer(
+        |p| matches!(p, Pending::Entries),
+        Reply::Entries(pb::Entries {
+            entries: vec![],
+            head: Some(pb::Head {
+                sequence: r.log().head_sequence,
+                ..Default::default()
+            }),
+        }),
+    );
+    after_the_wait(&mut r).expect("it is submitted");
+    accept(&mut r);
+    assert_eq!(r.log().members[&me].sealed_nickname, before);
+    assert_eq!(nickname(&r), "Al");
+    assert!(!r.log().names_key_due);
+
+    // Another app was first.
+    leave(&mut r, &people[2]);
+    assert!(r.e.names_key_due_at.is_some());
+    let held = NamesKeys::of(r.log(), [r.e.names_key().unwrap()]);
+    let (_, step) = names::next_step(&people[3], r.log(), &held);
+    let theirs = names::nickname_again(r.log(), &held, &people[3].public()).unwrap();
+    r.write(&people[3], theirs.clone(), Some(step));
+    let own = names::nickname_again(r.log(), &r.e.names_keys, &me).unwrap();
+    assert!(r.e.renews_names_key(&own) && !r.e.renews_names_key(&theirs));
+    // Even one already queued.
+    r.e.changes.push_back(own);
+    r.e.after_entry(vec![]);
+    assert_eq!(r.e.names_key_due_at, None);
+    assert_eq!(r.submitted(), []);
+
+    // Whoever appears offline is not shown to be there.
+    r.e.offer_names_key(names::recover(&people[3], &r.log().names_key_newest.unwrap()).unwrap());
+    leave(&mut r, &people[4]);
+    assert!(r.e.names_key_due_at.is_some());
+    r.e.statuses.hidden = Some(true);
+    assert_eq!(r.e.appears_offline(), Some(true));
+    assert_eq!(after_the_wait(&mut r), None);
+    assert_eq!(r.e.names_key_due_at, None);
+    assert!(r.log().names_key_due);
 }
 
 /// Two who each name a key before hearing of the other's.

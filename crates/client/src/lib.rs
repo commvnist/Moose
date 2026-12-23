@@ -12,6 +12,7 @@
 
 mod call;
 mod catch_up;
+mod leaving;
 pub mod mentions;
 mod missing_keys;
 mod moderation;
@@ -1561,6 +1562,9 @@ pub struct Engine {
     names_keys_told: BTreeSet<KeyId>,
     /// The one being told.
     names_key_telling: Option<Telling>,
+    /// When to name a new key after someone left, unless another app has
+    /// by then (Unix ms; [`leaving`]).
+    names_key_due_at: Option<u64>,
     /// When this device last told one by a message for that alone, Unix ms.
     names_key_row_at: Option<u64>,
     /// Whether that was looked at on this connection.
@@ -1754,6 +1758,7 @@ impl Engine {
             names_keys_named: 0,
             names_keys_told: BTreeSet::new(),
             names_key_telling: None,
+            names_key_due_at: None,
             names_key_row_at: None,
             names_key_looked: false,
             naming_sent: false,
@@ -4625,6 +4630,7 @@ impl Engine {
             .chain(self.calls_wakeup())
             .chain(self.names_retry_at)
             .chain(self.telling_wakeup())
+            .chain(self.names_key_due_wakeup())
             .chain(self.slots.values().filter_map(|s| s.turn_at))
             .chain(self.slots.values().filter_map(|s| s.outside.look_at))
             .chain(self.verification_wakeup())
@@ -4650,6 +4656,7 @@ impl Engine {
             self.ask_names();
         }
         self.telling_tick();
+        self.names_key_due_tick();
         self.look_outside();
         // One that is due isn't sent again after a split that dropped it.
         let (clock, now) = (self.server_clock, self.now);
@@ -5512,7 +5519,19 @@ impl Engine {
                 };
                 let racing = code == ErrorCode::StaleHead && self.races < tries;
                 self.races = if racing { self.races + 1 } else { 0 };
-                let submitted = self.submitted.take().or_else(|| open_change(&entry));
+                let submitted = self.submitted.take();
+                if submitted.as_ref().is_some_and(|c| self.renews_names_key(c)) {
+                    // Another entry landed first, or this server takes none
+                    // like it: nobody asked for it, so nobody is told.
+                    self.retried = false;
+                    if code == ErrorCode::StaleHead {
+                        self.fetch_entries();
+                    } else {
+                        self.submit_next();
+                    }
+                    return Ok(());
+                }
+                let submitted = submitted.or_else(|| open_change(&entry));
                 let change = submitted.filter(|_| self.member && (!self.retried || racing));
                 if let (Some(change), ErrorCode::EntryRefused | ErrorCode::StaleHead) =
                     (change, code)
@@ -6047,6 +6066,16 @@ impl Engine {
             }),
             other => other,
         };
+        let renews = self.renews_names_key(&change);
+        let change = if renews {
+            // Another app has named a key, or the nickname is another.
+            let Some(change) = self.nickname_again(c) else {
+                return self.submit_next();
+            };
+            change
+        } else {
+            change
+        };
         let community = c.kind == pb::SpaceKind::Community;
         let plain = change.clone();
         let mut change = change;
@@ -6089,6 +6118,9 @@ impl Engine {
         };
         if carrying && c.clone().apply(&entry).is_err() {
             // Another member's device carried it meanwhile.
+            return self.submit_next();
+        }
+        if renews && !self.names_key_stands(c, &entry) {
             return self.submit_next();
         }
         self.submit(entry, String::new());
@@ -6467,6 +6499,8 @@ impl Engine {
         if self.signed_in && !std::mem::replace(&mut self.names_key_looked, true) {
             self.plan_telling(telling::PAGES_COME_MS);
         }
+        self.names_key_due_at = None;
+        self.plan_names_key();
         if !self.presence_asked && self.signed_in {
             self.presence_asked = true;
             self.request(Pending::Presence, Request::GetPresence(pb::GetPresence {}));
@@ -6920,6 +6954,7 @@ impl Engine {
         // Who may be in a call may have changed.
         self.sync_calls();
         self.submit_next();
+        self.plan_names_key();
         // Who moderates may have changed.
         self.update_trust();
     }

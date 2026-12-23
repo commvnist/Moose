@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use hkdf::Hkdf;
 
 use crate::community::Community;
-use crate::keys::{SigningKey, random_bytes};
+use crate::keys::{PublicKey, SigningKey, random_bytes};
 
 /// A names key.
 pub type NamesKey = [u8; 32];
@@ -515,6 +515,25 @@ pub fn writes_name(change: &Change, community: bool) -> bool {
     let mut sealed = change.clone();
     seal_change(&mut sealed, &[0; 32], community);
     sealed != *change
+}
+
+/// `who`'s own nickname written again, for an entry that names a key and
+/// shows nobody another name: sealed as it is, or, where it was written
+/// plain or there is none, under the log's first key, which every release
+/// opens. None where `held` lacks that.
+pub fn nickname_again(log: &Community, held: &NamesKeys, who: &PublicKey) -> Option<Change> {
+    let member = log.members.get(who)?;
+    let sealed_nickname = if member.sealed_nickname.is_empty() {
+        let first = held.get(&log.names_key_id?)?;
+        seal(&first, Field::Nickname, member.nickname.as_bytes())
+    } else {
+        member.sealed_nickname.clone()
+    };
+    Some(Change::SetNickname(pb::SetNickname {
+        member: who.to_vec(),
+        nickname: other_placeholder(&member.nickname).to_owned(),
+        sealed_nickname,
+    }))
 }
 
 /// A `SetCommunity` naming a key by `id` for a log whose founding named
