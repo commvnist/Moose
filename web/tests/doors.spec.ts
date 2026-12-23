@@ -379,6 +379,21 @@ test("a friend elsewhere answers someone on a private server, hears of its new l
   await expect.poll(() => tried.has(`https://hidden.localhost/${SECOND}/enter`), { timeout: 90_000 }).toBe(true);
   await hidden.run({ door: SECOND, private: true });
 
+  // A new device of Eve's has it from her account.
+  const another = await browserOf(browser);
+  const asked = new Set<string>();
+  another.on("request", (r) => asked.add(r.url()));
+  const tablet = await another.newPage();
+  await tablet.goto(`${open.origin}/`);
+  await tablet.getByLabel("Your name here").fill("eve");
+  await tablet.getByLabel("Password").fill("correct horse battery");
+  await tablet.getByRole("button", { name: "Sign in", exact: true }).click();
+  await toHome(tablet);
+  await chats(tablet).getByRole("button", { name: /^Ada/ }).first().click({ timeout: 60_000 });
+  await direct([tablet, "Eve"], [ada, "Ada"], "from a new device");
+  await expect.poll(() => asked.has(`https://hidden.localhost/${SECOND}/enter`), { timeout: 60_000 }).toBe(true);
+  expect(asked).not.toContain(`https://hidden.localhost/${FIRST}/enter`);
+
   // Eve's server turns private too, and Ada hears its door from her.
   await open.run({ door: THIRD, private: true });
   await direct([eve, "Eve"], [ada, "Ada"], "now behind one as well");
@@ -518,8 +533,6 @@ async function anew(site: Site): Promise<Site> {
   await site.stop();
   return site === hidden ? new Site("hidden.localhost", "127.0.0.1", PORT + 20) : new Site("open.localhost", "127.0.0.2", PORT + 21);
 }
-const OPEN_DOOR = "33333333333333333333333333333333";
-
 test("an account moves its home from a private server to another one and back, and gets into both communities each time", async ({ browser }) => {
   test.setTimeout(300_000);
   hidden = await anew(hidden);
@@ -530,7 +543,7 @@ test("an account moves its home from a private server to another one and back, a
   await found(ada, await hidden.run({ door: FIRST, private: true }), "Night owls", "Ada");
   const invite = await inviteFrom(ada);
   const eve = await (await browserOf(browser)).newPage();
-  await found(eve, await open.run({ door: OPEN_DOOR, private: false }), "Day birds", "Eve");
+  await found(eve, await open.run({ door: THIRD, private: false }), "Day birds", "Eve");
   await adds(ada, await inviteFrom(eve), "Day birds");
   await send(ada, "from the private server");
   await expect(log(eve).getByText("from the private server")).toBeVisible({ timeout: 60_000 });
@@ -593,7 +606,7 @@ test("an account moves its home from a private server to another one and back, a
   await ada.getByRole("dialog", { name: "Settings", exact: true }).getByRole("button", { name: "Account", exact: true }).click();
   await ada.getByRole("button", { name: "Sign out of this device…" }).click();
   await ada.getByRole("dialog", { name: "Sign out of this device?" }).getByRole("button", { name: /^Sign out/ }).click();
-  await expect(ada.getByLabel("Password")).toBeVisible({ timeout: 30_000 });
+  await expect(ada.getByRole("button", { name: "Sign in", exact: true })).toBeVisible({ timeout: 30_000 });
   await ada.close();
   const back = await moves(away, hidden);
   await writes(back, "moved back");
@@ -650,7 +663,7 @@ test("with the app closed, a push from a private server shows, and a click on it
   await found(ada, await hidden.run({ door: FIRST, private: true }), "Night owls", "Ada");
   await controlled(ada);
   const eve = await (await browserOf(browser)).newPage();
-  await found(eve, await open.run({ door: OPEN_DOOR, private: false }), "Day birds", "Eve");
+  await found(eve, await open.run({ door: THIRD, private: false }), "Day birds", "Eve");
   await adds(ada, await inviteFrom(eve), "Day birds");
   await ada.getByRole("button", { name: "Settings", exact: true }).click();
   const settings = ada.getByRole("dialog", { name: "Settings", exact: true });
@@ -733,5 +746,39 @@ test("with the app closed, a push from a private server shows, and a click on it
   await page.close();
   await push();
   await expect.poll(async () => (await shown()).map((n) => [n.title, n.body, n.silent]), { timeout: 30_000 }).toEqual([heard, ["New message", "In Day birds", true]]);
+  expect(told).toEqual([]);
+});
+
+test("a friend whose app is 0.9.2 and someone on a private server write each other", async ({ browser }) => {
+  test.skip(!process.env.E2E_OLD_APP, "needs the web app of 0.9.2");
+  test.setTimeout(240_000);
+  hidden = await anew(hidden);
+  open = await anew(open);
+  told.length = 0;
+  const olds = await browser.newContext({ serviceWorkers: "block", ignoreHTTPSErrors: true });
+  const types: Record<string, string> = { html: "text/html", js: "text/javascript", css: "text/css", wasm: "application/wasm", svg: "image/svg+xml" };
+  await olds.route(
+    (url) => url.origin === open.origin && !/^\/(v1|healthz|\.well-known|livekit)/.test(url.pathname),
+    (route) => {
+      const asked = new URL(route.request().url()).pathname;
+      const file = /\.\w+$/.test(asked) ? asked : "/index.html";
+      return route.fulfill({ body: readFileSync(`${process.env.E2E_OLD_APP}${file}`), contentType: types[file.split(".").at(-1)!] ?? "application/octet-stream" });
+    },
+  );
+  const [ada, eve] = [await (await browserOf(browser)).newPage(), await olds.newPage()];
+  await found(eve, await open.run({ door: THIRD, private: false }), "Day birds", "Eve");
+  // Friends from before the server was private.
+  await found(ada, await hidden.run({ door: FIRST, private: false }), "Night owls", "Ada");
+  await befriend(ada, eve, "eve@open.localhost", "Ada");
+  await direct([ada, "Ada"], [eve, "Eve"], "before the wall");
+  await direct([eve, "Eve"], [ada, "Ada"], "and back");
+  await hidden.run({ door: FIRST, private: true });
+  await direct([ada, "Ada"], [eve, "Eve"], "from behind it");
+  await direct([eve, "Eve"], [ada, "Ada"], "still heard");
+  await ada.reload();
+  await eve.reload();
+  await toHome(eve);
+  await chats(eve).getByRole("button", { name: /^Ada/ }).first().click({ timeout: 60_000 });
+  await direct([eve, "Eve"], [ada, "Ada"], "after both began anew");
   expect(told).toEqual([]);
 });
