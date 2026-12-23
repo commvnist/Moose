@@ -278,6 +278,31 @@ fn a_message_of_a_group_someone_gone_is_still_in_carries_no_newer_names_key() {
     assert_eq!(r.sent_at(without_bob), (Some(r.first), Some(key)));
 }
 
+/// Whoever joins by an older link has the rest from the first message, also
+/// where the newest was told to nobody.
+#[test]
+fn a_message_carries_the_newest_names_key_its_sender_holds() {
+    let mut r = Read::owned();
+    let bob = SigningKey::generate();
+    r.admit(&bob);
+    let key = r.step("plans");
+    let held = NamesKeys::of(r.log(), [r.first]);
+    let (theirs, step) = names::next_step(&bob, r.log(), &held);
+    let mut nickname = Change::SetNickname(pb::SetNickname {
+        member: bob.public().to_vec(),
+        nickname: "Bobby".into(),
+        ..Default::default()
+    });
+    names::seal_change(&mut nickname, &theirs, true);
+    r.write(&bob, nickname, Some(step));
+    assert_eq!(r.e.names_key(), None);
+    let ch = r.e.channels.entry(r.channel).or_default();
+    ch.outbox
+        .push_back(Outgoing::Control(pb::Content::default()));
+    let head = r.log().head_sequence;
+    assert_eq!(r.sent_at(head), (Some(r.first), Some(key)));
+}
+
 /// What the server is asked for of `r`'s channel until nothing more is, of
 /// `rows`: the id of each, and whether it carries keys only. Answers how
 /// many times it was.

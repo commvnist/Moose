@@ -8269,7 +8269,7 @@ impl Engine {
             None
         };
         let gossip = self.log.last().cloned();
-        let held = self.sending_held();
+        let on_hold = self.sending_held();
         let paused = self.paused_for_moderator(channel);
         let awaiting = self.awaiting_trust(channel);
         let names_key = self.first_names_key();
@@ -8280,10 +8280,19 @@ impl Engine {
         let log = self.community.as_ref();
         let telling = self.names_key_telling.as_ref();
         let telling = telling.filter(|t| t.waits.contains(&slot)).map(|t| t.id);
+        let held = |id: &KeyId| self.names_keys.get(id).is_some();
+        // The log's newest; where this device lacks it, the newest it holds.
+        let newest = || {
+            let c = log?;
+            c.names_key_newest.filter(held).or_else(|| {
+                let key = self.names_keys.newest(c)?;
+                c.names_key(&names::check(&key))
+            })
+        };
         let carried_names_key = telling
-            .or_else(|| log?.names_key_newest)
+            .filter(held)
+            .or_else(newest)
             .filter(|id| log.is_some_and(|c| c.names_key_id != Some(*id)))
-            .filter(|id| self.names_keys.get(id).is_some())
             .filter(|_| {
                 let newest = self.slot_newest(slot);
                 group.head().is_some_and(|head| head.sequence >= newest)
@@ -8313,7 +8322,7 @@ impl Engine {
             }
             return self.send_next(slot);
         }
-        if held || awaiting {
+        if on_hold || awaiting {
             // Sent once the server's state is settled.
             self.idle(slot);
             return Ok(());
