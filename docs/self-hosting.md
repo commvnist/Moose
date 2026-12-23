@@ -261,8 +261,10 @@ here. An install or update at a terminal offers this too.
 
 Making backups, updating and `moose rollback` go on without the key. It is
 needed to put a backup back: `sudo moose restore` and `rollback --with-data`
-ask for it. A script gives it in a file, `--key-file /root/key`, or on
-standard input: `--key-file -`.
+ask for it. A script gives it on standard input, which leaves no copy of it
+on the server: `sudo moose restore --yes --key-file - < /media/usb/key`.
+`--key-file /root/key` reads it from a file on the server. Delete that file
+afterwards: whoever copies it with the backups can open them.
 
 **If you lose the key,** nobody can open those backups. The server runs on,
 so make another: `sudo moose backup-key new`. That also helps if someone else
@@ -300,7 +302,10 @@ age -d -i key -o postgres.dump postgres.dump.age
 
 A version of `install.sh` before 0.10 doesn't see encrypted backups. It
 deletes none, and can't put one back: use the newest. The one your server has
-is that of the newest version it ever ran, also after a `rollback`.
+is that of the newest version it ever ran, also after a `rollback`. So use
+only `sudo moose …` then: an older `install.sh` that you download and run
+becomes the server's own, and the nightly backups are readable again.
+`sudo moose update --newest` puts that right.
 
 To go back to readable backups, delete `/opt/moose/backup-recipient`.
 
