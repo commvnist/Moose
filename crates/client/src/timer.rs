@@ -50,7 +50,8 @@ impl Lasting {
         if self.after == 0 || self.since == 0 {
             return self.after;
         }
-        let until = self.since.saturating_add(self.after.into()) + MARGIN_SECONDS;
+        let until = u64::from(self.after) + MARGIN_SECONDS;
+        let until = self.since.saturating_add(until);
         let most = self.after + MOST_MARGIN_SECONDS;
         u32::try_from(until.saturating_sub(server_now)).map_or(most, |left| left.clamp(1, most))
     }
@@ -162,6 +163,9 @@ mod tests {
         // A server whose clock went back or stands still.
         assert_eq!(of(1_000_000).told(1_000), DAY + 7_200);
         assert_eq!(of(1_000).told(u64::MAX), 1);
+        // One that says the end of time.
+        assert_eq!(of(u64::MAX).told(1_000), DAY + 7_200);
+        assert_eq!(of(u64::MAX).told(u64::MAX), 1);
         assert!(!of(1_000).is_over(1_000 + 86_399));
         assert!(of(1_000).is_over(1_000 + 86_400));
         assert!(!Lasting::text(DAY).is_over(u64::MAX));
