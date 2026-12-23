@@ -243,6 +243,97 @@ async fn a_link_from_before_a_new_key_still_lets_in_and_shows_all_names_after_on
     assert!(shows(&carol_app, "plans"));
 }
 
+/// The owner names #plans under a new key, and Bob, who hasn't heard of it,
+/// his nickname under another: ten minutes later one app joins them, though
+/// nobody changes anything.
+#[tokio::test]
+async fn keys_that_parted_are_joined_for_whoever_comes_later() {
+    // As far as a server lets clocks differ, and a little to be safe.
+    const FAR: i64 = 290_000;
+    let (server, owner, mut owner_app, general) = set_up_at(-FAR, |_| ()).await;
+    let first = owner_app.engine.newest_names_key_held().unwrap();
+    let come = async |key| {
+        let person = Person::new();
+        let mut app = joining_with(&server, &person, key).await;
+        app.ahead_ms = -FAR;
+        (person, app)
+    };
+    let (bob, mut bob_app) = come(first).await;
+    let both = [&mut owner_app, &mut bob_app];
+    run("Bob joined", both, |a| a.iter().all(|a| members(a) == 2)).await;
+    say(&mut owner_app, general, "hello", [&mut bob_app]).await;
+
+    let states = [&owner_app, &bob_app].map(|a| a.engine.snapshot());
+    let (mut log, at) = (
+        owner_app.engine.community().unwrap().clone(),
+        owner_app.clock() / 1_000,
+    );
+    drop((owner_app, bob_app));
+    let nickname = Change::SetNickname(pb::SetNickname {
+        member: bob.id().to_vec(),
+        nickname: "Bobby".into(),
+        ..Default::default()
+    });
+    let held = NamesKeys::of(&log, [first]);
+    for (by, mut change) in [(&owner, channel("plans")), (&bob, nickname)] {
+        let (key, step) = names::next_step(&by.identity, &log, &held);
+        names::seal_change(&mut change, &key, true);
+        let entry = moose_core::community::sign_naming_entry(
+            &by.identity,
+            log.head_sequence + 1,
+            Some(log.head_hash),
+            at,
+            change,
+            Some(step),
+        );
+        log.apply(&entry).unwrap();
+        let mut raw = Client::login(&server, by).await.0;
+        raw.submit(entry).await.unwrap();
+    }
+    // Each tells its own as it is back.
+    let back = async |state: &[u8]| {
+        let engine = Engine::restore(state, DOMAIN).unwrap();
+        App::connect(&server, engine, -FAR).await
+    };
+    let mut owner_app = back(&states[0]).await;
+    let mut bob_app = back(&states[1]).await;
+    let roots = |app: &App| app.engine.names_keys().roots().len();
+    let both = [&mut owner_app, &mut bob_app];
+    run("both keys", both, |a| a.iter().all(|a| roots(a) == 2)).await;
+
+    // By a link from before, and by one made now.
+    let link = owner_app.engine.newest_names_key_held().unwrap();
+    let (_, mut earlier) = come(first).await;
+    let (_, mut later) = come(link).await;
+    let all = [&mut owner_app, &mut bob_app, &mut earlier, &mut later];
+    run("both joined", all, |a| a.iter().all(|a| members(a) == 4)).await;
+    let head = owner_app.head();
+    assert_eq!(head, log.head_sequence + 2);
+
+    // Ten minutes less a few seconds pass on their clocks, the rest here.
+    let all = [&mut owner_app, &mut bob_app, &mut earlier, &mut later];
+    for app in all {
+        app.ahead_ms = FAR;
+    }
+    let all = [&mut owner_app, &mut bob_app, &mut earlier, &mut later];
+    run_for(Duration::from_secs(35), all).await;
+    let all = [&mut owner_app, &mut bob_app, &mut earlier, &mut later];
+    run("the names", all, |a| {
+        let whole = |a: &App| {
+            let c = a.engine.shown_community().unwrap();
+            shows(a, "plans") && c.members[&bob.id()].nickname == "Bobby" && roots(a) == 1
+        };
+        a.iter().all(|a| whole(a))
+    })
+    .await;
+    // Whoever comes by a link of now reads them at once.
+    let link = owner_app.engine.newest_names_key_held().unwrap();
+    let log = owner_app.engine.community().unwrap();
+    assert_eq!(log.names_steps.len(), 3);
+    let shown = names::shown(log, &NamesKeys::of(log, [link]));
+    assert!(shown.channels.values().all(|c| c.name != PLACEHOLDER));
+}
+
 /// What a release from before names keys takes and stores: an entry whose
 /// field for one holds no names key.
 #[tokio::test]

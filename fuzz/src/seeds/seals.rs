@@ -13,6 +13,7 @@ pub fn sealed() -> Seeds {
     let name = |text: &str| padded(text.as_bytes(), 64);
     let status = pb::MemberStatus {
         changed_at: 100_000_000,
+        raised: 40_000_000,
         state: State::DoNotDisturb as i32,
         state_until: 200_000,
         emoji: "\u{1f98c}".into(),

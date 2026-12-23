@@ -37,6 +37,14 @@ use opaque_ke::{
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
 
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+extern "C" {
+    /// Milliseconds since the worker began, by a clock nobody sets.
+    #[wasm_bindgen(js_namespace = performance, js_name = now)]
+    fn performance_now() -> f64;
+}
+
 mod audit;
 mod inbox;
 mod manage;
@@ -1670,12 +1678,21 @@ impl Session {
         std::cell::Ref::map(self.names.borrow(), |(_, map)| map)
     }
 
+    fn steady(&mut self, now_ms: f64) {
+        #[cfg(target_arch = "wasm32")]
+        self.engine.steady(now_ms as u64, performance_now() as u64);
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = now_ms;
+    }
+
     /// Takes a frame from the WebSocket. After an error, reconnect.
     pub fn receive(&mut self, frame: &[u8], now_ms: f64) -> Result<(), JsError> {
+        self.steady(now_ms);
         self.engine.receive(frame, now_ms as u64).map_err(err)
     }
 
     pub fn tick(&mut self, now_ms: f64) {
+        self.steady(now_ms);
         self.engine.tick(now_ms as u64);
     }
 
@@ -2668,8 +2685,9 @@ impl Session {
             "reading": self.engine.is_reading(),
             // This server deletes messages by their timer.
             "hubClears": self.engine.hub_clears(),
-            // Its clock: seconds ahead of this device's (null: not heard),
-            // and the newest time a sender signed in a message opened here.
+            // Its clock: seconds ahead of this device's (null: not heard, or
+            // this device's was set anew since), and the newest time two
+            // other members signed.
             "serverAhead": clock.ahead,
             "newestSent": clock.newest_sent,
             "community": community,

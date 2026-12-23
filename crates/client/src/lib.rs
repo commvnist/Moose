@@ -1571,9 +1571,11 @@ pub struct Engine {
     names_keys_told: BTreeSet<KeyId>,
     /// The one being told.
     names_key_telling: Option<Telling>,
-    /// When to name a new key after someone left, unless another app has
-    /// by then (Unix ms; [`leaving`]).
+    /// When to name a new key after someone left, or to join those held,
+    /// unless another app has by then (Unix ms; [`leaving`]); and the newest
+    /// key that links others, as that was drawn.
     names_key_due_at: Option<u64>,
+    names_key_due_after: Option<KeyId>,
     /// When this device last told one by a message for that alone, Unix ms.
     names_key_row_at: Option<u64>,
     /// Whether that was looked at on this connection.
@@ -1768,6 +1770,7 @@ impl Engine {
             names_keys_told: BTreeSet::new(),
             names_key_telling: None,
             names_key_due_at: None,
+            names_key_due_after: None,
             names_key_row_at: None,
             names_key_looked: false,
             naming_sent: false,
@@ -3127,6 +3130,7 @@ impl Engine {
         }
         self.carry_names_key();
         self.statuses.reopen();
+        self.plan_names_key();
         true
     }
 
@@ -3640,6 +3644,13 @@ impl Engine {
     /// of this engine's saved state.
     pub fn door(&self) -> Option<&str> {
         Some(self.door.as_str()).filter(|door| !door.is_empty())
+    }
+
+    /// Before a frame or a tick at `now_ms`: what a clock nobody sets, from
+    /// whatever start, says then (ms). By it the engine notices that this
+    /// device's was set anew, and doesn't go by what it knew of the server's.
+    pub fn steady(&mut self, now_ms: u64, steady_ms: u64) {
+        self.server_clock.runs(now_ms, steady_ms);
     }
 
     /// What is known here of the server's clock.
@@ -6800,7 +6811,7 @@ impl Engine {
             self.fetch_entries();
             return Vec::new();
         }
-        let opened = self.judge_opening(next, entry);
+        let opened = self.judge_opening(entry, &decoded);
         let blind = self.members_in_no_channel(&decoded);
         let applied = match &mut self.community {
             None => match Community::found(entry) {
@@ -8923,6 +8934,17 @@ impl Engine {
             messages,
             control_apart,
         } = page;
+        let slot = self.slot_of(channel);
+        let slot = slot.and_then(|slot| self.slots.get(&slot));
+        if slot.is_none_or(|s| s.group.is_none()) {
+            // Nothing opens, so this says nothing of what is there: it is
+            // read once the channel is ready again.
+            self.history(channel, messages);
+            return;
+        }
+        // Only of these is it sure that they show nothing, whatever this
+        // device knows by now.
+        let empty = messages.iter().all(|m| m.control || m.deletion);
         if control_apart && back.pages == 0 {
             self.ask_control_rows(channel);
         }
@@ -8940,7 +8962,7 @@ impl Engine {
         back.pages += 1;
         if let (Some(newest), Some(oldest)) = (newest, oldest) {
             back.empty = match back.empty {
-                _ if shown > 0 => None,
+                _ if shown > 0 || !empty => None,
                 None => Some((newest + 1, oldest)),
                 Some((before, _)) => Some((before, oldest)),
             };

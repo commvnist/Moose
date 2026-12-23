@@ -92,8 +92,9 @@ message ChannelOpening {
   uint64 sequence = 2;        // of the entry
   bytes by = 3;               // its author
   repeated bytes entitled = 4; // who saw it before, or has since been let in by one who did
-  repeated bytes outside = 5; // who else sees it now
+  repeated bytes outside = 5; // who else sees it now; nobody: it is over, unless `unused`
   bool unused = 6;            // nobody else has seen it yet
+  repeated bytes gone = 7;    // who else saw it for a while
 }
 
 // Of `channel`, the messages with ids from `oldest` to below `before`.
