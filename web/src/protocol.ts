@@ -1486,7 +1486,9 @@ export interface SearchReply extends SearchResult {
 export type InitReply = Opened | { locked: LockedWays };
 
 /// `kept`: what this device remembers of where the person was.
-export type Opened = { account: boolean; kept?: Remembered };
+/// `fresh`, without an account: none was ever here since the browser made this
+/// device's storage.
+export type Opened = { account: boolean; kept?: Remembered; fresh?: boolean };
 
 /// What the app shows: a community's channel, or Home with a conversation
 /// (null: friends).

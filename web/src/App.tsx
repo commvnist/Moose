@@ -106,7 +106,7 @@ import type { FileRef } from "./log/opened";
 import { foldBlocked, keepSame, pendingShown, rowKey } from "./log/rows";
 import { Viewer } from "./log/Viewer";
 import { MentionOptions } from "./log/writing";
-import { askToKeep, forgetHadAccount, hadAccount, inApp, noteAccount } from "./keep";
+import { askToKeep, forgetHadAccount, forgetsUnvisited, hadAccount, inApp, noteAccount, notingFirst } from "./keep";
 import { domainOf, invitedTo, joinLink, originOf, parseHost, parseInvite, serverName } from "./links";
 import { SearchDialog } from "./SearchDialog";
 import { mentionOptions } from "./mentions";
@@ -240,7 +240,7 @@ export function App() {
           return;
         }
         if (r.kept) seedSteps(r.kept);
-        setLost(!r.account && hadAccount());
+        setLost(!r.account && !!r.fresh && hadAccount());
         setAccount(r.account);
         setArrived(r.account);
         if (!r.account) {
@@ -459,6 +459,11 @@ export function App() {
         </p>
       )}
       <h2>Already have an account here?</h2>
+      {forgetsUnvisited && (
+        <p className="muted">
+          This browser deletes what {APP} stored after 7 days without a visit. If your account was here, sign in to use it again.
+        </p>
+      )}
       <SignIn second={signup === "open"} onDone={() => setAccount(true)} />
     </Centered>
   );
@@ -472,8 +477,9 @@ function Lost({ onDone, onWithout }: { onDone: () => void; onWithout: () => void
       <Logo />
       <h1>What {APP} stored on this device was deleted</h1>
       <p className="muted">
-        You weren't signed out: {inApp ? "the system" : "the browser"} deleted it, as it can when the disk is nearly
-        full. Sign in to use your account here again. Messages that were only on this device can't be brought back.
+        You weren't signed out: {inApp ? "the system" : "the browser"} deleted it, as it{" "}
+        {forgetsUnvisited ? "does after 7 days without a visit, or when the disk is nearly full" : "can when the disk is nearly full"}
+        . Sign in to use your account here again. Messages that were only on this device can't be brought back.
       </p>
       <SignIn onDone={onDone} />
       <button type="button" className="link" onClick={onWithout}>
@@ -823,7 +829,7 @@ function EraseDevice({ why, title, onBack }: { why: string; title: string; onBac
               type="button"
               className="danger"
               disabled={busy}
-              onClick={() => void run(() => client.request({ op: "eraseDevice" }).then(clearBrowser).then(() => location.reload()))}
+              onClick={() => void run(() => notingFirst(() => client.request({ op: "eraseDevice" })).then(clearBrowser).then(() => location.reload()))}
             >
               {busy ? "Erasing…" : "Erase and sign in again"}
             </button>
@@ -1035,7 +1041,7 @@ function StartFresh({ screen, next, onKeep, keep }: { screen: Screen; next: stri
   const elsewhere = screen.servers.filter((s) => !s.home || s.confirmed).map((s) => s.name ?? serverName(s.host));
   const moved = screen.home?.moved;
   const fresh = async () => {
-    await client.request({ op: "signOutHere", anyway: true });
+    await notingFirst(() => client.request({ op: "signOutHere", anyway: true }));
     await clearBrowser();
     // The app may have taken a setup or invite link out of the address bar.
     history.replaceState(null, "", next ?? "/");

@@ -3,6 +3,7 @@
 
 import { useEffect, useState, type FormEvent } from "react";
 import { WorkerError } from "./client";
+import { noteAccount, notingFirst } from "./keep";
 import { clearBrowser } from "./notify";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
@@ -27,7 +28,7 @@ export function SignOut({ home, screen, onClose }: { home: HomeScreen; screen: S
     setBusy(true);
     setError(null);
     try {
-      await client.request({ op: "signOutHere", anyway: untold });
+      await notingFirst(() => client.request({ op: "signOutHere", anyway: untold }));
     } catch (e) {
       setUntold(e instanceof WorkerError && e.code === "STILL_LISTED");
       setError(e instanceof Error ? e.message : String(e));
@@ -248,8 +249,9 @@ export function DeleteAccount({ home, onClose }: { home: HomeScreen; onClose: ()
     setBusy(true);
     setError(null);
     try {
-      const done = await client.request<Deleted>({ op: "deleteAccount", recovery, confirmed: unread });
+      const done = await notingFirst(() => client.request<Deleted>({ op: "deleteAccount", recovery, confirmed: unread }));
       if (!done.deleted) {
+        noteAccount();
         setUnread(done.unread);
         setBusy(false);
         return;

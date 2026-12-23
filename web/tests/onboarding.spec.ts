@@ -6794,7 +6794,8 @@ test("the browser is asked to keep what the app stores once an account is here, 
       await ask(other).scrollIntoViewIfNeeded();
       if (!firefox) await screen(other, "90-may-be-deleted");
       await ask(other).click();
-      await expect(other.getByText("Your browser didn't agree.", { exact: false })).toBeVisible();
+      const why = firefox ? "Choose Allow when Firefox asks. If you blocked it, change it in the site's permissions." : "Your browser didn't agree.";
+      await expect(other.getByText(why, { exact: false })).toBeVisible();
       expect(await asked(other)).toBe(firefox ? 1 : 3);
       // Agreed to: nothing is said any more, nor asked.
       await other.evaluate(() => sessionStorage.setItem("agrees", "1"));
@@ -6931,8 +6932,12 @@ test("a device whose storage the browser deleted says so at the start and leads 
       await page.getByRole("button", { name: "Sign in", exact: true }).click();
       await expect(quilting).toBeVisible({ timeout: 30_000 });
     };
-    // Nothing about who it was.
+    // Nothing about who it was, and twice: a browser may leave only one.
     expect(await page.evaluate(() => localStorage.getItem("moose.hadAccount"))).toBe("1");
+    const cookie = async () => (await page.context().cookies(origin)).find((c) => c.name === "moose.hadAccount");
+    const noted = await cookie();
+    expect(noted).toMatchObject({ value: "1", path: "/", secure: true, sameSite: "Strict" });
+    expect(noted!.expires - Date.now() / 1000).toBeGreaterThan(364 * 24 * 60 * 60);
 
     await erase();
     await page.goto(origin);
@@ -6955,6 +6960,16 @@ test("a device whose storage the browser deleted says so at the start and leads 
     await page.reload();
     await expect(quilting).toBeVisible({ timeout: 30_000 });
 
+    // Its localStorage deleted too, as Firefox does; then only the cookie.
+    for (const left of ["cookie", "localStorage"]) {
+      if (left === "cookie") await page.evaluate(() => localStorage.clear());
+      else await page.context().clearCookies();
+      await erase();
+      await page.goto(origin);
+      await expect(gone, `only the ${left} is left`).toBeVisible({ timeout: 30_000 });
+      await signIn();
+    }
+
     // Gone on without: the first page, from then on.
     await erase();
     await page.goto(origin);
@@ -6970,9 +6985,31 @@ test("a device whose storage the browser deleted says so at the start and leads 
     const asks = page.getByRole("dialog", { name: "Sign out of this device?" });
     await asks.getByRole("button", { name: /^Sign out/ }).click();
     await expect(first).toBeVisible({ timeout: 30_000 });
+    expect(await cookie()).toBeUndefined();
     await page.reload();
     await expect(first).toBeVisible({ timeout: 30_000 });
     await expect(gone).toHaveCount(0);
+
+    // Ended before the note was gone, as a sign-out cut short would: the
+    // storage is the one that had the account.
+    await page.evaluate(() => localStorage.setItem("moose.hadAccount", "1"));
+    await page.reload();
+    await expect(first).toBeVisible({ timeout: 30_000 });
+    await expect(gone).toHaveCount(0);
+
+    // And the note goes before anything else does.
+    await signIn();
+    await page.evaluate(() => {
+      const { postMessage } = Worker.prototype;
+      Worker.prototype.postMessage = function (message: any, ...rest: any[]) {
+        if (JSON.stringify(message).includes('"signOutHere"')) sessionStorage.setItem("left", `${document.cookie}|${localStorage.getItem("moose.hadAccount")}`);
+        return (postMessage as any).call(this, message, ...rest);
+      };
+    });
+    await (await settingsOf(page, "Devices")).getByRole("button", { name: /^Sign out/ }).first().click();
+    await asks.getByRole("button", { name: /^Sign out/ }).click();
+    await expect(first).toBeVisible({ timeout: 30_000 });
+    expect(await page.evaluate(() => sessionStorage.getItem("left"))).toBe("|null");
   } finally {
     await end();
   }
@@ -7000,6 +7037,55 @@ test("a page open while the browser deletes what it stored says so, and what is 
     await page.reload();
     await expect(page.getByRole("heading", { name: "What Moose stored on this device was deleted" })).toBeVisible({ timeout: 30_000 });
   } finally {
+    await end();
+  }
+});
+
+test("a browser that deletes what isn't visited says so, and whoever isn't asked is told once", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const { page, origin, end } = await oneHome(browser, 105, "rh");
+  const safari = await browser.newContext({
+    userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+  });
+  try {
+    const days = (p: Page) => p.getByText("after 7 days without a visit", { exact: false });
+    const other = await safari.newPage();
+    await other.goto(origin);
+    await expect(other.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
+    await expect(days(other)).toBeVisible();
+    await screen(other, "94-safari-first");
+    await other.getByLabel("Your name here").fill("quinn");
+    await other.getByLabel("Password").fill("correct horse battery");
+    await other.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(other.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    await settingsOf(other, "Devices");
+    await expect(days(other)).toContainText("add Moose to your Home Screen or Dock");
+    await expect(other.getByRole("button", { name: "Ask the browser to keep this device's data" })).toHaveCount(0);
+
+    // Nobody is told of 7 days elsewhere. Once the rest is done, a step says
+    // where to look, and never again.
+    const setup = page.getByRole("region", { name: "Finish setting up" });
+    await setup.getByRole("button", { name: "Show key" }).click();
+    await page.getByRole("button", { name: "I've saved it" }).click();
+    await setup.getByRole("button", { name: "Test a call" }).click();
+    await page.getByRole("button", { name: "Test a call" }).last().click();
+    await page.getByRole("button", { name: /^(Done|Skip)$/ }).click({ timeout: 60_000 });
+    await expect(setup).toContainText("Your browser may delete the messages kept on this device.");
+    await screen(page, "95-setup-data");
+    await setup.getByRole("button", { name: "See how" }).click();
+    await expect(page.getByRole("heading", { name: "This device's data" })).toBeVisible();
+    await expect(days(page)).toHaveCount(0);
+    await closeSettings(page);
+    await expect(setup).toContainText("Nobody else is here yet.");
+    await page.reload();
+    await expect(setup).toContainText("Nobody else is here yet.", { timeout: 30_000 });
+    await page.evaluate(() => localStorage.removeItem("moose.dataSeen"));
+    await page.reload();
+    await setup.getByRole("button", { name: "Hide" }).click({ timeout: 30_000 });
+    await page.reload();
+    await expect(setup).toContainText("Nobody else is here yet.", { timeout: 30_000 });
+  } finally {
+    await safari.close();
     await end();
   }
 });

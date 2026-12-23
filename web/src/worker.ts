@@ -11313,7 +11313,7 @@ async function openAccount(step?: string): Promise<Opened> {
   if (!KEEP_HISTORY) await store.eraseDrafts();
   if (!raw) {
     push();
-    return { account: false };
+    return { account: false, fresh: store.neverHeld() };
   }
   await ready;
   saver.found(await store.loadQueued());
