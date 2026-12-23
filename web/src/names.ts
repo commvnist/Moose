@@ -3,16 +3,31 @@ import type { View } from "./protocol";
 /// What a log shows for a name sealed under a key this device lacks
 /// (moose-core `names`).
 export const SEALED_PLACEHOLDERS = ["…", "⋯"];
+const LOADING = "Loading…";
+/// The same once nothing on this device brings the key.
+const CLOSED = "Name not readable";
 
 /// `view` with a word in place of each name this device can't open yet. Its
-/// key comes with the first sealed message it reads.
-export function readable(view: View): View {
+/// key comes with the first sealed message it reads. `closed`: with none
+/// that would.
+export function readable(view: View, closed = false): View {
   const c = view.community;
   if (!c || c.namesKey) return view;
   for (const named of [...c.channels, ...c.categories, ...c.roles]) {
-    if (SEALED_PLACEHOLDERS.includes(named.name)) named.name = "Loading…";
+    if (SEALED_PLACEHOLDERS.includes(named.name)) named.name = closed ? CLOSED : LOADING;
   }
   return view;
+}
+
+/// Whether `view` shows a community with names this device has no key for.
+export function lacksNames(view: View | null): boolean {
+  const c = view?.community;
+  return !!c && !c.namesKey && [...c.channels, ...c.categories, ...c.roles].some((named) => named.name === LOADING || named.name === CLOSED);
+}
+
+/// Whether nothing here brings that key, so somebody else has to.
+export function namesClosed(view: View | null): boolean {
+  return lacksNames(view) && [...view!.community!.channels, ...view!.community!.categories, ...view!.community!.roles].some((named) => named.name === CLOSED);
 }
 
 /// `link`, an invite to the community `view` shows, with the key that opens

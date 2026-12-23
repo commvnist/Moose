@@ -22,6 +22,7 @@ import { goToMessage, Keyboard, lastChannel, useChannelKeys, useWantedChannel } 
 import { visible } from "./clean";
 import { useTitle } from "./title";
 import { APP } from "./name";
+import { lacksNames, namesClosed } from "./names";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
 import { showUnreadOnIcon, unreadCount } from "./appBadge";
@@ -1609,7 +1610,10 @@ function Shell({
   useEffect(() => {
     // Not before the server says so: an account taken out while the app
     // was closed still counts as a member here until then.
-    if (invited?.confirmed && !taken) setJoining(null);
+    if (!invited?.confirmed || taken) return;
+    // It may hold the key of the names here, for one who lacks it.
+    if (joining && lacksNames(screen.view)) void client.request({ op: "join", host: joining.host, inviteCode: joining.code }).catch(() => {});
+    setJoining(null);
   }, [invited?.confirmed, taken]);
   useUnreadSound(screen);
   useCallSounds();
@@ -2109,6 +2113,12 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
               </li>
             )}
           </ul>
+        )}
+        {namesClosed(screen.view) && (
+          <p className="muted names-closed">
+            The names here can't be read on this device yet. A message from another member or an invite link to this
+            community brings them back.
+          </p>
         )}
         <nav aria-label="Channels">
           {(manageChannels || groups[0]?.id === null) && (

@@ -149,7 +149,7 @@ import { roomFor } from "./pictures";
 import { Reading } from "./reading";
 import { deletionKey, emptied } from "./deletions";
 import { editsMessage } from "./rich";
-import { SEALED_PLACEHOLDERS, claimedName, readable, unnamedGroup, withNames } from "./names";
+import { SEALED_PLACEHOLDERS, claimedName, lacksNames, readable, unnamedGroup, withNames } from "./names";
 import { takesNaming } from "./threads";
 import { VaultSync, type VaultItem } from "./vault";
 import { blockedKeys, blockedPeople, entriesOf, learnKeys } from "./blocked";
@@ -2095,6 +2095,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
     delete kept.banned;
     void persist();
   }
+  if (screen.connection === "online" && lacksNames(screen.view)) lookForNames(c);
   if (kept?.setup && screen.view.member && engine.is_set_up(kept.setup)) {
     delete kept.setup;
     void persist();
@@ -3263,6 +3264,58 @@ function rejoin(c: Conn, kept: SavedServer, intent: string): Promise<void> {
   else restart(c, intent);
   push();
   return done;
+}
+
+/// How long the key of a community's names may take to come with what this
+/// device still reads of its messages, before the page says that it lacks it.
+const NAMES_WAIT_MS = 10_000;
+const namesLookedFor = new WeakSet<Session>();
+
+/// Finds the key of the names of `c`'s community, or says that others have
+/// to bring it.
+function lookForNames(c: Conn) {
+  const session = engineOf(c);
+  if (!session || namesLookedFor.has(session)) return;
+  namesLookedFor.add(session);
+  setTimeout(() => {
+    if (engineOf(c) !== session || openNames(c)) return;
+    setTimeout(() => {
+      if (engineOf(c) !== session || !lacksNames(c.screen.view)) return;
+      namesClosedIn.add(session);
+      c.screen.view = viewOf(session);
+      if (c.community) c.community.screen.view = c.screen.view;
+      push();
+    }, NAMES_WAIT_MS);
+  }, 0);
+}
+
+/// Opens the community of `c` anew with the key its names are sealed with
+/// where this device lacks it: from `names`, an invite link's, or else from
+/// one this device made. Only for somebody alone there: whoever else is in
+/// it brings the key with their first message. Whether it did.
+function openNames(c: Conn, names: string | null = null): boolean {
+  const kept = keptOf(c);
+  const k = c.community ?? c;
+  const view = c.screen.view;
+  if (!kept || kept.intent !== null || !k.session || !view?.member || !lacksNames(view)) return false;
+  if (view.community?.members.length !== 1 || queuedIn(k.session).length > 0) return false;
+  const root = view.community.root;
+  if (!names) {
+    const secrets = Object.values(kept.links ?? {}).map((link) => new URL(link).hash.slice(1));
+    names = secrets.map((secret) => secret.split(".")).find((parts) => parts[1] === root && KEY32.test(parts.at(-1)!) && parts.length > 2)?.at(-1) ?? null;
+  }
+  if (!names) return false;
+  const intent = JSON.stringify({ root, names });
+  // What it could read stays readable, as after a key change.
+  kept.inherit = k.session.epoch_keys();
+  kept.snapshot = null;
+  kept.intent = intent;
+  void persist();
+  const at = c.community && connOf(c.community);
+  if (c.community && at) startSpace(at, c.community, null, intent);
+  else restart(c, intent);
+  push();
+  return true;
 }
 
 function restart(c: Conn, intent: string) {
@@ -8232,9 +8285,13 @@ function info(document: string): DocumentInfo {
   return { ...read, displayName: legible(read.displayName) };
 }
 
+/// The sessions of communities whose names no key on this device opens
+/// (`openNames`).
+const namesClosedIn = new WeakSet<Session>();
+
 /// What `session` shows, its names as they may be shown.
 function viewOf(session: Session): View {
-  const view = cleaned(readable(JSON.parse(session.view(Date.now())) as View));
+  const view = cleaned(readable(JSON.parse(session.view(Date.now())) as View, namesClosedIn.has(session)));
   learnBlocked(view);
   return view;
 }
@@ -9517,6 +9574,19 @@ function changeKeys(s: Saved, change: KeptKeyChange) {
   // The epoch keys this browser held, so history it could read stays
   // readable to its new device.
   const keys = new Map<string, string>();
+  // The keys that open the communities' names, which the new identity can't
+  // derive: with no message read yet, nothing else brings them.
+  const names = new Map<string, string>();
+  const take = (key: string, session: Session) => {
+    try {
+      const { community } = JSON.parse(session.view(Date.now())) as View;
+      if (community?.namesKey) names.set(key, community.namesKey);
+      keys.set(key, session.epoch_keys());
+    } catch (error) {
+      // One that broke off: from what it saved, below.
+      console.error("moose: an engine didn't give its keys:", error);
+    }
+  };
   for (const c of allConns()) {
     // A connection that only signs in (for a member key, or the identity
     // beside one) keeps no community of the server's own.
@@ -9524,10 +9594,10 @@ function changeKeys(s: Saved, change: KeptKeyChange) {
     if (own) roots.set(c.host, c.screen.view?.community?.root);
     // One whose community is followed elsewhere only signs in: that
     // session (among `spaces`) holds its keys.
-    if (own && c.session && !c.community) keys.set(c.host, c.session.epoch_keys());
+    if (own && c.session && !c.community) take(c.host, c.session);
     for (const space of c.spaces.values()) {
       roots.set(space.key, space.screen.view?.community?.root);
-      if (space.session) keys.set(space.key, space.session.epoch_keys());
+      if (space.session) take(space.key, space.session);
     }
   }
   // Not running (the app is starting): from what it saved.
@@ -9535,7 +9605,7 @@ function changeKeys(s: Saved, change: KeptKeyChange) {
     if (keys.has(key) || !snapshot) return;
     try {
       const session = Session.restore(unb64(snapshot), serverName(host));
-      keys.set(key, session.epoch_keys());
+      take(key, session);
       session.free();
     } catch {
       // Unreadable: its history goes with it.
@@ -9544,8 +9614,9 @@ function changeKeys(s: Saved, change: KeptKeyChange) {
   for (const [host, kept] of Object.entries(s.servers)) fromSnapshot(host, kept.at?.host ?? host, kept.snapshot);
   for (const [key, kept] of Object.entries(s.spaces)) fromSnapshot(key, kept.at?.host ?? key.slice(0, key.lastIndexOf("/")), kept.snapshot);
   for (const c of allConns()) close(c);
-  const rotate = (root: string | undefined) =>
-    JSON.stringify({ rotate: { statement: change.statement }, ...(root ? { root } : {}) });
+  const named = (key: string) => (names.has(key) ? { names: names.get(key) } : {});
+  const rotate = (key: string, root: string | undefined) =>
+    JSON.stringify({ rotate: { statement: change.statement }, ...(root ? { root } : {}), ...named(key) });
   // Where a community knows this account by a member key, the new member
   // key takes its membership over, by the statement its member recovery
   // key signed.
@@ -9558,10 +9629,10 @@ function changeKeys(s: Saved, change: KeptKeyChange) {
     kept.inherit = keys.get(host);
     // A join still under way goes on as the new identity's own.
     if (kept.intent === null || onlyOpens(kept.intent)) {
-      if (!member) kept.intent = rotate(root);
+      if (!member) kept.intent = rotate(host, root);
       // One whose member key couldn't be replaced is signed in to under
       // it, as a new device is.
-      else kept.intent = JSON.stringify({ ...(statement ? { rotate: { statement } } : {}), root: member.root });
+      else kept.intent = JSON.stringify({ ...(statement ? { rotate: { statement } } : {}), root: member.root, ...named(host) });
     }
   }
   if (change.members) s.members = change.members;
@@ -9569,7 +9640,7 @@ function changeKeys(s: Saved, change: KeptKeyChange) {
     kept.snapshot = null;
     kept.inherit = keys.get(key);
     if (kept.intent === null || onlyOpens(kept.intent)) {
-      kept.intent = rotate(roots.get(key) ?? s.conversations.find((e) => e.conversation === key)?.root);
+      kept.intent = rotate(key, roots.get(key) ?? s.conversations.find((e) => e.conversation === key)?.root);
     }
   }
   s.identity = change.identity;
@@ -11587,6 +11658,7 @@ async function serve(request: Request): Promise<unknown> {
         // Already here, or already joining: show it.
         atHome = false;
         if (!c || !outOf(c)) {
+          if (c && intent.names && intent.root === c.screen.view?.community?.root) openNames(c, intent.names);
           push();
           return null;
         }

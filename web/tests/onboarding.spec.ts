@@ -7322,6 +7322,58 @@ async function homeToChangeKeys(browser: Browser, port: number, name: string, be
   return { ...home, recovery, change, onceTaken, says };
 }
 
+test("keys changed in a new community where nobody has written yet leave its channels open", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, change, says, end } = await homeToChangeKeys(browser, 94, "rd");
+  try {
+    await expect(await change(page, "battery staple horse")).toHaveCount(0, { timeout: 60_000 });
+    await says(page, "the first word");
+  } finally {
+    await end();
+  }
+});
+
+/// Leaves the key of a community's names out of what a change of keys hands
+/// on, as releases up to 0.9.2 did.
+const NAMES_LEFT_OUT = `
+(() => {
+  const text = JSON.stringify;
+  JSON.stringify = (value, ...how) => text(value?.rotate && value.names ? { ...value, names: undefined } : value, ...how);
+})();
+`;
+
+for (const [from, port, name] of [
+  ["a link this device made", 95, "re"],
+  ["its invite link opened again", 96, "rf"],
+] as const) {
+  test(`names a change of keys left closed open from ${from}`, async ({ browser }) => {
+    test.setTimeout(240_000);
+    const { page, change, says, end } = await homeToChangeKeys(browser, port, name, NAMES_LEFT_OUT);
+    try {
+      await page.getByRole("button", { name: "Invite people" }).click();
+      if (from === "a link this device made") await page.getByRole("button", { name: "Create link" }).click();
+      const link = page.getByLabel(from === "a link this device made" ? "Invite link" : "Community invite link", { exact: true });
+      await expect(link).toHaveValue(/#[\w-]+\.[\w-]{43}\.[\w-]{43}$/, { timeout: 30_000 });
+      const invite = await link.inputValue();
+      await page.getByRole("dialog").getByRole("button", { name: "Close" }).click();
+      await expect(await change(page, "battery staple horse")).toHaveCount(0, { timeout: 60_000 });
+      await closeSettings(page);
+      if (from !== "a link this device made") {
+        await expect(page.getByRole("heading", { name: "Name not readable", level: 1 })).toBeVisible({ timeout: 60_000 });
+        await expect(page.getByText("A message from another member or an invite link to this community brings them back.", { exact: false })).toBeVisible();
+        await screen(page, "92-names-closed");
+        await page.goto(invite);
+      }
+      await expect(page.getByRole("heading", { name: "general", level: 1 })).toBeVisible({ timeout: 60_000 });
+      await says(page, "the first word");
+      await page.reload();
+      await expect(page.getByRole("heading", { name: "general", level: 1 })).toBeVisible({ timeout: 60_000 });
+    } finally {
+      await end();
+    }
+  });
+}
+
 test("a change of keys the home took goes on into the community though storing it fails, and another waits for it", async ({ browser }) => {
   test.setTimeout(240_000);
   const { page, change, onceTaken, says, end } = await homeToChangeKeys(browser, 97, "ra");
