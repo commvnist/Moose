@@ -145,7 +145,7 @@ export function timesOf(text: string): number | null {
   const held = JSON.parse(text) as unknown;
   if (!Array.isArray(held)) return null;
   const time = (t: unknown) => (typeof t === "number" && t > 0 ? t : 0);
-  return held.reduce<number>((sum, e: { addedAt?: unknown; removedAt?: unknown } | null) => sum + time(e?.addedAt) + time(e?.removedAt), 0);
+  return held.reduce<number>((sum, e: { addedAt?: unknown; removedAt?: unknown } | null) => capped(sum + time(e?.addedAt) + time(e?.removedAt)), 0);
 }
 
 /// `text`, an item's, with the counter `n` in place of the one it has.
@@ -242,8 +242,10 @@ const leftByOldApp = (listing: Listing, item: string) => item === "members" && l
 
 /// Whether the copy of `item` without a counter holds less than the newest one
 /// known. An app up to 0.9.x, the account's on a device that went back to one,
-/// takes the counter away but leaves nothing out.
-const holdsLess = ({ index, times }: Listing, item: string) => (times.get(item) ?? 0) < (index?.times?.[item] ?? Infinity);
+/// takes the counter away but leaves nothing out. A list the index names and
+/// has no times of was empty.
+const holdsLess = ({ index, times }: Listing, item: string) =>
+  (times.get(item) ?? 0) < (index?.times?.[item] ?? (index?.items[item] ? 0 : Infinity));
 
 /// The account's document, among the names of what the home didn't give.
 const DOCUMENT = "document";

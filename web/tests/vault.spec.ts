@@ -706,6 +706,29 @@ test("a device that went back to an earlier app and was updated again stops no n
   expect(await missing(home)).toEqual(["blocked"]);
 });
 
+test("a list that was empty as the device went back to an earlier app, and got its first entry there, stops no new device", async () => {
+  for (const item of LISTS) {
+    const home = oldHome("one");
+    home.items.set(item, { item, ciphertext: seal(item, "[]"), version: 3 });
+    const one = new Device(home, "one");
+    await one.read();
+    await one.quiet();
+    expect(home.index().items[item]).toBeGreaterThan(0);
+    const old = new OldDevice(home);
+    old.lists = { ...one.kept.lists };
+    await old.mark(item, "trudy");
+    expect(counterOf(home.text(item)), item).toBe(0);
+    expect(await missing(home), item).toEqual([]);
+    one.kept.lists = { ...old.lists };
+    one.restart();
+    await one.read();
+    await one.quiet();
+    expect(one.told, item).toEqual([]);
+    expect(home.ids(item)).toEqual(["trudy"]);
+    expect(await missing(home), item).toEqual([]);
+  }
+});
+
 test("a vault made anew goes on from the counters seen", async () => {
   const made = wholeVault({ blocked: "[]", identity: "{}" }, { device: "one", version: 7 }, { n: 9, items: { blocked: 5 } }, { "device-key/a": 3 });
   expect(counterOf(made.blocked)).toBe(6);
