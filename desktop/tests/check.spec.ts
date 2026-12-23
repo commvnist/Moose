@@ -164,6 +164,20 @@ test("what a server sends isn't kept, so that it can't fill the memory", async (
   change = () => undefined;
 });
 
+test("a server can't have the app report to another address", async () => {
+  test.setTimeout(120_000);
+  const other = await serve(signing.tls, web);
+  const told = { group: "g", max_age: 9999, endpoints: [{ url: `${other.origin}/reports` }] };
+  const log = { report_to: "g", max_age: 9999, success_fraction: 1, failure_fraction: 1 };
+  change = (_, reply) => ({ ...reply, headers: [...reply.headers, ["Report-To", JSON.stringify(told)], ["NEL", JSON.stringify(log)]] });
+  await expect(await check()).toContainText("The website is the released one");
+  // Chromium sends such reports a minute later.
+  await new Promise((done) => setTimeout(done, 75_000));
+  expect(other.asked.map((a) => a.path)).toEqual([]);
+  other.stop();
+  change = () => undefined;
+});
+
 test("a private server's link with its door is checked past the blank page, and an error page is told", async () => {
   const door = "0123456789abcdef0123456789abcdef";
   change = (at, reply, _packed, headers) =>

@@ -47,6 +47,11 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const WINDOWS_ID = "io.github.commvnist.moose";
 const SETUP_URL = "moose-app://setup/index.html";
 
+// A server's NEL and Report-To headers would have Chromium tell any address
+// they name how requests went. Neither a session nor a request can refuse
+// that, so it is off for the whole app, which has no use for it.
+app.commandLine.appendSwitch("disable-features", "NetworkErrorLogging");
+
 const TYPES = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",

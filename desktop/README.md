@@ -127,7 +127,9 @@ service that stands between the server and its visitors and rewrites pages
 shows as a change. A server older than 0.10.0, or one its owner built, can't
 be told from a changed one, and the app says so. The server sees your IP
 address, as when you open its website; `github.com` isn't told which server
-you check.
+you check. No other address is told anything: a server's headers can ask a
+browser to report how requests went (`NEL`, `Report-To`), which Electron can't
+turn off for the check alone, so the app has it off everywhere.
 
 Of what the server sends, only sizes and hashes are kept. An answer over 20 MB
 differs from any release's. After 200 MB in all, or a quarter of an hour, no
