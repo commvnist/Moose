@@ -91,10 +91,18 @@ message ChannelOpening {
   uint64 channel = 1;
   uint64 sequence = 2;        // of the entry
   bytes by = 3;               // its author
-  repeated bytes entitled = 4; // who saw it before, or has since been let in by one who did
+  repeated bytes entitled = 4; // who saw it before, or came to see it first by an entry of one who did
   repeated bytes outside = 5; // who else sees it now; nobody: it is over, unless `unused`
   bool unused = 6;            // nobody else has seen it yet
-  repeated bytes gone = 7;    // who else saw it for a while
+  repeated bytes gone = 7;    // who else saw it, now or for a while
+  bool everyone = 8;          // it let everyone see it, also who joins later
+  repeated OpeningGrant granted = 9;
+}
+
+// Whom an opening let in and one who is entitled has newly allowed since.
+message OpeningGrant {
+  bytes member = 1;
+  optional uint64 role = 2;   // by this role; none: for themselves
 }
 
 // Of `channel`, the messages with ids from `oldest` to below `before`.
