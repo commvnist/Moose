@@ -3,6 +3,7 @@
 mod engine;
 mod identities;
 mod items;
+mod lies;
 mod log;
 mod messages;
 mod raw;
@@ -42,6 +43,7 @@ pub fn all() -> Vec<Target> {
         ("sealed", seals::sealed(), crate::seals::sealed),
         ("items", items::items(), crate::items::items),
         ("engine", engine::engine(), crate::engine::engine),
+        ("engine_lies", lies::lies(), crate::engine::engine),
         ("peer", server::peer(), crate::server::peer),
         ("http_in", server::http_in(), crate::server::http_in),
         (
@@ -82,7 +84,14 @@ pub fn check(target: &str) {
         .count();
     assert_eq!(kept, seeds.len(), "seeds/{target} holds others: {AGAIN}");
     // What a target prepares once gets to more than its first seed does.
-    seeds.iter().for_each(|(_, input)| run(input));
+    for (name, input) in seeds {
+        // Before fuzzing starts nothing else says which one failed; where
+        // others read the output, that stays unsaid.
+        if std::env::var_os("CI").is_none() {
+            eprintln!("Seed {target}/{name}");
+        }
+        run(input);
+    }
     for (name, input) in seeds {
         let kept = std::fs::read(folder.join(name)).unwrap_or_default();
         assert!(

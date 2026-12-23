@@ -1,7 +1,8 @@
 # Each target of scripts/check.sh fuzz, the longest input it is fed and for
 # how many seconds: more where one run takes longer. Four run at a time, so
 # those that take as long stand together.
-engine 16384 60
+engine 16384 50
+engine_lies 16384 50
 mls_in 4096 50
 log_entry 16384 30
 log_raw 16384 30

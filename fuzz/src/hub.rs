@@ -57,6 +57,11 @@ pub struct Hub {
     statuses: BTreeMap<Vec<u8>, (u64, Vec<u8>)>,
     hidden: BTreeSet<Vec<u8>>,
     tags: u64,
+    /// What it says to a member who gives it an entry it lacks, if it
+    /// doesn't take it.
+    pub refuses: Option<ErrorCode>,
+    /// Whether it gives nobody any entries.
+    pub fails: bool,
 }
 
 fn refused(code: ErrorCode) -> Answer {
@@ -86,6 +91,8 @@ impl Hub {
             statuses: BTreeMap::new(),
             hidden: BTreeSet::new(),
             tags: 0,
+            refuses: None,
+            fails: false,
         };
         for entry in log.iter().flat_map(|log| &log.entries) {
             hub.append(entry, None).expect("the fixed log stands");
@@ -203,6 +210,12 @@ impl Hub {
         let answer = match request {
             Request::Auth(_) | Request::OpenSpace(_) => Answer::Ready(self.ready(who)),
             Request::GetHead(_) => Answer::Head(self.head().unwrap_or_default()),
+            Request::GetEntries(_) if self.fails => refused(ErrorCode::Internal),
+            Request::SubmitEntry(pb::SubmitEntry { relay: Some(_), .. })
+                if let Some(code) = self.refuses =>
+            {
+                refused(code)
+            }
             Request::GetEntries(g) => {
                 let from = if g.from_start {
                     0
@@ -474,7 +487,9 @@ impl Hub {
     pub fn report(&mut self, to: Vec<u8>, channel: u64, message: u64, sealed: Vec<u8>, now: u64) {
         let stored = self.messages.iter().find(|m| m.id == message);
         let stored = stored.cloned().unwrap_or_default();
-        let conversation = self.state().is_some_and(Community::is_conversation);
+        // Without who sent it on record, the message goes along.
+        let unnamed =
+            stored.sender_device.is_empty() || self.state().is_some_and(Community::is_conversation);
         let report = pb::Report {
             id: 1 + self.reports.len() as u64,
             channel,
@@ -482,16 +497,12 @@ impl Hub {
             created_at: now,
             sealed,
             epoch: stored.epoch,
-            sender_device: if conversation {
+            sender_device: if unnamed {
                 vec![]
             } else {
                 stored.sender_device
             },
-            envelope: if conversation {
-                stored.envelope
-            } else {
-                vec![]
-            },
+            envelope: if unnamed { stored.envelope } else { vec![] },
             ..Default::default()
         };
         self.reports.push((to, report));

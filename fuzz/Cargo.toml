@@ -100,6 +100,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "engine_lies"
+path = "fuzz_targets/engine_lies.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "peer"
 path = "fuzz_targets/peer.rs"
 test = false

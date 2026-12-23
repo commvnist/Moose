@@ -2,22 +2,21 @@ use moose_proto::Message;
 use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::content::Kind;
 use moose_proto::v1::event::Event;
-use moose_proto::v1::member_status::State;
 use moose_proto::v1::response::Result as Answer;
 use moose_proto::v1::{self as pb, Signed};
 
 use super::messages::{holding, lasting};
 use super::{Seeds, input};
 use crate::engine::{
-    ACT, ADDED, AGAIN, ANSWER, AUTOMATIC, CALL, CHANGE, CHOSEN, CONTROL, EVENT, FOUNDING, FRAME,
-    HIDDEN, INVITED, JOINING, KEPT, KINDS, LATER, LIVE, MEMBER, MESSAGE, OTHER, PATCH, PINS,
-    RELAYED, REPORT, SETTLE, STATUS, STORED, TALKING, WITH, WRITE,
+    ACT, ADDED, AGAIN, ANSWER, CALL, CHANGE, CONTROL, EVENT, FOUNDING, FRAME, INVITED, JOINING,
+    KINDS, LATER, LIVE, MEMBER, MESSAGE, OTHER, PATCH, PINS, RELAYED, REPORT, SETTLE, STORED,
+    TALKING, WITH, WRITE,
 };
 use crate::log::{COMMUNITY, GROUP, ids, start};
 use crate::people::{people, unsigned};
 use crate::raw::attestation;
 
-fn answer(result: Answer) -> (u8, Vec<u8>) {
+pub(super) fn answer(result: Answer) -> (u8, Vec<u8>) {
     let answer = pb::Response {
         request_id: 0,
         result: Some(result),
@@ -25,7 +24,7 @@ fn answer(result: Answer) -> (u8, Vec<u8>) {
     (ANSWER, answer.encode_to_vec())
 }
 
-fn event(event: Event) -> (u8, Vec<u8>) {
+pub(super) fn event(event: Event) -> (u8, Vec<u8>) {
     (EVENT, pb::Event { event: Some(event) }.encode_to_vec())
 }
 
@@ -40,7 +39,7 @@ fn head(which: u8) -> pb::Head {
     }
 }
 
-fn error(code: pb::ErrorCode) -> (u8, Vec<u8>) {
+pub(super) fn error(code: pb::ErrorCode) -> (u8, Vec<u8>) {
     answer(Answer::Error(pb::Error {
         code: code as i32,
         message: "No.".into(),
@@ -48,7 +47,7 @@ fn error(code: pb::ErrorCode) -> (u8, Vec<u8>) {
     }))
 }
 
-fn change(change: Change) -> (u8, Vec<u8>) {
+pub(super) fn change(change: Change) -> (u8, Vec<u8>) {
     let entry = pb::CommunityEntry {
         change: Some(change),
         ..Default::default()
@@ -57,11 +56,11 @@ fn change(change: Change) -> (u8, Vec<u8>) {
 }
 
 /// What `who` says, sent as `how` says.
-fn message(who: u8, how: u8, kind: Kind) -> (u8, Vec<u8>) {
+pub(super) fn message(who: u8, how: u8, kind: Kind) -> (u8, Vec<u8>) {
     (MESSAGE + (who + 4 * how) * KINDS, holding(kind))
 }
 
-fn text(body: &str) -> Kind {
+pub(super) fn text(body: &str) -> Kind {
     Kind::Text(pb::Text {
         body: body.into(),
         ..Default::default()
@@ -69,7 +68,7 @@ fn text(body: &str) -> Kind {
 }
 
 /// The hub's own answer with the fields of `part` added.
-fn with(part: Answer) -> (u8, Vec<u8>) {
+pub(super) fn with(part: Answer) -> (u8, Vec<u8>) {
     (WITH, answer(part).1)
 }
 
@@ -179,21 +178,6 @@ pub fn engine() -> Seeds {
         message_timer_seconds: Some(86_400),
         ..Default::default()
     }));
-    let busy = pb::MemberStatus {
-        changed_at: 200_000_000,
-        state: State::DoNotDisturb as i32,
-        text: "At lunch".into(),
-        own_text: true,
-        ..Default::default()
-    };
-    let away = pb::MemberStatus {
-        raised: 60_000_000,
-        state: State::Away as i32,
-        ..busy.clone()
-    };
-    let said = |who: u8, how: u8, status: &pb::MemberStatus| {
-        (STATUS + (who + 4 * how) * KINDS, status.encode_to_vec())
-    };
     let act = |choice: u8, bytes: &[u8]| (ACT + choice * KINDS, bytes.to_vec());
     let went = change(Change::Kick(pb::Kick {
         member: people()[2].id(),
@@ -494,28 +478,6 @@ pub fn engine() -> Seeds {
                     (MESSAGE, lasting(text("the last"), 86_400)),
                     act(0, "\u{1f44d}".as_bytes()),
                     act(1, b"the very last"),
-                    settle(),
-                ],
-            ),
-        ),
-        (
-            "statuses",
-            input(
-                &[MEMBER],
-                &[
-                    settle(),
-                    said(0, CHOSEN, &busy),
-                    said(1, CHOSEN, &busy),
-                    settle(),
-                    said(2, CHOSEN, &busy),
-                    said(1, AUTOMATIC, &away),
-                    later(3),
-                    settle(),
-                    said(1, KEPT, &busy),
-                    (AGAIN, vec![]),
-                    said(1, HIDDEN, &busy),
-                    settle(),
-                    later(3),
                     settle(),
                 ],
             ),
