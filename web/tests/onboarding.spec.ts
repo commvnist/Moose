@@ -745,9 +745,10 @@ function mediaDir(db: string): string {
 }
 
 /// Starts a server a test starts and stops itself, at `domain`, listening
-/// on `port`, once it answers; `env` adds to or overrides its settings.
-async function startServer(db: string, domain: string, port: number, env: Record<string, string> = {}): Promise<ChildProcess> {
-  const server = spawn("../target/debug/moosed", ["serve"], {
+/// on `port`, once it answers; `env` adds to or overrides its settings, and
+/// `program` is another version of it.
+async function startServer(db: string, domain: string, port: number, env: Record<string, string> = {}, program = "../target/debug/moosed"): Promise<ChildProcess> {
+  const server = spawn(program, ["serve"], {
     env: {
       ...process.env,
       MOOSE_DATABASE_URL: databaseUrl(db),
@@ -6726,6 +6727,19 @@ async function oneHome(browser: Browser, port: number, name: string, prepare = a
   }
 }
 
+/// Gives `context` the web app in the folder `app`, an older one, at `origin`.
+function servesApp(context: BrowserContext, origin: string, app: string) {
+  const types: Record<string, string> = { html: "text/html", js: "text/javascript", css: "text/css", wasm: "application/wasm", svg: "image/svg+xml" };
+  return context.route(
+    (url) => url.origin === origin && !/^\/(v1|healthz|\.well-known)/.test(url.pathname),
+    (route) => {
+      const asked = new URL(route.request().url()).pathname;
+      const file = /\.\w+$/.test(asked) ? asked : "/index.html";
+      return route.fulfill({ body: readFileSync(`${app}${file}`), contentType: types[file.split(".").at(-1)!] ?? "application/octet-stream" });
+    },
+  );
+}
+
 /// Someone new in the community of `owner`, by an invite link; with `app`,
 /// the folder of an older web app, in that one.
 async function joinsQuilting(browser: Browser, owner: Page, name: string, app?: string): Promise<{ context: BrowserContext; page: Page }> {
@@ -6734,17 +6748,7 @@ async function joinsQuilting(browser: Browser, owner: Page, name: string, app?: 
   await owner.getByRole("button", { name: "Close" }).click();
   const joined = await person(browser);
   const { context, page } = joined;
-  if (app) {
-    const types: Record<string, string> = { html: "text/html", js: "text/javascript", css: "text/css", wasm: "application/wasm", svg: "image/svg+xml" };
-    await context.route(
-      (url) => url.origin === new URL(invite).origin && !/^\/(v1|healthz)/.test(url.pathname),
-      (route) => {
-        const asked = new URL(route.request().url()).pathname;
-        const file = /\.\w+$/.test(asked) ? asked : "/index.html";
-        return route.fulfill({ body: readFileSync(`${app}${file}`), contentType: types[file.split(".").at(-1)!] ?? "application/octet-stream" });
-      },
-    );
-  }
+  if (app) await servesApp(context, new URL(invite).origin, app);
   await page.goto(invite);
   await page.getByLabel("What should people call you?").fill(name);
   await page.getByRole("button", { name: "Use a passkey instead" }).click();
@@ -7918,12 +7922,13 @@ test("a vault from an app that knew no counters gets them at the first start, an
 
 /// Quinn's home, and another server, at `rooks`, with the community Rook club:
 /// `joined` takes a page of Quinn's into it, and `shown` finds it in the rail.
-async function homeAndRooks(browser: Browser, port: number, name: string) {
+/// With `old`, that server is of another version, with its web app.
+async function homeAndRooks(browser: Browser, port: number, name: string, old?: { program: string; app: string }) {
   const home = await oneHome(browser, port, name);
   const s = { port: PORT + port + 1, domain: `${name}b.localhost`, db: `${DB}_${name}b` };
   const origin = `http://${s.domain}:${s.port}`;
   freshDatabase(s.db);
-  const server = await startServer(s.db, s.domain, s.port);
+  const server = await startServer(s.db, s.domain, s.port, old ? { MOOSE_WEB_DIR: old.app } : {}, old?.program);
   const contexts: BrowserContext[] = [];
   const end = async () => {
     for (const context of contexts) await context.close();
@@ -7947,10 +7952,10 @@ async function homeAndRooks(browser: Browser, port: number, name: string) {
       await p.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(invite);
       await p.getByRole("dialog", { name: "Add a server" }).getByRole("button", { name: "Continue" }).click();
       await p.getByRole("dialog", { name: "Join Rook club" }).getByRole("button", { name: "Join Rook club" }).click();
-      await expect(p.getByRole("heading", { name: "Rook club" })).toBeVisible({ timeout: 30_000 });
+      await expect(p.getByRole("heading", { name: "Rook club", exact: true })).toBeVisible({ timeout: 30_000 });
     };
     const rooks = `${s.domain}:${s.port}`;
-    return { ...home, rooks, invite, joined, shown, end };
+    return { ...home, rooks, ruth: page, invite, joined, shown, end };
   } catch (error) {
     await end();
     throw error;
@@ -8738,10 +8743,13 @@ for (const [device, port, name] of [
   ["with no lock", 98, "rb"],
   ["locked with a PIN", 99, "rc"],
   ["whose key the system's key store keeps", 108, "rk"],
+  ["locked with a passkey and a PIN", 133, "rp"],
 ] as const) {
   test(`keys changed while a second tab is open delete nothing on a device ${device}`, async ({ browser }) => {
     test.setTimeout(240_000);
-    const pin = device === "locked with a PIN" ? "482913" : null;
+    const pin = device.startsWith("locked with") ? "482913" : null;
+    // Only the first tab has the passkey: a virtual one is one page's.
+    const passkey = name === "rp";
     const stores: StandInStore[] = [];
     const moved = name === "rk";
     const { page, origin, change, onceTaken, says, end } = await homeToChangeKeys(browser, port, name, DEAF, async (context) => {
@@ -8757,7 +8765,9 @@ for (const [device, port, name] of [
         await waysOf(page).toEqual(["account", "system"]);
       }
       const opens = async (on: Page) => {
-        if (pin) {
+        if (passkey && on === page) await on.getByRole("button", { name: "Unlock with your passkey" }).click({ timeout: 60_000 });
+        else if (pin) {
+          if (passkey) await on.getByRole("button", { name: "Use your PIN instead" }).click({ timeout: 60_000 });
           await on.getByLabel("PIN").fill(pin, { timeout: 60_000 });
           await on.getByRole("button", { name: "Unlock", exact: true }).click();
         }
@@ -8766,11 +8776,16 @@ for (const [device, port, name] of [
       await says(page, "kept from before");
       if (pin) {
         const devices = await settingsOf(page, "Devices");
-        await devices.getByRole("button", { name: "Lock with a PIN or password…" }).click();
+        if (passkey) {
+          await devices.getByRole("button", { name: "Lock with a passkey…" }).click();
+          await page.getByRole("button", { name: "Lock with a passkey", exact: true }).click();
+          await expect(devices.getByText("This device is locked with a passkey.")).toBeVisible({ timeout: 30_000 });
+        }
+        await devices.getByRole("button", { name: passkey ? "Add a PIN or password…" : "Lock with a PIN or password…" }).click();
         await devices.getByLabel("PIN or password").fill(pin);
         await devices.getByLabel("Again").fill(pin);
-        await devices.getByRole("button", { name: "Lock", exact: true }).click();
-        await expect(devices.getByText(/^This device is locked with a PIN/)).toBeVisible({ timeout: 30_000 });
+        await devices.getByRole("button", { name: passkey ? "Add" : "Lock", exact: true }).click();
+        await expect(devices.getByText(passkey ? /locked with a passkey, with your PIN/ : /^This device is locked with a PIN/)).toBeVisible({ timeout: 30_000 });
         await closeSettings(page);
       }
       const other = await page.context().newPage();
@@ -11623,5 +11638,305 @@ test("a device whose storage closes in the middle of its move goes on, and finis
     await expect.poll(async () => (await storeShape(page)).cryptoKeys, { timeout: 30_000 }).toEqual([]);
   } finally {
     await home.end();
+  }
+});
+
+// -- Statuses between real accounts ----------------------------------------------
+
+/// Has `context` reach the server at `origin` at its domain alone too, as an
+/// address names it.
+async function atItsDomain(context: BrowserContext, origin: string) {
+  const { hostname } = new URL(origin);
+  await context.route(
+    (url) => url.host === hostname,
+    (route) => route.continue({ url: route.request().url().replace(`http://${hostname}/`, `${origin}/`) }),
+  );
+}
+
+const goesTo = (page: Page, place: RegExp) =>
+  page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: place }).click({ timeout: 30_000 });
+const chatsOn = (page: Page) => page.getByRole("navigation", { name: "Conversations" });
+
+/// Makes `asker` a friend of the person on `page`, whose `address` is given,
+/// and opens the chat of the two on both pages.
+async function befriend(asker: Page, page: Page, address: string, names: { asker: string; other: string }) {
+  await goesTo(asker, /^Home/);
+  await asker.getByLabel("Add a friend by their address").fill(address);
+  await asker.getByRole("button", { name: "Send request" }).click();
+  await goesTo(page, /^Home/);
+  await chatsOn(page).getByRole("button", { name: /^Friends/ }).click();
+  await page.getByRole("region", { name: "Friend requests" }).getByRole("button", { name: "Accept" }).click({ timeout: 30_000 });
+  await page.getByRole("region", { name: "Your friends" }).getByRole("button", { name: "Message" }).click({ timeout: 60_000 });
+  await expect(page.getByRole("log", { name: `Messages in ${names.asker}` }).getByText("Say hello!")).toBeVisible({ timeout: 60_000 });
+  await page.getByRole("textbox", { name: `Message ${names.asker}` }).fill("hello there");
+  await page.getByRole("textbox", { name: `Message ${names.asker}` }).press("Enter");
+  await chatsOn(asker).getByRole("button", { name: new RegExp(`^${names.other}`) }).click({ timeout: 60_000 });
+  await expect(asker.getByRole("log", { name: `Messages in ${names.other}` }).getByText("hello there")).toBeVisible({ timeout: 30_000 });
+}
+
+/// The panel at the foot of the list, opened for `then`.
+async function inStatusPanel(page: Page, then: (panel: Locator) => Promise<void>) {
+  await page.locator(".me-open").click();
+  const panel = page.getByRole("dialog", { name: "Your status" });
+  await then(panel);
+  await page.keyboard.press("Escape");
+  await expect(panel).toHaveCount(0);
+}
+const choosesStatus = (page: Page, name: RegExp) => inStatusPanel(page, (panel) => panel.getByRole("radio", { name }).check());
+async function saysOfThemselves(page: Page, text: string) {
+  await page.locator(".me-open").click();
+  await page.getByRole("dialog", { name: "Your status" }).getByRole("button", { name: /^(Set a|Change your) status message/ }).click();
+  const dialog = page.getByRole("dialog", { name: "Status message" });
+  await dialog.getByLabel("What's going on?").fill(text);
+  await dialog.getByRole("button", { name: "Save" }).click();
+  await expect(dialog).toHaveCount(0);
+}
+/// The state a page shows of its own account; and someone in its list of
+/// members, by their address.
+const ownMark = (page: Page, state: string) => expect(page.locator(`.me-open .status-mark.${state}`)).toBeVisible({ timeout: 30_000 });
+const memberAt = (page: Page, address: string) => page.getByRole("complementary", { name: "Members" }).locator(`button[title="${address}"]`);
+
+test("a status holds on every device of the account, the later choice wins, and each device sounds again once do not disturb ends on another", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page: laptop, here, sql, signIn, end } = await oneHome(browser, 134, "sd", async (context) => {
+    await context.addInitScript(() => {
+      const shown: string[] = [];
+      class Recorded {
+        static permission = "granted";
+        static requestPermission = () => Promise.resolve("granted");
+        onclick: (() => void) | null = null;
+        constructor(title: string) {
+          shown.push(title);
+        }
+        close() {}
+      }
+      Object.assign(globalThis, { shownNotifications: shown, Notification: Recorded });
+      document.hasFocus = () => false;
+    });
+    await cuttable(context);
+  });
+  const contexts: BrowserContext[] = [];
+  try {
+    const made = await joinsQuilting(browser, laptop, "Pete");
+    contexts.push(made.context);
+    const pete = made.page;
+    const phone = await signIn();
+    const settings = await settingsOf(phone, "Notifications");
+    await settings.getByRole("checkbox", { name: /Show notifications/ }).check();
+    await settings.getByRole("combobox").first().selectOption("all");
+    await closeSettings(phone);
+    const quinn = (state: string) => expect(memberAt(pete, here).locator(`.status-mark.${state}`)).toBeVisible({ timeout: 30_000 });
+    const quiet = () => sql("SELECT count(*) FROM home_accounts WHERE quiet_until IS NOT NULL");
+
+    await choosesStatus(phone, /^Away/);
+    await ownMark(laptop, "away");
+    await quinn("away");
+    await choosesStatus(laptop, /^Do not disturb/);
+    await ownMark(phone, "dnd");
+    await quinn("dnd");
+    await expect.poll(quiet).toBe("1");
+
+    // Chosen on the phone out of reach, before the laptop's next choice: the
+    // laptop's stands, though the phone's comes to the home after it.
+    const VAULT = /\/v1\/account\/vault/;
+    await phone.context().route(VAULT, (route) => route.abort());
+    await gatewayOf(phone).evaluate(() => {
+      const g = (globalThis as any).__gateway;
+      g.offline = true;
+      g.release();
+    });
+    await choosesStatus(phone, /^Away/);
+    await ownMark(phone, "away");
+    await phone.waitForTimeout(1_500);
+    await choosesStatus(laptop, /^Online/);
+    await quinn("online");
+    await choosesStatus(laptop, /^Do not disturb/);
+    await quinn("dnd");
+    await phone.context().unroute(VAULT);
+    await gatewayOf(phone).evaluate(() => void ((globalThis as any).__gateway.offline = false));
+    await expect(phone.locator(".me-open .status-mark.dnd")).toBeVisible({ timeout: 90_000 });
+    await phone.waitForTimeout(5_000);
+    await ownMark(laptop, "dnd");
+    await quinn("dnd");
+    await expect.poll(quiet, { timeout: 60_000 }).toBe("1");
+
+    // Nothing notifies on the phone, until the laptop ends it.
+    const shown = () => phone.evaluate(() => (globalThis as unknown as { shownNotifications: string[] }).shownNotifications.length);
+    await send(pete, "while it is quiet");
+    await expect(log(phone).getByText("while it is quiet")).toBeVisible({ timeout: 30_000 });
+    await phone.waitForTimeout(1_000);
+    expect(await shown()).toBe(0);
+    await choosesStatus(laptop, /^Online/);
+    await ownMark(phone, "online");
+    await quinn("online");
+    await expect.poll(quiet).toBe("0");
+    await send(pete, "and now it sounds");
+    await expect.poll(shown, { timeout: 30_000 }).toBe(1);
+    // What the service worker goes by with the app closed.
+    const covered = () =>
+      phone.evaluate(
+        () =>
+          new Promise<unknown>((done) => {
+            const opening = indexedDB.open("moose-push");
+            opening.onsuccess = () => {
+              const read = opening.result.transaction("names").objectStore("names").get("quiet");
+              read.onsuccess = () => {
+                opening.result.close();
+                done(read.result ?? null);
+              };
+            };
+          }),
+      );
+    await expect.poll(covered).toBe(null);
+  } finally {
+    for (const context of contexts) await context.close();
+    await end();
+  }
+});
+
+test("someone blocked sees no status in a shared community and offline in their chat, and both again once unblocked", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page: quinn, here, origin, end } = await oneHome(browser, 135, "sb", (context) => atItsDomain(context, `http://sb.localhost:${PORT + 135}`));
+  const contexts: BrowserContext[] = [];
+  try {
+    const made = await joinsQuilting(browser, quinn, "Pete");
+    contexts.push(made.context);
+    const pete = made.page;
+    await atItsDomain(made.context, origin);
+    await choosesStatus(quinn, /^Do not disturb/);
+    await saysOfThemselves(quinn, "Out sailing");
+    const there = memberAt(pete, here);
+    await expect(there.locator(".status-mark.dnd")).toBeVisible({ timeout: 30_000 });
+    await expect(there.getByText("Out sailing")).toBeVisible({ timeout: 30_000 });
+    await befriend(pete, quinn, here, { asker: "Pete", other: "Quinn" });
+    const inChat = pete.locator(".peer-status");
+    await expect(inChat).toContainText("Do not disturb", { timeout: 30_000 });
+    await expect(inChat).toContainText("Out sailing");
+
+    await goesTo(quinn, /^Quilting/);
+    const petes = memberAt(quinn, here.replace("quinn@", "pete@"));
+    await petes.click();
+    await quinn.getByRole("button", { name: "Block…" }).click();
+    await agree(quinn);
+    await expect(quinn.getByRole("button", { name: "Unblock" })).toBeVisible({ timeout: 30_000 });
+    await quinn.keyboard.press("Escape");
+    await expect(inChat).toHaveText("Offline", { timeout: 30_000 });
+    // Said while Pete is blocked: it never comes to him.
+    await saysOfThemselves(quinn, "Away from Pete");
+    await inStatusPanel(quinn, async (panel) => {
+      await expect(panel.getByText("Your status isn't shown in Quilting: someone you blocked is there.")).toBeVisible({ timeout: 30_000 });
+    });
+    await goesTo(pete, /^Quilting/);
+    await expect(there.locator(".status-mark.online")).toBeVisible({ timeout: 30_000 });
+    await expect(there.locator(".member-status")).toHaveCount(0);
+    await pete.reload();
+    await expect(there.locator(".status-mark.online")).toBeVisible({ timeout: 30_000 });
+    await pete.waitForTimeout(3_000);
+    await expect(there.locator(".member-status")).toHaveCount(0);
+
+    await petes.click();
+    await quinn.getByRole("button", { name: "Unblock" }).click();
+    await expect(there.locator(".status-mark.dnd")).toBeVisible({ timeout: 30_000 });
+    await expect(there.getByText("Away from Pete")).toBeVisible({ timeout: 30_000 });
+    await goesTo(pete, /^Home/);
+    await chatsOn(pete).getByRole("button", { name: /^Quinn/ }).click();
+    await expect(inChat).toContainText("Do not disturb", { timeout: 30_000 });
+  } finally {
+    for (const context of contexts) await context.close();
+    await end();
+  }
+});
+
+// -- Beside 0.9.2 -------------------------------------------------------------------
+
+// MOOSE_OLD_SERVER: the server of 0.9.2.
+test("at a server of 0.9.2 people write as before, and the panel says that a status isn't shown there", async ({ browser }) => {
+  test.skip(!process.env.MOOSE_OLD_SERVER || !process.env.E2E_OLD_APP, "needs the server and the web app of 0.9.2");
+  test.setTimeout(240_000);
+  const { page, ruth, joined, end } = await homeAndRooks(browser, 136, "so", { program: process.env.MOOSE_OLD_SERVER!, app: process.env.E2E_OLD_APP! });
+  try {
+    await ruth.getByRole("button", { name: "Close" }).click();
+    await joined(page);
+    await send(page, "hello from a new app");
+    await expect(log(ruth).getByText("hello from a new app")).toBeVisible({ timeout: 60_000 });
+    await send(ruth, "hello from an old one");
+    await expect(log(page).getByText("hello from an old one")).toBeVisible({ timeout: 30_000 });
+    await choosesStatus(page, /^Do not disturb/);
+    await inStatusPanel(page, async (panel) => {
+      await expect(panel.getByText("Not shown in Rook club: its server needs an update.")).toBeVisible({ timeout: 30_000 });
+      await panel.getByRole("radio", { name: /^Appear offline/ }).check();
+      await expect(panel.getByText(/^sob\.localhost.* still shows you as online: it needs an update\.$/)).toBeVisible({ timeout: 30_000 });
+    });
+    await page.reload();
+    await goesTo(page, /^Rook club/);
+    await send(page, "still writing");
+    await expect(log(ruth).getByText("still writing")).toBeVisible({ timeout: 60_000 });
+    await expect(log(page).locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
+    await ownMark(page, "offline");
+  } finally {
+    await end();
+  }
+});
+
+test("the web app of 0.9.2 opens an account whose saved lists this version wrote, and neither loses anything of the other's", async ({ browser }) => {
+  test.skip(!process.env.E2E_OLD_APP, "needs the web app of 0.9.2");
+  test.setTimeout(300_000);
+  let app: string | null = null;
+  const { page, origin, sql, signIn, end } = await oneHome(browser, 138, "ov", async (context) => {
+    if (app) await servesApp(context, `http://ov.localhost:${PORT + 138}`, app);
+  });
+  const contexts: BrowserContext[] = [];
+  try {
+    const people: Page[] = [];
+    for (const name of ["Pete", "Rosa"]) {
+      const made = await joinsQuilting(browser, page, name);
+      contexts.push(made.context);
+      people.push(made.page);
+    }
+    await send(page, "from before");
+    await expect(log(people[1]).getByText("from before")).toBeVisible({ timeout: 30_000 });
+    const at = (name: string) => `${name}@${new URL(origin).hostname}`;
+    const blocks = async (on: Page, name: string) => {
+      await memberAt(on, at(name)).click({ timeout: 30_000 });
+      await on.getByRole("button", { name: "Block…" }).click();
+      await agree(on);
+      await expect(on.getByRole("button", { name: "Unblock" })).toBeVisible({ timeout: 30_000 });
+      await on.keyboard.press("Escape");
+    };
+    await blocks(page, "pete");
+    await choosesStatus(page, /^Do not disturb/);
+    await saysOfThemselves(page, "Out sailing");
+    const vault = await vaultOf(page, sql);
+    const items = () => sql("SELECT string_agg(item, ' ' ORDER BY item) FROM vault_items").split(" ");
+    const said = async () => (await vault.read<{ kind?: string; state?: string; text?: string }[]>("status"))?.flatMap((e) => (e.kind ? [e.state ?? e.text] : [])).sort();
+    await expect.poll(said, { timeout: 30_000 }).toEqual(["Out sailing", "dnd"]);
+    await expect.poll(() => vault.names("blocked"), { timeout: 30_000 }).toEqual(["Pete"]);
+    const before = items();
+
+    app = process.env.E2E_OLD_APP!;
+    const old = await signIn();
+    expect(await old.locator(".me-open").count()).toBe(0);
+    await expect(log(old).getByText("from before")).toBeVisible({ timeout: 60_000 });
+    await expect(memberAt(old, at("pete")).getByText("blocked")).toBeVisible({ timeout: 30_000 });
+    await blocks(old, "rosa");
+    await send(old, "from the old app");
+    await expect(log(page).getByText("from the old app")).toBeVisible({ timeout: 30_000 });
+    await expect.poll(async () => (await vault.names("blocked")).sort(), { timeout: 30_000 }).toEqual(["Pete", "Rosa"]);
+    await expect(memberAt(page, at("rosa")).getByText("blocked")).toBeVisible({ timeout: 60_000 });
+
+    // And again after each started anew.
+    for (const on of [old, page]) {
+      await on.reload();
+      for (const name of ["pete", "rosa"]) await expect(memberAt(on, at(name)).getByText("blocked")).toBeVisible({ timeout: 60_000 });
+      await expect(log(on).getByText("from before")).toBeVisible({ timeout: 30_000 });
+      await expect(on.getByRole("region", { name: "Warning" })).toHaveCount(0);
+    }
+    await ownMark(page, "dnd");
+    await expect(page.locator(".me-open").getByText("Out sailing")).toBeVisible();
+    expect(await said()).toEqual(["Out sailing", "dnd"]);
+    expect(items()).toEqual(expect.arrayContaining(before));
+  } finally {
+    for (const context of contexts) await context.close();
+    await end();
   }
 });
