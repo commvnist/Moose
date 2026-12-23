@@ -75,11 +75,6 @@ final class AppWebViewClient extends BridgeWebViewClient {
         keys.listen(bridge.getWebView());
     }
 
-    /** Whether a page at `origin` may use `resources`, the microphone and camera only (MediaRequests). */
-    boolean mayCapture(String origin, String[] resources) {
-        return MediaRequests.mayCapture(origin, appOrigins, resources);
-    }
-
     /** Runs whenever a page starts loading: the page before it is gone. */
     private Runnable pageStarted = () -> {};
 

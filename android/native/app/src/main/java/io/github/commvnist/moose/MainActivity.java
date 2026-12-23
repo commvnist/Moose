@@ -27,7 +27,8 @@ public class MainActivity extends BridgeActivity {
         room = new RoomWatch(this, bridge.getWebView());
         client = new AppWebViewClient(bridge, this, servers);
         bridge.setWebViewClient(client);
-        bridge.getWebView().setWebChromeClient(new AppChromeClient(bridge, client));
+        AppChromeClient chrome = new AppChromeClient(bridge, this, servers);
+        bridge.getWebView().setWebChromeClient(chrome);
         // The page needs none of these: no files, no content providers, no
         // location, no windows opened by script.
         WebSettings settings = bridge.getWebView().getSettings();
@@ -38,7 +39,10 @@ public class MainActivity extends BridgeActivity {
         // Saving a message's file, which the WebView's download links can't.
         // A save the page left unfinished (it reloaded, say) is given up.
         Saves saves = new Saves(new DownloadsStore(this));
-        client.onPageStart(saves::abortAll);
+        client.onPageStart(() -> {
+            saves.abortAll();
+            chrome.pageStarted();
+        });
         bridge.getWebView().addJavascriptInterface(new FilesBridge(saves), "mooseFiles");
         // Capacitor loads the bare setup page whenever the activity is made,
         // also when Android recreates it; a restored activity reopens the
