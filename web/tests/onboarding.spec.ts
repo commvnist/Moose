@@ -10551,3 +10551,198 @@ test("a system's key store that doesn't answer keeps no other way in from openin
     await home.end();
   }
 });
+
+/// Closes what `page`'s app has open of its storage, as a browser does when
+/// a write finds the disk full; opening it again fails while `shut`. From
+/// the first call on, `dialled` counts the servers it connects to.
+interface ClosedStorage {
+  shut: boolean;
+  fresh: WeakSet<IDBDatabase>;
+  dialled: number;
+}
+const closeStorage = (page: Page, shut: boolean) =>
+  gatewayOf(page).evaluate((shut) => {
+    const at = globalThis as unknown as Partial<ClosedStorage>;
+    at.shut = shut;
+    at.fresh = new WeakSet();
+    if (at.dialled !== undefined) return;
+    at.dialled = 0;
+    const { transaction } = IDBDatabase.prototype;
+    IDBDatabase.prototype.transaction = function (...args) {
+      if (!at.fresh!.has(this)) this.close();
+      return transaction.apply(this, args);
+    };
+    const { open } = IDBFactory.prototype;
+    IDBFactory.prototype.open = function (name, version) {
+      const opening = open.call(this, at.shut ? `shut ${name}` : name, version);
+      opening.addEventListener("success", () => at.fresh!.add(opening.result));
+      if (at.shut) {
+        opening.addEventListener("upgradeneeded", (event) => {
+          event.stopImmediatePropagation();
+          opening.transaction!.abort();
+        });
+      }
+      return opening;
+    };
+    const Dial = globalThis.WebSocket;
+    globalThis.WebSocket = class extends Dial {
+      constructor(url: string | URL) {
+        super(url);
+        at.dialled!++;
+      }
+    };
+  }, shut);
+const openStorage = (page: Page) => gatewayOf(page).evaluate(() => void ((globalThis as unknown as ClosedStorage).shut = false));
+const dialled = (page: Page) => gatewayOf(page).evaluate(() => (globalThis as unknown as ClosedStorage).dialled);
+
+const FULL = "This device is full. Free up about 0.1 GB on it: until then nothing is sent or received. Copy what you haven't sent before you close the app.";
+const CLOSED = "The app can't store anything on this device right now, so nothing is sent or received. It keeps trying. Copy what you haven't sent before you close the app.";
+
+test("a message that can't be stored is said not to be sent, with why, and the app goes on by itself once its storage works", async ({ browser }) => {
+  test.setTimeout(300_000);
+  const stores: StandInStore[] = [];
+  const home = await oneHome(browser, 30, "kd", async (context) => void stores.push(await withKeyStore(context)));
+  const { page } = home;
+  try {
+    const store = stores[0];
+    const kept = () => home.sql("SELECT count(*) FROM messages WHERE NOT control");
+    const sent = (p: Page, text: string) => expect(log(p).locator(".message:not(.pending)", { hasText: text })).toBeVisible({ timeout: 60_000 });
+    const offline = page.getByText("You're offline.", { exact: false });
+    const notSent = (text: string) => log(page).locator(".message.failed", { hasText: text });
+    await send(page, "before");
+    await sent(page, "before");
+
+    // Closed, and there again at once: nobody hears of it, in any tab.
+    const other = await page.context().newPage();
+    await other.goto(home.origin);
+    await quilting(other);
+    for (const [p, text] of [[page, "through one closing"], [other, "through another"]] as const) {
+      await closeStorage(p, false);
+      await send(p, text);
+      await sent(p, text);
+    }
+    await other.close();
+    await expect(page.getByText(CLOSED)).toHaveCount(0);
+
+    // The disk is full, and what was open is closed.
+    const before = kept();
+    store.free = 10_000_000;
+    await closeStorage(page, true);
+    await send(page, "typed on a full disk");
+    await expect(notSent("typed on a full disk")).toContainText("Not sent", { timeout: 30_000 });
+    await expect(page.getByText(FULL)).toBeVisible();
+    await screen(page, "88-storage-full");
+    const dials = await dialled(page);
+    await send(page, "and one more");
+    await expect(notSent("and one more")).toContainText("Not sent");
+    await page.waitForTimeout(12_000);
+    await expect(offline).toHaveCount(0);
+    expect(await dialled(page)).toBe(dials);
+    expect(kept()).toBe(before);
+    // Its storage doesn't open for another reason.
+    store.free = 1e12;
+    await expect(page.getByText(CLOSED)).toBeVisible({ timeout: 30_000 });
+
+    await act(log(page).locator(".message", { hasText: "before" }), "Add reaction");
+    await page.getByRole("dialog", { name: "Reaction" }).getByRole("button", { name: "party popper" }).click();
+    await expect(page.getByText(`That wasn't done. ${CLOSED}`)).toBeVisible();
+
+    // It works again: so does the app, which was never closed.
+    await openStorage(page);
+    await expect(page.getByText(CLOSED)).toHaveCount(0, { timeout: 30_000 });
+    for (const text of ["typed on a full disk", "and one more"]) {
+      await notSent(text).getByRole("button", { name: "Try again" }).click();
+      await sent(page, text);
+    }
+    await send(page, "as before");
+    await sent(page, "as before");
+
+    // The words of an edit stay too, and what is typed after a write failed.
+    await closeStorage(page, true);
+    await act(log(page).locator(".message", { hasText: "as before" }), "Edit message");
+    const editor = log(page).getByRole("textbox", { name: "Edit your message" });
+    await editor.fill("as before, but better");
+    await editor.press("Enter");
+    await expect(page.getByText(CLOSED)).toBeVisible({ timeout: 30_000 });
+    await expect(log(page).getByText("Your edit wasn't sent, because this device can't store it.", { exact: false })).toBeVisible();
+    await expect(editor).toHaveValue("as before, but better");
+    await openStorage(page);
+    await expect(page.getByText(CLOSED)).toHaveCount(0, { timeout: 30_000 });
+    await editor.press("Enter");
+    await expect(log(page).locator(".message", { hasText: "as before, but better" })).toBeVisible({ timeout: 30_000 });
+
+    await failWrites(page, "QuotaExceededError", 1e9, "kv");
+    await send(page, "a write that failed");
+    await expect(notSent("a write that failed")).toContainText("Not sent", { timeout: 30_000 });
+    await expect(page.getByText("This device is full. Free up some space on it:", { exact: false })).toBeVisible();
+    await failWrites(page, "QuotaExceededError", 0, "kv");
+    await expect(page.getByText("This device is full.", { exact: false })).toHaveCount(0, { timeout: 60_000 });
+    await notSent("a write that failed").getByRole("button", { name: "Try again" }).click();
+    await sent(page, "a write that failed");
+
+    await page.reload();
+    await quilting(page);
+    for (const text of ["through one closing", "typed on a full disk", "and one more", "as before, but better", "a write that failed"]) {
+      await expect(log(page).getByText(text, { exact: true })).toHaveCount(1, { timeout: 30_000 });
+    }
+
+    // Deleted by the browser: said, and not made anew behind the person.
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Storage.clearDataForOrigin", { origin: home.origin, storageTypes: "indexeddb" });
+    await send(page, "after it was deleted");
+    await expect(page.getByText("What the app stored on this device was deleted, so nothing is sent or received.", { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(notSent("after it was deleted")).toContainText("Not sent");
+    expect(await page.evaluate(async () => (await indexedDB.databases()).map((d) => d.name))).toEqual([]);
+  } finally {
+    await home.end();
+  }
+});
+
+test("a device whose storage closes in the middle of its move goes on, and finishes at the next start", async ({ browser }) => {
+  test.setTimeout(300_000);
+  const stores: StandInStore[] = [];
+  const home = await oneHome(browser, 32, "km", async (context) => void stores.push(await withKeyStore(context)));
+  const { page } = home;
+  try {
+    const store = stores[0];
+    await send(page, "from before the move");
+    await page.getByRole("region", { name: "Finish setting up" }).getByRole("button", { name: "Show key" }).click();
+    await page.getByRole("button", { name: "I've saved it" }).click();
+    await expect.poll(async () => (await lockOf(page))?.trial, { timeout: 30_000 }).toBe(true);
+    let first = true;
+    store.before = async () => {
+      if (!first) return;
+      first = false;
+      await closeStorage(page, false);
+      await gatewayOf(page).evaluate(() => {
+        const { put } = IDBObjectStore.prototype;
+        let done = false;
+        IDBObjectStore.prototype.put = function (value, key) {
+          if (this.name === "messages" && !done) {
+            done = true;
+            (globalThis as unknown as ClosedStorage).fresh = new WeakSet();
+            this.transaction.db.close();
+            throw new DOMException("Not written.", "UnknownError");
+          }
+          return key === undefined ? put.call(this, value) : put.call(this, value, key);
+        };
+      });
+    };
+    await startAgain(page, store);
+    await quilting(page);
+    await waysOf(page).toEqual(["account", "system"]);
+    for (const text of ["right after", "and later"]) {
+      await send(page, text);
+      await expect(log(page).locator(".message:not(.pending)", { hasText: text })).toBeVisible({ timeout: 60_000 });
+    }
+    expect((await storeShape(page)).cryptoKeys).not.toEqual([]);
+    await startAgain(page, store);
+    await quilting(page);
+    for (const text of ["from before the move", "right after", "and later"]) {
+      await expect(log(page).getByText(text, { exact: true })).toHaveCount(1, { timeout: 30_000 });
+    }
+    await expect.poll(async () => (await storeShape(page)).cryptoKeys, { timeout: 30_000 }).toEqual([]);
+  } finally {
+    await home.end();
+  }
+});

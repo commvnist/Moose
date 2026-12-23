@@ -2254,7 +2254,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   const banners = (
     <>
       {/* Each server its own: a lost connection is one that server had. */}
-      <ConnectionBanner key={screen.host} connection={screen.connection} />
+      {!screen.storageFails && <ConnectionBanner key={screen.host} connection={screen.connection} />}
       {screen.renamed && <RenamedBanner {...screen.renamed} />}
       <MoveNotices home={screen.home} />
       <AccountBanner screen={screen} />
@@ -4352,7 +4352,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
   const banners = (
     <>
       {/* Without its messages yet, its page says so itself. */}
-      {open?.view?.community && <ConnectionBanner key={open.key} connection={open.connection} />}
+      {open?.view?.community && !screen.storageFails && <ConnectionBanner key={open.key} connection={open.connection} />}
       {screen.renamed && <RenamedBanner {...screen.renamed} />}
       <MoveNotices home={screen.home} />
       <AccountBanner screen={screen} />

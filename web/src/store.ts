@@ -623,6 +623,17 @@ export class StaleKey extends Error {
 /// Whether a write failed as there is no room for it.
 export const isFull = (error: unknown) => error instanceof DOMException && error.name === "QuotaExceededError";
 
+/// The browser closed this device's storage, and it didn't open again yet;
+/// `gone`: what it held was deleted, so it won't.
+export class StorageClosed extends Error {
+  constructor(readonly gone = false) {
+    super(gone ? "What the app stored on this device was deleted." : "This device's storage was closed. Quit the app and open it again.");
+  }
+}
+
+/// Whether what failed is the browser's storage.
+export const storageFailed = (error: unknown) => error instanceof StorageClosed || error instanceof DOMException;
+
 /// There isn't room to seal everything again.
 export class NoRoom extends Error {}
 
@@ -778,23 +789,112 @@ function randomId(): string {
   return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-function open(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB, 1);
-    request.onupgradeneeded = () => request.result.createObjectStore(STORE);
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
+/// How long a database that was closed may take to open again before what
+/// asked for it fails; it may still open then, for what asks next.
+const OPEN_AGAIN_MS = 5_000;
+
+/// A connection to a database, made again where the browser closed it (its
+/// disk was full, say). Not where another tab erases the database, nor once
+/// the app is done with it.
+class Connection {
+  private over = false;
+  private opening: Promise<IDBDatabase> | null = null;
+
+  private constructor(
+    private readonly name: string,
+    private now: IDBDatabase | null,
+  ) {
+    this.hold(now!);
+  }
+
+  /// Opens database `name` at version 1, making its stores with `make` when
+  /// new.
+  static open(name: string, make: (db: IDBDatabase) => void): Promise<Connection> {
+    return new Promise((resolve, reject) => {
+      const opening = indexedDB.open(name, 1);
+      opening.onupgradeneeded = () => make(opening.result);
+      opening.onsuccess = () => resolve(new Connection(name, opening.result));
+      opening.onerror = () => reject(opening.error);
+    });
+  }
+
+  /// Runs `run` with a transaction over `stores`, or all there are. A
+  /// connection found closed as it begins is made again first.
+  async begin<T>(stores: string | null, mode: IDBTransactionMode, run: (tx: IDBTransaction) => Promise<T>): Promise<T> {
+    return run(this.started(this.now, stores, mode) ?? this.started(await this.again(), stores, mode, true)!);
+  }
+
+  close() {
+    this.over = true;
+    this.now?.close();
+  }
+
+  private started(db: IDBDatabase | null, stores: string | null, mode: IDBTransactionMode, last = false): IDBTransaction | null {
+    try {
+      return db && db.transaction(stores ?? [...db.objectStoreNames], mode);
+    } catch (error) {
+      if (this.over || !(error instanceof DOMException && error.name === "InvalidStateError")) throw error;
+      if (this.now === db) this.now = null;
+      if (last) throw new StorageClosed();
+      return null;
+    }
+  }
+
+  private hold(db: IDBDatabase) {
+    this.now = db;
+    db.onversionchange = () => this.close();
+    db.onclose = () => {
+      if (this.now === db) this.now = null;
+    };
+  }
+
+  private again(): Promise<IDBDatabase> {
+    if (this.over) return Promise.reject(new StorageClosed());
+    this.opening ??= new Promise<IDBDatabase>((resolve, reject) => {
+      const opening = indexedDB.open(this.name, 1);
+      let gone = false;
+      // Not made anew: what it held is gone, and nothing here would open.
+      opening.onupgradeneeded = () => {
+        gone = true;
+        opening.transaction!.abort();
+      };
+      opening.onsuccess = () => {
+        if (this.over) {
+          opening.result.close();
+          return reject(new StorageClosed());
+        }
+        this.hold(opening.result);
+        resolve(opening.result);
+      };
+      opening.onerror = () => {
+        console.warn(`moose: ${this.name} doesn't open again:`, opening.error);
+        reject(isFull(opening.error) ? opening.error : new StorageClosed(gone));
+      };
+    }).finally(() => {
+      this.opening = null;
+    });
+    // One nobody waits for any more fails unheard.
+    this.opening.catch(() => undefined);
+    const opening = this.opening;
+    return new Promise((resolve, reject) => {
+      const late = setTimeout(() => reject(new StorageClosed()), OPEN_AGAIN_MS);
+      opening.then(resolve, reject).finally(() => clearTimeout(late));
+    });
+  }
 }
 
-function call<T>(db: IDBDatabase, mode: IDBTransactionMode, run: (s: IDBObjectStore) => IDBRequest): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE, mode);
-    const request = run(tx.objectStore(STORE));
-    tx.oncomplete = () => resolve(request.result as T);
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error ?? new Error("storage write aborted"));
-  });
+function call<T>(db: Connection, mode: IDBTransactionMode, run: (s: IDBObjectStore) => IDBRequest): Promise<T> {
+  return db.begin(
+    STORE,
+    mode,
+    (tx) =>
+      new Promise((resolve, reject) => {
+        const request = run(tx.objectStore(STORE));
+        tx.oncomplete = () => resolve(request.result as T);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error ?? new StorageClosed());
+      }),
+  );
 }
 
 /// The account's records: under `account` and `signing-in` while sealed
@@ -895,7 +995,7 @@ export class Store {
   private saved: string | null = null;
 
   private constructor(
-    private db: IDBDatabase,
+    private db: Connection,
     /// The storage key; null while locked.
     private key: CryptoKey | null,
     /// The lock record as last read or written; null before any lock.
@@ -929,8 +1029,7 @@ export class Store {
 
   /// Opens this browser's store, locked when a lock was set.
   static async open(): Promise<Store> {
-    const db = await open();
-    db.onversionchange = () => db.close();
+    const db = await Connection.open(DB, (db) => db.createObjectStore(STORE));
     const lock = (await call<Lock | undefined>(db, "readonly", (s) => s.get("lock"))) ?? null;
     if (lock) {
       const device = lock.ways.find((w): w is DeviceWay => w.kind === "device");
@@ -2051,14 +2150,18 @@ export class Store {
   /// where that is given. One that doesn't open is passed over: the account
   /// doesn't rest on it.
   private async handedParts(name: string, key: CryptoKey, old: CryptoKey | null = null): Promise<{ name: string; of: string; value: Unwritten[] }[]> {
-    const [names, kept] = await new Promise<[string[], Unkept[]]>((resolve, reject) => {
-      const tx = this.db.transaction(STORE, "readonly");
-      const names = tx.objectStore(STORE).getAllKeys(since(name));
-      const kept = tx.objectStore(STORE).getAll(since(name));
-      tx.oncomplete = () => resolve([names.result as string[], kept.result as Unkept[]]);
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error ?? new Error("storage read aborted"));
-    });
+    const [names, kept] = await this.db.begin(
+      STORE,
+      "readonly",
+      (tx) =>
+        new Promise<[string[], Unkept[]]>((resolve, reject) => {
+          const names = tx.objectStore(STORE).getAllKeys(since(name));
+          const kept = tx.objectStore(STORE).getAll(since(name));
+          tx.oncomplete = () => resolve([names.result as string[], kept.result as Unkept[]]);
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error ?? new StorageClosed());
+        }),
+    );
     const parts: { name: string; of: string; value: Unwritten[] }[] = [];
     for (const [i, sealed] of kept.entries()) {
       try {
@@ -2134,17 +2237,21 @@ export class Store {
   /// lock is the one this tab knows.
   private peek(names: readonly string[]): Promise<(Sealed | undefined)[]> {
     const generation = this.lock?.generation ?? null;
-    return new Promise((resolve, reject) => {
-      const tx = this.db.transaction(STORE, "readonly");
-      const store = tx.objectStore(STORE);
-      const lock = store.get("lock") as IDBRequest<Lock | undefined>;
-      const kept = names.map((name) => store.get(name) as IDBRequest<Sealed | undefined>);
-      tx.oncomplete = () => {
-        if ((lock.result?.generation ?? null) !== generation) reject(new StaleKey());
-        else resolve(kept.map((k) => k.result));
-      };
-      tx.onabort = () => reject(tx.error ?? new Error("storage read aborted"));
-    });
+    return this.db.begin(
+      STORE,
+      "readonly",
+      (tx) =>
+        new Promise((resolve, reject) => {
+          const store = tx.objectStore(STORE);
+          const lock = store.get("lock") as IDBRequest<Lock | undefined>;
+          const kept = names.map((name) => store.get(name) as IDBRequest<Sealed | undefined>);
+          tx.oncomplete = () => {
+            if ((lock.result?.generation ?? null) !== generation) reject(new StaleKey());
+            else resolve(kept.map((k) => k.result));
+          };
+          tx.onabort = () => reject(tx.error ?? new StorageClosed());
+        }),
+    );
   }
 
   private write(name: () => string, value: unknown): Promise<void> {
@@ -2169,23 +2276,27 @@ export class Store {
   /// generation is `generation` (null: no lock set); throws `StaleKey`
   /// otherwise, since another tab replaced the storage key.
   private guarded(generation: string | null, run: (s: IDBObjectStore) => IDBRequest): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const tx = this.db.transaction(STORE, "readwrite");
-      const store = tx.objectStore(STORE);
-      let stale = false;
-      const lock = store.get("lock");
-      lock.onsuccess = () => {
-        if (((lock.result as Lock | undefined)?.generation ?? null) !== generation) {
-          stale = true;
-          tx.abort();
-        } else {
-          run(store);
-        }
-      };
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(stale ? new StaleKey() : (tx.error ?? new Error("storage write aborted")));
-    });
+    return this.db.begin(
+      STORE,
+      "readwrite",
+      (tx) =>
+        new Promise((resolve, reject) => {
+          const store = tx.objectStore(STORE);
+          let stale = false;
+          const lock = store.get("lock");
+          lock.onsuccess = () => {
+            if (((lock.result as Lock | undefined)?.generation ?? null) !== generation) {
+              stale = true;
+              tx.abort();
+            } else {
+              run(store);
+            }
+          };
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(stale ? new StaleKey() : (tx.error ?? new StorageClosed()));
+        }),
+    );
   }
 }
 
@@ -2477,21 +2588,28 @@ function request<T>(r: IDBRequest): Promise<T> {
 /// Runs `body` in one transaction over every store of `db`, resolving
 /// once it commits. `body` awaits only requests of that transaction, which
 /// keeps it open.
-function transaction<T>(db: IDBDatabase, mode: IDBTransactionMode, body: (tx: IDBTransaction) => Promise<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction([...db.objectStoreNames], mode);
-    let result: T;
-    body(tx).then(
-      (value) => (result = value),
-      (error) => {
-        tx.abort();
-        reject(error);
-      },
-    );
-    tx.oncomplete = () => resolve(result);
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error ?? new Error("history write aborted"));
-  });
+function transaction<T>(db: Connection, mode: IDBTransactionMode, body: (tx: IDBTransaction) => Promise<T>): Promise<T> {
+  return db.begin(
+    null,
+    mode,
+    (tx) =>
+      new Promise((resolve, reject) => {
+        let result: T;
+        body(tx).then(
+          (value) => (result = value),
+          (error) => {
+            // Over already where the browser closed the connection.
+            try {
+              tx.abort();
+            } catch {}
+            reject(error);
+          },
+        );
+        tx.oncomplete = () => resolve(result);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error ?? new StorageClosed());
+      }),
+  );
 }
 
 /// Every message this device received, kept so it can be read with no
@@ -2526,7 +2644,7 @@ export class History {
   private live = true;
 
   private constructor(
-    private db: IDBDatabase,
+    private db: Connection,
     private key: CryptoKey,
     /// The lock's generation this instance writes under (null: no lock).
     private generation: string | null,
@@ -2545,7 +2663,7 @@ export class History {
     catchUp = true,
     older: CryptoKey | null = null,
   ): Promise<History> {
-    const db = await openDatabase(HISTORY_DB, (db) => {
+    const db = await Connection.open(HISTORY_DB, (db) => {
       db.createObjectStore(MESSAGES, { keyPath: "k" }).createIndex("t", "t");
       db.createObjectStore(META);
     });
@@ -2556,7 +2674,7 @@ export class History {
       });
     }
     const index = new SearchIndex(
-      await openDatabase(SEARCH_DB, (db) => {
+      await Connection.open(SEARCH_DB, (db) => {
         db.createObjectStore(CHUNKS, { keyPath: "k" });
         db.createObjectStore(STATE);
       }),
@@ -2841,15 +2959,19 @@ export class History {
     this.waitBehind(all);
     if (this.ended || this.failed.length === 0) return;
     const [first, most] = KEEP_AGAIN_MS;
-    this.again = setTimeout(
-      () => {
-        for (const each of this.failed.splice(0)) this.queue(each);
-      },
-      Math.min(first * 2 ** this.failures, most),
-    );
+    if (this.again) clearTimeout(this.again);
+    this.again = setTimeout(() => this.tryNow(), Math.min(first * 2 ** this.failures, most));
     this.failures += 1;
     for (const resolve of this.moved.splice(0)) resolve();
     if (this.failures === FAILING) this.failing(true);
+  }
+
+  /// Tries again what couldn't be written, sooner than by itself.
+  tryNow() {
+    if (this.again) clearTimeout(this.again);
+    this.again = null;
+    if (this.ended) return;
+    for (const each of this.failed.splice(0)) this.queue(each);
   }
 
   async follow() {
@@ -3209,21 +3331,6 @@ export class History {
   }
 }
 
-/// Opens database `name` at version 1, making its stores with `make` when
-/// new. Another tab erasing it closes this connection.
-function openDatabase(name: string, make: (db: IDBDatabase) => void): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const opening = indexedDB.open(name, 1);
-    opening.onupgradeneeded = () => make(opening.result);
-    opening.onsuccess = () => {
-      const db = opening.result;
-      db.onversionchange = () => db.close();
-      resolve(db);
-    };
-    opening.onerror = () => reject(opening.error);
-  });
-}
-
 /// Opens `rows` with `key`, or `older` where there is one still, leaving out
 /// and reporting any that don't open (altered, or moved from another key).
 async function openRows(key: CryptoKey, rows: Row[], older: CryptoKey | null): Promise<KeptMessage[]> {
@@ -3248,7 +3355,7 @@ async function openKeyed(key: CryptoKey, rows: Row[], older: CryptoKey | null): 
 }
 
 /// Reads the rows of `store` in `range`, in key order.
-async function readAll<T>(db: IDBDatabase, store: string, range: IDBKeyRange, count?: number): Promise<T[]> {
+async function readAll<T>(db: Connection, store: string, range: IDBKeyRange, count?: number): Promise<T[]> {
   return transaction(db, "readonly", (tx) => request<T[]>(tx.objectStore(store).getAll(range, count)));
 }
 
@@ -3365,8 +3472,8 @@ function shownText(m: KeptMessage): string {
 /// the index to be made again from the kept messages at the next start.
 class SearchIndex {
   constructor(
-    private db: IDBDatabase,
-    private history: IDBDatabase,
+    private db: Connection,
+    private history: Connection,
     private key: CryptoKey,
     /// The lock's generation `key` goes with (null: no lock).
     private generation: string | null,

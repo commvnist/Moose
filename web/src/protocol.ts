@@ -1157,6 +1157,9 @@ export interface Screen {
   warning: string | null;
   /// `warning` tells of something that is over, and goes once read.
   warningEnds: boolean;
+  /// `warning` says that nothing can be stored on this device, so the app
+  /// connects to no server for now.
+  storageFails: boolean;
   /// What ends `warning`: signing in to the account on this device, or
   /// making it again at a home that doesn't have it any more.
   signIn: "again" | "anew" | null;

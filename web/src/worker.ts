@@ -166,7 +166,9 @@ import {
   RemoteWrong,
   NoRoom,
   StaleKey,
+  StorageClosed,
   isFull,
+  storageFailed,
   Store,
   WrongUnlock,
   changePushNames,
@@ -325,12 +327,12 @@ const saver = new Saver(
       const [account, at] = [saved, store];
       if (!account || !at) return;
       const kept = texts.filter(({ place }) => account.servers[place] ?? account.spaces[place]);
-      await withWritten(true, (by) => at.save(account, kept, by).then(() => true));
+      await storing(() => withWritten(true, (by) => at.save(account, kept, by).then(() => true)));
     },
     saveTexts: async (texts) => {
       const at = store;
       if (!saved || !at) return true;
-      return !writtenAs && withWritten(true, (by) => at.saveQueued(texts, by));
+      return !writtenAs && storing(() => withWritten(true, (by) => at.saveQueued(texts, by)));
     },
   },
   (error) => {
@@ -338,6 +340,140 @@ const saver = new Saver(
     else console.error("moose: couldn't save; trying again with the next change:", error);
   },
 );
+
+// -- While storing fails --------------------------------------------------------
+
+/// What the person is told while nothing can be stored on this device; null
+/// while it can. Until then no server is connected to: what this device
+/// takes or sends rests on what it stored.
+let storageWarning: string | null = null;
+/// What was written here and sent, whose words no write holds yet: messages
+/// by key and edits by `editKey`, each as it is to be kept.
+const unstored = new Map<string, KeptUnsent | KeptEdit>();
+let storeAgain: ReturnType<typeof setTimeout> | null = null;
+/// The waits before storing is tried again, each twice the last. One that
+/// works and soon fails again goes on from where they were.
+const STORE_AGAIN_MS = [1_000, 15_000] as const;
+const STORES_WELL_MS = 60_000;
+let storeWait: number = STORE_AGAIN_MS[0];
+let storedAt = 0;
+const COPY_FIRST = "Copy what you haven't sent before you close the app.";
+const NOT_STORED = "Your message wasn't sent, because this device can't store it. Your words are still here.";
+const EDIT_NOT_STORED = "Your edit wasn't sent, because this device can't store it. Copy your words, or save it again later.";
+
+/// Runs `write`, which keeps what engines and the person rest on, once more
+/// where the browser's storage broke off, and has the app wait while it fails.
+async function storing(write: () => Promise<boolean>): Promise<boolean> {
+  try {
+    return await write().catch((error: unknown) => {
+      if (!storageFailed(error) || isFull(error)) throw error;
+      return write();
+    });
+  } catch (error) {
+    if (storageFailed(error)) notStored(error);
+    throw error;
+  }
+}
+
+function notStored(error: unknown) {
+  if (!storageWarning) {
+    if (Date.now() - storedAt > STORES_WELL_MS) storeWait = STORE_AGAIN_MS[0];
+    storageWarning = whyNotStored(error, null);
+    console.error("moose: this device's storage fails; nothing is sent until it works:", error);
+  }
+  giveUpUnstored();
+  push();
+  void freeBytes().then((free) => {
+    if (!storageWarning) return;
+    storageWarning = whyNotStored(error, typeof free === "string" ? null : free);
+    push();
+  });
+  // What the browser deleted doesn't come back.
+  if (!(error instanceof StorageClosed && error.gone)) tryStoringSoon();
+}
+
+/// Only what this saves ends the wait, however soon another write works: a
+/// device that stores one thing and not the next would connect and break off
+/// over and over.
+function tryStoringSoon() {
+  if (storeAgain) return;
+  storeAgain = setTimeout(() => {
+    storeAgain = null;
+    saver.save().then(stored, () => tryStoringSoon());
+  }, storeWait);
+  storeWait = Math.min(storeWait * 2, STORE_AGAIN_MS[1]);
+}
+
+/// `free`: the bytes the disk has left, null where that isn't known.
+function whyNotStored(error: unknown, free: number | null): string {
+  if (error instanceof StorageClosed && error.gone) {
+    return `What the app stored on this device was deleted, so nothing is sent or received. ${COPY_FIRST}`;
+  }
+  if (isFull(error) || (free !== null && free < FULL_BYTES)) {
+    const room = free !== null && free < 2 * FULL_BYTES ? freeUp(2 * FULL_BYTES - free) : "Free up some space";
+    return `This device is full. ${room} on it: until then nothing is sent or received. ${COPY_FIRST}`;
+  }
+  return `The app can't store anything on this device right now, so nothing is sent or received. It keeps trying. ${COPY_FIRST}`;
+}
+
+// A save nobody waits for fails with the rest: `notStored` said so.
+addEventListener("unhandledrejection", (event) => {
+  if (storageWarning && storageFailed(event.reason)) event.preventDefault();
+});
+
+/// Storing works: where it didn't, the app goes on as before.
+function stored() {
+  if (!storageWarning) return;
+  storageWarning = null;
+  storedAt = Date.now();
+  history?.tryNow();
+  for (const c of allConns()) if (!c.socket && !c.retryTimer && !c.closed && !c.halted) connect(c);
+  push();
+}
+
+/// Takes back from the engines what was written here and couldn't be stored:
+/// it would be gone without a word if the app ended now. The person has its
+/// words, and sends it again.
+function giveUpUnstored() {
+  for (const [key, kept] of [...unstored]) {
+    unstored.delete(key);
+    const edit = "pending" in kept ? null : kept;
+    const where = "pending" in kept ? kept.where : placeOfKey(key);
+    const sendId = "pending" in kept ? kept.request.sendId : kept.sendId;
+    const at = sessionOf(where);
+    if (!at || !sendId) continue;
+    const done = at.session.forget_queued(unb64(sendId));
+    // Gone already, or taken back.
+    if (!done) continue;
+    saver.found([{ place: where, text: b64(done) }]);
+    at.screen.notice = edit ? EDIT_NOT_STORED : NOT_STORED;
+    if (edit) {
+      keepEdit(key, notSent(edit, EDIT_NOT_STORED));
+      const k = placeKnown(where);
+      if (k) markQueued(where, k);
+      continue;
+    }
+    const row = at.screen.pending.find((p) => p.key === key);
+    const sent = outgoing.get(key);
+    if (!row || !sent) continue;
+    row.failed = true;
+    keepUnsent(where, row, sent.request);
+  }
+}
+
+/// Whether `kept`, written now under `key`, has the words that `unstored`
+/// waits for, as on their way.
+function holdsUnstored(key: string, kept: KeptUnsent | Draft): boolean {
+  const waits = unstored.get(key);
+  if (!waits) return false;
+  if ("pending" in kept) return "pending" in waits && !kept.pending.failed && kept.request.sendId === waits.request.sendId;
+  return !("pending" in waits) && !(kept as KeptEdit).why && (kept as KeptEdit).sendId === waits.sendId;
+}
+
+/// What is refused while storing fails: it has no words to give back, and
+/// would seem done.
+const needsStoring = (request: Request) => request.op === "react" || request.op === "deleteMessage";
+
 /// Conversations read from a copy a server keeps for the hub's network,
 /// by key: that server's host and the copy's space there.
 const readCopies = new Map<string, { host: string; space: string }>();
@@ -607,7 +743,7 @@ async function opening<T>(job: () => Promise<T>): Promise<T> {
   try {
     return await job();
   } catch (error) {
-    if (!isFull(error) && !(error instanceof DOMException && STORAGE_FAILED.includes(error.name))) throw error;
+    if (!isFull(error) && !(error instanceof StorageClosed) && !(error instanceof DOMException && STORAGE_FAILED.includes(error.name))) throw error;
     const free = isFull(error) ? 0 : await freeBytes();
     if (typeof free === "string" || free >= FULL_BYTES) throw error;
     console.error("moose: the disk is full:", error);
@@ -1328,6 +1464,7 @@ function emptyScreen(host: string): Screen {
     stuckIn: [],
     warning: null,
     warningEnds: false,
+    storageFails: false,
     signIn: null,
     startedOver: false,
     notice: null,
@@ -1935,6 +2072,7 @@ function pushNow() {
     stuckIn: stuckIn(),
     warning: accountWarning(),
     signIn: signInAgain(),
+    storageFails: storageWarning !== null,
     warningEnds: accountWarning() !== null && accountWarning() === olderWarning(),
     startedOver: !!listWarning && startedOver && !inHome(),
     // With no community shown (none at home), Home is.
@@ -1974,6 +2112,8 @@ function connect(c: Conn) {
   if (!c.session || c.closed) return;
   c.retryTimer = null;
   c.turnedAway = false;
+  // Connected by `stored`.
+  if (storageWarning) return setConnection(c, "offline");
   setConnection(c, "connecting");
   // Connected by `settleKeys`.
   if (keysUnsettled) return;
@@ -2008,6 +2148,11 @@ function connect(c: Conn) {
       // server is busy, not this network.
       const busy = closed.code === 1013 && !OWN_NETWORK.test(closed.reason);
       void keepJoining(c, c.joining, busy);
+      return;
+    }
+    if (closedUnstored.has(ws)) {
+      setConnection(c, "offline");
+      if (!c.closed && !c.halted) connect(c);
       return;
     }
     c.failedAt = Date.now();
@@ -2255,9 +2400,15 @@ const READ_AGAIN_MS = 10 * 60_000;
 /// after a reload; reconnecting retries from a clean state.
 function unsaved(ws: WebSocket | null, error: unknown) {
   if (error instanceof StaleKey) stale();
-  else console.error("moose: couldn't save; reconnecting instead of sending:", error);
+  else if (storageFailed(error)) {
+    // `stored` connects again: the server is there, so nothing says it isn't.
+    if (ws) closedUnstored.add(ws);
+  } else console.error("moose: couldn't save; reconnecting instead of sending:", error);
   ws?.close();
 }
+
+/// The connections closed as what rested on them couldn't be stored.
+const closedUnstored = new WeakSet<WebSocket>();
 
 /// A request the engine sends with no session (decision record 0006).
 type Sealed = { id: number; frame: Uint8Array<ArrayBuffer> };
@@ -4536,7 +4687,11 @@ async function withWritten(saves: boolean, write: (by?: WrittenBy) => Promise<bo
   along = nothing();
   carried = nothing();
   const of = KEEP_HISTORY ? me?.identity : undefined;
-  if (!of) return write();
+  if (!of) {
+    const wrote = await write();
+    if (wrote) unstored.clear();
+    return wrote;
+  }
   // This tab's engines hold none of these, so once it saved, nothing does,
   // but for another tab, which may save its own over it. A message that
   // arrived, the server knows again.
@@ -4552,6 +4707,9 @@ async function withWritten(saves: boolean, write: (by?: WrittenBy) => Promise<bo
       writtenAs = null;
       for (const [id] of done) gone.delete(id);
       tellErased(changes);
+      for (const [key, kept] of Object.entries({ ...changes.unsent, ...changes.drafts })) {
+        if (kept && holdsUnstored(key, kept)) unstored.delete(key);
+      }
     } else {
       carried = over(changes, carried);
     }
@@ -4605,6 +4763,7 @@ async function keepNow(): Promise<void> {
     })
     .catch((error: unknown) => {
       if (error instanceof StaleKey) stale();
+      else if (storageFailed(error)) notStored(error);
       else console.error("moose: drafts not kept:", error);
     });
 }
@@ -5435,6 +5594,7 @@ function deliverMessage(pending: PendingMessage, request: SendRequest, where: st
   // The engine has it: it is no draft any more, and is kept as on its way
   // in the same write.
   keepUnsent(where, pending, request);
+  unstored.set(pending.key, unsent.get(pending.key)!);
   delete request.draft;
   target.flush();
 }
@@ -8712,7 +8872,7 @@ function signInAgain(): "again" | "anew" | null {
 /// signing in again, since the others may stay for as long as the app is
 /// open and would hide the way back in.
 function accountWarning(): string | null {
-  return (signInAgain() ? listWarning : null) ?? keepWarning ?? (asideNames.length > 0 ? ASIDE_SAID : null) ?? listWarning ?? olderWarning();
+  return storageWarning ?? (signInAgain() ? listWarning : null) ?? keepWarning ?? (asideNames.length > 0 ? ASIDE_SAID : null) ?? listWarning ?? olderWarning();
 }
 
 async function lookForAside() {
@@ -12465,6 +12625,7 @@ function orRefused(screen: { notice: string | null; failures: number }, send: ()
 
 async function serve(request: Request): Promise<unknown> {
   if (!BEFORE_ENGINE.has(request.op)) await ready;
+  if (storageWarning && needsStoring(request)) throw new Problem(`That wasn't done. ${storageWarning}`);
   switch (request.op) {
     case "joinCall":
     case "callRoom":
@@ -12889,7 +13050,9 @@ async function serve(request: Request): Promise<unknown> {
         const sent = target.session.send_content(request.channel, JSON.stringify({ ...message, thread, sendId }), Date.now());
         // In place of one that wasn't taken before.
         if (request.op === "edit") {
-          keepEdit(editKey(where, request.channel, request.target), { text: request.text.trim(), ref: request.targetRef, sent, sendId, tab: TAB });
+          const key = editKey(where, request.channel, request.target);
+          keepEdit(key, { text: request.text.trim(), ref: request.targetRef, sent, sendId, tab: TAB });
+          unstored.set(key, keptEdits.get(key)!);
         }
         target.flush();
       });
