@@ -3319,6 +3319,9 @@ const MAX_ID_JUMP: u64 = 1 << 32;
 
 /// The highest message id a copy may hold here now: `MAX_ID_JUMP` past
 /// the last id this server gave out, and at most `MAX_MESSAGE_ID`.
+///
+/// Read plainly, the sequence may show up to 32 more than was given
+/// ([`LAST_ID_GIVEN`]), which is nothing to a bound of this size.
 async fn id_ceiling(tx: &mut sqlx::PgConnection) -> Result<u64, ServerError> {
     let last: i64 = sqlx::query_scalar("SELECT last_value FROM messages_id_seq")
         .fetch_one(&mut *tx)
@@ -3341,6 +3344,12 @@ impl From<sqlx::Error> for MessageIds {
     }
 }
 
+/// The last message id given out; null before the first. PostgreSQL writes
+/// a value 32 ahead into a sequence's row for a moment, each time it logs
+/// it, which only this function's lock on the row hides: a plain read can
+/// show ids as given that are given later.
+pub const LAST_ID_GIVEN: &str = "SELECT pg_sequence_last_value('messages_id_seq')";
+
 /// Moves the server's message id sequence past the ids of space `space`'s
 /// copy as it lands here, in its transaction: new messages come after
 /// them. Refused, changing nothing, where they are past [`id_ceiling`].
@@ -3359,12 +3368,10 @@ pub async fn advance_message_ids(
     let Some(max) = max else {
         return Ok(());
     };
-    let past = "SELECT last_value >= $1 AND is_called FROM messages_id_seq";
-    let given: bool = sqlx::query_scalar(past)
-        .bind(max)
+    let given: Option<i64> = sqlx::query_scalar(LAST_ID_GIVEN)
         .fetch_one(&mut *tx)
         .await?;
-    if given {
+    if given.is_some_and(|given| given >= max) {
         return Ok(());
     }
     let ceiling = id_ceiling(tx).await?;

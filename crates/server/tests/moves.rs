@@ -1610,6 +1610,55 @@ async fn message_ids_are_given_once_while_conversations_land() {
     assert_eq!(twice, 0, "ids given twice, of {}", given.len());
 }
 
+/// Where a landing reads how far ids were given, it never reads further than
+/// they were: it would leave ids to be given that the conversation holds.
+#[tokio::test]
+async fn the_last_id_given_never_goes_back_while_ids_are_given() {
+    let server = TestServer::start().await;
+    let last = sqlx::query_scalar::<_, Option<i64>>(moose_server::moves::LAST_ID_GIVEN);
+    assert_eq!(last.fetch_one(&server.pool).await.unwrap(), None);
+    // Read in the database, as often as it can: PostgreSQL shows a value
+    // ahead for less than a microsecond.
+    sqlx::raw_sql(
+        "CREATE FUNCTION went_back(read text, times int) RETURNS bigint LANGUAGE plpgsql AS $$
+         DECLARE last bigint := 0; now bigint; back bigint := 0;
+         BEGIN
+             FOR n IN 1..times LOOP
+                 EXECUTE read INTO now;
+                 IF now < last THEN back := back + 1; END IF;
+                 last := now;
+             END LOOP;
+             RETURN back;
+         END $$",
+    )
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let mut giving = Vec::new();
+    for _ in 0..4 {
+        let pool = server.pool.clone();
+        giving.push(tokio::spawn(async move {
+            sqlx::raw_sql(
+                "DO $$ BEGIN
+                     FOR n IN 1..1500000 LOOP PERFORM nextval('messages_id_seq'); END LOOP;
+                 END $$",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+        }));
+    }
+    let back: i64 = sqlx::query_scalar("SELECT went_back($1, 500000)")
+        .bind(moose_server::moves::LAST_ID_GIVEN)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(back, 0);
+    for given in giving {
+        given.await.unwrap();
+    }
+}
+
 /// While a landing moves the id sequence, a message waits for its id.
 #[tokio::test]
 async fn an_id_waits_for_a_landing_that_moves_the_sequence() {
