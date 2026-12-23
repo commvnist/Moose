@@ -182,6 +182,21 @@ mod tests {
         );
     }
 
+    /// What an app from 0.10 on puts in each list it saves.
+    #[test]
+    fn an_element_without_the_lists_key_is_dropped_and_changes_nothing() {
+        let counted = json!([
+            { "server": "a.example", "addedAt": 1 },
+            { "vault": { "n": 12 } },
+        ]);
+        let plain = json!([{ "server": "a.example", "addedAt": 1 }]);
+        assert_eq!(merge(&counted, &json!([])), plain);
+        assert_eq!(merge(&plain, &counted), plain);
+        let friend = json!([{ "identity": "aa", "addedAt": 3 }, { "vault": { "n": 2 } }]);
+        let merged = merge_by(&friend, &friend, "identity");
+        assert_eq!(merged, json!([{ "identity": "aa", "addedAt": 3 }]));
+    }
+
     #[test]
     fn a_choice_made_on_a_clock_behind_the_last_one_still_wins() {
         let left = json!([{ "server": "b.example", "addedAt": 20, "removedAt": 40 }]);

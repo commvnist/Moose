@@ -65,6 +65,9 @@ message ClientFrame {
     GetWebhookPosts get_webhook_posts = 80;
     LeaveReport leave_report = 90;
     GatherReports gather_reports = 91;
+    SetStatus set_status = 100;
+    GetStatuses get_statuses = 101;
+    SetIdle set_idle = 102;
   }
 }
 
@@ -130,6 +133,16 @@ message Auth {
   Signed identity_document = 1;
   bytes device_key = 2;
   Signed challenge_signature = 3;
+  // Whether this person appears offline, for a server that holds nothing
+  // on it. One that isn't told announces nobody it holds nothing on until
+  // the app says so (SetStatus.hidden), for 10 seconds at most.
+  Hidden hidden = 4;
+}
+
+enum Hidden {
+  HIDDEN_NOT_KNOWN = 0; // the app has yet to read it, or is from before 0.10
+  HIDDEN_NO = 1;
+  HIDDEN_YES = 2;
 }
 
 // What a device key signs to log in.
@@ -170,6 +183,10 @@ message Ready {
   // For members of a private server: the secret path its addresses start
   // with. Empty anywhere else.
   string door = 22;
+  // This server keeps members' statuses.
+  bool statuses = 23;
+  // As it holds it for this member: others are told they are offline.
+  bool hidden = 24;
 }
 
 // The side of a split of a conversation's log that won against this
@@ -284,6 +301,9 @@ message InvitePreview {
   // The community's name sealed under its names key, which an invite link
   // may carry; empty when not sealed. `name` is then a placeholder.
   bytes sealed_name = 30;
+  // Where a names key older than the newest seals the name: the steps back
+  // to it from the newest, each with the one link that leads on.
+  repeated NamesKeyStep names_steps = 31;
 }
 
 // -- Delivery ---------------------------------------------------------------
@@ -625,10 +645,22 @@ message GetHistory {
   // the channel's newest page.
   bool deletions = 61;
   uint64 after = 62;
+  // Which rows count where neither `pins`, `ids` nor `deletions` is set. A
+  // server from before 0.10 ignores this and answers with all.
+  ControlRows control = 70;
+}
+
+// Rows with StoredMessage.control carry keys and show nothing.
+enum ControlRows {
+  CONTROL_ROWS_WITH = 0;
+  CONTROL_ROWS_WITHOUT = 1;
+  CONTROL_ROWS_ONLY = 2;
 }
 
 message Messages {
   repeated StoredMessage messages = 1;
+  // The answer went by GetHistory.control.
+  bool control_apart = 70;
 }
 
 // Claims the answer to the keyring request in message `message_id`, so
@@ -748,6 +780,8 @@ message Response {
     SendTokens send_tokens = 70;
     WebhookPosts webhook_posts = 80;
     GatheredReports gathered_reports = 90;
+    StatusKept status_kept = 100;
+    Statuses statuses = 101;
   }
 }
 
@@ -909,6 +943,8 @@ message Event {
     LostBranch lost_branch = 11; // a conversation's: see Ready.lost_branch
     ReportsChanged reports_changed = 60; // to moderators: fetch GetReports again
     WebhookPostsWaiting webhook_posts_waiting = 80;
+    StatusChanged status_changed = 100;
+    AccountActivity account_activity = 101;
   }
 }
 
@@ -1204,3 +1240,74 @@ message CloseReport {
 
 // Open reports changed in this community: ask GetReports again.
 message ReportsChanged {}
+
+// -- Statuses ----------------------------------------------------------------
+//
+// A member's status in a space, which the server keeps and can't read: a
+// Signed of purpose member-status over MemberStatus, sealed under the
+// space's names key and always of one size. Only the newest is kept.
+
+message MemberStatus {
+  enum State {
+    STATE_ONLINE = 0;
+    STATE_AWAY = 1;
+    STATE_DO_NOT_DISTURB = 2;
+  }
+  bytes place = 1;        // the first 16 bytes of the space's root hash
+  bytes device = 2;       // the signing device's key there
+  uint64 changed_at = 3;  // Unix milliseconds; the newest counts
+  State state = 4;
+  uint64 state_until = 5; // Unix seconds; 0: until changed
+  string emoji = 6;
+  string text = 7;
+  uint64 text_until = 8;  // Unix seconds; 0: until changed
+  // The text here counts, empty or not. False: the one in the profile does.
+  bool own_text = 9;
+}
+
+// Sets the member's own in the frame's space; answered `status_kept`.
+message SetStatus {
+  optional bytes sealed = 1; // empty: none from here on; missing: unchanged
+  bytes replaces = 2;        // the tag of the one it was made over; empty: none
+  optional bool hidden = 3;  // missing: unchanged
+}
+
+message StatusKept {
+  bool taken = 1;   // false: another was faster, and is what follows
+  bytes tag = 2;    // 8 random bytes, new each time one is stored
+  bytes sealed = 3;
+}
+
+// Members only; answered `statuses`.
+message GetStatuses {
+  bytes after = 1;         // a member's key; empty: from the first
+  bytes through = 2;       // likewise; empty: to the last
+  repeated bytes have = 3; // the tags held in that range, at most 500
+}
+
+message Statuses {
+  repeated StatusRow rows = 1; // those not in `have`
+  bytes kept = 2;              // one bit for each of `have`: it is still there
+  bytes through = 3;           // how far this reaches; empty: to the end
+}
+
+message StatusRow {
+  bytes member = 1;
+  bytes tag = 2;
+  bytes sealed = 3; // empty: gone
+}
+
+// To the space's members.
+message StatusChanged {
+  StatusRow row = 1;
+}
+
+// In space 0, to the account's home: whether anyone uses this device now.
+message SetIdle {
+  bool idle = 1;
+}
+
+// In space 0, to the account's devices: whether any of them is in use.
+message AccountActivity {
+  bool active = 1;
+}

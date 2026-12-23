@@ -14,7 +14,7 @@ Usage:
   moose-bot card [--command \"name: description\"]... [--state <dir>]
       Prints the code an admin pastes in Community settings > Bots to add
       the bot. Each --command is listed for members to use as /name.
-  moose-bot run --server <domain[:port]> [--forward <url>] [--json] [--state <dir>]
+  moose-bot run --server <domain[:port]> [--forward <url>] [--json] [--door <file>] [--state <dir>]
       Connects and prints each message and command in the bot's channels.
       --forward POSTs each as JSON to <url>, signed with the header
       X-Moose-Signature: sha256=<hex HMAC-SHA256 of the body>.
@@ -22,6 +22,9 @@ Usage:
       {\"op\":\"send\",\"channel\":12,\"text\":\"hello\"} to send.
       --gateway <url> connects to that WebSocket URL instead of
       wss://<server>/v1/gateway (for a test server).
+      --door <file>, for a private server: the file holds the link its owner
+      gave, https://<server>/<...>/, which other programs' lists of what
+      runs would show here. Needed once; the bot keeps it in <dir>.
   moose-bot forward-secret [--state <dir>]
       Prints, as hex, the 32-byte key --forward signs with, for the
       receiving end: decode the hex and key the HMAC with those bytes.
@@ -35,6 +38,7 @@ struct Args {
     server: Option<String>,
     gateway: Option<String>,
     forward: Option<String>,
+    door: Option<PathBuf>,
     json: bool,
 }
 
@@ -48,6 +52,7 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
         server: None,
         gateway: None,
         forward: None,
+        door: None,
         json: false,
     };
     while let Some(flag) = raw.next() {
@@ -59,6 +64,7 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
             "--server" => args.server = Some(value()?),
             "--gateway" => args.gateway = Some(value()?),
             "--forward" => args.forward = Some(value()?),
+            "--door" => args.door = Some(PathBuf::from(value()?)),
             "--json" => args.json = true,
             other => return Err(format!("unknown option {other}")),
         }
@@ -117,6 +123,12 @@ async fn go(args: Args) -> Result<(), String> {
         }
         "run" => {
             let server = args.server.ok_or("run needs --server <domain>")?;
+            if let Some(file) = args.door {
+                let link = std::fs::read_to_string(&file)
+                    .map_err(|e| format!("{} can't be read: {e}", file.display()))?;
+                let mut state = State::load(&args.state).map_err(|e| e.to_string())?;
+                state.set_door(&link).map_err(|e| e.to_string())?;
+            }
             let config = Config {
                 server,
                 gateway: args.gateway,

@@ -7,7 +7,8 @@ use std::collections::BTreeSet;
 use hkdf::Hkdf;
 use moose_proto::Message;
 use moose_proto::v1::{
-    DeviceCertificate, IdentityDocument, RecoveryChange, RecoveryPublic, RotationStatement, Signed,
+    DeviceCertificate, DeviceStart, IdentityDocument, RecoveryChange, RecoveryPublic,
+    RotationStatement, Signed,
 };
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -220,13 +221,53 @@ pub fn issue_device_certificate(
     label: &str,
     now: u64,
 ) -> Signed {
+    certify(identity, device_key, label, now, None)
+}
+
+/// [`issue_device_certificate`], saying from which of the account's saved
+/// lists the device started ([`crate::account::VaultKey::seal_start`]).
+pub fn issue_started_certificate(
+    identity: &SigningKey,
+    device_key: PublicKey,
+    label: &str,
+    now: u64,
+    saved_lists: Vec<u8>,
+) -> Signed {
+    certify(identity, device_key, label, now, Some(saved_lists))
+}
+
+fn certify(
+    identity: &SigningKey,
+    device_key: PublicKey,
+    label: &str,
+    now: u64,
+    saved_lists: Option<Vec<u8>>,
+) -> Signed {
     let certificate = DeviceCertificate {
         identity_key: identity.public().to_vec(),
         device_key: device_key.to_vec(),
         issued_at: now,
         label: label.to_string(),
     };
-    identity.sign(Purpose::DeviceCertificate, certificate.encode_to_vec())
+    let mut body = certificate.encode_to_vec();
+    body.extend(DeviceStart { saved_lists }.encode_to_vec());
+    identity.sign(Purpose::DeviceCertificate, body)
+}
+
+/// What the certificates of `document`'s devices say, as sealed, of the
+/// saved lists each started from; nothing for one that doesn't say, or in a
+/// form that can't be read.
+pub fn device_starts(document: &Signed) -> Result<Vec<(PublicKey, Vec<u8>)>, IdentityError> {
+    let verified = verify_document(document)?;
+    let body: IdentityDocument = decode(&document.body)?;
+    let starts = verified.devices.iter().zip(&body.devices);
+    Ok(starts
+        .filter(|(device, _)| !verified.revoked.contains(&device.device_key))
+        .filter_map(|(device, certificate)| {
+            let start = DeviceStart::decode(certificate.body.as_slice()).ok()?;
+            Some((device.device_key, start.saved_lists?))
+        })
+        .collect())
 }
 
 /// Verifies a device certificate against the identity key that must have
@@ -414,9 +455,10 @@ fn next_carrying(
             .iter()
             .map(|k| PublicKey::from_bytes(k))
             .collect::<Result<Vec<_>, _>>()?,
-        version: document.version + 1,
+        version: version_after(document.version)?,
     };
     change(&mut content);
+    make_room(&document.revoked, &mut content);
     let moved_from = (content.address != document.address).then_some(&document.address);
     let mut carried = document.recovery_changes;
     carried.extend(recovery_change);
@@ -425,6 +467,20 @@ fn next_carrying(
     let next = sign_full(identity, &content, moved_from, carried);
     verify_document(&next)?;
     Ok(next)
+}
+
+/// Whether a document's `version` is higher than changes made one after the
+/// other lead: above the Unix time in milliseconds at `now` (Unix seconds),
+/// 10 minutes allowed for clocks that differ. The bound is the same wherever
+/// the identity is known, and since it rises there is always a next version.
+/// Judged where a document is taken now: by a device, a server, or a log
+/// for a new entry. A replay takes any.
+pub fn version_leaps(version: u64, now: u64) -> bool {
+    version > now.saturating_add(10 * 60).saturating_mul(1_000)
+}
+
+fn version_after(version: u64) -> Result<u64, IdentityError> {
+    version.checked_add(1).ok_or(IdentityError::Malformed)
 }
 
 /// The most recovery-key changes a document carries; past it, the oldest
@@ -487,6 +543,8 @@ pub fn merge_fork(
     loser: &Signed,
 ) -> Result<Signed, IdentityError> {
     let lost = verify_document(loser)?;
+    // Before the list is shortened.
+    let gone = &verify_document(winner)?.revoked | &lost.revoked;
     let body: IdentityDocument = decode(&loser.body)?;
     next_document(identity, winner, |content| {
         for key in &lost.revoked {
@@ -502,7 +560,7 @@ pub fn merge_fork(
                 continue;
             };
             let listed = content.devices.iter().any(|c| key_of(c) == Some(key));
-            if !listed && !content.revoked.contains(&key) {
+            if !listed && !gone.contains(&key) {
                 add_device(content, certificate);
             }
         }
@@ -522,6 +580,9 @@ pub fn add_device(content: &mut DocumentContent, certificate: &Signed) {
 /// lists it: the list only keeps an older document's certificate from
 /// bringing it back where that document is merged.
 pub const MAX_REVOKED: usize = 100;
+/// The most of them a version that removes no device keeps, the newest:
+/// room for each of the devices a document can list (about 20).
+const REVOKED_KEPT: usize = 75;
 
 /// Moves the device `device_key` from the document's devices to its
 /// revoked keys, dropping the oldest revoked keys past [`MAX_REVOKED`].
@@ -535,6 +596,15 @@ pub fn revoke_device(content: &mut DocumentContent, device_key: &PublicKey) {
     }
     let excess = content.revoked.len().saturating_sub(MAX_REVOKED);
     content.revoked.drain(..excess);
+}
+
+/// Shortens the list of revoked keys in `content` unless it names one that
+/// the version before, which had `revoked`, didn't.
+fn make_room(revoked: &BTreeSet<PublicKey>, content: &mut DocumentContent) {
+    if content.revoked.iter().all(|key| revoked.contains(key)) {
+        let excess = content.revoked.len().saturating_sub(REVOKED_KEPT);
+        content.revoked.drain(..excess);
+    }
 }
 
 /// The largest identity document body: about 20 devices, 100 revoked keys
@@ -618,7 +688,11 @@ pub fn rotate_identity(
             .iter()
             .map(|k| PublicKey::from_bytes(k))
             .collect::<Result<Vec<_>, _>>()?,
-        version: document.version + 1,
+        // The new key has no earlier document it must stand above.
+        version: match document.version.saturating_add(1) {
+            next if version_leaps(next, now) => 1,
+            next => next,
+        },
     };
     for device in &document.devices {
         revoke_device(&mut content, &device.device_key);

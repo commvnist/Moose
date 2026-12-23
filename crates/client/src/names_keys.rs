@@ -11,21 +11,21 @@ const T0: u64 = 1_750_000_000;
 
 /// A community founded by `owner`, whose names are sealed, read by the
 /// engine `e` of `owner` itself or of a member.
-struct Read {
-    e: Engine,
+pub(crate) struct Read {
+    pub(crate) e: Engine,
     owner: SigningKey,
     first: NamesKey,
-    channel: Id,
+    pub(crate) channel: Id,
 }
 
 impl Read {
-    fn owned() -> Self {
+    pub(crate) fn owned() -> Self {
         let e = engine();
         let owner = SigningKey::from_seed(&e.keys.identity.to_seed());
         Self::of(e, owner)
     }
 
-    fn joined() -> Self {
+    pub(crate) fn joined() -> Self {
         let mut read = Self::of(engine(), SigningKey::generate());
         let me = SigningKey::from_seed(&read.e.keys.identity.to_seed());
         read.admit(&me);
@@ -59,16 +59,26 @@ impl Read {
         read
     }
 
-    fn owner_key(&self) -> SigningKey {
+    /// The same place, read by `e`.
+    pub(crate) fn beside(&self, e: Engine) -> Self {
+        Self {
+            e,
+            owner: self.owner_key(),
+            first: self.first,
+            channel: self.channel,
+        }
+    }
+
+    pub(crate) fn owner_key(&self) -> SigningKey {
         SigningKey::from_seed(&self.owner.to_seed())
     }
 
-    fn log(&self) -> &Community {
+    pub(crate) fn log(&self) -> &Community {
         self.e.community.as_ref().unwrap()
     }
 
     /// `change` by `author` on top of the log, naming `step`.
-    fn signed(
+    pub(crate) fn signed(
         &self,
         author: &SigningKey,
         change: Change,
@@ -76,17 +86,22 @@ impl Read {
     ) -> Signed {
         let c = self.log();
         let (next, head) = (c.head_sequence + 1, Some(c.head_hash));
-        sign_naming_entry(author, next, head, T0, change, step)
+        sign_naming_entry(author, next, head, self.e.now.max(T0), change, step)
     }
 
-    fn write(&mut self, author: &SigningKey, change: Change, step: Option<pb::NamesKeyStep>) {
+    pub(crate) fn write(
+        &mut self,
+        author: &SigningKey,
+        change: Change,
+        step: Option<pb::NamesKeyStep>,
+    ) {
         let entry = self.signed(author, change, step);
         let length = self.e.log.len();
         self.e.take_entry(&entry);
         assert_eq!(self.e.log.len(), length + 1);
     }
 
-    fn admit(&mut self, who: &SigningKey) {
+    pub(crate) fn admit(&mut self, who: &SigningKey) {
         let by = self.owner_key();
         let code = who.public().to_vec();
         let invite = pb::CreateInvite {
@@ -94,8 +109,13 @@ impl Read {
             ..Default::default()
         };
         self.write(&by, Change::CreateInvite(invite), None);
+        self.join(who);
+    }
+
+    /// `who` comes in by the invite [`Read::admit`] made for them.
+    pub(crate) fn join(&mut self, who: &SigningKey) {
         let join = pb::Join {
-            invite_code: code,
+            invite_code: who.public().to_vec(),
             identity_document: Some(document_for(&self.e, who)),
             ..Default::default()
         };
@@ -124,7 +144,7 @@ impl Read {
             .collect()
     }
 
-    fn requests(&mut self) -> Vec<(u64, Request)> {
+    pub(crate) fn requests(&mut self) -> Vec<(u64, Request)> {
         let frames = self.e.take().0;
         frames
             .iter()
@@ -155,6 +175,13 @@ impl Read {
     /// Forms the channel's group at log head `sequence` and sends what is
     /// queued there: the names keys the message carried.
     fn sent_at(&mut self, sequence: u64) -> (Option<NamesKey>, Option<NamesKey>) {
+        let (_, opened) = self.send_queued(sequence).expect("a message");
+        (opened.names_key, opened.newest_names_key)
+    }
+
+    /// As [`Read::sent_at`]: what the server is asked, and what a reader
+    /// opens. None where nothing went out.
+    pub(crate) fn send_queued(&mut self, sequence: u64) -> Option<(pb::SendMessage, Opened)> {
         let head = Head {
             sequence,
             hash: [0; 32],
@@ -166,16 +193,29 @@ impl Read {
         }
         let group = self.e.device.create_group(channel, 0, head).unwrap();
         (slot.group, slot.busy, slot.again) = (Some(group), true, false);
+        self.e.tell_in(channel);
         self.e.send_next(channel).unwrap();
         self.e.pump();
         let sent = self.requests().into_iter().find_map(|(_, r)| match r {
             Request::SendMessage(m) => Some(m),
             _ => None,
-        });
+        })?;
         let group = self.e.slots.get_mut(&channel).unwrap().group.as_mut();
-        let envelope = sent.expect("a message").envelope;
-        let opened = group.unwrap().open(&envelope).unwrap();
-        (opened.names_key, opened.newest_names_key)
+        let opened = group.unwrap().open(&sent.envelope).unwrap();
+        Some((sent, opened))
+    }
+
+    /// The server took what was sent last, as `id`.
+    pub(crate) fn accept(&mut self, id: u64, server_time: u64) {
+        let accepted = pb::MessageAccepted {
+            id,
+            server_time,
+            ..Default::default()
+        };
+        self.answer(
+            |p| matches!(p, Pending::Send { .. }),
+            Reply::MessageAccepted(accepted),
+        );
     }
 }
 
@@ -238,8 +278,253 @@ fn a_message_of_a_group_someone_gone_is_still_in_carries_no_newer_names_key() {
     assert_eq!(r.sent_at(without_bob), (Some(r.first), Some(key)));
 }
 
+/// Whoever joins by an older link has the rest from the first message, also
+/// where the newest was told to nobody.
 #[test]
-fn a_name_waits_ten_minutes_for_a_key_nobody_brings_and_then_takes_a_new_one() {
+fn a_message_carries_the_newest_names_key_its_sender_holds() {
+    let mut r = Read::owned();
+    let bob = SigningKey::generate();
+    r.admit(&bob);
+    let key = r.step("plans");
+    let held = NamesKeys::of(r.log(), [r.first]);
+    let (theirs, step) = names::next_step(&bob, r.log(), &held);
+    let mut nickname = Change::SetNickname(pb::SetNickname {
+        member: bob.public().to_vec(),
+        nickname: "Bobby".into(),
+        ..Default::default()
+    });
+    names::seal_change(&mut nickname, &theirs, true);
+    r.write(&bob, nickname, Some(step));
+    assert_eq!(r.e.names_key(), None);
+    let ch = r.e.channels.entry(r.channel).or_default();
+    ch.outbox
+        .push_back(Outgoing::Control(pb::Content::default()));
+    let head = r.log().head_sequence;
+    assert_eq!(r.sent_at(head), (Some(r.first), Some(key)));
+}
+
+/// What the server is asked for of `r`'s channel until nothing more is, of
+/// `rows`: the id of each, and whether it carries keys only. Answers how
+/// many times it was.
+fn history(r: &mut Read, rows: &[(u64, bool)], filters: bool) -> usize {
+    let mut asked = 0;
+    r.e.ask_newest(r.channel);
+    r.e.pump();
+    loop {
+        // More than the server allows at once waits its turn.
+        let now = r.e.now_ms + 1_000;
+        r.e.tick(now);
+        let requests = r.requests().into_iter();
+        let pages: Vec<_> = requests
+            .filter_map(|(id, request)| match request {
+                Request::GetHistory(g) if !g.pins && !g.deletions => Some((id, g)),
+                _ => None,
+            })
+            .collect();
+        if pages.is_empty() {
+            return asked;
+        }
+        for (request_id, g) in pages {
+            asked += 1;
+            let left_out = |control: bool| match pb::ControlRows::try_from(g.control) {
+                Ok(pb::ControlRows::Without) => control,
+                Ok(pb::ControlRows::Only) => !control,
+                _ => false,
+            };
+            let before = if g.before == 0 { u64::MAX } else { g.before };
+            let page = rows.iter().rev().filter(|(id, _)| *id < before);
+            let page = page.filter(|(_, control)| !filters || !left_out(*control));
+            let messages = page
+                .take(g.limit as usize)
+                .map(|&(id, control)| pb::StoredMessage {
+                    id,
+                    channel: g.channel,
+                    control,
+                    ..Default::default()
+                });
+            let answer = pb::Messages {
+                messages: messages.collect(),
+                control_apart: filters && g.control != 0,
+            };
+            let frame = pb::ServerFrame {
+                frame: Some(Frame::Response(pb::Response {
+                    request_id,
+                    result: Some(Reply::Messages(answer)),
+                })),
+                ..Default::default()
+            };
+            r.e.receive(&frame.encode_to_vec(), now).unwrap();
+        }
+    }
+}
+
+#[test]
+fn rows_that_show_nothing_cost_no_pages_or_only_once() {
+    let mut r = Read::owned();
+    let slot = r.e.slots.entry(r.channel).or_default();
+    let head = Head {
+        sequence: 0,
+        hash: [0; 32],
+    };
+    let group = r.e.device.create_group(r.channel, 0, head).unwrap();
+    slot.group = Some(group);
+    let mut rows: Vec<(u64, bool)> = (1..=60).map(|id| (id, false)).collect();
+    rows.extend((61..=4_860).map(|id| (id, true)));
+    // One that leaves them out: the page, and the newest of them apart.
+    assert_eq!(history(&mut r, &rows, true), 2);
+    assert_eq!(r.e.channels[&r.channel].empty, None);
+
+    // One from before.
+    assert_eq!(history(&mut r, &rows, false), BACK_PAGES as usize);
+    let restart = |r: &mut Read| {
+        let state = r.e.snapshot();
+        r.e = Engine::restore(&state, "chat.example").unwrap();
+        (r.e.signed_in, r.e.member) = (true, true);
+        r.e.set_time(T0 * 1_000);
+    };
+    let down_to = 4_860 - 50 - 39 * 100 + 1;
+    assert_eq!(r.e.channels[&r.channel].empty, Some((4_861, down_to)));
+    restart(&mut r);
+    // It goes on from there, to what there is to show.
+    rows.push((4_861, false));
+    rows.extend((4_862..4_900).map(|id| (id, true)));
+    let asked = history(&mut r, &rows, false);
+    assert!((2..=12).contains(&asked), "{asked}");
+    restart(&mut r);
+    assert!(history(&mut r, &rows, false) <= 3);
+}
+
+/// Who may tell a key, and where, of three channels Carol reads. In the
+/// first only the owner may send.
+fn read_only() -> (Read, Id, Id) {
+    let mut r = Read::joined();
+    let by = r.owner_key();
+    let rules = r.channel;
+    r.write(&by, channel("chat"), None);
+    let chat = r.log().head_sequence;
+    let quiet = Change::SetOverwrite(pb::SetOverwrite {
+        target: Some(pb::set_overwrite::Target::Channel(rules)),
+        subject: Some(pb::set_overwrite::Subject::Role(0)),
+        allow: 0,
+        deny: Permissions::SEND_MESSAGES.0,
+    });
+    r.write(&by, quiet, None);
+    r.admit(&SigningKey::generate());
+    r.e.tick(T0 * 1_000);
+    (r, rules, chat)
+}
+
+#[test]
+fn a_key_is_told_where_this_device_can_move_the_group() {
+    let (mut r, rules, chat) = read_only();
+    let me = r.e.identity();
+    let nickname = Change::SetNickname(pb::SetNickname {
+        member: me.to_vec(),
+        nickname: "Al".into(),
+        ..Default::default()
+    });
+    let gone = SigningKey::generate();
+    r.admit(&gone);
+    r.write(&gone, Change::Leave(pb::Leave {}), None);
+    assert!(r.e.change(nickname, T0 * 1_000));
+    r.submitted();
+    r.answer(
+        |p| matches!(p, Pending::Submit(_)),
+        Reply::EntryAccepted(pb::EntryAccepted::default()),
+    );
+    let waits = |r: &Read| r.e.names_key_telling.as_ref().map(|t| t.waits.clone());
+    assert_eq!(waits(&r), Some([chat].into()));
+    // Where it can't send there any more either, both stay chosen, and one
+    // that reaches the rest is looked for with the entry that said so.
+    let by = r.owner_key();
+    let quiet = Change::SetOverwrite(pb::SetOverwrite {
+        target: Some(pb::set_overwrite::Target::Channel(chat)),
+        subject: Some(pb::set_overwrite::Subject::Role(0)),
+        allow: 0,
+        deny: Permissions::SEND_MESSAGES.0,
+    });
+    r.write(&by, quiet, None);
+    r.e.telling_tick();
+    assert_eq!(waits(&r), Some([rules, chat].into()));
+}
+
+#[test]
+fn those_who_heard_a_key_wait_a_turn_more_once_a_group_can_take_it() {
+    let (mut r, _, chat) = read_only();
+    let dave = SigningKey::generate();
+    r.admit(&dave);
+    let key = r.step("plans");
+    r.e.offer_names_key(key);
+    let id = r.log().names_key_newest.unwrap();
+    let mut telling = telling::Telling::of(&pb::NamesKeyTelling {
+        key_id: id.to_vec(),
+        newcomers: true,
+        ..Default::default()
+    })
+    .unwrap();
+    telling.at = Some(0);
+    r.e.names_key_telling = Some(telling);
+    r.channel = chat;
+    r.e.telling_tick();
+    let telling = |r: &Read| {
+        let outbox = &r.e.channels.get(&chat);
+        outbox.is_some_and(|ch| ch.outbox.iter().any(|o| matches!(o, Outgoing::NamesKey)))
+    };
+    assert_eq!(r.e.names_key_telling.as_ref().unwrap().waits, [chat].into());
+    let head = r.log().head_sequence;
+    assert!(r.send_queued(head).is_none());
+    assert!(!telling(&r));
+    let at = r.e.telling_wakeup().unwrap();
+    assert!((1..=10_000).contains(&(at - r.e.now_ms)));
+    // It goes once it is this device's turn, if nobody else was first.
+    r.e.tick(at);
+    assert!(telling(&r));
+    r.e.told_names_key(chat, id);
+    assert_eq!(r.e.names_keys_told, [id].into());
+}
+
+#[test]
+fn members_who_see_their_first_channel_later_are_told_the_newest_key_there() {
+    let mut r = Read::owned();
+    let (bob, by) = (SigningKey::generate(), r.owner_key());
+    r.admit(&bob);
+    let sees = |channel: Id, allow: bool| {
+        let view = Permissions::VIEW_CHANNEL.0;
+        Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Channel(channel)),
+            subject: Some(pb::set_overwrite::Subject::Member(bob.public().to_vec())),
+            allow: if allow { view } else { 0 },
+            deny: if allow { 0 } else { view },
+        })
+    };
+    r.write(&by, sees(r.channel, false), None);
+    r.write(&by, channel("side"), None);
+    let side = r.log().head_sequence;
+    r.write(&by, sees(side, false), None);
+    r.step("plans");
+    let id = r.log().names_key_newest.unwrap();
+    r.e.names_keys_told.insert(id);
+    r.e.names_key_telling = None;
+    let made = r.log().head_sequence;
+    r.write(&by, sees(made, false), None);
+    assert!(r.e.names_key_telling.is_none());
+    r.write(&by, sees(side, true), None);
+    let telling = r.e.names_key_telling.as_ref().unwrap();
+    assert!(!telling.told.contains(&side) && telling.told.contains(&r.channel));
+    let at = r.e.telling_wakeup().unwrap();
+    assert!((10_000..=60_000).contains(&(at - r.e.now_ms)));
+    r.e.tick(at);
+    let waits = |r: &Read| r.e.names_key_telling.as_ref().unwrap().waits.clone();
+    assert_eq!(waits(&r), [side].into());
+    r.e.told_names_key(side, id);
+    // Another channel is nothing new to them.
+    r.write(&by, sees(made, true), None);
+    assert!(r.e.names_key_telling.is_none());
+}
+
+/// Someone who names key after key, telling nobody, keeps no one waiting.
+#[test]
+fn a_name_waits_for_nobodys_key_and_whoever_holds_both_joins_them() {
     let mut r = Read::joined();
     let me = r.e.identity();
     let nickname = |name: &str| {
@@ -252,53 +537,64 @@ fn a_name_waits_ten_minutes_for_a_key_nobody_brings_and_then_takes_a_new_one() {
     let lost = r.step("plans");
     assert_eq!(r.e.names_key(), None);
     assert!(r.names().contains(names::PLACEHOLDER));
-    let after = |seconds: u64| (T0 + seconds) * 1000;
-    assert!(!r.e.change(nickname("Al"), after(599)));
-    // Nor while a page that may bring it is still to come.
-    r.e.request(
-        Pending::History { channel: r.channel },
-        Request::GetHistory(pb::GetHistory::default()),
-    );
-    assert!(!r.e.change(nickname("Al"), after(600)));
-    r.e.requests.clear();
-    r.e.queue.clear();
-    assert!(r.e.change(nickname("Al"), after(600)));
-    let entry = r.submitted().pop().expect("the nickname is submitted");
-    let step = open_entry(&entry).unwrap().0.names_key;
-    assert!(step.is_some());
-    r.answer(
-        |p| matches!(p, Pending::Submit(_)),
-        Reply::EntryAccepted(pb::EntryAccepted::default()),
-    );
+    assert!(r.e.change(nickname("Al"), T0 * 1000));
+    let step = |entry: &Signed| open_entry(entry).unwrap().0.names_key;
+    let taken = |r: &mut Read| {
+        let entry = r.submitted().pop().expect("it is submitted");
+        r.answer(
+            |p| matches!(p, Pending::Submit(_)),
+            Reply::EntryAccepted(pb::EntryAccepted::default()),
+        );
+        entry
+    };
+    assert!(step(&taken(&mut r)).is_some());
     let mine = r.e.names_key().expect("this identity made it");
     let shown = r.e.shown_community().unwrap();
     assert_eq!(shown.members[&me].nickname, "Al");
-    // Whoever holds both joins them again with the next name they write.
+    // Whoever holds both joins them with their next entry, whatever it is,
+    // so one key given to someone who joins later opens every name.
     r.e.offer_names_key(lost);
     assert!(r.names().contains("plans"));
-    assert!(r.e.change(nickname("Ali"), after(601)));
-    let entry = r.submitted().pop().expect("the nickname is submitted");
-    let step = open_entry(&entry).unwrap().0.names_key.unwrap();
-    assert_eq!(step.older.len(), 2);
-    assert_ne!(r.e.names_key(), Some(lost));
-    assert_eq!(r.e.names_key(), Some(mine));
+    let invite = pb::CreateInvite {
+        code_hash: invite_code_hash(b"later").to_vec(),
+        ..Default::default()
+    };
+    assert!(r.e.change(Change::CreateInvite(invite), T0 * 1000));
+    let joined = step(&taken(&mut r)).expect("it names one");
+    assert_eq!(joined.older.len(), 2);
+    let key = r.e.newest_names_key_held().unwrap();
+    let opened = NamesKeys::of(r.log(), [key]);
+    assert!(opened.holds(&lost) && opened.holds(&mine));
+    assert_eq!(r.e.names_key(), Some(key));
 }
 
+/// Where nobody could be told a key, none is made: names stay as readable
+/// as they were.
 #[test]
-fn a_name_waits_for_no_key_where_a_new_one_is_due() {
-    let mut r = Read::joined();
-    let bob = SigningKey::generate();
+fn a_community_with_only_voice_channels_goes_on_under_its_key() {
+    let mut r = Read::owned();
+    let (bob, carol) = (SigningKey::generate(), SigningKey::generate());
     r.admit(&bob);
-    r.step("plans");
-    let nickname = Change::SetNickname(pb::SetNickname {
-        member: r.e.identity().to_vec(),
-        nickname: "Al".into(),
-        ..Default::default()
-    });
-    assert!(!r.e.change(nickname.clone(), T0 * 1000));
+    r.admit(&carol);
     let by = r.owner_key();
-    r.write(&by, kick(&bob), None);
-    assert!(r.e.change(nickname, T0 * 1000));
+    let text = r.channel;
+    let gone = Change::DeleteChannel(pb::DeleteChannel { channel: text });
+    r.write(&by, gone, None);
+    let submits = |r: &mut Read, change: Change| {
+        assert!(r.e.change(change, T0 * 1000));
+        let entry = r.submitted().pop().expect("it is submitted");
+        r.answer(
+            |p| matches!(p, Pending::Submit(_)),
+            Reply::EntryAccepted(pb::EntryAccepted::default()),
+        );
+        entry
+    };
+    let kicked = submits(&mut r, kick(&bob));
+    assert!(open_entry(&kicked).unwrap().0.names_key.is_none());
+    let made = submits(&mut r, channel("plans"));
+    assert_eq!(written(&made, &r.first).as_deref(), Some("plans"));
+    // One is made as soon as it can be told.
+    assert!(r.log().names_key_due);
 }
 
 #[test]
@@ -369,16 +665,20 @@ fn a_name_signed_again_after_someone_went_is_sealed_under_a_key_they_never_held(
     let key = r.e.names_key().unwrap();
     assert_eq!(written(&entry, &key).as_deref(), Some("plans"));
     // It is told in the channel's group, once that takes messages.
-    let outbox = &r.e.channels[&r.channel].outbox;
-    assert!(matches!(outbox.front(), Some(Outgoing::Control(c)) if c.kind.is_none()));
-    assert!(r.e.names_keys_told.is_empty());
     let id = r.log().names_key_newest.unwrap();
-    r.e.told_names_key(r.channel, id);
-    let telling = r.e.names_key_telling.iter();
-    let told: Vec<Id> = telling.flat_map(|(_, slots)| slots.clone()).collect();
-    for slot in told {
-        r.e.told_names_key(slot, id);
-    }
+    assert_eq!(r.e.names_key_to_tell(), None, "there is nobody else");
+    assert_eq!(r.e.names_keys_told, [id].into());
+    let carol = SigningKey::generate();
+    r.admit(&carol);
+    r.e.names_keys_told.clear();
+    r.e.plan_telling(0);
+    r.e.telling_tick();
+    let waits = |r: &Read| r.e.names_key_telling.as_ref().map(|t| t.waits.clone());
+    assert_eq!(waits(&r), Some([r.channel].into()));
+    assert!(r.e.names_keys_told.is_empty());
+    let head = r.log().head_sequence;
+    assert_eq!(r.sent_at(head).1, Some(key));
+    r.accept(1, T0);
     assert_eq!(r.e.names_keys_told, [id].into());
     // A restart tells it no second time.
     let state = r.e.snapshot();
@@ -387,6 +687,119 @@ fn a_name_signed_again_after_someone_went_is_sealed_under_a_key_they_never_held(
     assert_eq!(r.names(), ["general", "plans"].map(String::from).into());
     r.e.names_keys_told.clear();
     assert_eq!(r.e.names_key_to_tell(), Some(id));
+}
+
+/// The entry that goes out once the wait this app drew is over.
+fn after_the_wait(r: &mut Read) -> Option<Signed> {
+    r.requests();
+    let at = r.e.names_key_due_at?;
+    r.e.tick(at - 1);
+    assert_eq!(r.submitted(), []);
+    r.e.tick(at);
+    assert_eq!(r.e.names_key_due_at, None);
+    r.submitted().pop()
+}
+
+#[test]
+fn once_someone_left_an_app_writes_its_own_nickname_again_with_a_new_names_key() {
+    let mut r = Read::owned();
+    let people: [SigningKey; 6] = std::array::from_fn(|_| SigningKey::generate());
+    for who in &people {
+        r.admit(who);
+    }
+    let me = r.e.identity();
+    let leave = |r: &mut Read, who: &SigningKey| {
+        r.write(who, Change::Leave(pb::Leave {}), None);
+        r.e.after_entry(vec![]);
+    };
+    let nickname = |r: &Read| r.e.shown_community().unwrap().members[&me].nickname.clone();
+    let accept = |r: &mut Read| {
+        r.answer(
+            |p| matches!(p, Pending::Submit(_)),
+            Reply::EntryAccepted(pb::EntryAccepted::default()),
+        );
+    };
+    r.e.after_entry(vec![]);
+    assert_eq!(r.e.names_key_due_at, None, "nobody left");
+
+    // One with no nickname stays without.
+    leave(&mut r, &people[0]);
+    let wait = r.e.names_key_due_at.unwrap() - r.e.now_ms;
+    assert!((5_000..35_000).contains(&wait), "{wait}");
+    let entry = after_the_wait(&mut r).expect("it is submitted");
+    assert!(open_entry(&entry).unwrap().0.names_key.is_some());
+    accept(&mut r);
+    assert!(!r.log().names_key_due);
+    assert_ne!(r.e.names_key(), Some(r.first));
+    assert_eq!(nickname(&r), "");
+    assert_eq!(r.e.names_key_due_at, None);
+
+    // One with a nickname keeps it, and the next key comes no sooner than
+    // ten minutes after this one.
+    let named = Change::SetNickname(pb::SetNickname {
+        member: me.to_vec(),
+        nickname: "Al".into(),
+        ..Default::default()
+    });
+    assert!(r.e.change(named, r.e.now_ms));
+    accept(&mut r);
+    leave(&mut r, &people[1]);
+    let wait = r.e.names_key_due_at.unwrap() - r.e.now_ms;
+    assert!((500_000..635_000).contains(&wait), "{wait}");
+    let before = r.log().members[&me].sealed_nickname.clone();
+    after_the_wait(&mut r).expect("it is submitted");
+    // Another entry lands first: nothing is said, and it is seen again
+    // whether a key is due.
+    r.e.events.clear();
+    r.answer(
+        |p| matches!(p, Pending::Submit(_)),
+        Reply::Error(pb::Error {
+            code: ErrorCode::StaleHead.into(),
+            ..Default::default()
+        }),
+    );
+    assert!(r.e.events.is_empty() && r.e.changes.is_empty());
+    assert!(r.e.fetching_entries);
+    r.answer(
+        |p| matches!(p, Pending::Entries),
+        Reply::Entries(pb::Entries {
+            entries: vec![],
+            head: Some(pb::Head {
+                sequence: r.log().head_sequence,
+                ..Default::default()
+            }),
+        }),
+    );
+    after_the_wait(&mut r).expect("it is submitted");
+    accept(&mut r);
+    assert_eq!(r.log().members[&me].sealed_nickname, before);
+    assert_eq!(nickname(&r), "Al");
+    assert!(!r.log().names_key_due);
+
+    // Another app was first.
+    leave(&mut r, &people[2]);
+    assert!(r.e.names_key_due_at.is_some());
+    let held = NamesKeys::of(r.log(), [r.e.names_key().unwrap()]);
+    let (_, step) = names::next_step(&people[3], r.log(), &held);
+    let theirs = names::nickname_again(r.log(), &held, &people[3].public()).unwrap();
+    r.write(&people[3], theirs.clone(), Some(step));
+    let own = names::nickname_again(r.log(), &r.e.names_keys, &me).unwrap();
+    assert!(r.e.renews_names_key(&own) && !r.e.renews_names_key(&theirs));
+    // Even one already queued.
+    r.e.changes.push_back(own);
+    r.e.after_entry(vec![]);
+    assert_eq!(r.e.names_key_due_at, None);
+    assert_eq!(r.submitted(), []);
+
+    // Whoever appears offline is not shown to be there.
+    r.e.offer_names_key(names::recover(&people[3], &r.log().names_key_newest.unwrap()).unwrap());
+    leave(&mut r, &people[4]);
+    assert!(r.e.names_key_due_at.is_some());
+    r.e.statuses.hidden = Some(true);
+    assert_eq!(r.e.appears_offline(), Some(true));
+    assert_eq!(after_the_wait(&mut r), None);
+    assert_eq!(r.e.names_key_due_at, None);
+    assert!(r.log().names_key_due);
 }
 
 /// Two who each name a key before hearing of the other's.
@@ -412,6 +825,78 @@ fn a_key_this_device_made_is_told_though_another_is_the_newest_since() {
     assert_eq!(r.e.names_key_to_tell(), made);
     r.e.offer_names_key(theirs);
     assert_eq!(r.e.names_key_to_tell(), made);
+}
+
+/// Fifty go one after another while the channel's group can't follow.
+#[test]
+fn keys_named_while_a_channel_cannot_move_leave_one_message_for_all() {
+    let mut r = Read::owned();
+    r.admit(&SigningKey::generate());
+    let people: Vec<SigningKey> = (0..53).map(|_| SigningKey::generate()).collect();
+    for who in &people {
+        r.admit(who);
+    }
+    let submit = |r: &mut Read, change: Change, at: u64| {
+        assert!(r.e.change(change, T0 * 1000 + at));
+        r.answer(
+            |p| matches!(p, Pending::Submit(_)),
+            Reply::EntryAccepted(pb::EntryAccepted::default()),
+        );
+        r.requests();
+    };
+    let telling = |r: &Read| {
+        let outbox = &r.e.channels[&r.channel].outbox;
+        outbox
+            .iter()
+            .filter(|o| matches!(o, Outgoing::NamesKey))
+            .count()
+    };
+    for (n, who) in (1..).zip(&people[3..]) {
+        submit(&mut r, kick(who), 100 * n);
+    }
+    let first = r.log().names_ids[1];
+    assert_ne!(r.log().names_key_newest, Some(first));
+    let ch = r.e.channels.entry(r.channel).or_default();
+    assert!(ch.outbox.is_empty());
+    // Connecting again and again adds none.
+    for _ in 0..3 {
+        r.e.plan_telling(0);
+        r.e.telling_tick();
+    }
+    let key = r.e.names_key().unwrap();
+    let head = r.log().head_sequence;
+    assert_eq!(r.sent_at(head + 2).1, Some(key));
+    // One named while that is on its way goes after it.
+    submit(&mut r, kick(&people[0]), 5100);
+    submit(&mut r, channel("plans"), 5200);
+    assert_ne!(r.e.names_key(), Some(key));
+    assert_eq!(telling(&r), 1);
+    r.accept(1, T0);
+    assert_eq!(telling(&r), 1);
+    let key = r.e.names_key().unwrap();
+    assert_eq!(r.sent_at(head + 2).1, Some(key));
+    r.accept(2, T0);
+    assert_eq!(telling(&r), 0);
+    // Two more minutes apart are told with one, ten after the last.
+    submit(&mut r, kick(&people[1]), 60_000);
+    submit(&mut r, kick(&people[2]), 120_000);
+    assert_eq!(r.send_queued(head + 4).map(|(m, _)| m.channel), None);
+    r.e.tick(T0 * 1000 + 700_000);
+    assert_eq!(telling(&r), 1);
+    // A message of any kind that carries it first spares the one for it.
+    let newest = r.log().names_key_newest.unwrap();
+    r.e.told_names_key(r.channel, newest);
+    assert_eq!(r.send_queued(head + 4).map(|(m, _)| m.channel), None);
+    assert_eq!(telling(&r), 0);
+    let newest = r.log().names_key_newest.unwrap();
+    assert_eq!(r.e.names_keys_told, [newest].into());
+    // What was told where is kept.
+    r.e.names_keys_told.clear();
+    r.e.plan_telling(9);
+    r.e.told_names_key(r.channel, newest);
+    r.e = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
+    let telling = r.e.names_key_telling.as_ref().unwrap();
+    assert_eq!((telling.id, &telling.told), (newest, &[r.channel].into()));
 }
 
 /// The account's new identity derives none of the keys its old one made.
@@ -440,17 +925,18 @@ fn a_message_cannot_put_in_a_names_key_the_log_does_not_name() {
     let mut r = Read::joined();
     let key = r.step("plans");
     let carried = |newest: NamesKey| CarriedNamesKeys {
-        device: SigningKey::generate().public(),
         first: Some([1; 32]),
         newest: Some(newest),
     };
     for n in 0..20 {
-        r.e.offer_carried_names_keys(&carried([n; 32]));
+        r.e.offer_carried_names_keys(r.channel, &carried([n; 32]));
     }
     assert_eq!(r.e.names_keys_waiting.len(), NAMES_KEYS_WAITING);
     assert_eq!(r.e.names_key(), None);
-    r.e.offer_carried_names_keys(&carried(key));
+    r.e.offer_carried_names_keys(r.channel, &carried(key));
     assert_eq!(r.e.names_key(), Some(key));
+    // Its maker reaches everyone, so there is no one to tell it on to.
+    r.e.tick((T0 + 60) * 1000);
     let newest = r.log().names_key_newest.unwrap();
     assert_eq!(r.e.names_keys_told, [newest].into());
 }

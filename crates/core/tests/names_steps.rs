@@ -8,8 +8,8 @@ use std::fmt::Write as _;
 
 use moose_core::address::Address;
 use moose_core::community::{self, Community, invite_code_hash};
-use moose_core::identity::{DocumentContent, RecoveryKey, sign_document};
-use moose_core::keys::{Purpose, SigningKey};
+use moose_core::identity::{self, DocumentContent, RecoveryKey, sign_document};
+use moose_core::keys::{PublicKey, Purpose, SigningKey};
 use moose_core::names::{self, NamesKeys};
 use moose_core::permissions::Permissions;
 use moose_proto::Message;
@@ -71,7 +71,9 @@ fn entries() -> Vec<Signed> {
 fn a_log_with_names_key_steps_reads_as_the_release_before_them_reads_it() {
     let state = Community::replay(&entries()).unwrap();
     assert_eq!(summary(&state), READ_BY_0_9_2);
-    assert_eq!(state.names_steps.len(), 3);
+    assert_eq!(state.names_steps.len(), 5);
+    // Its last entry removes a device.
+    assert_eq!(state.rights, state.head_sequence);
 }
 
 struct Maker {
@@ -122,8 +124,8 @@ impl Maker {
 #[test]
 #[ignore = "makes the log this file reads"]
 fn make() {
-    let people: [SigningKey; 5] = std::array::from_fn(|_| SigningKey::generate());
-    let [owner, ana, bob, carol, dan] = &people;
+    let people: [SigningKey; 8] = std::array::from_fn(|_| SigningKey::generate());
+    let [owner, ana, bob, carol, dan, erin, finn, gus] = &people;
     let document = |who: &SigningKey| {
         let content = DocumentContent {
             recovery: RecoveryKey::generate().public(),
@@ -156,7 +158,7 @@ fn make() {
         ..Default::default()
     };
     m.write(owner, Change::CreateInvite(invite), &[]);
-    for who in [ana, bob, carol, dan] {
+    for who in [ana, bob, carol, dan, erin, finn] {
         let join = pb::Join {
             invite_code: b"welcome".to_vec(),
             identity_document: document(who),
@@ -218,6 +220,14 @@ fn make() {
         ..Default::default()
     };
     m.write(owner, Change::SetCommunity(timed), &[]);
+    // An own nickname written again for the key it names, by one who has
+    // one and one who has none.
+    for (leaves, who) in [(erin, carol), (finn, owner)] {
+        m.write(leaves, Change::Leave(pb::Leave {}), &[]);
+        let log = m.state.as_ref().unwrap();
+        let again = names::nickname_again(log, &m.held, &who.public()).unwrap();
+        m.write(who, again, &[]);
+    }
     // Field 90 as a number, as no message, and with a key id of 1 byte;
     // field 24 of the settings (field 11) as bytes.
     let broken: [&[u8]; 4] = [
@@ -235,6 +245,45 @@ fn make() {
             n => channel(&format!("room {n}")),
         };
         m.write(owner, change, extra);
+    }
+    // Someone with a long list of revoked keys adds a device and removes it.
+    let device = |who: &SigningKey| {
+        let device = SigningKey::generate().public();
+        identity::issue_device_certificate(who, device, "Phone", 1)
+    };
+    let content = DocumentContent {
+        recovery: RecoveryKey::generate().public(),
+        address: Address::parse("someone@home.example").unwrap(),
+        display_name: "Someone".into(),
+        devices: vec![device(gus)],
+        revoked: (0..identity::MAX_REVOKED)
+            .map(|_| SigningKey::generate().public())
+            .collect(),
+        version: 1,
+    };
+    let mut version = sign_document(gus, &content);
+    let join = pb::Join {
+        invite_code: b"welcome".to_vec(),
+        identity_document: Some(version.clone()),
+        ..Default::default()
+    };
+    m.write(gus, Change::Join(join), &[]);
+    let phone = device(gus);
+    let phone_key = pb::DeviceCertificate::decode(phone.body.as_slice()).unwrap();
+    let phone_key = PublicKey::from_bytes(&phone_key.device_key).unwrap();
+    for removes in [false, true] {
+        version = identity::next_document(gus, &version, |c| {
+            if removes {
+                identity::revoke_device(c, &phone_key);
+            } else {
+                identity::add_device(c, &phone);
+            }
+        })
+        .unwrap();
+        let update = pb::UpdateIdentity {
+            document: Some(version.clone()),
+        };
+        m.write(gus, Change::UpdateIdentity(update), &[]);
     }
     let folder = std::path::PathBuf::from(std::env::var("MOOSE_FIXTURE").unwrap());
     let log = pb::Entries {

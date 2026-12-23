@@ -1540,6 +1540,9 @@ async fn handle(
             to.error(id, &ApiError::malformed(), "commit part handled above")
         }
         Request::ToHub(_) => to.error(id, &ApiError::malformed(), "to hub handled above"),
+        Request::SetStatus(_) | Request::GetStatuses(_) | Request::SetIdle(_) => {
+            to.error(id, &ApiError::malformed(), "statuses aren't kept here")
+        }
         Request::MoveSpace(m) => {
             if to.0 != 0 {
                 return to.error(id, &ApiError::malformed(), "move space outside space 0");
