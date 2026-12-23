@@ -1181,6 +1181,12 @@ async fn run(
                         to.error(request.request_id, &e, "account ended")
                     } else {
                         opened.open(request.space);
+                        if through_door
+                            && community.is_member(&session.identity).await
+                            && let Err(e) = crate::doors::let_in(&app, &session.identity).await
+                        {
+                            tracing::warn!(error = %e, "that a member's app came through the door couldn't be stored");
+                        }
                         let ready =
                             opened_ready(&app, community, &session, session_id.to_vec())
                                 .await;

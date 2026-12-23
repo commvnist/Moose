@@ -787,6 +787,30 @@ async fn someone_banned_gets_no_new_door_and_their_server_neither() {
     drop(server);
 }
 
+/// People of other servers may be in no community here, only in a
+/// conversation.
+#[tokio::test]
+async fn someone_who_only_shares_a_conversation_is_counted_until_they_come_through() {
+    let server = servers_each(&[A], |_, _, c| c.door = Door::parse(FIRST))
+        .await
+        .remove(0);
+    let (alice, bob) = (Person::new(), Person::new());
+    account(&server, &alice, "alice@a.example").await;
+    let space = conversation(
+        &server,
+        (&alice, "alice@a.example"),
+        (&bob, "bob@b.example"),
+    )
+    .await;
+    assert!(checked(&server).await.contains(&"elsewhere: 1".into()));
+    let (mut came, challenge) = Client::open_through(&server, FIRST).await;
+    let document = bob.document_at("bob@b.example", 1);
+    came.sign_in(&bob, document, challenge).await.unwrap();
+    assert!(checked(&server).await.contains(&"elsewhere: 1".into()));
+    assert!(came.open_space(space).await.unwrap().member);
+    assert!(checked(&server).await.contains(&"elsewhere: 0".into()));
+}
+
 /// One that knew no hello may have been updated: its next request brings
 /// one, and not each of them does.
 #[tokio::test]

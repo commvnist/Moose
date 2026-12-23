@@ -883,6 +883,25 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
         })
         .await
         .unwrap_or_default();
+    // Nor would the people of other servers who only share a conversation
+    // hosted here.
+    let hosted: Vec<i64> = sqlx::query_scalar("SELECT id FROM spaces WHERE landed ORDER BY id")
+        .fetch_all(&pool)
+        .await?;
+    for space in hosted {
+        let service = match load(space as u64).await {
+            Ok(service) => service,
+            // Nobody gets into one that can't be read.
+            Err(ServerError::Corrupt(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        if service.moved_refusal().await.is_some() {
+            continue;
+        }
+        let theirs =
+            service.inspect(|c| c.members.keys().map(PublicKey::to_vec).collect::<Vec<_>>());
+        members.extend(theirs.await.unwrap_or_default());
+    }
     for key in &barred {
         members.remove(key);
     }
