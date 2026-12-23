@@ -224,7 +224,7 @@ import { end, Saver, type Keep } from "./saver";
 import { MIN_PASSWORD, passwordProblem } from "./password";
 import { KEY_STORES_OFFERED, freeUp, keeperFailed, type KeyStoreAnswer, type KeyStoreCall, type KeyStoreError, type KeyStoreKind, } from "./keyStore";
 import { noAnswer, refusalOf } from "./refusal";
-import { ShutOut, afterFailing, asksFirst, doorOf, doubt, enter, fetch, isHidden, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./ways";
+import { ShutOut, afterFailing, asksFirst, doorOf, doubt, enter, fetch, isHidden, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./ways";
 
 /// How long this device keeps a recovery key nobody has saved yet. After
 /// it, the account can never have one: replacing it takes the old one.
@@ -313,9 +313,10 @@ async function api<T>(
 
 waysOf({
   /// Another server's door, which the home knows where the account's own
-  /// conversations lead there.
+  /// conversations lead there. It isn't asked about any other: it doesn't
+  /// know which communities the account is in.
   async ask(host) {
-    if (!saved?.token || movedTo()) return null;
+    if (!saved?.token || movedTo() || !talksTo(host)) return null;
     const answer = await authed(saved.token, "POST", "/v1/account/doors", { servers: [host] });
     return answer.ok ? (((await answer.json()) as { doors: Record<string, string> }).doors[host] ?? null) : null;
   },
@@ -324,6 +325,18 @@ waysOf({
     push();
   },
 });
+
+/// Whether a conversation of the account's is hosted at `host`, or has
+/// somebody in it who is at home there.
+function talksTo(host: string): boolean {
+  const there = serverName(host);
+  return present(saved!.conversations).some(({ conversation, host: hub }) => {
+    if (serverName(hub) === there || serverName(hostOf(conversation)) === there) return true;
+    const members = findSpace(conversation)?.screen.view?.community?.members ?? [];
+    const friend = present(saved!.friends).find((f) => f.dm === conversation);
+    return [...members, ...(friend ? [friend] : [])].some((m) => domainOf(m.address) === there);
+  });
+}
 
 /// Keeps the doors of other servers with the account, and in its list for its
 /// other devices: a new one gets into a private server only by that.
@@ -336,15 +349,115 @@ function keepDoors() {
   }
   let list = saved.list;
   for (const { server, addedAt: _added, removedAt: _removed, ...kept } of present(list)) {
-    const door = doors[server.split("!")[0]]?.door;
+    const door = leadingTo(server.split("!")[0]);
     if (!door || kept.door === door) continue;
     // As in `markMembers`.
     list = JSON.parse(mark_entry(JSON.stringify(list), "server", server, true, 0, JSON.stringify({ ...kept, door }))) as ListEntry[];
   }
-  if (list === saved.list) return;
-  saved.list = list;
-  void persist();
-  void syncList();
+  if (list !== saved.list) {
+    saved.list = list;
+    void persist();
+    void syncList();
+  }
+  // A friend's own word is newer than what is known here.
+  for (const { identity, address, door } of present(saved.friends)) {
+    const known = door?.host === domainOf(address) ? {} : knownDoor(address);
+    if (known.door) noteFriend(identity, known);
+  }
+}
+
+/// The door that leads to the home of `address`, to be kept with a friend.
+function knownDoor(address: string): Pick<FriendEntry, "door"> {
+  const host = domainOf(address);
+  const door = host && leadingTo(host);
+  return door ? { door: { host, door } } : {};
+}
+
+/// Takes the door the friend or the one who asks, `item`'s sender, gave of
+/// their home, to be tried where the one known leads in no longer: one given
+/// to nobody else would tell that server who comes with it.
+function doorFrom(item: { sender: string; address: string; door: string | null }) {
+  const host = domainOf(item.address);
+  if (!host || !item.door || host === serverName(saved!.home)) return;
+  const friend = present(saved!.friends).find((f) => f.identity === item.sender);
+  // Anybody else may claim an address there: it is yet to be confirmed.
+  if (!friend || domainOf(friend.address) !== host) return spare(host, item.door, true);
+  spare(host, item.door);
+  if (friend.door?.host !== host || friend.door.door !== item.door) noteFriend(item.sender, { door: { host, door: item.door } });
+}
+
+/// Whether this account has something to say to `identity`: a friend or
+/// somebody it asked, and nobody it blocked.
+function hears(identity: string): boolean {
+  if (!saved || blocked().has(hexOf(identity))) return false;
+  return identity in saved.asked || present(saved.friends).some((f) => f.identity === identity);
+}
+
+/// The door of this account's home that `identity`, at `address`, may have
+/// now: only somebody who hears from this account, and nobody whose checked
+/// keys changed until that is acknowledged. Who is at home here needs none.
+function doorFor(identity: string, address: string): string | null {
+  const home = saved?.home;
+  if (!home || movedTo() || domainOf(address) === serverName(home) || !hears(identity)) return null;
+  return unseen().some((n) => n.hold && (n.next === identity || n.old === identity)) ? null : doorOf(home);
+}
+
+/// Whether strangers don't get in at this account's home, so that friends
+/// elsewhere need its door.
+const givesDoor = async () => !!saved && !movedTo() && !!doorOf(saved.home) && (await isHidden(saved.home));
+
+/// Reads the vault, and answers whether this device now knows whom the
+/// account's others befriended, removed and blocked.
+async function knowsFriends(): Promise<boolean> {
+  const from = Date.now();
+  await readVault();
+  return vaultReadAt >= from && vault.hasNewest("friends") && vault.hasNewest("blocked");
+}
+
+/// Whether apps at each server take a friend's door, as its card says, with
+/// when to ask again.
+const takingDoors = new Map<string, { takes: boolean; until: number }>();
+/// Whether those at `host` do; null where it can't be asked.
+async function takesDoors(host: string): Promise<boolean | null> {
+  const known = takingDoors.get(host);
+  if (known && known.until > Date.now()) return known.takes;
+  try {
+    const response = await fetch(`${originOf(host)}/.well-known/moose/server`, { cache: "no-store", signal: AbortSignal.timeout(HOME_TIMEOUT_MS) });
+    if (!response.ok) return null;
+    const { doors } = JSON.parse(server_card(new Uint8Array(await response.arrayBuffer()))) as { doors: boolean };
+    takingDoors.set(host, { takes: doors, until: doors ? Infinity : Date.now() + ASK_AGAIN_MS });
+    return doors;
+  } catch {
+    return null;
+  }
+}
+
+/// The doors other devices were told, for this one.
+function doorsOfFriends() {
+  for (const { door } of present(saved!.friends)) if (door) spare(door.host, door.door);
+}
+
+/// Tells friends on other servers this home's door, once it is private and
+/// each time the door is another: an answer to their request once more, which
+/// their app takes the door from and no one is told of. Each device of the
+/// account does so for those no device told yet. One whose home's version
+/// knows no doors is told once it does.
+async function tellFriends() {
+  if (!saved?.token || !(await givesDoor()) || !(await knowsFriends()) || !saved) return;
+  for (const friend of present(saved.friends)) {
+    const door = doorFor(friend.identity, friend.address);
+    if (!door || friend.toldDoor === door || (await takesDoors(domainOf(friend.address) ?? "")) === false || !saved) continue;
+    const waits = saved.outbox.some((o) => o.recipient === friend.identity && o.kind.type === "friendAccept");
+    if (!waits) enqueue(friend.address, friend.identity, { type: "friendAccept", dmsAtHome: saved.dmsAtHome }, true);
+  }
+}
+
+/// Notes that `identity` was told `door`.
+function toldDoor(identity: string, door: string) {
+  const ask = saved?.asked[identity];
+  if (ask) ask.toldDoor = door;
+  const friend = present(saved?.friends ?? []).find((f) => f.identity === identity);
+  if (friend && friend.toldDoor !== door) noteFriend(identity, { toldDoor: door });
 }
 
 /// Takes the door `session`, signed in at `host`, was told.
@@ -366,9 +479,10 @@ async function askHomesDoor() {
     const by = await enter(saved.home);
     const answer = await authed(saved.token, by ? "POST" : "GET", "/v1/account/door", by ? { door: by } : undefined);
     const { door } = answer.ok ? ((await answer.json()) as { door?: string | null }) : {};
-    if (!door || door === by || !saved) return;
+    if (!door || door === by || !saved) break;
     await offer(saved.home, door);
   }
+  await tellFriends();
 }
 
 /// Connects `c` again at once where a door was found that lets this device in.
@@ -2019,8 +2133,8 @@ function communityCopies(c: Conn | undefined): CommunityCopies | null {
 /// keep copies of communities in its log to keep copies of it (`on`), up
 /// to 16 named in all, or stops naming every server named. Copies wait
 /// until no invite link for anyone reveals its code.
-function setCommunityCopies(on: boolean) {
-  const c = shown();
+function setCommunityCopies(on: boolean, page?: string) {
+  const c = shown(page);
   const copies = communityCopies(c);
   if (!copies) throw new Problem("Copies of this community can't be kept on other servers from this app.");
   if (on && copies.revealing > 0) throw new Problem("Revoke the invite links for anyone first.");
@@ -2040,8 +2154,8 @@ function setCommunityCopies(on: boolean) {
 /// Moves the shown community to `to`, a server its log names to keep a
 /// copy: asks that server where its copy is, then signs the move at the
 /// community's server, and settles once this device follows it there.
-async function moveCommunity(to: string) {
-  const c = shown();
+async function moveCommunity(to: string, page?: string) {
+  const c = shown(page);
   const copies = communityCopies(c);
   if (!copies) throw new Problem("Communities can't be moved from this app.");
   if (!copies.moveTo.includes(to)) throw new Problem(`${to} keeps no copy of this community to move it to.`);
@@ -2162,6 +2276,8 @@ function onDisk(): Promise<void> | null {
   })();
 }
 
+const ownsIt = (view: View | null) => !!view?.community?.members.some((m) => m.owner && m.id === view.me);
+
 function pushNow() {
   if (!pushing) return;
   pushing = false;
@@ -2181,7 +2297,7 @@ function pushNow() {
     servers,
     uploads: uploadsFor(active),
     inviteLink: standing ? linkFor(withNames(standing, screen.view)) : null,
-    ...(shutOut(c?.community?.host ?? active) ? { shutOut: new ShutOut(c?.community?.host ?? active).message } : {}),
+    ...(shutOut(c?.community?.host ?? active) ? { shutOut: new ShutOut(c?.community?.host ?? active, ownsIt(screen.view)).message } : {}),
     callCheck: saved?.servers[active]?.callCheck === true,
     recovery: unsavedRecovery(),
     recoveryUntil: saved ? saved.recoveryMadeAt + RECOVERY_KEPT_MS : 0,
@@ -5929,18 +6045,23 @@ function drop(key: string) {
 const elsewhere = new Set<string>();
 
 /// Takes message `key`, which wasn't sent, for this tab to send again or
-/// remove; false where another tab has done either since it was shown here.
-async function claim(key: string): Promise<boolean> {
+/// `remove`, gone from the disk then too; false where another tab has done
+/// either since it was shown here.
+async function claim(key: string, remove = false): Promise<boolean> {
   const of = me?.identity;
   if (!unsent.has(key) || !store || !of || !KEEP_HISTORY) return true;
   await keepNow();
   // Not stored, as the disk is full: no other tab knows of it.
   if (carried.unsent[key]) return true;
   const taken = await store
-    .changeUnsent(of, (all) => {
+    .changeUnsent(of, (all, _drafts, gone) => {
       const kept = all[key];
       if (!kept?.pending.failed) return false;
-      all[key] = { ...kept, pending: { ...kept.pending, failed: false }, tab: TAB };
+      if (remove) {
+        delete all[key];
+        // An account another tab saved may still send it.
+        if (kept.request.sendId) gone[kept.request.sendId] = "removed";
+      } else all[key] = { ...kept, pending: { ...kept.pending, failed: false }, tab: TAB };
       return true;
     })
     .catch((error: unknown) => {
@@ -5948,7 +6069,7 @@ async function claim(key: string): Promise<boolean> {
       return true;
     });
   // The keys changed meanwhile: it is kept under the new ones.
-  if (taken === null && me?.identity !== of) return claim(key);
+  if (taken === null && me?.identity !== of) return claim(key, remove);
   if (taken !== false) unsentChannel.postMessage(key);
   return taken !== false;
 }
@@ -6154,6 +6275,8 @@ function deliverMessage(pending: PendingMessage, request: SendRequest, where: st
 /// Sends a message that failed once more. Its files went with it, so they
 /// are uploaded again first.
 async function retrySend(key: string) {
+  // Another tab sent it again or removed it first: its row is gone here.
+  if (elsewhere.has(key)) return push();
   const sent = outgoing.get(key);
   const screen = sent && sessionOf(sent.where)?.screen;
   const pending = screen?.pending.find((p) => p.key === key);
@@ -7526,7 +7649,10 @@ async function lookUp(
       signal: AbortSignal.timeout(HOME_TIMEOUT_MS),
     });
   } catch {
-    throw new Problem(`${domain} can't be reached right now. Check the address, or try again later.`, "UNREACHABLE");
+    throw new Problem(
+      `${domain} can't be reached right now. Check the address, or try again later. If it's a private server, ask them to add you, or paste its link under "Add a server" first.`,
+      "UNREACHABLE",
+    );
   }
   if (response.status === 404) throw new Problem(`No one has the address ${text}.`);
   if (!response.ok) throw new Problem(await refusalOf(response, domain));
@@ -7616,13 +7742,21 @@ async function forgetContact(identity: string) {
   await refusal(await account("DELETE", `/v1/inbox/contacts/${identity}`));
 }
 
-function setFriend(identity: string, fields: Partial<Omit<FriendEntry, "identity" | "addedAt" | "removedAt">>) {
+type FriendFields = Partial<Omit<FriendEntry, "identity" | "addedAt" | "removedAt">>;
+
+/// Changes what is kept of a friend, just after its last change: another
+/// device that took them off the list meanwhile wins.
+function noteFriend(identity: string, fields: FriendFields) {
+  setFriend(identity, fields, 0);
+}
+
+function setFriend(identity: string, fields: FriendFields, at = Date.now()) {
   if (!saved) return;
   // A friend removed and added again keeps the conversation they had.
   const current = saved.friends.find((f) => f.identity === identity);
   const { identity: _, addedAt: _a, removedAt: _r, ...kept } = current ?? ({} as Partial<FriendEntry>);
   saved.friends = JSON.parse(
-    mark_entry(JSON.stringify(saved.friends), "identity", identity, true, Date.now(), JSON.stringify({ ...kept, ...fields })),
+    mark_entry(JSON.stringify(saved.friends), "identity", identity, true, at, JSON.stringify({ ...kept, ...fields })),
   ) as FriendEntry[];
   void persist();
   void syncVault("friends");
@@ -7850,6 +7984,7 @@ function keyChangeSeen(identity: string) {
   if (!saved) return;
   for (const n of saved.keyNotices) if (n.next === identity) n.seen = true;
   void persist();
+  void tellFriends();
   push();
 }
 
@@ -7980,7 +8115,8 @@ async function followKeyChanges() {
       continue;
     }
     if (friend) {
-      const { identity: _i, addedAt: _a, removedAt: _r, ...fields } = friend;
+      // What was told was sealed to the old key.
+      const { identity: _i, addedAt: _a, removedAt: _r, toldDoor: _t, ...fields } = friend;
       saved.friends = JSON.parse(
         mark_entry(JSON.stringify(saved.friends), "identity", change.old, false, Date.now(), "{}"),
       ) as FriendEntry[];
@@ -7989,7 +8125,8 @@ async function followKeyChanges() {
     }
     if (ask) {
       delete saved.asked[change.old];
-      saved.asked[next] = ask;
+      const { toldDoor: _t, ...kept } = ask;
+      saved.asked[next] = kept;
     }
     for (const step of chain.slice(1, reached + 1)) done.add(step);
     change.followed = true;
@@ -8019,7 +8156,12 @@ async function befriend(
 ) {
   if (!saved || !me) return;
   await allow(who.identity, true);
-  setFriend(who.identity, { address: who.address, name: who.name, addressVersion: confirmedVersion(who) });
+  const { toldDoor } = saved.asked[who.identity] ?? {};
+  setFriend(who.identity, {
+    ...{ address: who.address, name: who.name, addressVersion: confirmedVersion(who) },
+    ...(toldDoor && { toldDoor }),
+    ...knownDoor(who.address),
+  });
   delete saved.asked[who.identity];
   await persist();
   const iAsked = requester.hex === me.hex;
@@ -9124,7 +9266,7 @@ async function friendMoved(identity: string, address: string): Promise<boolean> 
     unconfirmed.set(key, Date.now() + ASK_AGAIN_MS);
     return false;
   }
-  setFriend(identity, { address, addressVersion: found.version });
+  setFriend(identity, { address, addressVersion: found.version, ...knownDoor(address) });
   return true;
 }
 
@@ -9178,6 +9320,7 @@ async function inboxOnce() {
     sentAt: number;
     recipient: string;
     kind: Record<string, unknown> & { type: string };
+    door: string | null;
   };
   // Answers and invites from people this account knows come first;
   // strangers' requests, whose homes must be asked about them, after.
@@ -9186,7 +9329,7 @@ async function inboxOnce() {
     for (const { id, item } of items) {
       let opened: Opened;
       try {
-        opened = JSON.parse(open_inbox_item(item)) as Opened;
+        opened = JSON.parse(open_inbox_item(saved.identity, item)) as Opened;
       } catch {
         drop(id, false);
         continue;
@@ -9205,6 +9348,7 @@ async function inboxOnce() {
         drop(id, false);
         continue;
       }
+      doorFrom(opened);
       switch (opened.kind.type) {
         case "friendRequest":
           if (asked || friend) {
@@ -9319,7 +9463,7 @@ function retryAfter(tries: number): number {
 }
 
 /// Keeps an item for `address`'s home inbox until it is delivered.
-function enqueue(address: string, recipient: string, kind: Record<string, unknown>) {
+function enqueue(address: string, recipient: string, kind: Record<string, unknown>, unasked = false) {
   if (!saved) return;
   const now = Date.now();
   saved.outbox.push({
@@ -9330,6 +9474,7 @@ function enqueue(address: string, recipient: string, kind: Record<string, unknow
     firstAt: now,
     nextAt: now,
     tries: 0,
+    ...(unasked && { unasked }),
   });
   void persist();
   void flushOutbox();
@@ -9349,13 +9494,16 @@ async function flushOnce() {
   // Items to one person go in the order they were queued: an invite
   // never overtakes the answer it follows.
   const held = new Set<string>();
+  // Read once, and only where a door is to be given.
+  let known: Promise<boolean> | null = null;
+  const knows = () => (known ??= knowsFriends().then((newest) => newest || saved?.listsAnyway === true));
   for (const item of [...saved.outbox]) {
     const now = Date.now();
     if (held.has(item.recipient) || item.nextAt > now) {
       held.add(item.recipient);
       continue;
     }
-    const outcome = await deliver(item);
+    const outcome = await deliver(item, knows);
     if (outcome === "retry" && now - item.firstAt < OUTBOX_KEPT_MS) {
       item.tries += 1;
       item.nextAt = Date.now() + retryAfter(item.tries);
@@ -9363,7 +9511,7 @@ async function flushOnce() {
       continue;
     }
     saved.outbox = saved.outbox.filter((o) => o !== item);
-    if (outcome !== "delivered") {
+    if (outcome !== "delivered" && outcome !== "dropped" && !item.unasked) {
       homeNotice =
         outcome === "retry"
           ? `Nothing could be delivered to ${item.address} for a week, so ${APP} stopped trying.`
@@ -9376,12 +9524,25 @@ async function flushOnce() {
   push();
 }
 
-async function deliver(item: Saved["outbox"][number]): Promise<"delivered" | "retry" | { refused: string }> {
+/// Sends `item`, unless its recipient hears from this account no longer:
+/// then it is dropped, however long it waited. `knows` finds out whom the
+/// account's other devices removed or blocked.
+async function deliver(
+  item: Saved["outbox"][number],
+  knows: () => Promise<boolean>,
+): Promise<"delivered" | "dropped" | "retry" | { refused: string }> {
   const at = item.address.lastIndexOf("@");
   const domain = domainOf(item.address);
   if (at <= 0 || !domain) return { refused: "that isn't an address." };
+  const gives = domain !== serverName(saved!.home) && (await givesDoor());
+  if (gives && hears(item.recipient) && !(await knows())) return "retry";
+  // From here to the sealing nothing waits: who may have the door, and which
+  // it is, is settled as it is sealed.
+  if (!saved || !hears(item.recipient)) return "dropped";
+  const door = gives ? doorFor(item.recipient, item.address) : null;
+  if (item.unasked && !door) return "dropped";
   const body = {
-    item: inbox_item(saved!.identity, item.id, item.recipient, Date.now(), JSON.stringify(item.kind)),
+    item: inbox_item(saved!.identity, item.id, item.recipient, Date.now(), JSON.stringify(item.kind), door),
   };
   let response: Response;
   try {
@@ -9394,8 +9555,18 @@ async function deliver(item: Saved["outbox"][number]): Promise<"delivered" | "re
   } catch {
     return "retry";
   }
-  if (response.ok) return "delivered";
+  if (response.ok) {
+    if (door && (await takesDoors(domain))) toldDoor(item.recipient, door);
+    return "delivered";
+  }
   const error = (await response.json().catch(() => null)) as { code?: string; message?: string } | null;
+  // Their home lets this account's new keys through only once they follow
+  // them, after a change.
+  const { keysChangedAt } = saved!;
+  const changed = keysChangedAt !== undefined && Date.now() - keysChangedAt < OUTBOX_KEPT_MS;
+  // Who no longer has this account as a friend isn't told again at each
+  // start.
+  if (door && item.unasked && !changed && error?.code === "NOT_PERMITTED") toldDoor(item.recipient, door);
   // A full inbox, a limit, a clock out of step or a server in trouble
   // may pass; anything else won't.
   if (response.status === 429 || response.status >= 500 || error?.code === "CLOCK") return "retry";
@@ -9404,8 +9575,7 @@ async function deliver(item: Saved["outbox"][number]): Promise<"delivered" | "re
   // Otherwise a refusal (unfriended, say) is told at once.
   if (
     response.status === 403 &&
-    saved!.keysChangedAt !== undefined &&
-    Date.now() - saved!.keysChangedAt < OUTBOX_KEPT_MS &&
+    changed &&
     item.kind.type === "conversationInvite" &&
     present(saved!.friends).some((f) => f.identity === item.recipient)
   ) {
@@ -9798,6 +9968,8 @@ function openWaiting() {
 
 let vaultRead: Promise<void> | null = null;
 let vaultAgain = false;
+/// When the home last said what the vault holds, and it was read.
+let vaultReadAt = 0;
 
 /// Reads the vault and takes each list another device changed since this
 /// one last did, or that this one couldn't save: at the start, when the
@@ -9810,7 +9982,7 @@ function readVault(): Promise<void> {
   }
   const once = async () => {
     if (!saved?.vaultKey || !saved.token || keysUnsettled || movedTo()) return;
-    await vault.readAll();
+    if (await vault.readAll()) vaultReadAt = Date.now();
     openWaiting();
     markMembers();
     if (saved && vaultGiven >= 0) statuses.read(vaultGiven);
@@ -9864,6 +10036,7 @@ async function takeList(item: VaultList, merged: string, same: boolean) {
     }
   } else if (item === "friends") {
     saved.friends = JSON.parse(merged) as FriendEntry[];
+    doorsOfFriends();
     // A removal made on another device also drops an ask kept here from
     // before it, so the removed person's next request is shown, not
     // accepted on its own.
@@ -13261,6 +13434,8 @@ async function openAccount(step?: string): Promise<Opened> {
       .catch((error: unknown) => console.error("moose: old device-lock shares not dropped:", error));
   }
   takeWays(saved.doors ?? {});
+  for (const { server, door } of present(saved.list)) if (door) spare(server.split("!")[0], door);
+  doorsOfFriends();
   await persist();
   active = saved.home;
   whoAmI(saved);
@@ -13343,11 +13518,20 @@ function atWork() {
 // -- Requests from the page ---------------------------------------------------
 
 /// The shown server's connection, once it has a session.
-function shown(): Conn {
+/// The open community, for what the page asked while it showed `on`. A
+/// change meant for one never lands in another.
+function shown(on: string | undefined, how: "changes" | "reads" = "changes"): Conn {
+  if (on !== undefined && on !== active) {
+    throw new Problem("Another community was opened meanwhile. Nothing was changed.", how === "changes" ? "MEANWHILE" : undefined);
+  }
   const c = conns.get(active);
   if (!c || !engineOf(c)) throw new Problem("Not connected yet.");
   return c;
 }
+
+/// Where what was written goes: where the page showed it, though another
+/// community may have been opened since.
+const writtenAt = (request: { community?: string; conversation?: string }) => request.conversation ?? request.community ?? active;
 
 /// The newest message read of each channel as it was last opened, by
 /// `place#channel`: opening it reads the rest.
@@ -13441,7 +13625,8 @@ function orRefused(screen: { notice: string | null; failures: number }, send: ()
   throw new Problem(why ?? "That couldn't be sent. Try again.");
 }
 
-async function serve(request: Request): Promise<unknown> {
+/// Does what the page asks; `on`: the community it showed then.
+async function serve(request: Request, on?: string): Promise<unknown> {
   if (!BEFORE_ENGINE.has(request.op)) await ready;
   if (storageWarning && needsStoring(request)) throw new Problem(`That wasn't done. ${storageWarning}`);
   switch (request.op) {
@@ -13675,7 +13860,7 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     }
     case "leave": {
-      const c = shown();
+      const c = shown(on);
       c.screen.notice = null;
       const failures = c.screen.failures;
       c.leaving = true;
@@ -13770,7 +13955,7 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "send": {
       const text = request.text.trim();
-      const where = request.conversation ?? active;
+      const where = writtenAt(request);
       const asked = request.files ?? [];
       const files = asked.map((id) => uploads.get(id)).filter((u) => u !== undefined);
       if (!text && asked.length === 0) return null;
@@ -13836,14 +14021,14 @@ async function serve(request: Request): Promise<unknown> {
       // Only one that failed: the engine still sends the others.
       if (screen?.pending.some((p) => p.key === request.key && !p.failed)) return null;
       if (screen) screen.pending = screen.pending.filter((p) => p.key !== request.key);
-      if (await claim(request.key)) settled(request.key, "removed");
+      if (await claim(request.key, true)) settled(request.key, "removed");
       else drop(request.key);
       push();
       return null;
     }
     case "react":
     case "edit": {
-      const where = request.conversation ?? active;
+      const where = writtenAt(request);
       const target = sessionOf(where);
       if (!target) throw new Problem("Not connected yet.");
       const k = placeKnown(where);
@@ -13888,7 +14073,7 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     }
     case "dropEdit": {
-      const where = request.conversation ?? active;
+      const where = writtenAt(request);
       const k = placeKnown(where);
       keepEdit(editKey(where, request.channel, request.id), null);
       if (k) markQueued(where, k);
@@ -13896,11 +14081,11 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     }
     case "deletingTells": {
-      const k = conns.get(active);
-      return k ? deletingTells(active, k, request.channel, request.id) : false;
+      const k = conns.get(request.community);
+      return k ? deletingTells(request.community, k, request.channel, request.id) : false;
     }
     case "deleteMessage": {
-      const where = request.conversation ?? active;
+      const where = writtenAt(request);
       const target = sessionOf(where);
       const k = placeKnown(where);
       if (!target || !k) throw new Problem("Not connected yet.");
@@ -13912,25 +14097,24 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     }
     case "openThread": {
-      const c = conns.get(active);
-      const session = c && engineOf(c);
-      if (!session) throw new Problem("Not connected yet.");
+      const c = shown(on, "reads");
+      const session = engineOf(c)!;
       readingOf(active, c, request.channel)?.open(request.root);
       session.load_thread(request.channel, request.root);
       flush(c);
       return null;
     }
     case "setPins": {
-      const c = conns.get(active);
-      const session = c && engineOf(c);
-      if (!session) throw new Problem("Not connected yet.");
+      const c = shown(on);
+      const session = engineOf(c)!;
       session.set_pins(request.channel, JSON.stringify(request.pins), Date.now());
       c.screen.notice = null;
       flush(c);
       return null;
     }
     case "command": {
-      const c = shown();
+      const c = conns.get(request.community);
+      if (!c || !engineOf(c)) throw new Problem("Not connected yet.");
       orRefused(c.screen, () => {
         engineOf(c)!.send_command(request.channel, request.bot, request.name, request.args, Date.now());
         flush(c);
@@ -13961,7 +14145,7 @@ async function serve(request: Request): Promise<unknown> {
       await keepDrafts(request.drafts);
       return null;
     case "attach":
-      return attach(request.conversation ?? active, request.channel, request.file, request.size);
+      return attach(writtenAt(request), request.channel, request.file, request.size);
     case "contactCheck": {
       const theirs = contactKey(request.identity);
       return JSON.parse(contact_check(me!.identity, theirs)) as { number: string; qr: string };
@@ -14283,16 +14467,16 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     }
     case "setCommunityCopies": {
-      setCommunityCopies(request.on);
+      setCommunityCopies(request.on, on);
       push();
       return null;
     }
     case "moveCommunity":
-      await moveCommunity(request.to);
+      await moveCommunity(request.to, on);
       push();
       return null;
     case "revokeRevealingInvites": {
-      const c = shown();
+      const c = shown(on);
       if (!communityCopies(c)) throw new Problem("Copies of this community can't be kept on other servers from this app.");
       c.screen.notice = null;
       const revoked = engineOf(c)!.revoke_revealing_invites(Date.now());
@@ -14382,7 +14566,7 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     }
     case "act": {
-      const c = shown();
+      const c = shown(on);
       const { failures } = c.screen;
       if (cantTake(c)) return false;
       c.screen.notice = null;
@@ -14392,14 +14576,14 @@ async function serve(request: Request): Promise<unknown> {
       return c.screen.failures === failures;
     }
     case "sendAnyway": {
-      const c = shown();
+      const c = shown(on);
       engineOf(c)!.send_anyway(request.channel, request.entry, Date.now());
       flush(c);
       push();
       return null;
     }
     case "offerCommunity": {
-      const c = shown();
+      const c = shown(on);
       const { failures } = c.screen;
       const recovery = request.recovery.trim() || unsavedRecovery();
       if (!recovery) throw new Problem("Enter your recovery key.");
@@ -14420,7 +14604,7 @@ async function serve(request: Request): Promise<unknown> {
       return c.screen.failures === failures;
     }
     case "report": {
-      const c = shown();
+      const c = shown(on);
       orRefused(c.screen, () => {
         engineOf(c)!.report(request.channel, request.id, request.reason, request.comment, Date.now());
         flush(c);
@@ -14429,13 +14613,13 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     }
     case "fetchReports": {
-      const c = shown();
+      const c = shown(on, "reads");
       engineOf(c)!.fetch_reports();
       flush(c);
       return null;
     }
     case "closeReport": {
-      const c = shown();
+      const c = shown(on);
       c.screen.notice = null;
       engineOf(c)!.close_report(request.id, Date.now());
       flush(c);
@@ -14443,7 +14627,9 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     }
     case "createInvite": {
-      const c = shown();
+      const c = shown(on);
+      // Known before the link is made: one without the door opens nothing.
+      await isHidden(c.community?.host ?? c.host);
       c.screen.notice = null;
       let code: string | null = null;
       try {
@@ -14469,11 +14655,11 @@ async function serve(request: Request): Promise<unknown> {
       return linkFor(named);
     }
     case "invites":
-      return invitesOf(shown());
+      return invitesOf(shown(on, "reads"));
     case "recentOf":
-      return recentOf(handsOn(shown()), request.member, Math.floor(Date.now() / 1000));
+      return recentOf(handsOn(shown(on, "reads")), request.member, Math.floor(Date.now() / 1000));
     case "remove": {
-      const c = shown();
+      const c = shown(on);
       c.screen.notice = null;
       const removed = await remove(handsOn(c), request.removal);
       c.screen.notice = removed.problem;
@@ -14481,9 +14667,9 @@ async function serve(request: Request): Promise<unknown> {
       return removed;
     }
     case "viewAs":
-      return JSON.parse(engineOf(shown())!.view_as(request.role)) as RoleSees;
+      return JSON.parse(engineOf(shown(on, "reads"))!.view_as(request.role)) as RoleSees;
     case "audit": {
-      const engine = engineOf(shown())!;
+      const engine = engineOf(shown(on, "reads"))!;
       const page = JSON.parse(engine.audit_log(request.person, request.kind, request.limit)) as AuditPage;
       const name = (id: string) => nameOf(engine, id);
       page.entries = page.entries.map((e) => ({
@@ -14758,7 +14944,7 @@ async function serve(request: Request): Promise<unknown> {
         connect(c);
       }
       if (!request.wait) return null;
-      return { leads: (await enter(request.host)) !== null, known: !!saved && hostNaming(Object.keys(saved.servers), serverName(request.host)) !== undefined };
+      return { leads: (await enter(request.host)) === request.door, known: !!saved && hostNaming(Object.keys(saved.servers), serverName(request.host)) !== undefined };
     }
     case "linkTo": {
       const hidden = await isHidden(request.host);
@@ -14802,10 +14988,10 @@ function plainly(error: unknown): string {
 }
 
 onmessage = async (event: MessageEvent<Envelope>) => {
-  const { id, request } = event.data;
+  const { id, request, on } = event.data;
   let reply: ReplyEnvelope["reply"];
   try {
-    reply = { ok: true, value: await serve(request) };
+    reply = { ok: true, value: await serve(request, on) };
   } catch (error) {
     if (error instanceof Problem) {
       reply = { ok: false, message: error.message, code: error.code };

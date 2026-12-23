@@ -6,10 +6,12 @@ import { useEffect, useRef, useSyncExternalStore } from "react";
 import { Calls } from "../call";
 import { callSounds } from "../callSounds";
 import { sameList, WAY_ON, type CallParticipant, type CallStats, type CallView } from "../callState";
+import { keepOnPhone } from "../phoneCall";
 import { client } from "../session";
 import { play } from "../sounds";
 
 export const calls = new Calls(client);
+keepOnPhone(calls);
 
 /// What `select` takes from the shown call. A component draws again only
 /// when that changes, by `same`.

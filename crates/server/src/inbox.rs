@@ -216,14 +216,19 @@ pub async fn post(
     if repeat {
         return Ok(StatusCode::NO_CONTENT);
     }
-    let contact: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM inbox_contacts
-         WHERE name = $1 AND identity = $2 AND (until IS NULL OR until > now()))",
+    // Whether they are friends already, for someone this one may hear from.
+    let friend: Option<bool> = sqlx::query_scalar(
+        "SELECT until IS NULL FROM inbox_contacts
+         WHERE name = $1 AND identity = $2 AND (until IS NULL OR until > now())",
     )
     .bind(&name)
     .bind(sender.as_bytes().as_slice())
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
+    let contact = friend.is_some();
+    // Says something to the app, as the sender's new door, and nothing to
+    // the person.
+    let quiet = friend == Some(true) && matches!(item.kind, Kind::FriendAccept { .. });
     match item.kind {
         Kind::FriendRequest { .. } if !contact => {
             let nobody: bool = sqlx::query_scalar(
@@ -302,9 +307,11 @@ pub async fn post(
         item.recipient,
         pb::event::Event::InboxChanged(pb::InboxChanged {}),
     ));
-    app.push
-        .wake_account(&app.pool, &name, crate::push::Kind::Message)
-        .await;
+    if !quiet {
+        app.push
+            .wake_account(&app.pool, &name, crate::push::Kind::Message)
+            .await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

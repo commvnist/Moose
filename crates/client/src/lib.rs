@@ -44,8 +44,8 @@ use catch_up::Gossip;
 use missing_keys::{Answered, LateAnswers, MissingKeys};
 pub use moderation::{Report, Reported};
 pub use moose_core::gossip::Trust;
-pub use opened::Opening;
 use opened::Openings;
+pub use opened::{HOLDS_OPENED, Opening};
 pub use place::Place;
 use place::{Outside, Restarts};
 pub use restored::Restored;
@@ -4462,7 +4462,7 @@ impl Engine {
                 .webhooks
                 .get(&post.webhook)
                 .is_some_and(|w| w.channel == post.channel)
-                && self.openings.of(post.channel).is_none()
+                && self.opening(post.channel).is_none()
                 && community.may_relay(&me, post.webhook, self.now);
             let ch = self.channels.entry(post.channel).or_default();
             let queued = ch.outbox.iter().any(
@@ -8855,7 +8855,7 @@ impl Engine {
     fn keyring_content(&mut self, channel: Id, id: u64, opened: &Opened, newest: u64) {
         let readers = self.current_readers(channel);
         let mine = self.keys.device.public();
-        let let_in = self.openings.let_in(channel, &opened.identity);
+        let let_in = self.let_in(channel, &opened.identity);
         let group = self
             .slot_of(channel)
             .and_then(|slot| self.slots.get_mut(&slot))

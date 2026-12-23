@@ -201,6 +201,18 @@ given the link at all. The command then names it and goes on: if its people
 have a conversation on your server, that will look abandoned to them, and they
 could take it over.
 
+**Friends on other servers.** A friend request or an answer from one of your
+people takes the link along, sealed so that only the friend's app can read
+it: without it, the friend couldn't answer. With it, the friend's app reaches
+your server as anyone with the link does. A new link reaches friends the next
+time your people's apps are open, while the old one still works. Someone from
+elsewhere who wants to add one of your people first needs the link, pasted
+under "Add a server", or your member adds them instead.
+
+So a new link doesn't shut out your people's friends. If one of them gave the
+link away, whoever has them as a friend must remove or block them first, and
+you make the new link after that.
+
 **If the link got out,** `sudo moose private new-link` makes another, and
 people's apps change over the next time they are open. Webhooks, bots and
 open invites don't: those with the old link in their address stop when it

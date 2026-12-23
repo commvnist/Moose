@@ -166,7 +166,8 @@ class Device {
       this.again = true;
       return this.reading;
     }
-    this.reading = this.sync.readAll().finally(() => {
+    const reading = this.sync.readAll().then(() => undefined);
+    this.reading = reading.finally(() => {
       this.reading = null;
       if (this.again) {
         this.again = false;

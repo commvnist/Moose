@@ -31,6 +31,38 @@ Passkeys in an Android app need each server to publish a Digital Asset
 Links file naming the app and the server to accept the app's origin, so
 the packaged build (`VITE_MOOSE_PACKAGED=1`) doesn't offer them yet.
 
+Room on the phone: the WebView deletes what its pages stored when the phone
+has less free than 2 GB, or a tenth of a smaller disk, unless little is stored
+for what is missing. It does so while the app runs, also in the background.
+So the app looks before it starts the WebView and every 10 seconds after
+(`Room.java` has the rule and where it comes from, `RoomWatch.java` the looks).
+With less than 500 MB to spare it has Android clear other apps' caches, and
+warns if that isn't enough; with less than 100 MB it ends, and a page without
+a WebView says how much to free and opens the app again once there is room.
+Android may stop an app that is out of sight as it stands, and when it goes on
+the WebView looks first. So with less than 4 GB to spare the app ends 5 seconds
+after it is out of sight, a file on its way or not. With more, a process
+beside it looks about every 15 minutes. It stays in a call, which Android
+doesn't stop, and looks itself; while a file is picked, with that process
+looking each minute; and before it has a server. An invite the person was at
+is opened again.
+`RoomOnPhoneTest` finds on an emulator whether a WebView still keeps to that
+rule; it fills the disk, so it runs only when asked for, as the file says.
+
+Microphone and camera: Capacitor gives them only to pages at its own address,
+and the app's pages have a server's, so `AppChromeClient` asks Android itself
+(`Captures.java` has who gets them). After an update of Capacitor or of the
+Android tools, make a call from an emulator to a browser.
+
+A call goes on while the person is in another app or the screen is locked:
+the page tells the app of it (`mooseCall`, `web/src/phoneCall.ts`), and
+`CallService` runs until it ends, with a notification that leads back and can
+leave the call. It says only that there is a call, as a locked screen shows it.
+
+Servers in the person's own network: from Android 17 on they don't answer an
+app without a permission. The app asks for it when such a server is opened,
+and never otherwise (`HomeNetwork.java`).
+
 Saved data: the account is kept as the website keeps it, encrypted in the
 app's private storage, and excluded from backups and device transfers.
 Once the person locks the device (Settings › Lock this device), its key

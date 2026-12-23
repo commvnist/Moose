@@ -18,6 +18,7 @@ pub fn items() -> Seeds {
             recipient: people()[1].id(),
             sent_at: 100_000,
             kind: Some(kind),
+            sealed_door: vec![7; 160],
         }
         .encode_to_vec()
     };

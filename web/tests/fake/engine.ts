@@ -125,9 +125,6 @@ class Engine {
     return "[]";
   }
   inherit_names_keys() {}
-  door() {
-    return null;
-  }
   relay_through() {}
   join_call() {
     this.out.push(bytes({ joins: this.space }));
@@ -156,6 +153,10 @@ class Engine {
   }
   /// It wakes for nothing.
   next_wakeup(): number | undefined {
+    return undefined;
+  }
+  /// Its server isn't private.
+  door(): string | undefined {
     return undefined;
   }
   /// Counted, by space, where the worker can read it (`keptOpen`).
@@ -254,6 +255,29 @@ export const document_info = () =>
   JSON.stringify({ identity: "me", version: 1, displayName: "Ada", address: "ada@here.example", devices: [], recovery: "" });
 export const member_identity = () => JSON.stringify({ document: "", profile: "BB" });
 export const public_key_of = () => "device";
-export const vault_seal = () => "AA";
+/// What is sealed can be read by a test, and by the worker again.
+const readable = (of: unknown) => btoa(unescape(encodeURIComponent(JSON.stringify(of)))).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_");
+const readAgain = (text: string) => JSON.parse(decodeURIComponent(escape(atob(text.replaceAll("-", "+").replaceAll("_", "/")))));
+export const vault_seal = (_key: string, _item: string, text: Uint8Array) => readable(new TextDecoder().decode(text));
+export const vault_open = (_key: string, _item: string, sealed: string) => new TextEncoder().encode(readAgain(sealed));
+export const inbox_item = (_identity: string, id: string, recipient: string, _now: number, kind: string, door?: string) =>
+  readable({ id, recipient, kind: JSON.parse(kind), door: door ?? null });
+/// A card is its own JSON.
+export const server_card = (card: Uint8Array) => new TextDecoder().decode(card);
 export const merge_servers = (list: string) => list;
-export const merge_entries = (_kind: string, list: string) => list;
+export const invite_id = (code: string) => `id of ${code}`;
+/// Only where a test has it (`marks`): one needs it to fail.
+export const mark_entry = (list: string, key: string, id: string, present: boolean, now: number, extra: string) => {
+  if (!(globalThis as { marks?: boolean }).marks) throw new Error("mark_entry: not in the stand-in");
+  return JSON.stringify([
+    ...JSON.parse(list).filter((e: Record<string, unknown>) => e[key] !== id),
+    { [key]: id, [present ? "addedAt" : "removedAt"]: now || 2, ...JSON.parse(extra) },
+  ]);
+};
+/// The entry last changed wins.
+export const merge_entries = (one: string, other: string, key: string) => {
+  const all = new Map<unknown, Record<string, any>>();
+  const at = (e?: Record<string, any>) => (e ? Math.max(e.addedAt ?? 0, e.removedAt ?? 0) : -1);
+  for (const e of [...JSON.parse(one), ...JSON.parse(other)]) if (at(e) > at(all.get(e[key]))) all.set(e[key], e);
+  return JSON.stringify([...all.values()]);
+};

@@ -1080,22 +1080,56 @@ impl Community {
         let Some(m) = self.members.get(member) else {
             return Permissions::NONE;
         };
-        let get = |s: Subject| overwrites.get(&s).copied().unwrap_or_default();
         permissions::in_channel(&Evaluation {
-            is_owner: self.acts_as_owner(member),
-            everyone: self.roles[&EVERYONE].permissions,
-            roles: m
-                .roles
-                .iter()
-                .filter_map(|id| self.roles.get(id))
-                .map(|r| r.permissions)
-                .collect(),
-            everyone_overwrite: get(Subject::Role(EVERYONE)),
-            role_overwrites: m.roles.iter().map(|&id| get(Subject::Role(id))).collect(),
-            member_overwrite: get(Subject::Member(*member)),
             timed_out: m.timeout_until > now,
             unverified: self.is_unverified(member, now),
+            ..self.evaluation(
+                Some(member),
+                &m.roles,
+                |id| self.permissions_of(id),
+                overwrites,
+            )
         })
+    }
+
+    fn permissions_of(&self, role: Id) -> Option<Permissions> {
+        self.roles.get(&role).map(|r| r.permissions)
+    }
+
+    /// What decides what `who`, or someone nothing is set for, may do where
+    /// `overwrites` apply, holding `roles`, each of these `permissions`.
+    fn evaluation(
+        &self,
+        who: Option<&PublicKey>,
+        roles: &BTreeSet<Id>,
+        permissions: impl Fn(Id) -> Option<Permissions>,
+        overwrites: &BTreeMap<Subject, Overwrite>,
+    ) -> Evaluation {
+        let get = |s: Subject| overwrites.get(&s).copied().unwrap_or_default();
+        Evaluation {
+            is_owner: who.is_some_and(|who| self.acts_as_owner(who)),
+            everyone: permissions(EVERYONE).unwrap_or_default(),
+            roles: roles.iter().filter_map(|&id| permissions(id)).collect(),
+            everyone_overwrite: get(Subject::Role(EVERYONE)),
+            role_overwrites: roles.iter().map(|&id| get(Subject::Role(id))).collect(),
+            member_overwrite: who.map_or_else(Overwrite::default, |w| get(Subject::Member(*w))),
+            timed_out: false,
+            unverified: false,
+        }
+    }
+
+    /// Whether a person would see a channel, were these their roles, what
+    /// each role may do, and what is set in the channel. `who` is none for
+    /// anyone nothing is set for.
+    pub fn would_see(
+        &self,
+        who: Option<&PublicKey>,
+        roles: &BTreeSet<Id>,
+        permissions: impl Fn(Id) -> Option<Permissions>,
+        overwrites: &BTreeMap<Subject, Overwrite>,
+    ) -> bool {
+        permissions::in_channel(&self.evaluation(who, roles, permissions, overwrites))
+            .contains(Permissions::VIEW_CHANNEL)
     }
 
     /// What a member holding `role` and no other could do in one channel,
@@ -1112,21 +1146,17 @@ impl Community {
         role: Id,
         overwrites: &BTreeMap<Subject, Overwrite>,
     ) -> Permissions {
-        let Some(r) = self.roles.get(&role) else {
+        if !self.roles.contains_key(&role) {
             return Permissions::NONE;
-        };
-        let get = |id| overwrites.get(&Subject::Role(id)).copied();
-        let held = role != EVERYONE;
-        permissions::in_channel(&Evaluation {
-            is_owner: false,
-            everyone: self.roles[&EVERYONE].permissions,
-            roles: held.then_some(r.permissions).into_iter().collect(),
-            everyone_overwrite: get(EVERYONE).unwrap_or_default(),
-            role_overwrites: held.then(|| get(role)).flatten().into_iter().collect(),
-            member_overwrite: Overwrite::default(),
-            timed_out: false,
-            unverified: false,
-        })
+        }
+        let held = Some(role).filter(|&role| role != EVERYONE);
+        let roles = held.into_iter().collect();
+        permissions::in_channel(&self.evaluation(
+            None,
+            &roles,
+            |id| self.permissions_of(id),
+            overwrites,
+        ))
     }
 
     /// Whether the verification level still holds a member back at `now`:

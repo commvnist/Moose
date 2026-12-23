@@ -38,7 +38,7 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store };
+globalThis.inside = { startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -1024,6 +1024,50 @@ test("an edit goes on from an engine that has it, and one no engine has after a 
   expect(why).toContain("your account has new keys");
 });
 
+test("a message goes to the community it was written in, also where another was opened meanwhile", async ({ context }) => {
+  const community = { snapshot: snapshotOf(""), intent: null, inviteLink: null };
+  await device(context, false, { servers: { [HOME]: community, [HUB]: community } });
+  const app = await tab(context);
+  await ask(app, { op: "switch", host: HOME });
+  // Opened from a notification, say, before the page shows it.
+  await ask(app, { op: "switch", host: HUB });
+  await ask(app, { op: "send", key: "k1", channel: 1, text: "for those at home", community: HOME, conversation: undefined });
+  expect(await rows(app, HOME)).toEqual([["for those at home", "on its way"]]);
+  expect(await rows(app, HUB)).toEqual([]);
+  // What the page asks of no place in particular is asked of the one shown.
+  await ask(app, { op: "send", key: "k2", channel: 1, text: "for the others", conversation: undefined });
+  expect(await rows(app, HUB)).toEqual([["for the others", "on its way"]]);
+});
+
+test("a ban pressed as another community opens bans nobody there, and says so", async ({ context }) => {
+  const community = { snapshot: snapshotOf(""), intent: null, inviteLink: null };
+  await device(context, false, { servers: { [HOME]: community, [HUB]: community } });
+  const app = await tab(context);
+  const bans = await app.worker.evaluate(
+    async ([home, hub]) => {
+      const { conns, serve } = (globalThis as any).inside;
+      const acts: string[] = [];
+      for (const host of [home, hub]) {
+        const c = conns.get(host);
+        Object.assign(c, { signedIn: true });
+        c.screen.connection = "online";
+        c.session.act = (action: string) => void acts.push(`${JSON.parse(action).kind} at ${host}`);
+      }
+      const ban = { op: "act", action: { kind: "ban", member: "ab", reason: "" } };
+      await serve({ op: "switch", host: home });
+      await serve(ban, home);
+      await serve({ op: "switch", host: hub });
+      const removal = { member: "ab", ban: true, reason: "", invites: false, cameBy: false, webhooks: false, since: null };
+      const why = [];
+      for (const request of [ban, { op: "remove", removal }]) why.push(await serve(request, home).then(() => "done", (e: Error) => e.message));
+      return { acts, why };
+    },
+    [HOME, HUB] as const,
+  );
+  const meanwhile = "Another community was opened meanwhile. Nothing was changed.";
+  expect(bans).toEqual({ acts: [`ban at ${HOME}`], why: [meanwhile, meanwhile] });
+});
+
 test("a message whose file is gone isn't sent without it", async ({ context }) => {
   await device(context);
   const app = await tab(context);
@@ -1499,7 +1543,7 @@ test("what a community followed at another server says is kept, and its threads,
     for (const call of ["load_thread", "set_pins", "send_command", "report", "fetch_reports", "close_report"]) session[call] = () => void asked.push(call);
     await serve({ op: "openThread", channel: 1, root: 1 });
     await serve({ op: "setPins", channel: 1, pins: [] });
-    await serve({ op: "command", channel: 1, bot: "b", name: "n", args: "" });
+    await serve({ op: "command", community: home, channel: 1, bot: "b", name: "n", args: "" });
     await serve({ op: "report", channel: 1, id: 1, reason: "spam", comment: "" });
     await serve({ op: "fetchReports" });
     await serve({ op: "closeReport", id: 1 });
@@ -1896,4 +1940,187 @@ test("a page that signs out isn't emptied before it hears how that went", async 
     return { screens, out: inside.saved() === null };
   });
   expect(emptied).toEqual({ screens: 0, out: true });
+});
+
+const FIRST = "11111111111111111111111111111111";
+const SECOND = "22222222222222222222222222222222";
+/// Every server answers as a private one does to who comes without a door
+/// that leads in, as `doors` are; what was asked is kept.
+const walled = ({ worker }: Tab, ...doors: string[]) =>
+  worker.evaluate((doors) => {
+    const g = globalThis as any;
+    g.asked = [];
+    g.fetch = async (url: string, init: RequestInit = {}) => {
+      g.asked.push(`${url} ${init.body ?? ""}`);
+      if (doors.some((door) => url.includes(`/${door}/`))) return new Response(null, { status: 204 });
+      if (init.mode === "no-cors") return new Response("");
+      if (url.endsWith("/v1/account/doors")) return Response.json({ doors: {} });
+      throw new TypeError("closed");
+    };
+  }, doors);
+
+test("the home is asked for the door of a server a conversation leads to, and never hears of a community's", async ({ context }) => {
+  const talk = { conversation: "far.example/3", host: "far.example", space: "3", kind: "group", name: "Far", addedAt: 1 };
+  await device(context, false, { token: "a token", conversations: [talk] });
+  const app = await tab(context);
+  await walled(app);
+  for (const host of ["club.example", "far.example"])
+    await ask(app, { op: "preview", host, inviteCode: "code" }).catch(() => undefined);
+  const asked = (await app.worker.evaluate(() => (globalThis as any).asked)) as string[];
+  const doors = asked.filter((a) => a.includes("/v1/account/doors"));
+  expect(doors.join()).toContain("far.example");
+  expect(doors.join()).not.toContain("club.example");
+});
+
+test("a door that no longer leads in never takes another's place in the account's list, which is tried then", async ({ context }) => {
+  const entry = { server: HUB, addedAt: 1, door: SECOND };
+  await device(context, false, { list: [entry], doors: { [HUB]: { door: FIRST, hidden: true } } });
+  const app = await tab(context);
+  await walled(app);
+  await app.worker.evaluate(() => ((globalThis as any).marks = true));
+  const listed = () => app.worker.evaluate((host) => (globalThis as any).inside.saved().list.find((e: any) => e.server === host)?.door, HUB);
+  await ask(app, { op: "preview", host: HUB, inviteCode: "code" }).catch(() => undefined);
+  expect(await listed()).toBe(SECOND);
+  const asked = (await app.worker.evaluate(() => (globalThis as any).asked)) as string[];
+  expect(asked.join()).toContain(`/${SECOND}/enter`);
+});
+
+test("an invite made before the server was found private has its door", async ({ context }) => {
+  const here = { snapshot: snapshotOf("0"), intent: null, inviteLink: null };
+  await device(context, false, { servers: { [HOME]: here }, doors: { [HOME]: { door: FIRST, hidden: false } } });
+  const app = await tab(context);
+  await walled(app, FIRST);
+  const link = await app.worker.evaluate((home) => {
+    const { conns, serve } = (globalThis as any).inside;
+    conns.get(home).session.create_invite = () => "code";
+    return serve({ op: "createInvite", hours: null, maxUses: null });
+  }, HOME);
+  expect(link).toContain(`/${FIRST}/invite#code`);
+});
+
+/// A friend's key, as an entry has it.
+const key = (n: number) => Buffer.alloc(32, n).toString("base64url");
+const hex = (n: number) => Buffer.alloc(32, n).toString("hex");
+const friendOf = (n: number, name: string, more: Record<string, unknown> = {}) => ({
+  ...{ identity: key(n), name, address: `${name.toLowerCase()}@${name.toLowerCase()}.example`, addedAt: 1 },
+  ...more,
+});
+/// A private home whose door is `FIRST` and whose vault holds `vault` (null:
+/// it doesn't say), and friends' homes, all open; those named in `old` are
+/// of a version that knows no doors.
+async function amongFriends(context: BrowserContext, more: Record<string, unknown>, vault: Record<string, unknown[]> | null = {}, old: string[] = []) {
+  const known = { token: "a token", vaultKey: "a vault key", blocked: [], places: [], members: [], doors: { [HOME]: { door: FIRST, hidden: false } } };
+  await device(context, false, { ...known, ...more });
+  const app = await tab(context);
+  await app.worker.evaluate(
+    ([home, first, vault, old]) => {
+      const g = globalThis as any;
+      g.marks = true;
+      g.asked = [];
+      g.posted = [];
+      const read = (text: string) => JSON.parse(decodeURIComponent(escape(atob(text.replaceAll("-", "+").replaceAll("_", "/")))));
+      const items = new Map<string, { item: string; ciphertext: string; version: number }>();
+      const sealed = (of: unknown) => btoa(JSON.stringify(JSON.stringify(of))).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_");
+      for (const [item, list] of Object.entries(vault ?? {})) items.set(item, { item, ciphertext: sealed(list), version: 1 });
+      g.fetch = async (url: string, init: RequestInit = {}) => {
+        // The app asks its home by paths alone, through this page's server.
+        const { host, pathname } = new URL(url.startsWith("/") ? `http://${home}/${first}${url}` : url);
+        g.asked.push(`${init.method ?? "GET"} ${host}${pathname}`);
+        if (host === home) {
+          if (init.mode === "no-cors") return new Response("");
+          if (!pathname.startsWith(`/${first}/`)) throw new TypeError("closed");
+          const path = pathname.slice(first.length + 1);
+          if (path === "/enter") return new Response(null, { status: 204 });
+          if (path === "/v1/account/vault") return vault ? Response.json({ items: [...items.values()] }) : Response.json({}, { status: 503 });
+          if (path.startsWith("/v1/account/vault/")) {
+            const item = path.slice("/v1/account/vault/".length);
+            const { ciphertext, version } = JSON.parse(init.body as string);
+            items.set(item, { item, ciphertext, version: version + 1 });
+            return Response.json({ version: version + 1 });
+          }
+          return Response.json({ items: [] });
+        }
+        if (pathname === "/.well-known/moose/server") return Response.json({ domain: host, doors: !old.includes(host) });
+        if (pathname.startsWith("/v1/inbox/")) {
+          g.posted.push([host, read(JSON.parse(init.body as string).item).door]);
+          return new Response(null, { status: 204 });
+        }
+        return Response.json({ message: "nothing" }, { status: 404 });
+      };
+      // Tried just now, before there was a server: again at once.
+      return g.inside.offer(home, first);
+    },
+    [HOME, FIRST, vault, old] as const,
+  );
+  return app;
+}
+const posted = ({ worker }: Tab): Promise<[string, string | null][]> => worker.evaluate(() => (globalThis as any).posted);
+/// Has the app tell its friends the door, and waits until what it sends is out.
+const tells = ({ worker }: Tab) =>
+  worker.evaluate(async () => {
+    const { tellFriends, flushOutbox, saved } = (globalThis as any).inside;
+    await tellFriends();
+    // What waited is due.
+    for (const item of saved().outbox) item.nextAt = 0;
+    await flushOutbox();
+  });
+
+test("the home's door goes to friends and those asked, and to nobody blocked or removed, whatever still waits for them", async ({ context }) => {
+  const waits = (n: number, name: string) => ({
+    ...{ id: key(100 + n), address: `${name}@${name}.example`, recipient: key(n), kind: { type: "friendAccept", dmsAtHome: true }, firstAt: Date.now(), nextAt: 0, tries: 1 },
+  });
+  const app = await amongFriends(context, {
+    friends: [friendOf(1, "Ann"), friendOf(2, "Bob"), friendOf(3, "Cal", { removedAt: 5 })],
+    blocked: [{ identity: hex(2), name: "Bob", addedAt: 5 }],
+    asked: { [key(4)]: { address: "dan@dan.example", name: "Dan", at: Date.now() } },
+    outbox: [waits(2, "bob"), waits(3, "cal"), waits(4, "dan")],
+  });
+  await tells(app);
+  expect((await posted(app)).sort()).toEqual([
+    ["ann.example", FIRST],
+    ["dan.example", FIRST],
+  ]);
+  expect(await app.worker.evaluate(() => (globalThis as any).inside.saved().outbox)).toEqual([]);
+});
+
+test("a friend removed or blocked on another device isn't told the door by this one", async ({ context }) => {
+  const friends = [friendOf(1, "Ann"), friendOf(2, "Bob"), friendOf(3, "Cal")];
+  const app = await amongFriends(
+    context,
+    { friends },
+    { friends: [friends[0], friends[1], { ...friends[2], removedAt: 5 }], blocked: [{ identity: hex(2), name: "Bob", addedAt: 5 }] },
+  );
+  await tells(app);
+  expect(await posted(app)).toEqual([["ann.example", FIRST]]);
+});
+
+test("no friend is told the door while the home doesn't say who is one", async ({ context }) => {
+  const app = await amongFriends(context, { friends: [friendOf(1, "Ann")] }, null);
+  await tells(app);
+  expect(await posted(app)).toEqual([]);
+});
+
+test("the door of a friend's home is never tried at the home they moved to", async ({ context }) => {
+  const app = await amongFriends(context, { friends: [friendOf(1, "Ann")] });
+  await app.worker.evaluate(
+    async ([sender, door]) => {
+      const { doorFrom, setFriend, doorsOfFriends, enter } = (globalThis as any).inside;
+      await doorFrom({ sender, address: "ann@ann.example", door });
+      setFriend(sender, { address: "ann@new.example" });
+      doorsOfFriends();
+      await enter("ann.example");
+      await enter("new.example");
+    },
+    [key(1), SECOND] as const,
+  );
+  const asked = (await app.worker.evaluate(() => (globalThis as any).asked)) as string[];
+  expect(asked).toContain(`GET ann.example/${SECOND}/enter`);
+  expect(asked.filter((a) => a.includes("new.example"))).toEqual([]);
+});
+
+test("a friend is told the door once, one whose home knows no doors not at all", async ({ context }) => {
+  const app = await amongFriends(context, { friends: [friendOf(1, "Ann"), friendOf(2, "Bob")] }, {}, ["bob.example"]);
+  await tells(app);
+  await tells(app);
+  expect(await posted(app)).toEqual([["ann.example", FIRST]]);
 });

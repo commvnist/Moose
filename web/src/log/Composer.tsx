@@ -136,6 +136,12 @@ export function Composer({
   const previewsFor = useLinkPreviews(maySend ? draft : "");
   const uploading = adding.length > 0 || files.some((f) => !f.ready);
 
+  const chosen = files.length + adding.length;
+  /// How many files were here when the app closed, which went with it: said
+  /// until others are chosen, the message goes, or the person has read it.
+  const [gone, setGone] = useState(() => (files.length === 0 && keptDraft(keptAt)?.files) || 0);
+  if (gone && chosen) setGone(0);
+
   // The draft stays with its channel or thread while another is shown, and
   // while the app is closed.
   const restored = useRef(false);
@@ -153,8 +159,9 @@ export function Composer({
       text: draft ? mentions.sent(draft) : "",
       ...(title ? { title } : {}),
       ...(replying ? { replyTo: replying } : {}),
+      ...(chosen || gone ? { files: chosen || gone } : {}),
     });
-  }, [keptAt, draft, title, replying]);
+  }, [keptAt, draft, title, replying, chosen, gone]);
 
   // A file is added once it was among `files`, also when removed since.
   const added = useRef(new Set<string>());
@@ -165,7 +172,7 @@ export function Composer({
 
   const typed = draft.startsWith("/") ? draft.slice(1).split(/\s/, 1)[0].toLowerCase() : null;
   const hints = typed === null || draft.includes(" ") ? [] : commands.filter((c) => c.name.startsWith(typed));
-  const nothing = (!draft.trim() && files.length + adding.length === 0) || (forum && !title.trim());
+  const nothing = (!draft.trim() && chosen === 0) || (forum && !title.trim());
 
   function send() {
     if (wait > 0 || !maySend) return;
@@ -178,6 +185,7 @@ export function Composer({
       return;
     }
     setWaiting(false);
+    setGone(0);
     const text = draft.trim();
     setProblem(null);
     setDraft("");
@@ -249,7 +257,7 @@ export function Composer({
     const sizes = await Promise.all(taken.map(sizeOf));
     taken.forEach((file, i) => {
       const size = sizes[i];
-      client.request<string>({ op: "attach", channel, conversation, file, ...(size ? { size } : {}) }).then(
+      client.request<string>({ op: "attach", channel, community: conversation ? undefined : where, conversation, file, ...(size ? { size } : {}) }).then(
         (id) => {
           if (IMAGE_TYPES.includes(file.type)) thumbs.set(id, URL.createObjectURL(file));
           setThumbs((n) => n + 1);
@@ -316,6 +324,18 @@ export function Composer({
   return (
     <>
       {problem && <Notice kind="error">{problem}</Notice>}
+      {gone > 0 && (
+        <Notice
+          kind="warning"
+          action={
+            <button type="button" onClick={() => setGone(0)}>
+              Got it
+            </button>
+          }
+        >
+          {gone === 1 ? "The file you added here has to be chosen again." : "The files you added here have to be chosen again."}
+        </Notice>
+      )}
       {files.length > 0 && (
         <ul className="uploads" aria-label="Files to send">
           {files.map((f) => {

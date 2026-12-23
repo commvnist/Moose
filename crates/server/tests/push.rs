@@ -266,6 +266,51 @@ async fn an_inbox_item_pushes_a_signed_content_free_wake() {
 }
 
 #[tokio::test]
+async fn an_answer_from_who_is_a_friend_already_is_kept_and_wakes_nobody() {
+    let server = push_server().await;
+    let http = Http::new(&server);
+    let (bea, cal, erin) = (Person::new(), Person::new(), Person::new());
+    let token = session(&server, &erin, "erin").await;
+    let (endpoint, mut pushes) = push_service(201).await;
+    let browser = Browser::new();
+    let subscription = browser.subscription(&format!("{endpoint}/sub/erin"));
+    let put = async |path: &str, body: Value| {
+        let put = reqwest::Method::PUT;
+        let (status, _) = http.call(put, path, Some(&token), Some(body)).await;
+        assert_eq!(status, 204);
+    };
+    put("/v1/push/subscription", subscription).await;
+    let contact = |who: &Person| format!("/v1/inbox/contacts/{}", B64.encode(who.id().as_bytes()));
+    let answer = async |who: &Person, id: u8| {
+        let kind = Kind::FriendAccept { dms_at_home: false };
+        let item = sign_item(
+            &who.identity,
+            who.document(1, vec![]),
+            [id; 16],
+            erin.id(),
+            now(),
+            kind,
+        );
+        let body = json!({ "item": B64.encode(moose_proto::Message::encode_to_vec(&item)) });
+        let post = reqwest::Method::POST;
+        let (status, _) = http.call(post, "/v1/inbox/erin", None, Some(body)).await;
+        assert_eq!(status, 204);
+    };
+    // First, as pushes soon after another are left out anyway.
+    put(&contact(&bea), json!({ "friend": true })).await;
+    answer(&bea, 1).await;
+    none(&mut pushes).await;
+    // Asked, and so waited for.
+    put(&contact(&cal), json!({ "friend": false })).await;
+    answer(&cal, 2).await;
+    assert_eq!(next(&mut pushes).await.path, "/sub/erin");
+    let (_, inbox) = http
+        .call(reqwest::Method::GET, "/v1/inbox", Some(&token), None)
+        .await;
+    assert_eq!(inbox["items"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn wakes_by_token_push_once_per_30_seconds_and_report_unknown_tokens() {
     let server = push_server().await;
     let http = Http::new(&server);

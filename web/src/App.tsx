@@ -32,7 +32,7 @@ import { WorkerError } from "./client";
 import { client, profiles } from "./session";
 import { takeBack } from "./Deleting";
 import { Avatar } from "./ui/Avatar";
-import { ask } from "./ui/ask";
+import { ask, withdraw } from "./ui/ask";
 import { Centered, Logo } from "./ui/Card";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { Dialog } from "./ui/Dialog";
@@ -2039,7 +2039,7 @@ function AddServer({ waits, onClose }: { waits: string | null; onClose: () => vo
       else
         setError(
           leads
-            ? `That link opens ${serverName(own.host)}. To join a community there, you need an invite link.`
+            ? `That link opens ${serverName(own.host)}. To join a community there, you need an invite link. You can now add friends there by their address.`
             : `${serverName(own.host)} didn't let this device in with that link. Ask its owner for the newest one.`,
         );
       return;
@@ -2259,6 +2259,8 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   /// The community, by its root, whose owner's offer to hand it over was
   /// looked at.
   const [offerRead, setOfferRead] = useState<string | null>(null);
+  // What was asked of this community isn't answered in the next one.
+  useEffect(() => withdraw, []);
   const community = screen.view?.community ?? null;
   const manageChannels = community ? can(community.permissions, P.manageChannels) : false;
   const editChannels = community ? manageChannels || can(community.permissions, P.manageRoles) : false;
@@ -3139,7 +3141,7 @@ function ConnectionBanner({ connection, shutOut }: { connection: Screen["connect
   }, [held]);
   if (connection === "online" || held) return null;
   return (
-    <div className={`link-state ${connection}`} role="status">
+    <div className={`link-state ${connection}${shutOut ? " stays" : ""}`} role="status">
       <p>{shutOut ?? (connection === "connecting" ? "Connecting…" : "You're offline. Messages go when you're back.")}</p>
     </div>
   );
@@ -3148,6 +3150,12 @@ function ConnectionBanner({ connection, shutOut }: { connection: Screen["connect
 /// Whoever didn't move it can take it back.
 function MovedBanner({ moved, onRefuse }: { moved: NonNullable<HomeScreen["moved"]>; onRefuse: () => void }) {
   const here = serverName(location.host);
+  const [closed, setClosed] = useState(false);
+  async function goThere() {
+    const { link, needsDoor } = await client.request<{ link: string; needsDoor: boolean }>({ op: "linkTo", host: moved.host, path: "/" });
+    if (needsDoor) setClosed(true);
+    else location.assign(link);
+  }
   return (
     <div className="banner" role="region" aria-label="Your account moved">
       <p>
@@ -3156,14 +3164,14 @@ function MovedBanner({ moved, onRefuse }: { moved: NonNullable<HomeScreen["moved
         {moved.untold &&
           " That server doesn't know, and this device can't tell it. It still gives people your old address, so tell them the new one."}
       </p>
+      {closed && (
+        <p role="alert">
+          {serverName(moved.host)} is private, and this device doesn't have its link. A device signed in there shows it in
+          Settings, under Devices. Open that link here.
+        </p>
+      )}
       <div className="row">
-        <button
-          onClick={() =>
-            void client.request<{ link: string }>({ op: "linkTo", host: moved.host, path: "/" }).then(({ link }) => location.assign(link))
-          }
-        >
-          Sign in there
-        </button>
+        <button onClick={() => void goThere()}>Sign in there</button>
         <button onClick={onRefuse}>I didn't move it</button>
       </div>
     </div>
@@ -3723,7 +3731,7 @@ function Conversation({
   const [editing, setEditing] = useState<string | null>(null);
   /// The picture open over the window.
   const [picture, setPicture] = useState<FileRef | null>(null);
-  const place = { channel: channel.id, conversation };
+  const place = { channel: channel.id, conversation, community: conversation ? undefined : where };
 
   // Older and newer messages come a page at a time.
   const asking = useRef(false);
@@ -4258,7 +4266,7 @@ function Conversation({
           onCommand={(c, args) => {
             list.current?.toEnd();
             play("messageOut");
-            return client.request({ op: "command", channel: channel.id, bot: c.bot, name: c.name, args });
+            return client.request({ op: "command", community: where, channel: channel.id, bot: c.bot, name: c.name, args });
           }}
           onEditLast={editLast}
         />

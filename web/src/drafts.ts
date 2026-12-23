@@ -32,7 +32,7 @@ export function keptDraft(key: string): Draft | undefined {
 /// Keeps `draft` under `key`; one that says nothing is forgotten, on the
 /// device too, at once: what was sent must not come back.
 export function keepDraft(key: string, draft: Draft) {
-  if (draft.text || draft.title || draft.replyTo) {
+  if (draft.text || draft.title || draft.replyTo || draft.files) {
     if (JSON.stringify(drafts.get(key)) === JSON.stringify(draft)) return;
     drafts.set(key, draft);
     changed.add(key);

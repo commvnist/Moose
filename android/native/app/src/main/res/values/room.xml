@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What is shown when the phone is short of room (RoomWatch.java), in the
+     web app's colours (web/src/tokens.css). -->
+<resources>
+    <string name="room_title">Free up %s to open Moose</string>
+    <string name="room_why">This phone is almost full. Your messages are still on it, but Android can delete them while Moose runs with so little space.</string>
+    <string name="room_why_new">This phone is almost full. With so little space, Android can delete what Moose saves on it.</string>
+    <string name="room_why_gone">This phone got too full, and Android deleted the messages Moose had saved on it.</string>
+    <string name="room_keep">Don\'t clear Moose\'s own storage: that deletes your messages.</string>
+    <string name="room_next">Moose opens by itself once there is enough space.</string>
+    <string name="room_make">Free up space</string>
+    <string name="room_settings">Open storage settings</string>
+    <string name="room_warning">This phone is almost full. Free up %s, or Moose will close to protect your messages.</string>
+    <string name="room_close">Not now</string>
+
+    <color name="room_canvas">#ffffff</color>
+    <color name="room_ink">#1c1c24</color>
+    <color name="room_muted">#60606f</color>
+    <color name="room_accent">#5b5bd6</color>
+    <color name="room_on_accent">#ffffff</color>
+    <color name="room_warning_soft">#fcf1d9</color>
+
+    <style name="AppTheme.Room" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:windowBackground">@color/room_canvas</item>
+        <item name="colorAccent">@color/room_accent</item>
+    </style>
+</resources>

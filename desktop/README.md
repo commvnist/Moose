@@ -84,7 +84,8 @@ device (Settings › Lock this device), that key is one the app generated
 as non-extractable, which stops page scripts from taking it but not
 someone who copies that folder. Once locked, the key is kept only
 wrapped under a PIN or passphrase (record 0007), the same code as the
-website's, so a copied folder opens nothing without it.
+website's. A copied folder then can't be opened without it, once traces of
+the old key are gone from the files, which can take a while after the change.
 
 ### The system's key store
 
@@ -220,5 +221,7 @@ MOOSE_TEST_DATABASE_URL=postgres://… npm test
 Playwright against a real server on a fresh database. Chromium won't run
 its sandbox as root; run the tests as an ordinary user (on Linux without a
 display, under `xvfb-run`). The test of a real keyring needs `gnome-keyring`
-and `dbus-daemon`, and is skipped without them. The website check's tests
+and `dbus-daemon`, and is skipped without them. `move.spec.ts`,
+which moves a device under the key store on a disk that is short of room, runs
+only when `MOOSE_SMALL_DISK` names one to empty and fill; the file says how. The website check's tests
 need `ssh-keygen` and `openssl`.

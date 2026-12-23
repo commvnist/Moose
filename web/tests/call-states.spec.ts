@@ -72,6 +72,7 @@ const livekit = `
   export const Track = { Source: { Microphone: "microphone", Camera: "camera", ScreenShare: "screen_share", ScreenShareAudio: "screen_share_audio" }, Kind: { Audio: "audio", Video: "video" } };
   export const DisconnectReason = { CLIENT_INITIATED: 1, 1: "CLIENT_INITIATED", SIGNAL_CLOSE: 9, 9: "SIGNAL_CLOSE" };
   export const ScreenSharePresets = {};
+  export const setLogLevel = () => {};
   export class VideoPreset {}
   export class BaseKeyProvider { onSetEncryptionKey() {} }
   export const createKeyMaterialFromBuffer = async (bytes) => bytes;

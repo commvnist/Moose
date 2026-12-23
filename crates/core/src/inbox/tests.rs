@@ -29,6 +29,20 @@ impl Sender {
         )
     }
 
+    /// Signs a request to `bob` that holds `door`.
+    fn ask(&self, bob: PublicKey, door: Option<&str>) -> Signed {
+        let kind = Kind::FriendRequest { dms_at_home: true };
+        sign_item_with_door(
+            &self.key,
+            self.document(),
+            [3; ID_BYTES],
+            bob,
+            1_000,
+            kind,
+            door,
+        )
+    }
+
     /// Signs `item` as given, with this sender's document filled in.
     fn sign(&self, mut item: pb::InboxItem) -> Signed {
         item.sender_document = Some(self.document());
@@ -55,6 +69,7 @@ fn item(kind: inbox_item::Kind) -> pb::InboxItem {
         recipient: SigningKey::generate().public().to_vec(),
         sent_at: 1_000,
         kind: Some(kind),
+        sealed_door: Vec::new(),
     }
 }
 
@@ -90,6 +105,49 @@ fn each_kind_of_item_opens_with_what_its_sender_signed() {
         assert_eq!(opened.sent_at, 1_000);
         assert_eq!(opened.kind, kind);
     }
+}
+
+const DOOR: &str = "0123456789abcdef0123456789abcdef";
+
+#[test]
+fn a_door_opens_for_the_recipient_alone_and_no_carrier_reads_it() {
+    let alice = Sender::new();
+    let bob = SigningKey::generate();
+    let signed = alice.ask(bob.public(), Some(DOOR));
+    let holds = |bytes: &[u8]| bytes.windows(8).any(|w| w == &DOOR.as_bytes()[..8]);
+    assert!(!holds(&signed.encode_to_vec()));
+    let item = open_item(&signed).unwrap();
+    assert_eq!(item.kind, Kind::FriendRequest { dms_at_home: true });
+    assert_eq!(item.door(&bob).as_deref(), Some(DOOR));
+    assert_eq!(item.door(&SigningKey::generate()), None);
+    assert_eq!(item.door(&alice.key), None);
+    for none in [
+        None,
+        Some(""),
+        Some("../../etc"),
+        Some(&DOOR.to_uppercase()[..]),
+    ] {
+        let item = open_item(&alice.ask(bob.public(), none)).unwrap();
+        assert!(item.sealed_door.is_empty());
+        assert_eq!(item.door(&bob), None);
+    }
+}
+
+#[test]
+fn a_door_taken_from_another_item_does_not_open() {
+    let (alice, mallory) = (Sender::new(), Sender::new());
+    let bob = SigningKey::generate();
+    let theirs = open_item(&alice.ask(bob.public(), Some(DOOR))).unwrap();
+    let with = |id: u8, sender: &Sender| {
+        let mut body = item(inbox_item::Kind::FriendRequest(pb::FriendRequest::default()));
+        body.id = vec![id; ID_BYTES];
+        body.sealed_door = theirs.sealed_door.clone();
+        open_item(&sender.sign(body)).unwrap().door(&bob)
+    };
+    // Its own sender, in the item it was sealed for.
+    assert_eq!(with(3, &alice).as_deref(), Some(DOOR));
+    assert_eq!(with(4, &alice), None);
+    assert_eq!(with(3, &mallory), None);
 }
 
 #[test]

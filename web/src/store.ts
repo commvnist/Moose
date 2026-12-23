@@ -129,6 +129,11 @@ export interface FriendEntry {
   /// The version of the friend's document whose home last confirmed
   /// `address` after a move: an address from an older one is never taken.
   addressVersion?: number;
+  /// The door of the friend's home, where that is private, and which server
+  /// it is of: never tried at another, where the friend may have moved.
+  door?: { host: string; door: string };
+  /// The door of this account's home that the friend was told last.
+  toldDoor?: string;
 }
 
 /// A person whose safety number this account checked, as the vault item
@@ -231,6 +236,8 @@ export interface OutboxItem {
   firstAt: number;
   nextAt: number;
   tries: number;
+  /// Sent by the app on its own: nobody is told if it can't be delivered.
+  unasked?: true;
 }
 
 /// What this browser keeps for its account. Servers are named by host:
@@ -270,7 +277,7 @@ export interface Saved {
   conversations: ConversationEntry[];
   spaces: Record<string, SavedSpace>;
   /// People this account sent a friend request to, by identity key.
-  asked: Record<string, { address: string; name: string; at: number }>;
+  asked: Record<string, { address: string; name: string; at: number; toldDoor?: string }>;
   outbox: OutboxItem[];
   /// Friends whose direct conversation this side is to start and hasn't.
   dmsToStart: string[];
@@ -2205,12 +2212,12 @@ export class Store {
   /// between its reading and its writing, and answers what it answers. Null,
   /// changing nothing, where another identity's are kept by now: the
   /// account's keys changed.
-  changeUnsent<T>(of: string, act: (unsent: Record<string, KeptUnsent>, drafts: Record<string, Draft>) => T): Promise<T | null> {
+  changeUnsent<T>(of: string, act: (unsent: Record<string, KeptUnsent>, drafts: Record<string, Draft>, gone: Record<string, Gone>) => T): Promise<T | null> {
     return navigator.locks.request(DRAFTS_LOCK, async () => {
       const kept = (await this.take<KeptDrafts>(DRAFTS))?.value;
       if (kept && kept.of !== of) return null;
       const { drafts = {}, unsent = {}, gone = {} } = kept ?? {};
-      const answer = act(unsent, drafts);
+      const answer = act(unsent, drafts, gone);
       const left = [drafts, unsent, gone].some((by) => Object.keys(by).length > 0);
       if (left) await this.write(() => DRAFTS[this.lock ? 1 : 0], { of, drafts, unsent, gone } satisfies KeptDrafts);
       else await this.eraseDrafts();

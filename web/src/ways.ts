@@ -21,9 +21,13 @@ interface Way {
   /// The door that let this device in last.
   door: string | null;
   /// One a link or the server itself gave, which takes `door`'s place once it
-  /// lets this device in; and one from the account's list, tried last.
+  /// lets this device in; those from the account's list and its friends, the
+  /// newest first, tried where neither does; and one a stranger gave, last.
   offered: string | null;
-  spare: string | null;
+  spares: string[];
+  guest: string | null;
+  /// Those last turned away.
+  refused: Set<string>;
   hidden: boolean;
   /// Whether `door` leads in, as last asked, and when that was.
   through: boolean;
@@ -37,11 +41,15 @@ interface Way {
 
 /// Said where a server keeps this device out.
 export class ShutOut extends Error {
-  constructor(host: string) {
+  /// `owner`: this account owns the community there, so that there may be
+  /// nobody else to ask.
+  constructor(host: string, owner = false) {
+    const there = serverName(host);
+    const whom = owner ? 'On the server itself, "sudo moose private link" shows it. If someone else runs the server, ask them.' : "Or ask its owner.";
     super(
       host === location.host
-        ? `${serverName(host)} doesn't let this device in. Ask its owner for the server's link, then open it here. Nothing on this device is lost.`
-        : `${serverName(host)} doesn't let this device in. Paste the whole link you were sent for it, under "Add a server", or ask its owner for one. Nothing on this device is lost.`,
+        ? `${there} doesn't let this device in without the server's link. Another device you're signed in on shows it in Settings › Devices, under "Open on another device". ${whom} Then open it here. Nothing on this device is lost.`
+        : `${there} doesn't let this device in. Paste the whole link you were sent for it, under "Add a server". ${whom} Nothing on this device is lost.`,
     );
   }
 }
@@ -53,6 +61,8 @@ const ENTER_MS = 5_000;
 /// something speaks against it (`doubt`).
 const FRESH_MS = 10_000;
 const LOOK_AGAIN_MS = 30_000;
+/// The most spares kept of a server, each of which may be tried in turn.
+const SPARES = 8;
 
 const ways = new Map<string, Way>();
 
@@ -71,7 +81,7 @@ function wayTo(host: string): Way {
   let w = ways.get(host);
   if (!w) {
     w = {
-      ...{ door: null, offered: null, spare: null, hidden: false, through: false, askedAt: 0, asking: null },
+      ...{ door: null, offered: null, spares: [], guest: null, refused: new Set<string>(), hidden: false, through: false, askedAt: 0, asking: null },
       ...{ shutOut: false, lookedAt: 0, looking: null },
     };
     ways.set(host, w);
@@ -126,6 +136,13 @@ async function keep(host: string) {
   home.changed(host);
 }
 
+/// The door that let this device in at `host`, as last asked, or null: the
+/// only one worth telling the account's other devices.
+export const leadingTo = (host: string): string | null => {
+  const w = ways.get(host);
+  return w?.through ? w.door : null;
+};
+
 /// The door kept for `host`, or null.
 export const doorOf = (host: string): string | null => ways.get(host)?.door ?? null;
 
@@ -139,6 +156,8 @@ async function enters(host: string, door: string): Promise<boolean | null> {
     const { status } = await globalThis.fetch(`${originOf(host)}/${door}/enter`, { cache: "no-store", signal });
     return status === 204 ? true : status >= 500 ? null : false;
   } catch {
+    // Too slow to say.
+    if (signal.aborted) return null;
     // Any other answer of another server's can't be read from here.
     return host !== own && (await answers(host)) ? false : null;
   }
@@ -158,7 +177,7 @@ async function answers(host: string): Promise<boolean> {
 /// Whether a door of `host` is to be tried before anything is sent there.
 export function asksFirst(host: string): boolean {
   const w = ways.get(host);
-  if (!w || !(w.door || w.offered || w.spare)) return false;
+  if (!w || !(w.door || w.offered || w.guest || w.spares.length > 0)) return false;
   return w.through ? w.askedAt === 0 : Date.now() - w.askedAt > FRESH_MS;
 }
 
@@ -171,26 +190,38 @@ export async function enter(host: string): Promise<string | null> {
   if (w.asking) return w.asking;
   if (!asksFirst(host)) return w.through ? w.door : null;
   w.asking = (async () => {
-    const had = w.door;
+    let had = w.door;
     w.through = false;
-    for (const door of new Set([w.offered, w.door, w.spare])) {
-      if (!door) continue;
-      const leads = await enters(host, door);
-      // Kept to be tried again.
-      if (leads === null) break;
-      if (door === w.offered) w.offered = null;
-      if (!leads) continue;
-      w.door = door;
-      w.through = true;
-      w.shutOut = false;
-      break;
-    }
-    w.askedAt = Date.now();
-    if (w.door !== had) {
+    const tried = new Set<string>();
+    // One given while another is tried has its turn before anyone is told.
+    const next = () => (w.through ? [w.offered] : [w.offered, w.door, ...w.spares, w.guest]).find((door) => door && !tried.has(door));
+    for (;;) {
+      for (let door = next(); door; door = next()) {
+        tried.add(door);
+        const leads = await enters(host, door);
+        // Not reached: kept to be tried again.
+        if (leads === null) {
+          if (w.offered && !tried.has(w.offered)) continue;
+          break;
+        }
+        if (door === w.offered) w.offered = null;
+        if (!leads) {
+          w.refused.add(door);
+          continue;
+        }
+        w.refused.delete(door);
+        // The one before is kept for as long as it may still be of use.
+        if (w.door && w.door !== door) w.spares = [w.door, ...w.spares.filter((s) => s !== w.door)].slice(0, SPARES);
+        w.door = door;
+        w.through = true;
+        w.shutOut = false;
+      }
+      w.askedAt = Date.now();
+      if (w.door === had) return w.through ? w.door : null;
+      had = w.door;
       await keep(host);
       void look(host);
     }
-    return w.through ? w.door : null;
   })().finally(() => (w.asking = null));
   return w.asking;
 }
@@ -213,12 +244,16 @@ export async function offer(host: string, door: string) {
   if (!w.door && host === own) await kept((ways) => ways.put({ door, hidden: false } satisfies KeptWay, own));
 }
 
-/// Takes a door the account's list has for `host`: older than this device's,
-/// perhaps, so tried only where that one no longer works.
-export function spare(host: string, door: string) {
+/// Takes a door the account's list or a friend has for `host`: older than
+/// this device's, perhaps, so tried only where that one no longer works.
+/// `guest`: from somebody who may be anyone, so it takes no other's place.
+export function spare(host: string, door: string, guest = false) {
   const w = wayTo(host);
-  if (!isDoor(door) || host === own || w.door === door || w.spare === door) return;
-  w.spare = door;
+  if (!isDoor(door) || host === own || w.door === door || w.spares.includes(door)) return;
+  if (guest) {
+    if (w.guest === door) return;
+    w.guest = door;
+  } else w.spares = [door, ...w.spares].slice(0, SPARES);
   if (!w.through) w.askedAt = 0;
 }
 
@@ -303,7 +338,7 @@ export async function afterFailing(host: string): Promise<"in" | "out" | "away">
 /// proxy answers then too.
 export function shutOut(host: string): boolean {
   const w = ways.get(host);
-  return !!w?.shutOut && (host === own || w.hidden || !!(w.door || w.spare));
+  return !!w?.shutOut && (host === own || w.hidden || !!(w.door || w.spares.length > 0));
 }
 
 // -- Requests --------------------------------------------------------------------
@@ -343,9 +378,10 @@ export async function fetch(url: string, init?: RequestInit): Promise<Response> 
   if (door) doubt(host);
   const out = await keptOut(host);
   const now = await enter(host);
-  // Not where the same door still leads in: the failure was another then, and
-  // the server may have taken the request.
-  if (now && now !== door) return send(now);
+  // Not where the server may have taken the request: only one that changes
+  // nothing there is sent twice, or one that the wall is known to have met.
+  const again = response !== null || /^(GET|HEAD)$/.test(init?.method ?? "GET") || (door !== null && ways.get(host)!.refused.has(door));
+  if (now && now !== door && again) return send(now);
   if (out && shutOut(host)) throw new ShutOut(host);
   // Sent without the cookie that lets this browser in: not the server's word.
   if (response && init?.credentials === "omit" && !door) {

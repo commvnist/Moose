@@ -526,7 +526,7 @@ impl Engine {
                 continue;
             };
             let request = &late.request;
-            if self.openings.let_in(channel, &request.identity) {
+            if self.let_in(channel, &request.identity) {
                 continue;
             }
             if let Ok(answer) = self.device.answer_keyring(group, request, &readers, newest) {
