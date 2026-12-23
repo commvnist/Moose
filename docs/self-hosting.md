@@ -560,6 +560,12 @@ networks share addresses between many people, so this can catch others too.
 Turning it off again deletes every address it kept, the next time the server
 starts.
 
+An app checks that its server gave it the newest copy of the account's saved
+lists, such as friends and blocked people. It can't check what an older app
+saved: where someone still has a device on version 0.9 and joins a community
+on it, and the server then keeps that change back, their newer devices don't
+notice. Updating the older device ends that.
+
 ### Suspending or deleting an account
 
 `sudo moose accounts` lists the accounts whose home is this server, with the
