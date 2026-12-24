@@ -10,9 +10,11 @@
 mod app;
 mod common;
 
+use std::time::Duration;
+
 use app::*;
 use common::*;
-use moose_client::Engine;
+use moose_client::{Engine, Event, Signing};
 use moose_core::names::{self, Field, NamesKey, NamesKeys};
 use moose_core::status::{self, Status};
 use moose_core::tokens::{self, Class, TokenKey};
@@ -306,6 +308,62 @@ async fn tokens_made_to_know_their_member_again_are_never_spent() {
         ..issuer(everyone(), log_rights)
     };
     assert!(!goes_sealed(hour, general, "four", before).await);
+}
+
+/// A server that leaves a member's requests for tokens unanswered holds
+/// neither their texts nor their deletions back: the texts go signed in, and
+/// a deletion that would tell who sent them is asked about first.
+#[tokio::test]
+async fn nobody_waits_for_tokens_that_never_come() {
+    let (server, _owner, mut owner_app, general) = set_up(|_| ()).await;
+    let alice = Person::new();
+    let mut app = App::joining(&server, &alice).await;
+    say(&mut owner_app, general, "hello", [&mut app]).await;
+    app.engine.set_sealed_sending(true);
+    app.sent.clear();
+    // As many as one request for tokens pays for.
+    for text in ["one", "two", "three", "four"] {
+        say(&mut app, general, text, [&mut owner_app]).await;
+    }
+    let sealed = |app: &App| {
+        let texts = app.sent.iter().filter_map(|r| match r {
+            Request::SendMessage(m) => Some(m.payment.is_some()),
+            _ => None,
+        });
+        texts.collect::<Vec<_>>()
+    };
+    assert_eq!(sealed(&app), [true; 4]);
+
+    app.unanswered = |r| matches!(r, Request::GetSendTokens(_));
+    app.sent.clear();
+    app.say(general, "five");
+    run_for(Duration::from_millis(300), [&mut app]).await;
+    assert!(sealed(&app).is_empty(), "it waits for tokens");
+    app.ahead_ms += 30_000;
+    run_for(Duration::from_secs(1), [&mut app]).await;
+    assert_eq!(sealed(&app), [false], "it waits no longer");
+    run("the text read", [&mut owner_app, &mut app], |[owner, _]| {
+        owner.heard("five")
+    })
+    .await;
+
+    let one = app.events.iter().find_map(|e| match e {
+        Event::Message(m) if m.text == "one" => Some((m.id, m.reference)),
+        _ => None,
+    });
+    let now = app.clock();
+    app.engine
+        .delete_message(general, &[one.unwrap()], None, Signing::Never, now);
+    // For those that pay for deletions, then for those that pay for texts.
+    let asks = |a: &App| {
+        let asks = |e: &Event| matches!(e, Event::DeletionRefused { ask: true, .. });
+        a.events.iter().any(asks)
+    };
+    run_for(Duration::from_millis(300), [&mut app]).await;
+    assert!(!asks(&app));
+    app.ahead_ms += 30_000;
+    run("asked first", [&mut app], |[a]| asks(a)).await;
+    assert_eq!(sealed(&app), [false], "and nothing was sent");
 }
 
 /// Where a member's clock and the server's are in different hours, their
