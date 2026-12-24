@@ -2848,7 +2848,10 @@ pub struct ReaderTracker {
     wait: Option<Wait>,
 }
 
-/// The channels whose readers one entry changed by what it changed there.
+/// The channels whose readers one entry changed by what it changed there: only
+/// of an entry that changed a single person. Numbering them by their change is
+/// a guard besides; no such entry is known to change two that had the same
+/// readers differently.
 #[derive(Clone, Debug, Default)]
 struct Alike {
     sequence: u64,
@@ -3183,6 +3186,11 @@ impl ReaderTracker {
             }
             seen.keys = keys;
         }
+        // Said only here, where the entry changed one person's sight or
+        // devices: channels that had the same readers then have the same ones
+        // still, if each changed. Where one entry takes different people out
+        // of two such channels, they were found whole above, and nothing is
+        // said of them.
         let mut kinds = BTreeMap::new();
         self.alike.sequence = after.head_sequence;
         for (channel, change) in changes {

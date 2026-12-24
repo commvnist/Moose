@@ -3387,9 +3387,69 @@ fn channels_that_were_read_alike_part_where_one_entry_changes_them_differently()
     }
     let group_of = |id| ASSIGNED.with(|a| a.borrow().shared.group_of(id));
     assert_eq!(group_of(plans), group_of(notes));
+    // Digests are shared after an entry that changed one person alone.
+    let head = |log: &Log| log.state.head_sequence;
+    let alike = tracker.alike(head(&log)).expect("carol's roles changed");
+    assert_eq!(alike.get(&plans), alike.get(&notes));
+    assert!(alike.contains_key(&plans));
     let gone = Change::DeleteRole(pb::DeleteRole { role: both });
     track(&mut log, &mut tracker, &owner, gone);
+    assert!(tracker.alike(head(&log)).is_none());
     assert_ne!(log.readers(plans).devices, log.readers(notes).devices);
+    assert_ne!(group_of(plans), group_of(notes));
+}
+
+/// Two groups of two channels each, one read by Bob and one by Carol: Dana
+/// comes to read one channel of each by the same entry, and those two have
+/// different readers still.
+#[test]
+fn channels_that_change_alike_stay_apart_where_others_read_them() {
+    let people: [Person; 4] = std::array::from_fn(|_| Person::new());
+    let [owner, bob, carol, dana] = &people;
+    let mut log = Log::found(owner);
+    for who in [bob, carol, dana] {
+        log.admit(owner, who);
+    }
+    let channels: [Id; 4] = std::array::from_fn(|_| log.channel(owner));
+    let mut tracker = ReaderTracker::with_history();
+    let changed = tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
+    start_assigned(&log, &tracker, &changed);
+    let role = Change::CreateRole(pb::CreateRole {
+        name: "guests".into(),
+        ..Default::default()
+    });
+    track(&mut log, &mut tracker, owner, role);
+    let guests = log.state.head_sequence;
+    let opens = |channel, subject| {
+        Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Channel(channel)),
+            subject: Some(subject),
+            allow: Permissions::VIEW_CHANNEL.0,
+            deny: 0,
+        })
+    };
+    for (channel, who) in channels.into_iter().zip([bob, bob, carol, carol]) {
+        let closed = deny_everyone(channel, Permissions::VIEW_CHANNEL);
+        track(&mut log, &mut tracker, owner, closed);
+        let who = pb::set_overwrite::Subject::Member(who.id().to_vec());
+        track(&mut log, &mut tracker, owner, opens(channel, who));
+    }
+    let [plans, more_plans, notes, more_notes] = channels;
+    for channel in [plans, notes] {
+        let guests = pb::set_overwrite::Subject::Role(guests);
+        track(&mut log, &mut tracker, owner, opens(channel, guests));
+    }
+    let group_of = |id| ASSIGNED.with(|a| a.borrow().shared.group_of(id));
+    assert_eq!(group_of(plans), group_of(more_plans));
+    assert_eq!(group_of(notes), group_of(more_notes));
+    let given = Change::SetMemberRoles(pb::SetMemberRoles {
+        member: dana.id().to_vec(),
+        roles: vec![guests],
+    });
+    track(&mut log, &mut tracker, owner, given);
+    let alike = tracker.alike(log.state.head_sequence).expect("one person");
+    assert!(alike.contains_key(&plans));
+    assert_eq!(alike.get(&plans), alike.get(&notes));
     assert_ne!(group_of(plans), group_of(notes));
 }
 
