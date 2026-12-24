@@ -1090,6 +1090,79 @@ async fn two_hundred_bans_hide_no_message_from_who_joins_after() {
     run("the text", all, |[carol, ..]| carol.heard("hello")).await;
 }
 
+/// How many hold the newest names key.
+fn hold_the_newest(apps: &[&mut App]) -> usize {
+    let holds = |a: &&&mut App| {
+        let newest = a.engine.community().unwrap().names_key_newest.unwrap();
+        let held = a.engine.newest_names_key_held();
+        held.is_some_and(|key| names::names(&newest, &key))
+    };
+    apps.iter().filter(holds).count()
+}
+
+/// Two bans within a minute: the second one's key is told ten minutes after
+/// the first one's, or never, where its maker closes the app. Members who
+/// lack it meanwhile don't each ask for it, nor answer one another with keys
+/// that are of no use.
+#[tokio::test]
+async fn a_key_not_told_yet_has_the_members_ask_next_to_nothing() {
+    for told in [true, false] {
+        println!("told: {told}");
+        let (server, _, mut owner, _) = set_up(|_| ()).await;
+        let mut others = Vec::new();
+        for _ in 0..5 {
+            others.push(App::joining(&server, &Person::new()).await);
+        }
+        let [a, b, c, d, e] = &mut others[..] else {
+            unreachable!()
+        };
+        run("all joined", [&mut owner, a, b, c, d, e], |a| {
+            a.iter().all(|a| members(a) == 6 && shows(a, "general"))
+        })
+        .await;
+        for ahead in [0, 60_000] {
+            owner.ahead_ms = ahead;
+            let now = owner.clock();
+            assert!(owner.engine.change(ban(&Person::new(), "raid"), now));
+            let head = owner.head() + 1;
+            run("the ban", [&mut owner, a, b, c, d, e], |a| {
+                a.iter().all(|a| a.head() == head)
+            })
+            .await;
+            run_for(Duration::from_secs(1), [&mut owner, a, b, c, d, e]).await;
+        }
+        assert_eq!(hold_the_newest(&[&mut owner, a, b, c, d, e]), 1);
+        let before = rows(&server).await;
+        // Time goes on, for all alike, to well past the telling.
+        let mut owner = told.then_some(owner);
+        for seconds in (60..1_200).step_by(5) {
+            for app in [&mut *a, b, c, d, e].into_iter().chain(&mut owner) {
+                app.ahead_ms = seconds * 1000;
+            }
+            let moment = Duration::from_millis(40);
+            match &mut owner {
+                Some(owner) => run_for(moment, [owner, a, b, c, d, e]).await,
+                None => run_for(moment, [a, b, c, d, e]).await,
+            }
+            if seconds == 500 {
+                assert_eq!(rows(&server).await, before, "asked before it is told");
+            }
+        }
+        let came = rows(&server).await - before;
+        let all = [&mut *a, b, c, d, e];
+        if told {
+            assert_eq!((hold_the_newest(&all), came), (5, 1));
+        } else {
+            assert_eq!(hold_the_newest(&all), 0);
+            // By chance two may ask at the same moment.
+            assert!((1..=2).contains(&came), "{came} asked");
+        }
+        let claims = |r: &&Request| matches!(r, Request::ClaimKeyringRequest(_));
+        let claims = all.iter().flat_map(|a| &a.sent).filter(claims).count();
+        assert_eq!(claims, 0, "who lacks it answers nobody");
+    }
+}
+
 /// The first channel is one where only the owner may write, and the owner is
 /// away: whoever stays still learns the key a name was written under.
 #[tokio::test]

@@ -491,17 +491,22 @@ impl Engine {
             }
         };
         let not_from: Vec<_> = ask.not_from.into_iter().collect();
-        self.ask_for_keyring(channel, ask.below, &not_from);
+        self.ask_for_keyring(channel, ask.below, &not_from, false);
     }
 
-    /// Asks `channel`'s readers but `not_from` for its keys below `below`.
+    /// Asks `channel`'s readers but `not_from` for its keys below `below`, or
+    /// (`for_names`) for the names keys that come with them.
     pub(crate) fn ask_for_keyring(
         &mut self,
         channel: Id,
         below: Option<u64>,
         not_from: &[PublicKey],
+        for_names: bool,
     ) {
-        let (secret, request) = self.device.keyring_request_not_from(below, not_from);
+        let (secret, mut request) = self.device.keyring_request_not_from(below, not_from);
+        if let Some(pb::content::Kind::KeyringRequest(r)) = &mut request.kind {
+            r.for_names = for_names;
+        }
         let ch = self.channels.entry(channel).or_default();
         if ch.keyring.len() == SAVED_UP {
             ch.keyring.remove(0);

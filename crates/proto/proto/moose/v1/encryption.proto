@@ -285,6 +285,9 @@ message KeyringRequest {
   // first two reader devices not named, by SHA-256(seal_key || device
   // key).
   repeated bytes not_from = 91;
+  // Asked for the newest names key, which the answer carries as every
+  // message does: a device that lacks it leaves this to others.
+  bool for_names = 92;
 }
 
 // A keyring sealed to one request's key, so only the requesting device

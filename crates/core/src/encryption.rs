@@ -1427,6 +1427,7 @@ impl Device {
                 seal_key: public.as_bytes().to_vec(),
                 before_epoch,
                 not_from: not_from.iter().map(|m| m.as_bytes().to_vec()).collect(),
+                for_names: false,
             })),
         };
         (KeyringSecret(secret), content)

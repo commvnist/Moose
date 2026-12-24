@@ -9,7 +9,8 @@
 //! touched what it changes since the person made it, no change before it that
 //! touched the same was lost, and, where the connection dropped, little time
 //! went by. Otherwise the person is told that it wasn't made
-//! ([`Event::ChangeLost`]) and decides again.
+//! ([`Event::ChangeLost`]) and decides again. One the server refuses takes
+//! along only those behind it that touch the same.
 
 use std::collections::BTreeMap;
 
@@ -22,6 +23,10 @@ use crate::{Engine, Event, Keep, Pending, change_refused, decode_entry, open_cha
 /// connection dropped: servers take an entry for five minutes, by their
 /// clock.
 const STILL_MEANT_SECONDS: u64 = 4 * 60;
+
+/// An entry signed longer ago than this may have grown too old for a server
+/// whose clock is ahead.
+const SENT_JUST_NOW_SECONDS: u64 = 10;
 
 const CHANGED: &str = "It was changed since.";
 
@@ -136,6 +141,8 @@ enum Thing {
     Invite(Vec<u8>),
     Webhook(u64),
     Message(u64, Vec<u8>),
+    /// Who may do what in channels, as their category has it.
+    Synced,
 }
 
 /// What `change` by `author` is about; `None`: anything.
@@ -150,7 +157,9 @@ fn things(change: &Change, author: &[u8]) -> Option<Vec<Thing>> {
         Change::CreateChannel(c) => vec![Category(c.category)],
         Change::EditChannel(c) => {
             let into = c.category.map(Category);
-            into.into_iter().chain([Channel(c.channel)]).collect()
+            let synced = c.synced_with_category.map(|_| Synced);
+            let also = into.into_iter().chain(synced);
+            also.chain([Channel(c.channel)]).collect()
         }
         Change::DeleteChannel(c) => vec![Channel(c.channel)],
         Change::CreateRole(_) => vec![Roles],
@@ -164,14 +173,14 @@ fn things(change: &Change, author: &[u8]) -> Option<Vec<Thing>> {
         Change::SetOverwrite(o) => {
             use set_overwrite::{Subject, Target};
             let target = match o.target.as_ref()? {
-                Target::Channel(c) => Channel(*c),
-                Target::Category(c) => Category(*c),
+                Target::Channel(c) => vec![Channel(*c)],
+                Target::Category(c) => vec![Category(*c), Synced],
             };
             let subject = match o.subject.as_ref()? {
                 Subject::Role(r) => Role(*r),
                 Subject::Member(m) => member(m),
             };
-            vec![target, subject]
+            target.into_iter().chain([subject]).collect()
         }
         Change::CreateInvite(i) => vec![Invite(i.code_hash.clone())],
         Change::RevokeInvite(i) => vec![Invite(i.code_hash.clone())],
@@ -311,6 +320,41 @@ impl Engine {
         if self.changes_looked_at.map(|at| at + 1) == Some(sequence) {
             self.changes_looked_at = Some(sequence);
         }
+    }
+
+    /// The server won't have `entry`, which stood for `asked`, and says why:
+    /// those queued behind it go on, but for what touched the same. `anew`:
+    /// it may only have been too old by the server's clock, which is ahead of
+    /// this one.
+    pub(crate) fn change_refused_for_good(
+        &mut self,
+        entry: &Signed,
+        asked: Option<Asked>,
+        anew: bool,
+        why: String,
+    ) {
+        let sent_at = decode_entry(entry).map_or(self.now, |e| e.created_at);
+        if anew
+            && let Some(asked) = asked.as_ref().filter(|a| a.made.is_some())
+            && self.now.abs_diff(sent_at) > SENT_JUST_NOW_SECONDS
+        {
+            self.retried = true;
+            self.changes.push_front(asked.clone());
+            return self.submit_next();
+        }
+        let mut lost = Lost::default();
+        let me = self.identity();
+        if let Some(Asked { change, .. }) = &asked {
+            lost.add(change, things(change, me.as_bytes()), why.clone());
+        }
+        let waiting = self.changes.len();
+        let lost = self.with_what_relied_on(lost);
+        if self.changes.len() == waiting {
+            self.fail(None, why);
+        } else {
+            self.tell_lost(&lost);
+        }
+        self.submit_next();
     }
 
     /// Settles what is unanswered, the log being whole.
@@ -457,8 +501,13 @@ impl Engine {
         self.tell_lost(&lost);
     }
 
-    /// Drops with `lost` whatever queued relied on it.
-    fn drop_lost(&mut self, mut lost: Lost) {
+    /// Drops with `lost` whatever queued relied on it, and says so.
+    fn drop_lost(&mut self, lost: Lost) {
+        let lost = self.with_what_relied_on(lost);
+        self.tell_lost(&lost);
+    }
+
+    fn with_what_relied_on(&mut self, mut lost: Lost) -> Lost {
         let me = self.identity();
         self.changes.retain(|asked| {
             let about = things(&asked.change, me.as_bytes());
@@ -470,7 +519,7 @@ impl Engine {
             }
             alone
         });
-        self.tell_lost(&lost);
+        lost
     }
 
     /// One notice for all of `lost`.
@@ -883,6 +932,100 @@ mod tests {
                 panic!("closed: {closed}");
             };
             assert!(e.topic.is_some() && e.slowmode_seconds.is_none());
+        }
+    }
+
+    /// What is said once the entry in flight was refused.
+    fn refused(r: &mut Read, code: ErrorCode) -> (Vec<String>, Vec<String>) {
+        r.e.events.clear();
+        answered(r, Some(code));
+        let (mut failed, mut lost) = (Vec::new(), Vec::new());
+        for e in &r.e.events {
+            match e {
+                Event::Failed { message, .. } => failed.push(message.clone()),
+                Event::ChangeLost { message } => lost.push(message.clone()),
+                _ => {}
+            }
+        }
+        (failed, lost)
+    }
+
+    #[test]
+    fn a_refused_change_takes_along_only_what_touched_the_same() {
+        let deletion = |channel| {
+            Change::DeleteMessage(pb::DeleteMessage {
+                channel,
+                message_id: 7u64.to_be_bytes().to_vec(),
+            })
+        };
+        for code in [ErrorCode::NotPermitted, ErrorCode::Internal] {
+            let (mut r, member, _) = two_changes();
+            let (now, channel) = (r.e.now_ms, r.channel);
+            assert!(r.e.change(renamed(channel, "plans"), now));
+            assert!(r.e.change(deletion(channel), now));
+            let (failed, lost) = refused(&mut r, code);
+            assert_eq!((failed.len(), lost.len()), (0, 1), "one notice");
+            let both = "your change to a channel (2 times).";
+            assert!(lost[0].contains(both), "{lost:?}");
+            let next = submitted(&mut r).and_then(|s| open_change(&s));
+            assert_eq!(next, Some(unban(&member)));
+            // Nothing relied on this one: told as ever.
+            let (failed, lost) = refused(&mut r, code);
+            assert_eq!((failed.len(), lost.len()), (1, 0));
+            let next = submitted(&mut r).and_then(|s| open_change(&s));
+            assert_eq!(next, Some(deletion(channel)));
+            answered(&mut r, None);
+            assert_eq!(r.e.changes_waiting(), 0);
+        }
+    }
+
+    #[test]
+    fn a_channel_that_follows_its_category_meets_what_changes_the_category() {
+        let category = 9;
+        let follows = Change::EditChannel(pb::EditChannel {
+            channel: 5,
+            synced_with_category: Some(true),
+            ..Default::default()
+        });
+        let moved = Change::EditChannel(pb::EditChannel {
+            channel: 5,
+            category: Some(category),
+            ..Default::default()
+        });
+        let open = Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(set_overwrite::Target::Category(category)),
+            subject: Some(set_overwrite::Subject::Role(0)),
+            ..Default::default()
+        });
+        let about = |c: &Change| things(c, &[]);
+        for channel in [&follows, &moved] {
+            assert!(meet(about(channel).as_ref(), about(&open).as_ref()));
+            assert!(meet(about(&open).as_ref(), about(channel).as_ref()));
+        }
+        // Another setting of the channel has nothing to do with it.
+        assert!(!meet(about(&slow(5, 9)).as_ref(), about(&open).as_ref()));
+    }
+
+    #[test]
+    fn a_change_too_old_by_the_servers_clock_is_signed_anew_once() {
+        for refusals in [1, 2] {
+            let (mut r, sent) = on_its_way(slow(Read::owned().channel, 5));
+            r.e.set_time(r.e.now_ms + 3 * 60_000);
+            assert_eq!(back(&mut r), (Some(sent.clone()), None));
+            let told = refused(&mut r, ErrorCode::Clock);
+            assert_eq!(told, (vec![], vec![]));
+            let anew = submitted(&mut r).expect("it goes once more");
+            assert_eq!(open_change(&anew), open_change(&sent));
+            assert_eq!(decode_entry(&anew).unwrap().created_at, r.e.now);
+            if refusals == 1 {
+                answered(&mut r, None);
+            } else {
+                r.e.set_time(r.e.now_ms + 60_000);
+                let (failed, _) = refused(&mut r, ErrorCode::Clock);
+                assert_eq!(failed.len(), 1);
+                assert_eq!(submitted(&mut r), None);
+            }
+            assert_eq!(r.e.changes_waiting(), 0);
         }
     }
 

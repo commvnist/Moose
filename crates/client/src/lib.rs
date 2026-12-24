@@ -1671,10 +1671,9 @@ pub struct Engine {
     names_key_due_after: Option<KeyId>,
     /// Since when this device has held no key of the names here, Unix ms.
     names_lacked_since: Option<u64>,
-    /// When this device next asks another for the newest of them, Unix ms,
-    /// and how often it did on this connection ([`Engine::ask_for_names`]).
-    names_ask_at: Option<u64>,
-    names_asked: u32,
+    /// The newest of them, where this device lacks it, and when it asks
+    /// another for it ([`Engine::ask_for_names`]).
+    names_ask: Option<lost::NamesAsk>,
     /// The changes on their way that may name a key though others may hold
     /// one ([`Engine::change_anew`]).
     anew: Vec<Change>,
@@ -1892,8 +1891,7 @@ impl Engine {
             names_key_due_at: None,
             names_key_due_after: None,
             names_lacked_since: None,
-            names_ask_at: None,
-            names_asked: 0,
+            names_ask: None,
             anew: Vec::new(),
             names_key_row_at: None,
             names_key_looked: false,
@@ -3199,6 +3197,7 @@ impl Engine {
     pub fn take(&mut self) -> (Vec<Vec<u8>>, Vec<Event>) {
         // These follow from what was read and answered, which has no event.
         self.note_names_lacked();
+        self.plan_names_ask();
         let names = (
             self.names_lost(),
             self.may_name_anew(),
@@ -3690,8 +3689,7 @@ impl Engine {
             slot.retry_at = None;
         }
         self.outside_paused();
-        self.names_ask_at = None;
-        self.names_asked = 0;
+        self.names_ask = None;
         for channel in self.channels.values_mut() {
             // Keyring requests and answers belong to this connection's
             // view; history is asked for again on the next one, which
@@ -4916,7 +4914,7 @@ impl Engine {
             .chain(self.catch_up_wakeup())
             .chain(self.restoring_wakeup())
             .chain(self.missing_keys_wakeup())
-            .chain(self.names_ask_at)
+            .chain(self.names_ask.as_ref().and_then(lost::NamesAsk::wakeup))
             .chain(self.trust_wakeup())
             .chain(self.statuses_wakeup())
             .chain(self.calls_wakeup())
@@ -5904,6 +5902,7 @@ impl Engine {
                     return Ok(());
                 }
                 let submitted = submitted.or_else(|| open_change(&entry).map(Asked::from));
+                let refused = submitted.clone();
                 let change = submitted.filter(|_| self.member && (!self.retried || racing));
                 if let (Some(change), ErrorCode::EntryRefused | ErrorCode::StaleHead) =
                     (change, code)
@@ -5917,13 +5916,18 @@ impl Engine {
                     // Another entry landed between the head and the join.
                     self.request(Pending::Head, Request::GetHead(self.head_request()));
                 } else {
-                    self.retried = false;
+                    let again = std::mem::take(&mut self.retried);
+                    if self.member {
+                        let anew = code == ErrorCode::Clock && !again;
+                        self.change_refused_for_good(&entry, refused, anew, e.message);
+                        return Ok(());
+                    }
                     self.changes.clear();
                     let admission = matches!(
                         open_change(&entry),
                         Some(Change::Join(_) | Change::Found(_) | Change::RotateIdentity(_))
                     );
-                    if admission && !self.member {
+                    if admission {
                         let rotating =
                             matches!(open_change(&entry), Some(Change::RotateIdentity(_)));
                         let message = if code == ErrorCode::StaleHead && rotating {
@@ -9541,6 +9545,14 @@ impl Engine {
         let readers = self.current_readers(channel);
         let mine = self.keys.device.public();
         let let_in = self.let_in(channel, &opened.identity);
+        let asks_names = match &opened.content.kind {
+            Some(pb::content::Kind::KeyringRequest(r)) => r.for_names && opened.device != mine,
+            _ => false,
+        };
+        let answerable = |r: &Readers| r.history.contains(&opened.identity);
+        if asks_names && readers.as_ref().is_some_and(answerable) && self.leaves_names_ask() {
+            return;
+        }
         let group = self
             .slot_of(channel)
             .and_then(|slot| self.slots.get_mut(&slot))

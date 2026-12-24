@@ -27,11 +27,13 @@
 use moose_core::community::Community;
 use moose_core::identity::{self, Document};
 use moose_core::keys::PublicKey;
-use moose_core::names;
+use moose_core::names::{self, KeyId};
 use moose_core::permissions::Permissions;
 use moose_proto::v1 as pb;
 use moose_proto::v1::community_entry::Change;
 
+use crate::sealed::random_below;
+use crate::telling::TELL_EVERY_MS;
 use crate::{Engine, Id, Keep, Pending};
 
 /// How long a member who manages nothing waits for a message from someone
@@ -45,6 +47,37 @@ const NAMED_ANEW_AFTER_MS: u64 = 3 * 24 * 60 * 60 * 1000;
 const NAMES_ASK_AFTER_MS: u64 = 10_000;
 const NAMES_ASK_LONGER: u64 = 30;
 const NAMES_ASKS: u32 = 3;
+/// A newer key is told some time after it was named ([`TELL_EVERY_MS`]), and
+/// told on by others where a group couldn't take it yet: until then who
+/// holds older ones asks nobody.
+const NAMES_TOLD_MS: u64 = TELL_EVERY_MS + 2 * 60 * 1000;
+/// All who lack a key notice it at once. They ask at some moment within this
+/// time, the shorter one where they can read no name at all, and the first
+/// one's answer reaches the others.
+const NAMES_ASK_APART_MS: (u64, u64) = (5_000, 5 * 60 * 1000);
+
+/// When this device asks for the newest names key, which it lacks.
+pub(crate) struct NamesAsk {
+    id: KeyId,
+    /// It holds no other key of the names here.
+    blank: bool,
+    at: u64,
+    /// How often it, or another, asked on this connection.
+    asked: u32,
+}
+
+impl NamesAsk {
+    pub(crate) fn wakeup(&self) -> Option<u64> {
+        (self.asked < NAMES_ASKS).then_some(self.at)
+    }
+
+    /// Somebody asked: the next time is much later.
+    fn was_asked(&mut self, now: u64) {
+        self.asked += 1;
+        let longer = NAMES_ASK_LONGER.pow(self.asked);
+        self.at = now + NAMES_ASK_AFTER_MS * longer + random_below(NAMES_ASK_APART_MS.1);
+    }
+}
 
 const OR_ANEW: &str = "The names here can't be read on this device. A message from someone who can read them brings them back, or you can name everything anew.";
 const NOT_YET: &str = "The names here can't be read on this device yet. Try again once it is connected and has read the newest messages.";
@@ -122,37 +155,83 @@ impl Engine {
         }
     }
 
-    /// Asks for the newest names key where this device lacks it still: whoever
-    /// let it in may have lacked it too, or have an app of 0.10.0, which
-    /// tells it in messages alone. It asks as for older keys of a channel, as
-    /// every message carries the names keys, so the answer does.
-    pub(crate) fn ask_for_names(&mut self) {
-        let newest = self.community.as_ref().and_then(|c| c.names_key_newest);
-        let lacks = newest.is_some_and(|id| self.names_keys.get(&id).is_none());
-        let may = self.signed_in && self.member && !self.is_reading();
-        if !lacks || !may || self.names_asked >= NAMES_ASKS {
-            self.names_ask_at = None;
+    /// Plans to ask for the newest names key where this device lacks it:
+    /// whoever let it in may have lacked it too, or have an app of 0.10.0,
+    /// which tells it in messages alone.
+    pub(crate) fn plan_names_ask(&mut self) {
+        let Some(id) = self.newest_names_key_lacked() else {
+            self.names_ask = None;
+            return;
+        };
+        if !self.signed_in || !self.member {
+            return;
+        }
+        let blank = self.names_keys.roots().is_empty();
+        let same = |a: &NamesAsk| a.id == id && (a.blank == blank || a.asked > 0);
+        if self.names_ask.as_ref().is_some_and(same) {
             return;
         }
         let now = self.now_ms;
-        let at = *self.names_ask_at.get_or_insert(now + NAMES_ASK_AFTER_MS);
-        if now < at {
+        let (from, apart) = if blank {
+            (now, NAMES_ASK_APART_MS.0)
+        } else {
+            let c = self.community.as_ref();
+            let step = c.and_then(|c| c.names_steps.get(&names::check_of(&id)));
+            let named = step.map_or(0, |s| s.at.saturating_mul(1000)).min(now);
+            (now.max(named + NAMES_TOLD_MS), NAMES_ASK_APART_MS.1)
+        };
+        self.names_ask = Some(NamesAsk {
+            id,
+            blank,
+            at: from + NAMES_ASK_AFTER_MS + random_below(apart),
+            asked: 0,
+        });
+    }
+
+    fn newest_names_key_lacked(&self) -> Option<KeyId> {
+        let newest = self.community.as_ref()?.names_key_newest?;
+        self.names_keys.get(&newest).is_none().then_some(newest)
+    }
+
+    /// Asks for the newest names key once it is time. It asks as for older
+    /// keys of a channel, as every message carries the names keys, so the
+    /// answer does.
+    pub(crate) fn ask_for_names(&mut self) {
+        self.plan_names_ask();
+        let now = self.now_ms;
+        let due = |a: &&mut NamesAsk| a.wakeup().is_some_and(|at| now >= at);
+        if self.names_ask.as_mut().filter(due).is_none() {
             return;
         }
+        let may = self.signed_in && self.member && !self.is_reading() && !self.fetching_entries;
         let mut channels = self.text_channels().into_iter().map(|(ch, _)| ch);
-        let channel = channels.find(|&ch| !self.fetching_entries && self.may_answer(ch));
+        let channel = channels.find(|&ch| may && self.may_answer(ch));
+        let Some(ask) = &mut self.names_ask else {
+            return;
+        };
         let Some(channel) = channel else {
-            self.names_ask_at = Some(now + NAMES_ASK_AFTER_MS);
+            ask.at = now + NAMES_ASK_AFTER_MS;
             return;
         };
         // One that names somebody is answered by others too, should whoever
         // takes it on lack the key; this device's own is no member's.
         let me = self.device.device_key();
-        let not_from: &[PublicKey] = if self.names_asked == 0 { &[] } else { &[me] };
-        self.ask_for_keyring(channel, None, not_from);
-        self.names_ask_at =
-            Some(now + NAMES_ASK_AFTER_MS * NAMES_ASK_LONGER.pow(self.names_asked + 1));
-        self.names_asked += 1;
+        let not_from: &[PublicKey] = if ask.asked == 0 { &[] } else { &[me] };
+        ask.was_asked(now);
+        self.ask_for_keyring(channel, None, not_from, true);
+    }
+
+    /// Another member's device asks for the newest names key: whether this
+    /// one leaves that to others, as it lacks it itself. The answer reaches
+    /// it too, so it needn't ask as well.
+    pub(crate) fn leaves_names_ask(&mut self) -> bool {
+        let lacks = self.newest_names_key_lacked().is_some();
+        self.plan_names_ask();
+        let now = self.now_ms;
+        if let Some(ask) = self.names_ask.as_mut().filter(|a| a.asked < NAMES_ASKS) {
+            ask.was_asked(now);
+        }
+        lacks
     }
 
     /// Whether another device in `channel`'s group could answer this one.
