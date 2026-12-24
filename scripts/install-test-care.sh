@@ -359,9 +359,15 @@ precious" && [ "$(cd "$there" && find 2*Z files -type f | sort)" = "$before" ]
 check "the guide's lines delete old copies there and what only they name, and no more" clear_old
 
 # Something else answers under its name.
-echo 'nas ssh-ed25519 AAAA' > "$WORK/stack/copies/known"
+cp "$WORK/stack/copies/known" "$WORK/known"
+ssh-keygen -q -t ed25519 -N '' -f "$WORK/another"
+echo "[127.0.0.1]:2222 $(cut -d ' ' -f 1,2 "$WORK/another.pub")" > "$WORK/stack/copies/known"
 set_up kept
-check "with another fingerprint than before, nothing goes there until its owner says so" "[ ! -e '$WORK/stack/copies/on' ] && grep -q 'show the fingerprint it had before' '$WORK/out'"
+check "another fingerprint than before is said" "grep -q 'show the fingerprint it had before' '$WORK/out' && grep -q 'Nothing is copied there until' '$WORK/out'"
+fails_here backup-copy now
+check "and nothing goes there until its owner has said that it's right" "told copy-failed | grep -q 'Z refused\$' && grep -q 'To set it up again: sudo moose backup-copy .*:kept --port 2222' '$WORK/out'"
+cp "$WORK/known" "$WORK/stack/copies/known"
+does_here backup-copy now
 
 # Another folder there, and backups that are encrypted from now on.
 set_up kept2
@@ -370,7 +376,7 @@ does_here backup-copy now
 check "another folder gets a key of its own, and the copies" "[ -d '/home/$OTHER/kept2/$(basename "$(newest)")' ] && [ \"\$(grep -c '^restrict,' /home/$OTHER/.ssh/authorized_keys)\" = 2 ]"
 : > "$WORK/stack/backup-recipient"
 fails_here backup-copy now
-check "with a key set, one that is still readable isn't sent" "grep -q 'is still readable, so it isn.t copied' '$WORK/out'"
+check "with a key set, one that is still readable isn't sent" "grep -q 'is still readable, so it isn.t copied' '$WORK/out' && told copy-failed | grep -q 'Z other\$'"
 rm "$WORK/stack/backup-recipient"
 
 kill "$(cat "$WORK/sshd.pid")"

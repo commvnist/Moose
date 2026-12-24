@@ -1254,6 +1254,9 @@ switch() { # switch <domain> <whether HTTPS worked before: yes, here or no>
         go_back "$1"
         return 1
     fi
+    # Noted before it is tried: if even that stops the machine, it isn't tried
+    # again each night.
+    [ -z "$TRYING" ] || tell update-failed "$(date -u +%FT%TZ) $TRYING"
     for f in $STATE; do [ ! -f "$NEXT/$f" ] || put_in_use "$NEXT/$f" "$DIR/$f" || WHY="$(no_room)"; done
     [ ! -f "$NEXT/.newest" ] || rm -f "${DIR:?}/.held"
     if [ -n "$WHY" ]; then :
@@ -2256,9 +2259,6 @@ apply_next() { # apply_next <domain> <what to call the change: The update, say>
         warn "People are in a call, so the new version waits until tomorrow night"
         exit 0
     fi
-    # Noted before it is tried: if even that stops the machine, it isn't tried
-    # again each night.
-    [ -z "$TRYING" ] || tell update-failed "$(date -u +%FT%TZ) $TRYING"
     doing "Starting the server"
     ! switch "$1" "$before" || { tell undone ""; return 0; }
     good="$(cat "$GOOD/version")"
@@ -2625,7 +2625,7 @@ copy_ssh() {
 
 # backup-copy: has backups copied to another machine each night.
 backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] | now | off]
-    local to port readable who folder kind said answer
+    local to port readable who folder kind said answer known
     to="" port=22 readable=""
     while [ "$#" -gt 0 ]; do
         case "$1" in
@@ -2696,14 +2696,16 @@ backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] |
     # Another machine or folder gets a key of its own: the line for the old one
     # goes on naming the old folder.
     if [ "$(copy_part who):$(copy_part folder)" != "$who:$folder" ]; then rm -f "$COPIES/on" "$COPIES/key" "$COPIES/key.pub"; fi
-    # Nothing goes to a machine that shows another key than before, until its
-    # owner has said that it's the right one.
-    if [ -s "$COPIES/known" ] && [ "$(cat "$COPIES/known")" != "$said" ]; then
-        rm -f "$COPIES/on"
+    # A machine that shows another key than before isn't sent anything until its
+    # owner has said that it's the right one. Up to then the old key counts, so
+    # each copy fails and that is told.
+    known="$COPIES/known"
+    if [ -s "$known" ] && [ "$(copy_part who):$(copy_part port)" = "$who:$port" ] && [ "$(cut -d ' ' -f 2,3 "$known")" != "$(printf '%s' "$said" | cut -d ' ' -f 2,3)" ]; then
+        known="$COPIES/known-now"
         warn "${who#*@} doesn't show the fingerprint it had before. Unless you set it up anew or changed its SSH, something else may answer under its name"
     fi
     { [ -s "$COPIES/key" ] || ssh-keygen -q -t ed25519 -N '' -C moose-backups -f "$COPIES/key" 2>> "$LOG"; } \
-        && put_text "$COPIES/known" "$said" && put_text "$COPIES/to" "who $who
+        && put_text "$known" "$said" && put_text "$COPIES/to" "who $who
 port $port
 folder $folder" || fail "$(no_room) $SAFE"
     say "1. Sign in on ${who#*@} as ${who%%@*}, and paste this there, all of it as one line:"
@@ -2716,10 +2718,12 @@ folder $folder" || fail "$(no_room) $SAFE"
     say "2. It ends by showing that machine's fingerprint. It has to be this one, or"
     say "   something else answers under its name:"
     say ""
-    say "   $(ssh-keygen -lf "$COPIES/known" 2>/dev/null | cut -d ' ' -f 2)"
+    say "   $(ssh-keygen -lf "$known" 2>/dev/null | cut -d ' ' -f 2)"
     say ""
     SAFE="Paste that line there, then run: sudo $MOOSE backup-copy now. It copies each night once that has worked."
+    [ "$known" = "$COPIES/known" ] || SAFE="Nothing is copied there until you have compared the two at a terminal, with this same command, and pressed Enter."
     answer="$(ask "Once both are done, press Enter (Ctrl-C to stop):")" || { say "$SAFE"; return; }
+    [ "$known" = "$COPIES/known" ] || put_in_use "$known" "$COPIES/known" || fail "$(no_room) $SAFE"
     copy_now || fail "The copy didn't work: $WHY $SAFE"
     say_copied
 }
@@ -2746,12 +2750,19 @@ say_copied() {
 # links, so other commands needn't wait for a slow line. Sets WHY and WHY_WORD
 # when it fails.
 copy_now() {
-    local out b f code said names
     WHY="" WHY_WORD=other
     exec 8> "$COPIES/.lock"
     flock -n 8 || { WHY="another copy is still under way."; return 1; }
-    out="$DIR/backups/.out"
+    JOB=copy
     begin 3600
+    JOB=""
+    ! copy_them || return 0
+    tell copy-failed "$(date -u +%FT%TZ) $WHY_WORD"
+    return 1
+}
+copy_them() {
+    local out b f code said names
+    out="$DIR/backups/.out"
     rm -rf "${out:?}"
     names=""
     (umask 077; mkdir -p "$out/files") 2>> "$LOG" || { WHY="$(no_room)"; return 1; }
@@ -2779,12 +2790,11 @@ copy_now() {
     if [ "$code" != 0 ]; then
         printf '%s\n' "$said" >> "$LOG"
         case "$said" in
-            *'Permission denied'* | *'verification failed'* | *'IDENTIFICATION HAS CHANGED'*) WHY_WORD=refused WHY="$(copy_part who) doesn't let this server in, or is another machine than when this was set up." ;;
+            *'Permission denied'* | *'verification failed'* | *'IDENTIFICATION HAS CHANGED'*) WHY_WORD=refused WHY="$(copy_part who) doesn't let this server in, or is another machine than when this was set up. To set it up again: sudo $MOOSE backup-copy $(copy_part who):$(copy_part folder)$([ "$(copy_part port)" = 22 ] || printf ' --port %s' "$(copy_part port)")." ;;
             *'No space left'* | *'quota exceeded'*) WHY_WORD=disk-full WHY="the disk of $(copy_part who) is full." ;;
             *) case "$code" in 255 | 10 | 12 | 30 | 35) WHY_WORD=unreachable ;; esac
                 WHY="$(printf '%s\n' "$said" | grep -v '^rsync error' | last_line)." ;;
         esac
-        tell copy-failed "$(date -u +%FT%TZ) $WHY_WORD"
         return 1
     fi
     : > "$COPIES/on"
