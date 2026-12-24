@@ -38,7 +38,7 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter };
+globalThis.inside = { afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -390,6 +390,46 @@ test("messages that stay are shown once all those after them have gone, with a s
   await four.page.close();
   const five = await tab(context);
   await expect.poll(() => shows(five)).toEqual(["stays 1", "stays 2", "stays 3"]);
+});
+
+test("a place that a reply needs shows once it is known, without a server too", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await kept(one, [
+    day(1, "over", 90_000),
+    message(2, "stays"),
+    day(3, "over too", 90_000),
+    message(4, "a reply", { replyTo: 3, targetRef: "r3" }),
+    message(5, "another", { replyTo: 1, targetRef: "r1" }),
+  ]);
+  // Kept by 0.9.2, which notes nothing of what a reply names.
+  await one.worker.evaluate(
+    () =>
+      new Promise<void>((done) => {
+        const asked = indexedDB.open("moose-history");
+        asked.onsuccess = () => {
+          const tx = asked.result.transaction("meta", "readwrite");
+          for (const kind of ["answers", "linked"]) tx.objectStore("meta").delete(IDBKeyRange.bound([kind], [kind, []]));
+          tx.oncomplete = () => (asked.result.close(), done());
+        };
+      }),
+  );
+  await one.page.close();
+  const two = await loaded(context);
+  await two.worker.evaluate(async () => {
+    const g = globalThis as any;
+    const { History } = await import("/src/store.ts" as string);
+    const { linkPart } = History.prototype;
+    History.prototype.linkPart = async function (...of: unknown[]) {
+      // As where they are too many for one part before the first read.
+      return g.parts++ ? linkPart.apply(this, of) : of[2];
+    };
+    g.parts = 0;
+    await g.inside.serve({ op: "init" });
+  });
+  await expect.poll(() => shows(two)).toEqual(["stays", "", "a reply", "another"]);
+  // The page hears that one lies before them.
+  await expect.poll(() => two.worker.evaluate((room) => (globalThis as any).inside.spans(room)[1]?.before, ROOM)).toBe(1);
 });
 
 test("one's own message keeps its time once a clock that was behind is put right", async ({ context }) => {

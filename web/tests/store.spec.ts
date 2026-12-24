@@ -789,6 +789,43 @@ test("after a while on 0.9.2, which knows no such messages, they go as before an
   expect(found.after).toEqual(["(1)", "stays", "reply 6", "new there", "new here"]);
 });
 
+test("the first read of a long channel after a while on 0.9.2 doesn't wait until all its replies are known", async ({ tab }) => {
+  const page = await tab();
+  await sweeping(page);
+  const found = await page.evaluate(
+    async ([place, root, reply, one]) => {
+      const { messages: history, holds } = globalThis as any;
+      history.keep(place, root);
+      for (let id = 2; id < 1500; id += 1) history.keep(place, { ...one, id, ref: `r${id}`, hash: `h${id}` });
+      history.keep(place, reply);
+      await holds();
+      const before = await import("/tests/data/store-0.9.2.js" as string);
+      const old = await (await before.Store.open()).openHistory(() => {});
+      old.keep(place, { ...one, id: 1600, ref: "r1600", hash: "h1600" });
+      await old.newest(place, 1);
+      const now = await store.openHistory(() => {});
+      now.over = () => 150;
+      const known = new Promise((done) => (now.linked = (at: any, channel: number) => done([at.where, channel])));
+      let opened = 0;
+      const { open } = now;
+      now.open = function (rows: unknown[]) {
+        opened += rows.length;
+        return open.call(this, rows);
+      };
+      const say = (messages: any[]) => messages.map((m) => (m.disappeared ? `(${m.id})` : m.text));
+      const read = say((await now.newest(place, 3)).messages);
+      const first = opened;
+      return { read, first, known: await known, then: say(await now.some(place, 1, [1])) };
+    },
+    [place, timed(1, "a root"), replyTo(1, 1500), message(2, "stays")] as const,
+  );
+  expect(found.read).toEqual(["stays", "reply 1500", "stays"]);
+  // One part of them, and what is shown.
+  expect(found.first).toBeLessThan(300);
+  expect(found.known).toEqual([place.where, 1]);
+  expect(found.then).toEqual(["(1)"]);
+});
+
 test("a tab that opened before another set a lock deletes nothing", async ({ tab }) => {
   const page = await tab();
   await sweeping(page);

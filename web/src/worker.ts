@@ -13500,6 +13500,12 @@ async function openHistory(): Promise<History> {
     push();
   });
   opened.over = overAt;
+  opened.linked = (place, channel) => {
+    const k = placeKnown(place.where);
+    if (!k || placeOf(place.where, k)?.root !== place.root) return;
+    // One may lie before all that is shown: the page asks for it then.
+    void showLeft(place.where, k, [channel]).then(() => readingOf(place.where, k, channel, true)?.count());
+  };
   return opened;
 }
 

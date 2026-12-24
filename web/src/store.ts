@@ -2862,6 +2862,13 @@ export class History {
   /// Up to when the messages of a place are over (expiry.ts): whatever reads
   /// what is kept leaves them out, though they may still be here.
   over: (place: Place) => number = () => 0;
+  /// Hears that places which replies need are known in a channel that was
+  /// read without them.
+  linked: (place: Place, channel: number) => void = () => {};
+  /// The channels being looked through for what names what (`link`), and
+  /// those of them where a message kept meanwhile got a time.
+  private linking = new Map<string, Promise<void>>();
+  private linkAgain = new Set<string>();
 
   /// Whether the search index is kept up here (not in `adoptAll`'s copy).
   private live = true;
@@ -3514,45 +3521,61 @@ export class History {
 
   /// Notes what names what in `channel`, unless that is noted: an app from
   /// before messages disappeared may have kept some of it since. It wrote no
-  /// time either beside a message it kept again. `run`: how each part of it
-  /// waits its turn.
-  private async link(place: Place, channel: number, run: <T>(what: string, job: () => Promise<T>) => Promise<T> = (what, job) => this.run(what, job)): Promise<void> {
+  /// time either beside a message it kept again. In parts, each in its turn;
+  /// `from`: after which message, where that is known.
+  private link(place: Place, channel: number, from: number | null = null): Promise<void> {
+    const name = channelName(place, channel);
+    const under = this.linking.get(name);
+    if (under) return under;
+    const linking = (async () => {
+      let after = from ?? (await this.run("look for replies", () => this.unlinked(place, channel)));
+      while (after !== null && !this.ended) {
+        const from: number = after;
+        after = await this.run("look for replies", () => this.linkPart(place, channel, from));
+      }
+    })().finally(() => this.linking.delete(name));
+    this.linking.set(name, linking);
+    return linking;
+  }
+
+  /// After which message of `channel` there may be some that name one which
+  /// disappears and aren't noted; null where all are.
+  private unlinked(place: Place, channel: number): Promise<number | null> {
+    this.linkAgain.delete(channelName(place, channel));
+    return transaction(this.db, "readonly", async (tx) => {
+      const meta = tx.objectStore(META);
+      const [bytes, was, linked] = await Promise.all([BYTES, NOTED, [LINKED, place.where, place.root, channel]].map((k) => request<unknown>(meta.get(k))));
+      if (linked && bytes === was) return null;
+      // What names a message that disappears comes after it.
+      const ids = (await dueKeys(tx, Infinity)).filter((k) => k[2] === place.where && k[3] === place.root && k[4] === channel).map((k) => k[5]);
+      return ids.length > 0 ? ids.reduce((least, id) => Math.min(least, id)) - 1 : null;
+    });
+  }
+
+  /// One part of `link`, after message `from`; answers where the next begins.
+  private async linkPart(place: Place, channel: number, from: number): Promise<number | null> {
     const at = (id: number): Key => [place.where, place.root, channel, id];
-    const done = [LINKED, place.where, place.root, channel];
-    let after = await run("look for replies", () =>
-      transaction(this.db, "readonly", async (tx) => {
-        const meta = tx.objectStore(META);
-        const [bytes, was, linked] = await Promise.all([BYTES, NOTED, done].map((k) => request<unknown>(meta.get(k))));
-        if (linked && bytes === was) return null;
-        // What names a message that disappears comes after it.
-        const ids = (await dueKeys(tx, Infinity)).filter((k) => k[2] === place.where && k[3] === place.root && k[4] === channel).map((k) => k[5]);
-        return ids.length > 0 ? ids.reduce((least, id) => Math.min(least, id)) - 1 : null;
-      }),
-    );
-    while (after !== null) {
-      const from: number = after;
-      after = await run("look for replies", async () => {
-        const rows = await readAll<Row>(this.db, MESSAGES, IDBKeyRange.bound(at(from), at(Infinity), true), LOOKED);
-        const messages = await this.open(rows);
-        const iv = new Map(rows.map((row) => [row.k[3], row.iv]));
-        const more = rows.length === LOOKED;
-        await transaction(this.db, "readwrite", async (tx) => {
-          await this.checkGeneration(tx);
-          const [store, meta] = [tx.objectStore(MESSAGES), tx.objectStore(META)];
-          for (const m of messages) {
-            const row = await request<Row | undefined>(store.get(at(m.id)));
-            if (!row || !sameBytes(row.iv, iv.get(m.id)!)) continue;
-            const say = noted(m);
-            if (row.due !== say.due || row.left !== say.left) store.put({ ...row, ...say });
-            await note(store, meta, { ...row, ...say }, linksOf(m));
-          }
-          if (more) return;
-          countBytes(meta, await bytesIn(meta));
-          meta.put(true, done);
-        });
-        return more ? rows[rows.length - 1].k[3] : null;
-      });
-    }
+    const rows = await readAll<Row>(this.db, MESSAGES, IDBKeyRange.bound(at(from), at(Infinity), true), LOOKED);
+    const messages = await this.open(rows);
+    const iv = new Map(rows.map((row) => [row.k[3], row.iv]));
+    const more = rows.length === LOOKED;
+    // One kept meanwhile has a time now, and what names it lies behind.
+    const again = !more && this.linkAgain.has(channelName(place, channel));
+    await transaction(this.db, "readwrite", async (tx) => {
+      await this.checkGeneration(tx);
+      const [store, meta] = [tx.objectStore(MESSAGES), tx.objectStore(META)];
+      for (const m of messages) {
+        const row = await request<Row | undefined>(store.get(at(m.id)));
+        if (!row || !sameBytes(row.iv, iv.get(m.id)!)) continue;
+        const say = noted(m);
+        if (row.due !== say.due || row.left !== say.left) store.put({ ...row, ...say });
+        await note(store, meta, { ...row, ...say }, linksOf(m));
+      }
+      if (more || again) return;
+      countBytes(meta, await bytesIn(meta));
+      meta.put(true, [LINKED, place.where, place.root, channel]);
+    });
+    return more ? rows[rows.length - 1].k[3] : again ? this.unlinked(place, channel) : null;
   }
 
   /// Whether messages of `place` are kept that are over after `from`, up to
@@ -3565,13 +3588,29 @@ export class History {
 
   /// As a read begins: notes what names what in the channels at `place`, or
   /// in one, that have messages which are over, so that none is read without
-  /// the place it belongs to.
+  /// the place it belongs to. What takes more than one part goes on beside
+  /// the reading, which shows nothing of what is over until then: once all is
+  /// noted, `linked` hears of it.
   private async linkOver(place: Place, channel?: number): Promise<void> {
     const until = this.over(place);
     const due = await transaction(this.db, "readonly", (tx) => dueKeys(tx, until));
     const channels = new Set(due.filter((k) => k[2] === place.where && k[3] === place.root && (channel === undefined || k[4] === channel)).map((k) => k[4]));
+    let looked = false;
     try {
-      for (const of of channels) await this.link(place, of, (_, job) => job());
+      for (const of of channels) {
+        if (this.linking.has(channelName(place, of))) continue;
+        let after = await this.unlinked(place, of);
+        if (after !== null && !looked) {
+          looked = true;
+          after = await this.linkPart(place, of, after);
+        }
+        if (after === null) continue;
+        void this.link(place, of, after).then(
+          () => this.ended || this.linked(place, of),
+          // Said by `run`; the next read tries again.
+          () => undefined,
+        );
+      }
     } catch (error) {
       if (error instanceof StaleKey) throw error;
       // The disk is full, say: what is there can still be read.
@@ -3859,7 +3898,10 @@ export class History {
           store.put(row);
           if (old?.due !== undefined && old.due !== row.due) meta.delete([DUE, old.due, ...row.k]);
           // What names it wasn't noted while it was to stay.
-          if (old && !old.left && old.due === undefined && row.due !== undefined) meta.delete([LINKED, ...row.k.slice(0, 3)]);
+          if (old && !old.left && old.due === undefined && row.due !== undefined) {
+            meta.delete([LINKED, ...row.k.slice(0, 3)]);
+            this.linkAgain.add(channelName({ where: row.k[0], root: row.k[1] }, row.k[2]));
+          }
           await note(store, meta, row, links);
         }
         bytes = await this.dropOldest(store, bytes, this.limit, dropped);
