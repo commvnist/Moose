@@ -6791,6 +6791,24 @@ async function setCommunityTimer(page: Page, choice: string) {
   await expect(settings).toHaveCount(0);
 }
 
+test("a new device says that earlier messages come once another one is open, and shows them then", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const { page, origin, signIn, end } = await oneHome(browser, 116, "lk");
+  try {
+    await says(page, "said before");
+    await page.goto("about:blank");
+    const laptop = await signIn();
+    const empty = laptop.locator(".messages .empty");
+    await expect(empty).toHaveText("Earlier messages show here once another device that has them is open.", { timeout: 90_000 });
+    await screen(laptop, "90-earlier-messages");
+    await page.goto(origin);
+    await arrived(laptop, "said before");
+    await expect(empty).toHaveCount(0);
+  } finally {
+    await end();
+  }
+});
+
 test("a device closed as soon as it has signed in writes when it is back, and reads all that was said once someone else is", async ({ browser }) => {
   test.setTimeout(240_000);
   const { page, signIn, end } = await oneHome(browser, 140, "sq");
