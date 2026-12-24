@@ -105,9 +105,9 @@ What Moose can't do now stands in one place, in the
 - **A phone or browser that loses its connection without a word is notified of
   what it missed.** Until now a device that was switched off, lost its network
   or was put to sleep counted as connected for up to two minutes, and nothing
-  told it of messages from that time. It is now woken within about half a
-  minute, or within about two minutes if only the app sleeps. For
-  conversations on another server, that server and your own both need 0.11.
+  told it of messages from that time. In conversations and communities on the
+  server it is connected to, it is now woken within about half a minute, or
+  within about two minutes if only the app sleeps.
 - **A new device shows the names of channels at once,** also where nobody has
   written yet.
 - **A message no longer waits without end** when a server leaves out what is

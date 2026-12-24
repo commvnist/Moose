@@ -1019,8 +1019,7 @@ A device that is connected gets messages directly and isn't woken. When one
 vanishes without closing its connection, as a phone that is switched off or
 loses its network does, the server notices after the next message for it and
 wakes it within about half a minute. It takes up to two minutes when the
-device still answers but the app sleeps. For a conversation on another server, both
-servers need 0.11. What waits for this is kept in
+device still answers but the app sleeps. What waits for this is kept in
 memory only, so a restart of the server drops it. An app that sleeps while its
 browser still answers isn't woken either if your proxy closes the connection
 in good order, as it does when it is restarted. A message from another server
