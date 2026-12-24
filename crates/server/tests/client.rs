@@ -10919,8 +10919,15 @@ async fn a_device_without_the_names_key_writes_no_name_in_the_clear() {
         now,
     ));
     let (frames, events) = bob_peer.engine.take();
-    assert!(frames.is_empty());
-    assert!(matches!(&events[..], [Event::Failed { channel: None, .. }]));
+    // What it asks for after a start may go out now; no change does.
+    for frame in &frames {
+        let request = pb::ClientFrame::decode(frame.as_slice()).unwrap().request;
+        let changes = matches!(request, Some(pb::client_frame::Request::SubmitEntry(_)));
+        assert!(!changes, "{request:?}");
+        assert!(!frame.windows(5).any(|w| w == b"Bobby"), "{request:?}");
+    }
+    let refused = |e: &&Event| matches!(e, Event::Failed { channel: None, .. });
+    assert_eq!(events.iter().filter(refused).count(), 1, "{events:?}");
 }
 
 #[tokio::test]
