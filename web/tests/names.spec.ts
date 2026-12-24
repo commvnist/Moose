@@ -59,7 +59,9 @@ async function open(page: Page, changed: Partial<Community>, more: Partial<Scree
         };`,
     }),
   );
-  await page.goto("/");
+  // Leaving the phone's width steps the history back, which calls off a
+  // page opened that moment.
+  await expect(() => page.goto("/")).toPass();
   await expect(page.getByRole("heading", { name: more.atHome ? "Home" : "Book club" })).toBeVisible();
 }
 

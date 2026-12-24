@@ -3417,7 +3417,8 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         changed = true;
         break;
       case "changeLost":
-        screen.changesLost = [...(screen.changesLost ?? []), event.message];
+        keepLost(c.host, event.message);
+        screen.changesLost = lostIn(c.host);
         screen.failures += 1;
         changed = true;
         break;
@@ -4928,6 +4929,7 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   c.screen.ready = [];
   c.screen.waiting = [];
   c.screen.awaits = {};
+  c.screen.changesLost = lostIn(c.host);
   c.screen.lacking = [];
   c.screen.earlier = [];
   c.screen.spans = {};
@@ -5452,6 +5454,7 @@ function giveWayCommunity(c: Conn, domain: string, space: string) {
   c.screen.ready = [];
   c.screen.waiting = [];
   c.screen.awaits = {};
+  c.screen.changesLost = lostIn(c.host);
   c.screen.lacking = [];
   c.screen.earlier = [];
   c.screen.spans = {};
@@ -5548,6 +5551,36 @@ const over = (was: Required<WrittenChanges>, now: Required<WrittenChanges>): Req
 });
 
 const isNothing = (changes: Required<WrittenChanges>) => Object.values(changes).every((by) => Object.keys(by).length === 0);
+
+/// The changes that weren't made as the connection dropped, by the key each
+/// is kept under with the drafts, sealed as they are, until it was read.
+const lost = new Map<string, string>();
+const LOST = "\u0000lost ";
+
+/// Those of the community or conversation `place`, the oldest first.
+const lostIn = (place: string) =>
+  [...lost]
+    .filter(([key]) => key.startsWith(place + LOST))
+    .sort(([a], [b]) => (a < b ? -1 : 1))
+    .map(([, text]) => text);
+
+/// Kept in the write that takes what the engine now holds of it: nothing.
+function keepLost(place: string, text: string) {
+  const at = String(Date.now()).padStart(15, "0");
+  const key = `${place}${LOST}${at} ${String(lost.size).padStart(4, "0")} ${TAB}`;
+  lost.set(key, text);
+  along.drafts[key] = { text };
+  keepSoon();
+}
+
+/// The first of `place` was read, if it is `text`.
+function lostRead(place: string, text: string) {
+  const [first] = [...lost.keys()].filter((key) => key.startsWith(place + LOST)).sort();
+  if (first === undefined || lost.get(first) !== text) return;
+  lost.delete(first);
+  along.drafts[first] = null;
+  keepSoon();
+}
 
 /// Has `write` keep what changed of what is written here, where devices keep
 /// messages at all, in one write with what else it keeps: for `saves`, the
@@ -5672,6 +5705,13 @@ function ownEdit(key: string): KeptEdit | undefined {
 function forgetRefused(keys: string[]) {
   let shown = false;
   for (const key of keys) {
+    if (lost.delete(key)) {
+      const where = placeOfKey(key);
+      const k = placeKnown(where);
+      if (k) k.screen.changesLost = lostIn(where);
+      shown = true;
+      continue;
+    }
     if (ownEdit(key) || !keptEdits.delete(key)) continue;
     delete along.drafts[key];
     delete carried.drafts[key];
@@ -5717,7 +5757,7 @@ function forgetKept(place: string) {
   for (const key of Object.keys(along.drafts)) if (here(key)) along.drafts[key] = null;
   for (const [key, x] of Object.entries(along.unsent)) if (x?.where === place) along.unsent[key] = null;
   for (const [key, x] of unsent) if (x.where === place) unsent.delete(key);
-  for (const written of [typed, keptEdits]) for (const key of written.keys()) if (here(key)) written.delete(key);
+  for (const written of [typed, keptEdits, lost]) for (const key of written.keys()) if (here(key)) written.delete(key);
   (history ?? held)?.forget(place);
   if (saved?.read) delete saved.read[place];
   if (saved?.notify) delete saved.notify.tokens[place];
@@ -6997,6 +7037,7 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
   s.screen.ready = [];
   s.screen.waiting = [];
   s.screen.awaits = {};
+  s.screen.changesLost = lostIn(s.key);
   s.screen.lacking = [];
   s.screen.earlier = [];
   s.screen.spans = {};
@@ -7206,7 +7247,8 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         changed = true;
         break;
       case "changeLost":
-        screen.changesLost = [...(screen.changesLost ?? []), event.message];
+        keepLost(s.key, event.message);
+        screen.changesLost = lostIn(s.key);
         screen.failures += 1;
         changed = true;
         break;
@@ -8781,6 +8823,7 @@ function giveWay(from: Conn, s: Space, domain: string, space: string) {
   s.screen.ready = [];
   s.screen.waiting = [];
   s.screen.awaits = {};
+  s.screen.changesLost = lostIn(s.key);
   s.screen.lacking = [];
   s.screen.earlier = [];
   s.screen.spans = {};
@@ -14128,6 +14171,7 @@ async function openAccount(step?: string): Promise<Opened> {
   unsent.clear();
   typed.clear();
   keptEdits.clear();
+  lost.clear();
   gone.clear();
   opened = false;
   writtenAs = null;
@@ -14138,6 +14182,7 @@ async function openAccount(step?: string): Promise<Opened> {
     for (const [key, kept] of Object.entries(written.unsent)) unsent.set(key, kept);
     for (const [id, how] of Object.entries(written.gone)) gone.set(id, how);
     for (const [key, edit] of Object.entries(written.drafts)) if (edit.ref) keptEdits.set(key, edit as KeptEdit);
+    for (const [key, { text }] of Object.entries(written.drafts)) if (key.includes(LOST)) lost.set(key, text);
     postMessage({ type: "drafts", drafts: written.drafts } satisfies Push);
   }
   store.onAside = () => void lookForAside();
@@ -15305,9 +15350,10 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return c.screen.failures === failures;
     }
     case "changeLostRead": {
-      const screen = (request.key !== undefined ? findSpace(request.key) : conns.get(on ?? active))?.screen;
-      const [first, ...rest] = screen?.changesLost ?? [];
-      if (screen && first === request.text) screen.changesLost = rest;
+      const place = request.key ?? on ?? active;
+      lostRead(place, request.text);
+      const k = placeKnown(place);
+      if (k) k.screen.changesLost = lostIn(place);
       push();
       return null;
     }

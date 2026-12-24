@@ -8114,6 +8114,17 @@ test("a recovery key nobody saved is asked about in its last days, and then only
     const account = await settingsOf(page, "Account");
     await expect(account.getByText("The copy on this device can't be opened any more")).toBeVisible({ timeout: 30_000 });
     await screen(page, "85-copy-shut");
+    // Whoever lost the key hears that it takes the key to make a new one.
+    await expect(account.getByText("If you lost it, nobody can give you a new one.")).toBeVisible();
+    await account.getByRole("button", { name: "Replace recovery key…" }).click();
+    const replace = page.getByRole("dialog", { name: "New recovery key" });
+    await expect(replace).toContainText("only a new account has a recovery key again");
+    await screen(page, "85-key-lost");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await screen(page, "85-phone-key-lost");
+    await replace.getByRole("button", { name: "Cancel" }).click();
+    await screen(page, "85-phone-copy-shut");
+    await page.setViewportSize({ width: 1280, height: 800 });
     // The key typed says that its owner has it.
     await account.getByRole("button", { name: "Check recovery key…" }).click();
     const check = page.getByRole("dialog", { name: "Check your recovery key" });
@@ -8189,6 +8200,39 @@ test("someone whose app kept no copy of their recovery key is asked for one in i
     await expect((await settingsOf(bea, "Account")).getByText("The copy on this device can't be opened any more")).toBeVisible({ timeout: 30_000 });
   } finally {
     for (const context of contexts) await context.close();
+    await end();
+  }
+});
+
+test("a password changes on a full disk too, and the copy of the recovery key that couldn't follow says that it can't be opened", async ({ browser }) => {
+  test.setTimeout(120_000);
+  const { page, end } = await oneHome(browser, 124, "fd", cuttable);
+  const first = "correct horse battery";
+  const second = "a second horse battery";
+  try {
+    await expect.poll(() => keptCopies(page)).not.toBeNull();
+    await changeKept(page, { set: { recoveryMadeAt: Date.now() - 31 * DAYS } });
+    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    const before = await keptCopies(page);
+
+    await failWrites(page, "QuotaExceededError", 1e9, "kv");
+    await changesPassword(page, first, second);
+    await expect(page.getByText("Your password was changed.")).toBeVisible();
+    const shut = page.getByText("The copy on this device can't be opened any more");
+    await expect(shut).toBeVisible();
+    expect(await keptCopies(page)).toBe(before);
+    // With room again: still so, and the home has the new password alone.
+    await page.reload();
+    const account = await settingsOf(page, "Account");
+    await expect(shut).toBeVisible({ timeout: 30_000 });
+    await expect(account.getByRole("button", { name: "Save recovery key…" })).toHaveCount(0);
+    await closeSettings(page);
+    await changesPassword(page, first, "a third horse battery");
+    await expect(page.getByRole("dialog", { name: "Change password" }).getByRole("alert")).toBeVisible();
+    await page.reload();
+    await changesPassword(page, second, "a third horse battery");
+    await expect(page.getByText("Your password was changed.")).toBeVisible();
+  } finally {
     await end();
   }
 });
@@ -12812,6 +12856,41 @@ test("an account isn't away while one of its devices is used, and is once none o
   } finally {
     for (const context of contexts) await context.close();
     await end();
+  }
+});
+
+test("only the owner of a server's community is told how its machine is doing", async ({ browser }) => {
+  test.setTimeout(180_000);
+  // What install.sh writes beside the server.
+  const at = (ago: number) => new Date(Date.now() - ago * 60_000).toISOString().replace(/\.\d+/, "");
+  const file = `${tmpdir()}/moose-host-state-${process.pid}`;
+  writeFileSync(file, `format: 1\nwritten: ${at(1)}\nruns: 0.11.0\nbackup: ${at(60)}\nbackup-failed: ${at(2)} disk-full\ndisk-used-percent: 40\n`);
+  process.env.MOOSE_HOST_STATE = file;
+  const home = await oneHome(browser, 124, "hs").finally(() => delete process.env.MOOSE_HOST_STATE);
+  const { page: owner, end } = home;
+  const contexts: BrowserContext[] = [];
+  try {
+    const line = (page: Page) => page.getByRole("region", { name: "Your server" });
+    // Asked at a sign-in; that of the setup came before the community.
+    await owner.reload();
+    await expect(line(owner)).toContainText("The last backup of your server failed: its disk is full.", { timeout: 30_000 });
+    const made = await joinsQuilting(browser, owner, "Pete");
+    contexts.push(made.context);
+    await send(made.page, "hello");
+    await arrived(made.page, "hello");
+    // Signed in again as a member, and asked nothing.
+    await made.page.reload();
+    await arrived(made.page, "hello");
+    await made.page.waitForTimeout(3_000);
+    await expect(line(made.page)).toHaveCount(0);
+    await line(owner).getByRole("button", { name: "OK" }).click();
+    await owner.reload();
+    await arrived(owner, "hello");
+    await expect(line(owner)).toHaveCount(0);
+  } finally {
+    for (const context of contexts) await context.close();
+    await end();
+    rmSync(file);
   }
 });
 
