@@ -2423,14 +2423,24 @@ function onDisk(): Promise<void> | null {
 
 const ownsIt = (view: View | null) => !!view?.community?.members.some((m) => m.owner && m.id === view.me);
 
-/// Whether changes made in `c`'s community wait for its server. An engine
+/// How many changes made in `c`'s community wait for its server. An engine
 /// that broke off answers nothing: none do then, and the page still hears
 /// all else.
-function isChanging(c: Conn): boolean {
+function changesWaiting(c: Conn): number {
   try {
-    return (engineOf(c)?.changes_waiting() ?? 0) > 0;
+    return engineOf(c)?.changes_waiting() ?? 0;
   } catch {
-    return false;
+    return 0;
+  }
+}
+
+/// Tells the engine of `place` which channel is open there. One that broke
+/// off takes nothing, and is told as it starts again.
+function tellOpen(place: string, channel: number | null) {
+  try {
+    sessionOf(place)?.session.set_open_channel(channel ?? undefined);
+  } catch (error) {
+    console.warn("moose: a place's engine didn't take which channel is open:", error);
   }
 }
 
@@ -2449,7 +2459,7 @@ function pushNow() {
   const changed = sentToPage.change({
     ...screen,
     badges: c ? badges(c.host, c).channels : {},
-    changing: !!c && isChanging(c),
+    changing: !!c && changesWaiting(c) > 0,
     host: active,
     servers,
     uploads: uploadsFor(active),
@@ -14480,7 +14490,7 @@ function handsOn(c: Conn): Hands {
     },
     async settled() {
       // As long as answers come; a server gone quiet isn't waited for.
-      const left = () => engineOf(c)?.changes_waiting() ?? 0;
+      const left = () => changesWaiting(c);
       let before = Infinity;
       for (let quiet = 0; quiet < 100 && left() > 0; quiet += 1) {
         if (left() < before) quiet = 0;
@@ -15141,8 +15151,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       }
       viewing = { place: request.place, channel: request.channel, visible: request.visible };
       if (left.place !== viewing.place || left.channel !== viewing.channel) {
-        if (left.place !== null && left.place !== viewing.place) sessionOf(left.place)?.session.set_open_channel(undefined);
-        if (viewing.place !== null) sessionOf(viewing.place)?.session.set_open_channel(viewing.channel ?? undefined);
+        if (left.place !== null && left.place !== viewing.place) tellOpen(left.place, null);
+        if (viewing.place !== null) tellOpen(viewing.place, viewing.channel);
       }
       // Before the page is looked at after a while.
       sweepIfTime();
