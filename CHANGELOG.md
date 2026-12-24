@@ -8,6 +8,8 @@ doesn't exist.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-24
+
 To update a server from 0.9.0 or later, run `sudo moose update`. Files and
 mentions go without their sender once both the server and the sender's app have
 this version; until then they go as before.
@@ -2727,6 +2729,7 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
+[0.14.0]: https://github.com/commvnist/Moose/releases/tag/v0.14.0
 [0.13.0]: https://github.com/commvnist/Moose/releases/tag/v0.13.0
 [0.12.0]: https://github.com/commvnist/Moose/releases/tag/v0.12.0
 [0.11.0]: https://github.com/commvnist/Moose/releases/tag/v0.11.0
