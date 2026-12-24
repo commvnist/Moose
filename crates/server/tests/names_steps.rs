@@ -1135,7 +1135,8 @@ async fn a_key_not_told_yet_has_the_members_ask_next_to_nothing() {
         let before = rows(&server).await;
         // Time goes on, for all alike, to well past the telling.
         let mut owner = told.then_some(owner);
-        for seconds in (60..1_200).step_by(5) {
+        // The first asks after 790 seconds, the next at least 300 later.
+        for seconds in (60..1_085).step_by(5) {
             for app in [&mut *a, b, c, d, e].into_iter().chain(&mut owner) {
                 app.ahead_ms = seconds * 1000;
             }

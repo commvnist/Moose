@@ -9533,15 +9533,23 @@ impl Engine {
             Some(pb::content::Kind::Measurements(m)) => {
                 self.measured.take(opened.device, &m, server_time, self.now);
             }
-            _ => self.keyring_content(channel, id, &opened, newest),
+            _ => self.keyring_content(channel, id, &opened, newest, true),
         }
     }
 
     /// A keyring request from another device, which this device answers
     /// if it may, claiming it first so one reader answers (a request asked
     /// again, also a few more: [`Device::answers_claimed_request`]), or the
-    /// answer to one of this device's own requests.
-    fn keyring_content(&mut self, channel: Id, id: u64, opened: &Opened, newest: u64) {
+    /// answer to one of this device's own requests. It came `just_now`, or
+    /// was read with the messages before.
+    fn keyring_content(
+        &mut self,
+        channel: Id,
+        id: u64,
+        opened: &Opened,
+        newest: u64,
+        just_now: bool,
+    ) {
         let readers = self.current_readers(channel);
         let mine = self.keys.device.public();
         let let_in = self.gets_no_keys(channel, &opened.identity);
@@ -9550,7 +9558,10 @@ impl Engine {
             _ => false,
         };
         let answerable = |r: &Readers| r.history.contains(&opened.identity);
-        if asks_names && readers.as_ref().is_some_and(answerable) && self.leaves_names_ask() {
+        if asks_names
+            && readers.as_ref().is_some_and(answerable)
+            && self.leaves_names_ask(opened.identity, just_now)
+        {
             return;
         }
         let group = self
@@ -9959,7 +9970,7 @@ impl Engine {
             let answers =
                 |(d, by): &(pb::KeyringDelivery, PublicKey)| missing_keys::answers(&request, d, by);
             if !answered.iter().any(answers) {
-                self.keyring_content(channel, id, &request, newest);
+                self.keyring_content(channel, id, &request, newest, false);
             }
         }
         self.ask_keyring(channel, missing_older, wrong_key, failed_from);
