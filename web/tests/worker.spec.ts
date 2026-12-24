@@ -2176,6 +2176,33 @@ test("signing out again after its deletion failed deletes the account", async ({
   expect(await next.worker.evaluate(() => (globalThis as any).inside.serve({ op: "init" }))).toEqual({ account: false, fresh: false });
 });
 
+test("the home in between asks the person once the account is back at the home it came from", async ({ context }) => {
+  const cameFrom = { host: HUB, name: "ada" };
+  await device(context, false, { cameFrom, servers: { [HUB]: { snapshot: snapshotOf("0"), intent: null, inviteLink: null } } });
+  const app = await loaded(context);
+  const back = (address: string, text: string) =>
+    app.worker.evaluate(
+      async ([hub, address, text]) => {
+        const g = globalThis as any;
+        const [bytes, me] = [Uint8Array.from(atob(text), (c) => c.charCodeAt(0)), { devices: [{ device: "device", label: "", issuedAt: 1 }] }];
+        g.documents = { "": { ...me, address: "ada@here.example" }, [text]: { ...me, address, version: 3 } };
+        g.asked = [];
+        g.fetch = async (url: string) => {
+          g.asked.push(String(url));
+          return String(url).includes(`${hub}/.well-known/moose/id/ada`) ? new Response(bytes) : Promise.reject(new TypeError("offline"));
+        };
+        if (!g.inside.saved()) await g.inside.serve({ op: "init" });
+        g.intervals.find(([act]: [() => void]) => String(act).includes("lookBack"))[0]();
+        await new Promise((done) => setTimeout(done, 300));
+        return g.inside.saved().heardMove ?? null;
+      },
+      [HUB, address, text] as const,
+    );
+  // It speaks for itself only.
+  expect(await back("ada@elsewhere.example", "AQID")).toBe(null);
+  expect(await back(`ada@${HUB}`, "BAUG")).toBe("BAUG");
+});
+
 test("a profile just saved isn't replaced by an answer from before", async ({ context }) => {
   await device(context);
   const app = await tab(context);

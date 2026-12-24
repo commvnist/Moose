@@ -7932,6 +7932,8 @@ function confirmedVersion(who: { identity: string; address: string }): number | 
 
 /// How long a home is given to answer a lookup or take an item.
 const HOME_TIMEOUT_MS = 10_000;
+/// How often the home before this one is asked whether the account is back.
+const LOOK_BACK_MS = 3_600_000;
 /// How long a request of the account's may take, its answer included.
 const ACCOUNT_TIMEOUT_MS = 30_000;
 /// Those that can carry megabytes: the vault, read or sent with changed
@@ -11081,6 +11083,28 @@ async function lookForRemoval() {
   if (saved?.heardMove) await adopt(saved.heardMove, "heard");
 }
 
+/// Asks the home this account moved here from whether it is back there: a
+/// sign-in there makes it the home again, and nothing tells this one. What it
+/// says counts as heard: the person is asked. Only while this device connects
+/// to it anyway, so it learns nothing of this account.
+async function lookBack() {
+  const from = saved?.cameFrom;
+  if (!saved || !from || movedTo() || !conns.has(from.host)) return;
+  try {
+    const url = await reach(`${originOf(from.host)}/.well-known/moose/id/${encodeURIComponent(from.name)}`);
+    const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(HOME_TIMEOUT_MS) });
+    if (!response.ok) return;
+    const document = b64(new Uint8Array(await response.arrayBuffer()));
+    const mine = saved && info(keysOf(saved).document);
+    const there = info(document);
+    if (!mine || there.identity !== mine.identity || there.version <= mine.version) return;
+    if (domainOf(there.address) === serverName(from.host)) await adopt(document, "heard");
+  } catch {
+    // Asked again later.
+  }
+}
+setInterval(() => void lookBack(), LOOK_BACK_MS);
+
 /// The person removed this device, or changed the account's keys on another
 /// one, as a device signed in to the account said: everything it kept goes,
 /// and the page says so.
@@ -13530,6 +13554,7 @@ function movedAccount(name: string) {
     recoveryMadeAt: 0,
     ...socialDefaults(),
     movedFrom: new URL(moving!.from).host,
+    cameFrom: { host: new URL(moving!.from).host, name: oldName },
     ...(name === oldName ? {} : { renamedFrom: oldName }),
     ...(profileKey ? { profileKey } : {}),
     // This server's community may know the account by a member key.
@@ -13805,6 +13830,7 @@ function atWork() {
       moveAsked = true;
       push();
       if (movedTo()) return tellHome();
+      return lookBack();
     });
   void lookAtSignedOut();
   if (saved.token) {

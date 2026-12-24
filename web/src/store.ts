@@ -285,6 +285,9 @@ export interface Saved {
   /// friend may reach this account here and each direct conversation the
   /// old home hosted is started again here.
   movedFrom?: string;
+  /// The same home and the account's name there, for good: a sign-in there
+  /// makes it the account's home again.
+  cameFrom?: { host: string; name: string };
   /// A document of this identity that names another address or leaves this
   /// device out, while the home has no word of a signed-in device doing so:
   /// followed only once it has, or the person says it was them.
