@@ -42,6 +42,12 @@ pub async fn state(app: &App) -> pb::HostState {
         None => pb::HostState::default(),
     };
     state.now = now;
+    state.goes_on_at = crate::failover::goes_on_at(app)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "which servers go on with what was taken over here couldn't be read; the owner isn't told of them now");
+            Vec::new()
+        });
     if let Some(disk) = crate::health::disk_of(&app.config).await {
         // The backups' disk may be another, and only the machine sees that.
         state.disk_used_percent = state.disk_used_percent.max(disk.used_percent.into());
@@ -129,6 +135,7 @@ fn parse(text: &str, now: u64) -> pb::HostState {
         update_failed_at,
         update_failed,
         undone: time("undone"),
+        goes_on_at: Vec::new(),
         gap_from,
         gap_until,
         disk_used_percent: value("disk-used-percent")
@@ -245,6 +252,7 @@ mod tests {
             update_failed_at: NOW - 660,
             update_failed: "0.11.1".into(),
             undone: NOW - 3000,
+            goes_on_at: Vec::new(),
             gap_from: NOW - 5 * 86_400,
             gap_until: NOW - 3600,
             disk_used_percent: 91,

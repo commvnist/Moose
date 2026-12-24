@@ -37,7 +37,13 @@
 //! this server gives way to them the same way. So does an old hub that
 //! refuses the failover since it was reached meanwhile
 //! ([`reached_meanwhile`]): it answers `refused` with its entries after the
-//! split, and this server gives way to them, so the split never stands.
+//! split, and this server gives way to them.
+//!
+//! All that is for a week. From then on what this server holds stands: it
+//! tells nobody any more, gives way to no failover from before its own
+//! ([`stands`]), and takes nothing members' apps carry over from the old
+//! hub (`CommunityService::takes_lost`). It only looks whether the old hub
+//! is back ([`look`]): both go on then, and the owner is told.
 //!
 //! A community fails over the same way, to a copy a server keeps for its
 //! hub's network, by a member with "Manage server": where a conversation
@@ -48,7 +54,7 @@
 //! in `founding_superseded`, and its spans of contact in `founding_contact`,
 //! having no `spaces` row.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -60,7 +66,7 @@ use axum::response::Response;
 use futures_util::StreamExt as _;
 use moose_core::address::Host;
 use moose_core::community::{self, Community, Side};
-use moose_core::keys::PublicKey;
+use moose_core::keys::{PublicKey, Purpose};
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, ErrorCode, Signed, community_entry::Change};
 use tokio::sync::OnceCell;
@@ -73,12 +79,16 @@ use crate::peer;
 
 /// How often due notices are sent.
 pub const TELL_EVERY: Duration = Duration::from_secs(5);
-/// How long a server that doesn't answer is told of a failover every few
-/// minutes. After that it is told each hour for as long as this server is
-/// the hub by that failover: one that comes back later must learn of it, or
-/// the conversation would go on in two places.
+/// How long a server that doesn't answer is told of a failover, and how long
+/// the failover may still be undone.
 pub(crate) const TELL_FOR_DAYS: i32 = 7;
-const LATER_BACKOFF_SECONDS: f64 = 3600.0;
+/// When that was up, as SQL, short of [`CLAIM_SECONDS`], so that nothing
+/// begun before is over after it.
+const WEEK_AGO: &str = "now() - interval '7 days' + interval '1 minute'";
+/// How often old hubs gone for longer are looked for.
+const LOOK_EVERY: Duration = Duration::from_secs(3600);
+/// A load card's largest size; real ones are under 200 bytes.
+const CARD_BYTES: usize = 1024;
 /// The longest wait before a server that didn't answer is told again.
 const MOST_BACKOFF_SECONDS: f64 = 300.0;
 /// A sending process's hold on the notices it took, so no other sends
@@ -92,6 +102,8 @@ const TELL_ROUND: i64 = 32;
 const _: () = assert!(
     TELL_ROUND as u64 / TELL_AT_ONCE as u64 * TELL_TIMEOUT.as_secs() < CLAIM_SECONDS as u64
 );
+/// From how long ago on a server that was back counts as gone again, as SQL.
+const GONE: &str = "now() - interval '3 days'";
 /// The largest answer: the receiver's side of the split.
 const ANSWER_BYTES: usize = 4 << 20;
 
@@ -675,8 +687,7 @@ const CONTACT_GAP_SECONDS: f64 = 60.0;
 /// How stale a span's end may be: it is extended at most this often.
 const CONTACT_NOTED_WITHIN_SECONDS: f64 = 10.0;
 /// How long spans of contact are kept: past a failover's week, and the 7
-/// days its new hub tells of it every few minutes. A server told later was
-/// out of reach since, and judges by what it still has.
+/// days its new hub tells of it.
 const CONTACT_KEPT_DAYS: i32 = 15;
 
 /// Deletes spans of contact older than `CONTACT_KEPT_DAYS`.
@@ -798,6 +809,34 @@ async fn supersede(
     tracing::info!(space = service.space(), to = %side.domain, "a split of a conversation's log went the other way; this copy gave way");
     service.supersede(side).await;
     Ok(())
+}
+
+/// Whether entry `sequence` of `space`'s log was stored here a week ago.
+pub(crate) async fn week_old(
+    pool: &sqlx::PgPool,
+    space: u64,
+    sequence: u64,
+) -> Result<bool, ServerError> {
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM governance_log
+                        WHERE space = $1 AND sequence = $2 AND appended_at < {WEEK_AGO})"
+    )))
+    .bind(space as i64)
+    .bind(sequence as i64)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Whether this hub's side of `split` stands whatever the rule picks: the
+/// failover that landed conversation `id` here is on it, and a week old.
+async fn stands(app: &App, id: u64, split: &Split) -> Result<bool, ServerError> {
+    let landed = split.ours.iter().filter_map(failover_move).find(|(_, m)| {
+        m.space == id && Host::parse(&m.to_domain).ok().as_ref() == Some(&app.config.domain)
+    });
+    match landed {
+        Some((entry, _)) => week_old(&app.pool, id, entry.sequence).await,
+        None => Ok(false),
+    }
 }
 
 /// Whether `side` wins against the side already superseding `service`,
@@ -1078,7 +1117,12 @@ async fn settle(
         }
         return Ok(settled);
     }
-    match community::winning_side(&split.at_fork, &split.ours, &side.entries) {
+    let wins = if !replica && stands(app, id, &split).await? {
+        Some(Side::Ours)
+    } else {
+        community::winning_side(&split.at_fork, &split.ours, &side.entries)
+    };
+    match wins {
         Some(Side::Theirs) if replica => {
             replica_may_act(app, id, peer).await?;
             tracing::info!(space = id, to = %hub, "a replica split from its conversation's log; deleted, to be copied again from the side that won");
@@ -1546,15 +1590,147 @@ async fn follow_new_hub(app: &App, id: u64, hub: &Host, space: u64) -> Result<()
     Ok(())
 }
 
-/// Tells the servers each failover that landed here names, for as long as
-/// the server runs.
+/// Tells the servers each failover that landed here names, and looks for the
+/// old hubs of earlier ones, for as long as the server runs.
 pub async fn tell(app: Arc<App>) {
+    tokio::join!(tell_rounds(&app), async {
+        let mut tick = tokio::time::interval(LOOK_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            if let Err(e) = look(&app).await {
+                tracing::warn!(error = %e, "looking for servers whose conversations were taken over here failed; looking again in an hour");
+            }
+        }
+    });
+}
+
+/// Looks which old hubs of failovers more than a week ago are back, by the
+/// key each had then. Nothing is told them: whatever they hold, nothing here
+/// would change.
+pub async fn look(app: &App) -> Result<(), ServerError> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM failover_notices n USING spaces s
+         WHERE s.id = n.space AND n.created_at < {WEEK_AGO}
+           AND (n.domain IS DISTINCT FROM s.moved_from OR n.server_key IS NULL)"
+    )))
+    .execute(&app.pool)
+    .await?;
+    let old: Vec<(i64, String, Vec<u8>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT space, domain, server_key FROM failover_notices
+         WHERE created_at < {WEEK_AGO} AND server_key IS NOT NULL"
+    )))
+    .fetch_all(&app.pool)
+    .await?;
+    let mut servers = HashSet::new();
+    for (space, domain, key) in old {
+        let id = space as u64;
+        let here = community::Hub {
+            domain: app.config.domain.clone(),
+            space: id,
+        };
+        let hub = match app.spaces.get(id).await {
+            Ok(Some(service)) if service.superseded().is_none() => {
+                service.state().await.and_then(|state| state.hub.clone())
+            }
+            Ok(_) => None,
+            // One that can't be read holds up none of the others.
+            Err(ServerError::SetAside(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        if hub == Some(here) {
+            servers.insert((domain, key));
+        } else {
+            // It moved on from here.
+            sqlx::query("DELETE FROM failover_notices WHERE space = $1")
+                .bind(space)
+                .execute(&app.pool)
+                .await?;
+        }
+    }
+    futures_util::stream::iter(servers)
+        .for_each_concurrent(TELL_AT_ONCE, async |(domain, key)| {
+            match holds_key(app, &domain, &key).await {
+                Ok(true) => {
+                    if let Err(e) = note_back(app, &domain, &key).await {
+                        tracing::warn!(error = %e, server = domain, "that a server is back couldn't be noted; looking again in an hour");
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => tracing::debug!(error = %e, server = domain, "a server whose conversations were taken over here is still gone"),
+            }
+        })
+        .await;
+    Ok(())
+}
+
+/// Notes that the old hub `domain`, with `key`, is back.
+async fn note_back(app: &App, domain: &str, key: &[u8]) -> Result<(), sqlx::Error> {
+    let news: Vec<i64> = sqlx::query_scalar::<_, Option<i64>>(sqlx::AssertSqlSafe(format!(
+        "WITH was AS (SELECT space, back_at FROM failover_notices
+                      WHERE domain = $1 AND server_key = $2 AND created_at < {WEEK_AGO})
+         UPDATE failover_notices n SET back_at = now() FROM was
+         WHERE n.space = was.space AND n.domain = $1
+         RETURNING CASE WHEN was.back_at > {GONE} THEN NULL ELSE n.space END"
+    )))
+    .bind(domain)
+    .bind(key)
+    .fetch_all(&app.pool)
+    .await?
+    .into_iter()
+    .flatten()
+    .collect();
+    if !news.is_empty() {
+        tracing::warn!(server = domain, spaces = ?news, "a server is back whose conversations were taken over here more than a week ago: they may go on in both places. Agree with its owner on one");
+    }
+    Ok(())
+}
+
+/// The old hubs back beside a community taken over here, for its owner.
+pub async fn goes_on_at(app: &App) -> Result<Vec<pb::GoesOn>, sqlx::Error> {
+    let rows: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT domain, space FROM failover_notices JOIN spaces ON spaces.id = space
+         WHERE back_at > {GONE} AND kind = 0 ORDER BY space LIMIT 20"
+    )))
+    .fetch_all(&app.pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(domain, space)| pb::GoesOn {
+            domain,
+            space: space as u64,
+        })
+        .collect())
+}
+
+/// Whether the server at `domain` now holds `key`: by its load card, which
+/// it signs anew each minute, so whoever has the domain after it can't show
+/// an old one.
+async fn holds_key(app: &App, domain: &str, key: &[u8]) -> Result<bool, String> {
+    let host = Host::parse(domain).map_err(|e| e.to_string())?;
+    let path = "/.well-known/moose/load";
+    let answer = app
+        .peers
+        .get_public(&host, path, TELL_TIMEOUT, CARD_BYTES)
+        .await?;
+    let signed = Signed::decode(answer.body.as_slice()).map_err(|e| e.to_string())?;
+    let key = PublicKey::from_bytes(key).map_err(|e| e.to_string())?;
+    if key.verify(Purpose::LoadCard, &signed).is_err() {
+        return Ok(false);
+    }
+    let card = pb::LoadCard::decode(signed.body.as_slice()).map_err(|e| e.to_string())?;
+    let now = crate::gateway::now_seconds();
+    Ok(Host::parse(&card.domain).ok() == Some(host)
+        && card.at.abs_diff(now) <= crate::community::MAX_CLOCK_SKEW_SECONDS)
+}
+
+async fn tell_rounds(app: &App) {
     let mut tick = tokio::time::interval(TELL_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let failing = crate::health::Outage::default();
     loop {
         tick.tick().await;
-        let done = tell_due(&app).await;
+        let done = tell_due(app).await;
         if failing.now(done.is_err())
             && let Err(e) = done
         {
@@ -1565,19 +1741,18 @@ pub async fn tell(app: Arc<App>) {
 
 /// Sends the notices due now, each taken for a minute so no other process
 /// sends it meanwhile. One that fails holds up none of the others.
-/// Those of the last week go first.
+/// After a week none is sent any more.
 async fn tell_due(app: &App) -> Result<(), ServerError> {
-    let due: Vec<(i64, String, i32)> = sqlx::query_as(
+    let due: Vec<(i64, String, i32)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "UPDATE failover_notices SET next_at = now() + make_interval(secs => $1)
          WHERE (space, domain) IN (
-             SELECT space, domain FROM failover_notices WHERE next_at <= now()
-             ORDER BY created_at < now() - make_interval(days => $3), next_at
-             LIMIT $2 FOR UPDATE SKIP LOCKED)
-         RETURNING space, domain, tries",
-    )
+             SELECT space, domain FROM failover_notices
+             WHERE next_at <= now() AND created_at >= {WEEK_AGO}
+             ORDER BY next_at LIMIT $2 FOR UPDATE SKIP LOCKED)
+         RETURNING space, domain, tries"
+    )))
     .bind(CLAIM_SECONDS)
     .bind(TELL_ROUND)
-    .bind(TELL_FOR_DAYS)
     .fetch_all(&app.pool)
     .await?;
     futures_util::stream::iter(due)
@@ -1612,15 +1787,12 @@ async fn tell_noted(app: &App, space: i64, domain: &str, tries: i32) -> Result<(
     } else {
         let wait = 2f64.powi(tries.clamp(0, 9) + 1).min(MOST_BACKOFF_SECONDS);
         sqlx::query(
-            "UPDATE failover_notices SET tries = tries + 1, next_at = now() + make_interval(secs =>
-                 CASE WHEN created_at < now() - make_interval(days => $4) THEN $5 ELSE $3 END)
+            "UPDATE failover_notices SET tries = tries + 1, next_at = now() + make_interval(secs => $3)
              WHERE space = $1 AND domain = $2",
         )
         .bind(space)
         .bind(domain)
         .bind(wait)
-        .bind(TELL_FOR_DAYS)
-        .bind(LATER_BACKOFF_SECONDS)
         .execute(&app.pool)
         .await?;
     }
@@ -1698,31 +1870,16 @@ async fn tell_one(app: &App, id: u64, to: &Host) -> Result<bool, String> {
         .await?;
     // A private server whose door this one doesn't know yet answers 404 too.
     if crate::doors::no_such(status, &answer) {
-        // It holds no copy the log names it for: nothing to tell.
-        return Ok(true);
+        // It holds no copy the log names it for. A keeper then has nothing
+        // to be told; the old hub may be back from a backup older than this
+        // server's part in the log, until members' apps give back the rest.
+        return Ok(*to != from);
     }
     if status != reqwest::StatusCode::OK {
         return Err(format!("{to} answered {status}"));
     }
     let answer: pb::PeerFailoverAnswer = peer::read_page(&answer)?;
     if answer.refused && superseded.is_none() && *to == from {
-        // More than a week on, what is here is worth more than that server's
-        // no: a write there once it was back is enough for one. A community
-        // may have been handed over here since, too.
-        let late: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM failover_notices WHERE space = $1 AND domain = $2
-             AND created_at < now() - make_interval(days => $3))",
-        )
-        .bind(id as i64)
-        .bind(to.to_string())
-        .bind(TELL_FOR_DAYS)
-        .fetch_one(&app.pool)
-        .await
-        .map_err(|e| e.to_string())?;
-        if late {
-            tracing::warn!(space = id, from = %from, "the old hub refused a failover here more than a week after it; both go on");
-            return Ok(true);
-        }
         let retell = named_servers(app, &state, &from);
         let hub = community::Hub {
             domain: from,

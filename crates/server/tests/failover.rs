@@ -164,6 +164,36 @@ async fn tell_now(server: &TestServer) {
         .unwrap();
 }
 
+/// As if all `server` stored and has yet to tell were 8 days older.
+async fn a_week_on(server: &TestServer) {
+    for sql in [
+        "UPDATE governance_log SET appended_at = appended_at - interval '8 days'",
+        "UPDATE failover_notices SET created_at = created_at - interval '8 days'",
+    ] {
+        sqlx::query(sql).execute(&server.pool).await.unwrap();
+    }
+}
+
+/// Looks for old hubs now, as each hour: whether `domain` was seen back, if
+/// `server` still has a notice to it.
+async fn looked(server: &TestServer, domain: &str) -> Option<bool> {
+    moose_server::failover::look(&server.app).await.unwrap();
+    sqlx::query_scalar("SELECT back_at IS NOT NULL FROM failover_notices WHERE domain = $1")
+        .bind(domain)
+        .fetch_optional(&server.pool)
+        .await
+        .unwrap()
+}
+
+/// What `server`'s owner is told of communities that may go on elsewhere.
+async fn told_owner(server: &TestServer) -> Vec<(String, u64)> {
+    let told = moose_server::failover::goes_on_at(&server.app).await;
+    told.unwrap()
+        .into_iter()
+        .map(|g| (g.domain, g.space))
+        .collect()
+}
+
 async fn superseded_by(server: &TestServer, space: u64) -> Option<String> {
     let side: Option<Vec<u8>> = sqlx::query_scalar("SELECT superseded FROM spaces WHERE id = $1")
         .bind(space as i64)
@@ -1878,6 +1908,8 @@ async fn a_community_cut_off_from_its_server_fails_over_to_a_network_copy_and_me
             }),
         )
         .await;
+    // Also a week later, as b has it from a since before that.
+    a_week_on(b).await;
     at_b_owner.submit(carried).await.unwrap();
     let state = Community::replay(&at_b_owner.entries().await.unwrap()).unwrap();
     assert!(state.is_member(&bob.id()) && !state.is_member(&carol.id()));
@@ -2205,60 +2237,6 @@ async fn one_failover_notice_that_fails_holds_up_no_other() {
     .await;
 }
 
-/// A server back after more than a week still learns that a conversation
-/// it hosted was taken over.
-#[tokio::test]
-async fn an_old_hub_back_after_more_than_a_week_learns_of_a_failover() {
-    let (all, cut) = three().await;
-    let (a, b) = (&all[0], &all[1]);
-    let Split {
-        chat,
-        mut at_b_bob,
-        at_b,
-        ..
-    } = split_conversation(&all).await;
-    cut.send_replace(true);
-    at_b_bob.open_space(at_b).await.unwrap();
-    until_out_of_reach(b, at_b).await;
-    let moved = failover_entry(&mut at_b_bob, &chat.bob, B, at_b).await;
-    at_b_bob.submit(moved).await.unwrap();
-    sqlx::query(
-        "UPDATE failover_notices SET created_at = now() - interval '8 days', next_at = now()",
-    )
-    .execute(&b.pool)
-    .await
-    .unwrap();
-    // Not reached yet, it is told again, but only each hour by now.
-    until("the old hub to be tried", || async {
-        sqlx::query_scalar(
-            "SELECT NOT EXISTS (SELECT 1 FROM failover_notices WHERE domain = $1)
-             OR EXISTS (SELECT 1 FROM failover_notices
-                        WHERE domain = $1 AND next_at > now() + interval '50 minutes')",
-        )
-        .bind(A)
-        .fetch_one(&b.pool)
-        .await
-        .unwrap()
-    })
-    .await;
-    let moved = log_head(b, at_b).await;
-    assert!(log_head(a, chat.space).await < moved);
-    cut.send_replace(false);
-    tell_now(b).await;
-    until("the old hub to take the move", || async {
-        log_head(a, chat.space).await == moved
-    })
-    .await;
-    until("nothing to be left to tell it", || async {
-        sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM failover_notices WHERE domain = $1)")
-            .bind(A)
-            .fetch_one(&b.pool)
-            .await
-            .unwrap()
-    })
-    .await;
-}
-
 /// Where the old server stays away, the community can be handed over a week
 /// after it was taken over, and a refusal that comes later still takes back
 /// neither that nor whatever else happened since.
@@ -2302,69 +2280,18 @@ async fn a_community_whose_old_server_stays_away_can_be_handed_over_for_good() {
     let entry = at_b_bob.entry(&bob.identity, accept.clone()).await;
     let refused = at_b_bob.submit(entry).await.unwrap_err();
     assert_eq!(code(&refused), ErrorCode::NotPermitted);
-    sqlx::query("UPDATE failover_notices SET created_at = now() - interval '8 days'")
-        .execute(&b.pool)
-        .await
-        .unwrap();
+    a_week_on(b).await;
     let entry = at_b_bob.entry(&bob.identity, accept).await;
     at_b_bob.submit(entry).await.unwrap();
 
     cut.send_replace(false);
     tell_now(b).await;
-    until("the old server to answer", || async {
-        sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM failover_notices)")
-            .fetch_one(&b.pool)
-            .await
-            .unwrap()
-    })
-    .await;
+    tokio::time::sleep(moose_server::failover::TELL_EVERY + Duration::from_secs(2)).await;
     assert_eq!(superseded_by(b, at_b).await, None);
     let entry = at_b_bob
         .entry(&bob.identity, invite_for(b"on b", &Person::new()))
         .await;
     at_b_bob.submit(entry).await.unwrap();
-}
-
-/// Servers gone for long don't hold up the news of a failover of today.
-#[tokio::test]
-async fn failover_notices_of_the_last_week_go_before_older_ones() {
-    let all = servers(&[A]).await;
-    let a = &all[0];
-    let chat = conversation(a, pb::SpaceKind::Group).await;
-    // Nothing is left to tell of a conversation that didn't fail over, so
-    // each is only deleted, a round of 32 every 5 seconds. The newest is
-    // the last one due.
-    sqlx::query(
-        "INSERT INTO failover_notices (space, domain, next_at, created_at)
-         SELECT $1, 'gone' || n || '.example', now() - interval '1 hour', now() - interval '8 days'
-         FROM generate_series(1, 64) AS n
-         UNION ALL SELECT $1, 'today.example', now(), now()",
-    )
-    .bind(chat.space as i64)
-    .execute(&a.pool)
-    .await
-    .unwrap();
-    until("today's to be told", || async {
-        sqlx::query_scalar(
-            "SELECT NOT EXISTS (SELECT 1 FROM failover_notices WHERE domain = 'today.example')",
-        )
-        .fetch_one(&a.pool)
-        .await
-        .unwrap()
-    })
-    .await;
-    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM failover_notices")
-        .fetch_one(&a.pool)
-        .await
-        .unwrap();
-    assert!(left > 32, "{left} older ones left");
-    until("the older ones to go too", || async {
-        sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM failover_notices)")
-            .fetch_one(&a.pool)
-            .await
-            .unwrap()
-    })
-    .await;
 }
 
 /// A hub takes no failover dated past what a device's clock may be ahead:
@@ -2444,4 +2371,407 @@ async fn a_server_that_doesnt_say_it_holds_no_copy_is_told_of_a_failover_again()
     );
     moose.store(true, std::sync::atomic::Ordering::SeqCst);
     assert!(!tell_until_answered(&b, at_b, "far.example").await);
+}
+
+/// A community taken over at b while a was cut off, by Bob, an admin.
+struct Taken {
+    owner: Person,
+    bob: Person,
+    /// A member who may remove others, and one who may nothing.
+    carol: Person,
+    dave: Person,
+    at_a_owner: Client,
+    at_a_carol: Client,
+    at_b_bob: Client,
+    at_b: u64,
+    /// The entries on a as `keep` were named to keep copies, and the
+    /// failover.
+    named_at: usize,
+    failover: Signed,
+}
+
+async fn taken_over(
+    a: &TestServer,
+    b: &TestServer,
+    keep: &[&str],
+    cut: &watch::Sender<bool>,
+) -> Taken {
+    use moose_core::permissions::Permissions;
+    let (owner, bob, carol, dave) = (Person::new(), Person::new(), Person::new(), Person::new());
+    let mut at_a_owner = community_on_a(a, &owner).await;
+    joins_community(a, &mut at_a_owner, &owner, &bob, "bob@home.example").await;
+    let at_a_carol =
+        joins_community(a, &mut at_a_owner, &owner, &carol, "carol@home.example").await;
+    joins_community(a, &mut at_a_owner, &owner, &dave, "dave@home.example").await;
+    for (who, permissions) in [
+        (&bob, Permissions::MANAGE_SERVER),
+        (&carol, Permissions::KICK_MEMBERS),
+    ] {
+        let role = Change::CreateRole(pb::CreateRole {
+            name: "Role".into(),
+            permissions: permissions.0,
+            ..Default::default()
+        });
+        let entry = at_a_owner.entry(&owner.identity, role).await;
+        let role = at_a_owner.submit(entry).await.unwrap().sequence;
+        let roles = Change::SetMemberRoles(pb::SetMemberRoles {
+            member: who.id().to_vec(),
+            roles: vec![role],
+        });
+        let entry = at_a_owner.entry(&owner.identity, roles).await;
+        at_a_owner.submit(entry).await.unwrap();
+    }
+    keep_community_on(&mut at_a_owner, &owner, keep).await;
+    let named_at = at_a_owner.head().await.sequence as usize;
+    let at_b = until_copied(b, 0).await;
+    until("b's copy to take the whole log", || async {
+        log_head(b, at_b).await == named_at as i64
+    })
+    .await;
+    // As b reads it each hour.
+    sqlx::query("INSERT INTO peers (domain, server_key, read_at) VALUES ($1, $2, now())")
+        .bind(A)
+        .bind(a.app.server.public().as_bytes().as_slice())
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    cut.send_replace(true);
+    let (mut at_b_bob, _) =
+        Client::login_with(b, &bob, bob.document_at("bob@home.example", 1)).await;
+    at_b_bob.open_space(at_b).await.unwrap();
+    until_out_of_reach(b, at_b).await;
+    let failover = failover_entry(&mut at_b_bob, &bob, B, at_b).await;
+    at_b_bob.submit(failover.clone()).await.unwrap();
+    Taken {
+        owner,
+        bob,
+        carol,
+        dave,
+        at_a_owner,
+        at_a_carol,
+        at_b_bob,
+        at_b,
+        named_at,
+        failover,
+    }
+}
+
+/// The copy of the community at `server` that follows `hub`, once it holds
+/// `head`.
+async fn until_following(server: &TestServer, hub: &str, head: i64) -> u64 {
+    until("a copy to follow the new hub", || async {
+        match copy_following(server, hub).await {
+            Some(copy) => log_head(server, copy).await == head,
+            None => false,
+        }
+    })
+    .await;
+    copy_following(server, hub).await.unwrap()
+}
+
+/// More than a week after a takeover the old server, back with a side that
+/// would have won before, is told nothing and takes nothing back: both go
+/// on, and the new server's owner is told until it was gone again for days.
+#[tokio::test]
+async fn an_old_server_back_after_a_week_undoes_no_takeover() {
+    let (mut all, cut) = community_network(&[A, B, C], &[(B, A), (C, A)]).await;
+    let c = all.pop().unwrap();
+    let (a, b) = (&all[0], &all[1]);
+    let mut t = taken_over(a, b, &[B, C], &cut).await;
+    sqlx::query("UPDATE failover_notices SET server_key = $1 WHERE domain = $2")
+        .bind(c.app.server.public().as_bytes().as_slice())
+        .bind(C)
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    c.stop().await;
+    let kicked = t.at_a_owner.entry(&t.owner.identity, kick(&t.bob)).await;
+    t.at_a_owner.submit(kicked).await.unwrap();
+    // It would refuse the takeover, too, as b reached it since.
+    sqlx::query(
+        "INSERT INTO founding_contact (space, domain, started_at, last_at)
+         VALUES (0, $1, now(), now() + interval '10 minutes')",
+    )
+    .bind(B)
+    .execute(&a.pool)
+    .await
+    .unwrap();
+    // One whose stored log is damaged is in nobody's way.
+    for sql in [
+        "INSERT INTO spaces (id, creator, kind, moved_from) VALUES (9, sha256('9'), 1, $1)",
+        "INSERT INTO failover_notices (space, domain, server_key) VALUES (9, $1, sha256('9'))",
+    ] {
+        sqlx::query(sql)
+            .bind("gone.example")
+            .execute(&b.pool)
+            .await
+            .unwrap();
+    }
+    assert!(b.app.spaces.lookup(9).await.is_err());
+    a_week_on(b).await;
+    assert_eq!(looked(b, A).await, Some(false));
+    assert!(told_owner(b).await.is_empty());
+    cut.send_replace(false);
+    tell_now(b).await;
+    tokio::time::sleep(moose_server::failover::TELL_EVERY + Duration::from_secs(2)).await;
+    assert_eq!(superseded_by(b, t.at_b).await, None);
+    assert!(founding_superseded_by(a).await.is_none());
+    let entry = t
+        .at_b_bob
+        .entry(&t.bob.identity, invite_for(b"on b", &Person::new()))
+        .await;
+    t.at_b_bob.submit(entry).await.unwrap();
+    assert_eq!(looked(b, A).await, Some(true));
+    assert_eq!(told_owner(b).await, [(A.to_string(), t.at_b)]);
+    // Those that keep a's copies are looked for no more.
+    assert_eq!(looked(b, C).await, None);
+    cut.send_replace(true);
+    sqlx::query("UPDATE failover_notices SET back_at = back_at - interval '4 days'")
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    assert!(looked(b, A).await.is_some());
+    assert!(told_owner(b).await.is_empty());
+}
+
+/// More than a week after a takeover nobody is removed at the new server by
+/// what happened at the old one, as a member's app would carry it over.
+#[tokio::test]
+async fn somebody_removed_since_a_takeover_removes_nobody_through_the_old_server() {
+    let (all, cut) = community_network(&[A, B], &[(B, A)]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut t = taken_over(a, b, &[B], &cut).await;
+    let (mut at_b_owner, _) =
+        Client::login_with(b, &t.owner, t.owner.document_at("owner@a.example", 1)).await;
+    at_b_owner.open_space(t.at_b).await.unwrap();
+    let entry = at_b_owner.entry(&t.owner.identity, kick(&t.carol)).await;
+    at_b_owner.submit(entry).await.unwrap();
+    a_week_on(b).await;
+    let kicked = t.at_a_carol.entry(&t.carol.identity, kick(&t.dave)).await;
+    t.at_a_carol.submit(kicked.clone()).await.unwrap();
+    cut.send_replace(false);
+    let carried = Change::LostBranch(pb::LostBranch {
+        entries: vec![kicked],
+    });
+    let entry = t.at_b_bob.entry(&t.bob.identity, carried).await;
+    let refused = t.at_b_bob.submit(entry.clone()).await;
+    assert_eq!(
+        code(&refused.expect_err("carried over")),
+        ErrorCode::NotPermitted
+    );
+    // Nor as an entry given back, whatever its date, unless b was itself
+    // put back to an earlier state.
+    let (mut at_b_dave, _) =
+        Client::login_with(b, &t.dave, t.dave.document_at("dave@home.example", 1)).await;
+    assert!(at_b_dave.open_space(t.at_b).await.unwrap().member);
+    let state = Community::replay(&t.at_b_bob.entries().await.unwrap()).unwrap();
+    let given_back = |by: &Person| {
+        let (sequence, hash) = (state.head_sequence + 1, entry_hash(&entry));
+        pb::Relay {
+            attester: by.id().to_vec(),
+            attestation: Some(sign_vouch(&by.identity, &state, sequence, hash, now())),
+        }
+    };
+    let refused = at_b_owner.relay(entry.clone(), given_back(&t.owner)).await;
+    assert_eq!(
+        code(&refused.expect_err("given back")),
+        ErrorCode::RateLimited
+    );
+    let restored = format!(r#"{{"at": {}, "went_back": true}}"#, now() - 60);
+    moose_server::db::set_setting(&b.pool, "restored", restored.as_bytes())
+        .await
+        .unwrap();
+    at_b_owner
+        .relay(entry.clone(), given_back(&t.owner))
+        .await
+        .unwrap();
+}
+
+/// The owner of the new server is told no more once the community has moved
+/// on from it.
+#[tokio::test]
+async fn an_old_server_is_no_news_once_the_community_moved_on() {
+    let (all, cut) = community_network(&[A, B, C], &[(B, A), (C, A)]).await;
+    let (b, c) = (&all[1], &all[2]);
+    let mut t = taken_over(&all[0], b, &[B, C], &cut).await;
+    let head = log_head(b, t.at_b).await;
+    let at_c = until_following(c, B, head).await;
+    a_week_on(b).await;
+    cut.send_replace(false);
+    assert_eq!(looked(b, A).await, Some(true));
+    move_there(&mut t.at_b_bob, &t.bob, C, at_c).await;
+    assert_eq!(looked(b, A).await, None);
+    assert!(told_owner(b).await.is_empty());
+}
+
+/// An old server restored from a backup made before copies were turned on
+/// doesn't know the new one. It is told again, and takes the takeover once a
+/// member's app gave back what the backup lacked.
+#[tokio::test]
+async fn an_old_server_restored_from_before_copies_were_on_is_told_again() {
+    let (mut all, cut) = community_network(&[A, B], &[(B, A)]).await;
+    let b = all.pop().unwrap();
+    let a = all.pop().unwrap();
+    let mut t = taken_over(&a, &b, &[B], &cut).await;
+    let lacked = t.at_a_owner.entries().await.unwrap()[t.named_at..].to_vec();
+    drop((t.at_a_owner, t.at_a_carol));
+    sqlx::query("DELETE FROM governance_log WHERE space = 0 AND sequence >= $1")
+        .bind(t.named_at as i64)
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    let a = a.restart_with(|_| {}).await;
+    cut.send_replace(false);
+    let tries = || async {
+        sqlx::query_scalar::<_, i32>("SELECT tries FROM failover_notices WHERE domain = $1")
+            .bind(A)
+            .fetch_optional(&b.pool)
+            .await
+            .unwrap()
+    };
+    let before = tries().await.expect("a notice");
+    tell_now(&b).await;
+    until("a to be told", || async {
+        tries().await.is_none_or(|tries| tries > before)
+    })
+    .await;
+    assert!(tries().await.is_some(), "a is told no more");
+    let (mut back, _) =
+        Client::login_with(&a, &t.owner, t.owner.document_at("owner@a.example", 1)).await;
+    for entry in lacked {
+        back.submit(entry).await.unwrap();
+    }
+    tell_now(&b).await;
+    until("a to take the takeover", || async {
+        log_head(&a, 0).await == log_head(&b, t.at_b).await
+    })
+    .await;
+}
+
+/// Whoever has the old server's domain by then, without its key, isn't taken
+/// for it, nor is anybody where its key was never known; and nothing is sent
+/// there.
+#[tokio::test]
+async fn only_the_old_server_itself_is_back_after_a_week() {
+    let (mut all, cut) = community_network(&[A, B], &[(B, A)]).await;
+    let b = all.pop().unwrap();
+    taken_over(&all[0], &b, &[B], &cut).await;
+    a_week_on(&b).await;
+    let recorder = Recorder::start().await;
+    let b = b.restart_with(|c| recorder.between(c, A)).await;
+    cut.send_replace(false);
+    // As if a's domain were another server's since.
+    let set = async |key: Option<Vec<u8>>| {
+        sqlx::query("UPDATE failover_notices SET server_key = $1, back_at = NULL")
+            .bind(key)
+            .execute(&b.pool)
+            .await
+            .unwrap();
+    };
+    set(Some(Person::new().id().to_vec())).await;
+    assert_eq!(looked(&b, A).await, Some(false));
+    let ours = all[0].app.server.public();
+    set(Some(ours.as_bytes().to_vec())).await;
+    assert_eq!(looked(&b, A).await, Some(true));
+    set(None).await;
+    assert_eq!(looked(&b, A).await, None);
+    let sent = recorder.paths();
+    assert!(!sent.iter().any(|p| p.contains("failover")), "{sent:?}");
+}
+
+/// Of a conversation the log tells, not the owner's app.
+#[tokio::test]
+async fn an_old_server_of_a_conversation_is_not_told_of_in_the_app() {
+    let (all, cut) = three().await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut s = split_conversation(&all).await;
+    cut.send_replace(true);
+    s.at_b_bob.open_space(s.at_b).await.unwrap();
+    until_out_of_reach(b, s.at_b).await;
+    let moved = failover_entry(&mut s.at_b_bob, &s.chat.bob, B, s.at_b).await;
+    s.at_b_bob.submit(moved).await.unwrap();
+    sqlx::query("UPDATE failover_notices SET server_key = $1 WHERE domain = $2")
+        .bind(a.app.server.public().as_bytes().as_slice())
+        .bind(A)
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    a_week_on(b).await;
+    cut.send_replace(false);
+    assert_eq!(looked(b, A).await, Some(true));
+    assert!(told_owner(b).await.is_empty());
+}
+
+/// Another server that takes over from before the takeover here, once that
+/// is more than a week ago, takes nothing from here, whichever of the two
+/// the rule would pick.
+#[tokio::test]
+async fn a_takeover_stands_after_a_week_against_another_from_before_it() {
+    let (all, cut) = community_network(&[A, B, C], &[(B, A), (C, A)]).await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let mut t = taken_over(a, b, &[B, C], &cut).await;
+    let log = t.at_b_bob.entries().await.unwrap();
+    // One the rule picks, as its hash is lower.
+    let (space, theirs) = (4242..)
+        .map(|space| {
+            let report = sign_reachability(
+                &t.bob.identity,
+                &Community::replay(&log[..=t.named_at]).unwrap(),
+                &Host::parse(A).unwrap(),
+                now() - FAILOVER_AFTER_SECONDS,
+                now(),
+            );
+            let moved = Change::HubMove(pb::HubMove {
+                space,
+                to_domain: C.into(),
+                reason: pb::MoveReason::Failover as i32,
+                base_sequence: t.named_at as u64,
+                reachability: vec![report],
+            });
+            let previous = Some(entry_hash(&log[t.named_at]));
+            let next = t.named_at as u64 + 1;
+            (
+                space,
+                sign_entry(&t.bob.identity, next, previous, now(), moved),
+            )
+        })
+        .find(|(_, e)| entry_hash(e) < entry_hash(&t.failover))
+        .unwrap();
+    let notice = pb::PeerFailover {
+        from_domain: A.into(),
+        from_space: 0,
+        space,
+        entry: Some(theirs),
+        messages_through: 0,
+        superseded: None,
+    };
+    a_week_on(b).await;
+    let (status, answer) = answer_to(c, B, notice).await;
+    assert_eq!(status, 200);
+    let answer = pb::PeerFailoverAnswer::decode(answer.as_slice()).unwrap();
+    assert_eq!(superseded_by(b, t.at_b).await, None);
+    assert_eq!((answer.lost, answer.domain.as_str()), (true, B));
+    assert_eq!(answer.entries, [t.failover]);
+}
+
+/// A server that gave way tells the others of the side that won for a week,
+/// not for ever.
+#[tokio::test]
+async fn the_side_that_won_is_told_for_a_week() {
+    let (mut all, cut) = community_network(&[A, B, C], &[(B, A), (C, A)]).await;
+    let c = all.pop().unwrap();
+    let (a, b) = (&all[0], &all[1]);
+    let mut t = taken_over(a, b, &[B, C], &cut).await;
+    c.stop().await;
+    let kicked = t.at_a_owner.entry(&t.owner.identity, kick(&t.bob)).await;
+    t.at_a_owner.submit(kicked).await.unwrap();
+    cut.send_replace(false);
+    tell_now(b).await;
+    until("b to give way", || async {
+        superseded_by(b, t.at_b).await.is_some()
+    })
+    .await;
+    assert!(looked(b, C).await.is_some());
+    a_week_on(b).await;
+    assert_eq!(looked(b, C).await, None);
 }

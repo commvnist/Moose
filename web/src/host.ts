@@ -3,6 +3,7 @@
 // a word; the sentences are here.
 
 import { dayOf } from "./dates";
+import { claimedName } from "./names";
 import type { HostState } from "./protocol";
 
 /// One thing to tell. `id` names it until something new is wrong; `text`
@@ -29,11 +30,14 @@ const COPY = new Map(Object.entries({
 const REASONS = new Set([...BACKUP.keys(), ...COPY.keys()]);
 
 const VERSION = /^\d{1,5}(\.\d{1,5}){0,3}$/;
+/// A server as others reach it, with its port if it has one.
+const DOMAIN = /^[a-z0-9-]{1,63}(\.[a-z0-9-]{1,63}){0,9}(:\d{1,5})?$/;
+const SPACE = /^\d{1,20}$/;
 /// The last second of the year 9999.
 const LAST = 253_402_300_799;
 
 /// What a server said of its machine, with only what this app can put in its
-/// own words: times, versions, numbers and the words above. The rest counts
+/// own words: times, versions, numbers, domains and the words above. The rest counts
 /// as not there, so nothing a server makes up reads as said by the app, or
 /// as a command to type.
 export function heardState(said: { [K in keyof HostState]?: unknown }): HostState {
@@ -60,6 +64,11 @@ export function heardState(said: { [K in keyof HostState]?: unknown }): HostStat
     updateFailed: time(failed.at) && version(failed.version) ? { at: time(failed.at), version: version(failed.version) } : null,
     updateStuck: time(said.updateStuck),
     undone: time(said.undone),
+    goesOnAt: (Array.isArray(said.goesOnAt) ? said.goesOnAt : []).slice(0, 20).flatMap((v) => {
+      const { domain, space } = parts(v);
+      const right = typeof domain === "string" && DOMAIN.test(domain) && typeof space === "string" && SPACE.test(space);
+      return right ? [{ domain, space }] : [];
+    }),
     gap: time(gap.from) && time(gap.until) ? { from: time(gap.from), until: time(gap.until) } : null,
     diskUsed: whole(said.diskUsed, 100),
   };
@@ -119,6 +128,14 @@ export function troubles(h: HostState): Trouble[] {
   // Not one that didn't start here: that was told, or put away.
   // After a rollback only `--newest` goes on to it; elsewhere it changes nothing.
   if (h.newer && h.newer !== h.updateFailed?.version) tell(`newer:${h.newer}`, `Moose ${h.newer} is out. To install it, type on your server: \`sudo moose update --newest\``);
+  for (const { domain, space, name } of h.goesOnAt) {
+    const plain = claimedName((name ?? "").replaceAll("`", ""));
+    const what = plain ? `“${plain}”` : "A community";
+    tell(
+      `twice:${space}@${domain}`,
+      `${what} may be going on in two places: your server took it over, and ${domain}, where it was before, is back. Agree with its owner on which one to keep.`,
+    );
+  }
   return out;
 }
 
