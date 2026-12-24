@@ -1337,7 +1337,8 @@ message HostState {
   HostFailure backup_failed = 5;  // the last backup, while it stays so
   HostFailure copy_failed = 6;    // likewise its copy on another machine
   string runs = 7;                // the version the machine runs
-  string newer = 8;               // a newer one that is out
+  // A newer one that is out; with updates_at_night, for 10 days or more.
+  string newer = 8;
   bool updates_at_night = 9;      // new versions are installed by themselves
   // An update that didn't start: the version before it runs on.
   uint64 update_failed_at = 10;
@@ -1347,6 +1348,7 @@ message HostState {
   // back to an earlier state.
   uint64 gap_from = 13;
   uint64 gap_until = 14;
+  // Of the fullest disk the server or, lately, the machine sees.
   uint32 disk_used_percent = 15;
 }
 
