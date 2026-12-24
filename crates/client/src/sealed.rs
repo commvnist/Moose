@@ -143,6 +143,11 @@ pub(crate) struct Sealing {
     /// something else since ([`TOKENS_WAIT_MS`]).
     asked_ms: u64,
     overdue: bool,
+    /// The server left a fetch unanswered, and none brought tokens since on
+    /// this connection: what the wallet can't pay for goes signed in without
+    /// waiting, in every channel. That is no more than a server gets by
+    /// refusing each fetch, so it learns nothing by it.
+    withheld: bool,
     /// When the next fixed batches are fetched, Unix ms.
     fetch_at: Option<u64>,
     /// The period whose fixed batches were fetched or scheduled.
@@ -379,7 +384,7 @@ impl Engine {
         // An hour's refusal says nothing of the next.
         let asked = self.sealing.period == tokens::period(self.now)
             && self.sealing.unpaid.contains(&(channel, class));
-        if asked || !self.in_servers_hour() {
+        if asked || self.sealing.withheld || !self.in_servers_hour() {
             return Some(false);
         }
         if self.sealing.fetching.is_none() {
@@ -546,8 +551,8 @@ impl Engine {
 
     /// The server answered what it was asked after the tokens asked for at
     /// `asked_ms`: if those still haven't come they aren't waited for, and
-    /// count for nothing when they do. What they were to pay for goes signed
-    /// in until a later fetch brings some.
+    /// count for nothing when they do. Texts in every channel go signed in
+    /// until a later fetch brings some.
     pub(crate) fn tokens_unanswered(&mut self, asked_ms: u64) {
         let s = &self.sealing;
         if !s.overdue || s.asked_ms != asked_ms {
@@ -560,6 +565,7 @@ impl Engine {
             .retain(|_, (pending, _)| !matches!(pending, Pending::Tokens));
         self.queue
             .retain(|(_, pending, _)| !matches!(pending, Pending::Tokens));
+        self.sealing.withheld = true;
         self.fetch_later();
         self.not_paid(asked);
     }
@@ -636,6 +642,7 @@ impl Engine {
             let info = tokens::info(0, class, channel, answer.rights, answer.period);
             match blinded.finish(&key, &info, &issued.evaluated, &issued.proof) {
                 Ok(got) => {
+                    self.sealing.withheld = false;
                     self.sealing.unpaid.remove(&(channel, class));
                     self.sealing
                         .wallet
@@ -776,6 +783,7 @@ impl Engine {
     /// (the server may have been upgraded meanwhile).
     pub(crate) fn sealing_disconnected(&mut self) {
         self.sealing.refused = false;
+        self.sealing.withheld = false;
         self.sealing.fetching = None;
         self.sealing.out.clear();
         self.sealing.signed_only.clear();
@@ -1020,18 +1028,28 @@ mod tests {
         hears(&mut r, overdue, Reply::Head(pb::Head::default()));
         assert_eq!(r.e.sealed_plan(ch), Some(false));
 
-        // What comes for it now is dropped, and other channels ask anew.
+        // What comes for it now is dropped, and no other channel waits.
         assert_eq!(tokens(&r), None, "request {id} is forgotten");
-        assert_eq!(r.e.sealed_plan(random), None);
-        answer(&mut r, &key, hour, rights);
-        assert_eq!(r.e.sealed_plan(random), Some(true));
+        assert_eq!(r.e.sealed_plan(random), Some(false), "nor another");
 
-        // Some minutes later it asks again, and sends sealed once they come.
+        // Nor in the next hour, while it asks again.
+        at(&mut r, hour + 1, 600);
+        assert_eq!(r.e.sealed_plan(random), Some(false), "an hour on");
+        r.e.tick(r.e.now_ms);
         r.e.tick(r.e.now_ms + WINDOW_MS);
         assert!(r.e.sealing.fetching.is_some());
         assert_eq!(r.e.sealed_plan(ch), Some(false), "without waiting");
-        answer(&mut r, &key, hour, rights);
+
+        // Once tokens come it sends sealed, and waits for them again.
+        answer(&mut r, &key, hour + 1, rights);
         assert_eq!(r.e.sealed_plan(ch), Some(true));
+        r.e.sealing.wallet.clear();
+        assert_eq!(r.e.sealed_plan(random), None);
+
+        // What one connection left out says nothing of the next.
+        r.e.sealing.withheld = true;
+        r.e.sealing_disconnected();
+        assert_eq!(r.e.sealed_plan(random), None);
     }
 
     #[test]

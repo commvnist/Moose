@@ -354,15 +354,12 @@ async fn nobody_waits_for_tokens_that_never_come() {
     let now = app.clock();
     app.engine
         .delete_message(general, &[one.unwrap()], None, Signing::Never, now);
-    // For those that pay for deletions, then for those that pay for texts.
     let asks = |a: &App| {
         let asks = |e: &Event| matches!(e, Event::DeletionRefused { ask: true, .. });
         a.events.iter().any(asks)
     };
-    run_for(Duration::from_millis(300), [&mut app]).await;
-    assert!(!asks(&app));
-    app.ahead_ms += 30_000;
-    run("asked first", [&mut app], |[a]| asks(a)).await;
+    run_for(Duration::from_secs(1), [&mut app]).await;
+    assert!(asks(&app), "without waiting again");
     assert_eq!(sealed(&app), [false], "and nothing was sent");
 }
 
