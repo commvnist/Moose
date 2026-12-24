@@ -212,16 +212,27 @@ setting() { sed -n "s/^$1=//p" "${2:-$DIR/.env}" 2>/dev/null | tail -n 1 | sed "
 # Files that nothing works without are written whole, beside what is there, and
 # only then put in its place: on a full disk that stays. Both return 1 then, as
 # `set -e` counts for nothing in what an `if`, `!` or `||` calls.
+#
+# Linux writes to the disk when it suits, and a new name may get there before
+# what the file holds. After a power cut that file is empty, or the change is
+# as if it never was. So `sync` has the file itself written before it gets its
+# name, and the folder, which holds the names, after.
 put_text() { # put_text <file> <text>
-    if (umask 077; printf '%s\n' "$2" > "$1.new") 2>> "$LOG" && printf '%s\n' "$2" | cmp -s - "$1.new" && mv -f "$1.new" "$1"; then return 0; fi
+    if (umask 077; printf '%s\n' "$2" > "$1.new") 2>> "$LOG" && printf '%s\n' "$2" | cmp -s - "$1.new" && put_in_use "$1.new" "$1"; then return 0; fi
     rm -f "$1.new"
     return 1
 }
 copy_whole() { # copy_whole <file> <what to call the copy>
-    if cp -p "$1" "$2" 2>> "$LOG" && cmp -s "$1" "$2"; then return 0; fi
+    if cp -p "$1" "$2" 2>> "$LOG" && cmp -s "$1" "$2" && sync "$2" 2>> "$LOG"; then return 0; fi
     rm -f "$2"
     return 1
 }
+# Gives a file its name, in place of the one that has it.
+put_in_use() { # put_in_use <file> <name>
+    sync "$1" 2>> "$LOG" && mv -f "$1" "$2" 2>> "$LOG" && write_names "$(dirname "$2")"
+}
+# It is in place by then, so nothing is undone where this fails.
+write_names() { sync "$1" 2>> "$LOG" || :; } # write_names <folder>
 no_room() {
     local free
     free="$(free_kb "$DIR")"
@@ -390,7 +401,7 @@ put_setting() { # put_setting <name> <value> [<file>]
         index($0, name "=") == 1 { if (!set) print line; set = 1; next }
         index($0, "#" name "=") == 1 && !set { print line; set = 1; next }
         { print } END { if (!set) print line }' "${3:-$NEXT/.env}" > "${3:-$NEXT/.env}.new") 2>> "$LOG" \
-        && mv -f "${3:-$NEXT/.env}.new" "${3:-$NEXT/.env}"; then return 0; fi
+        && put_in_use "${3:-$NEXT/.env}.new" "${3:-$NEXT/.env}"; then return 0; fi
     rm -f "${3:-$NEXT/.env}.new"
     return 1
 }
@@ -909,7 +920,7 @@ put_in_place() { # put_in_place <file>...
     local f
     for f in "$@"; do
         [ -e "$DIR/$f" ] || MADE="$MADE $f"
-        { cp "$NEXT/$f" "$DIR/$f.new" && mv "$DIR/$f.new" "$DIR/$f"; } 2>> "$LOG" || fail "Couldn't write $DIR/$f. $SAFE"
+        cp "$NEXT/$f" "$DIR/$f.new" 2>> "$LOG" && put_in_use "$DIR/$f.new" "$DIR/$f" || fail "Couldn't write $DIR/$f. $SAFE"
     done
 }
 
@@ -1029,11 +1040,13 @@ save_good() {
     done
     { put_text "$GOOD.part/image" "$id" && put_text "$GOOD.part/version" "$version" \
         && { ! is_healthy "$c" || put_text "$GOOD.part/ran" "$(date -u +%FT%TZ)"; }; } || { rm -rf "${GOOD:?}.part"; return 1; }
+    write_names "$GOOD.part"
     # A name of its own, so cleaning up old images doesn't take it.
     docker tag "$id" moose-good:latest 2>> "$LOG" || :
     rm -rf "${GOOD:?}.old"
     [ ! -d "$GOOD" ] || mv "$GOOD" "$GOOD.old" || return 1
     mv "$GOOD.part" "$GOOD" || return 1
+    write_names "$DIR"
     rm -rf "${GOOD:?}.old"
 }
 
@@ -1068,7 +1081,7 @@ switch() { # switch <domain> <whether HTTPS worked before: yes, here or no>
         go_back "$1"
         return 1
     fi
-    for f in $STATE; do [ ! -f "$NEXT/$f" ] || mv -f "$NEXT/$f" "$DIR/$f" || WHY="$(no_room)"; done
+    for f in $STATE; do [ ! -f "$NEXT/$f" ] || put_in_use "$NEXT/$f" "$DIR/$f" || WHY="$(no_room)"; done
     [ ! -f "$NEXT/.newest" ] || rm -f "${DIR:?}/.held"
     if [ -n "$WHY" ]; then :
     elif start_stack; then
@@ -1081,6 +1094,7 @@ switch() { # switch <domain> <whether HTTPS worked before: yes, here or no>
         keep_good
         if [ -f "$DIR/.restoring" ]; then drop_database moose_before || :; rm -f "${DIR:?}/.restoring"; fi
         rm -f "${DIR:?}/.changing" "${DIR:?}/.env.failed"
+        write_names "$DIR"
         return 0
     fi
     go_back "$1"
@@ -1107,6 +1121,7 @@ go_back() { # go_back <domain>
     BACK=no
     if start_stack; then BACK=yes; wait_https "$1" 30 || :; fi
     rm -f "${DIR:?}/.changing"
+    write_names "$DIR"
 }
 
 # An app or a server that was told the link of the change that is undone would
@@ -1145,7 +1160,7 @@ good_files() {
         }
     done
     rm -f "${DIR:?}/.held"
-    for f in $STATE; do [ ! -f "$GOOD/$f" ] || mv -f "$DIR/$f.new" "$DIR/$f" || return 1; done
+    for f in $STATE; do [ ! -f "$GOOD/$f" ] || put_in_use "$DIR/$f.new" "$DIR/$f" || return 1; done
 }
 
 # Whether good/ has all it is for. A script from before 0.10.0 may have left
@@ -1257,7 +1272,7 @@ key_id() { printf '%s' "$1" | sha256sum | cut -c 1-8; } # key_id <public half>
 
 write_recipient() { # write_recipient <public half> <date the key was made>
     (umask 077; printf '# %s %s\n%s\n' "$2" "$(key_id "$1")" "$1" > "$RECIPIENT.new") 2>> "$LOG" \
-        && sync "$RECIPIENT.new" && mv -f "$RECIPIENT.new" "$RECIPIENT" || fail "Couldn't write $RECIPIENT. $(last_line < "$LOG") $SAFE"
+        && put_in_use "$RECIPIENT.new" "$RECIPIENT" || fail "Couldn't write $RECIPIENT. $(last_line < "$LOG") $SAFE"
 }
 
 # Whether the public half is what its owner confirmed.
@@ -1499,8 +1514,8 @@ take_backup() {
     list_files "$part" > "$part/files.list" && sum_up "$part" || fail "Couldn't finish the backup. $SAFE"
     # On the disk itself before anything is changed: only what's new here, as
     # flushing everything waits for other programs' writing too.
-    find "$part" -type f -links 1 -exec sync {} + 2>> "$LOG" || fail "Couldn't write the backup to the disk. $(last_line < "$LOG") $SAFE"
-    mv "$part" "$DIR/backups/$BACKUP" 2>> "$LOG" || fail "Couldn't finish the backup. $(last_line < "$LOG") $SAFE"
+    find "$part" \( -type d -o -type f -links 1 \) -exec sync {} + 2>> "$LOG" || fail "Couldn't write the backup to the disk. $(last_line < "$LOG") $SAFE"
+    mv "$part" "$DIR/backups/$BACKUP" 2>> "$LOG" && sync "$DIR/backups" 2>> "$LOG" || fail "Couldn't finish the backup. $(last_line < "$LOG") $SAFE"
     umask "$old_umask"
 }
 
@@ -1731,6 +1746,7 @@ swap_back() {
         drop_database moose_restore || :
     fi
     rm -f "${DIR:?}/.restoring"
+    write_names "$DIR"
 }
 
 # shellcheck disable=SC2086 # setsid and its option, or nothing
@@ -1747,6 +1763,8 @@ put_files_back() { # put_files_back <the backup's folder>
     fi
     # A copy made by another account belongs to that one.
     chown -R --reference="$to" "$to"
+    # The database that names them is on the disk by itself.
+    sync -f "$to" 2>> "$LOG"
 }
 
 # Checks that a backup is whole, before anything is done with it. Sets
@@ -2102,17 +2120,17 @@ update() { # update [--newest] [--releases]
         [ "$was" != "$new" ] || done_text="Updated. The version is still $new; its files, settings or other parts changed."
     else
         # .env may have gained a setting written as it was, or comments.
-        mv -f "$NEXT/.env" "$DIR/.env"
+        put_in_use "$NEXT/.env" "$DIR/.env" || fail "$(no_room) $SAFE"
         https_now "$domain"
         keep_good
         done_text=""
     fi
     say_https "$domain"
-    for f in $TOOLS; do [ ! -f "$NEXT/$f" ] || mv -f "$NEXT/$f" "$DIR/$f"; done
+    for f in $TOOLS; do [ ! -f "$NEXT/$f" ] || put_in_use "$NEXT/$f" "$DIR/$f" || fail "The server runs, but $f couldn't be renewed. $(no_room) Then run the same command again."; done
     # A server that stays on its version still gets the script its owner ran
     # this with, which may know a new release key.
     if is_held && ! cmp -s "$0" "$DIR/install.sh" && grep -qxF 'main "$@"' "$0" 2>/dev/null; then
-        { cp "$0" "$DIR/install.sh.new" && chmod 644 "$DIR/install.sh.new" && mv "$DIR/install.sh.new" "$DIR/install.sh"; } 2>> "$LOG" || fail "Couldn't write $DIR/install.sh. $SAFE"
+        cp "$0" "$DIR/install.sh.new" 2>> "$LOG" && chmod 644 "$DIR/install.sh.new" && put_in_use "$DIR/install.sh.new" "$DIR/install.sh" || fail "Couldn't write $DIR/install.sh. $SAFE"
         ok "The script you ran is now the server's own: $DIR/install.sh"
     fi
     is_held || { rm -f "${DIR:?}/.held"; drop_old_releases; renew_age; }
@@ -2628,6 +2646,7 @@ restore_new() { # restore_new <folder>
     # write from here on.
     keep_key "$1"
     rm -f "${DIR:?}/.restoring"
+    write_names "$DIR"
     ok "Messages, accounts and files are in place"
     SAFE="What the backup held is in place on this machine. To go on from here: sudo sh $DIR/install.sh $domain"
     run_installed "$domain" restored
@@ -2703,7 +2722,7 @@ change_settings() {
         apply_next "$domain" "The change"
         ok "The server runs with the new value of $changed"
     else
-        mv -f "$NEXT/.env" "$DIR/.env"
+        put_in_use "$NEXT/.env" "$DIR/.env" || fail "$(no_room) $SAFE"
         keep_good
         ok "The server runs with that value of $changed already"
     fi
