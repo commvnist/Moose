@@ -1288,6 +1288,40 @@ test("a message that finds the browser's storage full is kept in place of the ol
   expect(kept).toEqual(Array.from({ length: 19 }, (_, i) => i + 13));
 });
 
+for (const [what, drops] of [["a message is kept", null], ["a lock is set", true], ["a lock is set that may drop no messages", false]] as const) {
+  test(`pictures go before messages where the storage is full as ${what}`, async ({ tab }) => {
+    const found = await (await tab()).evaluate(
+      async ([place, first, drops]) => {
+        const history = await store.openHistory(() => {});
+        await store.save({ servers: {} }, []);
+        const file = { blob: "b1", readSecret: "s", key: "k", name: "p.png", type: "image/png", size: 3 };
+        // The newest carries it, which stays whichever message goes.
+        for (let id = 1; id <= 20; id++) history.keep(place, { ...first, id, serverTime: id, ref: `r${id}`, hash: `h${id}`, ...(id === 20 ? { attachments: [file] } : {}) });
+        await history.keepFile(place, 1, 20, 0, "b1", new Uint8Array([1, 2, 3]));
+        const has = async () => (await history.file(place, 1, 20, 0, "b1")) !== null;
+        const before = await has();
+        const { put } = IDBObjectStore.prototype;
+        let refused = 0;
+        IDBObjectStore.prototype.put = function (value, key) {
+          if (this.name === "messages" && refused++ === 0) throw new DOMException("full", "QuotaExceededError");
+          return put.call(this, value, key);
+        };
+        let failed = "";
+        if (drops === null) history.keep(place, { ...first, id: 21, serverTime: 21, ref: "r21", hash: "h21" });
+        else {
+          const { resealAll } = history;
+          history.resealAll = (previous: CryptoKey) => resealAll.call(history, previous, drops);
+          await is.lock(history).catch((error: Error) => (failed = error.name));
+        }
+        const left = (await history.newest(place, 50)).messages.map((m: any) => m.id);
+        return { failed, before, left, after: await has(), refused: refused > 0 };
+      },
+      [place, message(1, "one of many"), drops] as const,
+    );
+    expect(found).toEqual({ failed: "", before: true, left: Array.from({ length: drops === null ? 21 : 20 }, (_, i) => i + 1), after: false, refused: true });
+  });
+}
+
 test("an account forgotten leaves none of the messages waiting beside it", async ({ tab }) => {
   const page = await tab();
   const waiting = await page.evaluate(

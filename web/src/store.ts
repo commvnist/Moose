@@ -3224,15 +3224,20 @@ export class History {
             if (now && sameBytes(now.iv, was)) store.put(row);
           }
         });
-      try {
-        await put();
-      } catch (error) {
-        // The browser's quota reached: the oldest tenth goes, as when
-        // keeping messages, and the batch is tried once more. Once for each
-        // new key: on a full disk, each start would cost another tenth.
-        if (!drops || !isFull(error) || !(await this.mayDrop())) throw error;
-        await this.dropOldestTenth();
-        await put();
+      for (;;) {
+        try {
+          await put();
+          break;
+        } catch (error) {
+          if (!isFull(error)) throw error;
+          // Pictures can be fetched again, messages can't.
+          if (await this.dropFiles()) continue;
+          // The browser's quota reached: the oldest tenth goes, as when
+          // keeping messages, and the batch is tried once more. Once for each
+          // new key: on a full disk, each start would cost another tenth.
+          if (!drops || !(await this.mayDrop())) throw error;
+          await this.dropOldestTenth();
+        }
       }
       after = rows[rows.length - 1].k;
     }
