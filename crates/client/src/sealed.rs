@@ -41,6 +41,10 @@ const RIGHTS_FETCH_EVERY_MS: u64 = 3600 * 1000;
 /// at most, as this device's clock has it (seconds): until every device has
 /// asked for new ones ([`WINDOW_MS`]).
 const HOUR_BEFORE_SECONDS: u64 = WINDOW_MS / 1000;
+/// How long the tokens asked for may take before the server is asked for
+/// something else: once it answers that, and not them, they aren't waited
+/// for any longer (ms).
+const TOKENS_WAIT_MS: u64 = 30_000;
 /// Waits between tries of a sealed request the app couldn't post (ms).
 const POST_RETRY_MS: u64 = 2000;
 const POST_RETRY_MAX_MS: u64 = 60_000;
@@ -135,6 +139,10 @@ pub(crate) struct Sealing {
     /// The period it was asked for in, by this device's clock, or one in
     /// which it was due while the server was in another.
     asked_in: u64,
+    /// When it was asked for, Unix ms, and whether the server was asked for
+    /// something else since ([`TOKENS_WAIT_MS`]).
+    asked_ms: u64,
+    overdue: bool,
     /// When the next fixed batches are fetched, Unix ms.
     fetch_at: Option<u64>,
     /// The period whose fixed batches were fetched or scheduled.
@@ -430,6 +438,8 @@ impl Engine {
         };
         self.sealing.fetching = Some(blinded);
         self.sealing.asked_in = tokens::period(self.now);
+        self.sealing.asked_ms = self.now_ms;
+        self.sealing.overdue = false;
         self.request(Pending::Tokens, Request::GetSendTokens(request));
     }
 
@@ -460,6 +470,13 @@ impl Engine {
     pub(crate) fn sealing_tick(&mut self) {
         if !self.fetches_tokens() {
             return;
+        }
+        if self.tokens_overdue_at().is_some_and(|at| self.now_ms >= at) {
+            // A connection that is gone without a word answers nothing: a
+            // text sent on it signed in would have to stay so on the next.
+            self.sealing.overdue = true;
+            let asked = Pending::TokensOverdue(self.sealing.asked_ms);
+            self.request(asked, Request::GetHead(pb::GetHead::default()));
         }
         let period = tokens::period(self.now);
         if self.sealing.hourly != Some(period) {
@@ -521,6 +538,40 @@ impl Engine {
         }
     }
 
+    /// When the fetch under way will have taken too long, Unix ms.
+    fn tokens_overdue_at(&self) -> Option<u64> {
+        let s = &self.sealing;
+        (s.fetching.is_some() && !s.overdue).then_some(s.asked_ms + TOKENS_WAIT_MS)
+    }
+
+    /// The server answered what it was asked after the tokens asked for at
+    /// `asked_ms`: if those still haven't come they aren't waited for, and
+    /// count for nothing when they do. What they were to pay for goes signed
+    /// in until a later fetch brings some.
+    pub(crate) fn tokens_unanswered(&mut self, asked_ms: u64) {
+        let s = &self.sealing;
+        if !s.overdue || s.asked_ms != asked_ms {
+            return;
+        }
+        let Some(asked) = self.sealing.fetching.take() else {
+            return;
+        };
+        self.requests
+            .retain(|_, (pending, _)| !matches!(pending, Pending::Tokens));
+        self.queue
+            .retain(|(_, pending, _)| !matches!(pending, Pending::Tokens));
+        self.fetch_later();
+        self.not_paid(asked);
+    }
+
+    /// Fetches what is missing again in some minutes, or before if that is
+    /// due anyway.
+    fn fetch_later(&mut self) {
+        let later = self.now_ms + WINDOW_MS;
+        let due = self.sealing.fetch_at.filter(|&at| at > self.now_ms);
+        self.sealing.fetch_at = Some(due.map_or(later, |at| at.min(later)));
+    }
+
     /// When [`Engine::sealing_tick`] next has work, Unix ms. One fetch is
     /// made at a time: the answer to it goes on with the next.
     pub(crate) fn sealing_wakeup(&self) -> Option<u64> {
@@ -538,6 +589,7 @@ impl Engine {
             .into_iter()
             .chain([next_hour])
             .chain(servers_hour)
+            .chain(self.tokens_overdue_at())
             .min()
     }
 
@@ -568,7 +620,7 @@ impl Engine {
         let rights = self.community.as_ref().map_or(0, |c| c.rights);
         if !this_hour || answer.rights < rights {
             self.sealing.clear_wallet();
-            self.sealing.fetch_at = Some(self.now_ms + WINDOW_MS);
+            self.fetch_later();
             return self.not_paid(asked);
         }
         if answer.rights != self.sealing.rights || answer.period != self.sealing.period {
@@ -746,10 +798,12 @@ use moose_proto::Message as _;
 #[cfg(test)]
 mod tests {
     use moose_core::tokens::TokenKey;
+    use moose_proto::v1::community_entry::Change;
 
     use super::*;
     use crate::names_keys::Read;
     use crate::tests::{T0, engine};
+    use crate::{Frame, Reply};
 
     /// Answers the fetch under way with tokens for `period`.
     fn answer(r: &mut Read, key: &TokenKey, period: u64, rights: u64) {
@@ -917,6 +971,69 @@ mod tests {
         assert_eq!(r.e.sealed_plan(ch), Some(false));
     }
 
+    /// The server answers the request on its way for which `is` holds.
+    fn hears(r: &mut Read, is: impl Fn(&Pending) -> bool, reply: Reply) {
+        let sent = r.e.requests.iter().find(|(_, (pending, _))| is(pending));
+        let id = *sent.expect("it was asked").0;
+        let response = pb::Response {
+            request_id: id,
+            result: Some(reply),
+        };
+        let frame = pb::ServerFrame {
+            frame: Some(Frame::Response(response)),
+            space: 0,
+        };
+        r.e.receive(&frame.encode_to_vec(), r.e.now_ms).unwrap();
+    }
+
+    #[test]
+    fn a_text_stops_waiting_for_tokens_the_server_leaves_out() {
+        let key = TokenKey::generate();
+        let (mut r, hour) = sender(1800);
+        let another = pb::CreateChannel {
+            name: "random".into(),
+            kind: pb::ChannelKind::Text as i32,
+            ..Default::default()
+        };
+        let by = r.owner_key();
+        r.write(&by, Change::CreateChannel(another), None);
+        let random = r.log().head_sequence;
+        let (ch, rights) = (r.channel, r.log().rights);
+        // Nothing else is due.
+        r.e.sealing.hourly = Some(hour);
+        assert_eq!(r.e.sealed_plan(ch), None);
+        r.e.tick(r.e.now_ms);
+        let asked = r.e.now_ms;
+        let tokens = |r: &Read| {
+            let mut sent = r.e.requests.iter();
+            sent.find(|(_, (p, _))| matches!(p, Pending::Tokens))
+                .map(|(id, _)| *id)
+        };
+        let id = tokens(&r).expect("it asked");
+        assert_eq!(r.e.sealing_wakeup(), Some(asked + TOKENS_WAIT_MS));
+
+        // The connection may be gone: the server is asked something else.
+        r.e.tick(asked + TOKENS_WAIT_MS);
+        assert!(r.e.sealing_wakeup().is_some_and(|at| at > r.e.now_ms));
+        assert_eq!(r.e.sealed_plan(ch), None);
+        let overdue = |p: &Pending| matches!(p, Pending::TokensOverdue(_));
+        hears(&mut r, overdue, Reply::Head(pb::Head::default()));
+        assert_eq!(r.e.sealed_plan(ch), Some(false));
+
+        // What comes for it now is dropped, and other channels ask anew.
+        assert_eq!(tokens(&r), None, "request {id} is forgotten");
+        assert_eq!(r.e.sealed_plan(random), None);
+        answer(&mut r, &key, hour, rights);
+        assert_eq!(r.e.sealed_plan(random), Some(true));
+
+        // Some minutes later it asks again, and sends sealed once they come.
+        r.e.tick(r.e.now_ms + WINDOW_MS);
+        assert!(r.e.sealing.fetching.is_some());
+        assert_eq!(r.e.sealed_plan(ch), Some(false), "without waiting");
+        answer(&mut r, &key, hour, rights);
+        assert_eq!(r.e.sealed_plan(ch), Some(true));
+    }
+
     #[test]
     fn a_token_fetch_is_due_only_while_one_can_be_made() {
         let mut e = engine();
@@ -929,6 +1046,7 @@ mod tests {
 
         // The rest follows the answer awaited.
         e.sealing.fetching = Some(Vec::new());
+        e.sealing.asked_ms = T0;
         let next = e.sealing_wakeup();
         assert!(next.is_some_and(|at| at > T0), "{next:?}");
 

@@ -26,6 +26,8 @@ pub struct App {
     pub sent: Vec<Request>,
     /// Answers a request in the server's place, where it gives an answer.
     pub instead: Option<Answers>,
+    /// The requests the server never gets to answer.
+    pub unanswered: fn(&Request) -> bool,
 }
 
 pub fn keys_of(person: &Person, device: &SigningKey, document: Signed) -> Keys {
@@ -70,6 +72,7 @@ impl App {
             ahead_ms,
             sent: Vec::new(),
             instead: None,
+            unanswered: |_| false,
         }
     }
 
@@ -91,11 +94,15 @@ impl App {
             }
             for frame in frames {
                 let decoded = pb::ClientFrame::decode(frame.as_slice()).unwrap();
+                let lost = decoded.request.as_ref().is_some_and(self.unanswered);
                 let answer = match (&mut self.instead, &decoded.request) {
                     (Some(answer), Some(request)) => answer(request),
                     _ => None,
                 };
                 self.sent.extend(decoded.request);
+                if lost {
+                    continue;
+                }
                 if let Some(answer) = answer {
                     let response = pb::Response {
                         request_id: decoded.request_id,
