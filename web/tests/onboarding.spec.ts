@@ -8140,6 +8140,39 @@ test("someone whose app kept no copy of their recovery key is asked for one in i
   }
 });
 
+test("a password changes on a full disk too, and the copy of the recovery key that couldn't follow says that it can't be opened", async ({ browser }) => {
+  test.setTimeout(120_000);
+  const { page, end } = await oneHome(browser, 124, "fd", cuttable);
+  const first = "correct horse battery";
+  const second = "a second horse battery";
+  try {
+    await expect.poll(() => keptCopies(page)).not.toBeNull();
+    await changeKept(page, { set: { recoveryMadeAt: Date.now() - 31 * DAYS } });
+    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    const before = await keptCopies(page);
+
+    await failWrites(page, "QuotaExceededError", 1e9, "kv");
+    await changesPassword(page, first, second);
+    await expect(page.getByText("Your password was changed.")).toBeVisible();
+    const shut = page.getByText("The copy on this device can't be opened any more");
+    await expect(shut).toBeVisible();
+    expect(await keptCopies(page)).toBe(before);
+    // With room again: still so, and the home has the new password alone.
+    await page.reload();
+    const account = await settingsOf(page, "Account");
+    await expect(shut).toBeVisible({ timeout: 30_000 });
+    await expect(account.getByRole("button", { name: "Save recovery key…" })).toHaveCount(0);
+    await closeSettings(page);
+    await changesPassword(page, first, "a third horse battery");
+    await expect(page.getByRole("dialog", { name: "Change password" }).getByRole("alert")).toBeVisible();
+    await page.reload();
+    await changesPassword(page, second, "a third horse battery");
+    await expect(page.getByText("Your password was changed.")).toBeVisible();
+  } finally {
+    await end();
+  }
+});
+
 test("who has a passkey opens the copy of their recovery key with it, and a new recovery key has a copy too", async ({ browser }) => {
   test.setTimeout(180_000);
   const { page, end } = await oneHome(browser, 119, "pk");
