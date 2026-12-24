@@ -2927,9 +2927,9 @@ fn edit_json(u: &UnsentEdit) -> Value {
 
 /// `{type: "hostState", now, written, backup, stale, backupFailed: {at,
 /// reason}?, copyFailed: {at, reason}?, runs, newer, updatesAtNight,
-/// updateFailed: {at, version}?, undone, gap: {from, until}?, diskUsed}`: times
-/// in Unix seconds, 0 or "" where not known, null where there is nothing to
-/// tell; `diskUsed` in percent.
+/// updateFailed: {at, version}?, updateStuck, undone, gap: {from, until}?,
+/// diskUsed}`: times in Unix seconds, 0 or "" where not known, null where
+/// there is nothing to tell; `diskUsed` in percent.
 fn host_state_json(s: &pb::HostState) -> Value {
     let failure =
         |f: &Option<pb::HostFailure>| f.as_ref().map(|f| json!({"at": f.at, "reason": f.reason}));
@@ -2946,6 +2946,7 @@ fn host_state_json(s: &pb::HostState) -> Value {
         "updatesAtNight": s.updates_at_night,
         "updateFailed": (s.update_failed_at > 0)
             .then(|| json!({"at": s.update_failed_at, "version": s.update_failed})),
+        "updateStuck": s.update_stuck,
         "undone": s.undone,
         "gap": (s.gap_from > 0).then(|| json!({"from": s.gap_from, "until": s.gap_until})),
         "diskUsed": s.disk_used_percent,

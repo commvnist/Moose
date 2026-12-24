@@ -1707,7 +1707,7 @@ test("an account that owns its server's community is told how the machine does, 
     );
   const asked = () => app.worker.evaluate((home) => (globalThis as any).inside.conns.get(home).session.hostAsked, HOME);
   const shown = () => app.worker.evaluate(() => (globalThis as any).inside.homeScreen()?.hostState ?? null);
-  const state = { now: 9, written: 8, backup: 7, stale: false, backupFailed: { at: 6, reason: "disk-full" }, copyFailed: null, runs: "0.11.0", newer: "", updatesAtNight: true, updateFailed: null, undone: 0, gap: null, diskUsed: 40 };
+  const state = { now: 9, written: 8, backup: 7, stale: false, backupFailed: { at: 6, reason: "disk-full" }, copyFailed: null, runs: "0.11.0", newer: "", updatesAtNight: true, updateFailed: null, updateStuck: 0, undone: 0, gap: null, diskUsed: 40 };
   await as(false);
   await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
   await says(app, HOME, { space: "", events: [{ type: "hostState", ...state }] });

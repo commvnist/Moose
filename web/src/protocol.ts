@@ -1413,6 +1413,8 @@ export interface HostState {
   newer: string;
   updatesAtNight: boolean;
   updateFailed: { at: number; version: string } | null;
+  /// When a nightly update last ended before the new version was started.
+  updateStuck: number;
   undone: number;
   gap: { from: number; until: number } | null;
   /// Percent of the fuller disk.
