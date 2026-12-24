@@ -22,7 +22,7 @@ export const arrivedWith = host ? door : null;
 if (host && door) {
   void client.request({ op: "door", host, door }).then(() => {
     // Once it is kept. One in the fragment stays until the link has done its
-    // job: without it the apps would take this server as one that is used.
+    // job: the Android app opens the page again by its address.
     if (splitDoor(location.href).door && !location.hash.endsWith(`!${door}`)) history.replaceState(history.state, "", url);
   });
 }

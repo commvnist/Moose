@@ -1,6 +1,7 @@
 // What the desktop app's preload script (desktop/src/preload.cjs) adds to
 // the page: absent on the website and in the Android app.
 
+import type { AppServers } from "./appServers";
 import type { KeyStoreError } from "./keyStore";
 
 export interface DesktopBridge {
@@ -32,6 +33,7 @@ export interface DesktopBridge {
   /// Seconds since the computer was last used, locked counting as unused;
   /// null where the system doesn't tell. Absent up to 0.9.2.
   systemIdle?(): Promise<number | null>;
+  servers?: AppServers;
 }
 
 /// What went wrong with the system's key store (desktop/src/keys.js).

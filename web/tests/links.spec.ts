@@ -1,7 +1,7 @@
 // Which of the app's keys names a server itself.
 
 import { test, expect } from "@playwright/test";
-import { hasDoor, hostNaming, joinLink, parseInvite, parseServerLink, splitDoor } from "../src/links";
+import { hasDoor, hostNaming, joinLink, parseInvite, parseServer, parseServerLink, splitDoor, typedUrl } from "../src/links";
 import { claimedName, withNames } from "../src/names";
 import type { View } from "../src/protocol";
 import { watchConsole } from "./console";
@@ -12,6 +12,21 @@ watchConsole();
 const global = globalThis as unknown as { location?: { protocol: string } };
 test.beforeAll(() => {
   global.location = { protocol: "http:" };
+});
+
+test("a link typed without its scheme is read as one, and a bare address as a server's", () => {
+  expect(parseInvite(typedUrl(" chat.example/invite#abc "))).toEqual({ host: "chat.example", code: "abc", door: null });
+  expect(parseInvite(typedUrl("https://chat.example/invite#abc"))).toBeNull();
+  for (const text of ["chat.example", " Chat.Example/ ", "http://chat.example"]) expect(parseServer(text), text).toBe("chat.example");
+  expect(parseServer("chat.example:8443")).toBe("chat.example:8443");
+  global.location = { protocol: "https:" };
+  expect(parseServer("http://chat.example/")).toBe("chat.example");
+  expect(parseServer("chat.example")).toBe("chat.example");
+  expect(parseInvite(typedUrl("http://chat.example/invite#abc"))).toEqual({ host: "chat.example", code: "abc", door: null });
+  global.location = { protocol: "http:" };
+  for (const text of ["", "chat", "chat example", "chat.example/invite", "chat.example/?x=1", "chat.example/#x", "ada@chat.example", "javascript:alert(1)"]) {
+    expect(parseServer(text), text).toBeNull();
+  }
 });
 test.afterAll(() => {
   delete global.location;

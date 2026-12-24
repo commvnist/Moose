@@ -39,7 +39,10 @@ function OwnLink({ own, onClose }: { own: Own; onClose: () => void }) {
   return (
     <Dialog title="Open on another device" onClose={onClose}>
       <div className="stack">
-        <p>Scan this with the other device's camera, or open the link there. In the desktop or Android app, paste it.</p>
+        <p>
+          To use Moose in the other device's browser, scan this with its camera, or open the link there. To use the app, send
+          yourself the link and paste it on the app's first page: a camera only opens the browser.
+        </p>
         <img className="qr" src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(own.qr)}`} alt="QR code of the link below" />
         <div className="copy-row">
           <input readOnly value={own.link} aria-label="This server's link" onFocus={(e) => e.target.select()} />

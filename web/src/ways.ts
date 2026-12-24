@@ -39,6 +39,11 @@ interface Way {
   looking: Promise<boolean> | null;
 }
 
+/// Where a server's own link goes, in the apps and on the website.
+const OPEN_IT = import.meta.env?.VITE_MOOSE_PACKAGED === "1"
+  ? 'Then paste it here, under "Add a server", or on the app\'s first page if you\'re signed out.'
+  : "Then open it here.";
+
 /// Said where a server keeps this device out.
 export class ShutOut extends Error {
   /// `owner`: this account owns the community there, so that there may be
@@ -48,7 +53,7 @@ export class ShutOut extends Error {
     const whom = owner ? 'On the server itself, "sudo moose private link" shows it. If someone else runs the server, ask them.' : "Or ask its owner.";
     super(
       host === location.host
-        ? `${there} doesn't let this device in without the server's link. Another device you're signed in on shows it in Settings › Devices, under "Open on another device". ${whom} Then open it here. Nothing on this device is lost.`
+        ? `${there} doesn't let this device in without the server's link. Another device you're signed in on shows it in Settings › Devices, under "Open on another device". ${whom} ${OPEN_IT} Nothing on this device is lost.`
         : `${there} doesn't let this device in. Paste the whole link you were sent for it, under "Add a server". ${whom} Nothing on this device is lost.`,
     );
   }

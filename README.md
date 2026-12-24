@@ -135,16 +135,18 @@ is wrong, and every setting.
     **Add a server**.
 - **Desktop.** On first start, type your server's name (`chat.example`) to
   sign in to an account you have, or paste an invite link or your server's
-  setup link. **File › Open Invite Link…** adds another, and the **File** menu
-  switches between servers. See [desktop/README.md](desktop/README.md).
+  setup link. **File › Open a Server or Link…** adds another or takes one off
+  the list, and the **File** menu switches between servers. See
+  [desktop/README.md](desktop/README.md).
 - **Android.** On first start, type your server's name to sign in to an
   account you have, paste an invite link or your server's setup link, or
   share an invite link to Moose from another app. Long-press the
-  app icon for **Servers and invites**. See
-  [android/README.md](android/README.md).
+  app icon for **Servers and invites**, where you also take a server off the
+  list. See [android/README.md](android/README.md).
 
 The desktop and Android apps sign in with a password; passkeys are web
-only for now. Releases from 0.9 on have both, except for macOS; their READMEs
+only for now. With only a passkey, sign in with it in a browser and link the
+app from there, or set a password under Settings › Account. Releases from 0.9 on have both, except for macOS; their READMEs
 say how to install them, and how to build them from source.
 
 ## What Moose can't do

@@ -106,6 +106,22 @@ export function parseServerLink(text: string): { host: string; door: string } | 
   return { host: link.host, door: link.door };
 }
 
+/// What someone typed or pasted as a link, with the `https://` they left out
+/// or wrote as `http://`.
+export function typedUrl(text: string): string {
+  const typed = text.trim();
+  const own = typed.replace(/^http:\/\//i, `${location.protocol}//`);
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(own) ? own : `${location.protocol}//${own}`;
+}
+
+/// The host of the server that someone typed the bare address of
+/// (`chat.example`, `https://chat.example/`), or null.
+export function parseServer(text: string): string | null {
+  const link = parseLink(typedUrl(text));
+  if (!link || link.door || link.url.pathname !== "/" || link.url.hash || link.url.search) return null;
+  return link.url.hostname.includes(".") || link.url.hostname === "localhost" ? link.host : null;
+}
+
 function parseLink(text: string): { url: URL; host: string; door: string | null } | null {
   let url: URL;
   let door: string | null;
@@ -135,6 +151,25 @@ export function joinLink(domain: string, host: string, code: string, door: strin
   url.searchParams.set("server", host);
   url.hash = door ? `${code}!${door}` : code;
   return url.toString();
+}
+
+/// How long a server may take to say that it is one.
+const ANSWERS_WITHIN_MS = 10_000;
+
+/// Whether a Moose server answers at `domain`, as the apps' first page asks
+/// too (desktop/src/setup/setup.js). One in private mode doesn't say that it
+/// is one.
+export async function isServer(domain: string): Promise<boolean> {
+  try {
+    const card = await fetch(`${originOf(domain)}/.well-known/moose/server`, {
+      credentials: "omit",
+      cache: "no-store",
+      signal: AbortSignal.timeout(ANSWERS_WITHIN_MS),
+    });
+    return card.ok && card.headers.get("content-type") === "application/x-protobuf";
+  } catch {
+    return false;
+  }
 }
 
 /// The domain of an address such as `ada@chat.example`, or of a bare

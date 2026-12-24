@@ -9,7 +9,8 @@ import {
   type RefObject,
 } from "react";
 import { flushSync } from "react-dom";
-import { ListsFrom, LockLeft, NewSignIns, PasswordChanged } from "./AccountNotices";
+import { ListsFrom, LockLeft, NewSignIns, NoPassword, PasswordChanged, useNoPassword } from "./AccountNotices";
+import { appServers } from "./appServers";
 import { BlockButton, BlockSetting, BlockedBanner, useBlocked } from "./Blocking";
 import { CallBar } from "./calls/CallBar";
 import { CallSide } from "./calls/CallStage";
@@ -117,7 +118,7 @@ import { Viewer } from "./log/Viewer";
 import { MentionOptions } from "./log/writing";
 import { askToKeep, forgetHadAccount, forgetsUnvisited, hadAccount, noteAccount, notingFirst } from "./keep";
 import { arrivedWith, forgetDoor, openedAt } from "./arrive";
-import { domainOf, invitedTo, joinLink, parseHost, parseInvite, parseServerLink, serverName, splitDoor } from "./links";
+import { behindDoor, domainOf, invitedTo, isServer, joinLink, originOf, parseHost, parseInvite, parseServer, parseServerLink, serverName, splitDoor, typedUrl } from "./links";
 import { SearchDialog } from "./SearchDialog";
 import { mentionOptions } from "./mentions";
 import { KEEPER, KEYRING_AWAY, likelyStore, upper } from "./keyStore";
@@ -217,6 +218,21 @@ function forgetLink() {
   history.replaceState(history.state, "", "/");
 }
 
+/// A page shown while nobody is signed in here: in the apps with the way back
+/// to their first page, as a server typed or opened by mistake has no other.
+function SignedOut({ children }: { children: React.ReactNode }) {
+  return (
+    <Centered>
+      {children}
+      {appServers && (
+        <button type="button" className="link" onClick={() => appServers!.show("")}>
+          Use another server
+        </button>
+      )}
+    </Centered>
+  );
+}
+
 export function App() {
   const [account, setAccount] = useState<boolean | null>(null);
   const [screen, setScreen] = useState<Screen | null>(null);
@@ -277,6 +293,7 @@ export function App() {
   useEffect(() => {
     if (!account) return;
     forgetDoor();
+    appServers?.signedIn();
     noteAccount();
     void askToKeep(false);
   }, [account]);
@@ -290,14 +307,14 @@ export function App() {
 
   if (removed) {
     return (
-      <Centered>
+      <SignedOut>
         <Logo />
         {removed.keysChanged ? (
           <>
             <h1>Your account's keys were changed on another device.</h1>
             <p className="muted">
-              Nothing of your account is kept on this device now. To use it here again, sign in with your new passkey
-              or password.
+              Nothing of your account is kept on this device now. To use it here again, sign in with your new{" "}
+              {inApp ? "password, or from a signed-in device" : "passkey or password"}.
             </p>
           </>
         ) : (
@@ -309,7 +326,7 @@ export function App() {
         <button className="primary" onClick={() => location.reload()}>
           Sign in
         </button>
-      </Centered>
+      </SignedOut>
     );
   }
 
@@ -328,14 +345,14 @@ export function App() {
 
   if (failure) {
     return (
-      <Centered>
+      <SignedOut>
         <Logo />
         <h1>{failure instanceof WorkerError && failure.code === "FULL" ? "This device is out of space" : "Something went wrong"}</h1>
         <p className="muted">{failure.message}</p>
         <button className="primary" onClick={() => location.reload()}>
           Reload
         </button>
-      </Centered>
+      </SignedOut>
     );
   }
   if (account === null) {
@@ -419,12 +436,16 @@ export function App() {
   }
   if (here.page === "link") {
     return (
-      <Centered>
+      <SignedOut>
         <Logo />
         <h1>Open this on your signed-in device</h1>
         <p className="muted">
-          This link adds a new device to an account. Open it on a phone or computer that is already signed in here,
-          or paste it there under Settings › Devices › Link a device.
+          This link adds a new device to an account at {location.host}. Open it on a phone or computer that is already
+          signed in here, or paste it there under Settings › Devices › Link a device.
+        </p>
+        <p className="muted">
+          If your account is on another server, this link can't add to it: on the new device, open Moose at that server's
+          address, and choose "Use a signed-in device" there.
         </p>
         <button
           className="link"
@@ -435,17 +456,21 @@ export function App() {
         >
           Sign in on this device instead
         </button>
-      </Centered>
+      </SignedOut>
     );
   }
   if (here.page === "join") {
     return (
-      <Centered>
+      <SignedOut>
         <Logo />
         <h1>Sign in to join</h1>
-        <p className="muted">Your account isn't on this browser yet. Sign in, and the join continues.</p>
+        <p className="muted">
+          You aren't signed in to {location.hostname} {inApp ? "in this app" : "in this browser"} yet. Sign in, and the join
+          continues.
+        </p>
         <SignIn onDone={() => setAccount(true)} />
-      </Centered>
+        {!inApp && <JoinInApp host={here.host} code={here.code} />}
+      </SignedOut>
     );
   }
   if (here.page === "claim" || here.page === "invite") {
@@ -463,7 +488,7 @@ export function App() {
     return <Onboarding route={{ page: "signup" }} onDone={() => setAccount(true)} />;
   }
   return (
-    <Centered>
+    <SignedOut>
       <Logo />
       <h1>Welcome to {APP}</h1>
       {signup === "open" ? (
@@ -485,7 +510,29 @@ export function App() {
         </p>
       )}
       <SignIn second={signup === "open"} onDone={() => setAccount(true)} />
-    </Centered>
+    </SignedOut>
+  );
+}
+
+/// For someone signed in only in one of the apps, where a link they tap
+/// doesn't lead: the invite, to paste there.
+function JoinInApp({ host, code }: { host: string; code: string }) {
+  const invite = `${originOf(host)}/invite#${code}`;
+  // A private server's invite is of no use without its door.
+  const [whole, setWhole] = useState(false);
+  useEffect(() => {
+    client.request<{ needsDoor: boolean }>({ op: "linkTo", host, path: "/" }).then(({ needsDoor }) => setWhole(!needsDoor || !!arrivedWith), () => undefined);
+  }, [host]);
+  const copying = useCopy(arrivedWith ? behindDoor(invite, arrivedWith) : invite, "link");
+  if (!whole) return null;
+  return (
+    <div className="stack">
+      <p className="fine">
+        Signed in only in the {APP} app? Copy the invite, then paste it there, under "Add a server" (the plus).
+      </p>
+      <CopyButton copying={copying} label="Copy the invite" />
+      {copying.failure}
+    </div>
   );
 }
 
@@ -493,7 +540,7 @@ export function App() {
 /// app stored is gone: what happened, and the ways back in.
 function Lost({ onDone, onWithout }: { onDone: () => void; onWithout: () => void }) {
   return (
-    <Centered>
+    <SignedOut>
       <Logo />
       <h1>What {APP} stored on this device was deleted</h1>
       <p className="muted">
@@ -505,7 +552,7 @@ function Lost({ onDone, onWithout }: { onDone: () => void; onWithout: () => void
       <button type="button" className="link" onClick={onWithout}>
         Go on without that account
       </button>
-    </Centered>
+    </SignedOut>
   );
 }
 
@@ -547,7 +594,6 @@ function SignIn({
   useEffect(() => {
     void passkeysLikely().then(setPasskeyOffered);
     // A linked account whose sign-in didn't finish is offered again.
-    if (own !== undefined) return;
     client
       .request<{ address: string } | null>({ op: "linkKept" })
       .then((kept) => kept && setLinkingHere(true))
@@ -606,13 +652,21 @@ function SignIn({
   }
   const lostAll = busy === null && (
     <button type="button" className="link" onClick={() => setRecovering(true)}>
-      Use your recovery key
+      Forgot your password? Use your recovery key
     </button>
   );
-  const fromDevice = busy === null && own === undefined && (
-    <button type="button" className="link" onClick={() => setLinkingHere(true)}>
-      Use a signed-in device
-    </button>
+  const fromDevice = busy === null && (
+    <>
+      <button type="button" className="link" onClick={() => setLinkingHere(true)}>
+        Use a signed-in device
+      </button>
+      {inApp && (
+        <p className="fine">
+          A passkey works only in a browser. If you have no password, sign in with your passkey at {location.host} in a
+          browser, then choose "Use a signed-in device" here.
+        </p>
+      )}
+    </>
   );
   if (!password) {
     return (
@@ -785,8 +839,9 @@ function LinkHere({
       ) : shown ? (
         <>
           <p>
-            On a phone or computer where you're signed in, scan this with its camera, or open this link there. In the Android
-            app, scan it under Settings › Devices › Link a device.
+            On a device where you're signed in, open Settings › Devices › Link a device. Paste this link there, or scan the
+            code if it's the Android app. Where you're signed in in a browser, you can also just open the link, or scan it with
+            the phone's camera.
           </p>
           <img
             className="qr"
@@ -1217,7 +1272,7 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
     );
   }
   return (
-    <Centered>
+    <SignedOut>
       <Logo />
       <h1>{store ? storeFailure(store).title : "This device is locked"}</h1>
       {store && <p className="muted">{storeFailure(store).about}</p>}
@@ -1299,7 +1354,7 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
           </button>
         )}
       </div>
-    </Centered>
+    </SignedOut>
   );
 }
 
@@ -1598,13 +1653,16 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
 
   if (previewError) {
     return (
-      <Centered>
+      <SignedOut>
         <Logo />
         <h1>This invite doesn't work</h1>
         <p className="muted">{previewError}</p>
         {/* Said once: the server's reason may already say whom to ask. */}
         {!/\bask\b/i.test(previewError) && <p className="muted">Ask whoever sent it for a new link.</p>}
-      </Centered>
+        {/* As for someone who comes back to the invite they once joined with. */}
+        <h2>Already have an account at {location.hostname}?</h2>
+        <SignIn onDone={onDone} />
+      </SignedOut>
     );
   }
 
@@ -1617,7 +1675,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
   }
   if (!linkWorks) {
     return (
-      <Centered>
+      <SignedOut>
         <Logo />
         <h1>This setup link doesn't work</h1>
         <p className="muted">
@@ -1627,14 +1685,16 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
         <button className="primary" onClick={() => location.assign("/")}>
           Go to {location.hostname}
         </button>
-      </Centered>
+      </SignedOut>
     );
   }
 
   const busy = stage.step === "working" || stage.step === "passkey";
   const passwordMode = usePassword || stage.step === "password";
+  // A move has a window of its own.
+  const Page = moving ? Centered : SignedOut;
   return (
-    <Centered>
+    <Page>
       <Logo />
       {moving ? (
         <>
@@ -1760,7 +1820,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
         Your account lives on <strong>{location.hostname}</strong>. Messages are end-to-end encrypted.
       </p>
       {route.page === "invite" && !busy && <ElsewhereAccount code={route.code} onSignedIn={onDone} />}
-    </Centered>
+    </Page>
   );
 }
 
@@ -1845,6 +1905,10 @@ function ElsewhereAccount({ code, onSignedIn }: { code: string; onSignedIn: () =
   const [here, setHere] = useState(false);
   const [address, setAddress] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [asking, setAsking] = useState(false);
+  /// The domain no server answered at: a private one doesn't, so the person
+  /// may go on.
+  const [silent, setSilent] = useState<string | null>(null);
   if (!open) {
     return (
       <button type="button" className="link" onClick={() => setOpen(true)}>
@@ -1860,8 +1924,10 @@ function ElsewhereAccount({ code, onSignedIn }: { code: string; onSignedIn: () =
       </div>
     );
   }
-  function go(event: FormEvent) {
+  async function go(event: FormEvent) {
     event.preventDefault();
+    if (asking) return;
+    setError(null);
     const domain = domainOf(address);
     if (!domain) {
       setError("Enter your address, like ada@chat.example.");
@@ -1870,6 +1936,18 @@ function ElsewhereAccount({ code, onSignedIn }: { code: string; onSignedIn: () =
     if (domain === location.hostname) {
       setHere(true);
       return;
+    }
+    if (domain !== silent) {
+      setAsking(true);
+      const found = await isServer(domain);
+      setAsking(false);
+      if (!found) {
+        setSilent(domain);
+        setError(
+          `No Moose server answers at ${domain}. A Moose address looks like an e-mail address, but it isn't one: it's the name you sign in with, then your server's address. Settings › Account shows yours. If ${domain} is your server and it is private, go on.`,
+        );
+        return;
+      }
     }
     void client.request<{ link: string; needsDoor: boolean }>({ op: "linkTo", host: location.host, path: "/" }).then(
       ({ link, needsDoor }) => {
@@ -1884,9 +1962,9 @@ function ElsewhereAccount({ code, onSignedIn }: { code: string; onSignedIn: () =
     );
   }
   return (
-    <form onSubmit={go} className="stack elsewhere">
+    <form onSubmit={(e) => void go(e)} className="stack elsewhere">
       <label>
-        <span>Your address</span>
+        <span>Your Moose address</span>
         <input
           value={address}
           onChange={(e) => setAddress(e.target.value)}
@@ -1894,12 +1972,17 @@ function ElsewhereAccount({ code, onSignedIn }: { code: string; onSignedIn: () =
           autoComplete="username"
           autoFocus data-autofocus
         />
-        <small className="muted">You'll join from your own app, with the account you already have.</small>
+        <small className="muted">
+          You'll join from your own server's page, with the account you already have.
+        </small>
       </label>
       {error && (
         <Notice kind="error">{error}</Notice>
       )}
-      <button type="submit">Continue</button>
+      <button type="submit" disabled={asking}>
+        {asking ? "Looking for it…" : silent !== null && silent === domainOf(address) ? "Go on anyway" : "Continue"}
+      </button>
+      {!inApp && <JoinInApp host={location.host} code={code} />}
     </form>
   );
 }
@@ -2010,6 +2093,7 @@ function Shell({
   useCallSounds();
   const lowRoom = useLowRoom();
   const trouble = useServerTrouble(screen.home?.hostState);
+  const noPassword = useNoPassword(screen.home);
   const conversation = screen.atHome ? (screen.home?.conversation ?? null) : null;
   const lost = (screen.atHome ? conversation : screen)?.changesLost?.[0];
   const inCall = useInCall();
@@ -2034,7 +2118,8 @@ function Shell({
           ((!!screen.home?.listsFrom && <ListsFrom at={screen.home.listsFrom / 1000} />) ||
             (screen.home?.lockLeft && <LockLeft />) ||
             (lowRoom !== null && <LowRoom free={lowRoom} />) ||
-            (trouble && <ServerTrouble state={screen.home!.hostState!} trouble={trouble} />)))
+            (trouble && <ServerTrouble state={screen.home!.hostState!} trouble={trouble} />) ||
+            (noPassword && <NoPassword home={screen.home!} />)))
       )}
       <ServerRail screen={screen} onAdd={() => setAdding(true)} />
       {screen.atHome && screen.home ? (
@@ -2143,10 +2228,16 @@ function AddServer({ waits, onClose }: { waits: string | null; onClose: () => vo
   const [link, setLink] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [invite, setInvite] = useState<{ host: string; code: string } | null>(null);
+  /// A server's bare address, which joins nothing.
+  const [bare, setBare] = useState<string | null>(null);
+  const [asking, setAsking] = useState(false);
   if (invite) return <JoinDialog host={invite.host} code={invite.code} waits={waits} onClose={onClose} />;
   async function next(event: FormEvent) {
     event.preventDefault();
-    const own = parseServerLink(link);
+    if (asking) return;
+    setError(null);
+    setBare(null);
+    const own = parseServerLink(typedUrl(link));
     if (own) {
       // A private server's link: for one the account is on that shut it out.
       const { leads, known } = await client.request<{ leads: boolean; known: boolean }>({ op: "door", ...own, wait: true });
@@ -2159,9 +2250,20 @@ function AddServer({ waits, onClose }: { waits: string | null; onClose: () => vo
         );
       return;
     }
-    const parsed = parseInvite(link);
+    const parsed = parseInvite(typedUrl(link));
     if (parsed?.door) await client.request({ op: "door", host: parsed.host, door: parsed.door });
     if (!parsed) {
+      const server = parseServer(link) ?? domainOf(link);
+      if (server) {
+        setAsking(true);
+        const found = await isServer(server);
+        setAsking(false);
+        if (found) return setBare(server);
+        setError(
+          `No Moose server answers at ${server}. To join a community, paste the invite link you were sent, like ${location.protocol}//chat.example/invite#…${link.includes("@") ? " An e-mail address doesn't lead to one." : ""}`,
+        );
+        return;
+      }
       setError(`That isn't an invite link. They look like ${location.protocol}//chat.example/invite#…`);
       return;
     }
@@ -2177,7 +2279,30 @@ function AddServer({ waits, onClose }: { waits: string | null; onClose: () => vo
         {error && (
           <Notice kind="error">{error}</Notice>
         )}
-        <FormEnd action="Continue" disabled={!link.trim()} onCancel={onClose} />
+        {bare && (
+          <Notice kind="info">
+            {bare} is a server's address. To join a community there with the account you have, you need an invite link from
+            someone in it, like {originOf(bare)}/invite#…{" "}
+            {appServers ? (
+              <>
+                If you have another account there,{" "}
+                <button type="button" className="link" onClick={() => appServers!.show(bare)}>
+                  sign in to it
+                </button>
+                .
+              </>
+            ) : (
+              <>
+                If you have another account there, sign in to it at{" "}
+                <a href={originOf(bare)} target="_blank" rel="noreferrer">
+                  {bare}
+                </a>
+                .
+              </>
+            )}
+          </Notice>
+        )}
+        <FormEnd action="Continue" busy={asking && "Looking for it…"} disabled={!link.trim()} onCancel={onClose} />
       </form>
     </Dialog>
   );
@@ -3307,7 +3432,10 @@ function MovedBanner({ moved, onRefuse }: { moved: NonNullable<HomeScreen["moved
   const [closed, setClosed] = useState(false);
   async function goThere() {
     const { link, needsDoor } = await client.request<{ link: string; needsDoor: boolean }>({ op: "linkTo", host: moved.host, path: "/" });
-    if (needsDoor) setClosed(true);
+    // In the apps the person goes there from the first page, where the link of
+    // a private server can be pasted too.
+    if (needsDoor && !(appServers && closed)) setClosed(true);
+    else if (appServers) appServers.show(needsDoor ? "" : link);
     else location.assign(link);
   }
   return (
@@ -3321,7 +3449,7 @@ function MovedBanner({ moved, onRefuse }: { moved: NonNullable<HomeScreen["moved
       {closed && (
         <p role="alert">
           {serverName(moved.host)} is private, and this device doesn't have its link. A device signed in there shows it in
-          Settings, under Devices. Open that link here.
+          Settings, under Devices. {appServers ? "Copy that link, press the button again, and paste it on the next page." : "Open that link here."}
         </p>
       )}
       <div className="row">

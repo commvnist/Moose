@@ -11,7 +11,8 @@ import { CopyIcon, ScanQrCodeIcon, TrashIcon } from "./icons";
 import { ShortcutsList } from "./Keyboard";
 import { askToKeep, atRisk, canAsk, firefox, forgetsUnvisited } from "./keep";
 import { freeUp, KEEPER, KEY_STORAGE, KEYRING_AWAY, likelyStore, upper, type KeyStoreKind } from "./keyStore";
-import { originOf, serverName } from "./links";
+import { desktop } from "./desktop";
+import { originOf, serverName, splitDoor } from "./links";
 import { Setting } from "./Manage";
 import { OpenElsewhere } from "./OpenElsewhere";
 import { CustomEmojiSettings } from "./MessageParts";
@@ -155,9 +156,16 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
         <CopyButton copying={copying} ariaLabel="Copy your address" icon={<CopyIcon size={16} />} />
       </Setting>
       {copying.failure}
-      <Setting name="Password" about="What you sign in with on a new device.">
-        <button type="button" aria-label="Change password…" onClick={() => setOpen("password")}>
-          Change…
+      <Setting
+        name="Password"
+        about={
+          home.noPassword
+            ? "You have none: you sign in with a passkey, which the desktop and Android apps can't use."
+            : "What you sign in with on a new device."
+        }
+      >
+        <button type="button" aria-label={home.noPassword ? "Set a password…" : "Change password…"} onClick={() => setOpen("password")}>
+          {home.noPassword ? "Set…" : "Change…"}
         </button>
       </Setting>
       <h4 className="dialog-section">Keys</h4>
@@ -211,7 +219,10 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
 /// false when the browser blocked the window.
 function startMove(host: string, link: string): boolean {
   const origin = originOf(host);
-  const opened = window.open(link, "_blank");
+  // The desktop app opens a window for a move alone, which it knows by this
+  // name, and reads a door only at the end of the address (desktop/src/main.js).
+  const { url, door } = splitDoor(link);
+  const opened = desktop ? window.open(door ? `${url}#!${door}` : url, `move:${crypto.randomUUID()}`) : window.open(link, "_blank");
   if (!opened) return false;
   const listener = (event: MessageEvent<{ type?: string }>) => {
     if (event.source !== opened || event.origin !== origin || event.data?.type !== "moose-move-ready") return;
@@ -256,7 +267,11 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
     });
     if (!yes) return;
     if (!startMove(host, link)) {
-      setError("Your browser blocked the new window. Allow pop-ups for this site, then try again.");
+      setError(
+        inApp
+          ? "The window for the move couldn't open. Update the app, then try again."
+          : "Your browser blocked the new window. Allow pop-ups for this site, then try again.",
+      );
       return;
     }
     setOpened(host);
@@ -266,6 +281,24 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
       <Dialog title="Move home" onClose={onClose}>
         <p role="status">Your account moved. It's {address} now.</p>
         <FormEnd action="Done" onAction={onClose} />
+      </Dialog>
+    );
+  }
+  if (inPhoneApp) {
+    // A move takes two pages at once, which can ask each other: the app has one.
+    return (
+      <Dialog title="Move home" onClose={onClose}>
+        <div className="stack">
+          <p>
+            The Android app can't move your account. Sign in to it in a browser or the desktop app, and move it there, under
+            Settings › Account. This phone then shows you where to sign in.
+          </p>
+          <p className="muted">
+            If this phone was on your account before that device, change your keys there first. You need your recovery key for
+            that, and this phone is then signed out and deletes what it kept.
+          </p>
+          <FormEnd action="Done" onAction={onClose} />
+        </div>
       </Dialog>
     );
   }
@@ -591,7 +624,10 @@ function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
         </Setting>
       )}
       <OpenElsewhere />
-      <Setting name="Link a device" about='On the new device, open this site and choose "Use a signed-in device".'>
+      <Setting
+        name="Link a device"
+        about={`On the new device, open ${location.host} in a browser, or type it in the app. Then choose "Use a signed-in device".`}
+      >
         <button type="button" aria-label="Link a device…" onClick={() => setLinking(true)}>
           Link…
         </button>
@@ -720,8 +756,8 @@ export function LinkDevice({ link, onClose }: { link?: string; onClose: () => vo
           }}
         >
           <p className="muted">
-            On the new device, open this site and choose "Use a signed-in device". Scan the QR code it shows with
-            this device's camera, or paste its link here.
+            On the new device, open {location.host} in a browser, or type it in the app. Choose "Use a signed-in device" there,
+            then {inPhoneApp && canScan() ? "scan the code it shows, or paste its link here." : "paste the link it shows here."}
           </p>
           {inPhoneApp && canScan() && (
             <button type="button" disabled={busy} onClick={() => setScanning(!scanning)}>
