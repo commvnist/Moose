@@ -9428,6 +9428,113 @@ test("names whose key a change of keys lost are given anew", async ({ browser })
   }
 });
 
+for (const [who, port, name] of [
+  ["who can read the old ones", 121, "rx"],
+  ["who can't either", 122, "ry"],
+] as const) {
+  test(`names are given anew beside someone ${who}`, async ({ browser }) => {
+    test.setTimeout(300_000);
+    const { page, change, end } = await homeToChangeKeys(browser, port, name, NAMES_LEFT_OUT);
+    const joined = await person(browser);
+    const pete = joined.page;
+    const reads = who === "who can read the old ones";
+    const heading = (on: Page, name: string) => on.getByRole("heading", { name, level: 1 });
+    const second = (on: Page) => on.getByRole("button", { name: /^plans\b/ });
+    const arrives = (on: Page, text: string) =>
+      expect(on.getByRole("log").locator(".message:not(.pending)", { hasText: text })).toBeVisible({ timeout: 60_000 });
+    const says = async (on: Page, text: string) => {
+      const field = on.getByRole("textbox", { name: "Message #lobby" });
+      await field.fill(text);
+      await field.press("Enter");
+      await arrives(on, text);
+    };
+    try {
+      await page.getByRole("button", { name: "Create channel", exact: true }).click();
+      await page.getByLabel("Channel name").fill("plans");
+      await page.getByRole("button", { name: "Create channel" }).last().click();
+      await expect(second(page)).toBeVisible({ timeout: 30_000 });
+      await page.getByRole("button", { name: "Invite people" }).click();
+      const link = page.getByLabel("Community invite link", { exact: true });
+      await expect(link).toHaveValue(/#[\w-]+\.[\w-]{43}\.[\w-]{43}$/, { timeout: 30_000 });
+      const invite = await link.inputValue();
+      await page.getByRole("dialog").getByRole("button", { name: "Close" }).click();
+      // Without the key of the names at its end, only a message brings it.
+      await pete.goto(reads ? invite : invite.slice(0, invite.lastIndexOf(".")));
+      await pete.getByLabel("What should people call you?").fill("Pete");
+      await pete.getByRole("button", { name: "Use a passkey instead" }).click();
+      await pete.getByRole("button", { name: /^Join / }).click();
+      await expect(page.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /^Pete/ })).toBeVisible({ timeout: 60_000 });
+      if (reads) await expect(heading(pete, "general")).toBeVisible({ timeout: 60_000 });
+      else await expect(heading(pete, "general")).toHaveCount(0);
+      const origin = new URL(pete.url()).origin;
+      await pete.goto("about:blank");
+
+      await expect(await change(page, "battery staple horse")).toHaveCount(0, { timeout: 60_000 });
+      await closeSettings(page);
+      await expect(page.getByText("or you can name everything anew.")).toBeVisible({ timeout: 60_000 });
+      await page.getByRole("button", { name: "Give new names…" }).click();
+      const dialog = page.getByRole("dialog", { name: "Give new names" });
+      await dialog.getByLabel("Text channel 1").fill("lobby");
+      await dialog.getByRole("button", { name: "Save names" }).click();
+      await expect(dialog).toHaveCount(0);
+      await expect(heading(page, "lobby")).toBeVisible({ timeout: 60_000 });
+      await expect(second(page)).toHaveCount(0);
+      await says(page, "under its new name");
+
+      await pete.goto(origin);
+      await expect(heading(pete, "lobby")).toBeVisible({ timeout: 60_000 });
+      await arrives(pete, "under its new name");
+      await says(pete, "I see it");
+      await arrives(page, "I see it");
+      // Whoever holds both keys, neither of which opens the other, brings
+      // back what was left out; nobody else does.
+      if (reads) await expect(second(page)).toBeVisible({ timeout: 60_000 });
+      else await expect(page.getByText("Name not readable").first()).toBeVisible();
+      await expect(heading(page, "lobby")).toBeVisible();
+    } finally {
+      await joined.context.close();
+      await end();
+    }
+  });
+}
+
+test("a new device says that it waits for another of its member's, or for somebody else's", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page: laptop, signIn, end } = await oneHome(browser, 123, "aw", (context) => cuttable(context));
+  const joined = await person(browser);
+  // Still connected, as far as the server knows, and silent.
+  const silent = (page: Page) => gatewayOf(page).evaluate(() => void ((globalThis as unknown as { __gateway: { cut: boolean } }).__gateway.cut = true));
+  try {
+    await send(laptop, "the first word");
+    await arrived(laptop, "the first word");
+    await laptop.getByRole("button", { name: "Invite people" }).click();
+    const invite = await laptop.getByLabel("Community invite link", { exact: true }).inputValue();
+    await laptop.getByRole("button", { name: "Close" }).click();
+    await silent(laptop);
+    const tablet = await signIn();
+    await expect(tablet.getByText("Waiting for your other device to let this one in.")).toBeVisible({ timeout: 20_000 });
+    await send(tablet, "from the tablet");
+    await arrived(tablet, "from the tablet");
+    await expect(tablet.getByText("Waiting for your other device")).toHaveCount(0);
+
+    await cuttable(joined.context);
+    await joined.page.goto(invite);
+    await joined.page.getByLabel("What should people call you?").fill("Pete");
+    await joined.page.getByRole("button", { name: "Use a passkey instead" }).click();
+    await joined.page.getByRole("button", { name: /^Join / }).click();
+    await arrived(tablet, "from the tablet");
+    await send(joined.page, "from Pete");
+    await arrived(tablet, "from Pete");
+    await silent(tablet);
+    await silent(joined.page);
+    const phone = await signIn();
+    await expect(phone.getByText("Waiting for the app of someone here to let this device in.")).toBeVisible({ timeout: 30_000 });
+  } finally {
+    await joined.context.close();
+    await end();
+  }
+});
+
 test("a change of keys the home took goes on into the community though storing it fails, and another waits for it", async ({ browser }) => {
   test.setTimeout(240_000);
   const { page, change, onceTaken, says, end } = await homeToChangeKeys(browser, 97, "ra");
@@ -12611,6 +12718,33 @@ test("a status holds on every device of the account, the later choice wins, and 
           }),
       );
     await expect.poll(covered).toBe(null);
+  } finally {
+    for (const context of contexts) await context.close();
+    await end();
+  }
+});
+
+test("an account isn't away while one of its devices is used, and is once none of them is", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page: laptop, here, signIn, end } = await oneHome(browser, 120, "si");
+  const contexts: BrowserContext[] = [];
+  try {
+    const made = await joinsQuilting(browser, laptop, "Pete");
+    contexts.push(made.context);
+    const tablet = await signIn();
+    const quinn = memberAt(made.page, here);
+    await expect(quinn.locator(".status-mark.online")).toBeVisible({ timeout: 30_000 });
+    // The laptop is left, and says so at its next look, 20 seconds apart.
+    await laptop.clock.setSystemTime(Date.now() + 11 * 60_000);
+    for (let i = 0; i < 9; i++) {
+      await tablet.mouse.move(300, 300 + i);
+      await tablet.waitForTimeout(5_000);
+      await expect(quinn.locator(".status-mark.online")).toBeVisible();
+    }
+    await tablet.clock.setSystemTime(Date.now() + 11 * 60_000);
+    await expect(quinn.locator(".status-mark.away")).toBeVisible({ timeout: 45_000 });
+    await laptop.mouse.move(300, 300);
+    await expect(quinn.locator(".status-mark.online")).toBeVisible({ timeout: 30_000 });
   } finally {
     for (const context of contexts) await context.close();
     await end();

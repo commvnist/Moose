@@ -19,6 +19,15 @@ const UNSEEN = /[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Default_Ignorable_Code_Point}\u2800]
 /// `text` on one line, without characters that are unseen, reverse the
 /// text around them, or pile up marks over other lines.
 export function visible(text: string): string {
+  // What goes can leave a letter and its accent to become one, and then what
+  // stood behind them has to go as well.
+  for (let before = text; ; before = text) {
+    text = cleanedOnce(before);
+    if (text === before) return text;
+  }
+}
+
+function cleanedOnce(text: string): string {
   let out = "";
   let last = "";
   for (const c of text.normalize("NFC").replace(/[\s\u2028\u2029]+/gu, " ")) {

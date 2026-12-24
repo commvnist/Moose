@@ -2516,3 +2516,24 @@ test("a friend is told the door once, one whose home knows no doors not at all",
   await tells(app);
   expect(await posted(app)).toEqual([["ann.example", FIRST]]);
 });
+
+test("the page learns whom a channel waits for", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  const awaits = () => one.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).screen.awaits, ROOM);
+  await says(one, HOME, { space: "7", events: [{ type: "awaits", channel: 1, what: "ownDevice" }] });
+  expect(await awaits()).toEqual({ 1: "ownDevice" });
+  await says(one, HOME, { space: "7", events: [{ type: "awaits", channel: 1, what: "others" }, { type: "awaits", channel: 2, what: "others" }] });
+  await says(one, HOME, { space: "7", events: [{ type: "awaits", channel: 1, what: null }] });
+  expect(await awaits()).toEqual({ 2: "others" });
+});
+
+test("changes lost with the connection are kept where they were made, in their order", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  const lost = (place: string) => one.worker.evaluate((place) => (globalThis as any).inside.sessionOf(place).screen.changesLost, place);
+  for (const [place, space] of [[ROOM, "7"], [HOME, ""]] as const) {
+    for (const message of ["The channel wasn't renamed.", "The role wasn't made."]) await says(one, HOME, { space, events: [{ type: "changeLost", message }] });
+    expect(await lost(place)).toEqual(["The channel wasn't renamed.", "The role wasn't made."]);
+  }
+});

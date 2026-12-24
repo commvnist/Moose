@@ -1754,6 +1754,7 @@ function emptyScreen(host: string): Screen {
     uploads: [],
     ready: [],
     waiting: [],
+    awaits: {},
     lacking: [],
     earlier: [],
     spans: {},
@@ -2918,6 +2919,12 @@ type EngineEvent =
   /// else online, "contested" while the members `by` list the device as
   /// theirs (none: they did, and this member has to join again).
   | { type: "place"; channel: number; place: "in" | "out" | "waiting" }
+  /// What this device waits for before it can write in `channel`; null: for
+  /// nothing any more.
+  | { type: "awaits"; channel: number; what: "ownDevice" | "others" | null }
+  /// A change on its way as the connection dropped wasn't made, and isn't any
+  /// more.
+  | { type: "changeLost"; message: string }
   /// Whether `channel` has messages here that no key held opens yet.
   | { type: "lacksKeys"; channel: number; lacks: boolean }
   | { type: "place"; channel: number; place: "contested"; by: string[] }
@@ -3319,6 +3326,11 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         if (event.place === "waiting") screen.waiting.push(event.channel);
         changed = true;
         break;
+      case "awaits":
+        if (event.what) screen.awaits[event.channel] = event.what;
+        else delete screen.awaits[event.channel];
+        changed = true;
+        break;
       case "lacksKeys":
         screen.lacking = screen.lacking.filter((id) => id !== event.channel);
         if (event.lacks) screen.lacking.push(event.channel);
@@ -3402,6 +3414,11 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         break;
       case "editRefused":
         editRefused(c.host, c, event.edit, event.message);
+        changed = true;
+        break;
+      case "changeLost":
+        screen.changesLost = [...(screen.changesLost ?? []), event.message];
+        screen.failures += 1;
         changed = true;
         break;
       case "failed":
@@ -4910,6 +4927,7 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   for (const w of [...wanted]) if (w.startsWith(`${c.host}#`)) wanted.delete(w);
   c.screen.ready = [];
   c.screen.waiting = [];
+  c.screen.awaits = {};
   c.screen.lacking = [];
   c.screen.earlier = [];
   c.screen.spans = {};
@@ -5262,6 +5280,7 @@ function hostCommunity(
       uploads: [],
       ready: [],
       waiting: [],
+      awaits: {},
       lacking: [],
       earlier: [],
     spans: {},
@@ -5432,6 +5451,7 @@ function giveWayCommunity(c: Conn, domain: string, space: string) {
   c.screen.messages = {};
   c.screen.ready = [];
   c.screen.waiting = [];
+  c.screen.awaits = {};
   c.screen.lacking = [];
   c.screen.earlier = [];
   c.screen.spans = {};
@@ -6879,6 +6899,7 @@ function openSpace(key: string) {
       uploads: [],
       ready: [],
       waiting: [],
+      awaits: {},
       lacking: [],
       earlier: [],
     spans: {},
@@ -6956,6 +6977,7 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
   s.screen.messages = {};
   s.screen.ready = [];
   s.screen.waiting = [];
+  s.screen.awaits = {};
   s.screen.lacking = [];
   s.screen.earlier = [];
   s.screen.spans = {};
@@ -7104,6 +7126,11 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         if (event.place === "waiting") screen.waiting.push(event.channel);
         changed = true;
         break;
+      case "awaits":
+        if (event.what) screen.awaits[event.channel] = event.what;
+        else delete screen.awaits[event.channel];
+        changed = true;
+        break;
       case "lacksKeys":
         screen.lacking = screen.lacking.filter((id) => id !== event.channel);
         if (event.lacks) screen.lacking.push(event.channel);
@@ -7157,6 +7184,11 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         break;
       case "editRefused":
         editRefused(s.key, s, event.edit, (isGroup(s) && groupWords(event.message, false)) || event.message);
+        changed = true;
+        break;
+      case "changeLost":
+        screen.changesLost = [...(screen.changesLost ?? []), event.message];
+        screen.failures += 1;
         changed = true;
         break;
       case "failed":
@@ -8729,6 +8761,7 @@ function giveWay(from: Conn, s: Space, domain: string, space: string) {
   s.screen.messages = {};
   s.screen.ready = [];
   s.screen.waiting = [];
+  s.screen.awaits = {};
   s.screen.lacking = [];
   s.screen.earlier = [];
   s.screen.spans = {};
@@ -15251,6 +15284,32 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       flush(c);
       push();
       return c.screen.failures === failures;
+    }
+    case "changeLostRead": {
+      const screen = (request.key !== undefined ? findSpace(request.key) : conns.get(on ?? active))?.screen;
+      const [first, ...rest] = screen?.changesLost ?? [];
+      if (screen && first === request.text) screen.changesLost = rest;
+      push();
+      return null;
+    }
+    case "nameAnew": {
+      if (request.key !== undefined) {
+        const s = groupOf(request.key);
+        const { failures } = s.screen;
+        s.screen.notice = null;
+        const may = s.session!.name_anew(Date.now());
+        afterSpace(connOf(s)!, s);
+        push();
+        return may && s.screen.failures === failures;
+      }
+      const c = shown(on);
+      const { failures } = c.screen;
+      if (cantTake(c)) return false;
+      c.screen.notice = null;
+      const may = engineOf(c)!.name_anew(Date.now());
+      flush(c);
+      push();
+      return may && c.screen.failures === failures;
     }
     case "sendAnyway": {
       const c = shown(on);

@@ -23,7 +23,7 @@ import { goToMessage, Keyboard, lastChannel, useChannelKeys, useWantedChannel } 
 import { useTitle } from "./title";
 import { APP } from "./name";
 import { isLoading, lacksNames } from "./names";
-import { NamesUnread } from "./NamesAnew";
+import { GroupNameUnread, NamedAnew, NamesUnread } from "./NamesAnew";
 import { OpenedNotice } from "./Opened";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
@@ -49,6 +49,7 @@ import {
   passkeysLikely,
   usePasskey,
 } from "./passkey";
+import { ChangeLost, LowRoom, ServerTrouble, useLowRoom, useServerTrouble } from "./MachineNotices";
 import {
   CategorySettings,
   ChannelSettings,
@@ -2001,6 +2002,10 @@ function Shell({
   }, [invited?.confirmed, taken]);
   useUnreadSound(screen);
   useCallSounds();
+  const lowRoom = useLowRoom();
+  const trouble = useServerTrouble(screen.home?.hostState);
+  const conversation = screen.atHome ? (screen.home?.conversation ?? null) : null;
+  const lost = (screen.atHome ? conversation : screen)?.changesLost?.[0];
   const inCall = useInCall();
   useMuteKey(calls, inCall);
   useTalkKey(calls, inCall);
@@ -2016,9 +2021,13 @@ function Shell({
         <PasswordChanged change={screen.home.passwordChanged} />
       ) : (
         (screen.home?.newSignIns && <NewSignIns change={screen.home.newSignIns} />) ||
+        (lost && <ChangeLost client={client} text={lost} conversation={conversation?.key} />) ||
         // One at a time over the chat: a warning there goes first.
-        (!!screen.home?.listsFrom && !screen.warning && <ListsFrom at={screen.home.listsFrom / 1000} />) ||
-        (screen.home?.lockLeft && !screen.warning && <LockLeft />)
+        (!screen.warning &&
+          ((!!screen.home?.listsFrom && <ListsFrom at={screen.home.listsFrom / 1000} />) ||
+            (screen.home?.lockLeft && <LockLeft />) ||
+            (lowRoom !== null && <LowRoom free={lowRoom} />) ||
+            (trouble && <ServerTrouble state={screen.home!.hostState!} trouble={trouble} />)))
       )}
       <ServerRail screen={screen} onAdd={() => setAdding(true)} />
       {screen.atHome && screen.home ? (
@@ -2530,6 +2539,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
           </ul>
         )}
         <NamesUnread client={client} screen={screen} community={community} />
+        <NamedAnew community={community} />
         <nav aria-label="Channels">
           {(manageChannels || groups[0]?.id === null) && (
             <h3 className="category">
@@ -3628,7 +3638,7 @@ function Conversation({
   channel: Channel;
   /// The community's webhooks, whose posts show under their names.
   webhooks?: Webhook[];
-  screen: Pick<Screen, "view" | "messages" | "pending" | "uploads" | "ready" | "waiting" | "lacking" | "spans" | "banner" | "notice" | "connection">;
+  screen: Pick<Screen, "view" | "messages" | "pending" | "uploads" | "ready" | "waiting" | "awaits" | "lacking" | "spans" | "banner" | "notice" | "connection">;
   /// The server's host, or the conversation's key: where its files live.
   where: string;
   members: Map<string, Member>;
@@ -3801,7 +3811,11 @@ function Conversation({
   const ready = screen.ready.includes(channel.id);
   const settingUp = screen.waiting.includes(channel.id)
     ? "Waiting for someone else here to come online. Their app lets this device in, and then you can read and write."
-    : "Setting up encryption for this conversation…";
+    : screen.awaits[channel.id] === "ownDevice"
+      ? "Waiting for your other device to let this one in. If it isn't open, that takes a few seconds."
+      : screen.awaits[channel.id] === "others"
+        ? "Waiting for the app of someone here to let this device in. That can take a minute."
+        : "Setting up encryption for this conversation…";
   /// What an empty channel says: nothing of its start before its name came
   /// or while it has messages that this device can't open yet.
   const nothingHere = (start: string) =>
@@ -4340,6 +4354,11 @@ function Conversation({
       )}
       <OpenedNotice client={client} channel={channel} nameOf={(id) => label(members.get(id))} onAccess={onAccess} />
       <Told notice={screen.notice} />
+      {!ready && channel.id in screen.awaits && messages.length + pending.length > 0 && (
+        <p className="timer-line muted" role="status">
+          {settingUp}
+        </p>
+      )}
       <TimerLine place={screen} />
       <MentionOptions value={options}>
         <Composer
@@ -4940,7 +4959,8 @@ function GroupDetails({
   return (
     <Dialog title="Group details" onClose={onClose} start="dialog">
       <div className="stack">
-        {can(community.permissions, P.manageServer) && !fixed ? (
+        {!fixed && <GroupNameUnread client={client} group={group} community={community} />}
+        {can(community.permissions, P.manageServer) && !fixed && (community.nameAnewAt ?? null) === null ? (
           <form
             className="field-row"
             onSubmit={(e) => {

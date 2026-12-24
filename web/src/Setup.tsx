@@ -1,7 +1,7 @@
 // What is left to do after someone signs up or sets a server up: one small
 // card at the foot of the lists, whose steps open a dialog each.
 
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { calls, useCall } from "./calls/live";
 import { date } from "./dates";
 import { CopyIcon } from "./icons";
@@ -99,6 +99,18 @@ function keep(next: Kept) {
   }
 }
 
+/// Has what can wait (`.banner.waits`) wait for the card above a phone's
+/// messages, so that both don't take their room.
+function GoesFirst() {
+  useLayoutEffect(() => {
+    document.documentElement.dataset.setup = "above";
+    return () => {
+      delete document.documentElement.dataset.setup;
+    };
+  }, []);
+  return null;
+}
+
 /// "Later" puts the card off for a week on this device. The recovery key
 /// stays at hand under Settings › Account meanwhile.
 ///
@@ -190,6 +202,7 @@ export function SetupCard({ screen, onInvite, above }: { screen: Screen; onInvit
   };
   return (
     <section className={above ? "setup above" : "setup"} aria-label="Finish setting up">
+      {above && <GoesFirst />}
       <p className="setup-head">
         <strong>Finish setting up</strong>
         {all > 1 && (

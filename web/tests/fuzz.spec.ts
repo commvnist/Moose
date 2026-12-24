@@ -39,9 +39,6 @@ function links(nodes: Inline[]): string[] {
   return nodes.flatMap((n) => (typeof n === "string" || n.t === "code" || n.t === "emoji" ? [] : n.t === "link" ? [n.href] : links(n.c)));
 }
 
-/// A name without the joiners between its letters, each letter whole.
-const letters = (name: string) => name.replace(/[\u200c\u200d\ufe0f]/g, "").normalize("NFC");
-
 // links.ts reads the address this app came from.
 test.beforeAll(() => {
   Object.assign(globalThis, { location: { protocol: "https:" } });
@@ -61,13 +58,13 @@ test("a message is formatted in no time, and links only to the web", () => {
   });
 });
 
-test("a name is cleaned in no time, and a second time keeps its letters", () => {
+test("a name is cleaned in no time, and is as clean as it gets", () => {
   fuzz((next) => {
     const name = mutated(next, WRITTEN, MAX_FORMATTED);
     quick("visible", () => visible(name));
     // It keeps the last answers: each try asks for a new one.
     quick("looks", (attempt) => looks(name + " ".repeat(attempt)));
-    expect(letters(visible(visible(name)))).toBe(letters(visible(name)));
+    expect(visible(visible(name))).toBe(visible(name));
   });
 });
 
