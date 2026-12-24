@@ -664,7 +664,7 @@ can show it to someone who helps.
 | Someone's right password is refused with "Slow down" | Others are guessing at it. The last 10 places they signed in from can still sign in; a new one can't until it stops, nor can a home connection whose IPv4 address changed | Sign in with a passkey, or go on with a device that is already signed in. |
 | `doctor` says another server changed its key | It was set up anew, or someone else answers under its name | [Ask its owner](other-servers.md#when-another-servers-key-changes) |
 | Someone can't send or get in after a restore | Their app is ahead of the server | [Putting a backup back](#putting-a-backup-back) |
-| You lost the owner's password and every signed-in device | There is no way back into that account yet, also not from the machine | The server runs on, but nobody can manage it as its owner. Now, while you can: sign in on a second device, and give someone you trust a role with Administrator. After a week without the owner, someone can write in a private channel only once two moderators other than themselves have been there, so an administrator needs two more. If two of your devices made the role at the same moment, delete the one nobody has: Community settings, Roles. |
+| You lost the owner's password and every signed-in device | There is no way back into that account yet, also not from the machine | The server runs on, but nobody can manage it as its owner. Now, while you can: sign in on a second device, and give someone you trust a role with Administrator. After a week without the owner, someone can write in a private channel only once two moderators other than themselves have been there. An administrator can make people moderators. If two of your devices made the role at the same moment, delete the one nobody has: Community settings, Roles. |
 
 **Logs.** `sudo moose logs` shows the server's; add `calls`, `database` or
 `https` for the other parts, and `-f` to go on reading as it writes. Lines
@@ -948,8 +948,12 @@ start and keeps it in the database.
 
 If your members use an ntfy server of their own, it needs HTTPS and a public
 address. Your server sends pushes to no other, as anyone with an account could
-otherwise aim it at machines in your network. An ntfy whose name leads only
-into the home network is refused, and the app says so in its settings.
+otherwise aim it at machines in your network. An ntfy your server finds no
+public address for is refused, and the app says so in its settings. That goes
+by the DNS your server asks: one of your own that gives such a name an address
+in your network, or blocks it, has the same effect. The refusal tells whoever
+has an account here that the name exists in your network; your server looks up
+ten names for each of them, then one a minute.
 
 A push carries no message: only which of the device's wake tokens woke it
 and whether it was a message or a mention, encrypted to the device and
@@ -972,9 +976,11 @@ vanishes without closing its connection, as a phone that is switched off or
 loses its network does, the server notices after the next message for it and
 wakes it within about half a minute. It takes up to two minutes when the
 device still answers but the app sleeps. What waits for this is kept in
-memory only, so a restart of the server drops it. An app that sleeps while its
-browser still answers isn't woken either if your proxy closes the connection
-in good order, as it does when it is restarted.
+memory only, so a restart of the server drops it. In a conversation on another
+server that the app reaches through yours, as it normally does
+(`MOOSE_RELAY`), a phone that loses its connection counts as connected for up
+to two minutes. Messages sent in that time may not notify it; the next one
+after it does.
 
 Pushes need outbound HTTPS from the server to the push services, which a
 default install has. The desktop app shows notifications only while it runs.

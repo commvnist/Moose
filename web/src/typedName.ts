@@ -54,6 +54,12 @@ function lapse(kept: IDBObjectStore): IDBRequest {
   return rows;
 }
 
+/// At each start of the app: a name stays no longer than that, wherever it
+/// opens next.
+export function forgetOldNames() {
+  if (inPhoneApp) names("readwrite", lapse).catch(() => undefined);
+}
+
 /// The state of a name's field, `field` its own among those of this server,
 /// with the invite it is for; null: one that isn't kept.
 export function useTypedName(field: string | null, first = ""): [string, (name: string) => void] {

@@ -282,20 +282,3 @@ message PeerReach {
   bool out_of_reach = 1;
   repeated Signed reports = 90; // Reachability, signed by its member
 }
-
-// POST /v1/peer/unheard: the home of members' devices passed messages of
-// conversations hosted here on to them (`listen`), and since then had no
-// sign of life from them. The hub wakes each for what it would have woken it
-// for, had it not been connected. One that isn't of a member at home there
-// is passed over. Answered with an empty message; servers before 0.11 know
-// no such path.
-message PeerUnheard {
-  repeated UnheardDevice devices = 1; // at most 200
-}
-
-message UnheardDevice {
-  uint64 space = 1;
-  bytes identity = 2;
-  bytes device = 3;
-  uint64 seconds = 4; // since the device last had everything, rounded up
-}

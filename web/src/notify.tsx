@@ -39,12 +39,21 @@ function phoneSaid(state: PhoneState) {
 /// The phone's registration for pushes that is under way, if any: one at a
 /// time, as another one beside it can keep it from ever working.
 let registering: Promise<unknown> = Promise.resolve();
+/// How long after a registration that failed the page tries another by itself.
+const RETRY_MS = 60_000;
+/// And after one that worked, should there be another address already: twice
+/// as long each time, as an app that gives another one to each would go on.
+const SOON_MS = 2_000;
+const SOON_MOST_MS = 60 * 60_000;
+
 /// How often pushes were ended: one that is still being set up then isn't
 /// wanted any more.
 let ended = 0;
 /// Until when the page doesn't register again by itself, as it just did: long
 /// where that failed.
 let quietUntil = 0;
+/// How long that is after the next one that works.
+let soon = SOON_MS;
 /// Whether the home couldn't take the address just now.
 let homeBusy = false;
 /// The address the account's home took from this page. One from before may be
@@ -204,7 +213,11 @@ export function useNotifications(client: Client, notify: NotifyState | null | un
       await registering;
       const state = await phone.state();
       phoneSaid(state);
-      if (gone || !on || state.allowed !== "yes" || (given?.client === client && state.endpoint === given.endpoint)) return;
+      if (gone || !on || state.allowed !== "yes") return;
+      if (given?.client === client && state.endpoint === given.endpoint) {
+        soon = SOON_MS;
+        return;
+      }
       // What fails may bring about the next look, without end.
       const wait = quietUntil - Date.now();
       if (!back && wait > 0) {
@@ -253,7 +266,8 @@ async function subscribe(client: Client) {
     return fail(`This copy of ${APP} can't receive pushes, so notifications show only while it is open.`);
   }
   try {
-    const key = await client.request<string>({ op: "pushKey" });
+    const key = await client.request<string | null>({ op: "pushKey" });
+    if (key === null) return fail(`Your server couldn't set up pushes just now, so notifications show only while ${APP} is open.`);
     let subscription = await registration.pushManager.getSubscription();
     if (subscription && b64(subscription.options.applicationServerKey) !== key) {
       await subscription.unsubscribe();
@@ -272,10 +286,7 @@ async function subscribe(client: Client) {
   }
 }
 
-/// How long after a registration that failed the page tries another by itself.
-const RETRY_MS = 60_000;
-/// And after one that worked, should there be another address already.
-const SOON_MS = 2_000;
+const HOME_BUSY = `Your server couldn't take this device's push address just now. ${APP} tries again.`;
 
 /// The same in the Android app.
 /// `choosing`: the person is there to be asked which app delivers them.
@@ -289,8 +300,13 @@ async function subscribeOnPhone(client: Client, choosing: boolean, comes: boolea
     if (now === ended) await client.request({ op: "pushSubscription", subscription: null, problem }).catch(() => {});
   };
   try {
-    const key = await client.request<string>({ op: "pushKey" });
+    const key = await client.request<string | null>({ op: "pushKey" });
     if (now !== ended) return;
+    if (key === null) {
+      homeBusy = true;
+      if (!comes) await fail(HOME_BUSY);
+      return;
+    }
     const got = await phonePush!.register(key, choosing).catch((): PhoneSubscription => ({ error: "failed" }));
     if (now !== ended) return;
     // The address stays, and it says when it is back.
@@ -302,8 +318,11 @@ async function subscribeOnPhone(client: Client, choosing: boolean, comes: boolea
     homeBusy = took === "later";
     if (took !== "yes") return;
     given = { client, endpoint };
-    quietUntil = Date.now() + SOON_MS;
+    quietUntil = Date.now() + soon;
+    soon = Math.min(soon * 2, SOON_MOST_MS);
   } catch (e) {
+    if (now !== ended) return;
+    homeBusy = comes;
     if (comes) return;
     await fail(`Notifications couldn't be set up for when ${APP} is closed (${e instanceof Error ? e.message : String(e)}).`);
   }
@@ -337,6 +356,7 @@ function phoneOff() {
   given = null;
   homeBusy = false;
   quietUntil = 0;
+  soon = SOON_MS;
   return phonePush?.off() ?? Promise.resolve();
 }
 
@@ -447,7 +467,7 @@ export function NotificationSettings({ client }: { client: Client }) {
         </p>
       )}
       {notify?.on && !blocked && notify.push?.on && !phoneState?.waits && phonePush && homeBusy && (
-        <p className="fine">Your server couldn't take this device's push address just now. {APP} tries again.</p>
+        <p className="fine">{HOME_BUSY}</p>
       )}
       {notify?.on && !blocked && notify.push?.on && !phoneState?.waits && (!phonePush || given) && (
         <p className="fine">

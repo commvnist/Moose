@@ -25,6 +25,13 @@ export function SignOut({ home, screen, onClose }: { home: HomeScreen; screen: S
   const [untold, setUntold] = useState(false);
   const [saving, setSaving] = useState(false);
   const alone = others(home) === 0;
+  const [unsent, setUnsent] = useState(0);
+  useEffect(() => {
+    client.request<number | null>({ op: "unsentCount" }).then(
+      (n) => setUnsent(n ?? 0),
+      (e: unknown) => console.error("the messages not sent couldn't be counted", e),
+    );
+  }, []);
   async function signOut() {
     setBusy(true);
     setError(null);
@@ -47,6 +54,11 @@ export function SignOut({ home, screen, onClose }: { home: HomeScreen; screen: S
             ? "The messages and files kept here are deleted. This is your only device, so no other has them and they can't be read again."
             : "The messages and files kept here are deleted. Your other devices keep theirs."}
         </p>
+        {unsent > 0 && (
+          <p>
+            <strong>{unsent === 1 ? "1 message you wrote hasn't been sent, and is deleted too." : `${unsent} messages you wrote haven't been sent, and are deleted too.`}</strong>
+          </p>
+        )}
         <p>
           Your account, friends and servers stay. To come back, sign in as <strong>{home.address}</strong> with your
           password or passkey: no one can reset it for you.

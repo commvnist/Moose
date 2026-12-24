@@ -48,8 +48,10 @@ pub const PRESENCE_EVERY_MS: u64 = 60_000;
 /// How long a device whose call package couldn't be claimed waits before
 /// it is tried again, and how long a refused commit waits before the next.
 const CALL_RETRY_MS: u64 = COMMIT_WAIT_MS;
-/// Why this device left a call with someone let in against the rules.
-const LET_IN: &str = "You left the call: someone in it was let into this channel without the right to be. Open the channel to see who.";
+/// Why this device left a call with someone let in against the rules. In the
+/// community the app says more in its place, and offers to join anyway; it
+/// knows this by how it begins (web/src/calls/CallBar.tsx).
+const LET_IN: &str = "You left the call: someone in it was let into this channel by a person who can't see it. Open the community to see who.";
 
 /// One member's frame key in a call's current epoch.
 #[derive(Clone, Debug, PartialEq, Eq)]

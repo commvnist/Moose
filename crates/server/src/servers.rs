@@ -330,16 +330,83 @@ impl reqwest::dns::Resolve for PublicOnly {
     }
 }
 
-/// Whether the name `host` leads only to addresses that aren't public, where
-/// [`PublicOnly`] never connects; no while it can't be told.
-pub(crate) async fn only_private(host: &str) -> bool {
-    let asked = tokio::net::lookup_host((host, 0));
-    match tokio::time::timeout(std::time::Duration::from_secs(5), asked).await {
-        Ok(Ok(found)) => {
-            let mut found = found.peekable();
-            found.peek().is_some() && !found.any(|a| public_address(a.ip()))
+/// How many of the names people give are looked up at once: each holds one
+/// of the threads that all of this server's work off the runtime shares, for
+/// as long as the name server takes.
+const LOOKED_UP: usize = 8;
+
+/// The names people whom this server serves give as their push service's,
+/// looked up as they give them.
+pub(crate) struct Names {
+    /// One look-up a minute for each person, ten at first.
+    by_person: Limiter<String>,
+    asking: Arc<Places<String>>,
+    wait: Duration,
+    /// By person, the name last found to lead nowhere public: what holds
+    /// for it while they have none looked up.
+    private: Mutex<HashMap<String, String>>,
+}
+
+impl Default for Names {
+    fn default() -> Self {
+        Self {
+            by_person: Limiter::new(1.0 / 60.0, 10.0),
+            asking: Places::new(1, LOOKED_UP),
+            wait: Duration::from_secs(5),
+            private: Mutex::default(),
         }
-        _ => false,
+    }
+}
+
+impl Names {
+    /// Whether the name `host`, which `person` gave, leads only to addresses
+    /// that aren't public, where [`PublicOnly`] never connects; no while it
+    /// can't be told, as where too many are being looked up.
+    pub(crate) async fn only_private(&self, person: &str, host: &str) -> bool {
+        let name = host.to_string();
+        self.only_private_by(person, host, async move {
+            let found = tokio::net::lookup_host((name.as_str(), 0)).await?;
+            Ok(found.map(|a| a.ip()).collect())
+        })
+        .await
+    }
+
+    async fn only_private_by(
+        &self,
+        person: &str,
+        host: &str,
+        look: impl Future<Output = std::io::Result<Vec<IpAddr>>> + Send + 'static,
+    ) -> bool {
+        let person = person.to_string();
+        let before = || {
+            let private = self.private.lock().expect("names lock");
+            private.get(&person).is_some_and(|h| h == host)
+        };
+        let Some(place) = self.asking.take(person.clone()) else {
+            return before();
+        };
+        if self.by_person.take(&person, Instant::now()).is_err() {
+            return before();
+        }
+        // On its own, so that it keeps its place until it ends, however
+        // short a time it is waited for.
+        let looked = tokio::spawn(async move {
+            let found = look.await;
+            drop(place);
+            found
+        });
+        let Ok(looked) = tokio::time::timeout(self.wait, looked).await else {
+            return before();
+        };
+        let found = looked.ok().and_then(Result::ok).unwrap_or_default();
+        let nowhere = !found.is_empty() && !found.into_iter().any(public_address);
+        let mut private = self.private.lock().expect("names lock");
+        if nowhere {
+            private.insert(person, host.to_string());
+        } else {
+            private.remove(&person);
+        }
+        nowhere
     }
 }
 
@@ -1303,6 +1370,62 @@ mod tests {
             .iter()
             .filter(|a| matches!(a, Err(NoKey::Limited(_))));
         assert_eq!(refused.count(), 2);
+    }
+
+    /// A name server that never answers holds a thread for each name asked.
+    #[tokio::test]
+    async fn few_names_are_looked_up_at_once_until_each_look_up_ends() {
+        let names = Names {
+            wait: Duration::from_millis(20),
+            ..Names::default()
+        };
+        let private = || async { Ok(vec!["10.0.0.1".parse().unwrap()]) };
+        assert!(names.only_private_by("ada", "a.example", private()).await);
+        let public = async { Ok(["10.0.0.1", "9.9.9.9"].map(|a| a.parse().unwrap()).to_vec()) };
+        assert!(!names.only_private_by("ada", "a.example", public).await);
+
+        // Never answers until told to: no longer waited for, it holds its place.
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        let hangs = async move {
+            let _ = ended.await;
+            Ok(vec![])
+        };
+        assert!(!names.only_private_by("ada", "a.example", hangs).await);
+        assert_eq!(names.asking.held(), 1);
+        assert!(
+            !names.only_private_by("ada", "b.example", private()).await,
+            "a second at once"
+        );
+        assert!(names.only_private_by("bo", "a.example", private()).await);
+        for n in 1..LOOKED_UP {
+            assert!(
+                !names
+                    .only_private_by(&format!("p{n}"), "a.example", std::future::pending())
+                    .await
+            );
+        }
+        assert!(
+            !names.only_private_by("bo", "b.example", private()).await,
+            "more than all may"
+        );
+        end.send(()).unwrap();
+        while names.asking.held() == LOOKED_UP {
+            tokio::task::yield_now().await;
+        }
+        assert!(names.only_private_by("bo", "a.example", private()).await);
+    }
+
+    #[tokio::test]
+    async fn one_person_has_few_names_looked_up() {
+        let names = Names::default();
+        let private = || async { Ok(vec!["10.0.0.1".parse().unwrap()]) };
+        for _ in 0..10 {
+            assert!(names.only_private_by("ada", "a.example", private()).await);
+        }
+        assert!(!names.only_private_by("ada", "b.example", private()).await);
+        // What was found of a name holds meanwhile.
+        assert!(names.only_private_by("ada", "a.example", private()).await);
+        assert!(names.only_private_by("bo", "b.example", private()).await);
     }
 
     /// Whether anything connects to `listener` within 200 ms.
