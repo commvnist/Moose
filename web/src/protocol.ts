@@ -1433,6 +1433,10 @@ export interface HostState {
   /// When a nightly update last ended before the new version was started.
   updateStuck: number;
   undone: number;
+  /// Servers that are back and may go on with a community that was taken
+  /// over here. `name` is the community's as this device has it, never the
+  /// server's word.
+  goesOnAt: { domain: string; space: string; name?: string }[];
   gap: { from: number; until: number } | null;
   /// Percent of the fuller disk.
   diskUsed: number;

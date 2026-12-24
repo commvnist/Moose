@@ -670,7 +670,7 @@ function Copies({
   const [asked, setBusy] = useState(false);
   const busy = asked || (move !== null && move.failed === null);
   const [error, setError] = useState<string | null>(null);
-  const moves = `If ${host} can't be reached for 15 minutes, the community moves to one of them by itself, for at least a week, as soon as someone who manages it has the app open. Its webhooks and bots stop working then, for good.`;
+  const moves = `If ${host} can't be reached for 15 minutes, the community moves to one of them by itself, for at least a week, as soon as someone who manages it has had the app open for 15 minutes. Its webhooks and bots stop working then, for good.`;
   const states = useCopyStates(client, copies.named);
   const run = (
     request:

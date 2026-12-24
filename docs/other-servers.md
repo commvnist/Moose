@@ -94,8 +94,11 @@ last move, your server takes it over only when the home servers of all its
 other members can't reach the old server either: it asks each, for at most 5
 seconds, and one that doesn't answer counts as cut off too. Your server then
 tells the old server, and every server keeping a copy, until each answers,
-however long that takes, or until the conversation moves on to another server.
-If the old server was only cut off and took changes meanwhile, the takeover
+for a week.
+
+**An old server back within a week joins up by itself.** The two servers
+settle between them which side stands, and everybody ends up there. If the old
+server was only cut off and took changes meanwhile, the takeover
 still wins, unless the member who signed it was removed on the old server's
 side, or that side moved the conversation itself or, for a community, handed
 it over to a new owner; the side that loses stops
@@ -111,10 +114,71 @@ something after they reported it out of reach. Your server then gives way to
 the old server, as when the old server's side wins: it stops taking writes
 there, its members' apps move back to the old server and send their texts
 again, the newest 200 of each device and without files, and copies that took
-the takeover are deleted and copied again. Where the old server refuses only
-more than a week after the takeover, your server keeps what it has, and both
-go on: agree on one, and have those still at the other leave it. A
-copy your server keeps of a conversation whose server it can still reach
+the takeover are deleted and copied again.
+
+**After a week both go on.** Your server then keeps what it has, whatever
+happens at the old one, and tells it nothing any more. If the old one comes
+back, those whose apps are still connected to it go on there, the others on
+your server. The owner of your server sees a line in the app that names the
+old server, and the community if they are in it, within an hour or so. It
+goes once the old server has been gone again for three days, or the community
+moved on from your server. For conversations only the server's log says so.
+
+What the two owners then do:
+
+1. **Agree on one server to keep.** Usually that is the one where most people
+   wrote since.
+2. **At each of the two, remove or ban whoever was removed or banned at the
+   other**, before anybody gets a new link: they are still members there, and
+   would read it and what the others write. Neither server learns of what
+   changed at the other: members, roles, channels and bans.
+3. **Bring the others over to the kept one.** Those who already see its new
+   messages have nothing to do.
+
+   *If you keep yours*, those with an account on another server than the old
+   one open a new invite link made at yours, and have their place and roles
+   again. Those with an account on the old server first join your server's own
+   community, then move their account to your server (Settings › Account ›
+   Move home), and only then open the link. Whoever opens it before moving
+   comes in as a new member without roles, and the community's owner can't
+   become its owner again. The owner can't leave the community at the old
+   server, and needn't; the others can once they are at yours.
+
+   *If you keep the old one*, those whose app shows yours sign out of the app
+   and in again on each device, and are back at the old one with their place
+   and roles. Signing out deletes the messages kept on that device. Those who
+   joined only since the takeover need a new invite link made there.
+4. Before switching the other server off for good, have everybody whose
+   account is still there move it to another server.
+
+What is lost: what was written since the takeover at the server that isn't
+kept. People's apps still show what they had received there until they leave
+or sign out. Copy what matters first.
+
+The same happens in these cases, sometimes without a line in the app:
+
+- **The old server was restored from a backup.** Within a week of the takeover
+  it joins up by itself. If the backup is from before copies were turned on,
+  it does so only once the app of a member who was there later has connected
+  to it, and not if somebody changed something there first, such as a channel
+  or an invite. So after restoring it, open the app and wait a while before
+  changing anything. More than a week after the takeover, restore it only if
+  you need something from it, and tell people not to write there.
+- **The community moved on from your server** before the old one was back, by
+  hand or by another takeover. Nobody tells the old server then, nor its
+  owner.
+- **The old server was set up anew**, with new keys, or somebody else has its
+  name by then. Your server doesn't take it for the old one.
+
+If the server that took over is itself restored from a backup made before the
+takeover, it only has a copy again, and has to take over anew. People whose
+apps had followed the first takeover may have to be invited again.
+
+After restoring that server from a later backup, have the members who manage
+the community open their apps within a week, so that they give back what the
+backup lacks. After that it takes no removals from the old server any more.
+
+A copy your server keeps of a conversation whose server it can still reach
 stays with that server when told of a takeover, and follows it only once
 that server takes it or can't be reached. Your server answers about a
 takeover only to servers that conversation's log names. A community whose
@@ -230,11 +294,12 @@ it has one, which the app of whoever opens them asks that server itself. "Keep c
 Once the server has been out of reach for 15 minutes, the app of a member with
 "Manage community" moves the community to the copy it reads (see
 [When a server is gone](#when-a-server-is-gone)). For that, one of those
-members must have the app open. What counts is what that app and the server
+members must have had the app open for 15 minutes. What counts is what that app and the server
 with the copy can reach: if only those two are cut off, the community can
 move although others still reach its server. What was written there meanwhile
 is sent again by its writers' apps, as text; files, reactions and edits of
-that time are lost.
+that time are lost. While the old server is down, invite links that name it
+lead nowhere: make new ones after the move.
 
 It stays there when the old server comes back: to return, choose "Keep
 copies" again and move it back by hand, a week later at the earliest. **The
