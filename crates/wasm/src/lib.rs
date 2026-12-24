@@ -18,7 +18,7 @@ use moose_client::{
     Signing, Trust, Unsent, UnsentEdit, rich,
 };
 use moose_core::account::{Suite, VaultKey};
-use moose_core::address::{Address, Host, suggest_name as suggest};
+use moose_core::address::{self, Address, Host};
 use moose_core::attachment;
 use moose_core::community::Id;
 use moose_core::encryption::HeldKey;
@@ -171,10 +171,28 @@ fn hex(key: &PublicKey) -> String {
 
 // -- New accounts -------------------------------------------------------------
 
-/// A user name suggested from a display name.
+/// The user name `typed` is as it stands, in lowercase, or else one suggested
+/// from it.
 #[wasm_bindgen]
-pub fn suggest_name(display_name: &str) -> String {
-    suggest(display_name)
+pub fn user_name(typed: &str) -> String {
+    address::parse_name(typed).unwrap_or_else(|_| address::suggest_name(typed))
+}
+
+/// The user names an account whose person typed `typed` may have, as JSON, the
+/// likeliest first: `typed` itself where it is one, else what sign-up makes of
+/// it, and what apps up to 0.10.0 made of it.
+#[wasm_bindgen]
+pub fn names_meant(typed: &str) -> String {
+    let mut names = vec![user_name(typed)];
+    for name in [
+        address::suggest_name(typed),
+        address::suggest_name_before(typed),
+    ] {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    serde_json::json!(names).to_string()
 }
 
 /// A new identity for `name@host` shown as `display_name`, with this

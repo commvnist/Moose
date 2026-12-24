@@ -47,8 +47,8 @@ export function SignOut({ home, screen, onClose }: { home: HomeScreen; screen: S
             : "The messages and files kept here are deleted. Your other devices keep theirs."}
         </p>
         <p>
-          Your account, friends and servers stay. To come back you need your password or passkey: no one can reset it for
-          you.
+          Your account, friends and servers stay. To come back, sign in as <strong>{home.address}</strong> with your
+          password or passkey: no one can reset it for you.
         </p>
         {screen.recovery && (
           <Notice
