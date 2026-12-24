@@ -1,0 +1,257 @@
+// The app's service worker, so the app opens at its origin with no
+// network. The build fills in RELEASE and ASSETS (vite.config.ts).
+//
+// The page (HTML) is fetched from the network first and taken from the
+// cache when the network fails, answers with a server error or takes over
+// 0.8 seconds, so an open with the server up runs its current release.
+// Files under /assets/ carry a hash in their names, so a cached copy is
+// always right. Only page loads and files under /assets/ (this release's,
+// and the release before's for a tab still running it) are answered here;
+// everything else passes by.
+//
+// A browser lets the next release's worker in only once this one has
+// nothing left to do, for up to five minutes. So nothing here may wait on
+// the network without an end: one page request on a dead connection would
+// keep the old release in charge of every tab.
+
+const RELEASE = __RELEASE__;
+const ASSETS = __ASSETS__;
+/// The app's mark, on its pages and on notifications.
+const PICTURES = ["/favicon.svg", "/icon-192.png", "/badge.png"];
+const CACHE = `moose-${RELEASE}`;
+const PAGE = "/";
+const PAGE_WAIT_MS = 800;
+/// The paths the app is at (App.tsx `route()`).
+const PAGES = ["/", "/invite", "/claim", "/join", "/link", "/move"];
+/// A private server's link: its door comes first, and the server answers it
+/// with a cookie and sends the browser on.
+const THROUGH_DOOR = /^\/[0-9a-f]{32}(\/|$)/;
+
+self.addEventListener("install", (event) => {
+  event.waitUntil(
+    (async () => {
+      const cache = await caches.open(CACHE);
+      // The page kept must be this release's: one naming files this
+      // release lacks (the server mid-release, say) fails the install, and
+      // the worker before stays.
+      const response = await fetch(PAGE, { cache: "no-store" });
+      if (!response.ok) throw new Error(`the page answered ${response.status}`);
+      const unkept = await notOwnPage(response.clone());
+      if (unkept) throw new Error(unkept);
+      await cache.addAll([...PICTURES, ...ASSETS.map((a) => `/${a}`)]);
+      await cache.put(PAGE, response);
+      await self.skipWaiting();
+    })(),
+  );
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    (async () => {
+      // A tab still open on the release before asks for that release's
+      // files under their own names (LiveKit as a call starts, the emoji
+      // as the picker opens), and the server has them no more: its cache
+      // stays until the release after next, or now when no tab is open.
+      // Only a cache whose install finished holds the page (put last), so
+      // one left empty by a failed install never takes the place of the
+      // release a tab runs. Caches are listed oldest first.
+      const before = (await caches.keys()).filter((name) => name.startsWith("moose-") && name !== CACHE);
+      const whole = [];
+      for (const name of before) if (await (await caches.open(name)).match(PAGE)) whole.push(name);
+      const open = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+      const kept = open.length > 0 ? whole.at(-1) : undefined;
+      for (const name of before) if (name !== kept) await caches.delete(name);
+      await self.clients.claim();
+    })(),
+  );
+});
+
+/// Tells a page this release's assets, so it can tell whether the
+/// release it runs is still current; and asks again to be let in, for a
+/// page that finds this worker waiting (src/offline.ts).
+self.addEventListener("message", (event) => {
+  if (event.data === "enter") self.skipWaiting();
+  if (event.data === "assets" && event.ports[0]) event.ports[0].postMessage(ASSETS);
+});
+
+self.addEventListener("fetch", (event) => {
+  const request = event.request;
+  if (request.method !== "GET") return;
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin || THROUGH_DOOR.test(url.pathname)) return;
+  if (request.mode === "navigate") {
+    event.respondWith(page(event));
+  } else if (ASSETS.includes(url.pathname.slice(1)) || PICTURES.includes(url.pathname)) {
+    event.respondWith(asset(request));
+  } else if (url.pathname.startsWith("/assets/")) {
+    event.respondWith(earlier(request));
+  }
+});
+
+function isPage(response) {
+  return (response.headers.get("content-type") ?? "").startsWith("text/html");
+}
+
+/// Why `response` is no page of this release, or null when it is one: an
+/// HTML page naming files under /assets/, all of them this release's.
+async function notOwnPage(response) {
+  if (!response.ok) return `the page answered ${response.status}`;
+  if (!isPage(response)) return "the answer is no page";
+  const names = [...(await response.text()).matchAll(/["'\/](assets\/[^"'\s>]+)/g)].map((m) => m[1]);
+  if (names.length === 0) return "the page names none of the app's files";
+  const missing = names.find((name) => !ASSETS.includes(name));
+  return missing ? `the page names ${missing}, which this release doesn't have` : null;
+}
+
+/// Whether `response`, to a page of the app, is what a private server gives
+/// whoever comes without its cookie: an empty page, and 404 elsewhere. It says
+/// nothing of the app, which then finds its own way in (src/ways.ts).
+async function shutOut(request, response) {
+  if (!PAGES.includes(new URL(request.url).pathname)) return false;
+  if (response.status === 404) return true;
+  return response.status === 200 && !/["'\/]assets\//.test(await response.clone().text());
+}
+
+/// The page from the network; this release's kept page when the network
+/// fails, answers with a server error (a proxy's 502 while the server is
+/// down, say) or as a private server does to strangers, or hasn't sent all of it within 0.8 seconds, and then the
+/// request is given up. A path that isn't the app (`/healthz`, say) passes
+/// through as the server answers it, unless that answer is a server error
+/// or comes after 0.8 seconds. A page from the network is kept only when it
+/// is this release's, whose files the cache holds (a newer release's names
+/// files it doesn't), so the kept page stays current with what the server
+/// puts on it (its headers included) within the release.
+async function page(event) {
+  const cache = await caches.open(CACHE);
+  const asked = new AbortController();
+  const fromNetwork = fetch(event.request, { signal: asked.signal }).then(async (response) => {
+    // Read to its end, so a page that stops half way doesn't count.
+    if (isPage(response)) await response.clone().text();
+    return response;
+  });
+  event.waitUntil(
+    fromNetwork
+      .then(async (response) => {
+        // Both copies are taken now: once the page has its answer, the
+        // response can no longer be copied.
+        const copy = response.clone();
+        if (!(await notOwnPage(response.clone()))) await cache.put(PAGE, copy);
+      })
+      .catch(() => undefined),
+  );
+  const late = new Promise((resolve) => setTimeout(() => resolve(null), PAGE_WAIT_MS));
+  const usable = fromNetwork.then(async (response) => response.status >= 500 || (await shutOut(event.request, response)) ? null : response).catch(() => null);
+  const first = await Promise.race([usable, late]);
+  if (first) return first;
+  const kept = await cache.match(PAGE);
+  // Nothing kept: wait for the network after all, and fail as it does.
+  if (!kept) return fromNetwork;
+  asked.abort();
+  return kept;
+}
+
+async function asset(request) {
+  const kept = await caches.match(request, { cacheName: CACHE });
+  return kept ?? fetch(request);
+}
+
+/// A file of the release before, for a tab still running it: from that
+/// release's kept cache, else the network.
+async function earlier(request) {
+  const kept = await caches.match(request);
+  return kept ?? fetch(request);
+}
+
+// -- Pushes ----------------------------------------------------------------------
+//
+// A push carries no message: only `{t, k}`, the wake token's id and what
+// kind of thing arrived ("message", "mention", "all", "account" for a
+// changed password, or "sign-in"), padded to one size. The app keeps each token id's
+// place and its name in the `moose-push` database (worker.ts, nameToken);
+// the notification names that place, and opening it opens the app, which
+// reads the message.
+
+self.addEventListener("push", (event) => {
+  event.waitUntil(showPush(event));
+});
+
+async function showPush(event) {
+  /** @type {{ t?: string, k?: string }} */
+  let wake = {};
+  try {
+    wake = event.data ? event.data.json() : {};
+  } catch {
+    // An unreadable push still says that something arrived.
+  }
+  const windows = await self.clients.matchAll({ type: "window" });
+  // The app is open and looked at: it shows what arrived itself.
+  if (windows.some((w) => w.visibilityState === "visible" && w.focused)) return;
+  const where = typeof wake.t === "string" ? await placeOf(wake.t) : null;
+  if (wake.k === "account" || wake.k === "sign-in") {
+    // A tag each: neither the other's nor a message's may take its place.
+    const changed = wake.k === "account";
+    await self.registration.showNotification(changed ? "Your password was changed" : "New sign-in to your account", {
+      body: "Not you? Open Moose now.",
+      tag: changed ? "moose-account" : "moose-sign-in",
+      icon: "/icon-192.png",
+      badge: "/badge.png",
+      data: null,
+    });
+    return;
+  }
+  const quiet = await placeOf("quiet");
+  const title = wake.k === "mention" ? "You were mentioned" : "New message";
+  // Locked, with message text off, the app keeps no name here.
+  const body = where?.name ? `In ${where.name}` : "Open Moose to read it.";
+  await self.registration.showNotification(title, {
+    body,
+    tag: where ? where.place : "moose",
+    icon: "/icon-192.png",
+    // Android keeps only its shape, for the bar at the top of the screen.
+    badge: "/badge.png",
+    // Muted for a time: listed, as a push must show something, but unheard.
+    // So is everything while the account is at Do not disturb.
+    silent: where?.until > Date.now() || quiet?.until === 0 || quiet?.until > Date.now(),
+    data: where ? { place: where.place, conversation: where.conversation } : null,
+  });
+}
+
+/// The place a token id wakes, as the app named it, or null. Under "quiet":
+/// until when nothing may sound (0: until changed).
+function placeOf(id) {
+  return new Promise((resolve) => {
+    const open = indexedDB.open("moose-push", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("names", { keyPath: "id" });
+    open.onerror = () => resolve(null);
+    open.onsuccess = () => {
+      const names = open.result.transaction("names");
+      const read = names.objectStore("names").get(id);
+      read.onsuccess = () => resolve(read.result ?? null);
+      read.onerror = () => resolve(null);
+      // Left open, it would keep an erased device's names from going.
+      names.oncomplete = names.onabort = () => open.result.close();
+    };
+  });
+}
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  event.waitUntil(openApp(event.notification.data));
+});
+
+/// Brings the app forward, at the place a notification names.
+async function openApp(data) {
+  const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  const message = data ? { type: "open", place: data.place, conversation: data.conversation } : null;
+  const tab = windows[0];
+  if (tab) {
+    await tab.focus();
+    if (message) tab.postMessage(message);
+    return;
+  }
+  // The app reads the place from its address once and takes it out
+  // (notify.tsx, useOpenedFor).
+  await self.clients.openWindow(
+    data ? `/?open=${encodeURIComponent(data.place)}&c=${data.conversation ? 1 : 0}` : "/",
+  );
+}
