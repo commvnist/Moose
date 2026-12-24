@@ -39,6 +39,13 @@ use crate::{Engine, Id, Keep, Pending};
 /// anyone who can: the next app that holds both keys joins them.
 const NAMED_ANEW_AFTER_MS: u64 = 3 * 24 * 60 * 60 * 1000;
 
+/// How long the newest names key has to come by itself, with the welcome into
+/// a channel or a message there, before it is asked for; after each time
+/// nobody told it, that many times longer, [`NAMES_ASKS`] times a connection.
+const NAMES_ASK_AFTER_MS: u64 = 10_000;
+const NAMES_ASK_LONGER: u64 = 30;
+const NAMES_ASKS: u32 = 3;
+
 const OR_ANEW: &str = "The names here can't be read on this device. A message from someone who can read them brings them back, or you can name everything anew.";
 const NOT_YET: &str = "The names here can't be read on this device yet. Try again once it is connected and has read the newest messages.";
 const BY_MESSAGE: &str = "The names here can't be read on this device. A message from someone who can read them brings them back.";
@@ -105,6 +112,47 @@ impl Engine {
         } else if !lacks {
             self.names_lacked_since = None;
         }
+    }
+
+    /// Asks for the newest names key where this device lacks it still: whoever
+    /// let it in may have lacked it too, or have an app of 0.10.0, which
+    /// tells it in messages alone. It asks as for older keys of a channel, as
+    /// every message carries the names keys, so the answer does.
+    pub(crate) fn ask_for_names(&mut self) {
+        let newest = self.community.as_ref().and_then(|c| c.names_key_newest);
+        let lacks = newest.is_some_and(|id| self.names_keys.get(&id).is_none());
+        let may = self.signed_in && self.member && !self.is_reading();
+        if !lacks || !may || self.names_asked >= NAMES_ASKS {
+            self.names_ask_at = None;
+            return;
+        }
+        let now = self.now_ms;
+        let at = *self.names_ask_at.get_or_insert(now + NAMES_ASK_AFTER_MS);
+        if now < at {
+            return;
+        }
+        let mut channels = self.text_channels().into_iter().map(|(ch, _)| ch);
+        let channel = channels.find(|&ch| !self.fetching_entries && self.may_answer(ch));
+        let Some(channel) = channel else {
+            self.names_ask_at = Some(now + NAMES_ASK_AFTER_MS);
+            return;
+        };
+        // One that names somebody is answered by others too, should whoever
+        // takes it on lack the key; this device's own is no member's.
+        let me = self.device.device_key();
+        let not_from: &[PublicKey] = if self.names_asked == 0 { &[] } else { &[me] };
+        self.ask_for_keyring(channel, None, not_from);
+        self.names_ask_at =
+            Some(now + NAMES_ASK_AFTER_MS * NAMES_ASK_LONGER.pow(self.names_asked + 1));
+        self.names_asked += 1;
+    }
+
+    /// Whether another device in `channel`'s group could answer this one.
+    fn may_answer(&self, channel: Id) -> bool {
+        let group = self.slot_of(channel).and_then(|slot| self.slots.get(&slot));
+        let others = (group.and_then(|s| s.group.as_ref()))
+            .is_some_and(|g| g.members().len() > 1 && g.channel_epoch(channel).is_some());
+        others && self.reads_history(channel) && self.may_send(channel)
     }
 
     /// Names a new key for the names here, by a change this member may make

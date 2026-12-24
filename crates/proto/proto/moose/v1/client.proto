@@ -48,6 +48,9 @@ message ClientState {
   repeated SentText sent = 16;
   // Names keys offered to this engine (moose-core `names`), 32 bytes each.
   repeated bytes names_keys = 30;
+  // Of the first of those, which wait for the log to name them, the member
+  // whose message brought each; empty where none did.
+  repeated bytes names_keys_from = 81;
   // Member profiles opened from messages (moose-core `MemberProfile`),
   // one per member key, checked again when restored.
   repeated bytes member_profiles = 31;

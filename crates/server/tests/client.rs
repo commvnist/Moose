@@ -5671,6 +5671,29 @@ async fn a_group_conversation_carries_texts_apart_from_the_community() {
     assert!(!bob_peer.engine.is_member());
 }
 
+/// In a conversation nobody has written in, a new device reads the names from
+/// whoever lets it in, also where that is the other person.
+#[tokio::test]
+async fn a_new_device_reads_a_conversation_s_names_before_anyone_writes() {
+    let bob = Person::new();
+    let (server, _, mut owner_peer, _, bob_peer, space, chat) = group_conversation_with(&bob).await;
+    let named = |e: &Engine| {
+        let shown = e.shown_community().unwrap();
+        shown.name == "chat" && !shown.channels[&chat].name.starts_with('…')
+    };
+    let _ = away(bob_peer).await;
+    let phone_key = SigningKey::generate();
+    let document = document_listing(&bob, &[&bob.device, &phone_key], 2);
+    let keys = || keys_for(&bob, &phone_key, document.clone());
+    let mut phone = Peer::connect(&server, keys(), Intent::SignIn).await;
+    let mut engine = Engine::in_space(keys(), DOMAIN, space, Intent::SignIn).unwrap();
+    engine.open_space(phone.clock());
+    phone.spaces.push(engine);
+    let ready = Event::ChannelReady { channel: chat };
+    alongside(&mut owner_peer, phone.until_in(space, |e| *e == ready)).await;
+    assert!(named(phone.in_space(space)));
+}
+
 /// The server gives a conversation's messages out without their sender:
 /// readers know it from inside each, live and in history, and each person
 /// deletes their own, from any of their devices, and nobody else's.
@@ -10714,11 +10737,20 @@ async fn a_sealed_nickname_set_twice_never_repeats_its_plain_placeholder() {
 #[tokio::test]
 async fn a_device_without_the_names_key_writes_no_name_in_the_clear() {
     let (server, _owner, mut owner_peer, _general) = set_up().await;
-    // Bob has joined and holds no key: no message reached him yet.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while (owner_peer.engine.community().unwrap().names_key_id).is_none() {
+        assert!(tokio::time::Instant::now() < deadline, "no key was named");
+        owner_peer.run_for(Duration::from_millis(100)).await;
+    }
+    drop(owner_peer);
+    // Bob has joined with nobody there to tell him the key.
     let bob = Person::new();
     let mut bob_peer = Peer::of(&server, &bob, joining()).await;
-    let general = owner_peer.channel("general");
-    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    let me = bob_peer.engine.identity();
+    while !(bob_peer.engine.community()).is_some_and(|c| c.is_member(&me)) {
+        assert!(tokio::time::Instant::now() < deadline, "Bob never joined");
+        bob_peer.run_for(Duration::from_millis(100)).await;
+    }
     assert!(bob_peer.engine.names_key().is_none());
     let now = bob_peer.clock();
     let me = bob_peer.engine.identity().to_vec();

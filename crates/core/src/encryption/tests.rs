@@ -419,6 +419,73 @@ fn a_welcome_at_a_head_this_device_has_not_replayed_is_refused() {
     assert_eq!(refused.err(), Some(EncryptionError::UnknownHead));
 }
 
+/// Whoever is let into a channel's group learns the names keys with that, and
+/// nobody else does by what is sent; a call's group tells none.
+#[test]
+fn a_welcome_tells_the_names_keys_to_those_it_adds() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (first, newest) = ([5; 32], [6; 32]);
+    for (call, carried) in [(false, None), (false, Some(newest)), (true, Some(newest))] {
+        let (mut owner_device, bob_device) = (owner.device(), bob.device());
+        owner_device.carry_names_key(first);
+        owner_device.carry_newest_names_key(carried);
+        let mut group = if call {
+            owner_device.create_call_group(1, 0, readers.head).unwrap()
+        } else {
+            owner_device.create_group(1, 0, readers.head).unwrap()
+        };
+        let package = bob_device.key_package().unwrap();
+        let commit = owner_device
+            .reconcile(&mut group, &readers, &|_| Some(package.clone()), false)
+            .unwrap()
+            .unwrap();
+        let (welcome, tree) = (commit.welcome.unwrap(), commit.tree.unwrap());
+        for sent in [&commit.commit, &welcome, &tree] {
+            for key in [first, newest] {
+                assert!(!sent.windows(32).any(|w| w == key));
+            }
+        }
+        let hint = commit_head_hint(&commit.commit);
+        let joined = bob_device.join_at(&welcome, &tree, hint, |_| Ok(readers.clone()));
+        let mut joined = joined.unwrap();
+        let told = joined.take_names_keys();
+        let told = told.map(|t| (t.by, t.first, t.newest));
+        let expected = (!call).then_some((owner.id(), Some(first), carried));
+        assert_eq!(told, expected);
+        assert!(joined.take_names_keys().is_none(), "once");
+    }
+}
+
+/// 0.10.0 joins by such a welcome with this very call.
+#[test]
+fn a_welcome_that_tells_names_keys_is_joined_by_apps_that_know_of_none() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (mut owner_device, bob_device) = (owner.device(), bob.device());
+    owner_device.carry_names_key([5; 32]);
+    owner_device.carry_newest_names_key(Some([6; 32]));
+    let (group, commit, _) = adding(&owner_device, &[&bob_device], &readers);
+    let welcome = MlsMessageIn::tls_deserialize_exact(commit.welcome.unwrap()).unwrap();
+    let MlsMessageBodyIn::Welcome(welcome) = welcome.extract() else {
+        panic!("a welcome");
+    };
+    let tree = RatchetTreeIn::tls_deserialize_exact(commit.tree.unwrap()).unwrap();
+    let config = MlsGroupJoinConfig::builder()
+        .use_ratchet_tree_extension(false)
+        .build();
+    let provider = &bob_device.provider;
+    let staged = StagedWelcome::new_from_welcome(provider, &config, welcome, Some(tree)).unwrap();
+    let joined = staged.into_group(provider).unwrap();
+    assert_eq!((joined.members().count(), group.members().len()), (2, 1));
+}
+
 #[test]
 fn a_commit_adding_a_device_the_receivers_replay_does_not_entitle_is_refused() {
     let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());

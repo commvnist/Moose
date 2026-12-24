@@ -472,6 +472,89 @@ async fn names_are_written_anew_beside_a_friend_who_cannot_open_them_either() {
     assert_eq!((roots(&app), roots(&bob)), (1, 1));
 }
 
+/// The person of `person`'s phone, listed beside their laptop.
+async fn phone_of(server: &TestServer, person: &Person) -> App {
+    let phone = SigningKey::generate();
+    let mut listed = person.document(1, vec![]);
+    let certificate = issue_device_certificate(&person.identity, phone.public(), "Phone", 1);
+    listed = moose_core::identity::next_document(&person.identity, &listed, |c| {
+        moose_core::identity::add_device(c, &certificate);
+    })
+    .unwrap();
+    let keys = Keys {
+        identity: SigningKey::from_seed(&person.identity.to_seed()),
+        device: phone,
+        document: listed,
+        certificate,
+    };
+    let engine = Engine::new(keys, DOMAIN, Intent::SignIn).unwrap();
+    App::connect(server, engine, 0).await
+}
+
+/// Nobody has written a message: whoever lets the device in tells it the
+/// names, be it its person's own laptop or a friend, themselves let in so.
+#[tokio::test]
+async fn a_new_device_reads_the_names_before_anyone_writes() {
+    for friend in [false, true] {
+        println!("let in by a friend: {friend}");
+        let (server, _, mut first, _) = set_up(|_| ()).await;
+        // Whoever began it could work its first key out again.
+        let (bob, carol) = (Person::new(), Person::new());
+        let mut laptop = App::joining(&server, &bob).await;
+        let both = [&mut first, &mut laptop];
+        run("Bob's names", both, |[_, b]| shows(b, "general")).await;
+        let mut other = if friend {
+            let mut carol = App::joining(&server, &carol).await;
+            let all = [&mut first, &mut laptop, &mut carol];
+            run("Carol's names", all, |[_, _, c]| shows(c, "general")).await;
+            drop(laptop);
+            carol
+        } else {
+            laptop
+        };
+        drop(first);
+        let mut phone = phone_of(&server, &bob).await;
+        let began = std::time::Instant::now();
+        let both = [&mut other, &mut phone];
+        run("the phone's names", both, |[_, p]| shows(p, "general")).await;
+        assert!(began.elapsed() < Duration::from_secs(8));
+        // Nor did it ask, or anyone say anything.
+        for app in [&other, &phone] {
+            let send = |r: &Request| matches!(r, Request::SendMessage(_));
+            assert!(!app.sent.iter().any(send));
+        }
+    }
+}
+
+/// The phone started the group itself, with nobody to tell it the names, and
+/// asks for them once someone is there.
+#[tokio::test]
+async fn a_device_nobody_told_the_names_asks_for_them() {
+    let (server, _, mut first, _) = set_up(|_| ()).await;
+    let bob = Person::new();
+    let mut laptop = App::joining(&server, &bob).await;
+    let both = [&mut first, &mut laptop];
+    run("Bob's names", both, |[_, b]| shows(b, "general")).await;
+    let state = laptop.engine.snapshot();
+    drop((first, laptop));
+    let mut phone = phone_of(&server, &bob).await;
+    run_for(Duration::from_secs(1), [&mut phone]).await;
+    phone.ahead_ms = 13_000;
+    let ready = |a: &App| {
+        let ready = |e: &Event| matches!(e, Event::ChannelReady { .. });
+        a.events.iter().any(ready)
+    };
+    run("the group", [&mut phone], |[p]| ready(p)).await;
+    assert!(!shows(&phone, "general"));
+    let engine = Engine::restore(&state, DOMAIN).unwrap();
+    let mut laptop = App::connect(&server, engine, 0).await;
+    let both = [&mut laptop, &mut phone];
+    run("the laptop let in", both, |[l, _]| ready(l)).await;
+    phone.ahead_ms = 30_000;
+    let both = [&mut laptop, &mut phone];
+    run("the phone's names", both, |[_, p]| shows(p, "general")).await;
+}
+
 /// A phone listed beside the laptop that changed the keys: neither was
 /// handed the older one.
 #[tokio::test]

@@ -1271,10 +1271,17 @@ fn one_member_pushes_out_no_key_another_brought() {
     let channel_id = r.channel;
     r.e.offer_carried_names_keys(channel_id, &from(&owner, key));
     let mallory = SigningKey::generate();
-    for n in 0..20 {
-        r.e.offer_carried_names_keys(channel_id, &from(&mallory, [n; 32]));
+    // Nor over several starts of the app.
+    for start in 0..5 {
+        for n in 0..20 {
+            let key = from(&mallory, [20 * start + n; 32]);
+            r.e.offer_carried_names_keys(channel_id, &key);
+        }
+        assert_eq!(r.e.names_keys_waiting.len(), 1 + NAMES_KEYS_WAITING_OF_ONE);
+        let kept = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
+        assert_eq!(kept.names_keys_waiting, r.e.names_keys_waiting);
+        r.e.names_keys_waiting = kept.names_keys_waiting.clone();
     }
-    assert_eq!(r.e.names_keys_waiting.len(), 1 + NAMES_KEYS_WAITING_OF_ONE);
     r.write(&owner, channel("plans"), Some(step));
     assert!(r.e.names_keys.holds(&key));
 }
