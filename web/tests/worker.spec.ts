@@ -1926,10 +1926,16 @@ test("an app that got a message tells its server so, where this device has a wak
   await gets(0x12, 0x00);
   await gets(...presence);
   await quiet(1);
-  // For a conversation alone, whose hub passed one on.
+  // For a conversation alone.
   await wake("none", null);
   await wake("all", ROOM);
+  await gets(...message);
+  await quiet(2);
+  // Not for what comes from another server through this one.
   await gets(0x2a, 0x07, ...message);
+  await quiet(2);
+  await app.worker.evaluate(([home, room]) => ((globalThis as any).inside.conns.get(home).spaces.get(room).relayed = true), [HOME, ROOM] as const);
+  await gets(...message);
   await quiet(2);
 });
 

@@ -216,9 +216,6 @@ impl Room {
 pub struct ToDevice {
     pub frame: WsMessage,
     pub held: Option<Held>,
-    /// The frame tells of a message: of this replica, which this hub has
-    /// under this number.
-    pub message: Option<(u64, Host, u64)>,
 }
 
 /// Homes that relayed a request of a member here, and the networks they did
@@ -495,6 +492,7 @@ pub async fn listen(
         ));
     }
     let place = Place::take(&app, r.server, r.session.device, space)?;
+    app.missed.back(space, &r.session.device);
     // Subscribed before the head is read, as a connection is, so no
     // event falls between them.
     let events = app.events.subscribe();
@@ -594,6 +592,11 @@ impl Streams {
         }
         *self.per_server.entry(server).or_insert(0) += 1;
         Ok((place, replaced))
+    }
+
+    /// Whether `key`'s stream is open.
+    pub(crate) fn has(&self, key: &(PublicKey, u64)) -> bool {
+        self.open.contains_key(key)
     }
 
     /// Gives back `key`'s place numbered `place`, unless a newer stream
@@ -1179,24 +1182,12 @@ impl Link {
     /// Passes a frame of the stream on to the device; false once its
     /// connection is gone.
     async fn pass(&self, (frame, held): (Vec<u8>, Option<Held>)) -> bool {
-        let message =
-            tells_of_message(&frame).then(|| (self.space, self.hub.clone(), self.hub_space));
-        let frame = gateway::frame(self.space, Frame::FromHub(frame));
-        let passed = ToDevice {
-            frame,
-            held,
-            message,
-        };
-        self.out.send(passed).await.is_ok()
+        self.send(gateway::frame(self.space, Frame::FromHub(frame)), held)
+            .await
     }
 
     async fn send(&self, frame: WsMessage, held: Option<Held>) -> bool {
-        let answer = ToDevice {
-            frame,
-            held,
-            message: None,
-        };
-        self.out.send(answer).await.is_ok()
+        self.out.send(ToDevice { frame, held }).await.is_ok()
     }
 
     /// Relays one request: the hub's encoded reply, and what is held of it.
@@ -1266,20 +1257,6 @@ impl Link {
             None => Failed::Unreachable(format!("{} answered {status}", self.hub)),
         })
     }
-}
-
-/// Whether a hub's frame is the event of a new message.
-fn tells_of_message(frame: &[u8]) -> bool {
-    // No message's is larger, and what is needn't be read twice.
-    frame.len() <= SMALL_BODY
-        && pb::ServerFrame::decode(frame).is_ok_and(|f| {
-            matches!(
-                f.frame,
-                Some(Frame::Event(pb::Event {
-                    event: Some(pb::event::Event::Message(_)),
-                }))
-            )
-        })
 }
 
 /// A hub's refusal, as its JSON error body gives it.
