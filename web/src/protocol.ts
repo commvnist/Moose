@@ -793,9 +793,11 @@ export interface Channel {
   /// longer: what is written there waits (Opened.tsx). `entry` stands for
   /// whom it is open to, and is another once that is anyone else. `seen` has
   /// some of those who see it and shouldn't, of `count`, and `everyone` says
-  /// that whoever joins will. `byInvite`: `by` is banned, and those of `seen`
-  /// joined by an invite of theirs.
-  opened?: { by: string; entry: number; seen: string[]; count: number; everyone: boolean; byInvite?: boolean } | null;
+  /// that whoever joins will. `joined`: they all joined against
+  /// the rules, so only removing them helps: by an invite of `by`, who is
+  /// `banned` or was `timedOut` as they made it, or, `themselves`, `by` came
+  /// back before their own time-out ended.
+  opened?: { by: string; entry: number; seen: string[]; count: number; everyone: boolean; joined?: "banned" | "timedOut" | "themselves" | null } | null;
   /// The overwrites that apply here: the category's while synced.
   overwrites: Overwrite[];
   synced: boolean;

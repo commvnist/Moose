@@ -8,13 +8,24 @@ import type { Client } from "./client";
 import type { Channel } from "./protocol";
 
 /// The community around a call's bar, for what the bar says of its channels.
-/// `access` opens who sees a channel, for those who may set that.
+/// `access` opens who sees a channel, for those who may set that, and
+/// `remove` what removes a member, for those who may.
 export interface Around {
   where: string;
   channels: Channel[];
   me: string | undefined;
   nameOf: (id: string) => string;
   access?: (channel: number) => void;
+  remove?: (member: string) => void;
+}
+
+/// What puts `channel` right, for those who may: who sees it, or removing
+/// whoever joined against the rules.
+export function remedyOf(channel: Channel, { me, nameOf, access, remove }: Pick<Around, "me" | "nameOf" | "access" | "remove">) {
+  const { joined, seen } = channel.opened!;
+  if (!joined) return access && { does: "Who can see it…", act: () => access(channel.id) };
+  const first = seen.find((id) => id !== me);
+  return remove && first ? { does: `Remove ${nameOf(first)}…`, act: () => remove(first) } : undefined;
 }
 
 export const CallAround = createContext<Around | null>(null);
@@ -22,9 +33,9 @@ export const CallAround = createContext<Around | null>(null);
 const listed = (names: string[]) => (names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : (names[0] ?? ""));
 
 /// Who let whom into `channel`, and what to do about it; `may`: this person
-/// may set who sees it.
+/// may put it right.
 export function OpenedWords({ channel, me, nameOf, may }: { channel: Channel; me: string | undefined; nameOf: (id: string) => string; may: boolean }) {
-  const { by, seen, count, everyone, byInvite } = channel.opened!;
+  const { by, seen, count, everyone, joined } = channel.opened!;
   const call = channel.kind === "voice";
   // Of those let in, the reader needn't be told of themselves.
   const others = seen.filter((id) => id !== me);
@@ -34,11 +45,27 @@ export function OpenedWords({ channel, me, nameOf, may }: { channel: Channel; me
   const author = <bdi>{mine ? "You" : nameOf(by)}</bdi>;
   const anyway = call ? "join anyway" : "send anyway";
   const waits = call ? "You left, so they don't hear you. " : "What you write here waits, so they don't get to read it. ";
-  if (byInvite && them) {
+  if (joined && them) {
+    const besides = others.filter((id) => id !== by).length + more;
     return (
       <>
         <strong>
-          <bdi>{them}</bdi> joined by an invite of <bdi>{nameOf(by)}</bdi>, who is banned.
+          {joined === "banned" && (
+            <>
+              <bdi>{them}</bdi> joined by an invite of <bdi>{nameOf(by)}</bdi>, who is banned.
+            </>
+          )}
+          {joined === "timedOut" && (
+            <>
+              <bdi>{them}</bdi> joined by an invite that {mine ? "you" : author} made while timed out.
+            </>
+          )}
+          {joined === "themselves" && (
+            <>
+              {author} was timed out, left and joined again before that ended.
+              {besides > 0 && ` ${besides} more joined against the rules.`}
+            </>
+          )}
         </strong>{" "}
         {waits}
         {may ? "Remove " : "Ask whoever runs this community to remove "}
@@ -70,29 +97,32 @@ export function OpenedWords({ channel, me, nameOf, may }: { channel: Channel; me
 export const goOnAnyway = (client: Client, channel: Channel) => client.request({ op: "sendAnyway", channel: channel.id, entry: channel.opened!.entry });
 
 /// Over what is typed in `channel`; `onAccess` for those who may set who
-/// sees it.
+/// sees it, `onRemove` for those who may remove a member.
 export function OpenedNotice({
   client,
   channel,
   me,
   nameOf,
   onAccess,
+  onRemove,
 }: {
   client: Client;
   channel: Channel;
   me: string | undefined;
   nameOf: (id: string) => string;
   onAccess?: () => void;
+  onRemove?: (member: string) => void;
 }) {
   if (!channel.opened) return null;
+  const remedy = remedyOf(channel, { me, nameOf, access: onAccess, remove: onRemove });
   return (
     <div className="notice answered warning" role="status">
       <span>
-        <OpenedWords channel={channel} me={me} nameOf={nameOf} may={!!onAccess} />
+        <OpenedWords channel={channel} me={me} nameOf={nameOf} may={!!remedy} />
       </span>
-      {onAccess && (
-        <button type="button" onClick={onAccess}>
-          Who can see it…
+      {remedy && (
+        <button type="button" onClick={remedy.act}>
+          {remedy.does}
         </button>
       )}
       <button type="button" onClick={() => void goOnAnyway(client, channel)}>
