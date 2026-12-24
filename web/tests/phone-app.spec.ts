@@ -141,13 +141,20 @@ test("the website keeps no name", async ({ page, context }) => {
   expect(await again.evaluate(async () => (await indexedDB.databases()).map((each) => each.name))).not.toContain("moose-typed");
 });
 
-/// The first reader breaks, or stops answering after its first picture.
+/// The first reader breaks, or stops answering after its first picture; or
+/// every one does.
 for (const reader of ["works", "breaks", "hangs"] as const)
   test(`a new device's code is scanned in the app, and the camera is asked for only then${reader === "works" ? "" : `, also where the reader ${reader}`}`, async ({ page }) => {
     await scans(page, reader);
   });
 
-async function scans(page: Page, reader: "works" | "breaks" | "hangs") {
+for (const reader of ["always breaks", "never loads"] as const)
+  test(`where the reader ${reader}, that is said and the camera ends`, async ({ page }) => {
+    test.setTimeout(90_000);
+    await scans(page, reader);
+  });
+
+async function scans(page: Page, reader: "works" | "breaks" | "hangs" | "always breaks" | "never loads") {
   await page.addInitScript(() => {
     // An Android WebView has a reader that ends the app.
     Object.assign(globalThis, {
@@ -208,7 +215,7 @@ async function scans(page: Page, reader: "works" | "breaks" | "hangs") {
   expect(await cameras()).toEqual([]);
   // Only now: the page got the engine for itself before.
   let first = true;
-  if (reader !== "works")
+  if (reader === "breaks" || reader === "hangs")
     await page.route(reader === "breaks" ? /\.wasm$/ : /\/assets\/scan\.worker-[\w-]+\.js$/, (route) => {
       if (!first) return route.fallback();
       first = false;
@@ -218,7 +225,15 @@ async function scans(page: Page, reader: "works" | "breaks" | "hangs") {
         body: "let said = false; onmessage = ({ data }) => { if (!('engine' in data) && !said) { said = true; postMessage({ text: null }); } };",
       });
     });
+  if (reader === "always breaks") await page.route(/\.wasm$/, (route) => route.fulfill({ contentType: "application/wasm", body: "nothing of the kind" }));
+  if (reader === "never loads") await page.route(/\.wasm$/, () => {});
   await scan.click();
+  if (reader === "always breaks" || reader === "never loads") {
+    await expect(dialog.getByText("Codes can't be read here just now. Try again later, or paste the link.")).toBeVisible({ timeout: 75_000 });
+    await expect(scan).toBeVisible();
+    expect(await cameras()).toEqual(["ended"]);
+    return;
+  }
   await expect.poll(cameras).toEqual(["live"]);
   await page.waitForTimeout(500);
   expect(await page.evaluate(() => "ended" in globalThis)).toBe(false);
