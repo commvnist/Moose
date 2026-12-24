@@ -3261,6 +3261,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         } else {
           homeRefused = true;
           if (saved.token) void syncList();
+          if (CLOCK_OFF.test(event.message) && kept?.intent) joinSoon(c);
         }
         screen.notice = event.message;
         screen.failures += 1;
