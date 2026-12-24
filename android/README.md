@@ -28,7 +28,10 @@ page's own address, as the desktop app does (desktop/README.md).
 
 Android's WebView shows the pages. Below version 103 the app doesn't start,
 and a page without a WebView says what to update (`WebViewVersion.java`); the
-lowest version it was tried with is 113.
+lowest version it was tried with is 113. That goes by the version of the
+packages that count as Chromium does (`CHROMIUM` there). Any other, such as
+Huawei's, is let in whatever its age, and the app may then not start: its
+Chromium version is known only once it runs in the app.
 
 The app signs in with a password (OPAQUE: the server never learns it).
 Passkeys in an Android app need each server to publish a Digital Asset
