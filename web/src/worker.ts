@@ -8287,30 +8287,56 @@ function homeOfAsked(domain: string): boolean {
 let viaHome = 0;
 const viaHomeNext: (() => void)[] = [];
 const VIA_HOME_AT_ONCE = 6;
+/// Until when the home is taken for one from before 0.14, which looks up
+/// nobody elsewhere: the app may be newer than it.
+let homeAsksNobodyUntil = 0;
+
+/// An answer of the home's: one that says `domain` is away, one that gives
+/// or denies what was asked for, or, from a home before 0.14, the app's page
+/// or nothing of Moose's.
+async function answerOfHome(response: Response): Promise<"away" | "answer" | "older"> {
+  const type = response.headers.get("content-type") ?? "";
+  if (response.ok) return type.startsWith("application/octet-stream") ? "answer" : "older";
+  if (response.status === 404) return type.startsWith("application/json") ? "answer" : "older";
+  if (response.status < 500) return "answer";
+  // Caddy answers so too while the home itself is away.
+  const said = (await response
+    .clone()
+    .json()
+    .catch(() => null)) as { code?: string } | null;
+  if (response.status === 502 && said?.code === "UNAVAILABLE") return "away";
+  throw new Problem("Your server can't be reached right now. Try again in a moment.");
+}
 
 /// What `domain`'s server publishes of `name`: from it, where this device
-/// deals with it, else through the home. Throws where neither answers.
-async function published(domain: string, what: "id" | "profile", name: string): Promise<Response> {
+/// deals with it, else through the home. Null where that server is away.
+/// Throws where the one asked doesn't answer.
+async function published(domain: string, what: "id" | "profile", name: string): Promise<Response | null> {
   const path = `${what}/${encodeURIComponent(name)}`;
-  const known = domain === serverName(saved!.home) ? "" : knownHost(domain);
-  if (known !== null) {
-    return fetch(`${known && originOf(known)}/.well-known/moose/${path}`, {
+  const from = (host: string) =>
+    fetch(`${host && originOf(host)}/.well-known/moose/${path}`, {
       cache: what === "id" ? "default" : "no-store",
       signal: AbortSignal.timeout(HOME_TIMEOUT_MS),
     });
-  }
+  const known = domain === serverName(saved!.home) ? "" : knownHost(domain);
+  if (known !== null) return from(known);
+  if (homeAsksNobodyUntil > Date.now()) return from(domain);
   if (viaHome >= VIA_HOME_AT_ONCE) await new Promise<void>((next) => viaHomeNext.push(next));
   else viaHome++;
   try {
     // Whoever asks from a private server gave its door along, which the home
     // needs to get in there.
     const door = anyDoorOf(domain);
-    return await account("GET", `/v1/account/elsewhere/${domain}/${path}`, undefined, door ? { "moose-door-there": door } : {});
+    const response = await account("GET", `/v1/account/elsewhere/${domain}/${path}`, undefined, door ? { "moose-door-there": door } : {});
+    const said = await answerOfHome(response);
+    if (said !== "older") return said === "away" ? null : response;
+    homeAsksNobodyUntil = Date.now() + ASK_AGAIN_MS;
   } finally {
     const next = viaHomeNext.shift();
     if (next) next();
     else viaHome--;
   }
+  return from(domain);
 }
 
 /// The identity an address names, read from its home server.
@@ -8327,14 +8353,14 @@ async function lookUp(
       `${domain} can't be reached right now. Check the address, or try again later. If it's a private server, ask them to add you, or paste its link under "Add a server" first.`,
       "UNREACHABLE",
     );
-  let response: Response;
+  let response: Response | null;
   try {
     response = await published(domain, "id", name);
   } catch (error) {
     // The home's own words, where it is the one that can't be asked.
     throw error instanceof Problem ? error : away();
   }
-  if (response.status === 502) throw away();
+  if (!response) throw away();
   if (response.status === 404) throw new Problem(`No one has the address ${text}.`);
   if (!response.ok) throw new Problem(await refusalOf(response, domain));
   const found = JSON.parse(identity_of(new Uint8Array(await response.arrayBuffer()))) as {
@@ -13590,7 +13616,7 @@ async function readProfile(address: string) {
   const before = profiles.get(address);
   try {
     const response = await published(domain, "profile", address.slice(0, at));
-    if (response.status === 502) unreachable.set(domain, Date.now() + ASK_AGAIN_MS);
+    if (!response) return void unreachable.set(domain, Date.now() + ASK_AGAIN_MS);
     if (response.status !== 200 && response.status !== 404) return;
     const profile =
       response.status === 200 ? openProfile(key, address, new Uint8Array(await response.arrayBuffer())) : null;

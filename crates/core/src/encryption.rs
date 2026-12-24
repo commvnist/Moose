@@ -720,6 +720,16 @@ impl Device {
         })
     }
 
+    /// Shows `certificate`, which its identity issued this same device anew,
+    /// in what it makes from now on. Another's is refused.
+    pub fn set_certificate(&mut self, certificate: Signed) -> Result<(), EncryptionError> {
+        if certificate_owner(&certificate)? != (self.identity, self.key.public()) {
+            return Err(EncryptionError::BadCredential);
+        }
+        self.certificate = certificate;
+        Ok(())
+    }
+
     /// Carries `key`, the log's first names key, in every body sealed from
     /// now on. Returns whether it wasn't carried before.
     pub fn carry_names_key(&mut self, key: crate::names::NamesKey) -> bool {

@@ -34,16 +34,20 @@ this version; until then they go as before.
 - **Strangers' servers don't see your network address.** Someone who asks to be
   your friend, or is in a community with you, may be on a server of their own.
   Your server now looks them up and fetches their picture, instead of your
-  device. To suggest a nearer server for a conversation or a call, your device
+  device, once it has this version too. To suggest a nearer server for a conversation or a call, your device
   contacts only friends' servers and those you are connected to. To add someone
   whose server your own can't reach, as one at a home network's address, add
   that server first.
 - **Calls no longer contact Google and Twilio.** Your browser asked their public
   servers for its own address as each call began. Calls don't need it.
 - **Your devices' names are hidden.** Anyone could read which browsers and
-  systems you use, and the second you signed in on each. Only your own devices
-  can now. The first of your devices to open this version hides those already
-  there. Until your other devices have this version, they show "Unnamed device".
+  systems you use, and the second you signed in on each. A device you sign in
+  on from now on shows them to your own devices alone. The first of your devices
+  to open this version takes the names of those already there out of what your
+  server gives anyone who asks. In channels and conversations such a device is
+  in already, its name can still be read by the server and members' apps, until
+  you sign out on it and in again. Until your other devices have this version,
+  they show "Unnamed device".
 - **Camera files that can't be cleaned lose their name** when "Remove hidden
   data" is ticked, as it often is the time they were made.
 - **The server writes down less.** It keeps the day, not the time, of a

@@ -2285,9 +2285,20 @@ test.describe.serial("a community from its setup link", () => {
     // Bea's inbox starts empty, so the two items waited for below can only
     // be Sam's and Finn's requests.
     await expect.poll(inboxB, { timeout: 30_000 }).toBe(0);
+    // As a home from before 0.14 answers, which looks up nobody elsewhere:
+    // Sam's app asks Bea's server itself.
+    await sam.context().route(
+      (url) => url.pathname.startsWith("/v1/account/elsewhere/"),
+      (route) => route.fulfill({ status: 200, contentType: "text/html", body: "<!doctype html><title>Moose</title>" }),
+    );
+    const askedItself = sam.context().waitForEvent("request", {
+      predicate: (r) => r.url().endsWith("/.well-known/moose/id/bea") && new URL(r.url()).host === DOMAIN_B,
+      timeout: 30_000,
+    });
     await sam.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
     await sam.getByLabel("Add a friend by their address").fill("bea@b.localhost");
     await sam.getByRole("button", { name: "Send request" }).click();
+    await askedItself;
     // Finn's home confirms him, so his request showing marks the end of
     // the pass that also looked at Sam's.
     const finn = (await person(browser)).page;

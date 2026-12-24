@@ -280,6 +280,29 @@ pub struct Keys {
     pub certificate: Signed,
 }
 
+impl Keys {
+    /// Takes the certificate the document lists this device under, where it
+    /// was issued anew: one from before 0.14 names the device to whoever sees
+    /// a key package or a message of it. Returns whether it is another.
+    fn renew_certificate(&mut self) -> bool {
+        let Ok(document) = pb::IdentityDocument::decode(self.document.body.as_slice()) else {
+            return false;
+        };
+        let (identity, device) = (self.identity.public(), self.device.public());
+        let listed = document.devices.into_iter().find(|certificate| {
+            moose_core::identity::verify_device_certificate(&identity, certificate)
+                .is_ok_and(|d| d.device_key == device)
+        });
+        match listed {
+            Some(certificate) if certificate != self.certificate => {
+                self.certificate = certificate;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 /// What signing in should lead to when this identity is not yet a member.
 #[derive(Clone, Debug)]
 pub enum Intent {
@@ -1867,7 +1890,8 @@ pub struct Engine {
 impl Engine {
     /// An engine for this device on `server_name` (the domain it connects
     /// to), set to `intent`.
-    pub fn new(keys: Keys, server_name: &str, intent: Intent) -> Result<Self, ClientError> {
+    pub fn new(mut keys: Keys, server_name: &str, intent: Intent) -> Result<Self, ClientError> {
+        keys.renew_certificate();
         let device = Device::new(
             SigningKey::from_seed(&keys.device.to_seed()),
             keys.certificate.clone(),
@@ -7320,6 +7344,16 @@ impl Engine {
             return;
         }
         self.keys.document = document.clone();
+        if self.keys.renew_certificate() {
+            let certificate = &self.keys.certificate;
+            for device in [&mut self.device, &mut self.call_device] {
+                // Of this device, or `renew_certificate` had left it.
+                let _ = device.set_certificate(certificate.clone());
+            }
+            // The key packages the server holds show the one before.
+            self.published = false;
+            self.offered = None;
+        }
         // A queued entry carries the newest document, not the one it was
         // queued with.
         for asked in &mut self.changes {
@@ -10728,6 +10762,42 @@ mod tests {
         assert!(result.add_bytes.iter().all(|&b| b > 0), "{result:?}");
         assert!(result.total_ms() >= result.download_ms + result.join_ms);
         assert!(result.away_ms > 0.0, "{result:?}");
+    }
+
+    #[test]
+    fn a_document_that_hides_the_device_s_name_hides_it_in_key_packages_and_messages_too() {
+        let mut e = engine();
+        let names = |bytes: &[u8]| bytes.windows(6).any(|w| w == b"Laptop");
+        let shown = |e: &Engine| {
+            [&e.device, &e.call_device].map(|d| {
+                names(&d.key_package().unwrap()) || names(&d.last_resort_key_package().unwrap())
+            })
+        };
+        assert_eq!(shown(&e), [true, true]);
+        e.published = true;
+        let hidden = moose_core::identity::hide_details(&e.keys.identity, &e.keys.document)
+            .unwrap()
+            .unwrap();
+        e.set_document(hidden, 5_000);
+        assert_eq!(e.document_version(), 2);
+        assert_eq!(shown(&e), [false, false]);
+        assert!(!names(&e.keys.certificate.body));
+        assert!(!e.published, "the packages the server holds name it");
+
+        // One saved with the certificate from before takes the document's.
+        let keys = Keys {
+            identity: SigningKey::from_seed(&e.keys.identity.to_seed()),
+            device: SigningKey::from_seed(&e.keys.device.to_seed()),
+            document: e.keys.document.clone(),
+            certificate: issue_device_certificate(
+                &e.keys.identity,
+                e.keys.device.public(),
+                "Laptop",
+                1,
+            ),
+        };
+        let again = Engine::new(keys, "chat.example", Intent::SignIn).unwrap();
+        assert_eq!(shown(&again), [false, false]);
     }
 
     #[test]
