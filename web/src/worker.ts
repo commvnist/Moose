@@ -6722,6 +6722,17 @@ const TIDY_AFTER_MS = 30_000;
 /// Less room than this, and no pictures are kept.
 const PICTURES_SPARE = 1_000_000_000;
 
+/// Rids the files of a key from before the lock, on a computer with room
+/// for it. Android's browser keeps such bytes all the same, and a website
+/// can't tell how much room there is.
+async function wipeTraces() {
+  if (!store || !(await store.hasTraces())) return;
+  const { kind } = await askSystem("keyStore");
+  const free = await freeBytes();
+  if (kind === "android" || typeof free !== "number" || free < PICTURES_SPARE) return;
+  await store.wipeTraces();
+}
+
 /// Whether this device has room to spare for pictures, as far as it says.
 async function roomForPictures(): Promise<boolean> {
   const free = await freeBytes();
@@ -13821,6 +13832,7 @@ function atWork() {
   // Not in the way of what the start reads and writes.
   setTimeout(() => {
     void history?.tidyFiles().catch(() => undefined);
+    void wipeTraces().catch((error: unknown) => console.warn(`moose: the files weren't rid of the old key yet: ${error instanceof Error ? error.name : typeof error}`));
     void askTimes().catch((error: unknown) => console.warn(`moose: what 0.9.2 kept wasn't asked for again: ${error instanceof Error ? error.name : typeof error}`));
   }, TIDY_AFTER_MS);
   void flushOutbox();

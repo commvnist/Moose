@@ -3,6 +3,9 @@
 // tab of its own. The order two things take is forced, not waited for.
 
 import { test as base, expect, type Page } from "@playwright/test";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer, type ViteDevServer } from "vite";
 import { watchConsole } from "./console";
@@ -910,6 +913,68 @@ test("a picture goes with its message, whichever way that goes, and those shown 
   expect((found.limit as number[]).length).toBe(4);
   expect((found.past as number[]).length).toBe(4);
   expect(found.past).toContain(5);
+});
+
+test("the key from before a lock is gone from the browser's files once they are written anew", async ({ playwright }) => {
+  const profile = mkdtempSync(join(tmpdir(), "moose-traces-"));
+  // Not of readable bytes: compressed, those would look gone.
+  const key = Uint8Array.from({ length: 32 }, (_, i) => (i * 73 + 41) ^ (i << 3));
+  const found = () =>
+    readdirSync(join(profile, "Default", "IndexedDB"), { recursive: true, withFileTypes: true })
+      .filter((f) => f.isFile())
+      .filter((f) => readFileSync(join(f.parentPath, f.name)).includes(Buffer.from(key))).length;
+  const start = async () => {
+    const context = await playwright.chromium.launchPersistentContext(profile);
+    const page = await context.newPage();
+    await page.goto(server.resolvedUrls!.local[0]);
+    return { context, page };
+  };
+  try {
+    const first = await start();
+    await first.page.evaluate(async (key) => {
+      const { Store } = await import("/src/store.ts" as string);
+      const { subtle } = crypto;
+      const made = await subtle.importKey("raw", Uint8Array.from(key), "AES-GCM", false, ["encrypt", "decrypt"]);
+      const generate = subtle.generateKey;
+      subtle.generateKey = (async () => made) as any;
+      const store = await Store.open();
+      subtle.generateKey = generate;
+      const history = await store.openHistory(() => {});
+      await store.save({ servers: {} }, []);
+      const more = () => btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(30_000))));
+      for (let id = 1; id <= 250; id += 1) {
+        history.keep({ where: "w", root: "r" }, { id, channel: 1, sender: 1, serverTime: id, sentAt: id, text: more(), attachments: [], ref: `r${id}`, hash: `h${id}` });
+        if (id % 25 === 0) await history.newest({ where: "w", root: "r" }, 1);
+      }
+      const way = { kind: "pin", salt: new Uint8Array(16), m: 1, t: 1, p: 1, digits: true };
+      await store.relock(null, { pin: { secret: new Uint8Array(32).fill(7), way }, passkey: null }, history, null, null);
+    }, [...key]);
+    await first.context.close();
+    expect(found()).toBeGreaterThan(0);
+    const kept: unknown[] = [];
+    for (const _ of [1, 2]) {
+      const { context, page } = await start();
+      kept.push(
+        await page.evaluate(async () => {
+          const { Store } = await import("/src/store.ts" as string);
+          const store = await Store.open();
+          await store.unlock({ kind: "pin", secret: new Uint8Array(32).fill(7) }, true, null);
+          const before = await store.hasTraces();
+          await store.wipeTraces();
+          const names = await new Promise<string[]>((done) => {
+            const asked = indexedDB.open("moose");
+            asked.onsuccess = () => (asked.result.transaction("kv").objectStore("kv").getAllKeys().onsuccess = (e: any) => done(e.target.result.map(String)));
+          });
+          return [before, names.filter((n) => n.startsWith("traces/")).length, await store.hasTraces(), (await store.load()) !== null];
+        }),
+      );
+      await context.close();
+    }
+    expect(kept).toEqual([[true, 0, true, true], [true, 0, false, true]]);
+    expect(found()).toBe(0);
+  } finally {
+    rmSync(profile, { recursive: true, force: true });
+  }
 });
 
 test("an account that a sleeping tab of 0.9.2 writes back after a new sign-in isn't opened", async ({ tab }) => {

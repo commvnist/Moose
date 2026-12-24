@@ -1001,6 +1001,16 @@ const SIGN_IN = "signIn";
 /// that signed out never comes back, as each sign-in makes a new one.
 const SIGNED_OUT = "signedOut";
 const SIGNED_OUT_KEPT = 16;
+/// How many times the files are still to be rid of a key that opened what is
+/// kept here before a lock (`wipeTraces`), and what is written for that.
+const TRACES = "traces";
+const FILLER = "traces/filler";
+const FILLER_OWN = IDBKeyRange.bound(`${FILLER}/`, `${FILLER}/\uffff`);
+/// 100 MB at a time, in records the browser keeps in the database itself
+/// (larger ones get files of their own).
+const FILLER_ROUNDS = 20;
+const FILLER_RECORDS = 84;
+const FILLER_BYTES = 60_000;
 
 /// Names the device of `account`, and says nothing about it.
 async function deviceMark(account: { identity?: unknown } | null): Promise<string | null> {
@@ -1874,7 +1884,37 @@ export class Store {
       delete done.took;
       return done;
     });
-    await this.exclusive(() => this.guarded(lock.generation, (s) => s.delete("key")));
+    await this.exclusive(() =>
+      this.guarded(lock.generation, (s) => {
+        // Once now, and once more at the next start: not all goes at once.
+        s.put(2, TRACES);
+        return s.delete("key");
+      }),
+    );
+  }
+
+  /// Whether the files may still hold a key from before the lock.
+  async hasTraces(): Promise<boolean> {
+    return !this.isUnfinished() && ((await call<number | undefined>(this.db, "readonly", (s) => s.get(TRACES))) ?? 0) > 0;
+  }
+
+  /// Has the browser write its files anew, without the key deleted from
+  /// them: it leaves deleted bytes until enough is written beside them. What
+  /// is written is random and goes again. Cut short, the next start does it
+  /// over.
+  async wipeTraces(): Promise<void> {
+    const left = (await call<number | undefined>(this.db, "readonly", (s) => s.get(TRACES))) ?? 0;
+    if (left <= 0 || this.isUnfinished()) return;
+    const write = (run: (s: IDBObjectStore) => IDBRequest) => this.exclusive(() => this.guarded(this.lock?.generation ?? null, run));
+    try {
+      for (let round = 0; round < FILLER_ROUNDS; round += 1) {
+        const filler = Array.from({ length: FILLER_RECORDS }, () => crypto.getRandomValues(new Uint8Array(FILLER_BYTES)));
+        await write((s) => filler.map((bytes, i) => s.put(bytes, `${FILLER}/${round}/${i}`)).at(-1)!);
+      }
+    } finally {
+      await write((s) => s.delete(FILLER_OWN));
+    }
+    await write((s) => (left > 1 ? s.put(left - 1, TRACES) : s.delete(TRACES)));
   }
 
   ///
