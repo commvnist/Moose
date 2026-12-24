@@ -50,7 +50,7 @@ export function SignOut({ home, screen, onClose }: { home: HomeScreen; screen: S
           Your account, friends and servers stay. To come back, sign in as <strong>{home.address}</strong> with your
           password or passkey: no one can reset it for you.
         </p>
-        {screen.recovery && (
+        {(screen.recoveryState === "plain" || screen.recoveryState === "copy") && (
           <Notice
             kind="warning"
             still
@@ -74,7 +74,7 @@ export function SignOut({ home, screen, onClose }: { home: HomeScreen; screen: S
           onCancel={onClose}
         />
       </div>
-      {saving && screen.recovery && <SaveRecoveryKey recovery={screen.recovery} until={screen.recoveryUntil} onClose={() => setSaving(false)} />}
+      {saving && <SaveRecoveryKey screen={screen} onClose={() => setSaving(false)} />}
     </Dialog>
   );
 }
@@ -134,7 +134,7 @@ export function ChangePassword({ home, onClose }: { home: HomeScreen; onClose: (
               />
             </label>
             <p className="fine">
-              Forgot it?{" "}
+              If you forgot it, you can still add a device from this one, under Devices.{" "}
               <button
                 type="button"
                 className="link"
@@ -146,7 +146,6 @@ export function ChangePassword({ home, onClose }: { home: HomeScreen; onClose: (
               >
                 Use your recovery key
               </button>
-              . You can still add a device from this one, under Devices.
             </p>
           </div>
         ) : (

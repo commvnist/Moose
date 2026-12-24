@@ -4,6 +4,7 @@
 
 import { useEffect, useId, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import type { Client } from "./client";
+import type { Screen } from "./protocol";
 import { Dialog } from "./ui/Dialog";
 import { Avatar } from "./ui/Avatar";
 import {
@@ -274,15 +275,16 @@ export function ProfileSettings({
 /// one it made.
 export function NewRecoveryKey({
   client,
-  holdsCurrent,
+  state,
   onMade,
   onClose,
 }: {
   client: Client;
-  holdsCurrent: boolean;
+  state: Screen["recoveryState"];
   onMade: () => void;
   onClose: () => void;
 }) {
+  const holdsCurrent = state === "plain";
   const [current, setCurrent] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -330,6 +332,7 @@ export function NewRecoveryKey({
               disabled={busy}
             />
             <small className="muted">
+              {state === "copy" && "“Save…” beside your recovery key shows it. "}
               Without it, no one can change the recovery key, not even you: that keeps a stolen device from locking
               you out.
             </small>

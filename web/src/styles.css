@@ -490,6 +490,12 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   margin: 0;
 }
 
+/* Above the messages where the lists are a screen away. */
+.setup.above {
+  border-top: 0;
+  border-bottom: 1px solid var(--line);
+}
+
 .setup .actions {
   width: 100%;
 }

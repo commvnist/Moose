@@ -1547,7 +1547,7 @@ function HandOverDialog({
   const name = member.nickname || member.name;
   const alone = community.channels.filter((c) => c.viewers?.length === 1 && c.viewers[0] === me);
   const names = alone.map((c) => `${c.kind === "text" ? "#" : ""}${c.name}`).join(", ");
-  const holds = screen.recovery != null;
+  const holds = screen.recoveryState === "plain";
   const plain = !community.members.find((m) => m.id === me)?.roles.length;
 
   async function submit(event: FormEvent) {
@@ -1589,7 +1589,7 @@ function HandOverDialog({
           <label>
             <span>Your recovery key</span>
             <input value={recovery} onChange={(e) => setRecovery(e.target.value)} autoComplete="off" spellCheck={false} disabled={busy} />
-            <small className="muted">It signs the offer, so that nobody who only got into your account can give the community away.</small>
+            <small className="muted">{screen.recoveryState === "copy" && "“Save…” under Settings › Account shows it. "}It signs the offer, so that nobody who only got into your account can give the community away.</small>
           </label>
         )}
         {error && <Notice kind="error">{error}</Notice>}

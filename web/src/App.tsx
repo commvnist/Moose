@@ -2454,6 +2454,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
       {screen.renamed && <RenamedBanner {...screen.renamed} />}
       <MoveNotices home={screen.home} />
       <AccountBanner screen={screen} />
+      <SetupCard screen={screen} above />
     </>
   );
   return (

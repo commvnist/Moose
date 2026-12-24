@@ -7837,13 +7837,410 @@ test("an owner makes someone an administrator once others have joined, and who j
     const choose = page.getByRole("dialog", { name: "Choose an administrator" });
     await choose.getByLabel("Member").selectOption({ index: 1 });
     await phones(page, choose, "88-phone-administrator");
-    await choose.getByRole("button", { name: "Make administrator" }).click();
+    await choose.getByRole("button", { name: "Give role" }).click();
     await expect(choose).toHaveCount(0, { timeout: 30_000 });
     await expect(setup).toHaveCount(0);
     await page.reload();
     await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
     await page.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /Bea/ }).click();
     await expect(page.getByRole("checkbox", { name: "Administrator" })).toBeChecked();
+  } finally {
+    for (const context of contexts) await context.close();
+    await end();
+  }
+});
+
+const DAYS = 24 * 3600 * 1000;
+
+/// Opens the recovery key kept on `page`'s device by `password`, and gives
+/// the key, or what it says instead.
+async function keyBy(page: Page, password: string) {
+  const dialog = page.getByRole("dialog", { name: "Save your recovery key" });
+  if (!(await dialog.isVisible())) await (await settingsOf(page, "Account")).getByRole("button", { name: "Save recovery key…" }).click({ timeout: 30_000 });
+  await dialog.getByLabel("Password").fill(password);
+  await dialog.getByRole("button", { name: "Show key" }).click();
+  const shown = dialog.locator("code.recovery-key");
+  await expect(shown.or(dialog.getByRole("alert"))).toBeVisible({ timeout: 30_000 });
+  const said = (await shown.or(dialog.getByRole("alert")).textContent())!;
+  await dialog.getByRole("button", { name: "Later" }).click();
+  if (await page.getByRole("dialog", { name: "Settings", exact: true }).isVisible()) await closeSettings(page);
+  return said;
+}
+
+/// Changes the password on `page`, and gives what the dialog says where that
+/// fails.
+async function changesPassword(page: Page, current: string, next: string) {
+  await (await settingsOf(page, "Account")).getByRole("button", { name: "Change password…" }).click();
+  const dialog = page.getByRole("dialog", { name: "Change password" });
+  await dialog.getByLabel("Current password").fill(current);
+  await dialog.getByLabel("New password").fill(next);
+  await dialog.getByRole("button", { name: "Change", exact: true }).click();
+  await expect(dialog.getByRole("alert").or(page.getByText("Your password was changed."))).toBeVisible({ timeout: 30_000 });
+}
+
+/// What `page`'s browser keeps of copies of the recovery key, as it lies
+/// there, or null.
+const keptCopies = (page: Page) =>
+  page.evaluate(
+    () =>
+      new Promise<string | null>((done, fail) => {
+        const opening = indexedDB.open("moose");
+        opening.onerror = () => fail(opening.error);
+        opening.onsuccess = () => {
+          const asked = opening.result.transaction("kv").objectStore("kv").get("recovery-copy");
+          asked.onerror = () => fail(asked.error);
+          asked.onsuccess = () => {
+            const text = (value: unknown) => (value instanceof ArrayBuffer || ArrayBuffer.isView(value) ? new TextDecoder("latin1").decode(value as ArrayBuffer) : value);
+            opening.result.close();
+            done(asked.result ? JSON.stringify(asked.result, (_, value) => text(value)) : null);
+          };
+        };
+      }),
+  );
+
+/// The copies `page`'s browser keeps, opened by a device's seed, or null.
+const copiesBy = (page: Page, seed: string) =>
+  page.evaluate(async (seed) => {
+    const db = await new Promise<IDBDatabase>((done, fail) => {
+      const opening = indexedDB.open("moose");
+      opening.onsuccess = () => done(opening.result);
+      opening.onerror = () => fail(opening.error);
+    });
+    const kept = await new Promise<{ iv: Uint8Array<ArrayBuffer>; sealed: ArrayBuffer }>((done) => {
+      const asked = db.transaction("kv").objectStore("kv").get("recovery-copy");
+      asked.onsuccess = () => done(asked.result);
+    });
+    db.close();
+    const text = new TextEncoder();
+    const base = await crypto.subtle.importKey("raw", text.encode(seed), "HKDF", false, ["deriveKey"]);
+    const how = { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: text.encode("moose.v1 recovery-copy") };
+    const key = await crypto.subtle.deriveKey(how, base, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+    return crypto.subtle.decrypt({ name: "AES-GCM", iv: kept.iv }, key, kept.sealed).then(
+      (data) => JSON.parse(new TextDecoder().decode(data)) as object[],
+      () => null,
+    );
+  }, seed);
+
+test("a recovery key nobody saved is asked about in its last days, and then only the password opens a copy of it, through every change of the password", async ({ browser }) => {
+  test.setTimeout(300_000);
+  const { page, signIn, end } = await oneHome(browser, 112, "rc");
+  const first = "correct horse battery";
+  try {
+    const key = (await keptAccount(page)).recovery as string;
+    const setup = setupOf(page);
+    await expect(setup).toContainText("it's the only way back in if you forget your password");
+    await expect.poll(() => keptCopies(page)).not.toBeNull();
+    // As it lies there it says nothing of what it is.
+    expect(await keptCopies(page)).not.toMatch(/wrap|recovery|password/);
+    await setup.getByRole("button", { name: "Later" }).click();
+    await expect(setup).toHaveCount(0);
+
+    // Its last days, whatever "Later" said.
+    await changeKept(page, { set: { recoveryMadeAt: Date.now() - 25 * DAYS } });
+    await expect(setup).toContainText("This device keeps it only until", { timeout: 30_000 });
+    await screen(page, "82-last-days");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.locator(".conversation").getByRole("region", { name: "Finish setting up" })).toBeVisible();
+    await phones(page, setup, "82-phone-last-days");
+    await setup.getByRole("button", { name: "Show key" }).click();
+    const shown = page.getByRole("dialog", { name: "Save your recovery key" });
+    await expect(shown.locator("code.recovery-key")).toHaveText(key);
+    await expect(shown).toContainText("quinn@rc.localhost");
+    await expect(shown).toContainText("A copy stays that only your password or passkey opens");
+    await phones(page, shown, "83-phone-recovery-key");
+    await screen(page, "83-recovery-key");
+    await shown.getByRole("button", { name: "Later" }).click();
+    await setup.getByRole("button", { name: "Later" }).click();
+    await expect(setup).toHaveCount(0);
+
+    // Gone, but for the copy. An owner is still asked.
+    await changeKept(page, { set: { recoveryMadeAt: Date.now() - 31 * DAYS } });
+    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    expect((await keptAccount(page)).recovery).toBeNull();
+    expect(await keyBy(page, "not the right horse")).toBe("That isn't your account password.");
+    expect(await keyBy(page, first)).toBe(key);
+    await (await settingsOf(page, "Account")).getByRole("button", { name: "Sign out of this device…" }).click();
+    const leaving = page.getByRole("dialog", { name: "Sign out of this device?" });
+    await expect(leaving).toContainText("You haven't saved your recovery key");
+    await expect(leaving).toContainText("quinn@rc.localhost");
+    await phones(page, leaving, "84-phone-sign-out");
+    await leaving.getByRole("button", { name: "Cancel" }).click();
+    await screen(page, "84-settings-copy");
+    await closeSettings(page);
+
+    // With the device locked, its files don't open the copy, whatever
+    // password someone has: what it is sealed under lies behind the lock.
+    const { deviceSeed } = JSON.parse((await keptAccount(page)).identity as string) as { deviceSeed: string };
+    const devices = await settingsOf(page, "Devices");
+    await devices.getByRole("button", { name: "Lock with a PIN or password…" }).click();
+    await devices.getByLabel("PIN or password").fill("482913");
+    await devices.getByLabel("Again").fill("482913");
+    await devices.getByRole("button", { name: "Lock", exact: true }).click();
+    await expect(devices.getByText(/^This device is locked with a PIN/)).toBeVisible({ timeout: 30_000 });
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
+    expect((await storeShape(page)).cryptoKeys).toEqual([]);
+    expect(await copiesBy(page, deviceSeed)).toHaveLength(1);
+    expect(await copiesBy(page, "another seed")).toBeNull();
+    await page.getByLabel("Your PIN").fill("482913");
+    await page.getByRole("button", { name: "Unlock" }).click();
+    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    expect(await keyBy(page, first)).toBe(key);
+    await (await settingsOf(page, "Devices")).getByRole("button", { name: "Turn off the lock…" }).click();
+    await devices.getByLabel("Current PIN or password").fill("482913");
+    await devices.getByRole("button", { name: "Turn off", exact: true }).click();
+    await expect(devices.getByRole("button", { name: "Lock with a PIN or password…" })).toBeVisible({ timeout: 30_000 });
+    await closeSettings(page);
+    expect(await keyBy(page, first)).toBe(key);
+
+    // The app ends before the home took a new password, and after.
+    const finish = (url: URL) => url.pathname === "/v1/account/password/change/finish";
+    await page.context().route(finish, (route) => route.abort(), { times: 1 });
+    await changesPassword(page, first, "a second horse battery");
+    await page.reload();
+    expect(await keyBy(page, first)).toBe(key);
+    await page.context().route(
+      finish,
+      async (route) => {
+        const response = await route.fetch({ url: route.request().url().replace(/\/\/[a-z]+\.localhost:/, "//127.0.0.1:") });
+        expect(response.status()).toBe(204);
+        await route.abort();
+      },
+      { times: 1 },
+    );
+    await changesPassword(page, first, "a third horse battery");
+    await page.reload();
+    expect(await keyBy(page, first)).toBe("That isn't your account password.");
+    expect(await keyBy(page, "a third horse battery")).toBe(key);
+    await changesPassword(page, "a third horse battery", first);
+    await page.reload();
+    expect(await keyBy(page, first)).toBe(key);
+
+    // Changed on another device, the copy opens no more, and says so.
+    const other = await signIn();
+    await expect((await settingsOf(other, "Account")).getByText("This device doesn't know whether you saved it.")).toBeVisible({ timeout: 30_000 });
+    await closeSettings(other);
+    await changesPassword(other, first, "a horse from elsewhere");
+    await page.reload();
+    const account = await settingsOf(page, "Account");
+    await expect(account.getByText("The copy on this device can't be opened any more")).toBeVisible({ timeout: 30_000 });
+    await screen(page, "85-copy-shut");
+    // The key typed says that its owner has it.
+    await account.getByRole("button", { name: "Check recovery key…" }).click();
+    const check = page.getByRole("dialog", { name: "Check your recovery key" });
+    await check.getByLabel("Recovery key").fill(key);
+    await check.getByRole("button", { name: "Check", exact: true }).click();
+    await check.getByRole("button", { name: "Done" }).click({ timeout: 30_000 });
+    await expect(account.getByText("can't be opened any more")).toHaveCount(0);
+    await expect.poll(() => keptCopies(page)).toBeNull();
+  } finally {
+    await end();
+  }
+});
+
+test("someone whose app kept no copy of their recovery key is asked for one in its last days, and it goes on with an account made again", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const { page, sql, end } = await oneHome(browser, 118, "ra");
+  const first = "correct horse battery";
+  const contexts: BrowserContext[] = [];
+  try {
+    const { context, page: bea } = await person(browser);
+    contexts.push(context);
+    await page.getByRole("button", { name: "Invite people" }).click();
+    const invite = await page.getByLabel("Community invite link").inputValue();
+    await page.getByRole("button", { name: "Close" }).click();
+    await bea.goto(invite);
+    await bea.getByLabel("What should people call you?").fill("Bea");
+    await bea.getByLabel("Choose a password").fill(first);
+    await bea.getByRole("button", { name: "Join Quilting" }).click();
+    await expect(bea.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    await expect.poll(() => keptCopies(bea)).not.toBeNull();
+    let beasKey = "";
+    await expect(async () => {
+      beasKey = (await keptAccount(bea)).recovery as string;
+    }).toPass({ timeout: 30_000 });
+    // As 0.10.0 leaves it: no copy.
+    await bea.evaluate(
+      () =>
+        new Promise<void>((done) => {
+          const opening = indexedDB.open("moose");
+          opening.onsuccess = () => {
+            const tx = opening.result.transaction("kv", "readwrite");
+            tx.objectStore("kv").delete("recovery-copy");
+            tx.oncomplete = () => done(opening.result.close());
+          };
+        }),
+    );
+    await changeKept(bea, { set: { recoveryMadeAt: Date.now() - 25 * DAYS } });
+    await setupOf(bea).getByRole("button", { name: "Show key" }).click({ timeout: 30_000 });
+    const beas = bea.getByRole("dialog", { name: "Save your recovery key" });
+    await screen(bea, "86-keep-a-copy");
+    await beas.getByRole("button", { name: "Keep a copy after that…" }).click();
+    await beas.getByLabel("Password").fill(first);
+    await beas.getByRole("button", { name: "Keep a copy" }).click();
+    await expect(beas).toContainText("A copy stays that only your password", { timeout: 30_000 });
+    await beas.getByRole("button", { name: "Later" }).click();
+
+    // The server loses the account, which is made again.
+    const makesAgain = async (password: string) => {
+      sql("DELETE FROM home_accounts WHERE name = 'bea'");
+      await bea.reload();
+      await bea.getByRole("button", { name: "Make it again…" }).click({ timeout: 30_000 });
+      await bea.getByRole("dialog").getByLabel("Choose a password").fill(password);
+      await bea.getByRole("button", { name: "Make account" }).click();
+      await dialogGone(bea);
+      await expect(bea.getByRole("region", { name: "You're signed out" })).toHaveCount(0, { timeout: 30_000 });
+    };
+    await makesAgain("a kettle starts anew");
+    await changeKept(bea, { set: { recoveryMadeAt: Date.now() - 31 * DAYS } });
+    await expect(bea.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    expect(await keyBy(bea, "a kettle starts anew")).toBe(beasKey);
+    // Made again once the key is gone: the copy was of the password before.
+    await makesAgain("a kettle starts once more");
+    await expect((await settingsOf(bea, "Account")).getByText("The copy on this device can't be opened any more")).toBeVisible({ timeout: 30_000 });
+  } finally {
+    for (const context of contexts) await context.close();
+    await end();
+  }
+});
+
+test("who has a passkey opens the copy of their recovery key with it, and a new recovery key has a copy too", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const { page, end } = await oneHome(browser, 119, "pk");
+  const contexts: BrowserContext[] = [];
+  try {
+    const { context, page: bea } = await joinsQuilting(browser, page, "Bea");
+    contexts.push(context);
+    await expect.poll(() => keptCopies(bea)).not.toBeNull();
+    const dialog = bea.getByRole("dialog", { name: "Save your recovery key" });
+    const opens = async () => {
+      const before = (await keptAccount(bea)).recovery as string;
+      await changeKept(bea, { set: { recoveryMadeAt: Date.now() - 31 * DAYS } });
+      await (await settingsOf(bea, "Account")).getByRole("button", { name: "Save recovery key…" }).click({ timeout: 30_000 });
+      await expect(dialog).toContainText("Use your passkey to see your recovery key.");
+      await dialog.getByRole("button", { name: "Show key" }).click();
+      await expect(dialog.locator("code.recovery-key")).toHaveText(before, { timeout: 30_000 });
+      return before;
+    };
+    const first = await opens();
+    await dialog.getByRole("button", { name: "Later" }).click();
+
+    // Replaced soon after the passkey was given.
+    const account = bea.getByRole("dialog", { name: "Settings", exact: true });
+    await account.getByRole("button", { name: "Replace recovery key…" }).click();
+    const replace = bea.getByRole("dialog", { name: "New recovery key" });
+    await replace.getByLabel("Your current recovery key").fill(first);
+    await replace.getByRole("button", { name: "Make a new key" }).click();
+    await expect(dialog).toContainText("A copy stays that only your password or passkey opens", { timeout: 30_000 });
+    await dialog.getByRole("button", { name: "Later" }).click();
+    await closeSettings(bea);
+    expect(await opens()).not.toBe(first);
+  } finally {
+    for (const context of contexts) await context.close();
+    await end();
+  }
+});
+
+test("a recovery key saved in one tab is gone from the others", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const { page, origin, end } = await oneHome(browser, 113, "tb");
+  try {
+    const tab = await page.context().newPage();
+    await tab.goto(origin);
+    await expect(tab.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    await expect(setupOf(tab)).toContainText("Save your recovery key");
+    await setupOf(page).getByRole("button", { name: "Show key" }).click();
+    await page.getByRole("button", { name: "I've saved it" }).click();
+    await expect(setupOf(tab)).not.toContainText("Save your recovery key");
+    // The other tab saves the account, with none of it.
+    await says(tab, "saved from the other tab");
+    await page.waitForTimeout(3000);
+    expect((await keptAccount(page)).recovery).toBeNull();
+    expect(await keptCopies(page)).toBeNull();
+    await tab.close();
+  } finally {
+    await end();
+  }
+});
+
+test("an account goes back to the app before and forward again with its recovery key's copy, and one signed out there leaves none for the next person", async ({ browser }) => {
+  test.skip(!process.env.E2E_OLD_APP, "needs an older web app");
+  test.setTimeout(240_000);
+  const { page, origin, end } = await oneHome(browser, 114, "bk");
+  const { context } = { context: page.context() };
+  const app = process.env.E2E_OLD_APP!;
+  const contexts: BrowserContext[] = [];
+  try {
+    const key = (await keptAccount(page)).recovery as string;
+    await expect.poll(() => keptCopies(page)).not.toBeNull();
+    await page.getByRole("button", { name: "Invite people" }).click();
+    const invite = await page.getByLabel("Community invite link").inputValue();
+    await page.getByRole("button", { name: "Close" }).click();
+
+    // Accounts made by the older app, which calls José "jos" and Mary-Jane
+    // "mary.jane".
+    const older = async (name: string) => {
+      const made = await person(browser);
+      contexts.push(made.context);
+      await servesApp(made.context, origin, app);
+      await made.page.goto(invite);
+      await made.page.getByLabel("What should people call you?").fill(name);
+      await made.page.getByLabel("Choose a password").fill("correct horse battery");
+      await made.page.getByRole("button", { name: "Join Quilting" }).click();
+      await expect(made.page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 60_000 });
+      return made;
+    };
+    await older("Mary-Jane");
+    const mary = await person(browser);
+    contexts.push(mary.context);
+    await mary.page.goto(origin);
+    await mary.page.getByLabel("Your name here").fill("Mary-Jane");
+    await mary.page.getByLabel("Password").fill("correct horse battery");
+    await mary.page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(mary.page.getByText(/^mary\.jane@/)).toBeVisible({ timeout: 60_000 });
+    const jose = await older("José");
+    // The names of channels come to his other device with a message.
+    await says(jose.page, "said by the older app");
+    const laptop = await person(browser);
+    contexts.push(laptop.context);
+    await laptop.page.goto(origin);
+    await laptop.page.getByLabel("Your name here").fill("José");
+    await laptop.page.getByLabel("Password").fill("correct horse battery");
+    await laptop.page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(laptop.page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 60_000 });
+    // Both talk.
+    await says(laptop.page, "from the newer app");
+    await arrived(jose.page, "from the newer app");
+    await says(jose.page, "from the older app");
+    await arrived(laptop.page, "from the older app");
+
+    // Back and forward.
+    await changeKept(page, { set: { recoveryMadeAt: Date.now() - 31 * DAYS } });
+    expect(await keyBy(page, "correct horse battery")).toBe(key);
+    await servesApp(context, origin, app);
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    await says(page, "back in the older app");
+    await context.unrouteAll();
+    await page.reload();
+    expect(await keyBy(page, "correct horse battery")).toBe(key);
+
+    // Signed out by the older app; the next person's app deletes the copy.
+    await servesApp(context, origin, app);
+    await page.reload();
+    await (await settingsOf(page, "Account")).getByRole("button", { name: "Sign out of this device…" }).click();
+    await page.getByRole("dialog", { name: "Sign out of this device?" }).getByRole("button", { name: "Sign out", exact: true }).click();
+    await expect(page.getByLabel("Your name here")).toBeVisible({ timeout: 30_000 });
+    expect(await keptCopies(page)).not.toBeNull();
+    await context.unrouteAll();
+    await page.goto(origin);
+    await page.getByLabel("Your name here").fill("jos");
+    await page.getByLabel("Password").fill("correct horse battery");
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 60_000 });
+    await page.reload();
+    await expect.poll(() => keptCopies(page), { timeout: 30_000 }).toBeNull();
+    await expect((await settingsOf(page, "Account")).getByText("This device doesn't know whether you saved it.")).toBeVisible({ timeout: 30_000 });
   } finally {
     for (const context of contexts) await context.close();
     await end();
@@ -9539,7 +9936,7 @@ test("a device locked with a PIN opens only with it, keeps what it kept through 
     // The browser keeps no key that opens anything, and nothing sealed
     // under the one it made.
     // What was queued beside the state joins it within moments.
-    await expect.poll(async () => (await storeShape(page)).keys.sort()).toEqual(["account@2", "desk@2", "lock", "lock-auths@2", "signIn"]);
+    await expect.poll(async () => (await storeShape(page)).keys.sort()).toEqual(["account@2", "desk@2", "lock", "lock-auths@2", "recovery-copy", "signIn"]);
     const shape = await storeShape(page);
     expect(shape.cryptoKeys).toEqual([]);
     expect(shape.lock).not.toContain("rekeying");
@@ -9884,7 +10281,7 @@ test("a device locked with a passkey opens with it, takes a PIN beside it, and d
     await settings.getByRole("button", { name: "Lock with a passkey…" }).click();
     await settings.getByRole("button", { name: "Lock with a passkey", exact: true }).click();
     await expect(settings.getByText("This device is locked with a passkey.")).toBeVisible({ timeout: 30_000 });
-    await expect.poll(async () => (await storeShape(page)).keys.sort()).toEqual(["account@2", "desk@2", "lock", "lock-auths@2", "signIn"]);
+    await expect.poll(async () => (await storeShape(page)).keys.sort()).toEqual(["account@2", "desk@2", "lock", "lock-auths@2", "recovery-copy", "signIn"]);
     expect((await storeShape(page)).cryptoKeys).toEqual([]);
     await reopened();
     await expect(page.getByLabel(/^Your (PIN|password)$/)).toHaveCount(0);

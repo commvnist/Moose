@@ -253,6 +253,10 @@ export type Request =
   /// done by or to one person where those are given.
   | { op: "audit"; person?: string; kind?: AuditKind; limit: number }
   | { op: "recoverySaved" }
+  /// Answers the recovery key this device keeps, by the account's password or
+  /// its passkey's output. Where it is here plain, this makes the copy that
+  /// stays after it.
+  | { op: "recoveryOpen"; by: { password: string } | { prfOutput: string; credentialId: string } }
   /// The notice that a move gave the account another name was read.
   | { op: "renamedRead" }
   /// The person made the change this device heard of: it follows the move,
@@ -1234,6 +1238,13 @@ export interface Screen {
   /// (Unix milliseconds).
   recovery: string | null;
   recoveryUntil: number;
+  /// What this device has or knows of the recovery key: the key, not saved
+  /// yet; a copy that only the password or passkey opens; one that they
+  /// don't open any more; that it went unsaved; that the person has it; or
+  /// nothing ("unknown"), as after linking.
+  recoveryState: "plain" | "copy" | "shut" | "gone" | "held" | "unknown";
+  /// What opens the copy that is left once the key goes, where there is one.
+  recoveryCopied: "password" | "passkey" | null;
   /// Whether the recovery key opens what the home keeps for the account:
   /// "unknown" until this device stored it there itself, "signedOut" while
   /// it can't, its sign-in at the home having lapsed.
