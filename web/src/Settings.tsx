@@ -190,8 +190,8 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
           Delete…
         </button>
       </Setting>
-      {open === "recovery" && <NewRecoveryKey client={client} holdsCurrent={screen.recovery != null} onMade={() => setOpen("save")} onClose={close} />}
-      {open === "save" && screen.recovery && <SaveRecoveryKey recovery={screen.recovery} until={screen.recoveryUntil} onClose={close} />}
+      {open === "recovery" && <NewRecoveryKey client={client} state={screen.recoveryState} onMade={() => setOpen("save")} onClose={close} />}
+      {open === "save" && <SaveRecoveryKey screen={screen} onClose={close} />}
       {open === "check" && <CheckRecoveryKey client={client} onClose={close} />}
       {open === "keys" && <ChangeKeys onClose={close} />}
       {open === "password" && <ChangePassword home={home} onClose={close} />}

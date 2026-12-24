@@ -11,6 +11,7 @@
 // apps it can also be wrapped under a secret that the system's key store
 // seals, and under one in the account's vault.
 
+import type { KeptCopies } from "./recoveryCopy";
 import type { PlaceEntry } from "./levels";
 import type { ChatMessage, Draft, FileInfo, PendingMessage, Remembered, Request } from "./protocol";
 import { disappeared, emptied } from "./deletions";
@@ -310,6 +311,10 @@ export interface Saved {
   /// On the device a new account was made on: the user name it was to have,
   /// which was taken, until the person has read which it got.
   nameTaken?: string;
+  /// What is known of the recovery key whose public half is `of`: "gone" as
+  /// its time here was up unsaved, "held" once the person said that they
+  /// saved it, or typed it.
+  recoverySaid?: { of: string; is: "gone" | "held" };
   /// On a move's new home's device: the profile handed over (its picture
   /// base64url), kept until it is stored at the new home.
   profileToMove?: { status: string; about: string; picture: string | null; pictureType: string | null };
@@ -709,6 +714,11 @@ function keptFor(kept: KeptAuth | undefined, way: Salted): kept is KeptAuth {
 /// This device's own copy of the secret its vault item holds, sealed under
 /// the storage key: what the vault lost is put back from it.
 const RECOVERY = "lock-recovery@2";
+/// The copies of an unsaved recovery key (recoveryCopy.ts), as they are:
+/// sealed under this device's own key, which lies behind the lock. Under
+/// the storage key, a lock set by an app that doesn't know them would lose
+/// them.
+const RECOVERY_COPY = "recovery-copy";
 export interface DeviceKey {
   item: string;
   secret: Uint8Array<ArrayBuffer>;
@@ -1517,6 +1527,16 @@ export class Store {
     await this.write(() => RECOVERY, { item: key.item, secret: Array.from(key.secret) });
   }
 
+  async recoveryCopies(): Promise<KeptCopies | null> {
+    return (await call<KeptCopies | undefined>(this.db, "readonly", (s) => s.get(RECOVERY_COPY))) ?? null;
+  }
+
+  async keepRecoveryCopies(copies: KeptCopies | null): Promise<void> {
+    await this.exclusive(() =>
+      this.guarded(this.lock?.generation ?? null, (s) => (copies ? s.put(copies, RECOVERY_COPY) : s.delete(RECOVERY_COPY))),
+    );
+  }
+
   async trial(): Promise<Trial | null> {
     return (await call<Trial | undefined>(this.db, "readonly", (s) => s.get(TRIAL))) ?? null;
   }
@@ -2136,7 +2156,7 @@ export class Store {
     const next = randomId();
     await inKv(this.db, async (s) => {
       await this.checkOwn(s);
-      for (const name of [...ACCOUNT, ...Object.values(QUEUED), ...SIGNING_IN, ...DESK, ...DRAFTS, ...UNKEPT, "lock", AUTHS, RECOVERY, TRIAL]) s.delete(name);
+      for (const name of [...ACCOUNT, ...Object.values(QUEUED), ...SIGNING_IN, ...DESK, ...DRAFTS, ...UNKEPT, "lock", AUTHS, RECOVERY, RECOVERY_COPY, TRIAL]) s.delete(name);
       for (const name of UNKEPT) s.delete(since(name));
       s.delete(IDBKeyRange.bound(`${ASIDE}/`, `${ASIDE}/\uffff`));
       if (this.device) {

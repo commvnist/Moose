@@ -1748,6 +1748,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
           </button>
         )}
       </form>
+      {!passwordMode && <p className="fine">In the apps, sign in from a device that is signed in: they can't use passkeys.</p>}
       <p className="fine">
         Your account lives on <strong>{location.hostname}</strong>. Messages are end-to-end encrypted.
       </p>
@@ -2454,6 +2455,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
       {screen.renamed && <RenamedBanner {...screen.renamed} />}
       <MoveNotices home={screen.home} />
       <AccountBanner screen={screen} />
+      <SetupCard screen={screen} above />
     </>
   );
   return (
