@@ -2591,6 +2591,10 @@ impl Assigned {
             .collect();
         let before = self.shared.clone();
         let change = self.shared.update(state, tracker, changed);
+        // Digests shared by channels that changed alike are those each has.
+        let mut plain = before.clone().one_by_one();
+        assert_eq!(plain.update(state, tracker, changed), change);
+        assert_eq!(plain, self.shared);
         // The groups after every entry so far, deleted channels' included,
         // are still answered for that entry.
         self.names.push((
@@ -2610,7 +2614,10 @@ impl Assigned {
         }
         let all: Vec<Id> = state.channels.keys().copied().collect();
         self.full.update(state, tracker, &all);
-        self.per_channel.update(state, tracker, changed);
+        let mut plain = self.per_channel.clone().one_by_one();
+        let change_here = self.per_channel.update(state, tracker, changed);
+        assert_eq!(plain.update(state, tracker, changed), change_here);
+        assert_eq!(plain, self.per_channel);
 
         // One group per channel, named by it, committed at the channel's
         // newest change, as before shared groups.
@@ -3336,6 +3343,54 @@ fn shared_assignment_holds_its_rules_through_random_changes() {
             assert!(!a.shared.groups().is_empty(), "seed {seed}");
         });
     }
+}
+
+/// Two channels read by the same people through a role: once it is deleted,
+/// each keeps another of them, and they are no longer alike.
+#[test]
+fn channels_that_were_read_alike_part_where_one_entry_changes_them_differently() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let (plans, notes) = (log.channel(&owner), log.channel(&owner));
+    let mut tracker = ReaderTracker::default();
+    let changed = tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
+    start_assigned(&log, &tracker, &changed);
+    let [both, first, second] = ["both", "first", "second"].map(|name| {
+        let role = Change::CreateRole(pb::CreateRole {
+            name: name.into(),
+            ..Default::default()
+        });
+        track(&mut log, &mut tracker, &owner, role);
+        log.state.head_sequence
+    });
+    for (channel, own) in [(plans, first), (notes, second)] {
+        let closed = deny_everyone(channel, Permissions::VIEW_CHANNEL);
+        track(&mut log, &mut tracker, &owner, closed);
+        for role in [both, own] {
+            let open = Change::SetOverwrite(pb::SetOverwrite {
+                target: Some(pb::set_overwrite::Target::Channel(channel)),
+                subject: Some(pb::set_overwrite::Subject::Role(role)),
+                allow: Permissions::VIEW_CHANNEL.0,
+                deny: 0,
+            });
+            track(&mut log, &mut tracker, &owner, open);
+        }
+    }
+    for (who, own) in [(&bob, first), (&carol, second)] {
+        let roles = Change::SetMemberRoles(pb::SetMemberRoles {
+            member: who.id().to_vec(),
+            roles: vec![both, own],
+        });
+        track(&mut log, &mut tracker, &owner, roles);
+    }
+    let group_of = |id| ASSIGNED.with(|a| a.borrow().shared.group_of(id));
+    assert_eq!(group_of(plans), group_of(notes));
+    let gone = Change::DeleteRole(pb::DeleteRole { role: both });
+    track(&mut log, &mut tracker, &owner, gone);
+    assert_ne!(log.readers(plans).devices, log.readers(notes).devices);
+    assert_ne!(group_of(plans), group_of(notes));
 }
 
 /// A tracker, and what it must know of the log since it was begun, found
