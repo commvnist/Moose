@@ -316,15 +316,6 @@ async fn tokens_made_to_know_their_member_again_are_never_spent() {
 #[tokio::test]
 async fn nobody_waits_for_tokens_that_never_come() {
     let (server, _owner, mut owner_app, general) = set_up(|_| ()).await;
-    let alice = Person::new();
-    let mut app = App::joining(&server, &alice).await;
-    say(&mut owner_app, general, "hello", [&mut app]).await;
-    app.engine.set_sealed_sending(true);
-    app.sent.clear();
-    // As many as one request for tokens pays for.
-    for text in ["one", "two", "three", "four"] {
-        say(&mut app, general, text, [&mut owner_app]).await;
-    }
     let sealed = |app: &App| {
         let texts = app.sent.iter().filter_map(|r| match r {
             Request::SendMessage(m) => Some(m.payment.is_some()),
@@ -332,7 +323,23 @@ async fn nobody_waits_for_tokens_that_never_come() {
         });
         texts.collect::<Vec<_>>()
     };
-    assert_eq!(sealed(&app), [true; 4]);
+    let mut app = loop {
+        let mut app = App::joining(&server, &Person::new()).await;
+        say(&mut owner_app, general, "hello", [&mut app]).await;
+        app.engine.set_sealed_sending(true);
+        app.sent.clear();
+        // As many as one request for tokens pays for.
+        for text in ["one", "two", "three", "four"] {
+            say(&mut app, general, text, [&mut owner_app]).await;
+        }
+        assert_eq!(sealed(&app), [true; 4]);
+        // At a random moment within minutes each app asks for some to spare:
+        // with those this one would wait for none.
+        let asks = |r: &&Request| matches!(r, Request::GetSendTokens(_));
+        if app.sent.iter().filter(asks).count() == 1 {
+            break app;
+        }
+    };
 
     app.unanswered = |r| matches!(r, Request::GetSendTokens(_));
     app.sent.clear();

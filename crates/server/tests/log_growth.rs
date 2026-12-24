@@ -811,8 +811,9 @@ async fn accounts_prepared_ahead_hold_up_no_one_s_recovery() {
     let moved = writer.write(&next, change).await.unwrap();
 
     // Another is no first one: not under the new key, nor once a restart
-    // reads the log, nor days later.
-    let (again, change) = new_key(&member.recovery, next.id(), 3, 1, writer.now);
+    // reads the log, nor days later. It is long, as room for a short one
+    // comes back within a minute.
+    let (again, change) = new_key(&member.recovery, next.id(), 3, 7_500, writer.now);
     let waits = writer.write(&again, change.clone()).await;
     assert!(waits.is_err(), "a second move found room");
     sqlx::query(
@@ -830,6 +831,10 @@ async fn accounts_prepared_ahead_hold_up_no_one_s_recovery() {
     };
     let waits = writer.write(&again, change).await;
     assert!(waits.is_err(), "a restart made it a first one");
+    // Somebody's first one as long as that is taken.
+    let other = &people[1];
+    let (next, change) = new_key(&other.recovery, other.id(), 2, 7_500, writer.now);
+    writer.write(&next, change).await.unwrap();
 }
 
 /// Who holds someone's identity key can spend the room for removing devices
