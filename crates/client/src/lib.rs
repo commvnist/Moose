@@ -5290,6 +5290,8 @@ impl Engine {
                 device_key: self.keys.device.public().to_vec(),
                 challenge_signature: Some(signature),
                 hidden: self.hidden_said().into(),
+                // By `keep_open`, which the app calls then.
+                speaks_hidden: true,
             }),
         );
         Ok(())

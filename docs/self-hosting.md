@@ -881,7 +881,7 @@ named in it.
 A device that is connected gets messages directly and isn't woken. When one
 vanishes without closing its connection, as a phone that is switched off or
 loses its network does, the server notices after the next message for it and
-wakes it about half a minute later. It takes up to two minutes when the
+wakes it within about half a minute. It takes up to two minutes when the
 device still answers but the app sleeps. What waits for this is kept in
 memory only, so a restart of the server drops it.
 

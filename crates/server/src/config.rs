@@ -20,8 +20,8 @@ pub struct Config {
     /// from the environment: clients are built around 120 seconds.
     pub idle_timeout: std::time::Duration,
     /// How long a device may take to answer a ping before what it was sent
-    /// counts as missed, and the shortest time between two (missed.rs). Not
-    /// read from the environment.
+    /// counts as missed, and to come back after its connection ended
+    /// (missed.rs). Not read from the environment.
     pub answer_within: std::time::Duration,
     /// How long a reply that may approach the frame limit (commits, a
     /// welcome) may take to send, beyond the time its size needs on the

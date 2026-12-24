@@ -495,7 +495,6 @@ pub async fn listen(
         ));
     }
     let place = Place::take(&app, r.server, r.session.device, space)?;
-    app.missed.back(space, &r.session.device);
     // Subscribed before the head is read, as a connection is, so no
     // event falls between them.
     let events = app.events.subscribe();
