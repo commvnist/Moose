@@ -683,12 +683,12 @@ impl Run {
         if choice > 2 {
             let community = side.engine.community();
             let channels = community.iter().flat_map(|c| c.channels.keys());
-            let opened = channels.filter_map(|&c| Some((c, side.engine.opening(c)?.sequence)));
-            for (channel, sequence) in opened.collect::<Vec<_>>() {
+            let opened = channels.filter_map(|&c| Some((c, side.engine.opening(c)?.mark())));
+            for (channel, mark) in opened.collect::<Vec<_>>() {
                 reached("opened against the rules");
                 let text = String::from_utf8_lossy(bytes);
                 side.engine.send_text(channel, &text, now);
-                side.engine.send_anyway(channel, sequence, now);
+                side.engine.send_anyway(channel, mark, now);
             }
         } else if choice > 1 {
             let entry = pb::CommunityEntry::decode(bytes).unwrap_or_default();
