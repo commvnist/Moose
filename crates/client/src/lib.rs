@@ -5905,14 +5905,17 @@ impl Engine {
                 }
                 let submitted = submitted.or_else(|| open_change(&entry).map(Asked::from));
                 let refused = submitted.clone();
-                let change = submitted.filter(|_| self.member && (!self.retried || racing));
+                // A server that shows it as taken isn't sent another.
+                let made = submitted.as_ref().is_some_and(|a| a.made.is_some());
+                let seen = made && self.is_in_the_log(&entry);
+                let change =
+                    submitted.filter(|_| self.member && !seen && (!self.retried || racing));
                 if let (Some(change), ErrorCode::EntryRefused | ErrorCode::StaleHead) =
                     (change, code)
                 {
                     // Perhaps another entry landed first: catch up, then
                     // sign it once more on top of the new head.
-                    self.retried = true;
-                    self.changes.push_front(change);
+                    self.signs_anew(&entry, change);
                     self.fetch_entries();
                 } else if racing {
                     // Another entry landed between the head and the join.
@@ -5920,7 +5923,7 @@ impl Engine {
                 } else {
                     let again = std::mem::take(&mut self.retried);
                     if self.member {
-                        let anew = code == ErrorCode::Clock && !again;
+                        let anew = code == ErrorCode::Clock && !again && !seen;
                         self.change_refused_for_good(&entry, refused, anew, e.message);
                         return Ok(());
                     }

@@ -55,6 +55,8 @@ pub(crate) struct Made {
     hash: Hash,
     /// There was no connection then, or it dropped since.
     dropped: bool,
+    /// The entry the server refused before it is signed anew.
+    refused: Option<Hash>,
 }
 
 /// An entry sent and not answered, or refused for another in its place.
@@ -293,6 +295,7 @@ impl Engine {
             on: c.head_sequence,
             hash: c.head_hash,
             dropped: !self.signed_in,
+            refused: None,
         });
         Asked { change, made }
     }
@@ -353,6 +356,21 @@ impl Engine {
         }
     }
 
+    /// Whether the log holds `entry`, whatever the server says of it now.
+    pub(crate) fn is_in_the_log(&self, entry: &Signed) -> bool {
+        let place = decode_entry(entry).and_then(|e| usize::try_from(e.sequence).ok());
+        place.is_some_and(|n| self.log.get(n) == Some(entry))
+    }
+
+    /// `asked` goes once more in place of `entry`, which was refused.
+    pub(crate) fn signs_anew(&mut self, entry: &Signed, mut asked: Asked) {
+        if let Some(made) = &mut asked.made {
+            made.refused = Some(entry_hash(entry));
+        }
+        self.retried = true;
+        self.changes.push_front(asked);
+    }
+
     /// The server won't have `entry`, which stood for `asked`, and says why:
     /// those queued behind it go on, but for what touched the same. `anew`:
     /// it may only have been too old by the server's clock, which is ahead of
@@ -369,8 +387,7 @@ impl Engine {
             && let Some(asked) = asked.as_ref().filter(|a| a.made.is_some())
             && self.now.abs_diff(sent_at) > SENT_JUST_NOW_SECONDS
         {
-            self.retried = true;
-            self.changes.push_front(asked.clone());
+            self.signs_anew(entry, asked.clone());
             return self.submit_next();
         }
         let mut lost = Lost::default();
@@ -404,8 +421,7 @@ impl Engine {
         let (Some(c), Some(sent)) = (&self.community, decode_entry(&entry)) else {
             return;
         };
-        let place = usize::try_from(sent.sequence).unwrap_or(usize::MAX);
-        if self.log.get(place) == Some(&entry) {
+        if self.is_in_the_log(&entry) {
             self.change_landed(&entry);
             return self.named_names_key(&entry, Some(&asked.change));
         }
@@ -464,6 +480,15 @@ impl Engine {
         let first = hashes.keys().next().copied().unwrap_or(head);
         let from = usize::try_from(first).unwrap_or(usize::MAX);
         let since = self.log.iter().enumerate().skip(from.saturating_add(1));
+        let refused = |made: &Made| {
+            let mut entries = since.clone().filter(|(n, _)| *n as u64 > made.on);
+            made.refused
+                .is_some_and(|hash| entries.any(|(_, entry)| entry_hash(entry) == hash))
+        };
+        // Refused, and yet it came.
+        let came: Vec<bool> = (self.changes.iter())
+            .map(|a| a.made.as_ref().is_some_and(refused))
+            .collect();
         let since: Vec<(u64, Option<Vec<Thing>>)> = since
             .map(|(n, entry)| (n as u64, entry))
             .filter(|(n, _)| !self.changes_landed.contains(n))
@@ -476,7 +501,7 @@ impl Engine {
         let mut after = c.clone();
         let mut lost = Lost::default();
         let mut left = std::collections::VecDeque::new();
-        for asked in &self.changes {
+        for (asked, came) in self.changes.iter().zip(came) {
             let Some(made) = &asked.made else {
                 left.push_back(asked.clone());
                 continue;
@@ -499,7 +524,7 @@ impl Engine {
                 // Gone already.
                 continue;
             }
-            if replaced || touched {
+            if replaced || touched || came {
                 lost.add(change, about, CHANGED);
                 continue;
             }
@@ -604,6 +629,7 @@ impl Engine {
                 on: saved.made_on,
                 hash,
                 dropped: true,
+                refused: None,
             };
             let asked = Asked {
                 change,
@@ -1285,6 +1311,36 @@ mod tests {
                 assert_eq!(submitted(&mut r), None);
             }
             assert_eq!(r.e.changes_waiting(), 0);
+        }
+    }
+
+    /// A server that shows the entry in the log and refuses it as well, in
+    /// either order, gets no second one.
+    #[test]
+    fn a_change_refused_but_seen_in_the_log_is_not_made_twice() {
+        for code in [ErrorCode::Clock, ErrorCode::EntryRefused] {
+            let (mut r, sent) = on_its_way(category("plans"));
+            assert_eq!(back(&mut r).0.as_ref(), Some(&sent));
+            r.e.set_time(r.e.now_ms + 60_000);
+            r.e.take_entry(&sent);
+            let (failed, lost) = refused(&mut r, code);
+            assert_eq!((failed.len(), lost.len()), (1, 0), "{code:?}");
+            assert_eq!(back(&mut r), (None, None), "{code:?}");
+            assert_eq!(r.e.changes_waiting(), 0);
+        }
+        for code in [ErrorCode::Clock, ErrorCode::EntryRefused] {
+            let (mut r, sent) = on_its_way(category("plans"));
+            assert_eq!(back(&mut r).0.as_ref(), Some(&sent));
+            r.e.set_time(r.e.now_ms + 60_000);
+            assert_eq!(refused(&mut r, code), (vec![], vec![]));
+            if code == ErrorCode::Clock {
+                assert!(submitted(&mut r).is_some_and(|anew| anew != sent));
+                answered(&mut r, Some(ErrorCode::StaleHead));
+            }
+            r.e.take_entry(&sent);
+            let (again, told) = back(&mut r);
+            assert_eq!(again, None, "{code:?}");
+            assert!(told.is_some_and(|t| t.contains("the new category")));
         }
     }
 
