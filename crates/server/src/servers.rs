@@ -330,6 +330,19 @@ impl reqwest::dns::Resolve for PublicOnly {
     }
 }
 
+/// Whether the name `host` leads only to addresses that aren't public, where
+/// [`PublicOnly`] never connects; no while it can't be told.
+pub(crate) async fn only_private(host: &str) -> bool {
+    let asked = tokio::net::lookup_host((host, 0));
+    match tokio::time::timeout(std::time::Duration::from_secs(5), asked).await {
+        Ok(Ok(found)) => {
+            let mut found = found.peekable();
+            found.peek().is_some() && !found.any(|a| public_address(a.ip()))
+        }
+        _ => false,
+    }
+}
+
 /// A failure reading another server's card.
 #[derive(Debug, thiserror::Error)]
 #[error("reading {domain}'s server card: {cause}")]
