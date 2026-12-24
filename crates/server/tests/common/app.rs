@@ -16,7 +16,8 @@ const PATIENCE: Duration = Duration::from_secs(30);
 pub type Answers = Box<dyn FnMut(&Request) -> Option<Reply> + Send>;
 
 pub struct App {
-    pub engine: Engine,
+    /// In a box, as the futures of tests would fill the stack with it.
+    pub engine: Box<Engine>,
     socket: Socket,
     addr: SocketAddr,
     pub events: Vec<Event>,
@@ -65,7 +66,7 @@ impl App {
         let url = format!("ws://{}/v1/gateway", server.addr);
         let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
         Self {
-            engine,
+            engine: Box::new(engine),
             socket,
             addr: server.addr,
             events: Vec::new(),

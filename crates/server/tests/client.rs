@@ -25,7 +25,8 @@ fn now_ms() -> u64 {
 
 /// One device running the engine over its own connection.
 struct Peer {
-    engine: Engine,
+    /// In a box, as the futures of tests would fill the stack with it.
+    engine: Box<Engine>,
     socket: Socket,
     /// Events not yet looked for, oldest first.
     events: Vec<Event>,
@@ -402,7 +403,7 @@ impl Peer {
                 .await
                 .unwrap();
         let mut peer = Peer {
-            engine,
+            engine: Box::new(engine),
             socket,
             events: Vec::new(),
             claims: 0,
@@ -674,7 +675,7 @@ impl Peer {
                         let code = self.double.relay_code.unwrap_or(ErrorCode::NotPermitted);
                         let now = self.clock();
                         let engine = match decoded.space {
-                            0 => &mut self.engine,
+                            0 => &mut *self.engine,
                             space => self.in_space(space),
                         };
                         engine.receive(&refuse(code).encode_to_vec(), now).unwrap();
@@ -1286,7 +1287,7 @@ async fn a_pin_outlasts_a_reload_before_the_log_arrives() {
         .unwrap();
     peer.socket = socket;
     peer.double = Double::default();
-    peer.engine = Engine::restore(&snapshot, DOMAIN).unwrap();
+    *peer.engine = Engine::restore(&snapshot, DOMAIN).unwrap();
     peer.events.clear();
     peer.until(|e| matches!(e, Event::AdmissionRefused { .. }))
         .await;
@@ -1309,7 +1310,7 @@ async fn a_server_claiming_membership_at_sign_in_is_not_believed_before_the_log(
     peer.socket = socket;
     peer.double.claim_member = true;
     peer.double.fail_entries = true;
-    peer.engine = Engine::restore(&snapshot, DOMAIN).unwrap();
+    *peer.engine = Engine::restore(&snapshot, DOMAIN).unwrap();
     peer.events.clear();
     peer.until(|e| matches!(e, Event::SignedIn { member: true }))
         .await;
@@ -2245,7 +2246,7 @@ async fn a_restored_engine_keeps_its_place_in_the_group() {
         .await
         .unwrap();
     let mut alice_peer = Peer {
-        engine,
+        engine: Box::new(engine),
         socket,
         events: Vec::new(),
         claims: 0,
@@ -2305,7 +2306,7 @@ async fn a_restored_engine_joins_a_channel_whose_welcome_is_older_than_its_group
         .await
         .unwrap();
     let mut alice_peer = Peer {
-        engine,
+        engine: Box::new(engine),
         socket,
         events: Vec::new(),
         claims: 0,
@@ -2378,7 +2379,7 @@ async fn a_restored_engine_takes_a_commit_older_than_its_newest_group() {
         .await
         .unwrap();
     let mut alice_peer = Peer {
-        engine,
+        engine: Box::new(engine),
         socket,
         events: Vec::new(),
         claims: 0,
@@ -2449,7 +2450,7 @@ async fn a_keyring_request_made_while_no_reader_listens_is_answered_when_one_con
         .await
         .unwrap();
     let mut owner_peer = Peer {
-        engine,
+        engine: Box::new(engine),
         socket,
         events: Vec::new(),
         claims: 0,
@@ -3166,7 +3167,7 @@ async fn a_sender_answers_the_same_request_again_on_a_new_connection() {
         .await
         .unwrap();
     let mut bob_peer = Peer {
-        engine: Engine::restore(&state, DOMAIN).unwrap(),
+        engine: Box::new(Engine::restore(&state, DOMAIN).unwrap()),
         socket,
         events: Vec::new(),
         claims: 0,
@@ -3212,7 +3213,7 @@ async fn a_member_who_hears_from_no_moderator_for_a_day_is_warned() {
         .await
         .unwrap();
     let mut bob_peer = Peer {
-        engine: Engine::restore(&state, DOMAIN).unwrap(),
+        engine: Box::new(Engine::restore(&state, DOMAIN).unwrap()),
         socket,
         events: Vec::new(),
         claims: 0,
@@ -3272,7 +3273,7 @@ async fn a_moderators_later_attestation_keeps_a_member_trusted() {
         .await
         .unwrap();
     let mut owner_peer = Peer {
-        engine: Engine::restore(&state, DOMAIN).unwrap(),
+        engine: Box::new(Engine::restore(&state, DOMAIN).unwrap()),
         socket,
         events: Vec::new(),
         claims: 0,
@@ -3307,7 +3308,7 @@ async fn a_moderators_later_attestation_keeps_a_member_trusted() {
         .await
         .unwrap();
     let mut bob_peer = Peer {
-        engine: Engine::restore(&state, DOMAIN).unwrap(),
+        engine: Box::new(Engine::restore(&state, DOMAIN).unwrap()),
         socket,
         events: Vec::new(),
         claims: 0,
@@ -3492,7 +3493,7 @@ async fn opened_from(server: &TestServer, state: &[u8], ahead_ms: u64, double: D
         .await
         .unwrap();
     Peer {
-        engine: Engine::restore(state, DOMAIN).unwrap(),
+        engine: Box::new(Engine::restore(state, DOMAIN).unwrap()),
         socket,
         events: Vec::new(),
         claims: 0,
@@ -3870,7 +3871,7 @@ async fn a_member_removed_and_added_back_while_away_catches_up_past_both() {
         .await
         .unwrap();
     let mut bob_peer = Peer {
-        engine: Engine::restore(&state, DOMAIN).unwrap(),
+        engine: Box::new(Engine::restore(&state, DOMAIN).unwrap()),
         socket,
         events: Vec::new(),
         claims: 0,
@@ -4033,7 +4034,7 @@ async fn bob_comes_back(
     };
     bob_peer.run_for(Duration::from_secs(1)).await;
     let engine = if space == 0 {
-        &bob_peer.engine
+        &*bob_peer.engine
     } else {
         bob_peer.in_space(space)
     };
@@ -4819,7 +4820,7 @@ async fn a_device_nobody_adds_starts_the_group_the_others_go_on_in() {
         );
         drop(frozen);
 
-        let engine = owner_peer.engine;
+        let engine = *owner_peer.engine;
         let mut owner_peer = Peer::connect_engine(&server, engine, Double::default()).await;
         alongside(&mut bob_peer, owner_peer.text(general, "alone")).await;
         owner_peer.send(general, "both").await;
@@ -5526,7 +5527,7 @@ async fn a_member_removed_while_away_learns_it_on_signing_in_again() {
         .await
         .unwrap();
     let mut bob_peer = Peer {
-        engine: Engine::restore(&state, DOMAIN).unwrap(),
+        engine: Box::new(Engine::restore(&state, DOMAIN).unwrap()),
         socket,
         events: Vec::new(),
         claims: 0,
@@ -7475,7 +7476,7 @@ async fn devices_follow_a_server_that_starts_sharing_groups_and_keep_their_histo
                 .await
                 .unwrap();
             Peer {
-                engine: Engine::restore(&state, DOMAIN).unwrap(),
+                engine: Box::new(Engine::restore(&state, DOMAIN).unwrap()),
                 socket,
                 events: Vec::new(),
                 claims: 0,
@@ -11331,7 +11332,7 @@ async fn a_text_waiting_for_tokens_is_saved_before_anything_is_sent_for_it() {
         .unwrap();
     owner_peer.socket = socket;
     owner_peer.double = Double::default();
-    owner_peer.engine = Engine::restore(&snapshot, DOMAIN).unwrap();
+    *owner_peer.engine = Engine::restore(&snapshot, DOMAIN).unwrap();
     owner_peer.engine.set_sealed_sending(true);
     owner_peer.events.clear();
     for _ in 0..20 {
@@ -12384,7 +12385,7 @@ async fn together(peers: &mut [&mut Peer], secs: u64) {
 /// Connects `peer`'s engine again, its events so far forgotten.
 async fn back(server: &TestServer, mut peer: Peer) -> Peer {
     peer.engine.disconnected();
-    Peer::connect_engine(server, peer.engine, Double::default()).await
+    Peer::connect_engine(server, *peer.engine, Double::default()).await
 }
 
 fn told_of_restore(peer: &Peer) -> Vec<Restored> {
@@ -12423,7 +12424,7 @@ async fn members_talk_again_once_the_server_went_back_to_before_one_joined() {
         // Saved as the app saves it: a join is over once it landed.
         let state = c.engine.snapshot();
         let mut c = Peer {
-            engine: Engine::restore(&state, DOMAIN).unwrap(),
+            engine: Box::new(Engine::restore(&state, DOMAIN).unwrap()),
             ..c
         };
         c.socket.close(None).await.unwrap();
@@ -12502,7 +12503,7 @@ async fn a_change_one_member_cannot_give_back_is_left_to_the_others() {
         relay_code: Some(ErrorCode::EntryRefused),
         ..Double::default()
     };
-    let mut a = Peer::connect_engine(&server, a.engine, refused).await;
+    let mut a = Peer::connect_engine(&server, *a.engine, refused).await;
     together(&mut [&mut a], 8).await;
     assert_eq!(told_of_restore(&a), [Restored::SettingUp]);
     assert_eq!(a.double.commits, 0);
@@ -12557,7 +12558,7 @@ async fn a_device_whose_call_group_a_restored_server_replaced_at_its_step_joins_
         hold_call_syncs: true,
         ..Double::default()
     };
-    let mut b = Peer::connect_engine(&server, b.engine, late).await;
+    let mut b = Peer::connect_engine(&server, *b.engine, late).await;
     let room = [a.device_key(), b.device_key()];
     let (epoch, keys) = alongside(&mut b, a.keys_for(voice, &room)).await;
     assert_eq!(epoch, before);
