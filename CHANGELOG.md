@@ -18,6 +18,14 @@ this version; until then they go as before.
   `chat.example` on the first page, then your name and password. Until now the
   page took only an invite or a setup link, which nobody who already had an
   account was likely to have.
+- **Come back by a device that is still signed in.** Signed out in an app, with
+  only a passkey? "Sign in again" now offers "Use a signed-in device", and keeps
+  what this device has. The apps also remind you to set a password, which you can
+  add beside your passkey.
+- **"Use another server"** is on every page of the apps before sign-in, and
+  servers can be taken off the first page's list.
+- **"Move home" works in the desktop app.** The Android app says where to do it
+  instead.
 
 ### Changed
 
@@ -59,8 +67,21 @@ this version; until then they go as before.
   and other servers only where you may have to talk to their owner. The
   database's log no longer shows the values of rows it refuses. The self-hosting
   guide says how long logs last and how to clear them.
+- The apps remember a server only once you are signed in there. The desktop
+  menu's "Open Invite Link…" is now "Open a Server or Link…".
 - **A member can send some 30 messages an hour that notify others without the
   server knowing the sender.** More than that are sent with it.
+
+### Fixed
+
+- An invite that no longer works still lets you sign in to the account you have
+  there.
+- After an account moved, "Sign in there" stays in the app.
+- "Add a server" takes links without `https://` and explains a server's bare
+  address. An e-mail address typed as a Moose address is explained too.
+- Clearer words when you link a device at the wrong server, open an invite in a
+  browser while signed in only in the app, or open a private server on another
+  device.
 
 ## [0.13.0] - 2026-12-24
 

@@ -2962,7 +2962,8 @@ pub async fn session_prove(
 }
 
 /// Has `session`'s sign-in never told to its own device, which showed its
-/// key, and takes the notice back where that device is on the account, was
+/// key; names that device in the notice of one that named none, as when it
+/// came back by a signed-in device's link; and takes the notice back where that device is on the account, was
 /// never taken off it by the person, and has been for as long as a notice is
 /// kept: the person's own, signing in again. A newer one is still told, or
 /// someone who added theirs by a sign-in could sign in until the notice of
@@ -2991,6 +2992,16 @@ async fn settle_own_sign_in(
     if !on_account(&mut conn, &document, &device.to_vec()).await? {
         return Ok(());
     }
+    let named = sqlx::query(
+        "UPDATE account_notices SET device_key = $3
+         WHERE name = $1 AND kind = 'sign-in' AND session = $2 AND device_key IS NULL",
+    )
+    .bind(name)
+    .bind(session)
+    .bind(device.to_vec())
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
     let settled = sqlx::query(
         "DELETE FROM account_notices n USING listed_devices l
          WHERE n.name = $1 AND n.kind = 'sign-in' AND n.session = $2 AND n.device_key = $3
@@ -3008,7 +3019,7 @@ async fn settle_own_sign_in(
     .await?
     .rows_affected();
     drop(conn);
-    if settled > 0 {
+    if named + settled > 0 {
         account_changed(app, document.identity_key);
     }
     Ok(())
