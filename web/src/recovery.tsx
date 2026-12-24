@@ -66,7 +66,7 @@ export function RecoverySetting({
         about={
           unsaved
             ? "Make a new one if someone else may have seen this key. This key then stops working."
-            : "Make a new one if you lost this key or someone else may have seen it. The old key then stops working."
+            : "Make a new one if someone else may have seen your key. You need the old one for this, which then stops working. If you lost it, nobody can give you a new one."
         }
       >
         <button type="button" aria-label="Replace recovery key…" onClick={onReplace}>
