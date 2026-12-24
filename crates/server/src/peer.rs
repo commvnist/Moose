@@ -1175,6 +1175,14 @@ mod tests {
             ids: vec![u64::MAX; MESSAGE_IDS_PAGE as usize],
             through: u64::MAX,
         });
+        let report = pb::Signed {
+            body: vec![1; 200],
+            signature: vec![1; 64],
+        };
+        page(&pb::PeerReach {
+            out_of_reach: true,
+            reports: vec![report; 3000],
+        });
         let segment = pb::PeerSegment {
             channel: u64::MAX,
             channel_start: u64::MAX,
