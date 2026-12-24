@@ -71,4 +71,33 @@ cp "$WORK/stack/.env" "$WORK/env"
 power_cut_in set MOOSE_BOTS=no
 check "a power cut in a change leaves both whole, and says that it wasn't done" "[ -s '$WORK/after/.changing' ] && same_as_here .env && [ \"\$(of_env BOTS '$WORK/after')\" = no ] && cmp -s '$WORK/env' '$WORK/after/good/.env'"
 
+# The machine starts again with what is on that disk, while something else has
+# the server's lock, and runs what the installer set up for that.
+does_power_come_back() {
+    docker ps -q --filter label=com.docker.compose.project=moose | xargs docker kill >/dev/null
+    umount "$WORK/after"
+    umount "$WORK/stack"
+    mv "$WORK/disk-after" "$WORK/disk"
+    in_use "$WORK/disk"
+    flock "$WORK/stack/.lock" sleep 3 &
+    sleep 1
+    if [ -d /run/systemd/system ]; then systemctl start moose-recover.service
+    else sh -c "$(sed -n 's/^@reboot root //p' /etc/cron.d/moose-recover)"; fi
+}
+runs_with() { [ "$(of_env BOTS)" = "$1" ] && docker exec moose-moosed-1 env | grep -qx "MOOSE_BOTS=$1" && curl -fsSk "https://$DOMAIN/healthz" >/dev/null; } # runs_with <value of MOOSE_BOTS>
+check "once the machine is back, the server goes back by itself to what ran" "does_power_come_back && runs_with yes && [ ! -e '$WORK/stack/.changing' ]"
+started="$(docker inspect -f '{{.State.StartedAt}}' moose-moosed-1)"
+moose_here start --at-boot
+check "with nothing to undo, it leaves the server alone" "[ \"\$(docker inspect -f '{{.State.StartedAt}}' moose-moosed-1)\" = '$started' ]"
+recovers() { [ -e /etc/cron.d/moose-recover ] || [ -e /etc/systemd/system/moose-recover.service ]; }
+rm -f /etc/cron.d/moose-recover /etc/systemd/system/moose-recover.service
+[ ! -d /run/systemd/system ] || systemctl daemon-reload
+moose_here doctor > "$WORK/out" 2>&1 || true
+check "doctor misses that" "grep -q \"the server won't go back by itself\" '$WORK/out'"
+does_here update
+check "an update sets it up, and doctor has nothing to say of it" "recovers && grep -q 'Set up going back by itself after a power cut' '$WORK/out' && ! moose_here doctor | grep -q \"won't go back by itself\""
+
+does_here uninstall
+check "uninstall takes away what runs at night and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."
+
 echo "install test of what a server does by itself passed"

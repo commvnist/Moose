@@ -92,6 +92,10 @@ MOOSE=moose
 TIMER=/etc/systemd/system/moose-backup.timer
 TIMED=/etc/systemd/system/moose-backup.service
 CRON=/etc/cron.d/moose-backup
+# What goes on with a change that a power cut stopped, once the machine is
+# back, by the same two.
+RECOVERS=/etc/systemd/system/moose-recover.service
+RECOVERS_CRON=/etc/cron.d/moose-recover
 # The files the server runs from, besides .env.
 STACK="compose.yaml Caddyfile livekit.yaml"
 # What this script needs besides: itself, and what a restore runs.
@@ -1175,6 +1179,8 @@ image_name() { # image_name <compose|compose_next>: the server image it names
     "$1" config moosed 2>/dev/null | sed -n '/^  moosed:$/,/^  [^ ]/s/^    image: //p' | head -n 1
 }
 
+was_cut_off() { [ -f "$DIR/.changing" ] || [ -f "$DIR/.restoring" ]; }
+
 # A change cut off half way (a power cut, a killed script) left files of
 # two versions, so what ran before is put back before anything else.
 recover() {
@@ -1183,8 +1189,7 @@ recover() {
     # What there is now is all there is then.
     if [ -d "$GOOD" ] && ! is_whole_good && [ -n "$(setting MOOSE_DOMAIN)" ]; then rm -rf "${GOOD:?}"; fi
     # A restore on a new machine has nothing to go back to: it's run again.
-    ! is_half_restored && [ -d "$GOOD" ] || return 0
-    [ -f "$DIR/.changing" ] || [ -f "$DIR/.restoring" ] || return 0
+    ! is_half_restored && [ -d "$GOOD" ] && was_cut_off || return 0
     if ! has_volume; then
         # Nothing to run: need_database says so, and a restore brings it back.
         good_files || go_back_later
@@ -1976,6 +1981,7 @@ run_installed() { # run_installed <domain> [restored]
     add_command
     [ -n "${2:-}" ] || show_claim_link "$1"
     back_up_nightly
+    recover_at_start
     [ -n "${2:-}" ] || offer_key
 }
 
@@ -2059,7 +2065,7 @@ apply_next() { # apply_next <domain> <what to call the change: The update, say>
 is_held() { [ -f "$DIR/.held" ] && [ ! -f "$NEXT/.newest" ]; }
 
 update() { # update [--newest] [--releases]
-    local domain f was a to_newest to_releases new done_text had_command had_nightly had_guide set_up
+    local domain f was a to_newest to_releases new done_text had_command had_nightly had_recover had_guide set_up
     to_newest="" to_releases=""
     for a in "$@"; do
         case "$a" in --newest) to_newest=1 ;; --releases) to_releases=1 ;; esac
@@ -2113,6 +2119,7 @@ update() { # update [--newest] [--releases]
     # What this run adds because it was missing.
     had_command=""; [ ! -e "$OWN_COMMAND" ] || had_command=1
     had_nightly=""; ! { is_our_nightly "$TIMER" || is_our_nightly "$CRON"; } || had_nightly=1
+    had_recover=""; ! recovers_at_start || had_recover=1
     had_guide=""; ! grep -q '^# Settings' "$DIR/.env" || had_guide=1
     if differs; then
         apply_next "$domain" "The update to $new"
@@ -2137,10 +2144,12 @@ update() { # update [--newest] [--releases]
     drop_old_backups
     add_command
     back_up_nightly
+    recover_at_start
     if [ -z "$done_text" ]; then
         set_up=""
         [ -n "$had_command" ] || [ ! -e "$OWN_COMMAND" ] || set_up="the $MOOSE command"
         [ -n "$had_nightly" ] || ! { is_our_nightly "$TIMER" || is_our_nightly "$CRON"; } || set_up="$set_up|nightly backups"
+        [ -n "$had_recover" ] || ! recovers_at_start || set_up="$set_up|going back by itself after a power cut"
         [ -n "$had_guide" ] || ! grep -q '^# Settings' "$DIR/.env" || set_up="$set_up|the list of settings in $DIR/.env"
         done_text="Already on $new. Nothing changed."
         [ -z "$set_up" ] || done_text="Already on $new. Set up $(IFS='|'; joined ${set_up#|})."
@@ -2371,8 +2380,44 @@ WantedBy=timers.target" \
 # Whole or not at all: an empty one would count as turned off.
 put_nightly() { put_text "$1" "$2" && chmod 644 "$1"; } # put_nightly <file> <text>
 
+# Whether that is set up, and is this server's.
+recovers_at_start() {
+    if [ -d /run/systemd/system ]; then is_our_recover "$RECOVERS" && systemctl is-enabled --quiet moose-recover.service 2>/dev/null
+    else is_our_recover "$RECOVERS_CRON"; fi
+}
+is_our_recover() { grep -qsF "$DIR/install.sh start --at-boot" "$1"; } # is_our_recover <file>
+
+# Has `start` run once the machine is up again, if a power cut stopped a
+# change: until then members might have no server, or parts of two. Another
+# server's or program's of the same name is left alone.
+recover_at_start() {
+    ! recovers_at_start || return 0
+    if [ -d /run/systemd/system ]; then
+        if { [ ! -s "$RECOVERS" ] || is_our_recover "$RECOVERS"; } && put_nightly "$RECOVERS" "[Unit]
+Description=Undo a change of the server in $DIR that a power cut stopped
+After=docker.service
+ConditionPathExists=|$DIR/.changing
+ConditionPathExists=|$DIR/.restoring
+
+[Service]
+Type=oneshot
+Environment=MOOSE_DIR=$DIR
+ExecStart=/bin/sh $DIR/install.sh start --at-boot
+
+[Install]
+WantedBy=multi-user.target" \
+            && systemctl daemon-reload >> "$LOG" 2>&1 && systemctl enable moose-recover.service >> "$LOG" 2>&1; then return 0; fi
+    elif [ -d /etc/cron.d ] && [ ! -s "$RECOVERS_CRON" ]; then
+        ! put_nightly "$RECOVERS_CRON" "# Undoes a change of the server that a power cut stopped, once the machine is back.
+@reboot root MOOSE_DIR=$DIR sh $DIR/install.sh start --at-boot > $DIR/start.log 2>&1" || return 0
+    fi
+    warn "If the power goes in the middle of a change, the server won't go back by itself here. Have 'sudo $MOOSE start' run when the machine starts."
+}
+
 no_more_nightly() {
     local f
+    if is_our_recover "$RECOVERS"; then systemctl disable moose-recover.service >> "$LOG" 2>&1 || :; fi
+    for f in "$RECOVERS" "$RECOVERS_CRON"; do ! is_our_recover "$f" || rm -f "$f"; done
     if is_our_nightly "$TIMER"; then systemctl disable --now moose-backup.timer >> "$LOG" 2>&1 || :; fi
     for f in "$TIMER" "$TIMED" "$CRON"; do ! is_our_nightly "$f" || rm -f "$f"; done
 }
@@ -2767,10 +2812,18 @@ Nothing was changed." ;;
     say_apps_give_back
 }
 
-# start: runs the server as it is, after it or a part of it stopped.
-start() {
-    local domain
-    begin
+# start: runs the server as it is, after it or a part of it stopped. With
+# --at-boot, only what a change that was cut off needs: Docker may take a while
+# to be up then, and the nightly backup may go first and see to it.
+start() { # start [--at-boot]
+    local domain i
+    if [ "${1:-}" = --at-boot ]; then
+        i=0
+        until docker info >/dev/null 2>&1 || [ "$i" -ge 60 ]; do i=$((i + 1)); sleep 5; done
+        was_cut_off || return 0
+        begin 3600
+        was_cut_off || return 0
+    else begin; fi
     need_server
     read_tls
     domain="$(setting MOOSE_DOMAIN)"
@@ -2807,9 +2860,9 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
     need_tools
     need_server
     # After a change that was cut off, .env may not say what runs.
-    if [ -f "$DIR/.changing" ] || [ -f "$DIR/.restoring" ]; then
+    if was_cut_off; then
         begin
-        [ ! -f "$DIR/.changing" ] && [ ! -f "$DIR/.restoring" ] || fail "A change of this server was cut off half way. First: sudo $MOOSE start. Nothing was changed."
+        ! was_cut_off || fail "A change of this server was cut off half way. First: sudo $MOOSE start. Nothing was changed."
         unlock
     fi
     read_tls
@@ -3091,6 +3144,7 @@ doctor() {
     look_at_memory
     look_at_clock
     look_at_backups
+    look_at_recover
     look_at_settings
     say ""
     if [ "$WRONG" -gt 0 ]; then
@@ -3118,8 +3172,11 @@ attention() { # attention <what> [<what to do>]
 
 look_at_change() {
     flock -n "$DIR/.lock" true || return 0
-    [ ! -f "$DIR/.changing" ] && [ ! -f "$DIR/.restoring" ] \
-        || wrong "A change was cut off half way" "To put back what ran before it: sudo $MOOSE start"
+    ! was_cut_off || wrong "A change was cut off half way" "To put back what ran before it: sudo $MOOSE start"
+}
+
+look_at_recover() {
+    recovers_at_start || attention "If the power goes in the middle of a change, the server won't go back by itself" "To set that up: sudo $MOOSE update"
 }
 
 # Docker's side: each of the five containers.
@@ -3426,7 +3483,7 @@ uninstall() { # uninstall [--delete-data]
         docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^moose-backup:' -e '^moose-good:' -e '^moose-release:' \
             | xargs -r docker rmi >/dev/null 2>&1 || :
         # Only what this script made: the folder may hold other things.
-        for f in backups backup.log good .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
+        for f in backups backup.log start.log good .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
         ok "Everything of $domain is deleted from this machine"
         return
     fi
@@ -3499,7 +3556,7 @@ main() {
         set) change_settings "$@" ;;
         restored) restored "$@" ;;
         private) private "$@" ;;
-        start) start ;;
+        start) start "$@" ;;
         doctor) doctor ;;
         logs) logs "$@" ;;
         accounts) accounts "$@" ;;

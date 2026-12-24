@@ -14,7 +14,7 @@ found=""
   the Docker volumes $(printf '%s' "$volumes" | tr '\n' ' ')"
 [ ! -e /opt/moose ] || found="$found
   the folder /opt/moose"
-for f in /usr/local/bin/moose /etc/cron.d/moose-backup /etc/systemd/system/moose-backup.service; do
+for f in /usr/local/bin/moose /etc/cron.d/moose-* /etc/systemd/system/moose-*.service; do
     ! grep -qs 'install\.sh' "$f" || found="$found
   $f"
 done
@@ -29,7 +29,7 @@ Only if you know that all of it is from an earlier run of this test that was
 cut off, clear it with these. On a server, they delete everything for good:
   docker compose -p moose down -v
   docker volume rm -f moose_postgres moose_media moose_caddy_data moose_caddy_config
-  rm -f /usr/local/bin/moose /etc/cron.d/moose-backup /etc/systemd/system/moose-backup.*
+  rm -f /usr/local/bin/moose /etc/cron.d/moose-* /etc/systemd/system/moose-*
 EOF
     exit 1
 fi
@@ -60,10 +60,10 @@ cleanup() {
 # The moose command and nightly backups a server of this test set up.
 forget_moose() {
     ! grep -qs "$WORK/" /usr/local/bin/moose || rm -f /usr/local/bin/moose
-    for f in /etc/cron.d/moose-backup /etc/systemd/system/moose-backup.service; do
+    for f in /etc/cron.d/moose-* /etc/systemd/system/moose-*.service; do
         grep -qs "$WORK/" "$f" || continue
-        [ ! -d /run/systemd/system ] || systemctl disable --now moose-backup.timer >/dev/null 2>&1 || true
-        rm -f /etc/cron.d/moose-backup /etc/systemd/system/moose-backup.service /etc/systemd/system/moose-backup.timer
+        [ ! -d /run/systemd/system ] || systemctl disable --now moose-backup.timer moose-recover.service >/dev/null 2>&1 || true
+        rm -f "$f" /etc/systemd/system/moose-backup.timer
     done
 }
 trap cleanup EXIT
