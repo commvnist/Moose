@@ -39,6 +39,7 @@ pub fn identity() -> Seeds {
     // A field of its own in what else is a certificate.
     let start = pb::DeviceStart {
         saved_lists: Some(vec![7; 48]),
+        details: Some(vec![7; 73]),
     };
     let started = Signed {
         body: [other.body.clone(), start.encode_to_vec()].concat(),
