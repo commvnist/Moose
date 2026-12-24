@@ -153,7 +153,7 @@ has_terminal() { { true > /dev/tty; } 2>/dev/null; }
 
 # A line from the terminal. Fails after 5 minutes: nobody may be there. Killed
 # a second later where signals are ignored, as Ubuntu 26.04's timeout waits.
-typed() { timeout --foreground -k 1 300 head -n 1 < /dev/tty; }
+typed() { timeout --foreground -k 1 "${1:-300}" head -n 1 < /dev/tty; }
 
 # Sets BACKUP_KEY to what is typed at the terminal, which doesn't show it.
 # Fails without a terminal or a key, or once `typed` gives up.
@@ -2486,6 +2486,7 @@ back_up() { # back_up [--nightly]
         look_for_newest
         update_at_night
         if copies_on; then
+            unlock
             alone_with_copies 3600 || { tell copy-failed "$(date -u +%FT%TZ) busy"; fail "No backup was copied to another machine, as an earlier copy or a set-up was under way for an hour. The backup is here."; }
             copy_now || fail "The copy to $(copy_part who) didn't work: $WHY The backup is here."
         fi
@@ -2619,7 +2620,13 @@ put_nightly() { put_text "$1" "$2" && chmod 644 "$1"; } # put_nightly <file> <te
 COPIES="$DIR/copies"
 copies_on() { [ -f "$COPIES/on" ]; }
 # A copy, its set-up and `off` wait for each other, by a lock of their own, so
-# that a slow copy holds up nothing else.
+# that a slow copy holds up nothing else. Who has it may wait for the other lock
+# (`begin`), so it is never waited for with that one in hand.
+copies_busy() { # copies_busy: what to say when something else has it
+    printf '%s' "A copy to another machine is under way, or being set up. Run this again once that is done, or stop it: with Ctrl-C where it runs"
+    [ "$(systemctl is-active moose-backup.service 2>/dev/null)" != activating ] || printf '%s' ", or this one, which is the nightly one, with: sudo systemctl stop moose-backup.service"
+    printf '%s' ". $SAFE"
+}
 alone_with_copies() { # alone_with_copies [<seconds to wait>]
     exec 8> "$DIR/.copy-lock" && flock -w "${1:-0}" 8
 }
@@ -2633,7 +2640,7 @@ copy_ssh() {
 
 # backup-copy: has backups copied to another machine each night.
 backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] | now | off]
-    local to port readable who folder kind said answer now busy
+    local to port readable who folder kind said answer now
     to="" port=22 readable=""
     while [ "$#" -gt 0 ]; do
         case "$1" in
@@ -2646,7 +2653,6 @@ backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] |
     need_tools
     need_server
     SAFE="Nothing was changed, and the backups on this machine go on."
-    busy="A copy to another machine is under way, or being set up. Run this again once that is done. $SAFE"
     case "$to" in
         '')
             if ! copies_on; then say_how_to_copy; return; fi
@@ -2656,7 +2662,7 @@ backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] |
             return
             ;;
         off)
-            alone_with_copies || fail "$busy"
+            alone_with_copies || fail "$(copies_busy)"
             who="$(copy_part who)" folder="$(copy_part folder)"
             rm -rf "${COPIES:?}" "$COPIES.new"
             tell copied "" copy-failed ""
@@ -2668,7 +2674,7 @@ backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] |
             ;;
         now)
             copies_on || [ -f "$COPIES/to" ] || fail "No other machine is named yet. $(say_how_to_copy)"
-            alone_with_copies || fail "$busy"
+            alone_with_copies || fail "$(copies_busy)"
             copy_now || fail "The copy didn't work: $WHY $SAFE"
             say_copied
             return
@@ -2695,7 +2701,7 @@ backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] |
             *) fail "That was neither yes nor no. $SAFE" ;;
         esac
     fi
-    alone_with_copies || fail "$busy"
+    alone_with_copies || fail "$(copies_busy)"
     # What works stays until its owner has said that the new one is right, and
     # that works too: all of it is made ready beside the other.
     now="$COPIES"
@@ -2738,7 +2744,9 @@ folder $folder" || fail "$(no_room) $SAFE"
     say ""
     SAFE="Paste that line there, then run: sudo $MOOSE backup-copy now. It copies each night once that has worked."
     [ "$COPIES" = "$now" ] || SAFE="Until this has worked, all stays as it was: copies go on to $(sed -n 's/^who //p' "$now/to"):$(sed -n 's/^folder //p' "$now/to"). To go on, give this same command again at a terminal."
-    answer="$(ask "Once both are done, press Enter (Ctrl-C to stop):")" || { say "$SAFE"; return; }
+    # Not for ever: while this waits, no copy is made at night.
+    { printf '%s ' "Once both are done, press Enter within 30 minutes (Ctrl-C to stop):" > /dev/tty; } 2>/dev/null \
+        && typed 1800 | grep -q '' || { say ""; say "$SAFE"; return; }
     copy_now || fail "The copy didn't work: $WHY $SAFE"
     if [ "$COPIES" != "$now" ]; then
         rm -rf "${now:?}" && mv "$COPIES" "$now" || fail "$(no_room) $SAFE"
@@ -3967,6 +3975,7 @@ say_copy_word() { # say_copy_word <why a copy failed, in a word>
         unreachable) printf ", as that machine wasn't reached" ;;
         refused) printf ", as that machine didn't let this one in" ;;
         disk-full) printf ', as the disk there is full' ;;
+        busy) printf ', as an earlier copy, a set-up of it or another command was under way for an hour' ;;
     esac
 }
 
@@ -4065,6 +4074,7 @@ accounts() { # accounts [suspend | resume | delete <name> [--owner]]
 # and the domain is typed in full.
 uninstall() { # uninstall [--delete-data]
     local domain typed v f
+    [ ! -f "$DIR/.env" ] || alone_with_copies || fail "$(copies_busy)"
     begin
     need_server
     domain="$(setting MOOSE_DOMAIN)"

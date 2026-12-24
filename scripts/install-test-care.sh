@@ -365,9 +365,11 @@ confirm() { # confirm <folder>
     MOOSE_DIR="$WORK/stack" script -qefc "exec sh '$WORK/stack/install.sh' backup-copy '$OTHER@127.0.0.1:$1' --port 2222 --readable" "$WORK/screen" < "$WORK/typed" > /dev/null 2>&1 &
     terminal=$!
     exec 7> "$WORK/typed"
-    until grep -aq 'press Enter' "$WORK/screen"; do kill -0 "$terminal" 2>/dev/null || { cat "$WORK/screen"; echo "FAIL it didn't ask"; exit 1; }; sleep 0.2; done
+    until grep -aq 'press Enter within' "$WORK/screen"; do kill -0 "$terminal" 2>/dev/null || { cat "$WORK/screen"; echo "FAIL it didn't ask"; exit 1; }; sleep 0.2; done
     tr -d '\r' < "$WORK/screen" > "$WORK/said"
     paste_line > /dev/null
+    # An update isn't kept waiting by it.
+    does_here backup
     echo >&7
     wait "$terminal" || { cat "$WORK/screen"; echo "FAIL backup-copy at a terminal"; exit 1; }
     exec 7>&-
@@ -396,9 +398,16 @@ fails_here backup --nightly
 check "a copy that doesn't get there leaves the backup, and is said" "told copy-failed | grep -q 'Z unreachable\$' && [ -z \"\$(told backup-failed)\" ] && doctor_says 'The last try to copy the backups to another machine, on .*, failed'"
 flock "$WORK/stack/.copy-lock" sleep 8 &
 sleep 1
-all_wait() { for c in "off" "now" "$OTHER@127.0.0.1:kept3 --port 2222 --readable"; do fails_here backup-copy $c; grep -q 'under way, or being set up' "$WORK/out" && [ -d "$WORK/stack/copies" ] || return 1; done; }
+all_wait() { fails_here uninstall; for c in "off" "now" "$OTHER@127.0.0.1:kept3 --port 2222 --readable"; do fails_here backup-copy $c; grep -q 'under way, or being set up' "$WORK/out" && [ -d "$WORK/stack/copies" ] || return 1; done; }
 check "while a copy is under way nothing about copies is changed" all_wait
 wait $!
+# The nightly run waits for a copy without keeping others from the server.
+flock "$WORK/stack/.copy-lock" sleep 25 & other=$!
+sleep 1
+(moose_here backup --nightly > "$WORK/nightly" 2>&1 < /dev/null) & nightly_run=$!
+sleep 15
+check "nor does the nightly one keep other commands waiting for it" "kill -0 $nightly_run && moose_here backup > '$WORK/out' 2>&1 < /dev/null"
+wait "$other" "$nightly_run" || true # nothing answers there any more
 does_here backup-copy off
 check "turned off, nothing of it stays here" "[ ! -e '$WORK/stack/copies' ] && [ -z \"\$(told copy-failed)\$(told copied)\" ] && [ -d '$there/files' ]"
 
