@@ -2473,6 +2473,7 @@ function pushNow() {
     recovery: unsavedRecovery(),
     recoveryState: recoveryState(),
     recoveryTyped: recoverySays() === "typed",
+    recoveryLost: copyEndUntold(),
     recoveryCopied: copies.length === 0 || copiesOpen === false ? null : copies.at(-1)!.by.startsWith("wrap/password") ? "password" : "passkey",
     recoveryUntil: saved ? saved.recoveryMadeAt + RECOVERY_KEPT_MS : 0,
     vaultLocked: isLocked() ? "yes" : listWarning === LIST_UNSAVED ? "signedOut" : "unknown",
@@ -11646,14 +11647,20 @@ async function setPassword(token: string, vaultKey: string, next: string, proof:
     const made = JSON.parse(registration.finish(next, started.response)) as { upload: string; exportKey: string };
     const wrapped = wrap_for_password(vaultKey, made.exportKey);
     if (saved?.token === token) await tookSignIn({ exportKey: made.exportKey }, { key: kept, wrapped });
-    await refusal(
-      await authed(token, "POST", "/v1/account/password/change/finish", {
-        ...proof(made.upload),
-        ceremony: started.ceremony,
-        upload: made.upload,
-        wrapped,
-      }),
-    );
+    try {
+      await refusal(
+        await authed(token, "POST", "/v1/account/password/change/finish", {
+          ...proof(made.upload),
+          ceremony: started.ceremony,
+          upload: made.upload,
+          wrapped,
+        }),
+      );
+    } catch (error) {
+      // The answer may be lost, and the password taken.
+      const items = await vaultItems(token).catch(() => []);
+      if (!items.some((i) => i.item === "wrap/password" && i.ciphertext === wrapped)) throw error;
+    }
     if (saved?.token === token) {
       holdSignIn({ exportKey: made.exportKey });
       const by = await passwordOf(wrapped);
@@ -12011,20 +12018,21 @@ async function finishKeyChange(
     }
     let upload: string | undefined;
     let signIn: SignInKey | null = passkey;
+    let by = passkey && (await passkeyWrapItem(passkey.credentialId));
     if (change.password) {
       const { registration, password, response } = change.password;
       const finished = JSON.parse(registration.finish(password, response)) as { upload: string; exportKey: string };
       upload = finished.upload;
       signIn = { exportKey: finished.exportKey };
-      sealed.push({ item: "wrap/password", ciphertext: wrap_for_password(vaultKey, finished.exportKey) });
+      const wrapped = wrap_for_password(vaultKey, finished.exportKey);
+      by = await passwordOf(wrapped);
+      sealed.push({ item: "wrap/password", ciphertext: wrapped });
     }
-    // The old keys' copy is gone by then.
-    const taken = async () => {
-      if (!signIn) return null;
-      await tookSignIn(signIn, { key: change.copied });
-      copiesOpen = copies.some((c) => openCopy(c, signIn) !== null);
+    const taken = () => {
+      if (signIn) holdSignIn(signIn);
       return lastSight(change.copied);
     };
+    const unsaved = change.copied ?? unsavedRecovery();
     // Kept before the home can take it, so a lost answer still ends with
     // this device on the new keys (see lookForKeyChange).
     // An earlier change that may still land (a 5xx it got) stays kept
@@ -12035,6 +12043,7 @@ async function finishKeyChange(
       vaultKey,
       members: change.members,
       memberStatements: change.memberStatements,
+      copy: unsaved && signIn && by ? sealCopy(unsaved, recovery_public(unsaved), by, signIn) : undefined,
       earlier: s.keyChange,
     };
     s.keyChange = kept;
@@ -12127,6 +12136,8 @@ async function takeNewKeys(change: KeptKeyChange) {
   await saver.also(async () => {
     if (saved !== s || s.identity === change.identity) return;
     changeKeys(s, change);
+    // Until the new copy is written (see newCopy).
+    if (change.copy || copies.length > 0) copyEnds();
     keysAnew = {};
     changed = true;
   });
@@ -12162,7 +12173,19 @@ async function takeNewKeys(change: KeptKeyChange) {
   // The home's session names the new device now.
   void proveSession();
   void lockToRecovery();
+  await newCopy(change.copy);
   void lookAtCopies().catch(copyFailed);
+}
+
+/// Puts `copy`, made for the keys just taken, in place of those the old keys
+/// sealed, which open no more, whether or not they can be written over.
+async function newCopy(copy?: RecoveryCopy) {
+  copies = [];
+  await changeCopies(() => (copy ? [copy] : [])).catch(copyFailed);
+  copiesOpen = copies.length > 0;
+  if (copiesOpen) delete saved?.copyEnded;
+  push();
+  await persist().catch(copyFailed);
 }
 
 /// Whether `intent` opens a place this account is in already, on a device
@@ -13567,7 +13590,22 @@ function recoveryState(): Screen["recoveryState"] {
   // They may have it, or have typed what this device showed.
   if (says === "typed") return "unknown";
   if (copies.length > 0) return "shut";
-  return saved?.recovery ? "gone" : (says ?? "unknown");
+  return saved?.recovery || copyEnded() ? "gone" : (says ?? "unknown");
+}
+
+/// That the last copy of the account's recovery key ended here, if it did.
+function copyEnded() {
+  const ended = saved?.copyEnded;
+  return ended && ended.of === info(keysOf(saved!).document).recovery ? ended : null;
+}
+
+/// Notes that the last copy ended, unless that is known.
+function copyEnds(told = false) {
+  if (saved && (told || !copyEnded())) saved.copyEnded = { of: info(keysOf(saved).document).recovery, told };
+}
+
+function copyEndUntold(): boolean {
+  return copyEnded()?.told === false && !showsRecovery() && recoverySays() !== "held";
 }
 
 /// What is known of the account's recovery key (`Saved.recoverySaid`).
@@ -13593,9 +13631,14 @@ function isRecoveryKey(typed: string): boolean {
 }
 
 /// `kept`, the recovery key a copy here held, where nothing here opens to it
-/// any more and nobody said that they saved it: it is to be shown once more.
+/// any more and nobody said that they saved it: it is to be shown once more,
+/// which tells of its end.
 function lastSight(kept: string | undefined): string | null {
-  return kept && !unsavedRecovery() && recoverySays() !== "held" && (copies.length === 0 || copiesOpen === false) ? kept : null;
+  if (!kept || showsRecovery() || recoverySays() === "held") return null;
+  copyEnds(true);
+  push();
+  void persist().catch(copyFailed);
+  return kept;
 }
 
 const copyFailed = (error: unknown) => console.warn("moose: the copy of the recovery key:", error);
@@ -13643,7 +13686,11 @@ async function lookAtCopies(): Promise<void> {
   const fits = (c: RecoveryCopy) => now.includes(c.by);
   await changeCopies((kept) => (kept.some(fits) ? kept.filter((c) => fits(c) || Date.now() - c.at < COPY_WAITS_MS) : kept));
   copiesOpen = copies.some(fits);
+  const ended = copyEnded();
+  if (copiesOpen) delete saved?.copyEnded;
+  else if (copies.length > 0) copyEnds();
   push();
+  if (copyEnded() !== ended) await persist();
 }
 
 /// The password or passkey was given here, which gave `key`: a recovery key
@@ -15517,6 +15564,11 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return null;
     case "changePassword":
       return await changePassword(request.current, request.next, request.recovery);
+    case "copyEndSeen":
+      copyEnds(true);
+      push();
+      await persist();
+      return null;
     case "noticesSeen":
       await noticesSeen(request.ids);
       return null;

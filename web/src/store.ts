@@ -11,7 +11,7 @@
 // apps it can also be wrapped under a secret that the system's key store
 // seals, and under one in the account's vault.
 
-import type { KeptCopies } from "./recoveryCopy";
+import type { KeptCopies, RecoveryCopy } from "./recoveryCopy";
 import type { PlaceEntry } from "./levels";
 import type { ChatMessage, Draft, FileInfo, PendingMessage, Remembered, Request } from "./protocol";
 import { disappeared, emptied } from "./deletions";
@@ -316,6 +316,9 @@ export interface Saved {
   /// saved it, or typed it where this device couldn't show it, "typed" where
   /// it could.
   recoverySaid?: { of: string; is: "gone" | "held" | "typed" };
+  /// The last copy of the recovery key whose public half is `of` came to its
+  /// end here, and whether the person was told.
+  copyEnded?: { of: string; told: boolean };
   /// On a move's new home's device: the profile handed over (its picture
   /// base64url), kept until it is stored at the new home.
   profileToMove?: { status: string; about: string; picture: string | null; pictureType: string | null };
@@ -429,6 +432,9 @@ export interface KeptKeyChange {
   /// key it replaces, the statement moving the membership, by root.
   members?: MemberEntry[];
   memberStatements?: Record<string, string>;
+  /// The copy of an unsaved recovery key, which the new sign-in opens: for
+  /// the new keys, as the old ones' goes with them.
+  copy?: RecoveryCopy;
   earlier?: KeptKeyChange;
 }
 

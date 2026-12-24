@@ -18,9 +18,13 @@ import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, Told, say } from "./ui/Notice";
 
-type Step = "recovery" | "call" | "data" | "invite" | "admin";
+type Step = "lost" | "recovery" | "call" | "data" | "invite" | "admin";
 
 const WORDS: Record<Step, { about: string; open: string }> = {
+  lost: {
+    about: "This device can't show your recovery key any more. If you never saved it, nobody can make you another: keep your password or passkey safe, and stay signed in on a second device.",
+    open: "Open settings",
+  },
   recovery: {
     about: "Save your recovery key: it's the only way back in if you lose your password or passkey.",
     open: "Show key",
@@ -150,6 +154,7 @@ export function SetupCard({ screen, onInvite, above }: { screen: Screen; onInvit
   const community = screen.view?.member ? screen.view.community : null;
   const people = community?.members.filter((m) => !m.bot && !m.former) ?? [];
   const owns = people.some((m) => m.owner && m.id === screen.view?.me);
+  if (screen.recoveryLost) left.push("lost");
   if (screen.recoveryState === "plain" || (screen.recoveryState === "copy" && owns)) left.push("recovery");
   if (voice) left.push("call");
   const alone = people.length === 1 && people[0].owner && people[0].joinedAt * 1000 > Date.now() - NEW_MS;
@@ -172,30 +177,38 @@ export function SetupCard({ screen, onInvite, above }: { screen: Screen; onInvit
   }, [now, known]);
   // Counted on every page, offered on the community's own.
   const ending = step === "recovery" && goesSoon(screen);
-  if (!step || (step === "invite" && !onInvite) || (above && (!phone || step !== "recovery")) || ((ending ? last : until) > Date.now() && !open)) return null;
+  const ofKey = step === "recovery" || step === "lost";
+  const waits = step !== "lost" && (ending ? last : until) > Date.now();
+  if (!step || (step === "invite" && !onInvite) || (above && (!phone || !ofKey)) || (waits && !open)) return null;
   const later = () => {
     const next = ending ? { until, last: Date.now() + DAY_MS, steps } : { until: Date.now() + LATER_MS, last, steps };
     keep(next);
     setKept(next);
   };
+  const lostSeen = () => void client.request({ op: "copyEndSeen" }).catch((e: Error) => say(e.message));
   /// Puts away a step that needn't be done.
   const hide =
-    step === "data"
-      ? dataSeen
-      : step === "admin"
-        ? () => {
-            const next = [...adminSeen(), screen.host];
-            setNoAdmin(next);
-            try {
-              localStorage.setItem(ADMIN_SEEN, JSON.stringify(next));
-            } catch {
-              // Storage may be off: the step then comes back at the next visit.
+    step === "lost"
+      ? lostSeen
+      : step === "data"
+        ? dataSeen
+        : step === "admin"
+          ? () => {
+              const next = [...adminSeen(), screen.host];
+              setNoAdmin(next);
+              try {
+                localStorage.setItem(ADMIN_SEEN, JSON.stringify(next));
+              } catch {
+                // Storage may be off: the step then comes back at the next visit.
+              }
             }
-          }
-        : null;
+          : null;
   const go = () => {
     if (step === "invite") onInvite?.();
-    else if (step === "data") {
+    else if (step === "lost") {
+      lostSeen();
+      openSettings("account");
+    } else if (step === "data") {
       dataSeen();
       openSettings("devices");
     } else setOpen(step);
