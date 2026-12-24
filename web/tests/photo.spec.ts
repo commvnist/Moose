@@ -76,6 +76,8 @@ test("a JPEG keeps its picture, its colours and which way up it is, and nothing 
       segment(0xe2, text(`MPF\0${SECRET}`)),
       segment(0xfe, text(SECRET)),
       segment(0xe7, text(`a maker's own ${SECRET}`)),
+      // Bytes that belong to nothing.
+      text("?>"),
       icc,
       plain.subarray(2),
       // A film after the picture, as phones put there.
@@ -124,8 +126,10 @@ test("a WebP loses its notes, and says so in its head", async ({ page }) => {
 test("a GIF goes on moving, without its comments", async ({ page }) => {
   const plain = Buffer.from("R0lGODlhAQABAIAAAP8AAP///yH/C05FVFNDQVBFMi4wAwEAAAAh+QQAAAAAACwAAAAAAQABAAACAkQBADs=", "base64");
   const block = cat(Buffer.from([SECRET.length]), text(SECRET), Buffer.from([0]));
-  const dirty = cat(plain.subarray(0, 19), Buffer.from([0x21, 0xfe]), block, Buffer.from([0x21, 0xff, 11]), text("XMP DataXMP"), block, plain.subarray(19), text(SECRET));
+  const dirty = cat(plain.subarray(0, 19), Buffer.from([0x21, 0xfe]), block, Buffer.from([0x21, 0xff, 11]), text("XMP DataXMP"), block, Buffer.from([0x21, 0x42]), block, plain.subarray(19), text(SECRET));
   expect(await cleans(page, dirty, "image/gif")).toEqual(plain);
+  // A byte that belongs to nothing between its parts is passed over.
+  expect(await clean(cat(plain.subarray(0, 19), Buffer.from([0]), plain.subarray(19)), "a.gif", "image/gif")).toEqual(plain);
 });
 
 const box = (kind: string, ...body: Uint8Array[]) => cat(u32(8 + cat(...body).length), text(kind), ...body);
@@ -161,8 +165,8 @@ async function avif(page: Page, brand = "avif") {
     }),
   );
   expect(frame.length).toBeGreaterThan(10);
-  const items = [frame, cat(u32(0), exif(1)), text(`<x:xmpmeta>${SECRET}</x:xmpmeta>`)];
-  const ftyp = box("ftyp", text(brand), u32(0), text(`${brand}mif1`));
+  const items = [frame, cat(u32(0), exif(1)), text(`<x:xmpmeta>${SECRET}</x:xmpmeta>`), text(`an older kind of caption: ${SECRET}`)];
+  const ftyp = box("ftyp", text(brand), u32(0), text(brand === "MiHE" ? "miafheic" : `${brand}mif1`));
   const info = (id: number, kind: string, more = "") => full("infe", 2, u16(id), u16(0), text(`${kind}\0${more}`));
   const build = (start: number) => {
     let at = start;
@@ -176,11 +180,12 @@ async function avif(page: Page, brand = "avif") {
       0,
       full("hdlr", 0, u32(0), text("pict"), Buffer.alloc(13)),
       full("pitm", 0, u16(1)),
-      full("iloc", 0, Buffer.from([0x44, 0]), u16(3), ...places),
-      full("iinf", 0, u16(3), info(1, "av01"), info(2, "Exif"), info(3, "mime", "application/rdf+xml\0")),
+      full("iloc", 0, Buffer.from([0x44, 0]), u16(4), ...places),
+      full("iinf", 0, u16(4), info(1, "av01"), info(2, "Exif"), info(3, "mime", "application/rdf+xml\0"), info(4, "iptc")),
+      box("xml ", text(SECRET)),
       box(
         "iprp",
-        box("ipco", full("ispe", 0, u32(64), u32(64)), box("av1C", Buffer.from([0x81, 0, 0x0c, 0])), full("pixi", 0, Buffer.from([3, 8, 8, 8]))),
+        box("ipco", full("ispe", 0, u32(64), u32(64)), box("av1C", Buffer.from([0x81, 0, 0x0c, 0])), full("pixi", 0, Buffer.from([3, 8, 8, 8])), full("udes", 0, text(`en\0${SECRET}\0\0\0`))),
         full("ipma", 0, u32(1), u16(1), Buffer.from([3, 1, 0x82, 3])),
       ),
     );
@@ -195,7 +200,10 @@ test("an AVIF or HEIC has its notes written over where they stand", async ({ pag
   const more = cat(box("mpvd", text(SECRET)), box("moov", box("udta", text(SECRET)), box("trak", box("meta", text(SECRET)))));
   const left = await cleans(page, cat(dirty, more, text(SECRET)), "image/avif");
   expect(left.length).toBe(dirty.length + more.length);
-  expect((await clean(await avif(page, "heic"), "IMG_1.HEIC", "image/heic")).includes(SECRET)).toBe(false);
+  for (const brand of ["heic", "MiHE"]) expect((await clean(await avif(page, brand), "IMG_1.HEIC", "image/heic")).includes(SECRET), brand).toBe(false);
+  // Cut short in the picture, as by a download that broke off.
+  const { length } = dirty;
+  for (const less of [1, 200]) await expect(clean(dirty.subarray(0, length - less))).rejects.toThrow(UNCLEANABLE);
 });
 
 test("a photo is known by its bytes, whatever it is called; other files go as they are", async ({ page }) => {

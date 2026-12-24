@@ -12,6 +12,9 @@ export const UNCLEANABLE =
 
 /// The largest photo read here, in bytes.
 const MOST = 512 * 1024 * 1024;
+const TOO_LARGE = "It's too large for its hidden data to be removed, so it wasn't added. To send it with that data, put it in a ZIP file.";
+/// What tells the kind of a file is within its first bytes.
+const START = 1024;
 
 const ascii = (b: Uint8Array, at: number, length: number) => String.fromCharCode(...b.subarray(at, at + length));
 const bytesOf = (text: string) => Uint8Array.from(text, (c) => c.charCodeAt(0));
@@ -27,10 +30,10 @@ function need(holds: boolean): asserts holds {
 /// by its first bytes and not by its name; any other file as it is. Throws
 /// words for the person where a photo can't be read well enough for that.
 export async function withoutHiddenData(file: File): Promise<File> {
-  const clean = cleanerOf(new Uint8Array(await file.slice(0, 16).arrayBuffer()));
+  const clean = cleanerOf(new Uint8Array(await file.slice(0, START).arrayBuffer()));
   if (!clean) return file;
+  if (file.size > MOST) throw new Error(TOO_LARGE);
   try {
-    need(file.size <= MOST);
     return new File(clean(new Uint8Array(await file.arrayBuffer())), file.name, { type: file.type });
   } catch (e) {
     if (e instanceof Damaged || e instanceof RangeError) throw new Error(UNCLEANABLE);
@@ -43,9 +46,15 @@ function cleanerOf(start: Uint8Array): ((b: Bytes) => Bytes[]) | null {
   if (ascii(start, 0, 8) === "\x89PNG\r\n\x1a\n") return png;
   if (/^GIF8[79]a$/.test(ascii(start, 0, 6))) return gif;
   if (ascii(start, 0, 4) === "RIFF" && ascii(start, 8, 4) === "WEBP") return webp;
-  if (ascii(start, 4, 4) === "ftyp" && /^(hei[cxms]|hev[cxms]|mif[12]|msf1|avi[fs])$/.test(ascii(start, 8, 4))) return heif;
+  if (ascii(start, 4, 4) === "ftyp") {
+    // Its own brand, a version, and the others it can be read as.
+    const end = Math.min(start.length, viewOf(start).getUint32(0));
+    for (let at = 8; at + 4 <= end; at += 4) if (at !== 12 && HEIF_BRAND.test(ascii(start, at, 4))) return heif;
+  }
   return null;
 }
+
+const HEIF_BRAND = /^(hei[cxmsf]|hev[cxms]|mif[123]|msf1|miaf|avi[fs]|avci)$/;
 
 // -- Which way up -------------------------------------------------------------------
 
@@ -81,7 +90,11 @@ function jpeg(b: Bytes): Bytes[] {
   let at = 2;
   let scanned = false;
   while (at < b.length) {
-    need(b[at] === 0xff);
+    if (b[at] !== 0xff) {
+      // Bytes that belong to nothing, as some apps leave: passed over.
+      at = b.indexOf(0xff, at);
+      if (at < 0) break;
+    }
     const marker = b[at + 1];
     // Any number of 0xff may stand before a marker.
     if (marker === 0xff) {
@@ -90,7 +103,7 @@ function jpeg(b: Bytes): Bytes[] {
     }
     // The picture's end. A second one, a film or a maker's notes may follow.
     if (marker === 0xd9 || marker === undefined) break;
-    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+    if (marker === 0 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
       at += 2;
       continue;
     }
@@ -204,6 +217,10 @@ function gif(b: Bytes): Bytes[] {
   let drawn = false;
   while (at < b.length && b[at] !== 0x3b) {
     const from = at;
+    if (b[at] === 0) {
+      at++;
+      continue;
+    }
     if (b[at] === 0x2c) {
       need(at + 11 <= b.length);
       at = past(at + 11 + colours(b[at + 9]));
@@ -212,7 +229,8 @@ function gif(b: Bytes): Bytes[] {
       need(b[at] === 0x21);
       const label = b[at + 1];
       at = past(at + 2);
-      if (label === 0xfe || (label === 0xff && !GIF_KEPT.includes(ascii(b, from + 3, 11)))) continue;
+      // How a frame is shown, or a part named above.
+      if (label !== 0xf9 && !(label === 0xff && GIF_KEPT.includes(ascii(b, from + 3, 11)))) continue;
     }
     kept.push(b.subarray(from, at));
   }
@@ -292,6 +310,11 @@ function* boxes(b: Uint8Array, from: number, end: number): Generator<Box> {
 }
 
 const HEIF_KEPT = ["ftyp", "meta", "mdat", "moov"];
+const META_KEPT = ["hdlr", "pitm", "iloc", "iinf", "iprp", "iref", "idat", "dinf", "grpl", "ipro"];
+/// What a picture is made of. Everything else it holds is a note.
+const HEIF_PICTURE = "hvc1 hev1 lhv1 av01 avc1 vvc1 jpeg j2k1 unci grid iovl iden tmap".split(" ");
+/// Properties that say something of a picture: words, times.
+const HEIF_SAID = ["udes", "altt", "crtt", "mdft", "uuid"];
 
 /// These name where each part lies in the file, so nothing is moved: hidden
 /// data is written over. Which way up the picture is stands elsewhere.
@@ -304,13 +327,14 @@ function heif(b: Bytes): Bytes[] {
     if (!(e instanceof Damaged)) throw e;
   }
   need(tops.some((t) => t.kind === "meta"));
+  const kept = b.subarray(0, tops.at(-1)!.end);
   for (const top of tops) {
-    if (top.kind === "meta") overwriteItems(b, top);
+    if (top.kind === "meta") overwriteItems(kept, top);
     // Frames of a moving picture, with notes of their own.
     else if (top.kind === "moov") overwriteNotes(b, top);
     else if (!HEIF_KEPT.includes(top.kind)) b.fill(0, top.from, top.end);
   }
-  return [b.subarray(0, tops.at(-1)!.end)];
+  return [kept];
 }
 
 /// Boxes with notes in a film become empty room.
@@ -327,19 +351,33 @@ function overwriteNotes(b: Uint8Array, within: Box) {
 function overwriteItems(b: Uint8Array, meta: Box) {
   const v = viewOf(b);
   const parts = [...boxes(b, meta.from + 4, meta.end)];
-  const named = parts.find((p) => p.kind === "iinf");
-  const placed = parts.find((p) => p.kind === "iloc");
-  const inside = parts.find((p) => p.kind === "idat");
+  const only = (kind: string) => {
+    const found = parts.filter((p) => p.kind === kind);
+    need(found.length < 2);
+    return found.at(0);
+  };
+  const named = only("iinf");
+  const placed = only("iloc");
+  const inside = only("idat");
   need(!!named && !!placed);
-  const notes = new Map<number, "Exif" | "text">();
+  for (const part of parts) {
+    if (!META_KEPT.includes(part.kind)) b.fill(0, part.from, part.end);
+    if (part.kind !== "iprp") continue;
+    for (const list of boxes(b, part.from, part.end)) {
+      if (list.kind !== "ipco") continue;
+      for (const said of boxes(b, list.from, list.end)) if (HEIF_SAID.includes(said.kind)) b.fill(0, said.from, said.end);
+    }
+  }
+  const pictures = new Set<number>();
+  const exifs = new Set<number>();
   for (const item of boxes(b, named.from + (b[named.from] === 0 ? 6 : 8), named.end)) {
     const version = b[item.from];
     if (item.kind !== "infe" || version < 2) continue;
     const wide = version > 2;
     const id = wide ? v.getUint32(item.from + 4) : v.getUint16(item.from + 4);
     const kind = ascii(b, item.from + (wide ? 10 : 8), 4);
-    if (kind === "Exif") notes.set(id, "Exif");
-    else if (kind === "mime" || kind === "uri ") notes.set(id, "text");
+    if (HEIF_PICTURE.includes(kind)) pictures.add(id);
+    else if (kind === "Exif") exifs.add(id);
   }
 
   const version = b[placed.from];
@@ -355,28 +393,29 @@ function overwriteItems(b: Uint8Array, meta: Box) {
   };
   const [offsets, lengths, bases, indexes] = sizes;
   const count = number(version < 2 ? 2 : 4);
-  const found = new Set<number>();
   for (let i = 0; i < count; i++) {
     const id = number(version < 2 ? 2 : 4);
     const method = version > 0 ? number(2) & 15 : 0;
     const elsewhere = number(2);
     const base = number(bases);
     const pieces = number(2);
-    const kind = notes.get(id);
     for (let p = 0; p < pieces; p++) {
       number(indexes);
       const offset = base + number(offsets);
       const length = number(lengths);
-      if (!kind) continue;
+      const picture = pictures.has(id);
+      // Made from other items, which are looked at themselves.
+      if (picture && method === 2) continue;
       need(method < 2 && elsewhere === 0 && (method === 0 || !!inside));
       const from = method === 0 ? offset : inside!.from + offset;
+      // A picture cut short is no picture.
+      need(from + length <= (method === 0 ? b.length : inside!.end));
+      if (picture) continue;
       // No length: all there is, which can't be told here.
-      need(length > 0 && from + length <= b.length);
-      b.fill(kind === "text" ? 0x20 : 0, from, from + length);
+      need(length > 0);
+      b.fill(exifs.has(id) ? 0 : 0x20, from, from + length);
       // Four bytes, then Exif data that says nothing.
-      if (kind === "Exif" && p === 0 && length >= 18) b.set([0x4d, 0x4d, 0, 42, 0, 0, 0, 8], from + 4);
-      found.add(id);
+      if (exifs.has(id) && p === 0 && length >= 18) b.set([0x4d, 0x4d, 0, 42, 0, 0, 0, 8], from + 4);
     }
   }
-  need([...notes.keys()].every((id) => found.has(id)));
 }

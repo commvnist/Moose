@@ -61,7 +61,8 @@ server sees is under [Security model](README.md#security-model).
   sent along to everyone in the chat. The server can't read it. The apps remove
   it only from photos, as JPEG, PNG, WebP, GIF, HEIC or AVIF, before they are
   sealed. A photo's name is sent as it is, and what bots and older apps send
-  isn't changed.
+  isn't changed. A HEIC photo keeps its small preview and depth picture, which
+  can show it as it was before an edit.
 - **A bot's posts** wait without a word in a channel that a server let people
   into against the community's rules. Members' apps say so to people.
 - **Anyone with an account** can learn from the refusal of a push address
