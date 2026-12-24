@@ -24,6 +24,7 @@ const COPY = new Map(Object.entries({
   unreachable: "it couldn't be reached",
   refused: "it didn't let your server in",
   "disk-full": "its disk is full",
+  busy: "something else was at work on your server for an hour",
 }));
 const because = (why: Map<string, string>, reason: string) => (why.has(reason) ? `: ${why.get(reason)}` : "");
 
@@ -54,7 +55,7 @@ export function troubles(h: HostState): Trouble[] {
   if (h.gap) {
     tell(
       `gap:${h.gap.from}`,
-      `Your server didn't run from ${dayOf(h.gap.from)} to ${dayOf(h.gap.until)}. If it was only switched off, type there: \`sudo moose restored no\`. If its disk was put back to an earlier state: \`sudo moose restored yes\``,
+      `Your server noted nothing from ${dayOf(h.gap.from)} to ${dayOf(h.gap.until)}. If it was only switched off, or made no backups at night then, type there: \`sudo moose restored no\`. If its disk was put back to an earlier state: \`sudo moose restored yes\``,
     );
   }
   if (h.undone) {
@@ -63,8 +64,11 @@ export function troubles(h: HostState): Trouble[] {
   if (h.updateFailed) {
     tell(
       `update:${h.updateFailed.version}`,
-      `Version ${h.updateFailed.version} didn't start on your server, so ${h.runs || "the one before"} runs on. To see why, type there: \`sudo moose update\``,
+      `Version ${h.updateFailed.version} didn't start on your server, so ${h.runs || "the one before"} runs on. To try again and see why, type there: \`sudo moose update\``,
     );
+  } else if (h.updateStuck) {
+    // One id for every night: it is tried again each time.
+    tell("stuck", `The update of your server on the night of ${dayOf(h.updateStuck)} didn't work, so ${h.runs || "the version before"} runs on. To try again and see why, type there: \`sudo moose update\``);
   }
   if (h.copyFailed) {
     tell(
@@ -73,7 +77,8 @@ export function troubles(h: HostState): Trouble[] {
     );
   }
   // One that comes by itself at night the server names only once it is late.
-  if (h.newer) tell(`newer:${h.newer}`, `Moose ${h.newer} is out. To install it, type on your server: \`sudo moose update\``);
+  // After a rollback only `--newest` goes on to it; elsewhere it changes nothing.
+  if (h.newer) tell(`newer:${h.newer}`, `Moose ${h.newer} is out. To install it, type on your server: \`sudo moose update --newest\``);
   return out;
 }
 

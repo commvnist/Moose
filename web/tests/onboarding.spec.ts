@@ -13240,6 +13240,10 @@ test("only the owner of a server's community is told how its machine is doing", 
     await owner.reload();
     await arrived(owner, "hello");
     await expect(line(owner)).toHaveCount(0);
+    writeFileSync(file, `format: 1\nwritten: ${at(1)}\nruns: 0.11.0\nbackup: ${at(60)}\nupdates: on\nupdate-stuck: ${at(2)}\n`);
+    await owner.reload();
+    await expect(line(owner)).toContainText("didn't work, so 0.11.0 runs on.", { timeout: 30_000 });
+    await expect(line(owner).locator("code")).toHaveText("sudo moose update");
   } finally {
     for (const context of contexts) await context.close();
     await end();

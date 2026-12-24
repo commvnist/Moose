@@ -13,12 +13,12 @@ watchConsole();
 const at = (when: string) => Date.parse(when) / 1000;
 const well: HostState = {
   ...{ now: at("2026-12-23T12:00:00Z"), written: at("2026-12-23T03:41:07Z"), backup: at("2026-12-23T03:40:55Z"), stale: false },
-  ...{ backupFailed: null, copyFailed: null, runs: "0.11.0", newer: "", updatesAtNight: false, updateFailed: null, undone: 0, gap: null, diskUsed: 40 },
+  ...{ backupFailed: null, copyFailed: null, runs: "0.11.0", newer: "", updatesAtNight: false, updateFailed: null, updateStuck: 0, undone: 0, gap: null, diskUsed: 40 },
 };
 const failed = { at: at("2026-12-23T03:40:58Z"), reason: "disk-full" };
 const all: HostState = {
   ...{ ...well, backup: at("2026-12-20T03:40:00Z"), stale: true, backupFailed: failed, copyFailed: { ...failed, reason: "unreachable" }, newer: "0.11.1" },
-  ...{ updateFailed: { at: 1, version: "0.11.1" }, undone: at("2026-12-23T04:10:00Z"), diskUsed: 91 },
+  ...{ updateFailed: { at: 1, version: "0.11.1" }, updateStuck: at("2026-12-23T12:00:00Z"), undone: at("2026-12-23T04:10:00Z"), diskUsed: 91 },
   gap: { from: at("2026-12-18T12:00:00Z"), until: at("2026-12-23T12:00:00Z") },
 };
 const kinds = (h: HostState) => troubles(h).map((t) => t.id.split(":")[0]);
@@ -33,7 +33,11 @@ test("an owner is told the most pressing thing first, and nothing of a server th
   for (const reason of ["other", "constructor", "later-word"]) {
     expect(troubles({ ...well, backupFailed: { at: 1, reason } })[0].text).toBe("The last backup of your server failed. To see what helps, type on the server: `sudo moose doctor`");
   }
-  for (const { text } of troubles(all)) expect(text).toMatch(/`sudo moose [a-z ]+`$/);
+  // Beside one that failed, which says more, nothing of one that got stuck.
+  const stuck = { ...well, updateStuck: all.updateStuck };
+  expect(kinds(stuck)).toEqual(["stuck"]);
+  expect(troubles(stuck)[0].text).toMatch(/^The update of your server on the night of .*23.* didn't work, so 0\.11\.0 runs on\. .*`sudo moose update`$/);
+  for (const { text } of troubles(all)) expect(text).toMatch(/`sudo moose [a-z -]+`$/);
 });
 
 test("what was put away stays so until something new is wrong", () => {
@@ -47,6 +51,8 @@ test("what was put away stays so until something new is wrong", () => {
   expect(next({ ...again, backupFailed: { ...failed, at: failed.at + 86_400 } }, quiet)).toBeNull();
   expect(next({ ...again, stale: true }, quiet)).toBe("stale");
   expect(next({ ...again, backupFailed: { ...failed, reason: "docker" } }, quiet)).toBe("backup");
+  const stuck = { ...well, updatesAtNight: true, updateStuck: failed.at };
+  expect(next({ ...stuck, updateStuck: failed.at + 86_400 }, putAway(stuck, [], toTell(stuck, [])!))).toBeNull();
   // Over, and back.
   expect(next(again, stillAway(well, quiet))).toBe("backup");
 
@@ -146,7 +152,7 @@ test("the owner of a server has one line on its machine, puts it away, and hears
   await show(page, { warning: "Your server gave this device an older copy." });
   await expect(line).toHaveCount(0);
   if (!process.env.E2E_SHOTS) return;
-  for (const [i, h] of [{ stale: true, backup: all.backup }, { diskUsed: 91 }, { undone: all.undone }, { updateFailed: all.updateFailed }, { copyFailed: all.copyFailed }, { newer: "0.11.1" }].entries()) {
+  for (const [i, h] of [{ stale: true, backup: all.backup }, { diskUsed: 91 }, { undone: all.undone }, { updateFailed: all.updateFailed }, { copyFailed: all.copyFailed }, { newer: "0.11.1" }, { updateStuck: all.updateStuck }].entries()) {
     await open(page, screen({ ...well, ...h }));
     await expect(line).toBeVisible();
     await look(page, `${112 + i}-server-${Object.keys(h)[0]}`);

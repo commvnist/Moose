@@ -1350,6 +1350,9 @@ message HostState {
   uint64 gap_until = 14;
   // Of the fullest disk the server or, lately, the machine sees.
   uint32 disk_used_percent = 15;
+  // With updates_at_night, when an update last ended before the new version
+  // was even started, while it stays so. 16 is taken.
+  uint64 update_stuck = 17;
 }
 
 message HostFailure {

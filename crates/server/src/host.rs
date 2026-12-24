@@ -135,6 +135,12 @@ fn parse(text: &str, now: u64) -> pb::HostState {
             .and_then(|v| v.parse().ok())
             .filter(|percent| *percent <= 100 && written != 0 && !old(written))
             .unwrap_or_default(),
+        // Turned off since, there is no next night to mend it.
+        update_stuck: if updates_at_night {
+            time("update-stuck")
+        } else {
+            0
+        },
     }
 }
 
@@ -215,8 +221,8 @@ mod tests {
              newest-date: 2026-12-13\nnewer: yes\nasked: 2026-12-23T03:41:05Z\n\
              backup: 2026-12-23T03:40:55Z\nbackup-failed: 2026-12-23T03:40:58Z disk-full\n\
              copy-failed: 2026-12-23T03:52:44Z /home/ann@203.0.113.9\nupdates: on\n\
-             update-failed: 2026-12-23T03:49:00Z 0.11.1\nundone: 2026-12-23T03:10:00Z\n\
-             gap: 2026-12-18T04:00:00Z 2026-12-23T03:00:00Z\ndisk-used-percent: 91\n\
+             update-failed: 2026-12-23T03:49:00Z 0.11.1\nupdate-stuck: 2026-12-23T03:50:00Z\n\
+             undone: 2026-12-23T03:10:00Z\ngap: 2026-12-18T04:00:00Z 2026-12-23T03:00:00Z\ndisk-used-percent: 91\n\
              disk-free-mb: 1830\nlater: something new\n\n\n",
             NOW,
         );
@@ -242,6 +248,7 @@ mod tests {
             gap_from: NOW - 5 * 86_400,
             gap_until: NOW - 3600,
             disk_used_percent: 91,
+            update_stuck: NOW - 600,
         };
         assert_eq!(told, expected);
     }
@@ -275,6 +282,15 @@ mod tests {
             assert_eq!(newer(&format!("updates: on{early}")), "", "{early}");
         }
         assert_eq!(newer("updates: off\nnewest-date: 2026-12-23"), "0.11.1");
+    }
+
+    #[test]
+    fn an_update_that_got_stuck_is_told_only_while_they_come_at_night() {
+        let stuck =
+            |rest: &str| parse(&format!("format: 1\nupdate-stuck: {rest}"), NOW).update_stuck;
+        assert_eq!(stuck("2026-12-23T03:50:00Z\nupdates: on"), NOW - 600);
+        assert_eq!(stuck("2026-12-23T03:50:00Z\nupdates: off"), 0);
+        assert_eq!(stuck("last night\nupdates: on"), 0);
     }
 
     #[test]
