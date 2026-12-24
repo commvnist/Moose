@@ -27,7 +27,9 @@ test("an owner is told the most pressing thing first, and nothing of a server th
   expect(troubles(well)).toEqual([]);
   // A machine that notes nothing, as of an older installer.
   expect(troubles({ ...well, written: 0, backup: 0, runs: "", diskUsed: 0 })).toEqual([]);
-  expect(kinds(all)).toEqual(["backup", "stale", "disk", "gap", "undone", "update", "copy", "newer"]);
+  expect(kinds(all)).toEqual(["backup", "stale", "disk", "gap", "undone", "update", "copy"]);
+  // One that didn't start isn't offered, but one after it is.
+  expect(kinds({ ...all, newer: "0.11.2" })).toEqual(["backup", "stale", "disk", "gap", "undone", "update", "copy", "newer"]);
   expect(kinds({ ...well, diskUsed: 89 })).toEqual([]);
   // A reason this app doesn't know is left out.
   for (const reason of ["other", "constructor", "later-word"]) {

@@ -116,8 +116,9 @@ export function troubles(h: HostState): Trouble[] {
     );
   }
   // One that comes by itself at night the server names only once it is late.
+  // Not one that didn't start here: that was told, or put away.
   // After a rollback only `--newest` goes on to it; elsewhere it changes nothing.
-  if (h.newer) tell(`newer:${h.newer}`, `Moose ${h.newer} is out. To install it, type on your server: \`sudo moose update --newest\``);
+  if (h.newer && h.newer !== h.updateFailed?.version) tell(`newer:${h.newer}`, `Moose ${h.newer} is out. To install it, type on your server: \`sudo moose update --newest\``);
   return out;
 }
 
