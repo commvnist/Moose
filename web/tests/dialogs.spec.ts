@@ -164,6 +164,66 @@ test("of the notices about saved lists, the chat has one over it at a time, a wa
   await expect(page.getByRole("region", { name: "Your saved lists" })).toBeVisible();
 });
 
+test("after a move, a device that was locked is offered its lock again", async ({ page }) => {
+  await open(page, { home: { ...screen.home!, lockLeft: true } });
+  const notice = page.getByRole("region", { name: "This device isn't locked" });
+  await expect(notice).toContainText("didn't come along");
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 800 });
+    await notice.screenshot({ path: `test-results/lock-left-${width}.png` });
+  }
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await notice.getByRole("button", { name: "Lock this device…" }).click();
+  await expect(page.getByRole("dialog", { name: "Settings" }).getByRole("button", { name: "Devices" })).toHaveAttribute("aria-current", /.+/);
+});
+
+test("what copies of a community bring about is said before they are kept, and nothing is asked for until then", async ({ page }) => {
+  const copies = { hub: "here.example", network: ["other.example"], named: [], revealing: 0, moveTo: [] };
+  await open(page, { copies });
+  const asked = () => page.workers()[0].evaluate(() => (self as any).asked.filter((op: string) => op === "setCommunityCopies").length);
+  await page.getByRole("button", { name: "Community settings" }).click();
+  const its = page.getByRole("region", { name: "Copies on other servers" });
+  await expect(its).toContainText("If here.example can't be reached for 15 minutes, the community moves to one of them by itself, for at least a week");
+  for (const width of [390, 1280]) {
+    await page.setViewportSize({ width, height: 800 });
+    // On a phone the sections come first.
+    if (width === 390) await page.locator("dialog[open] nav").getByText("Overview", { exact: true }).click();
+    await its.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: `test-results/copies-${width}.png` });
+  }
+  expect(await asked()).toBe(0);
+  await its.getByRole("button", { name: "Keep copies on here.example's network" }).click();
+  await expect.poll(asked).toBe(1);
+});
+
+test("the settings say how each copy of a community is, and another server can still be added", async ({ page }) => {
+  const copies = { hub: "here.example", network: ["third.example"], named: ["one.example", "two.example"], revealing: 0, moveTo: ["one.example"] };
+  await open(page, { copies }, { copyStates: { "one.example": "ready", "two.example": "none" } });
+  await page.getByRole("button", { name: "Community settings" }).click();
+  const its = page.getByRole("region", { name: "Copies on other servers" });
+  await expect(its).toContainText("one.example has its copy.");
+  await expect(its).toContainText("two.example has no copy yet.");
+  await expect(its.getByRole("button", { name: "Stop keeping copies" })).toBeVisible();
+  await expect(its.getByRole("button", { name: "Keep copies on here.example's network" })).toBeVisible();
+  for (const width of [390, 1280]) {
+    await page.setViewportSize({ width, height: 800 });
+    // On a phone the sections come first.
+    if (width === 390) await page.locator("dialog[open] nav").getByText("Overview", { exact: true }).click();
+    await its.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: `test-results/copies-kept-${width}.png` });
+  }
+});
+
+test("a community that moved says that webhooks and bots stay behind", async ({ page }) => {
+  await open(page, { moved: true }, { linkTo: { link: "https://here.example/" } });
+  await page.getByRole("button", { name: "Community settings" }).click();
+  for (const [name, add] of [["Webhooks", "New webhook…"], ["Bots", "Add bot…"]]) {
+    await page.locator("dialog[open] nav").getByText(name, { exact: true }).click();
+    await expect(page.getByText(`This community has moved. Its ${name.toLowerCase()} stayed behind and don't work any more.`)).toBeVisible();
+    await expect(page.getByRole("button", { name: add })).toHaveCount(0);
+  }
+});
+
 test("a move that fails is told to whoever asked, with its settings closed or open", async ({ page }) => {
   const copies = { hub: "here.example", network: [], named: ["there.example"], revealing: 0, moveTo: ["there.example"] };
   await open(page, { copies });

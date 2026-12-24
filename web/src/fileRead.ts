@@ -10,6 +10,8 @@ export interface FileSecret {
   size: number;
   /// What the file was padded to before sealing; absent or 0 if it wasn't.
   paddedSize?: number;
+  /// One this tab sent, until it is first shown: it needn't be fetched.
+  sent?: Blob;
 }
 
 /// The files of messages shown, kept by the message that carries each and

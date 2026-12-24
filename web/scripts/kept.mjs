@@ -20,7 +20,7 @@ const PROTOCOL = [
     .concat(",name community,name category,name channel,name topic,name role,name nickname,name ban-reason,name reason,name profile,name older-key,name status")
     .concat(",friend door,bot command,invite code key,report seal,report,send-token,token-key,attach-secret,delete-secret,delete-tag,sealed-send-id")
     // The web app's passkeys and device lock.
-    .concat(",vault prf salt 000001,device-lock kek,device-lock auth,device-lock share,device-lock wrap,device-lock system-pin")
+    .concat(",vault prf salt 000001,device-lock kek,device-lock auth,device-lock share,device-lock wrap,device-lock system-pin,recovery-copy")
     .split(",")
     .map((use) => `moose.v1 ${use}`),
   // Linking a device (crates/core/src/link.rs).
@@ -43,13 +43,13 @@ const KEPT = {
   "web/src/worker.ts": ["server", "load", "id/", "profile/", "rotation/"]
     .map((path) => `/.well-known/moose/${path}`)
     // Between two tabs.
-    .concat(`"moose-lock"`, `"moose-key-store"`)
+    .concat(`"moose-lock"`, `"moose-key-store"`, `"moose-recovery"`, `"moose-recovery-copy"`)
     // In the account's vault, which every device of it reads.
     .concat(`"device-key/"`),
   "web/src/App.tsx": [`"moose-move"`, `"moose-move-ready"`],
   "web/src/Settings.tsx": [`"moose-move"`, `"moose-move-ready"`],
   // In the browser: a new name opens an empty database, or forgets a choice.
-  "web/src/store.ts": [`"moose"`, `"moose-history"`, `"moose-search"`, `"moose-push"`, `"moose-search-index"`, `DUE = "due"`, `NAMES = "names"`, `ANSWERS = "answers"`, `LINKED = "linked"`, `NOTED = "noted"`],
+  "web/src/store.ts": [`"moose"`, `"moose-history"`, `"moose-search"`, `"moose-push"`, `"moose-search-index"`, `DUE = "due"`, `NAMES = "names"`, `ANSWERS = "answers"`, `LINKED = "linked"`, `RECOVERY_COPY = "recovery-copy"`, `NOTED = "noted"`],
   "web/src/keep.ts": [`"moose.hadAccount"`],
   "web/src/voice.ts": [`"moose.voice"`],
   "web/src/sounds.ts": [`"moose.sounds"`],
@@ -57,7 +57,7 @@ const KEPT = {
   "web/src/previews.ts": [`"moose.previews"`],
   "web/src/callVolume.ts": [`"moose.callVolumes"`],
   "web/src/appearance.ts": [`"moose.appearance"`],
-  "web/src/Setup.tsx": [`"moose.setup"`],
+  "web/src/Setup.tsx": [`"moose.setup"`, `"moose.adminSeen"`],
   "web/src/MachineNotices.tsx": [`"moose.machine"`],
   "web/sw/sw.js": [`\`moose-\${RELEASE}\``, `startsWith("moose-")`, `"moose-push"`],
   "web/public/manifest.webmanifest": ['"id": "/"'],

@@ -18,6 +18,13 @@ const RELEASE = __RELEASE__;
 const ASSETS = __ASSETS__;
 /// The app's mark, on its pages and on notifications.
 const PICTURES = ["/favicon.svg", "/icon-192.png", "/badge.png"];
+/// What only a call needs (vite.config.ts sees that these are all): a third
+/// of the app, which someone new would wait for on a slow network. It is
+/// fetched once the app has been quiet for a while ("rest").
+const LATE = ASSETS.filter((a) => /^assets\/(livekit-client|callWorker|noiseWorklet)[^/]*$/.test(a));
+/// Kept in a cache while its `LATE` files are missing. A cache without it is
+/// whole: those of 0.10.0 and before hold every file and no mark.
+const UNFINISHED = "/unfinished";
 const CACHE = `moose-${RELEASE}`;
 const PAGE = "/";
 const PAGE_WAIT_MS = 800;
@@ -38,7 +45,11 @@ self.addEventListener("install", (event) => {
       if (!response.ok) throw new Error(`the page answered ${response.status}`);
       const unkept = await notOwnPage(response.clone());
       if (unkept) throw new Error(unkept);
-      await cache.addAll([...PICTURES, ...ASSETS.map((a) => `/${a}`)]);
+      // Before the page, which says that the rest is there. A worker that
+      // differs in bytes alone may find them kept.
+      const late = await Promise.all(LATE.map((a) => cache.match(`/${a}`)));
+      if (late.some((kept) => !kept)) await cache.put(UNFINISHED, new Response(""));
+      await cache.addAll([...PICTURES, ...ASSETS.filter((a) => !LATE.includes(a)).map((a) => `/${a}`)]);
       await cache.put(PAGE, response);
       await self.skipWaiting();
     })(),
@@ -54,7 +65,8 @@ self.addEventListener("activate", (event) => {
       // stays until the release after next, or now when no tab is open.
       // Only a cache whose install finished holds the page (put last), so
       // one left empty by a failed install never takes the place of the
-      // release a tab runs. Caches are listed oldest first.
+      // release a tab runs. One still without its files for calls does: the
+      // tab needs the rest. Caches are listed oldest first.
       const before = (await caches.keys()).filter((name) => name.startsWith("moose-") && name !== CACHE);
       const whole = [];
       for (const name of before) if (await (await caches.open(name)).match(PAGE)) whole.push(name);
@@ -66,11 +78,29 @@ self.addEventListener("activate", (event) => {
   );
 });
 
+/// Fetches the files left out at the install, all or none, so that whether
+/// the first is there answers for the others.
+let finishing = null;
+function finish() {
+  finishing ??= (async () => {
+    const cache = await caches.open(CACHE);
+    if (!(await cache.match(UNFINISHED))) return;
+    await cache.addAll(LATE.map((a) => `/${a}`));
+    await cache.delete(UNFINISHED);
+  })()
+    // Asked again by the page's next start, or its next hour.
+    .catch((error) => console.warn("the files for calls aren't kept yet:", error))
+    .finally(() => (finishing = null));
+  return finishing;
+}
+
 /// Tells a page this release's assets, so it can tell whether the
 /// release it runs is still current; and asks again to be let in, for a
-/// page that finds this worker waiting (src/offline.ts).
+/// page that finds this worker waiting (src/offline.ts). `rest`: the page
+/// has been quiet, so what was left out can be fetched.
 self.addEventListener("message", (event) => {
   if (event.data === "enter") self.skipWaiting();
+  if (event.data === "rest") event.waitUntil(finish());
   if (event.data === "assets" && event.ports[0]) event.ports[0].postMessage(ASSETS);
 });
 

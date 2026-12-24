@@ -44,6 +44,8 @@ export interface Handover {
   /// Member keys (the vault's `members`), so a community the account took
   /// part in under one admits the move.
   members?: MemberEntry[];
+  /// Its device asks for a PIN or a passkey, which stays with that page.
+  locked?: true;
 }
 
 export type Request =
@@ -259,6 +261,10 @@ export type Request =
   /// done by or to one person where those are given.
   | { op: "audit"; person?: string; kind?: AuditKind; limit: number }
   | { op: "recoverySaved" }
+  /// Answers the recovery key this device keeps, by the account's password or
+  /// its passkey's output. Where it is here plain, this makes the copy that
+  /// stays after it.
+  | { op: "recoveryOpen"; by: { password: string } | { prfOutput: string; credentialId: string } }
   /// The notice that a move gave the account another name was read.
   | { op: "renamedRead" }
   /// The person made the change this device heard of: it follows the move,
@@ -389,6 +395,8 @@ export type Request =
   | { op: "warningSeen"; warning: string }
   /// The person read when the lists this device signed in with changed.
   | { op: "listsFromSeen" }
+  /// The person has read that this device's lock didn't come along.
+  | { op: "lockLeftSeen" }
   /// The person has read the warning that `warningEnds` says ends so.
   | { op: "warningDone" }
   /// Has what this device holds of the vault's `items`, which `lacking`
@@ -460,6 +468,8 @@ export type Request =
   | { op: "setCommunityCopies"; on: boolean }
   /// Moves the community shown to `to`, a server keeping its copy.
   | { op: "moveCommunity"; to: string }
+  /// Answers with a `CopyState` by server, for each its log names.
+  | { op: "copyStates" }
   /// Revokes each live invite link of the community shown that is for
   /// anyone and reveals its code when used: none may stand while servers
   /// keep copies of it.
@@ -1253,6 +1263,13 @@ export interface Screen {
   /// (Unix milliseconds).
   recovery: string | null;
   recoveryUntil: number;
+  /// What this device has or knows of the recovery key: the key, not saved
+  /// yet; a copy that only the password or passkey opens; one that they
+  /// don't open any more; that it went unsaved; that the person has it; or
+  /// nothing ("unknown"), as after linking.
+  recoveryState: "plain" | "copy" | "shut" | "gone" | "held" | "unknown";
+  /// What opens the copy that is left once the key goes, where there is one.
+  recoveryCopied: "password" | "passkey" | null;
   /// Whether the recovery key opens what the home keeps for the account:
   /// "unknown" until this device stored it there itself, "signedOut" while
   /// it can't, its sign-in at the home having lapsed.
@@ -1318,6 +1335,9 @@ export interface Screen {
   /// member who may manage it where the app writes them and its server
   /// keeps them; null otherwise.
   copies: CommunityCopies | null;
+  /// The community shown has moved, or moved back: its webhooks and bots
+  /// stayed with what it was on the server it began on.
+  moved: boolean;
 }
 
 /// What notifies a device about a server's messages.
@@ -1391,18 +1411,22 @@ export interface HostState {
   diskUsed: number;
 }
 
+/// How a server named to keep a copy of a community says its copy is;
+/// `unknown` where it doesn't answer.
+export type CopyState = "ready" | "copying" | "none" | "unknown";
+
 export interface CommunityCopies {
   /// The server hosting it now.
   hub: string;
   /// The servers in a network with its server that keep copies of
   /// communities, and are not yet named.
   network: string[];
-  /// The servers its log names to keep copies of it.
+  /// The servers its log names to keep copies of it, but the one it is on.
   named: string[];
   /// Live invite links for anyone that reveal their code: revoked first.
   revealing: number;
   /// The servers it may move to: those named that keep copies of
-  /// communities, but the one it is on.
+  /// communities.
   moveTo: string[];
 }
 
@@ -1605,6 +1629,9 @@ export interface HomeScreen {
   listsChangedAt: number | null;
   /// The same as this device signed in, while the person hasn't read it.
   listsFrom: number | null;
+  /// This device was locked at the home the account moved from, and isn't
+  /// here, until the person has read so.
+  lockLeft?: true;
   /// The vault's items of which neither the home nor this device has the
   /// newest copy known, and what the person knows them as; null where there
   /// are none.

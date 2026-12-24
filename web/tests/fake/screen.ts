@@ -27,6 +27,8 @@ export function baseScreen(): Screen {
     callCheck: false,
     recovery: null,
     recoveryUntil: 0,
+    recoveryState: "held",
+    recoveryCopied: null,
     vaultLocked: "unknown",
     renamed: null,
     stuckIn: [],
@@ -52,5 +54,6 @@ export function baseScreen(): Screen {
     status: null,
     notify: null,
     copies: null,
+    moved: false,
   };
 }

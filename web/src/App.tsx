@@ -9,7 +9,7 @@ import {
   type RefObject,
 } from "react";
 import { flushSync } from "react-dom";
-import { ListsFrom, NewSignIns, PasswordChanged } from "./AccountNotices";
+import { ListsFrom, LockLeft, NewSignIns, PasswordChanged } from "./AccountNotices";
 import { BlockButton, BlockSetting, BlockedBanner, useBlocked } from "./Blocking";
 import { CallBar } from "./calls/CallBar";
 import { CallSide } from "./calls/CallStage";
@@ -1749,6 +1749,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
           </button>
         )}
       </form>
+      {!passwordMode && <p className="fine">In the apps, sign in from a device that is signed in: they can't use passkeys.</p>}
       <p className="fine">
         Your account lives on <strong>{location.hostname}</strong>. Messages are end-to-end encrypted.
       </p>
@@ -2024,6 +2025,7 @@ function Shell({
         // One at a time over the chat: a warning there goes first.
         (!screen.warning &&
           ((!!screen.home?.listsFrom && <ListsFrom at={screen.home.listsFrom / 1000} />) ||
+            (screen.home?.lockLeft && <LockLeft />) ||
             (lowRoom !== null && <LowRoom free={lowRoom} />) ||
             (trouble && <ServerTrouble state={screen.home!.hostState!} trouble={trouble} />)))
       )}
@@ -2462,6 +2464,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
       {screen.renamed && <RenamedBanner {...screen.renamed} />}
       <MoveNotices home={screen.home} />
       <AccountBanner screen={screen} />
+      <SetupCard screen={screen} above />
     </>
   );
   return (

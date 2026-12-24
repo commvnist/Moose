@@ -214,6 +214,8 @@ const screen: Screen = {
   callCheck: false,
   recovery: null,
   recoveryUntil: 0,
+    recoveryState: "held",
+    recoveryCopied: null,
   vaultLocked: "unknown",
   renamed: null,
   stuckIn: [],
@@ -236,6 +238,7 @@ const screen: Screen = {
   home: null,
   notify: null,
   copies: null,
+  moved: false,
 };
 
 const readings = new Map<number, Reading>();

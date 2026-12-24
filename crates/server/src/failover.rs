@@ -73,8 +73,12 @@ use crate::peer;
 
 /// How often due notices are sent.
 pub const TELL_EVERY: Duration = Duration::from_secs(5);
-/// How long a server is told of a failover before it is given up.
-const TELL_FOR_DAYS: i32 = 7;
+/// How long a server that doesn't answer is told of a failover every few
+/// minutes. After that it is told each hour for as long as this server is
+/// the hub by that failover: one that comes back later must learn of it, or
+/// the conversation would go on in two places.
+pub(crate) const TELL_FOR_DAYS: i32 = 7;
+const LATER_BACKOFF_SECONDS: f64 = 3600.0;
 /// The longest wait before a server that didn't answer is told again.
 const MOST_BACKOFF_SECONDS: f64 = 300.0;
 /// A sending process's hold on the notices it took, so no other sends
@@ -671,7 +675,8 @@ const CONTACT_GAP_SECONDS: f64 = 60.0;
 /// How stale a span's end may be: it is extended at most this often.
 const CONTACT_NOTED_WITHIN_SECONDS: f64 = 10.0;
 /// How long spans of contact are kept: past a failover's week, and the 7
-/// days its new hub keeps telling.
+/// days its new hub tells of it every few minutes. A server told later was
+/// out of reach since, and judges by what it still has.
 const CONTACT_KEPT_DAYS: i32 = 15;
 
 /// Deletes spans of contact older than `CONTACT_KEPT_DAYS`.
@@ -1560,22 +1565,19 @@ pub async fn tell(app: Arc<App>) {
 
 /// Sends the notices due now, each taken for a minute so no other process
 /// sends it meanwhile. One that fails holds up none of the others.
+/// Those of the last week go first.
 async fn tell_due(app: &App) -> Result<(), ServerError> {
-    sqlx::query(
-        "DELETE FROM failover_notices WHERE created_at < now() - make_interval(days => $1)",
-    )
-    .bind(TELL_FOR_DAYS)
-    .execute(&app.pool)
-    .await?;
     let due: Vec<(i64, String, i32)> = sqlx::query_as(
         "UPDATE failover_notices SET next_at = now() + make_interval(secs => $1)
          WHERE (space, domain) IN (
              SELECT space, domain FROM failover_notices WHERE next_at <= now()
-             ORDER BY next_at LIMIT $2 FOR UPDATE SKIP LOCKED)
+             ORDER BY created_at < now() - make_interval(days => $3), next_at
+             LIMIT $2 FOR UPDATE SKIP LOCKED)
          RETURNING space, domain, tries",
     )
     .bind(CLAIM_SECONDS)
     .bind(TELL_ROUND)
+    .bind(TELL_FOR_DAYS)
     .fetch_all(&app.pool)
     .await?;
     futures_util::stream::iter(due)
@@ -1610,12 +1612,15 @@ async fn tell_noted(app: &App, space: i64, domain: &str, tries: i32) -> Result<(
     } else {
         let wait = 2f64.powi(tries.clamp(0, 9) + 1).min(MOST_BACKOFF_SECONDS);
         sqlx::query(
-            "UPDATE failover_notices SET tries = tries + 1, next_at = now() + make_interval(secs => $3)
+            "UPDATE failover_notices SET tries = tries + 1, next_at = now() + make_interval(secs =>
+                 CASE WHEN created_at < now() - make_interval(days => $4) THEN $5 ELSE $3 END)
              WHERE space = $1 AND domain = $2",
         )
         .bind(space)
         .bind(domain)
         .bind(wait)
+        .bind(TELL_FOR_DAYS)
+        .bind(LATER_BACKOFF_SECONDS)
         .execute(&app.pool)
         .await?;
     }
@@ -1701,6 +1706,23 @@ async fn tell_one(app: &App, id: u64, to: &Host) -> Result<bool, String> {
     }
     let answer: pb::PeerFailoverAnswer = peer::read_page(&answer)?;
     if answer.refused && superseded.is_none() && *to == from {
+        // More than a week on, what is here is worth more than that server's
+        // no: a write there once it was back is enough for one. A community
+        // may have been handed over here since, too.
+        let late: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM failover_notices WHERE space = $1 AND domain = $2
+             AND created_at < now() - make_interval(days => $3))",
+        )
+        .bind(id as i64)
+        .bind(to.to_string())
+        .bind(TELL_FOR_DAYS)
+        .fetch_one(&app.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        if late {
+            tracing::warn!(space = id, from = %from, "the old hub refused a failover here more than a week after it; both go on");
+            return Ok(true);
+        }
         let retell = named_servers(app, &state, &from);
         let hub = community::Hub {
             domain: from,
