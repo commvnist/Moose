@@ -1614,6 +1614,56 @@ test("a move still reaches the new server when the old one is signed in to again
   await expect.poll(moved).toEqual([NEW, "5"]);
 });
 
+test("the servers named to keep a community's copy say how it is, and one that doesn't answer holds up none", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const [ONE, TWO, GONE] = ["one.example", "two.example", "gone.example"];
+  await app.worker.evaluate(
+    ([home, ...named]) => {
+      const { inside } = globalThis as any;
+      const lists = { channels: [], categories: [], roles: [], members: [], webhooks: [], bans: [], invited: [], automod: [] };
+      const community = { ...lists, name: "Book club", permissions: "2", replicaServers: named, revealingInvites: 0 };
+      const view = { member: true, community, me: "me", hiding: false };
+      const c = inside.conns.get(home);
+      const own: Record<string, unknown> = { view: () => JSON.stringify(view), root_hash: () => "root" };
+      c.session = new Proxy(c.session, { get: (s, name) => own[name as string] ?? s[name] });
+      c.screen.view = view;
+      for (const host of [home, ...named]) inside.communityCards.set(host, { at: Date.now(), copies: true });
+      void inside.serve({ op: "copyStates" }).then((states: unknown) => ((globalThis as any).states = states));
+    },
+    [HOME, ONE, TWO, GONE] as const,
+  );
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  for (const host of [ONE, TWO]) await says(app, host, { space: "", events: [{ type: "signedIn", member: false }] });
+  await app.page.waitForTimeout(500);
+  await says(app, ONE, { space: "", events: [{ type: "replicaProgress", from: HOME, space: "0", stage: "ready", to: "5" }] });
+  await says(app, TWO, { space: "", events: [{ type: "replicaRefused", from: HOME, space: "0", message: "Too large." }] });
+  await expect.poll(() => app.worker.evaluate(() => (globalThis as any).states), { timeout: 15_000 }).toEqual({ [ONE]: "ready", [TWO]: "none", [GONE]: "unknown" });
+});
+
+test("copies can still be stopped once the community's server keeps none for its network, and none are added", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  await app.worker.evaluate((home) => {
+    const { inside } = globalThis as any;
+    const post = globalThis.postMessage;
+    globalThis.postMessage = (m: any, ...rest: any[]) => {
+      if (m?.type === "screen" && m.change?.set && "copies" in m.change.set) (globalThis as any).copies = m.change.set.copies;
+      return (post as any).call(globalThis, m, ...rest);
+    };
+    const lists = { channels: [], categories: [], roles: [], members: [], webhooks: [], bans: [], invited: [], automod: [] };
+    const community = { ...lists, name: "Book club", permissions: "2", replicaServers: ["one.example"], revealingInvites: 0 };
+    const view = { member: true, community, me: "me", hiding: false };
+    const c = inside.conns.get(home);
+    c.session = new Proxy(c.session, { get: (s, name) => (name === "view" ? () => JSON.stringify(view) : s[name]) });
+    c.screen.view = view;
+    for (const [host, copies] of [[home, false], ["one.example", true]]) inside.communityCards.set(host, { at: Date.now(), copies });
+  }, HOME);
+  await ask(app, { op: "viewing", place: HOME, channel: 5, visible: true });
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  await expect.poll(() => app.worker.evaluate(() => (globalThis as any).copies)).toMatchObject({ named: ["one.example"], network: [], moveTo: [] });
+});
+
 test("a move says while the new server can't be reached, and stops saying it once moved", async ({ context }) => {
   await device(context);
   const app = await tab(context);

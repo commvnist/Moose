@@ -173,7 +173,7 @@ New boundaries: server ↔ peer server; client ↔ candidate server (probe, load
 
 - The 20 GB move figure is an estimate from the design's load, not a measurement; S4's test measures a scaled-down copy.
 - Server-to-server code is a new attack surface: S4 and S5 each get a threat-focused review before merging.
-- Community entries (S12a to S14) are read from the release that builds them and written only from the next ("Older apps" under Remaining steps); turning `VITE_MOOSE_COMMUNITY_COPIES` on earlier breaks members whose apps are older.
+- Community entries (S12a to S14) are read from the release that builds them and written only from the next ("Older apps" under Remaining steps); turning `VITE_MOOSE_COMMUNITY_COPIES` on earlier breaks members whose apps are older. On since 0.11.0, unless built with `0`.
 
 ## Test strategy
 

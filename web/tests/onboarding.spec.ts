@@ -5133,18 +5133,12 @@ test("a community moves to a server keeping its copy, its members follow it, and
   browser,
 }) => {
   test.setTimeout(300_000);
-  // The app as built to write a community's copies and moves.
-  const dist = `${tmpdir()}/moose_e2e_dist_community_copies`;
-  execFileSync("npx", ["vite", "build", "--outDir", dist, "--emptyOutDir"], {
-    env: { ...process.env, VITE_MOOSE_COMMUNITY_COPIES: "1" },
-    stdio: "ignore",
-  });
   // Alice's server keeps a network with the other one, whose operator
   // pastes its invite.
   const at = (n: number, name: string) => ({ port: PORT + n, domain: `${name}.localhost`, db: `${DB}_${name}` });
   const [x, y] = [at(70, "cx"), at(71, "cy")];
   const origin = (s: typeof x) => `http://${s.domain}:${s.port}`;
-  const peers = { MOOSE_PEER_ORIGINS: [x, y].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(","), MOOSE_WEB_DIR: dist };
+  const peers = { MOOSE_PEER_ORIGINS: [x, y].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(",") };
   const keeps = { ...peers, MOOSE_NETWORK_SERVERS: y.domain };
   freshDatabase(x.db);
   freshDatabase(y.db);
@@ -5229,8 +5223,13 @@ test("a community moves to a server keeping its copy, its members follow it, and
     // Copies on the network: the invite made at founding shows them no
     // code, so none is in the way. Then a new one, which a join proves.
     await expect(await settings(alice)).toContainText(`${x.domain} is in a network with ${y.domain}`, { timeout: 60_000 });
+    // What that brings about is said before; until then nothing is copied.
+    await expect(copies(alice)).toContainText("the community moves to one of them by itself");
+    expect(atY("SELECT count(*) FROM spaces WHERE replica")).toBe("0");
     await copies(alice).getByRole("button", { name: `Keep copies on ${x.domain}'s network` }).click();
-    await expect(copies(alice)).toContainText(`kept on: ${y.domain}`, { timeout: 30_000 });
+    await expect(copies(alice)).toContainText(`Asked to keep its history: ${y.domain}`, { timeout: 30_000 });
+    // Not there at once, and shown once it is.
+    await expect(copies(alice)).toContainText(`${y.domain} has its copy.`, { timeout: 120_000 });
     await alice.keyboard.press("Escape");
     const oldInvite = await newInvite(alice, origin(x));
     expect(oldInvite).toMatch(new RegExp(`^${origin(x)}/invite#[\\w-]+\\.[\\w-]{43}\\.[\\w-]{43}$`));
@@ -5252,6 +5251,21 @@ test("a community moves to a server keeping its copy, its members follow it, and
     await expect(log(bob).getByText("after the move")).toBeVisible({ timeout: 60_000 });
     await send(bob, "bob at the new server");
     await expect(log(alice).getByText("bob at the new server")).toBeVisible({ timeout: 60_000 });
+
+    // Its former server may keep a copy, as it must before the community can
+    // go back there.
+    await settings(alice);
+    await expect(copies(alice)).toContainText(`${y.domain} is in a network with ${x.domain}`, { timeout: 90_000 });
+    await copies(alice).getByRole("button", { name: `Keep copies on ${y.domain}'s network` }).click();
+    await expect(copies(alice)).toContainText(`Asked to keep its history: ${x.domain}.`, { timeout: 30_000 });
+    await expect(copies(alice).getByRole("button", { name: `Move this community to ${x.domain}` })).toBeVisible({ timeout: 90_000 });
+    await expect
+      .poll(() => execFileSync("psql", [databaseUrl(x.db), "-tAc", "SELECT count(*) FROM spaces WHERE replica AND copied_at IS NOT NULL"]).toString().trim(), {
+        timeout: 120_000,
+        intervals: [2_000],
+      })
+      .toBe("1");
+    await alice.keyboard.press("Escape");
 
     // A new invite names the new server, by the domain the log names;
     // someone without an account who opens the old one is sent there,
@@ -5275,6 +5289,25 @@ test("a community moves to a server keeping its copy, its members follow it, and
       if (page === carol) await page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: "Lantern club" }).click();
       await expect(log(page).getByText("carol joined at the new server")).toBeVisible({ timeout: 60_000 });
     }
+
+    // A week later it goes back to the server it began on.
+    atY("UPDATE governance_log SET appended_at = appended_at - interval '8 days'");
+    await settings(alice);
+    await copies(alice).getByRole("button", { name: `Move this community to ${x.domain}` }).click({ timeout: 90_000 });
+    await expect
+      .poll(() => execFileSync("psql", [databaseUrl(x.db), "-tAc", "SELECT count(*) FROM spaces WHERE moved_from IS NOT NULL AND landed AND NOT replica"]).toString().trim(), {
+        timeout: 60_000,
+      })
+      .toBe("1");
+    await alice.keyboard.press("Escape");
+    await send(alice, "back where it began");
+    for (const page of [bob, carol]) await expect(log(page).getByText("back where it began")).toBeVisible({ timeout: 60_000 });
+    await alice.getByRole("button", { name: "Community settings" }).click();
+    await alice.getByRole("button", { name: "Webhooks" }).click();
+    await expect(alice.getByText("Its webhooks stayed behind and don't work any more.")).toBeVisible();
+    await alice.keyboard.press("Escape");
+    await send(carol, "carol came along");
+    await expect(log(alice).getByText("carol came along")).toBeVisible({ timeout: 60_000 });
   } finally {
     for (const context of contexts) await context.close();
     for (const server of servers) await stop(server);
@@ -5285,12 +5318,11 @@ test("a member reads a community from its network's copy while its server is sto
   browser,
 }) => {
   test.setTimeout(360_000);
-  // The app as built to write a community's copies and moves, for its
-  // founder; its members' homes serve the app as released, which reads
-  // copies and follows moves.
+  // One home serves an app built to write no community's copies and moves,
+  // as those of before: it reads copies and follows moves.
   const dist = `${tmpdir()}/moose_e2e_dist_community_reads`;
   execFileSync("npx", ["vite", "build", "--outDir", dist, "--emptyOutDir"], {
-    env: { ...process.env, VITE_MOOSE_COMMUNITY_COPIES: "1" },
+    env: { ...process.env, VITE_MOOSE_COMMUNITY_COPIES: "0" },
     stdio: "ignore",
   });
   // Alice's server x keeps a network with y; Dave and Erin's home z is
@@ -5299,7 +5331,7 @@ test("a member reads a community from its network's copy while its server is sto
   const [x, y, z] = [at(80, "rx"), at(81, "ry"), at(82, "rz")];
   const origin = (s: typeof x) => `http://${s.domain}:${s.port}`;
   const peers = { MOOSE_PEER_ORIGINS: [x, y, z].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(",") };
-  const keeps = { ...peers, MOOSE_NETWORK_SERVERS: y.domain, MOOSE_WEB_DIR: dist };
+  const keeps = { ...peers, MOOSE_NETWORK_SERVERS: y.domain };
   for (const s of [x, y, z]) freshDatabase(s.db);
   const servers = [await startServer(x.db, x.domain, x.port, keeps)];
   const contexts: BrowserContext[] = [];
@@ -5309,8 +5341,8 @@ test("a member reads a community from its network's copy while its server is sto
     })
       .toString()
       .trim();
-    servers.push(await startServer(y.db, y.domain, y.port, { ...peers, MOOSE_WEB_DIR: dist, MOOSE_NETWORK: invite }));
-    servers.push(await startServer(z.db, z.domain, z.port, peers));
+    servers.push(await startServer(y.db, y.domain, y.port, { ...peers, MOOSE_NETWORK: invite }));
+    servers.push(await startServer(z.db, z.domain, z.port, { ...peers, MOOSE_WEB_DIR: dist }));
     await expect
       .poll(() => fetch(`http://127.0.0.1:${x.port}/v1/network`).then((r) => r.json()), { timeout: 90_000, intervals: [2_000] })
       .toEqual({ servers: [y.domain] });
@@ -5380,7 +5412,7 @@ test("a member reads a community from its network's copy while its server is sto
     await found(alice, x, "Lantern club", "Alice");
     await expect(await settings(alice)).toContainText(`${x.domain} is in a network with ${y.domain}`, { timeout: 60_000 });
     await copies(alice).getByRole("button", { name: `Keep copies on ${x.domain}'s network` }).click();
-    await expect(copies(alice)).toContainText(`kept on: ${y.domain}`, { timeout: 30_000 });
+    await expect(copies(alice)).toContainText(`Asked to keep its history: ${y.domain}`, { timeout: 30_000 });
     await alice.keyboard.press("Escape");
     await alice.getByRole("button", { name: "Invite people" }).click();
     await alice.getByRole("button", { name: "Create link" }).click();
@@ -5504,19 +5536,12 @@ test("an admin's app fails a community over to its network's copy while its serv
   browser,
 }) => {
   test.setTimeout(420_000);
-  // Every app as built to write a community's copies and failovers.
-  const dist = `${tmpdir()}/moose_e2e_dist_community_failover`;
-  execFileSync("npx", ["vite", "build", "--outDir", dist, "--emptyOutDir"], {
-    env: { ...process.env, VITE_MOOSE_COMMUNITY_COPIES: "1" },
-    stdio: "ignore",
-  });
   // Alice's server x keeps a network with y; Dave's home z is outside it.
   const at = (n: number, name: string) => ({ port: PORT + n, domain: `${name}.localhost`, db: `${DB}_${name}` });
   const [x, y, z] = [at(85, "fx"), at(86, "fy"), at(87, "fz")];
   const origin = (s: typeof x) => `http://${s.domain}:${s.port}`;
   const peers = {
     MOOSE_PEER_ORIGINS: [x, y, z].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(","),
-    MOOSE_WEB_DIR: dist,
   };
   const keeps = { ...peers, MOOSE_NETWORK_SERVERS: y.domain };
   for (const s of [x, y, z]) freshDatabase(s.db);
@@ -5590,7 +5615,7 @@ test("an admin's app fails a community over to its network's copy while its serv
     await alice.getByRole("button", { name: "Community settings" }).click();
     await expect(copies(alice)).toContainText(`${x.domain} is in a network with ${y.domain}`, { timeout: 60_000 });
     await copies(alice).getByRole("button", { name: `Keep copies on ${x.domain}'s network` }).click();
-    await expect(copies(alice)).toContainText(`kept on: ${y.domain}`, { timeout: 30_000 });
+    await expect(copies(alice)).toContainText(`Asked to keep its history: ${y.domain}`, { timeout: 30_000 });
     await alice.keyboard.press("Escape");
     await alice.getByRole("button", { name: "Invite people" }).click();
     await alice.getByRole("button", { name: "Create link" }).click();

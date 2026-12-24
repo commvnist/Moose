@@ -458,6 +458,8 @@ export type Request =
   | { op: "setCommunityCopies"; on: boolean }
   /// Moves the community shown to `to`, a server keeping its copy.
   | { op: "moveCommunity"; to: string }
+  /// Answers with a `CopyState` by server, for each its log names.
+  | { op: "copyStates" }
   /// Revokes each live invite link of the community shown that is for
   /// anyone and reveals its code when used: none may stand while servers
   /// keep copies of it.
@@ -1303,6 +1305,9 @@ export interface Screen {
   /// member who may manage it where the app writes them and its server
   /// keeps them; null otherwise.
   copies: CommunityCopies | null;
+  /// The community shown has moved, or moved back: its webhooks and bots
+  /// stayed with what it was on the server it began on.
+  moved: boolean;
 }
 
 /// What notifies a device about a server's messages.
@@ -1354,18 +1359,22 @@ export interface KeyChange {
   hold: boolean;
 }
 
+/// How a server named to keep a copy of a community says its copy is;
+/// `unknown` where it doesn't answer.
+export type CopyState = "ready" | "copying" | "none" | "unknown";
+
 export interface CommunityCopies {
   /// The server hosting it now.
   hub: string;
   /// The servers in a network with its server that keep copies of
   /// communities, and are not yet named.
   network: string[];
-  /// The servers its log names to keep copies of it.
+  /// The servers its log names to keep copies of it, but the one it is on.
   named: string[];
   /// Live invite links for anyone that reveal their code: revoked first.
   revealing: number;
   /// The servers it may move to: those named that keep copies of
-  /// communities, but the one it is on.
+  /// communities.
   moveTo: string[];
 }
 

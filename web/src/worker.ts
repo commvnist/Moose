@@ -113,6 +113,7 @@ import type {
   FriendRequest,
   Handover,
   HomeScreen,
+  CopyState,
   FoundMessage,
   Opened,
   Remembered as Desk,
@@ -1756,6 +1757,7 @@ function emptyScreen(host: string): Screen {
     blocked: { keys: [], people: [] },
     places: {},
     copies: null,
+    moved: false,
   };
 }
 
@@ -2124,10 +2126,10 @@ function tabs(): ServerTab[] {
 
 /// Whether the app writes what apps before 0.3.0 refuse in a community:
 /// invites that a join proves rather than reveals, a community's copies on
-/// its server's network, and moving or failing one over (off unless built
-/// with `VITE_MOOSE_COMMUNITY_COPIES=1`; design 0002, "Older apps").
+/// its server's network, and moving or failing one over (on unless built
+/// with `VITE_MOOSE_COMMUNITY_COPIES=0`; design 0002, "Older apps").
 /// Apps read them either way.
-const COMMUNITY_COPIES = import.meta.env.VITE_MOOSE_COMMUNITY_COPIES === "1";
+const COMMUNITY_COPIES = import.meta.env.VITE_MOOSE_COMMUNITY_COPIES !== "0";
 const MANAGE_SERVER = 1n << 1n;
 /// Whether each server's card says it keeps and serves copies of
 /// communities, by host, and when it was read; asked once at a time.
@@ -2163,23 +2165,33 @@ function keepsCommunityCopies(host: string): boolean {
 }
 
 /// The copies of community `c` its member may turn on or off, where the
-/// app writes them, the member may manage the server and its server's
-/// card says it keeps copies of communities.
+/// app writes them, the member may manage the server, and its server is in a
+/// network and says on its card that it keeps copies of communities, or some
+/// are named already.
 function communityCopies(c: Conn | undefined): CommunityCopies | null {
   const community = c?.screen.view?.community;
   if (!COMMUNITY_COPIES || !c || !engineOf(c) || !community || !c.screen.view?.member) return null;
+  // Read from a copy, nothing about it can change.
+  if (c.community && readOnly(c.community)) return null;
   const hub = c.community?.host ?? c.host;
-  if ((BigInt(community.permissions) & MANAGE_SERVER) === 0n || !keepsCommunityCopies(hub)) return null;
-  const named = community.replicaServers;
-  const network = networkOf(hub).filter((d) => {
+  if ((BigInt(community.permissions) & MANAGE_SERVER) === 0n) return null;
+  // The server it moved to is one its log names: not another beside itself.
+  // Its former one isn't, and may be named to have it back.
+  const named = community.replicaServers.filter((d) => d !== serverName(hub));
+  const peers = networkOf(hub);
+  // Those named can be told to stop, whatever this server's card says.
+  const takes = keepsCommunityCopies(hub);
+  if (named.length === 0 && (peers.length === 0 || !takes)) return null;
+  const network = peers.filter((d) => {
+    if (!takes) return false;
     const host = hostFor(d);
-    return !named.includes(d) && host !== null && keepsCommunityCopies(host);
+    return !named.includes(d) && d !== serverName(hub) && host !== null && keepsCommunityCopies(host);
   });
-  // A move goes only to a server its log names to keep a copy, never to
-  // the one it is on.
+  // A move goes only to a server its log names to keep a copy.
   const moveTo = named.filter((d) => {
+    if (!takes) return false;
     const host = hostFor(d);
-    return d !== serverName(hub) && host !== null && keepsCommunityCopies(host);
+    return host !== null && keepsCommunityCopies(host);
   });
   return { hub: serverName(hub), network, named, revealing: community.revealingInvites, moveTo };
 }
@@ -2193,9 +2205,8 @@ function setCommunityCopies(on: boolean, page?: string) {
   const copies = communityCopies(c);
   if (!copies) throw new Problem("Copies of this community can't be kept on other servers from this app.");
   if (on && copies.revealing > 0) throw new Problem("Revoke the invite links for anyone first.");
-  const add = on ? copies.network.slice(0, 16 - copies.named.length) : [];
-  // The hub keeps the copy it serves the community from.
-  const remove = on ? [] : copies.named.filter((d) => d !== copies.hub);
+  const add = on ? copies.network.slice(0, 16 - c.screen.view!.community!.replicaServers.length) : [];
+  const remove = on ? [] : copies.named;
   if (add.length === 0 && remove.length === 0) {
     throw new Problem(on ? "No other server in this server's network keeps copies of communities now." : "No copies are kept on other servers.");
   }
@@ -2204,6 +2215,53 @@ function setCommunityCopies(on: boolean, page?: string) {
     throw new Problem(c.screen.notice ?? "The change couldn't be signed.");
   }
   flush(c);
+}
+
+/// Asks `target`'s server for its copy of the community `root` that `hub`
+/// hosts; null where it doesn't answer in `ms`.
+async function askCopy(target: Conn, hub: { host: string; space: string }, root: string, ms: number): Promise<ReplicaAnswer | null> {
+  const from = serverName(hub.host);
+  let done!: (answer: ReplicaAnswer) => void;
+  const answer = new Promise<ReplicaAnswer>((resolve) => (done = resolve));
+  target.keeping.push({ from, space: hub.space, done });
+  target.session!.ask_replica(from, hub.space, root, Date.now());
+  after(target);
+  const a = await within(answer, ms);
+  if (a === null) target.keeping = target.keeping.filter((k) => k.done !== done);
+  return a;
+}
+
+/// How long the servers named to keep copies may take to say how theirs is.
+const COPY_STATE_MS = 10_000;
+
+/// How the copy of the shown community is at each server its log names to
+/// keep one: being named doesn't mean that it holds one.
+async function copyStates(page?: string): Promise<Record<string, CopyState>> {
+  const c = shown(page);
+  const root = engineOf(c)?.root_hash();
+  const hub = c.community ? { host: c.community.host, space: c.community.space } : { host: c.host, space: "0" };
+  const states = (communityCopies(c)?.named ?? []).map(async (to): Promise<[string, CopyState]> => {
+    const host = hostFor(to);
+    if (!host || !root) return [to, "unknown"];
+    if (!c.member && !conns.has(host)) copyConns.add(host);
+    const target = c.member ? memberConnFor(c.host, host) : connFor(host);
+    const until = Date.now() + COPY_STATE_MS;
+    target.movesHere++;
+    try {
+      while (!target.signedIn || !target.session) {
+        if (Date.now() > until) return [to, "unknown"];
+        await new Promise((done) => setTimeout(done, 200));
+      }
+      const a = await askCopy(target, hub, root, Math.max(0, until - Date.now()));
+      if (a === null) return [to, "unknown"];
+      if (a.type === "replicaRefused") return [to, "none"];
+      return [to, a.stage === "ready" ? "ready" : "copying"];
+    } finally {
+      target.movesHere--;
+      closeIfIdle(target);
+    }
+  });
+  return Object.fromEntries(await Promise.all(states));
 }
 
 /// Moves the shown community to `to`, a server its log names to keep a
@@ -2240,19 +2298,10 @@ async function moveCommunity(to: string, page?: string) {
           continue;
         }
         moveWaitsFor(to, null);
-        const from = serverName(hub.host);
-        const a = await within(
-          new Promise<ReplicaAnswer>((done) => {
-            target.keeping.push({ from, space: hub.space, done });
-            target.session!.ask_replica(from, hub.space, root, Date.now());
-            after(target);
-          }),
-          Math.min(ASK_TIMEOUT_MS, deadline - Date.now()),
-        );
+        const a = await askCopy(target, hub, root, Math.min(ASK_TIMEOUT_MS, deadline - Date.now()));
         if (a === null) {
           why = `${to} didn't answer in time.`;
           moveWaitsFor(to, why);
-          target.keeping = target.keeping.filter((k) => k.from !== from || k.space !== hub.space);
           continue;
         }
         if (a.type === "replicaRefused") throw notMoved("community", a.message);
@@ -2384,6 +2433,7 @@ function pushNow() {
       })),
     },
     copies: communityCopies(c),
+    moved: !!c?.community && (hubOf(c.community).host !== c.host || hubOf(c.community).space !== "0"),
     moveWaits: Object.fromEntries(moveWaits),
   });
   if (changed) postMessage({ type: "screen", change: changed } satisfies Push);
@@ -8950,8 +9000,8 @@ function replicaAnswered(home: Conn, event: Extract<EngineEvent, { type: "replic
 /// it reads only with this on) when its server has been out of reach for
 /// 15 minutes (on unless the app is built with `VITE_MOOSE_FAILOVER=0`).
 /// A community, read from a copy a server keeps for its network, fails
-/// over the same way, but only with `VITE_MOOSE_COMMUNITY_COPIES=1` as
-/// well, and only by a member who may manage its server.
+/// over the same way, unless built with `VITE_MOOSE_COMMUNITY_COPIES=0`, and
+/// only by a member who may manage its server.
 const FAILOVER = import.meta.env.VITE_MOOSE_FAILOVER !== "0";
 /// How long a conversation's server stays out of reach before the app
 /// fails it over to the copy it reads, as that copy's server itself
@@ -14838,6 +14888,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       push();
       return null;
     }
+    case "copyStates":
+      return copyStates(on);
     case "moveCommunity":
       await moveCommunity(request.to, on);
       push();
