@@ -8195,6 +8195,7 @@ function homeScreen(): HomeScreen | null {
     heardKeys: saved.heardKeys === true,
     // One listed again since it was signed out is shown as listed only.
     ...(ownsServer(home) && home.hostState ? { hostState: named(home, home.hostState) } : {}),
+    ...(passwordKnown === false ? { noPassword: true } : {}),
     signedOut: signedOut.filter((d) => !info(keysOf(saved!).document).devices.some((l) => l.device === d.device)),
     notice: homeNotice,
   };
@@ -10473,7 +10474,11 @@ type VaultList = "servers" | "friends" | "conversations" | "verified" | "blocked
 
 /// `items`, the account's vault as its home gave it just now.
 function noteVault(items: VaultItem[]): VaultItem[] {
-  passwordKnown = items.some((i) => i.item === "wrap/password");
+  const has = items.some((i) => i.item === "wrap/password");
+  if (has !== passwordKnown) {
+    passwordKnown = has;
+    push();
+  }
   return items;
 }
 
@@ -11854,6 +11859,7 @@ async function setPassword(token: string, vaultKey: string, next: string, proof:
       const items = await vaultItems(token).catch(() => []);
       if (!items.some((i) => i.item === "wrap/password" && i.ciphertext === wrapped)) throw error;
     }
+    passwordKnown = true;
     if (saved?.token === token) {
       holdSignIn({ exportKey: made.exportKey });
       const by = await passwordOf(wrapped);
@@ -11974,6 +11980,8 @@ async function readNotices() {
       ownSignIn = null;
       void noticesSeen([own.id]).catch((error: unknown) => console.warn("moose: this device's own sign-in is told of here:", error));
     }
+    const linked = accountNotices.filter((n) => n.kind === "sign-in" && n.device_key && askedUnder.has(n.device_key)).map((n) => n.id);
+    if (linked.length) void noticesSeen(linked).catch((error: unknown) => console.warn("moose: this device's own sign-in is told of here:", error));
     push();
   } catch (error) {
     console.warn("moose: the account's notices weren't read:", error);
@@ -12547,6 +12555,12 @@ interface LinkedAccount {
   vaultSeen?: VaultSeen;
 }
 let signInDevice: PendingDevice | null = null;
+/// The account a signed-in device sent to this one, which kept its own and is
+/// signed out of it, until the person confirms it.
+let sentAgain: LinkedAccount | null = null;
+/// The keys this device asked for such a session under. Its home tells of
+/// each as a sign-in, which here was this device's own.
+const askedUnder = new Set<string>();
 
 async function pendingDevice(): Promise<PendingDevice> {
   signInDevice ??= (await store?.loadSigningIn<PendingDevice>()) ?? null;
@@ -12715,8 +12729,12 @@ async function linkCode(): Promise<{ code: string }> {
   const signedIn = await relayGet(link, 1);
   if (!/^[A-Za-z0-9_-]{43}$/.test(signedIn)) throw new Problem(LINK_GONE);
   link.signedIn = signedIn;
-  const device = await pendingDevice();
-  await relayPut(link, 2, link_seal_to_signed_in(signedIn, JSON.stringify({ deviceKey: device.deviceKey })));
+  // The home makes such a session only for a device it doesn't list, so one
+  // that kept its account asks under a key made for this, and names its own
+  // once it has the session (`linkAgain`).
+  const { deviceKey } = saved ? (JSON.parse(new_device()) as { deviceKey: string }) : await pendingDevice();
+  if (saved) askedUnder.add(deviceKey);
+  await relayPut(link, 2, link_seal_to_signed_in(signedIn, JSON.stringify({ deviceKey })));
   return { code: link_code(link.public, signedIn) };
 }
 
@@ -12745,6 +12763,12 @@ async function linkFinish(): Promise<{ address: string }> {
   if (me.status === 401) throw new Problem(LINK_GONE);
   if (!me.ok) throw new Problem(noAnswer("Your server", me.status, "Start again on the new device."));
   account.name = ((await me.json()) as { name: string }).name;
+  if (saved) {
+    await onlyOwn(account);
+    if (sentAgain) void signOut(sentAgain.token);
+    sentAgain = account;
+    return linkedAddress(account);
+  }
   const device = await pendingDevice();
   if (device.linked) void signOut(device.linked.token);
   device.linked = account;
@@ -12755,6 +12779,7 @@ async function linkFinish(): Promise<{ address: string }> {
 /// As the new device: the account a link sent that is still to be signed
 /// in to, as after a sign-in whose answer was lost.
 async function linkKept(): Promise<{ address: string } | null> {
+  if (saved) return sentAgain && linkedAddress(sentAgain);
   signInDevice ??= (await store?.loadSigningIn<PendingDevice>()) ?? null;
   return signInDevice?.linked ? linkedAddress(signInDevice.linked) : null;
 }
@@ -12762,6 +12787,7 @@ async function linkKept(): Promise<{ address: string } | null> {
 /// As the new device: signs in to the account a link sent, once the
 /// person confirmed it. A failure keeps it, so trying again finishes.
 async function linkUse(inviteCode?: string) {
+  if (saved) return linkAgain();
   const device = await pendingDevice();
   const account = device.linked;
   if (!account) throw new Problem("Start linking again.");
@@ -12783,8 +12809,49 @@ async function linkUse(inviteCode?: string) {
   await signInWith({ token: account.token, name: account.name }, device, account.vaultKey, items, { inviteCode, seen: account.vaultSeen });
 }
 
+/// As a device that kept its account and is signed out of it: signs in to it
+/// again with what a link sent, keeping everything it has.
+async function linkAgain() {
+  const account = sentAgain;
+  if (!saved || !account) throw new Problem("Start linking again.");
+  const listed = await authed(account.token, "GET", "/v1/account/vault");
+  if (listed.status === 401) {
+    sentAgain = null;
+    throw new Problem("That sign-in has ended. Show a new link and link this device again.", "LINK_ENDED");
+  }
+  if (!listed.ok) throw new Problem(await refusalOf(listed, "Your server"));
+  // The vault key is the other device's word: taken only where it opens this
+  // very account's vault.
+  const { identitySeed, deviceSeed } = keysOf(saved);
+  const kept = ((await listed.json()) as { items: VaultItem[] }).items.find((i) => i.item === "identity");
+  let opens = false;
+  try {
+    const held = JSON.parse(new TextDecoder().decode(vault_open(account.vaultKey, "identity", kept!.ciphertext))) as { identitySeed: string };
+    opens = held.identitySeed === identitySeed;
+  } catch {
+    // It doesn't.
+  }
+  if (!opens) {
+    void signOut(account.token);
+    sentAgain = null;
+    throw new Problem("What your other device sent doesn't open your account. Show a new link and link this device again.", "LINK_ENDED");
+  }
+  const named = await authed(account.token, "PUT", "/v1/account/session", { device_key: public_key_of(deviceSeed) });
+  // Refused where this device was taken off the account, which it then hears
+  // of as it signs in.
+  if (!named.ok && named.status !== 400) throw new Problem(await refusalOf(named, "Your server"));
+  sentAgain = null;
+  saved.vaultKey = account.vaultKey;
+  await signedInAgain(account.token, account.name);
+}
+
 /// As the new device: refuses the account a link sent.
 async function linkDecline() {
+  if (saved) {
+    if (sentAgain) void signOut(sentAgain.token);
+    sentAgain = null;
+    return;
+  }
   const device = await pendingDevice();
   if (!device.linked) return;
   void signOut(device.linked.token);
@@ -12800,7 +12867,9 @@ async function linkAccept(text: string): Promise<{ address: string }> {
   const parsed = parseLink(text);
   if (!parsed) throw new Problem(`That isn't a link from "Use a signed-in device". They look like ${location.protocol}//${location.host}/link#…`);
   if (parsed.host !== location.host) {
-    throw new Problem(`That link signs in at ${parsed.host}, but this device's account is at ${location.host}.`);
+    throw new Problem(
+      `That link signs in at ${parsed.host}, but your account is at ${location.host}. On the new device, open Moose at ${location.host} and choose "Use a signed-in device" there.`,
+    );
   }
   if (linking) linking.ended = true;
   const key = JSON.parse(link_key()) as { secret: string; public: string };
@@ -12905,17 +12974,22 @@ async function signedInBy(
   how: SignInWays,
 ) {
   if (device.pending) return signInWith(session, device.pending, vaultKey, items, how);
-  const here = await accountHere(session.name);
-  if (!saved || !here) {
-    signOut(session.token);
-    throw new Problem(
-      here === null
-        ? "Can't reach your server. Check your connection and try again."
-        : "That's another account than the one on this device.",
-    );
-  }
+  await onlyOwn(session);
+  if (!saved) return;
   saved.vaultKey = vaultKey;
   await signedInAgain(session.token, session.name);
+}
+
+/// Ends `session` and throws, unless it is of the account this device kept.
+async function onlyOwn(session: { token: string; name: string }) {
+  const here = await accountHere(session.name);
+  if (here) return;
+  void signOut(session.token);
+  throw new Problem(
+    here === null
+      ? "Can't reach your server. Check your connection and try again."
+      : "That's another account than the one on this device.",
+  );
 }
 
 /// A sign-in stopped before this device joined the account, as its home
@@ -16025,7 +16099,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const wrapped = items.find((i) => i.item === "wrap/password");
       if (!wrapped) {
         void signOut(session.token);
-        throw new Problem("This account has no password set. Sign in with its passkey.");
+        throw new Problem('This account has no password. Sign in with its passkey in a browser, or choose "Use a signed-in device" below.');
       }
       const vaultKey = unwrap_for_password(wrapped.ciphertext, exportKey);
       await signedInBy(session, device!, vaultKey, items, { inviteCode: request.inviteCode, byPassword: true });

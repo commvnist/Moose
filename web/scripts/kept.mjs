@@ -57,6 +57,7 @@ const KEPT = {
   "web/src/previews.ts": [`"moose.previews"`],
   "web/src/callVolume.ts": [`"moose.callVolumes"`],
   "web/src/appearance.ts": [`"moose.appearance"`],
+  "web/src/AccountNotices.tsx": [`"moose.passwordLater"`],
   "web/src/Setup.tsx": [`"moose.setup"`, `"moose.adminSeen"`],
   "web/src/MachineNotices.tsx": [`"moose.machine"`],
   "web/sw/sw.js": [`\`moose-\${RELEASE}\``, `startsWith("moose-")`, `"moose-push"`],

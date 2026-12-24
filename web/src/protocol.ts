@@ -1684,6 +1684,9 @@ export interface HomeScreen {
   /// How the machine of the account's own server is doing, for the owner of
   /// that server's community, where the server says.
   hostState?: HostState;
+  /// The account has no password: only its passkeys sign in to it, which the
+  /// apps can't use.
+  noPassword?: true;
   /// Devices off the account that nobody told to delete what they kept.
   signedOut: { device: string; label: string }[];
   notice: string | null;

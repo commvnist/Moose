@@ -5,9 +5,12 @@
 import { useState } from "react";
 import { APP } from "./name";
 import { full, sentence, when } from "./dates";
-import type { AccountChange } from "./protocol";
+import { localSettings } from "./localSettings";
+import type { AccountChange, HomeScreen } from "./protocol";
 import { client } from "./session";
 import { ChangeKeys, openSettings } from "./Settings";
+import { ChangePassword } from "./SignIn";
+import { inApp } from "./system";
 import { say } from "./ui/Notice";
 
 const seen = (ids: number[]) =>
@@ -59,6 +62,42 @@ export function ListsFrom({ at }: { at: number }) {
           OK
         </button>
       </div>
+    </div>
+  );
+}
+
+/// When the person last put off setting a password, on this device (Unix ms).
+const putOff = localSettings<{ at: number }>("moose.passwordLater", (saved) => {
+  const at = (saved as { at?: unknown } | null)?.at;
+  return { at: typeof at === "number" ? at : 0 };
+});
+const LATER_MS = 30 * 24 * 3600 * 1000;
+
+/// Whether to tell of `NoPassword`: in the apps, which can't use passkeys, so
+/// that the end of a sign-in there leaves only another signed-in device or
+/// the recovery key.
+export function useNoPassword(home: HomeScreen | null): boolean {
+  const { at } = putOff.use();
+  return inApp && home?.noPassword === true && Date.now() - at > LATER_MS;
+}
+
+export function NoPassword({ home }: { home: HomeScreen }) {
+  const [setting, setSetting] = useState(false);
+  return (
+    <div className="banner" role="region" aria-label="You have no password">
+      <p role="status">
+        <strong>Set a password to stay able to sign in here.</strong> You sign in with a passkey, which this app can't use.
+        Your sign-in here ends after 90 days at most, or after 30 days without opening the app.
+      </p>
+      <div className="row">
+        <button type="button" onClick={() => putOff.set({ at: Date.now() })}>
+          Not now
+        </button>
+        <button type="button" onClick={() => setSetting(true)}>
+          Set a password…
+        </button>
+      </div>
+      {setting && <ChangePassword home={home} onClose={() => setSetting(false)} />}
     </div>
   );
 }

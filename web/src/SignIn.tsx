@@ -11,6 +11,7 @@ import type { Deleted, HomeScreen, Screen } from "./protocol";
 import { client } from "./session";
 import { KEY_HERE } from "./recovery";
 import { SaveRecoveryKey, showLast } from "./Setup";
+import { inApp } from "./system";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, say } from "./ui/Notice";
@@ -63,6 +64,12 @@ export function SignOut({ home, screen, onClose }: { home: HomeScreen; screen: S
           Your account, friends and servers stay. To come back, sign in as <strong>{home.address}</strong> with your
           password or passkey: no one can reset it for you.
         </p>
+        {inApp && home.noPassword && (
+          <Notice kind="warning" still>
+            You have no password, and this app can't use your passkey. To come back here without another signed-in device, set a
+            password first, under Account.
+          </Notice>
+        )}
         {(screen.recoveryState === "plain" || screen.recoveryState === "copy") && (
           <Notice
             kind="warning"
@@ -93,17 +100,25 @@ export function SignOut({ home, screen, onClose }: { home: HomeScreen; screen: S
 }
 
 export function ChangePassword({ home, onClose }: { home: HomeScreen; onClose: () => void }) {
-  const [needs, setNeeds] = useState<{ password: boolean; names: string[] } | null>(null);
+  const [needs, setNeeds] = useState<{ password: boolean; names: string[]; keyHere: boolean } | null>(null);
   const [current, setCurrent] = useState("");
-  /// The recovery key as typed, in place of a password that was forgotten.
+  /// The recovery key as typed, in place of a password that was forgotten or
+  /// that the account doesn't have.
   const [recovery, setRecovery] = useState<string | null>(null);
+  const first = needs?.password === false;
   const [next, setNext] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     client
-      .request<{ password: boolean; names: string[] }>({ op: "keyChangeNeeds" })
-      .then(setNeeds, (e: Error) => setError(e.message));
+      .request<{ password: boolean; names: string[]; keyHere: boolean }>({ op: "keyChangeNeeds" })
+      .then(
+        (found) => {
+          if (!found.password) setRecovery("");
+          setNeeds(found);
+        },
+        (e: Error) => setError(e.message),
+      );
   }, []);
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -115,23 +130,21 @@ export function ChangePassword({ home, onClose }: { home: HomeScreen; onClose: (
       const left = await client.request<string | null>({ op: "changePassword", current, next, ...(recovery === null ? {} : { recovery }) });
       onClose();
       if (left) showLast({ key: left, after: "Your new password works" });
-      say("Your password was changed.");
+      say(first ? "You can sign in with your password now." : "Your password was changed.");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setBusy(false);
     }
   }
-  if (needs && !needs.password) {
-    return (
-      <Dialog title="Change password" onClose={onClose}>
-        <p>You sign in with a passkey, so there is no password to change. Your device or password manager keeps it.</p>
-        <FormEnd action="Done" onAction={onClose} />
-      </Dialog>
-    );
-  }
   return (
-    <Dialog title="Change password" onClose={onClose}>
+    <Dialog title={first ? "Set a password" : "Change password"} onClose={onClose}>
       <form className="stack" onSubmit={(e) => void submit(e)}>
+        {first && (
+          <p>
+            You sign in with a passkey, which works only in a browser. A password also signs you in to the desktop and Android
+            apps. Your passkey goes on working.
+          </p>
+        )}
         {/* So a password manager knows whose password it replaces. */}
         <input type="text" autoComplete="username" value={home.address} readOnly hidden />
         {recovery === null ? (
@@ -148,7 +161,7 @@ export function ChangePassword({ home, onClose }: { home: HomeScreen; onClose: (
               />
             </label>
             <p className="fine">
-              If you forgot it, you can still add a device from this one, under Devices.{" "}
+              Forgot it? You can still add a device from this one, under Devices. To set a new password,{" "}
               <button
                 type="button"
                 className="link"
@@ -158,14 +171,16 @@ export function ChangePassword({ home, onClose }: { home: HomeScreen; onClose: (
                   setRecovery("");
                 }}
               >
-                Use your recovery key
+                use your recovery key
               </button>
+              .
             </p>
           </div>
         ) : (
           <label>
             <span>Recovery key</span>
             <input value={recovery} onChange={(e) => setRecovery(e.target.value)} autoComplete="off" spellCheck={false} disabled={busy} autoFocus />
+            {first && needs.keyHere && <small className="muted">{KEY_HERE}</small>}
           </label>
         )}
         <label>
@@ -183,12 +198,12 @@ export function ChangePassword({ home, onClose }: { home: HomeScreen; onClose: (
         </label>
         <p className="fine">
           {others(home) > 0 && "Your other devices stay signed in, and each is told of the change. "}
-          If someone may have used your old password, change your keys too, under Account.
+          {!first && "If someone may have used your old password, change your keys too, under Account."}
         </p>
         {error && <Notice kind="error">{error}</Notice>}
         <FormEnd
-          action="Change"
-          busy={busy && "Changing…"}
+          action={first ? "Set password" : "Change"}
+          busy={busy && (first ? "Setting it…" : "Changing…")}
           disabled={!needs || !(recovery === null ? current : recovery.trim()) || !next}
           onCancel={onClose}
         />
