@@ -1091,7 +1091,10 @@ second.
 Channels whose readers are the same people share one encryption group, so
 someone joining is added once rather than once per channel. Should that ever
 need turning off, run `sudo moose set MOOSE_GROUP_MODE=per-channel`;
-apps then give each channel a group of its own again.
+apps then give each channel a group of its own again. Switch while your
+members are online. Where Read Message History is off, a device that is away
+during the switch can't read what was written after somebody last joined or
+left while it was away, and nobody can give it those keys later.
 
 ### Bots and webhooks
 
