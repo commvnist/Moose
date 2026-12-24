@@ -8,7 +8,8 @@ name: moose
 
 # Every container's log is kept by Docker's local driver and bounded, so
 # logs never fill the disk the database writes to (Docker's default driver
-# keeps them all).
+# keeps them all). The driver knows no age, so on a quiet server they can
+# reach back months: no log is to name anyone.
 x-logging: &logging
   driver: local
   options:
@@ -35,6 +36,8 @@ services:
     mem_limit: ${MOOSE_MEMORY_MB:-1024}m
     networks: [database]
     logging: *logging
+    # Of a row it refuses it logs which rule, not what is in the row.
+    command: ["postgres", "-c", "log_error_verbosity=terse"]
     environment:
       POSTGRES_USER: moose
       POSTGRES_DB: moose

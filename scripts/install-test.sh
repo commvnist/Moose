@@ -66,6 +66,7 @@ check "the server raised its limit on open files" "(cd '$WORK/stack' && docker c
 check "websocket upgrade through caddy" "curl -sk -o /dev/null -w '%{http_code}' --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' https://$DOMAIN/v1/gateway | grep -q 101"
 check "no part of the server holds rights it doesn't name" "[ -z \"\$(docker ps -q --filter label=com.docker.compose.project=moose | xargs docker inspect -f '{{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}} {{gt .HostConfig.Memory 0}}' | grep -vxF '[ALL] [no-new-privileges:true] true')\" ]"
 check "valkey saves nothing, and keeps no list of slow commands" "[ \"\$(for of in save appendonly slowlog-log-slower-than; do docker exec moose-valkey-1 valkey-cli config get \$of; done | tr '\n' ' ')\" = 'save  appendonly no slowlog-log-slower-than -1 ' ]"
+check "the database logs no values of a row it refuses" "[ \"\$(docker exec moose-postgres-1 psql -U moose -Atqc 'SHOW log_error_verbosity')\" = terse ]"
 check "only the server reaches the database" "! docker exec moose-caddy-1 nc -zw2 postgres 5432 2>/dev/null && ! docker exec moose-livekit-1 nc -zw2 postgres 5432 2>/dev/null && [ \"\$(docker network inspect -f '{{.Internal}} {{len .Containers}}' moose_database)\" = 'true 2' ]"
 check "calls' ports and firewall are explained" "grep -q 'UDP port 7882 open' '$WORK/out2'"
 check "livekit answers through caddy" "curl -fsSk https://$DOMAIN/livekit/ >/dev/null"
@@ -1221,6 +1222,7 @@ check "the door showed in no process the script ran, nor in one that stays" "[ !
 check "nor in a log, or a file but for the settings" "[ -z \"\$(grep -rlaFf '$WORK/doors' '$WORK/stack' | grep -v '/\.env\$')\" ] && ! docker compose -p moose logs --no-color 2>&1 | grep -qFf '$WORK/doors'"
 docker rm -f moose-test-port >/dev/null
 
+check "the key over where accounts signed in from is in no backup" "[ -s \"\$(docker volume inspect -f '{{.Mountpoint}}' moose_media)/.places-key.part\" ] && [ -z \"\$(find '$WORK/stack/backups' -name '.places-key*')\" ]"
 # The server set up again from a backup, as on a new machine.
 cp -a "$backup" "$WORK/copy"
 (cd "$WORK/stack" && docker compose down -v >/dev/null 2>&1)
