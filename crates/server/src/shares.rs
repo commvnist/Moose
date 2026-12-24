@@ -68,13 +68,13 @@ impl Holder<'_> {
     }
 }
 
-/// As the log names them. Which person it is would tell, with what is
-/// stored, who sent the files there.
+/// As the log names them. Which person or server it is would tell, with what
+/// is stored, who sent the files there.
 impl std::fmt::Display for Holder<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Person(..) => f.write_str("one person"),
-            Self::Server(s, _) => write!(f, "server {s}"),
+            Self::Server(..) => f.write_str("one server"),
         }
     }
 }

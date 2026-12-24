@@ -223,7 +223,7 @@ impl Network {
             Ok(card) if card.networks.contains(id) => Shared::Yes,
             Ok(_) => Shared::No,
             Err(e) => {
-                tracing::info!(error = %e, peer = %host, "whether a server is in this server's network couldn't be read");
+                tracing::info!(error = %e, "whether a server is in this server's network couldn't be read");
                 Shared::Unknown
             }
         }
@@ -481,7 +481,7 @@ async fn copy_from(app: &Arc<App>, peer: &Host, full: &Episodes<Host>) {
             continue;
         };
         if let Err(e) = moves::keep_for_network(app, peer, r.space, root).await {
-            tracing::info!(error = ?e, peer = %peer, space = r.space, "a network peer's conversation isn't copied yet; asked again shortly");
+            tracing::info!(error = %e, peer = %peer, space = r.space, "a network peer's conversation isn't copied yet; asked again shortly");
         }
     }
 }

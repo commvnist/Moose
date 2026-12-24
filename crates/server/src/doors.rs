@@ -144,7 +144,7 @@ pub(crate) async fn given(app: &App, host: &Host, give: Give<'_>) -> bool {
         Ok(may) => may,
         Err(e) => {
             let e: ServerError = e;
-            tracing::warn!(error = %e, server = %host, "whether a server may be told this one's door couldn't be read; it isn't told now");
+            tracing::warn!(error = %e, "whether a server may be told this one's door couldn't be read; it isn't told now");
             false
         }
     }
@@ -662,7 +662,7 @@ async fn greet_and_note(app: Arc<App>, domain: Host, ours: Vec<u8>) {
     .execute(&app.pool)
     .await;
     if let Err(e) = kept {
-        tracing::warn!(error = %e, server = %domain, "that a server answered couldn't be stored; it is asked again");
+        tracing::warn!(error = %e, "that a server answered couldn't be stored; it is asked again");
     }
 }
 
@@ -770,7 +770,7 @@ pub(crate) async fn heard(app: &App, from: &Host) {
             app.doors.heard.notify_one();
         }
         Ok(_) => {}
-        Err(e) => tracing::warn!(error = %e, server = %from, "a server to greet couldn't be noted"),
+        Err(e) => tracing::warn!(error = %e, "a server to greet couldn't be noted"),
     }
 }
 
@@ -785,7 +785,7 @@ pub(crate) async fn store(app: &App, from: &Host, door: &Door) {
         Ok(rows) if rows.rows_affected() == 0 => app.doors.unnoted.store(true, Ordering::Relaxed),
         Ok(_) => {}
         Err(e) => {
-            tracing::warn!(error = %e, server = %from, "a server's door couldn't be stored; it gives it again within the hour");
+            tracing::warn!(error = %e, "a server's door couldn't be stored; it gives it again within the hour");
         }
     }
 }

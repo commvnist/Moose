@@ -491,6 +491,64 @@ async fn post_relayed(
     (status.as_u16(), code)
 }
 
+/// The hub's web server answers for it, as while it restarts.
+#[tokio::test]
+async fn a_hub_that_fails_a_relayed_request_isnt_named_in_the_log() {
+    let log = Log::of_all_threads();
+    let behind = std::sync::Arc::new(std::sync::OnceLock::new());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let hub = behind.clone();
+    let front = axum::Router::new().fallback(async move |request: axum::extract::Request| {
+        use axum::response::IntoResponse as _;
+        let (parts, body) = request.into_parts();
+        if parts.uri.path().ends_with("/submit") {
+            return axum::http::StatusCode::BAD_GATEWAY.into_response();
+        }
+        let hub: std::net::SocketAddr = *hub.get().unwrap();
+        let mut headers = parts.headers;
+        headers.remove(axum::http::header::HOST);
+        let answer = reqwest::Client::new()
+            .request(parts.method, format!("http://{hub}{}", parts.uri))
+            .headers(headers)
+            .body(axum::body::to_bytes(body, 1 << 24).await.unwrap())
+            .send()
+            .await
+            .unwrap();
+        let status = answer.status();
+        let chunks = futures_util::stream::unfold(answer, async |mut answer| {
+            let chunk = answer.chunk().await.transpose()?;
+            Some((chunk, answer))
+        });
+        (status, axum::body::Body::from_stream(chunks)).into_response()
+    });
+    tokio::spawn(async move { axum::serve(listener, front).await.unwrap() });
+    let all = servers_each(&[A, B], |i, _, c| {
+        if i == 1 {
+            c.peer_origins
+                .insert(Host::parse(A).unwrap(), origin.parse().unwrap());
+        }
+    })
+    .await;
+    let (a, b) = (&all[0], &all[1]);
+    behind.set(a.addr).unwrap();
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    at_b_bob.space = id;
+    let open = Request::OpenSpace(pb::OpenSpace::default());
+    through_home(&mut at_b_bob, &chat.bob, chat.space, open)
+        .await
+        .unwrap();
+    let asked = Request::GetPresence(pb::GetPresence {});
+    send_to_hub(&mut at_b_bob, &chat.bob, chat.space, asked).await;
+    let line = log.line("a relayed request's answer didn't come").await;
+    assert!(
+        line.contains("it answered 502") && !line.contains(A),
+        "{line}"
+    );
+}
+
 /// The hub refuses a relayed request its member's device didn't sign for
 /// it, one taken before, one too old, one relayed by a server that isn't
 /// the member's home, and one from a device removed from the member's

@@ -322,7 +322,7 @@ impl reqwest::dns::Resolve for PublicOnly {
                 .filter(|a| public_address(a.ip()))
                 .collect();
             if found.is_empty() {
-                return Err(format!("{host} has no public address").into());
+                return Err("it has no public address".into());
             }
             let addrs: reqwest::dns::Addrs = Box::new(found.into_iter());
             Ok(addrs)
@@ -412,9 +412,8 @@ impl Names {
 
 /// A failure reading another server's card.
 #[derive(Debug, thiserror::Error)]
-#[error("reading {domain}'s server card: {cause}")]
+#[error("reading its server card: {cause}")]
 pub struct PeerError {
-    domain: String,
     cause: String,
 }
 
@@ -546,7 +545,6 @@ impl Strangers {
             .inspect_err(|_| {
                 if self.refused.first((), now) {
                     tracing::warn!(
-                        from = crate::community::site(ip),
                         "a network named more servers unknown here than are looked up for one; more are refused for now"
                     );
                 }
@@ -737,7 +735,6 @@ impl Peers {
         }
         if self.failed_lately(domain) {
             return Err(PeerError {
-                domain: domain.to_string(),
                 cause: "its last read failed under a minute ago; not read again yet".into(),
             });
         }
@@ -750,10 +747,7 @@ impl Peers {
                     failed.retain(|_, at| now.duration_since(*at) < FAILURE_KEPT);
                 }
                 failed.insert(domain.clone(), now);
-                return Err(PeerError {
-                    domain: domain.to_string(),
-                    cause,
-                });
+                return Err(PeerError { cause });
             }
         };
         self.hold(domain, card.clone());
@@ -988,7 +982,7 @@ impl Peers {
             }
         };
         let answer = self.ask(domain, path, request).await;
-        let answer = body_within(answer, domain, path, max_bytes).await?;
+        let answer = body_within(answer, max_bytes).await?;
         Ok(Answer {
             door: door.is_some(),
             ..answer
@@ -1015,16 +1009,11 @@ impl Peers {
                 .body(body.clone())
                 .timeout(timeout)
         };
-        let mut response = self
-            .ask(domain, path, request)
-            .await
-            .map_err(|e| said(domain, path, e))?;
+        let mut response = self.ask(domain, path, request).await.map_err(said)?;
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|e| said(domain, path, e))? {
+        while let Some(chunk) = response.chunk().await.map_err(said)? {
             if body.len() + chunk.len() > max_bytes {
-                return Err(format!(
-                    "{domain}{path} answered more than {max_bytes} bytes"
-                ));
+                return Err(format!("it answered more than {max_bytes} bytes"));
             }
             body.extend_from_slice(&chunk);
         }
@@ -1053,8 +1042,8 @@ impl Peers {
         };
         tokio::time::timeout(timeout, self.ask(domain, path, request))
             .await
-            .map_err(|_| format!("{domain}{path} didn't answer within {timeout:?}"))?
-            .map_err(|e| said(domain, path, e))
+            .map_err(|_| format!("it didn't answer within {timeout:?}"))?
+            .map_err(said)
     }
 
     /// `GET path` at `domain`, unsigned, under the same fetch rules as
@@ -1068,7 +1057,7 @@ impl Peers {
     ) -> Result<Answer, String> {
         let request = |client: &reqwest::Client, url| client.get(url).timeout(timeout);
         let answer = self.ask(domain, path, request).await;
-        body_within(answer, domain, path, max_bytes).await
+        body_within(answer, max_bytes).await
     }
 
     /// As [`Peers::get_public`], and through `door` where that server isn't
@@ -1093,7 +1082,7 @@ impl Peers {
         if answer.as_ref().is_ok_and(astray) {
             return Ok(None);
         }
-        body_within(answer, domain, path, max_bytes).await.map(Some)
+        body_within(answer, max_bytes).await.map(Some)
     }
 
     async fn read(&self, domain: &Host) -> Result<Card, String> {
@@ -1110,10 +1099,9 @@ async fn card_of(
     answer: reqwest::Result<reqwest::Response>,
     domain: &Host,
 ) -> Result<Card, String> {
-    let Answer { status, body, .. } =
-        body_within(answer, domain, CARD_PATH, CARD_MAX_BYTES).await?;
+    let Answer { status, body, .. } = body_within(answer, CARD_MAX_BYTES).await?;
     if status != reqwest::StatusCode::OK {
-        return Err(format!("{domain}{CARD_PATH} answered {status}"));
+        return Err(format!("it answered {status}"));
     }
     read_card(&body, domain)
 }
@@ -1126,7 +1114,7 @@ pub(crate) fn read_card(body: &[u8], domain: &Host) -> Result<Card, String> {
     key.verify(Purpose::ServerCard, &signed)
         .map_err(|_| "the card isn't signed by the key it gives".to_string())?;
     if Host::parse(&card.domain).ok().as_ref() != Some(domain) {
-        return Err(format!("the card names {:?}", card.domain));
+        return Err("the card names another server".into());
     }
     Ok(Card {
         key,
@@ -1263,21 +1251,20 @@ pub struct Answer {
     pub door: bool,
 }
 
-/// What went wrong with a request for `path` at `domain`, without the
-/// address it was sent to: a private server's has its secret in it.
-pub(crate) fn said(domain: &Host, path: &str, e: reqwest::Error) -> String {
-    format!("{domain}{path}: {}", e.without_url())
+/// What went wrong with a request to another server, without the address it
+/// was sent to: a private server's has its secret in it, a path may name a
+/// person, and where people are at home isn't for the log.
+pub(crate) fn said(e: reqwest::Error) -> String {
+    e.without_url().to_string()
 }
 
-/// What `answer`, to a request for `path` at `domain`, says, failing past
+/// What `answer`, to a request to another server, says, failing past
 /// `max_bytes` of body.
 pub(crate) async fn body_within(
     answer: reqwest::Result<reqwest::Response>,
-    domain: &Host,
-    path: &str,
     max_bytes: usize,
 ) -> Result<Answer, String> {
-    let mut response = answer.map_err(|e| said(domain, path, e))?;
+    let mut response = answer.map_err(said)?;
     let retry_after = response
         .headers()
         .get(header::RETRY_AFTER)
@@ -1289,11 +1276,9 @@ pub(crate) async fn body_within(
         max_bytes.max(REFUSAL_BYTES)
     };
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|e| said(domain, path, e))? {
+    while let Some(chunk) = response.chunk().await.map_err(said)? {
         if body.len() + chunk.len() > max_bytes {
-            return Err(format!(
-                "{domain}{path} answered more than {max_bytes} bytes"
-            ));
+            return Err(format!("it answered more than {max_bytes} bytes"));
         }
         body.extend_from_slice(&chunk);
     }
@@ -1473,9 +1458,10 @@ mod tests {
         assert!(!reached(&inside).await, "the server connected to itself");
     }
 
-    /// What fails names the server and the path, never the address asked.
+    /// What fails is logged by many callers, none of which wants to say who
+    /// has an account where.
     #[tokio::test]
-    async fn an_error_names_the_server_and_not_the_address_asked() {
+    async fn an_error_names_neither_the_server_the_path_nor_the_address_asked() {
         use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1512,8 +1498,9 @@ mod tests {
         );
         errors.push(streamed.await.unwrap_err());
         for error in errors {
-            assert!(error.contains("far.example"), "{error}");
-            assert!(!error.contains(&address.port().to_string()), "{error}");
+            for told in ["far.example", "/v1/x", &address.port().to_string()] {
+                assert!(!error.contains(told), "{error}");
+            }
         }
     }
 

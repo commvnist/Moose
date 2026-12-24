@@ -1463,7 +1463,7 @@ impl CommunityService {
         .bind(i64::try_from(sequence).unwrap_or(i64::MAX))
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| tracing::warn!(error = ?e, "reading when a join was stored failed"))
+        .map_err(|e| tracing::warn!(error = %e, "reading when a join was stored failed"))
         .ok()
         .flatten();
         let at = u64::try_from(at?).ok()?;
@@ -2838,9 +2838,9 @@ impl CommunityService {
         } = over.err()?;
         if tell {
             let space = self.space;
-            let hex = |key: &PublicKey| -> String {
-                key.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
-            };
+            // As the app names someone whose name it can't read, in the
+            // audit log and among the bans: enough to find them there.
+            let hex = |key: &PublicKey| crate::media::hex(&key.as_bytes()[..4]);
             let most = most.iter().map(hex).collect::<Vec<_>>().join(" ");
             match who {
                 Whose::Person(who) => {
@@ -3604,6 +3604,16 @@ fn gone() -> ApiError {
 pub enum Failure {
     Refused(ApiError),
     Server(ServerError),
+}
+
+/// As the log says it.
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(e) => f.write_str(&e.message),
+            Self::Server(e) => e.fmt(f),
+        }
+    }
 }
 
 impl From<ApiError> for Failure {

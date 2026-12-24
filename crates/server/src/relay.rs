@@ -196,7 +196,6 @@ impl Room {
         }
         if self.waits.first(hub.clone(), Instant::now()) {
             tracing::warn!(
-                hub = %hub,
                 "relayed conversations fill the memory kept for one person, one server or all; more of them wait"
             );
         }
@@ -1108,7 +1107,7 @@ impl Link {
                 return;
             }
             Err(e) => {
-                tracing::info!(error = %e, hub = %self.hub, "a conversation's hub couldn't be reached to relay it");
+                tracing::info!(error = %e, "a conversation's hub couldn't be reached to relay it");
                 let ended = "The conversation's server can't be reached.";
                 self.send(relay_ended(self.space, ended), None).await;
                 return;
@@ -1155,7 +1154,7 @@ impl Link {
                         Ok(Ok((reply, held))) => (gateway::frame(self.space, Frame::FromHub(reply)), held),
                         Ok(Err(Failed::Refused(e))) => (to.error(job.id, &e, "the hub refused a relayed request"), None),
                         Ok(Err(Failed::Unreachable(e))) => {
-                            tracing::info!(error = %e, hub = %self.hub, "a relayed request's answer didn't come");
+                            tracing::info!(error = %e, "a relayed request's answer didn't come");
                             break "the conversation's server didn't answer";
                         }
                         Err(why) => break why,
@@ -1227,8 +1226,7 @@ impl Link {
             .map_or(most, |n| usize::try_from(n).unwrap_or(usize::MAX));
         if length > most {
             return Err(Failed::Unreachable(format!(
-                "{} answered more than {most} bytes",
-                self.hub
+                "it answered more than {most} bytes"
             )));
         }
         let room = &self.app.relay_room;
@@ -1239,12 +1237,11 @@ impl Link {
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|e| Failed::Unreachable(crate::servers::said(&self.hub, &path, e)))?
+            .map_err(|e| Failed::Unreachable(crate::servers::said(e)))?
         {
             if bytes.len() + chunk.len() > length {
                 return Err(Failed::Unreachable(format!(
-                    "{} answered more than {length} bytes",
-                    self.hub
+                    "it answered more than {length} bytes"
                 )));
             }
             bytes.extend_from_slice(&chunk);
@@ -1254,7 +1251,7 @@ impl Link {
         }
         Err(match refusal(&bytes) {
             Some(e) => Failed::Refused(e),
-            None => Failed::Unreachable(format!("{} answered {status}", self.hub)),
+            None => Failed::Unreachable(format!("it answered {status}")),
         })
     }
 }

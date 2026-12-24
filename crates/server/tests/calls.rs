@@ -421,6 +421,35 @@ async fn only_a_webhook_livekit_signed_over_its_body_is_read() {
 }
 
 #[tokio::test]
+async fn a_call_held_for_another_server_that_cant_be_checked_isnt_named_in_the_log() {
+    let log = Log::of_all_threads();
+    // Nothing listens there.
+    let (server, ..) = founded_with(|c| {
+        c.federated_calls = true;
+        c.livekit = Some(LiveKitConfig {
+            public_url: "ws://127.0.0.1:1".into(),
+            api_url: "http://127.0.0.1:1".into(),
+            api_key: KEY.into(),
+            api_secret: SECRET.into(),
+        });
+    })
+    .await;
+    let body = json!({
+        "event": "participant_joined",
+        "room": { "name": "hub-of-the-call.example/1/2" },
+    })
+    .to_string();
+    let digest = STANDARD.encode(sha2::Sha256::digest(body.as_bytes()));
+    let claims = json!({ "iss": KEY, "exp": now() + 300, "sha256": digest });
+    let signed = calls::sign(SECRET, &claims);
+    assert_eq!(post_webhook(&server, &body, Some(signed)).await, 200);
+    log.line("checking calls failed").await;
+    let text = log.text();
+    let named = text.lines().find(|l| l.contains("hub-of-the-call"));
+    assert_eq!(named, None);
+}
+
+#[tokio::test]
 async fn only_members_who_may_view_a_channel_hear_who_is_in_its_call() {
     let (server, owner, mut owner_client, livekit) = with_livekit().await;
     let staff = create_voice(&mut owner_client, &owner, "Staff").await;
@@ -461,6 +490,7 @@ async fn only_members_who_may_view_a_channel_hear_who_is_in_its_call() {
 
 #[tokio::test]
 async fn a_member_who_loses_the_right_leaves_the_call_and_a_rejoin_is_removed_by_the_next_sweep() {
+    let log = Log::of_all_threads();
     let (server, owner, mut owner_client, livekit) = with_livekit().await;
     let lounge = create_voice(&mut owner_client, &owner, "Lounge").await;
     let (bob, mut bob_client) = bob_joins(&server, &owner, &mut owner_client).await;
@@ -500,6 +530,10 @@ async fn a_member_who_loses_the_right_leaves_the_call_and_a_rejoin_is_removed_by
     server.app.calls.sweep(&server.app).await.unwrap();
     livekit.wait_for(&room, |p| p.is_empty()).await;
     assert!(voice(&mut owner_client).await.rooms.is_empty());
+    let line = log.line("removing a participant").await;
+    for told in [&device_name(&bob), &room] {
+        assert!(!line.contains(told), "{line}");
+    }
 }
 
 #[tokio::test]

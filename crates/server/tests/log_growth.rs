@@ -186,6 +186,7 @@ async fn a_field_longer_than_it_seals_is_refused_when_new_and_read_when_old() {
 /// and neither vouching for old entries nor a restart adds to it.
 #[tokio::test]
 async fn one_person_grows_the_log_only_so_fast_however_they_write() {
+    let log = Log::of_all_threads();
     let (server, owner, _client) = founded().await;
     let began = now();
     let writer = Writer {
@@ -207,6 +208,16 @@ async fn one_person_grows_the_log_only_so_fast_however_they_write() {
     }
     let wrote = size(&server).await.0 - before.0;
     assert!((100..=200).contains(&wrote), "{wrote} of 300 changes taken");
+    // Named as the app names them, for the owner to find, and no further.
+    let hex: String = bob
+        .id()
+        .to_vec()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let line = log.line(&format!("member=\"{}\"", &hex[..8])).await;
+    assert!(line.contains("as one person may for now"), "{line}");
+    assert!(!log.text().contains(&hex[..9]), "{line}");
 
     // Too old to be taken but by a member's vouch: his own adds nothing,
     // and another's costs them what it would have cost him.

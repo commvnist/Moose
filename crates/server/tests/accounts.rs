@@ -4360,6 +4360,7 @@ async fn a_sealed_profile_is_stored_by_its_account_and_served_to_anyone() {
 /// that server never sees the app's address.
 #[tokio::test]
 async fn a_home_reads_a_document_and_a_profile_elsewhere_for_its_accounts() {
+    let log = Log::of_all_threads();
     let servers = servers(&[DOMAIN, "b.example"]).await;
     let (here, there) = (Http::new(&servers[0]), Http::new(&servers[1]));
     let made = password_register(&here, "owner", "pw", &Person::new(), claim(&servers[0])).await;
@@ -4407,7 +4408,13 @@ async fn a_home_reads_a_document_and_a_profile_elsewhere_for_its_accounts() {
     assert_eq!(get("b.example/id/..%2Fserver", &token).await.0, 400);
     assert_eq!(get("127.0.0.1/id/bob", &token).await.0, 400);
     assert_eq!(get(&format!("{DOMAIN}/id/owner"), &token).await.0, 400);
-    assert_eq!(get("localhost/id/bob", &token).await.0, 502);
+    // Nor does the log say whom an account here looked for, or where.
+    assert_eq!(get("localhost/id/looked-for", &token).await.0, 502);
+    let line = log.line("error sending request").await;
+    assert!(!line.contains("localhost"), "{line}");
+    let text = log.text();
+    let named = |l: &&str| !l.contains("DEBUG") && l.contains("looked-for");
+    assert_eq!(text.lines().find(named), None);
 }
 
 #[tokio::test]

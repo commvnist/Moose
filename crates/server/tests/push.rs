@@ -632,8 +632,11 @@ async fn a_push_that_fails_is_logged_without_the_device_s_push_address() {
     push.wake_account(&server.pool, "erin", moose_server::push::Kind::Message)
         .await;
     let line = log.line("push service unreachable").await;
-    assert!(!line.contains("of-erin"), "{line}");
-    assert!(line.contains("127.0.0.1"), "the host stays: {line}");
+    // Nor its host, which may be a push service of one person's own.
+    for told in ["of-erin", "127.0.0.1", "session"] {
+        assert!(!line.contains(told), "{line}");
+    }
+    assert!(line.contains("service=\"another\""), "{line}");
 }
 
 /// Keeps `subscription` for a new account's device on `server`, and pushes
@@ -683,8 +686,7 @@ async fn a_push_service_s_name_is_reached_at_public_addresses_only() {
     let push = &server.app.push;
     push.wake_account(&server.pool, "erin", moose_server::push::Kind::Message)
         .await;
-    let line = log.line("push service unreachable").await;
-    assert!(line.contains("localhost"), "{line}");
+    log.line("push service unreachable").await;
     let reached = tokio::time::timeout(Duration::from_millis(200), inside.accept()).await;
     assert!(reached.is_err(), "the server connected to itself");
 }

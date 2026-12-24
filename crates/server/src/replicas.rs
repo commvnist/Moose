@@ -291,7 +291,9 @@ impl Hub {
             return;
         }
         if !self.slow() {
-            tracing::warn!(hub = %name, "a server whose conversations are copied here answers slowly; its copies wait for their own places, and the others go on");
+            tracing::warn!(
+                "a server whose conversations are copied here answers slowly; its copies wait for their own places, and the others go on"
+            );
         }
         self.slow_since = Some(Instant::now());
         app.pulls.prove(name, false);
@@ -586,7 +588,7 @@ impl Follower {
             }
             // Read back from what is stored, at the next claim.
             Err(e) => {
-                tracing::error!(error = %e, hub = %name, space = pulls.map(|(id, ..)| id), "following a replica stopped; taken up again in a second");
+                tracing::error!(error = %e, space = pulls.map(|(id, ..)| id), "following a replica stopped; taken up again in a second");
             }
         }
         for name in next {
@@ -638,7 +640,7 @@ impl Follower {
                 }
                 Err(e) => {
                     if f.failures == 0 {
-                        tracing::info!(error = %e, hub = %name, space = id, "a replica's hub didn't answer; trying again later");
+                        tracing::info!(error = %e, space = id, "a replica's hub didn't answer; trying again later");
                     }
                     match moves::later(e) {
                         Some(wait) => f.later(wait),
@@ -842,13 +844,17 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
             | Copying::Stuck),
         ) => {
             if f.failures == 0 {
-                tracing::warn!(error = %e, hub = %f.source.from, space = id, "a replica couldn't be brought up to date; kept, and tried again later");
+                tracing::warn!(error = %e, space = id, "a replica couldn't be brought up to date; kept, and tried again later");
             }
             f.failed(now);
         }
         Err(Copying::Later(wait)) => {
             if f.failures == 0 {
-                tracing::info!(?wait, hub = %f.source.from, space = id, "a replica's hub gives no more for now; trying again when it says");
+                tracing::info!(
+                    ?wait,
+                    space = id,
+                    "a replica's hub gives no more for now; trying again when it says"
+                );
             }
             f.later(wait);
         }
@@ -911,7 +917,11 @@ async fn hub_is_gone(app: &App, source: &Source) -> bool {
     };
     let left = SILENT_DAYS - days;
     if left < 0 {
-        tracing::warn!(space = source.id, hub = %source.from, days, "a copy of a conversation is deleted: it is damaged, and its server gave no answer all this time");
+        tracing::warn!(
+            space = source.id,
+            days,
+            "a copy of a conversation is deleted: it is damaged, and its server gave no answer all this time"
+        );
     } else if left < WARNED_DAYS {
         tracing::warn!(space = source.id, hub = %source.from, days_left = left + 1, "a copy of a conversation here is damaged, and its server doesn't answer. A backup of this server from before the damage has the copy whole. Without that or an answer, the copy is deleted when these days are over");
     }
@@ -965,7 +975,10 @@ async fn settle(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Fo
             match moved {
                 Ok(r) if r.rows_affected() == 0 => return None,
                 Ok(_) => {
-                    tracing::info!(space = id, to = %hub.domain, "a replica follows its conversation to its new hub");
+                    tracing::info!(
+                        space = id,
+                        "a replica follows its conversation to its new hub"
+                    );
                     app.doors.changed();
                     f.source = f.source.at(hub.domain, hub.space);
                 }
@@ -1013,7 +1026,10 @@ fn land(app: &Arc<App>, landing: &Landing, mut f: Followed) {
         match landed {
             Ok(()) | Err(Copying::Stopped) => {}
             Err(Copying::Stuck) => {
-                tracing::error!(from = %f.source.from, space = id, "a conversation moved here, but its copy is past what this server takes; kept, closed to writing, and tried again in an hour");
+                tracing::error!(
+                    space = id,
+                    "a conversation moved here, but its copy is past what this server takes; kept, closed to writing, and tried again in an hour"
+                );
                 tokio::time::sleep(Duration::from_secs(moves::KEPT_SECONDS as u64)).await;
             }
             Err(e) => {

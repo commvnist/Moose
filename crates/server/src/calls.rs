@@ -145,7 +145,6 @@ pub fn verify(secret: &str, key: &str, token: &str, now: u64) -> Option<Value> {
 }
 
 /// Calls to be read again and checked.
-#[derive(Debug)]
 enum Recheck {
     /// Of a space, or only one channel's.
     Space(u64, Option<Id>),
@@ -494,11 +493,11 @@ impl Calls {
                 {
                     // The call held elsewhere before has ended: its group
                     // ends with it, and so does who was in it.
-                    end_call_group(&mut tx, space, channel, read_at).await?;
                     sqlx::query("DELETE FROM call_rooms WHERE room = $1 AND via IS NOT NULL")
                         .bind(room_name(space, channel))
                         .execute(&mut *tx)
                         .await?;
+                    end_call_group(&mut tx, space, channel, read_at).await?;
                 }
                 sqlx::query("DELETE FROM call_presence WHERE space = $1 AND channel = $2")
                     .bind(space as i64)
@@ -687,13 +686,10 @@ impl Calls {
 
     fn ask(&self, what: Recheck) {
         if self.watched()
-            && let Err(tokio::sync::mpsc::error::TrySendError::Full(what)) =
+            && let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
                 self.rechecks.try_send(what)
         {
-            tracing::warn!(
-                ?what,
-                "call rechecks are backed up; this one waits for the next sweep"
-            );
+            tracing::warn!("call rechecks are backed up; this one waits for the next sweep");
         }
     }
 
@@ -769,7 +765,7 @@ impl Calls {
         channel: Id,
     ) -> Result<(), CallError> {
         let room = room_name(community.space(), channel);
-        let db = |e: sqlx::Error| CallError(format!("storing room {room}: {e}"));
+        let db = |e: sqlx::Error| CallError(format!("storing a call: {e}"));
         // One reading of a room at a time, across processes: a reading
         // stored after a newer one would bring back who has left.
         let mut tx = app.pool.begin().await.map_err(db)?;
@@ -820,11 +816,7 @@ impl Calls {
             };
             let name = value["identity"].as_str().unwrap_or_default();
             if ended || !entitled(permissions) || !community.is_call_channel(channel).await {
-                tracing::info!(
-                    room,
-                    participant = name,
-                    "removing a participant the log no longer admits"
-                );
+                tracing::info!("removing a participant the log no longer admits to a call");
                 self.api(
                     "RemoveParticipant",
                     Some(&room),
@@ -934,7 +926,7 @@ impl Calls {
             let keys = crate::operator::keys_anywhere(app, &participant.identity).await;
             let why = crate::operator::shut_out(&app.pool, &keys)
                 .await
-                .map_err(|e| CallError(format!("checking room {room}: {e}")))?;
+                .map_err(|e| CallError(format!("checking a call held for another server: {e}")))?;
             if why.is_some() {
                 self.api(
                     "RemoveParticipant",
@@ -1016,7 +1008,7 @@ impl Calls {
                 Ok(true) => tell(app, community, channel as u64, &[]),
                 Ok(false) => {}
                 Err(e) => {
-                    done = done.and(Err(CallError(format!("forgetting room {room}: {e}"))));
+                    done = done.and(Err(CallError(format!("forgetting a call: {e}"))));
                 }
             }
         }
@@ -1047,7 +1039,7 @@ impl Calls {
                     }
                 };
                 if let Err(e) = checked {
-                    tracing::warn!(error = %e, ?what, "checking calls failed; the next sweep retries");
+                    tracing::warn!(error = %e, "checking calls failed; the next sweep retries");
                 }
             }
         });
@@ -1235,7 +1227,6 @@ async fn settle_elsewhere(
             }),
             _ => {
                 tracing::info!(
-                    room,
                     "forgetting a device the log no longer admits to a call held elsewhere"
                 );
                 sqlx::query(

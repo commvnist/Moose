@@ -104,8 +104,9 @@ async fn read(
         .peers
         .get_published(&domain, &path, door.as_ref(), TIMEOUT, most)
         .await
-        // No log says whom an account here looked for.
-        .map_err(|cause| away().because(&cause.replace(&path, "")))?;
+        // The cause names neither the server nor whom an account here looked
+        // for, nor may the log.
+        .map_err(|cause| away().because(&cause))?;
     match answer.map(|answer| (answer.status, answer.body)) {
         Some((StatusCode::OK, body)) => Ok((
             StatusCode::OK,

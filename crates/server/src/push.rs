@@ -447,16 +447,15 @@ impl Push {
                 return;
             }
         };
-        let session = hex_prefix(&job.session);
         let Ok(url) = reqwest::Url::parse(&endpoint) else {
-            tracing::warn!(%session, "a stored push endpoint doesn't parse; push dropped");
+            tracing::warn!("a stored push endpoint doesn't parse; push dropped");
             return;
         };
         let (Ok(ua_public), Ok(auth)) = (
             <[u8; 65]>::try_from(p256dh.as_slice()),
             <[u8; 16]>::try_from(auth.as_slice()),
         ) else {
-            tracing::warn!(%session, "stored push keys are the wrong size; push dropped");
+            tracing::warn!("stored push keys are the wrong size; push dropped");
             return;
         };
         let plaintext = Self::payload(job.kind, job.token_id.as_deref());
@@ -467,7 +466,7 @@ impl Push {
             match crypto::encrypt(&ua_public, &auth, &plaintext, &ephemeral, random_bytes()) {
                 Ok(body) => break body,
                 Err(e) => {
-                    tracing::warn!(%session, error = e, "encrypting a push failed; push dropped");
+                    tracing::warn!(error = e, "encrypting a push failed; push dropped");
                     return;
                 }
             }
@@ -490,19 +489,17 @@ impl Push {
         let status = match answer {
             Ok(answer) => answer.status(),
             Err(e) => {
-                let host = url.host_str().unwrap_or_default();
+                let service = service(&url);
                 // Not the address itself: it is the device's alone.
                 let e = e.without_url();
-                tracing::warn!(%session, %host, error = %e, "push service unreachable; push dropped");
+                tracing::warn!(service, error = %e, "push service unreachable; push dropped");
                 return;
             }
         };
         if status.is_success() {
             return;
         }
-        let host = url.host_str().unwrap_or_default();
         if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
-            tracing::info!(%session, %host, %status, "push subscription gone; deleted");
             if let Err(e) =
                 sqlx::query("DELETE FROM push_subscriptions WHERE session = $1 AND endpoint = $2")
                     .bind(&job.session)
@@ -510,18 +507,31 @@ impl Push {
                     .execute(pool)
                     .await
             {
-                tracing::warn!(%session, error = %e, "deleting a gone push subscription failed");
+                tracing::warn!(error = %e, "deleting a gone push subscription failed");
             }
         } else {
-            tracing::warn!(%session, %host, %status, "push service refused a push; dropped");
+            tracing::warn!(service = service(&url), %status, "push service refused a push; dropped");
         }
     }
 }
 
-/// The first 8 hex digits of a session's hash, enough to find its log
-/// lines and nothing that signs in.
-fn hex_prefix(bytes: &[u8]) -> String {
-    bytes.iter().take(4).map(|b| format!("{b:02x}")).collect()
+/// The push service at `url` as the log names it: one that very many use, by
+/// its name. Any other may be one person's own, so its name would say whose
+/// device it was.
+fn service(url: &reqwest::Url) -> &'static str {
+    const KNOWN: [&str; 5] = [
+        "fcm.googleapis.com",
+        "push.services.mozilla.com",
+        "push.apple.com",
+        "notify.windows.com",
+        "ntfy.sh",
+    ];
+    let host = url.host_str().unwrap_or_default();
+    let known = KNOWN.into_iter().find(|known| {
+        let before = host.strip_suffix(known);
+        before.is_some_and(|before| before.is_empty() || before.ends_with('.'))
+    });
+    known.unwrap_or("another")
 }
 
 /// Sends queued pushes until the server stops.
@@ -1045,7 +1055,7 @@ pub async fn run_wakes(app: Arc<App>) {
 /// gone.
 async fn post_wakes(app: &App, home: &str, batch: &[(Vec<u8>, Kind)]) {
     let Ok(host) = Host::parse(home) else {
-        tracing::warn!(%home, "a stored wake names no valid home; skipped");
+        tracing::warn!("a stored wake names no valid home; skipped");
         return;
     };
     let path = "/v1/push/wake";
@@ -1061,21 +1071,21 @@ async fn post_wakes(app: &App, home: &str, batch: &[(Vec<u8>, Kind)]) {
     let request =
         |client: &reqwest::Client, url| client.post(url).timeout(WAKE_TIMEOUT).json(&body);
     let answer = app.peers.ask(&host, path, request).await;
-    let answer = match body_within(answer, &host, path, WAKES_ANSWER_BYTES).await {
+    let answer = match body_within(answer, WAKES_ANSWER_BYTES).await {
         Ok(a) if a.status.is_success() => a.body,
         Ok(a) => {
-            tracing::warn!(%home, status = %a.status, "a home refused wakes; dropped");
+            tracing::warn!(status = %a.status, "a home refused wakes; dropped");
             return;
         }
         Err(e) => {
-            tracing::warn!(%home, error = %e, "a home gave no answer to wakes that can be read; dropped");
+            tracing::warn!(error = %e, "a home gave no answer to wakes that can be read; dropped");
             return;
         }
     };
     match serde_json::from_slice::<WakesAnswer>(&answer) {
         Ok(a) => forget_gone(app, batch, &a.gone).await,
         Err(e) => {
-            tracing::warn!(%home, error = %e, "a home's answer to wakes didn't parse");
+            tracing::warn!(error = %e, "a home's answer to wakes didn't parse");
         }
     }
 }

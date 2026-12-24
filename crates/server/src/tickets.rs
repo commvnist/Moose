@@ -315,7 +315,6 @@ pub async fn redeem(
             },
         }),
     );
-    tracing::info!(issuer = %issuer, "redeemed a call ticket");
     Ok(Json(Token {
         livekit_url,
         token,

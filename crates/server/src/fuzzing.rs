@@ -214,8 +214,7 @@ pub fn quiet_ends(body: &[u8]) -> Option<i64> {
 /// as another server's refusal.
 pub fn refusals(status: u16, body: &[u8], retry_after: Option<u64>) -> Option<[bool; 2]> {
     let status = reqwest::StatusCode::from_u16(status).ok()?;
-    let from = Host::parse("other.example").ok()?;
-    let pulled = peer::refusal(&from, "/v1/peer", status, body, retry_after);
+    let pulled = peer::refusal(status, body, retry_after);
     let _ = moves::later(&pulled);
     let refused = matches!(pulled, peer::PullError::Refused { .. });
     Some([refused, relay::refusal(body).is_some()])

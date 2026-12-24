@@ -232,7 +232,6 @@ pub async fn take(
                 space = conversation.space(),
                 files,
                 bytes,
-                from = %old_hub.domain,
                 "the conversation that failed over here lacks files; they are fetched hourly once its old server is back, which keeps them for a week: make room for files now"
             );
         }
@@ -344,8 +343,6 @@ async fn others_out_of_reach(
         };
         if !out_of_reach {
             tracing::info!(
-                home = %home,
-                hub = %old_hub.domain,
                 answer = ?answer.as_ref().map(|a| a.status.as_u16()),
                 "another member's home didn't show the hub out of reach; a failover within the weekly limit isn't taken"
             );
@@ -560,7 +557,6 @@ async fn ask_reports(app: &App, state: &Community, old_hub: &community::Hub) -> 
             }
             answer => {
                 tracing::info!(
-                    server = %other,
                     answer = ?answer.as_ref().map(|a| a.status.as_u16()),
                     "a server the log names gave no reachability reports for a failover"
                 );
@@ -632,7 +628,7 @@ pub async fn note_contact(app: &App, spaces: &[i64], peer: &Host) {
             continue;
         };
         if let Err(e) = note_spans(app, contact_table(first), &spaces, peer).await {
-            tracing::warn!(error = %e, peer = %peer, "a server's contact with conversations hosted here couldn't be noted; noted at its next request");
+            tracing::warn!(error = %e, "a server's contact with conversations hosted here couldn't be noted; noted at its next request");
         }
     }
 }
@@ -806,7 +802,10 @@ async fn supersede(
             .await?;
     }
     tx.commit().await?;
-    tracing::info!(space = service.space(), to = %side.domain, "a split of a conversation's log went the other way; this copy gave way");
+    tracing::info!(
+        space = service.space(),
+        "a split of a conversation's log went the other way; this copy gave way"
+    );
     service.supersede(side).await;
     Ok(())
 }
@@ -1125,7 +1124,10 @@ async fn settle(
     match wins {
         Some(Side::Theirs) if replica => {
             replica_may_act(app, id, peer).await?;
-            tracing::info!(space = id, to = %hub, "a replica split from its conversation's log; deleted, to be copied again from the side that won");
+            tracing::info!(
+                space = id,
+                "a replica split from its conversation's log; deleted, to be copied again from the side that won"
+            );
             crate::moves::delete_replica(app, id).await;
             Ok(settled)
         }
@@ -1222,7 +1224,10 @@ async fn settle_refused(
             .map_err(ServerError::from)?
             .flatten();
     if took || follows.and_then(|h| Host::parse(&h).ok()).as_ref() == Some(peer) {
-        tracing::info!(space = id, from = %peer, "a replica took or followed a failover its old hub refused; deleted, to be copied again from that hub");
+        tracing::info!(
+            space = id,
+            "a replica took or followed a failover its old hub refused; deleted, to be copied again from that hub"
+        );
         crate::moves::delete_replica(app, id).await;
     }
     Ok(settled)
@@ -1315,7 +1320,6 @@ async fn reached_meanwhile(
     if server_reached(app, service, &to, taken_after).await? {
         tracing::info!(
             space = service.space(),
-            to = %to,
             "a failover was refused: the server it moved to reached this server while it says it couldn't"
         );
         return Ok(Some(refused(
@@ -1586,7 +1590,10 @@ async fn follow_new_hub(app: &App, id: u64, hub: &Host, space: u64) -> Result<()
     .execute(&app.pool)
     .await?;
     app.doors.changed();
-    tracing::info!(space = id, to = %hub, "a replica follows its conversation's failover to its new hub");
+    tracing::info!(
+        space = id,
+        "a replica follows its conversation's failover to its new hub"
+    );
     Ok(())
 }
 
@@ -1653,7 +1660,7 @@ pub async fn look(app: &App) -> Result<(), ServerError> {
             match holds_key(app, &domain, &key).await {
                 Ok(true) => {
                     if let Err(e) = note_back(app, &domain, &key).await {
-                        tracing::warn!(error = %e, server = domain, "that a server is back couldn't be noted; looking again in an hour");
+                        tracing::warn!(error = %e, "that a server is back couldn't be noted; looking again in an hour");
                     }
                 }
                 Ok(false) => {}
@@ -1758,7 +1765,7 @@ async fn tell_due(app: &App) -> Result<(), ServerError> {
     futures_util::stream::iter(due)
         .for_each_concurrent(TELL_AT_ONCE, async |(space, domain, tries)| {
             if let Err(e) = tell_noted(app, space, &domain, tries).await {
-                tracing::warn!(error = %e, space, to = domain, "noting whether a server was told of a failover failed; telling it again in a minute");
+                tracing::warn!(error = %e, space, "noting whether a server was told of a failover failed; telling it again in a minute");
             }
         })
         .await;
@@ -1774,7 +1781,7 @@ async fn tell_noted(app: &App, space: i64, domain: &str, tries: i32) -> Result<(
     };
     let done = done.unwrap_or_else(|e| {
         if tries == 0 {
-            tracing::info!(error = %e, space, to = domain, "a server wasn't told of a failover yet; telling it again later");
+            tracing::info!(error = %e, space, "a server wasn't told of a failover yet; telling it again later");
         }
         false
     });
@@ -1876,7 +1883,7 @@ async fn tell_one(app: &App, id: u64, to: &Host) -> Result<bool, String> {
         return Ok(*to != from);
     }
     if status != reqwest::StatusCode::OK {
-        return Err(format!("{to} answered {status}"));
+        return Err(format!("it answered {status}"));
     }
     let answer: pb::PeerFailoverAnswer = peer::read_page(&answer)?;
     if answer.refused && superseded.is_none() && *to == from {
@@ -1952,7 +1959,7 @@ async fn give_way_to_refusal(
         .enumerate()
         .find_map(|(i, entry)| next.apply(entry).err().map(|e| (i, e)))
     {
-        tracing::warn!(space = service.space(), from = %refused.hub.domain, entry = i, error = %e, "the old hub refused a failover here, answering entries that don't follow on from the split; kept");
+        tracing::warn!(space = service.space(), entry = i, error = %e, "the old hub refused a failover here, answering entries that don't follow on from the split; kept");
         return Ok(());
     }
     let side = pb::Superseded {
@@ -1967,7 +1974,10 @@ async fn give_way_to_refusal(
         .filter(|d| **d != refused.hub.domain)
         .cloned()
         .collect();
-    tracing::info!(space = service.space(), to = %refused.hub.domain, "the old hub refused the failover here, since it was reached meanwhile; giving way to it");
+    tracing::info!(
+        space = service.space(),
+        "the old hub refused the failover here, since it was reached meanwhile; giving way to it"
+    );
     supersede(app, service, side, &retell).await?;
     Ok(())
 }
@@ -1992,7 +2002,10 @@ async fn give_way(
         || Host::parse(&answer.domain).is_err()
         || !wins_against_held(service, &split.at_fork, theirs)
     {
-        tracing::warn!(space = service.space(), from = %answer.domain, "a server answered that its side of a split wins, which it doesn't by the rule here; kept");
+        tracing::warn!(
+            space = service.space(),
+            "a server answered that its side of a split wins, which it doesn't by the rule here; kept"
+        );
         return Ok(());
     }
     let winner = answer.domain.clone();

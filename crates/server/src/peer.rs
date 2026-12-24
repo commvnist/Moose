@@ -946,9 +946,8 @@ pub enum PullError {
     #[error("{0}")]
     Unreadable(String),
     /// It answered with a refusal.
-    #[error("{domain} refused: {code} {message}")]
+    #[error("it refused: {code} {message}")]
     Refused {
-        domain: String,
         code: String,
         message: String,
         /// In how many seconds to ask again, if it named a time.
@@ -956,10 +955,8 @@ pub enum PullError {
     },
 }
 
-/// What `domain` said to a pull of `path` that it didn't grant.
+/// What a server said to a pull that it didn't grant.
 pub(crate) fn refusal(
-    domain: &Host,
-    path: &str,
     status: reqwest::StatusCode,
     body: &[u8],
     retry_after: Option<u64>,
@@ -967,19 +964,17 @@ pub(crate) fn refusal(
     let refusal: Option<crate::account::ErrorBody> = serde_json::from_slice(body).ok();
     match refusal {
         Some(r) => PullError::Refused {
-            domain: domain.to_string(),
             code: r.code,
             message: r.message,
             retry_after,
         },
         // As a proxy before it answers.
         None if status == reqwest::StatusCode::TOO_MANY_REQUESTS => PullError::Refused {
-            domain: domain.to_string(),
             code: "RATE_LIMITED".into(),
-            message: format!("{path} answered {status}"),
+            message: format!("it answered {status}"),
             retry_after,
         },
-        None => PullError::Unreadable(format!("{domain}{path} answered {status}")),
+        None => PullError::Unreadable(format!("it answered {status}")),
     }
 }
 
@@ -1059,7 +1054,7 @@ pub async fn pull_granted<T: Page>(
     max_bytes: usize,
 ) -> Result<T, PullError> {
     let body = pull_bytes(app, domain, path, give, grant, timeout, max_bytes).await?;
-    read_page(&body).map_err(|e| PullError::Unreadable(format!("{domain}{path}: {e}")))
+    read_page(&body).map_err(|e| PullError::Unreadable(e.to_string()))
 }
 
 /// As [`pull_granted`], the answer's bytes as they came.
@@ -1088,13 +1083,7 @@ pub async fn pull_bytes(
         .map_err(PullError::Unreachable)?;
     let status = answer.status;
     if status != reqwest::StatusCode::OK {
-        return Err(refusal(
-            domain,
-            path,
-            status,
-            &answer.body,
-            answer.retry_after,
-        ));
+        return Err(refusal(status, &answer.body, answer.retry_after));
     }
     Ok(answer.body)
 }

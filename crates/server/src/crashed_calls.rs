@@ -117,7 +117,7 @@ impl Crashed {
                 let mut people = self.rounds(&room);
                 people.retain(|_, rounds| *rounds >= ROUNDS);
                 self.keep(&room, people);
-                failed = Err(format!("asking about the call {room}: {e}"));
+                failed = Err(format!("asking about a call: {e}"));
             }
         }
         failed
@@ -159,7 +159,6 @@ impl Crashed {
         self.keep(room, rounds);
         if was != now {
             tracing::info!(
-                room,
                 gone = now.len(),
                 listed = people.len(),
                 "people LiveKit lists in a call and no longer carries"
@@ -173,10 +172,7 @@ impl Crashed {
         if !all {
             return Ok(());
         }
-        tracing::info!(
-            room,
-            "nobody is left in a crashed LiveKit's room; having it closed"
-        );
+        tracing::info!("nobody is left in a crashed LiveKit's room; having it closed");
         let body = json!({ "name": room, "empty_timeout": EMPTY_SECONDS });
         match call(livekit, "CreateRoom", room, body).await? {
             (status, _) if status.is_success() => Ok(()),

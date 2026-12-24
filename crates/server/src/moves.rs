@@ -801,7 +801,7 @@ pub(crate) async fn start(
     };
     let (entries, state) = read_log_within(app, &source, Give::Named(&named), root, within)
         .await
-        .map_err(|e| unread(e, &source))?;
+        .map_err(unread)?;
     drop(stranger);
     still_there(&state, &source)?;
     if !state.is_member(&session.identity) {
@@ -955,7 +955,9 @@ async fn room_for_visitor(app: &App, from: &Host) -> Result<(), Failure> {
     if room(&copies) {
         return Ok(());
     }
-    tracing::info!(from = %from, "a copy was refused: people with no account here have as many, in all, under way or from that server, as this server takes for them");
+    tracing::info!(
+        "a copy was refused: people with no account here have as many, in all, under way or from that server, as this server takes for them"
+    );
     Err(refused(
         ErrorCode::RateLimited,
         "This server takes no more conversations for people without an account here for now. A member who has one can ask instead.",
@@ -982,7 +984,7 @@ pub(crate) async fn keep_for_network(
     }
     refused_lately(app, peer, space, NETWORK_REFUSAL_KEPT_SECONDS).await?;
     let key = app.peers.key(peer, false).await.map_err(|e| {
-        tracing::info!(error = %e, peer = %peer, "a network peer's card couldn't be read for a copy");
+        tracing::info!(error = %e, "a network peer's card couldn't be read for a copy");
         refused(
             ErrorCode::Unavailable,
             "The conversation's server can't be reached. Try again in a minute.",
@@ -1016,7 +1018,7 @@ pub(crate) async fn keep_for_network(
             if let Some((reason, seconds)) = kept {
                 keep_refusal(app, &source, reason, seconds).await;
             }
-            return Err(unread(e, &source));
+            return Err(unread(e));
         }
     };
     still_there(&state, &source)?;
@@ -1050,17 +1052,17 @@ async fn refused_lately(app: &App, from: &Host, space: u64, seconds: i32) -> Res
 
 /// What the member asking for a copy is told when its hub's log couldn't
 /// be read or judged.
-fn unread(e: Copying, source: &Source) -> Failure {
+fn unread(e: Copying) -> Failure {
     match e {
         e @ (Copying::Unreachable(_) | Copying::Later(_)) => {
-            tracing::warn!(error = %e, from = %source.from, "a conversation's hub couldn't be read for a copy");
+            tracing::warn!(error = %e, "a conversation's hub couldn't be read for a copy");
             refused(
                 ErrorCode::Unavailable,
                 "The conversation's server can't be reached. Try again in a minute.",
             )
         }
         Copying::Refused(e) | Copying::Invalid(e) | Copying::Unreplayable(e) => {
-            tracing::info!(error = %e, from = %source.from, "a conversation's hub refused a copy");
+            tracing::info!(error = %e, "a conversation's hub refused a copy");
             refused(ErrorCode::NotPermitted, COULD_NOT_COPY)
         }
         Copying::TooLarge(reason) => refused(ErrorCode::NotPermitted, reason),
@@ -1111,7 +1113,6 @@ fn copy_place(app: &App, asker: &[u8], from: &Host, known: bool) -> Option<CopyP
     let Some(place) = place else {
         if copying.refused.first((), now) {
             tracing::warn!(
-                from = %from,
                 "every place for copying conversations from other servers is taken; more wait for one"
             );
         }
@@ -1773,7 +1774,10 @@ async fn run(app: Arc<App>, source: Source, mut place: Option<CopyPlace>, mut co
         if place.is_none() && !complete {
             place = wait_for_place(&app, &source).await;
             if place.is_none() {
-                tracing::info!(from = %source.from, space = source.id, "a copy landed, was dropped or was taken over elsewhere; its copier here stops");
+                tracing::info!(
+                    space = source.id,
+                    "a copy landed, was dropped or was taken over elsewhere; its copier here stops"
+                );
                 return;
             }
         }
@@ -1792,12 +1796,12 @@ async fn run(app: Arc<App>, source: Source, mut place: Option<CopyPlace>, mut co
                 if since.elapsed() <= app.config.move_wait {
                     if let Copying::Later(wait) = e {
                         let wait = wait.clamp(Duration::from_secs(5), MAX_LATER);
-                        tracing::info!(error = %e, from = %source.from, space = source.id, ?wait, "a conversation's hub gives no more for now; trying again after the wait");
+                        tracing::info!(error = %e, space = source.id, ?wait, "a conversation's hub gives no more for now; trying again after the wait");
                         place = None;
                         tokio::time::sleep(wait).await;
                         continue;
                     }
-                    tracing::info!(error = %e, from = %source.from, space = source.id, "a conversation's hub couldn't be read; trying again in 5 seconds");
+                    tracing::info!(error = %e, space = source.id, "a conversation's hub couldn't be read; trying again in 5 seconds");
                     let gives_up = others_wait(&app);
                     if gives_up {
                         place = None;
@@ -1817,23 +1821,33 @@ async fn run(app: Arc<App>, source: Source, mut place: Option<CopyPlace>, mut co
                     }
                     return;
                 }
-                tracing::warn!(error = %e, from = %source.from, space = source.id, "a conversation's hub stayed unreachable for 10 minutes; its copy here is given up");
+                tracing::warn!(error = %e, space = source.id, "a conversation's hub stayed unreachable for 10 minutes; its copy here is given up");
                 None
             }
             Err(Copying::Refused(e) | Copying::Invalid(e) | Copying::Unreplayable(e)) => {
-                tracing::warn!(error = %e, from = %source.from, space = source.id, "a conversation's copy here is given up");
+                tracing::warn!(error = %e, space = source.id, "a conversation's copy here is given up");
                 None
             }
             Err(Copying::TooLarge(reason)) => {
-                tracing::warn!(reason, from = %source.from, space = source.id, "a conversation's copy here is past this server's bounds; given up");
+                tracing::warn!(
+                    reason,
+                    space = source.id,
+                    "a conversation's copy here is past this server's bounds; given up"
+                );
                 Some(reason)
             }
             Err(Copying::Stopped) => {
-                tracing::info!(from = %source.from, space = source.id, "a copy landed, was dropped or was taken over elsewhere; its copier here stops");
+                tracing::info!(
+                    space = source.id,
+                    "a copy landed, was dropped or was taken over elsewhere; its copier here stops"
+                );
                 return;
             }
             Err(Copying::Stuck) => {
-                tracing::error!(from = %source.from, space = source.id, "a conversation whose move names this server sent more than twice this server's bounds for a copy; kept unserved, and tried again in an hour");
+                tracing::error!(
+                    space = source.id,
+                    "a conversation whose move names this server sent more than twice this server's bounds for a copy; kept unserved, and tried again in an hour"
+                );
                 keep(&app, &source, true).await;
                 return;
             }
@@ -1944,7 +1958,10 @@ async fn give_up(app: &Arc<App>, source: &Source, refusal: Option<&'static str>)
             Err(Copying::Stopped) => return Settled::Done,
             // Stored, whatever its hub did after giving it.
             _ if named => {
-                tracing::info!(from = %source.from, space = source.id, "a copy given up is named by its move after all; landing it");
+                tracing::info!(
+                    space = source.id,
+                    "a copy given up is named by its move after all; landing it"
+                );
                 return Settled::Land;
             }
             Ok(()) => {}
@@ -1986,10 +2003,16 @@ async fn keep(app: &App, source: &Source, named: bool) {
     .await;
     match kept {
         Ok(None) => {
-            tracing::info!(from = %source.from, space = source.id, "a copy to be kept was taken over or landed meanwhile; its copier here stops");
+            tracing::info!(
+                space = source.id,
+                "a copy to be kept was taken over or landed meanwhile; its copier here stops"
+            );
         }
         Ok(Some(false)) => {
-            tracing::warn!(from = %source.from, space = source.id, "a copy kept for 90 days after this server said that it was complete is still unsettled, its old server out of reach all that time; dropped");
+            tracing::warn!(
+                space = source.id,
+                "a copy kept for 90 days after this server said that it was complete is still unsettled, its old server out of reach all that time; dropped"
+            );
             drop_copy(app, source).await;
         }
         Ok(Some(true)) => {}
@@ -2193,7 +2216,10 @@ async fn copy_on(
             .execute(&app.pool)
             .await?;
         app.spaces.land(source.id).await?;
-        tracing::info!(from = %source.from, space = source.id, "a conversation's replica is complete here");
+        tracing::info!(
+            space = source.id,
+            "a conversation's replica is complete here"
+        );
         return Ok(());
     }
     let here = copied.here.clone();
@@ -2202,10 +2228,9 @@ async fn copy_on(
         match &copied.state.hub {
             Some(hub) if *hub == here => break,
             Some(hub) if hub.domain != source.from || hub.space != source.space => {
-                return Err(Copying::Refused(format!(
-                    "the conversation moved to {} instead",
-                    hub.domain
-                )));
+                return Err(Copying::Refused(
+                    "the conversation moved to another server instead".into(),
+                ));
             }
             _ => {}
         }
@@ -2271,7 +2296,7 @@ pub(crate) async fn land_named(
         if since.elapsed() > app.config.move_wait {
             return land_held(app, source, &e).await;
         }
-        tracing::info!(error = %e, from = %source.from, space = source.id, "a conversation moved here, and its old hub couldn't be read to the end; trying again");
+        tracing::info!(error = %e, space = source.id, "a conversation moved here, and its old hub couldn't be read to the end; trying again");
         progress(app, source, copied).await?;
         let wait = match e {
             Copying::Later(wait) => wait.clamp(Duration::from_secs(5), MAX_LATER),
@@ -2300,9 +2325,12 @@ pub(crate) async fn finish(
     fetch_lacked(app, source, copied).await?;
     land(app, source, &copied.state).await?;
     if copied.lacks {
-        tracing::error!(from = %source.from, space = source.id, "a conversation moved here without some of its files; they are fetched hourly for as long as its old server keeps them, a week: make room for files now");
+        tracing::error!(
+            space = source.id,
+            "a conversation moved here without some of its files; they are fetched hourly for as long as its old server keeps them, a week: make room for files now"
+        );
     }
-    tracing::info!(from = %source.from, space = source.id, "a conversation moved here");
+    tracing::info!(space = source.id, "a conversation moved here");
     Ok(())
 }
 
@@ -2338,7 +2366,7 @@ pub(crate) async fn fetch_lacked(
     match lack {
         Some(lack) if !source.replica && !copied.named() => Err(lack.unfinished()),
         None => {
-            tracing::info!(from = %source.from, space = source.id, "a copy has all its files now");
+            tracing::info!(space = source.id, "a copy has all its files now");
             Ok(None)
         }
         lack => Ok(lack),
@@ -2958,7 +2986,11 @@ async fn store_messages(
         // A replica's later messages are worth keeping without a file.
         Some(why) if source.replica => {
             if !copied.lacks {
-                tracing::warn!(?why, from = %source.from, space = source.id, "a copy goes on without some of its files; they are tried again until it has them");
+                tracing::warn!(
+                    ?why,
+                    space = source.id,
+                    "a copy goes on without some of its files; they are tried again until it has them"
+                );
             }
             copied.lacks = true;
             Ok(())
@@ -3186,7 +3218,12 @@ async fn fetch_file(
         Ok(bytes) if bytes.len() as u64 == blob.size => bytes,
         Ok(_) => return Ok(Some(Lack::There("a file isn't the size listed".into()))),
         Err(PullError::Refused { code, .. }) if code == "NOT_FOUND" => {
-            tracing::info!(from = %source.from, space = source.id, message = blob.message, file = hex, "a copied message's file is gone at its hub");
+            tracing::info!(
+                space = source.id,
+                message = blob.message,
+                file = hex,
+                "a copied message's file is gone at its hub"
+            );
             app.media.not_missing(source.id, &blob.id).await?;
             return Ok(None);
         }
@@ -3293,7 +3330,10 @@ async fn fetch_hosted(app: &App, id: i64) -> Result<Option<Duration>, ServerErro
     };
     match fetch_missing(app, &source, None, 0, u64::MAX).await {
         Ok(None) => {
-            tracing::info!(from = %source.from, space = id, "a conversation hosted here has all the files its old server still had");
+            tracing::info!(
+                space = id,
+                "a conversation hosted here has all the files its old server still had"
+            );
         }
         Ok(Some(Lack::Later(wait))) | Err(Copying::Later(wait)) => {
             sqlx::query("UPDATE spaces SET progress_at = NULL WHERE id = $1")
@@ -3303,11 +3343,15 @@ async fn fetch_hosted(app: &App, id: i64) -> Result<Option<Duration>, ServerErro
             return Ok(Some(wait));
         }
         Ok(Some(why)) => {
-            tracing::warn!(?why, from = %source.from, space = id, "a conversation hosted here still lacks files its old server has; trying again in an hour");
+            tracing::warn!(
+                ?why,
+                space = id,
+                "a conversation hosted here still lacks files its old server has; trying again in an hour"
+            );
         }
         Err(Copying::Server(e)) => return Err(e),
         Err(e) => {
-            tracing::warn!(error = %e, from = %source.from, space = id, "a conversation hosted here lacks files, and its old server can't be read; trying again in an hour");
+            tracing::warn!(error = %e, space = id, "a conversation hosted here lacks files, and its old server can't be read; trying again in an hour");
         }
     }
     Ok(None)
@@ -3442,7 +3486,7 @@ pub(crate) async fn land(app: &App, source: &Source, state: &Community) -> Resul
     if let Err(e) = advance_message_ids(&mut tx, id).await {
         return Err(match e {
             MessageIds::PastCeiling { .. } => {
-                tracing::error!(error = %e, from = %source.from, space = id, "a copy's message ids are past what this server gives out; kept unserved");
+                tracing::error!(error = %e, space = id, "a copy's message ids are past what this server gives out; kept unserved");
                 Copying::Stuck
             }
             MessageIds::Server(e) => Copying::Server(e),
@@ -3994,7 +4038,7 @@ pub async fn check_ready(
         Ok(r) if r.head_sequence.checked_add(1) == Some(entry.sequence) => Ok(()),
         Ok(_) => Err(not_ready()),
         Err(e) => {
-            tracing::info!(error = %e, to = %to, space, "a move's new server isn't ready");
+            tracing::info!(error = %e, space, "a move's new server isn't ready");
             Err(not_ready())
         }
     }
