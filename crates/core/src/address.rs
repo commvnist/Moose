@@ -131,15 +131,58 @@ pub fn parse_name(input: &str) -> Result<String, AddressError> {
     }
 }
 
-/// Suggests a user name from a display name: lowercase ASCII letters and
-/// digits kept, runs of anything else turned into one `.`, trimmed to 24
-/// characters so a numeric suffix can make it unique. Falls back to "user".
+/// Suggests a user name from a display name: letters without their accents,
+/// digits, and a single `-` or `_` between them, kept in lowercase; any other
+/// run of characters turned into one `.`; cut at 24 characters or just past
+/// it, so a numeric suffix can make it unique. Falls back to "user".
 pub fn suggest_name(display_name: &str) -> String {
+    let mut out = String::new();
+    // What stands between the last letter kept and the next one.
+    let mut between: Option<char> = None;
+    for c in display_name.chars().flat_map(char::to_lowercase) {
+        // An accent written as a character of its own, after its letter.
+        if ('\u{300}'..='\u{36f}').contains(&c) {
+            continue;
+        }
+        let mut own = [0; 4];
+        let letters = if c.is_ascii_alphanumeric() {
+            &*c.encode_utf8(&mut own)
+        } else {
+            without_accent(c)
+        };
+        if letters.is_empty() {
+            between = Some(match (between, c) {
+                (None, '-' | '_') => c,
+                _ => '.',
+            });
+            continue;
+        }
+        if let Some(mark) = between.take()
+            && !out.is_empty()
+        {
+            out.push(mark);
+        }
+        out.push_str(letters);
+        if out.len() >= 24 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        "user".to_string()
+    } else {
+        out
+    }
+}
+
+/// The name apps up to 0.10.0 made of a display name, which accounts from
+/// then have: every character but ASCII letters and digits left out, each
+/// run of them turned into one `.`.
+pub fn suggest_name_before(display_name: &str) -> String {
     let mut out = String::new();
     let mut pending_dot = false;
     for c in display_name.chars() {
         let c = c.to_ascii_lowercase();
-        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+        if c.is_ascii_alphanumeric() {
             if pending_dot && !out.is_empty() {
                 out.push('.');
             }
@@ -152,12 +195,45 @@ pub fn suggest_name(display_name: &str) -> String {
             break;
         }
     }
-    let trimmed = out.trim_end_matches('.').to_string();
-    if trimmed.is_empty() {
+    if out.is_empty() {
         "user".to_string()
     } else {
-        trimmed
+        out
     }
+}
+
+/// The ASCII letters a lowercase Latin letter is written with where its
+/// accent can't be; empty for any other character.
+fn without_accent(c: char) -> &'static str {
+    const PLAIN: &[(&str, &str)] = &[
+        ("a", "àáâãäåāăąǎạảấầẩẫậắằẳẵặ"),
+        ("ae", "æ"),
+        ("c", "çćĉċč"),
+        ("d", "ďđð"),
+        ("e", "èéêëēĕėęěẹẻẽếềểễệ"),
+        ("g", "ĝğġģǧ"),
+        ("h", "ĥħ"),
+        ("i", "ìíîïĩīĭįıǐỉị"),
+        ("j", "ĵ"),
+        ("k", "ķ"),
+        ("l", "ĺļľŀł"),
+        ("n", "ñńņňŉ"),
+        ("o", "òóôõöøōŏőơǒọỏốồổỗộớờởỡợ"),
+        ("oe", "œ"),
+        ("r", "ŕŗř"),
+        ("s", "śŝşšș"),
+        ("ss", "ß"),
+        ("t", "ţťŧț"),
+        ("th", "þ"),
+        ("u", "ùúûüũūŭůűųưǔụủứừửữự"),
+        ("w", "ŵẁẃẅ"),
+        ("y", "ýÿŷỳỵỷỹ"),
+        ("z", "źżž"),
+    ];
+    PLAIN
+        .iter()
+        .find(|(_, accented)| accented.contains(c))
+        .map_or("", |(plain, _)| plain)
 }
 
 impl fmt::Display for Address {
@@ -231,14 +307,35 @@ mod tests {
     fn suggested_names_are_valid() {
         for (display, expected) in [
             ("Erin", "erin"),
-            ("Mary-Jane O'Neil", "mary.jane.o.neil"),
+            ("Mary-Jane O'Neil", "mary-jane.o.neil"),
+            ("mary_ann", "mary_ann"),
+            ("_J.-P. - Q_", "j.p.q"),
             ("  !!", "user"),
             ("李雷", "user"),
-            ("Zoë 99", "zo.99"),
+            ("Zoë 99", "zoe.99"),
+            ("José", "jose"),
+            ("Jose\u{301} Rene\u{301}e", "jose.renee"),
+            ("Łukasz Weiß", "lukasz.weiss"),
+            ("NGUYỄN Đức", "nguyen.duc"),
+            ("İpek Şahin", "ipek.sahin"),
+            ("abcdefghijklmnopqrstuvw ß", "abcdefghijklmnopqrstuvw.ss"),
+            (&"a b".repeat(20), "a.ba.ba.ba.ba.ba.ba.ba.b"),
         ] {
             let name = suggest_name(display);
             assert_eq!(name, expected);
             assert!(parse_name(&name).is_ok());
+        }
+    }
+
+    #[test]
+    fn names_of_accounts_made_up_to_0_10_0_are_known() {
+        for (display, expected) in [
+            ("José", "jos"),
+            ("Mary-Jane O'Neil", "mary.jane.o.neil"),
+            ("Zoë 99", "zo.99"),
+            ("Иван", "user"),
+        ] {
+            assert_eq!(suggest_name_before(display), expected);
         }
     }
 }

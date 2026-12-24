@@ -28,7 +28,7 @@ export function brands(/** @type {number} */ version, chrome = true) {
  * pages, for the rest as the page asks for a file of its kind.
  * @param {string} origin
  * @param {string} path
- * @param {{ platform: string, chrome: string, packed: boolean }} as `chrome`: the version of Chrome or Chromium; `packed`: compressed, as every browser asks
+ * @param {{ platform: string, chrome: string, packed: import("./webcheck.js").Packed }} as `chrome`: the version of Chrome or Chromium
  * @returns {Asked}
  */
 export function visit(origin, path, { platform, chrome, packed }) {
@@ -47,7 +47,7 @@ export function visit(origin, path, { platform, chrome, packed }) {
     ]);
   /** @type {[string, string][]} */
   const last = [
-    ["Accept-Encoding", packed ? "gzip, deflate, br, zstd" : "identity"],
+    ["Accept-Encoding", packed === "gzip" ? "gzip" : packed ? "gzip, deflate, br, zstd" : "identity"],
     ["Accept-Language", "en-US,en;q=0.9"],
   ];
   if (PAGES.includes(path)) {

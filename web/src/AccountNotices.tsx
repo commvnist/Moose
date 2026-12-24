@@ -3,6 +3,7 @@
 // done it.
 
 import { useState } from "react";
+import { APP } from "./name";
 import { full, sentence, when } from "./dates";
 import type { AccountChange } from "./protocol";
 import { client } from "./session";
@@ -56,6 +57,26 @@ export function ListsFrom({ at }: { at: number }) {
       <div className="row">
         <button type="button" onClick={() => void client.request({ op: "listsFromSeen" })}>
           OK
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/// After a move: the lock is each server's own page's.
+export function LockLeft() {
+  return (
+    <div className="banner" role="region" aria-label="This device isn't locked">
+      <p role="status">
+        <strong>This device isn't locked here yet.</strong> The lock you set before your account moved didn't come along.
+        Until you set it again, whoever holds this device can open {APP}.
+      </p>
+      <div className="row">
+        <button type="button" onClick={() => void client.request({ op: "lockLeftSeen" })}>
+          Not now
+        </button>
+        <button type="button" onClick={() => openSettings("devices")}>
+          Lock this device…
         </button>
       </div>
     </div>

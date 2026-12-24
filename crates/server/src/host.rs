@@ -18,6 +18,9 @@ const MAX_BYTES: u64 = 4096;
 /// A machine that made no backup, or noted nothing, for this long is
 /// trouble of its own: its nightly job doesn't run.
 const STALE_SECONDS: u64 = 48 * 3600;
+/// Where new versions are installed at night, one is told of only once it is
+/// out this long and still isn't installed.
+const NIGHTS_SECONDS: u64 = 10 * 86_400;
 /// Why a backup or its copy failed. Any other word is told as `other`, so
 /// nothing the file might hold beside them reaches an app.
 const REASONS: [&str; 8] = [
@@ -40,7 +43,8 @@ pub async fn state(app: &App) -> pb::HostState {
     };
     state.now = now;
     if let Some(disk) = crate::health::disk_of(&app.config).await {
-        state.disk_used_percent = disk.used_percent.into();
+        // The backups' disk may be another, and only the machine sees that.
+        state.disk_used_percent = state.disk_used_percent.max(disk.used_percent.into());
     }
     state
 }
@@ -101,7 +105,13 @@ fn parse(text: &str, now: u64) -> pb::HostState {
         Some([from, until]) => seconds(from).zip(seconds(until)).unwrap_or_default(),
         _ => Default::default(),
     };
-    let newer = value("newer") == Some("yes");
+    let updates_at_night = value("updates") == Some("on");
+    let out_long = || {
+        value("newest-date")
+            .and_then(|day| seconds(&format!("{day}T00:00:00Z")))
+            .is_some_and(|out| out + NIGHTS_SECONDS <= now)
+    };
+    let newer = value("newer") == Some("yes") && (!updates_at_night || out_long());
     pb::HostState {
         now,
         written,
@@ -115,7 +125,7 @@ fn parse(text: &str, now: u64) -> pb::HostState {
         } else {
             String::new()
         },
-        updates_at_night: value("updates") == Some("on"),
+        updates_at_night,
         update_failed_at,
         update_failed,
         undone: time("undone"),
@@ -123,7 +133,7 @@ fn parse(text: &str, now: u64) -> pb::HostState {
         gap_until,
         disk_used_percent: value("disk-used-percent")
             .and_then(|v| v.parse().ok())
-            .filter(|percent| *percent <= 100)
+            .filter(|percent| *percent <= 100 && written != 0 && !old(written))
             .unwrap_or_default(),
     }
 }
@@ -202,7 +212,7 @@ mod tests {
     fn a_whole_file_is_told_and_nothing_beside_it() {
         let told = parse(
             "format: 1\nwritten: 2026-12-23T03:41:07Z\nruns: 0.11.0\nnewest: 0.11.1\n\
-             newest-date: 2026-12-21\nnewer: yes\nasked: 2026-12-23T03:41:05Z\n\
+             newest-date: 2026-12-13\nnewer: yes\nasked: 2026-12-23T03:41:05Z\n\
              backup: 2026-12-23T03:40:55Z\nbackup-failed: 2026-12-23T03:40:58Z disk-full\n\
              copy-failed: 2026-12-23T03:52:44Z /home/ann@203.0.113.9\nupdates: on\n\
              update-failed: 2026-12-23T03:49:00Z 0.11.1\nundone: 2026-12-23T03:10:00Z\n\
@@ -252,6 +262,30 @@ mod tests {
         assert!(stale(fresh, old));
         // None was ever made: the first is yet to come.
         assert!(!stale(fresh, ""));
+    }
+
+    #[test]
+    fn a_version_that_comes_at_night_is_told_only_once_it_did_not() {
+        let newer = |rest: &str| {
+            let text = format!("format: 1\nnewest: 0.11.1\nnewer: yes\n{rest}");
+            parse(&text, NOW).newer
+        };
+        assert_eq!(newer("updates: on\nnewest-date: 2026-12-13"), "0.11.1");
+        for early in ["\nnewest-date: 2026-12-14", "\nnewest-date: soon", ""] {
+            assert_eq!(newer(&format!("updates: on{early}")), "", "{early}");
+        }
+        assert_eq!(newer("updates: off\nnewest-date: 2026-12-23"), "0.11.1");
+    }
+
+    #[test]
+    fn a_disk_noted_long_ago_is_not_told() {
+        let disk = |written: &str| {
+            let text = format!("format: 1\nwritten: {written}\ndisk-used-percent: 97");
+            parse(&text, NOW).disk_used_percent
+        };
+        assert_eq!(disk("2026-12-22T04:00:00Z"), 97);
+        assert_eq!(disk("2026-12-21T03:59:59Z"), 0);
+        assert_eq!(disk("yesterday"), 0);
     }
 
     #[test]

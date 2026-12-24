@@ -38,7 +38,7 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter };
+globalThis.inside = { homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -128,7 +128,12 @@ async function device(context: BrowserContext, followed = false, more: Record<st
 /// The worker of the app opened in a tab of its own.
 async function tab(context: BrowserContext, script = "/src/worker.ts"): Promise<{ page: Page; worker: Worker }> {
   const app = await loaded(context, script);
-  await app.worker.evaluate(() => (globalThis as any).inside.serve({ op: "init" }));
+  await app.worker.evaluate(async () => {
+    const { inside } = globalThis as any;
+    await inside.serve({ op: "init" });
+    // From here on what a server says is taken at once.
+    await new Promise<void>((done) => inside.afterKept(done));
+  });
   return app;
 }
 /// The same before the page has asked anything of it.
@@ -136,7 +141,13 @@ async function loaded(context: BrowserContext, script = "/src/worker.ts"): Promi
   const page = await context.newPage();
   await page.goto(origin);
   const started = page.waitForEvent("worker");
-  await page.evaluate((url) => void new Worker(url, { type: "module" }), script);
+  await page.evaluate((url) => {
+    const worker = new Worker(url, { type: "module" });
+    // As the page of a browser, which can't say how much of the disk is free.
+    worker.addEventListener("message", ({ data }) => {
+      if (data.type === "system" && data.call === "freeSpace") worker.postMessage({ id: -1, request: { op: "systemAnswer", id: data.id, answer: { error: "none" } } });
+    });
+  }, script);
   const worker = await started;
   await expect.poll(() => worker.evaluate(() => "inside" in globalThis)).toBe(true);
   return { page, worker };
@@ -385,6 +396,140 @@ test("messages that stay are shown once all those after them have gone, with a s
   await four.page.close();
   const five = await tab(context);
   await expect.poll(() => shows(five)).toEqual(["stays 1", "stays 2", "stays 3"]);
+});
+
+test("a place that a reply needs shows once it is known, without a server too", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await kept(one, [
+    day(1, "over", 90_000),
+    message(2, "stays"),
+    day(3, "over too", 90_000),
+    message(4, "a reply", { replyTo: 3, targetRef: "r3" }),
+    message(5, "another", { replyTo: 1, targetRef: "r1" }),
+  ]);
+  // Kept by 0.9.2, which notes nothing of what a reply names.
+  await one.worker.evaluate(
+    () =>
+      new Promise<void>((done) => {
+        const asked = indexedDB.open("moose-history");
+        asked.onsuccess = () => {
+          const tx = asked.result.transaction("meta", "readwrite");
+          for (const kind of ["answers", "linked"]) tx.objectStore("meta").delete(IDBKeyRange.bound([kind], [kind, []]));
+          tx.oncomplete = () => (asked.result.close(), done());
+        };
+      }),
+  );
+  await one.page.close();
+  const two = await loaded(context);
+  await two.worker.evaluate(async () => {
+    const g = globalThis as any;
+    const { History } = await import("/src/store.ts" as string);
+    const { linkPart } = History.prototype;
+    History.prototype.linkPart = async function (...of: unknown[]) {
+      // As where they are too many for one part before the first read.
+      return g.parts++ ? linkPart.apply(this, of) : of[2];
+    };
+    g.parts = 0;
+    await g.inside.serve({ op: "init" });
+  });
+  await expect.poll(() => shows(two)).toEqual(["stays", "", "a reply", "another"]);
+  // The page hears that one lies before them.
+  await expect.poll(() => two.worker.evaluate((room) => (globalThis as any).inside.spans(room)[1]?.before, ROOM)).toBe(1);
+});
+
+test("what 0.9.2 kept without its time is asked for again, and goes in time", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await says(one, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  await says(one, HOME, { space: "7", clock: { serverAhead: 0 }, events: [{ type: "ready", channel: 1 }] });
+  // As 0.9.2 keeps them: neither their time nor when this device had them.
+  await one.worker.evaluate(
+    async ([where, all]) => {
+      const { inside } = globalThis as any;
+      for (const { type, disappearsAfter, ...m } of all as unknown as any[]) {
+        for (const k of ["replyTo", "targetRef", "reaction", "edit", "thread"]) if (m[k] === null) delete m[k];
+        inside.kept().keep({ where, root: "root 7" }, m);
+      }
+      await inside.kept().count({ where, root: "root 7" }, 1, 1);
+    },
+    [ROOM, [day(1, "timed", 86_398), day(2, "gone at the server", 90_000), day(3, "stays", 50)]] as const,
+  );
+  // One had since, with its time, shows that messages disappear here.
+  await says(one, HOME, { space: "7", events: [day(4, "new", 10)] });
+  await expect.poll(() => keeps(one)).toHaveLength(4);
+  const asking = one.worker.evaluate(() => (globalThis as any).inside.askTimes());
+  await expect.poll(() => one.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.asked, ROOM)).toEqual([[3, 2, 1]]);
+  await says(one, HOME, { space: "7", events: [day(1, "timed", 86_398), day(3, "stays", 50, { disappearsAfter: null })] });
+  await asking;
+  await expect.poll(() => keeps(one)).toEqual(["gone at the server", "new", "stays"]);
+  // Once is enough.
+  await one.worker.evaluate(() => (globalThis as any).inside.askTimes());
+  expect(await one.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.asked, ROOM)).toEqual([[3, 2, 1]]);
+});
+
+test("a picture sent is shown and kept without being fetched, and goes with its message", async ({ context }) => {
+  await device(context);
+  /// Has the server at hand count what is fetched, and answer none of it.
+  const counting = ({ worker }: Tab) =>
+    worker.evaluate(() => {
+      const g = globalThis as any;
+      g.fetched = 0;
+      // A test's own profile is given little room.
+      navigator.storage.estimate = async () => ({ usage: 0, quota: 10e9 });
+      g.fetch = (from: unknown) => ((g.fetched += String(from).includes("/media/") ? 1 : 0), Promise.reject(new TypeError("offline")));
+      g.XMLHttpRequest = class {
+        upload = {};
+        status = 204;
+        open() {}
+        setRequestHeader() {}
+        send(this: any) {
+          setTimeout(() => this.onload());
+        }
+      };
+    });
+  const one = await tab(context);
+  await counting(one);
+  const sent = await one.worker.evaluate(async (room) => {
+    const { inside } = globalThis as any;
+    const file = new File([new Uint8Array(100_000).fill(5)], "p.png", { type: "image/png" });
+    const id = await inside.serve({ op: "attach", conversation: room, channel: 1, file, size: { width: 9, height: 9 } });
+    await new Promise((done) => setTimeout(done, 300));
+    await inside.serve({ op: "send", conversation: room, key: "k1", channel: 1, text: "with it", files: [id] });
+    return inside.sessionOf(room).session.texts[0].ref;
+  }, ROOM);
+  const blob = "BwcHBwcHBwcHBwcHBwcHBw";
+  const carried = { blob, readSecret: "s", key: "its key", name: "p.png", type: "image/png", size: 100_000, width: 9, height: 9 };
+  await says(one, HOME, { space: "7", takes: "with it", events: [message(1, "with it", { sender: "me", ref: sent, hash: "h1", attachments: [carried] })] });
+  await expect.poll(() => shows(one)).toEqual(["with it"]);
+  const picture = ({ worker }: Tab) =>
+    worker.evaluate(async (room) => {
+      const g = globalThis as any;
+      const made: Blob | string = await g.inside.serve({ op: "openFile", where: room, channel: 1, message: 1, index: 0 }).catch((e: Error) => e.message);
+      const bytes = typeof made === "string" ? made : new Uint8Array(await made.arrayBuffer());
+      return typeof bytes === "string" ? bytes : [bytes.length, bytes[0], bytes.at(-1), g.fetched];
+    }, ROOM);
+  /// How many pictures are on the disk.
+  const files = ({ worker }: Tab) =>
+    worker.evaluate(
+      () =>
+        new Promise<number>((done) => {
+          const asked = indexedDB.open("moose-history");
+          asked.onsuccess = () => {
+            const count = asked.result.transaction("meta").objectStore("meta").count(IDBKeyRange.bound(["file"], ["file", []]));
+            count.onsuccess = () => (asked.result.close(), done(count.result));
+          };
+        }),
+    );
+  expect(await picture(one)).toEqual([100_000, 5, 5, 0]);
+  await expect.poll(() => files(one)).toBe(1);
+  await one.page.close();
+  const two = await tab(context);
+  await counting(two);
+  await expect.poll(() => shows(two)).toEqual(["with it"]);
+  expect(await picture(two)).toEqual([100_000, 5, 5, 0]);
+  await says(two, HOME, { space: "7", events: [message(2, "", { targetRef: sent, deletion: { target: 1 } }), message(3, "", { sender: "me", targetRef: sent, deletion: { target: 1 } })] });
+  await expect.poll(() => files(two)).toBe(0);
 });
 
 test("one's own message keeps its time once a clock that was behind is put right", async ({ context }) => {
@@ -1469,6 +1614,95 @@ test("a move still reaches the new server when the old one is signed in to again
   await expect.poll(moved).toEqual([NEW, "5"]);
 });
 
+test("the engine is told which channel is open", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const open = () => app.worker.evaluate((home) => (globalThis as any).inside.conns.get(home).session.open, HOME);
+  await ask(app, { op: "viewing", place: HOME, channel: 5, visible: true });
+  expect(await open()).toBe(5);
+  await ask(app, { op: "viewing", place: HOME, channel: 6, visible: false });
+  expect(await open()).toBe(6);
+  await ask(app, { op: "viewing", place: null, channel: null, visible: false });
+  expect(await open()).toBe(null);
+});
+
+test("an account that owns its server's community is told how the machine does, and nobody else asks", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const as = (owner: boolean) =>
+    app.worker.evaluate(
+      ([home, owner]) => {
+        const c = (globalThis as any).inside.conns.get(home);
+        const lists = { channels: [], categories: [], roles: [], webhooks: [], bans: [], invited: [], automod: [], replicaServers: [] };
+        const view = { member: true, community: { ...lists, name: "Book club", permissions: "0", members: [{ id: "me", owner, name: "Ada" }] }, me: "me" };
+        c.session = new Proxy(c.session, { get: (s, name) => (name === "view" ? () => JSON.stringify(view) : s[name]) });
+        c.screen.view = view;
+      },
+      [HOME, owner] as const,
+    );
+  const asked = () => app.worker.evaluate((home) => (globalThis as any).inside.conns.get(home).session.hostAsked, HOME);
+  const shown = () => app.worker.evaluate(() => (globalThis as any).inside.homeScreen()?.hostState ?? null);
+  const state = { now: 9, written: 8, backup: 7, stale: false, backupFailed: { at: 6, reason: "disk-full" }, copyFailed: null, runs: "0.11.0", newer: "", updatesAtNight: true, updateFailed: null, undone: 0, gap: null, diskUsed: 40 };
+  await as(false);
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  await says(app, HOME, { space: "", events: [{ type: "hostState", ...state }] });
+  expect([await asked(), await shown()]).toEqual([0, null]);
+  await as(true);
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  await says(app, HOME, { space: "", events: [{ type: "hostState", ...state }] });
+  expect([await asked(), await shown()]).toEqual([1, state]);
+});
+
+test("the servers named to keep a community's copy say how it is, and one that doesn't answer holds up none", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const [ONE, TWO, GONE] = ["one.example", "two.example", "gone.example"];
+  await app.worker.evaluate(
+    ([home, ...named]) => {
+      const { inside } = globalThis as any;
+      const lists = { channels: [], categories: [], roles: [], members: [], webhooks: [], bans: [], invited: [], automod: [] };
+      const community = { ...lists, name: "Book club", permissions: "2", replicaServers: named, revealingInvites: 0 };
+      const view = { member: true, community, me: "me", hiding: false };
+      const c = inside.conns.get(home);
+      const own: Record<string, unknown> = { view: () => JSON.stringify(view), root_hash: () => "root" };
+      c.session = new Proxy(c.session, { get: (s, name) => own[name as string] ?? s[name] });
+      c.screen.view = view;
+      for (const host of [home, ...named]) inside.communityCards.set(host, { at: Date.now(), copies: true });
+      void inside.serve({ op: "copyStates" }).then((states: unknown) => ((globalThis as any).states = states));
+    },
+    [HOME, ONE, TWO, GONE] as const,
+  );
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  for (const host of [ONE, TWO]) await says(app, host, { space: "", events: [{ type: "signedIn", member: false }] });
+  await app.page.waitForTimeout(500);
+  await says(app, ONE, { space: "", events: [{ type: "replicaProgress", from: HOME, space: "0", stage: "ready", to: "5" }] });
+  await says(app, TWO, { space: "", events: [{ type: "replicaRefused", from: HOME, space: "0", message: "Too large." }] });
+  await expect.poll(() => app.worker.evaluate(() => (globalThis as any).states), { timeout: 15_000 }).toEqual({ [ONE]: "ready", [TWO]: "none", [GONE]: "unknown" });
+});
+
+test("copies can still be stopped once the community's server keeps none for its network, and none are added", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  await app.worker.evaluate((home) => {
+    const { inside } = globalThis as any;
+    const post = globalThis.postMessage;
+    globalThis.postMessage = (m: any, ...rest: any[]) => {
+      if (m?.type === "screen" && m.change?.set && "copies" in m.change.set) (globalThis as any).copies = m.change.set.copies;
+      return (post as any).call(globalThis, m, ...rest);
+    };
+    const lists = { channels: [], categories: [], roles: [], members: [], webhooks: [], bans: [], invited: [], automod: [] };
+    const community = { ...lists, name: "Book club", permissions: "2", replicaServers: ["one.example"], revealingInvites: 0 };
+    const view = { member: true, community, me: "me", hiding: false };
+    const c = inside.conns.get(home);
+    c.session = new Proxy(c.session, { get: (s, name) => (name === "view" ? () => JSON.stringify(view) : s[name]) });
+    c.screen.view = view;
+    for (const [host, copies] of [[home, false], ["one.example", true]]) inside.communityCards.set(host, { at: Date.now(), copies });
+  }, HOME);
+  await ask(app, { op: "viewing", place: HOME, channel: 5, visible: true });
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  await expect.poll(() => app.worker.evaluate(() => (globalThis as any).copies)).toMatchObject({ named: ["one.example"], network: [], moveTo: [] });
+});
+
 test("a move says while the new server can't be reached, and stops saying it once moved", async ({ context }) => {
   await device(context);
   const app = await tab(context);
@@ -1769,6 +2003,33 @@ test("a join closed for those signing in from everywhere says the server is busy
   await expect.poll(joined).toEqual(["hub.example is busy at the moment. Try again in a few minutes.", "JOIN_WAITED"]);
 });
 
+test("a leave whose answer was lost with the connection counts, unless somebody else took them out first", async ({ context }) => {
+  await device(context, false, { servers: { [HUB]: { snapshot: snapshotOf(""), intent: null, inviteLink: null } }, list: [{ server: HUB, addedAt: 1 }] });
+  const app = await tab(context);
+  const leave = (kicked: boolean) =>
+    app.worker.evaluate(
+      async ([hub, kicked]) => {
+        const { inside } = globalThis as any;
+        await inside.serve({ op: "switch", host: hub });
+        await inside.serve({ op: "leave" }, hub);
+        const c = inside.conns.get(hub);
+        const view = JSON.parse(c.session.view());
+        c.session.view = () => JSON.stringify({ ...view, member: false, removed: true });
+        if (kicked) c.session.audit = () => JSON.stringify([{ kind: "kicked", author: "other", target: view.me }]);
+      },
+      [HUB, kicked] as const,
+    );
+  const listed = () => app.worker.evaluate((hub) => hub in (globalThis as any).inside.saved().servers, HUB);
+  await says(app, HUB, { space: "", events: [{ type: "signedIn", member: true }] });
+  await leave(true);
+  await says(app, HUB, { space: "", events: [{ type: "signedIn", member: false }] });
+  expect(await listed()).toBe(true);
+  await leave(false);
+  await app.worker.evaluate((hub) => void ((globalThis as any).inside.conns.get(hub).session.audit = () => "[]"), HUB);
+  await says(app, HUB, { space: "", events: [{ type: "signedIn", member: false }] });
+  expect(await listed()).toBe(false);
+});
+
 test("someone removed, for whom the server has no place, isn't tried again and again", async ({ context }) => {
   test.setTimeout(60_000);
   await device(context, false, { servers: { [HUB]: { snapshot: snapshotOf(""), intent: null, inviteLink: null } } });
@@ -1908,13 +2169,66 @@ test("kept messages open while the home takes requests and answers none, and not
     };
     globalThis.fetch = (_, options) =>
       new Promise((_, reject) => options?.signal?.addEventListener("abort", () => reject(new DOMException("too long", "TimeoutError"))));
-    void (globalThis as any).inside.serve({ op: "init" }).then(() => ((globalThis as any).shown = true));
+    const from = performance.now();
+    void (globalThis as any).inside.serve({ op: "init" }).then(() => ((globalThis as any).shown = performance.now() - from));
   });
-  await expect.poll(() => next.worker.evaluate(() => (globalThis as any).shown), { timeout: 10_000 }).toBe(true);
+  await expect.poll(() => next.worker.evaluate(() => (globalThis as any).shown), { timeout: 10_000 }).toBeGreaterThan(0);
+  // A tunnel, say: what is kept isn't held back for longer than this.
+  expect(await next.worker.evaluate(() => (globalThis as any).shown)).toBeLessThan(2_000);
   await expect.poll(() => shows(next)).toEqual(["kept"]);
   expect(await connections(next, HOME)).toBe(0);
   await next.worker.evaluate(() => (globalThis as any).limits.forEach((l: AbortController) => l.abort()));
   await expect.poll(() => connections(next, HOME)).toBe(1);
+});
+
+test("what a server says at the start waits until what is kept shows, and not for ever", async ({ context }) => {
+  await device(context, false, { conversations: [{ conversation: ROOM, host: HOME, space: "7", kind: "direct", name: "Bea", root: "root 7", addedAt: 1 }] });
+  const one = await tab(context);
+  await ask(one, { op: "remember", step: "here", place: { conversation: ROOM } });
+  await says(one, HOME, { space: "7", events: [message(1, "kept")] });
+  await save(one);
+  await one.page.close();
+  /// Opens the app where what is kept opens only once the test says so, with
+  /// a server that says something at once.
+  const opens = async () => {
+    const next = await loaded(context);
+    await next.worker.evaluate(async () => {
+      const g = globalThis as any;
+      const { decrypt } = SubtleCrypto.prototype;
+      const read = new Promise<void>((done) => (g.read = done));
+      SubtleCrypto.prototype.decrypt = async function (...of) {
+        if (g.sockets.length > 0) await read;
+        return decrypt.apply(this, of);
+      };
+      await g.inside.serve({ op: "init" });
+    });
+    await expect.poll(() => connections(next, HOME)).toBe(1);
+    await says(next, HOME, { space: "7", events: [message(2, "said now")] });
+    return next;
+  };
+  const next = await opens();
+  expect(await shows(next)).toEqual([]);
+  await next.worker.evaluate(() => (globalThis as any).read());
+  await expect.poll(() => shows(next)).toEqual(["kept", "said now"]);
+  await next.page.close();
+  const stuck = await opens();
+  expect(await shows(stuck)).toEqual([]);
+  await expect.poll(() => shows(stuck), { timeout: 10_000 }).toEqual(["said now"]);
+});
+
+test("the account's own document is read once, not at each change of the screen", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const read = await app.worker.evaluate(async () => {
+    const g = globalThis as any;
+    const before = g.documentsRead;
+    for (let i = 0; i < 20; i++) {
+      g.inside.push();
+      await new Promise((done) => setTimeout(done));
+    }
+    return [before > 0, g.documentsRead - before];
+  });
+  expect(read).toEqual([true, 0]);
 });
 
 test("what can be large is read from the home however long it takes, and the rest within a limit", async ({ context }) => {
@@ -1949,6 +2263,33 @@ test("signing out again after its deletion failed deletes the account", async ({
   await one.page.close();
   const next = await loaded(context);
   expect(await next.worker.evaluate(() => (globalThis as any).inside.serve({ op: "init" }))).toEqual({ account: false, fresh: false });
+});
+
+test("the home in between asks the person once the account is back at the home it came from", async ({ context }) => {
+  const cameFrom = { host: HUB, name: "ada" };
+  await device(context, false, { cameFrom, servers: { [HUB]: { snapshot: snapshotOf("0"), intent: null, inviteLink: null } } });
+  const app = await loaded(context);
+  const back = (address: string, text: string) =>
+    app.worker.evaluate(
+      async ([hub, address, text]) => {
+        const g = globalThis as any;
+        const [bytes, me] = [Uint8Array.from(atob(text), (c) => c.charCodeAt(0)), { devices: [{ device: "device", label: "", issuedAt: 1 }] }];
+        g.documents = { "": { ...me, address: "ada@here.example" }, [text]: { ...me, address, version: 3 } };
+        g.asked = [];
+        g.fetch = async (url: string) => {
+          g.asked.push(String(url));
+          return String(url).includes(`${hub}/.well-known/moose/id/ada`) ? new Response(bytes) : Promise.reject(new TypeError("offline"));
+        };
+        if (!g.inside.saved()) await g.inside.serve({ op: "init" });
+        g.intervals.find(([act]: [() => void]) => String(act).includes("lookBack"))[0]();
+        await new Promise((done) => setTimeout(done, 300));
+        return g.inside.saved().heardMove ?? null;
+      },
+      [HUB, address, text] as const,
+    );
+  // It speaks for itself only.
+  expect(await back("ada@elsewhere.example", "AQID")).toBe(null);
+  expect(await back(`ada@${HUB}`, "BAUG")).toBe("BAUG");
 });
 
 test("a profile just saved isn't replaced by an answer from before", async ({ context }) => {
@@ -2174,4 +2515,25 @@ test("a friend is told the door once, one whose home knows no doors not at all",
   await tells(app);
   await tells(app);
   expect(await posted(app)).toEqual([["ann.example", FIRST]]);
+});
+
+test("the page learns whom a channel waits for", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  const awaits = () => one.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).screen.awaits, ROOM);
+  await says(one, HOME, { space: "7", events: [{ type: "awaits", channel: 1, what: "ownDevice" }] });
+  expect(await awaits()).toEqual({ 1: "ownDevice" });
+  await says(one, HOME, { space: "7", events: [{ type: "awaits", channel: 1, what: "others" }, { type: "awaits", channel: 2, what: "others" }] });
+  await says(one, HOME, { space: "7", events: [{ type: "awaits", channel: 1, what: null }] });
+  expect(await awaits()).toEqual({ 2: "others" });
+});
+
+test("changes lost with the connection are kept where they were made, in their order", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  const lost = (place: string) => one.worker.evaluate((place) => (globalThis as any).inside.sessionOf(place).screen.changesLost, place);
+  for (const [place, space] of [[ROOM, "7"], [HOME, ""]] as const) {
+    for (const message of ["The channel wasn't renamed.", "The role wasn't made."]) await says(one, HOME, { space, events: [{ type: "changeLost", message }] });
+    expect(await lost(place)).toEqual(["The channel wasn't renamed.", "The role wasn't made."]);
+  }
 });

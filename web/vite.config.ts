@@ -16,6 +16,10 @@ function serviceWorker(): Plugin {
       const assets = Object.keys(bundle)
         .filter((name) => name.startsWith("assets/"))
         .sort();
+      // What the worker keeps later goes by these names (sw/sw.js, `LATE`).
+      for (const late of ["livekit-client", "callWorker", "noiseWorklet"]) {
+        if (!assets.some((name) => name.startsWith(`assets/${late}`))) this.error(`no file of the build is called ${late}: sw/sw.js names it`);
+      }
       const release = createHash("sha256").update(assets.join("\n")).digest("hex").slice(0, 16);
       const source = readFileSync(new URL("./sw/sw.js", import.meta.url), "utf8")
         .replace("__RELEASE__", JSON.stringify(release))

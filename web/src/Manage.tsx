@@ -35,6 +35,7 @@ import type {
   Category,
   Channel,
   CommunityCopies,
+  CopyState,
   Member,
   Role,
   Screen,
@@ -597,6 +598,39 @@ function Overview({
   );
 }
 
+function copySays(server: string, state: CopyState | undefined): string {
+  if (state === undefined) return `Asking ${server} about its copy…`;
+  if (state === "ready") return `${server} has its copy.`;
+  if (state === "copying") return `${server} is still copying.`;
+  if (state === "unknown") return `${server} doesn't say whether it has its copy.`;
+  return `${server} has no copy yet. The first one can take some minutes. A community too large for that server isn't copied.`;
+}
+
+/// How the copies at the servers `named` are, asked again until each has its
+/// own.
+function useCopyStates(client: Client, named: string[]): Record<string, CopyState> {
+  const [states, setStates] = useState<Record<string, CopyState>>({});
+  const names = named.join(" ");
+  useEffect(() => {
+    setStates({});
+    if (!names) return;
+    let timer = 0;
+    let over = false;
+    const look = async () => {
+      const now = await client.request<Record<string, CopyState> | null>({ op: "copyStates" }).catch(() => null);
+      if (over) return;
+      if (now) setStates(now);
+      if (!now || Object.values(now).some((s) => s !== "ready")) timer = window.setTimeout(look, 15_000);
+    };
+    void look();
+    return () => {
+      over = true;
+      clearTimeout(timer);
+    };
+  }, [client, names]);
+  return states;
+}
+
 /// Whether servers in a network with the community's server keep copies of
 /// it, so its history and members survive that server: named in its log,
 /// once no invite link for anyone would reveal its code to them.
@@ -620,6 +654,8 @@ function Copies({
   const [asked, setBusy] = useState(false);
   const busy = asked || (move !== null && move.failed === null);
   const [error, setError] = useState<string | null>(null);
+  const moves = `If ${host} can't be reached for 15 minutes, the community moves to one of them by itself, for at least a week, as soon as someone who manages it has the app open. Its webhooks and bots stop working then, for good.`;
+  const states = useCopyStates(client, copies.named);
   const run = (
     request:
       | { op: "setCommunityCopies"; on: boolean }
@@ -635,14 +671,26 @@ function Copies({
   return (
     <section className="stack" aria-label="Copies on other servers">
       <h4 className="dialog-section">Copies on other servers</h4>
-      {copies.named.length > 0 ? (
-        <Setting name="Copies" about={`This community's history is also kept on: ${copies.named.join(", ")}.`}>
-          <button type="button" disabled={busy} onClick={() => run({ op: "setCommunityCopies", on: false })}>
-            Stop keeping copies
-          </button>
-        </Setting>
-      ) : copies.network.length === 0 ? (
-        <Setting name="Copies" about={`Its history depends on ${host} alone: no server in its network keeps copies of communities.`} />
+      {copies.named.length > 0 && (
+        <>
+          <Setting name="Copies" about={`Asked to keep its history: ${copies.named.join(", ")}. ${moves}`}>
+            <button type="button" disabled={busy} onClick={() => run({ op: "setCommunityCopies", on: false })}>
+              Stop keeping copies
+            </button>
+          </Setting>
+          <ul className="plain" aria-label="How the copies are">
+            {copies.named.map((d) => (
+              <li key={d}>
+                <small className="muted">{copySays(d, states[d])}</small>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {copies.network.length === 0 ? (
+        copies.named.length === 0 && (
+          <Setting name="Copies" about={`Its history depends on ${host} alone: no server in its network keeps copies of communities.`} />
+        )
       ) : copies.revealing > 0 ? (
         <Setting
           name="Copies"
@@ -667,7 +715,10 @@ function Copies({
           </button>
         </Setting>
       ) : (
-        <Setting name="Copies" about={`${host} is in a network with ${copies.network.join(", ")}, which can keep copies of its history.`}>
+        <Setting
+          name={copies.named.length > 0 ? "More copies" : "Copies"}
+          about={`${host} is in a network with ${copies.network.join(", ")}, which can keep copies of its history. They see who is in it, its channels and when messages are sent, not what they say.${copies.named.length > 0 ? "" : ` ${moves}`}`}
+        >
           <button
             type="button"
             aria-label={`Keep copies on ${host}'s network`}
@@ -686,7 +737,7 @@ function Copies({
         disabled={asked}
         waits={waits}
         row={(to, button) => (
-          <Setting name={`Move to ${to}`} about={`Everyone's app follows it there. ${host} keeps its history, but takes no more messages.`}>
+          <Setting name={`Move to ${to}`} about={`Everyone's app follows it there. ${host} keeps its history, but takes no more messages. Webhooks and bots stop working for good.`}>
             {button}
           </Setting>
         )}
@@ -908,17 +959,66 @@ function Automod({ client, screen, community }: { client: Client; screen: Screen
   );
 }
 
+/// A role's name, kept as typed until the role is there: the server may
+/// refuse it, and the notice then says why.
+function NewRole({
+  client,
+  screen,
+  community,
+  onMade,
+  onNaming,
+  onClose,
+}: {
+  client: Client;
+  screen: Screen;
+  community: Community;
+  onMade: (id: number) => void;
+  onNaming: (on: boolean) => void;
+  onClose: () => void;
+}) {
+  const [name, setName] = useState("");
+  useEffect(() => {
+    onNaming(true);
+    return () => onNaming(false);
+  }, []);
+  /// The roles and failures there were when it was asked for: the role that
+  /// isn't among them is the new one.
+  const [asked, setAsked] = useState<{ roles: number[]; failures: number } | null>(null);
+  const made = asked && community.roles.find((r) => !asked.roles.includes(r.id))?.id;
+  useEffect(() => {
+    if (made == null) return;
+    onMade(made);
+    onClose();
+  }, [made]);
+  // What was asked as the connection went may not have got there.
+  const busy = asked !== null && screen.failures === asked.failures && screen.connection === "online";
+  return (
+    <form
+      className="stack"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (!name.trim()) return;
+        setAsked({ roles: community.roles.map((r) => r.id), failures: screen.failures });
+        act(client, { kind: "createRole", name: name.trim() }).then(
+          (taken) => taken || setAsked(null),
+          () => setAsked(null),
+        );
+      }}
+    >
+      <label>
+        <span>New role name</span>
+        <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} disabled={busy} />
+      </label>
+      <FormEnd action="Create" busy={busy && "Creating…"} disabled={!name.trim()} onCancel={onClose} stops />
+      <Told fresh notice={screen.notice} failures={screen.failures} />
+    </form>
+  );
+}
+
 function Roles({ client, screen, community }: { client: Client; screen: Screen; community: Community }) {
   const [selected, setSelected] = useState<number | null>(community.roles[0]?.id ?? null);
-  const [newName, setNewName] = useState("");
-  // The roles there were when one was asked for: the one that isn't among
-  // them is the new one, and is opened.
-  const [before, setBefore] = useState<number[] | null>(null);
-  const made = before && community.roles.find((r) => !before.includes(r.id));
-  if (made) {
-    setBefore(null);
-    setSelected(made.id);
-  }
+  /// A role is being named, and what is said of it is said there.
+  const [naming, setNaming] = useState(false);
   const role = community.roles.find((r) => r.id === selected) ?? null;
   return (
     <div className="roles">
@@ -933,30 +1033,11 @@ function Roles({ client, screen, community }: { client: Client; screen: Screen; 
           ))}
         </ul>
         <Add what="New role…">
-          {(close) => (
-            <form
-              className="stack"
-              onSubmit={(e) => {
-                e.preventDefault();
-                const name = newName.trim();
-                if (!name) return;
-                setNewName("");
-                setBefore(community.roles.map((r) => r.id));
-                void act(client, { kind: "createRole", name });
-                close();
-              }}
-            >
-              <label>
-                <span>New role name</span>
-                <input value={newName} onChange={(e) => setNewName(e.target.value)} maxLength={100} />
-              </label>
-              <FormEnd action="Create" disabled={!newName.trim()} onCancel={close} />
-            </form>
-          )}
+          {(close) => <NewRole client={client} screen={screen} community={community} onMade={setSelected} onNaming={setNaming} onClose={close} />}
         </Add>
       </div>
       <div className="role-editor">
-        {role ? <RoleEditor key={role.id} client={client} screen={screen} community={community} role={role} /> : <p className="muted">Pick a role.</p>}
+        {role ? <RoleEditor key={role.id} client={client} screen={screen} community={community} role={role} quiet={naming} /> : <p className="muted">Pick a role.</p>}
       </div>
     </div>
   );
@@ -967,7 +1048,7 @@ function colorOf(color: number): string {
   return color ? `#${color.toString(16).padStart(6, "0")}` : "#99aab5";
 }
 
-function RoleEditor({ client, screen, community, role }: { client: Client; screen: Screen; community: Community; role: Role }) {
+function RoleEditor({ client, screen, community, role, quiet }: { client: Client; screen: Screen; community: Community; role: Role; quiet: boolean }) {
   const [permissions, setPermissions] = useLocal(role.permissions, screen.failures);
   const [hoist, setHoist] = useLocal(role.hoist, screen.failures);
   const [mentionable, setMentionable] = useLocal(role.mentionable, screen.failures);
@@ -1036,7 +1117,7 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
       )}
       {role.everyone && <p className="muted">What every member can do, whatever other roles they have.</p>}
       <RolePlace client={client} screen={screen} community={community} role={role} />
-      <Told fresh notice={screen.notice} failures={screen.failures} />
+      {!quiet && <Told fresh notice={screen.notice} failures={screen.failures} />}
       <p className="muted">A permission applies as soon as it is switched.</p>
       {(["General", "Text", "Voice"] as const).map((group) => (
         <fieldset key={group} className="switches">
@@ -1193,6 +1274,7 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
         A bot is a member with keys of its own, run by whoever set it up with <code>moose-bot</code>. It reads and
         sends only in the channels picked here, and members see it marked as a bot.
       </p>
+      {screen.moved && <Notice kind="info" still>This community has moved. Its bots stayed behind and don't work any more.</Notice>}
       <Told fresh notice={screen.notice} failures={screen.failures} />
       {bots.length > 0 && (
         <ul className="plain" aria-label="Bots">
@@ -1242,74 +1324,76 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
           ))}
         </ul>
       )}
-      <Add what="Add bot…" empty={bots.length === 0 && "No bots yet."}>
-        {(close) => (
-          <form
-            className="stack"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (!card) {
-                client
-                  .request<BotCard>({ op: "botCard", code: code.trim() })
-                  .then((c) => {
-                    setCard(c);
-                    setProblem(null);
-                  })
-                  .catch((err: Error) => setProblem(err.message));
-                return;
-              }
-              if (adding.waiting) return;
-              setProblem(null);
-              adding.sent(card.id, () => {
-                setCode("");
-                setCard(null);
-                setChannels([]);
-                close();
-              });
-              act(client, { kind: "addBot", card: code.trim(), channels: grantsOf(channels) }).catch((err: Error) => {
-                adding.stop();
-                setProblem(err.message);
-              });
-            }}
-          >
-            <h4 className="dialog-section">Add bot</h4>
-            <label>
-              <span>Its card</span>
-              <textarea
-                value={code}
-                onChange={(e) => {
-                  setCode(e.target.value);
+      {!screen.moved && (
+        <Add what="Add bot…" empty={bots.length === 0 && "No bots yet."}>
+          {(close) => (
+            <form
+              className="stack"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!card) {
+                  client
+                    .request<BotCard>({ op: "botCard", code: code.trim() })
+                    .then((c) => {
+                      setCard(c);
+                      setProblem(null);
+                    })
+                    .catch((err: Error) => setProblem(err.message));
+                  return;
+                }
+                if (adding.waiting) return;
+                setProblem(null);
+                adding.sent(card.id, () => {
+                  setCode("");
                   setCard(null);
-                }}
-                rows={3}
-                placeholder="The code `moose-bot card` printed"
-              />
-            </label>
-            {problem && (
-              <Notice kind="error">{problem}</Notice>
-        )}
-        {card && (
-          <>
-            <p>
-              <strong>{card.name}</strong> <span className="badge">Bot</span>{" "}
-              {card.commands.length > 0 && <span className="muted">{card.commands.map((c) => `/${c.name}`).join(" ")}</span>}
-            </p>
-            <ChannelPicks community={community} picked={channels} onChange={setChannels} label={`Channels ${card.name} can read and send in`} />
-          </>
-        )}
-        <FormEnd
-          action={card ? `Add ${card.name}` : "Read card"}
-          disabled={!code.trim() || (card !== null && channels.length === 0)}
-          busy={adding.waiting && "Adding…"}
-          stops
-          onCancel={() => {
-            adding.stop();
-            close();
-          }}
-        />
-      </form>
-        )}
-      </Add>
+                  setChannels([]);
+                  close();
+                });
+                act(client, { kind: "addBot", card: code.trim(), channels: grantsOf(channels) }).catch((err: Error) => {
+                  adding.stop();
+                  setProblem(err.message);
+                });
+              }}
+            >
+              <h4 className="dialog-section">Add bot</h4>
+              <label>
+                <span>Its card</span>
+                <textarea
+                  value={code}
+                  onChange={(e) => {
+                    setCode(e.target.value);
+                    setCard(null);
+                  }}
+                  rows={3}
+                  placeholder="The code `moose-bot card` printed"
+                />
+              </label>
+              {problem && (
+                <Notice kind="error">{problem}</Notice>
+          )}
+          {card && (
+            <>
+              <p>
+                <strong>{card.name}</strong> <span className="badge">Bot</span>{" "}
+                {card.commands.length > 0 && <span className="muted">{card.commands.map((c) => `/${c.name}`).join(" ")}</span>}
+              </p>
+              <ChannelPicks community={community} picked={channels} onChange={setChannels} label={`Channels ${card.name} can read and send in`} />
+            </>
+          )}
+          <FormEnd
+            action={card ? `Add ${card.name}` : "Read card"}
+            disabled={!code.trim() || (card !== null && channels.length === 0)}
+            busy={adding.waiting && "Adding…"}
+            stops
+            onCancel={() => {
+              adding.stop();
+              close();
+            }}
+          />
+        </form>
+          )}
+        </Add>
+      )}
     </div>
   );
 }
@@ -1366,6 +1450,7 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
         <code>{'{"content": "Deploy finished"}'}</code> to its URL. Posts reach this server unencrypted and wait there, for
         up to a day, until a member's app or the webhook's bot encrypts them into the channel.
       </p>
+      {screen.moved && <Notice kind="info" still>This community has moved. Its webhooks stayed behind and don't work any more.</Notice>}
       <Told fresh notice={screen.notice} failures={screen.failures} />
       {community.webhooks.length > 0 && (
         <ul className="plain" aria-label="Webhooks">
@@ -1418,77 +1503,79 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
           })}
         </ul>
       )}
-      <Add what="New webhook…" empty={community.webhooks.length === 0 && "No webhooks yet."}>
-        {(close) => (
-          <form
-            className="stack"
-            onSubmit={(e) => {
-              e.preventDefault();
-              const trimmed = name.trim();
-              if (!trimmed || !channel || creating.waiting) return;
-              setProblem(null);
-              issue(
-                (token) => ({
-                  kind: "createWebhook",
-                  channel,
-                  name: trimmed,
-                  token,
-                  ...(relay ? { relayBot: relay } : {}),
-                }),
-                (hash) =>
-                  creating.sent(hash, () => {
-                    setName("");
-                    close();
+      {!screen.moved && (
+        <Add what="New webhook…" empty={community.webhooks.length === 0 && "No webhooks yet."}>
+          {(close) => (
+            <form
+              className="stack"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const trimmed = name.trim();
+                if (!trimmed || !channel || creating.waiting) return;
+                setProblem(null);
+                issue(
+                  (token) => ({
+                    kind: "createWebhook",
+                    channel,
+                    name: trimmed,
+                    token,
+                    ...(relay ? { relayBot: relay } : {}),
                   }),
-              ).catch((err: Error) => {
-                creating.stop();
-                setProblem(err.message);
-              });
-            }}
-          >
-            <h4 className="dialog-section">New webhook</h4>
-            <label>
-              <span>Webhook name</span>
-              <input value={name} onChange={(e) => setName(e.target.value)} maxLength={32} placeholder="Deploys" />
-            </label>
-            <label>
-              <span>Channel</span>
-              <select value={channel} onChange={(e) => setChannel(Number(e.target.value))}>
-                {channels.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    #{c.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            {bots.length > 0 && (
+                  (hash) =>
+                    creating.sent(hash, () => {
+                      setName("");
+                      close();
+                    }),
+                ).catch((err: Error) => {
+                  creating.stop();
+                  setProblem(err.message);
+                });
+              }}
+            >
+              <h4 className="dialog-section">New webhook</h4>
               <label>
-                <span>Encrypted by</span>
-                <select value={relay} onChange={(e) => setRelayBot(e.target.value)}>
-                  <option value="">Members' apps</option>
-                  {bots.map((b) => (
-                    <option key={b.id} value={b.id}>
-                      {b.name}
+                <span>Webhook name</span>
+                <input value={name} onChange={(e) => setName(e.target.value)} maxLength={32} placeholder="Deploys" />
+              </label>
+              <label>
+                <span>Channel</span>
+                <select value={channel} onChange={(e) => setChannel(Number(e.target.value))}>
+                  {channels.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      #{c.name}
                     </option>
                   ))}
                 </select>
               </label>
-        )}
-        {problem && <Notice kind="error">{problem}</Notice>}
-        <FormEnd
-          action="Create webhook"
-          disabled={!name.trim() || !channel}
-          busy={creating.waiting && "Creating…"}
-          stops
-          onCancel={() => {
-            creating.stop();
-            setProblem(null);
-            close();
-          }}
-        />
-      </form>
-        )}
-      </Add>
+              {bots.length > 0 && (
+                <label>
+                  <span>Encrypted by</span>
+                  <select value={relay} onChange={(e) => setRelayBot(e.target.value)}>
+                    <option value="">Members' apps</option>
+                    {bots.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+          )}
+          {problem && <Notice kind="error">{problem}</Notice>}
+          <FormEnd
+            action="Create webhook"
+            disabled={!name.trim() || !channel}
+            busy={creating.waiting && "Creating…"}
+            stops
+            onCancel={() => {
+              creating.stop();
+              setProblem(null);
+              close();
+            }}
+          />
+        </form>
+          )}
+        </Add>
+      )}
     </div>
   );
 }
@@ -1517,7 +1604,7 @@ function HandOverDialog({
   const name = member.nickname || member.name;
   const alone = community.channels.filter((c) => c.viewers?.length === 1 && c.viewers[0] === me);
   const names = alone.map((c) => `${c.kind === "text" ? "#" : ""}${c.name}`).join(", ");
-  const holds = screen.recovery != null;
+  const holds = screen.recoveryState === "plain";
   const plain = !community.members.find((m) => m.id === me)?.roles.length;
 
   async function submit(event: FormEvent) {
@@ -1559,7 +1646,7 @@ function HandOverDialog({
           <label>
             <span>Your recovery key</span>
             <input value={recovery} onChange={(e) => setRecovery(e.target.value)} autoComplete="off" spellCheck={false} disabled={busy} />
-            <small className="muted">It signs the offer, so that nobody who only got into your account can give the community away.</small>
+            <small className="muted">{screen.recoveryState === "copy" && "“Save…” under Settings › Account shows it. "}It signs the offer, so that nobody who only got into your account can give the community away.</small>
           </label>
         )}
         {error && <Notice kind="error">{error}</Notice>}

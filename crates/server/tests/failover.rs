@@ -1898,6 +1898,55 @@ async fn a_community_cut_off_from_its_server_fails_over_to_a_network_copy_and_me
     .await;
     let entry = at_b_bob.entry(&bob.identity, accept).await;
     at_b_bob.submit(entry).await.unwrap();
+
+    // A week later it can go back to the server it began on, which keeps a
+    // copy again, beside what it was there.
+    keep_community_on(&mut at_b_bob, &bob, &[A]).await;
+    let head = log_head(b, at_b).await;
+    until("a to keep a whole copy again", || async {
+        match copy_following(a, B).await {
+            Some(copy) => log_head(a, copy).await == head,
+            None => false,
+        }
+    })
+    .await;
+    let back = copy_following(a, B).await.unwrap();
+    sqlx::query(
+        "UPDATE governance_log SET appended_at = appended_at - interval '8 days' WHERE space = $1",
+    )
+    .bind(at_b as i64)
+    .execute(&b.pool)
+    .await
+    .unwrap();
+    let moved = at_b_bob
+        .entry(
+            &bob.identity,
+            Change::HubMove(pb::HubMove {
+                space: back,
+                to_domain: A.into(),
+                reason: pb::MoveReason::Manual as i32,
+                base_sequence: head as u64,
+                reachability: vec![],
+            }),
+        )
+        .await;
+    at_b_bob.submit(moved).await.unwrap();
+    until("a to serve it again", || async {
+        sqlx::query_scalar::<_, bool>("SELECT landed AND NOT replica FROM spaces WHERE id = $1")
+            .bind(back as i64)
+            .fetch_one(&a.pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    let (mut back_owner, _) =
+        Client::login_with(a, &owner, owner.document_at("owner@a.example", 1)).await;
+    assert!(back_owner.open_space(back).await.unwrap().member);
+    let (mut back_bob, _) =
+        Client::login_with(a, &bob, bob.document_at("bob@home.example", 1)).await;
+    assert!(back_bob.open_space(back).await.unwrap().member);
+    let entry = back_bob.entry(&bob.identity, kick(&owner)).await;
+    back_bob.submit(entry).await.unwrap();
 }
 
 /// Within a week of a community's last move, a failover is taken while
@@ -2152,6 +2201,168 @@ async fn one_failover_notice_that_fails_holds_up_no_other() {
         .await
         .unwrap();
         left.is_empty()
+    })
+    .await;
+}
+
+/// A server back after more than a week still learns that a conversation
+/// it hosted was taken over.
+#[tokio::test]
+async fn an_old_hub_back_after_more_than_a_week_learns_of_a_failover() {
+    let (all, cut) = three().await;
+    let (a, b) = (&all[0], &all[1]);
+    let Split {
+        chat,
+        mut at_b_bob,
+        at_b,
+        ..
+    } = split_conversation(&all).await;
+    cut.send_replace(true);
+    at_b_bob.open_space(at_b).await.unwrap();
+    until_out_of_reach(b, at_b).await;
+    let moved = failover_entry(&mut at_b_bob, &chat.bob, B, at_b).await;
+    at_b_bob.submit(moved).await.unwrap();
+    sqlx::query(
+        "UPDATE failover_notices SET created_at = now() - interval '8 days', next_at = now()",
+    )
+    .execute(&b.pool)
+    .await
+    .unwrap();
+    // Not reached yet, it is told again, but only each hour by now.
+    until("the old hub to be tried", || async {
+        sqlx::query_scalar(
+            "SELECT NOT EXISTS (SELECT 1 FROM failover_notices WHERE domain = $1)
+             OR EXISTS (SELECT 1 FROM failover_notices
+                        WHERE domain = $1 AND next_at > now() + interval '50 minutes')",
+        )
+        .bind(A)
+        .fetch_one(&b.pool)
+        .await
+        .unwrap()
+    })
+    .await;
+    let moved = log_head(b, at_b).await;
+    assert!(log_head(a, chat.space).await < moved);
+    cut.send_replace(false);
+    tell_now(b).await;
+    until("the old hub to take the move", || async {
+        log_head(a, chat.space).await == moved
+    })
+    .await;
+    until("nothing to be left to tell it", || async {
+        sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM failover_notices WHERE domain = $1)")
+            .bind(A)
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    })
+    .await;
+}
+
+/// Where the old server stays away, the community can be handed over a week
+/// after it was taken over, and a refusal that comes later still takes back
+/// neither that nor whatever else happened since.
+#[tokio::test]
+async fn a_community_whose_old_server_stays_away_can_be_handed_over_for_good() {
+    let (all, cut) = community_network(&[A, B], &[(B, A)]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut at_a_owner = community_on_a(a, &owner).await;
+    joins_community(a, &mut at_a_owner, &owner, &bob, "bob@home.example").await;
+    keep_community_on(&mut at_a_owner, &owner, &[B]).await;
+    let at_b = until_copied(b, 0).await;
+    let head = at_a_owner.head().await.sequence as i64;
+    until("b's copy to take the whole log", || async {
+        log_head(b, at_b).await == head
+    })
+    .await;
+
+    cut.send_replace(true);
+    // The owner writes to a meanwhile, so a will refuse their failover.
+    let wrote = at_a_owner
+        .entry(&owner.identity, invite_for(b"on a", &Person::new()))
+        .await;
+    at_a_owner.submit(wrote).await.unwrap();
+    let (mut at_b_owner, _) =
+        Client::login_with(b, &owner, owner.document_at("owner@a.example", 1)).await;
+    at_b_owner.open_space(at_b).await.unwrap();
+    until_out_of_reach(b, at_b).await;
+    let moved = failover_entry(&mut at_b_owner, &owner, B, at_b).await;
+    at_b_owner.submit(moved).await.unwrap();
+    let state = Community::replay(&at_b_owner.entries().await.unwrap()).unwrap();
+    let offer = Change::SetCommunity(state.offer(&owner.recovery, &bob.id()).unwrap());
+    let entry = at_b_owner.entry(&owner.identity, offer).await;
+    at_b_owner.submit(entry).await.unwrap();
+
+    let (mut at_b_bob, _) =
+        Client::login_with(b, &bob, bob.document_at("bob@home.example", 1)).await;
+    at_b_bob.open_space(at_b).await.unwrap();
+    let from = owner.id().to_vec();
+    let accept = Change::TakeOver(pb::TakeOver { from });
+    let entry = at_b_bob.entry(&bob.identity, accept.clone()).await;
+    let refused = at_b_bob.submit(entry).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted);
+    sqlx::query("UPDATE failover_notices SET created_at = now() - interval '8 days'")
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    let entry = at_b_bob.entry(&bob.identity, accept).await;
+    at_b_bob.submit(entry).await.unwrap();
+
+    cut.send_replace(false);
+    tell_now(b).await;
+    until("the old server to answer", || async {
+        sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM failover_notices)")
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    assert_eq!(superseded_by(b, at_b).await, None);
+    let entry = at_b_bob
+        .entry(&bob.identity, invite_for(b"on b", &Person::new()))
+        .await;
+    at_b_bob.submit(entry).await.unwrap();
+}
+
+/// Servers gone for long don't hold up the news of a failover of today.
+#[tokio::test]
+async fn failover_notices_of_the_last_week_go_before_older_ones() {
+    let all = servers(&[A]).await;
+    let a = &all[0];
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    // Nothing is left to tell of a conversation that didn't fail over, so
+    // each is only deleted, a round of 32 every 5 seconds. The newest is
+    // the last one due.
+    sqlx::query(
+        "INSERT INTO failover_notices (space, domain, next_at, created_at)
+         SELECT $1, 'gone' || n || '.example', now() - interval '1 hour', now() - interval '8 days'
+         FROM generate_series(1, 64) AS n
+         UNION ALL SELECT $1, 'today.example', now(), now()",
+    )
+    .bind(chat.space as i64)
+    .execute(&a.pool)
+    .await
+    .unwrap();
+    until("today's to be told", || async {
+        sqlx::query_scalar(
+            "SELECT NOT EXISTS (SELECT 1 FROM failover_notices WHERE domain = 'today.example')",
+        )
+        .fetch_one(&a.pool)
+        .await
+        .unwrap()
+    })
+    .await;
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM failover_notices")
+        .fetch_one(&a.pool)
+        .await
+        .unwrap();
+    assert!(left > 32, "{left} older ones left");
+    until("the older ones to go too", || async {
+        sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM failover_notices)")
+            .fetch_one(&a.pool)
+            .await
+            .unwrap()
     })
     .await;
 }

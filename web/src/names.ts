@@ -22,6 +22,9 @@ export function readable(view: View, closed = false): View {
   return view;
 }
 
+/// Whether `name` is still to come, with the key that opens it.
+export const isLoading = (name: string) => name === LOADING;
+
 /// Whether `name` is the word in place of one.
 export const isUnread = (name: string) => name === LOADING || name === CLOSED;
 

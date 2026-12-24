@@ -5,7 +5,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { gzipSync } from "node:zlib";
+import { brotliCompressSync, gzipSync } from "node:zlib";
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from "@playwright/test";
 import { keys, release, serve, webFiles, type Change } from "./website.js";
 
@@ -175,6 +175,18 @@ test("a server can't have the app report to another address", async () => {
   await new Promise((done) => setTimeout(done, 75_000));
   expect(other.asked.map((a) => a.path)).toEqual([]);
   other.stop();
+  change = () => undefined;
+});
+
+test("files sent as Brotli are unpacked as a page's, and compared", async () => {
+  let sent = web["assets/index-0100.js"];
+  change = (at, reply, _packed, headers) =>
+    at === "/assets/index-0100.js" && String(headers["accept-encoding"]).includes("br")
+      ? { ...reply, headers: [...reply.headers.filter(([n]) => n !== "Content-Encoding"), ["Content-Encoding", "br"]], body: brotliCompressSync(sent) }
+      : reply;
+  await expect(await check()).toContainText("sent this computer exactly the code of Moose 0.10.0");
+  sent = Buffer.from("evil()");
+  await expect((await check()).getByRole("listitem")).toHaveText(["/assets/index-0100.js"]);
   change = () => undefined;
 });
 

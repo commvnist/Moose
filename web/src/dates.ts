@@ -63,6 +63,14 @@ export function date(seconds: number): string {
   return DATE.format(seconds * 1000);
 }
 
+const THIS_YEAR = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+
+/// The same inside a sentence, with the year only where it is another.
+export function dayOf(seconds: number): string {
+  const at = new Date(seconds * 1000);
+  return at.getFullYear() === new Date().getFullYear() ? THIS_YEAR.format(at) : date(seconds);
+}
+
 /// When something was, inside a sentence.
 export const when = (at: number) => (sameDay(at, Date.now() / 1000) ? `today at ${clock(at)}` : `on ${time(at)}`);
 

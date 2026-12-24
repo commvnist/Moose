@@ -26,10 +26,10 @@
 //! A hub that refuses or doesn't answer is tried again with a growing
 //! wait, or the one it names where too much was asked of it, up to 5
 //! minutes; the copy is kept, since keeping it through its
-//! hub's loss is what it is for. Only one whose log is damaged, which
-//! nobody can read and only its hub can mend, goes once the hub gave no
-//! answer on 90 days. Hubs are asked and read each on their
-//! own, and the slow ones share a few places apart (`moves::Visit`), so
+//! hub's loss is what it is for. Only one whose stored log is damaged goes
+//! once the hub, which alone sends it again, gave no answer on 90 days.
+//! No day counts while a process still serves the copy from what it read
+//! before the damage. Hubs are asked and read each on their own, and the slow ones share a few places apart (`moves::Visit`), so
 //! none holds up the copies from the rest.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -95,9 +95,10 @@ const PULL_TIMEOUT: Duration = Duration::from_secs(10);
 /// server has no room for them, which asks nothing of its hub. Those its hub
 /// doesn't give are tried again as often as it is counted.
 const FETCH_EVERY: Duration = Duration::from_secs(60);
-/// A copy whose log is damaged is closed until its hub gives the log again.
-/// It is deleted once the hub gave no answer on this many days, and the log
-/// says so on each of the last ones.
+/// A copy whose stored log is damaged can't be opened by a process that hasn't
+/// read it yet, until its hub gives the log again. It is deleted once the hub
+/// gave no answer on this many days on which nobody was served it, and the
+/// server's own log says so on each of the last ones.
 const SILENT_DAYS: i32 = 90;
 const WARNED_DAYS: i32 = 14;
 
@@ -749,7 +750,10 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
         // Its hub isn't asked for more before then, but this server may have
         // left the network, or its members this server.
         return if broken {
-            let gone = f.silent && hub_is_gone(app, &f.source).await;
+            // Read before the damage, it is still served here. Other
+            // processes that serve it take the days back (`Spaces::sweep`).
+            let served = app.spaces.loaded(id).await.is_some();
+            let gone = f.silent && !served && hub_is_gone(app, &f.source).await;
             if gone {
                 moves::drop_copy(app, &f.source).await;
             }
@@ -907,9 +911,9 @@ async fn hub_is_gone(app: &App, source: &Source) -> bool {
     };
     let left = SILENT_DAYS - days;
     if left < 0 {
-        tracing::warn!(space = source.id, hub = %source.from, days, "a copy of a conversation is deleted: it is damaged, and its server, which alone could mend it, gave no answer all this time");
+        tracing::warn!(space = source.id, hub = %source.from, days, "a copy of a conversation is deleted: it is damaged, and its server gave no answer all this time");
     } else if left < WARNED_DAYS {
-        tracing::warn!(space = source.id, hub = %source.from, days_left = left + 1, "a copy of a conversation here is damaged, and its server, which alone can mend it, doesn't answer. Unless it does, the copy is deleted when these days are over");
+        tracing::warn!(space = source.id, hub = %source.from, days_left = left + 1, "a copy of a conversation here is damaged, and its server doesn't answer. A backup of this server from before the damage has the copy whole. Without that or an answer, the copy is deleted when these days are over");
     }
     left < 0
 }

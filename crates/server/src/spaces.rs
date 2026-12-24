@@ -497,7 +497,8 @@ impl Spaces {
     /// Deletes every space whose members have all left, and every space
     /// made more than a day ago and never founded, with everything stored
     /// for it. One that fails is left to the next sweep, and holds up none of
-    /// the others.
+    /// the others. Takes back the days counted towards deleting a damaged copy
+    /// (`replicas`) that this process still serves.
     pub async fn sweep(&self) -> Result<(), ServerError> {
         let aside = self.set_aside.lock().expect("set aside lock").clone();
         for space in aside {
@@ -545,6 +546,16 @@ impl Spaces {
                 }
             }
         }
+        // A copy served here is of use, whatever became of its stored log:
+        // days another process counted towards deleting it don't count.
+        let served: Vec<i64> = self.map.read().await.keys().map(|id| *id as i64).collect();
+        sqlx::query(
+            "UPDATE spaces SET hub_silent_days = NULL, hub_silent_from = NULL, hub_silent_on = NULL
+             WHERE id = ANY($1) AND hub_silent_days IS NOT NULL",
+        )
+        .bind(served)
+        .execute(&self.pool)
+        .await?;
         crate::status::sweep(&self.pool).await?;
         Ok(())
     }

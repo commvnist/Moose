@@ -1,3 +1,5 @@
+import type { Client } from "./client";
+
 /// Registers the service worker (sw/sw.js) that lets the app open with no
 /// network, and calls `onUpdate` when a worker of another release takes
 /// over this tab's page while it is open. The desktop and Android apps
@@ -52,6 +54,49 @@ function compare() {
 /// opened, the file is gone with its release, and the tab offers a reload.
 export function loadFailed() {
   compare();
+}
+
+/// Whether the server gives another release than the one this tab runs,
+/// `mine` being the tab's own script. False where it can't be told.
+export async function replaced(mine = new URL(import.meta.url).pathname.slice(1)): Promise<boolean> {
+  if (import.meta.env.VITE_MOOSE_PACKAGED === "1") return false;
+  try {
+    const response = await fetch("/", { cache: "no-store", signal: AbortSignal.timeout(5000) });
+    if (!response.ok) return false;
+    const page = await response.text();
+    // A private server's page for strangers names none.
+    return page.includes("/assets/") && !page.includes(mine);
+  } catch {
+    return false;
+  }
+}
+
+/// How long the app has been online before the files only a call needs are
+/// fetched (sw/sw.js, `LATE`), and how long until they are asked for again.
+const QUIET_MS = 15_000;
+const AGAIN_MS = 60 * 60_000;
+
+/// Has the service worker fetch what it left out, once what the app needs
+/// first has had the network to itself.
+export function finishOffline(client: Pick<Client, "onScreen">) {
+  if (import.meta.env.VITE_MOOSE_PACKAGED === "1" || !("serviceWorker" in navigator)) return;
+  let online = false;
+  let timer = 0;
+  const rest = () => {
+    navigator.serviceWorker.controller?.postMessage("rest");
+    timer = window.setTimeout(rest, AGAIN_MS);
+  };
+  const wait = () => {
+    clearTimeout(timer);
+    if (online) timer = window.setTimeout(rest, QUIET_MS);
+  };
+  client.onScreen(({ connection }) => {
+    if (online === (connection === "online")) return;
+    online = !online;
+    wait();
+  });
+  // The next release's worker may lack its own.
+  navigator.serviceWorker.addEventListener("controllerchange", wait);
 }
 
 export function startOffline(onUpdate: () => void) {

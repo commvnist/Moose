@@ -30,7 +30,7 @@ const UNPACK = { gzip: zlib.createGunzip, deflate: zlib.createInflate, br: zlib.
 export async function get(
   /** @type {string} */ origin,
   /** @type {string} */ path,
-  /** @type {boolean} */ packed,
+  /** @type {import("../src/webcheck.js").Packed} */ packed,
   /** @type {import("../src/webcheck.js").Take} */ take,
   /** @type {string | null} */ door = null,
 ) {
