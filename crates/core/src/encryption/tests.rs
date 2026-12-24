@@ -3543,7 +3543,7 @@ fn channels_worked_out_together_have_the_readers_each_has_by_itself() {
                 channel,
                 permissions: (Permissions::VIEW_CHANNEL | allow).0,
             }];
-            let kind = next(19);
+            let kind = next(20);
             let mut author = &owner;
             let mut document = None;
             let change = match kind {
@@ -3641,11 +3641,16 @@ fn channels_worked_out_together_have_the_readers_each_has_by_itself() {
                         ..Default::default()
                     })
                 }
-                // A device more, or the newest of them revoked.
+                // A device more, or the newest of them revoked. That device
+                // may be one another member lists: the log takes it.
                 _ => {
                     let (person, was) = &people[who];
                     author = person;
-                    let device = SigningKey::generate().public();
+                    let another = &people[next(people.len() as u64) as usize].0;
+                    let device = match kind {
+                        19 => another.device_key(),
+                        _ => SigningKey::generate().public(),
+                    };
                     let certificate =
                         issue_device_certificate(&person.identity, device, "Phone", step + 2);
                     let revoke = next(2) == 0;
@@ -3691,8 +3696,17 @@ fn channels_worked_out_together_have_the_readers_each_has_by_itself() {
             }
         }
     }
-    assert!(done.len() == 19, "kinds never taken: {done:?}");
+    assert!(done.len() == 20, "kinds never taken: {done:?}");
     assert!(shared.iter().all(|&n| n > 50), "{shared:?}");
+}
+
+/// The document after `was` of `person`, listing `device` too.
+fn also_listing(person: &Person, was: &Signed, device: PublicKey) -> Signed {
+    let certificate = issue_device_certificate(&person.identity, device, "Mine", 2);
+    let next = crate::identity::next_document(&person.identity, was, |c| {
+        crate::identity::add_device(c, &certificate);
+    });
+    next.unwrap()
 }
 
 fn lists(document: &Signed) -> Change {
@@ -3718,6 +3732,142 @@ fn a_member_without_a_device_is_no_reader() {
     followed.take_in(&log, &applied.effect);
     let readers = &followed.tracker.readers[&general];
     assert_eq!(readers.devices.len(), 1);
+}
+
+/// Someone lists another member's device as their own, as only a changed app
+/// does, with a key of theirs that is higher or lower than the owner's.
+/// Every app holds the same readers, wherever it began, and the owner reads
+/// on through all that follows: any change of access, a leave and a return,
+/// and a new key.
+#[test]
+fn a_device_stays_with_whoever_listed_it_first() {
+    for higher in [true, false] {
+        for early in [true, false] {
+            let founder = Person::new();
+            let (alice, mallory) = loop {
+                let (alice, mallory) = (Person::new(), Person::new());
+                if (mallory.id() > alice.id()) == higher {
+                    break (alice, mallory);
+                }
+            };
+            let device = alice.device_key();
+            let mut log = Log::found(&founder);
+            let general = log.channel(&founder);
+            // Whether she was there before Alice makes no difference.
+            let mut joining = [&mallory, &alice];
+            if !early {
+                joining.reverse();
+            }
+            for person in joining {
+                log.admit(&founder, person);
+            }
+            let mut all = vec![Followed::begun(&log)];
+            let mut then = |log: &mut Log, author: &Person, change: Change, device, owner| {
+                let applied = log.by(author, change);
+                for followed in &mut all {
+                    followed.take_in(log, &applied.effect);
+                }
+                all.push(Followed::begun(log));
+                let holds = log.readers(general).devices.get(&device).copied();
+                let at = log.state.head_sequence;
+                assert_eq!(holds, owner, "at {at}, higher {higher}, early {early}");
+            };
+            let listing = also_listing(&mallory, &mallory.document(), device);
+            let takes = lists(&listing);
+            then(&mut log, &mallory, takes, device, Some(alice.id()));
+            let role = Change::CreateRole(pb::CreateRole {
+                name: "staff".into(),
+                ..Default::default()
+            });
+            then(&mut log, &founder, role, device, Some(alice.id()));
+            let hidden = deny_everyone(general, Permissions::VIEW_CHANNEL);
+            then(&mut log, &founder, hidden, device, None);
+            let shown = deny_everyone(general, Permissions(0));
+            then(&mut log, &founder, shown, device, Some(alice.id()));
+
+            let leaves = Change::Leave(pb::Leave {});
+            then(&mut log, &alice, leaves, device, Some(mallory.id()));
+            let returns = Change::Join(pb::Join {
+                invite_code: alice.id().to_vec(),
+                identity_document: Some(alice.document()),
+                ..Default::default()
+            });
+            then(&mut log, &alice, returns, device, Some(alice.id()));
+
+            // A new key comes with a new device, and revokes the one before.
+            let new = SigningKey::generate();
+            let next_device = SigningKey::generate().public();
+            let certificate = issue_device_certificate(&new, next_device, "Laptop", 3);
+            let (statement, document) = crate::identity::rotate_identity(
+                &alice.recovery,
+                &alice.document(),
+                &new,
+                &certificate,
+                3,
+            )
+            .unwrap();
+            let changes = Change::RotateIdentity(pb::RotateIdentity {
+                statement: Some(statement),
+                new_document: Some(document),
+            });
+            let alice = Person {
+                identity: new,
+                ..alice
+            };
+            then(&mut log, &alice, changes, next_device, Some(alice.id()));
+            let takes = lists(&also_listing(&mallory, &listing, next_device));
+            then(&mut log, &mallory, takes, next_device, Some(alice.id()));
+            let kick = Change::Kick(pb::Kick {
+                member: mallory.id().to_vec(),
+                ..Default::default()
+            });
+            then(&mut log, &founder, kick, next_device, Some(alice.id()));
+        }
+    }
+}
+
+/// The log doesn't show whose a device is, so one listed before its owner
+/// joins stays with whoever did, for every app alike, until they are out.
+#[test]
+fn a_device_listed_before_its_owner_joins_is_theirs_once_the_other_is_out() {
+    for higher in [true, false] {
+        let founder = Person::new();
+        let (alice, mallory) = loop {
+            let (alice, mallory) = (Person::new(), Person::new());
+            if (mallory.id() > alice.id()) == higher {
+                break (alice, mallory);
+            }
+        };
+        let device = alice.device_key();
+        let mut log = Log::found(&founder);
+        let general = log.channel(&founder);
+        log.admit(&founder, &mallory);
+        let listing = also_listing(&mallory, &mallory.document(), device);
+        log.by(&mallory, lists(&listing));
+        let code = alice.id().to_vec();
+        let invite = Change::CreateInvite(pb::CreateInvite {
+            code_hash: crate::community::invite_code_hash(&code).to_vec(),
+            ..Default::default()
+        });
+        log.by(&founder, invite);
+        let mut all = Followed::begun(&log);
+        let joins = Change::Join(pb::Join {
+            invite_code: code,
+            identity_document: Some(alice.document()),
+            ..Default::default()
+        });
+        let applied = log.by(&alice, joins);
+        all.take_in(&log, &applied.effect);
+        let holds = |log: &Log| log.readers(general).devices.get(&device).copied();
+        assert_eq!(holds(&log), Some(mallory.id()));
+        let kick = Change::Kick(pb::Kick {
+            member: mallory.id().to_vec(),
+            ..Default::default()
+        });
+        let applied = log.by(&founder, kick);
+        all.take_in(&log, &applied.effect);
+        assert_eq!(holds(&log), Some(alice.id()));
+    }
 }
 
 #[test]

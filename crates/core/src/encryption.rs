@@ -321,11 +321,18 @@ impl Readers {
             };
             note(identity, access);
         }
-        // Built in bulk; a device two members list goes to the later one,
-        // as inserting in member order would.
+        // Built in bulk, unless two members list one device.
+        let listed = devices.len();
+        let mut owners: BTreeMap<_, _> = devices.iter().copied().collect();
+        if owners.len() < listed {
+            owners.clear();
+            for (device, identity) in devices {
+                place(&mut owners, community, device, identity);
+            }
+        }
         Self {
             head: Head::of(community),
-            devices: devices.into_iter().collect(),
+            devices: owners,
             history: history.into_iter().collect(),
         }
     }
@@ -371,7 +378,7 @@ impl Readers {
         match member_part(community, channel, identity, documents) {
             Some((keys, history)) => {
                 for device in keys {
-                    self.devices.insert(device, identity);
+                    place(&mut self.devices, community, device, identity);
                 }
                 if history {
                     self.history.insert(identity);
@@ -383,6 +390,20 @@ impl Readers {
             }
             None => Access::default(),
         }
+    }
+}
+
+/// Puts `device` among a channel's readers as `identity`'s, unless it is
+/// there as that of someone who listed it before.
+fn place(
+    devices: &mut BTreeMap<PublicKey, PublicKey>,
+    community: &Community,
+    device: PublicKey,
+    identity: PublicKey,
+) {
+    let owner = devices.entry(device).or_insert(identity);
+    if community.lists_before(device, identity, *owner) {
+        *owner = identity;
     }
 }
 
@@ -2834,6 +2855,10 @@ pub struct ReaderTracker {
     /// worked out from, so a change to one member touches only the
     /// channels where its part changes.
     seen: BTreeMap<PublicKey, Seen>,
+    /// The devices each member lists, sorted, and who lists each device.
+    /// Nothing in the log keeps two members from listing one.
+    lists: BTreeMap<PublicKey, Vec<PublicKey>>,
+    listed_by: BTreeMap<PublicKey, Vec<PublicKey>>,
     /// What each entry that changed a channel's readers changed, oldest
     /// first, so its readers at an earlier head (which a commit or a
     /// welcome names) can be found by undoing the later ones.
@@ -2874,9 +2899,6 @@ struct Access {
 /// One identity's part in the readers, as last worked out.
 #[derive(Clone, Debug, Default)]
 struct Seen {
-    /// Its devices then, sorted; None while its part was only worked out
-    /// with everyone's.
-    keys: Option<Vec<PublicKey>>,
     /// Every device key any channel's readers ever gave it: a superset of
     /// its devices in any one channel.
     placed: BTreeSet<PublicKey>,
@@ -3052,6 +3074,58 @@ impl ReaderTracker {
             })
     }
 
+    /// Notes the devices each of `members` lists now, and returns those of
+    /// them who listed others before; None where one of these devices, now
+    /// or before, is listed by a member beside them.
+    fn note_lists(
+        &mut self,
+        after: &Community,
+        members: &[PublicKey],
+        documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+    ) -> Option<BTreeSet<PublicKey>> {
+        let (mut devices, mut relisted) = (BTreeSet::new(), BTreeSet::new());
+        for &m in members {
+            let mut now = member_devices(after, m, documents).unwrap_or_default();
+            now.sort_unstable();
+            now.dedup();
+            let was = self.lists.remove(&m).unwrap_or_default();
+            devices.extend(was.iter().chain(&now).copied());
+            if was != now {
+                relisted.insert(m);
+                for device in was {
+                    if let Some(by) = self.listed_by.get_mut(&device) {
+                        by.retain(|other| *other != m);
+                        if by.is_empty() {
+                            self.listed_by.remove(&device);
+                        }
+                    }
+                }
+                for &device in &now {
+                    self.listed_by.entry(device).or_default().push(m);
+                }
+            }
+            if !now.is_empty() {
+                self.lists.insert(m, now);
+            }
+        }
+        let by = devices.iter().filter_map(|d| self.listed_by.get(d));
+        let shared = by.flatten().any(|m| !members.contains(m));
+        (!shared).then_some(relisted)
+    }
+
+    /// Works every channel's readers out whole.
+    fn recompute_all(
+        &mut self,
+        after: &Community,
+        documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+    ) -> Vec<Id> {
+        self.lists.clear();
+        self.listed_by.clear();
+        let members: Vec<PublicKey> = after.members.keys().copied().collect();
+        self.note_lists(after, &members, documents);
+        self.recompute(after, documents, |_, _| true)
+    }
+
     /// Takes in the state after one more entry and what it did (for the
     /// founding entry, [`Effect::AccessChanged`]), and returns the channels
     /// whose readers it changed. A change to one member's membership
@@ -3075,7 +3149,7 @@ impl ReaderTracker {
                 return Vec::new();
             }
             self.wait = None;
-            return self.recompute(after, documents, |_, _| true);
+            return self.recompute_all(after, documents);
         }
         let members: Vec<PublicKey> = match effect {
             Effect::None
@@ -3087,9 +3161,7 @@ impl ReaderTracker {
             }
             Effect::MemberRemoved { member, .. } => vec![*member],
             Effect::IdentityRotated { old, new } => vec![*old, *new],
-            Effect::AccessChanged => {
-                return self.recompute(after, documents, |_, _| true);
-            }
+            Effect::AccessChanged => return self.recompute_all(after, documents),
             Effect::ChannelsChanged(channels) => {
                 let changed = self.recompute(after, documents, |id, tracked| {
                     !tracked || channels.contains(&id)
@@ -3100,17 +3172,23 @@ impl ReaderTracker {
                 return changed;
             }
         };
+        // Whose a device is that others list too depends on them all: a
+        // tracker begun later must come out the same.
+        let Some(relisted) = self.note_lists(after, &members, documents) else {
+            for m in members.iter().filter(|m| !after.is_member(m)) {
+                self.seen.entry(*m).or_default().access.clear();
+            }
+            return self.recompute(after, documents, |_, _| true);
+        };
         let mut changed = self.recompute(after, documents, |_, tracked| !tracked);
         for readers in self.readers.values_mut() {
             readers.head = Head::of(after);
         }
         let mut changes: BTreeMap<Id, ReadersChange> = BTreeMap::new();
         for &m in &members {
-            let mut keys = member_devices(after, m, documents).unwrap_or_default();
-            keys.sort_unstable();
-            keys.dedup();
+            let keys = self.lists.get(&m).map(Vec::as_slice).unwrap_or_default();
             let seen = self.seen.entry(m).or_default();
-            let keys_changed = seen.keys.as_ref() != Some(&keys);
+            let keys_changed = relisted.contains(&m);
             seen.placed.extend(keys.iter().copied());
             // Its permissions in a channel no overwrite touches, the same
             // in all of them, except for a bot, whose grants differ per
@@ -3149,7 +3227,7 @@ impl ReaderTracker {
                     sequence: after.head_sequence,
                     ..ReadersChange::default()
                 });
-                let now: &[PublicKey] = if views { &keys } else { &[] };
+                let now: &[PublicKey] = if views { keys } else { &[] };
                 before.clear();
                 before.extend(
                     seen.placed
@@ -3162,7 +3240,7 @@ impl ReaderTracker {
                     change.removed.push((device, m));
                 }
                 for &device in now.iter().filter(|d| !before.contains(d)) {
-                    // A device another identity already holds stays its.
+                    // One another member lists too was worked out above.
                     if let std::collections::btree_map::Entry::Vacant(v) =
                         readers.devices.entry(device)
                     {
@@ -3182,7 +3260,6 @@ impl ReaderTracker {
                     _ => {}
                 }
             }
-            seen.keys = Some(keys);
         }
         let mut kinds = BTreeMap::new();
         self.alike.sequence = after.head_sequence;
