@@ -844,6 +844,24 @@ async fn a_device_that_got_two_messages_and_closed_its_connection_is_not_woken()
     c.erin_browser.none().await;
 }
 
+/// An app closed just after a message may have had no time to speak, but not
+/// if it was silent after an earlier one: it slept, and a proxy that stops
+/// closed its connection in good order.
+#[tokio::test]
+async fn a_device_whose_app_slept_is_woken_as_its_connection_is_closed_in_good_order() {
+    let mut c = community_with(pb::WakeLevel::Mentions, within(2)).await;
+    let mut at_erin = c.erin_speaking().await;
+    c.mention_erin().await;
+    for _ in 0..5 {
+        read_a_moment(&mut at_erin).await;
+    }
+    c.mention_erin().await;
+    read_a_moment(&mut at_erin).await;
+    at_erin.socket.close(None).await.unwrap();
+    assert_eq!(c.erin_browser.next().await["k"], "mention");
+    c.erin_browser.none().await;
+}
+
 /// Of an older app nobody knows whether it was read: as in 0.10, it isn't
 /// woken for what its browser got.
 #[tokio::test]
@@ -931,6 +949,24 @@ async fn a_vanished_device_whose_connection_is_closed_for_it_is_woken() {
     };
     let closed = WsMessage::Close(Some(away));
     unread.socket.send(closed).await.unwrap();
+    assert_eq!(c.erin_browser.next().await["k"], "mention");
+    c.erin_browser.none().await;
+}
+
+/// The same where it had answered for an earlier message.
+#[tokio::test]
+async fn a_device_that_vanished_after_an_answer_and_is_closed_for_it_is_woken() {
+    let mut c = community_with(pb::WakeLevel::Mentions, within(2)).await;
+    let mut at_erin = c.erin_speaking().await;
+    c.mention_erin().await;
+    for _ in 0..3 {
+        read_a_moment(&mut at_erin).await;
+    }
+    at_erin.head().await;
+    c.mention_erin().await;
+    // The ping behind it goes, and nobody reads it.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    at_erin.socket.send(WsMessage::Close(None)).await.unwrap();
     assert_eq!(c.erin_browser.next().await["k"], "mention");
     c.erin_browser.none().await;
 }

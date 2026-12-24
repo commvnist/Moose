@@ -14,8 +14,10 @@
 //!   (`Auth.says_got`, from 0.11): only that shows that it has it. If the
 //!   connection ends before, the device is woken: at once where it was closed
 //!   as idle, as the app sleeps, else unless it is back within as much time
-//!   and its app speaks. One closed in good order with nothing unanswered
-//!   isn't. A proxy in front of this server closes a dead one like that too.
+//!   and its app speaks. One closed in good order, with nothing unanswered
+//!   and within `SPEAKS_WITHIN` of the message, isn't: its app may have been
+//!   closed before it spoke. A proxy in front of this server closes the
+//!   connections of the dead and the sleeping like that too.
 //! - It answers, and its app is older: it isn't woken, as before 0.11, since
 //!   nobody knows whether the message was read.
 //!
@@ -53,6 +55,8 @@ const WARN_EVERY: Duration = Duration::from_secs(60);
 const MOST_PLACES: usize = 16;
 /// Devices woken at once.
 const WOKEN_AT_ONCE: usize = 16;
+/// How long after a message an app that says so has spoken, unless it sleeps.
+const SPEAKS_WITHIN: Duration = Duration::from_secs(3);
 
 /// How a connection ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +85,8 @@ pub struct Line {
 struct Signs {
     /// When its app last said something since it signed in.
     heard: Option<Instant>,
+    /// The oldest message since then.
+    unsaid: Option<Instant>,
     /// All sent until then arrived at the device.
     reached: Option<Instant>,
     /// The newest event that is to be known to have arrived.
@@ -104,6 +110,7 @@ impl Line {
             says_got,
             state: Mutex::new(Signs {
                 heard: None,
+                unsaid: None,
                 reached: None,
                 newest: now,
                 due: None,
@@ -120,12 +127,16 @@ impl Line {
 
     /// Its app said something.
     pub fn heard(&self) {
-        self.signs().heard = Some(Instant::now());
+        let mut signs = self.signs();
+        signs.heard = Some(Instant::now());
+        signs.unsaid = None;
     }
 
-    /// Asks for a sign of life after what was just sent, or is about to be.
-    fn want(&self, now: Instant) {
+    /// Asks for a sign of life after what was just sent, or is about to be:
+    /// a message stored then.
+    fn want(&self, now: Instant, stored: Instant) {
         let mut signs = self.signs();
+        signs.unsaid.get_or_insert(stored);
         signs.newest = now;
         if signs.asked.is_none() && signs.due.is_none() {
             signs.due = Some(self.next(&signs, now));
@@ -189,7 +200,8 @@ impl Line {
     fn had(&self, end: Option<End>) -> Option<Instant> {
         let now = Instant::now();
         let signs = self.signs();
-        if self.says_got && end != Some(End::Closed) {
+        let late = signs.unsaid.is_some_and(|at| now > at + SPEAKS_WITHIN);
+        if self.says_got && (late || end != Some(End::Closed)) {
             return signs.heard;
         }
         // What came since the last answer, too soon for another ping, counts
@@ -352,8 +364,9 @@ impl Missed {
         let number = inner.opened;
         let line = Arc::new(Line::new(number, device, within, says_got));
         // It may vanish before its app reads what waits.
-        if inner.waiting.contains_key(&device) {
-            line.want(line.opened);
+        let waiting = inner.waiting.get(&device).into_iter().flatten();
+        if let Some(since) = waiting.map(|(_, waiting)| waiting.since).min() {
+            line.want(line.opened, since);
         }
         inner.lines.entry(device).or_default().push(line.clone());
         line
@@ -392,7 +405,7 @@ impl Missed {
             return;
         };
         for line in &lines {
-            line.want(now);
+            line.want(now, now);
         }
         // Where each has a ping unanswered already, no other is waited for.
         let silent = lines.iter().all(|l| l.is_silent(now));
@@ -534,11 +547,11 @@ mod tests {
             due.await.is_ok()
         };
         assert!(!asked(3600).await, "asked though nothing was sent");
-        line.want(Instant::now());
+        line.want(Instant::now(), Instant::now());
         assert!(asked(0).await);
         let ping = line.ask();
         tokio::time::advance(Duration::from_secs(1)).await;
-        line.want(Instant::now());
+        line.want(Instant::now(), Instant::now());
         assert!(!line.answered(b"another's"));
         assert!(line.answered(&ping));
         tokio::time::advance(Duration::from_millis(500)).await;
