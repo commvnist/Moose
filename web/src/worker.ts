@@ -1840,8 +1840,10 @@ interface Conn extends Wakeful {
   /// When a connection last failed, and last signed in.
   failedAt: number;
   signedInAt: number;
-  /// When a frame last went out on this connection (`keepOpen`).
+  /// When a frame last went out on this connection (`keepOpen`), and a
+  /// message last came in.
   sentAt: number;
+  gotAt: number;
   /// How this server's machine is doing, told to the owner of its own
   /// community, and when that was asked.
   hostState?: HostState;
@@ -2531,6 +2533,10 @@ function connect(c: Conn) {
   const take = (data: ArrayBuffer) => {
     if (!c.session || c.socket !== ws) return;
     const frame = new Uint8Array(data);
+    if (tellsOfMessage(frame)) {
+      c.gotAt = Date.now();
+      if (pageHidden) speakTimer ??= setTimeout(speak, SPEAK_AFTER_MS);
+    }
     // Each conversation's session takes only its own space's frames. One
     // that refuses a frame, or breaks on it, keeps it from no other.
     for (const session of sessionsOf(c)) {
@@ -4890,6 +4896,7 @@ function newConn(host: string, into = conns, key = host): Conn {
     signedIn: false,
     failedAt: 0,
     sentAt: 0,
+    gotAt: -1,
     signedInAt: 0,
     spaces: new Map(),
     creating: [],
@@ -9273,12 +9280,46 @@ const KEEP_OPEN_MS = 60_000;
 /// one all the same.
 function keepOpen() {
   const now = Date.now();
+  sayWhere((c) => now - Math.max(c.sentAt, c.signedInAt) >= KEEP_OPEN_MS);
+}
+
+function sayWhere(due: (c: Conn) => boolean) {
+  const now = Date.now();
   for (const c of allConns()) {
-    if (!c.signedIn || !c.session || c.socket?.readyState !== WebSocket.OPEN || now - Math.max(c.sentAt, c.signedInAt) < KEEP_OPEN_MS) continue;
+    if (!c.signedIn || !c.session || c.socket?.readyState !== WebSocket.OPEN || !due(c)) continue;
     c.sentAt = now;
     apart(c.host, c.session, (session) => session.keep_open(now));
     after(c);
   }
+}
+
+/// Whether the page is hidden. A phone may put the app to sleep then, and a
+/// server wakes a device whose app has said nothing since a message
+/// (crates/server/src/missed.rs), so the app says something first where it
+/// got one. Signing in tells the server that it does (`Auth.speaks_hidden`).
+let pageHidden = false;
+let speakTimer: ReturnType<typeof setTimeout> | undefined;
+const SPEAK_AFTER_MS = 1000;
+
+function speak() {
+  clearTimeout(speakTimer);
+  speakTimer = undefined;
+  sayWhere((c) => c.gotAt >= c.sentAt);
+}
+
+/// Whether a ServerFrame (gateway.proto) is the event of a message, also
+/// one passed on from a conversation's hub.
+function tellsOfMessage(frame: Uint8Array): boolean {
+  let at = 0;
+  const into = (tag: number) => {
+    if (frame[at] !== tag) return false;
+    // Past the length.
+    while (frame[++at]! >= 0x80);
+    at++;
+    return true;
+  };
+  into(0x2a); // from_hub
+  return into(0x1a) && frame[at] === 0x32; // event, message
 }
 
 setInterval(keepOpen, PLACEMENT_TICK_MS);
@@ -15129,6 +15170,10 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     }
     case "idle":
       statuses.setIdle(request.idle);
+      return null;
+    case "hidden":
+      pageHidden = request.hidden;
+      if (pageHidden) speak();
       return null;
     case "statusAnyway": {
       if (saved) statuses.anyway(request.place, request.on);

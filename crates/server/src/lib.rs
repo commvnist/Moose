@@ -734,7 +734,11 @@ fn peer_routes(config: &Config) -> Router<Arc<App>> {
         relayed
             .route("/v1/peer/spaces/{space}/submit", post(relay::submit))
             .route("/v1/peer/spaces/{space}/listen", post(relay::listen))
-            .route("/v1/peer/spaces/{space}/unheard", post(missed::unheard))
+            .route(
+                "/v1/peer/unheard",
+                post(missed::unheard)
+                    .layer(axum::extract::DefaultBodyLimit::max(missed::MAX_BODY_BYTES)),
+            )
     } else {
         relayed
     };

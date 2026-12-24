@@ -735,10 +735,26 @@ impl Community {
         client
     }
 
+    /// The same in an app that says something as it is hidden.
+    async fn erin_speaking(&self) -> Client {
+        let document = self.erin.document_at(&format!("erin@{DOMAIN}"), 1);
+        let (mut client, challenge) = Client::open(&self.server).await;
+        client.speaks_hidden = true;
+        let ready = client.sign_in(&self.erin, document, challenge).await;
+        ready.unwrap();
+        client
+    }
+
     async fn mention_erin(&mut self) {
         let wake = mention(&self.erin);
         send(&mut self.at_bea, self.general, self.epoch, wake).await;
     }
+}
+
+/// The same for a moment: an app that got what arrived, and says nothing.
+async fn read_a_moment(client: &mut Client) {
+    let reading = async { while let Some(Ok(_)) = client.socket.next().await {} };
+    let _ = tokio::time::timeout(Duration::from_millis(700), reading).await;
 }
 
 /// What a browser does by itself, its page asleep or not: it reads, and
@@ -808,12 +824,70 @@ async fn a_device_whose_app_sleeps_is_woken_once_its_connection_ends_as_idle() {
         c.idle_timeout = Duration::from_secs(5);
     })
     .await;
-    let reading = read_on(c.erin_back().await);
+    let reading = read_on(c.erin_speaking().await);
     c.mention_erin().await;
     c.erin_browser.none().await;
     c.mention_erin().await;
     assert_eq!(c.erin_browser.next().await["k"], "mention");
     assert!(reading.is_finished(), "woken before its connection ended");
+    c.erin_browser.none().await;
+}
+
+/// An app that isn't known to speak as it is hidden may have been read just
+/// before it slept: its device isn't woken then, as in 0.10.
+#[tokio::test]
+async fn a_device_whose_older_app_sleeps_is_not_woken_at_the_idle_end() {
+    let mut c = community_with(pb::WakeLevel::Mentions, |c| {
+        c.answer_within = Duration::from_secs(1);
+        c.idle_timeout = Duration::from_secs(3);
+    })
+    .await;
+    let reading = read_on(c.erin_back().await);
+    c.mention_erin().await;
+    reading.await.unwrap();
+    c.erin_browser.none().await;
+    c.erin_browser.none().await;
+}
+
+/// Signing in again shows nothing while its app says nothing on the new
+/// connection.
+#[tokio::test]
+async fn a_device_that_came_back_and_vanished_again_unheard_is_woken() {
+    let mut c = community_with(pb::WakeLevel::Mentions, within(2)).await;
+    let _unread = c.erin_back().await;
+    c.mention_erin().await;
+    let _again = c.erin_back().await;
+    assert_eq!(c.erin_browser.next().await["k"], "mention");
+    c.erin_browser.none().await;
+}
+
+/// Its browser had the message, and its app said nothing before the
+/// connection broke off.
+#[tokio::test]
+async fn a_device_whose_connection_broke_off_with_its_app_silent_is_woken() {
+    let mut c = community_with(pb::WakeLevel::Mentions, within(2)).await;
+    let mut at_erin = c.erin_back().await;
+    c.mention_erin().await;
+    read_a_moment(&mut at_erin).await;
+    drop(at_erin);
+    assert_eq!(c.erin_browser.next().await["k"], "mention");
+    c.erin_browser.none().await;
+}
+
+/// A proxy in front of the server closes a dead connection in good order as
+/// it stops.
+#[tokio::test]
+async fn a_vanished_device_whose_connection_is_closed_for_it_is_woken() {
+    let mut c = community_with(pb::WakeLevel::Mentions, within(2)).await;
+    let mut unread = c.erin_back().await;
+    c.mention_erin().await;
+    let away = tokio_tungstenite::tungstenite::protocol::CloseFrame {
+        code: 1001.into(),
+        reason: "".into(),
+    };
+    let closed = WsMessage::Close(Some(away));
+    unread.socket.send(closed).await.unwrap();
+    assert_eq!(c.erin_browser.next().await["k"], "mention");
     c.erin_browser.none().await;
 }
 
@@ -826,9 +900,10 @@ async fn a_device_that_came_back_or_closed_its_connection_is_not_woken() {
     back.head().await;
     c.erin_browser.none().await;
     c.erin_browser.none().await;
-    // Unread as it is, she closes it herself.
+    // She gets it, and closes the app.
     drop(_unread);
     c.mention_erin().await;
+    read_a_moment(&mut back).await;
     back.socket.close(None).await.unwrap();
     c.erin_browser.none().await;
     c.erin_browser.none().await;
@@ -871,6 +946,39 @@ async fn a_vanished_device_is_not_woken_for_what_it_muted_or_may_not_read_since(
     c.erin_browser.none().await;
     c.erin_browser.none().await;
     c.erin_browser.none().await;
+}
+
+/// The channel is there still, for others.
+#[tokio::test]
+async fn a_vanished_device_is_not_woken_in_a_channel_its_member_may_not_view_since() {
+    let mut c = community_with(pb::WakeLevel::Mentions, within(3)).await;
+    let _unread = c.erin_back().await;
+    c.mention_erin().await;
+    let denied = Change::SetOverwrite(pb::SetOverwrite {
+        target: Some(pb::set_overwrite::Target::Channel(c.general)),
+        subject: Some(pb::set_overwrite::Subject::Member(c.erin.id().to_vec())),
+        allow: 0,
+        deny: moose_core::permissions::Permissions::VIEW_CHANNEL.0,
+    });
+    change(&mut c.at_bea, &c.bea, denied).await;
+    for _ in 0..3 {
+        c.erin_browser.none().await;
+    }
+}
+
+#[tokio::test]
+async fn a_vanished_device_of_someone_removed_since_is_not_woken() {
+    let mut c = community_with(pb::WakeLevel::Mentions, within(3)).await;
+    let _unread = c.erin_back().await;
+    c.mention_erin().await;
+    let kick = Change::Kick(pb::Kick {
+        member: c.erin.id().to_vec(),
+        ..Default::default()
+    });
+    change(&mut c.at_bea, &c.bea, kick).await;
+    for _ in 0..3 {
+        c.erin_browser.none().await;
+    }
 }
 
 /// Woken just before it was opened, it is woken again for what it missed
@@ -948,8 +1056,10 @@ async fn a_device_that_vanished_from_a_relayed_conversation_is_woken_once() {
     }
     r.browser.none().await;
     r.browser.none().await;
-    // Then he is gone.
+    // Then he is gone, and gone again as soon as he is back.
     send(alice, channel, r.epoch, None).await;
+    let document = r.chat.bob.document_at("bob@b.example", 1);
+    let _again = Client::login_with(&all[1], &r.chat.bob, document).await;
     assert_eq!(r.browser.next().await["k"], "message");
     r.browser.none().await;
 }
@@ -975,15 +1085,18 @@ async fn a_home_s_word_reaches_the_process_that_knows_what_was_missed() {
     let second = TestServer::start_configured(a.pool.clone(), |c| *c = config).await;
     send(&mut r.chat.at_a_alice, r.chat.channel, r.epoch, None).await;
     let body = pb::PeerUnheard {
-        identity: r.chat.bob.id().to_vec(),
-        device: r.chat.bob.device.public().to_vec(),
-        milliseconds: 1000,
+        devices: vec![pb::UnheardDevice {
+            space: r.chat.space,
+            identity: r.chat.bob.id().to_vec(),
+            device: r.chat.bob.device.public().to_vec(),
+            seconds: 1,
+        }],
     }
     .encode_to_vec();
     let tell = async |from: &TestServer| {
-        let path = format!("/v1/peer/spaces/{}/unheard", r.chat.space);
+        let path = "/v1/peer/unheard";
         let hub = moose_core::address::Host::parse(A).unwrap();
-        let signed = moose_server::peer::sign(&from.app, &hub, "POST", &path, &body, now());
+        let signed = moose_server::peer::sign(&from.app, &hub, "POST", path, &body, now());
         let answer = reqwest::Client::new()
             .post(format!("http://{}{path}", second.addr))
             .header("moose-peer", signed)
@@ -993,7 +1106,8 @@ async fn a_home_s_word_reaches_the_process_that_knows_what_was_missed() {
             .unwrap();
         answer.status().as_u16()
     };
-    assert_eq!(tell(&all[2]).await, 404, "a stranger's word is refused");
+    // A stranger's word is passed over.
+    assert_eq!(tell(&all[2]).await, 200);
     r.browser.none().await;
     assert_eq!(tell(b).await, 200);
     assert_eq!(r.browser.next().await["k"], "message");

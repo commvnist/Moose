@@ -1837,6 +1837,47 @@ test("a connection that has sent nothing for a minute asks its server something,
   expect(await at(120_000)).toBe(2);
 });
 
+test("an app that got a message tells its server so as it is hidden, and on each message while it is", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  await app.worker.evaluate((home) => {
+    const g = globalThis as any;
+    g.sockets.findLast((s: any) => s.host === home).readyState = 1;
+    g.inside.conns.get(home).session.receive = () => {};
+  }, HOME);
+  const asked = () => app.worker.evaluate(() => ((globalThis as any).keptOpen ?? []).length);
+  const gets = (...frame: number[]) =>
+    app.worker.evaluate(
+      async ([home, frame]) => {
+        const g = globalThis as any;
+        // Later than what the app said last.
+        await new Promise((done) => setTimeout(done, 5));
+        g.sockets.findLast((s: any) => s.host === home).onmessage({ data: Uint8Array.from(frame).buffer });
+        await new Promise<void>((done) => g.inside.afterKept(done));
+      },
+      [HOME, frame] as const,
+    );
+  // A length of two bytes, then the event's kind (gateway.proto).
+  const message = [0x1a, 0x80, 0x01, 0x32, 0x00];
+  const presence = [0x1a, 0x02, 0x3a, 0x00];
+  await gets(...presence);
+  await ask(app, { op: "hidden", hidden: true });
+  expect(await asked()).toBe(0);
+  await ask(app, { op: "hidden", hidden: false });
+  await gets(...message);
+  expect(await asked()).toBe(0);
+  await ask(app, { op: "hidden", hidden: true });
+  expect(await asked()).toBe(1);
+  // Hidden still: another passed on by a hub, and an answer, which is none.
+  await gets(0x2a, 0x07, ...message);
+  await expect.poll(asked).toBe(2);
+  await gets(0x12, 0x00);
+  await gets(...presence);
+  await app.page.waitForTimeout(1500);
+  expect(await asked()).toBe(2);
+});
+
 test("what a community followed at another server says is kept, shown at the next start, and goes when it is due", async ({ context }) => {
   const times = { addedAt: 1, sealedRecovery: "" };
   await device(context, true, {

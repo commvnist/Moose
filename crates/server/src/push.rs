@@ -916,7 +916,7 @@ pub async fn after_message(
             continue;
         };
         if app.events.is_connected(space, &device) {
-            app.missed.waits(space, &device, m.channel, why);
+            app.missed.waits(space, &device, &home, m.channel, why);
             continue;
         }
         if !fresh(&app.push.woken, &(space, device), kind) {
