@@ -306,7 +306,7 @@ function AppointAdmin({ screen, community, onClose }: { screen: Screen; communit
         </p>
         <p>
           If you lose your account, they can keep the community going. After a week without you, they can't write in private
-          channels until they have made two more people moderators, and both have been here.
+          channels until two moderators other than them have been here. They can make people moderators.
         </p>
         {role && !giving && (
           <p>
