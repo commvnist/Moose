@@ -61,10 +61,3 @@ export function watchUse(client: Client, inCall: () => boolean): () => void {
     clearInterval(timer);
   };
 }
-
-/// Tells the worker whether the page is hidden.
-export function watchHidden(client: Client) {
-  const say = () => void client.request({ op: "hidden", hidden: document.visibilityState === "hidden" }).catch(() => {});
-  say();
-  document.addEventListener("visibilitychange", say);
-}

@@ -966,7 +966,9 @@ vanishes without closing its connection, as a phone that is switched off or
 loses its network does, the server notices after the next message for it and
 wakes it within about half a minute. It takes up to two minutes when the
 device still answers but the app sleeps. What waits for this is kept in
-memory only, so a restart of the server drops it.
+memory only, so a restart of the server drops it. An app that sleeps while its
+browser still answers isn't woken either if your proxy closes the connection
+in good order, as it does when it is restarted.
 
 Pushes need outbound HTTPS from the server to the push services, which a
 default install has. The desktop app shows notifications only while it runs.

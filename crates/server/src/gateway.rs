@@ -861,7 +861,7 @@ async fn run(
             .await;
         return Err("request before auth");
     };
-    let speaks_hidden = auth.speaks_hidden;
+    let says_got = auth.says_got;
     let now = Instant::now();
     if let Err(wait) = app.sign_ins.spend(ip, now) {
         let e = ApiError::new(
@@ -1004,7 +1004,7 @@ async fn run(
     let mut idle_limit = Bucket::new(SET_IDLE_PER_SECOND, SET_IDLE_BURST);
     let idle = tokio::time::sleep(idle_timeout);
     tokio::pin!(idle);
-    let mut line = crate::missed::Held::new(&app, session.identity, session.device, speaks_hidden);
+    let mut line = crate::missed::Held::new(&app, session.identity, session.device, says_got);
     // The spaces whose events this connection gets: the community, and
     // each conversation opened since.
     let mut opened = Opened::new(app.events.clone(), session.device);

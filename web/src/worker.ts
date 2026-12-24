@@ -2557,9 +2557,9 @@ function connect(c: Conn) {
   const take = (data: ArrayBuffer) => {
     if (!c.session || c.socket !== ws) return;
     const frame = new Uint8Array(data);
-    if (tellsOfMessage(frame)) {
+    if (tellsOfMessage(frame) && wokenOver(c)) {
       c.gotAt = Date.now();
-      if (pageHidden) speakTimer ??= setTimeout(speak, SPEAK_AFTER_MS);
+      speakTimer ??= setTimeout(speak, SPEAK_AFTER_MS);
     }
     // Each conversation's session takes only its own space's frames. One
     // that refuses a frame, or breaks on it, keeps it from no other.
@@ -9339,16 +9339,19 @@ function sayWhere(due: (c: Conn) => boolean) {
   }
 }
 
-/// Whether the page is hidden. A phone may put the app to sleep then, and a
-/// server wakes a device whose app has said nothing since a message
-/// (crates/server/src/missed.rs), so the app says something first where it
-/// got one. Signing in tells the server that it does (`Auth.speaks_hidden`).
-let pageHidden = false;
-let speakTimer: ReturnType<typeof setTimeout> | undefined;
+/// A server wakes a device whose connection ends before its app said
+/// something after a message (crates/server/src/missed.rs), so the app does,
+/// once for all that came within this time. Signing in tells the server that
+/// it will (`Auth.says_got`).
 const SPEAK_AFTER_MS = 1000;
+let speakTimer: ReturnType<typeof setTimeout> | undefined;
+
+/// Whether this device has a wake set for something that comes over `c`:
+/// other servers needn't know that its app runs.
+const wokenOver = (c: Conn) =>
+  [c, ...c.spaces.values()].some((k) => k.wakeAsked && !["due", "failed", "none"].includes(k.wakeAsked));
 
 function speak() {
-  clearTimeout(speakTimer);
   speakTimer = undefined;
   sayWhere((c) => c.gotAt >= c.sentAt);
 }
@@ -15260,10 +15263,6 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     }
     case "idle":
       statuses.setIdle(request.idle);
-      return null;
-    case "hidden":
-      pageHidden = request.hidden;
-      if (pageHidden) speak();
       return null;
     case "statusAnyway": {
       if (saved) statuses.anyway(request.place, request.on);

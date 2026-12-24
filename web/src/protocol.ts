@@ -391,8 +391,6 @@ export type Request =
   /// host) or the conversation shown (`place` its key), and whether the
   /// page is seen. Messages shown while it is seen are read.
   | { op: "viewing"; place: string | null; channel: number | null; visible: boolean }
-  /// Whether the page is hidden, at the start and as it changes.
-  | { op: "hidden"; hidden: boolean }
   /// The account's warning came on screen.
   | { op: "warningSeen"; warning: string }
   /// The person read when the lists this device signed in with changed.

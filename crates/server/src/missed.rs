@@ -9,18 +9,15 @@
 //! asked of a device nothing arrived for, so a phone at rest is left alone,
 //! and one is asked at most once every `ASK_EVERY`. Then:
 //!
-//! - It answers, and its app says something afterwards: it has the message.
 //! - It doesn't answer within `Config::answer_within`: it is woken.
-//! - The connection breaks off before the app said something: the device is
-//!   woken, unless it is back within as much time and its app speaks.
-//! - The connection is closed in good order: so too, but an answer is enough.
-//!   A proxy in front of this server closes a dead one like that as well.
-//! - It answers, and the app stays silent until the connection is closed as
-//!   idle: the network is there and the app sleeps. It is woken then, if the
-//!   app is one that speaks as it is hidden (`Auth.speaks_hidden`). Of
-//!   another nobody knows whether it was read just before.
-//!
-//! A new connection shows nothing until its app has said something on it.
+//! - It answers, and its app is one that says something after a message
+//!   (`Auth.says_got`, from 0.11): only that shows that it has it. If the
+//!   connection ends before, the device is woken: at once where it was closed
+//!   as idle, as the app sleeps, else unless it is back within as much time
+//!   and its app speaks. One closed in good order with nothing unanswered
+//!   isn't. A proxy in front of this server closes a dead one like that too.
+//! - It answers, and its app is older: it isn't woken, as before 0.11, since
+//!   nobody knows whether the message was read.
 //!
 //! A conversation relayed through the device's home (relay.rs) has its
 //! message at the hub and its connection at the home. So the home asks, and
@@ -32,14 +29,14 @@
 //! says who read what when. As before, a device connected to another process
 //! than the one that stores a message is woken at once.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use futures_util::StreamExt;
 use moose_core::address::Host;
@@ -51,7 +48,7 @@ use tokio::time::Instant;
 
 use crate::account::Failure;
 use crate::push::Why;
-use crate::{App, gateway, peer};
+use crate::{App, ServerError, gateway, peer};
 
 /// How often what waits is looked through.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
@@ -77,11 +74,17 @@ const ON_ITS_WAY: Duration = Duration::from_secs(5);
 const TOLD_AT_ONCE: usize = 16;
 /// Devices one request tells of, and the most bytes it takes.
 const DEVICES_PER_REQUEST: usize = 200;
+/// Devices one home may tell of: at once, all that may wait for it.
+pub const DEVICES_PER_SECOND: f64 = DEVICES_PER_REQUEST as f64;
+pub const DEVICES_BURST: f64 = MOST_OF_A_HOME as f64;
 pub const MAX_BODY_BYTES: usize = 32 * 1024;
 /// Devices in a request that aren't the home's to tell of, as of members who
-/// left just now, before the rest isn't looked at.
+/// left just now, before the rest isn't looked at; and conversations in it
+/// that can't be read.
 const NOT_ITS: usize = 10;
 const TELL_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long after a hub couldn't be told it is told once more.
+const TELL_AGAIN_AFTER: Duration = Duration::from_secs(10);
 /// Where a home tells its members' hubs.
 const PATH: &str = "/v1/peer/unheard";
 /// The most of an answer that is read, which says nothing.
@@ -105,8 +108,8 @@ pub struct Line {
     device: PublicKey,
     opened: Instant,
     within: Duration,
-    /// Its app says something as it is hidden, if it got a message.
-    speaks_hidden: bool,
+    /// Its app says something after each message (`Auth.says_got`).
+    says_got: bool,
     state: Mutex<Signs>,
     wanted: Notify,
 }
@@ -133,7 +136,7 @@ impl Line {
         identity: PublicKey,
         device: PublicKey,
         within: Duration,
-        speaks_hidden: bool,
+        says_got: bool,
     ) -> Self {
         let now = Instant::now();
         Self {
@@ -142,7 +145,7 @@ impl Line {
             device,
             opened: now,
             within,
-            speaks_hidden,
+            says_got,
             state: Mutex::new(Signs {
                 heard: None,
                 reached: None,
@@ -225,6 +228,27 @@ impl Line {
         true
     }
 
+    /// Until when its app had all there was. `end` is how the connection
+    /// ended, if it did.
+    fn had(&self, end: Option<End>) -> Option<Instant> {
+        let now = Instant::now();
+        let signs = self.signs();
+        if self.says_got && end != Some(End::Closed) {
+            return signs.heard;
+        }
+        // What came since the last answer, too soon for another ping, counts
+        // as arrived.
+        let all = end.is_some() && signs.asked.is_none() && signs.due.is_none_or(|due| due > now);
+        let arrived = signs.reached.map(|at| if all { now } else { at });
+        // An older app that speaks read what came before it signed in.
+        let heard = if self.says_got {
+            signs.heard
+        } else {
+            signs.heard.map(|_| self.opened)
+        };
+        heard.max(arrived)
+    }
+
     /// Whether it left a ping unanswered, or couldn't even be sent one.
     fn is_silent(&self, now: Instant) -> bool {
         let signs = self.signs();
@@ -232,25 +256,9 @@ impl Line {
         since.is_some_and(|since| now >= since + self.within)
     }
 
-    fn reached(&self) -> Option<Instant> {
-        self.signs().reached
-    }
-
     /// When it last gave a sign of life.
     fn alive(&self) -> Instant {
-        self.reached().unwrap_or(self.opened)
-    }
-
-    /// Until when its app had all there was: once it speaks it reads what
-    /// came before it signed in.
-    fn had(&self) -> Option<Instant> {
-        let signs = self.signs();
-        let heard = signs.heard?;
-        Some(
-            signs
-                .reached
-                .map_or(self.opened, |r| r.min(heard).max(self.opened)),
-        )
+        self.signs().reached.unwrap_or(self.opened)
     }
 }
 
@@ -263,16 +271,11 @@ pub(crate) struct Held {
 }
 
 impl Held {
-    pub fn new(
-        app: &Arc<App>,
-        identity: PublicKey,
-        device: PublicKey,
-        speaks_hidden: bool,
-    ) -> Self {
+    pub fn new(app: &Arc<App>, identity: PublicKey, device: PublicKey, says_got: bool) -> Self {
         let within = app.config.answer_within;
         Self {
             app: app.clone(),
-            line: app.missed.open(identity, device, within, speaks_hidden),
+            line: app.missed.open(identity, device, within, says_got),
             end: End::Broken,
         }
     }
@@ -379,18 +382,26 @@ impl Inner {
             }
             return;
         }
-        let of_home = new.relayed.as_ref().map(|home| {
-            let its = self.relayed.get(home).copied().unwrap_or_default();
-            its < MOST_OF_A_HOME && self.count_relayed < MOST_RELAYED
-        });
-        if self.count >= MOST || of_home == Some(false) {
+        let home = new.relayed.as_ref();
+        let of_home = home.map_or(0, |h| self.relayed.get(h).copied().unwrap_or_default());
+        let full = if self.count >= MOST {
+            Some(("in all", MOST))
+        } else if home.is_some() && self.count_relayed >= MOST_RELAYED {
+            Some(("at other homes", MOST_RELAYED))
+        } else if of_home >= MOST_OF_A_HOME {
+            Some(("at this home", MOST_OF_A_HOME))
+        } else {
+            None
+        };
+        if let Some((counted, most)) = full {
             let now = Instant::now();
             if self.warned.is_none_or(|at| now >= at + WARN_EVERY) {
                 self.warned = Some(now);
                 tracing::warn!(
-                    home = new.relayed,
-                    waiting = self.count,
-                    "too many devices may have vanished; more aren't woken late (they catch up when opened)"
+                    home,
+                    counted,
+                    most,
+                    "as many messages as may wait for a sign that a device took them; for one more, a device that vanished isn't woken (it catches up when opened)"
                 );
             }
             return;
@@ -454,12 +465,12 @@ impl Missed {
         identity: PublicKey,
         device: PublicKey,
         within: Duration,
-        speaks_hidden: bool,
+        says_got: bool,
     ) -> Arc<Line> {
         let mut inner = self.inner();
         inner.opened += 1;
         let number = inner.opened;
-        let line = Arc::new(Line::new(number, identity, device, within, speaks_hidden));
+        let line = Arc::new(Line::new(number, identity, device, within, says_got));
         // It may vanish before its app reads what waits.
         if inner.waiting.contains_key(&device) {
             line.want(line.opened);
@@ -477,20 +488,15 @@ impl Missed {
                 inner.lines.remove(&line.device);
             }
         }
+        let had = line.had(Some(end));
         inner.keep(&line.device, |_, waiting| {
             if waiting.relayed.is_some() {
                 return true;
             }
             // It may be on its way back.
-            waiting.due = now + line.within;
-            let had = match end {
-                End::Broken => line.had(),
-                End::Closed => line.had().max(line.reached()),
-                End::Idle => {
-                    waiting.due = now;
-                    let answered = line.reached().filter(|_| !line.speaks_hidden);
-                    line.had().max(answered)
-                }
+            waiting.due = match end {
+                End::Idle => now,
+                End::Closed | End::Broken => now + line.within,
             };
             let Some(had) = had else { return true };
             waiting.since = waiting.since.max(had);
@@ -587,8 +593,7 @@ impl Missed {
             .collect();
         for device in devices {
             let lines = inner.lines.get(&device).cloned().unwrap_or_default();
-            let had = lines.iter().filter_map(|l| l.had()).max();
-            let reached = lines.iter().filter_map(|l| l.reached()).max();
+            let had = lines.iter().filter_map(|l| l.had(None)).max();
             let answers = lines.iter().any(|l| !l.is_silent(now));
             inner.keep(&device, |space, waiting| {
                 if waiting.due > now {
@@ -598,18 +603,15 @@ impl Missed {
                 {
                     return false;
                 }
-                // What arrived is missed only if the app turns out asleep.
-                let mut what = waiting.what.clone();
-                let arrived = reached.is_some_and(|reached| !what.left_after(reached));
-                if answers || arrived {
+                if answers {
                     waiting.due = now + LOOK_EVERY;
                     return true;
                 }
                 found.push(Miss {
                     space,
                     device,
-                    what,
-                    since: reached.map_or(waiting.since, |r| r.max(waiting.since)),
+                    what: waiting.what.clone(),
+                    since: had.map_or(waiting.since, |had| had.max(waiting.since)),
                 });
                 false
             });
@@ -649,9 +651,7 @@ pub async fn run(app: Arc<App>) {
         // Off the beat: a hub may take long to answer.
         let (to_wake, to_tell) = (app.clone(), app.clone());
         tokio::spawn(async move {
-            futures_util::stream::iter(wakes)
-                .for_each_concurrent(TOLD_AT_ONCE, |miss| wake(&to_wake, miss))
-                .await;
+            wake_all(&to_wake, wakes).await;
         });
         tokio::spawn(async move {
             futures_util::stream::iter(hubs)
@@ -659,6 +659,12 @@ pub async fn run(app: Arc<App>) {
                 .await;
         });
     }
+}
+
+async fn wake_all(app: &App, missed: Vec<Miss>) {
+    futures_util::stream::iter(missed)
+        .for_each_concurrent(TOLD_AT_ONCE, |miss| wake(app, miss))
+        .await;
 }
 
 async fn wake(app: &App, miss: Miss) {
@@ -673,24 +679,45 @@ async fn wake(app: &App, miss: Miss) {
 }
 
 async fn tell(app: &App, hub: Host, devices: Vec<pb::UnheardDevice>) {
+    let found = Instant::now();
     for devices in devices.chunks(DEVICES_PER_REQUEST) {
-        let body = pb::PeerUnheard {
-            devices: devices.to_vec(),
+        let mut told = tell_once(app, &hub, devices, found).await;
+        if told.is_err() {
+            tokio::time::sleep(TELL_AGAIN_AFTER).await;
+            told = tell_once(app, &hub, devices, found).await;
         }
-        .encode_to_vec();
-        let now = gateway::now_seconds();
-        let signature = peer::sign(app, &hub, "POST", PATH, &body, now);
-        let signed = (signature.as_str(), crate::doors::Give::IfTold);
-        let told = app
-            .peers
-            .post(&hub, PATH, signed, body, TELL_TIMEOUT, ANSWER_BYTES)
-            .await;
-        // A hub from before 0.11 knows no such path.
-        if let Err(e) = told {
-            tracing::debug!(error = %e, %hub, "a hub couldn't be told of devices that don't answer");
+        if let Err(error) = told {
+            tracing::warn!(error, %hub, "a conversation's server couldn't be told of devices that don't answer; they aren't woken for what they missed there");
             return;
         }
     }
+}
+
+/// Tells `hub` of `devices`, as `found` then.
+async fn tell_once(
+    app: &App,
+    hub: &Host,
+    devices: &[pb::UnheardDevice],
+    found: Instant,
+) -> Result<(), String> {
+    let mut devices = devices.to_vec();
+    for device in &mut devices {
+        device.seconds += found.elapsed().as_secs();
+    }
+    let body = pb::PeerUnheard { devices }.encode_to_vec();
+    let now = gateway::now_seconds();
+    let signature = peer::sign(app, hub, "POST", PATH, &body, now);
+    let signed = (signature.as_str(), crate::doors::Give::IfTold);
+    let (status, _) = app
+        .peers
+        .post(hub, PATH, signed, body, TELL_TIMEOUT, ANSWER_BYTES)
+        .await?;
+    // A hub from before 0.11 knows no such path.
+    let unknown = [StatusCode::NOT_FOUND, StatusCode::METHOD_NOT_ALLOWED];
+    if status.is_success() || unknown.contains(&status) {
+        return Ok(());
+    }
+    Err(format!("it answered {status}"))
 }
 
 /// `POST /v1/peer/unheard`: the home of members' devices passed something of
@@ -710,18 +737,35 @@ pub async fn unheard(
         .ok()
         .filter(|said| said.devices.len() <= DEVICES_PER_REQUEST)
         .ok_or_else(|| Failure::bad_request("That couldn't be read."))?;
+    app.unheard_limits
+        .take_amount(&home, Instant::now().into_std(), said.devices.len() as f64)
+        .map_err(Failure::limited)?;
     let mut not_its = 0;
+    let mut unread = HashSet::new();
+    let mut looked_at = HashSet::new();
+    let mut silent = Vec::new();
     for said in said.devices {
-        let Some(device) = its_device(&app, &home, &said).await? else {
-            not_its += 1;
-            if not_its == NOT_ITS {
-                break;
-            }
+        if not_its == NOT_ITS || unread.len() == NOT_ITS {
+            break;
+        }
+        if unread.contains(&said.space) || !looked_at.insert((said.space, said.device.clone())) {
             continue;
-        };
-        let ago = Duration::from_secs(said.seconds).min(HOME_TELLS_WITHIN);
-        app.events.unheard(said.space, &device, ago);
-        unheard_here(&app, said.space, &device, ago).await;
+        }
+        match its_device(&app, &home, &said).await {
+            Ok(Some(device)) => {
+                let ago = Duration::from_secs(said.seconds).min(HOME_TELLS_WITHIN);
+                silent.push((said.space, device, ago));
+            }
+            Ok(None) => not_its += 1,
+            Err(e) => {
+                tracing::warn!(error = %e, space = said.space, %home, "a conversation can't be read; its members' devices that don't answer aren't woken");
+                unread.insert(said.space);
+            }
+        }
+    }
+    if !silent.is_empty() {
+        app.events.unheard(&silent);
+        unheard_here(&app, &silent);
     }
     Ok(peer::answer(pb::Empty {}))
 }
@@ -732,7 +776,7 @@ async fn its_device(
     app: &App,
     home: &Host,
     said: &pb::UnheardDevice,
-) -> Result<Option<PublicKey>, Failure> {
+) -> Result<Option<PublicKey>, ServerError> {
     let keys = (
         PublicKey::from_bytes(&said.identity),
         PublicKey::from_bytes(&said.device),
@@ -748,14 +792,23 @@ async fn its_device(
     Ok(its.then_some(device))
 }
 
-/// Wakes `device` for what waits for it in `space` in this process.
-pub(crate) async fn unheard_here(app: &App, space: u64, device: &PublicKey, ago: Duration) {
-    let Some(since) = Instant::now().checked_sub(ago + ON_ITS_WAY) else {
+/// Wakes each of `silent`, a space, a device and for how long its home had
+/// no sign of it, for what waits for it in this process.
+pub(crate) fn unheard_here(app: &Arc<App>, silent: &[(u64, PublicKey, Duration)]) {
+    let now = Instant::now();
+    let missed: Vec<Miss> = silent
+        .iter()
+        .filter_map(|(space, device, ago)| {
+            let since = now.checked_sub(*ago + ON_ITS_WAY)?;
+            app.missed.unheard(*space, device, since)
+        })
+        .collect();
+    if missed.is_empty() {
         return;
-    };
-    if let Some(miss) = app.missed.unheard(space, device, since) {
-        wake(app, miss).await;
     }
+    // Apart, so that neither the home nor the bus waits for it.
+    let app = app.clone();
+    tokio::spawn(async move { wake_all(&app, missed).await });
 }
 
 #[cfg(test)]
