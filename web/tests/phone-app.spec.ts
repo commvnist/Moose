@@ -1,12 +1,16 @@
 // What the Android app adds to its pages, on the built app: its worker and
 // the phone's side are stood in for.
 
+import { readFileSync } from "node:fs";
 import { test, expect, type Page } from "@playwright/test";
 import type { Screen } from "../src/protocol";
 import { watchConsole } from "./console";
 import { baseScreen } from "./fake/screen";
+import { initSync, qr_svg } from "../src/wasm/moose_wasm.js";
 
 watchConsole();
+
+const LINK = "https://here.example/link#0123456789abcdef.0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
 
 const home = {
   friends: [], requests: [], asked: [], conversations: [], conversation: null, dmsAtHome: false, devices: [],
@@ -90,4 +94,73 @@ test("the website keeps no name", async ({ page, context }) => {
   await again.waitForTimeout(300);
   await expect(nameField(again)).toHaveValue("");
   expect(await again.evaluate(async () => (await indexedDB.databases()).map((each) => each.name))).not.toContain("moose-typed");
+});
+
+test("a new device's code is scanned in the app, and the camera is asked for only then", async ({ page }) => {
+  await page.addInitScript(() => {
+    // An Android WebView has a reader that ends the app.
+    Object.assign(globalThis, {
+      BarcodeDetector: class {
+        constructor() {
+          Object.assign(globalThis, { ended: true });
+        }
+        detect = async () => [];
+      },
+    });
+    const tracks: MediaStreamTrack[] = [];
+    Object.assign(globalThis, { cameras: tracks });
+    navigator.mediaDevices.getUserMedia = async (wanted) => {
+      if (wanted?.audio) throw new Error("the microphone was asked for");
+      const canvas = document.createElement("canvas");
+      canvas.width = 640;
+      canvas.height = 480;
+      const at = canvas.getContext("2d")!;
+      const code = (globalThis as unknown as { code: HTMLImageElement }).code;
+      let turned = 0;
+      const draw = () => {
+        at.fillStyle = "#777";
+        at.fillRect(0, 0, 640, 480);
+        // First nothing, then the code, somewhat turned.
+        if (turned++ > 40) {
+          at.save();
+          at.translate(320, 240);
+          at.rotate(0.15);
+          at.drawImage(code, -170, -170, 340, 340);
+          at.restore();
+        }
+      };
+      draw();
+      setInterval(draw, 50);
+      const stream = canvas.captureStream(20);
+      tracks.push(...stream.getTracks());
+      return stream;
+    };
+  });
+  initSync({ module: readFileSync(new URL("../src/wasm/moose_wasm_bg.wasm", import.meta.url)) });
+  await open(page, "/", true);
+  const cameras = () => page.evaluate(() => (globalThis as unknown as { cameras: MediaStreamTrack[] }).cameras.map((t) => t.readyState));
+  await page.evaluate(async (svg) => {
+    const image = new Image();
+    image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+    await image.decode();
+    Object.assign(globalThis, { code: image });
+  }, qr_svg(LINK));
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const settings = page.getByRole("dialog", { name: "Settings" });
+  await settings.getByRole("button", { name: "Devices" }).click();
+  await settings.getByRole("button", { name: /Link a device/ }).click();
+  const dialog = page.getByRole("dialog", { name: "Link a device" });
+  const scan = dialog.getByRole("button", { name: "Scan the code" });
+  await expect(scan).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 800 });
+  await page.screenshot({ path: "test-results/phone-scan.png" });
+  expect(await cameras()).toEqual([]);
+  await scan.click();
+  await expect.poll(cameras).toEqual(["live"]);
+  await page.waitForTimeout(500);
+  expect(await page.evaluate(() => "ended" in globalThis)).toBe(false);
+  await expect(dialog.getByText("Only continue if the new device is in front of you.")).toBeVisible({ timeout: 15_000 });
+  const asked = await page.workers()[0].evaluate(() => (self as unknown as { asked: { op: string; link?: string }[] }).asked.filter((r) => r.op === "linkAccept"));
+  expect(asked).toEqual([{ op: "linkAccept", link: LINK }]);
+  expect(await cameras()).toEqual(["ended"]);
 });

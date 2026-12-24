@@ -377,6 +377,20 @@ pub fn qr_svg(text: &str) -> Result<String, JsError> {
     Ok(moose_core::qr::encode(text.as_bytes()).map_err(err)?.svg())
 }
 
+/// The text of a QR code in a picture of `width` × `height` pixels, each a
+/// byte of brightness, or nothing where none can be read.
+#[wasm_bindgen]
+pub fn qr_read(width: usize, height: usize, light: &[u8]) -> Option<String> {
+    // Smaller than the smallest symbol, or not the size it says.
+    if width < 21 || height < 21 || width.checked_mul(height) != Some(light.len()) {
+        return None;
+    }
+    let mut picture =
+        rqrr::PreparedImage::prepare_from_greyscale(width, height, |x, y| light[y * width + x]);
+    let codes = picture.detect_grids();
+    codes.iter().find_map(|code| Some(code.decode().ok()?.1))
+}
+
 // -- Contact verification ---------------------------------------------------
 
 fn public_key(text: &str) -> Result<PublicKey, JsError> {
@@ -3351,6 +3365,29 @@ pub fn bot_card(code: &str) -> Result<String, JsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_code_seen_by_the_camera_is_read_and_anything_else_is_nothing() {
+        let link = "https://chat.example/link#0123456789abcdef.0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
+        let code = moose_core::qr::encode(link.as_bytes()).unwrap();
+        let (scale, side) = (4, (code.size() + 8) * 4);
+        let light: Vec<u8> = (0..side * side)
+            .map(|i| {
+                let (x, y) = (i % side / scale, i / side / scale);
+                let inside = |at: usize| (4..code.size() + 4).contains(&at);
+                if inside(x) && inside(y) && code.dark(x - 4, y - 4) {
+                    40
+                } else {
+                    200
+                }
+            })
+            .collect();
+        assert_eq!(qr_read(side, side, &light).as_deref(), Some(link));
+        assert_eq!(qr_read(side, side, &vec![90; side * side]), None);
+        assert_eq!(qr_read(side, side + 1, &light), None);
+        assert_eq!(qr_read(usize::MAX, 2, &light), None);
+        assert_eq!(qr_read(0, 0, &[]), None);
+    }
 
     #[test]
     fn inherited_keys_keep_who_vouched_for_them_and_old_ones_come_back_unchecked() {

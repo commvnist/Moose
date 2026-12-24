@@ -60,6 +60,11 @@ Microphone and camera: Capacitor gives them only to pages at its own address,
 and the app's pages have a server's, so `AppChromeClient` asks Android itself
 (`Captures.java` has who gets them). After an update of Capacitor or of the
 Android tools, make a call from an emulator to a browser.
+The camera also reads another device's code under Settings › Devices › "Link a
+device", and a person's in "Verify". The WebView's own reader
+(`BarcodeDetector`) needs a Google library in the app and ends an app without
+one, so the app brings a reader (`web/src/ui/Scanner.tsx`), which runs apart
+from the account.
 
 A call goes on while the person is in another app or the screen is locked:
 the page tells the app of it (`mooseCall`, `web/src/phoneCall.ts`), and
