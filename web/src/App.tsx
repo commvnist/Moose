@@ -2281,7 +2281,8 @@ type Open =
   | { dialog: "category"; id: number }
   | { dialog: "channel"; id: number; start?: "permissions" }
   | { dialog: "member"; id: string }
-  | { dialog: "remove"; id: string; name: string }
+  // `card`: from their card, which not going on leads back to.
+  | { dialog: "remove"; id: string; name: string; card?: boolean }
   | { dialog: "members" }
   | { dialog: "search" }
   | { dialog: "reports" }
@@ -2474,12 +2475,17 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
       <SetupCard screen={screen} above />
     </>
   );
+  const remove =
+    can(community.permissions, P.kickMembers) || can(community.permissions, P.banMembers)
+      ? (id: string) => setOpen({ dialog: "remove", id, name: label(everyone.get(id)) })
+      : undefined;
   const around: Around = {
     where: screen.host,
     channels: community.channels,
     me: screen.view?.me,
     nameOf: (id) => label(everyone.get(id)),
     access: can(community.permissions, P.manageRoles) ? (id) => setOpen({ dialog: "channel", id, start: "permissions" }) : undefined,
+    remove,
   };
   return (
     <div className="app" data-pane={pane} ref={paneApp}>
@@ -2684,6 +2690,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
             banners={banners}
             onSearch={onSearch}
             onAccess={can(community.permissions, P.manageRoles) ? () => setOpen({ dialog: "channel", id: channel.id, start: "permissions" }) : undefined}
+            onRemove={remove}
             onPerson={onPerson}
             focus={focus?.channel === channel.id ? focus : null}
             // The count is the channel's; a thread shows only some of it.
@@ -2784,7 +2791,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
               screen={screen}
               community={community}
               member={m}
-              onRemove={() => setOpen({ dialog: "remove", id: m.id, name: m.nickname || m.name })}
+              onRemove={() => setOpen({ dialog: "remove", id: m.id, name: m.nickname || m.name, card: true })}
               onClose={close}
               profile={<MemberProfile member={m} me={screen.view?.me} />}
               first={screen.home && <FriendSetting member={m} name={label(m)} home={screen.home} onClose={close} />}
@@ -2800,7 +2807,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
           member={open}
           name={open.name}
           onClose={close}
-          onCancel={() => setOpen(members.has(open.id) ? { dialog: "member", id: open.id } : null)}
+          onCancel={() => setOpen(open.card && members.has(open.id) ? { dialog: "member", id: open.id } : null)}
         />
       )}
     </div>
@@ -3651,6 +3658,7 @@ function Conversation({
   banners,
   onSearch,
   onAccess,
+  onRemove,
   onDetails,
   onTimer,
   focus = null,
@@ -3696,6 +3704,8 @@ function Conversation({
   onSearch?: () => void;
   /// Opens who sees the channel, for those who may set it.
   onAccess?: () => void;
+  /// Opens what removes a member, for those who may.
+  onRemove?: (member: string) => void;
   /// Opens a group's name and members.
   onDetails?: () => void;
   /// Opens how long messages stay in a direct conversation.
@@ -4383,7 +4393,7 @@ function Conversation({
       {screen.banner && (
         <Notice kind="warning">{screen.banner}</Notice>
       )}
-      <OpenedNotice client={client} channel={channel} me={me} nameOf={(id) => label(members.get(id))} onAccess={onAccess} />
+      <OpenedNotice client={client} channel={channel} me={me} nameOf={(id) => label(members.get(id))} onAccess={onAccess} onRemove={onRemove} />
       <Told notice={screen.notice} />
       {!ready && channel.id in screen.awaits && messages.length + pending.length > 0 && (
         <p className="timer-line muted" role="status">

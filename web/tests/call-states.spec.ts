@@ -57,7 +57,7 @@ const screen: Screen = {
 const worker = (screen: Screen) => `
   const test = new BroadcastChannel("worker");
   test.onmessage = ({ data }) => postMessage(data);
-  const answers = { init: { account: true }, lockState: { pin: null, passkey: null, idle: 0, remote: false }, callNames: {} };
+  const answers = { init: { account: true }, lockState: { pin: null, passkey: null, idle: 0, remote: false }, callNames: {}, invites: [], recentOf: { hour: 0, day: 0, week: 0 } };
   onmessage = ({ data: { id, request } }) => {
     test.postMessage(request);
     postMessage({ id, reply: { ok: true, value: answers[request.op] ?? null } });
@@ -364,7 +364,7 @@ test("whoever left a call for someone let into its channel sees who it was, and 
   };
   const app = await open(page, { ...screen, ...shown(null), ready: [2], home: { ...screen.home!, conversation: null } }, "here.example");
   const { bar } = app;
-  const LEFT = "You left the call: someone in it was let into this channel by a person who can't see it. Open the community to see who.";
+  const LEFT = "You left the call: someone in it was let into this channel against the community's rules. Open the community to see who.";
   /// In the call, until Sam lets Ana in.
   const leftFor = async () => {
     await token(app);
@@ -408,8 +408,18 @@ test("whoever left a call for someone let into its channel sees who it was, and 
   await keys(app, ["mine", ME], ["ana", ANA]);
   await expect(app.state).toHaveText("Connected");
 
-  // Taken out meanwhile: nothing to go on against.
+  // One who is timed out and came back: not by who sees the channel.
   await app.engine({ type: "callLeft", channel: CHANNEL, message: LEFT });
+  await app.show(shown({ ...opened, by: ANA, joined: "themselves" }, permissionsOf("manageRoles", "kickMembers")));
+  await expect(bar).toContainText("Ana was timed out, left and joined again before that ended. You left, so they don't hear you. Remove Ana, or join anyway.");
+  await expect(bar.getByRole("button", { name: "Who can see it…" })).toHaveCount(0);
+  await bar.getByRole("button", { name: "Remove Ana…" }).click();
+  await expect(page.getByRole("dialog", { name: /^Remove/ })).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  // Taken out meanwhile: nothing to go on against.
+  await app.show(shown(null));
+  await expect(bar).toContainText("Someone in it shouldn't have been able to see this channel.");
   await bar.getByRole("button", { name: "Join again" }).click();
   await token(app);
   await keys(app, ["mine", ME]);

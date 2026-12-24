@@ -18,7 +18,7 @@ import {
   VideoIcon,
   VideoOffIcon,
 } from "../icons";
-import { CallAround, goOnAnyway, OpenedWords } from "../Opened";
+import { CallAround, goOnAnyway, OpenedWords, remedyOf } from "../Opened";
 import { client } from "../session";
 import { Popover } from "../ui/Popover";
 import { CallDevices } from "../VoiceSettings";
@@ -75,7 +75,7 @@ function LeftForLetIn({ ended: { place, text } }: { ended: CallEnd }) {
   const around = useContext(CallAround);
   const channel = around?.where === place.where ? around.channels.find((c) => c.id === place.channel) : undefined;
   const opened = !!channel?.opened;
-  const access = opened ? around?.access : undefined;
+  const remedy = opened ? remedyOf(channel, around!) : undefined;
   async function join() {
     if (opened) await goOnAnyway(client, channel);
     await calls.join(place);
@@ -87,16 +87,16 @@ function LeftForLetIn({ ended: { place, text } }: { ended: CallEnd }) {
         <small className="muted">{place.title}</small>
         <small>
           {opened ? (
-            <OpenedWords channel={channel} me={around!.me} nameOf={around!.nameOf} may={!!access} />
+            <OpenedWords channel={channel} me={around!.me} nameOf={around!.nameOf} may={!!remedy} />
           ) : channel ? (
-            "Someone in it had been let into this channel by a person who can't see it."
+            "Someone in it shouldn't have been able to see this channel."
           ) : (
             text
           )}
         </small>
-        {access && (
-          <button type="button" className="link" onClick={() => access(place.channel)}>
-            Who can see it…
+        {remedy && (
+          <button type="button" className="link" onClick={remedy.act}>
+            {remedy.does}
           </button>
         )}
       </div>

@@ -50,7 +50,7 @@ async function open(page: Page, changed: Partial<Community>, more: Partial<Scree
   await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) =>
     route.fulfill({
       contentType: "text/javascript",
-      body: `const answers = { init: { account: true }, lockState: ${JSON.stringify(lock)}, act: true, nameAnew: true };
+      body: `const answers = { init: { account: true }, lockState: ${JSON.stringify(lock)}, act: true, nameAnew: true, invites: [], recentOf: { hour: 0, day: 0, week: 0 } };
         self.asked = [];
         onmessage = ({ data: { id, request } }) => {
           self.asked.push(request);
@@ -274,8 +274,22 @@ test("a channel opened against the rules says who did it, and sends only once as
   await expect(await words({ seen: [], count: 0, everyone: true })).toContainText("Everyone who joins will see it. Check who can see it, or send anyway.");
   await expect(await words({ by: me })).toContainText("You let people into #plans, a channel you can't see.");
   await expect(await words({ seen: [sam], count: 1 })).toContainText("a channel Sam couldn't see.");
-  await expect(await words({ byInvite: true })).toHaveText("Eve joined by an invite of Sam, who is banned. What you write here waits, so they don't get to read it. Remove Eve, or send anyway.");
-  await expect(await words({ byInvite: true }, 0)).toContainText("Ask whoever runs this community to remove Eve, or send anyway.");
+
+  // Joined against the rules: removing them is all that helps.
+  const remover = permissionsOf("kickMembers");
+  const waits = "What you write here waits, so they don't get to read it.";
+  await expect(await words({ joined: "banned" }, remover)).toHaveText(`Eve joined by an invite of Sam, who is banned. ${waits} Remove Eve, or send anyway.`);
+  await expect(await words({ joined: "timedOut" }, remover)).toHaveText(`Eve joined by an invite that Sam made while timed out. ${waits} Remove Eve, or send anyway.`);
+  await expect(await words({ joined: "timedOut", by: me }, remover)).toContainText("Eve joined by an invite that you made while timed out.");
+  await expect(await words({ joined: "themselves", by: eve, seen: [eve, sam], count: 3 }, remover)).toHaveText(`Eve was timed out, left and joined again before that ended. 2 more joined against the rules. ${waits} Remove Eve, Sam and 1 more, or send anyway.`);
+  await expect(await words({ joined: "themselves", by: eve }, permissionsOf("manageRoles"))).toHaveText(`Eve was timed out, left and joined again before that ended. ${waits} Ask whoever runs this community to remove Eve, or send anyway.`);
+  await expect(page.locator(".notice.answered button")).toHaveText(["Send anyway"]);
+  await words({ joined: "themselves", by: eve }, remover);
+  await expect(page.getByRole("button", { name: "Who can see it…" })).toHaveCount(0);
+  await look(page, "131-joined-timed-out");
+  await page.getByRole("button", { name: "Remove Eve…" }).click();
+  await expect(page.getByRole("dialog", { name: "Remove Eve" })).toBeVisible();
+  await page.keyboard.press("Escape");
 
   // Also once they left.
   await open(page, { channels: [wide], members: [members[0]], permissions: 0 }, { former: { [sam]: { identity: sam, address: "sam@home.example", name: "Sam", nickname: "" } } });
