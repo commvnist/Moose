@@ -8,6 +8,13 @@
 //!   the older one and send it ([`Engine::names_lost`]);
 //! - by saying so, whoever else is there ([`Engine::change_anew`]).
 //!
+//! Any other member who may change their own nickname may do so too, once
+//! three days went by in which no message brought a key
+//! ([`Engine::name_anew`]): so a group whose key nobody holds, or a
+//! conversation of two, gets its names back. The entry writes that member's
+//! nickname again, which every release follows, and everyone is shown who
+//! named the key ([`Engine::named_anew`]).
+//!
 //! The first is taken as sure only where the log, which its members signed,
 //! has this account as its only member, with this device alone, and each
 //! text channel's group, as far as the server has ordered it, holds this
@@ -20,11 +27,17 @@
 use moose_core::community::Community;
 use moose_core::identity::{self, Document};
 use moose_core::keys::PublicKey;
+use moose_core::names;
 use moose_core::permissions::Permissions;
 use moose_proto::v1 as pb;
 use moose_proto::v1::community_entry::Change;
 
-use crate::{Engine, Id, Pending};
+use crate::{Engine, Id, Keep, Pending};
+
+/// How long a member who manages nothing waits for a message from someone
+/// who can read the names: over a weekend. Naming anew takes nothing from
+/// anyone who can: the next app that holds both keys joins them.
+const NAMED_ANEW_AFTER_MS: u64 = 3 * 24 * 60 * 60 * 1000;
 
 const OR_ANEW: &str = "The names here can't be read on this device. A message from someone who can read them brings them back, or you can name everything anew.";
 const NOT_YET: &str = "The names here can't be read on this device yet. Try again once it is connected and has read the newest messages.";
@@ -53,11 +66,100 @@ impl Engine {
         c.names_key_newest.is_some()
             && self.names_keys.roots().is_empty()
             && self.manages(c)
-            && self.log_is_settled()
-            && self
-                .text_channels()
-                .iter()
-                .all(|(ch, _)| self.has_read(*ch))
+            && self.has_read_all()
+    }
+
+    /// Whether this device is in step and has read the newest messages.
+    fn has_read_all(&self) -> bool {
+        let channels = self.text_channels();
+        self.log_is_settled() && channels.iter().all(|(ch, _)| self.has_read(*ch))
+    }
+
+    /// From when on this member may name the names anew though they manage
+    /// nothing here ([`Engine::name_anew`]), Unix ms: nobody who can read
+    /// them came in all that time. None where they never may, or needn't.
+    pub fn may_name_anew_at(&self) -> Option<u64> {
+        let c = self.community.as_ref()?;
+        let may = c.names_key_newest.is_some()
+            && self.names_keys.roots().is_empty()
+            && !self.manages(c)
+            && c.base_permissions(&self.identity())
+                .contains(Permissions::CHANGE_NICKNAME)
+            && self.has_read_all();
+        self.names_lacked_since
+            .filter(|_| may)
+            .map(|since| since + NAMED_ANEW_AFTER_MS)
+    }
+
+    /// Notes from when on this device lacks every key of the names here.
+    pub(crate) fn note_names_lacked(&mut self) {
+        let named = |c: &Community| c.names_key_newest.is_some();
+        let lacks = self.member
+            && self.names_keys.roots().is_empty()
+            && self.community.as_ref().is_some_and(named);
+        if lacks && self.names_lacked_since.is_none() {
+            if self.has_read_all() {
+                self.names_lacked_since = Some(self.now_ms);
+                self.keep(Keep::Soon);
+            }
+        } else if !lacks {
+            self.names_lacked_since = None;
+        }
+    }
+
+    /// Names a new key for the names here, by a change this member may make
+    /// already and that changes nothing else, so that new names can be read
+    /// and written again. False, changing nothing, before
+    /// [`Engine::may_name_anew_at`].
+    pub fn name_anew(&mut self, now_ms: u64) -> bool {
+        self.set_time(now_ms);
+        if self.may_name_anew_at().is_none_or(|at| now_ms < at) {
+            return false;
+        }
+        let change = self.community.as_ref().and_then(|c| self.nickname_anew(c));
+        let Some(change) = change.filter(|_| !self.names_go_anew()) else {
+            return false;
+        };
+        self.changes.push_back(change);
+        self.submit_next();
+        self.pump();
+        true
+    }
+
+    /// Whether such a change is on its way.
+    fn names_go_anew(&self) -> bool {
+        let waiting = self.changes.iter().chain(&self.submitted);
+        waiting.into_iter().any(|c| self.renews_names_key(c))
+    }
+
+    /// This member's own nickname written again, for the entry that names a
+    /// key on top of none and shows nobody another name: sealed as it is, or
+    /// as `[0]`, to be sealed under that key. None once that isn't theirs to
+    /// do.
+    pub(crate) fn nickname_anew(&self, c: &Community) -> Option<Change> {
+        self.may_name_anew_at().filter(|&at| self.now_ms >= at)?;
+        let me = self.identity();
+        let member = c.members.get(&me)?;
+        let sealed_nickname = match member.sealed_nickname.as_slice() {
+            [] => vec![0],
+            sealed => sealed.to_vec(),
+        };
+        Some(Change::SetNickname(pb::SetNickname {
+            member: me.to_vec(),
+            nickname: names::other_placeholder(&member.nickname).to_owned(),
+            sealed_nickname,
+        }))
+    }
+
+    /// Who last named a names key that opens none of those before it, and
+    /// when, Unix seconds: older names stay closed to whoever lacks theirs.
+    pub fn named_anew(&self) -> Option<(PublicKey, u64)> {
+        let c = self.community.as_ref()?;
+        let first = c.names_ids.first();
+        let anew = c.names_steps.values();
+        let anew = anew.filter(|s| s.older.is_empty() && first != Some(&s.id));
+        let last = anew.max_by_key(|s| s.order)?;
+        Some((last.by, last.at))
     }
 
     /// As [`Engine::change`], by someone who said that names are to be

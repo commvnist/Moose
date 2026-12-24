@@ -93,7 +93,8 @@ couldn't reach the old server either. Within a week of the conversation's
 last move, your server takes it over only when the home servers of all its
 other members can't reach the old server either: it asks each, for at most 5
 seconds, and one that doesn't answer counts as cut off too. Your server then
-tells the old server, and every server keeping a copy, until each answers.
+tells the old server, and every server keeping a copy, until each answers,
+however long that takes, or until the conversation moves on to another server.
 If the old server was only cut off and took changes meanwhile, the takeover
 still wins, unless the member who signed it was removed on the old server's
 side, or that side moved the conversation itself or, for a community, handed
@@ -109,7 +110,10 @@ keeping its copy up to date from it), and one by a member who sent it
 something after they reported it out of reach. Your server then gives way to
 the old server, as when the old server's side wins: it stops taking writes
 there, its members' apps move back to the old server and send their texts
-again, and copies that took the takeover are deleted and copied again. A
+again, the newest 200 of each device and without files, and copies that took
+the takeover are deleted and copied again. Where the old server refuses only
+more than a week after the takeover, your server keeps what it has, and both
+go on: agree on one, and have those still at the other leave it. A
 copy your server keeps of a conversation whose server it can still reach
 stays with that server when told of a takeover, and follows it only once
 that server takes it or can't be reached. Your server answers about a
@@ -209,16 +213,45 @@ your copies of its conversations stay until it answers again, as they may be
 the only ones left. Your server can't make other servers delete theirs. A
 server keeps no copies for its network while `MOOSE_REPLICAS=false`.
 
-The servers of a network also keep copies of each other's communities once
-the community's log names them: a member with the "Manage community" permission
-names them, never members' home servers. A server keeping one sees the
+The servers of a network also keep copies of each other's communities, where
+a community turns that on: a member with the "Manage community" permission
+opens the community's settings and chooses "Keep copies" under "Copies on
+other servers". Nothing is copied before. The choice is shown once the
+community's server is in a network. A server keeping a copy sees the
 community's whole log (its name, channels, roles, members and their
 nicknames, and its invites, though never a code that still lets anyone join)
 and when messages are sent, as the community's own server does, but not what
-they say. Apps don't offer this yet.
+they say. "Stop keeping copies" ends it, and those servers then delete their
+copies. Each server takes a copy only up to a tenth of its
+`MOOSE_MEDIA_MAX_GB`, messages and files together; the settings say whether
+it has one, which the app of whoever opens them asks that server itself. "Keep copies" also adds servers that joined the network later.
 
-A member with "Manage community" can also move the community to a server
-keeping its copy, which then hosts it; members' apps follow it there. Your
+**With copies on, the community moves by itself when its server is gone.**
+Once the server has been out of reach for 15 minutes, the app of a member with
+"Manage community" moves the community to the copy it reads (see
+[When a server is gone](#when-a-server-is-gone)). For that, one of those
+members must have the app open. What counts is what that app and the server
+with the copy can reach: if only those two are cut off, the community can
+move although others still reach its server. What was written there meanwhile
+is sent again by its writers' apps, as text; files, reactions and edits of
+that time are lost.
+
+It stays there when the old server comes back: to return, choose "Keep
+copies" again and move it back by hand, a week later at the earliest. **The
+community's webhooks and bots don't follow a move,** and don't work again
+after it moved back; a community that rests on them is better off without
+copies. Before more than 15 minutes of maintenance, stop the copies until it
+is done.
+
+Copies, moves and moving by itself need version 0.11 of the app. If you go
+back to 0.10, the community goes on working where it is, but in the app your
+server gives out nobody can stop its copies or move it until the server runs
+0.11 again. Desktop and Android apps of 0.11 still can, and still move it by
+themselves. To end the copies meanwhile, take your server out of the network
+(above).
+
+A member with "Manage community" can also move the community by hand to a
+server keeping its copy, which then hosts it; members' apps follow it there. Your
 server keeps its accounts, sign-in and the conversations it hosts, and keeps
 serving the community's history, but takes no more changes to it, and makes
 no more accounts by its invites: an old invite link sends people to the new

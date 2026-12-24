@@ -25,7 +25,7 @@ import { CallStore, type CallEnd, type CallPlace, type CallState, type CallStats
 import type { Client } from "./client";
 import { LevelMeter } from "./micLevel";
 import { NoiseFilter } from "./noise";
-import { loadFailed } from "./offline";
+import { loadFailed, replaced } from "./offline";
 import type { CallEvent } from "./protocol";
 import { AUDIO_BITRATE, onVoiceSettings, TALK_RELEASE_MS, voiceSettings, type ScreenQuality, type VoiceSettings } from "./voice";
 
@@ -138,8 +138,8 @@ type LiveKit = typeof import("livekit-client");
 
 /// LiveKit, fetched when the first call starts rather than with the page:
 /// it is most of the app's script, and most visits make no call. The
-/// service worker already keeps it, so a call waits on it only on a first
-/// visit.
+/// service worker keeps it once the app has been quiet for a while, so a
+/// call waits on it only on a first visit.
 let livekit: Promise<LiveKit> | null = null;
 
 function loadLiveKit(): Promise<LiveKit> {
@@ -149,7 +149,13 @@ function loadLiveKit(): Promise<LiveKit> {
       lk.setLogLevel("warn");
       return lk;
     },
-    (e: unknown) => {
+    async (e: unknown) => {
+      // Gone with this tab's release before the service worker had kept it
+      // (sw/sw.js, `LATE`): the release there now has its own.
+      if (await replaced()) {
+        location.reload();
+        return new Promise<never>(() => {});
+      }
       // Fetched again by the next call.
       livekit = null;
       loadFailed();

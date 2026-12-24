@@ -184,6 +184,15 @@ export async function usePasskey(options: { publicKey: Record<string, unknown> }
   return { credential, prfOutput: output ? b64(output) : null, credentialId: b64(used.rawId) };
 }
 
+/// The output of the account's passkey, which the person picks, to show the
+/// worker that it is theirs: nothing of it goes to the server.
+export async function openWithPasskey(): Promise<{ prfOutput: string; credentialId: string }> {
+  const challenge = b64(crypto.getRandomValues(new Uint8Array(32)));
+  const { prfOutput, credentialId } = await usePasskey({ publicKey: { challenge, userVerification: "required" } });
+  if (!prfOutput) throw new NoPrf("This browser can't unlock your account with this passkey.");
+  return { prfOutput, credentialId };
+}
+
 /// A passkey made to lock this device: its id and its PRF output for
 /// `salt` (both base64url).
 export interface LockKey {

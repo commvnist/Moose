@@ -3,7 +3,8 @@ import "./appearance";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { AppFailed, ErrorBoundary } from "./ErrorBoundary";
-import { startOffline } from "./offline";
+import { finishOffline, startOffline } from "./offline";
+import { client } from "./session";
 import { Questions } from "./ui/ask";
 import { Sayings } from "./ui/Notice";
 import "./styles.css";
@@ -24,6 +25,8 @@ function UpdatePrompt() {
     </div>
   );
 }
+
+finishOffline(client);
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

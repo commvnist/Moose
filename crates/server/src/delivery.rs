@@ -608,6 +608,103 @@ async fn current_segment(
     Ok(row.map(|(c, g, s)| (u(c), u(g), u(s))))
 }
 
+/// How far a group's epoch is put past the one its devices hold where its
+/// channels went on in other groups while groups were formed the other way,
+/// or were counted differently, so that they see it was lost and start it
+/// again: as far as a restored server's.
+const EPOCHS_APART: u64 = 1 << 20;
+
+/// Where `group` stands: its epoch, the head it was committed under and the
+/// epoch it started at. With one group per channel, a device counts a
+/// channel's epochs as its group's. A channel that shared a group before
+/// went on counting from there, so its own group goes on past the last of
+/// those epochs: it stands there, committed under no head, until a device
+/// starts it. So does a group whose channels the other way of forming groups
+/// took on: a device away all that time holds it still, and would wait for
+/// one that wasn't.
+async fn group_state(
+    community: &CommunityService,
+    conn: &mut sqlx::PgConnection,
+    group: u64,
+    lock: &'static str,
+) -> Result<Option<(u64, u64, u64)>, ServerError> {
+    let row = |group: u64, lock: &'static str| {
+        sqlx::query_as::<_, (i64, i64, i64)>(sqlx::AssertSqlSafe(format!(
+            "SELECT epoch, head_sequence, start_epoch FROM groups
+             WHERE space = $1 AND channel = $2 {lock}"
+        )))
+        .bind(sp(community))
+        .bind(i(group))
+    };
+    let held = row(group, lock).fetch_optional(&mut *conn).await?;
+    let held = held.map(|(e, h, s)| (u(e), u(h), u(s)));
+    if community.shares_groups() {
+        if let Some((epoch, head, start)) = held
+            && left_behind(community, conn, group, head, start).await?
+        {
+            return Ok(Some((epoch + EPOCHS_APART, 0, start)));
+        }
+        return Ok(held);
+    }
+    let Some((channel_start, of, group_start)) =
+        current_segment(conn, sp(community), group).await?
+    else {
+        return Ok(held);
+    };
+    let (epoch, _, start) = held.unwrap_or_default();
+    let apart = held.map_or(0, |(epoch, ..)| epoch + EPOCHS_APART);
+    let last = if of != group {
+        // Where the shared group was when it was left: another channel's
+        // own group may have started under its name since.
+        let shared = row(of, "").fetch_optional(&mut *conn).await?;
+        let (at, _, since) = shared.unwrap_or_default();
+        let at = if u(since) >= group_start { since } else { at };
+        channel_start + u(at).saturating_sub(group_start)
+    } else if group_start < start {
+        // Replaced without the channel, which had just left it: its last
+        // epoch there was the one the replacing group started at.
+        channel_start + (start - group_start)
+    } else if channel_start != group_start {
+        channel_start + epoch.saturating_sub(group_start)
+    } else {
+        return Ok(held);
+    };
+    Ok(Some((last.max(apart), 0, start)))
+}
+
+/// Whether a channel that `group`, committed at `head`, must have carried by
+/// then goes on elsewhere: in another group, or in this one before it was
+/// replaced at `start`. While groups are shared every commit carries all of
+/// them ([`Delivery::record_segments`]), so only groups formed the other way
+/// since leave one behind.
+async fn left_behind(
+    community: &CommunityService,
+    conn: &mut sqlx::PgConnection,
+    group: u64,
+    head: u64,
+    start: u64,
+) -> Result<bool, ServerError> {
+    let carried: Vec<i64> = community
+        .channels_placed_by(group, head)
+        .into_iter()
+        .map(i)
+        .collect();
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM unnest($2::bigint[]) AS c (channel)
+             CROSS JOIN LATERAL (
+                 SELECT group_name, group_start FROM group_segments
+                 WHERE space = $1 AND channel = c.channel
+                 ORDER BY channel_start DESC LIMIT 1) AS s
+             WHERE s.group_name <> $3 OR s.group_start < $4)",
+    )
+    .bind(sp(community))
+    .bind(carried)
+    .bind(i(group))
+    .bind(i(start))
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
 impl Delivery {
     pub fn new(
         pool: PgPool,
@@ -907,19 +1004,20 @@ impl Delivery {
         }
         let _turn = self.turn(community).await;
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
-        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT epoch, head_sequence, start_epoch FROM {} WHERE space = $2 AND channel = $1 FOR UPDATE",
-            kind.groups()
-        )))
-        .bind(i(group))
-        .bind(sp(community))
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(ServerError::from)?;
-        let (epoch, head, start) = match row {
-            Some(r) => (u(r.get(0)), u(r.get(1)), u(r.get(2))),
-            None => (0, 0, 0),
+        let row = match kind {
+            Kind::Channel => group_state(community, &mut tx, group, "FOR UPDATE").await?,
+            Kind::Call => sqlx::query_as::<_, (i64, i64, i64)>(
+                "SELECT epoch, head_sequence, start_epoch FROM call_groups
+                 WHERE space = $2 AND channel = $1 FOR UPDATE",
+            )
+            .bind(i(group))
+            .bind(sp(community))
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(ServerError::from)?
+            .map(|(e, h, s)| (u(e), u(h), u(s))),
         };
+        let (epoch, head, start) = row.unwrap_or_default();
         if c.epoch != epoch {
             return Err(stale_epoch(epoch).into());
         }
@@ -1099,7 +1197,12 @@ impl Delivery {
                     .execute(&mut *tx)
                     .await
                     .map_err(ServerError::from)?;
-                    last + 1
+                    if community.shares_groups() {
+                        last + 1
+                    } else {
+                        // Past that already ([`group_state`]).
+                        epoch + 1
+                    }
                 }
             };
             sqlx::query(
@@ -1152,20 +1255,15 @@ impl Delivery {
             .into());
         }
         let restarts = c.restart_at != 0;
-        let committed: Option<(i64, i64)> = sqlx::query_as(
-            "SELECT epoch, head_sequence FROM groups WHERE space = $1 AND channel = $2",
-        )
-        .bind(sp(community))
-        .bind(i(c.group))
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(ServerError::from)?;
+        let mut conn = self.pool.acquire().await.map_err(ServerError::from)?;
+        let committed = group_state(community, &mut conn, c.group, "").await?;
+        drop(conn);
         if restarts {
-            let epoch = committed.map_or(0, |(epoch, _)| u(epoch));
+            let epoch = committed.map_or(0, |(epoch, _, _)| epoch);
             if epoch != c.restart_at {
                 return Err(stale_epoch(epoch).into());
             }
-        } else if committed.is_some_and(|(_, head)| u(head) >= c.head_sequence) {
+        } else if committed.is_some_and(|(_, head, _)| head >= c.head_sequence) {
             // A change the group already carries needs no one.
             return Err(ApiError::new(
                 ErrorCode::AlreadyDone,
@@ -1360,17 +1458,23 @@ impl Delivery {
             .map_err(ServerError::from)?,
             _ => Vec::new(),
         };
-        let state = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT epoch, head_sequence, start_epoch FROM {} WHERE space = $2 AND channel = $1",
-            kind.groups()
-        )))
-        .bind(i(group))
-        .bind(sp(community))
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(ServerError::from)?;
-        let (epoch, head_sequence, start) =
-            state.map_or((0, 0, 0), |r| (u(r.get(0)), u(r.get(1)), u(r.get(2))));
+        let state = match kind {
+            Kind::Channel => {
+                let mut conn = self.pool.acquire().await.map_err(ServerError::from)?;
+                group_state(community, &mut conn, group, "").await?
+            }
+            Kind::Call => sqlx::query_as::<_, (i64, i64, i64)>(
+                "SELECT epoch, head_sequence, start_epoch FROM call_groups
+                 WHERE space = $2 AND channel = $1",
+            )
+            .bind(i(group))
+            .bind(sp(community))
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(ServerError::from)?
+            .map(|(e, h, s)| (u(e), u(h), u(s))),
+        };
+        let (epoch, head_sequence, start) = state.unwrap_or_default();
         let commits = rows
             .iter()
             .map(|r| pb::GroupCommit {
@@ -1837,7 +1941,11 @@ impl Delivery {
         // The channel's epoch, in the segment the group's commits started
         // for it; none yet in this group (a move not committed) is behind.
         let epoch = match current_segment(&mut tx, sp(community), m.channel).await? {
-            Some((channel_start, g, group_start)) if g == group && group_start >= start => {
+            Some((channel_start, g, group_start))
+                if g == group
+                    && group_start >= start
+                    && (community.shares_groups() || channel_start == group_start) =>
+            {
                 channel_start + group_epoch.saturating_sub(group_start)
             }
             _ => return Err(group_behind().into()),

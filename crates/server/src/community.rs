@@ -1307,6 +1307,11 @@ impl CommunityService {
             .newest(channel)
     }
 
+    /// Whether text channels with the same readers share a group.
+    pub fn shares_groups(&self) -> bool {
+        self.events.group_mode() == GroupMode::Shared
+    }
+
     /// The group `channel` is in now, if it is a text channel.
     pub fn group_of(&self, channel: Id) -> Option<Id> {
         self.views
@@ -1335,6 +1340,19 @@ impl CommunityService {
             .expect("views lock")
             .groups
             .placed_at(channel)
+    }
+
+    /// The channels of `group` placed in it at the entry at `head` or before.
+    pub fn channels_placed_by(&self, group: Id, head: u64) -> Vec<Id> {
+        let views = self.views.read().expect("views lock");
+        let channels = views.groups.group(group).map(|g| &g.channels);
+        let placed = |c: &&Id| views.groups.placed_at(**c).is_some_and(|at| at <= head);
+        channels
+            .into_iter()
+            .flatten()
+            .filter(placed)
+            .copied()
+            .collect()
     }
 
     /// Every group standing after the entry at `at` with its channels;
@@ -1925,6 +1943,12 @@ impl CommunityService {
         guard.as_ref().is_some_and(|c| c.is_member(identity)) && !self.held_out(identity)
     }
 
+    /// Whether `identity` is the owner here and may act as one.
+    pub async fn is_owner(&self, identity: &PublicKey) -> bool {
+        let guard = self.state.read().await;
+        guard.as_ref().is_some_and(|c| c.acts_as_owner(identity)) && !self.held_out(identity)
+    }
+
     /// The keys banned, as [`Self::is_banned`] tells of each.
     pub(crate) async fn banned(&self) -> Vec<Vec<u8>> {
         let guard = self.state.read().await;
@@ -2430,11 +2454,17 @@ impl CommunityService {
     }
 
     /// Whether a server is still to be told of the failover that brought
-    /// this conversation here.
+    /// this conversation here, and it isn't over a week old: one gone for
+    /// good must not keep a community with its owner.
     async fn failover_open(&self) -> Result<bool, ServerError> {
-        let open =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM failover_notices WHERE space = $1)");
-        Ok(open.bind(self.sql_space()).fetch_one(&self.pool).await?)
+        let open = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM failover_notices
+             WHERE space = $1 AND created_at > now() - make_interval(days => $2))",
+        );
+        let open = open
+            .bind(self.sql_space())
+            .bind(crate::failover::TELL_FOR_DAYS);
+        Ok(open.fetch_one(&self.pool).await?)
     }
 
     fn remember_refused(&self, hash: [u8; 32], now: u64) {

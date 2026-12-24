@@ -206,12 +206,16 @@ const screen: Screen = {
   uploads: [],
   ready: [1, 2],
   waiting: [],
+  awaits: {},
+    lacking: [],
   earlier: [],
   spans: {},
   inviteLink: null,
   callCheck: false,
   recovery: null,
   recoveryUntil: 0,
+    recoveryState: "held",
+    recoveryCopied: null,
   vaultLocked: "unknown",
   renamed: null,
   stuckIn: [],
@@ -223,6 +227,7 @@ const screen: Screen = {
   notice: null,
   halted: null,
   joinWaits: null,
+    joinsAgain: false,
   moveWaits: {},
   banner: null,
   failures: 0,
@@ -233,6 +238,7 @@ const screen: Screen = {
   home: null,
   notify: null,
   copies: null,
+  moved: false,
 };
 
 const readings = new Map<number, Reading>();

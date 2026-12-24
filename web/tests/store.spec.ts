@@ -3,6 +3,9 @@
 // tab of its own. The order two things take is forced, not waited for.
 
 import { test as base, expect, type Page } from "@playwright/test";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer, type ViteDevServer } from "vite";
 import { watchConsole } from "./console";
@@ -607,6 +610,25 @@ test("a reply that stays keeps the place of its thread, whichever came first, al
   expect(found.twice).toEqual(["(1)", "(2)", "reply 5", "reply 8"]);
 });
 
+test("what a message its sender deleted leaves goes when the message was due", async ({ tab }) => {
+  const page = await tab();
+  await sweeping(page);
+  const found = await page.evaluate(
+    async ([place, m, other]) => {
+      const { messages: history, sweep } = globalThis as any;
+      history.keep(place, m);
+      history.keep(place, other);
+      const its = await new Promise((done) => history.empty(place, 1, m.id, m.sender, m.ref, false, done));
+      const ids = async () => (await history.newest(place, 9)).messages.map((each: any) => [each.id, !!each.deleted]);
+      const before = await ids();
+      await sweep(150);
+      return { its, before, after: await ids() };
+    },
+    [place, timed(1, "deleted"), timed(2, "later", { disappearsAfter: 500 })] as const,
+  );
+  expect(found).toEqual({ its: true, before: [[1, true], [2, false]], after: [[2, false]] });
+});
+
 test("the place of a thread stays while its server counted replies this device doesn't have", async ({ tab }) => {
   const page = await tab();
   await sweeping(page);
@@ -784,9 +806,244 @@ test("after a while on 0.9.2, which knows no such messages, they go as before an
     ] as const,
   );
   expect(found.shown).toEqual(["a root, edited", "over", "stays", "a root, edited", "reply 6", "new there"]);
-  // The place of 1 is counted with 4, 5 and 6; the edit, which is no row of its own, goes with the sweep.
-  expect(found.read).toEqual([4, ["(1)", "stays", "a root, edited", "reply 6", "new there", "new here"]]);
+  // The place of 1 is counted with 4 and 6; the edit, kept without a time, shows no more than what it edits.
+  expect(found.read).toEqual([3, ["(1)", "stays", "reply 6", "new there", "new here"]]);
   expect(found.after).toEqual(["(1)", "stays", "reply 6", "new there", "new here"]);
+});
+
+test("the first read of a long channel after a while on 0.9.2 doesn't wait until all its replies are known", async ({ tab }) => {
+  const page = await tab();
+  await sweeping(page);
+  const found = await page.evaluate(
+    async ([place, root, reply, one]) => {
+      const { messages: history, holds } = globalThis as any;
+      history.keep(place, root);
+      for (let id = 2; id < 1500; id += 1) history.keep(place, { ...one, id, ref: `r${id}`, hash: `h${id}` });
+      history.keep(place, reply);
+      await holds();
+      const before = await import("/tests/data/store-0.9.2.js" as string);
+      const old = await (await before.Store.open()).openHistory(() => {});
+      old.keep(place, { ...one, id: 1600, ref: "r1600", hash: "h1600" });
+      await old.newest(place, 1);
+      const now = await store.openHistory(() => {});
+      now.over = () => 150;
+      const known = new Promise((done) => (now.linked = (at: any, channel: number) => done([at.where, channel])));
+      let opened = 0;
+      const { open } = now;
+      now.open = function (rows: unknown[]) {
+        opened += rows.length;
+        return open.call(this, rows);
+      };
+      const say = (messages: any[]) => messages.map((m) => (m.disappeared ? `(${m.id})` : m.text));
+      const read = say((await now.newest(place, 3)).messages);
+      const first = opened;
+      return { read, first, known: await known, then: say(await now.some(place, 1, [1])) };
+    },
+    [place, timed(1, "a root"), replyTo(1, 1500), message(2, "stays")] as const,
+  );
+  expect(found.read).toEqual(["stays", "reply 1500", "stays"]);
+  // One part of them, and what is shown.
+  expect(found.first).toBeLessThan(300);
+  expect(found.known).toEqual([place.where, 1]);
+  expect(found.then).toEqual(["(1)"]);
+});
+
+test("a picture goes with its message, whichever way that goes, and those shown longest ago past the limit", async ({ tab }) => {
+  const page = await tab();
+  await sweeping(page);
+  const found = await page.evaluate(
+    async ([place, make, timed, reply]) => {
+      const { messages: history, holds, sweep } = globalThis as any;
+      const { FILES_LIMIT } = await import("/src/store.ts" as string);
+      const file = (id: number) => ({ blob: `b${id}`, readSecret: "s", key: "k", name: "p.png", type: "image/png", size: 3 });
+      const has = async (at = history) => {
+        const kept = await Promise.all([1, 2, 3, 4, 5, 6, 7, 8, 9].map(async (id) => ((await at.file(place, 1, id, 0, `b${id}`)) ? id : 0)));
+        return kept.filter((id) => id > 0);
+      };
+      const with1 = (m: any, id: number) => ({ ...m, id, ref: `r${id}`, hash: `h${id}`, attachments: [file(id)] });
+      const keep = async (id: number, n = 3, now = Date.now()) => {
+        const was = Date.now;
+        Date.now = () => now;
+        await history.keepFile(place, 1, id, 0, `b${id}`, new Uint8Array(n).fill(id));
+        Date.now = was;
+      };
+      for (const id of [1, 2, 3, 4, 5]) history.keep(place, with1(make, id));
+      history.keep(place, with1(timed, 6));
+      history.keep(place, with1(timed, 7));
+      history.keep(place, { ...reply, id: 8, ref: "r8", hash: "h8", replyTo: 7, targetRef: "r7" });
+      await holds();
+      for (const id of [1, 2, 3, 4, 5, 6, 7]) await keep(id);
+      // Of no message, and of one that names another file.
+      await keep(9);
+      await history.keepFile(place, 1, 1, 0, "another", new Uint8Array(3));
+      const steps: Record<string, unknown> = { all: await has(), bytes: [...(await history.file(place, 1, 2, 0, "b2"))], other: await history.file(place, 1, 2, 0, "another") };
+      history.drop(place, 1, 1);
+      history.dropAnswered(place, 1, 2);
+      await new Promise((done) => history.empty(place, 1, 3, make.sender, "r3", false, done));
+      await holds();
+      steps.deleted = await has();
+      // Kept again, as when it is marked: its picture stays.
+      history.keep(place, { ...with1(make, 4), text: "marked" });
+      await holds();
+      steps.again = await has();
+      await sweep(150);
+      steps.over = await has();
+      // Gone under a version that knows nothing of pictures.
+      const before = await import("/tests/data/store-0.9.2.js" as string);
+      const old = await (await before.Store.open()).openHistory(() => {});
+      old.drop(place, 1, 4);
+      old.keep(place, { ...with1(make, 5), text: "marked there" });
+      await old.newest(place, 9);
+      const now = await store.openHistory(() => {});
+      await now.tidyFiles();
+      steps.tidied = await has(now);
+      for (const id of [1, 2, 3, 4]) history.keep(place, with1(make, id));
+      await holds();
+      const [n, day] = [FILES_LIMIT / 4, 86_400_000];
+      for (const id of [1, 2, 3, 4]) await keep(id, n, id * day);
+      steps.limit = await has();
+      // The first was shown since; a new one takes the place of another.
+      await keep(4, n, 5 * day);
+      await keep(5, n, 9 * day);
+      steps.past = await has();
+      history.forget(place.where);
+      await holds();
+      steps.left = await has();
+      const kinds = await new Promise((done) => {
+        const asked = indexedDB.open("moose-history");
+        asked.onsuccess = () => {
+          const keys = asked.result.transaction("meta").objectStore("meta").getAllKeys(IDBKeyRange.bound(["file"], ["files", []]));
+          keys.onsuccess = () => (asked.result.close(), done(keys.result));
+        };
+      });
+      return { ...steps, kinds } as Record<string, unknown>;
+    },
+    [place, message(1, "stays"), timed(1, "goes"), replyTo(7, 8)] as const,
+  );
+  expect(found.all).toEqual([1, 2, 3, 4, 5, 6, 7]);
+  expect(found.bytes).toEqual([2, 2, 2]);
+  expect(found.other).toBe(null);
+  expect(found.deleted).toEqual([4, 5, 6, 7]);
+  expect(found.again).toEqual([4, 5, 6, 7]);
+  expect(found.over).toEqual([4, 5]);
+  expect(found.tidied).toEqual([5]);
+  expect(found.left).toEqual([]);
+  expect(found.kinds).toEqual([]);
+  expect((found.limit as number[]).length).toBe(4);
+  expect((found.past as number[]).length).toBe(4);
+  expect(found.past).toContain(5);
+});
+
+test("a kept picture stays through a first lock", async ({ tab }) => {
+  const page = await tab();
+  const found = await page.evaluate(
+    async ([place, one]) => {
+      const history = await store.openHistory(() => {});
+      await store.save({ servers: {} }, []);
+      const file = { blob: "b1", readSecret: "s", key: "k", name: "p.png", type: "image/png", size: 3 };
+      history.keep(place, { ...one, attachments: [file] });
+      await history.keepFile(place, 1, one.id, 0, "b1", new Uint8Array([1, 2, 3]));
+      await is.lock(history);
+      const has = async () => [...((await history.file(place, 1, one.id, 0, "b1")) ?? [])];
+      const locked = await has();
+      await history.tidyFiles();
+      const tidied = await has();
+      history.drop(place, 1, one.id);
+      await history.newest(place, 1);
+      return [locked, tidied, await has()];
+    },
+    [place, message(1, "stays")] as const,
+  );
+  expect(found).toEqual([[1, 2, 3], [1, 2, 3], []]);
+});
+
+test("the key from before a lock is gone from the browser's files once they are written anew", async ({ playwright }) => {
+  const profile = mkdtempSync(join(tmpdir(), "moose-traces-"));
+  // Not of readable bytes: compressed, those would look gone.
+  const key = Uint8Array.from({ length: 32 }, (_, i) => (i * 73 + 41) ^ (i << 3));
+  const found = () =>
+    readdirSync(join(profile, "Default", "IndexedDB"), { recursive: true, withFileTypes: true })
+      .filter((f) => f.isFile())
+      .filter((f) => readFileSync(join(f.parentPath, f.name)).includes(Buffer.from(key))).length;
+  const start = async () => {
+    const context = await playwright.chromium.launchPersistentContext(profile);
+    const page = await context.newPage();
+    await page.goto(server.resolvedUrls!.local[0]);
+    return { context, page };
+  };
+  try {
+    const first = await start();
+    await first.page.evaluate(async (key) => {
+      const { Store } = await import("/src/store.ts" as string);
+      const { subtle } = crypto;
+      const made = await subtle.importKey("raw", Uint8Array.from(key), "AES-GCM", false, ["encrypt", "decrypt"]);
+      const generate = subtle.generateKey;
+      subtle.generateKey = (async () => made) as any;
+      const store = await Store.open();
+      subtle.generateKey = generate;
+      const history = await store.openHistory(() => {});
+      await store.save({ servers: {} }, []);
+      const more = () => btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(30_000))));
+      for (let id = 1; id <= 250; id += 1) {
+        history.keep({ where: "w", root: "r" }, { id, channel: 1, sender: 1, serverTime: id, sentAt: id, text: more(), attachments: [], ref: `r${id}`, hash: `h${id}` });
+        if (id % 25 === 0) await history.newest({ where: "w", root: "r" }, 1);
+      }
+      const way = { kind: "pin", salt: new Uint8Array(16), m: 1, t: 1, p: 1, digits: true };
+      await store.relock(null, { pin: { secret: new Uint8Array(32).fill(7), way }, passkey: null }, history, null, null);
+    }, [...key]);
+    await first.context.close();
+    expect(found()).toBeGreaterThan(0);
+    const kept: unknown[] = [];
+    for (const _ of [1, 2]) {
+      const { context, page } = await start();
+      kept.push(
+        await page.evaluate(async () => {
+          const { Store } = await import("/src/store.ts" as string);
+          const store = await Store.open();
+          await store.unlock({ kind: "pin", secret: new Uint8Array(32).fill(7) }, true, null);
+          const before = await store.hasTraces();
+          await store.wipeTraces();
+          const names = await new Promise<string[]>((done) => {
+            const asked = indexedDB.open("moose");
+            asked.onsuccess = () => (asked.result.transaction("kv").objectStore("kv").getAllKeys().onsuccess = (e: any) => done(e.target.result.map(String)));
+          });
+          return [before, names.filter((n) => n.startsWith("traces/")).length, await store.hasTraces(), (await store.load()) !== null];
+        }),
+      );
+      await context.close();
+    }
+    expect(kept).toEqual([[true, 0, true, true], [true, 0, false, true]]);
+    expect(found()).toBe(0);
+  } finally {
+    rmSync(profile, { recursive: true, force: true });
+  }
+});
+
+test("an account that a sleeping tab of 0.9.2 writes back after a new sign-in isn't opened", async ({ tab }) => {
+  const page = await tab();
+  const found = await page.evaluate(async () => {
+    const { Store } = await import("/src/store.ts" as string);
+    const before = await import("/tests/data/store-0.9.2.js" as string);
+    const account = (deviceSeed: string, token: string) => ({ servers: {}, identity: JSON.stringify({ deviceSeed }), token });
+    const was = account("one", "signed out");
+    await store.save(was, []);
+    const asleep = await before.Store.open();
+    await store.forget();
+    await store.begin();
+    await store.save(account("two", "signed in"), []);
+    const loads = async () => (await (await Store.open()).load())?.token ?? null;
+    const first = await loads();
+    // 0.9.2 opened since: what it saves is the account's own, of new keys too.
+    const back = await before.Store.open();
+    await back.load();
+    await back.save(account("three", "saved by 0.9.2"), []);
+    const second = await loads();
+    await asleep.save(was, []);
+    const third = await loads();
+    await store.save(account("two", "signed in"), []);
+    return [first, second, third, await loads()];
+  });
+  expect(found).toEqual(["signed in", "saved by 0.9.2", null, "signed in"]);
 });
 
 test("a tab that opened before another set a lock deletes nothing", async ({ tab }) => {

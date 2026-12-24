@@ -3,6 +3,7 @@
 
 import { useEffect, useState, type FormEvent } from "react";
 import type { Client } from "./client";
+import { date } from "./dates";
 import { Setting } from "./Manage";
 import type { Screen } from "./protocol";
 import { Dialog } from "./ui/Dialog";
@@ -26,13 +27,23 @@ export function RecoverySetting({
   // was last known.
   useEffect(() => void client.request({ op: "refreshRecovery" }).catch(() => {}), [client]);
   const stuck = screen.stuckIn;
+  const state = screen.recoveryState;
+  const unsaved = state === "plain" || state === "copy";
+  const left = {
+    plain: `Not saved yet. It's the only way back in if you forget your password. This device keeps it until ${date(Math.floor(screen.recoveryUntil / 1000))}.`,
+    copy: "Never saved. This device has a copy that your password or passkey opens, which doesn't help if you forget it.",
+    shut: "Never saved. The copy on this device can't be opened any more, as your password or passkey changed.",
+    gone: "Never saved, and gone from this device.",
+    held: null,
+    unknown: "This device doesn't know whether you saved it. It's the only way back in if you forget your password.",
+  }[state];
   return (
     <>
       <Setting
         name="Recovery key"
         about={
-          screen.recovery
-            ? "Not saved yet. You need it to lock out a lost device that someone else may be using."
+          left && !(state === "unknown" && screen.vaultLocked === "signedOut")
+            ? left
             : screen.vaultLocked === "yes"
               ? "Locks out a lost device that someone else may be using, and opens what your server keeps for you."
               : screen.vaultLocked === "signedOut"
@@ -40,7 +51,7 @@ export function RecoverySetting({
                 : "Locks out a lost device that someone else may be using. Connect to your server to see whether it also opens what is kept there."
         }
       >
-        {screen.recovery ? (
+        {unsaved ? (
           <button type="button" aria-label="Save recovery key…" onClick={onSave}>
             Save…
           </button>
@@ -53,7 +64,7 @@ export function RecoverySetting({
       <Setting
         name="New recovery key"
         about={
-          screen.recovery
+          unsaved
             ? "Make a new one if someone else may have seen this key. This key then stops working."
             : "Make a new one if you lost this key or someone else may have seen it. The old key then stops working."
         }

@@ -3371,6 +3371,7 @@ accounts() { # accounts [suspend | resume | delete <name> [--owner]]
         suspend)
             ok "$name is signed out and can't sign in here until: sudo $MOOSE accounts resume $name"
             say "It stays on the member list of communities it is in: remove or ban it there."
+            say "Until then, a changed app could still send there for up to 2 hours."
             ;;
         resume) ok "$name can sign in again" ;;
         delete) ok "The account $name is deleted. Backups made before still hold it" ;;

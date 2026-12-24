@@ -104,8 +104,9 @@ pub struct Assignment {
     history: BTreeMap<Id, Vec<(u64, Id)>>,
     /// The sequence that deleted each deleted channel.
     deleted: BTreeMap<Id, u64>,
-    /// How many entries it has taken in.
+    /// How many entries it has taken in, and the newest's sequence.
     updates: u64,
+    newest: u64,
 }
 
 /// The highest group name [`Assignment::rename`] takes. Names a space's own
@@ -124,6 +125,7 @@ impl Assignment {
             history: BTreeMap::new(),
             deleted: BTreeMap::new(),
             updates: 0,
+            newest: 0,
         }
     }
 
@@ -212,7 +214,11 @@ impl Assignment {
         changed: &[Id],
     ) -> AssignmentChange {
         let sequence = after.head_sequence;
+        // Where it took in the entry before too, its digests are of the
+        // readers this one changed.
+        let follows = self.updates > 0 && self.newest + 1 == sequence;
         self.updates += 1;
+        self.newest = sequence;
         let mut out = AssignmentChange::default();
         let text: BTreeSet<Id> = after
             .channels
@@ -254,12 +260,21 @@ impl Assignment {
             .filter(|c| self.group_of.contains_key(c))
             .copied()
             .collect();
+        // Channels that had the same readers, and the same change, have the
+        // same readers still: one digest does for all of them.
+        let alike = tracker.alike(sequence).filter(|_| follows);
+        let mut known: BTreeMap<([u8; 32], usize), [u8; 32]> = BTreeMap::new();
         for &channel in fresh.iter().chain(&updated) {
-            let digest = tracker
-                .readers
-                .get(&channel)
-                .map(digest)
-                .unwrap_or_default();
+            let work_out = || {
+                let readers = tracker.readers.get(&channel);
+                readers.map(digest).unwrap_or_default()
+            };
+            let was = self.digests.get(&channel).copied();
+            let kind = alike.and_then(|a| a.get(&channel).copied());
+            let digest = match was.zip(kind) {
+                Some(same) => *known.entry(same).or_insert_with(work_out),
+                None => work_out(),
+            };
             self.digests.insert(channel, digest);
         }
         let mut touched = BTreeSet::new();
@@ -481,6 +496,16 @@ impl Assignment {
                     })
                 }),
         }
+    }
+}
+
+#[cfg(test)]
+impl Assignment {
+    /// This assignment, with every changed channel's digest worked out by
+    /// itself at the next entry.
+    pub(super) fn one_by_one(mut self) -> Self {
+        self.newest = u64::MAX - 1;
+        self
     }
 }
 

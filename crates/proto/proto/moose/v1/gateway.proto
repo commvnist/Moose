@@ -68,6 +68,7 @@ message ClientFrame {
     SetStatus set_status = 100;
     GetStatuses get_statuses = 101;
     SetIdle set_idle = 102;
+    GetHostState get_host_state = 110;
   }
 }
 
@@ -782,6 +783,7 @@ message Response {
     GatheredReports gathered_reports = 90;
     StatusKept status_kept = 100;
     Statuses statuses = 101;
+    HostState host_state = 110;
   }
 }
 
@@ -1312,4 +1314,47 @@ message SetIdle {
 // In space 0, to the account's devices: whether any of them is in use.
 message AccountActivity {
   bool active = 1;
+}
+
+// -- For whoever runs the server --------------------------------------------
+
+// In space 0, on the server itself, never through a relay: how the machine
+// it runs on is doing, for the owner of this server's own community only;
+// NOT_PERMITTED for everybody else. Servers before 0.11 answer MALFORMED:
+// there is nothing to show then.
+message GetHostState {}
+
+// What the server's machine noted, and the server's own look at its disk.
+// Times are Unix seconds. Empty or 0: not known, or nothing to tell. All are
+// so but the clock and the disk where the machine notes nothing (an older
+// installer, or none).
+message HostState {
+  uint64 now = 1;      // the server's clock, to tell how old the rest is
+  uint64 written = 2;  // when the machine last noted anything
+  uint64 backup = 3;   // the newest whole backup
+  // The machine made no backup, or noted nothing, for more than 48 hours.
+  bool stale = 4;
+  HostFailure backup_failed = 5;  // the last backup, while it stays so
+  HostFailure copy_failed = 6;    // likewise its copy on another machine
+  string runs = 7;                // the version the machine runs
+  // A newer one that is out; with updates_at_night, for 10 days or more.
+  string newer = 8;
+  bool updates_at_night = 9;      // new versions are installed by themselves
+  // An update that didn't start: the version before it runs on.
+  uint64 update_failed_at = 10;
+  string update_failed = 11;
+  uint64 undone = 12;  // when a change cut off halfway was undone
+  // Nothing ran on the machine in between: it was off, or its disk was put
+  // back to an earlier state.
+  uint64 gap_from = 13;
+  uint64 gap_until = 14;
+  // Of the fullest disk the server or, lately, the machine sees.
+  uint32 disk_used_percent = 15;
+}
+
+message HostFailure {
+  uint64 at = 1;
+  // disk-full, key-damaged, database, files, docker, busy, unreachable,
+  // refused, or other. One an app doesn't know: as other.
+  string reason = 2;
 }

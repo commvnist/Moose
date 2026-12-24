@@ -12,6 +12,9 @@ use crate::common::*;
 /// How long [`run`] waits for what a test expects.
 const PATIENCE: Duration = Duration::from_secs(30);
 
+/// What a test answers a request with, if anything.
+pub type Answers = Box<dyn FnMut(&Request) -> Option<Reply> + Send>;
+
 pub struct App {
     pub engine: Engine,
     socket: Socket,
@@ -21,6 +24,8 @@ pub struct App {
     pub ahead_ms: i64,
     /// Every request it sent, in order.
     pub sent: Vec<Request>,
+    /// Answers a request in the server's place, where it gives an answer.
+    pub instead: Option<Answers>,
 }
 
 pub fn keys_of(person: &Person, device: &SigningKey, document: Signed) -> Keys {
@@ -64,6 +69,7 @@ impl App {
             events: Vec::new(),
             ahead_ms,
             sent: Vec::new(),
+            instead: None,
         }
     }
 
@@ -85,7 +91,24 @@ impl App {
             }
             for frame in frames {
                 let decoded = pb::ClientFrame::decode(frame.as_slice()).unwrap();
+                let answer = match (&mut self.instead, &decoded.request) {
+                    (Some(answer), Some(request)) => answer(request),
+                    _ => None,
+                };
                 self.sent.extend(decoded.request);
+                if let Some(answer) = answer {
+                    let response = pb::Response {
+                        request_id: decoded.request_id,
+                        result: Some(answer),
+                    };
+                    let frame = pb::ServerFrame {
+                        frame: Some(Frame::Response(response)),
+                        space: decoded.space,
+                    };
+                    let now = self.clock();
+                    self.engine.receive(&frame.encode_to_vec(), now).unwrap();
+                    continue;
+                }
                 let message = WsMessage::Binary(frame.into());
                 self.socket.send(message).await.unwrap();
             }

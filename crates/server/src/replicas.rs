@@ -26,8 +26,10 @@
 //! A hub that refuses or doesn't answer is tried again with a growing
 //! wait, or the one it names where too much was asked of it, up to 5
 //! minutes; the copy is kept, since keeping it through its
-//! hub's loss is what it is for. Hubs are asked and read each on their
-//! own, and the slow ones share a few places apart (`moves::Visit`), so
+//! hub's loss is what it is for. Only one whose stored log is damaged goes
+//! once the hub, which alone sends it again, gave no answer on 90 days.
+//! No day counts while a process still serves the copy from what it read
+//! before the damage. Hubs are asked and read each on their own, and the slow ones share a few places apart (`moves::Visit`), so
 //! none holds up the copies from the rest.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -93,6 +95,12 @@ const PULL_TIMEOUT: Duration = Duration::from_secs(10);
 /// server has no room for them, which asks nothing of its hub. Those its hub
 /// doesn't give are tried again as often as it is counted.
 const FETCH_EVERY: Duration = Duration::from_secs(60);
+/// A copy whose stored log is damaged can't be opened by a process that hasn't
+/// read it yet, until its hub gives the log again. It is deleted once the hub
+/// gave no answer on this many days on which nobody was served it, and the
+/// server's own log says so on each of the last ones.
+const SILENT_DAYS: i32 = 90;
+const WARNED_DAYS: i32 = 14;
 
 /// Answers `KeepReplica`: starts the copy on first asking, and says how
 /// far it got.
@@ -175,6 +183,8 @@ struct Followed {
     /// Whether the hub answered when last asked, as noted for failover
     /// (`spaces.hub_unreachable_since`); unknown until first asked.
     reached: Option<bool>,
+    /// Whether nothing at all answered when it was last asked.
+    silent: bool,
 }
 
 impl Followed {
@@ -463,6 +473,7 @@ impl Follower {
                     head: None,
                     due: false,
                     reached: None,
+                    silent: false,
                     statuses,
                     statuses_at: now,
                 },
@@ -608,7 +619,8 @@ impl Follower {
             let Some(f) = self.followed.get_mut(id).filter(|f| f.source.from == *name) else {
                 continue;
             };
-            let reached = !matches!(heads, Err(PullError::Unreachable(_)));
+            f.silent = matches!(heads, Err(PullError::Unreachable(_)));
+            let reached = !f.silent && !matches!(heads, Err(PullError::Unreadable(_)));
             if f.reached != Some(reached) {
                 failover::note_reachable(&self.app, *id, reached).await;
                 f.reached = Some(reached);
@@ -738,7 +750,14 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
         // Its hub isn't asked for more before then, but this server may have
         // left the network, or its members this server.
         return if broken {
-            Some(f)
+            // Read before the damage, it is still served here. Other
+            // processes that serve it take the days back (`Spaces::sweep`).
+            let served = app.spaces.loaded(id).await.is_some();
+            let gone = f.silent && !served && hub_is_gone(app, &f.source).await;
+            if gone {
+                moves::drop_copy(app, &f.source).await;
+            }
+            (!gone).then_some(f)
         } else {
             settle(app, landing, f).await
         };
@@ -860,6 +879,43 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
         return settle(app, landing, f).await;
     }
     Some(f)
+}
+
+/// Counts today as a day on which the hub of `source`'s damaged copy gave no
+/// answer; whether there were enough of them to give it up. Days this server
+/// didn't run, or didn't ask, count for nothing.
+async fn hub_is_gone(app: &App, source: &Source) -> bool {
+    let counted: Result<Option<i32>, _> = sqlx::query_scalar(
+        "UPDATE spaces SET
+             hub_silent_days = CASE WHEN hub_silent_from = hub_unreachable_since
+                                    THEN hub_silent_days + 1 ELSE 1 END,
+             hub_silent_from = hub_unreachable_since,
+             hub_silent_on = (now() AT TIME ZONE 'UTC')::date
+         WHERE id = $1 AND NOT landed AND copier = $2 AND hub_unreachable_since IS NOT NULL
+           AND (hub_silent_from IS DISTINCT FROM hub_unreachable_since
+                OR hub_silent_on < (now() AT TIME ZONE 'UTC')::date)
+         RETURNING hub_silent_days",
+    )
+    .bind(source.id as i64)
+    .bind(source.copier.as_slice())
+    .fetch_optional(&app.pool)
+    .await;
+    let days = match counted {
+        Ok(Some(days)) => days,
+        // Counted today already.
+        Ok(None) => return false,
+        Err(e) => {
+            tracing::warn!(error = %e, space = source.id, "a day without an answer from a damaged copy's hub couldn't be counted; tried again within the hour");
+            return false;
+        }
+    };
+    let left = SILENT_DAYS - days;
+    if left < 0 {
+        tracing::warn!(space = source.id, hub = %source.from, days, "a copy of a conversation is deleted: it is damaged, and its server gave no answer all this time");
+    } else if left < WARNED_DAYS {
+        tracing::warn!(space = source.id, hub = %source.from, days_left = left + 1, "a copy of a conversation here is damaged, and its server doesn't answer. A backup of this server from before the damage has the copy whole. Without that or an answer, the copy is deleted when these days are over");
+    }
+    left < 0
 }
 
 /// What a replica's log, just advanced, asks of it.

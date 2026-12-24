@@ -44,6 +44,8 @@ export interface Handover {
   /// Member keys (the vault's `members`), so a community the account took
   /// part in under one admits the move.
   members?: MemberEntry[];
+  /// Its device asks for a PIN or a passkey, which stays with that page.
+  locked?: true;
 }
 
 export type Request =
@@ -124,9 +126,13 @@ export type Request =
   | { op: "callNames"; where: string }
   /// An invite's community; `host` names another server than this one.
   | { op: "preview"; inviteCode: string; host?: string }
-  | { op: "passkeyStart"; displayName: string; admission: Admission; communityName?: string }
+  /// The user name that `typed`, what a person is called, gives them here.
+  | { op: "userName"; typed: string }
+  /// `name`, here and below: the user name the person chose; without it, the
+  /// one their display name gives. Both ways answer the one they got.
+  | { op: "passkeyStart"; displayName: string; name?: string; admission: Admission; communityName?: string }
   | { op: "passkeyFinish"; credential: unknown; prfOutput: string; credentialId: string }
-  | { op: "passwordRegister"; displayName: string; admission: Admission; communityName?: string; password: string }
+  | { op: "passwordRegister"; displayName: string; name?: string; admission: Admission; communityName?: string; password: string }
   /// Sends in a community's channel, or in a conversation's. `community`,
   /// here and below: the host of the one the page showed, where another may
   /// have been opened since.
@@ -230,6 +236,12 @@ export type Request =
   /// written there from now on, though the entry `entry` opened it
   /// (`Channel.opened`).
   | { op: "sendAnyway"; channel: number; entry: number }
+  /// `text`, the first of `changesLost` of the community shown or of
+  /// conversation `key`, was read.
+  | { op: "changeLostRead"; text: string; key?: string }
+  /// Starts the names of the community shown, or of group `key`, anew
+  /// (`nameAnewAt`).
+  | { op: "nameAnew"; key?: string }
   /// Reports a message of the shown community to its moderators: answers
   /// how many moderators it reached.
   | { op: "report"; channel: number; id: number; reason: ReportReason; comment: string }
@@ -249,6 +261,10 @@ export type Request =
   /// done by or to one person where those are given.
   | { op: "audit"; person?: string; kind?: AuditKind; limit: number }
   | { op: "recoverySaved" }
+  /// Answers the recovery key this device keeps, by the account's password or
+  /// its passkey's output. Where it is here plain, this makes the copy that
+  /// stays after it.
+  | { op: "recoveryOpen"; by: { password: string } | { prfOutput: string; credentialId: string } }
   /// The notice that a move gave the account another name was read.
   | { op: "renamedRead" }
   /// The person made the change this device heard of: it follows the move,
@@ -321,8 +337,9 @@ export type Request =
   /// went back to before it was made. Answers its new address where its
   /// name was taken.
   | { op: "signUpAgain"; password: string }
-  /// Whether this home has an account of that name, asked before a locked
-  /// device, which can't say whose it is, is erased.
+  /// The name of the account this home has under what was typed, or null for
+  /// none, asked before a locked device, which can't say whose it is, is
+  /// erased.
   | { op: "hasAccount"; name: string }
   /// Moving home. The two pages' workers talk over a message channel whose
   /// ends the pages pass on, so the identity never reaches either page.
@@ -378,6 +395,8 @@ export type Request =
   | { op: "warningSeen"; warning: string }
   /// The person read when the lists this device signed in with changed.
   | { op: "listsFromSeen" }
+  /// The person has read that this device's lock didn't come along.
+  | { op: "lockLeftSeen" }
   /// The person has read the warning that `warningEnds` says ends so.
   | { op: "warningDone" }
   /// Has what this device holds of the vault's `items`, which `lacking`
@@ -449,6 +468,8 @@ export type Request =
   | { op: "setCommunityCopies"; on: boolean }
   /// Moves the community shown to `to`, a server keeping its copy.
   | { op: "moveCommunity"; to: string }
+  /// Answers with a `CopyState` by server, for each its log names.
+  | { op: "copyStates" }
   /// Revokes each live invite link of the community shown that is for
   /// anyone and reveals its code when used: none may stand while servers
   /// keep copies of it.
@@ -500,7 +521,10 @@ export type Request =
   /// link opens. Resolves once the server has said, or can't be asked.
   | { op: "fromBefore"; claim: string | null }
   /// Puts password `next` in place of `current`.
-  | { op: "changePassword"; current: string; next: string }
+  /// `recovery`: the recovery key as typed, in place of `current`.
+  | { op: "changePassword"; current: string; next: string; recovery?: string }
+  /// Joins the community shown again, as `Screen.joinsAgain` says.
+  | { op: "joinAgain" }
   /// This device's answer to password changes and sign-ins: they were the
   /// person's own.
   | { op: "noticesSeen"; ids: number[] }
@@ -912,6 +936,12 @@ export interface View {
     /// This device can open none of the names, others may, and this member
     /// may write them anew by saying so.
     mayNameAnew?: boolean;
+    /// From when on (Unix ms) this member may start the names anew though
+    /// they manage nothing here, as nobody who can read them came; null: not
+    /// at all.
+    nameAnewAt?: number | null;
+    /// Who last did, or named everything anew, and when (Unix seconds).
+    namedAnew?: { by: string; at: number } | null;
     channels: Channel[];
     categories: Category[];
     members: Member[];
@@ -1212,6 +1242,16 @@ export interface Screen {
   ready: number[];
   /// Channels this device can read only once somebody else there is online.
   waiting: number[];
+  /// Whom a channel waits for before this device can write there, where that
+  /// takes more than a moment: another device of this account, or somebody
+  /// else's here.
+  awaits: Record<number, "ownDevice" | "others">;
+  /// Changes that weren't made as the connection dropped, each until it was
+  /// read ("changeLostRead"), the oldest first.
+  changesLost?: string[];
+  /// Channels with messages this device has no keys for yet: it gets them
+  /// from another device that is open.
+  lacking: number[];
   /// Channels with messages kept on this device before those shown.
   earlier: number[];
   /// What each channel's list leaves out, where someone has read back in it.
@@ -1223,13 +1263,20 @@ export interface Screen {
   /// (Unix milliseconds).
   recovery: string | null;
   recoveryUntil: number;
+  /// What this device has or knows of the recovery key: the key, not saved
+  /// yet; a copy that only the password or passkey opens; one that they
+  /// don't open any more; that it went unsaved; that the person has it; or
+  /// nothing ("unknown"), as after linking.
+  recoveryState: "plain" | "copy" | "shut" | "gone" | "held" | "unknown";
+  /// What opens the copy that is left once the key goes, where there is one.
+  recoveryCopied: "password" | "passkey" | null;
   /// Whether the recovery key opens what the home keeps for the account:
   /// "unknown" until this device stored it there itself, "signedOut" while
   /// it can't, its sign-in at the home having lapsed.
   vaultLocked: "yes" | "unknown" | "signedOut";
-  /// After a move that couldn't keep the account's name: the name it had,
-  /// and its address now.
-  renamed: { from: string; address: string } | null;
+  /// Where the account couldn't have the name it was to have: that name, and
+  /// its address now. `moved`: it had the name before it moved.
+  renamed: { from: string; address: string; moved: boolean } | null;
   /// The communities where a key change can't replace this account's
   /// member key, as far as this device knows.
   stuckIn: string[];
@@ -1254,6 +1301,9 @@ export interface Screen {
   halted: string | null;
   /// Why the join under way here isn't through yet, while it is tried again.
   joinWaits: string | null;
+  /// This device's clock kept it out, as the notice says: it joins again by
+  /// itself soon, or when asked to.
+  joinsAgain: boolean;
   /// What to do where its server keeps this device out: it is private, and no
   /// door known here leads in.
   shutOut?: string;
@@ -1285,6 +1335,9 @@ export interface Screen {
   /// member who may manage it where the app writes them and its server
   /// keeps them; null otherwise.
   copies: CommunityCopies | null;
+  /// The community shown has moved, or moved back: its webhooks and bots
+  /// stayed with what it was on the server it began on.
+  moved: boolean;
 }
 
 /// What notifies a device about a server's messages.
@@ -1336,18 +1389,44 @@ export interface KeyChange {
   hold: boolean;
 }
 
+/// What a server's machine says of itself. Times in Unix seconds, 0 or ""
+/// where not known, null where there is nothing to tell.
+export interface HostState {
+  /// The server's clock as it answered.
+  now: number;
+  written: number;
+  backup: number;
+  /// Nothing was written, or no backup made, for longer than it should be.
+  stale: boolean;
+  backupFailed: { at: number; reason: string } | null;
+  copyFailed: { at: number; reason: string } | null;
+  /// The version it runs, and a newer one that is out.
+  runs: string;
+  newer: string;
+  updatesAtNight: boolean;
+  updateFailed: { at: number; version: string } | null;
+  undone: number;
+  gap: { from: number; until: number } | null;
+  /// Percent of the fuller disk.
+  diskUsed: number;
+}
+
+/// How a server named to keep a copy of a community says its copy is;
+/// `unknown` where it doesn't answer.
+export type CopyState = "ready" | "copying" | "none" | "unknown";
+
 export interface CommunityCopies {
   /// The server hosting it now.
   hub: string;
   /// The servers in a network with its server that keep copies of
   /// communities, and are not yet named.
   network: string[];
-  /// The servers its log names to keep copies of it.
+  /// The servers its log names to keep copies of it, but the one it is on.
   named: string[];
   /// Live invite links for anyone that reveal their code: revoked first.
   revealing: number;
   /// The servers it may move to: those named that keep copies of
-  /// communities, but the one it is on.
+  /// communities.
   moveTo: string[];
 }
 
@@ -1428,6 +1507,9 @@ export interface ConversationScreen {
   ready: number[];
   /// As `Screen.waiting`, `Screen.earlier` and `Screen.spans`.
   waiting: number[];
+  awaits: Screen["awaits"];
+  changesLost?: string[];
+  lacking: number[];
   earlier: number[];
   spans: Record<number, Span>;
   notice: string | null;
@@ -1547,6 +1629,9 @@ export interface HomeScreen {
   listsChangedAt: number | null;
   /// The same as this device signed in, while the person hasn't read it.
   listsFrom: number | null;
+  /// This device was locked at the home the account moved from, and isn't
+  /// here, until the person has read so.
+  lockLeft?: true;
   /// The vault's items of which neither the home nor this device has the
   /// newest copy known, and what the person knows them as; null where there
   /// are none.
@@ -1554,6 +1639,9 @@ export interface HomeScreen {
   /// This device heard that the account's keys were changed, and no home of
   /// the account has word of it: the person is asked.
   heardKeys: boolean;
+  /// How the machine of the account's own server is doing, for the owner of
+  /// that server's community, where the server says.
+  hostState?: HostState;
   /// Devices off the account that nobody told to delete what they kept.
   signedOut: { device: string; label: string }[];
   notice: string | null;

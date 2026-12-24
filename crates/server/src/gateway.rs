@@ -1537,6 +1537,7 @@ async fn handle(
                 | Request::CreateSpace(_)
                 | Request::PreviewInvite(_)
                 | Request::PublishIdentity(_)
+                | Request::GetHostState(_)
         );
     if !failover
         && !account
@@ -1589,6 +1590,19 @@ async fn handle(
             &ApiError::malformed(),
             "set idle outside a connection's space 0",
         ),
+        Request::GetHostState(_) => {
+            if to.0 != 0 {
+                return to.error(id, &ApiError::malformed(), "host state outside space 0");
+            }
+            if !community.is_owner(&session.identity).await {
+                let e = ApiError::new(
+                    ErrorCode::NotPermitted,
+                    "Only the owner of this server's community is told how its machine is doing.",
+                );
+                return to.error(id, &e, "host state asked by another");
+            }
+            to.reply(id, Reply::HostState(crate::host::state(app).await))
+        }
         Request::MoveSpace(m) => {
             if to.0 != 0 {
                 return to.error(id, &ApiError::malformed(), "move space outside space 0");

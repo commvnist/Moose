@@ -1,0 +1,310 @@
+//! What the machine this server runs on notes for its owner: backups,
+//! updates, its disk. The installer writes it into a file
+//! (`MOOSE_HOST_STATE`) that this process may read and nothing more: `name:
+//! value` lines, times in UTC. No file is no news, as with an installer
+//! that writes none; a file that can't be read as one is the same, so it
+//! never keeps the server from running.
+
+use std::io::Read;
+use std::path::Path;
+
+use moose_proto::v1 as pb;
+
+use crate::App;
+use crate::config::Config;
+
+/// No file is longer, and no more of one is read.
+const MAX_BYTES: u64 = 4096;
+/// A machine that made no backup, or noted nothing, for this long is
+/// trouble of its own: its nightly job doesn't run.
+const STALE_SECONDS: u64 = 48 * 3600;
+/// Where new versions are installed at night, one is told of only once it is
+/// out this long and still isn't installed.
+const NIGHTS_SECONDS: u64 = 10 * 86_400;
+/// Why a backup or its copy failed. Any other word is told as `other`, so
+/// nothing the file might hold beside them reaches an app.
+const REASONS: [&str; 8] = [
+    "disk-full",
+    "key-damaged",
+    "database",
+    "files",
+    "docker",
+    "busy",
+    "unreachable",
+    "refused",
+];
+
+/// What the owner is told now.
+pub async fn state(app: &App) -> pb::HostState {
+    let now = crate::gateway::now_seconds();
+    let mut state = match noted(&app.config).await {
+        Some(noted) => parse(&noted, now),
+        None => pb::HostState::default(),
+    };
+    state.now = now;
+    if let Some(disk) = crate::health::disk_of(&app.config).await {
+        // The backups' disk may be another, and only the machine sees that.
+        state.disk_used_percent = state.disk_used_percent.max(disk.used_percent.into());
+    }
+    state
+}
+
+/// The file's text, opened anew each time, since the machine puts another
+/// in its place.
+async fn noted(config: &Config) -> Option<String> {
+    let path = config.host_state.clone()?;
+    tokio::task::spawn_blocking(move || read(&path))
+        .await
+        .ok()?
+}
+
+fn read(path: &Path) -> Option<String> {
+    // Opening anything else, a pipe say, could wait for ever.
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let file = std::fs::File::open(path).ok()?;
+    file.take(MAX_BYTES).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Reads `text` as noted by `now`. A line or value that isn't as it should
+/// be counts as not there, and a file of another format as empty.
+fn parse(text: &str, now: u64) -> pb::HostState {
+    let value = |name: &str| {
+        text.lines()
+            .filter_map(|line| line.split_once(": "))
+            .find(|(n, _)| *n == name)
+            .map(|(_, value)| value.trim_end())
+    };
+    let words = |name: &str| value(name).map(|v| v.split(' ').collect::<Vec<_>>());
+    let time = |name: &str| value(name).and_then(seconds).unwrap_or_default();
+    let failure = |name: &str| match words(name)?[..] {
+        [at, why] => Some(pb::HostFailure {
+            at: seconds(at)?,
+            reason: REASONS
+                .into_iter()
+                .find(|r| *r == why)
+                .unwrap_or("other")
+                .into(),
+        }),
+        _ => None,
+    };
+    let version = |name: &str| value(name).and_then(version).unwrap_or_default();
+    if value("format") != Some("1") {
+        return pb::HostState::default();
+    }
+    let (written, backup) = (time("written"), time("backup"));
+    let old = |at: u64| at != 0 && now.saturating_sub(at) > STALE_SECONDS;
+    let (update_failed_at, update_failed) = match words("update-failed").as_deref() {
+        Some([at, v]) => seconds(at).zip(self::version(v)).unwrap_or_default(),
+        _ => Default::default(),
+    };
+    let (gap_from, gap_until) = match words("gap").as_deref() {
+        Some([from, until]) => seconds(from).zip(seconds(until)).unwrap_or_default(),
+        _ => Default::default(),
+    };
+    let updates_at_night = value("updates") == Some("on");
+    let out_long = || {
+        value("newest-date")
+            .and_then(|day| seconds(&format!("{day}T00:00:00Z")))
+            .is_some_and(|out| out + NIGHTS_SECONDS <= now)
+    };
+    let newer = value("newer") == Some("yes") && (!updates_at_night || out_long());
+    pb::HostState {
+        now,
+        written,
+        backup,
+        stale: old(written) || old(backup),
+        backup_failed: failure("backup-failed"),
+        copy_failed: failure("copy-failed"),
+        runs: version("runs"),
+        newer: if newer {
+            version("newest")
+        } else {
+            String::new()
+        },
+        updates_at_night,
+        update_failed_at,
+        update_failed,
+        undone: time("undone"),
+        gap_from,
+        gap_until,
+        disk_used_percent: value("disk-used-percent")
+            .and_then(|v| v.parse().ok())
+            .filter(|percent| *percent <= 100 && written != 0 && !old(written))
+            .unwrap_or_default(),
+    }
+}
+
+/// A version, digits and dots.
+fn version(said: &str) -> Option<String> {
+    let digits = |part: &str| (1..=5).contains(&part.len()) && all_digits(part);
+    (said.split('.').count() <= 4 && said.split('.').all(digits)).then(|| said.to_owned())
+}
+
+fn all_digits(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Unix seconds of a time written `2026-12-23T03:41:07Z`.
+fn seconds(said: &str) -> Option<u64> {
+    let shape = said.len() == 20
+        && said.bytes().zip(*b"0000-00-00T00:00:00Z").all(|(b, like)| {
+            if like == b'0' {
+                b.is_ascii_digit()
+            } else {
+                b == like
+            }
+        });
+    if !shape {
+        return None;
+    }
+    let number = |from: usize, to: usize| said[from..to].parse::<u64>().ok();
+    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    let (hour, minute, second) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
+    let real = (1970..=9999).contains(&year)
+        && (1..=12).contains(&month)
+        && (1..=31).contains(&day)
+        && hour < 24
+        && minute < 60
+        && second < 61;
+    if !real {
+        return None;
+    }
+    // Years counted from March, so the leap day is a year's last.
+    let (y, m) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    let days = y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + day - 1 - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 2026-12-23T04:00:00Z.
+    const NOW: u64 = 1_797_998_400;
+
+    #[test]
+    fn times_are_read_as_utc() {
+        assert_eq!(seconds("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(seconds("2000-02-29T12:00:00Z"), Some(951_825_600));
+        assert_eq!(seconds("2026-12-23T04:00:00Z"), Some(NOW));
+        for wrong in [
+            "",
+            "2026-12-23",
+            "2026-12-23T04:00:00+01",
+            "2026-13-23T04:00:00Z",
+            "+026-12-23T04:00:00Z",
+            "1969-12-31T23:59:59Z",
+            "2026-12-23T04:00:0éZ",
+        ] {
+            assert_eq!(seconds(wrong), None, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_whole_file_is_told_and_nothing_beside_it() {
+        let told = parse(
+            "format: 1\nwritten: 2026-12-23T03:41:07Z\nruns: 0.11.0\nnewest: 0.11.1\n\
+             newest-date: 2026-12-13\nnewer: yes\nasked: 2026-12-23T03:41:05Z\n\
+             backup: 2026-12-23T03:40:55Z\nbackup-failed: 2026-12-23T03:40:58Z disk-full\n\
+             copy-failed: 2026-12-23T03:52:44Z /home/ann@203.0.113.9\nupdates: on\n\
+             update-failed: 2026-12-23T03:49:00Z 0.11.1\nundone: 2026-12-23T03:10:00Z\n\
+             gap: 2026-12-18T04:00:00Z 2026-12-23T03:00:00Z\ndisk-used-percent: 91\n\
+             disk-free-mb: 1830\nlater: something new\n\n\n",
+            NOW,
+        );
+        let expected = pb::HostState {
+            now: NOW,
+            written: NOW - 1133,
+            backup: NOW - 1145,
+            stale: false,
+            backup_failed: Some(pb::HostFailure {
+                at: NOW - 1142,
+                reason: "disk-full".into(),
+            }),
+            copy_failed: Some(pb::HostFailure {
+                at: NOW - 436,
+                reason: "other".into(),
+            }),
+            runs: "0.11.0".into(),
+            newer: "0.11.1".into(),
+            updates_at_night: true,
+            update_failed_at: NOW - 660,
+            update_failed: "0.11.1".into(),
+            undone: NOW - 3000,
+            gap_from: NOW - 5 * 86_400,
+            gap_until: NOW - 3600,
+            disk_used_percent: 91,
+        };
+        assert_eq!(told, expected);
+    }
+
+    #[test]
+    fn a_machine_that_went_quiet_is_trouble_itself() {
+        let stale = |written: &str, backup: &str| {
+            parse(
+                &format!("format: 1\nwritten: {written}\nbackup: {backup}\n"),
+                NOW,
+            )
+            .stale
+        };
+        let (fresh, old) = ("2026-12-22T04:00:00Z", "2026-12-21T03:59:59Z");
+        assert!(!stale(fresh, fresh));
+        assert!(stale(old, old));
+        // The job runs, and has made no backup.
+        assert!(stale(fresh, old));
+        // None was ever made: the first is yet to come.
+        assert!(!stale(fresh, ""));
+    }
+
+    #[test]
+    fn a_version_that_comes_at_night_is_told_only_once_it_did_not() {
+        let newer = |rest: &str| {
+            let text = format!("format: 1\nnewest: 0.11.1\nnewer: yes\n{rest}");
+            parse(&text, NOW).newer
+        };
+        assert_eq!(newer("updates: on\nnewest-date: 2026-12-13"), "0.11.1");
+        for early in ["\nnewest-date: 2026-12-14", "\nnewest-date: soon", ""] {
+            assert_eq!(newer(&format!("updates: on{early}")), "", "{early}");
+        }
+        assert_eq!(newer("updates: off\nnewest-date: 2026-12-23"), "0.11.1");
+    }
+
+    #[test]
+    fn a_disk_noted_long_ago_is_not_told() {
+        let disk = |written: &str| {
+            let text = format!("format: 1\nwritten: {written}\ndisk-used-percent: 97");
+            parse(&text, NOW).disk_used_percent
+        };
+        assert_eq!(disk("2026-12-22T04:00:00Z"), 97);
+        assert_eq!(disk("2026-12-21T03:59:59Z"), 0);
+        assert_eq!(disk("yesterday"), 0);
+    }
+
+    #[test]
+    fn what_cannot_be_read_counts_as_not_there() {
+        let empty = pb::HostState::default();
+        for text in [
+            "",
+            "\0\0\0",
+            "format: 2\nnewer: yes\nnewest: 9.0.0",
+            "backup: x",
+        ] {
+            assert_eq!(parse(text, NOW), empty, "{text:?}");
+        }
+        let told = parse(
+            "format: 1\nwritten: yesterday\nbackup-failed: disk-full\ngap: 2026-12-18T04:00:00Z\n\
+             newer: yes\nnewest: <b>1</b>\nupdate-failed: 2026-12-23T03:49:00Z ../..\n\
+             disk-used-percent: 900\nno colon here\nupdates: perhaps",
+            NOW,
+        );
+        assert_eq!(told, pb::HostState { now: NOW, ..empty });
+    }
+}

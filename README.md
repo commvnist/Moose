@@ -76,9 +76,9 @@ and Caddy (for HTTPS).
   so removing it from your account, or 10 wrong tries, leaves its data
   unopenable.
 - **Servers that back each other up.** Servers can form a network that
-  keeps encrypted copies of conversations, so members read them while
-  their server is down, and a conversation whose server is gone carries
-  on at another server of the network.
+  keeps encrypted copies of conversations, and of communities that turn
+  it on, so members read them while their server is down, and one whose
+  server is gone carries on at another server of the network.
 - **Offline start.** The web app opens with no network from its saved state.
 
 ## Install a server

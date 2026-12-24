@@ -1245,6 +1245,7 @@ fn names_wait_for_an_entry_a_message_tells_of() {
     let (key, step) = names::next_step(&owner, r.log(), &NamesKeys::default());
     let entry = r.signed(&owner, channel("plans"), Some(step));
     let carried = CarriedNamesKeys {
+        from: owner.public(),
         first: None,
         newest: Some(key),
     };
@@ -1253,6 +1254,29 @@ fn names_wait_for_an_entry_a_message_tells_of() {
     r.e.heard(r.channel, 1, device, entry, T0);
     assert!(!r.e.heads_settled() && r.e.fetching_entries);
     assert!(!r.e.names_lost() && !r.e.may_name_anew());
+}
+
+/// Keys no entry names yet wait, and no one member can crowd the others'
+/// out.
+#[test]
+fn one_member_pushes_out_no_key_another_brought() {
+    let mut r = lost();
+    let owner = r.owner_key();
+    let (key, step) = names::next_step(&owner, r.log(), &NamesKeys::default());
+    let from = |who: &SigningKey, newest| CarriedNamesKeys {
+        from: who.public(),
+        first: None,
+        newest: Some(newest),
+    };
+    let channel_id = r.channel;
+    r.e.offer_carried_names_keys(channel_id, &from(&owner, key));
+    let mallory = SigningKey::generate();
+    for n in 0..20 {
+        r.e.offer_carried_names_keys(channel_id, &from(&mallory, [n; 32]));
+    }
+    assert_eq!(r.e.names_keys_waiting.len(), 1 + NAMES_KEYS_WAITING_OF_ONE);
+    r.write(&owner, channel("plans"), Some(step));
+    assert!(r.e.names_keys.holds(&key));
 }
 
 #[test]
@@ -1382,6 +1406,7 @@ fn a_message_cannot_put_in_a_names_key_the_log_does_not_name() {
     let mut r = Read::joined();
     let key = r.step("plans");
     let carried = |newest: NamesKey| CarriedNamesKeys {
+        from: SigningKey::generate().public(),
         first: Some([1; 32]),
         newest: Some(newest),
     };
@@ -1396,4 +1421,66 @@ fn a_message_cannot_put_in_a_names_key_the_log_does_not_name() {
     r.e.tick((T0 + 60) * 1000);
     let newest = r.log().names_key_newest.unwrap();
     assert_eq!(r.e.names_keys_told, [newest].into());
+}
+
+/// A group conversation whose names nobody can read, to `r`'s member, who
+/// manages nothing there.
+fn lost_in_a_group() -> (Read, SigningKey) {
+    let (mut r, bob) = (lost(), SigningKey::generate());
+    r.admit(&bob);
+    r.e.community.as_mut().unwrap().kind = pb::SpaceKind::Group;
+    let _ = r.e.take();
+    (r, bob)
+}
+
+#[test]
+fn a_member_of_a_group_names_its_names_anew_after_three_days_without_a_key() {
+    let (mut r, bob) = lost_in_a_group();
+    assert!(!r.e.may_name_anew());
+    let (start, me) = (r.e.now_ms, r.e.identity());
+    let at = r.e.may_name_anew_at().expect("they may, later");
+    assert_eq!(at - start, 3 * 24 * 60 * 60 * 1000);
+    assert!(!r.e.name_anew(at - 1));
+    assert_eq!(r.submitted(), []);
+    let nickname = r.log().members[&me].nickname.clone();
+    assert!(r.e.name_anew(at));
+    assert!(!r.e.name_anew(at), "once is enough");
+    let entry = r.submitted().pop().expect("it goes out");
+    r.answer(
+        |p| matches!(p, Pending::Submit(_)),
+        Reply::EntryAccepted(pb::EntryAccepted::default()),
+    );
+    assert_eq!(r.e.names_keys.roots().len(), 1);
+    assert_eq!(r.e.may_name_anew_at(), None);
+    assert_eq!(r.e.named_anew().map(|(by, _)| by), Some(me));
+    let shown = r.e.shown_community().unwrap();
+    assert_eq!(shown.members[&me].nickname, nickname);
+    let step = open_entry(&entry).unwrap().0.names_key.unwrap();
+    assert!(step.older.is_empty());
+    let _ = bob;
+}
+
+#[test]
+fn a_key_that_comes_in_time_ends_the_wait_to_name_anew() {
+    let (mut r, _) = lost_in_a_group();
+    let at = r.e.may_name_anew_at().unwrap();
+    r.e.offer_names_key(r.first);
+    let _ = r.e.take();
+    assert_eq!(r.e.may_name_anew_at(), None);
+    assert!(!r.e.name_anew(at));
+}
+
+#[test]
+fn the_wait_to_name_anew_outlasts_the_app_and_is_for_those_who_may_change_their_nickname() {
+    let (mut r, _) = lost_in_a_group();
+    let since = r.e.names_lacked_since;
+    let again = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
+    assert!(since.is_some());
+    assert_eq!(again.names_lacked_since, since);
+    let c = r.e.community.as_mut().unwrap();
+    c.owner = SigningKey::generate().public();
+    for role in c.roles.values_mut() {
+        role.permissions = Permissions::NONE;
+    }
+    assert_eq!(r.e.may_name_anew_at(), None);
 }

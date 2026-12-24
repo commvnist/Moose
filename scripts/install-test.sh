@@ -1397,6 +1397,9 @@ mkdir -p "$WORK/app/assets"
 echo '<!doctype html><title>app</title>' > "$WORK/app/index.html"
 for f in sw.js favicon.svg icon.png manifest.webmanifest assets/a-1.js assets/a-1.css assets/a-1.wasm assets/a-1.woff2; do echo "$f" > "$WORK/app/$f"; done
 gzip -9 -n -k "$WORK"/app/assets/*.js "$WORK"/app/assets/*.css "$WORK"/app/assets/*.wasm
+# Brotli copies without a program for it: a head that gives the size less one, the bytes as they are, an end.
+brotli() { { printf "$1"; cat "$WORK/app/$2"; printf '\003'; } > "$WORK/app/$2.br"; }
+brotli '\320\000\020' assets/a-1.js && brotli '\340\000\020' assets/a-1.css && brotli '\360\000\020' assets/a-1.wasm
 sh scripts/web-files.sh "$WORK/app" "$WORK"
 docker build --quiet --target age-file --output "type=local,dest=$WORK/age-file" -f deploy/Dockerfile . >/dev/null
 release "$WORK/r1" 99.0.0 "$WORK/key" "$WORK/key"
@@ -1497,7 +1500,8 @@ as_listed() { # as_listed [<option of curl>]: whether each file is sent as a rel
         [ "$got" = "$value" ] || { echo "$path is sent with $name $got, not $value"; exit 1; }
     done
 }
-check "a server sends the web app as its release lists it" "[ \"\$(grep -c . '$WORK/moose-web.files')\" = 12 ] && as_listed && as_listed --compressed"
+check "a server sends the web app as its release lists it" "[ \"\$(grep -c . '$WORK/moose-web.files')\" = 15 ] && as_listed && as_listed --compressed"
+check "a browser is sent the Brotli copy" "curl -sSk -H 'Accept-Encoding: gzip, deflate, br, zstd' https://$DOMAIN/assets/a-1.js | cmp -s - '$WORK/app/assets/a-1.js.br'"
 docker images --format '{{.Repository}}:{{.Tag}}' moose-backup | xargs docker rmi >/dev/null
 does "$WORK/r1" rollback "$(basename "$(dirname "$(grep -lx 99.0.0 "$WORK"/stack/backups/*Z/version | tail -n 1)")")"
 check "a rollback whose image is gone takes it from its release" "runs_version 99.0.0 && grep -q 'Downloaded the server 99.0.0' '$WORK/outs'"

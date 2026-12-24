@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use common::*;
 use moose_client::{
-    Engine, Event, Intent, Keep, Keys, MAX_MEMBER_ENTRIES, Message as Text, Notice, Place,
+    Awaits, Engine, Event, Intent, Keep, Keys, MAX_MEMBER_ENTRIES, Message as Text, Notice, Place,
     Restored, Signing, ThreadRef, Trust, rich,
 };
 use moose_core::permissions::Permissions;
@@ -216,6 +216,10 @@ struct Double {
     page_omits: Vec<u64>,
     /// Texts the device sends are kept here rather than sent.
     swallow_sends: bool,
+    /// Changes to the community the device makes are kept here rather than
+    /// sent.
+    swallow_entries: bool,
+    swallowed_entries: Vec<Signed>,
     /// This many claims of keyring requests are answered as claimed by
     /// another device, without reaching the server.
     refuse_keyring_claims: usize,
@@ -592,6 +596,10 @@ impl Peer {
                     continue;
                 }
                 Some(Request::SendMessage(m)) if m.control => self.double.sent_control += 1,
+                Some(Request::SubmitEntry(s)) if self.double.swallow_entries => {
+                    self.double.swallowed_entries.extend(s.entry.clone());
+                    continue;
+                }
                 Some(Request::SendMessage(m)) if self.double.swallow_sends => {
                     self.double.swallowed.push(m.clone());
                     continue;
@@ -4609,6 +4617,52 @@ async fn people_who_join_while_an_earlier_member_is_online_wait_for_them_to_add_
     drop(slow);
 }
 
+/// The owner's new device is let in by their other one, or after some ten
+/// seconds, where that one is closed, starts the group itself.
+#[tokio::test]
+async fn a_device_waits_only_briefly_for_its_persons_other_one() {
+    for open in [true, false] {
+        println!("the other is open: {open}");
+        let (server, owner, mut owner_peer, general) = set_up().await;
+        let second = SigningKey::generate();
+        let document = document_listing(&owner, &[&owner.device, &second], 2);
+        let keys = keys_for(&owner, &second, document);
+        let told = |p: &Peer| -> Vec<Option<Awaits>> {
+            let of = |e: &Event| match e {
+                Event::Awaits { what, .. } => Some(*what),
+                _ => None,
+            };
+            p.events.iter().filter_map(of).collect()
+        };
+        if open {
+            let mut second_peer = Peer::connect(&server, keys, Intent::SignIn).await;
+            alongside(&mut owner_peer, second_peer.ready(general)).await;
+            assert_eq!(second_peer.double.commits, 0);
+            assert_eq!(told(&second_peer), []);
+            continue;
+        }
+        let state = away(owner_peer).await;
+        let mut second_peer = Peer::connect(&server, keys, Intent::SignIn).await;
+        second_peer.run_for(Duration::from_secs(1)).await;
+        second_peer.clock_ahead_ms = 5_000;
+        second_peer.run_for(Duration::from_secs(1)).await;
+        assert_eq!(
+            second_peer.double.commits, 0,
+            "the other has its turn first"
+        );
+        assert_eq!(told(&second_peer), [Some(Awaits::OwnDevice)]);
+        second_peer.clock_ahead_ms = 12_000;
+        second_peer.send(general, "from the new one").await;
+        assert_eq!(told(&second_peer), [Some(Awaits::OwnDevice), None]);
+        let mut owner_peer = opened_from(&server, &state, 0, Double::default()).await;
+        alongside(
+            &mut second_peer,
+            owner_peer.text(general, "from the new one"),
+        )
+        .await;
+    }
+}
+
 /// The owner's app is connected but frozen: it has its turn first.
 #[tokio::test]
 async fn a_device_nobody_adds_starts_the_group_the_others_go_on_in() {
@@ -4634,6 +4688,9 @@ async fn a_device_nobody_adds_starts_the_group_the_others_go_on_in() {
         bob_peer.run_for(Duration::from_secs(1)).await;
         assert_eq!(bob_peer.double.commits, 0, "a member has its turn first");
         assert_eq!(told_of_place(&bob_peer, general).0, [Place::Out]);
+        let others =
+            |e: &Event| matches!(e, Event::Awaits { what: Some(w), .. } if *w == Awaits::Others);
+        assert!(bob_peer.events.iter().any(others));
         bob_peer.clock_ahead_ms = 60_000;
         bob_peer.ready(general).await;
         bob_peer.send(general, "alone").await;
@@ -6764,6 +6821,110 @@ async fn a_device_closed_as_soon_as_it_is_in_a_group_reads_what_was_said_while_i
     }
 }
 
+/// The same server, started again with its groups formed under `mode`.
+async fn restarted_in(
+    mut server: TestServer,
+    mode: moose_core::encryption::GroupMode,
+) -> TestServer {
+    let _ = server.stop.take().unwrap().send(());
+    server.task.abort();
+    TestServer::start_configured(server.pool.clone(), |c| c.group_mode = mode).await
+}
+
+/// As above, but meanwhile the server is started again with its groups formed
+/// the other way.
+#[tokio::test]
+async fn a_device_closed_as_soon_as_it_is_in_a_group_reads_it_after_the_groups_are_formed_anew() {
+    use moose_core::encryption::GroupMode;
+    for (from, to) in [
+        (GroupMode::Shared, GroupMode::PerChannel),
+        (GroupMode::PerChannel, GroupMode::Shared),
+    ] {
+        for frames in [0, 4, 8, 14] {
+            println!("{from:?} to {to:?}, closed after {frames}");
+            let (server, owner, mut owner_peer, general) = set_up_in(from).await;
+            let mut admin = Client::login(&server, &owner).await.0;
+            let entry = admin.entry(&owner.identity, create_channel("random")).await;
+            admin.submit(entry).await.unwrap();
+            let random = owner_peer.channel_after("random").await;
+            owner_peer.ready(random).await;
+            no_history(&server, &owner, &[general, random]).await;
+            let mut bob_peer = Peer::of(&server, &Person::new(), joining()).await;
+            bob_peer.disk = Some(bob_peer.engine.snapshot());
+            if from == GroupMode::Shared {
+                bob_peer.double.hold_segments = true;
+                alongside(&mut owner_peer, bob_peer.until_held()).await;
+            } else {
+                alongside(&mut owner_peer, bob_peer.ready(random)).await;
+                alongside(&mut owner_peer, bob_peer.ready(general)).await;
+            }
+            let state = bob_peer.disk.take().unwrap();
+            drop(bob_peer);
+            owner_peer.send(general, "while he was away").await;
+            owner_peer.send(random, "there too").await;
+
+            let owner_state = away(owner_peer).await;
+            let server = restarted_in(server, to).await;
+            let mut owner_peer = opened_from(&server, &owner_state, 0, Double::default()).await;
+            let state = closed_after(&server, &state, frames).await;
+            let mut bob_peer = opened_from(&server, &state, 0, Double::default()).await;
+            alongside(&mut owner_peer, async {
+                bob_peer.ready(general).await;
+                bob_peer.ready(random).await;
+            })
+            .await;
+            owner_peer
+                .engine
+                .send_text(random, "since the change", now_ms());
+            alongside(&mut owner_peer, bob_peer.text(random, "since the change")).await;
+            alongside(&mut owner_peer, bob_peer.text(random, "there too")).await;
+            alongside(&mut owner_peer, bob_peer.text(general, "while he was away")).await;
+        }
+    }
+}
+
+/// Such a switch gives nobody keys of a channel they couldn't read for a
+/// while since.
+#[tokio::test]
+async fn groups_formed_anew_give_no_keys_of_a_channel_that_was_closed_meanwhile() {
+    use moose_core::encryption::GroupMode;
+    let (server, owner, mut owner_peer, general, random) = set_up_shared().await;
+    no_history(&server, &owner, &[general, random]).await;
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    bob_peer.disk = Some(bob_peer.engine.snapshot());
+    bob_peer.double.hold_segments = true;
+    alongside(&mut owner_peer, bob_peer.until_held()).await;
+    let state = bob_peer.disk.take().unwrap();
+    drop(bob_peer);
+    owner_peer.send(general, "while he was away").await;
+    owner_peer.send(random, "there too").await;
+    let bobs = || pb::set_overwrite::Subject::Member(bob.id().to_vec());
+    let (view, none) = (Permissions::VIEW_CHANNEL, Permissions(0));
+    overwrite(&server, &owner, random, bobs(), none, view).await;
+    owner_peer.send(random, "without him").await;
+    overwrite(&server, &owner, random, bobs(), none, none).await;
+    owner_peer.send(random, "with him again").await;
+
+    let owner_state = away(owner_peer).await;
+    let server = restarted_in(server, GroupMode::PerChannel).await;
+    let mut owner_peer = opened_from(&server, &owner_state, 0, Double::default()).await;
+    let mut bob_peer = opened_from(&server, &state, 0, Double::default()).await;
+    alongside(&mut owner_peer, async {
+        bob_peer.ready(general).await;
+        bob_peer.ready(random).await;
+    })
+    .await;
+    owner_peer
+        .engine
+        .send_text(random, "since the change", now_ms());
+    alongside(&mut owner_peer, bob_peer.text(random, "since the change")).await;
+    alongside(&mut owner_peer, bob_peer.text(general, "while he was away")).await;
+    alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(2))).await;
+    assert!(!bob_peer.heard("there too"));
+    assert!(!bob_peer.heard("without him"));
+}
+
 /// A server that won't say where channels start keeps nobody in a group that
 /// was replaced: what was said there stays unread, and what follows is read.
 #[tokio::test]
@@ -7164,6 +7325,207 @@ async fn devices_follow_a_server_that_starts_sharing_groups_and_keep_their_histo
     // What was sent before still opens, from the keys each device kept.
     let old = alongside(&mut owner_peer, bob_peer.text(random, "per channel")).await;
     assert!(old.history);
+}
+
+/// The app of someone let in while nobody was there says that earlier
+/// messages wait for a device that has their keys, until one brought them.
+#[tokio::test]
+async fn a_device_says_that_messages_wait_for_keys_until_they_are_read() {
+    let (server, owner, mut owner_peer, general, random) = set_up_shared().await;
+    owner_peer.send(general, "before he came").await;
+    let owner_state = away(owner_peer).await;
+    let mut bob_peer = Peer::of(&server, &Person::new(), joining()).await;
+    let lacks = |channel, lacks| move |e: &Event| *e == Event::LacksKeys { channel, lacks };
+    bob_peer.until(lacks(general, true)).await;
+    let mut owner_peer = opened_from(&server, &owner_state, 0, Double::default()).await;
+    alongside(&mut owner_peer, bob_peer.text(general, "before he came")).await;
+    alongside(&mut owner_peer, bob_peer.until(lacks(general, false))).await;
+
+    // Whom nobody may give them is told of none.
+    no_history(&server, &owner, &[general, random]).await;
+    owner_peer.send(general, "before she came").await;
+    drop((owner_peer, bob_peer));
+    let mut carol_peer = Peer::of(&server, &Person::new(), joining()).await;
+    carol_peer.ready(general).await;
+    carol_peer.run_for(Duration::from_secs(2)).await;
+    let told = |e: &Event| matches!(e, Event::LacksKeys { .. });
+    assert!(!carol_peer.events.iter().any(told));
+}
+
+#[tokio::test]
+async fn only_the_owner_asks_how_the_servers_machine_is_doing() {
+    let (_server, _owner, mut owner_peer, mut bob_peer, _general) = with_bob().await;
+    let told = |e: &Event| matches!(e, Event::HostState(_));
+    owner_peer.engine.fetch_host_state(now_ms());
+    owner_peer.until(told).await;
+    bob_peer.engine.fetch_host_state(now_ms());
+    bob_peer.run_for(Duration::from_secs(1)).await;
+    assert!(!bob_peer.events.iter().any(told));
+}
+
+/// Bob and the owner send in both channels, and read each other there.
+async fn both_talk(owner_peer: &mut Peer, bob_peer: &mut Peer, channels: [u64; 2], said: &str) {
+    for channel in channels {
+        let (hers, his) = (format!("{said}, owner"), format!("{said}, bob"));
+        owner_peer.engine.send_text(channel, &hers, now_ms());
+        alongside(owner_peer, bob_peer.text(channel, &hers)).await;
+        bob_peer.engine.send_text(channel, &his, now_ms());
+        alongside(bob_peer, owner_peer.text(channel, &his)).await;
+    }
+}
+
+#[tokio::test]
+async fn devices_follow_a_server_that_stops_sharing_groups_and_keep_their_history() {
+    let (server, _owner, mut owner_peer, general, random) = set_up_shared().await;
+    let mut bob_peer = Peer::of(&server, &Person::new(), joining()).await;
+    alongside(&mut owner_peer, async {
+        bob_peer.ready(general).await;
+        bob_peer.ready(random).await;
+    })
+    .await;
+    both_talk(&mut owner_peer, &mut bob_peer, [general, random], "shared").await;
+    let (owner_state, bob_state) = (away(owner_peer).await, away(bob_peer).await);
+    let server = restarted_in(server, moose_core::encryption::GroupMode::PerChannel).await;
+    let mut owner_peer = opened_from(&server, &owner_state, 0, Double::default()).await;
+    let mut bob_peer = opened_from(&server, &bob_state, 0, Double::default()).await;
+    both_talk(&mut owner_peer, &mut bob_peer, [general, random], "apart").await;
+    alongside(&mut owner_peer, bob_peer.text(random, "shared, owner")).await;
+
+    // And back again.
+    let (owner_state, bob_state) = (away(owner_peer).await, away(bob_peer).await);
+    let server = restarted_in(server, moose_core::encryption::GroupMode::Shared).await;
+    let mut owner_peer = opened_from(&server, &owner_state, 0, Double::default()).await;
+    let mut bob_peer = opened_from(&server, &bob_state, 0, Double::default()).await;
+    both_talk(&mut owner_peer, &mut bob_peer, [general, random], "again").await;
+    alongside(&mut owner_peer, bob_peer.text(random, "shared, owner")).await;
+    alongside(&mut owner_peer, bob_peer.text(random, "apart, owner")).await;
+}
+
+/// Whoever was away while groups were formed the other way for a time finds
+/// them formed as before, and needs nobody who was there meanwhile.
+async fn sends_after_there_and_back(mode: moose_core::encryption::GroupMode) {
+    use moose_core::encryption::GroupMode::{PerChannel, Shared};
+    let other = if mode == Shared { PerChannel } else { Shared };
+    let (server, owner, mut owner_peer, general) = set_up_in(mode).await;
+    let mut admin = Client::login(&server, &owner).await.0;
+    let entry = admin.entry(&owner.identity, create_channel("random")).await;
+    admin.submit(entry).await.unwrap();
+    let random = owner_peer.channel_after("random").await;
+    owner_peer.ready(random).await;
+    let mut bob_peer = Peer::of(&server, &Person::new(), joining()).await;
+    alongside(&mut owner_peer, async {
+        bob_peer.ready(general).await;
+        bob_peer.ready(random).await;
+    })
+    .await;
+    both_talk(&mut owner_peer, &mut bob_peer, [general, random], "before").await;
+    let (owner_state, bob_state) = (away(owner_peer).await, away(bob_peer).await);
+
+    let server = restarted_in(server, other).await;
+    let mut owner_peer = opened_from(&server, &owner_state, 0, Double::default()).await;
+    for channel in [general, random] {
+        owner_peer.send(channel, "meanwhile").await;
+    }
+    let owner_state = away(owner_peer).await;
+
+    let server = restarted_in(server, mode).await;
+    let mut bob_peer = opened_from(&server, &bob_state, 0, Double::default()).await;
+    for channel in [random, general] {
+        bob_peer.send(channel, "alone").await;
+    }
+    let mut owner_peer = opened_from(&server, &owner_state, 0, Double::default()).await;
+    for channel in [general, random] {
+        alongside(&mut bob_peer, owner_peer.text(channel, "alone")).await;
+    }
+    both_talk(&mut owner_peer, &mut bob_peer, [general, random], "after").await;
+    for channel in [general, random] {
+        alongside(&mut owner_peer, bob_peer.text(channel, "meanwhile")).await;
+    }
+}
+
+#[tokio::test]
+async fn whoever_was_away_while_groups_were_shared_for_a_time_can_send() {
+    sends_after_there_and_back(moose_core::encryption::GroupMode::PerChannel).await;
+}
+
+#[tokio::test]
+async fn whoever_was_away_while_groups_were_not_shared_for_a_time_can_send() {
+    sends_after_there_and_back(moose_core::encryption::GroupMode::Shared).await;
+}
+
+/// Nothing members do while groups are shared makes a server take one for
+/// left behind and have it started again.
+#[tokio::test]
+async fn groups_in_use_are_never_taken_for_left_behind() {
+    let (server, owner, mut owner_peer, general, random) = set_up_shared().await;
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, async {
+        bob_peer.ready(general).await;
+        bob_peer.ready(random).await;
+    })
+    .await;
+    // Out of the group and back in, twice, with commits in between.
+    for said in ["once", "twice"] {
+        close_to_others(&server, &owner, random, &[]).await;
+        owner_peer.send(random, said).await;
+        let everyone = pb::set_overwrite::Subject::Role(moose_core::community::EVERYONE);
+        overwrite(
+            &server,
+            &owner,
+            random,
+            everyone,
+            Permissions(0),
+            Permissions(0),
+        )
+        .await;
+        both_talk(&mut owner_peer, &mut bob_peer, [general, random], said).await;
+    }
+    let carol = Person::new();
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    alongside(&mut owner_peer, carol_peer.ready(random)).await;
+    take_out(&server, &owner, &carol, 0, Gone::Kicked).await;
+    let state = away(bob_peer).await;
+    let mut admin = Client::login(&server, &owner).await.0;
+    let entry = admin.entry(&owner.identity, create_channel("plans")).await;
+    admin.submit(entry).await.unwrap();
+    let plans = owner_peer.channel_after("plans").await;
+    owner_peer.send(plans, "new").await;
+    let mut bob_peer = opened_from(&server, &state, 0, Double::default()).await;
+    both_talk(&mut owner_peer, &mut bob_peer, [plans, random], "last").await;
+    let highest: i64 = sqlx::query_scalar("SELECT max(epoch) FROM groups")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert!(highest < 1 << 20, "a group was started again: {highest}");
+}
+
+/// Before 0.11 a server that stopped sharing groups went on counting a
+/// channel's epochs from the shared group, while its devices counted those of
+/// the channel's own: nothing could be sent there. It works again by itself.
+#[tokio::test]
+async fn a_channel_whose_epochs_were_counted_differently_works_again() {
+    let (server, owner, mut owner_peer, general) = set_up_per_channel().await;
+    let mut admin = Client::login(&server, &owner).await.0;
+    let entry = admin.entry(&owner.identity, create_channel("random")).await;
+    admin.submit(entry).await.unwrap();
+    let random = owner_peer.channel_after("random").await;
+    owner_peer.ready(random).await;
+    let mut bob_peer = Peer::of(&server, &Person::new(), joining()).await;
+    alongside(&mut owner_peer, async {
+        bob_peer.ready(general).await;
+        bob_peer.ready(random).await;
+    })
+    .await;
+    let (owner_state, bob_state) = (away(owner_peer).await, away(bob_peer).await);
+    sqlx::query("UPDATE group_segments SET channel_start = channel_start + 4 WHERE channel = $1")
+        .bind(i64::try_from(random).unwrap())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let mut owner_peer = opened_from(&server, &owner_state, 0, Double::default()).await;
+    let mut bob_peer = opened_from(&server, &bob_state, 0, Double::default()).await;
+    both_talk(&mut owner_peer, &mut bob_peer, [general, random], "again").await;
 }
 
 #[tokio::test]
@@ -13286,4 +13648,75 @@ async fn a_deletion_that_asks_first_gives_back_the_edit_it_kept_from_going() {
     let back =
         |e: &Event| matches!(e, Event::EditRefused { edit, .. } if edit.edit.body == "better");
     assert!(bob_peer.events.iter().any(back));
+}
+
+/// What became of a change on its way as the connection dropped.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Meanwhile {
+    Nothing,
+    /// The server had taken it.
+    Landed,
+    /// Somebody changed something else.
+    Another,
+    /// Somebody changed the same.
+    TheSame,
+}
+
+/// It is made once, or the person is told that it wasn't; whether the app
+/// went on or was closed.
+#[tokio::test]
+async fn a_change_on_its_way_as_the_connection_drops_is_made_once_or_said_to_be_lost() {
+    use Meanwhile::*;
+    let slow = |channel, seconds| {
+        Change::EditChannel(pb::EditChannel {
+            channel,
+            slowmode_seconds: Some(seconds),
+            ..Default::default()
+        })
+    };
+    for closed in [false, true] {
+        for meanwhile in [Nothing, Landed, Another, TheSame] {
+            let what = format!("{meanwhile:?}, closed: {closed}");
+            let (server, owner, mut peer, general) = set_up().await;
+            peer.double.swallow_entries = true;
+            assert!(peer.engine.change(slow(general, 5), now_ms()));
+            peer.run_for(Duration::from_millis(100)).await;
+            let entry = peer.double.swallowed_entries.pop().expect("it went out");
+            let state = peer.engine.snapshot();
+            peer.socket.close(None).await.unwrap();
+            let mut admin = Client::login(&server, &owner).await.0;
+            let before = admin.head().await.sequence;
+            let theirs = match meanwhile {
+                Nothing => None,
+                Landed => Some(entry),
+                Another => Some(admin.entry(&owner.identity, create_channel("plans")).await),
+                TheSame => Some(admin.entry(&owner.identity, slow(general, 9)).await),
+            };
+            if let Some(entry) = theirs {
+                admin.submit(entry).await.unwrap();
+            }
+
+            let mut again = opened_from(&server, &state, 0, Double::default()).await;
+            if !closed {
+                peer.engine.disconnected();
+                peer.double.swallow_entries = false;
+                peer.socket = again.socket;
+                again = peer;
+            }
+            again.run_for(Duration::from_secs(1)).await;
+            let entries = if meanwhile == Another { 2 } else { 1 };
+            assert_eq!(admin.head().await.sequence, before + entries, "{what}");
+            let log = again.engine.community().unwrap();
+            assert_eq!(log.head_sequence, before + entries, "{what}");
+            let seconds = if meanwhile == TheSame { 9 } else { 5 };
+            assert_eq!(log.channels[&general].slowmode_seconds, seconds, "{what}");
+            let told = |e: &Event| matches!(e, Event::ChangeLost { .. });
+            assert_eq!(
+                again.events.iter().any(told),
+                meanwhile == TheSame,
+                "{what}"
+            );
+            assert_eq!(again.engine.changes_waiting(), 0, "{what}");
+        }
+    }
 }

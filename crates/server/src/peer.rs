@@ -938,9 +938,13 @@ pub async fn heads(
 /// Why a pull from another server failed.
 #[derive(Debug, thiserror::Error)]
 pub enum PullError {
-    /// It didn't answer, or answered something unreadable: tried again.
+    /// It didn't answer: tried again.
     #[error("{0}")]
     Unreachable(String),
+    /// Something answered, but nothing Moose says, as a proxy whose server
+    /// is down does: tried again as well.
+    #[error("{0}")]
+    Unreadable(String),
     /// It answered with a refusal.
     #[error("{domain} refused: {code} {message}")]
     Refused {
@@ -975,7 +979,7 @@ pub(crate) fn refusal(
             message: format!("{path} answered {status}"),
             retry_after,
         },
-        None => PullError::Unreachable(format!("{domain}{path} answered {status}")),
+        None => PullError::Unreadable(format!("{domain}{path} answered {status}")),
     }
 }
 
@@ -1055,7 +1059,7 @@ pub async fn pull_granted<T: Page>(
     max_bytes: usize,
 ) -> Result<T, PullError> {
     let body = pull_bytes(app, domain, path, give, grant, timeout, max_bytes).await?;
-    read_page(&body).map_err(|e| PullError::Unreachable(format!("{domain}{path}: {e}")))
+    read_page(&body).map_err(|e| PullError::Unreadable(format!("{domain}{path}: {e}")))
 }
 
 /// As [`pull_granted`], the answer's bytes as they came.
@@ -1174,6 +1178,14 @@ mod tests {
         page(&pb::PeerMessageIds {
             ids: vec![u64::MAX; MESSAGE_IDS_PAGE as usize],
             through: u64::MAX,
+        });
+        let report = pb::Signed {
+            body: vec![1; 200],
+            signature: vec![1; 64],
+        };
+        page(&pb::PeerReach {
+            out_of_reach: true,
+            reports: vec![report; 3000],
         });
         let segment = pb::PeerSegment {
             channel: u64::MAX,

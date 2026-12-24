@@ -27,6 +27,7 @@ headers() { # headers <path it is sent at> <the file>
         *.css) type=text/css ;;
         *.wasm) type=application/wasm ;;
         *.gz) type=application/gzip ;;
+        *.br) type=application/octet-stream ;;
         *.png) type=image/png ;;
         *.svg) type=image/svg+xml ;;
         *.webmanifest) type=application/manifest+json ;;
