@@ -38,7 +38,7 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter };
+globalThis.inside = { homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -1674,6 +1674,23 @@ test("the engine is told which channel is open", async ({ context }) => {
   expect(await open()).toBe(null);
 });
 
+test("a conversation started again as its engine breaks is told which channel is open", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  await ask(app, { op: "viewing", place: ROOM, channel: 1, visible: true });
+  const room = () =>
+    app.worker.evaluate((at) => {
+      const g = globalThis as any;
+      const now = g.inside.sessionOf(at)?.session;
+      g.first ??= now;
+      return !now || now === g.first ? "the first" : now.open;
+    }, ROOM);
+  expect(await room()).toBe("the first");
+  await says(app, HOME, { space: "7", breaks: "taking" });
+  await expect.poll(room).not.toBe("the first");
+  expect(await room()).toBe(1);
+});
+
 test("an account that owns its server's community is told how the machine does, and nobody else asks", async ({ context }) => {
   await device(context);
   const app = await tab(context);
@@ -2338,6 +2355,53 @@ test("the home in between asks the person once the account is back at the home i
   // It speaks for itself only.
   expect(await back("ada@elsewhere.example", "AQID")).toBe(null);
   expect(await back(`ada@${HUB}`, "BAUG")).toBe("BAUG");
+});
+
+test("the home an account came from is known on a device that signs in later", async ({ context }) => {
+  const signsIn = async (cameFrom: unknown) => {
+    const app = await loaded(context);
+    const known = await app.worker.evaluate(async (cameFrom) => {
+      const g = globalThis as any;
+      await g.inside.serve({ op: "init" });
+      g.documents = { "": { address: `ada@${location.hostname}`, devices: [{ device: "device", label: "", issuedAt: 1 }] } };
+      const held = { identitySeed: "seed", document: "", list: [], friends: [], conversations: [], cameFrom };
+      const items = g.inside.sealedLists("a vault key", held, "a seed").map((i: object) => ({ version: 1, ...i }));
+      await g.inside.signInWith({ token: "t", name: "ada" }, { deviceSeed: "s", deviceKey: "device", certificate: "c", certified: "ada" }, "a vault key", items, { anyway: true });
+      return g.inside.saved().cameFrom ?? null;
+    }, cameFrom);
+    await ask(app, { op: "signOutHere", anyway: true });
+    await app.page.close();
+    return known;
+  };
+  expect(await signsIn({ host: HUB, name: "ada" })).toEqual({ host: HUB, name: "ada" });
+  expect(await signsIn(undefined)).toBe(null);
+  expect(await signsIn({ host: 5 })).toBe(null);
+});
+
+test("what was written to rid the files of an old key goes though there is no room to write it again", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const filler = (add: boolean) =>
+    app.worker.evaluate(
+      (add) =>
+        new Promise<number>((done) => {
+          const asked = indexedDB.open("moose");
+          asked.onsuccess = () => {
+            const kv = asked.result.transaction("kv", "readwrite").objectStore("kv");
+            if (add) kv.put(new Uint8Array(9), "traces/filler/0");
+            const count = kv.count(IDBKeyRange.bound("traces/filler/", "traces/filler/~"));
+            count.onsuccess = () => (asked.result.close(), done(count.result));
+          };
+        }),
+      add,
+    );
+  expect(await filler(true)).toBe(1);
+  await app.worker.evaluate(() => {
+    const { inside } = globalThis as any;
+    inside.store().hasTraces = async () => true;
+    void inside.wipeTraces();
+  });
+  await expect.poll(() => filler(false)).toBe(0);
 });
 
 test("a profile just saved isn't replaced by an answer from before", async ({ context }) => {

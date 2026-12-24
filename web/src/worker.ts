@@ -7035,6 +7035,7 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
   }
   if (saved?.profileKey) s.session.set_profile_key(saved.profileKey);
   if (keyed !== null) s.session.set_member_profile(communityKeys(keyed).profile ?? "");
+  if (viewing.place === (s.of ?? s.key)) s.session.set_open_channel(viewing.channel ?? undefined);
   statuses.begin(s.session);
   s.restored = restored !== null;
   s.began = restored ? null : intent;
@@ -10236,7 +10237,7 @@ const vault = new VaultSync<VaultList>({
       if (!saved || keysUnsettled || saved.keyChange) return null;
       const { identitySeed, document } = keysOf(saved);
       if (held && held.identitySeed !== identitySeed) return null;
-      return { ...(saved.keysChangedAt ? { changedAt: saved.keysChangedAt } : {}), document, ...held, identitySeed };
+      return { ...cameFrom(saved), ...(saved.keysChangedAt ? { changedAt: saved.keysChangedAt } : {}), document, ...held, identitySeed };
     },
     // Another one there was made after this device's was given up.
     profile(held) {
@@ -11328,6 +11329,11 @@ async function lookForRemoval() {
   if (saved?.heardMove) await adopt(saved.heardMove, "heard");
 }
 
+/// The home an account came from, for its other devices: it goes in the
+/// vault with the identity. A version before this one leaves it there.
+const cameFrom = ({ cameFrom: from }: Pick<Saved, "cameFrom">): Pick<Saved, "cameFrom"> =>
+  typeof from?.host === "string" && typeof from.name === "string" ? { cameFrom: { host: from.host, name: from.name } } : {};
+
 /// Asks the home this account moved here from whether it is back there: a
 /// sign-in there makes it the home again, and nothing tells this one. What it
 /// says counts as heard: the person is asked. Only while this device connects
@@ -11833,7 +11839,7 @@ async function finishKeyChange(
     const texts: Record<string, string> = {
       // When the keys changed, so the account's later devices also retry
       // invites friends refuse until they follow.
-      identity: JSON.stringify({ identitySeed: keys.identitySeed, document: keys.document, changedAt: Date.now() }),
+      identity: JSON.stringify({ ...cameFrom(s), identitySeed: keys.identitySeed, document: keys.document, changedAt: Date.now() }),
     };
     // This device's lists with the vault's, whatever the home gave.
     for (const item of ["servers", ...VAULT_LISTS] as VaultList[]) {
@@ -12614,7 +12620,7 @@ async function signInWith(
       return null;
     }
   };
-  const kept = held<{ identitySeed: string; document: string; changedAt?: number }>("identity");
+  const kept = held<{ identitySeed: string; document: string; changedAt?: number } & Pick<Saved, "cameFrom">>("identity");
   if (!kept) throw new Problem("This account has no identity saved. Sign in on the device that made it.");
   const newest = await homeDocument(session.name);
   let current = newest ?? kept.document;
@@ -12709,6 +12715,7 @@ async function signInWith(
     vaultKey,
     token: session.token,
     keysChangedAt: kept.changedAt,
+    ...cameFrom(kept),
     recovery: null,
     recoveryMadeAt: 0,
     ...socialDefaults(),
@@ -13908,12 +13915,12 @@ async function takeHandover(port: MessagePort, from: string): Promise<{ address:
 
 /// The vault of an account made from what a device holds of it, whose seed
 /// is `deviceSeed` and which had `seen` a vault with the same key.
-function sealedLists(vaultKey: string, held: Omit<Handover, "profile">, deviceSeed: string, seen?: VaultSeen) {
+function sealedLists(vaultKey: string, held: Omit<Handover, "profile"> & Pick<Saved, "cameFrom">, deviceSeed: string, seen?: VaultSeen) {
   const { identitySeed, document, changedAt, list, friends, verified = [], blocked = [], places = [], status = [], conversations, profileKey, members } = held;
   return sealedVault(
     vaultKey,
     {
-      identity: { identitySeed, document, ...(changedAt ? { changedAt } : {}) },
+      identity: { identitySeed, document, ...(changedAt ? { changedAt } : {}), ...cameFrom(held) },
       ...{ servers: list, friends, verified, blocked, places, status, conversations },
       ...(profileKey ? { profile: { key: profileKey } } : {}),
       ...(members ? { members } : {}),
@@ -13948,7 +13955,8 @@ function movedAccount(name: string) {
   const vaultKey = vault_key();
   const listed = present(list).some((e) => e.server === host);
   const servers = listed ? list : [...list.filter((e) => e.server !== host), { server: host, addedAt: Date.now() }];
-  const items = sealedLists(vaultKey, { ...movingHandover(), document: made.document, list: servers }, device.deviceSeed);
+  const from = { host: new URL(moving!.from).host, name: oldName };
+  const items = sealedLists(vaultKey, { ...movingHandover(), document: made.document, list: servers, cameFrom: from }, device.deviceSeed);
   const root = servers.find((e) => e.server === host)?.root;
   const state: Saved = {
     home: host,
@@ -13970,7 +13978,7 @@ function movedAccount(name: string) {
     recoveryMadeAt: 0,
     ...socialDefaults(),
     movedFrom: new URL(moving!.from).host,
-    cameFrom: { host: new URL(moving!.from).host, name: oldName },
+    cameFrom: from,
     ...(name === oldName ? {} : { renamedFrom: oldName }),
     ...(profileKey ? { profileKey } : {}),
     // This server's community may know the account by a member key.

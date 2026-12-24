@@ -1082,11 +1082,60 @@ test("an account that a sleeping tab of 0.9.2 writes back after a new sign-in is
     await back.save(account("three", "saved by 0.9.2"), []);
     const second = await loads();
     await asleep.save(was, []);
+    // And what is queued beside it.
+    const beside = ["account-queued", "unkept", "unkept+1"];
+    const names = async () => (await is.records("")).map(([name]: [string]) => name).filter((name: string) => ["account", ...beside].includes(name));
+    await new Promise<void>((done) => {
+      const asked = indexedDB.open("moose");
+      asked.onsuccess = () => {
+        const tx = asked.result.transaction("kv", "readwrite");
+        for (const name of beside) tx.objectStore("kv").put({ iv: new Uint8Array(12), data: new ArrayBuffer(20) }, name);
+        tx.oncomplete = () => (asked.result.close(), done());
+      };
+    });
+    const there = (await names()).length;
     const third = await loads();
+    const left = await names();
     await store.save(account("two", "signed in"), []);
-    return [first, second, third, await loads()];
+    return [first, second, there, third, left, await loads()];
   });
-  expect(found).toEqual(["signed in", "saved by 0.9.2", null, "signed in"]);
+  expect(found).toEqual(["signed in", "saved by 0.9.2", 4, null, [], "signed in"]);
+});
+
+test("what is left of a device that signed out is a mark made of its secret alone", async ({ tab }) => {
+  const left = await (await tab()).evaluate(async () => {
+    const all: string[][] = [];
+    for (const [deviceSeed, document] of [["one", "ada"], ["two", "ada"], ["one", "bea"]]) {
+      await store.save({ servers: {}, home: "here.example", identity: JSON.stringify({ deviceSeed, document, certificate: "c" }) }, []);
+      await store.forget();
+      all.push((await is.records("signedOut"))[0][1]);
+      await store.begin();
+    }
+    return all;
+  });
+  const [one, two] = [left[0][0], left[1][1]];
+  expect(left).toEqual([[one], [one, two], [two, one]]);
+  expect(one).not.toBe(two);
+  for (const mark of [one, two]) expect(mark).toMatch(/^[0-9a-f]{32}$/);
+});
+
+test("an account forgotten takes along what was to rid the files of an old key", async ({ tab }) => {
+  const left = await (await tab()).evaluate(async () => {
+    await store.save({ servers: {} }, []);
+    await is.lock();
+    await new Promise<void>((done) => {
+      const asked = indexedDB.open("moose");
+      asked.onsuccess = () => {
+        const tx = asked.result.transaction("kv", "readwrite");
+        tx.objectStore("kv").put(new Uint8Array(9), "traces/filler/0/0");
+        tx.oncomplete = () => (asked.result.close(), done());
+      };
+    });
+    const before = (await is.records("traces")).length;
+    await store.forget();
+    return [before, (await is.records("traces")).length];
+  });
+  expect(left).toEqual([2, 0]);
 });
 
 test("a tab that opened before another set a lock deletes nothing", async ({ tab }) => {

@@ -1025,7 +1025,9 @@ const FILLER_ROUNDS = 20;
 const FILLER_RECORDS = 84;
 const FILLER_BYTES = 60_000;
 
-/// Names the device of `account`, and says nothing about it.
+/// Names the device of `account` by a hash of its secret seed, which goes with
+/// the account: nothing a server or anyone else has of the device or the
+/// account gives the same, and it leads back to neither.
 async function deviceMark(account: { identity?: unknown } | null): Promise<string | null> {
   if (typeof account?.identity !== "string") return null;
   try {
@@ -1958,11 +1960,33 @@ export class Store {
     const device = await deviceMark(account);
     const out = device && (await call<string[] | undefined>(this.db, "readonly", (s) => s.get(SIGNED_OUT)));
     if (out && out.includes(device)) {
-      console.error("moose: the account kept here is one that was signed out: it isn't opened");
+      console.error("moose: the account kept here is one that was signed out: it is deleted");
+      // Else the next start does it.
+      await this.dropAccount(device).catch((error: unknown) => console.warn("moose: it couldn't be deleted:", error));
       return null;
     }
     this.device = device;
     return account;
+  }
+
+  /// Deletes the account of `device`, with what is queued beside it, where it
+  /// is still the one here.
+  private dropAccount(device: string): Promise<void> {
+    return this.exclusive(async () => {
+      const name = this.account();
+      const [sealed] = await this.peek([name]);
+      if (!sealed || (await deviceMark(await unseal<Saved>(this.key!, sealed).catch(() => null))) !== device) return;
+      await this.guarded(this.lock?.generation ?? null, (s) => {
+        const now = s.get(name);
+        now.onsuccess = () => {
+          if (!now.result || mark(now.result as Sealed) !== mark(sealed)) return;
+          const unkept = UNKEPT[ACCOUNT.indexOf(name)];
+          for (const each of [name, QUEUED[name], unkept]) s.delete(each);
+          s.delete(since(unkept));
+        };
+        return now;
+      });
+    });
   }
 
   /// The texts queued since what `load` reads was saved. None where another

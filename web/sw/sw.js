@@ -28,6 +28,8 @@ const UNFINISHED = "/unfinished";
 const CACHE = `moose-${RELEASE}`;
 const PAGE = "/";
 const PAGE_WAIT_MS = 800;
+/// How long the files for calls may take before they are given up for now.
+const LATE_WAIT_MS = 120_000;
 /// The paths the app is at (App.tsx `route()`).
 const PAGES = ["/", "/invite", "/claim", "/join", "/link", "/move"];
 /// A private server's link: its door comes first, and the server answers it
@@ -85,7 +87,8 @@ function finish() {
   finishing ??= (async () => {
     const cache = await caches.open(CACHE);
     if (!(await cache.match(UNFINISHED))) return;
-    await cache.addAll(LATE.map((a) => `/${a}`));
+    const signal = AbortSignal.timeout(LATE_WAIT_MS);
+    await cache.addAll(LATE.map((a) => new Request(`/${a}`, { signal })));
     await cache.delete(UNFINISHED);
   })()
     // Asked again by the page's next start, or its next hour.

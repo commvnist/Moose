@@ -149,16 +149,9 @@ function loadLiveKit(): Promise<LiveKit> {
       lk.setLogLevel("warn");
       return lk;
     },
-    async (e: unknown) => {
-      // Gone with this tab's release before the service worker had kept it
-      // (sw/sw.js, `LATE`): the release there now has its own.
-      if (await replaced()) {
-        location.reload();
-        return new Promise<never>(() => {});
-      }
+    (e: unknown) => {
       // Fetched again by the next call.
       livekit = null;
-      loadFailed();
       throw e;
     },
   );
@@ -471,7 +464,12 @@ export class Calls {
     try {
       lk = await loadLiveKit();
     } catch (e) {
+      // Gone with this tab's release before the service worker had kept it
+      // (sw/sw.js, `LATE`): the release there now has its own.
+      const gone = await replaced();
       if (attempt !== this.joins) return;
+      if (gone) return location.reload();
+      loadFailed();
       console.error("the call library couldn't be loaded", e);
       this.starting = null;
       this.ended = { place, how: "failed", text: "Calls couldn't load. Check your connection, then try again." };

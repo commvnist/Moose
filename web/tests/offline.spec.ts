@@ -18,8 +18,8 @@ const CALL = ["livekit-client.esm", "callWorker", "noiseWorklet"];
 let server: Server;
 let origin: string;
 /// The release served: its name, its worker, and whether its files for calls
-/// arrive.
-let serves: { name: string; worker: string; calls: boolean };
+/// arrive, or are waited for without end.
+let serves: { name: string; worker: string; calls: boolean | "never" };
 let asked: string[];
 
 const filesOf = (name: string) => ["index", "engine", ...CALL].map((file) => `assets/${file}-${name}.js`);
@@ -32,6 +32,7 @@ test.beforeAll(async () => {
     const say = (type: string, body: string) => response.writeHead(200, { "content-type": type, "cache-control": "no-store" }).end(body);
     if (path === "") say("text/html", `<title>a tab</title><script type="module" src="/${files[0]}"></script>`);
     else if (path === "sw.js") say("text/javascript", serves.worker.replace("__RELEASE__", JSON.stringify(serves.name)).replace("__ASSETS__", JSON.stringify(files)));
+    else if (serves.calls === "never" && CALL.some((c) => path.includes(c))) return;
     else if (files.includes(path) && (serves.calls || !CALL.some((c) => path.includes(c)))) say("text/javascript", `// ${path}`);
     else if (/\.(svg|png)$/.test(path)) say("image/png", "");
     else response.writeHead(404, { "cache-control": "no-store" }).end();
@@ -114,6 +115,18 @@ test("what only a call needs is fetched once the app is quiet, and is there for 
   // This one's weren't kept in time: the app itself still is.
   await release(page, "three", NOW);
   expect(await gets(page, "two")).toEqual(["index", "engine"]);
+  await context.close();
+});
+
+test("files for calls that never arrive don't keep the next release out", async ({ browser }) => {
+  const context = await browser.newContext({ serviceWorkers: "allow" });
+  const page = await context.newPage();
+  await release(page, "slow", NOW.replace(/(LATE_WAIT_MS = )[\d_]+/, "$13_000"));
+  serves.calls = "never";
+  await rest(page);
+  await expect.poll(() => asked.filter((path) => CALL.some((c) => path.includes(c))).length).toBeGreaterThan(0);
+  const late = new Promise((done) => setTimeout(() => done("still waits"), 20_000));
+  expect(await Promise.race([release(page, "next", NOW).then(() => "in charge"), late])).toBe("in charge");
   await context.close();
 });
 
