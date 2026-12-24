@@ -34,7 +34,7 @@ import { APP } from "./name.js";
 import { idleClock } from "./idle.js";
 import { keyStore } from "./keys.js";
 import { autostartEntry, LOGIN_ARG, refreshedEntry } from "./login.js";
-import { isAppOrigin, isAppPage, isAppRoot, linkFromAppLink, mayNavigate, pageOf } from "./setup/routes.js";
+import { isAppOrigin, isAppPage, isMovePage, linkFromAppLink, mayMove, mayNavigate, pageOf } from "./setup/routes.js";
 import { freeSpace } from "./space.js";
 import { accelerator, mayCaptureScreen, mayCheck, mayRequest, pageOrigin } from "./permissions.js";
 import { makePreview, pinnedFetch } from "./preview.js";
@@ -145,9 +145,10 @@ async function respond(/** @type {string} */ file, /** @type {Record<string, str
   return new Response(await readFile(file), { headers: { "content-type": type, "cache-control": "no-cache", ...headers } });
 }
 
-/// The servers the app finished opening a link on, latest first: each
+/// The servers whose page said that somebody is signed in, latest first: each
 /// holds an account of this person's (its keys live under its origin).
-/// The latest opens at start; File lists them all.
+/// The latest opens at start; File lists them all, and the setup page, which
+/// also takes one off.
 /** @type {string[]} */
 let servers = [];
 /// Windows and Linux keep the app in the tray (a call goes on, and
@@ -204,6 +205,21 @@ function rememberServer(/** @type {string} */ origin) {
   servers = [origin, ...servers.filter((o) => o !== origin)];
   saveState();
   menu();
+}
+
+/// Takes a server off the list. What the app keeps of it stays.
+function forgetServer(/** @type {string} */ origin) {
+  servers = servers.filter((o) => o !== origin);
+  saveState();
+  menu();
+}
+
+/// The setup page with the servers listed, and `to` filled in.
+function setupUrl(to = "") {
+  const url = new URL(SETUP_URL);
+  if (servers.length) url.searchParams.set("servers", servers.join(","));
+  if (to) url.searchParams.set("to", to);
+  return url.href;
 }
 
 function setCloseToTray(/** @type {boolean} */ on) {
@@ -462,17 +478,46 @@ function load(/** @type {Electron.WebContents} */ contents, /** @type {string} *
   contents.loadURL(url).catch(() => {});
 }
 
+/// What every window of the app's own pages may do.
+/** @type {Electron.WebPreferences} */
+const PAGE = {
+  preload: path.join(here, "preload.cjs"),
+  contextIsolation: true,
+  sandbox: true,
+  nodeIntegration: false,
+  nodeIntegrationInWorker: false,
+  webviewTag: false,
+  navigateOnDragDrop: false,
+  safeDialogs: true,
+};
+
+/// The windows accounts move in that are still to load, each with the one
+/// address it was opened for.
+/** @type {WeakMap<Electron.WebContents, string>} */
+const moves = new WeakMap();
+
 function guard(/** @type {Electron.WebContents} */ contents) {
-  contents.setWindowOpenHandler(({ url }) => {
+  contents.setWindowOpenHandler(({ url, frameName }) => {
+    // An account moving home, between two pages of the app. It opens by the
+    // name the app's page gives it, which no link in a message has.
+    const [from, to] = [URL.parse(contents.getURL()), URL.parse(url)];
+    if (from && to && frameName.startsWith("move:") && appOrigins.has(from.origin) && mayMove(from, to)) {
+      appOrigins.add(to.origin);
+      return { action: "allow", overrideBrowserWindowOptions: { width: 900, height: 800, minWidth: 420, minHeight: 520, title: APP, webPreferences: PAGE } };
+    }
     openOutside(url);
     return { action: "deny" };
   });
+  contents.on("did-create-window", (window, { url }) => moves.set(window.webContents, new URL(url).href));
   contents.on("will-attach-webview", (event) => event.preventDefault());
   // A link holds secrets, so only its server is named.
   contents.on("did-fail-load", (_event, code, reason, href, isMainFrame) => {
     if (isMainFrame && code !== ABORTED) console.error(`couldn't open a page of ${URL.parse(href)?.host}: ${reason || code}`);
   });
   const check = (/** @type {Electron.Event<Electron.WebContentsWillNavigateEventParams>} */ event, outside = true) => {
+    const move = moves.get(contents);
+    moves.delete(contents);
+    if (move && move === event.url && !contents.getURL()) return;
     /** @type {URL | null} */
     let to = null;
     try {
@@ -495,11 +540,6 @@ function guard(/** @type {Electron.WebContents} */ contents) {
   };
   contents.on("will-navigate", (event) => check(event));
   contents.on("will-redirect", (event) => check(event, false));
-  contents.on("did-navigate-in-page", (_event, href) => {
-    const url = new URL(href);
-    // The app moves to "/" once a link has done its job (App.tsx `forgetLink`).
-    if (isAppRoot(url)) rememberServer(url.origin);
-  });
 }
 
 /// The origins the window has opened app pages on. Only these get the
@@ -519,7 +559,7 @@ async function serveApp(/** @type {Electron.Session} */ ses) {
   const handle = (request) => {
     const url = new URL(request.url);
     if (request.method === "GET" && appOrigins.has(url.origin)) {
-      const file = isAppPage(url) ? web.get("/index.html") : web.get(url.pathname);
+      const file = isAppPage(url) || isMovePage(url) ? web.get("/index.html") : web.get(url.pathname);
       if (file) return respond(file, appHeaders(url));
     }
     return ses.fetch(request, { bypassCustomProtocolHandlers: true });
@@ -684,6 +724,18 @@ ipcMain.handle("moose:seal-key", forPage(keys.seal));
 ipcMain.handle("moose:open-key", forPage(keys.open));
 ipcMain.handle("moose:free-space", forPage(() => freeSpace(statfs, app.getPath("userData"))));
 
+/// The page's word that somebody is signed in there, and its way back to the
+/// setup page, where the person goes on or doesn't (web/src/appServers.ts).
+ipcMain.handle("moose:signed-in", forPage(rememberServer));
+ipcMain.handle("moose:show-servers", (event, /** @type {unknown} */ to) => {
+  if (pageOrigin(event.senderFrame, event.sender.mainFrame, appOrigins) !== null) load(event.sender, setupUrl(typeof to === "string" ? to : ""));
+});
+/// Only the setup page takes a server off the list.
+ipcMain.handle("moose:forget-server", (event, /** @type {unknown} */ origin) => {
+  const from = event.senderFrame === event.sender.mainFrame && URL.parse(event.senderFrame?.url ?? "");
+  if (from && from.protocol === "moose-app:" && from.host === "setup" && typeof origin === "string") forgetServer(origin);
+});
+
 const idle = idleClock(powerMonitor, { wayland: process.platform === "linux" && (process.env.XDG_SESSION_TYPE === "wayland" || !!process.env.WAYLAND_DISPLAY) });
 ipcMain.handle("moose:system-idle", (event) => (pageOrigin(event.senderFrame, event.sender.mainFrame, appOrigins) === null ? null : idle.seconds()));
 
@@ -705,7 +757,7 @@ function menu() {
     {
       label: "File",
       submenu: [
-        { label: "Open Invite Link…", accelerator: "CmdOrCtrl+O", click: () => show(SETUP_URL) },
+        { label: "Open a Server or Link…", accelerator: "CmdOrCtrl+O", click: () => show(setupUrl()) },
         ...(serverItems.length ? [{ type: /** @type {const} */ ("separator") }, ...serverItems] : []),
         { type: "separator" },
         { label: "Check a Server's Website…", click: () => openCheck() },
@@ -815,16 +867,7 @@ if (!app.requestSingleInstanceLock()) {
       minHeight: 520,
       title: APP,
       show: false,
-      webPreferences: {
-        preload: path.join(here, "preload.cjs"),
-        contextIsolation: true,
-        sandbox: true,
-        nodeIntegration: false,
-        nodeIntegrationInWorker: false,
-        webviewTag: false,
-        navigateOnDragDrop: false,
-        safeDialogs: true,
-      },
+      webPreferences: PAGE,
     });
     win.on("show", () => tellUpdate());
     const stayHidden = hidden;

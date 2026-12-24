@@ -80,13 +80,69 @@ test("the way from a private server's invite to one's own server keeps the other
   await page.waitForURL(`${origin}/invite#AbC!${DOOR}`);
 });
 
-test("a server is kept once the page has put the door away, and not before", async () => {
-  await page.evaluate((door) => history.replaceState(null, "", `/#!${door}`), DOOR);
-  await page.evaluate(() => history.replaceState(null, "", "/invite#x"));
+test("a window opens for an account that moves, by its name and its page alone", async () => {
+  await page.evaluate(() => history.replaceState(null, "", "/"));
+  await app.evaluate(({ shell }) => void Object.assign(shell, { openExternal: async () => undefined }));
+  const to = `http://b.localhost:${new URL(origin).port}/move`;
+  const opens = (url: string, name: string) => page.evaluate(([url, name]) => window.open(url, name) !== null, [url, name]);
+  expect(await opens(to, "_blank")).toBe(false);
+  expect(await opens(to, "other")).toBe(false);
+  expect(await opens(to.replace("/move", "/"), "move:1")).toBe(false);
+  expect(await opens(`${origin}/move`, "move:1")).toBe(false);
+  const opening = app.waitForEvent("window");
+  expect(await opens(`${to}#!${DOOR}`, "move:2")).toBe(true);
+  const moving = await opening;
+  // The app's own page, which reaches the page that opened it, and has the server's door from its address alone.
+  await expect(moving.getByText("Waiting for your account…")).toBeVisible();
+  expect(await moving.evaluate(() => [window.opener !== null, typeof (globalThis as { mooseDesktop?: object }).mooseDesktop, typeof (globalThis as { require?: unknown }).require])).toEqual([true, "object", "undefined"]);
+  // It can go nowhere else.
+  await moving.evaluate(() => location.assign("http://c.localhost/invite#x")).catch(() => undefined);
+  await new Promise((done) => setTimeout(done, 300));
+  expect(new URL(moving.url()).pathname).toBe("/move");
+  expect(asked.filter((url) => url.startsWith("/move") || url.startsWith(`/${DOOR}/move`))).toEqual([]);
+  await moving.close();
+});
+
+type Bridge = { mooseDesktop: { servers: { signedIn(): void; show(to: string): void; forget(origin: string): void } } };
+
+test("a server is kept once its page says that somebody is signed in, and taken off only on the first page", async () => {
+  await page.reload();
   await new Promise((done) => setTimeout(done, 300));
   expect(saved()).toEqual([]);
-  await page.evaluate(() => history.replaceState(null, "", "/"));
+  await page.evaluate(() => (globalThis as unknown as Bridge).mooseDesktop.servers.signedIn());
   await expect.poll(saved).toEqual([origin]);
+  await page.evaluate((origin) => (globalThis as unknown as Bridge).mooseDesktop.servers.forget(origin), origin);
+  await new Promise((done) => setTimeout(done, 300));
+  expect(saved()).toEqual([origin]);
+
+  // Back to the first page by the link in the page, with nothing filled in.
+  await page.getByRole("button", { name: "Use another server" }).click();
+  await expect(page.getByRole("heading", { name: "Your servers" })).toBeVisible();
+  await expect(page.getByLabel("Server address or link")).toHaveValue("");
+  const { host } = new URL(origin);
+  await page.getByRole("button", { name: "Remove" }).click();
+  await expect(page.getByText(`Take ${host} off this list?`)).toBeVisible();
+  await page.getByRole("button", { name: "Keep it" }).click();
+  await page.getByRole("button", { name: "Remove" }).click();
+  await page.getByRole("button", { name: "Take it off" }).click();
+  await expect(page.getByRole("heading", { name: "Your servers" })).toBeHidden();
+  await expect.poll(saved).toEqual([]);
+
+  // A new device's link pasted here is explained.
+  const typed = page.getByLabel("Server address or link");
+  await typed.fill(`${origin}/link#id.key`);
+  await page.getByRole("button", { name: "Continue" }).click();
+  await expect(page.getByRole("alert")).toContainText("for a device that is already signed in");
+  await expect(page.getByRole("alert")).toContainText(`type ${host} here`);
+
+  await typed.fill(`${origin}/${DOOR}/`);
+  await page.getByRole("button", { name: "Continue" }).click();
+  await page.waitForURL(`${origin}/#!${DOOR}`);
+  await page.evaluate(() => (globalThis as unknown as Bridge).mooseDesktop.servers.show("chat.example"));
+  await expect(page.getByLabel("Server address or link")).toHaveValue("chat.example");
+  await page.getByLabel("Server address or link").fill(`${origin}/${DOOR}/`);
+  await page.getByRole("button", { name: "Continue" }).click();
+  await page.waitForURL(`${origin}/#!${DOOR}`);
 });
 
 test("a page that can't be opened is told of without its link", async () => {

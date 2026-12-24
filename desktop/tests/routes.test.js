@@ -3,7 +3,19 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isAppOrigin, isAppPage, isAppRoot, linkFromAppLink, linkToOpen, mayNavigate, typedLink, typedServer } from "../src/setup/routes.js";
+import {
+  isAppOrigin,
+  isAppPage,
+  isAppRoot,
+  isMovePage,
+  linkFromAppLink,
+  linkingAt,
+  linkToOpen,
+  mayMove,
+  mayNavigate,
+  typedLink,
+  typedServer,
+} from "../src/setup/routes.js";
 
 const SETUP = new URL("moose-app://setup/index.html");
 const HOME = new URL("https://chat.example/");
@@ -149,7 +161,44 @@ test("a server is found by its domain, however it was typed, or by an account on
   }
 });
 
-test("an app page moves to another server's root only with its door, and a server is kept only once the door is gone", () => {
+test("a new device's link is known for what it is, and opens nothing here", () => {
+  for (const text of ["https://chat.example/link#id.key", " chat.example/link#id.key ", behind("https://chat.example/{D}/link#id.key")]) {
+    assert.equal(linkingAt(text), "chat.example", text);
+    assert.equal(typedLink(text), null, text);
+    assert.equal(typedServer(text), null, text);
+  }
+  for (const text of ["chat.example", "chat.example/link", "https://chat.example/invite#x", "javascript:alert(1)//link#x", ""]) {
+    assert.equal(linkingAt(text), null, text);
+  }
+});
+
+test("only an app's front page opens the window an account moves in, and no page moves to it", () => {
+  const to = (/** @type {string} */ href) => mayMove(HOME, new URL(behind(href)));
+  assert.ok(to("https://b.example/move"));
+  assert.ok(to("https://b.example/move#!{D}"));
+  for (const href of [
+    "https://chat.example/move",
+    "https://b.example/",
+    "https://b.example/move/x",
+    "https://b.example/move?x=1",
+    "https://b.example/move#x",
+    "https://b.example/{D}/move",
+    "http://b.example/move",
+    "https://user:pw@b.example/move",
+    "moose-app://setup/move",
+  ]) {
+    assert.ok(!to(href), href);
+  }
+  const move = new URL("https://b.example/move");
+  for (const from of [SETUP, new URL("https://chat.example/invite#x"), new URL("https://chat.example/v1/x"), move]) {
+    assert.ok(!mayMove(from, move), from.href);
+  }
+  for (const from of [HOME, SETUP, new URL("https://b.example/")]) assert.ok(!mayNavigate(from, move), from.href);
+  assert.ok(!mayNavigate(move, new URL("https://c.example/invite#x")));
+  assert.ok(isMovePage(move) && !isAppPage(move));
+});
+
+test("an app page moves to another server's root only with its door", () => {
   assert.ok(mayNavigate(HOME, new URL(behind("https://b.example/#!{D}"))));
   assert.ok(mayNavigate(SETUP, new URL(behind("https://b.example/#!{D}"))));
   assert.ok(!mayNavigate(HOME, new URL(behind("https://b.example/#x!{D}"))));

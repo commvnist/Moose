@@ -94,6 +94,8 @@ test("only the app's own page, in the window itself, reaches the system's key st
     const frame = at(url);
     assert.equal(pageOrigin(frame, frame, APP), "https://chat.example", url);
   }
+  const moving = at("https://chat.example/move");
+  assert.equal(pageOrigin(moving, moving, APP), "https://chat.example");
   // A frame within the page, of the same server or another.
   assert.equal(pageOrigin(at(page), at(page), APP), null);
   assert.equal(pageOrigin(null, at(page), APP), null);

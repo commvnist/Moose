@@ -1,5 +1,5 @@
 // @ts-check
-import { isAppOrigin, typedLink, typedServer } from "./routes.js";
+import { isAppOrigin, linkingAt, typedLink, typedServer } from "./routes.js";
 
 const form = /** @type {HTMLFormElement} */ (document.querySelector("form"));
 const input = /** @type {HTMLInputElement} */ (document.getElementById("link"));
@@ -39,6 +39,12 @@ form.addEventListener("submit", async (event) => {
   if (button.disabled) return;
   const link = typedLink(input.value);
   if (link) return location.assign(link.href);
+  const linking = linkingAt(input.value);
+  if (linking) {
+    return say(
+      `That link is for a device that is already signed in: open it there, or paste it there under Settings › Devices › Link a device. To sign in on this one, type ${linking} here and choose "Use a signed-in device".`,
+    );
+  }
   const server = typedServer(input.value);
   if (server === "number") {
     return say("A server can't be opened by an IP address. Type its name, like chat.example, or paste a link from it.");
@@ -54,13 +60,23 @@ form.addEventListener("submit", async (event) => {
   button.textContent = "Continue";
   if (found) return location.assign(server.href);
   say(
-    `No Moose server answers at ${server.host}. Check the name and your connection. If the server is private, paste its own link or an invite instead.`,
+    `No Moose server answers at ${server.host}. Check the name and your connection. If the server is private, paste its own link or an invite instead.${input.value.includes("@") ? " An e-mail address doesn't lead to a server: a Moose address ends in the name of yours." : ""}`,
   );
 });
 
+const asked = new URLSearchParams(location.search);
+
+// What a page of the app sent the person here with (`?to=`): theirs to go on with.
+input.value = asked.get("to") ?? "";
+
+/// The app's own list of servers: the Android app's (ServersBridge.java) or
+/// the desktop app's (preload.cjs).
+const app = /** @type {{ mooseServers?: { forget(origin: string): void }, mooseDesktop?: { servers: { forget(origin: string): void } } }} */ (globalThis);
+const kept = app.mooseServers ?? app.mooseDesktop?.servers;
+
 // The servers this device holds an account on, when the app names them
 // (`?servers=<origin>,<origin>`), each a button that opens it.
-const servers = (new URLSearchParams(location.search).get("servers") ?? "").split(",").filter((origin) => {
+const servers = (asked.get("servers") ?? "").split(",").filter((origin) => {
   try {
     const url = new URL(origin);
     return isAppOrigin(url) && url.origin === origin;
@@ -71,13 +87,33 @@ const servers = (new URLSearchParams(location.search).get("servers") ?? "").spli
 if (servers.length) {
   const section = /** @type {HTMLElement} */ (document.getElementById("servers"));
   const list = /** @type {HTMLUListElement} */ (section.querySelector("ul"));
+  const button = (/** @type {string} */ text, /** @type {() => void} */ press) => {
+    const made = document.createElement("button");
+    made.type = "button";
+    made.textContent = text;
+    made.addEventListener("click", press);
+    return made;
+  };
   for (const origin of servers) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.textContent = `Open ${new URL(origin).host}`;
-    button.addEventListener("click", () => location.assign(`${origin}/`));
+    const { host } = new URL(origin);
     const item = document.createElement("li");
-    item.append(button);
+    item.className = "stack";
+    const open = button(`Open ${host}`, () => location.assign(`${origin}/`));
+    const remove = button("Remove", () => {
+      const about = document.createElement("p");
+      about.className = "muted";
+      about.textContent = `Take ${host} off this list? That doesn't sign you out: an account you have there stays on this device and can go on notifying you. To end that, open it and sign out first.`;
+      const yes = button("Take it off", () => {
+        kept?.forget(origin);
+        item.remove();
+        section.hidden = !list.children.length;
+      });
+      const no = button("Keep it", () => item.replaceChildren(open, remove));
+      item.replaceChildren(about, yes, no);
+    });
+    remove.className = "link";
+    remove.title = `Take ${host} off this list`;
+    item.append(open, ...(kept ? [remove] : []));
     list.append(item);
   }
   section.hidden = false;

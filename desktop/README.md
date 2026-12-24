@@ -19,10 +19,15 @@ have done so.
 On first start the app asks for a server's name, such as `chat.example`, to
 sign in to an account there, or for an invite link, a private server's link or
 a server's setup link.
-Once a link has done its job, the app remembers that server and opens it on
-the next start. File › Open Invite Link… (Ctrl+O, ⌘O) opens another link,
-and File lists every server the app holds an account on, to switch between
+Once you are signed in there, the app remembers that server and opens it on
+the next start. File › Open a Server or Link… (Ctrl+O, ⌘O) shows the setup
+page again, as "Use another server" does on a page where nobody is signed in.
+It takes another server or link, and takes a server off the list, which deletes
+nothing. File lists every server the app holds an account on, to switch between
 them. Web links open in the browser.
+
+Servers' pages show in one window. Only an account that moves home gets a second, for the
+two servers' pages to talk (`src/setup/routes.js` `mayMove`).
 
 Links of the form `moose://chat.example/invite#…` (or `…/claim#…`)
 open the app at that invite or setup link: the app registers the scheme
@@ -149,7 +154,9 @@ release in a folder.
 
 The app signs in with a password (OPAQUE: the server never learns it). It
 is built with `VITE_MOOSE_PACKAGED=1`, which keeps the web app from
-offering passkeys. On macOS, system passkeys need each server's domain
+offering passkeys. Someone who has only a passkey links the app from a browser
+where they signed in with it, and is asked to set a password before that
+sign-in ends. On macOS, system passkeys need each server's domain
 named in the signed app (Apple's associated domains), which a self-hosted
 server can't be; on Linux Electron has no passkey support; on Windows,
 Windows Hello may work and is untested.

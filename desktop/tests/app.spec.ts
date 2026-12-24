@@ -92,6 +92,8 @@ test.describe.serial("the desktop app", () => {
   let owner: { app: ElectronApplication; page: Page };
   let erin: { app: ElectronApplication; page: Page };
   let invite: string;
+  /// To the community of the second server.
+  let inviteB: string;
   /// The name Erin signs in with.
   let erinsName: string;
 
@@ -123,6 +125,10 @@ test.describe.serial("the desktop app", () => {
     await typed.fill("http://localhost:9");
     await page.getByRole("button", { name: "Continue" }).click();
     await expect(page.getByRole("alert")).toContainText("No Moose server answers at localhost:9");
+    await expect(page.getByRole("alert")).not.toContainText("e-mail");
+    await page.getByLabel("Server address or link").fill("ada@mail.localhost:9");
+    await page.getByRole("button", { name: "Continue" }).click();
+    await expect(page.getByRole("alert")).toContainText("An e-mail address doesn't lead to a server");
 
     await page.getByLabel("Server address or link").fill(setupLink());
     await page.getByRole("button", { name: "Continue" }).click();
@@ -229,6 +235,11 @@ test.describe.serial("the desktop app", () => {
   test("someone with an account signs in on another device by their server's name", async () => {
     const { app, page } = await launch(mkdtempSync(path.join(tmpdir(), "moose-second-")));
     try {
+      await page.getByLabel("Server address or link").fill(ORIGIN_B);
+      await page.getByRole("button", { name: "Continue" }).click();
+      // The wrong one: nobody signed in there, so it isn't on the list.
+      await page.getByRole("button", { name: "Use another server" }).click();
+      await expect(page.getByRole("heading", { name: "Your servers" })).toBeHidden();
       await page.getByLabel("Server address or link").fill(ORIGIN);
       await page.getByRole("button", { name: "Continue" }).click();
       await page.getByLabel("Your name here").fill(erinsName);
@@ -302,7 +313,7 @@ test.describe.serial("the desktop app", () => {
   test("a link written in the app is previewed by the writer's device, and readers fetch nothing", async () => {
     // The page reaches the computer only through the preload's bridge
     // (the mute key, previews, the unread count on the app's icon, how long
-    // the computer wasn't used and the system's key store), whose preview call refuses links on this machine.
+    // the computer wasn't used, the system's key store and the way to the servers), whose preview call refuses links on this machine.
     expect(await owner.page.evaluate(() => Object.keys((globalThis as { mooseDesktop?: object }).mooseDesktop ?? {}))).toEqual([
       "setMuteKey",
       "onMuteKey",
@@ -313,6 +324,7 @@ test.describe.serial("the desktop app", () => {
       "sealKey",
       "openKey",
       "freeSpace",
+      "servers",
     ]);
     const local = await owner.page.evaluate(() =>
       (globalThis as unknown as { mooseDesktop: { preview(url: string): Promise<unknown> } }).mooseDesktop.preview(location.href),
@@ -380,7 +392,7 @@ test.describe.serial("the desktop app", () => {
 
   test("an account on a second server leaves the first one a menu item away", async () => {
     const { app, page } = owner;
-    await fileMenu(app, "Open Invite Link…");
+    await fileMenu(app, "Open a Server or Link…");
     await page.getByLabel("Server address or link").fill(setupLink(`${DB}_b`, DOMAIN_B, ORIGIN_B));
     await page.getByRole("button", { name: "Continue" }).click();
     await page.getByLabel("Community name").fill("Chess club");
@@ -388,6 +400,9 @@ test.describe.serial("the desktop app", () => {
     await page.getByLabel("Choose a password").fill("correct horse battery");
     await page.getByRole("button", { name: "Create community" }).click();
     await expect(page.getByRole("heading", { name: "Chess club" })).toBeVisible({ timeout: 30_000 });
+    await page.getByRole("button", { name: "Invite people" }).click();
+    inviteB = await page.getByLabel("Community invite link").inputValue();
+    await page.getByRole("button", { name: "Close" }).click();
 
     await app.close();
     owner = await launch(ownerHome);
@@ -396,5 +411,50 @@ test.describe.serial("the desktop app", () => {
     await expect(owner.page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
     await expect(log(owner.page).getByText("hello from the desktop")).toBeVisible({ timeout: 30_000 });
     expect(await entry(owner.page)).toBe(PACKAGED_ENTRY);
+  });
+
+  test("an account moves its home in a window of its own, and the app opens it there from then on", async () => {
+    const { app, page } = erin;
+    const rail = page.getByRole("navigation", { name: "Servers" });
+    await rail.getByRole("button", { name: "Add a server" }).click();
+    const adding = page.getByRole("dialog", { name: "Add a server" });
+    // The server's address alone joins nothing, and says so.
+    await adding.getByLabel("Invite link").fill(new URL(ORIGIN_B).host);
+    await adding.getByRole("button", { name: "Continue" }).click();
+    await expect(adding.getByRole("status")).toContainText("you need an invite link");
+    // Without the http:// it is an invite all the same.
+    await adding.getByLabel("Invite link").fill(inviteB.replace("http://", ""));
+    await adding.getByRole("button", { name: "Continue" }).click();
+    await page.getByRole("dialog", { name: "Join Chess club" }).getByRole("button", { name: "Join Chess club" }).click();
+    await expect(page.getByRole("heading", { name: "Chess club" })).toBeVisible({ timeout: 30_000 });
+    await rail.getByRole("button", { name: /^Home/ }).click();
+
+    await page.getByRole("button", { name: /^Settings/ }).first().click();
+    await page.getByRole("dialog", { name: "Settings" }).getByRole("button", { name: "Account" }).click();
+    await page.getByRole("button", { name: "Move home…" }).click();
+    const dialog = page.getByRole("dialog", { name: "Move home" });
+    await dialog.getByRole("button", { name: "Make this my home" }).click();
+    const opening = app.waitForEvent("window");
+    await page.getByRole("button", { name: "Hand over my account" }).click();
+    const moving = await opening;
+    await expect(moving.getByText(ORIGIN, { exact: true })).toBeVisible({ timeout: 30_000 });
+    await moving.getByRole("button", { name: "Move it here" }).click();
+    await moving.getByLabel("Choose a password").fill("staple horse battery wagon");
+    await moving.getByRole("button", { name: "Move here" }).click();
+    await expect(moving.getByRole("heading", { name: /Chess club|Book club/ })).toBeVisible({ timeout: 60_000 });
+    expect(new URL(moving.url()).origin).toBe(ORIGIN_B);
+    expect(await entry(moving)).toBe(PACKAGED_ENTRY);
+    await expect(dialog.getByRole("status")).toContainText(`@${DOMAIN_B} now.`, { timeout: 60_000 });
+    await dialog.getByRole("button", { name: "Done" }).click();
+    await page.keyboard.press("Escape");
+
+    // The old home's page leads to the first page, with the new one filled in.
+    await page.getByRole("button", { name: "Sign in there" }).first().click();
+    await expect(page.getByLabel("Server address or link")).toHaveValue(`${ORIGIN_B}/`);
+    await expect(page.getByRole("button", { name: `Open ${new URL(ORIGIN_B).host}` })).toBeVisible();
+    expect(await opened(app)).toEqual([]);
+    await moving.close();
+    await page.getByRole("button", { name: "Continue" }).click();
+    await expect(page.getByRole("heading", { name: /Chess club|Book club/ })).toBeVisible({ timeout: 60_000 });
   });
 });

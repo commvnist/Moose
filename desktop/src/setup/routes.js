@@ -73,6 +73,44 @@ export function isAppPage(url) {
 }
 
 /**
+ * Whether `url` is the page that takes in an account that moves to its server
+ * (App.tsx `MoveHere`). Only a window of its own shows it (`mayMove`).
+ * @param {URL} url
+ */
+export function isMovePage(url) {
+  return isAppOrigin(url) && url.pathname === "/move" && !url.search && url.hash.replace(DOOR_LAST, "").length <= 1;
+}
+
+/**
+ * Whether the page at `from` may open the window at `to` that an account
+ * moves in, once its person said where to (Settings.tsx `startMove`). The
+ * Android app has one view, and moves none.
+ * @param {URL} from
+ * @param {URL} to
+ */
+export function mayMove(from, to) {
+  return isAppRoot(from) && isMovePage(to) && to.origin !== from.origin;
+}
+
+/**
+ * The server a new device's link (`https://chat.example/link#…`) is of, or
+ * null: it is for a device that is signed in, not for the first page.
+ * @param {string} text
+ * @returns {string | null}
+ */
+export function linkingAt(text) {
+  const typed = text.trim();
+  let url;
+  try {
+    url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(typed) ? typed : `https://${typed}`);
+  } catch {
+    return null;
+  }
+  const path = url.pathname.replace(DOOR_FIRST, "$2");
+  return isAppOrigin(url) && path === "/link" && url.hash.length > 1 ? url.host : null;
+}
+
+/**
  * The page to open for a link someone pasted: an invite or setup link
  * (`https://chat.example/invite#…`, `…/claim#…`), or a private server's own
  * (`https://chat.example/<door>/`), else null.

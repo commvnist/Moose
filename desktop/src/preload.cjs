@@ -4,7 +4,8 @@
 // (web/src/desktop.ts), link previews made on this device (preview.js,
 // web/src/previews.ts), the unread count on the app's icon, for how long
 // the computer wasn't used (idle.js), the system's key store (keys.js,
-// web/src/system.ts), and the room on the disk (space.js). main.js answers only the app's own pages.
+// web/src/system.ts), the room on the disk (space.js), and the way back to
+// the setup page (web/src/appServers.ts). main.js answers only the app's own pages.
 const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("mooseDesktop", {
@@ -29,4 +30,11 @@ contextBridge.exposeInMainWorld("mooseDesktop", {
   openKey: (blob) => ipcRenderer.invoke("moose:open-key", blob),
   /** The room on the disk that holds this data (space.js). */
   freeSpace: () => ipcRenderer.invoke("moose:free-space"),
+  servers: {
+    signedIn: () => void ipcRenderer.invoke("moose:signed-in"),
+    /** @param {string} server filled in on the setup page */
+    show: (server) => void ipcRenderer.invoke("moose:show-servers", String(server)),
+    /** For the setup page alone. @param {string} origin taken off the list */
+    forget: (origin) => void ipcRenderer.invoke("moose:forget-server", String(origin)),
+  },
 });
