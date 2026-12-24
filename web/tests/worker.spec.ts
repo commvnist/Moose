@@ -38,7 +38,7 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter };
+globalThis.inside = { homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -1612,6 +1612,45 @@ test("a move still reaches the new server when the old one is signed in to again
     return app.worker.evaluate(() => (globalThis as any).moved);
   };
   await expect.poll(moved).toEqual([NEW, "5"]);
+});
+
+test("the engine is told which channel is open", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const open = () => app.worker.evaluate((home) => (globalThis as any).inside.conns.get(home).session.open, HOME);
+  await ask(app, { op: "viewing", place: HOME, channel: 5, visible: true });
+  expect(await open()).toBe(5);
+  await ask(app, { op: "viewing", place: HOME, channel: 6, visible: false });
+  expect(await open()).toBe(6);
+  await ask(app, { op: "viewing", place: null, channel: null, visible: false });
+  expect(await open()).toBe(null);
+});
+
+test("an account that owns its server's community is told how the machine does, and nobody else asks", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const as = (owner: boolean) =>
+    app.worker.evaluate(
+      ([home, owner]) => {
+        const c = (globalThis as any).inside.conns.get(home);
+        const lists = { channels: [], categories: [], roles: [], webhooks: [], bans: [], invited: [], automod: [], replicaServers: [] };
+        const view = { member: true, community: { ...lists, name: "Book club", permissions: "0", members: [{ id: "me", owner, name: "Ada" }] }, me: "me" };
+        c.session = new Proxy(c.session, { get: (s, name) => (name === "view" ? () => JSON.stringify(view) : s[name]) });
+        c.screen.view = view;
+      },
+      [HOME, owner] as const,
+    );
+  const asked = () => app.worker.evaluate((home) => (globalThis as any).inside.conns.get(home).session.hostAsked, HOME);
+  const shown = () => app.worker.evaluate(() => (globalThis as any).inside.homeScreen()?.hostState ?? null);
+  const state = { now: 9, written: 8, backup: 7, stale: false, backupFailed: { at: 6, reason: "disk-full" }, copyFailed: null, runs: "0.11.0", newer: "", updatesAtNight: true, updateFailed: null, undone: 0, gap: null, diskUsed: 40 };
+  await as(false);
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  await says(app, HOME, { space: "", events: [{ type: "hostState", ...state }] });
+  expect([await asked(), await shown()]).toEqual([0, null]);
+  await as(true);
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  await says(app, HOME, { space: "", events: [{ type: "hostState", ...state }] });
+  expect([await asked(), await shown()]).toEqual([1, state]);
 });
 
 test("the servers named to keep a community's copy say how it is, and one that doesn't answer holds up none", async ({ context }) => {

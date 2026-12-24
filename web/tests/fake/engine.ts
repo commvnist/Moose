@@ -95,6 +95,16 @@ class Engine {
   set_sealed_sending() {}
   set_profile_key() {}
   set_member_profile() {}
+  /// The channel said to be open last, and how often the machine's state was
+  /// asked for.
+  open: number | null = null;
+  set_open_channel(channel?: number) {
+    this.open = channel ?? null;
+  }
+  hostAsked = 0;
+  fetch_host_state() {
+    this.hostAsked += 1;
+  }
   /// What it was told of this device's use.
   idles: boolean[] = [];
   set_idle(idle: boolean) {
@@ -224,7 +234,7 @@ function session(space: string): Session {
   const engine = new Engine(space);
   return new Proxy(engine, {
     get(_, name) {
-      if (name === "texts" || name === "idles" || name === "asked") return engine[name];
+      if (name === "texts" || name === "idles" || name === "asked" || name === "open" || name === "hostAsked") return engine[name];
       const call = (engine as unknown as Record<PropertyKey, unknown>)[name];
       return (...args: unknown[]) => {
         if (engine.broken) throw new Error("recursive use of an object detected");

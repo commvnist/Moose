@@ -113,6 +113,7 @@ import type {
   FriendRequest,
   Handover,
   HomeScreen,
+  HostState,
   CopyState,
   FoundMessage,
   Opened,
@@ -1807,6 +1808,10 @@ interface Conn extends Wakeful {
   signedInAt: number;
   /// When a frame last went out on this connection (`keepOpen`).
   sentAt: number;
+  /// How this server's machine is doing, told to the owner of its own
+  /// community, and when that was asked.
+  hostState?: HostState;
+  hostStateAsked?: number;
   /// Conversations hosted on this server, by key.
   spaces: Map<string, Space>;
   /// Spaces asked for, answered in order.
@@ -2870,6 +2875,7 @@ type EngineEvent =
   | { type: "moveRefused"; message: string; again: boolean }
   | { type: "replicaProgress"; from: string; space: string; stage: "copying" | "ready" | "hub"; to: string }
   | { type: "replicaRefused"; from: string; space: string; message: string }
+  | ({ type: "hostState" } & HostState)
   | { type: "relayEnded"; reason: string }
   | { type: "inboxChanged" }
   | { type: "changed" }
@@ -3135,6 +3141,12 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
       case "joinMoved":
         joinAt(c, event.domain, event.space);
         return;
+      case "hostState": {
+        const { type: _, ...state } = event;
+        c.hostState = state;
+        changed = true;
+        break;
+      }
       case "ownDocument":
         // A member key's own document is made here from the identity's.
         if (!c.member) void adopt(event.document, "heard");
@@ -3213,6 +3225,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         }
         askForCopies(c);
         backToHub(c);
+        queueMicrotask(askHostState);
         // The account's work at home. A member key's connection reaching
         // another community there doesn't start it; the home's own
         // connection does, even one signed in with a member key (after a
@@ -4854,6 +4867,7 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   session.set_sealed_sending(SEALED_SENDING);
   if (saved?.profileKey) session.set_profile_key(saved.profileKey);
   if (c.member) session.set_member_profile(communityKeys(c.via ?? c.host).profile ?? "");
+  if (viewing.place === c.host) session.set_open_channel(viewing.channel ?? undefined);
   statuses.begin(session);
   c.signedIn = false;
   spacesOffline(c);
@@ -7761,8 +7775,31 @@ function presenceIn(s: Space | null): Presence | null {
   return other ? { online: other.online, ...(other.status ? { status: other.status } : {}) } : null;
 }
 
+/// How often the owner's app asks how its server's machine is doing.
+const HOST_STATE_MS = 3_600_000;
+
+/// Asks this account's own server how its machine is doing, once this
+/// account owns the community there and an hour has gone by. A server before
+/// 0.11 refuses, and nothing shows.
+function askHostState() {
+  const c = saved?.home ? conns.get(saved.home) : undefined;
+  if (!ownsServer(c) || !c.signedIn || !c.session || Date.now() - (c.hostStateAsked ?? 0) < HOST_STATE_MS) return;
+  c.hostStateAsked = Date.now();
+  c.session.fetch_host_state(Date.now());
+  flush(c);
+}
+
+setInterval(askHostState, 60_000);
+
+/// Whether this account owns the community of `c`'s own server.
+function ownsServer(c: Conn | undefined): c is Conn {
+  const view = !c || c.community ? null : c.screen.view;
+  return !!view?.community?.members.some((m) => m.id === view.me && m.owner);
+}
+
 function homeScreen(): HomeScreen | null {
   if (!saved) return null;
+  const home = saved.home ? conns.get(saved.home) : undefined;
   const waiting = new Set(saved.outbox.map((o) => o.recipient));
   // A direct conversation with someone blocked is off the list, once it is
   // no longer the one shown.
@@ -7846,6 +7883,7 @@ function homeScreen(): HomeScreen | null {
     lacking: listsLacking.length > 0 ? { items: listsLacking, names: itemNames(listsLacking) } : null,
     heardKeys: saved.heardKeys === true,
     // One listed again since it was signed out is shown as listed only.
+    ...(ownsServer(home) && home.hostState ? { hostState: home.hostState } : {}),
     signedOut: signedOut.filter((d) => !info(keysOf(saved!).document).devices.some((l) => l.device === d.device)),
     notice: homeNotice,
   };
@@ -14647,6 +14685,10 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         openedAt.set(`${request.place}#${request.channel}`, saved?.read?.[request.place]?.channels[request.channel] ?? null);
       }
       viewing = { place: request.place, channel: request.channel, visible: request.visible };
+      if (left.place !== viewing.place || left.channel !== viewing.channel) {
+        if (left.place !== null && left.place !== viewing.place) sessionOf(left.place)?.session.set_open_channel(undefined);
+        if (viewing.place !== null) sessionOf(viewing.place)?.session.set_open_channel(viewing.channel ?? undefined);
+      }
       // Before the page is looked at after a while.
       sweepIfTime();
       if (left.place !== null && left.channel !== null && (left.place !== viewing.place || left.channel !== viewing.channel)) {
