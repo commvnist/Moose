@@ -700,7 +700,7 @@ export function LinkDevice({ link, onClose }: { link?: string; onClose: () => vo
     <Dialog title="Link a device" onClose={onClose}>
       {stage === "done" ? (
         <>
-          <p role="status">The new device is signed in as {address}.</p>
+          <p role="status">Now press Sign in on the new device.</p>
           <FormEnd action="Done" onAction={onClose} />
         </>
       ) : stage === "ended" ? (

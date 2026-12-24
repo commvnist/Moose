@@ -54,7 +54,8 @@ import init, {
   rotated_away,
   load_card,
   server_card,
-  suggest_name,
+  names_meant,
+  user_name,
   vault_key,
   vault_open,
   vault_seal,
@@ -290,6 +291,9 @@ class Problem extends Error {
   ) {
     super(message);
   }
+
+  /// Of a request refused for its rate: the seconds to wait, where said.
+  wait?: number;
 }
 
 async function api<T>(
@@ -318,12 +322,14 @@ async function api<T>(
   }
   if (!response.ok) {
     const error = parsed as { code?: string; message?: string; moved_to?: { domain: string; space: number } } | null;
-    throw new Problem(
+    const problem = new Problem(
       error?.message ?? noAnswer("The server", response.status),
       error?.code,
       response.status,
       error?.moved_to,
     );
+    if (response.status === 429) problem.wait = Number(response.headers.get("retry-after")) || undefined;
+    throw problem;
   }
   return parsed as T;
 }
@@ -1181,8 +1187,7 @@ async function unlockByAccount(asTyped: string, password: string): Promise<Opene
   const at = globalStore();
   const way = at.way("account");
   if (!at.locked() || !way) throw new Problem("This device isn't locked.");
-  const name = nameHere(asTyped);
-  const { session, exportKey } = await signInByPassword(name, password);
+  const { session, exportKey } = await underItsName(asTyped, (name) => signInByPassword(name, password));
   let secret: Uint8Array<ArrayBuffer>;
   let signedInAt: number | null;
   try {
@@ -1706,6 +1711,7 @@ function emptyScreen(host: string): Screen {
     uploads: [],
     ready: [],
     waiting: [],
+    lacking: [],
     earlier: [],
     spans: {},
     inviteLink: null,
@@ -1723,6 +1729,7 @@ function emptyScreen(host: string): Screen {
     notice: null,
     halted: null,
     joinWaits: null,
+    joinsAgain: false,
     moveWaits: {},
     banner: null,
     failures: 0,
@@ -2021,6 +2028,8 @@ let homeNotice: string | null = null;
 let passkeyCeremony: {
   ceremony: string;
   name: string;
+  /// The name asked for, of which `name` is a variant where it was taken.
+  wanted: string;
   displayName: string;
   admission: Admission;
   communityName?: string;
@@ -2325,7 +2334,10 @@ function pushNow() {
     recovery: unsavedRecovery(),
     recoveryUntil: saved ? saved.recoveryMadeAt + RECOVERY_KEPT_MS : 0,
     vaultLocked: isLocked() ? "yes" : listWarning === LIST_UNSAVED ? "signedOut" : "unknown",
-    renamed: saved?.renamedFrom ? { from: saved.renamedFrom, address: info(keysOf(saved).document).address } : null,
+    renamed:
+      saved?.renamedFrom || saved?.nameTaken
+        ? { from: (saved.renamedFrom ?? saved.nameTaken)!, address: info(keysOf(saved).document).address, moved: !!saved.renamedFrom }
+        : null,
     stuckIn: stuckIn(),
     warning: accountWarning(),
     signIn: signInAgain(),
@@ -2780,6 +2792,8 @@ type EngineEvent =
   /// else online, "contested" while the members `by` list the device as
   /// theirs (none: they did, and this member has to join again).
   | { type: "place"; channel: number; place: "in" | "out" | "waiting" }
+  /// Whether `channel` has messages here that no key held opens yet.
+  | { type: "lacksKeys"; channel: number; lacks: boolean }
   | { type: "place"; channel: number; place: "contested"; by: string[] }
   /// The server was restored from an older backup: "settingUp" while changes
   /// are given back and groups started again, "joinLost" while it doesn't know
@@ -3172,6 +3186,11 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         if (event.place === "waiting") screen.waiting.push(event.channel);
         changed = true;
         break;
+      case "lacksKeys":
+        screen.lacking = screen.lacking.filter((id) => id !== event.channel);
+        if (event.lacks) screen.lacking.push(event.channel);
+        changed = true;
+        break;
       case "ready":
         if (!screen.ready.includes(event.channel)) screen.ready.push(event.channel);
         void fetchPinned(c, event.channel);
@@ -3242,6 +3261,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         } else {
           homeRefused = true;
           if (saved.token) void syncList();
+          if (CLOCK_OFF.test(event.message) && kept?.intent) joinSoon(c);
         }
         screen.notice = event.message;
         screen.failures += 1;
@@ -3263,6 +3283,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         // Signed in, but what the join asks for next was refused: a ban
         // is told there.
         if (event.channel === null && joinRefused(c, kept, event.message)) return;
+        if (event.channel === null && CLOCK_OFF.test(event.message) && kept?.intent && !screen.view?.member) joinSoon(c);
         screen.notice = event.message;
         screen.failures += 1;
         if (event.unsent) sendFailed(c.host, screen, event.unsent);
@@ -3298,6 +3319,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
     // In: no session is made from the intent again, so neither are the
     // keys it would inherit needed.
     kept.intent = null;
+    if (CLOCK_OFF.test(screen.notice ?? "")) screen.notice = null;
     if (screen.connection === "online") c.inSince = Date.now();
     delete kept.inherit;
     delete kept.inheritNames;
@@ -4697,6 +4719,7 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   for (const w of [...wanted]) if (w.startsWith(`${c.host}#`)) wanted.delete(w);
   c.screen.ready = [];
   c.screen.waiting = [];
+  c.screen.lacking = [];
   c.screen.earlier = [];
   c.screen.spans = {};
   c.screen.view = viewOf(session);
@@ -4880,6 +4903,10 @@ const JOIN_TRIED_MS = 3 * 60_000;
 /// How long someone out of a community waits to connect there again, once
 /// its server had no place.
 const OUT_WAITS_MS = 15 * 60_000;
+/// Of a device whose clock is off, which passes once it is set right.
+const CLOCK_OFF = /^Your device's clock is /;
+/// How long after such a refusal a device joins again by itself.
+const CLOCK_WAITS_MS = 10_000;
 const BANNED = /^You're banned|: banned\.$/;
 
 /// Takes the refusal `message` as the end of the join under way at `c`, if
@@ -4896,6 +4923,24 @@ function joinRefused(c: Conn, kept: SavedServer | undefined, message: string): b
   if (PASSING.test(message)) (c.community ? connOf(c.community) : c)?.socket?.close();
   else fail(c, message);
   return true;
+}
+
+/// Joins again at `c` in a while, as this device's clock may be right then.
+function joinSoon(c: Conn) {
+  c.screen.joinsAgain = true;
+  setTimeout(() => c.screen.joinsAgain && joinNow(c), CLOCK_WAITS_MS);
+}
+
+/// Joins again at `c`, where a wrong clock kept this device out.
+function joinNow(c: Conn) {
+  const intent = saved?.servers[c.host]?.intent;
+  c.screen.joinsAgain = false;
+  if (c.closed || !intent) return;
+  const s = c.community;
+  const at = s && connOf(s);
+  if (at) startSpace(at, s, null, intent);
+  else restart(c, intent);
+  push();
 }
 
 /// A join that won't happen: nothing of it is kept but what was before.
@@ -5026,6 +5071,7 @@ function hostCommunity(
       uploads: [],
       ready: [],
       waiting: [],
+      lacking: [],
       earlier: [],
     spans: {},
       notice: null,
@@ -5195,6 +5241,7 @@ function giveWayCommunity(c: Conn, domain: string, space: string) {
   c.screen.messages = {};
   c.screen.ready = [];
   c.screen.waiting = [];
+  c.screen.lacking = [];
   c.screen.earlier = [];
   c.screen.spans = {};
   hostCommunity(c, kept.at, null, null, session);
@@ -6581,6 +6628,7 @@ function openSpace(key: string) {
       uploads: [],
       ready: [],
       waiting: [],
+      lacking: [],
       earlier: [],
     spans: {},
       notice: null,
@@ -6657,6 +6705,7 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
   s.screen.messages = {};
   s.screen.ready = [];
   s.screen.waiting = [];
+  s.screen.lacking = [];
   s.screen.earlier = [];
   s.screen.spans = {};
   s.screen.view = viewOf(s.session);
@@ -6802,6 +6851,11 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       case "place":
         screen.waiting = screen.waiting.filter((id) => id !== event.channel);
         if (event.place === "waiting") screen.waiting.push(event.channel);
+        changed = true;
+        break;
+      case "lacksKeys":
+        screen.lacking = screen.lacking.filter((id) => id !== event.channel);
+        if (event.lacks) screen.lacking.push(event.channel);
         changed = true;
         break;
       case "ready":
@@ -8397,6 +8451,7 @@ function giveWay(from: Conn, s: Space, domain: string, space: string) {
   s.screen.messages = {};
   s.screen.ready = [];
   s.screen.waiting = [];
+  s.screen.lacking = [];
   s.screen.earlier = [];
   s.screen.spans = {};
   s.moving?.(null);
@@ -10388,7 +10443,6 @@ async function signUpAgain(password: string): Promise<string | null> {
           request: registration.request,
           ...(open ? { open: true } : memberProof(held, name)),
         }),
-      homeName(state),
     );
     const finished = JSON.parse(registration.finish(password, started.response)) as { upload: string; exportKey: string };
     const document = with_address(keys.identitySeed, keys.document, `${name}@${location.hostname}`);
@@ -10983,12 +11037,27 @@ async function signOutHere(anyway: boolean) {
 }
 
 /// Changes the account's password: proves the current one to the home and
-/// wraps the vault key, which stays, under the new one.
-async function changePassword(current: string, next: string) {
+/// wraps the vault key, which stays, under the new one. The recovery key's
+/// order stands in for a password that was forgotten.
+async function changePassword(current: string, next: string, recovery?: string) {
   if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device to change your password.");
   const { token, vaultKey } = saved;
   const problem = await passwordProblem(next, ownNames(saved));
   if (problem) throw new Problem(problem);
+  if (recovery !== undefined) {
+    const typed = recovery.trim();
+    let known: string | null = null;
+    try {
+      known = recovery_public(typed);
+    } catch {
+      // Not a key at all.
+    }
+    if (known !== info(keysOf(saved).document).recovery) throw new Problem("That isn't your recovery key.");
+    await setPassword(token, vaultKey, next, (upload) => ({
+      recovery: recovery_order(typed, location.hostname, "password", upload, token),
+    }));
+    return;
+  }
   const login = new PasswordLogin(current);
   try {
     const proof = await api<{ ceremony: string; response: string }>("/v1/account/password/login/start", {
@@ -12003,7 +12072,7 @@ async function signingIn(): Promise<{ deviceKey: string; pending: PendingDevice 
 
 /// Signs in to the account `name` here by its password, for the device `of`
 /// gives, asked once the password is known to be right, or for none.
-async function signInByPassword(name: string, password: string, of?: () => ReturnType<typeof signingIn>) {
+async function signInByPassword(name: string, password: string, of?: (name: string) => ReturnType<typeof signingIn>) {
   const login = new PasswordLogin(password);
   try {
     const started = await api<{ ceremony: string; response: string }>("/v1/account/password/login/start", { name, request: login.request });
@@ -12011,9 +12080,9 @@ async function signInByPassword(name: string, password: string, of?: () => Retur
     try {
       finished = JSON.parse(login.finish(password, started.response)) as typeof finished;
     } catch {
-      throw new Problem("That name and password don't match an account here.");
+      throw new Problem("That name and password don't match an account here.", NO_MATCH);
     }
-    const device = await of?.();
+    const device = await of?.(name);
     const session = await api<{ token: string; name: string }>("/v1/account/password/login/finish", {
       ceremony: started.ceremony,
       finalization: finished.finalization,
@@ -12219,41 +12288,60 @@ async function signInWith(
   void syncVault("conversations");
 }
 
-/// The account's name of what someone typed to sign in here with.
-function nameHere(asTyped: string): string {
+/// The names the account may have here of what someone typed to sign in with,
+/// which may be what they are called: the likeliest first.
+function namesHere(asTyped: string): string[] {
   const typed = asTyped.trim().toLowerCase();
   const at = typed.lastIndexOf("@");
-  if (at < 0) return typed;
-  if (typed.slice(at + 1) !== location.hostname) throw new Problem(`That account is on ${typed.slice(at + 1)}. Sign in there.`);
-  return typed.slice(0, at);
+  if (at >= 0 && typed.slice(at + 1) !== location.hostname) throw new Problem(`That account is on ${typed.slice(at + 1)}. Sign in there.`);
+  return JSON.parse(names_meant(at < 0 ? typed : typed.slice(0, at))) as string[];
 }
 
-/// Signs in to `name` with the recovery key, for someone who has no other
-/// way in, and sets `password` as one.
-async function signInRecovery(name: string, recovery: string, password: string, inviteCode?: string) {
-  const mismatch = "That name and recovery key don't match an account here.";
-  const problem = await passwordProblem(password, [name]);
+/// The code of a problem with a name and what was given with it: together
+/// they are no account's here, whichever of the two is wrong.
+const NO_MATCH = "NO_MATCH";
+/// The longest wait, in seconds, for the server to take the next name.
+const NEXT_NAME_WAIT_S = 10;
+
+/// Signs in by `signIn` under what was typed, and only where that is no
+/// account's, under the next name it may mean. Each is a try of its own to
+/// the server, which is waited for where it asks for that.
+async function underItsName<T>(asTyped: string, signIn: (name: string) => Promise<T>, names = namesHere(asTyped)): Promise<T> {
+  let refused: Problem | null = null;
+  for (const name of names) {
+    const again = async (error: unknown) => {
+      if (!refused || !(error instanceof Problem) || !error.wait || error.wait > NEXT_NAME_WAIT_S) throw error;
+      await new Promise((done) => setTimeout(done, error.wait! * 1000));
+      return signIn(name);
+    };
+    try {
+      return await signIn(name).catch(again);
+    } catch (error) {
+      if (!(error instanceof Problem) || error.code !== NO_MATCH) throw error;
+      refused = error;
+    }
+  }
+  throw new Problem(
+    `${refused!.message} If your name was taken when you joined, yours has a number at its end. Someone in your community can look it up under your name there.`,
+    NO_MATCH,
+  );
+}
+
+/// Signs in with the recovery key to the account whose name was typed, for
+/// someone who has no other way in, and sets `password` as one.
+async function signInRecovery(asTyped: string, recovery: string, password: string, inviteCode?: string) {
+  const problem = await passwordProblem(password, [asTyped]);
   if (problem) throw new Problem(problem);
   try {
     recovery_public(recovery);
   } catch {
     throw new Problem("That isn't a recovery key. Check it for a missing or mistyped character.");
   }
-  const at = "/v1/account/recovery/login";
-  const started = await api<{ ceremony: string; challenge: string }>(`${at}/start`, { name }).catch((e: unknown) => {
-    if (e instanceof Problem && e.status === 404) throw new Problem("This server can't sign in with a recovery key yet. Whoever runs it needs to update it.");
-    throw e;
-  });
-  const signature = recovery_order(recovery, location.hostname, "sign-in", started.challenge, name);
-  await dropPendingUnlessFor(name);
-  const device = await signingIn();
-  const session = await api<{ token: string; name: string }>(`${at}/finish`, {
-    ceremony: started.ceremony,
-    signature,
-    device_key: device.deviceKey,
-  }).catch((e: unknown) => {
-    throw e instanceof Problem && e.status === 401 ? new Problem(mismatch) : e;
-  });
+  // A device that an earlier try put on the account goes on with that name.
+  const { certified } = saved ? { certified: null } : await pendingDevice();
+  const names = namesHere(asTyped);
+  if (certified && names.includes(certified)) names.sort((a, b) => Number(b === certified) - Number(a === certified));
+  const { session, device } = await underItsName(asTyped, (name) => signInByRecovery(name, recovery), names);
   try {
     const items = await vaultItems(session.token);
     const sealed = items.find((i) => i.item === "wrap/recovery");
@@ -12271,6 +12359,26 @@ async function signInRecovery(name: string, recovery: string, password: string, 
     if (!(e instanceof Problem && e.code === LISTS_OLDER)) void signOut(session.token);
     throw e;
   }
+}
+
+/// A session of the account `name` for this device, by its recovery key.
+async function signInByRecovery(name: string, recovery: string) {
+  const at = "/v1/account/recovery/login";
+  const started = await api<{ ceremony: string; challenge: string }>(`${at}/start`, { name }).catch((e: unknown) => {
+    if (e instanceof Problem && e.status === 404) throw new Problem("This server can't sign in with a recovery key yet. Whoever runs it needs to update it.");
+    throw e;
+  });
+  const signature = recovery_order(recovery, location.hostname, "sign-in", started.challenge, name);
+  await dropPendingUnlessFor(name);
+  const device = await signingIn();
+  const session = await api<{ token: string; name: string }>(`${at}/finish`, {
+    ceremony: started.ceremony,
+    signature,
+    device_key: device.deviceKey,
+  }).catch((e: unknown) => {
+    throw e instanceof Problem && e.status === 401 ? new Problem("That name and recovery key don't match an account here.", NO_MATCH) : e;
+  });
+  return { session, device };
 }
 
 /// The account's vault items, read with a new session.
@@ -12482,22 +12590,21 @@ function baseName(admission: Admission, displayName: string): string {
   return "move" in admission ? info(movingHandover().document).address.split("@")[0] : displayName;
 }
 
-/// Tries `start` with the name suggested from `displayName`, then with
-/// numbered variants while the name is taken. `first` is tried before them.
-async function withFreeName<T>(
-  displayName: string,
-  start: (name: string) => Promise<T>,
-  first?: string,
-): Promise<[string, T]> {
-  const base = suggest_name(displayName).slice(0, 26).replace(/[._-]+$/, "") || "user";
+/// Tries `start` with the user name `from` is or suggests, then with numbered
+/// variants while the name is taken: not one the person `chose`, who picks
+/// another.
+async function withFreeName<T>(from: string, start: (name: string) => Promise<T>, chose = false): Promise<[string, T]> {
+  const first = user_name(from);
+  const base = first.slice(0, 26).replace(/[._-]+$/, "");
   for (let attempt = 0; attempt < 6; attempt++) {
-    const name = attempt === 0 ? (first ?? base) : `${base}${Math.floor(1000 + Math.random() * 9000)}`;
+    const name = attempt === 0 ? first : `${base}${Math.floor(1000 + Math.random() * 9000)}`;
     try {
       return [name, await start(name)];
     } catch (error) {
       // 409 is a taken name; the same code with 403 is an invite that no
       // longer works, which no other name fixes.
       if (!(error instanceof Problem) || error.status !== 409) throw error;
+      if (chose) throw new Problem(`Someone here already signs in as ${name}. Choose another name.`);
     }
   }
   throw new Problem("Couldn't find a free user name. Try a different name.");
@@ -13272,10 +13379,12 @@ function movedAccount(name: string) {
 }
 
 /// Makes an account here: a new one, or for a move, the moving identity's.
-/// Returns the vault key, the items to store and the saved state.
-function accountFor(displayName: string, name: string, admission: Admission, communityName?: string) {
+/// Returns the vault key, the items to store and the saved state, which says
+/// that the name `wanted` was taken where `name` is another.
+function accountFor(displayName: string, name: string, admission: Admission, communityName: string | undefined, wanted: string) {
   if ("move" in admission) return movedAccount(name);
   const made = newAccount(displayName, name, admission, communityName);
+  if (name !== wanted) made.state.nameTaken = wanted;
   return { ...made, document: made.identity.document };
 }
 
@@ -13771,12 +13880,12 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return null;
     }
     case "hasAccount": {
-      const typed = request.name.trim().toLowerCase();
-      const name = typed.endsWith(`@${location.hostname}`) ? typed.slice(0, typed.lastIndexOf("@")) : typed;
-      const response = await fetch(`/.well-known/moose/id/${encodeURIComponent(name)}`, { cache: "no-store" }).catch(() => null);
-      if (response?.ok) return true;
-      if (response?.status === 404 || response?.status === 400) return false;
-      throw new Problem("Can't reach your server. Check your connection and try again.");
+      for (const name of namesHere(request.name)) {
+        const response = await fetch(`/.well-known/moose/id/${encodeURIComponent(name)}`, { cache: "no-store" }).catch(() => null);
+        if (response?.ok) return name;
+        if (response?.status !== 404) throw new Problem("Can't reach your server. Check your connection and try again.");
+      }
+      return null;
     }
     case "eraseDevice": {
       for (const c of allConns()) close(c);
@@ -13902,19 +14011,26 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return null;
     case "moveTake":
       return takeHandover(request.port, request.from);
+    case "userName":
+      return user_name(request.typed);
     case "passkeyStart": {
       const admission = request.admission;
       const displayName = "move" in admission ? info(movingHandover().document).displayName : request.displayName;
-      const [name, started] = await withFreeName(baseName(admission, displayName), (name) =>
-        api<{ ceremony: string; options: unknown }>("/v1/account/passkey/register/start", {
-          name,
-          display_name: displayName,
-          ...admissionBody(admission, name),
-        }),
+      const wanted = request.name ?? baseName(admission, displayName);
+      const [name, started] = await withFreeName(
+        wanted,
+        (name) =>
+          api<{ ceremony: string; options: unknown }>("/v1/account/passkey/register/start", {
+            name,
+            display_name: displayName,
+            ...admissionBody(admission, name),
+          }),
+        request.name !== undefined,
       );
       passkeyCeremony = {
         ceremony: started.ceremony,
         name,
+        wanted: user_name(wanted),
         displayName,
         admission: request.admission,
         communityName: request.communityName,
@@ -13925,7 +14041,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const c = passkeyCeremony;
       if (!c) throw new Problem("Start again: the sign-up was interrupted.");
       passkeyCeremony = null;
-      const made = accountFor(c.displayName, c.name, c.admission, c.communityName);
+      const made = accountFor(c.displayName, c.name, c.admission, c.communityName, c.wanted);
       made.items.push({
         item: await passkeyWrapItem(request.credentialId),
         ciphertext: wrap_for_passkey(made.vaultKey, request.prfOutput, request.credentialId),
@@ -13937,26 +14053,30 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       });
       await finishAccount(made.state, signedIn);
       accountMade(c.admission);
-      return null;
+      return c.name;
     }
     case "passwordRegister": {
-      const problem = await passwordProblem(request.password, [request.displayName]);
+      const problem = await passwordProblem(request.password, [request.displayName, request.name ?? ""]);
       if (problem) throw new Problem(problem);
       const registration = new PasswordRegistration(request.password);
       try {
         const admission = request.admission;
-        const [name, started] = await withFreeName(baseName(admission, request.displayName), (name) =>
-          api<{ ceremony: string; response: string }>("/v1/account/password/register/start", {
-            name,
-            request: registration.request,
-            ...admissionBody(admission, name),
-          }),
+        const wanted = request.name ?? baseName(admission, request.displayName);
+        const [name, started] = await withFreeName(
+          wanted,
+          (name) =>
+            api<{ ceremony: string; response: string }>("/v1/account/password/register/start", {
+              name,
+              request: registration.request,
+              ...admissionBody(admission, name),
+            }),
+          request.name !== undefined,
         );
         const finished = JSON.parse(registration.finish(request.password, started.response)) as {
           upload: string;
           exportKey: string;
         };
-        const made = accountFor(request.displayName, name, admission, request.communityName);
+        const made = accountFor(request.displayName, name, admission, request.communityName, user_name(wanted));
         made.items.push({
           item: "wrap/password",
           ciphertext: wrap_for_password(made.vaultKey, finished.exportKey),
@@ -13969,10 +14089,10 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         });
         await finishAccount(made.state, signedIn);
         accountMade(admission);
+        return name;
       } finally {
         registration.free();
       }
-      return null;
     }
     case "send": {
       const text = request.text.trim();
@@ -14527,8 +14647,11 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return null;
     case "deleteAccount":
       return deleteAccount(request.recovery.trim(), request.confirmed);
+    case "joinAgain":
+      joinNow(shown(on));
+      return null;
     case "changePassword":
-      await changePassword(request.current, request.next);
+      await changePassword(request.current, request.next, request.recovery);
       return null;
     case "noticesSeen":
       await noticesSeen(request.ids);
@@ -14748,14 +14871,15 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "signUpAgain":
       return signUpAgain(request.password);
     case "signInRecovery":
-      await signInRecovery(nameHere(request.name), request.recovery.trim(), request.password, request.inviteCode);
+      await signInRecovery(request.name, request.recovery.trim(), request.password, request.inviteCode);
       return null;
     case "signInPassword": {
-      const name = nameHere(request.name);
-      const { session, exportKey, device } = await signInByPassword(name, request.password, async () => {
-        await dropPendingUnlessFor(name);
-        return signingIn();
-      });
+      const { session, exportKey, device } = await underItsName(request.name, (name) =>
+        signInByPassword(name, request.password, async (name) => {
+          await dropPendingUnlessFor(name);
+          return signingIn();
+        }),
+      );
       const items = await vaultItems(session.token);
       const wrapped = items.find((i) => i.item === "wrap/password");
       if (!wrapped) {
@@ -14980,8 +15104,9 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "mayMove":
       return (await homeDevices())?.may_move ?? true;
     case "renamedRead": {
-      if (saved?.renamedFrom) {
+      if (saved?.renamedFrom || saved?.nameTaken) {
         delete saved.renamedFrom;
+        delete saved.nameTaken;
         await persist();
       }
       push();

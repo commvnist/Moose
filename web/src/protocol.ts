@@ -124,9 +124,13 @@ export type Request =
   | { op: "callNames"; where: string }
   /// An invite's community; `host` names another server than this one.
   | { op: "preview"; inviteCode: string; host?: string }
-  | { op: "passkeyStart"; displayName: string; admission: Admission; communityName?: string }
+  /// The user name that `typed`, what a person is called, gives them here.
+  | { op: "userName"; typed: string }
+  /// `name`, here and below: the user name the person chose; without it, the
+  /// one their display name gives. Both ways answer the one they got.
+  | { op: "passkeyStart"; displayName: string; name?: string; admission: Admission; communityName?: string }
   | { op: "passkeyFinish"; credential: unknown; prfOutput: string; credentialId: string }
-  | { op: "passwordRegister"; displayName: string; admission: Admission; communityName?: string; password: string }
+  | { op: "passwordRegister"; displayName: string; name?: string; admission: Admission; communityName?: string; password: string }
   /// Sends in a community's channel, or in a conversation's. `community`,
   /// here and below: the host of the one the page showed, where another may
   /// have been opened since.
@@ -321,8 +325,9 @@ export type Request =
   /// went back to before it was made. Answers its new address where its
   /// name was taken.
   | { op: "signUpAgain"; password: string }
-  /// Whether this home has an account of that name, asked before a locked
-  /// device, which can't say whose it is, is erased.
+  /// The name of the account this home has under what was typed, or null for
+  /// none, asked before a locked device, which can't say whose it is, is
+  /// erased.
   | { op: "hasAccount"; name: string }
   /// Moving home. The two pages' workers talk over a message channel whose
   /// ends the pages pass on, so the identity never reaches either page.
@@ -500,7 +505,10 @@ export type Request =
   /// link opens. Resolves once the server has said, or can't be asked.
   | { op: "fromBefore"; claim: string | null }
   /// Puts password `next` in place of `current`.
-  | { op: "changePassword"; current: string; next: string }
+  /// `recovery`: the recovery key as typed, in place of `current`.
+  | { op: "changePassword"; current: string; next: string; recovery?: string }
+  /// Joins the community shown again, as `Screen.joinsAgain` says.
+  | { op: "joinAgain" }
   /// This device's answer to password changes and sign-ins: they were the
   /// person's own.
   | { op: "noticesSeen"; ids: number[] }
@@ -1212,6 +1220,9 @@ export interface Screen {
   ready: number[];
   /// Channels this device can read only once somebody else there is online.
   waiting: number[];
+  /// Channels with messages this device has no keys for yet: it gets them
+  /// from another device that is open.
+  lacking: number[];
   /// Channels with messages kept on this device before those shown.
   earlier: number[];
   /// What each channel's list leaves out, where someone has read back in it.
@@ -1227,9 +1238,9 @@ export interface Screen {
   /// "unknown" until this device stored it there itself, "signedOut" while
   /// it can't, its sign-in at the home having lapsed.
   vaultLocked: "yes" | "unknown" | "signedOut";
-  /// After a move that couldn't keep the account's name: the name it had,
-  /// and its address now.
-  renamed: { from: string; address: string } | null;
+  /// Where the account couldn't have the name it was to have: that name, and
+  /// its address now. `moved`: it had the name before it moved.
+  renamed: { from: string; address: string; moved: boolean } | null;
   /// The communities where a key change can't replace this account's
   /// member key, as far as this device knows.
   stuckIn: string[];
@@ -1254,6 +1265,9 @@ export interface Screen {
   halted: string | null;
   /// Why the join under way here isn't through yet, while it is tried again.
   joinWaits: string | null;
+  /// This device's clock kept it out, as the notice says: it joins again by
+  /// itself soon, or when asked to.
+  joinsAgain: boolean;
   /// What to do where its server keeps this device out: it is private, and no
   /// door known here leads in.
   shutOut?: string;
@@ -1428,6 +1442,7 @@ export interface ConversationScreen {
   ready: number[];
   /// As `Screen.waiting`, `Screen.earlier` and `Screen.spans`.
   waiting: number[];
+  lacking: number[];
   earlier: number[];
   spans: Record<number, Span>;
   notice: string | null;

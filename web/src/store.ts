@@ -304,6 +304,9 @@ export interface Saved {
   /// On a move's new home's device: the name the account had, where it was
   /// taken there, until the person has read that.
   renamedFrom?: string;
+  /// On the device a new account was made on: the user name it was to have,
+  /// which was taken, until the person has read which it got.
+  nameTaken?: string;
   /// On a move's new home's device: the profile handed over (its picture
   /// base64url), kept until it is stored at the new home.
   profileToMove?: { status: string; about: string; picture: string | null; pictureType: string | null };

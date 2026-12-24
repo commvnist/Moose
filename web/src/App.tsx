@@ -8,6 +8,7 @@ import {
   type FormEvent,
   type RefObject,
 } from "react";
+import { flushSync } from "react-dom";
 import { ListsFrom, NewSignIns, PasswordChanged } from "./AccountNotices";
 import { BlockButton, BlockSetting, BlockedBanner, useBlocked } from "./Blocking";
 import { CallBar } from "./calls/CallBar";
@@ -21,7 +22,7 @@ import { stepAtStart, useBack } from "./ui/back";
 import { goToMessage, Keyboard, lastChannel, useChannelKeys, useWantedChannel } from "./Keyboard";
 import { useTitle } from "./title";
 import { APP } from "./name";
-import { lacksNames } from "./names";
+import { isLoading, lacksNames } from "./names";
 import { NamesUnread } from "./NamesAnew";
 import { OpenedNotice } from "./Opened";
 import { passwordProblem } from "./password";
@@ -818,8 +819,8 @@ const MAX_TRIES = 10;
 /// back to a backup from before it was made.
 function EraseDevice({ why, title, onBack }: { why: string; title: string; onBack?: () => void }) {
   const [name, setName] = useState("");
-  // Whether the home has an account `name`; null: not asked yet.
-  const [has, setHas] = useState<boolean | null>(null);
+  // The home's account of that name, null for none; undefined: not asked yet.
+  const [has, setHas] = useState<string | null | undefined>(undefined);
   const { busy, error, run } = useRun();
   const back = onBack && (
     <button type="button" onClick={onBack} disabled={busy}>
@@ -831,12 +832,12 @@ function EraseDevice({ why, title, onBack }: { why: string; title: string; onBac
       <Logo />
       <h1>{title}</h1>
       <p className="muted">{why}</p>
-      {has === null ? (
+      {has === undefined ? (
         <form
           className="stack sign-in"
           onSubmit={(e) => {
             e.preventDefault();
-            if (name.trim()) void run(() => client.request<boolean>({ op: "hasAccount", name }).then(setHas));
+            if (name.trim()) void run(() => client.request<string | null>({ op: "hasAccount", name }).then(setHas));
           }}
         >
           <p className="muted">
@@ -864,7 +865,7 @@ function EraseDevice({ why, title, onBack }: { why: string; title: string; onBac
       ) : has ? (
         <>
           <p className="muted">
-            Your server has an account named {name.trim()}. Before you erase anything, sign in to it in another browser
+            Your server has an account named {has}. Before you erase anything, sign in to it in another browser
             or on another device, to be sure it's yours. Then erasing this one loses only messages kept nowhere else and
             a recovery key you haven't saved.
           </p>
@@ -892,7 +893,7 @@ function EraseDevice({ why, title, onBack }: { why: string; title: string; onBac
           </p>
           <div className="row">
             {back}
-            <button type="button" onClick={() => setHas(null)}>
+            <button type="button" onClick={() => setHas(undefined)}>
               Try another name
             </button>
           </div>
@@ -1379,6 +1380,68 @@ function StartedOver({
   );
 }
 
+/// The name a new account signs in with, which fills itself in: `wanted`, the
+/// one the person chose, or else `shown`, the one they'd get. A field, so that
+/// a password manager keeps it with the password.
+function SignInName({
+  shown,
+  wanted,
+  onChoose,
+  disabled,
+}: {
+  shown: string;
+  wanted: string | null;
+  /// Missing where it can't be chosen.
+  onChoose?: (name: string | null) => void;
+  disabled: boolean;
+}) {
+  const field = useRef<HTMLInputElement>(null);
+  const choosing = wanted !== null;
+  useEffect(() => {
+    if (choosing) field.current?.select();
+  }, [choosing]);
+  /// What isn't a name as it stands is shown as the one it gives.
+  const settle = () => {
+    if (!wanted?.trim()) return onChoose?.(null);
+    void client.request<string>({ op: "userName", typed: wanted.trim() }).then(onChoose);
+  };
+  return (
+    <div className={choosing ? "sign-in-name choosing" : "sign-in-name"}>
+      <label>
+        <span>You'll sign in as</span>
+        <input
+          ref={field}
+          name="username"
+          value={wanted ?? shown}
+          size={Math.max(shown.length, 1)}
+          onChange={(e) => onChoose?.(e.target.value)}
+          onBlur={settle}
+          readOnly={!choosing}
+          tabIndex={choosing ? undefined : -1}
+          maxLength={64}
+          autoComplete="username"
+          autoCapitalize="none"
+          spellCheck={false}
+          disabled={disabled}
+        />
+      </label>
+      {!choosing && onChoose && !disabled && (
+        <button type="button" className="link" aria-label="Change the name you sign in with" onClick={() => onChoose(shown)}>
+          Change
+        </button>
+      )}
+    </div>
+  );
+}
+
+/// Has the browser offer to keep `name` with `password`, for a name that isn't
+/// the one its form was sent with. Only Chromium can be asked.
+function offerToKeep(name: string, password: string) {
+  const { PasswordCredential } = window as { PasswordCredential?: new (of: { id: string; password: string }) => Credential };
+  if (!PasswordCredential) return;
+  void navigator.credentials.store(new PasswordCredential({ id: name, password })).catch(() => undefined);
+}
+
 /// What a new account here is made for: founding the community, joining
 /// it by invite, or moving an account (`address`, now at `from`) here.
 type Making =
@@ -1403,6 +1466,10 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
   // Whether the setup link still works; null until the server said.
   const [linkWorks, setLinkWorks] = useState<boolean | null>(founding ? null : true);
   const [displayName, setDisplayName] = useState("");
+  /// The name to sign in with: what the display name gives, the one the
+  /// person chose instead, and the one the account got.
+  const [given, setGiven] = useState(moving ? moving.address.split("@")[0] : "");
+  const [chosen, setChosen] = useState<string | null>(null);
   const [communityName, setCommunityName] = useState("");
   const [password, setPassword] = useState("");
   const [stage, setStage] = useState<Stage>({ step: "form" });
@@ -1435,6 +1502,35 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
   const name = displayName.trim();
   const community = communityName.trim();
   const ready = moving !== null || (name.length > 0 && (!founding || community.length > 0));
+  useEffect(() => {
+    if (moving) return;
+    if (!name) {
+      setGiven("");
+      return;
+    }
+    let current = true;
+    void client.request<string>({ op: "userName", typed: name }).then(
+      (made) => {
+        if (current) setGiven(made);
+      },
+      // The worker works it out again as the account is made.
+      () => undefined,
+    );
+    return () => {
+      current = false;
+    };
+  }, [name, moving !== null]);
+
+  /// The account is made, under the name `got`.
+  function made(got: string, password?: string) {
+    if (password !== undefined && got !== (chosen ?? given)) offerToKeep(got, password);
+    // In the field before it goes: some password managers read it then.
+    flushSync(() => {
+      setGiven(got);
+      setChosen(null);
+    });
+    onDone();
+  }
 
   /// Whether `error` says that the setup link was used or replaced since
   /// it was checked; the page then says so.
@@ -1448,17 +1544,16 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
     event.preventDefault();
     if (!ready) return;
     setError(null);
-    const extra = founding ? { communityName: community } : {};
+    const extra = { ...(founding ? { communityName: community } : {}), ...(chosen?.trim() ? { name: chosen.trim() } : {}) };
     if (usePassword || stage.step === "password") {
-      const problem = await passwordProblem(password, [name]);
+      const problem = await passwordProblem(password, [name, chosen ?? ""]);
       if (problem) {
         setError(problem);
         return;
       }
       setStage({ step: "working" });
       try {
-        await client.request({ op: "passwordRegister", displayName: name, admission, password, ...extra });
-        onDone();
+        made(await client.request<string>({ op: "passwordRegister", displayName: name, admission, password, ...extra }), password);
       } catch (e) {
         if (linkSpent(e)) return;
         setStage({ step: "password", reason: "" });
@@ -1475,10 +1570,9 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
         ...extra,
       });
       setStage({ step: "passkey" });
-      const made = await makePasskey(options);
+      const passkey = await makePasskey(options);
       setStage({ step: "working" });
-      await client.request({ op: "passkeyFinish", ...made });
-      onDone();
+      made(await client.request<string>({ op: "passkeyFinish", ...passkey }));
     } catch (e) {
       if (linkSpent(e)) return;
       if (e instanceof NoPrf) {
@@ -1596,6 +1690,9 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
           />
         </label>
         )}
+        {(given || chosen !== null) && (
+          <SignInName shown={given} wanted={chosen} onChoose={moving ? undefined : setChosen} disabled={busy} />
+        )}
         {passwordMode && (
           <label>
             <span>Choose a password</span>
@@ -1608,7 +1705,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
               aria-describedby="new-password-hint"
               disabled={busy}
             />
-            <PasswordHint id="new-password-hint" password={password} names={[name]} />
+            <PasswordHint id="new-password-hint" password={password} names={[name, chosen ?? ""]} />
             <small className="muted">
               {stage.step === "password" && stage.reason ? `${stage.reason} ` : ""}
               It unlocks your account on other devices; nobody else can see it, not even the server.
@@ -2334,6 +2431,11 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
           {screen.connection === "online" ? "Loading your community…" : "Connecting…"}
         </p>
         <Told notice={screen.notice} />
+        {screen.joinsAgain && (
+          <button type="button" className="primary" onClick={() => void client.request({ op: "joinAgain" })}>
+            Try again
+          </button>
+        )}
       </Centered>
     );
   }
@@ -3325,15 +3427,21 @@ function RefuseMove({ onClose }: { onClose: () => void }) {
   );
 }
 
-/// After a move to a server where the account's name was taken: the name
-/// it has there, which the person types to sign in.
-function RenamedBanner({ from, address }: { from: string; address: string }) {
+/// Where the account's name was taken, after a move or as it was made: the
+/// name it has instead, which the person types to sign in.
+function RenamedBanner({ from, address, moved }: { from: string; address: string; moved: boolean }) {
   return (
-    <div className="banner" role="region" aria-label="Your new name">
-      <p>
-        Your address is now <strong>{address}</strong>. Someone here already has the name “{from}”: perhaps you, with an
-        account from before. Sign in with the new name from now on.
-      </p>
+    <div className="banner" role="region" aria-label={moved ? "Your new name" : "The name you sign in with"}>
+      {moved ? (
+        <p>
+          Your address is now <strong>{address}</strong>. Someone here already has the name “{from}”: perhaps you, with an
+          account from before. Sign in with the new name from now on.
+        </p>
+      ) : (
+        <p>
+          You sign in here as <strong>{address.split("@")[0]}</strong>, because someone already has the name “{from}”.
+        </p>
+      )}
       <div className="row">
         <button onClick={() => client.request({ op: "renamedRead" })}>Got it</button>
       </div>
@@ -3517,7 +3625,7 @@ function Conversation({
   channel: Channel;
   /// The community's webhooks, whose posts show under their names.
   webhooks?: Webhook[];
-  screen: Pick<Screen, "view" | "messages" | "pending" | "uploads" | "ready" | "waiting" | "spans" | "banner" | "notice" | "connection">;
+  screen: Pick<Screen, "view" | "messages" | "pending" | "uploads" | "ready" | "waiting" | "lacking" | "spans" | "banner" | "notice" | "connection">;
   /// The server's host, or the conversation's key: where its files live.
   where: string;
   members: Map<string, Member>;
@@ -3691,6 +3799,16 @@ function Conversation({
   const settingUp = screen.waiting.includes(channel.id)
     ? "Waiting for someone else here to come online. Their app lets this device in, and then you can read and write."
     : "Setting up encryption for this conversation…";
+  /// What an empty channel says: nothing of its start before its name came
+  /// or while it has messages that this device can't open yet.
+  const nothingHere = (start: string) =>
+    !ready
+      ? settingUp
+      : !title && isLoading(channel.name)
+        ? "Loading…"
+        : screen.lacking.includes(channel.id)
+          ? "Earlier messages show here once another device that has them is open."
+          : start;
   const [verifying, setVerifying] = useState(false);
   // The bots that read this channel, and the commands they list.
   const bots = [...members.values()].filter((m) => m.bot?.reads.includes(channel.id));
@@ -4143,7 +4261,7 @@ function Conversation({
         >
           {messages.length === 0 && pending.length === 0 && (
             <div className="empty">
-              {ready ? `No posts in ${channel.name} yet. Start one below.` : settingUp}
+              {nothingHere(`No posts in ${channel.name} yet. Start one below.`)}
             </div>
           )}
           <Posts
@@ -4177,7 +4295,7 @@ function Conversation({
               editing={editing}
               empty={
                 <div className="empty">
-                  {ready ? `This is the start of ${here}. Say hello!` : settingUp}
+                  {nothingHere(`This is the start of ${here}. Say hello!`)}
                 </div>
               }
               onAsk={ask}
