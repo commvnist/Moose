@@ -11,6 +11,12 @@
     <string name="call_ended_channel">Full phone</string>
     <string name="call_ended">Your call ended</string>
     <string name="call_ended_why">This phone is almost full, so Moose closed to protect your messages.</string>
+    <string name="webview_title">Update Android System WebView</string>
+    <string name="webview_old">Moose shows its pages with it, and this phone\'s version %1$d is too old. Moose was tried with version %2$d and newer.</string>
+    <string name="webview_none">Moose shows its pages with it, and this phone has none, or it is turned off.</string>
+    <string name="webview_next">Then come back here: Moose opens by itself.</string>
+    <string name="webview_store">Open the app store</string>
+    <string name="webview_settings">Open its settings</string>
     <string name="messages_channel">Messages</string>
     <string name="account_channel">Your account</string>
     <string name="notice_message">New message</string>

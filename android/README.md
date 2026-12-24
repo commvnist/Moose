@@ -26,6 +26,10 @@ to open another link or switch to another server you have an account on.
 A private server's link has its door first in the path; the app opens it at the
 page's own address, as the desktop app does (desktop/README.md).
 
+Android's WebView shows the pages. Below version 102 the app doesn't start,
+and a page without a WebView says what to update (`WebViewVersion.java`); the
+lowest version it was tried with is 113.
+
 The app signs in with a password (OPAQUE: the server never learns it).
 Passkeys in an Android app need each server to publish a Digital Asset
 Links file naming the app and the server to accept the app's origin, so

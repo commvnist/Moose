@@ -55,6 +55,13 @@
             android:launchMode="singleTop"
             android:process=":room"
             android:theme="@style/AppTheme.Room" />
+        <!-- In place of the app where the phone's WebView is too old for it. -->
+        <activity
+            android:name=".WebViewActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:process=":room"
+            android:theme="@style/AppTheme.Room" />
         <receiver
             android:name=".RoomWatch$Away"
             android:exported="false"

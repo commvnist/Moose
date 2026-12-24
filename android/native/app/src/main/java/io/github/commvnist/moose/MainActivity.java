@@ -29,6 +29,7 @@ public class MainActivity extends BridgeActivity {
         // A restored activity doesn't open its old link again, only one it
         // wasn't done with.
         Intent asked = savedInstanceState == null ? getIntent() : unfinished(savedInstanceState.getString(UNFINISHED));
+        WebViewActivity.beforeStart(this, asked);
         RoomWatch.beforeStart(this, asked);
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
