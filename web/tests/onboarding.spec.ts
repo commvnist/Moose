@@ -25,6 +25,15 @@ const DB = process.env.E2E_DB ?? "moose_e2e";
 async function person(browser: Browser, prf = true, phone = false): Promise<{ context: BrowserContext; page: Page }> {
   const context = await browser.newContext(phone ? { viewport: { width: 1280, height: 720 }, isMobile: true, hasTouch: true } : {});
   const page = await context.newPage();
+  // Where the app is just going back in the history, as a dialog closes
+  // (src/ui/back.ts), that calls a reload off, and nothing ever loads.
+  const reload = page.reload.bind(page);
+  page.reload = (options) =>
+    reload({ timeout: 20_000, ...options }).catch((error: Error) => {
+      if (options?.timeout !== undefined || error.name !== "TimeoutError") throw error;
+      console.log("the reload was called off; reloading again");
+      return reload();
+    });
   const cdp = await context.newCDPSession(page);
   await cdp.send("WebAuthn.enable");
   await cdp.send("WebAuthn.addVirtualAuthenticator", {
@@ -6703,7 +6712,11 @@ function keptAccount(page: Page, patch?: { set?: Record<string, unknown>; drop?:
 async function changeKept(page: Page, patch: { set?: Record<string, unknown>; drop?: string[] }) {
   const address = page.url();
   await page.route("**/*.js", (route) => route.abort());
-  await page.goto(address);
+  // May be called off, as a reload is (see person).
+  await page.goto(address).catch((error: Error) => {
+    if (!error.message.includes("net::ERR_ABORTED")) throw error;
+    return page.goto(address);
+  });
   await keptAccount(page, patch);
   await page.unroute("**/*.js");
   await page.reload();
@@ -13622,7 +13635,7 @@ for (const open of [true, false]) {
       await page.getByLabel("Choose a password").fill("correct horse battery");
       await page.getByRole("button", { name: "Create community" }).click();
       await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
-      const ruth = await joinsQuilting(browser, page, "Ruth");
+      const ruth = await joinsQuilting(browser, page, "Ruth", process.env.E2E_OLD_APP);
       contexts.push(ruth.context);
       await says(ruth.page, "first of all");
       await says(page, "from before the update");
@@ -13633,6 +13646,7 @@ for (const open of [true, false]) {
       await stop(server);
       server = await startServer(s.db, s.domain, s.port);
       expect(migrations()).toBeGreaterThan(before);
+      await ruth.context.unrouteAll();
       await ruth.page.reload();
       await goesTo(ruth.page, /^Quilting/);
       await says(ruth.page, "during");
