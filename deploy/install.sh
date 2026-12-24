@@ -1254,11 +1254,11 @@ switch() { # switch <domain> <whether HTTPS worked before: yes, here or no>
         go_back "$1"
         return 1
     fi
-    # Noted before it is tried: if even that stops the machine, it isn't tried
-    # again each night.
-    [ -z "$TRYING" ] || tell update-failed "$(date -u +%FT%TZ) $TRYING"
     for f in $STATE; do [ ! -f "$NEXT/$f" ] || put_in_use "$NEXT/$f" "$DIR/$f" || WHY="$(no_room)"; done
     [ ! -f "$NEXT/.newest" ] || rm -f "${DIR:?}/.held"
+    # Noted before it is tried: if even that stops the machine, it isn't tried
+    # again each night.
+    [ -n "$WHY" ] || [ -z "$TRYING" ] || tell update-failed "$(date -u +%FT%TZ) $TRYING"
     if [ -n "$WHY" ]; then :
     elif start_stack; then
         wait_https "$1" 120 || [ "$2" = no ] || WHY="https://$1 stopped answering: $(why_no_https)"
@@ -2625,7 +2625,7 @@ copy_ssh() {
 
 # backup-copy: has backups copied to another machine each night.
 backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] | now | off]
-    local to port readable who folder kind said answer known
+    local to port readable who folder kind said answer now again
     to="" port=22 readable=""
     while [ "$#" -gt 0 ]; do
         case "$1" in
@@ -2647,12 +2647,12 @@ backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] |
             return
             ;;
         off)
-            [ -d "$COPIES" ] || { ok "Backups aren't copied to another machine"; return; }
-            who="$(copy_part who)" folder="$(copy_part folder)"
-            rm -rf "${COPIES:?}"
             begin
+            who="$(copy_part who)" folder="$(copy_part folder)"
+            rm -rf "${COPIES:?}" "$COPIES.new"
             tell copied "" copy-failed ""
             rm -f "$DIR/backups/.copied"
+            [ -n "$who" ] || { ok "Backups aren't copied to another machine"; return; }
             ok "Backups are no longer copied. What is at $who:$folder stays"
             say "There, delete the line that ends in moose-backups from ~/.ssh/authorized_keys."
             return
@@ -2685,29 +2685,34 @@ backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] |
             *) fail "That was neither yes nor no. $SAFE" ;;
         esac
     fi
+    # What works goes on until its owner has said that the new one is right: all
+    # of that is made ready beside it.
+    now="$COPIES"
+    ! copies_on || COPIES="$now.new"
     doing "Asking ${who#*@} for its key"
     (umask 077; mkdir -p "$COPIES") 2>> "$LOG" || fail "$(no_room) $SAFE"
     for kind in ed25519 ecdsa rsa; do
         said="$(ssh-keyscan -T 20 -p "$port" -t "$kind" "${who#*@}" 2>/dev/null | grep -v '^#' | head -n 1)" || :
         [ -z "$said" ] || break
     done
-    [ -n "$said" ] || { copies_on || rm -rf "${COPIES:?}"; fail "${who#*@} doesn't answer to SSH on port $port. Check its name, that it is on and that it lets this machine in. $SAFE"; }
+    [ -n "$said" ] || { rm -rf "${COPIES:?}"; fail "${who#*@} doesn't answer to SSH on port $port. Check its name, that it is on and that it lets this machine in. $SAFE"; }
     clear_line
     # Another machine or folder gets a key of its own: the line for the old one
-    # goes on naming the old folder.
-    if [ "$(copy_part who):$(copy_part folder)" != "$who:$folder" ]; then rm -f "$COPIES/on" "$COPIES/key" "$COPIES/key.pub"; fi
-    # A machine that shows another key than before isn't sent anything until its
-    # owner has said that it's the right one. Up to then the old key counts, so
-    # each copy fails and that is told.
-    known="$COPIES/known"
-    if [ -s "$known" ] && [ "$(copy_part who):$(copy_part port)" = "$who:$port" ] && [ "$(cut -d ' ' -f 2,3 "$known")" != "$(printf '%s' "$said" | cut -d ' ' -f 2,3)" ]; then
-        known="$COPIES/known-now"
-        warn "${who#*@} doesn't show the fingerprint it had before. Unless you set it up anew or changed its SSH, something else may answer under its name"
+    # goes on naming the old folder. The same one keeps it.
+    if [ "$(copy_part who):$(copy_part folder)" != "$who:$folder" ]; then
+        rm -f "$COPIES/key" "$COPIES/key.pub"
+        if [ "$COPIES" != "$now" ] && [ "$(sed -n 's/^who //p' "$now/to"):$(sed -n 's/^folder //p' "$now/to")" = "$who:$folder" ]; then
+            cp -p "$now/key" "$now/key.pub" "$COPIES/" 2>> "$LOG" || fail "$(no_room) $SAFE"
+        fi
     fi
     { [ -s "$COPIES/key" ] || ssh-keygen -q -t ed25519 -N '' -C moose-backups -f "$COPIES/key" 2>> "$LOG"; } \
-        && put_text "$known" "$said" && put_text "$COPIES/to" "who $who
+        && put_text "$COPIES/known" "$said" && put_text "$COPIES/to" "who $who
 port $port
 folder $folder" || fail "$(no_room) $SAFE"
+    if [ "$COPIES" != "$now" ] && [ "$(sed -n 's/^who .*@//p; s/^port //p' "$now/to")" = "$(sed -n 's/^who .*@//p; s/^port //p' "$COPIES/to")" ] \
+        && [ "$(cut -d ' ' -f 2,3 "$now/known")" != "$(cut -d ' ' -f 2,3 "$COPIES/known")" ]; then
+        warn "${who#*@} doesn't show the fingerprint it had before. Unless you set it up anew or changed its SSH, something else may answer under its name"
+    fi
     say "1. Sign in on ${who#*@} as ${who%%@*}, and paste this there, all of it as one line:"
     say ""
     say_line_there "$folder" "$kind"
@@ -2718,12 +2723,20 @@ folder $folder" || fail "$(no_room) $SAFE"
     say "2. It ends by showing that machine's fingerprint. It has to be this one, or"
     say "   something else answers under its name:"
     say ""
-    say "   $(ssh-keygen -lf "$known" 2>/dev/null | cut -d ' ' -f 2)"
+    say "   $(ssh-keygen -lf "$COPIES/known" 2>/dev/null | cut -d ' ' -f 2)"
     say ""
     SAFE="Paste that line there, then run: sudo $MOOSE backup-copy now. It copies each night once that has worked."
-    [ "$known" = "$COPIES/known" ] || SAFE="Nothing is copied there until you have compared the two at a terminal, with this same command, and pressed Enter."
+    again="$SAFE"
+    [ "$COPIES" = "$now" ] || SAFE="Until you have done both, and pressed Enter after this same command at a terminal, all stays as it was: copies go on to $(sed -n 's/^who //p' "$now/to"):$(sed -n 's/^folder //p' "$now/to")."
     answer="$(ask "Once both are done, press Enter (Ctrl-C to stop):")" || { say "$SAFE"; return; }
-    [ "$known" = "$COPIES/known" ] || put_in_use "$known" "$COPIES/known" || fail "$(no_room) $SAFE"
+    if [ "$COPIES" != "$now" ]; then
+        exec 8> "$now/.lock"
+        flock -n 8 || fail "A copy is still under way. Run this again once it is done. $SAFE"
+        # If the new one doesn't work, that is told each night.
+        : > "$COPIES/on" && rm -rf "${now:?}" && mv "$COPIES" "$now" || fail "$(no_room) $SAFE"
+        COPIES="$now"
+    fi
+    SAFE="$again"
     copy_now || fail "The copy didn't work: $WHY $SAFE"
     say_copied
 }
@@ -2757,7 +2770,8 @@ copy_now() {
     begin 3600
     JOB=""
     ! copy_them || return 0
-    tell copy-failed "$(date -u +%FT%TZ) $WHY_WORD"
+    # It may have been turned off meanwhile.
+    [ ! -f "$COPIES/to" ] || tell copy-failed "$(date -u +%FT%TZ) $WHY_WORD"
     return 1
 }
 copy_them() {
@@ -2797,6 +2811,7 @@ copy_them() {
         esac
         return 1
     fi
+    [ -f "$COPIES/to" ] || { WHY="copying was turned off meanwhile."; return 1; }
     : > "$COPIES/on"
     touch "$DIR/backups/.copied"
     tell copied "$(date -u +%FT%TZ)" copy-failed ""
@@ -4071,7 +4086,7 @@ uninstall() { # uninstall [--delete-data]
         docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^moose-backup:' -e '^moose-good:' -e '^moose-release:' \
             | xargs -r docker rmi >/dev/null 2>&1 || :
         # Only what this script made: the folder may hold other things.
-        for f in backups backup.log start.log state good copies .auto-update .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
+        for f in backups backup.log start.log state good copies copies.new .auto-update .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
         ok "Everything of $domain is deleted from this machine"
         return
     fi

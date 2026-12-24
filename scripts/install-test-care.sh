@@ -358,21 +358,32 @@ precious" && [ "$(cd "$there" && find 2*Z files -type f | sort)" = "$before" ]
 }
 check "the guide's lines delete old copies there and what only they name, and no more" clear_old
 
-# Something else answers under its name.
-cp "$WORK/stack/copies/known" "$WORK/known"
+# Another set-up, or another fingerprint: what is there goes on until its owner
+# has compared the two at a terminal and pressed Enter.
+confirm() { # confirm <folder>
+    rm -f "$WORK/typed" && mkfifo "$WORK/typed" && : > "$WORK/screen"
+    MOOSE_DIR="$WORK/stack" script -qefc "exec sh '$WORK/stack/install.sh' backup-copy '$OTHER@127.0.0.1:$1' --port 2222 --readable" "$WORK/screen" < "$WORK/typed" > /dev/null 2>&1 &
+    terminal=$!
+    exec 7> "$WORK/typed"
+    until grep -aq 'press Enter' "$WORK/screen"; do kill -0 "$terminal" 2>/dev/null || { cat "$WORK/screen"; echo "FAIL it didn't ask"; exit 1; }; sleep 0.2; done
+    tr -d '\r' < "$WORK/screen" > "$WORK/said"
+    paste_line > /dev/null
+    echo >&7
+    wait "$terminal" || { cat "$WORK/screen"; echo "FAIL backup-copy at a terminal"; exit 1; }
+    exec 7>&-
+}
 ssh-keygen -q -t ed25519 -N '' -f "$WORK/another"
 echo "[127.0.0.1]:2222 $(cut -d ' ' -f 1,2 "$WORK/another.pub")" > "$WORK/stack/copies/known"
 set_up kept
-check "another fingerprint than before is said" "grep -q 'show the fingerprint it had before' '$WORK/out' && grep -q 'Nothing is copied there until' '$WORK/out'"
+check "another fingerprint than before is said" "grep -q 'show the fingerprint it had before' '$WORK/out' && grep -q 'all stays as it was: copies go on to .*:kept\.' '$WORK/out'"
 fails_here backup-copy now
 check "and nothing goes there until its owner has said that it's right" "told copy-failed | grep -q 'Z refused\$' && grep -q 'To set it up again: sudo moose backup-copy .*:kept --port 2222' '$WORK/out'"
-cp "$WORK/known" "$WORK/stack/copies/known"
-does_here backup-copy now
-
-# Another folder there, and backups that are encrypted from now on.
+confirm kept
+check "then it does, with the key from before" "[ -z \"\$(told copy-failed)\" ] && [ \"\$(grep -c '^restrict,' /home/$OTHER/.ssh/authorized_keys)\" = 1 ] && [ ! -e '$WORK/stack/copies.new' ]"
 set_up kept2
-paste_line > /dev/null
 does_here backup-copy now
+check "a set-up that isn't finished changes nothing" "grep -q 'The backups are at .*:kept,' '$WORK/out' && [ ! -e '/home/$OTHER/kept2' ]"
+confirm kept2
 check "another folder gets a key of its own, and the copies" "[ -d '/home/$OTHER/kept2/$(basename "$(newest)")' ] && [ \"\$(grep -c '^restrict,' /home/$OTHER/.ssh/authorized_keys)\" = 2 ]"
 : > "$WORK/stack/backup-recipient"
 fails_here backup-copy now
