@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use moose_proto::Message as _;
 use moose_proto::v1::community_entry::Change as PbChange;
 use moose_proto::v1::{self as pb, Signed, set_overwrite};
 
@@ -128,6 +129,12 @@ impl Community {
     /// never gives an app such an entry; one that doesn't, or an older one,
     /// may. Any refusal of an edit that moves who sees its channel counts.
     pub fn breaks_sight(&self, signed: &Signed) -> bool {
+        // Most entries can't, which costs no look at the signature.
+        let lets = |change: &PbChange| moves_sight(change) || matches!(change, PbChange::Join(_));
+        let entry = pb::CommunityEntry::decode(signed.body.as_slice());
+        if !entry.is_ok_and(|e| e.change.as_ref().is_some_and(lets)) {
+            return false;
+        }
         let Ok((entry, author)) = open_entry(signed) else {
             return false;
         };
