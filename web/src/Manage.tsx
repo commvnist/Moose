@@ -908,17 +908,66 @@ function Automod({ client, screen, community }: { client: Client; screen: Screen
   );
 }
 
+/// A role's name, kept as typed until the role is there: the server may
+/// refuse it, and the notice then says why.
+function NewRole({
+  client,
+  screen,
+  community,
+  onMade,
+  onNaming,
+  onClose,
+}: {
+  client: Client;
+  screen: Screen;
+  community: Community;
+  onMade: (id: number) => void;
+  onNaming: (on: boolean) => void;
+  onClose: () => void;
+}) {
+  const [name, setName] = useState("");
+  useEffect(() => {
+    onNaming(true);
+    return () => onNaming(false);
+  }, []);
+  /// The roles and failures there were when it was asked for: the role that
+  /// isn't among them is the new one.
+  const [asked, setAsked] = useState<{ roles: number[]; failures: number } | null>(null);
+  const made = asked && community.roles.find((r) => !asked.roles.includes(r.id))?.id;
+  useEffect(() => {
+    if (made == null) return;
+    onMade(made);
+    onClose();
+  }, [made]);
+  // What was asked as the connection went may not have got there.
+  const busy = asked !== null && screen.failures === asked.failures && screen.connection === "online";
+  return (
+    <form
+      className="stack"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (!name.trim()) return;
+        setAsked({ roles: community.roles.map((r) => r.id), failures: screen.failures });
+        act(client, { kind: "createRole", name: name.trim() }).then(
+          (taken) => taken || setAsked(null),
+          () => setAsked(null),
+        );
+      }}
+    >
+      <label>
+        <span>New role name</span>
+        <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} disabled={busy} />
+      </label>
+      <FormEnd action="Create" busy={busy && "Creating…"} disabled={!name.trim()} onCancel={onClose} stops />
+      <Told fresh notice={screen.notice} failures={screen.failures} />
+    </form>
+  );
+}
+
 function Roles({ client, screen, community }: { client: Client; screen: Screen; community: Community }) {
   const [selected, setSelected] = useState<number | null>(community.roles[0]?.id ?? null);
-  const [newName, setNewName] = useState("");
-  // The roles there were when one was asked for: the one that isn't among
-  // them is the new one, and is opened.
-  const [before, setBefore] = useState<number[] | null>(null);
-  const made = before && community.roles.find((r) => !before.includes(r.id));
-  if (made) {
-    setBefore(null);
-    setSelected(made.id);
-  }
+  /// A role is being named, and what is said of it is said there.
+  const [naming, setNaming] = useState(false);
   const role = community.roles.find((r) => r.id === selected) ?? null;
   return (
     <div className="roles">
@@ -933,30 +982,11 @@ function Roles({ client, screen, community }: { client: Client; screen: Screen; 
           ))}
         </ul>
         <Add what="New role…">
-          {(close) => (
-            <form
-              className="stack"
-              onSubmit={(e) => {
-                e.preventDefault();
-                const name = newName.trim();
-                if (!name) return;
-                setNewName("");
-                setBefore(community.roles.map((r) => r.id));
-                void act(client, { kind: "createRole", name });
-                close();
-              }}
-            >
-              <label>
-                <span>New role name</span>
-                <input value={newName} onChange={(e) => setNewName(e.target.value)} maxLength={100} />
-              </label>
-              <FormEnd action="Create" disabled={!newName.trim()} onCancel={close} />
-            </form>
-          )}
+          {(close) => <NewRole client={client} screen={screen} community={community} onMade={setSelected} onNaming={setNaming} onClose={close} />}
         </Add>
       </div>
       <div className="role-editor">
-        {role ? <RoleEditor key={role.id} client={client} screen={screen} community={community} role={role} /> : <p className="muted">Pick a role.</p>}
+        {role ? <RoleEditor key={role.id} client={client} screen={screen} community={community} role={role} quiet={naming} /> : <p className="muted">Pick a role.</p>}
       </div>
     </div>
   );
@@ -967,7 +997,7 @@ function colorOf(color: number): string {
   return color ? `#${color.toString(16).padStart(6, "0")}` : "#99aab5";
 }
 
-function RoleEditor({ client, screen, community, role }: { client: Client; screen: Screen; community: Community; role: Role }) {
+function RoleEditor({ client, screen, community, role, quiet }: { client: Client; screen: Screen; community: Community; role: Role; quiet: boolean }) {
   const [permissions, setPermissions] = useLocal(role.permissions, screen.failures);
   const [hoist, setHoist] = useLocal(role.hoist, screen.failures);
   const [mentionable, setMentionable] = useLocal(role.mentionable, screen.failures);
@@ -1036,7 +1066,7 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
       )}
       {role.everyone && <p className="muted">What every member can do, whatever other roles they have.</p>}
       <RolePlace client={client} screen={screen} community={community} role={role} />
-      <Told fresh notice={screen.notice} failures={screen.failures} />
+      {!quiet && <Told fresh notice={screen.notice} failures={screen.failures} />}
       <p className="muted">A permission applies as soon as it is switched.</p>
       {(["General", "Text", "Voice"] as const).map((group) => (
         <fieldset key={group} className="switches">

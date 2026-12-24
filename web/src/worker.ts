@@ -1711,6 +1711,7 @@ function emptyScreen(host: string): Screen {
     uploads: [],
     ready: [],
     waiting: [],
+    lacking: [],
     earlier: [],
     spans: {},
     inviteLink: null,
@@ -1728,6 +1729,7 @@ function emptyScreen(host: string): Screen {
     notice: null,
     halted: null,
     joinWaits: null,
+    joinsAgain: false,
     moveWaits: {},
     banner: null,
     failures: 0,
@@ -2790,6 +2792,8 @@ type EngineEvent =
   /// else online, "contested" while the members `by` list the device as
   /// theirs (none: they did, and this member has to join again).
   | { type: "place"; channel: number; place: "in" | "out" | "waiting" }
+  /// Whether `channel` has messages here that no key held opens yet.
+  | { type: "lacksKeys"; channel: number; lacks: boolean }
   | { type: "place"; channel: number; place: "contested"; by: string[] }
   /// The server was restored from an older backup: "settingUp" while changes
   /// are given back and groups started again, "joinLost" while it doesn't know
@@ -3182,6 +3186,11 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         if (event.place === "waiting") screen.waiting.push(event.channel);
         changed = true;
         break;
+      case "lacksKeys":
+        screen.lacking = screen.lacking.filter((id) => id !== event.channel);
+        if (event.lacks) screen.lacking.push(event.channel);
+        changed = true;
+        break;
       case "ready":
         if (!screen.ready.includes(event.channel)) screen.ready.push(event.channel);
         void fetchPinned(c, event.channel);
@@ -3273,6 +3282,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         // Signed in, but what the join asks for next was refused: a ban
         // is told there.
         if (event.channel === null && joinRefused(c, kept, event.message)) return;
+        if (event.channel === null && CLOCK_OFF.test(event.message) && kept?.intent && !screen.view?.member) joinSoon(c);
         screen.notice = event.message;
         screen.failures += 1;
         if (event.unsent) sendFailed(c.host, screen, event.unsent);
@@ -3308,6 +3318,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
     // In: no session is made from the intent again, so neither are the
     // keys it would inherit needed.
     kept.intent = null;
+    if (CLOCK_OFF.test(screen.notice ?? "")) screen.notice = null;
     if (screen.connection === "online") c.inSince = Date.now();
     delete kept.inherit;
     delete kept.inheritNames;
@@ -4707,6 +4718,7 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   for (const w of [...wanted]) if (w.startsWith(`${c.host}#`)) wanted.delete(w);
   c.screen.ready = [];
   c.screen.waiting = [];
+  c.screen.lacking = [];
   c.screen.earlier = [];
   c.screen.spans = {};
   c.screen.view = viewOf(session);
@@ -4890,6 +4902,10 @@ const JOIN_TRIED_MS = 3 * 60_000;
 /// How long someone out of a community waits to connect there again, once
 /// its server had no place.
 const OUT_WAITS_MS = 15 * 60_000;
+/// Of a device whose clock is off, which passes once it is set right.
+const CLOCK_OFF = /^Your device's clock is /;
+/// How long after such a refusal a device joins again by itself.
+const CLOCK_WAITS_MS = 10_000;
 const BANNED = /^You're banned|: banned\.$/;
 
 /// Takes the refusal `message` as the end of the join under way at `c`, if
@@ -4906,6 +4922,24 @@ function joinRefused(c: Conn, kept: SavedServer | undefined, message: string): b
   if (PASSING.test(message)) (c.community ? connOf(c.community) : c)?.socket?.close();
   else fail(c, message);
   return true;
+}
+
+/// Joins again at `c` in a while, as this device's clock may be right then.
+function joinSoon(c: Conn) {
+  c.screen.joinsAgain = true;
+  setTimeout(() => c.screen.joinsAgain && joinNow(c), CLOCK_WAITS_MS);
+}
+
+/// Joins again at `c`, where a wrong clock kept this device out.
+function joinNow(c: Conn) {
+  const intent = saved?.servers[c.host]?.intent;
+  c.screen.joinsAgain = false;
+  if (c.closed || !intent) return;
+  const s = c.community;
+  const at = s && connOf(s);
+  if (at) startSpace(at, s, null, intent);
+  else restart(c, intent);
+  push();
 }
 
 /// A join that won't happen: nothing of it is kept but what was before.
@@ -5036,6 +5070,7 @@ function hostCommunity(
       uploads: [],
       ready: [],
       waiting: [],
+      lacking: [],
       earlier: [],
     spans: {},
       notice: null,
@@ -5205,6 +5240,7 @@ function giveWayCommunity(c: Conn, domain: string, space: string) {
   c.screen.messages = {};
   c.screen.ready = [];
   c.screen.waiting = [];
+  c.screen.lacking = [];
   c.screen.earlier = [];
   c.screen.spans = {};
   hostCommunity(c, kept.at, null, null, session);
@@ -6591,6 +6627,7 @@ function openSpace(key: string) {
       uploads: [],
       ready: [],
       waiting: [],
+      lacking: [],
       earlier: [],
     spans: {},
       notice: null,
@@ -6667,6 +6704,7 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
   s.screen.messages = {};
   s.screen.ready = [];
   s.screen.waiting = [];
+  s.screen.lacking = [];
   s.screen.earlier = [];
   s.screen.spans = {};
   s.screen.view = viewOf(s.session);
@@ -6812,6 +6850,11 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       case "place":
         screen.waiting = screen.waiting.filter((id) => id !== event.channel);
         if (event.place === "waiting") screen.waiting.push(event.channel);
+        changed = true;
+        break;
+      case "lacksKeys":
+        screen.lacking = screen.lacking.filter((id) => id !== event.channel);
+        if (event.lacks) screen.lacking.push(event.channel);
         changed = true;
         break;
       case "ready":
@@ -8407,6 +8450,7 @@ function giveWay(from: Conn, s: Space, domain: string, space: string) {
   s.screen.messages = {};
   s.screen.ready = [];
   s.screen.waiting = [];
+  s.screen.lacking = [];
   s.screen.earlier = [];
   s.screen.spans = {};
   s.moving?.(null);
@@ -10992,12 +11036,27 @@ async function signOutHere(anyway: boolean) {
 }
 
 /// Changes the account's password: proves the current one to the home and
-/// wraps the vault key, which stays, under the new one.
-async function changePassword(current: string, next: string) {
+/// wraps the vault key, which stays, under the new one. The recovery key's
+/// order stands in for a password that was forgotten.
+async function changePassword(current: string, next: string, recovery?: string) {
   if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device to change your password.");
   const { token, vaultKey } = saved;
   const problem = await passwordProblem(next, ownNames(saved));
   if (problem) throw new Problem(problem);
+  if (recovery !== undefined) {
+    const typed = recovery.trim();
+    let known: string | null = null;
+    try {
+      known = recovery_public(typed);
+    } catch {
+      // Not a key at all.
+    }
+    if (known !== info(keysOf(saved).document).recovery) throw new Problem("That isn't your recovery key.");
+    await setPassword(token, vaultKey, next, (upload) => ({
+      recovery: recovery_order(typed, location.hostname, "password", upload, token),
+    }));
+    return;
+  }
   const login = new PasswordLogin(current);
   try {
     const proof = await api<{ ceremony: string; response: string }>("/v1/account/password/login/start", {
@@ -14587,8 +14646,11 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return null;
     case "deleteAccount":
       return deleteAccount(request.recovery.trim(), request.confirmed);
+    case "joinAgain":
+      joinNow(shown(on));
+      return null;
     case "changePassword":
-      await changePassword(request.current, request.next);
+      await changePassword(request.current, request.next, request.recovery);
       return null;
     case "noticesSeen":
       await noticesSeen(request.ids);

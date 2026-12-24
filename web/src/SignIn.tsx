@@ -82,6 +82,8 @@ export function SignOut({ home, screen, onClose }: { home: HomeScreen; screen: S
 export function ChangePassword({ home, onClose }: { home: HomeScreen; onClose: () => void }) {
   const [needs, setNeeds] = useState<{ password: boolean; names: string[] } | null>(null);
   const [current, setCurrent] = useState("");
+  /// The recovery key as typed, in place of a password that was forgotten.
+  const [recovery, setRecovery] = useState<string | null>(null);
   const [next, setNext] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -95,9 +97,9 @@ export function ChangePassword({ home, onClose }: { home: HomeScreen; onClose: (
     setError(null);
     setBusy(true);
     try {
-      const problem = next === current ? "That's the password you have now." : await passwordProblem(next, needs?.names ?? []);
+      const problem = recovery === null && next === current ? "That's the password you have now." : await passwordProblem(next, needs?.names ?? []);
       if (problem) throw new Error(problem);
-      await client.request({ op: "changePassword", current, next });
+      await client.request({ op: "changePassword", current, next, ...(recovery === null ? {} : { recovery }) });
       onClose();
       say("Your password was changed.");
     } catch (e) {
@@ -118,17 +120,41 @@ export function ChangePassword({ home, onClose }: { home: HomeScreen; onClose: (
       <form className="stack" onSubmit={(e) => void submit(e)}>
         {/* So a password manager knows whose password it replaces. */}
         <input type="text" autoComplete="username" value={home.address} readOnly hidden />
-        <label>
-          <span>Current password</span>
-          <input
-            type="password"
-            value={current}
-            onChange={(e) => setCurrent(e.target.value)}
-            autoComplete="current-password"
-            disabled={busy}
-            data-autofocus
-          />
-        </label>
+        {recovery === null ? (
+          <div className="stack">
+            <label>
+              <span>Current password</span>
+              <input
+                type="password"
+                value={current}
+                onChange={(e) => setCurrent(e.target.value)}
+                autoComplete="current-password"
+                disabled={busy}
+                data-autofocus
+              />
+            </label>
+            <p className="fine">
+              Forgot it?{" "}
+              <button
+                type="button"
+                className="link"
+                disabled={busy}
+                onClick={() => {
+                  setError(null);
+                  setRecovery("");
+                }}
+              >
+                Use your recovery key
+              </button>
+              . You can still add a device from this one, under Devices.
+            </p>
+          </div>
+        ) : (
+          <label>
+            <span>Recovery key</span>
+            <input value={recovery} onChange={(e) => setRecovery(e.target.value)} autoComplete="off" spellCheck={false} disabled={busy} autoFocus />
+          </label>
+        )}
         <label>
           <span>New password</span>
           <input
@@ -150,7 +176,7 @@ export function ChangePassword({ home, onClose }: { home: HomeScreen; onClose: (
         <FormEnd
           action="Change"
           busy={busy && "Changing…"}
-          disabled={!needs || !current || !next}
+          disabled={!needs || !(recovery === null ? current : recovery.trim()) || !next}
           onCancel={onClose}
         />
       </form>

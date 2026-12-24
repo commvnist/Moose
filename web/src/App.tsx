@@ -22,7 +22,7 @@ import { stepAtStart, useBack } from "./ui/back";
 import { goToMessage, Keyboard, lastChannel, useChannelKeys, useWantedChannel } from "./Keyboard";
 import { useTitle } from "./title";
 import { APP } from "./name";
-import { lacksNames } from "./names";
+import { isLoading, lacksNames } from "./names";
 import { NamesUnread } from "./NamesAnew";
 import { OpenedNotice } from "./Opened";
 import { passwordProblem } from "./password";
@@ -2431,6 +2431,11 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
           {screen.connection === "online" ? "Loading your community…" : "Connecting…"}
         </p>
         <Told notice={screen.notice} />
+        {screen.joinsAgain && (
+          <button type="button" className="primary" onClick={() => void client.request({ op: "joinAgain" })}>
+            Try again
+          </button>
+        )}
       </Centered>
     );
   }
@@ -3620,7 +3625,7 @@ function Conversation({
   channel: Channel;
   /// The community's webhooks, whose posts show under their names.
   webhooks?: Webhook[];
-  screen: Pick<Screen, "view" | "messages" | "pending" | "uploads" | "ready" | "waiting" | "spans" | "banner" | "notice" | "connection">;
+  screen: Pick<Screen, "view" | "messages" | "pending" | "uploads" | "ready" | "waiting" | "lacking" | "spans" | "banner" | "notice" | "connection">;
   /// The server's host, or the conversation's key: where its files live.
   where: string;
   members: Map<string, Member>;
@@ -3794,6 +3799,16 @@ function Conversation({
   const settingUp = screen.waiting.includes(channel.id)
     ? "Waiting for someone else here to come online. Their app lets this device in, and then you can read and write."
     : "Setting up encryption for this conversation…";
+  /// What an empty channel says: nothing of its start before its name came
+  /// or while it has messages that this device can't open yet.
+  const nothingHere = (start: string) =>
+    !ready
+      ? settingUp
+      : !title && isLoading(channel.name)
+        ? "Loading…"
+        : screen.lacking.includes(channel.id)
+          ? "Earlier messages show here once another device that has them is open."
+          : start;
   const [verifying, setVerifying] = useState(false);
   // The bots that read this channel, and the commands they list.
   const bots = [...members.values()].filter((m) => m.bot?.reads.includes(channel.id));
@@ -4246,7 +4261,7 @@ function Conversation({
         >
           {messages.length === 0 && pending.length === 0 && (
             <div className="empty">
-              {ready ? `No posts in ${channel.name} yet. Start one below.` : settingUp}
+              {nothingHere(`No posts in ${channel.name} yet. Start one below.`)}
             </div>
           )}
           <Posts
@@ -4280,7 +4295,7 @@ function Conversation({
               editing={editing}
               empty={
                 <div className="empty">
-                  {ready ? `This is the start of ${here}. Say hello!` : settingUp}
+                  {nothingHere(`This is the start of ${here}. Say hello!`)}
                 </div>
               }
               onAsk={ask}

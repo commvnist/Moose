@@ -505,7 +505,10 @@ export type Request =
   /// link opens. Resolves once the server has said, or can't be asked.
   | { op: "fromBefore"; claim: string | null }
   /// Puts password `next` in place of `current`.
-  | { op: "changePassword"; current: string; next: string }
+  /// `recovery`: the recovery key as typed, in place of `current`.
+  | { op: "changePassword"; current: string; next: string; recovery?: string }
+  /// Joins the community shown again, as `Screen.joinsAgain` says.
+  | { op: "joinAgain" }
   /// This device's answer to password changes and sign-ins: they were the
   /// person's own.
   | { op: "noticesSeen"; ids: number[] }
@@ -1217,6 +1220,9 @@ export interface Screen {
   ready: number[];
   /// Channels this device can read only once somebody else there is online.
   waiting: number[];
+  /// Channels with messages this device has no keys for yet: it gets them
+  /// from another device that is open.
+  lacking: number[];
   /// Channels with messages kept on this device before those shown.
   earlier: number[];
   /// What each channel's list leaves out, where someone has read back in it.
@@ -1259,6 +1265,9 @@ export interface Screen {
   halted: string | null;
   /// Why the join under way here isn't through yet, while it is tried again.
   joinWaits: string | null;
+  /// This device's clock kept it out, as the notice says: it joins again by
+  /// itself soon, or when asked to.
+  joinsAgain: boolean;
   /// What to do where its server keeps this device out: it is private, and no
   /// door known here leads in.
   shutOut?: string;
@@ -1433,6 +1442,7 @@ export interface ConversationScreen {
   ready: number[];
   /// As `Screen.waiting`, `Screen.earlier` and `Screen.spans`.
   waiting: number[];
+  lacking: number[];
   earlier: number[];
   spans: Record<number, Span>;
   notice: string | null;
