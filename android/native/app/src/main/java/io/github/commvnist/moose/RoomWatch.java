@@ -173,6 +173,16 @@ final class RoomWatch {
         activity.getSystemService(AlarmManager.class).setInexactRepeating(AlarmManager.ELAPSED_REALTIME, SystemClock.elapsedRealtime() + every, every, away);
     }
 
+    /** Ends the process, as its page hangs; before the person it starts again, by way of RoomActivity. */
+    void restart() {
+        if (ending) return;
+        ending = true;
+        Room room = Room.now(activity);
+        CallService.stop(activity);
+        if (shown) end(activity, MainActivity.unfinished(Routes.linkToOpen(page.getUrl())), room);
+        else endProcess(room);
+    }
+
     /** From now on nothing may keep the app running out of sight: a call ended there, say. */
     void left() {
         if (shown) return;

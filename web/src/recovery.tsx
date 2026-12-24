@@ -10,6 +10,11 @@ import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice } from "./ui/Notice";
 
+/// Beside a field that takes the recovery key, where this device can show it.
+export const KEY_HERE = "This device still has it: “Save…” under Settings › Account shows it.";
+
+const HELPS = "Nobody can make you another. Keep your password or passkey safe, and stay signed in on a second device.";
+
 export function RecoverySetting({
   client,
   screen,
@@ -29,13 +34,14 @@ export function RecoverySetting({
   const stuck = screen.stuckIn;
   const state = screen.recoveryState;
   const unsaved = state === "plain" || state === "copy";
+  const typed = screen.recoveryTyped;
   const left = {
-    plain: `Not saved yet. It's the only way back in if you forget your password. This device keeps it until ${date(Math.floor(screen.recoveryUntil / 1000))}.`,
-    copy: "Never saved. This device has a copy that your password or passkey opens, which doesn't help if you forget it.",
-    shut: "Never saved. The copy on this device can't be opened any more, as your password or passkey changed.",
-    gone: "Never saved, and gone from this device.",
+    plain: `${typed ? "You typed it here, so you have it." : "Not saved yet. It's the only way back in if you lose your password or passkey."} This device keeps it until ${date(Math.floor(screen.recoveryUntil / 1000))}.`,
+    copy: `${typed ? "You typed it here, so you have it. This device also has a copy that your password or passkey opens." : "Never saved. This device has a copy that your password or passkey opens, which doesn't help if you lose that."}`,
+    shut: `Never saved. The copy on this device can't be opened any more, as your password or passkey changed. ${HELPS}`,
+    gone: `Never saved, and gone from this device. ${HELPS}`,
     held: null,
-    unknown: "This device doesn't know whether you saved it. It's the only way back in if you forget your password.",
+    unknown: "This device doesn't know whether you saved it. It's the only way back in if you lose your password or passkey.",
   }[state];
   return (
     <>
@@ -66,7 +72,7 @@ export function RecoverySetting({
         about={
           unsaved
             ? "Make a new one if someone else may have seen this key. This key then stops working."
-            : "Make a new one if you lost this key or someone else may have seen it. The old key then stops working."
+            : "Make a new one if someone else may have seen your key. You need the old one for this, which then stops working. If you lost it, nobody can give you a new one."
         }
       >
         <button type="button" aria-label="Replace recovery key…" onClick={onReplace}>
@@ -118,6 +124,7 @@ export function CheckRecoveryKey({ client, onClose }: { client: Client; onClose:
     <Dialog title="Check your recovery key" onClose={onClose}>
       <form className="stack" onSubmit={submit}>
         <p>Type or paste the key you saved, to see that it's the right one. It isn't sent anywhere.</p>
+        <p className="muted">If you don't have it, there is nothing to check: nobody can make you another.</p>
         <label>
           <span>Recovery key</span>
           <input

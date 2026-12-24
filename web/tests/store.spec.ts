@@ -1019,7 +1019,50 @@ test("the key from before a lock is gone from the browser's files once they are 
   }
 });
 
-test("an account that a sleeping tab of 0.9.2 writes back after a new sign-in isn't opened", async ({ tab }) => {
+test("a lock that a version before set, or a key made anew under one, has the files rid of the key before too", async ({ tab }) => {
+  const page = await tab();
+  const found = await page.evaluate(async () => {
+    const { Store } = await import("/src/store.ts" as string);
+    // What is written for it is not looked at here.
+    crypto.getRandomValues = ((bytes: Uint8Array) => bytes) as any;
+    const { put } = IDBObjectStore.prototype;
+    IDBObjectStore.prototype.put = function (value, key) {
+      return put.call(this, String(key).startsWith("traces/") ? 0 : value, key);
+    };
+    const kv = (run: (s: IDBObjectStore) => void) =>
+      new Promise<void>((done) => {
+        const asked = indexedDB.open("moose");
+        asked.onsuccess = () => {
+          const tx = asked.result.transaction("kv", "readwrite");
+          run(tx.objectStore("kv"));
+          tx.oncomplete = () => (asked.result.close(), done());
+        };
+      });
+    const starts = async () => {
+      const all: boolean[] = [];
+      for (let i = 0; i < 3; i += 1) {
+        const at = await Store.open();
+        await at.unlock({ kind: "system", secret: is.secrets.system }, true, null);
+        all.push(await at.hasTraces());
+        await at.wipeTraces();
+      }
+      return all;
+    };
+    const unlocked = await (await Store.open()).hasTraces();
+    await store.save({ servers: {} }, []);
+    await is.keep(["system"]);
+    // 0.10.0 left no number.
+    await kv((s) => s.delete("traces"));
+    const before = await starts();
+    const at = await Store.open();
+    await at.unlock({ kind: "system", secret: is.secrets.system }, true, null);
+    await at.startKeeping([is.way("system")], is.seal, false, null, is.proof("system"));
+    return { unlocked, before, renewed: await starts() };
+  });
+  expect(found).toEqual({ unlocked: false, before: [true, true, false], renewed: [true, true, false] });
+});
+
+test("an account that a sleeping tab of 0.9.2 writes back after a new sign-in isn't opened, and goes", async ({ tab }) => {
   const page = await tab();
   const found = await page.evaluate(async () => {
     const { Store } = await import("/src/store.ts" as string);
@@ -1039,11 +1082,60 @@ test("an account that a sleeping tab of 0.9.2 writes back after a new sign-in is
     await back.save(account("three", "saved by 0.9.2"), []);
     const second = await loads();
     await asleep.save(was, []);
+    // And what is queued beside it.
+    const beside = ["account-queued", "unkept", "unkept+1"];
+    const names = async () => (await is.records("")).map(([name]: [string]) => name).filter((name: string) => ["account", ...beside].includes(name));
+    await new Promise<void>((done) => {
+      const asked = indexedDB.open("moose");
+      asked.onsuccess = () => {
+        const tx = asked.result.transaction("kv", "readwrite");
+        for (const name of beside) tx.objectStore("kv").put({ iv: new Uint8Array(12), data: new ArrayBuffer(20) }, name);
+        tx.oncomplete = () => (asked.result.close(), done());
+      };
+    });
+    const there = (await names()).length;
     const third = await loads();
+    const left = await names();
     await store.save(account("two", "signed in"), []);
-    return [first, second, third, await loads()];
+    return [first, second, there, third, left, await loads()];
   });
-  expect(found).toEqual(["signed in", "saved by 0.9.2", null, "signed in"]);
+  expect(found).toEqual(["signed in", "saved by 0.9.2", 4, null, [], "signed in"]);
+});
+
+test("what is left of a device that signed out is a mark made of its secret alone", async ({ tab }) => {
+  const left = await (await tab()).evaluate(async () => {
+    const all: string[][] = [];
+    for (const [deviceSeed, document] of [["one", "ada"], ["two", "ada"], ["one", "bea"]]) {
+      await store.save({ servers: {}, home: "here.example", identity: JSON.stringify({ deviceSeed, document, certificate: "c" }) }, []);
+      await store.forget();
+      all.push((await is.records("signedOut"))[0][1]);
+      await store.begin();
+    }
+    return all;
+  });
+  const [one, two] = [left[0][0], left[1][1]];
+  expect(left).toEqual([[one], [one, two], [two, one]]);
+  expect(one).not.toBe(two);
+  for (const mark of [one, two]) expect(mark).toMatch(/^[0-9a-f]{32}$/);
+});
+
+test("an account forgotten takes along what was to rid the files of an old key", async ({ tab }) => {
+  const left = await (await tab()).evaluate(async () => {
+    await store.save({ servers: {} }, []);
+    await is.lock();
+    await new Promise<void>((done) => {
+      const asked = indexedDB.open("moose");
+      asked.onsuccess = () => {
+        const tx = asked.result.transaction("kv", "readwrite");
+        tx.objectStore("kv").put(new Uint8Array(9), "traces/filler/0/0");
+        tx.oncomplete = () => (asked.result.close(), done());
+      };
+    });
+    const before = (await is.records("traces")).length;
+    await store.forget();
+    return [before, (await is.records("traces")).length];
+  });
+  expect(left).toEqual([2, 0]);
 });
 
 test("a tab that opened before another set a lock deletes nothing", async ({ tab }) => {
@@ -1244,6 +1336,40 @@ test("a message that finds the browser's storage full is kept in place of the ol
   );
   expect(kept).toEqual(Array.from({ length: 19 }, (_, i) => i + 13));
 });
+
+for (const [what, drops] of [["a message is kept", null], ["a lock is set", true], ["a lock is set that may drop no messages", false]] as const) {
+  test(`pictures go before messages where the storage is full as ${what}`, async ({ tab }) => {
+    const found = await (await tab()).evaluate(
+      async ([place, first, drops]) => {
+        const history = await store.openHistory(() => {});
+        await store.save({ servers: {} }, []);
+        const file = { blob: "b1", readSecret: "s", key: "k", name: "p.png", type: "image/png", size: 3 };
+        // The newest carries it, which stays whichever message goes.
+        for (let id = 1; id <= 20; id++) history.keep(place, { ...first, id, serverTime: id, ref: `r${id}`, hash: `h${id}`, ...(id === 20 ? { attachments: [file] } : {}) });
+        await history.keepFile(place, 1, 20, 0, "b1", new Uint8Array([1, 2, 3]));
+        const has = async () => (await history.file(place, 1, 20, 0, "b1")) !== null;
+        const before = await has();
+        const { put } = IDBObjectStore.prototype;
+        let refused = 0;
+        IDBObjectStore.prototype.put = function (value, key) {
+          if (this.name === "messages" && refused++ === 0) throw new DOMException("full", "QuotaExceededError");
+          return put.call(this, value, key);
+        };
+        let failed = "";
+        if (drops === null) history.keep(place, { ...first, id: 21, serverTime: 21, ref: "r21", hash: "h21" });
+        else {
+          const { resealAll } = history;
+          history.resealAll = (previous: CryptoKey) => resealAll.call(history, previous, drops);
+          await is.lock(history).catch((error: Error) => (failed = error.name));
+        }
+        const left = (await history.newest(place, 50)).messages.map((m: any) => m.id);
+        return { failed, before, left, after: await has(), refused: refused > 0 };
+      },
+      [place, message(1, "one of many"), drops] as const,
+    );
+    expect(found).toEqual({ failed: "", before: true, left: Array.from({ length: drops === null ? 21 : 20 }, (_, i) => i + 1), after: false, refused: true });
+  });
+}
 
 test("an account forgotten leaves none of the messages waiting beside it", async ({ tab }) => {
   const page = await tab();

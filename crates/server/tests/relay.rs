@@ -208,6 +208,8 @@ async fn a_hub_gets_the_door_once_someone_at_home_reads_through_it() {
 async fn no_kind_of_request_gives_the_door_to_a_server_that_isnt_told() {
     let to_a = Recorder::start().await;
     let all = servers_each(&[A, B], |i, _, c| {
+        c.group_mode = moose_core::encryption::GroupMode::PerChannel;
+        c.answer_within = Duration::from_secs(1);
         if i == 1 {
             c.door = moose_server::doors::Door::parse(DOOR);
             to_a.between(c, A);
@@ -247,6 +249,22 @@ async fn no_kind_of_request_gives_the_door_to_a_server_that_isnt_told() {
     through_home(&mut at_b_bob, &chat.bob, chat.space, read)
         .await
         .unwrap();
+    // A message reaches his device, which no longer answers.
+    let epoch = start_group(&mut chat.at_a_alice, &chat.alice, chat.channel).await;
+    let message = Request::SendMessage(pb::SendMessage {
+        channel: chat.channel,
+        epoch,
+        envelope: vec![1, 2, 3],
+        delete_tag: moose_core::deletion::tag(&[1; 32]).to_vec(),
+        ..Default::default()
+    });
+    chat.at_a_alice.request(message).await.unwrap();
+    until("the hub hearing that it doesn't answer", || async {
+        to_a.paths().iter().any(|path| path.ends_with("/unheard"))
+    })
+    .await;
+    let document = chat.bob.document_at("bob@b.example", 1);
+    let (mut at_b_bob, _) = Client::login_with(b, &chat.bob, document).await;
     at_b_bob.open_space(mine).await.unwrap();
     let away = Change::HubMove(pb::HubMove {
         space: 9,

@@ -10,6 +10,7 @@ import { channelPlace, FOR_GOOD, threadPlace } from "./levels";
 import type { Screen, WakeLevel } from "./protocol";
 import { client } from "./session";
 import { openSettings } from "./Settings";
+import { inPhoneApp } from "./system";
 import { say } from "./ui/Notice";
 import { Popover } from "./ui/Popover";
 
@@ -229,8 +230,8 @@ function Panel({ target, from, screen }: { target: Target; from: HTMLElement; sc
             </fieldset>
           )}
           <p className="fine">
-            Devices whose app is closed take this up when it is next opened. Until a timed mute ends, what arrives while
-            the app is closed is listed without a sound.
+            Devices whose app is closed take this up when it is next opened.
+            {!inPhoneApp && " Until a timed mute ends, what arrives while the app is closed is listed without a sound."}
           </p>
           {target.kind === "channel" && screen.notify?.on && screen.notify.push?.on && (
             <p className="fine">While the app is closed, you are notified as in {target.community}.</p>

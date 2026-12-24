@@ -236,6 +236,12 @@ export type Request =
   /// written there from now on, though the entry `entry` opened it
   /// (`Channel.opened`).
   | { op: "sendAnyway"; channel: number; entry: number }
+  /// `text`, the first of `changesLost` of the community shown or of
+  /// conversation `key`, was read.
+  | { op: "changeLostRead"; text: string; key?: string }
+  /// Starts the names of the community shown, or of group `key`, anew
+  /// (`nameAnewAt`).
+  | { op: "nameAnew"; key?: string }
   /// Reports a message of the shown community to its moderators: answers
   /// how many moderators it reached.
   | { op: "report"; channel: number; id: number; reason: ReportReason; comment: string }
@@ -515,7 +521,9 @@ export type Request =
   /// link opens. Resolves once the server has said, or can't be asked.
   | { op: "fromBefore"; claim: string | null }
   /// Puts password `next` in place of `current`.
-  /// `recovery`: the recovery key as typed, in place of `current`.
+  /// `recovery`: the recovery key as typed, in place of `current`. Answers
+  /// the recovery key where nobody saved it and this device couldn't keep a
+  /// copy for `next`: string | null.
   | { op: "changePassword"; current: string; next: string; recovery?: string }
   /// Joins the community shown again, as `Screen.joinsAgain` says.
   | { op: "joinAgain" }
@@ -536,6 +544,7 @@ export type Request =
   /// what it kept.
   | { op: "followKeys" }
   /// What a key change must make: a new password when the account has one.
+  /// `keyHere`: this device can show the recovery key it takes.
   | { op: "keyChangeNeeds" }
   /// Starts a key change: checks the recovery key and asks the home for
   /// the new credentials' ceremonies; answers the passkey's creation
@@ -930,6 +939,12 @@ export interface View {
     /// This device can open none of the names, others may, and this member
     /// may write them anew by saying so.
     mayNameAnew?: boolean;
+    /// From when on (Unix ms) this member may start the names anew though
+    /// they manage nothing here, as nobody who can read them came; null: not
+    /// at all.
+    nameAnewAt?: number | null;
+    /// Who last did, or named everything anew, and when (Unix seconds).
+    namedAnew?: { by: string; at: number } | null;
     channels: Channel[];
     categories: Category[];
     members: Member[];
@@ -1230,6 +1245,16 @@ export interface Screen {
   ready: number[];
   /// Channels this device can read only once somebody else there is online.
   waiting: number[];
+  /// Whom a channel waits for before this device can write there, where that
+  /// takes more than a moment: another device of this account, or somebody
+  /// else's here.
+  awaits: Record<number, "ownDevice" | "others">;
+  /// Changes that weren't made as the connection dropped, each until it was
+  /// read ("changeLostRead"), the oldest first.
+  changesLost?: string[];
+  /// Changes made here are on their way still, or were as the connection
+  /// dropped and the log hasn't said yet whether they were made.
+  changing?: boolean;
   /// Channels with messages this device has no keys for yet: it gets them
   /// from another device that is open.
   lacking: number[];
@@ -1249,6 +1274,8 @@ export interface Screen {
   /// don't open any more; that it went unsaved; that the person has it; or
   /// nothing ("unknown"), as after linking.
   recoveryState: "plain" | "copy" | "shut" | "gone" | "held" | "unknown";
+  /// The person typed it here, so they have it, whatever is left of it here.
+  recoveryTyped?: boolean;
   /// What opens the copy that is left once the key goes, where there is one.
   recoveryCopied: "password" | "passkey" | null;
   /// Whether the recovery key opens what the home keeps for the account:
@@ -1488,6 +1515,8 @@ export interface ConversationScreen {
   ready: number[];
   /// As `Screen.waiting`, `Screen.earlier` and `Screen.spans`.
   waiting: number[];
+  awaits: Screen["awaits"];
+  changesLost?: string[];
   lacking: number[];
   earlier: number[];
   spans: Record<number, Span>;

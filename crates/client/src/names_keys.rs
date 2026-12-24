@@ -153,7 +153,7 @@ impl Read {
             .collect()
     }
 
-    fn answer(&mut self, to: impl Fn(&Pending) -> bool, reply: Reply) {
+    pub(crate) fn answer(&mut self, to: impl Fn(&Pending) -> bool, reply: Reply) {
         let asked = self.e.requests.iter().find(|(_, (p, _))| to(p));
         let request_id = *asked.expect("it is in flight").0;
         let frame = pb::ServerFrame {
@@ -839,7 +839,7 @@ fn once_someone_left_an_app_writes_its_own_nickname_again_with_a_new_names_key()
     let own = names::nickname_again(r.log(), &r.e.names_keys, &me).unwrap();
     assert!(r.e.renews_names_key(&own) && !r.e.renews_names_key(&theirs));
     // Even one already queued.
-    r.e.changes.push_back(own);
+    r.e.changes.push_back(own.into());
     r.e.after_entry(vec![]);
     assert_eq!(r.e.names_key_due_at, None);
     assert_eq!(r.submitted(), []);
@@ -1271,10 +1271,17 @@ fn one_member_pushes_out_no_key_another_brought() {
     let channel_id = r.channel;
     r.e.offer_carried_names_keys(channel_id, &from(&owner, key));
     let mallory = SigningKey::generate();
-    for n in 0..20 {
-        r.e.offer_carried_names_keys(channel_id, &from(&mallory, [n; 32]));
+    // Nor over several starts of the app.
+    for start in 0..5 {
+        for n in 0..20 {
+            let key = from(&mallory, [20 * start + n; 32]);
+            r.e.offer_carried_names_keys(channel_id, &key);
+        }
+        assert_eq!(r.e.names_keys_waiting.len(), 1 + NAMES_KEYS_WAITING_OF_ONE);
+        let kept = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
+        assert_eq!(kept.names_keys_waiting, r.e.names_keys_waiting);
+        r.e.names_keys_waiting = kept.names_keys_waiting.clone();
     }
-    assert_eq!(r.e.names_keys_waiting.len(), 1 + NAMES_KEYS_WAITING_OF_ONE);
     r.write(&owner, channel("plans"), Some(step));
     assert!(r.e.names_keys.holds(&key));
 }
@@ -1458,6 +1465,85 @@ fn a_member_of_a_group_names_its_names_anew_after_three_days_without_a_key() {
     let step = open_entry(&entry).unwrap().0.names_key.unwrap();
     assert!(step.older.is_empty());
     let _ = bob;
+}
+
+fn nickname(of: &SigningKey, nickname: &str) -> Change {
+    Change::SetNickname(pb::SetNickname {
+        member: of.public().to_vec(),
+        nickname: nickname.into(),
+        ..Default::default()
+    })
+}
+
+/// `who` names a key with their nickname.
+fn names_a_key(r: &mut Read, who: &SigningKey) {
+    let held = NamesKeys::of(r.log(), [r.first]);
+    let (key, step) = names::next_step(who, r.log(), &held);
+    let mut change = nickname(who, "Bob");
+    names::seal_change(&mut change, &key, false);
+    r.write(who, change, Some(step));
+}
+
+#[test]
+fn a_key_somebody_names_starts_the_wait_to_name_anew_over() {
+    let (mut r, bob) = lost_in_a_group();
+    let at = r.e.may_name_anew_at().unwrap();
+    r.e.set_time(at);
+    assert!(r.e.may_name_anew_at() <= Some(at));
+    names_a_key(&mut r, &bob);
+    let _ = r.e.take();
+    let named = r.log().names_steps.values().map(|s| s.at).max().unwrap();
+    assert!(named * 1000 >= at);
+    let days = 3 * 24 * 60 * 60 * 1000;
+    assert_eq!(r.e.may_name_anew_at(), Some(named * 1000 + days));
+    assert!(!r.e.name_anew(at));
+}
+
+/// Another entry came first: once it is one that names nothing, then again,
+/// or one that names a key.
+#[test]
+fn a_naming_anew_refused_goes_once_more_and_then_its_member_is_told() {
+    for named in [false, true] {
+        let (mut r, bob) = lost_in_a_group();
+        let at = r.e.may_name_anew_at().unwrap();
+        let told = |r: &Read| {
+            let failed = |e: &&Event| matches!(e, Event::Failed { .. });
+            r.e.events.iter().filter(failed).count()
+        };
+        assert!(r.e.name_anew(at));
+        let first = r.submitted().pop().expect("it goes out");
+        let refuse = |r: &mut Read| {
+            let stale = pb::Error {
+                code: ErrorCode::StaleHead.into(),
+                ..Default::default()
+            };
+            r.answer(|p| matches!(p, Pending::Submit(_)), Reply::Error(stale));
+            r.e.fetching_entries = false;
+        };
+        refuse(&mut r);
+        if named {
+            names_a_key(&mut r, &bob);
+        } else {
+            r.write(&bob, nickname(&bob, "Bob"), None);
+        }
+        r.e.submit_next();
+        r.e.pump();
+        // Taking what goes out takes these too.
+        assert_eq!(told(&r), usize::from(named));
+        let again = r.submitted().pop();
+        if named {
+            assert!(again.is_none());
+            continue;
+        }
+        let again = again.expect("it goes once more");
+        assert_ne!(again, first);
+        assert!(r.e.renews_names_key(&open_change(&again).unwrap()));
+        refuse(&mut r);
+        r.e.submit_next();
+        r.e.pump();
+        assert_eq!(told(&r), 1);
+        assert!(r.submitted().is_empty());
+    }
 }
 
 #[test]

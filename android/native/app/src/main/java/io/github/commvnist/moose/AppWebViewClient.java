@@ -63,8 +63,9 @@ final class AppWebViewClient extends BridgeWebViewClient {
     /** The origins the view opened app pages on; only these get the app's files. */
     private final Set<String> appOrigins = ConcurrentHashMap.newKeySet();
     private final KeyBridge keys;
+    private final PushBridge pushes;
 
-    AppWebViewClient(Bridge bridge, Context context, Servers servers) {
+    AppWebViewClient(Bridge bridge, Context context, Servers servers, PushBridge.Phone notices) {
         super(bridge);
         this.context = context;
         this.assets = context.getAssets();
@@ -73,6 +74,8 @@ final class AppWebViewClient extends BridgeWebViewClient {
         PhoneKeys phone = new PhoneKeys(context);
         keys = new KeyBridge(new SystemKey(phone, phone, KeyBridge.RUN), () -> new StatFs(context.getDataDir().getPath()).getAvailableBytes(), appOrigins);
         keys.listen(bridge.getWebView());
+        pushes = new PushBridge(PushReceiver.book(context), notices, appOrigins);
+        pushes.listen(bridge.getWebView());
     }
 
     /** Runs whenever a page starts loading: the page before it is gone. */
@@ -91,11 +94,14 @@ final class AppWebViewClient extends BridgeWebViewClient {
     /**
      * Opens `url`, a page the app itself opens, and lets the view show app
      * pages on its server. A server that is new gets its way to the key store
-     * first, which only a page loaded after that has.
+     * and to notifications first, which only a page loaded after that has.
      */
     void open(WebView view, String url) {
         String origin = Routes.appOrigin(url);
-        if (origin != null && appOrigins.add(origin)) keys.listen(view);
+        if (origin != null && appOrigins.add(origin)) {
+            keys.listen(view);
+            pushes.listen(view);
+        }
         view.loadUrl(url);
     }
 
@@ -159,7 +165,9 @@ final class AppWebViewClient extends BridgeWebViewClient {
     @Override
     public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
         super.doUpdateVisitedHistory(view, url, isReload);
-        if (Routes.isAppRoot(url)) servers.remember(Routes.appOrigin(url));
+        if (!Routes.isAppRoot(url)) return;
+        servers.remember(Routes.appOrigin(url));
+        pushes.front(Routes.appOrigin(url));
     }
 
     /** Opens a web link in the person's browser instead. */

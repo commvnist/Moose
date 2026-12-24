@@ -440,7 +440,7 @@ impl Client {
                     .unwrap();
             match message {
                 WsMessage::Binary(bytes) => break bytes,
-                WsMessage::Pong(_) => continue,
+                WsMessage::Ping(_) | WsMessage::Pong(_) => continue,
                 other => panic!("expected a binary frame, got {other:?}"),
             }
         };

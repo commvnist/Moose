@@ -3,15 +3,17 @@
 // them. New names beside others who may still read the old ones are only
 // ever given from here, where that is said (`mayNameAnew`).
 
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import type { Client } from "./client";
 import { act, can, channelName, type Community } from "./Manage";
 import { CLOSED, isUnread, namesClosed } from "./names";
 import { P } from "./permissions";
-import type { Action, Screen } from "./protocol";
+import type { Action, ConversationScreen, Screen } from "./protocol";
+import { full, sentence, when } from "./dates";
+import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
-import { Told } from "./ui/Notice";
+import { Notice, say, Told } from "./ui/Notice";
 
 interface Unread {
   key: string;
@@ -52,17 +54,22 @@ function unreadHere(c: Community): Unread[] {
 /// on this device brings its key.
 export function NamesUnread({ client, screen, community }: { client: Client; screen: Screen; community: Community }) {
   const [naming, setNaming] = useState(false);
+  const from = community.nameAnewAt ?? null;
+  const due = useDue(from);
   if (!namesClosed(screen.view) && !naming) return null;
   // Who may name everything (or the roles alone), or, once one new name is
   // there, the rest.
   const all = can(community.permissions, P.manageChannels);
   const may = unreadHere(community).length > 0 && (community.namesLost || community.mayNameAnew || community.namesKey !== null);
   const some = community.namesKey !== null ? "Some names here" : "The names here";
-  const what = !may
-    ? `${some} can't be read on this device yet. A message from another member brings them back.`
-    : community.namesLost
-      ? `${some} can't be read any more: their key is gone. An older invite link to this community may still bring them back. Otherwise, give them new names.`
-      : `${some} can't be read on this device. A message from someone who can read them brings them back, or you can name ${!all ? "the roles" : community.namesKey ? "them" : "everything"} anew.`;
+  const starts = !may && due;
+  const what = starts
+    ? "The names here can't be read on this device, and nobody came who can read them. You can start them anew."
+    : !may
+      ? `${some} can't be read on this device yet. A message from another member brings them back.${from === null ? "" : ` ${sentence(`If nobody who can read them comes, you can start them anew ${when(from / 1000)}`)}`}`
+      : community.namesLost
+        ? `${some} can't be read any more: their key is gone. An older invite link to this community may still bring them back. Otherwise, give them new names.`
+        : `${some} can't be read on this device. A message from someone who can read them brings them back, or you can name ${!all ? "the roles" : community.namesKey ? "them" : "everything"} anew.`;
   return (
     <div className="names-closed">
       <p className="muted">{what}</p>
@@ -71,8 +78,82 @@ export function NamesUnread({ client, screen, community }: { client: Client; scr
           Give new names…
         </button>
       )}
+      {starts && (
+        <button type="button" onClick={() => void startAnew(client)}>
+          Start names anew…
+        </button>
+      )}
       {naming && <NewNames client={client} screen={screen} community={community} onClose={() => setNaming(false)} />}
     </div>
+  );
+}
+
+/// Whether the time `at` (Unix ms) has come, if any.
+function useDue(at: number | null): boolean {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (at === null || at <= now) return;
+    // A timer takes no more than some 24 days.
+    const timer = setTimeout(() => setNow(Date.now()), Math.min(at - now, 86_400_000));
+    return () => clearTimeout(timer);
+  }, [at, now]);
+  return at !== null && at <= now;
+}
+
+const ANEW_STAYS = "The old ones stay unreadable, unless someone who can still read them comes back. Everyone here sees that you did this.";
+
+async function startAnew(client: Client) {
+  const about = `Whoever manages this community can then give new names. ${ANEW_STAYS}`;
+  if (!(await ask({ title: "Start the names anew?", about, act: "Start anew" }))) return;
+  if (await client.request<boolean>({ op: "nameAnew" })) say("New names can be given now.");
+}
+
+/// The same for a group, whose name anyone in it may change.
+export function GroupNameUnread({ client, group, community }: { client: Client; group: ConversationScreen; community: Community }) {
+  const from = community.nameAnewAt ?? null;
+  const due = useDue(from);
+  const [error, setError] = useState<string | null>(null);
+  if (from === null) return <NamedAnew community={community} />;
+  async function start() {
+    const about = `Anyone here can then give the group a new name. ${ANEW_STAYS}`;
+    if (!(await ask({ title: "Start the group's name anew?", about, act: "Start anew" }))) return;
+    setError(null);
+    try {
+      if (await client.request<boolean>({ op: "nameAnew", key: group.key })) say("The group can be given a new name now.");
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }
+  return (
+    <>
+      <p className="muted">
+        {due
+          ? "This device can't read or change the group's name, and nobody came whose app can. You can start it anew."
+          : `This device can't read or change the group's name yet. A message from another member brings that back. ${sentence(`If nobody whose app can comes, you can start it anew ${when(from / 1000)}`)}`}
+      </p>
+      {due && (
+        <button type="button" onClick={() => void start()}>
+          Start name anew…
+        </button>
+      )}
+      {error && <Notice kind="error">{error}</Notice>}
+    </>
+  );
+}
+
+/// For a week, that somebody started the names here anew, and who.
+const TOLD_SECONDS = 7 * 86_400;
+
+export function NamedAnew({ community }: { community: Community }) {
+  const { namedAnew } = community;
+  if (!namedAnew || Date.now() / 1000 - namedAnew.at > TOLD_SECONDS) return null;
+  const by = community.members.find((m) => m.id === namedAnew.by);
+  return (
+    <p className="names-closed muted" title={full(namedAnew.at)}>
+      <span>
+        {by ? <bdi>{by.nickname || by.name}</bdi> : "Someone who left"} {sentence(`started the names here anew ${when(namedAnew.at)}`)}
+      </span>
+    </p>
   );
 }
 

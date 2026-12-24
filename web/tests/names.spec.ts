@@ -50,7 +50,7 @@ async function open(page: Page, changed: Partial<Community>, more: Partial<Scree
   await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) =>
     route.fulfill({
       contentType: "text/javascript",
-      body: `const answers = { init: { account: true }, lockState: ${JSON.stringify(lock)}, act: true };
+      body: `const answers = { init: { account: true }, lockState: ${JSON.stringify(lock)}, act: true, nameAnew: true };
         self.asked = [];
         onmessage = ({ data: { id, request } }) => {
           self.asked.push(request);
@@ -59,8 +59,10 @@ async function open(page: Page, changed: Partial<Community>, more: Partial<Scree
         };`,
     }),
   );
-  await page.goto("/");
-  await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible();
+  // Leaving the phone's width steps the history back, which calls off a
+  // page opened that moment.
+  await expect(() => page.goto("/")).toPass();
+  await expect(page.getByRole("heading", { name: more.atHome ? "Home" : "Book club" })).toBeVisible();
 }
 
 const asked = (page: Page, op: string) =>
@@ -70,15 +72,15 @@ const asked = (page: Page, op: string) =>
 /// phone, on its list where `list`.
 async function look(page: Page, name: string, list = false) {
   const dir = process.env.E2E_SHOTS;
-  for (const [width, height] of [[1280, 720], [360, 740]] as const) {
+  for (const [width, height] of [[1280, 720], [390, 844], [360, 740]] as const) {
     await page.setViewportSize({ width, height });
     const back = page.getByRole("button", { name: "Channels", exact: true });
-    if (width === 360 && list && (await back.isVisible())) await back.click();
+    if (width < 1280 && list && (await back.isVisible())) await back.click();
     for (const colorScheme of ["light", "dark"] as const) {
       await page.emulateMedia({ colorScheme });
       // The mark of what waits fades in after a second.
       await page.waitForTimeout(1_300);
-      if (dir) await page.screenshot({ path: `${dir}/${name}${width === 360 ? "-phone-360" : ""}${colorScheme === "dark" ? "-dark" : ""}.png` });
+      if (dir) await page.screenshot({ path: `${dir}/${name}${width < 1280 ? `-phone-${width}` : ""}${colorScheme === "dark" ? "-dark" : ""}.png` });
     }
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${name} at ${width}`).toBe(true);
   }
@@ -168,6 +170,64 @@ test("who may not name the channels isn't told that they can", async ({ page }) 
     await expect(page.getByText("A message from another member brings them back.")).toBeVisible();
     await expect(page.getByRole("button", { name: GIVE })).toHaveCount(0);
   }
+});
+
+test("a member who manages nothing starts the names anew once nobody came for long, and everyone sees who did", async ({ page }) => {
+  const START = "Start names anew…";
+  await open(page, { permissions: 0, nameAnewAt: Date.now() + 2 * 86_400_000 });
+  await expect(page.getByText(/If nobody who can read them comes, you can start them anew on /)).toBeVisible();
+  await expect(page.getByRole("button", { name: START })).toHaveCount(0);
+  await look(page, "121-names-wait", true);
+  await open(page, { permissions: 0, nameAnewAt: Date.now() + 9_000 });
+  await expect(page.getByRole("button", { name: START })).toHaveCount(0);
+  await page.getByRole("button", { name: START }).click({ timeout: 15_000 });
+  expect(await asked(page, "nameAnew")).toEqual([]);
+  await look(page, "122-names-start");
+  await page.getByRole("alertdialog", { name: "Start the names anew?" }).getByRole("button", { name: "Start anew" }).click();
+  await expect.poll(() => asked(page, "nameAnew")).toHaveLength(1);
+
+  const now = Date.now() / 1000;
+  await open(page, { permissions: 0, namedAnew: { by: sam, at: now - 86_400 } });
+  await expect(page.getByText(/^Sam started the names here anew on /)).toBeVisible();
+  await look(page, "123-names-started", true);
+  await open(page, { namedAnew: { by: sam, at: now - 8 * 86_400 } });
+  await expect(page.getByText(/started the names here anew/)).toHaveCount(0);
+});
+
+test("anyone in a group starts its name anew once nobody came for long", async ({ page }) => {
+  const key = "c0".repeat(32);
+  const group = (nameAnewAt: number | null): Partial<Screen> => {
+    const view: View = { me, member: true, removed: false, reading: false, hubClears: true, serverAhead: 0, newestSent: 0, community: community({ name: "", nameAnewAt, channels: [channel(1, "")], roles: [role(0, "everyone")] }) };
+    const listed = { key, name: "New group with Sam", kind: "group" as const, replaced: false };
+    return {
+      atHome: true,
+      home: {
+        ...{ friends: [], requests: [], asked: [], dmsAtHome: false, devices: [], address: "ada@here.example", displayName: "Ada", moved: null, notice: null, passwordChanged: null, newSignIns: null },
+        ...{ heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, signedOut: [] },
+        conversations: [{ ...listed, unread: false, count: 0, mentions: 0, call: null, muted: false, heard: true, other: null }],
+        conversation: {
+          ...{ ...listed, connection: "online", view, messages: {}, pending: [], uploads: [], ready: [1], waiting: [], awaits: {}, lacking: [], earlier: [], spans: {}, notice: null, banner: null, gone: false },
+          ...{ joining: null, invited: [], people: {}, host: "here.example", moveTo: [], homes: [], keptAtHome: false, network: [], reading: null, keyChange: null, readFrom: null, blocked: null },
+        },
+      },
+    };
+  };
+  const details = page.getByRole("dialog", { name: "Group details" });
+  const show = async (at: number | null) => {
+    await open(page, {}, group(at));
+    await page.getByRole("button", { name: "Group details" }).click();
+  };
+  await show(Date.now() + 2 * 86_400_000);
+  await expect(details.getByText(/If nobody whose app can comes, you can start it anew on /)).toBeVisible();
+  await expect(details.getByLabel("Group name")).toHaveCount(0);
+  await look(page, "124-group-name-start");
+  await show(Date.now() - 1);
+  await look(page, "125-group-name-due");
+  await details.getByRole("button", { name: "Start name anew…" }).click();
+  await page.getByRole("alertdialog", { name: "Start the group's name anew?" }).getByRole("button", { name: "Start anew" }).click();
+  await expect.poll(() => asked(page, "nameAnew")).toEqual([expect.objectContaining({ key })]);
+  await show(null);
+  await expect(details.getByLabel("Group name")).toBeVisible();
 });
 
 test("each name that can't be read says so, also beside those that can", () => {

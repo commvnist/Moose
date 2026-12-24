@@ -100,6 +100,13 @@ fn encoded_key_len(bytes: &[u8]) -> Option<usize> {
 }
 /// The group context extension holding the log head (private-use range).
 const HEAD_EXTENSION: u16 = 0xF0C0;
+/// The group info extension holding the names keys in a welcome (private-use
+/// range): sealed to the devices it adds, who may read where they are said
+/// anyway, so that names show before anyone writes. Releases to 0.10.0 pass
+/// over it. A byte each says which it is, before its 32.
+const NAMES_KEYS_EXTENSION: u16 = 0xF0C1;
+const FIRST_NAMES_KEY: u8 = 1;
+const NEWEST_NAMES_KEY: u8 = 2;
 const EPOCH_KEY_LABEL: &str = "moose.v1 epoch-key";
 /// HKDF info prefix giving each channel its own key from a group's epoch
 /// key: a reader of one channel's history learns nothing of another
@@ -720,9 +727,10 @@ impl Device {
     }
 
     /// Carries `key`, the log's newest names key where that isn't its first,
-    /// in bodies sealed from now on; `None` carries none. Whoever can open
-    /// the group's messages learns it, so only a group that has left out
-    /// everyone gone since may.
+    /// in bodies sealed and welcomes made from now on; `None` carries none.
+    /// Whoever can open the group's messages learns it, so only a group that
+    /// has left out everyone gone since may, and only a welcome judged at a
+    /// head no older than that.
     pub fn carry_newest_names_key(&mut self, key: Option<crate::names::NamesKey>) {
         self.newest_names_key = key;
     }
@@ -997,8 +1005,18 @@ impl Device {
         let config = MlsGroupJoinConfig::builder()
             .use_ratchet_tree_extension(false)
             .build();
-        let staged =
-            StagedWelcome::new_from_welcome(&self.provider, &config, welcome, tree).map_err(mls)?;
+        let opened =
+            ProcessedWelcome::new_from_welcome(&self.provider, &config, welcome).map_err(mls)?;
+        // Its signature is checked with the tree.
+        let names_keys = opened.unverified_group_info().extensions();
+        let names_keys = names_keys.unknown(NAMES_KEYS_EXTENSION).cloned();
+        let staged = opened
+            .into_staged_welcome(&self.provider, tree)
+            .map_err(mls)?;
+        let by = staged.welcome_sender().map_err(mls)?;
+        let by = self
+            .verified
+            .leaf_owner(by.credential(), by.signature_key().as_slice());
         let context_head =
             group_head(staged.group_context().extensions()).ok_or(EncryptionError::UnknownHead)?;
         let head = match hint {
@@ -1022,8 +1040,31 @@ impl Device {
             return Err(EncryptionError::Malformed);
         }
         group.head = Some(head);
+        group.names_keys = by.ok().zip(names_keys).map(|((by, _), keys)| {
+            let one = |which| {
+                let mut all = keys.0.chunks_exact(33);
+                all.find_map(|k| (k[0] == which).then(|| k[1..].try_into().ok())?)
+            };
+            WelcomedNamesKeys {
+                by,
+                first: one(FIRST_NAMES_KEY),
+                newest: one(NEWEST_NAMES_KEY),
+            }
+        });
         group.keep_epoch_key(&self.provider)?;
         Ok(group)
+    }
+
+    /// The names keys this device carries, as a welcome tells them.
+    fn names_keys_told(&self) -> Option<Extension> {
+        let first = self.names_key.map(|k| (FIRST_NAMES_KEY, k));
+        let newest = self.newest_names_key.map(|k| (NEWEST_NAMES_KEY, k));
+        let keys = first.into_iter().chain(newest);
+        let keys: Vec<u8> = keys.flat_map(|(n, k)| [n].into_iter().chain(k)).collect();
+        (!keys.is_empty()).then_some(Extension::Unknown(
+            NAMES_KEYS_EXTENSION,
+            UnknownExtension(keys),
+        ))
     }
 
     /// Brings a group's membership to `readers`: removes every device no
@@ -1119,9 +1160,15 @@ impl Device {
                 .propose_group_context_extensions(head_extensions(readers.head)?)
                 .map_err(mls)?
         };
+        let names_keys = self.names_keys_told().filter(|_| !group.call);
+        let builder = builder.load_psks(self.provider.storage()).map_err(mls)?;
+        let builder = match names_keys {
+            Some(keys) => builder
+                .create_group_info_with_extensions([keys])
+                .map_err(mls)?,
+            None => builder,
+        };
         let bundle = builder
-            .load_psks(self.provider.storage())
-            .map_err(mls)?
             .build(
                 self.provider.rand(),
                 self.provider.crypto(),
@@ -1788,6 +1835,18 @@ pub struct Group {
     head: Option<Head>,
     /// The head this device's own commit, not yet merged, names.
     pending_head: Option<Head>,
+    /// What the welcome it was joined by told, until taken.
+    names_keys: Option<WelcomedNamesKeys>,
+}
+
+/// The names keys a welcome told ([`Group::take_names_keys`]).
+pub struct WelcomedNamesKeys {
+    /// The member whose device made it.
+    pub by: PublicKey,
+    /// The log's first, as far as its maker says.
+    pub first: Option<crate::names::NamesKey>,
+    /// Its newest, where that is another.
+    pub newest: Option<crate::names::NamesKey>,
 }
 
 /// A channel a group carries: its current segment, where channel epoch
@@ -2196,6 +2255,7 @@ impl Group {
             verified: Verified::default(),
             head: group_head(mls.extensions()),
             pending_head: None,
+            names_keys: None,
             mls,
         })
     }
@@ -2419,6 +2479,11 @@ impl Group {
                 })
             })
             .collect())
+    }
+
+    /// The names keys told by the welcome this device joined by, once.
+    pub fn take_names_keys(&mut self) -> Option<WelcomedNamesKeys> {
+        self.names_keys.take()
     }
 
     pub fn group_id(&self) -> &[u8] {
@@ -2873,7 +2938,10 @@ pub struct ReaderTracker {
     wait: Option<Wait>,
 }
 
-/// The channels whose readers one entry changed by what it changed there.
+/// The channels whose readers one entry changed by what it changed there: only
+/// of an entry that changed a single person. Numbering them by their change is
+/// a guard besides; no such entry is known to change two that had the same
+/// readers differently.
 #[derive(Clone, Debug, Default)]
 struct Alike {
     sequence: u64,
@@ -3261,6 +3329,11 @@ impl ReaderTracker {
                 }
             }
         }
+        // Said only here, where the entry changed one person's sight or
+        // devices: channels that had the same readers then have the same ones
+        // still, if each changed. Where one entry takes different people out
+        // of two such channels, they were found whole above, and nothing is
+        // said of them.
         let mut kinds = BTreeMap::new();
         self.alike.sequence = after.head_sequence;
         for (channel, change) in changes {

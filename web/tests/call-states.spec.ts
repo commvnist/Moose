@@ -44,7 +44,7 @@ const screen: Screen = {
     passwordChanged: null, newSignIns: null, heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, signedOut: [],
     conversations: [{ key: PLACE, name: "Ana", kind: "direct", replaced: false, unread: false, count: 0, mentions: 0, call: null, muted: false, heard: true, other: null }],
     conversation: {
-      key: PLACE, name: "Ana", kind: "direct", connection: "online", view, messages: {}, pending: [], uploads: [], ready: [1], waiting: [], lacking: [], earlier: [], spans: {},
+      key: PLACE, name: "Ana", kind: "direct", connection: "online", view, messages: {}, pending: [], uploads: [], ready: [1], waiting: [], awaits: {}, lacking: [], earlier: [], spans: {},
       notice: null, banner: null, gone: false, replaced: false, joining: null, invited: [], people: {}, host: "here.example", moveTo: [],
       homes: [], keptAtHome: false, network: [], reading: null, keyChange: null, readFrom: null,
       blocked: null,
@@ -333,4 +333,20 @@ test("a join the server never answers ends and says so", async ({ page }) => {
   await page.clock.runFor(30_000);
   await expect(app.bar).toContainText("The server didn't answer.");
   expect(await app.asked("leaveCall")).toHaveLength(1);
+});
+
+test("a tab whose release is gone loads anew as a call is joined, and not as a pointer passes the button", async ({ page }) => {
+  const app = await open(page);
+  const button = page.getByRole("button", { name: "Call", exact: true });
+  await expect(button).toBeVisible();
+  let missing = 0;
+  let looked = 0;
+  await page.route(/\/assets\/livekit-client[\w.-]+\.js$/, (route) => ((missing += 1), route.fulfill({ status: 404, body: "" })));
+  await page.route(new URL("/", page.url()).href, (route) => ((looked += 1), route.fulfill({ contentType: "text/html", body: `<title>the next release</title><script type="module" src="/assets/index-next.js"></script>` })));
+  await button.hover();
+  await expect.poll(() => missing).toBeGreaterThan(0);
+  await page.waitForTimeout(1_000);
+  expect([looked, await page.title()]).toEqual([0, expect.not.stringContaining("next")]);
+  await app.call();
+  await expect(page).toHaveTitle("the next release");
 });

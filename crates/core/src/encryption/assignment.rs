@@ -107,6 +107,9 @@ pub struct Assignment {
     /// How many entries it has taken in, and the newest's sequence.
     updates: u64,
     newest: u64,
+    /// It missed an entry since its first: a digest it holds may be of
+    /// readers a channel had before that.
+    missed: bool,
 }
 
 /// The highest group name [`Assignment::rename`] takes. Names a space's own
@@ -126,6 +129,7 @@ impl Assignment {
             deleted: BTreeMap::new(),
             updates: 0,
             newest: 0,
+            missed: false,
         }
     }
 
@@ -214,9 +218,10 @@ impl Assignment {
         changed: &[Id],
     ) -> AssignmentChange {
         let sequence = after.head_sequence;
-        // Where it took in the entry before too, its digests are of the
-        // readers this one changed.
-        let follows = self.updates > 0 && self.newest + 1 == sequence;
+        // Where it took in every entry since its first, its digests are of
+        // the readers this one changed.
+        self.missed |= self.updates > 0 && self.newest + 1 != sequence;
+        let follows = self.updates > 0 && !self.missed;
         self.updates += 1;
         self.newest = sequence;
         let mut out = AssignmentChange::default();
@@ -501,11 +506,18 @@ impl Assignment {
 
 #[cfg(test)]
 impl Assignment {
-    /// This assignment, with every changed channel's digest worked out by
-    /// itself at the next entry.
-    pub(super) fn one_by_one(mut self) -> Self {
-        self.newest = u64::MAX - 1;
-        self
+    /// [`Assignment::update`], with every changed channel's digest worked
+    /// out by itself.
+    pub(super) fn update_one_by_one(
+        &mut self,
+        after: &Community,
+        tracker: &ReaderTracker,
+        changed: &[Id],
+    ) -> AssignmentChange {
+        let missed = std::mem::replace(&mut self.missed, true);
+        let change = self.update(after, tracker, changed);
+        self.missed = missed;
+        change
     }
 }
 

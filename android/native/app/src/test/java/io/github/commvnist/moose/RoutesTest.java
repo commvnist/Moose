@@ -123,6 +123,18 @@ public class RoutesTest {
         }
     }
 
+    /** From a private server's invite to the person's own server: the door at the link's end is the other server's. */
+    @Test
+    public void theWayFromAPrivateInviteHomeKeepsItsDoor() {
+        String invite = behind("https://b.example/invite#code!{D}");
+        String home = behind("https://chat.example/join?server=b.example#code!{D}");
+        assertEquals(home, Routes.pageOf(home));
+        assertTrue(Routes.isAppPage(home));
+        assertTrue(Routes.mayNavigate(invite, home, SAVED));
+        assertFalse(Routes.asksFirst(invite, home));
+        assertTrue(Routes.asksFirst(HOME, home));
+    }
+
     @Test
     public void anotherServersRootOpensOnlyWithItsDoorAndIsKeptOnlyOnceTheDoorIsGone() {
         String root = behind("https://b.example/#!{D}");
