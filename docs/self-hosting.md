@@ -540,9 +540,11 @@ nobody sees new messages, and have the channels' encryption start again.
   another machine or a new PostgreSQL after stopping the server.
 
 The server notices a database loaded into another PostgreSQL, skips message
-numbers at once, and `moose doctor` asks which of the two it was. It doesn't
-notice when a copy or snapshot of the whole disk is put back: say
-`restored yes` then. A backup from 0.7.0 or earlier can't be put back.
+numbers at once, and `moose doctor` asks which of the two it was. When a copy
+or snapshot of the whole disk is put back, it can't tell that from a machine
+that was off. If more than a day and a half is missing, the app and `moose
+doctor` ask the owner which it was. If it's less, nobody asks: say
+`restored yes` by yourself. A backup from 0.7.0 or earlier can't be put back.
 
 ## Moving to a new machine
 

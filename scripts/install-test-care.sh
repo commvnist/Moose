@@ -169,6 +169,29 @@ full_all_over() (
 check "so do start, private and doctor where Docker's data is on that disk too" "full_all_over"
 rm "$WORK/stack/filler"
 
+# The machine's disk was put back to what it was 5 days ago, or it was off.
+away() {
+    sed -i "s/^written: .*/written: $(date -u -d '-5 days' +%FT%TZ)/" "$WORK/stack/state/state"
+    does_here backup
+}
+# It has run for longer than that.
+cat > "$WORK/stand-in/docker" <<EOF
+#!/bin/sh
+case "\$*" in *State.StartedAt*) date -u -d '-9 days' +%FT%TZ; exit ;; esac
+exec "$docker" "\$@"
+EOF
+(PATH="$WORK/stand-in:$PATH"; away) || exit 1
+check "a server that ran all the time isn't asked whether it went back in time" "[ -z \"\$(told gap)\" ]"
+away
+check "one whose machine was off, or put back to an earlier state, is" "told gap | grep -q \"^\$(date -u -d '-5 days' +%F)T.*Z \$(date -u +%F)T.*Z\$\" && doctor_says 'Nothing ran on this machine from .* to '"
+does_here backup
+check "until its owner says which" "[ -n \"\$(told gap)\" ]"
+does_here restored no
+check "that it was only off" "[ -z \"\$(told gap)\" ] && ! doctor_says 'Nothing ran on this machine' > /dev/null"
+away
+does_here restored yes
+check "or that its disk went back" "[ -z \"\$(told gap)\" ] && grep -q 'set the channels. encryption up again' '$WORK/out'"
+
 if [ -d /run/systemd/system ]; then nightly="/etc/systemd/system/moose-backup.timer /etc/systemd/system/moose-backup.service"; else nightly=/etc/cron.d/moose-backup; fi
 check "doctor has nothing to say of nightly backups that are on" "! doctor_says \"isn't backed up each night\" > /dev/null"
 : > "${nightly%% *}"

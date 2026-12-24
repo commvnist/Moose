@@ -1006,6 +1006,11 @@ day_of() { date -u -d "$1" '+%-d %b %Y' 2>/dev/null; } # day_of <time>
 # (none takes the line out), and of the others what it said before. Where it
 # can't, nothing else fails for it.
 tell() { # tell [<name> <value>]...
+    (umask 022; mkdir -p "$DIR/state") 2>> "$LOG" || return 0
+    # A copy to another machine may end while a command is at work.
+    { flock -w 10 7 || :; tell_it "$@"; } 7< "$DIR/state"
+}
+tell_it() {
     local given text name value
     given=""
     while [ "$#" -gt 0 ]; do
@@ -1030,10 +1035,10 @@ tell() { # tell [<name> <value>]...
         last="$(backups | tail -n 1)"
         [ -z "$last" ] || line backup "$(date -u -d "@$(made_at "$DIR/backups/$last")" +%FT%TZ)"
         for name in backup-failed undone; do line "$name" "$(still "$name")"; done
+        line gap "$(gap_until "$now")"
         df -Pk "$(docker info -f '{{.DockerRootDir}}' 2>/dev/null)" "$DIR" 2>/dev/null \
             | awk 'NR > 1 { share = $5 + 0; if (share >= used) { used = share; free = int($4 / 1024) } } END { if (NR > 1) printf "disk-used-percent: %d\ndisk-free-mb: %d\n", used, free }'
     )" || return 0
-    (umask 022; mkdir -p "$DIR/state") 2>> "$LOG" || return 0
     # On a full disk this is to be written all the same. So it takes the place
     # of the one before the last, which has its room on the disk already, and
     # all are of one size.
@@ -1044,6 +1049,20 @@ tell() { # tell [<name> <value>]...
     [ ! -f "$TOLD" ] || ln "$TOLD" "$TOLD.last" 2>> "$LOG" || return 0
     put_in_use "$TOLD.next" "$TOLD" || return 0
     [ ! -f "$TOLD.last" ] || mv -f "$TOLD.last" "$TOLD.next"
+}
+
+# A time without a sign of life: nothing was written here for more than 36
+# hours, though it is each night, and the server was started since. The machine
+# was off then, or its disk was put back to an earlier state, which it can't
+# tell apart. Its owner can, by `restored`: until then, or for 30 days, it asks.
+gap_until() { # gap_until <now>: called where `tell_it` has its `still`
+    local before gap c
+    before="$(told written)" gap="$(still gap)"
+    c="$(container moosed)"
+    if [ -n "$before" ] && ! printf '%s' "$given" | grep -q '^gap:' && [ $(($(seconds_of "$1") - $(seconds_of "$before"))) -gt 129600 ] \
+        && [ -n "$c" ] && [ "$(seconds_of "$(docker inspect -f '{{.State.StartedAt}}' "$c" 2>/dev/null)")" -gt "$(seconds_of "$before")" ]; then
+        printf '%s %s' "$before" "$1"
+    elif [ -n "$gap" ] && [ $(($(seconds_of "$1") - $(seconds_of "${gap#* }"))) -lt 2592000 ]; then printf '%s' "$gap"; fi
 }
 
 is_newer() { [ "$1" != "$2" ] && [ "$(printf '%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]; } # is_newer <version> <than>
@@ -2624,6 +2643,7 @@ restore() { # restore [latest|<name>|<folder>] [--yes] [--key-file <file>] [--sk
         forget_environment
         get_after_restore
         restore_here "$folder"
+        tell gap ""
         say_https "$domain"
         say_restored "$folder"
     fi
@@ -2945,6 +2965,10 @@ Nothing was changed." ;;
     need_database
     query "SELECT 1" > /dev/null || fail "The database doesn't answer. Try: sudo $MOOSE start. $SAFE"
     if [ "$1" = no ]; then
+        if [ -n "$(told gap)" ]; then
+            tell gap ""
+            case "$(restore_mark)" in 'false false '*) ;; *) ok "Noted. Nothing else has to be done"; return ;; esac
+        fi
         case "$(restore_mark)" in
             'false false '*) query "DELETE FROM server_settings WHERE name = 'restored'" > /dev/null || fail "That couldn't be noted: $(last_line < "$LOG") $SAFE" ;;
             *) ok "The server had nothing to ask, so nothing was changed"; return ;;
@@ -2961,6 +2985,7 @@ Nothing was changed." ;;
     SAFE="Messages and files are untouched. Run the same command again to finish."
     start_stack || fail "The server didn't start. $(why_not) $SAFE"
     [ -z "${said:-}" ] || fail "That didn't work: $said. Your server runs as before."
+    tell gap ""
     ok "The server runs, and people's apps set the channels' encryption up again"
     say_apps_give_back
 }
@@ -3426,7 +3451,10 @@ look_at_server() {
 }
 
 look_at_restored() {
-    local mark
+    local mark gap
+    gap="$(told gap)"
+    [ -z "$gap" ] || attention "Nothing ran on this machine from $(day_of "${gap% *}") to $(day_of "${gap#* }"). Only you know whether it was off, or its disk was put back to an earlier state" \
+        "If the disk was put back, so that what was written after is missing: sudo $MOOSE restored yes. If it was only off: sudo $MOOSE restored no"
     mark="$(restore_mark 2>/dev/null)" || return 0
     case "$mark" in 'false false '*) ;; *) return 0 ;; esac
     attention "The database was put in place by hand, noticed on $(date -u -d "@${mark##* }" '+%-d %b %Y'). Only you know whether it went back in time" \
