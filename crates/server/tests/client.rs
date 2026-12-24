@@ -4663,6 +4663,68 @@ async fn a_device_waits_only_briefly_for_its_persons_other_one() {
     }
 }
 
+/// The server names no device of the owner, who appears offline: their open
+/// one lets the new one in all the same, before that starts the group anew.
+#[tokio::test]
+async fn a_device_is_let_in_at_once_where_its_person_appears_offline() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let mut away_devices = Vec::new();
+    for _ in 0..4 {
+        let bob = Person::new();
+        let mut peer = Peer::of(&server, &bob, joining()).await;
+        alongside(&mut owner_peer, peer.ready(general)).await;
+        away_devices.push(away(peer).await);
+    }
+    let asked = Request::SetStatus(pb::SetStatus {
+        hidden: Some(true),
+        ..Default::default()
+    });
+    let mut hiding = Client::login(&server, &owner).await.0;
+    hiding.request(asked).await.unwrap();
+    drop(hiding);
+    let second = SigningKey::generate();
+    let document = document_listing(&owner, &[&owner.device, &second], 2);
+    let keys = keys_for(&owner, &second, document);
+    let mut second_peer = Peer::connect(&server, keys, Intent::SignIn).await;
+    let began = std::time::Instant::now();
+    alongside(&mut owner_peer, second_peer.ready(general)).await;
+    let took = began.elapsed();
+    assert_eq!(second_peer.double.commits, 0, "let in, after {took:?}");
+    assert!(took < Duration::from_secs(6), "{took:?}");
+}
+
+/// Nor does it start the group itself after so short a wait, as its person's
+/// open device may be of a release that takes its turn late; or where more
+/// devices may read than one may start a group for.
+#[tokio::test]
+async fn a_device_waits_its_turn_where_its_person_appears_offline() {
+    for many in [false, true] {
+        let (server, owner, owner_peer, _) = set_up().await;
+        let _ = away(owner_peer).await;
+        if many {
+            absent_members(&server, 4).await;
+        } else {
+            let asked = Request::SetStatus(pb::SetStatus {
+                hidden: Some(true),
+                ..Default::default()
+            });
+            let mut hiding = Client::login(&server, &owner).await.0;
+            hiding.request(asked).await.unwrap();
+            drop(hiding);
+        }
+        let second = SigningKey::generate();
+        let document = document_listing(&owner, &[&owner.device, &second], 2);
+        let keys = keys_for(&owner, &second, document);
+        let mut second_peer = Peer::connect(&server, keys, Intent::SignIn).await;
+        second_peer.run_for(Duration::from_secs(1)).await;
+        second_peer.clock_ahead_ms = 14_000;
+        second_peer
+            .run_for(Duration::from_secs(if many { 6 } else { 1 }))
+            .await;
+        assert_eq!(second_peer.double.commits, 0, "many: {many}");
+    }
+}
+
 /// The owner's app is connected but frozen: it has its turn first.
 #[tokio::test]
 async fn a_device_nobody_adds_starts_the_group_the_others_go_on_in() {

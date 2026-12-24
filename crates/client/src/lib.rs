@@ -154,6 +154,11 @@ const UNCLAIMABLE_WAIT_MS: u64 = 60_000;
 /// the group's readers). Rank 0 and a device about to send commit at once.
 const TURN_WAIT_MS: u64 = 10_000;
 const TURN_STEP_MS: u64 = 3_000;
+/// The same for each of a member's devices where one of their own is to be
+/// added and the server ranked nobody, as it names no device of whoever
+/// appears offline: time for its ranks to come, and little more, as the new
+/// one starts the group anew soon where its member has no other open.
+const OWN_TURN_MS: u64 = 1_000;
 /// How long a device the server told another holds a change waits before
 /// trying for it again: a claim lasts 60 s on the server.
 const LEASE_WAIT_MS: u64 = 60_000;
@@ -8043,7 +8048,8 @@ impl Engine {
     /// The only device that reads there waits for nobody and claims nothing:
     /// a claim still held is one of a device that reads there no more, such
     /// as this person's from before a change of keys.
-    fn my_turn(&mut self, slot: Id, claim: bool) -> Turn {
+    /// `own`: one of this member's devices is to be added.
+    fn my_turn(&mut self, slot: Id, claim: bool, own: bool) -> Turn {
         // A replica takes no commit, whatever is queued for the hub, and a
         // hub with another log none built on this one.
         if self.sending(slot) && !self.is_reading() && !self.log_differs() {
@@ -8059,12 +8065,16 @@ impl Engine {
         };
         let head = readers.head.sequence;
         let newest = self.slot_newest(slot);
-        let me = self.device.device_key();
+        let (me, identity) = (self.device.device_key(), self.identity());
         if readers.devices.keys().eq([&me]) {
             return Turn::Now;
         }
         let now = self.now_ms;
         let s = self.slots.entry(slot).or_default();
+        let group = s.group.as_ref();
+        let present: Vec<PublicKey> = group.map_or_else(Vec::new, |g| {
+            g.members().into_iter().map(|(_, d)| d).collect()
+        });
         if s.lease == Some(head) {
             return Turn::Now;
         }
@@ -8075,10 +8085,10 @@ impl Engine {
                 now
             }
         };
-        let rank = match &s.ranked {
-            Some((h, ranked)) if *h == newest => ranked.iter().position(|d| *d == me),
-            _ => None,
-        };
+        let ranked = s.ranked.as_ref().filter(|(h, _)| *h == newest);
+        let ranked = ranked.map(|(_, ranked)| ranked);
+        let rank = ranked.and_then(|r| r.iter().position(|d| *d == me));
+        let own = own && ranked.is_none();
         let wait = match rank {
             Some(0) => 0,
             Some(r) => TURN_WAIT_MS + TURN_STEP_MS * r as u64,
@@ -8086,8 +8096,15 @@ impl Engine {
                 let order =
                     |d: &PublicKey| moose_core::encryption::committer_order(slot, newest, d);
                 let mine = order(&me);
-                let place = readers.devices.keys().filter(|d| order(d) < mine).count();
-                TURN_WAIT_MS + TURN_STEP_MS * place as u64
+                let before = |d: &&PublicKey| order(d) < mine;
+                if own {
+                    let mine = |d: &&PublicKey| readers.devices.get(d) == Some(&identity);
+                    let place = present.iter().filter(before).filter(mine).count();
+                    OWN_TURN_MS * (1 + place as u64)
+                } else {
+                    let place = readers.devices.keys().filter(before).count();
+                    TURN_WAIT_MS + TURN_STEP_MS * place as u64
+                }
             }
         };
         let at = (since + wait).max(s.lease_held_until.unwrap_or(0));
@@ -8221,7 +8238,7 @@ impl Engine {
             self.idle(slot);
             return Ok(());
         }
-        match self.my_turn(slot, true) {
+        match self.my_turn(slot, true, false) {
             Turn::Now => {}
             Turn::Later => {
                 self.idle(slot);
@@ -8352,11 +8369,13 @@ impl Engine {
             .collect();
         let extra = members.iter().any(|d| !readers.devices.contains_key(d));
         let behind = group.head().is_none_or(|h| h.sequence < newest);
+        let me = self.identity();
+        let own = (missing.iter()).any(|d| readers.devices.get(d) == Some(&me));
         if s.unordered || extra || behind || !missing.is_empty() {
             // A group started here commits its first epoch at once: its
             // turn was taken before it was made.
             if !s.unordered {
-                match self.my_turn(slot, behind || extra) {
+                match self.my_turn(slot, behind || extra, own) {
                     Turn::Now => {}
                     // Meanwhile a group behind on no entry reads and sends
                     // as it is: only a device to add awaits the commit.
