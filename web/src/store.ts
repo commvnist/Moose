@@ -1012,9 +1012,14 @@ const SIGN_IN = "signIn";
 const SIGNED_OUT = "signedOut";
 const SIGNED_OUT_KEPT = 16;
 /// How many times the files are still to be rid of a key that opened what is
-/// kept here before a lock (`wipeTraces`), and what is written for that. No
-/// number where a version before this one set the lock: twice then.
+/// kept here before a lock (`wipeTraces`), and what is written for that. With
+/// the lock's generation: a version before this one leaves the number as it is
+/// when it sets a lock of its own.
 const TRACES = "traces";
+interface Traces {
+  left: number;
+  generation: string;
+}
 /// Once at a start, and once more at the next: not all goes at once.
 const TRACES_WIPED = 2;
 const FILLER = "traces/filler";
@@ -1754,7 +1759,7 @@ export class Store {
     for (const [, name] of [ACCOUNT, SIGNING_IN, DESK, DRAFTS]) await this.exclusive(() => this.sealAgain(name, key, old));
     if (!(await this.adopted(key, old, history, opening))) return;
     this.lock = await this.changeLock(lock, (stored, s) => {
-      s.put(TRACES_WIPED, TRACES);
+      s.put({ left: TRACES_WIPED, generation: stored.generation } satisfies Traces, TRACES);
       const done: Lock = { ...stored };
       delete done.renewing;
       delete done.took;
@@ -1912,7 +1917,7 @@ export class Store {
     });
     await this.exclusive(() =>
       this.guarded(lock.generation, (s) => {
-        s.put(TRACES_WIPED, TRACES);
+        s.put({ left: TRACES_WIPED, generation: lock.generation } satisfies Traces, TRACES);
         return s.delete("key");
       }),
     );
@@ -1925,7 +1930,8 @@ export class Store {
 
   private async traces(): Promise<number> {
     if (!this.lock || this.isUnfinished()) return 0;
-    return (await call<number | undefined>(this.db, "readonly", (s) => s.get(TRACES))) ?? TRACES_WIPED;
+    const kept = await call<Traces | undefined>(this.db, "readonly", (s) => s.get(TRACES));
+    return kept?.generation === this.lock.generation ? kept.left : TRACES_WIPED;
   }
 
   /// Deletes what `wipeTraces` wrote, where the app was stopped before it did.
@@ -1940,7 +1946,8 @@ export class Store {
   async wipeTraces(): Promise<void> {
     const left = await this.traces();
     if (left <= 0) return;
-    const write = (run: (s: IDBObjectStore) => IDBRequest) => this.exclusive(() => this.guarded(this.lock?.generation ?? null, run));
+    const { generation } = this.lock!;
+    const write = (run: (s: IDBObjectStore) => IDBRequest) => this.exclusive(() => this.guarded(generation, run));
     try {
       for (let round = 0; round < FILLER_ROUNDS; round += 1) {
         const filler = Array.from({ length: FILLER_RECORDS }, () => crypto.getRandomValues(new Uint8Array(FILLER_BYTES)));
@@ -1949,7 +1956,7 @@ export class Store {
     } finally {
       await write((s) => s.delete(FILLER_OWN));
     }
-    await write((s) => s.put(left - 1, TRACES));
+    await write((s) => s.put({ left: left - 1, generation } satisfies Traces, TRACES));
   }
 
   ///
