@@ -335,6 +335,8 @@ export function NewRecoveryKey({
               {state === "copy" && "“Save…” beside your recovery key shows it. "}
               Without it, no one can change the recovery key, not even you: that keeps a stolen device from locking
               you out.
+              {state !== "copy" &&
+                " If you lost it, look under Settings › Account on your other devices: one may still have it. If not, your password or passkey is your only way in, and only a new account has a recovery key again."}
             </small>
           </label>
         )}

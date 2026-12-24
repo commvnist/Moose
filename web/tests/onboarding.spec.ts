@@ -8050,6 +8050,17 @@ test("a recovery key nobody saved is asked about in its last days, and then only
     const account = await settingsOf(page, "Account");
     await expect(account.getByText("The copy on this device can't be opened any more")).toBeVisible({ timeout: 30_000 });
     await screen(page, "85-copy-shut");
+    // Whoever lost the key hears that it takes the key to make a new one.
+    await expect(account.getByText("If you lost it, nobody can give you a new one.")).toBeVisible();
+    await account.getByRole("button", { name: "Replace recovery key…" }).click();
+    const replace = page.getByRole("dialog", { name: "New recovery key" });
+    await expect(replace).toContainText("only a new account has a recovery key again");
+    await screen(page, "85-key-lost");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await screen(page, "85-phone-key-lost");
+    await replace.getByRole("button", { name: "Cancel" }).click();
+    await screen(page, "85-phone-copy-shut");
+    await page.setViewportSize({ width: 1280, height: 800 });
     // The key typed says that its owner has it.
     await account.getByRole("button", { name: "Check recovery key…" }).click();
     const check = page.getByRole("dialog", { name: "Check your recovery key" });
