@@ -162,8 +162,14 @@ test("a server is found by its domain, however it was typed, or by an account on
 });
 
 test("a new device's link is known for what it is, and opens nothing here", () => {
-  for (const text of ["https://chat.example/link#id.key", " chat.example/link#id.key ", behind("https://chat.example/{D}/link#id.key")]) {
-    assert.equal(linkingAt(text), "chat.example", text);
+  for (const [text, type] of [
+    ["https://chat.example/link#id.key", "chat.example"],
+    [" chat.example/link#id.key ", "chat.example"],
+    // A private server opens only by its own link.
+    [behind("https://chat.example/{D}/link#id.key"), behind("https://chat.example/{D}/")],
+    [behind("https://chat.example/link#id.key!{D}"), behind("https://chat.example/{D}/")],
+  ]) {
+    assert.equal(linkingAt(text), type, text);
     assert.equal(typedLink(text), null, text);
     assert.equal(typedServer(text), null, text);
   }

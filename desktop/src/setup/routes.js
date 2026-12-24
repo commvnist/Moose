@@ -93,7 +93,8 @@ export function mayMove(from, to) {
 }
 
 /**
- * The server a new device's link (`https://chat.example/link#…`) is of, or
+ * What to type for the server a new device's link
+ * (`https://chat.example/link#…`) is of, its own link where it is private, or
  * null: it is for a device that is signed in, not for the first page.
  * @param {string} text
  * @returns {string | null}
@@ -106,8 +107,10 @@ export function linkingAt(text) {
   } catch {
     return null;
   }
-  const path = url.pathname.replace(DOOR_FIRST, "$2");
-  return isAppOrigin(url) && path === "/link" && url.hash.length > 1 ? url.host : null;
+  const [, first, page = url.pathname] = DOOR_FIRST.exec(url.pathname) ?? [];
+  const door = first ?? DOOR_LAST.exec(url.hash)?.[1];
+  if (!isAppOrigin(url) || page !== "/link" || url.hash.length <= 1) return null;
+  return door ? `${url.origin}/${door}/` : url.host;
 }
 
 /**

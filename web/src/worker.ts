@@ -8195,7 +8195,7 @@ function homeScreen(): HomeScreen | null {
     heardKeys: saved.heardKeys === true,
     // One listed again since it was signed out is shown as listed only.
     ...(ownsServer(home) && home.hostState ? { hostState: named(home, home.hostState) } : {}),
-    ...(passwordKnown === false ? { noPassword: true } : {}),
+    ...(passwordKnown === false && !movedTo() ? { noPassword: true } : {}),
     signedOut: signedOut.filter((d) => !info(keysOf(saved!).document).devices.some((l) => l.device === d.device)),
     notice: homeNotice,
   };

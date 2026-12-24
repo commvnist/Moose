@@ -757,7 +757,8 @@ export function LinkDevice({ link, onClose }: { link?: string; onClose: () => vo
         >
           <p className="muted">
             On the new device, open {location.host} in a browser, or type it in the app. Choose "Use a signed-in device" there,
-            then {inPhoneApp && canScan() ? "scan the code it shows, or paste its link here." : "paste the link it shows here."}
+            then {inPhoneApp && canScan() ? "scan the code it shows, or paste its link here." : "paste the link it shows here."} If
+            your server is private, the new device needs its link first: see "Open on another device".
           </p>
           {inPhoneApp && canScan() && (
             <button type="button" disabled={busy} onClick={() => setScanning(!scanning)}>
