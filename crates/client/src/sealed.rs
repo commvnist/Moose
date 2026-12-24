@@ -37,9 +37,9 @@ const TOP_UP: usize = 4;
 const WINDOW_MS: u64 = 5 * 60 * 1000;
 /// How long after a fetch prompted by rights narrowing another may be.
 const RIGHTS_FETCH_EVERY_MS: u64 = 3600 * 1000;
-/// How long after the hour the tokens of the one before may still be spent,
-/// as this device's clock has it (seconds): until every device has fetched
-/// new ones ([`WINDOW_MS`]).
+/// How long after the hour the tokens of the one before may still be spent
+/// at most, as this device's clock has it (seconds): until every device has
+/// asked for new ones ([`WINDOW_MS`]).
 const HOUR_BEFORE_SECONDS: u64 = WINDOW_MS / 1000;
 /// Waits between tries of a sealed request the app couldn't post (ms).
 const POST_RETRY_MS: u64 = 2000;
@@ -132,7 +132,8 @@ pub(crate) struct Sealing {
     wallet: BTreeMap<(Id, Class), Vec<Token>>,
     /// A fetch in flight: each batch's channel, class and blinded inputs.
     fetching: Option<Vec<(Id, Class, Blinded)>>,
-    /// The period it was asked for in, by this device's clock.
+    /// The period it was asked for in, by this device's clock, or one in
+    /// which it was due while the server was in another.
     asked_in: u64,
     /// When the next fixed batches are fetched, Unix ms.
     fetch_at: Option<u64>,
@@ -311,10 +312,18 @@ impl Engine {
                 || self.of_hour_before(self.sealing.period))
     }
 
-    /// Whether `period` is the hour before this one, which only just began.
+    /// Whether `period` is the hour before this one, which only just began,
+    /// and this device hasn't asked for this one's tokens nor been due to.
+    /// Once it asked, those of the hour before would tell a server that
+    /// leaves only this device's fetch unanswered whose texts they pay for.
     fn of_hour_before(&self, period: u64) -> bool {
-        period + 1 == tokens::period(self.now)
+        let now = tokens::period(self.now);
+        let due = self.sealing.hourly == Some(now)
+            && self.sealing.fetch_at.is_some_and(|at| self.now_ms >= at);
+        period + 1 == now
             && self.now % tokens::PERIOD_SECONDS < HOUR_BEFORE_SECONDS
+            && self.sealing.asked_in != now
+            && !due
     }
 
     /// Whether the server, by the clock it tells, is in the hour this device
@@ -449,7 +458,7 @@ impl Engine {
     /// Schedules and makes the fixed fetches; called as time passes and
     /// as answers arrive.
     pub(crate) fn sealing_tick(&mut self) {
-        if !self.fetches_tokens() || !self.in_servers_hour() {
+        if !self.fetches_tokens() {
             return;
         }
         let period = tokens::period(self.now);
@@ -486,6 +495,13 @@ impl Engine {
         if self.sealing.fetch_at.is_some_and(|at| self.now_ms >= at)
             && self.sealing.fetching.is_none()
         {
+            if !self.in_servers_hour() {
+                // At another random moment, so that not everyone asks as the
+                // server's hour turns.
+                self.sealing.asked_in = period;
+                self.sealing.fetch_at = Some(self.now_ms + 1 + random_below(WINDOW_MS));
+                return;
+            }
             let batches: Vec<(Id, Class, usize)> = self
                 .fixed_batches()
                 .into_iter()
@@ -512,16 +528,16 @@ impl Engine {
             return None;
         }
         let next_hour = (tokens::period(self.now) + 1) * tokens::PERIOD_SECONDS * 1000;
-        if !self.in_servers_hour() {
+        let servers_hour = (!self.in_servers_hour()).then(|| {
             let at = self.server_clock.at(self.now);
-            let left = tokens::PERIOD_SECONDS - at % tokens::PERIOD_SECONDS;
-            return Some(next_hour.min(self.now_ms + left * 1000));
-        }
+            self.now_ms + (tokens::PERIOD_SECONDS - at % tokens::PERIOD_SECONDS) * 1000
+        });
         let fetch = self.sealing.fetch_at;
         fetch
             .filter(|_| self.sealing.fetching.is_none())
             .into_iter()
             .chain([next_hour])
+            .chain(servers_hour)
             .min()
     }
 
@@ -545,6 +561,10 @@ impl Engine {
         self.device.carry_token_key(key);
         let this_hour = answer.period == tokens::period(self.now)
             || answer.period == self.sealing.asked_in && self.of_hour_before(answer.period);
+        if !this_hour && answer.period == self.sealing.asked_in {
+            // Asked for before the hour turned, and too late now.
+            return self.resume_sealed_texts();
+        }
         let rights = self.community.as_ref().map_or(0, |c| c.rights);
         if !this_hour || answer.rights < rights {
             self.sealing.clear_wallet();
@@ -804,6 +824,65 @@ mod tests {
         assert_eq!(r.e.sealed_plan(r.channel), None);
         answer(&mut r, &key, hour - 1, rights);
         assert_eq!(r.e.sealed_plan(r.channel), Some(false));
+    }
+
+    /// Someone who sends sealed and holds tokens, as the next hour starts;
+    /// they are due to ask for new ones 100 s into it.
+    fn holds_tokens_as_the_hour_turns(key: &TokenKey) -> (Read, u64) {
+        let (mut r, hour) = sender(1800);
+        let rights = r.log().rights;
+        assert_eq!(r.e.sealed_plan(r.channel), None);
+        answer(&mut r, key, hour, rights);
+        at(&mut r, hour + 1, 0);
+        r.e.sealing.hourly = Some(hour + 1);
+        r.e.sealing.fetch_at = Some(r.e.now_ms + 100_000);
+        (r, hour + 1)
+    }
+
+    #[test]
+    fn tokens_of_the_hour_before_end_as_new_ones_are_asked_for() {
+        let key = TokenKey::generate();
+        let (mut r, hour) = holds_tokens_as_the_hour_turns(&key);
+        let ch = r.channel;
+        r.e.tick((hour * tokens::PERIOD_SECONDS + 99) * 1000);
+        assert_eq!(r.e.sealed_plan(ch), Some(true));
+        r.e.tick((hour * tokens::PERIOD_SECONDS + 100) * 1000);
+        assert!(r.e.sealing.fetching.is_some());
+        // The server doesn't answer this one.
+        for seconds in [100, 298] {
+            at(&mut r, hour, seconds);
+            assert_eq!(r.e.sealed_plan(ch), None, "at {seconds} s");
+        }
+
+        // Nor does it help to tell one device that it is another hour there.
+        let (mut r, hour) = holds_tokens_as_the_hour_turns(&key);
+        let ch = r.channel;
+        at(&mut r, hour, 99);
+        r.e.server_clock.heard(r.e.now - 600, r.e.now);
+        assert_eq!(r.e.sealed_plan(ch), Some(true));
+        at(&mut r, hour, 100);
+        assert_eq!(r.e.sealed_plan(ch), Some(false), "before a tick");
+        let (mut r, hour) = holds_tokens_as_the_hour_turns(&key);
+        r.e.server_clock.heard(r.e.now - 600, r.e.now);
+        r.e.tick((hour * tokens::PERIOD_SECONDS + 100) * 1000);
+        assert!(r.e.sealing_wakeup().is_some_and(|at| at > r.e.now_ms));
+        assert_eq!(r.e.sealed_plan(ch), Some(false), "after one");
+    }
+
+    #[test]
+    fn tokens_too_late_for_their_hour_are_asked_for_again() {
+        let key = TokenKey::generate();
+        let (mut r, hour) = sender(3599);
+        let (ch, rights) = (r.channel, r.log().rights);
+        assert_eq!(r.e.sealed_plan(ch), None);
+        // Those of the new hour are due before they come.
+        at(&mut r, hour + 1, 2);
+        r.e.sealing.hourly = Some(hour + 1);
+        r.e.sealing.fetch_at = Some(r.e.now_ms);
+        answer(&mut r, &key, hour, rights);
+        assert_eq!(r.e.sealed_plan(ch), None);
+        answer(&mut r, &key, hour + 1, rights);
+        assert_eq!(r.e.sealed_plan(ch), Some(true));
     }
 
     #[test]
