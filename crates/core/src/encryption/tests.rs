@@ -2592,8 +2592,8 @@ impl Assigned {
         let before = self.shared.clone();
         let change = self.shared.update(state, tracker, changed);
         // Digests shared by channels that changed alike are those each has.
-        let mut plain = before.clone().one_by_one();
-        assert_eq!(plain.update(state, tracker, changed), change);
+        let mut plain = before.clone();
+        assert_eq!(plain.update_one_by_one(state, tracker, changed), change);
         assert_eq!(plain, self.shared);
         // The groups after every entry so far, deleted channels' included,
         // are still answered for that entry.
@@ -2614,9 +2614,12 @@ impl Assigned {
         }
         let all: Vec<Id> = state.channels.keys().copied().collect();
         self.full.update(state, tracker, &all);
-        let mut plain = self.per_channel.clone().one_by_one();
+        let mut plain = self.per_channel.clone();
         let change_here = self.per_channel.update(state, tracker, changed);
-        assert_eq!(plain.update(state, tracker, changed), change_here);
+        assert_eq!(
+            plain.update_one_by_one(state, tracker, changed),
+            change_here
+        );
         assert_eq!(plain, self.per_channel);
 
         // One group per channel, named by it, committed at the channel's
@@ -3451,6 +3454,108 @@ fn channels_that_change_alike_stay_apart_where_others_read_them() {
     assert!(alike.contains_key(&plans));
     assert_eq!(alike.get(&plans), alike.get(&notes));
     assert_ne!(group_of(plans), group_of(notes));
+}
+
+/// One role opens the view of one channel and the history of another: both
+/// are read alike while Carol has it, and not once it is taken from her.
+#[test]
+fn channels_part_where_a_role_taken_away_opened_them_differently() {
+    let (owner, carol) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &carol);
+    let (history, view) = (log.channel(&owner), log.channel(&owner));
+    let mut tracker = ReaderTracker::with_history();
+    let changed = tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
+    start_assigned(&log, &tracker, &changed);
+    let role = Change::CreateRole(pb::CreateRole {
+        name: "keyholders".into(),
+        ..Default::default()
+    });
+    track(&mut log, &mut tracker, &owner, role);
+    let keyholders = log.state.head_sequence;
+    let rights = [
+        (history, Permissions::READ_MESSAGE_HISTORY),
+        (view, Permissions::VIEW_CHANNEL),
+    ];
+    for (channel, right) in rights {
+        track(
+            &mut log,
+            &mut tracker,
+            &owner,
+            deny_everyone(channel, right),
+        );
+        let opens = Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Channel(channel)),
+            subject: Some(pb::set_overwrite::Subject::Role(keyholders)),
+            allow: right.0,
+            deny: 0,
+        });
+        track(&mut log, &mut tracker, &owner, opens);
+    }
+    let group_of = |id| ASSIGNED.with(|a| a.borrow().shared.group_of(id));
+    let roles = |roles| {
+        Change::SetMemberRoles(pb::SetMemberRoles {
+            member: carol.id().to_vec(),
+            roles,
+        })
+    };
+    for _ in 0..2 {
+        track(&mut log, &mut tracker, &owner, roles(vec![keyholders]));
+        assert_eq!(group_of(history), group_of(view));
+        track(&mut log, &mut tracker, &owner, roles(vec![]));
+        assert_ne!(log.readers(history).devices, log.readers(view).devices);
+        assert_ne!(group_of(history), group_of(view));
+    }
+}
+
+/// An assignment that wasn't told of an entry shares no digest from then
+/// on: those it holds may be old ones.
+#[test]
+fn an_assignment_that_missed_an_entry_works_out_each_channel() {
+    let people: [Person; 3] = std::array::from_fn(|_| Person::new());
+    let [owner, bob, carol] = &people;
+    let mut log = Log::found(owner);
+    log.admit(owner, bob);
+    log.admit(owner, carol);
+    let (plans, notes) = (log.channel(owner), log.channel(owner));
+    let mut tracker = ReaderTracker::with_history();
+    tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
+    let mut assignment = Assignment::new(GroupMode::Shared);
+    assignment.update(&log.state, &tracker, &[plans, notes]);
+    let one_channel = |channel, who: &Person| {
+        Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Channel(channel)),
+            subject: Some(pb::set_overwrite::Subject::Member(who.id().to_vec())),
+            allow: 0,
+            deny: Permissions::VIEW_CHANNEL.0,
+        })
+    };
+    // The first of these the assignment isn't told of; the next changes no
+    // reader.
+    let left_out = one_channel(notes, bob);
+    let nothing = Change::CreateCategory(pb::CreateCategory {
+        name: "projects".into(),
+        ..Default::default()
+    });
+    let entries = [
+        left_out,
+        nothing,
+        Change::Kick(pb::Kick {
+            member: carol.id().to_vec(),
+            ..Default::default()
+        }),
+    ];
+    for (n, change) in entries.into_iter().enumerate() {
+        let applied = log.by(owner, change);
+        let changed = tracker.observe(&log.state, &applied.effect, &|_| None);
+        if n > 0 {
+            assignment.update(&log.state, &tracker, &changed);
+        }
+    }
+    let alike = tracker.alike(log.state.head_sequence).expect("one went");
+    assert_eq!(alike.get(&plans), alike.get(&notes));
+    assert_ne!(log.readers(plans).devices, log.readers(notes).devices);
+    assert_ne!(assignment.group_of(plans), assignment.group_of(notes));
 }
 
 /// A tracker, and what it must know of the log since it was begun, found
