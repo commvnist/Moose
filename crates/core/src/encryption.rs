@@ -2942,8 +2942,9 @@ struct Access {
 /// One identity's part in the readers, as last worked out.
 #[derive(Clone, Debug, Default)]
 struct Seen {
-    /// Its devices then, sorted.
-    keys: Vec<PublicKey>,
+    /// Its devices then, sorted; None while its part was only worked out
+    /// with everyone's.
+    keys: Option<Vec<PublicKey>>,
     /// Every device key any channel's readers ever gave it: a superset of
     /// its devices in any one channel.
     placed: BTreeSet<PublicKey>,
@@ -3177,7 +3178,7 @@ impl ReaderTracker {
             keys.sort_unstable();
             keys.dedup();
             let seen = self.seen.entry(m).or_default();
-            let keys_changed = seen.keys != keys;
+            let keys_changed = seen.keys.as_ref() != Some(&keys);
             seen.placed.extend(keys.iter().copied());
             // Its permissions in a channel no overwrite touches, the same
             // in all of them, except for a bot, whose grants differ per
@@ -3249,7 +3250,7 @@ impl ReaderTracker {
                     _ => {}
                 }
             }
-            seen.keys = keys;
+            seen.keys = Some(keys);
         }
         // Said only here, where the entry changed one person's sight or
         // devices: channels that had the same readers then have the same ones
