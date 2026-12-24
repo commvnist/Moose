@@ -2373,6 +2373,22 @@ impl CommunityService {
             )
             .into());
         }
+        if let Some(Change::LostBranch(lost)) = &entry.change
+            && !self.takes_lost(c, lost, !own).await?
+        {
+            if !own {
+                return Err(ApiError::new(
+                    ErrorCode::RateLimited,
+                    "This server doesn't take this change yet. Try again later.",
+                )
+                .into());
+            }
+            return Err(ApiError::new(
+                ErrorCode::NotPermitted,
+                "This moved here more than a week ago, so who was removed on the old server since isn't removed here. Remove them here too if you still want to.",
+            )
+            .into());
+        }
         // Apply to a copy; the state moves only once the entry is stored.
         let mut next = c.clone();
         let applied = next.apply(signed).map_err(|e| Failure::from(refused(&e)))?;
@@ -2471,6 +2487,35 @@ impl CommunityService {
             .bind(self.sql_space())
             .bind(crate::failover::TELL_FOR_DAYS);
         Ok(open.fetch_one(&self.pool).await?)
+    }
+
+    /// Whether `lost`, which a member would carry over from the hub a
+    /// failover left, may still take anything from anyone in `state`: for a
+    /// week after the failover, and past it only what that hub answered
+    /// within the week ([`Self::keep_lost_side`]). Somebody removed here
+    /// since could else still remove others through that hub. One `given_back`
+    /// is taken for a week after this server was restored from a backup, and
+    /// not else: its date is its signer's word, and apps vouch by themselves.
+    async fn takes_lost(
+        &self,
+        state: &Community,
+        lost: &pb::LostBranch,
+        given_back: bool,
+    ) -> Result<bool, ServerError> {
+        let kept = {
+            let kept = self.lost_side.read().expect("lost side lock");
+            let hashes = |entries: &[Signed]| -> HashSet<_> {
+                entries.iter().map(community::entry_hash).collect()
+            };
+            kept.as_ref()
+                .is_some_and(|kept| hashes(&lost.entries).is_subset(&hashes(kept)))
+        };
+        Ok(kept
+            || (given_back && crate::db::went_back_lately(&self.pool).await?)
+            || match state.hub_moved_at {
+                Some(at) => !crate::failover::week_old(&self.pool, self.space, at).await?,
+                None => true,
+            })
     }
 
     fn remember_refused(&self, hash: [u8; 32], now: u64) {
@@ -2670,12 +2715,15 @@ impl CommunityService {
             Err(crate::moves::MessageIds::Server(e)) => return Err(e.into()),
         }
         for domain in notify {
-            sqlx::query("INSERT INTO failover_notices (space, domain) VALUES ($1, $2)")
-                .bind(self.sql_space())
-                .bind(domain.to_string())
-                .execute(&mut *tx)
-                .await
-                .map_err(ServerError::from)?;
+            sqlx::query(
+                "INSERT INTO failover_notices (space, domain, server_key)
+                 VALUES ($1, $2, (SELECT server_key FROM peers WHERE domain = $2))",
+            )
+            .bind(self.sql_space())
+            .bind(domain.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(ServerError::from)?;
         }
         tx.commit().await.map_err(ServerError::from)?;
         self.landed

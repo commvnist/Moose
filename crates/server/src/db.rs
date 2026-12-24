@@ -251,6 +251,19 @@ pub async fn after_restore(pool: &PgPool) -> Result<(), sqlx::Error> {
     done
 }
 
+/// Whether this database was put back to an earlier state within the last
+/// week, as the owner said (`moose restore`, `moose restored yes`).
+pub async fn went_back_lately(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT coalesce((SELECT (r->>'went_back')::boolean
+                             AND to_timestamp((r->>'at')::float8) > now() - interval '7 days'
+                         FROM (SELECT convert_from(value, 'UTF8')::jsonb AS r
+                               FROM server_settings WHERE name = 'restored') AS s), false)",
+    )
+    .fetch_one(pool)
+    .await
+}
+
 pub async fn setting(pool: &PgPool, name: &str) -> Result<Option<Vec<u8>>, sqlx::Error> {
     sqlx::query_scalar("SELECT value FROM server_settings WHERE name = $1")
         .bind(name)

@@ -1809,6 +1809,18 @@ interface Wakeful {
   wakeName?: string;
 }
 
+/// `state` with the communities its server took over called as they are here.
+function named(home: Conn, state: HostState): HostState {
+  const name = (space: string) => {
+    const c = [...conns.values()].find(({ host }) => {
+      const at = saved?.servers[host]?.at;
+      return at?.host === home.host && at.space === space;
+    });
+    return c?.screen.view?.community?.name;
+  };
+  return { ...state, goesOnAt: state.goesOnAt.map((g) => ({ ...g, name: name(g.space) })) };
+}
+
 /// One server's session and connection.
 interface Conn extends Wakeful {
   host: string;
@@ -8103,7 +8115,7 @@ function homeScreen(): HomeScreen | null {
     lacking: listsLacking.length > 0 ? { items: listsLacking, names: itemNames(listsLacking) } : null,
     heardKeys: saved.heardKeys === true,
     // One listed again since it was signed out is shown as listed only.
-    ...(ownsServer(home) && home.hostState ? { hostState: home.hostState } : {}),
+    ...(ownsServer(home) && home.hostState ? { hostState: named(home, home.hostState) } : {}),
     signedOut: signedOut.filter((d) => !info(keysOf(saved!).document).devices.some((l) => l.device === d.device)),
     notice: homeNotice,
   };
