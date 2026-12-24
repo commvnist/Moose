@@ -6,15 +6,17 @@ import { calls, useCall } from "./calls/live";
 import { date } from "./dates";
 import { CopyIcon } from "./icons";
 import { atRisk } from "./keep";
-import type { Screen } from "./protocol";
+import { act, type Community } from "./Manage";
+import { P } from "./permissions";
+import type { Role, Screen } from "./protocol";
 import { client } from "./session";
 import { openSettings } from "./Settings";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
-import { Notice } from "./ui/Notice";
+import { Notice, Told, say } from "./ui/Notice";
 
-type Step = "recovery" | "call" | "data" | "invite";
+type Step = "recovery" | "call" | "data" | "invite" | "admin";
 
 const WORDS: Record<Step, { about: string; open: string }> = {
   recovery: {
@@ -27,6 +29,7 @@ const WORDS: Record<Step, { about: string; open: string }> = {
     open: "See how",
   },
   invite: { about: "Nobody else is here yet. Send someone a link to join.", open: "Invite…" },
+  admin: { about: "Give someone you trust the Administrator role, in case you lose your account.", open: "Choose…" },
 };
 
 /// What this device remembers of the card: until when it is put off, and
@@ -38,6 +41,21 @@ const DATA_SEEN = "moose.dataSeen";
 /// How long a community is new: one its owner keeps to themself isn't
 /// unfinished for ever.
 const NEW_MS = 30 * 24 * 60 * 60 * 1000;
+
+/// The servers whose owner put away the step about another administrator.
+const ADMIN_SEEN = "moose.adminSeen";
+
+function adminSeen(): string[] {
+  try {
+    const seen = JSON.parse(localStorage.getItem(ADMIN_SEEN) ?? "[]");
+    return Array.isArray(seen) ? seen : [];
+  } catch {
+    return [];
+  }
+}
+
+/// Whether `role` makes who has it an administrator.
+const administers = (role: Role) => !role.everyone && (BigInt(role.permissions) & P.administrator) !== 0n;
 
 function dataWasSeen(): boolean {
   try {
@@ -72,6 +90,7 @@ function keep(next: { until: number; steps: Step[] }) {
 export function SetupCard({ screen, onInvite }: { screen: Screen; onInvite?: () => void }) {
   const [open, setOpen] = useState<Step | null>(null);
   const [{ until, steps }, setKept] = useState(kept);
+  const [noAdmin, setNoAdmin] = useState(adminSeen);
   const voice =
     screen.callCheck && screen.view?.member
       ? (screen.view.community?.channels.find((c) => c.kind === "voice" && c.canConnect) ?? null)
@@ -91,10 +110,15 @@ export function SetupCard({ screen, onInvite }: { screen: Screen; onInvite?: () 
   const left: Step[] = [];
   if (screen.recovery) left.push("recovery");
   if (voice) left.push("call");
-  const people = screen.view?.member ? (screen.view.community?.members.filter((m) => !m.bot) ?? []) : [];
+  const community = screen.view?.member ? screen.view.community : null;
+  const people = community?.members.filter((m) => !m.bot && !m.former) ?? [];
+  const owns = people.some((m) => m.owner && m.id === screen.view?.me);
   const alone = people.length === 1 && people[0].owner && people[0].joinedAt * 1000 > Date.now() - NEW_MS;
   if (data) left.push("data");
   if (alone) left.push("invite");
+  const admins = new Set(community?.roles.filter(administers).map((r) => r.id));
+  const helped = people.some((m) => !m.owner && m.roles.some((r) => admins.has(r)));
+  if (owns && people.length > 1 && !noAdmin.includes(screen.host) && (!helped || open === "admin")) left.push("admin");
   const step = left[0];
   const all = new Set([...(left.length > 0 ? steps : []), ...left]).size;
   const known = steps.join();
@@ -114,7 +138,22 @@ export function SetupCard({ screen, onInvite }: { screen: Screen; onInvite?: () 
     keep(next);
     setKept(next);
   };
-  const act = () => {
+  /// Puts away a step that needn't be done.
+  const hide =
+    step === "data"
+      ? dataSeen
+      : step === "admin"
+        ? () => {
+            const next = [...adminSeen(), screen.host];
+            setNoAdmin(next);
+            try {
+              localStorage.setItem(ADMIN_SEEN, JSON.stringify(next));
+            } catch {
+              // Storage may be off: the step then comes back at the next visit.
+            }
+          }
+        : null;
+  const go = () => {
     if (step === "invite") onInvite?.();
     else if (step === "data") {
       dataSeen();
@@ -132,10 +171,73 @@ export function SetupCard({ screen, onInvite }: { screen: Screen; onInvite?: () 
         )}
       </p>
       <p className="muted">{WORDS[step].about}</p>
-      <FormEnd quiet action={WORDS[step].open} onAction={act} cancel={step === "data" ? "Hide" : "Later"} onCancel={step === "data" ? dataSeen : later} />
+      <FormEnd quiet action={WORDS[step].open} onAction={go} cancel={hide ? "Hide" : "Later"} onCancel={hide ?? later} />
       {open === "recovery" && screen.recovery && <SaveRecoveryKey recovery={screen.recovery} until={screen.recoveryUntil} onClose={() => setOpen(null)} />}
+      {open === "admin" && community && <AppointAdmin screen={screen} community={community} onClose={() => setOpen(null)} />}
       {open === "call" && voice && <CallCheck host={screen.host} voice={voice} onClose={() => setOpen(null)} />}
     </section>
+  );
+}
+
+/// The owner picks someone to be an administrator beside them: the role is
+/// made where the community has none.
+function AppointAdmin({ screen, community, onClose }: { screen: Screen; community: Community; onClose: () => void }) {
+  const [chosen, setChosen] = useState("");
+  /// The failures there were when it was asked for.
+  const [asked, setAsked] = useState<number | null>(null);
+  const people = community.members.filter((m) => !m.bot && !m.former && !m.owner);
+  const role = community.roles.find(administers);
+  const member = people.find((m) => m.id === chosen);
+  const busy = asked === screen.failures && screen.connection === "online";
+  const done = !!role && !!member?.roles.includes(role.id);
+  // The role first, then who gets it, each once the one before is there.
+  useEffect(() => {
+    if (!busy || !member) return;
+    if (done) {
+      say(`${member.nickname || member.name} is an administrator now.`);
+      onClose();
+      return;
+    }
+    void act(
+      client,
+      role
+        ? { kind: "setMemberRoles", member: member.id, roles: [...member.roles, role.id] }
+        : { kind: "createRole", name: "Administrator", permissions: Number(P.administrator) },
+    ).then(
+      (taken) => taken || setAsked(null),
+      () => setAsked(null),
+    );
+  }, [busy, role?.id, done]);
+  return (
+    <Dialog title="Choose an administrator" onClose={onClose}>
+      <form
+        className="stack"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (member) setAsked(screen.failures);
+        }}
+      >
+        <p>
+          They can do everything here except hand over the community, and they see every channel, private ones too. If you
+          lose your account, they keep it going. Choose only someone you trust.
+        </p>
+        <label>
+          <span>Member</span>
+          <select value={chosen} onChange={(e) => setChosen(e.target.value)} disabled={busy}>
+            <option value="" disabled>
+              Choose someone
+            </option>
+            {people.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.nickname || m.name} ({m.address})
+              </option>
+            ))}
+          </select>
+        </label>
+        <Told fresh notice={screen.notice} failures={screen.failures} />
+        <FormEnd action="Make administrator" busy={busy && "Saving…"} disabled={!member} onCancel={onClose} stops />
+      </form>
+    </Dialog>
   );
 }
 

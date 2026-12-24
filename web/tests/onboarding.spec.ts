@@ -6760,6 +6760,10 @@ async function joinsQuilting(browser: Browser, owner: Page, name: string, app?: 
   await page.goto(invite);
   await page.getByLabel("What should people call you?").fill(name);
   await page.getByRole("button", { name: "Use a passkey instead" }).click();
+  if (!app) {
+    await expect(page.getByText("In the apps, sign in from a device that is signed in")).toBeVisible();
+    await screen(page, "89-with-a-passkey");
+  }
   await page.getByRole("button", { name: "Join Quilting" }).click();
   await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
   return joined;
@@ -7783,6 +7787,45 @@ test("someone who forgot their password gets on with the recovery key, a new rol
     // By itself, with nothing pressed.
     await expect(early.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 60_000 });
     await expect(early.getByText("Your device's clock is")).toHaveCount(0);
+  } finally {
+    for (const context of contexts) await context.close();
+    await end();
+  }
+});
+
+const setupOf = (page: Page) => page.getByRole("region", { name: "Finish setting up" });
+
+test("an owner makes someone an administrator once others have joined, and who joins with a passkey hears how to sign in in the apps", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const { page, end } = await oneHome(browser, 115, "ad");
+  const contexts: BrowserContext[] = [];
+  try {
+    await setupOf(page).getByRole("button", { name: "Show key" }).click();
+    await page.getByRole("button", { name: "I've saved it" }).click();
+    const { context } = await joinsQuilting(browser, page, "Bea");
+    contexts.push(context);
+    const setup = setupOf(page);
+    // What may come before it: a call, and what the browser keeps.
+    await setup.getByRole("button", { name: "Test a call" }).click();
+    const check = page.getByRole("dialog", { name: "Test a call" });
+    await check.getByRole("button", { name: "Test a call" }).click();
+    await check.getByRole("button", { name: /^(Done|Skip)$/ }).click({ timeout: 60_000 });
+    await expect(async () => {
+      if (!(await setup.textContent())?.includes("Administrator")) await setup.getByRole("button", { name: "Hide" }).click({ timeout: 1000 });
+      await expect(setup).toContainText("Give someone you trust the Administrator role", { timeout: 1000 });
+    }).toPass({ timeout: 30_000 });
+    await screen(page, "87-administrator");
+    await setup.getByRole("button", { name: "Choose…" }).click();
+    const choose = page.getByRole("dialog", { name: "Choose an administrator" });
+    await choose.getByLabel("Member").selectOption({ index: 1 });
+    await phones(page, choose, "88-phone-administrator");
+    await choose.getByRole("button", { name: "Make administrator" }).click();
+    await expect(choose).toHaveCount(0, { timeout: 30_000 });
+    await expect(setup).toHaveCount(0);
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    await page.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /Bea/ }).click();
+    await expect(page.getByRole("checkbox", { name: "Administrator" })).toBeChecked();
   } finally {
     for (const context of contexts) await context.close();
     await end();

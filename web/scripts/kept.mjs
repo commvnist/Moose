@@ -57,7 +57,7 @@ const KEPT = {
   "web/src/previews.ts": [`"moose.previews"`],
   "web/src/callVolume.ts": [`"moose.callVolumes"`],
   "web/src/appearance.ts": [`"moose.appearance"`],
-  "web/src/Setup.tsx": [`"moose.setup"`],
+  "web/src/Setup.tsx": [`"moose.setup"`, `"moose.adminSeen"`],
   "web/sw/sw.js": [`\`moose-\${RELEASE}\``, `startsWith("moose-")`, `"moose-push"`],
   "web/public/manifest.webmanifest": ['"id": "/"'],
   // The apps: another id is another app beside the first, without its data.
