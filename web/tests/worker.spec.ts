@@ -2528,12 +2528,46 @@ test("the page learns whom a channel waits for", async ({ context }) => {
   expect(await awaits()).toEqual({ 2: "others" });
 });
 
-test("changes lost with the connection are kept where they were made, in their order", async ({ context }) => {
+test("changes lost with the connection are kept where they were made until they were read", async ({ context }) => {
   await device(context);
-  const one = await tab(context);
-  const lost = (place: string) => one.worker.evaluate((place) => (globalThis as any).inside.sessionOf(place).screen.changesLost, place);
-  for (const [place, space] of [[ROOM, "7"], [HOME, ""]] as const) {
-    for (const message of ["The channel wasn't renamed.", "The role wasn't made."]) await says(one, HOME, { space, events: [{ type: "changeLost", message }] });
-    expect(await lost(place)).toEqual(["The channel wasn't renamed.", "The role wasn't made."]);
-  }
+  const first = await tab(context);
+  const lost = (tab: Tab, place: string) => tab.worker.evaluate((place) => (globalThis as any).inside.sessionOf(place).screen.changesLost, place);
+  const both = ["Bea's ban wasn't made.", "The role wasn't made."];
+  for (const message of both) await says(first, HOME, { space: "7", events: [{ type: "changeLost", message }] });
+  expect(await lost(first, ROOM)).toEqual(both);
+  expect(await lost(first, OTHER)).toEqual([]);
+  await first.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  const other = await tab(context);
+  expect(await lost(other, ROOM)).toEqual(both);
+  await first.page.close();
+
+  await ask(other, { op: "changeLostRead", key: ROOM, text: both[1] });
+  expect(await lost(other, ROOM)).toEqual(both);
+  await ask(other, { op: "changeLostRead", key: ROOM, text: both[0] });
+  expect(await lost(other, ROOM)).toEqual([both[1]]);
+  await other.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  const third = await tab(context);
+  expect(await lost(third, ROOM)).toEqual([both[1]]);
+  // Read in one tab, it is in the others.
+  await ask(third, { op: "changeLostRead", key: ROOM, text: both[1] });
+  await expect.poll(() => lost(other, ROOM)).toEqual([]);
+  await third.page.close();
+  await other.page.close();
+  const last = await tab(context);
+  expect(await lost(last, ROOM)).toEqual([]);
+
+  // Signing out leaves none, and what is on the disk before is sealed.
+  await says(last, HOME, { space: "7", events: [{ type: "changeLost", message: both[0] }] });
+  await last.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  const drafts = () =>
+    last.page.evaluate(async () => {
+      const db = await new Promise<IDBDatabase>((done) => (indexedDB.open("moose").onsuccess = (e) => done((e.target as IDBOpenDBRequest).result)));
+      const all = db.transaction("kv").objectStore("kv").get("drafts");
+      const kept = await new Promise<any>((done) => (all.onsuccess = () => done(all.result)));
+      db.close();
+      return kept === undefined ? null : kept.data instanceof ArrayBuffer && !new TextDecoder().decode(kept.data).includes("Bea");
+    });
+  expect(await drafts()).toBe(true);
+  await ask(last, { op: "signOutHere", anyway: true });
+  expect(await drafts()).toBe(null);
 });
