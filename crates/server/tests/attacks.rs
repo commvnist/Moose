@@ -1,0 +1,290 @@
+//! What a hostile server, and a hostile member, may try against members'
+//! statuses, names keys and texts sent without a sender: each against the
+//! app of someone who joined for real, then handed what the attacker made.
+//! What the honest server refuses by itself is in statuses.rs and
+//! delivery.rs.
+//!
+//! Set MOOSE_TEST_DATABASE_URL as tests/gateway.rs says.
+
+#[path = "common/app.rs"]
+mod app;
+mod common;
+
+use app::*;
+use common::*;
+use moose_core::names::{self, Field, NamesKey, NamesKeys};
+use moose_core::status::{self, Status};
+use moose_core::tokens::{self, Class, TokenKey};
+
+fn frame(frame: Frame) -> Vec<u8> {
+    let frame = pb::ServerFrame {
+        frame: Some(frame),
+        space: 0,
+    };
+    frame.encode_to_vec()
+}
+
+// -- Statuses ---------------------------------------------------------------
+
+/// Tells `app` that `member`'s status is now `sealed`, as its server would.
+fn told_status(app: &mut App, member: &Person, sealed: &[u8]) {
+    let row = pb::StatusRow {
+        member: member.id().to_vec(),
+        tag: vec![sealed[40]; 8],
+        sealed: sealed.to_vec(),
+    };
+    let event = pb::event::Event::StatusChanged(pb::StatusChanged { row: Some(row) });
+    let event = pb::Event { event: Some(event) };
+    let now = app.clock();
+    let frame = frame(Frame::Event(event));
+    app.engine.receive(&frame, now).unwrap();
+}
+
+fn said(changed_at: u64, text: &str) -> Status {
+    Status {
+        changed_at,
+        text: text.into(),
+        own_text: true,
+        ..Status::default()
+    }
+}
+
+fn shows(app: &App, member: &Person) -> Option<String> {
+    app.engine.status_of(&member.id()).map(|s| s.text)
+}
+
+/// The server holds every status anyone set, and Mallory the names key: the
+/// two together make no member say what they don't.
+#[tokio::test]
+async fn nobody_is_shown_a_status_its_member_does_not_have_there() {
+    let (server, owner, mut owner_app, general) = set_up(|_| ()).await;
+    let (bob, mallory, alice) = (Person::new(), Person::new(), Person::new());
+    let mut bob_app = App::joining(&server, &bob).await;
+    let mut mallory_app = App::joining(&server, &mallory).await;
+    let mut app = App::joining(&server, &alice).await;
+    app.engine.use_statuses();
+    let everyone = [&mut owner_app, &mut bob_app, &mut mallory_app, &mut app];
+    run("all joined", everyone, |a| {
+        a.iter()
+            .all(|a| a.engine.community().map_or(0, |c| c.members.len()) == 4)
+    })
+    .await;
+    // The names key comes with a message.
+    let others = [&mut bob_app, &mut mallory_app, &mut app];
+    say(&mut owner_app, general, "hello", others).await;
+    let log = app.engine.community().unwrap().clone();
+    let key = mallory_app.engine.newest_names_key_held().unwrap();
+    let by = |who: &Person, status: &Status| status::seal(&log, &key, &who.device, status).unwrap();
+
+    let first = by(&bob, &said(1_000, "at lunch"));
+    let second = by(&bob, &said(2_000, "back"));
+    told_status(&mut app, &bob, &first);
+    assert_eq!(shows(&app, &bob).as_deref(), Some("at lunch"));
+    told_status(&mut app, &bob, &second);
+    assert_eq!(shows(&app, &bob).as_deref(), Some("back"));
+
+    // One he had before, his given as another's, one Mallory signed for
+    // him, one he set in another community, and one changed on the way.
+    told_status(&mut app, &bob, &first);
+    assert_eq!(shows(&app, &bob), None);
+    told_status(&mut app, &owner, &second);
+    assert_eq!(shows(&app, &owner), None);
+    told_status(&mut app, &bob, &by(&mallory, &said(3_000, "I quit")));
+    assert_eq!(shows(&app, &bob), None);
+    let mut elsewhere = log.clone();
+    elsewhere.root_hash[0] ^= 1;
+    let there = status::seal(&elsewhere, &key, &bob.device, &said(3_000, "on holiday"));
+    told_status(&mut app, &bob, &there.unwrap());
+    assert_eq!(shows(&app, &bob), None);
+    let mut changed = second.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    told_status(&mut app, &bob, &changed);
+    assert_eq!(shows(&app, &bob), None);
+
+    // None of it keeps his own from being shown.
+    told_status(&mut app, &bob, &second);
+    assert_eq!(shows(&app, &bob).as_deref(), Some("back"));
+}
+
+// -- Names keys -------------------------------------------------------------
+
+/// A member can name a key and link what they like as an older one. Whoever
+/// holds the right keys keeps them, and nobody takes a wrong one.
+#[tokio::test]
+async fn a_member_passes_no_wrong_key_off_as_one_the_log_names() {
+    let (server, _owner, mut owner_app, general) = set_up(|_| ()).await;
+    let mallory = Person::new();
+    let mut app = App::joining(&server, &mallory).await;
+    say(&mut owner_app, general, "hello", [&mut app]).await;
+    let log = app.engine.community().unwrap();
+    let first = app.engine.newest_names_key_held().unwrap();
+    let wrong: NamesKey = [7; 32];
+
+    // The step says it links the first key, and seals another.
+    let (theirs, id) = names::new_key(&mallory.identity);
+    let step = pb::NamesKeyStep {
+        key_id: id.to_vec(),
+        older: vec![pb::OlderKey {
+            key_id: log.names_key_id.unwrap().to_vec(),
+            sealed: names::seal(&theirs, Field::OlderKey, &wrong),
+        }],
+    };
+    let nickname = Change::SetNickname(pb::SetNickname {
+        member: mallory.id().to_vec(),
+        nickname: "Mal".into(),
+        ..Default::default()
+    });
+    let entry = moose_core::community::sign_naming_entry(
+        &mallory.identity,
+        log.head_sequence + 1,
+        Some(log.head_hash),
+        now(),
+        nickname,
+        Some(step),
+    );
+    let mut log = log.clone();
+    log.apply(&entry).unwrap();
+    assert_eq!(log.names_key_newest, Some(id), "the step counts");
+
+    let read = NamesKeys::of(&log, [theirs]);
+    assert!(read.holds(&theirs));
+    assert!(!read.holds(&wrong) && read.get(&log.names_key_id.unwrap()).is_none());
+    let mut both = NamesKeys::of(&log, [first]);
+    assert!(both.learn(&log, theirs) && !both.learn(&log, wrong));
+    assert_eq!(both.get(&log.names_key_id.unwrap()), Some(first));
+
+    // Told as the newest in a message, a key the log doesn't name is no key.
+    app.engine.offer_names_key(wrong);
+    assert_eq!(app.engine.newest_names_key_held(), Some(first));
+    assert!(!app.engine.names_keys().holds(&wrong));
+}
+
+/// The page of an invite is given the sealed name and the way to it by the
+/// server, which holds no key: it can show no name of its own making.
+#[test]
+fn a_server_shows_no_name_of_its_own_on_an_invites_page() {
+    let who = SigningKey::generate();
+    let ((linked, id), (own, own_id)) = (names::new_key(&who), names::new_key(&who));
+    let (name, field) = ("Trust me", Field::CommunityName);
+    let real = names::seal(&linked, field, b"Friends");
+    assert_eq!(
+        names::open_name(&linked, &real, &[]).as_deref(),
+        Some("Friends")
+    );
+    let forged = names::seal(&own, field, name.as_bytes());
+    let step = |key_id: &names::KeyId, under: &NamesKey| pb::NamesKeyStep {
+        key_id: key_id.to_vec(),
+        older: vec![pb::OlderKey {
+            key_id: own_id.to_vec(),
+            sealed: names::seal(under, Field::OlderKey, &own),
+        }],
+    };
+    // Its check made that of the key in the link, or with steps to its key.
+    let mut same_check = forged.clone();
+    same_check[..8].copy_from_slice(&names::check(&linked));
+    assert_eq!(names::open_name(&linked, &same_check, &[]), None);
+    for steps in [
+        vec![],
+        vec![step(&id, &own)],
+        vec![step(&own_id, &own)],
+        vec![step(&own_id, &own); 10_000],
+    ] {
+        assert_eq!(names::open_name(&linked, &forged, &steps), None);
+    }
+    // Another field's value, sealed by a member, is no name either.
+    let nickname = names::seal(&linked, Field::Nickname, name.as_bytes());
+    assert_eq!(names::open_name(&linked, &nickname, &[]), None);
+}
+
+// -- Texts without a sender ---------------------------------------------------
+
+/// How a server answers a member's request for tokens.
+struct Issuer {
+    key: TokenKey,
+    /// The key it says that is.
+    says: [u8; 32],
+    rights: u64,
+}
+
+impl Issuer {
+    fn answer(&self, request: &Request) -> Option<Reply> {
+        let Request::GetSendTokens(asked) = request else {
+            return None;
+        };
+        let period = tokens::period(now());
+        let batches = asked.batches.iter().map(|b| {
+            let class = Class::from_u32(b.class).unwrap();
+            let info = tokens::info(0, class, b.channel, self.rights, period);
+            let issued = self.key.issue(&info, &b.blinded).unwrap();
+            pb::IssuedTokens {
+                evaluated: issued.evaluated,
+                proof: issued.proof,
+            }
+        });
+        Some(Reply::SendTokens(pb::SendTokens {
+            key: self.says.to_vec(),
+            rights: self.rights,
+            period,
+            batches: batches.collect(),
+        }))
+    }
+}
+
+/// Has `app` say `body` where `issuer` answers its request for tokens, and
+/// gives back whether the text first goes with no sender.
+async fn goes_sealed(app: &mut App, channel: u64, body: &str, issuer: Issuer) -> bool {
+    app.instead = Some(Box::new(move |request| issuer.answer(request)));
+    app.sent.clear();
+    app.engine.set_sealed_sending(true);
+    app.say(channel, body);
+    let text = |app: &App| {
+        app.sent.iter().find_map(|r| match r {
+            Request::SendMessage(m) => Some(m.payment.is_some()),
+            _ => None,
+        })
+    };
+    run("the text sent", [&mut *app], |[a]| text(a).is_some()).await;
+    let asked = |r: &Request| matches!(r, Request::GetSendTokens(_));
+    assert!(app.sent.iter().any(asked), "it asked for tokens first");
+    text(app).unwrap()
+}
+
+/// A server that gives one member tokens it would know again gets their
+/// texts signed in, as they are sent without tokens, and never as if they
+/// told nobody who wrote them.
+#[tokio::test]
+async fn tokens_made_to_know_their_member_again_are_never_spent() {
+    let (server, _owner, mut owner_app, general) = set_up(|_| ()).await;
+    let people = [(); 3].map(|()| Person::new());
+    let mut apps = Vec::new();
+    for person in &people {
+        apps.push(App::joining(&server, person).await);
+    }
+    let [honest, proof, rights] = &mut apps[..] else {
+        unreachable!()
+    };
+    say(
+        &mut owner_app,
+        general,
+        "hello",
+        [&mut *honest, &mut *proof, &mut *rights],
+    )
+    .await;
+    let log_rights = owner_app.engine.community().unwrap().rights;
+    let everyones = TokenKey::generate();
+    let secret = everyones.secret();
+    let everyone = || TokenKey::from_secret(&secret).unwrap();
+    let issuer = |key, rights| Issuer {
+        key,
+        says: everyones.public(),
+        rights,
+    };
+    let fair = issuer(everyone(), log_rights);
+    assert!(goes_sealed(honest, general, "one", fair).await);
+    // Made with a key of its own for one member.
+    let marking = issuer(TokenKey::generate(), log_rights);
+    assert!(!goes_sealed(proof, general, "two", marking).await);
+    // Made out for rights that only one member is told of.
+    let ahead = issuer(everyone(), log_rights + 1);
+    assert!(!goes_sealed(rights, general, "three", ahead).await);
+}
