@@ -82,6 +82,20 @@ export function flac(b: Bytes): Bytes[] {
   return [bytesOf("fLaC"), ...kept];
 }
 
+/// Blocks from `at` to `end` that say more than how it is played become room.
+export function emptyFlac(b: Uint8Array, at: number, end: number) {
+  while (at < end) {
+    need(at + 4 <= end);
+    const next = at + 4 + (b[at + 1] << 16) + (b[at + 2] << 8) + b[at + 3];
+    need(next <= end);
+    if (!FLAC_KEPT.includes(b[at] & 0x7f)) {
+      b[at] = (b[at] & 0x80) | 1;
+      b.fill(0, at + 4, next);
+    }
+    at = next;
+  }
+}
+
 // -- WAV ----------------------------------------------------------------------------
 
 export function wav(b: Bytes): Bytes[] {
@@ -172,4 +186,25 @@ function sumOf(page: Uint8Array): number {
   let sum = 0;
   for (const byte of page) sum = (sum << 8) ^ SUMS[(sum >>> 24) ^ byte];
   return sum >>> 0;
+}
+
+/// What a WebM gives a track's coder to start with can hold the notes an Ogg
+/// or a FLAC has: they are emptied.
+export function emptyNotesOf(b: Uint8Array, from: number, end: number) {
+  if (ascii(b, from, 4) === "fLaC") return emptyFlac(b, from + 4, end);
+  // Three packets: how long the first two are, then all of them.
+  if (b[from] !== 2) return;
+  let at = from + 1;
+  const [first, second] = [0, 0].map(() => {
+    let length = 0;
+    do length += b[at];
+    while (b[at++] === 255 && at < end);
+    return length;
+  });
+  const kind = OGG.find((k) => ascii(b, at, k.starts.length) === k.starts);
+  if (!kind) return;
+  const notes = at + first;
+  need(notes + second <= end && second >= kind.notes.length && ascii(b, notes, 7) === kind.notes.slice(0, 7));
+  b.fill(0, notes, notes + second);
+  b.set(bytesOf(kind.notes), notes);
 }

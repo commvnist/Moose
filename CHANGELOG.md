@@ -20,7 +20,7 @@ in the apps, so the Android and desktop apps need this version too.
   compressed again. Unticked, the file goes exactly as it is, under its own
   name.
 - **Videos and sound are covered too:** MP4, MOV, WebM and MKV; MP3, M4A, AAC,
-  WAV, FLAC and Ogg. The tracks in which phones, action cameras and drones
+  WAV, FLAC and Ogg (Opus, Vorbis, Theora). The tracks in which phones, action cameras and drones
   write their position are removed, and with them subtitles inside the file. A
   WebM or MKV with subtitles can't be cleaned, and Moose tells you so.
   Music loses its title, artist and cover.

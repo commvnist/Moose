@@ -178,6 +178,41 @@ test("a film loses its places, times, maker and names, where they stand, and pla
   await expect(clean(whole.subarray(0, whole.length - 200), "video/mp4")).rejects.toBeInstanceOf(Uncleanable);
 });
 
+/// A film with sound that isn't compressed, each sample said to be of `one`
+/// byte or bytes, and what a car's camera puts after it.
+function driven(picture: Buffer, one: number, after: string) {
+  const whole = film(picture);
+  const sound = Buffer.alloc(400, 5);
+  const sowt = box("sowt", Buffer.alloc(6), u16(1), Buffer.alloc(8), u16(1), u16(16), u32(0), u32(48_000 * 65_536));
+  const build = (at: number) =>
+    box(
+      "trak",
+      full("tkhd", 0, WHEN, u32(3), u32(0), u32(4), Buffer.alloc(16), IDENTITY, u32(0), u32(0)),
+      box(
+        "mdia",
+        full("mdhd", 0, WHEN, u32(48_000), u32(200), u32(0)),
+        full("hdlr", 0, u32(0), text("soun"), Buffer.alloc(13)),
+        box("minf", full("smhd", 0, u32(0)), box("stbl", full("stsd", 0, u32(1), sowt), full("stts", 0, u32(1), u32(200), u32(1)), full("stsc", 0, u32(1), u32(1), u32(200), u32(1)), full("stsz", 0, u32(one), u32(200)), full("stco", 0, u32(1), u32(at)))),
+      ),
+    );
+  // The track goes into the film's head; what it plays, after the film.
+  const at = whole.indexOf("moov") - 4;
+  const size = whole.readUInt32BE(at);
+  const grown = build(0).length;
+  const out = cat(whole.subarray(0, at), u32(size + grown), whole.subarray(at + 4, at + size), build(whole.length + grown + 8), whole.subarray(at + size), box("mdat", sound, text(after)));
+  for (let i = out.indexOf("stco"); i >= 0 && i < at + size; i = out.indexOf("stco", i + 1)) out.writeUInt32BE(out.readUInt32BE(i + 12) + grown, i + 12);
+  return out;
+}
+
+test("what a car's camera hides after sound that isn't compressed goes, or the film isn't sent", async ({ page }) => {
+  const picture = await frame(page);
+  const left = await clean(driven(picture, 2, `freeGPS ${SECRET}`), "video/mp4");
+  expect([left.includes(SECRET), left.includes("freeGPS"), left.includes(Buffer.alloc(400, 5)), left.includes(picture)]).toEqual([false, false, true, true]);
+  // Where the samples' size is only said to be 1, more of the sound could follow.
+  expect((await clean(driven(picture, 1, ""), "video/mp4")).includes(Buffer.alloc(400, 5))).toBe(true);
+  await expect(clean(driven(picture, 1, `freeGPS ${SECRET}`), "video/mp4")).rejects.toBeInstanceOf(Uncleanable);
+});
+
 test("a browser's own recordings are cleaned and play the same", async ({ page }) => {
   for (const type of ["video/webm", "video/mp4"]) {
     const plain = await recorded(page, type);
@@ -208,6 +243,17 @@ test("a WebM loses its title, time, tags, attachments and what isn't known", asy
   const left = await clean(dirty, "video/webm");
   expect([left.includes(SECRET), left.includes("TTTTTTTT"), left.length]).toEqual([false, false, dirty.length]);
   expect(await seen(page, left, "video/webm")).toBe(await seen(page, plain, "video/webm"));
+  // Two joined are refused: the second would be lost.
+  await expect(clean(cat(plain, plain), "video/webm")).rejects.toBeInstanceOf(Uncleanable);
+  // What its coder starts with can hold an Ogg's notes, or a FLAC's.
+  const vorbis = cat(Buffer.from([2, 30, 40]), text("\x01vorbis"), Buffer.alloc(23), text("\x03vorbis"), text(SECRET), Buffer.alloc(13), text("\x05vorbis setup"));
+  const flac = cat(text("fLaC"), Buffer.from([0, 0, 0, 4, 1, 2, 3, 4, 0x84, 0, 0, SECRET.length]), text(SECRET));
+  for (const start of [vorbis, flac]) {
+    const film = cat(plain.subarray(0, at), element("1654ae6b", element("ae", element("83", Buffer.from([2])), element("63a2", start))), plain.subarray(at));
+    const without = await clean(film, "video/webm");
+    expect([without.includes(SECRET), without.length]).toEqual([false, film.length]);
+    if (start === vorbis) expect([without.includes("\x01vorbis"), without.includes("\x05vorbis setup")]).toEqual([true, true]);
+  }
   // Words to read along lie among the pictures: such a film is refused.
   const words = element("1654ae6b", element("ae", element("d7", Buffer.from([3])), element("83", Buffer.from([0x11]))));
   await expect(clean(cat(plain.subarray(0, at), words, plain.subarray(at)), "video/webm")).rejects.toBeInstanceOf(Uncleanable);

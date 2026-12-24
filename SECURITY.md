@@ -60,9 +60,9 @@ server sees is under [Security model](README.md#security-model).
 - **Hidden data in files,** such as who wrote a document, is sent along to
   everyone in the chat. The server can't read it. The apps remove it, unless the
   sender unticks that, from photos (JPEG, PNG, WebP, GIF, HEIC, AVIF, TIFF, JPEG
-  XL), videos (MP4, MOV, WebM, MKV) and sound (MP3, M4A, AAC, WAV, FLAC, Ogg)
-  before they are sealed. PDF, Office and raw camera files and other videos are
-  sent as they are, with a note to the sender; ZIP files and all others without
+  XL), videos (MP4, MOV, WebM, MKV) and sound (MP3, M4A, AAC, WAV, FLAC, and Ogg
+  with Opus, Vorbis or Theora) before they are sealed. PDF, Office and raw camera
+  files and other videos are sent as they are, with a note to the sender; ZIP files and all others without
   one. What a coder writes into the picture or the sound itself, such as its own
   name, stays, as does the mark of an MP4's kind, which some makers have their
   own of. What older apps send isn't changed.

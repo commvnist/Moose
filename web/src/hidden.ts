@@ -27,7 +27,7 @@ export type Stays = "author" | "camera";
 
 const RAW = "3fr arw cr2 cr3 crw dcr dng erf gpr iiq kdc mos mrw nef nrw orf pef raf rw2 rwl sr2 srf srw x3f".split(" ");
 /// Of these a browser may not know that they are pictures, films or sound.
-const OTHERS = "mts m2ts m2t ts avi wmv asf wma flv mpg mpeg vob dv amr caf aif aiff psd".split(" ");
+const OTHERS = "mts m2ts m2t ts avi wmv asf wma flv mpg mpeg vob dv amr caf aif aiff ape wv mka mxf psd jp2".split(" ");
 const WRITTEN = "pdf doc docx docm dot dotx dotm xls xlsx xlsm xlsb xlt xltx xltm ppt pptx pptm pps ppsx ppsm pot potx potm odt ods odp odg rtf pages numbers key epub".split(" ");
 
 const endOf = (name: string) => /\.([a-z0-9]+)$/i.exec(name)?.[1].toLowerCase() ?? "";

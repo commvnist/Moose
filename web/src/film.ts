@@ -4,6 +4,7 @@
 // is compressed anew.
 
 import { ascii, boxes, type Box, type Bytes, bytesOf, clearTimes, Damaged, need, overwriteBetween, viewOf } from "./bytes";
+import { emptyFlac, emptyNotesOf } from "./sound";
 
 // -- MP4 and MOV, also with sound alone ---------------------------------------------
 
@@ -56,8 +57,12 @@ export function mp4(b: Bytes): Bytes[] {
       if (!track.played) return;
       for (const [from, to] of chunks[i]) {
         need(to <= kept.length);
-        // Old sound gives one size that needn't be its bytes: up to what follows.
-        played.push([from, track.sized ? to : Math.max(to, after(starts, from) ?? kept.length)]);
+        played.push([from, to]);
+        if (track.one.sure) continue;
+        // Up to what follows there may be more of it, or what no table names,
+        // such as a car camera's places: which of them can't be told.
+        const room = tops.find((t) => t.kind === "mdat" && t.from <= from && from < t.end);
+        need(!!room && kept.subarray(to, Math.min(after(starts, from) ?? room.end, room.end)).every((n) => n === 0));
       }
     });
     overwriteBetween(kept, tops.filter((t) => t.kind === "mdat"), played);
@@ -88,8 +93,9 @@ interface Track {
   box: Box;
   id: number;
   played: boolean;
-  /// Its samples' sizes are given one by one.
-  sized: boolean;
+  /// The bytes of each sample, where all have as many; 0 where they are given
+  /// one by one. Old sound can say 1 whatever it is: not `sure`, then.
+  one: { bytes: number; sure: boolean };
   /// How they lie in the file.
   table: Box[];
 }
@@ -115,13 +121,33 @@ function trackOf(b: Uint8Array, box: Box): Track {
     box,
     id: v.getUint32(head.from + (b[head.from] === 1 ? 20 : 12)),
     played: PLAYED.includes(kind),
-    sized: !sizes || v.getUint32(sizes.from + 4) === 0,
+    one: sizes ? sizeOfEach(b, kind, table, v.getUint32(sizes.from + 4)) : { bytes: 0, sure: true },
     table,
   };
 }
 
+/// Bytes for one sample of sound that isn't compressed; 0 is as it says itself.
+const PLAIN: Record<string, number> = { "raw ": 0, "NONE": 0, twos: 0, sowt: 0, lpcm: 0, ulaw: 1, alaw: 1, in24: 3, in32: 4, fl32: 4, fl64: 8 };
+
+function sizeOfEach(b: Uint8Array, kind: string, table: Box[], given: number): Track["one"] {
+  const described = table.find((t) => t.kind === "stsd");
+  if (given === 0 || kind !== "soun" || !described) return { bytes: given, sure: true };
+  const v = viewOf(b);
+  const [entry] = boxes(b, described.from + 8, described.end);
+  need(!!entry && entry.end - entry.from >= 28);
+  const version = v.getUint16(entry.from + 8);
+  if (version === 1 && given === 1 && entry.end - entry.from >= 44) {
+    const [samples, bytes] = [v.getUint32(entry.from + 28), v.getUint32(entry.from + 36)];
+    if (samples > 0 && bytes > 0) return { bytes: bytes / samples, sure: bytes === samples };
+  }
+  const plain = PLAIN[entry.kind];
+  if (plain === undefined || version === 2) return { bytes: given, sure: given > 1 };
+  const bytes = v.getUint16(entry.from + 16) * (plain || Math.ceil(v.getUint16(entry.from + 18) / 8));
+  return { bytes: Math.max(given, bytes), sure: given === bytes };
+}
+
 /// Where in the file each run of a track's samples lies.
-function chunksOf(b: Uint8Array, { table }: Track): [number, number][] {
+function chunksOf(b: Uint8Array, { table, one }: Track): [number, number][] {
   const v = viewOf(b);
   const of = (kind: string) => table.find((t) => t.kind === kind);
   const [runs, places, far, sizes, small] = [of("stsc"), of("stco"), of("co64"), of("stsz"), of("stz2")];
@@ -131,12 +157,10 @@ function chunksOf(b: Uint8Array, { table }: Track): [number, number][] {
   const step = places ? 4 : 8;
   need(placed.from + 8 + count * step <= placed.end);
   const samples = v.getUint32((sizes ?? small)!.from + 8);
-  const one = sizes ? v.getUint32(sizes.from + 4) : 0;
   const bits = small ? b[small.from + 7] : 32;
   const from = (sizes ?? small)!.from + 12;
-  need(one > 0 || ([4, 8, 16, 32].includes(bits) && from + Math.ceil((samples * bits) / 8) <= (sizes ?? small)!.end));
+  need(one.bytes > 0 || ([4, 8, 16, 32].includes(bits) && from + Math.ceil((samples * bits) / 8) <= (sizes ?? small)!.end));
   const sizeOf = (i: number) => {
-    if (one > 0) return one;
     if (bits === 32) return v.getUint32(from + i * 4);
     if (bits === 16) return v.getUint16(from + i * 2);
     if (bits === 8) return b[from + i];
@@ -152,7 +176,7 @@ function chunksOf(b: Uint8Array, { table }: Track): [number, number][] {
     const at = placed.from + 8 + chunk * step;
     const start = step === 4 ? v.getUint32(at) : Number(v.getBigUint64(at));
     let length = 0;
-    if (one > 0) length = holds * one;
+    if (one.bytes > 0) length = Math.ceil(holds * one.bytes);
     else for (let i = 0; i < holds; i++) length += sizeOf(sample + i);
     sample += holds;
     out.push([start, start + length]);
@@ -191,6 +215,7 @@ function cleanTrack(b: Uint8Array, track: Box, left: Set<number>) {
     for (const entry of boxes(b, part.from + 8, part.end)) {
       // Whose coder made it, and that one's name.
       if (entry.end - entry.from >= 16) b.fill(0, entry.from + 12, entry.from + 16);
+      if (entry.kind === "fLaC") for (const part of boxes(b, entry.from + 28, entry.end)) if (part.kind === "dfLa") emptyFlac(b, part.from + 4, part.end);
       if (film && entry.end - entry.from >= 78) b.fill(0, entry.from + 42, entry.from + 74);
     }
   }
@@ -217,6 +242,7 @@ function clearName(b: Uint8Array, box: Box) {
 
 // -- WebM and Matroska --------------------------------------------------------------
 
+const HEAD = 0x1a45dfa3;
 const [SEGMENT, CLUSTER, INFO, TRACKS, TAGS, ATTACHED, VOID] = [0x18538067, 0x1f43b675, 0x1549a966, 0x1654ae6b, 0x1254c367, 0x1941a469, 0xec];
 /// A sum of what stands beside it, which no longer holds.
 const SUM = 0xbf;
@@ -231,7 +257,7 @@ const INFO_NOTES = [0x7ba9, 0x4461, 0x7384, 0x3c83ab, 0x3e83bb, 0x73a4, 0x3cb923
 const INFO_APPS = [0x4d80, 0x5741];
 /// A track's name, its coder's and what is attached to it.
 const TRACK_NOTES = [0x536e, 0x258688, 0x7446];
-const [TRACK, TRACK_KIND] = [0xae, 0x83];
+const [TRACK, TRACK_KIND, CODER_START] = [0xae, 0x83, 0x63a2];
 
 interface Element {
   id: number;
@@ -282,7 +308,7 @@ export function matroska(b: Bytes): Bytes[] {
       at = cleanCluster(b, e.from, e.end === null ? end : Math.min(e.end, end), e.end === null);
       continue;
     }
-    need(e.end !== null && e.end <= end);
+    need(e.end !== null && e.end <= end && e.id !== HEAD);
     if (e.id === INFO) {
       for (const part of elements(b, e.from, e.end)) {
         if (INFO_NOTES.includes(part.id) || part.id === SUM) toVoid(b, part.at, part.end);
@@ -299,6 +325,7 @@ export function matroska(b: Bytes): Bytes[] {
           // Film or sound. Words to read along can be places, and lie among
           // the others.
           if (part.id === TRACK_KIND) need([1, 2, 3].includes(b[part.end - 1]));
+          if (part.id === CODER_START) emptyNotesOf(b, part.from, part.end);
           if (part.id === VOID || TRACK_NOTES.includes(part.id) || part.id === SUM) toVoid(b, part.at, part.end);
         }
       }
@@ -306,6 +333,8 @@ export function matroska(b: Bytes): Bytes[] {
     at = e.end;
   }
   need(played);
+  // Another film joined to this one would be lost.
+  for (let next = b.indexOf(0x1a, end); next >= 0; next = b.indexOf(0x1a, next + 1)) need(ascii(b, next, 4) !== "\x1a\x45\xdf\xa3");
   return [b.subarray(0, end)];
 }
 
@@ -314,7 +343,7 @@ function cleanCluster(b: Uint8Array, from: number, end: number, open: boolean): 
   for (let at = from; at < end; ) {
     const e = elementAt(b, at);
     if (open && IN_SEGMENT.includes(e.id)) return at;
-    need(e.end !== null);
+    need(e.end !== null && e.id !== HEAD);
     if (!IN_CLUSTER.includes(e.id)) toVoid(b, at, Math.min(e.end, end));
     // The last one may be cut short, as the recording ended.
     at = e.end;
