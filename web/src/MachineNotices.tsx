@@ -33,7 +33,7 @@ export function useServerTrouble(state: HostState | undefined): Trouble | null {
 
 export function ServerTrouble({ state, trouble }: { state: HostState; trouble: Trouble }) {
   return (
-    <div className="banner" role="region" aria-label="Your server">
+    <div className="banner waits" role="region" aria-label="Your server">
       <p role="status">{trouble.text.split("`").map((part, i) => (i % 2 ? <code key={i}>{part}</code> : part))}</p>
       <div className="row">
         <button type="button" onClick={() => settings.set({ away: putAway(state, settings.get().away, trouble) })}>
@@ -86,7 +86,7 @@ export function useLowRoom(): number | null {
 
 export function LowRoom({ free }: { free: number }) {
   return (
-    <div className="banner" role="region" aria-label="This computer's disk">
+    <div className="banner waits" role="region" aria-label="This computer's disk">
       <p role="status">
         This computer's disk is almost full: {sizeText(free)} left. Once it's full, Moose can't send or receive anything here. Free up
         some space.

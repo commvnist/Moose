@@ -90,7 +90,7 @@ const screen = (hostState?: HostState, more: Partial<Screen> = {}): Screen => ({
   ...more,
 });
 
-async function open(page: Page, first: Screen) {
+async function open(page: Page, first: Screen, pane?: "main") {
   await page.unroute(/\/assets\/worker-[\w-]+\.js$/);
   await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) =>
     route.fulfill({
@@ -107,7 +107,7 @@ async function open(page: Page, first: Screen) {
   // Leaving the phone's width steps the history back, which calls off a
   // page opened that moment.
   await expect(() => page.goto("/")).toPass();
-  await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: pane === "main" ? "general" : "Book club" })).toBeVisible();
 }
 const show = (page: Page, set: Partial<Screen>) => page.workers()[0].evaluate((set) => (self as unknown as { show(s: unknown): void }).show(set), set);
 
@@ -217,4 +217,36 @@ test("changes that weren't made are said one after the other, each until it was 
   await expect.poll(asked).toEqual([{ op: "changeLostRead", text: long }]);
   await show(page, { changesLost: [next] });
   await expect(line.getByRole("alert")).toHaveText(next);
+});
+
+test("one thing at a time stands over a phone's messages", async ({ page }) => {
+  const lost = "The connection dropped before the new channel was saved, so it wasn't made. Check how things are now, then try again.";
+  const banner = page.getByRole("region", { name: "A change that wasn't made" });
+  const card = page.getByRole("main").getByRole("region", { name: "Finish setting up" });
+  const server = page.getByRole("region", { name: "Your server" });
+  const look = async (name: string) => {
+    const dir = process.env.E2E_SHOTS;
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme });
+      if (dir) await page.waitForTimeout(500);
+      if (dir) await page.screenshot({ path: `${dir}/${name}-phone-360${colorScheme === "dark" ? "-dark" : ""}.png` });
+    }
+    // Messages keep half of the screen, and there is somewhere to write.
+    expect((await page.getByRole("log").boundingBox())!.height).toBeGreaterThan(320);
+    await expect(page.getByRole("textbox", { name: "Message #general" })).toBeInViewport({ ratio: 1 });
+  };
+  await page.setViewportSize({ width: 360, height: 740 });
+  await open(page, screen({ ...well, backupFailed: failed }, { recoveryState: "plain", changesLost: [lost] }), "main");
+  await expect(banner).toBeVisible();
+  await expect(card).toHaveCount(0);
+  await expect(server).toHaveCount(0);
+  await look("127-one-at-a-time-lost");
+  await show(page, { changesLost: [] });
+  await expect(card).toBeVisible();
+  await expect(server).toHaveCount(0);
+  await look("128-one-at-a-time-card");
+  await card.getByRole("button", { name: "Later" }).click();
+  await expect(card).toHaveCount(0);
+  await expect(server).toBeVisible();
+  await look("129-one-at-a-time-server");
 });
