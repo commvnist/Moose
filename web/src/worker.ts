@@ -1849,6 +1849,8 @@ interface Conn extends Wakeful {
   /// community, and when that was asked.
   hostState?: HostState;
   hostStateAsked?: number;
+  /// It signed in since.
+  hostStateDue?: boolean;
   /// Conversations hosted on this server, by key.
   spaces: Map<string, Space>;
   /// Spaces asked for, answered in order.
@@ -3288,6 +3290,8 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         }
         askForCopies(c);
         backToHub(c);
+        // What was wrong with the server may be mended by now.
+        c.hostStateDue = true;
         queueMicrotask(askHostState);
         // The account's work at home. A member key's connection reaching
         // another community there doesn't start it; the home's own
@@ -7959,16 +7963,19 @@ function presenceIn(s: Space | null): Presence | null {
   return other ? { online: other.online, ...(other.status ? { status: other.status } : {}) } : null;
 }
 
-/// How often the owner's app asks how its server's machine is doing.
+/// How often the owner's app asks how its server's machine is doing, and
+/// after how long at the soonest once it signed in again.
 const HOST_STATE_MS = 3_600_000;
+const HOST_STATE_AGAIN_MS = 60_000;
 
 /// Asks this account's own server how its machine is doing, once this
-/// account owns the community there and an hour has gone by. A server before
+/// account owns the community there and it is time. A server before
 /// 0.11 refuses, and nothing shows.
 function askHostState() {
   const c = saved?.home ? conns.get(saved.home) : undefined;
-  if (!ownsServer(c) || !c.signedIn || !c.session || Date.now() - (c.hostStateAsked ?? 0) < HOST_STATE_MS) return;
+  if (!ownsServer(c) || !c.signedIn || !c.session || Date.now() - (c.hostStateAsked ?? 0) < (c.hostStateDue ? HOST_STATE_AGAIN_MS : HOST_STATE_MS)) return;
   c.hostStateAsked = Date.now();
+  c.hostStateDue = false;
   c.session.fetch_host_state(Date.now());
   flush(c);
 }

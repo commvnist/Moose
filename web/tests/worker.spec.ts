@@ -1719,6 +1719,25 @@ test("an account that owns its server's community is told how the machine does, 
   // Nothing else a server says of it gets into the app's words.
   await says(app, HOME, { space: "", events: [{ type: "hostState", ...state, newer: "1`sudo sh`", undone: 1e18 }] });
   expect(await shown()).toEqual(state);
+
+  // Asked again as it signs in again, at most once a minute, else each hour.
+  const minutesOn = (minutes: number) =>
+    app.worker.evaluate(
+      ([home, ms]) => {
+        const { inside } = globalThis as any;
+        inside.conns.get(home).hostStateAsked -= ms;
+        inside.askHostState();
+      },
+      [HOME, minutes * 60_000] as const,
+    );
+  await minutesOn(2);
+  expect(await asked()).toBe(1);
+  await minutesOn(60);
+  expect(await asked()).toBe(2);
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  expect(await asked()).toBe(2);
+  await minutesOn(2);
+  expect(await asked()).toBe(3);
 });
 
 test("the servers named to keep a community's copy say how it is, and one that doesn't answer holds up none", async ({ context }) => {
