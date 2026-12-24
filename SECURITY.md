@@ -29,4 +29,34 @@ than what has run there. What that protects against and what it doesn't is in
 to check a release by hand in [docs/releases.md](docs/releases.md).
 
 The project has reviewed its own security. Fixes are listed under
-Security in [CHANGELOG.md](CHANGELOG.md); some findings are still open.
+Security in [CHANGELOG.md](CHANGELOG.md).
+
+## Known limits
+
+These are known and need no report. Others that matter to members are in the
+README under [What Moose can't do](README.md#what-moose-cant-do), and what a
+server sees is under [Security model](README.md#security-model).
+
+- **Backups on another machine.** Whoever takes over your server gets the key
+  for the copies on another machine. With it they can fill that disk and add
+  false backups there, but not read, change or delete what is there.
+- **Updates at night.** New versions install themselves only if you turn that
+  on. They are checked against the release key like any other; whoever has
+  that key could then reach such servers without anyone typing a command.
+- **A removed device** still knows the account's keys until its owner uses
+  "Change keys".
+- **A suspended account, or a device removed from an account that has had more
+  than 100 removed,** could with a changed app still send for up to two hours.
+  Removing the person from the community ends that at once.
+- **An unsaved recovery key** can be read on the unlocked device that made it
+  for 30 days. After that only the password or passkey opens the copy there.
+  Someone with the files of that device, if it isn't locked, can then guess at
+  the password, slowed down by the server; whoever runs the server can guess
+  without a limit.
+- **Keys on Windows, macOS and in browsers** lie beside what they open, unless
+  the person sets a lock. On Android and Linux the system can keep them. After
+  a lock is set, traces of the old key can stay in the files for a while,
+  except in the desktop app, which clears them where there is room.
+- **A member with a changed app** can keep names or statuses from showing for
+  others, or claim another person's device as theirs so that it isn't let in.
+  They read nothing by it, and it ends once they are removed.
