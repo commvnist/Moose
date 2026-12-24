@@ -991,6 +991,23 @@ const EPOCH = "epoch";
 /// change of the account's keys keeps it. In the messages' database too
 /// (`META`). A tab writes and deletes only under the one it opened with.
 const SIGN_IN = "signIn";
+/// The devices signed out here lately, as `deviceMark` names them: a device
+/// that signed out never comes back, as each sign-in makes a new one.
+const SIGNED_OUT = "signedOut";
+const SIGNED_OUT_KEPT = 16;
+
+/// Names the device of `account`, and says nothing about it.
+async function deviceMark(account: { identity?: unknown } | null): Promise<string | null> {
+  if (typeof account?.identity !== "string") return null;
+  try {
+    const { deviceSeed } = JSON.parse(account.identity) as { deviceSeed?: string };
+    if (!deviceSeed) return null;
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`moose signed out ${deviceSeed}`)));
+    return Array.from(digest.subarray(0, 16), (b) => b.toString(16).padStart(2, "0")).join("");
+  } catch {
+    return null;
+  }
+}
 /// Set until the messages of an account no longer here are deleted, which
 /// the next start does if this one can't.
 const FORGETTING = "forgetting";
@@ -1090,6 +1107,8 @@ export class Store {
   room: (took?: number) => Promise<number | null> = () => Promise.resolve(null);
   /// Hears that something that didn't open was set aside.
   onAside: () => void = () => {};
+  /// The device of the account here, as `deviceMark` names it.
+  private device: string | null = null;
 
   /// Opens this browser's store, locked when a lock was set.
   static async open(): Promise<Store> {
@@ -1852,8 +1871,19 @@ export class Store {
     await this.exclusive(() => this.guarded(lock.generation, (s) => s.delete("key")));
   }
 
+  ///
+  /// Not one that was signed out here: a tab of 0.9.2, asleep since before
+  /// that, wrote it over the account here now, and what is kept isn't its own.
   async load(): Promise<Saved | SavedV1 | null> {
-    return this.read<Saved | SavedV1>(ACCOUNT);
+    const account = await this.read<Saved | SavedV1>(ACCOUNT);
+    const device = await deviceMark(account);
+    const out = device && (await call<string[] | undefined>(this.db, "readonly", (s) => s.get(SIGNED_OUT)));
+    if (out && out.includes(device)) {
+      console.error("moose: the account kept here is one that was signed out: it isn't opened");
+      return null;
+    }
+    this.device = device;
+    return account;
   }
 
   /// The texts queued since what `load` reads was saved. None where another
@@ -1884,10 +1914,12 @@ export class Store {
       const at = ACCOUNT.indexOf(name);
       // Both read before anything is awaited, so that they agree.
       const unkept = (this.held ?? this.history)?.unwritten() ?? [];
-      const [sealed, rest] = await Promise.all([
+      const [sealed, rest, device] = await Promise.all([
         seal(this.key!, saved),
         unkept.length > 0 ? seal(this.key!, unkept) : null,
+        deviceMark(saved),
       ]);
+      this.device = device;
       const queued = texts.length > 0 ? await seal(this.key!, { after: mark(sealed), texts } satisfies Beside) : null;
       const epoch = anew ? randomId() : this.epoch;
       // No account is kept without one: there was no room for it at first.
@@ -2061,10 +2093,15 @@ export class Store {
       for (const name of [...ACCOUNT, ...Object.values(QUEUED), ...SIGNING_IN, ...DESK, ...DRAFTS, ...UNKEPT, "lock", AUTHS, RECOVERY, TRIAL]) s.delete(name);
       for (const name of UNKEPT) s.delete(since(name));
       s.delete(IDBKeyRange.bound(`${ASIDE}/`, `${ASIDE}/\uffff`));
+      if (this.device) {
+        const out = (await request<string[] | undefined>(s.get(SIGNED_OUT))) ?? [];
+        s.put([...out.filter((each) => each !== this.device), this.device].slice(-SIGNED_OUT_KEPT), SIGNED_OUT);
+      }
       s.put(next, SIGN_IN);
       s.put(true, FORGETTING);
     });
     this.signIn = next;
+    this.device = null;
     this.lock = null;
     this.history?.end();
     this.history = null;

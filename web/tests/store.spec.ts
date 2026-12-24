@@ -912,6 +912,33 @@ test("a picture goes with its message, whichever way that goes, and those shown 
   expect(found.past).toContain(5);
 });
 
+test("an account that a sleeping tab of 0.9.2 writes back after a new sign-in isn't opened", async ({ tab }) => {
+  const page = await tab();
+  const found = await page.evaluate(async () => {
+    const { Store } = await import("/src/store.ts" as string);
+    const before = await import("/tests/data/store-0.9.2.js" as string);
+    const account = (deviceSeed: string, token: string) => ({ servers: {}, identity: JSON.stringify({ deviceSeed }), token });
+    const was = account("one", "signed out");
+    await store.save(was, []);
+    const asleep = await before.Store.open();
+    await store.forget();
+    await store.begin();
+    await store.save(account("two", "signed in"), []);
+    const loads = async () => (await (await Store.open()).load())?.token ?? null;
+    const first = await loads();
+    // 0.9.2 opened since: what it saves is the account's own, of new keys too.
+    const back = await before.Store.open();
+    await back.load();
+    await back.save(account("three", "saved by 0.9.2"), []);
+    const second = await loads();
+    await asleep.save(was, []);
+    const third = await loads();
+    await store.save(account("two", "signed in"), []);
+    return [first, second, third, await loads()];
+  });
+  expect(found).toEqual(["signed in", "saved by 0.9.2", null, "signed in"]);
+});
+
 test("a tab that opened before another set a lock deletes nothing", async ({ tab }) => {
   const page = await tab();
   await sweeping(page);
