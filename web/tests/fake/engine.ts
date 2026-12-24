@@ -126,6 +126,10 @@ class Engine {
   }
   inherit_names_keys() {}
   relay_through() {}
+  create_upload() {
+    this.events.push({ type: "uploadReady", handle: 1, blob: b64(new Uint8Array(16).fill(7)), token: "t" });
+    return 1;
+  }
   join_call() {
     this.out.push(bytes({ joins: this.space }));
   }

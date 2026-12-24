@@ -141,7 +141,13 @@ async function loaded(context: BrowserContext, script = "/src/worker.ts"): Promi
   const page = await context.newPage();
   await page.goto(origin);
   const started = page.waitForEvent("worker");
-  await page.evaluate((url) => void new Worker(url, { type: "module" }), script);
+  await page.evaluate((url) => {
+    const worker = new Worker(url, { type: "module" });
+    // As the page of a browser, which can't say how much of the disk is free.
+    worker.addEventListener("message", ({ data }) => {
+      if (data.type === "system" && data.call === "freeSpace") worker.postMessage({ id: -1, request: { op: "systemAnswer", id: data.id, answer: { error: "none" } } });
+    });
+  }, script);
   const worker = await started;
   await expect.poll(() => worker.evaluate(() => "inside" in globalThis)).toBe(true);
   return { page, worker };
@@ -430,6 +436,70 @@ test("a place that a reply needs shows once it is known, without a server too", 
   await expect.poll(() => shows(two)).toEqual(["stays", "", "a reply", "another"]);
   // The page hears that one lies before them.
   await expect.poll(() => two.worker.evaluate((room) => (globalThis as any).inside.spans(room)[1]?.before, ROOM)).toBe(1);
+});
+
+test("a picture sent is shown and kept without being fetched, and goes with its message", async ({ context }) => {
+  await device(context);
+  /// Has the server at hand count what is fetched, and answer none of it.
+  const counting = ({ worker }: Tab) =>
+    worker.evaluate(() => {
+      const g = globalThis as any;
+      g.fetched = 0;
+      // A test's own profile is given little room.
+      navigator.storage.estimate = async () => ({ usage: 0, quota: 10e9 });
+      g.fetch = (from: unknown) => ((g.fetched += String(from).includes("/media/") ? 1 : 0), Promise.reject(new TypeError("offline")));
+      g.XMLHttpRequest = class {
+        upload = {};
+        status = 204;
+        open() {}
+        setRequestHeader() {}
+        send(this: any) {
+          setTimeout(() => this.onload());
+        }
+      };
+    });
+  const one = await tab(context);
+  await counting(one);
+  const sent = await one.worker.evaluate(async (room) => {
+    const { inside } = globalThis as any;
+    const file = new File([new Uint8Array(100_000).fill(5)], "p.png", { type: "image/png" });
+    const id = await inside.serve({ op: "attach", conversation: room, channel: 1, file, size: { width: 9, height: 9 } });
+    await new Promise((done) => setTimeout(done, 300));
+    await inside.serve({ op: "send", conversation: room, key: "k1", channel: 1, text: "with it", files: [id] });
+    return inside.sessionOf(room).session.texts[0].ref;
+  }, ROOM);
+  const blob = "BwcHBwcHBwcHBwcHBwcHBw";
+  const carried = { blob, readSecret: "s", key: "its key", name: "p.png", type: "image/png", size: 100_000, width: 9, height: 9 };
+  await says(one, HOME, { space: "7", takes: "with it", events: [message(1, "with it", { sender: "me", ref: sent, hash: "h1", attachments: [carried] })] });
+  await expect.poll(() => shows(one)).toEqual(["with it"]);
+  const picture = ({ worker }: Tab) =>
+    worker.evaluate(async (room) => {
+      const g = globalThis as any;
+      const made: Blob | string = await g.inside.serve({ op: "openFile", where: room, channel: 1, message: 1, index: 0 }).catch((e: Error) => e.message);
+      const bytes = typeof made === "string" ? made : new Uint8Array(await made.arrayBuffer());
+      return typeof bytes === "string" ? bytes : [bytes.length, bytes[0], bytes.at(-1), g.fetched];
+    }, ROOM);
+  /// How many pictures are on the disk.
+  const files = ({ worker }: Tab) =>
+    worker.evaluate(
+      () =>
+        new Promise<number>((done) => {
+          const asked = indexedDB.open("moose-history");
+          asked.onsuccess = () => {
+            const count = asked.result.transaction("meta").objectStore("meta").count(IDBKeyRange.bound(["file"], ["file", []]));
+            count.onsuccess = () => (asked.result.close(), done(count.result));
+          };
+        }),
+    );
+  expect(await picture(one)).toEqual([100_000, 5, 5, 0]);
+  await expect.poll(() => files(one)).toBe(1);
+  await one.page.close();
+  const two = await tab(context);
+  await counting(two);
+  await expect.poll(() => shows(two)).toEqual(["with it"]);
+  expect(await picture(two)).toEqual([100_000, 5, 5, 0]);
+  await says(two, HOME, { space: "7", events: [message(2, "", { targetRef: sent, deletion: { target: 1 } }), message(3, "", { sender: "me", targetRef: sent, deletion: { target: 1 } })] });
+  await expect.poll(() => files(two)).toBe(0);
 });
 
 test("one's own message keeps its time once a clock that was behind is put right", async ({ context }) => {

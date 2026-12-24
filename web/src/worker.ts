@@ -986,7 +986,8 @@ const ROOM_UNKNOWN = "The app couldn't tell how much room this device has left, 
 
 /// `Store.room` for this app.
 async function needRoom(took?: number): Promise<number | null> {
-  const room = await roomToSeal(took);
+  let room = await roomToSeal(took);
+  if (took === undefined && typeof room !== "string" && room.short > 0 && (await history?.makeRoom().catch(() => false))) room = await roomToSeal(took);
   // What began isn't held up by a missing answer, which may never come.
   if (room === "none" || (room === "later" && took !== undefined)) return null;
   if (room === "later") throw new Problem(ROOM_UNKNOWN);
@@ -3459,7 +3460,11 @@ function addMessage(
   // Kept by the message that carries them, so another message naming the
   // same file with other secrets changes nothing of this one's. A message
   // shown from what this device kept takes them again as it arrives.
-  m.attachments.forEach((a, index) =>
+  // One given up may have arrived all the same, its answer lost.
+  const sent = m.ref ? screen.pending.find((p) => p.ref === m.ref) : undefined;
+  const files = sent && outgoing.get(sent.key)?.files;
+  m.attachments.forEach((a, index) => {
+    const its = files?.[index];
     fileSecrets.set(where, m.channel, m.id, index, {
       blob: a.blob,
       readSecret: a.readSecret,
@@ -3467,10 +3472,9 @@ function addMessage(
       type: a.type,
       size: a.size,
       paddedSize: a.paddedSize ?? 0,
-    }),
-  );
-  // One given up may have arrived all the same, its answer lost.
-  const sent = m.ref ? screen.pending.find((p) => p.ref === m.ref) : undefined;
+      ...(its && its.blob === a.blob && its.key === a.key && shownInline(a.type, a.size) ? { sent: its.file } : {}),
+    });
+  });
   if (sent) {
     screen.pending = screen.pending.filter((p) => p !== sent);
     settled(sent.key, "arrived");
@@ -6584,6 +6588,41 @@ async function fetchFile(where: string, channel: number, message: number, index:
   } catch {
     throw new Problem(UNOPENABLE);
   }
+  const opens = (sealed: Uint8Array) => {
+    const type = shownInline(f.type, f.size) || SOUND_TYPES.includes(f.type) || VIDEO_TYPES.includes(f.type) ? f.type : "application/octet-stream";
+    return cutToSize(openFile(sealed, f.key, type), f.size, type);
+  };
+  // Only pictures: they show by themselves, at each start.
+  const k = shownInline(f.type, f.size) ? placeKnown(where) : null;
+  const place = k && placeOf(where, k);
+  const keep = async (sealed: Uint8Array) => {
+    if (place && (await roomForPictures())) await history?.keepFile(place, channel, message, index, f.blob, sealed);
+  };
+  const unkept = (error: unknown) => console.warn(`moose: a picture isn't kept: ${error instanceof Error ? error.name : typeof error}`);
+  if (f.sent) {
+    const { sent } = f;
+    delete f.sent;
+    try {
+      // Sealed as it was for the server: a file's key seals the same bytes
+      // the same way.
+      const sealed = new Uint8Array(await (await sealFile(sent, f.key)).arrayBuffer());
+      if (sealed.length === expected) {
+        const opened = opens(sealed);
+        void keep(sealed).catch(unkept);
+        return opened;
+      }
+    } catch {
+      // Changed or gone on this device since: the server has it.
+    }
+  }
+  if (place) {
+    const kept = await history?.file(place, channel, message, index, f.blob).catch(() => null);
+    try {
+      if (kept?.length === expected) return opens(kept);
+    } catch {
+      // Damaged here: fetched again.
+    }
+  }
   let response: Response;
   try {
     response = await fetch(`${originOf(host)}/v1/media/${hexOf(f.blob)}${named}`, {
@@ -6602,11 +6641,25 @@ async function fetchFile(where: string, channel: number, message: number, index:
     throw new Problem(e instanceof WrongLength ? UNOPENABLE : "The download was cut off. Try again.");
   }
   try {
-    const type = shownInline(f.type, f.size) || SOUND_TYPES.includes(f.type) || VIDEO_TYPES.includes(f.type) ? f.type : "application/octet-stream";
-    return cutToSize(openFile(sealed, f.key, type), f.size, type);
+    const opened = opens(sealed);
+    void keep(sealed).catch(unkept);
+    return opened;
   } catch {
     throw new Problem(UNOPENABLE);
   }
+}
+
+/// How long after the start what another version left here is looked through.
+const TIDY_AFTER_MS = 30_000;
+/// Less room than this, and no pictures are kept.
+const PICTURES_SPARE = 1_000_000_000;
+
+/// Whether this device has room to spare for pictures, as far as it says.
+async function roomForPictures(): Promise<boolean> {
+  const free = await freeBytes();
+  if (typeof free === "number" && free < PICTURES_SPARE) return false;
+  const { usage = 0, quota = Infinity } = (await navigator.storage?.estimate?.()) ?? {};
+  return quota - usage >= PICTURES_SPARE / 2;
 }
 
 // -- Conversations --------------------------------------------------------------
@@ -13669,6 +13722,10 @@ function atWork() {
   void syncList();
   void readVault();
   void tendKey();
+  // Not in the way of what the start reads and writes.
+  setTimeout(() => {
+    void history?.tidyFiles().catch(() => undefined);
+  }, TIDY_AFTER_MS);
   void flushOutbox();
   void signedInAtHome()
     .then(lookForRemoval)

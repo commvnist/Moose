@@ -826,6 +826,92 @@ test("the first read of a long channel after a while on 0.9.2 doesn't wait until
   expect(found.then).toEqual(["(1)"]);
 });
 
+test("a picture goes with its message, whichever way that goes, and those shown longest ago past the limit", async ({ tab }) => {
+  const page = await tab();
+  await sweeping(page);
+  const found = await page.evaluate(
+    async ([place, make, timed, reply]) => {
+      const { messages: history, holds, sweep } = globalThis as any;
+      const { FILES_LIMIT } = await import("/src/store.ts" as string);
+      const file = (id: number) => ({ blob: `b${id}`, readSecret: "s", key: "k", name: "p.png", type: "image/png", size: 3 });
+      const has = async (at = history) => {
+        const kept = await Promise.all([1, 2, 3, 4, 5, 6, 7, 8, 9].map(async (id) => ((await at.file(place, 1, id, 0, `b${id}`)) ? id : 0)));
+        return kept.filter((id) => id > 0);
+      };
+      const with1 = (m: any, id: number) => ({ ...m, id, ref: `r${id}`, hash: `h${id}`, attachments: [file(id)] });
+      const keep = async (id: number, n = 3, now = Date.now()) => {
+        const was = Date.now;
+        Date.now = () => now;
+        await history.keepFile(place, 1, id, 0, `b${id}`, new Uint8Array(n).fill(id));
+        Date.now = was;
+      };
+      for (const id of [1, 2, 3, 4, 5]) history.keep(place, with1(make, id));
+      history.keep(place, with1(timed, 6));
+      history.keep(place, with1(timed, 7));
+      history.keep(place, { ...reply, id: 8, ref: "r8", hash: "h8", replyTo: 7, targetRef: "r7" });
+      await holds();
+      for (const id of [1, 2, 3, 4, 5, 6, 7]) await keep(id);
+      // Of no message, and of one that names another file.
+      await keep(9);
+      await history.keepFile(place, 1, 1, 0, "another", new Uint8Array(3));
+      const steps: Record<string, unknown> = { all: await has(), bytes: [...(await history.file(place, 1, 2, 0, "b2"))], other: await history.file(place, 1, 2, 0, "another") };
+      history.drop(place, 1, 1);
+      history.dropAnswered(place, 1, 2);
+      await new Promise((done) => history.empty(place, 1, 3, make.sender, "r3", false, done));
+      await holds();
+      steps.deleted = await has();
+      // Kept again, as when it is marked: its picture stays.
+      history.keep(place, { ...with1(make, 4), text: "marked" });
+      await holds();
+      steps.again = await has();
+      await sweep(150);
+      steps.over = await has();
+      // Gone under a version that knows nothing of pictures.
+      const before = await import("/tests/data/store-0.9.2.js" as string);
+      const old = await (await before.Store.open()).openHistory(() => {});
+      old.drop(place, 1, 4);
+      old.keep(place, { ...with1(make, 5), text: "marked there" });
+      await old.newest(place, 9);
+      const now = await store.openHistory(() => {});
+      await now.tidyFiles();
+      steps.tidied = await has(now);
+      for (const id of [1, 2, 3, 4]) history.keep(place, with1(make, id));
+      await holds();
+      const [n, day] = [FILES_LIMIT / 4, 86_400_000];
+      for (const id of [1, 2, 3, 4]) await keep(id, n, id * day);
+      steps.limit = await has();
+      // The first was shown since; a new one takes the place of another.
+      await keep(4, n, 5 * day);
+      await keep(5, n, 9 * day);
+      steps.past = await has();
+      history.forget(place.where);
+      await holds();
+      steps.left = await has();
+      const kinds = await new Promise((done) => {
+        const asked = indexedDB.open("moose-history");
+        asked.onsuccess = () => {
+          const keys = asked.result.transaction("meta").objectStore("meta").getAllKeys(IDBKeyRange.bound(["file"], ["files", []]));
+          keys.onsuccess = () => (asked.result.close(), done(keys.result));
+        };
+      });
+      return { ...steps, kinds } as Record<string, unknown>;
+    },
+    [place, message(1, "stays"), timed(1, "goes"), replyTo(7, 8)] as const,
+  );
+  expect(found.all).toEqual([1, 2, 3, 4, 5, 6, 7]);
+  expect(found.bytes).toEqual([2, 2, 2]);
+  expect(found.other).toBe(null);
+  expect(found.deleted).toEqual([4, 5, 6, 7]);
+  expect(found.again).toEqual([4, 5, 6, 7]);
+  expect(found.over).toEqual([4, 5]);
+  expect(found.tidied).toEqual([5]);
+  expect(found.left).toEqual([]);
+  expect(found.kinds).toEqual([]);
+  expect((found.limit as number[]).length).toBe(4);
+  expect((found.past as number[]).length).toBe(4);
+  expect(found.past).toContain(5);
+});
+
 test("a tab that opened before another set a lock deletes nothing", async ({ tab }) => {
   const page = await tab();
   await sweeping(page);

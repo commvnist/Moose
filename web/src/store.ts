@@ -2733,8 +2733,9 @@ interface Row extends Sealed {
   left?: true;
 }
 
-/// A row to write, with what its message names.
-type Writing = Row & { links?: Link[] };
+/// A row to write, with what its message names, and whether it is without
+/// files.
+type Writing = Row & { links?: Link[]; bare?: boolean };
 
 /// Messages of one channel that went, and what is left of those whose place
 /// stays.
@@ -2781,6 +2782,24 @@ type LinkKey = [typeof NAMES | typeof ANSWERS, string, string, number, number, n
 /// before messages disappeared did since: they are looked for anew.
 const LINKED = "linked";
 const NOTED = "noted";
+/// In `META`: the pictures of kept messages, sealed as their server has them
+/// (the message holds the key), as `[FILE, where, root, channel, id, index]`,
+/// and beside each what is known of it, as `[FILES, ...]`: when it was last
+/// shown, its size, the file it is, and the row it was kept for. They go
+/// with their message, and past the limit below those shown longest ago do.
+const FILE = "file";
+const FILES = "files";
+type FileKey = [typeof FILE | typeof FILES, ...Key, number];
+interface KeptFile {
+  at: number;
+  n: number;
+  blob: string;
+  iv: Uint8Array;
+}
+export const FILES_LIMIT = 100_000_000;
+const FILES_MOST = 1000;
+/// When one was shown is written at most this often.
+const FILE_SHOWN_MS = 3_600_000;
 /// Messages that are due deleted at a time, so that whatever else is read or
 /// written takes its turn between; and those looked through for links.
 const SWEPT = 100;
@@ -3282,7 +3301,7 @@ export class History {
       batch.map(async ({ row, message }) => {
         const sealed = await seal(this.key, message, row.k);
         // The sealed text, and about what its key and fields take.
-        return { ...row, ...sealed, n: sealed.data.byteLength + 64, ...noted(message), links: linksOf(message) };
+        return { ...row, ...sealed, n: sealed.data.byteLength + 64, ...noted(message), links: linksOf(message), bare: !message.attachments?.length };
       }),
     );
     const { replaced, dropped } = await this.put(rows);
@@ -3357,7 +3376,7 @@ export class History {
     }
     const message = emptied(kept, hidden);
     const sealed = await seal(this.key, message, at(id));
-    const { dropped } = await this.put([{ k: at(id), t: kept.serverTime, ...sealed, n: sealed.data.byteLength + 64, ...noted(message) }]);
+    const { dropped } = await this.put([{ k: at(id), t: kept.serverTime, ...sealed, n: sealed.data.byteLength + 64, ...noted(message), bare: true }]);
     return async () => {
       await told();
       await this.index.added([{ k: at(id), message, replaced: true }]);
@@ -3478,7 +3497,7 @@ export class History {
         store.delete(row.k);
         if (row.due !== undefined) meta.delete([DUE, row.due, ...row.k]);
         for (const link of linksOf(byId.get(id)!)) meta.delete(key(link, id));
-        for (const kind of [NAMES, ANSWERS]) meta.delete(linkRange(kind, row.k));
+        for (const kind of [NAMES, ANSWERS, FILE, FILES]) meta.delete(linkRange(kind, row.k));
         expired.gone.push(id);
       }
       for (const { id, message, row } of stay) {
@@ -3487,6 +3506,7 @@ export class History {
         bytes += row.n - old.n;
         store.put(row);
         if (!message.replies) meta.delete(key([ANSWERS, id, 0], id));
+        if (places.has(id)) for (const kind of [FILE, FILES]) meta.delete(linkRange(kind, row.k));
         if (places.has(id)) expired.left.push(message);
       }
       // Not of one that is still there: it changed, or didn't open now.
@@ -3686,7 +3706,7 @@ export class History {
         const meta = tx.objectStore(META);
         tx.objectStore(MESSAGES).clear();
         countBytes(meta, 0);
-        for (const kind of [DUE, NAMES, ANSWERS, LINKED]) meta.delete(IDBKeyRange.bound([kind], [kind, []]));
+        for (const kind of [DUE, NAMES, ANSWERS, LINKED, FILE, FILES]) meta.delete(IDBKeyRange.bound([kind], [kind, []]));
         meta.put(signIn, SIGN_IN);
         // It may name a lock that went with that account.
         if (this.generation === null) meta.delete(GENERATION);
@@ -3891,8 +3911,9 @@ export class History {
         const store = tx.objectStore(MESSAGES);
         const meta = tx.objectStore(META);
         let bytes = await bytesIn(meta);
-        for (const { links = [], ...row } of rows) {
+        for (const { links = [], bare, ...row } of rows) {
           const old = await request<Row | undefined>(store.get(row.k));
+          if (old && bare) for (const kind of [FILE, FILES]) meta.delete(linkRange(kind, row.k));
           if (old) replaced.add(JSON.stringify(row.k));
           bytes += row.n - (old?.n ?? 0);
           store.put(row);
@@ -3911,7 +3932,10 @@ export class History {
     } catch (error) {
       // Once for what is tried again and again: where something else fills
       // the disk, each time would cost another tenth.
-      if (retried || !isFull(error) || this.failures > 0) throw error;
+      if (retried || !isFull(error)) throw error;
+      // Pictures can be fetched again, messages can't.
+      if (await this.dropFiles()) return this.put(rows);
+      if (this.failures > 0) throw error;
       const freed = await this.dropOldestTenth();
       const again = await this.put(rows, true);
       return { replaced: again.replaced, dropped: [...freed, ...again.dropped] };
@@ -3939,6 +3963,7 @@ export class History {
       const row = cursor.value as Row;
       bytes -= row.n;
       dropped.push(row.k);
+      for (const kind of [FILE, FILES]) store.transaction.objectStore(META).delete(linkRange(kind, row.k));
       cursor.delete();
       cursor.continue();
       cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
@@ -3959,9 +3984,113 @@ export class History {
         cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
       }
       countBytes(meta, bytes);
+      for (const kind of [FILE, FILES]) meta.delete(IDBKeyRange.bound([kind, ...range.lower], [kind, ...range.upper, []]));
     });
   }
+
+  // -- Pictures ---------------------------------------------------------------
+
+  /// Keeps `sealed`, file `index` of the kept message `id`, known as `blob`,
+  /// unless that message is gone or has it no more.
+  keepFile(place: Place, channel: number, id: number, index: number, blob: string, sealed: Uint8Array): Promise<void> {
+    const k: Key = [place.where, place.root, channel, id];
+    return this.run("keep a picture", async () => {
+      if (sealed.length > FILES_LIMIT / 4) return;
+      const row = await this.rowWith(k, index, blob);
+      if (!row) return;
+      await transaction(this.db, "readwrite", async (tx) => {
+        await this.checkGeneration(tx);
+        const now = await request<Row | undefined>(tx.objectStore(MESSAGES).get(k));
+        if (!now || !sameBytes(now.iv, row.iv)) return;
+        const meta = tx.objectStore(META);
+        const its = [...k, index] as const;
+        meta.put(sealed, [FILE, ...its] satisfies FileKey);
+        meta.put({ at: Date.now(), n: sealed.length, blob, iv: row.iv } satisfies KeptFile, [FILES, ...its] satisfies FileKey);
+        const all = await filesIn(meta);
+        let [bytes, count] = [all.reduce((sum, { of }) => sum + of.n, 0), all.length];
+        for (const { key, of } of all.sort((a, b) => a.of.at - b.of.at)) {
+          if (bytes <= FILES_LIMIT && count <= FILES_MOST) break;
+          for (const kind of [FILE, FILES]) meta.delete([kind, ...key.slice(1)]);
+          bytes -= of.n;
+          count -= 1;
+        }
+      });
+    });
+  }
+
+  /// File `index` of message `id`, known as `blob`, as it was kept; null
+  /// where it isn't.
+  file(place: Place, channel: number, id: number, index: number, blob: string): Promise<Uint8Array | null> {
+    const its = [place.where, place.root, channel, id, index] as const;
+    return this.run("read a picture", async () => {
+      const [of, sealed] = await transaction(this.db, "readonly", (tx) => {
+        const meta = tx.objectStore(META);
+        return Promise.all([request<KeptFile | undefined>(meta.get([FILES, ...its])), request<Uint8Array | undefined>(meta.get([FILE, ...its]))]);
+      });
+      if (!of || !sealed || of.blob !== blob) return null;
+      if (Date.now() - of.at > FILE_SHOWN_MS) {
+        await transaction(this.db, "readwrite", async (tx) => {
+          const meta = tx.objectStore(META);
+          if (await request(meta.getKey([FILES, ...its]))) meta.put({ ...of, at: Date.now() }, [FILES, ...its]);
+        });
+      }
+      return sealed;
+    });
+  }
+
+  /// Deletes the pictures whose message went, or was emptied, under a version
+  /// of the app that knows nothing of them.
+  tidyFiles(): Promise<void> {
+    return this.run("look for pictures whose message is gone", async () => {
+      for (const { key, of } of await transaction(this.db, "readonly", (tx) => filesIn(tx.objectStore(META)))) {
+        const [, where, root, channel, id, index] = key;
+        const k: Key = [where, root, channel, id];
+        const row = (await readAll<Row>(this.db, MESSAGES, IDBKeyRange.only(k)))[0];
+        if (row && sameBytes(row.iv, of.iv)) continue;
+        // Written again since: read once, and known from then on.
+        const still = row && (await this.rowWith(k, index, of.blob));
+        await transaction(this.db, "readwrite", async (tx) => {
+          await this.checkGeneration(tx);
+          const meta = tx.objectStore(META);
+          if (still) meta.put({ ...of, iv: still.iv }, key);
+          else for (const kind of [FILE, FILES]) meta.delete([kind, ...key.slice(1)]);
+        });
+      }
+    });
+  }
+
+  /// The row kept under `k`, where its message carries `blob` as file `index`.
+  private async rowWith(k: Key, index: number, blob: string): Promise<Row | null> {
+    const [row] = await readAll<Row>(this.db, MESSAGES, IDBKeyRange.only(k));
+    const [message] = row ? await this.open([row]) : [];
+    return message && !message.deleted && !message.disappeared && message.attachments?.[index]?.blob === blob ? row : null;
+  }
+
+  /// Deletes every picture; answers whether there were any.
+  private dropFiles(): Promise<boolean> {
+    return transaction(this.db, "readwrite", async (tx) => {
+      await this.checkGeneration(tx);
+      const meta = tx.objectStore(META);
+      const any = (await request<number>(meta.count(IDBKeyRange.bound([FILES], [FILES, []])))) > 0;
+      if (any) for (const kind of [FILE, FILES]) meta.delete(IDBKeyRange.bound([kind], [kind, []]));
+      return any;
+    });
+  }
+
+  /// `dropFiles`, in its turn: for room that something else needs.
+  makeRoom(): Promise<boolean> {
+    return this.run("delete pictures", () => this.dropFiles());
+  }
 }
+
+/// The pictures kept, by the keys of what is known of them.
+async function filesIn(meta: IDBObjectStore): Promise<{ key: FileKey; of: KeptFile }[]> {
+  const range = IDBKeyRange.bound([FILES], [FILES, []]);
+  const [keys, all] = await Promise.all([request<FileKey[]>(meta.getAllKeys(range)), request<KeptFile[]>(meta.getAll(range))]);
+  return keys.map((key, i) => ({ key, of: all[i] }));
+}
+
+const channelName = (place: Place, channel: number) => JSON.stringify([place.where, place.root, channel]);
 
 /// What a row says of `message` for the sweep, beside the sealed text.
 const noted = (message: KeptMessage): Pick<Row, "due" | "left"> => {
