@@ -5612,32 +5612,34 @@ const over = (was: Required<WrittenChanges>, now: Required<WrittenChanges>): Req
 const isNothing = (changes: Required<WrittenChanges>) => Object.values(changes).every((by) => Object.keys(by).length === 0);
 
 /// The changes that weren't made as the connection dropped, by the key each
-/// is kept under with the drafts, sealed as they are, until it was read.
-const lost = new Map<string, string>();
+/// is kept under with the drafts, sealed as they are, until it was read. The
+/// key ends in the text, so that tabs told of one change keep it once.
+const lost = new Map<string, { text: string; at: number }>();
 const LOST = "\u0000lost ";
 
 /// Those of the community or conversation `place`, the oldest first.
 const lostIn = (place: string) =>
   [...lost]
     .filter(([key]) => key.startsWith(place + LOST))
-    .sort(([a], [b]) => (a < b ? -1 : 1))
-    .map(([, text]) => text);
+    .sort(([, a], [, b]) => a.at - b.at)
+    .map(([, { text }]) => text);
 
 /// Kept in the write that takes what the engine now holds of it: nothing.
 function keepLost(place: string, text: string) {
-  const at = String(Date.now()).padStart(15, "0");
-  const key = `${place}${LOST}${at} ${String(lost.size).padStart(4, "0")} ${TAB}`;
-  lost.set(key, text);
-  along.drafts[key] = { text };
+  const key = place + LOST + text;
+  if (lost.has(key)) return;
+  const kept = { text, at: Date.now() };
+  lost.set(key, kept);
+  along.drafts[key] = kept;
   keepSoon();
 }
 
 /// The first of `place` was read, if it is `text`.
 function lostRead(place: string, text: string) {
-  const [first] = [...lost.keys()].filter((key) => key.startsWith(place + LOST)).sort();
-  if (first === undefined || lost.get(first) !== text) return;
-  lost.delete(first);
-  along.drafts[first] = null;
+  if (lostIn(place)[0] !== text) return;
+  const key = place + LOST + text;
+  lost.delete(key);
+  along.drafts[key] = null;
   keepSoon();
 }
 
@@ -14327,7 +14329,7 @@ async function openAccount(step?: string): Promise<Opened> {
     for (const [key, kept] of Object.entries(written.unsent)) unsent.set(key, kept);
     for (const [id, how] of Object.entries(written.gone)) gone.set(id, how);
     for (const [key, edit] of Object.entries(written.drafts)) if (edit.ref) keptEdits.set(key, edit as KeptEdit);
-    for (const [key, { text }] of Object.entries(written.drafts)) if (key.includes(LOST)) lost.set(key, text);
+    for (const [key, { text, at = 0 }] of Object.entries(written.drafts)) if (key.includes(LOST)) lost.set(key, { text, at });
     postMessage({ type: "drafts", drafts: written.drafts } satisfies Push);
   }
   store.onAside = () => void lookForAside();

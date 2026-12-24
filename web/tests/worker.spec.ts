@@ -2723,6 +2723,14 @@ test("changes lost with the connection are kept where they were made until they 
   await other.worker.evaluate(() => (globalThis as any).inside.saver.settled());
   const third = await tab(context);
   expect(await lost(third, ROOM)).toEqual([both[1]]);
+  // Told of it too, each keeps it once.
+  for (const one of [other, third]) {
+    await says(one, HOME, { space: "7", events: [{ type: "changeLost", message: both[1] }] });
+    await one.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  }
+  const fourth = await tab(context);
+  expect(await lost(fourth, ROOM)).toEqual([both[1]]);
+  await fourth.page.close();
   // Read in one tab, it is in the others.
   await ask(third, { op: "changeLostRead", key: ROOM, text: both[1] });
   await expect.poll(() => lost(other, ROOM)).toEqual([]);
@@ -2745,4 +2753,18 @@ test("changes lost with the connection are kept where they were made until they 
   expect(await drafts()).toBe(true);
   await ask(last, { op: "signOutHere", anyway: true });
   expect(await drafts()).toBe(null);
+  // Nor does the next account opened in this tab hear of it.
+  await device(context);
+  await last.worker.evaluate(() => (globalThis as any).inside.serve({ op: "init" }));
+  expect(await last.worker.evaluate((room) => (globalThis as any).inside.lostIn(room), ROOM)).toEqual([]);
+});
+
+test("a change that wasn't made is forgotten with the place it was made in", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  for (const space of ["7", "8"]) await says(app, HOME, { space, events: [{ type: "changeLost", message: "The role wasn't made." }] });
+  const lostIn = () => app.worker.evaluate((rooms) => rooms.map((room) => (globalThis as any).inside.lostIn(room).length), [ROOM, OTHER]);
+  expect(await lostIn()).toEqual([1, 1]);
+  await app.worker.evaluate((room) => (globalThis as any).inside.forgetKept(room), ROOM);
+  expect(await lostIn()).toEqual([0, 1]);
 });
