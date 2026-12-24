@@ -137,6 +137,8 @@ enum Thing {
     Invite(Vec<u8>),
     Webhook(u64),
     Message(u64, Vec<u8>),
+    /// Who may do what in channels, as their category has it.
+    Synced,
 }
 
 /// What `change` by `author` is about; `None`: anything.
@@ -151,7 +153,9 @@ fn things(change: &Change, author: &[u8]) -> Option<Vec<Thing>> {
         Change::CreateChannel(c) => vec![Category(c.category)],
         Change::EditChannel(c) => {
             let into = c.category.map(Category);
-            into.into_iter().chain([Channel(c.channel)]).collect()
+            let synced = c.synced_with_category.map(|_| Synced);
+            let also = into.into_iter().chain(synced);
+            also.chain([Channel(c.channel)]).collect()
         }
         Change::DeleteChannel(c) => vec![Channel(c.channel)],
         Change::CreateRole(_) => vec![Roles],
@@ -165,14 +169,14 @@ fn things(change: &Change, author: &[u8]) -> Option<Vec<Thing>> {
         Change::SetOverwrite(o) => {
             use set_overwrite::{Subject, Target};
             let target = match o.target.as_ref()? {
-                Target::Channel(c) => Channel(*c),
-                Target::Category(c) => Category(*c),
+                Target::Channel(c) => vec![Channel(*c)],
+                Target::Category(c) => vec![Category(*c), Synced],
             };
             let subject = match o.subject.as_ref()? {
                 Subject::Role(r) => Role(*r),
                 Subject::Member(m) => member(m),
             };
-            vec![target, subject]
+            target.into_iter().chain([subject]).collect()
         }
         Change::CreateInvite(i) => vec![Invite(i.code_hash.clone())],
         Change::RevokeInvite(i) => vec![Invite(i.code_hash.clone())],
@@ -952,6 +956,33 @@ mod tests {
             answered(&mut r, None);
             assert_eq!(r.e.changes_waiting(), 0);
         }
+    }
+
+    #[test]
+    fn a_channel_that_follows_its_category_meets_what_changes_the_category() {
+        let category = 9;
+        let follows = Change::EditChannel(pb::EditChannel {
+            channel: 5,
+            synced_with_category: Some(true),
+            ..Default::default()
+        });
+        let moved = Change::EditChannel(pb::EditChannel {
+            channel: 5,
+            category: Some(category),
+            ..Default::default()
+        });
+        let open = Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(set_overwrite::Target::Category(category)),
+            subject: Some(set_overwrite::Subject::Role(0)),
+            ..Default::default()
+        });
+        let about = |c: &Change| things(c, &[]);
+        for channel in [&follows, &moved] {
+            assert!(meet(about(channel).as_ref(), about(&open).as_ref()));
+            assert!(meet(about(&open).as_ref(), about(channel).as_ref()));
+        }
+        // Another setting of the channel has nothing to do with it.
+        assert!(!meet(about(&slow(5, 9)).as_ref(), about(&open).as_ref()));
     }
 
     #[test]
