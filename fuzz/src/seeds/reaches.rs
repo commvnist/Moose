@@ -330,6 +330,7 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
             "told HistoryRead",
         ],
     ),
+    ("engine", "other groups", &["changed Groups", "told Failed"]),
     (
         "engine",
         "written",

@@ -148,6 +148,14 @@ fn restored(saved: &[u8]) -> Engine {
     Engine::restore(saved, HOME).expect("the state is whole")
 }
 
+/// A saved state without the names of the space's groups, as from releases to
+/// 0.10.0 too where a device was in none: it asks the server for them.
+fn unnamed(saved: &[u8]) -> Vec<u8> {
+    let mut state = pb::ClientState::decode(saved).expect("the state is whole");
+    (state.names_at, state.names) = (0, vec![]);
+    state.encode_to_vec()
+}
+
 type HeldKeys = BTreeMap<u64, Vec<HeldKey>>;
 
 /// A space three people talk in, as each run finds it. Its groups' keys are
@@ -156,8 +164,9 @@ struct Kept {
     hub: Hub,
     now: u64,
     channel: u64,
-    /// The second member's engine before any group was made, and once it was
-    /// in the groups; both missed the rest.
+    /// The second member's engine before any group was made, closed before the
+    /// server told it the groups' names, and once it was in the groups; both
+    /// missed the rest.
     fresh: Vec<u8>,
     whole: Vec<u8>,
     /// The first member's at the end.
@@ -252,7 +261,7 @@ impl Kept {
         Kept {
             now: world.now,
             channel,
-            fresh: saved[1].clone(),
+            fresh: unnamed(&saved[1]),
             whole,
             first: world.sides[0].engine.snapshot(),
             keys: world.sides[0].engine.epoch_keys(),

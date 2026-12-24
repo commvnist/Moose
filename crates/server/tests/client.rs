@@ -129,6 +129,8 @@ struct Double {
     claim_member: bool,
     /// Requests for entries the device made.
     entries_asked: usize,
+    /// Requests for the channels' groups as the server names them.
+    groups_asked: usize,
     /// This many submits that make the device a reader (a join) are
     /// answered STALE_HEAD without reaching the server.
     stale_joins: usize,
@@ -570,6 +572,7 @@ impl Peer {
                     continue;
                 }
                 Some(Request::GetHistory(_)) => self.double.history_asked += 1,
+                Some(Request::GetGroups(_)) => self.double.groups_asked += 1,
                 Some(Request::GetSegments(_)) if self.double.hold_segments => {
                     self.double.held.push(frame);
                     continue;
@@ -6908,6 +6911,70 @@ async fn a_joiner_names_groups_as_the_server_does_where_its_own_start_would_diff
     alongside(&mut owner_peer, bob_peer.text(random, "hello bob")).await;
     bob_peer.engine.send_text(random, "hello owner", now_ms());
     alongside(&mut bob_peer, owner_peer.text(random, "hello owner")).await;
+}
+
+/// The same for a new device of someone who is a member already, also where
+/// its app is closed before anyone let it into a group and the groups change
+/// until it is opened again: the names it learnt are kept, so that the server
+/// is asked for them once.
+#[tokio::test]
+async fn a_members_new_device_names_groups_as_the_server_does_and_keeps_the_names() {
+    let (server, owner, mut owner_peer, general, random) = set_up_shared().await;
+    let alice = Person::new();
+    let mut laptop = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, laptop.ready(random)).await;
+    let mut admin = Client::login(&server, &owner).await.0;
+    let gone = Change::DeleteChannel(pb::DeleteChannel { channel: general });
+    let entry = admin.entry(&owner.identity, gone).await;
+    admin.submit(entry).await.unwrap();
+    owner_peer.send(random, "after the deletion").await;
+    alongside(&mut owner_peer, laptop.text(random, "after the deletion")).await;
+    let owner_state = away(owner_peer).await;
+    let laptop_state = away(laptop).await;
+
+    let phone_key = SigningKey::generate();
+    let document = document_listing(&alice, &[&alice.device, &phone_key], 2);
+    let keys = keys_for(&alice, &phone_key, document);
+    let mut phone = Peer::connect(&server, keys, Intent::SignIn).await;
+    phone.run_for(Duration::from_secs(1)).await;
+    assert_eq!(phone.double.groups_asked, 1);
+    let state = away(phone).await;
+    let saved = pb::ClientState::decode(state.as_slice()).unwrap();
+    assert!(saved.saved_groups.is_empty(), "nobody let it in");
+    let names: Vec<_> = saved.names.iter().map(|g| (g.group, &g.channels)).collect();
+    assert_eq!(names, [(general, &vec![random])]);
+
+    // Two more channels, one of them closed to Alice: two groups now.
+    let mut owner_peer = opened_from(&server, &owner_state, 0, Double::default()).await;
+    let mut laptop = opened_from(&server, &laptop_state, 0, Double::default()).await;
+    for name in ["third", "closed"] {
+        let entry = admin.entry(&owner.identity, create_channel(name)).await;
+        admin.submit(entry).await.unwrap();
+    }
+    let third = alongside(&mut laptop, owner_peer.channel_after("third")).await;
+    let closed = alongside(&mut laptop, owner_peer.channel_after("closed")).await;
+    make_private(&server, &owner, closed, owner.id()).await;
+
+    let mut phone = opened_from(&server, &state, 0, Double::default()).await;
+    alongside(
+        &mut owner_peer,
+        alongside(&mut laptop, async {
+            phone.ready(random).await;
+            phone.ready(third).await;
+        }),
+    )
+    .await;
+    assert_eq!(phone.double.groups_asked, 0, "it kept the names");
+    for channel in [random, third] {
+        let (to, from) = (format!("to {channel}"), format!("from {channel}"));
+        owner_peer.engine.send_text(channel, &to, now_ms());
+        let both = async { tokio::join!(phone.text(channel, &to), laptop.text(channel, &to)) };
+        alongside(&mut owner_peer, both).await;
+        phone.engine.send_text(channel, &from, now_ms());
+        let both =
+            async { tokio::join!(owner_peer.text(channel, &from), laptop.text(channel, &from)) };
+        alongside(&mut phone, both).await;
+    }
 }
 
 #[tokio::test]

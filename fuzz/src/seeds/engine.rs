@@ -174,6 +174,12 @@ pub fn engine() -> Seeds {
         epoch: 9,
         ..Default::default()
     });
+    let other_groups = Answer::Groups(pb::Groups {
+        groups: vec![pb::GroupChannels {
+            group: 1 << 50,
+            channels: vec![ids().general, 77],
+        }],
+    });
     let timer = change(Change::SetCommunity(pb::SetCommunity {
         message_timer_seconds: Some(86_400),
         ..Default::default()
@@ -221,6 +227,13 @@ pub fn engine() -> Seeds {
                     later(3),
                     settle(),
                 ],
+            ),
+        ),
+        (
+            "other groups",
+            input(
+                &[ADDED],
+                &[with(other_groups), settle(), later(3), settle()],
             ),
         ),
         (
