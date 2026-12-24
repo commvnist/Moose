@@ -12751,6 +12751,41 @@ test("an account isn't away while one of its devices is used, and is once none o
   }
 });
 
+test("only the owner of a server's community is told how its machine is doing", async ({ browser }) => {
+  test.setTimeout(180_000);
+  // What install.sh writes beside the server.
+  const at = (ago: number) => new Date(Date.now() - ago * 60_000).toISOString().replace(/\.\d+/, "");
+  const file = `${tmpdir()}/moose-host-state-${process.pid}`;
+  writeFileSync(file, `format: 1\nwritten: ${at(1)}\nruns: 0.11.0\nbackup: ${at(60)}\nbackup-failed: ${at(2)} disk-full\ndisk-used-percent: 40\n`);
+  process.env.MOOSE_HOST_STATE = file;
+  const home = await oneHome(browser, 124, "hs").finally(() => delete process.env.MOOSE_HOST_STATE);
+  const { page: owner, end } = home;
+  const contexts: BrowserContext[] = [];
+  try {
+    const line = (page: Page) => page.getByRole("region", { name: "Your server" });
+    // Asked at a sign-in; that of the setup came before the community.
+    await owner.reload();
+    await expect(line(owner)).toContainText("The last backup of your server failed: its disk is full.", { timeout: 30_000 });
+    const made = await joinsQuilting(browser, owner, "Pete");
+    contexts.push(made.context);
+    await send(made.page, "hello");
+    await arrived(made.page, "hello");
+    // Signed in again as a member, and asked nothing.
+    await made.page.reload();
+    await arrived(made.page, "hello");
+    await made.page.waitForTimeout(3_000);
+    await expect(line(made.page)).toHaveCount(0);
+    await line(owner).getByRole("button", { name: "OK" }).click();
+    await owner.reload();
+    await arrived(owner, "hello");
+    await expect(line(owner)).toHaveCount(0);
+  } finally {
+    for (const context of contexts) await context.close();
+    await end();
+    rmSync(file);
+  }
+});
+
 test("someone blocked sees no status in a shared community and offline in their chat, and both again once unblocked", async ({ browser }) => {
   test.setTimeout(240_000);
   const { page: quinn, here, origin, end } = await oneHome(browser, 135, "sb", (context) => atItsDomain(context, `http://sb.localhost:${PORT + 135}`));
