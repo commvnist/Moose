@@ -1181,15 +1181,21 @@ impl CommunityService {
         self.deleted.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// As [`Self::sync`], when there are other processes.
+    pub async fn hear_others(&self) -> Result<(), ServerError> {
+        if self.events.is_shared() {
+            self.sync().await?;
+        }
+        Ok(())
+    }
+
     /// Catches up with entries other processes stored, when there are
     /// others: before a write whose check rests on who may read. Refused
     /// once another process deleted the space.
     pub async fn catch_up(&self) -> Result<(), Failure> {
-        if self.events.is_shared() {
-            self.sync().await?;
-            if self.is_deleted() {
-                return Err(gone().into());
-            }
+        self.hear_others().await?;
+        if self.events.is_shared() && self.is_deleted() {
+            return Err(gone().into());
         }
         if let Some(refusal) = self.moved_refusal().await {
             return Err(refusal.into());
