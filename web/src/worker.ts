@@ -15812,6 +15812,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "linkConfirm":
       await linkConfirm(request.code);
       return null;
+    case "unsentCount":
+      return unsent.size;
     case "keyChangeNeeds": {
       if (!saved?.token) throw new Problem("Sign in again on this device to change keys.");
       const items = await vaultItems(saved.token);

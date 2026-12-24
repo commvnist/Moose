@@ -24,7 +24,7 @@ import { useTitle } from "./title";
 import { APP } from "./name";
 import { isLoading, lacksNames } from "./names";
 import { GroupNameUnread, NamedAnew, NamesUnread } from "./NamesAnew";
-import { OpenedNotice } from "./Opened";
+import { CallAround, OpenedNotice, type Around } from "./Opened";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
 import { watchUse } from "./activity";
@@ -2473,6 +2473,13 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
       <SetupCard screen={screen} above />
     </>
   );
+  const around: Around = {
+    where: screen.host,
+    channels: community.channels,
+    me: screen.view?.me,
+    nameOf: (id) => label(everyone.get(id)),
+    access: can(community.permissions, P.manageRoles) ? (id) => setOpen({ dialog: "channel", id, start: "permissions" }) : undefined,
+  };
   return (
     <div className="app" data-pane={pane} ref={paneApp}>
       <aside className="sidebar">
@@ -2647,11 +2654,15 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
           ))}
         </nav>
         <SetupCard screen={screen} onInvite={can(community.permissions, P.createInvite) ? () => setOpen({ dialog: "invite" }) : undefined} />
-        <CallBar />
+        <CallAround value={around}>
+          <CallBar />
+        </CallAround>
         <Me screen={screen} members={members} />
       </aside>
       <main className="conversation">
-        <CallSide where={screen.host} />
+        <CallAround value={around}>
+          <CallSide where={screen.host} />
+        </CallAround>
         {channel ? (
           <Conversation
             key={`${channel.id}:${thread?.channel === channel.id ? thread.root : ""}`}
@@ -4371,7 +4382,7 @@ function Conversation({
       {screen.banner && (
         <Notice kind="warning">{screen.banner}</Notice>
       )}
-      <OpenedNotice client={client} channel={channel} nameOf={(id) => label(members.get(id))} onAccess={onAccess} />
+      <OpenedNotice client={client} channel={channel} me={me} nameOf={(id) => label(members.get(id))} onAccess={onAccess} />
       <Told notice={screen.notice} />
       {!ready && channel.id in screen.awaits && messages.length + pending.length > 0 && (
         <p className="timer-line muted" role="status">
