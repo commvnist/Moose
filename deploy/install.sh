@@ -699,6 +699,12 @@ is_release_image() {
 
 # Stops unless it's plain what the server is to run: the signed releases, or
 # what its owner built, which nothing here can check, so they have to name it.
+# Said before anything is asked of who installs, such as a name in DNS.
+runs_here() {
+    [ -z "$SOURCE" ] && [ "$(uname -m)" != x86_64 ] || return 0
+    fail "Moose's releases run on 64-bit Intel and AMD processors, and this machine has another kind: $(uname -m), as a Raspberry Pi and many small rented machines do. Use a machine with an Intel or AMD processor. If you know how to build software, \"Building it yourself\" in docs/self-hosting.md may work here, but nobody has tried. $SAFE"
+}
+
 # Makes the folder in which everything new is put together first, and sees that
 # what is small fits in it: on a full disk each step would fail in its own way.
 make_next() {
@@ -852,7 +858,7 @@ get_rest() {
 get_image() {
     local size mb free folder
     ! image_id "moose-release:$VERSION" >/dev/null || return 0
-    [ "$(uname -m)" = x86_64 ] || fail "The released server is for 64-bit Intel and AMD processors, and this machine's is $(uname -m). To build it here, read \"Building it yourself\" in docs/self-hosting.md. $SAFE"
+    runs_here
     size="$(size_of "$IMAGE_FILE")" mb=$((${size:-0} / 1000000))
     # The file, and what Docker makes of it: unpacked it's a few times that.
     for folder in "$DIR" "$(docker info -f '{{.DockerRootDir}}' 2>/dev/null)"; do
@@ -2064,6 +2070,7 @@ install() { # install <domain>
     if [ -f "$DIR/.env" ]; then finish_install "$domain"; return; fi
     refuse_second_server
     choose_software "" ""
+    runs_here
     [ -z "$(backups)" ] || fail "There are backups of a server in $DIR/backups.$(last_backup_text) To start a new, empty server instead, move that folder away first. $SAFE"
     doing "Fetching the newest version"
     if ! is_handed_over; then
@@ -2771,6 +2778,7 @@ restore_new() { # restore_new <folder>
         else warn "The version it was held at was built or loaded on the old machine and isn't here, so it gets the newest one"; fi
     fi
     choose_software "$follows" "sh install.sh restore $1 --releases"
+    runs_here
     ran="$(versions_in "$1/version" "$1/.newest-ran" "$DIR/.newest-ran" | newest_of)"
     doing "Fetching the newest version"
     if ! is_handed_over; then

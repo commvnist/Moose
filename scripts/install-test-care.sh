@@ -40,6 +40,13 @@ in_use "$WORK/disk"
 rmdir "$WORK/stack/lost+found"
 
 echo "127.0.0.1 $DOMAIN" >> /etc/hosts
+# Before anyone sets up a name for it.
+mkdir "$WORK/arm"
+printf '#!/bin/sh\necho aarch64\n' > "$WORK/arm/uname"
+chmod +x "$WORK/arm/uname"
+no_arm() { ! PATH="$WORK/arm:$PATH" MOOSE_DIR="$WORK/none" sh "$WORK/r1/install.sh" not-there.moose.test > "$WORK/out" 2>&1 && grep -q 'this machine has another kind: aarch64' "$WORK/out" && [ ! -e "$WORK/none" ] || { cat "$WORK/out"; return 1; }; }
+check "a machine with an ARM processor is refused before its name in DNS is looked at" no_arm
+
 MOOSE_DIR="$WORK/stack" sh "$WORK/r1/install.sh" "$DOMAIN" > "$WORK/out" 2>&1 || { cat "$WORK/out"; exit 1; }
 flushes
 lose_power

@@ -15,7 +15,8 @@ How your server works with other servers is [on its own page](other-servers.md).
 ## Before you start
 
 **A machine.** Any Linux server, rented or at home, with a 64-bit Intel or
-AMD processor. It's tested on Ubuntu 22.04 and 24.04 and Debian 12 and 13.
+AMD processor, and not an ARM one, as in a Raspberry Pi or many of the
+cheapest rented machines. It's tested on Ubuntu 22.04 and 24.04 and Debian 12 and 13.
 2 GB of memory is ample for a quiet server. The software takes about 1 GB of
 disk; members' files take what you allow them.
 
