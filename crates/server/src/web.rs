@@ -6,8 +6,9 @@
 //! names, so they are cached for good; everything else is sent whole on
 //! every load and carries no date, so a browser always gets the release
 //! served now, one rolled back included. The service worker (`/sw.js`) is
-//! never kept at all. An asset with a `.gz` copy beside it goes compressed
-//! to browsers that accept it.
+//! never kept at all. An asset with a `.br` or `.gz` copy beside it goes
+//! compressed to browsers that accept it, as `.br`, the smaller, where both
+//! are there.
 
 use axum::Router;
 use axum::http::{HeaderName, HeaderValue, header};
@@ -31,7 +32,9 @@ pub fn routes<S: Clone + Send + Sync + 'static>(config: &Config) -> Option<Route
     let assets = Router::new()
         .nest_service(
             "/assets",
-            ServeDir::new(dir.join("assets")).precompressed_gzip(),
+            ServeDir::new(dir.join("assets"))
+                .precompressed_br()
+                .precompressed_gzip(),
         )
         .layer(axum::middleware::map_response(cache_found_assets));
     let worker = Router::new()
