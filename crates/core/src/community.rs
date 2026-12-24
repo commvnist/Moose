@@ -3660,7 +3660,7 @@ mod later_fields;
 mod lengths;
 mod shadow;
 pub use lengths::check_lengths;
-pub use shadow::{LetIn, Shadow, moves_sight};
+pub use shadow::{Joined, LetIn, OpenedBy, Shadow, moves_sight};
 
 mod bots;
 pub use bots::{

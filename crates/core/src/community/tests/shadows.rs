@@ -18,7 +18,7 @@ impl Follows {
         let change = entry.change.as_ref().unwrap();
         let wanted = match self.0 {
             None => breaks,
-            Some(_) => breaks || moves_sight(change),
+            Some(ref shadow) => breaks || shadow.needs_before(change),
         };
         let before = wanted.then(|| state.clone());
         let effect = state.apply(signed)?.effect;
@@ -657,7 +657,11 @@ fn wander(honest: bool, seed: u64, steps: usize) -> [usize; 3] {
         if let Some(shadow) = &follows.0 {
             let named = shadow.opened_by(&log.state, &open);
             assert!(named.keys().eq(open.keys()), "seed {seed}");
-            assert!(!named.values().any(|who| *who == owner.id()));
+            assert!(
+                !named
+                    .values()
+                    .any(|o| o.by == owner.id() || o.joined.is_some())
+            );
         } else {
             assert_eq!(plain, is, "seed {seed}: {change:?}");
             assert!(plain.held.is_empty());
@@ -670,7 +674,8 @@ fn wander(honest: bool, seed: u64, steps: usize) -> [usize; 3] {
 }
 
 fn wanders(honest: bool) -> [usize; 3] {
-    (1..=12).fold([0; 3], |sum, seed| {
+    // In the thirteenth it shows whether whoever is held is ever let go.
+    (1..=13).fold([0; 3], |sum, seed| {
         let more = wander(honest, seed, 250);
         [0, 1, 2].map(|n| sum[n] + more[n])
     })
@@ -712,7 +717,9 @@ fn whoever_let_them_in_is_named_by_the_key_they_have_now() {
         let open = follows.open(&log.state);
         let shadow = follows.0.as_ref();
         let by = shadow.map(|s| s.opened_by(&log.state, &open));
-        (open, by.unwrap_or_default())
+        let by = by.unwrap_or_default().into_iter();
+        let by = by.map(|(id, opened)| (id, opened.by));
+        (open, by.collect::<BTreeMap<_, _>>())
     };
     let let_in = |who: &[PublicKey]| {
         let let_in = LetIn {
@@ -801,6 +808,62 @@ fn whoever_is_timed_out_lets_nobody_in() {
     assert_eq!(open.people, [dana.id(), bot.person.id()].into());
     let open = after(&mut log, vec![(&alice.key, with_bot.clone())], plans);
     assert_eq!(open.people, [bot.person.id()].into());
+}
+
+/// Whoever comes by it is let in by them, also once their time-out is over;
+/// not so by one made before, or once it is revoked.
+#[test]
+fn an_invite_made_while_timed_out_lets_people_in() {
+    let (mut log, [owner, alice, dana], _) = plans();
+    let hall = log.by(&owner, channel("hall", 0)).sequence;
+    let until = log.time + 3_600;
+    log.by(&alice, invite(b"before", 0, 0));
+    log.by(
+        &owner,
+        PbChange::Timeout(pb::Timeout {
+            member: alice.id().to_vec(),
+            until,
+            ..Default::default()
+        }),
+    );
+    let mut follows = Follows::default();
+    let signed = log.next(&alice.key, invite(b"during", 0, 0));
+    assert!(follows.apply(&mut log.state, &signed).unwrap());
+    assert!(follows.open(&log.state).is_empty());
+    let joins = |follows: &mut Follows, log: &mut Log, code: &[u8]| {
+        let signed = log.next(&dana.key, join(&dana, code));
+        follows.apply(&mut log.state, &signed).unwrap();
+        let open = follows.open(&log.state);
+        let by = follows.0.as_ref().map(|s| s.opened_by(&log.state, &open));
+        by.and_then(|by| by.get(&hall).copied())
+    };
+    let (mut before, mut other) = (log.clone(), follows.0.clone().map(|s| Follows(Some(s))));
+    let none = joins(other.as_mut().unwrap(), &mut before, b"before");
+    assert_eq!(none, None);
+    log.time = until + 60;
+    let opened = joins(&mut follows, &mut log, b"during");
+    let joined = Some(Joined::ByTimedOut);
+    let by = alice.id();
+    assert_eq!(opened, Some(OpenedBy { by, joined }));
+    // Dana's key changes, and she is still who joined so.
+    let key = SigningKey::generate();
+    let statement = sign_rotation(&dana.recovery, dana.id(), key.public(), log.time);
+    let signed = log.next(&key, rotate(statement, dana.document_by(&key, 1)));
+    follows.apply(&mut log.state, &signed).unwrap();
+    let open = follows.open(&log.state);
+    let named = follows.0.as_ref().unwrap().opened_by(&log.state, &open);
+    assert_eq!(named[&hall], OpenedBy { by, joined });
+    // Nothing is left of it once both are gone.
+    let revoked = PbChange::RevokeInvite(pb::RevokeInvite {
+        code_hash: invite_code_hash(b"during").to_vec(),
+    });
+    let left = [(&key, PbChange::Leave(pb::Leave {})), (&owner.key, revoked)];
+    for (who, change) in left {
+        assert!(follows.0.is_some());
+        let signed = log.next(who, change);
+        follows.apply(&mut log.state, &signed).unwrap();
+    }
+    assert!(follows.0.is_none());
 }
 
 #[test]

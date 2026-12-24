@@ -52,8 +52,8 @@ const NAMES_ASKS: u32 = 3;
 /// holds older ones asks nobody.
 const NAMES_TOLD_MS: u64 = TELL_EVERY_MS + 2 * 60 * 1000;
 /// All who lack a key notice it at once. They ask at some moment within this
-/// time, the shorter one where they can read no name at all, and the first
-/// one's answer reaches the others.
+/// time, the shorter one where they can read no name at all or joined after
+/// the key was named, and the first one's answer reaches the others.
 const NAMES_ASK_APART_MS: (u64, u64) = (5_000, 5 * 60 * 1000);
 
 /// When this device asks for the newest names key, which it lacks.
@@ -62,8 +62,10 @@ pub(crate) struct NamesAsk {
     /// It holds no other key of the names here.
     blank: bool,
     at: u64,
-    /// How often it, or another, asked on this connection.
+    /// How often it asked on this connection.
     asked: u32,
+    /// Members whose requests put its own off, each of them once.
+    heard: Vec<PublicKey>,
 }
 
 impl NamesAsk {
@@ -71,11 +73,24 @@ impl NamesAsk {
         (self.asked < NAMES_ASKS).then_some(self.at)
     }
 
-    /// Somebody asked: the next time is much later.
+    /// It asked: the next time is much later.
     fn was_asked(&mut self, now: u64) {
         self.asked += 1;
         let longer = NAMES_ASK_LONGER.pow(self.asked);
         self.at = now + NAMES_ASK_AFTER_MS * longer + random_below(NAMES_ASK_APART_MS.1);
+    }
+
+    /// `member` asks just now: the answer has some minutes to come here too,
+    /// and longer the more members asked for nothing, so that few of many
+    /// ask. One member alone puts it off once.
+    fn heard_asking(&mut self, member: PublicKey, now: u64) {
+        if self.heard.contains(&member) {
+            return;
+        }
+        self.heard.push(member);
+        let longer = NAMES_ASK_LONGER * self.heard.len() as u64;
+        let later = now + NAMES_ASK_AFTER_MS * longer + random_below(NAMES_ASK_APART_MS.1);
+        self.at = self.at.max(later);
     }
 }
 
@@ -177,14 +192,22 @@ impl Engine {
         } else {
             let c = self.community.as_ref();
             let step = c.and_then(|c| c.names_steps.get(&names::check_of(&id)));
-            let named = step.map_or(0, |s| s.at.saturating_mul(1000)).min(now);
-            (now.max(named + NAMES_TOLD_MS), NAMES_ASK_APART_MS.1)
+            let named = step.map_or(0, |s| s.at);
+            let me = c.and_then(|c| c.members.get(&self.identity()));
+            if me.is_some_and(|m| m.joined_at > named) {
+                // It came with the welcome, or whoever let them in lacked it.
+                (now, NAMES_ASK_APART_MS.0)
+            } else {
+                let named = named.saturating_mul(1000).min(now);
+                (now.max(named + NAMES_TOLD_MS), NAMES_ASK_APART_MS.1)
+            }
         };
         self.names_ask = Some(NamesAsk {
             id,
             blank,
             at: from + NAMES_ASK_AFTER_MS + random_below(apart),
             asked: 0,
+            heard: Vec::new(),
         });
     }
 
@@ -216,20 +239,22 @@ impl Engine {
         // One that names somebody is answered by others too, should whoever
         // takes it on lack the key; this device's own is no member's.
         let me = self.device.device_key();
-        let not_from: &[PublicKey] = if ask.asked == 0 { &[] } else { &[me] };
+        let first = ask.asked == 0 && ask.heard.is_empty();
+        let not_from: &[PublicKey] = if first { &[] } else { &[me] };
         ask.was_asked(now);
         self.ask_for_keyring(channel, None, not_from, true);
     }
 
-    /// Another member's device asks for the newest names key: whether this
-    /// one leaves that to others, as it lacks it itself. The answer reaches
-    /// it too, so it needn't ask as well.
-    pub(crate) fn leaves_names_ask(&mut self) -> bool {
+    /// Another device, of `member`, asks for the newest names key: whether
+    /// this one leaves that to others, as it lacks it itself. Where it asks
+    /// `just_now`, this one waits with its own request, as the answer
+    /// reaches it too.
+    pub(crate) fn leaves_names_ask(&mut self, member: PublicKey, just_now: bool) -> bool {
         let lacks = self.newest_names_key_lacked().is_some();
         self.plan_names_ask();
         let now = self.now_ms;
-        if let Some(ask) = self.names_ask.as_mut().filter(|a| a.asked < NAMES_ASKS) {
-            ask.was_asked(now);
+        if let Some(ask) = self.names_ask.as_mut().filter(|_| just_now) {
+            ask.heard_asking(member, now);
         }
         lacks
     }

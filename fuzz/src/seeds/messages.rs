@@ -212,6 +212,7 @@ pub fn keyring() -> Seeds {
         seal_key: vec![9; 32],
         before_epoch: Some(3),
         not_from: vec![people()[2].id()],
+        for_names: false,
     };
     let by = |who: u8, kind: u8| kind + KEYRING_KINDS * who;
     vec![

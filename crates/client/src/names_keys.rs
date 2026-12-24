@@ -1491,6 +1491,59 @@ fn a_device_that_reads_no_name_plans_at_once_to_ask_for_the_key() {
     assert!(r.e.names_ask.is_none());
 }
 
+/// Others who ask put this device's own request off, each member once, and
+/// use up none of its own. Those read again on a later connection don't
+/// even do that.
+#[test]
+fn others_who_ask_for_the_names_put_ones_own_request_off_by_minutes() {
+    let mut r = lost();
+    let start = r.e.now_ms;
+    let due = |r: &Read| r.e.names_ask.as_ref().and_then(|a| a.wakeup());
+    let (eve, bob) = (SigningKey::generate(), SigningKey::generate());
+    assert!(r.e.leaves_names_ask(eve.public(), false));
+    let planned = due(&r).expect("it is planned");
+    assert!(planned < start + 15_000);
+    assert!(r.e.leaves_names_ask(eve.public(), true));
+    let later = due(&r).expect("it still asks");
+    assert!((300_000..600_000).contains(&(later - start)));
+    for minute in 1..5 {
+        r.e.set_time(start + minute * 60_000);
+        assert!(r.e.leaves_names_ask(eve.public(), true));
+        assert_eq!(due(&r), Some(later));
+    }
+    assert!(r.e.leaves_names_ask(bob.public(), true));
+    assert!(due(&r).is_some_and(|at| at > later && at < start + 20 * 60_000));
+}
+
+/// Whoever joined after a key was named, and got an older one alone, soon
+/// asks for it; who was there before waits until it is told.
+#[test]
+fn whoever_joined_after_a_key_was_named_asks_for_it_soon() {
+    for joined_after in [true, false] {
+        let mut r = Read::of(engine(), SigningKey::generate());
+        let me = SigningKey::from_seed(&r.e.keys.identity.to_seed());
+        for joins in [!joined_after, joined_after] {
+            r.e.set_time(r.e.now_ms + 60_000);
+            if joins {
+                r.admit(&me);
+            } else {
+                r.step("plans");
+            }
+        }
+        r.e.member = true;
+        r.e.names_ask = None;
+        assert!(!r.e.names_keys.roots().is_empty());
+        r.e.plan_names_ask();
+        let ask = r.e.names_ask.as_ref().and_then(|a| a.wakeup());
+        let wait = ask.expect("it is planned") - r.e.now_ms;
+        if joined_after {
+            assert!((10_000..15_000).contains(&wait), "{wait}");
+        } else {
+            assert!(wait >= 12 * 60_000, "{wait}");
+        }
+    }
+}
+
 fn nickname(of: &SigningKey, nickname: &str) -> Change {
     Change::SetNickname(pb::SetNickname {
         member: of.public().to_vec(),
