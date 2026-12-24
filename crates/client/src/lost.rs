@@ -168,7 +168,7 @@ impl Engine {
         let Some(change) = change.filter(|_| !self.names_go_anew()) else {
             return false;
         };
-        self.changes.push_back(change);
+        self.changes.push_back(change.into());
         self.submit_next();
         self.pump();
         true
@@ -177,7 +177,9 @@ impl Engine {
     /// Whether such a change is on its way.
     fn names_go_anew(&self) -> bool {
         let waiting = self.changes.iter().chain(&self.submitted);
-        waiting.into_iter().any(|c| self.renews_names_key(c))
+        waiting
+            .into_iter()
+            .any(|a| self.renews_names_key(&a.change))
     }
 
     /// This member's own nickname written again, for the entry that names a

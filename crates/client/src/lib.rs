@@ -52,6 +52,7 @@ use place::{Outside, Restarts};
 pub use restored::Restored;
 use restored::Restoring;
 use trust::Attestations;
+use unanswered::Asked;
 
 use moose_core::community::{
     Community, Effect, EntryError, Id, entry_hash, sign_entry, sign_naming_entry,
@@ -1764,16 +1765,19 @@ pub struct Engine {
     unclaimable: HashMap<PublicKey, u64>,
     next_id: u64,
     /// Changes to sign and submit, one at a time, on top of the log.
-    changes: VecDeque<Change>,
+    changes: VecDeque<Asked>,
     submitting: bool,
     /// The change submitted last, its names plain: signed again, they are
     /// sealed under the key the log names by then.
-    submitted: Option<Change>,
-    /// The entry submitted last went out before, on an earlier connection.
-    sent_again: bool,
-    /// One whose answer never came, until the log shows what became of it;
-    /// those queued wait for that.
+    submitted: Option<Asked>,
+    /// One whose answer never came, or that met another entry in its place,
+    /// until the log shows what became of it; those queued wait for that.
     unanswered: Option<unanswered::Unanswered>,
+    /// Where this device's own entries landed while changes waited: they
+    /// aren't in the way of those.
+    changes_landed: BTreeSet<u64>,
+    /// The log's head when the changes waiting were last held against it.
+    changes_looked_at: Option<u64>,
     /// The change at the front was refused once and is being signed again.
     retried: bool,
     /// Times in a row the entry sent last was told STALE_HEAD and is signed
@@ -1933,8 +1937,9 @@ impl Engine {
             changes: VecDeque::new(),
             submitting: false,
             submitted: None,
-            sent_again: false,
             unanswered: None,
+            changes_landed: BTreeSet::new(),
+            changes_looked_at: None,
             retried: false,
             races: 0,
             offered: None,
@@ -2806,6 +2811,7 @@ impl Engine {
             introduced: self.statuses.introduced,
             statuses_seen: self.statuses_seen(),
             unanswered: self.unanswered_saved(),
+            changes_landed: self.changes_landed.iter().copied().collect(),
             names_lacked_since_ms: self.names_lacked_since.unwrap_or_default(),
             sent: self
                 .sent
@@ -2947,7 +2953,8 @@ impl Engine {
         }
         engine.fetching_entries = false;
         engine.statuses_were_seen(&state.statuses_seen);
-        engine.unanswered = Self::unanswered_restored(state.unanswered);
+        engine.restore_unanswered(state.unanswered);
+        engine.changes_landed = state.changes_landed.into_iter().collect();
         engine.names_lacked_since = Some(state.names_lacked_since_ms).filter(|&at| at != 0);
         engine.measured = placement::Measured::restore(state.measurements, 0);
         for rows in &state.empty_rows {
@@ -3643,6 +3650,7 @@ impl Engine {
             });
         }
         self.unanswered = self.unanswered();
+        self.changes_outlast_the_connection();
         self.requests.clear();
         self.queue.clear();
         self.before_switch = None;
@@ -4843,7 +4851,7 @@ impl Engine {
         // Said of one change, it holds for no later one like it.
         let (changes, submitted) = (&self.changes, &self.submitted);
         self.anew
-            .retain(|c| changes.contains(c) || submitted.as_ref() == Some(c));
+            .retain(|c| changes.iter().chain(submitted).any(|a| a.change == *c));
         if anew {
             self.anew.push(change.clone());
         }
@@ -4873,7 +4881,9 @@ impl Engine {
             self.fail(None, change_refused(&e));
             return false;
         }
-        self.changes.push_back(change);
+        let asked = self.made_now(change);
+        self.changes.push_back(asked);
+        self.keep(Keep::Soon);
         self.submit_next();
         self.pump();
         true
@@ -5400,7 +5410,8 @@ impl Engine {
                 self.retried = false;
                 self.races = 0;
                 self.offered = None;
-                let plain = self.submitted.take();
+                let plain = self.submitted.take().map(|asked| asked.change);
+                self.change_landed(&entry);
                 let changed = self.take_entry(&entry);
                 self.named_names_key(&entry, plain.as_ref());
                 self.after_entry(changed);
@@ -5858,13 +5869,17 @@ impl Engine {
                 let racing = code == ErrorCode::StaleHead && self.races < tries;
                 self.races = if racing { self.races + 1 } else { 0 };
                 let submitted = self.submitted.take();
-                if std::mem::take(&mut self.sent_again) && code == ErrorCode::StaleHead {
-                    if let Some(change) = submitted {
-                        self.unanswered_refused(&entry, change);
+                let submitted = match submitted {
+                    // Another entry has its place: the log says what became
+                    // of a person's change.
+                    Some(asked) if asked.made.is_some() && code == ErrorCode::StaleHead => {
+                        self.unanswered_refused(&entry, asked);
+                        return Ok(());
                     }
-                    return Ok(());
-                }
-                if submitted.as_ref().is_some_and(|c| self.renews_names_key(c)) {
+                    other => other,
+                };
+                let renews = |a: &Asked| self.renews_names_key(&a.change);
+                if submitted.as_ref().is_some_and(renews) {
                     // Another entry landed first, or this server takes none
                     // like it: nobody asked for it, so nobody is told.
                     self.retried = false;
@@ -5875,7 +5890,7 @@ impl Engine {
                     }
                     return Ok(());
                 }
-                let submitted = submitted.or_else(|| open_change(&entry));
+                let submitted = submitted.or_else(|| open_change(&entry).map(Asked::from));
                 let change = submitted.filter(|_| self.member && (!self.retried || racing));
                 if let (Some(change), ErrorCode::EntryRefused | ErrorCode::StaleHead) =
                     (change, code)
@@ -6486,7 +6501,6 @@ impl Engine {
         };
         self.submitting = true;
         self.submitted = None;
-        self.sent_again = false;
         self.request(
             Pending::Submit(entry.clone()),
             Request::SubmitEntry(pb::SubmitEntry {
@@ -6543,10 +6557,13 @@ impl Engine {
             || self.fetching_entries
             || self.giving_back()
             || self.unanswered.is_some()
+            || (self.is_reading() && !self.changes.is_empty())
         {
             return;
         }
-        let Some(change) = self.changes.pop_front() else {
+        self.look_at_changes();
+        let Some(Asked { change, made }) = self.changes.pop_front() else {
+            self.changes_landed.clear();
             return;
         };
         if matches!(change, Change::UpdateIdentity(_)) && !self.log_needs_document() {
@@ -6561,7 +6578,7 @@ impl Engine {
             return self.submit_next();
         }
         let Some(c) = &self.community else {
-            self.changes.push_front(change);
+            self.changes.push_front(Asked { change, made });
             return;
         };
         let change = match change {
@@ -6653,7 +6670,10 @@ impl Engine {
             return self.submit_next();
         }
         self.submit(entry, String::new());
-        self.submitted = Some(plain);
+        self.submitted = Some(Asked {
+            change: plain,
+            made,
+        });
     }
 
     /// The key that seals the names `change` writes on top of `c`, and the
@@ -6839,6 +6859,7 @@ impl Engine {
             return false;
         };
         state.log.truncate(base + 1);
+        state.changes_landed.retain(|&at| at <= base as u64);
         // What the winning side holds is new here.
         state.judges_from = state.judges_from.min(base as u64 + 1);
         // What stood there by then, the log says again.
@@ -6982,7 +7003,7 @@ impl Engine {
             if c.apply(&entry).is_err() {
                 break;
             }
-            self.changes.push_back(change);
+            self.changes.push_back(change.into());
         }
     }
 
@@ -7006,6 +7027,7 @@ impl Engine {
         self.member = c.is_member(&me);
         if !self.member {
             self.unanswered = None;
+            self.changes.retain(|asked| asked.made.is_none());
             return self.all_outside_ended();
         }
         self.removed = false;
@@ -7018,11 +7040,7 @@ impl Engine {
         if !(founding && self.fetching_entries) {
             let intent = std::mem::replace(&mut self.intent, Intent::SignIn);
             let missing = self.setup_missing(&intent);
-            self.changes.extend(missing);
-            if founding {
-                // Part of that setup, which was just judged on the log.
-                self.unanswered = None;
-            }
+            self.changes.extend(missing.into_iter().map(Asked::from));
         }
         if self.signed_in {
             self.publish_report_key();
@@ -7034,7 +7052,7 @@ impl Engine {
             self.naming_sent = true;
             let (key, id) = names::new_key(&self.keys.identity);
             self.offer_names_key(key);
-            self.changes.push_back(names::naming(&id));
+            self.changes.push_back(names::naming(&id).into());
         }
         // One this device made may have landed as it closed, untold.
         if self.signed_in && !std::mem::replace(&mut self.names_key_looked, true) {
@@ -7053,9 +7071,9 @@ impl Engine {
             // another device made (a new or removed device) reaches this
             // log from whichever of the identity's devices connects.
             self.changes
-                .push_front(Change::UpdateIdentity(pb::UpdateIdentity {
+                .push_front(Asked::from(Change::UpdateIdentity(pb::UpdateIdentity {
                     document: Some(self.keys.document.clone()),
-                }));
+                })));
         } else {
             self.publish_once_listed();
         }
@@ -7253,8 +7271,8 @@ impl Engine {
         self.keys.document = document.clone();
         // A queued entry carries the newest document, not the one it was
         // queued with.
-        for change in &mut self.changes {
-            if let Change::UpdateIdentity(u) = change {
+        for asked in &mut self.changes {
+            if let Change::UpdateIdentity(u) = &mut asked.change {
                 u.document = Some(document.clone());
             }
         }
@@ -7275,7 +7293,7 @@ impl Engine {
     fn queued_identity_update(&self) -> bool {
         self.changes
             .iter()
-            .any(|c| matches!(c, Change::UpdateIdentity(_)))
+            .any(|a| matches!(a.change, Change::UpdateIdentity(_)))
     }
 
     /// Applies one entry from the server: the next in sequence is replayed,

@@ -91,16 +91,24 @@ message ClientState {
   // When the newest status seen of each member was set: an older one shown
   // after a restart isn't taken for theirs.
   repeated StatusSeen statuses_seen = 71;
-  // A change sent to the server whose answer hasn't come.
-  UnansweredChange unanswered = 72;
+  // The person's changes the server hasn't answered for: the one sent, then
+  // those queued.
+  repeated UnansweredChange unanswered = 72;
   // Since when this device has held no key of the names here, Unix ms.
   uint64 names_lacked_since_ms = 73;
+  // Where this device's own entries landed while changes waited (their
+  // sequences).
+  repeated uint64 changes_landed = 80;
 }
 
 message UnansweredChange {
-  Signed entry = 1;
+  Signed entry = 1;          // as sent; unset: still queued
   CommunityEntry change = 2; // its `change` alone, the names in it plain
-  bool again = 3;            // the entry went a second time
+  bool refused = 3;          // another entry had its place
+  // When the person made it, Unix seconds, and the log's head then.
+  uint64 made_at = 4;
+  uint64 made_on = 5;
+  bytes made_on_hash = 6;
 }
 
 message StatusSeen {

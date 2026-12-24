@@ -153,7 +153,7 @@ impl Read {
             .collect()
     }
 
-    fn answer(&mut self, to: impl Fn(&Pending) -> bool, reply: Reply) {
+    pub(crate) fn answer(&mut self, to: impl Fn(&Pending) -> bool, reply: Reply) {
         let asked = self.e.requests.iter().find(|(_, (p, _))| to(p));
         let request_id = *asked.expect("it is in flight").0;
         let frame = pb::ServerFrame {
@@ -839,7 +839,7 @@ fn once_someone_left_an_app_writes_its_own_nickname_again_with_a_new_names_key()
     let own = names::nickname_again(r.log(), &r.e.names_keys, &me).unwrap();
     assert!(r.e.renews_names_key(&own) && !r.e.renews_names_key(&theirs));
     // Even one already queued.
-    r.e.changes.push_back(own);
+    r.e.changes.push_back(own.into());
     r.e.after_entry(vec![]);
     assert_eq!(r.e.names_key_due_at, None);
     assert_eq!(r.submitted(), []);
