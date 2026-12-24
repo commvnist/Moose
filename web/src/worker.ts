@@ -3157,6 +3157,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
   for (const event of events) {
     reached.set(events, event);
     if (callEvent(c.host, event)) continue;
+    if (event.type === "historyRead") for (const heard of [...readers]) heard(c.host, event.channel, event.newest);
     if (c.community && !elsewhere && event.type === "failed" && event.channel === null) {
       // Only signing in here, for what this server hosts besides the
       // community (conversations, the account's home), and refused: said
@@ -3699,16 +3700,22 @@ async function fetchPinned(c: Conn, channel: number) {
 }
 
 /// Messages asked for by id as this device may keep them without their time,
-/// as `wanted`.
-const untimed = new Set<string>();
+/// as `wanted`, each with the session that asked: as long as that runs, its
+/// answer may come.
+const untimed = new Map<string, Session>();
+/// The times on their way to what is kept.
+let timing: Promise<unknown> = Promise.resolve();
+/// Those who wait until a page of a channel's history was read.
+const readers = new Set<(where: string, channel: number, newest: number | null) => void>();
 /// How many are asked for at once (the server's most), and how long the
-/// answer may take.
+/// others wait for the answer.
 const ASKED_AT_ONCE = 50;
 const ASKED_WAIT_MS = 5_000;
 
 /// Asks the servers again for messages that 0.9.2 kept here, which knows no
 /// time after which they go: they would stay for good. Once for each channel
-/// where messages disappear; what a server has no more stays as it is.
+/// where messages disappear, or again at the next start where an answer is
+/// missing; what a server has no more stays as it is.
 async function askTimes() {
   for (const [where, k] of keepers()) {
     const session = sessionIn(k);
@@ -3718,21 +3725,40 @@ async function askTimes() {
     if (!k.screen.view?.community?.messageTimer && !(await history.hasTimed(place))) continue;
     for (const channel of [...(k.screen as { ready?: number[] }).ready ?? []]) {
       const ids = await history.untimed(place, channel);
-      for (let i = 0; i < ids.length; i += ASKED_AT_ONCE) {
+      let answered = true;
+      for (let i = 0; answered && i < ids.length; i += ASKED_AT_ONCE) {
         const part = ids.slice(i, i + ASKED_AT_ONCE);
         if (sessionIn(k) !== session) break;
-        for (const id of part) untimed.add(`${where}#${channel}:${id}`);
+        for (const id of part) untimed.set(`${where}#${channel}:${id}`, session);
+        const answer = pageRead(where, channel, part);
         session.load_messages(channel, JSON.stringify(part));
         sessionOf(where)?.flush();
-        await new Promise((done) => setTimeout(done, ASKED_WAIT_MS));
-        for (const id of part) untimed.delete(`${where}#${channel}:${id}`);
+        answered = await answer;
       }
       // Lost on the way: asked for again at the next start.
       if (sessionIn(k) !== session || !at.signedIn) break;
+      await timing;
       if (ids.length > 0) await sweepDue([[where, k]]);
-      await history.asked(place, channel);
+      if (answered) await history.asked(place, channel);
     }
   }
+}
+
+/// Whether a page that may be the answer for `ids` of `channel` was read in
+/// time: it holds some of them, or none is left there.
+function pageRead(where: string, channel: number, ids: number[]): Promise<boolean> {
+  return new Promise((resolve) => {
+    const done = (read: boolean) => {
+      clearTimeout(timer);
+      readers.delete(heard);
+      resolve(read);
+    };
+    const heard = (at: string, of: number, newest: number | null) => {
+      if (at === where && of === channel && (newest === null || ids.includes(newest))) done(true);
+    };
+    const timer = setTimeout(() => done(false), ASKED_WAIT_MS);
+    readers.add(heard);
+  });
 }
 
 /// Gives a message kept without its time the one `m` says, as its server
@@ -3911,8 +3937,11 @@ function received(
     ...rich(event),
     received: Math.floor(Date.now() / 1000),
   });
-  if (untimed.delete(`${where}#${m.channel}:${m.id}`)) {
-    void takeTime(where, k, m);
+  const name = `${where}#${m.channel}:${m.id}`;
+  const asker = untimed.get(name);
+  untimed.delete(name);
+  if (asker && asker === sessionIn(k)) {
+    timing = Promise.all([timing, takeTime(where, k, m)]);
     return null;
   }
   const session = m.disappearsAfter ? sessionIn(k) : null;
@@ -3960,6 +3989,8 @@ function received(
     // Its replies, by the server's count, keep its place once it is over.
     const counted = there?.disappearsAfter && m.replies !== undefined && m.replies !== there.replies;
     if (unnamed?.hash || counted) keepAgain(where, k, m.channel, m.id);
+    // Kept without its time, and shown before its server gave it again.
+    if (there && m.disappearsAfter && !there.disappearsAfter) timing = Promise.all([timing, takeTime(where, k, m)]);
     return null;
   }
   const target = m.edit && list.find((x) => x.id === m.edit!.target);
@@ -7091,6 +7122,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   for (const event of events) {
     reached.set(events, event);
     if (callEvent(s.key, event)) continue;
+    if (event.type === "historyRead") for (const heard of [...readers]) heard(s.key, event.channel, event.newest);
     switch (event.type) {
       case "ownDocument":
         void adopt(event.document, "heard");

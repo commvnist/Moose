@@ -460,12 +460,60 @@ test("what 0.9.2 kept without its time is asked for again, and goes in time", as
   await expect.poll(() => keeps(one)).toHaveLength(4);
   const asking = one.worker.evaluate(() => (globalThis as any).inside.askTimes());
   await expect.poll(() => one.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.asked, ROOM)).toEqual([[3, 2, 1]]);
-  await says(one, HOME, { space: "7", events: [day(1, "timed", 86_398), day(3, "stays", 50, { disappearsAfter: null })] });
+  // The first is over by the time the answer comes.
+  await one.page.waitForTimeout(2_500);
+  await says(one, HOME, { space: "7", events: [day(1, "timed", 86_398), day(3, "stays", 50, { disappearsAfter: null }), { type: "historyRead", channel: 1, newest: 3 }] });
   await asking;
   await expect.poll(() => keeps(one)).toEqual(["gone at the server", "new", "stays"]);
   // Once is enough.
   await one.worker.evaluate(() => (globalThis as any).inside.askTimes());
   expect(await one.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.asked, ROOM)).toEqual([[3, 2, 1]]);
+});
+
+test("an answer that comes late still gives what 0.9.2 kept its time, and one that never comes is asked for at the next start", async ({ context }) => {
+  await device(context);
+  const start = async () => {
+    const app = await tab(context);
+    await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+    await says(app, HOME, { space: "7", clock: { serverAhead: 0 }, events: [{ type: "ready", channel: 1 }] });
+    return app;
+  };
+  const asks = async (app: Tab) => {
+    await app.worker.evaluate(() => (globalThis as any).inside.askTimes());
+    return app.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.asked, ROOM);
+  };
+  const one = await start();
+  await one.worker.evaluate(
+    async ([where, all]) => {
+      const { inside } = globalThis as any;
+      for (const { type, disappearsAfter, ...m } of all as unknown as any[]) {
+        for (const k of ["replyTo", "targetRef", "reaction", "edit", "thread"]) if (m[k] === null) delete m[k];
+        inside.kept().keep({ where, root: "root 7" }, m);
+      }
+      await inside.kept().count({ where, root: "root 7" }, 1, 1);
+    },
+    [ROOM, [day(1, "old one", 50), day(2, "old two", 50), day(3, "old three", 50)]] as const,
+  );
+  await one.page.close();
+  const two = await start();
+  await says(two, HOME, { space: "7", events: [day(4, "new", 10)] });
+  await expect.poll(() => shows(two)).toEqual(["old one", "old two", "old three", "new"]);
+  await expect.poll(() => keeps(two)).toHaveLength(4);
+  // Nobody answers in time.
+  expect(await asks(two)).toEqual([[3, 2, 1]]);
+  await says(two, HOME, { space: "7", events: [day(1, "old one", 86_500), { type: "historyRead", channel: 1, newest: 1 }] });
+  await expect.poll(() => two.worker.evaluate(async (where) => (await (globalThis as any).inside.kept().some({ where, root: "root 7" }, 1, [1]))[0]?.disappearsAfter, ROOM)).toBe(86_400);
+  expect(await shows(two)).toEqual(["old one", "old two", "old three", "new"]);
+  await two.page.close();
+  const three = await start();
+  await expect.poll(() => shows(three)).toContain("old two");
+  // Two is given again with the first page, before it is asked for.
+  await says(three, HOME, { space: "7", events: [day(2, "old two", 50)] });
+  const asking = asks(three);
+  await expect.poll(() => three.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.asked.length, ROOM)).toBe(1);
+  await says(three, HOME, { space: "7", events: [{ type: "historyRead", channel: 1, newest: null }] });
+  expect(await asking).toEqual([[3]]);
+  expect(await asks(three)).toEqual([[3]]);
 });
 
 test("a picture sent is shown and kept without being fetched, and goes with its message", async ({ context }) => {
