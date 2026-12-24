@@ -9,7 +9,7 @@ import { askToKeep, forgetHadAccount } from "./keep";
 import { APP } from "./name";
 import { phonePush, type PhoneState, type PhoneSubscription } from "./phonePush";
 import type { Client, Notice } from "./client";
-import type { NotifyState, Screen, ServerTab, WakeLevel } from "./protocol";
+import type { NotifyState, PushTaken, Screen, ServerTab, WakeLevel } from "./protocol";
 import { inPhoneApp } from "./system";
 
 function b64(bytes: ArrayBuffer | Uint8Array | null): string {
@@ -39,10 +39,16 @@ function phoneSaid(state: PhoneState) {
 /// The phone's registration for pushes that is under way, if any: one at a
 /// time, as another one beside it can keep it from ever working.
 let registering: Promise<unknown> = Promise.resolve();
-/// Whether the app that delivers pushes answered the latest registration with
-/// an address. One it gave before may be from before it was installed anew.
-let confirmed = false;
-/// The address this page gave the account's home.
+/// How often pushes were ended: one that is still being set up then isn't
+/// wanted any more.
+let ended = 0;
+/// Until when the page doesn't register again by itself, as it just did: long
+/// where that failed.
+let quietUntil = 0;
+/// Whether the home couldn't take the address just now.
+let homeBusy = false;
+/// The address the account's home took from this page. One from before may be
+/// from before the app that delivers pushes was installed anew.
 let given: { client: Client; endpoint: string } | null = null;
 
 const onPhone = (changed: () => void) => {
@@ -186,36 +192,48 @@ export function useNotifications(client: Client, notify: NotifyState | null | un
     const phone = phonePush;
     // Also after another tab or device turned them off.
     if (on === false) void phoneOff().catch((e: unknown) => console.warn("moose: pushes not ended:", e));
+    let later: ReturnType<typeof setTimeout> | undefined;
     // On each return to the app, as the person may have allowed them in
     // Android's settings or installed what delivers them, and that may have
     // given another address.
     let gone = false;
-    const look = async () => {
+    const look = async (back: boolean) => {
+      clearTimeout(later);
       if (document.visibilityState !== "visible") return;
       phoneSaid(await phone.state());
       await registering;
       const state = await phone.state();
       phoneSaid(state);
       if (gone || !on || state.allowed !== "yes" || (given?.client === client && state.endpoint === given.endpoint)) return;
+      // What fails may bring about the next look, without end.
+      const wait = quietUntil - Date.now();
+      if (!back && wait > 0) {
+        later = setTimeout(looks, wait);
+        return;
+      }
       await subscribeOnPhone(client, false, comes.current);
       phoneSaid(await phone.state());
+      if (homeBusy && !gone) later = setTimeout(looks, RETRY_MS);
     };
     // One after the other: a second one finds what the first one did.
     let looking: Promise<void> = Promise.resolve();
-    const looks = () => {
-      looking = looking.then(look).catch((e: unknown) => console.warn("moose: notifications not looked at:", e));
+    const looksFor = (back: boolean) => {
+      looking = looking.then(() => look(back)).catch((e: unknown) => console.warn("moose: notifications not looked at:", e));
     };
+    const looks = () => looksFor(false);
+    const isBack = () => looksFor(true);
     looks();
     // The app that delivers them gave another address, or is back.
     addEventListener("moosepush", looks);
-    document.addEventListener("visibilitychange", looks);
+    document.addEventListener("visibilitychange", isBack);
     addEventListener("online", looks);
     const names = new BroadcastChannel("moose-push");
     names.onmessage = () => void phone.names();
     return () => {
       gone = true;
+      clearTimeout(later);
       removeEventListener("moosepush", looks);
-      document.removeEventListener("visibilitychange", looks);
+      document.removeEventListener("visibilitychange", isBack);
       removeEventListener("online", looks);
       names.close();
     };
@@ -254,24 +272,37 @@ async function subscribe(client: Client) {
   }
 }
 
+/// How long after a registration that failed the page tries another by itself.
+const RETRY_MS = 60_000;
+/// And after one that worked, should there be another address already.
+const SOON_MS = 2_000;
+
 /// The same in the Android app.
 /// `choosing`: the person is there to be asked which app delivers them.
 /// `comes`: pushes came so far, which a home out of reach now doesn't end.
 async function subscribeOnPhone(client: Client, choosing: boolean, comes: boolean) {
   given = null;
-  confirmed = false;
-  const fail = (problem: string) =>
-    client.request({ op: "pushSubscription", subscription: null, problem }).catch(() => {});
+  homeBusy = false;
+  quietUntil = Date.now() + RETRY_MS;
+  const now = ended;
+  const fail = async (problem: string) => {
+    if (now === ended) await client.request({ op: "pushSubscription", subscription: null, problem }).catch(() => {});
+  };
   try {
     const key = await client.request<string>({ op: "pushKey" });
+    if (now !== ended) return;
     const got = await phonePush!.register(key, choosing).catch((): PhoneSubscription => ({ error: "failed" }));
+    if (now !== ended) return;
     // The address stays, and it says when it is back.
     if (got.error === "wait" && comes) return;
     if (got.error !== undefined) return await fail(phoneProblem(got.error, got.by));
-    confirmed = true;
-    const { endpoint, p256dh, auth } = got;
-    await client.request({ op: "pushSubscription", subscription: { endpoint, p256dh, auth } });
+    const { endpoint, p256dh, auth, by } = got;
+    const took = await client.request<PushTaken>({ op: "pushSubscription", subscription: { endpoint, p256dh, auth }, by });
+    if (now !== ended) return;
+    homeBusy = took === "later";
+    if (took !== "yes") return;
     given = { client, endpoint };
+    quietUntil = Date.now() + SOON_MS;
   } catch (e) {
     if (comes) return;
     await fail(`Notifications couldn't be set up for when ${APP} is closed (${e instanceof Error ? e.message : String(e)}).`);
@@ -283,7 +314,7 @@ function phoneProblem(error: string, by: string | null | undefined): string {
   if (error === "none") return `To be notified while ${APP} is closed, install the app ntfy, open it once, then come back here.`;
   if (error === "choose") return `To be notified while ${APP} is closed, turn this off and on again and choose the app that delivers notifications.`;
   if (error === "action") return `To be notified while ${APP} is closed, open ${by ?? "the app that delivers notifications"}, finish setting it up, then come back here.`;
-  if (error === "wait") return `${by ?? "The app that delivers notifications"} can't reach its server just now. Notifications come once it can.`;
+  if (error === "wait") return `${by ?? "The app that delivers notifications"} can't reach its server just now. Open ${APP} again once it can.`;
   if (error === "insecure") return `${by ?? "The app that delivers notifications"} uses a server without HTTPS, and ${APP} can't send to one. Choose one with https:// there, then come back here.`;
   return `${by ?? "The app that delivers notifications"} didn't answer, so you aren't notified while ${APP} is closed. Open it, then come back here.`;
 }
@@ -302,9 +333,16 @@ export async function clearBrowser() {
 }
 
 function phoneOff() {
+  ended++;
   given = null;
-  confirmed = false;
+  homeBusy = false;
+  quietUntil = 0;
   return phonePush?.off() ?? Promise.resolve();
+}
+
+/// At a start without an account: pushes set up for an earlier one end.
+export function noPushes() {
+  phoneOff().catch((e: unknown) => console.warn("moose: pushes not ended:", e));
 }
 
 /// Ends this browser's push subscription.
@@ -339,9 +377,10 @@ export function NotificationSettings({ client }: { client: Client }) {
       }
       // Some browsers keep the data of a site that may notify.
       void askToKeep(false);
+      const now = ended;
       const turned = async () => {
         await client.request({ op: "notify", on: true });
-        await (phonePush ? subscribeOnPhone(client, true, false) : subscribe(client));
+        if (now === ended) await (phonePush ? subscribeOnPhone(client, true, false) : subscribe(client));
       };
       const turning = turned();
       registering = turning.catch(() => {});
@@ -389,9 +428,28 @@ export function NotificationSettings({ client }: { client: Client }) {
       {blocked && !phonePush && (
         <p className="fine">The browser blocks notifications for this site. Allow them in its site settings, then come back here.</p>
       )}
-      {notify?.on && !blocked && notify.push && !notify.push.on && <p className="fine">{notify.push.problem}</p>}
-      {notify?.on && !blocked && notify.push?.on && phoneState?.waits && <p className="fine">{phoneProblem("wait", phoneState.by)}</p>}
-      {notify?.on && !blocked && notify.push?.on && !phoneState?.waits && (!phonePush || confirmed) && (
+      {notify?.on && !blocked && notify.push && !notify.push.on && (
+        <p className="fine">
+          {notify.push.problem}
+          {phonePush && notify.push.problem === phoneProblem("none", null) && (
+            <>
+              {" "}
+              <a href="https://docs.ntfy.sh/subscribe/phone/" target="_blank" rel="noopener noreferrer">
+                Get ntfy
+              </a>
+            </>
+          )}
+        </p>
+      )}
+      {notify?.on && !blocked && notify.push?.on && phoneState?.waits && (
+        <p className="fine">
+          {phoneState.endpoint ? `${phoneState.by} can't reach its server just now. Notifications come once it can.` : phoneProblem("wait", phoneState.by)}
+        </p>
+      )}
+      {notify?.on && !blocked && notify.push?.on && !phoneState?.waits && phonePush && homeBusy && (
+        <p className="fine">Your server couldn't take this device's push address just now. {APP} tries again.</p>
+      )}
+      {notify?.on && !blocked && notify.push?.on && !phoneState?.waits && (!phonePush || given) && (
         <p className="fine">
           They reach this device with {APP} closed too{phoneState?.by ? `, through ${phoneState.by}` : ""}. Pushes carry no message text: it is read here once
           opened.

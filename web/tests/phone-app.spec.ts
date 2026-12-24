@@ -33,12 +33,13 @@ async function open(page: Page, path: string, account: boolean, phone = true) {
       contentType: "text/javascript",
       body: `self.asked = [];
         const values = { init: { account: ${account} }, lockState: { pin: null, passkey: null, idle: 0, remote: false },
-          preview: { name: "Book club", member_count: 3 }, linkAccept: { address: "ada@here.example" } };
+          preview: { name: "Book club", member_count: 3 }, linkAccept: { address: "ada@here.example" },
+          userName: "ada", passwordRegister: "ada" };
         onmessage = ({ data }) => {
           if (!("id" in data)) return;
           self.asked.push(data.request);
           postMessage({ id: data.id, reply: { ok: true, value: values[data.request.op] ?? null } });
-          if (data.request.op === "init" && ${account}) postMessage({ type: "screen", change: { set: ${JSON.stringify(screen)} } });
+          if ((data.request.op === "init" && ${account}) || data.request.op === "passwordRegister") postMessage({ type: "screen", change: { set: ${JSON.stringify(screen)} } });
         };`,
     }),
   );
@@ -84,6 +85,42 @@ test("the name typed at an invite is there when the app opens it again, and the 
   await expect(nameField(again)).toHaveValue("");
 });
 
+/// How many names are kept.
+const keptNames = (page: Page) =>
+  page.evaluate(
+    () =>
+      new Promise<number>((done) => {
+        const opening = indexedDB.open("moose-typed", 1);
+        opening.onsuccess = () => {
+          const count = opening.result.transaction("names").objectStore("names").count();
+          count.onsuccess = () => (opening.result.close(), done(count.result));
+        };
+      }),
+  );
+
+test("the name shows at no other invite, a day at most, and is gone once they are in", async ({ page, context }) => {
+  await open(page, "/invite#abc", false);
+  await nameField(page).fill("Ada");
+  await expect.poll(() => keptNames(page)).toBe(1);
+  const other = await context.newPage();
+  await open(other, "/invite#def", false);
+  await expect(nameField(other)).toBeVisible();
+  await other.waitForTimeout(300);
+  await expect(nameField(other)).toHaveValue("");
+  const late = await context.newPage();
+  await late.clock.install({ time: Date.now() + 25 * 60 * 60 * 1000 });
+  await open(late, "/invite#abc", false);
+  await expect.poll(() => keptNames(late)).toBe(0);
+  await expect(nameField(late)).toHaveValue("");
+
+  await nameField(page).fill("Ada L");
+  await expect.poll(() => keptNames(page)).toBe(1);
+  await page.getByLabel("Choose a password").fill("a long secret of hers");
+  await page.getByRole("button", { name: "Join Book club" }).click();
+  await expect(nameField(page)).toHaveCount(0);
+  await expect.poll(() => keptNames(page)).toBe(0);
+});
+
 test("the website keeps no name", async ({ page, context }) => {
   await open(page, "/invite#abc", false, false);
   await nameField(page).fill("Ada");
@@ -96,7 +133,13 @@ test("the website keeps no name", async ({ page, context }) => {
   expect(await again.evaluate(async () => (await indexedDB.databases()).map((each) => each.name))).not.toContain("moose-typed");
 });
 
-test("a new device's code is scanned in the app, and the camera is asked for only then", async ({ page }) => {
+/// The first reader breaks, or stops answering after its first picture.
+for (const reader of ["works", "breaks", "hangs"] as const)
+  test(`a new device's code is scanned in the app, and the camera is asked for only then${reader === "works" ? "" : `, also where the reader ${reader}`}`, async ({ page }) => {
+    await scans(page, reader);
+  });
+
+async function scans(page: Page, reader: "works" | "breaks" | "hangs") {
   await page.addInitScript(() => {
     // An Android WebView has a reader that ends the app.
     Object.assign(globalThis, {
@@ -155,6 +198,18 @@ test("a new device's code is scanned in the app, and the camera is asked for onl
   await page.setViewportSize({ width: 390, height: 800 });
   await page.screenshot({ path: "test-results/phone-scan.png" });
   expect(await cameras()).toEqual([]);
+  // Only now: the page got the engine for itself before.
+  let first = true;
+  if (reader !== "works")
+    await page.route(reader === "breaks" ? /\.wasm$/ : /\/assets\/scan\.worker-[\w-]+\.js$/, (route) => {
+      if (!first) return route.fallback();
+      first = false;
+      if (reader === "breaks") return route.fulfill({ contentType: "application/wasm", body: "nothing of the kind" });
+      return route.fulfill({
+        contentType: "text/javascript",
+        body: "let said = false; onmessage = ({ data }) => { if (!('engine' in data) && !said) { said = true; postMessage({ text: null }); } };",
+      });
+    });
   await scan.click();
   await expect.poll(cameras).toEqual(["live"]);
   await page.waitForTimeout(500);
@@ -163,4 +218,5 @@ test("a new device's code is scanned in the app, and the camera is asked for onl
   const asked = await page.workers()[0].evaluate(() => (self as unknown as { asked: { op: string; link?: string }[] }).asked.filter((r) => r.op === "linkAccept"));
   expect(asked).toEqual([{ op: "linkAccept", link: LINK }]);
   expect(await cameras()).toEqual(["ended"]);
-});
+  expect(first).toBe(reader === "works");
+}

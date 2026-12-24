@@ -1,7 +1,8 @@
 // The name typed at a server's invite or sign-in, in the Android app. Short
 // of room, that app ends a while after the person leaves it (RoomWatch.java),
 // and the page opens again with its fields empty. The name is kept until its
-// field goes: once they are in, or went back. A password never is.
+// field goes, once they are in or went back, and a day at most. It shows again
+// only at the invite it was typed at. A password never is kept.
 
 import { useEffect, useRef, useState } from "react";
 import { inPhoneApp } from "./system";
@@ -27,27 +28,60 @@ async function names(mode: IDBTransactionMode, use: (names: IDBObjectStore) => I
   }
 }
 
-/// The state of a name's field, `field` its own among those of this server;
-/// null: one that isn't kept.
+const KEPT_MS = 24 * 60 * 60 * 1000;
+
+interface Kept {
+  name: string;
+  at: number;
+}
+
+/// The key `field` is kept under: not the invite itself, which lets people in.
+async function keyOf(field: string): Promise<string> {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(field));
+  return Array.from(new Uint8Array(hash).slice(0, 16), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/// Forgets every name typed more than a day ago.
+function lapse(kept: IDBObjectStore): IDBRequest {
+  const rows = kept.openCursor();
+  rows.onsuccess = () => {
+    const row = rows.result;
+    if (!row) return;
+    const age = Date.now() - (row.value as Kept).at;
+    if (!(age >= 0 && age < KEPT_MS)) row.delete();
+    row.continue();
+  };
+  return rows;
+}
+
+/// The state of a name's field, `field` its own among those of this server,
+/// with the invite it is for; null: one that isn't kept.
 export function useTypedName(field: string | null, first = ""): [string, (name: string) => void] {
   const [name, setName] = useState(first);
   const typed = useRef(false);
   useEffect(() => {
     if (!inPhoneApp || field === null) return;
-    names("readonly", (kept) => kept.get(field)).then(
-      (kept) => {
-        if (typeof kept === "string" && kept && !typed.current) setName(kept);
-      },
-      () => undefined,
-    );
-    return () => void names("readwrite", (kept) => kept.delete(field)).catch(() => undefined);
+    let gone = false;
+    void (async () => {
+      const key = await keyOf(field);
+      await names("readwrite", lapse);
+      const kept = (await names("readonly", (all) => all.get(key))) as Kept | undefined;
+      if (kept && !typed.current && !gone) setName(kept.name);
+    })().catch(() => undefined);
+    return () => {
+      gone = true;
+      void keyOf(field).then((key) => names("readwrite", (kept) => kept.delete(key))).catch(() => undefined);
+    };
   }, [field]);
   return [
     name,
     (next) => {
       typed.current = true;
       setName(next);
-      if (inPhoneApp && field !== null) names("readwrite", (kept) => (next ? kept.put(next, field) : kept.delete(field))).catch(() => undefined);
+      if (!inPhoneApp || field === null) return;
+      void keyOf(field)
+        .then((key) => names("readwrite", (kept) => (next ? kept.put({ name: next, at: Date.now() } satisfies Kept, key) : kept.delete(key))))
+        .catch(() => undefined);
     },
   ];
 }

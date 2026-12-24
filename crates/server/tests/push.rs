@@ -567,6 +567,17 @@ async fn subscriptions_must_be_https_and_well_formed() {
             .0,
         204
     );
+    // A name that leads nowhere public is refused, and why is said.
+    let (status, answer) = put(browser.subscription("https://localhost/sub")).await;
+    assert_eq!(status, 403, "{answer}");
+    assert!(answer.to_string().contains("public address"), "{answer}");
+    // One that can't be looked up now may be there later.
+    assert_eq!(
+        put(browser.subscription("https://ntfy.invalid/sub"))
+            .await
+            .0,
+        204
+    );
     let (status, _) = http
         .call(
             reqwest::Method::PUT,
@@ -645,7 +656,7 @@ async fn push_to(server: &TestServer, subscription: Value) {
 }
 
 /// A device names its push service, so the name could lead into the
-/// server's own network.
+/// server's own network, also only after it was given.
 #[tokio::test]
 async fn a_push_service_s_name_is_reached_at_public_addresses_only() {
     let (log, _logged) = Log::kept();
@@ -653,8 +664,27 @@ async fn a_push_service_s_name_is_reached_at_public_addresses_only() {
     let inside = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = inside.local_addr().unwrap().port();
     let endpoint = format!("https://localhost:{port}/sub");
-    push_to(&server, Browser::new().subscription(&endpoint)).await;
-    log.line("push service unreachable").await;
+    let http = Http::new(&server);
+    let token = session(&server, &Person::new(), "erin").await;
+    let (status, answer) = http
+        .call(
+            reqwest::Method::PUT,
+            "/v1/push/subscription",
+            Some(&token),
+            Some(Browser::new().subscription("https://push.invalid/sub")),
+        )
+        .await;
+    assert_eq!(status, 204, "{answer}");
+    sqlx::query("UPDATE push_subscriptions SET endpoint = $1")
+        .bind(&endpoint)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let push = &server.app.push;
+    push.wake_account(&server.pool, "erin", moose_server::push::Kind::Message)
+        .await;
+    let line = log.line("push service unreachable").await;
+    assert!(line.contains("localhost"), "{line}");
     let reached = tokio::time::timeout(Duration::from_millis(200), inside.accept()).await;
     assert!(reached.is_err(), "the server connected to itself");
 }

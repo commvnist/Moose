@@ -131,8 +131,8 @@ final class PushBook {
         put(kept, "failed", failed);
         put(kept, "answers", Long.toString(before + 1));
         write(token + HEARD, kept);
-        // Forgotten meanwhile.
-        if (!new File(at, token).exists()) forget(token);
+        // Forgotten meanwhile. What the app writes is left alone: this runs in the other process.
+        if (!new File(at, token).exists()) Files.deleteIfExists(new File(at, token + HEARD).toPath());
     }
 
     /** The server whose page the app shows, or showed last; kept only where there are pushes. */

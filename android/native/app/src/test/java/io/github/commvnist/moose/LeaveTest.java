@@ -72,8 +72,24 @@ public class LeaveTest {
         leave.ask();
         after(100);
         answer.run();
+        after(2_900);
+        did("told", "loaded anew");
+        // Its page starts, so the call is over.
+        after(4_000);
+        leave.over();
         after(60_000);
         did("told", "loaded anew");
+    }
+
+    @Test
+    public void aPageThatAnswersAndThenHangsIsEnded() {
+        leave.ask();
+        answer.run();
+        after(3_000);
+        after(4_900);
+        did("told", "loaded anew");
+        after(100);
+        did("told", "loaded anew", "ended");
     }
 
     @Test
@@ -81,6 +97,8 @@ public class LeaveTest {
         leave.ask();
         after(4_900);
         answer.run();
+        after(1_000);
+        leave.over();
         after(60_000);
         did("told", "loaded anew");
     }

@@ -420,8 +420,8 @@ export type Request =
   /// The home's key for push subscriptions, base64url.
   | { op: "pushKey" }
   /// The browser's push subscription, made with `pushKey`, or why there
-  /// is none.
-  | { op: "pushSubscription"; subscription: { endpoint: string; p256dh: string; auth: string } | null; problem?: string }
+  /// is none. `by`: what the push service is called. Answers a PushTaken.
+  | { op: "pushSubscription"; subscription: { endpoint: string; p256dh: string; auth: string } | null; problem?: string; by?: string }
   /// Sends a friend request to an address such as `bo@chat.example`, only
   /// if it is that of `identity` (hex) where that is given.
   | { op: "addFriend"; address: string; identity?: string }
@@ -1363,6 +1363,10 @@ export interface PlaceChoice {
 }
 
 /// This device's notification settings.
+/// Whether the home took this device's push address; `later`: it couldn't
+/// just now, and may still have an earlier one.
+export type PushTaken = "yes" | "no" | "later";
+
 export interface NotifyState {
   on: boolean;
   /// Notifications show the message's text.

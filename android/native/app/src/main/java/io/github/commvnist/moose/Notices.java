@@ -21,10 +21,10 @@ final class Notices {
 
     private static final String MESSAGES = "messages";
     private static final String ACCOUNT = "account";
-    private static final int MESSAGE_ID = 10;
-    private static final int ACCOUNT_ID = 11;
+    static final int MESSAGE_ID = 10;
+    static final int ACCOUNT_ID = 11;
     private static final int SIGN_IN_ID = 12;
-    private static final int STOPPED_ID = 13;
+    static final int STOPPED_ID = 13;
 
     private final Context context;
     private final NotificationManager manager;
@@ -84,19 +84,27 @@ final class Notices {
     /** The page of `origin` is before the person and shows itself what is new. What concerns the account stays until it is opened. */
     void opened(String origin) {
         for (StatusBarNotification each : manager.getActiveNotifications()) {
-            if (each.getTag() == null || !each.getTag().startsWith(tag(origin, null))) continue;
-            if (each.getId() == MESSAGE_ID || each.getId() == STOPPED_ID) manager.cancel(each.getTag(), each.getId());
+            if (shownBy(origin, each.getTag(), each.getId())) manager.cancel(each.getTag(), each.getId());
         }
     }
 
     /** Takes away all of the page at `origin`. */
     void clear(String origin) {
         for (StatusBarNotification each : manager.getActiveNotifications()) {
-            if (each.getTag() != null && each.getTag().startsWith(tag(origin, null))) manager.cancel(each.getTag(), each.getId());
+            if (of(origin, each.getTag())) manager.cancel(each.getTag(), each.getId());
         }
     }
 
-    private static String tag(String origin, String place) {
+    /** Whether the page of `origin`, looked at, shows itself what this notification is about. */
+    static boolean shownBy(String origin, String tag, int id) {
+        return of(origin, tag) && (id == MESSAGE_ID || id == STOPPED_ID);
+    }
+
+    private static boolean of(String origin, String tag) {
+        return tag != null && tag.startsWith(tag(origin, null));
+    }
+
+    static String tag(String origin, String place) {
         return origin + " " + (place == null ? "" : place);
     }
 }

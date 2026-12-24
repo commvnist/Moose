@@ -123,7 +123,7 @@ import { mentionOptions } from "./mentions";
 import { KEEPER, KEYRING_AWAY, likelyStore, upper } from "./keyStore";
 import { inApp, useKeyStoreSlow } from "./system";
 import { useTypedName } from "./typedName";
-import { clearBrowser, useNotifications, useOpenedFor } from "./notify";
+import { clearBrowser, noPushes, useNotifications, useOpenedFor } from "./notify";
 import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./protocol";
 import { known, lastActivity, pinned, refOf, repliesOf, replyCount, replyCounts, topLevel } from "./threads";
 import type {
@@ -260,6 +260,7 @@ export function App() {
         setAccount(r.account);
         setArrived(r.account);
         if (!r.account) {
+          noPushes();
           void client
             .request<boolean>({ op: "signupOpen" })
             .then((open) => setSignup((now) => (open && now === "closed" ? "open" : now)));
@@ -1470,7 +1471,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
   const [previewError, setPreviewError] = useState<string | null>(null);
   // Whether the setup link still works; null until the server said.
   const [linkWorks, setLinkWorks] = useState<boolean | null>(founding ? null : true);
-  const [displayName, setDisplayName] = useTypedName("join");
+  const [displayName, setDisplayName] = useTypedName(`join ${"code" in route ? route.code : "token" in route ? route.token : route.page}`);
   /// The name to sign in with: what the display name gives, the one the
   /// person chose instead, and the one the account got.
   const [given, setGiven] = useState(moving ? moving.address.split("@")[0] : "");

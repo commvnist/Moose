@@ -153,7 +153,8 @@ stay with whoever can sign in there. A community that went to another server
 because its own was out of reach can change hands there once its old server
 has answered, or a week later.
 
-Notifications need no setting up.
+Notifications need no setting up, unless members use an ntfy server of their
+own (see [Notifications](#notifications)).
 
 ## Private mode
 
@@ -941,9 +942,14 @@ Members turn notifications on in the app's Settings. With the app closed,
 your server wakes their devices with standard Web Push (RFC 8030, 8291 and
 8292): a browser's own push service (Google's for Chrome and Android's
 Chrome, Mozilla's for Firefox, Apple's for Safari) or a UnifiedPush
-distributor such as ntfy delivers it. Nothing to set up, and no account with
-anyone: the server makes its own push key (VAPID) on first start and keeps
-it in the database.
+distributor such as ntfy delivers it. With those there is nothing to set up,
+and no account with anyone: the server makes its own push key (VAPID) on first
+start and keeps it in the database.
+
+If your members use an ntfy server of their own, it needs HTTPS and a public
+address. Your server sends pushes to no other, as anyone with an account could
+otherwise aim it at machines in your network. An ntfy whose name leads only
+into the home network is refused, and the app says so in its settings.
 
 A push carries no message: only which of the device's wake tokens woke it
 and whether it was a message or a mention, encrypted to the device and

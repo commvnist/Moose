@@ -2,6 +2,7 @@ package io.github.commvnist.moose;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Process;
@@ -35,7 +36,6 @@ public class WebViewActivity extends AppCompatActivity {
         EdgeToEdge.enable(this);
         setContentView(R.layout.room);
         RoomActivity.keepClearOfBars(findViewById(R.id.room_page));
-        ((TextView) findViewById(R.id.room_title)).setText(R.string.webview_title);
         ((TextView) findViewById(R.id.room_next)).setText(R.string.webview_next);
         findViewById(R.id.room_keep).setVisibility(View.GONE);
         Button store = findViewById(R.id.room_make);
@@ -46,7 +46,6 @@ public class WebViewActivity extends AppCompatActivity {
             RoomActivity.open(this, new Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=" + id)), new Intent(Intent.ACTION_VIEW, Uri.parse(STORE + id)));
         });
         Button settings = findViewById(R.id.room_settings);
-        settings.setText(R.string.webview_settings);
         settings.setOnClickListener(v -> {
             String by = WebViewVersion.of(this).by;
             Intent all = new Intent(Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS);
@@ -70,7 +69,18 @@ public class WebViewActivity extends AppCompatActivity {
             finish();
             return;
         }
+        // Up to Android 9 it is Chrome, as a rule.
+        ((TextView) findViewById(R.id.room_title)).setText(has.by == null ? getString(R.string.webview_title_none) : getString(R.string.webview_title, label(has.by)));
+        ((Button) findViewById(R.id.room_settings)).setText(has.by == null ? R.string.webview_apps : R.string.webview_settings);
         String why = has.by == null ? getString(R.string.webview_none) : getString(R.string.webview_old, has.number, WebViewVersion.TRIED);
         ((TextView) findViewById(R.id.room_why)).setText(why);
+    }
+
+    private String label(String app) {
+        try {
+            return getPackageManager().getApplicationLabel(getPackageManager().getApplicationInfo(app, 0)).toString();
+        } catch (PackageManager.NameNotFoundException e) {
+            return getString(R.string.webview_name);
+        }
     }
 }

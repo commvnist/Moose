@@ -43,7 +43,7 @@ use tokio::sync::mpsc;
 
 use moose_core::address::Host;
 use moose_core::keys::PublicKey;
-use moose_proto::v1 as pb;
+use moose_proto::v1::{self as pb, ErrorCode};
 
 use crate::account::{Failure, bearer_hash, signed_in};
 use crate::community::{CommunityService, Failure as Refusal, Mentioned};
@@ -54,7 +54,7 @@ use crate::gateway::client_ip;
 use crate::identity::Session;
 use crate::json::Json;
 use crate::limits::{ClientLimiter, Limiter};
-use crate::servers::body_within;
+use crate::servers::{body_within, only_private};
 use crate::{App, random_bytes};
 
 /// The shortest time between two pushes to one device for one place: a
@@ -607,6 +607,14 @@ pub async fn subscribe(
     let session = session_of(&app, &headers).await?;
     let (url, p256dh, auth) = checked(&s, app.push.any_endpoint)
         .ok_or_else(|| Failure::bad_request("That push subscription isn't valid."))?;
+    // Nothing would ever arrive there, and the person would never learn why.
+    if !app.push.any_endpoint && only_private(url.host_str().unwrap_or_default()).await {
+        return Err(Failure::new(
+            StatusCode::FORBIDDEN,
+            ErrorCode::NotPermitted,
+            "This server sends pushes only to public addresses, and that push service has none.",
+        ));
+    }
     sqlx::query(
         "INSERT INTO push_subscriptions (session, endpoint, p256dh, auth, updated_at)
          VALUES ($1, $2, $3, $4, now())
