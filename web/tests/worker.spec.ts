@@ -38,7 +38,7 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter };
+globalThis.inside = { afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -128,7 +128,12 @@ async function device(context: BrowserContext, followed = false, more: Record<st
 /// The worker of the app opened in a tab of its own.
 async function tab(context: BrowserContext, script = "/src/worker.ts"): Promise<{ page: Page; worker: Worker }> {
   const app = await loaded(context, script);
-  await app.worker.evaluate(() => (globalThis as any).inside.serve({ op: "init" }));
+  await app.worker.evaluate(async () => {
+    const { inside } = globalThis as any;
+    await inside.serve({ op: "init" });
+    // From here on what a server says is taken at once.
+    await new Promise<void>((done) => inside.afterKept(done));
+  });
   return app;
 }
 /// The same before the page has asked anything of it.
@@ -1908,13 +1913,51 @@ test("kept messages open while the home takes requests and answers none, and not
     };
     globalThis.fetch = (_, options) =>
       new Promise((_, reject) => options?.signal?.addEventListener("abort", () => reject(new DOMException("too long", "TimeoutError"))));
-    void (globalThis as any).inside.serve({ op: "init" }).then(() => ((globalThis as any).shown = true));
+    const from = performance.now();
+    void (globalThis as any).inside.serve({ op: "init" }).then(() => ((globalThis as any).shown = performance.now() - from));
   });
-  await expect.poll(() => next.worker.evaluate(() => (globalThis as any).shown), { timeout: 10_000 }).toBe(true);
+  await expect.poll(() => next.worker.evaluate(() => (globalThis as any).shown), { timeout: 10_000 }).toBeGreaterThan(0);
+  // A tunnel, say: what is kept isn't held back for longer than this.
+  expect(await next.worker.evaluate(() => (globalThis as any).shown)).toBeLessThan(2_000);
   await expect.poll(() => shows(next)).toEqual(["kept"]);
   expect(await connections(next, HOME)).toBe(0);
   await next.worker.evaluate(() => (globalThis as any).limits.forEach((l: AbortController) => l.abort()));
   await expect.poll(() => connections(next, HOME)).toBe(1);
+});
+
+test("what a server says at the start waits until what is kept shows, and not for ever", async ({ context }) => {
+  await device(context, false, { conversations: [{ conversation: ROOM, host: HOME, space: "7", kind: "direct", name: "Bea", root: "root 7", addedAt: 1 }] });
+  const one = await tab(context);
+  await ask(one, { op: "remember", step: "here", place: { conversation: ROOM } });
+  await says(one, HOME, { space: "7", events: [message(1, "kept")] });
+  await save(one);
+  await one.page.close();
+  /// Opens the app where what is kept opens only once the test says so, with
+  /// a server that says something at once.
+  const opens = async () => {
+    const next = await loaded(context);
+    await next.worker.evaluate(async () => {
+      const g = globalThis as any;
+      const { decrypt } = SubtleCrypto.prototype;
+      const read = new Promise<void>((done) => (g.read = done));
+      SubtleCrypto.prototype.decrypt = async function (...of) {
+        if (g.sockets.length > 0) await read;
+        return decrypt.apply(this, of);
+      };
+      await g.inside.serve({ op: "init" });
+    });
+    await expect.poll(() => connections(next, HOME)).toBe(1);
+    await says(next, HOME, { space: "7", events: [message(2, "said now")] });
+    return next;
+  };
+  const next = await opens();
+  expect(await shows(next)).toEqual([]);
+  await next.worker.evaluate(() => (globalThis as any).read());
+  await expect.poll(() => shows(next)).toEqual(["kept", "said now"]);
+  await next.page.close();
+  const stuck = await opens();
+  expect(await shows(stuck)).toEqual([]);
+  await expect.poll(() => shows(stuck), { timeout: 10_000 }).toEqual(["said now"]);
 });
 
 test("the account's own document is read once, not at each change of the screen", async ({ context }) => {

@@ -1804,6 +1804,7 @@ interface Conn extends Wakeful {
   moving: ((answer: MoveAnswer) => void)[];
   keptFor: Session | null;
   marked?: boolean;
+  keptShown?: Promise<void>;
   dropped: Set<string>;
   /// Signed in with a member key (its community's), so it hosts no
   /// conversations: those go on a connection signed in with the identity.
@@ -1861,6 +1862,7 @@ interface Space extends Wakeful {
     | "people"
   > & { failures: number };
   keptFor: Session | null;
+  keptShown?: Promise<void>;
   marked?: boolean;
   dropped: Set<string>;
   /// The intent its session began with: null for one restored, which only
@@ -2382,6 +2384,19 @@ function setConnection(c: Conn, connection: Connection) {
 /// inbox item or server list is sent.
 let keysUnsettled = false;
 
+/// While the account opens and what this device kept of the place shown is
+/// read: what servers say meanwhile waits for it, as working through that
+/// can take a slow device seconds.
+let keptComing: Promise<void> | null = null;
+/// How long it waits at most.
+const KEPT_WAIT_MS = 3_000;
+
+/// Does `act` once what was kept shows, one after another as they came.
+function afterKept(act: () => void) {
+  if (keptComing) void keptComing.then(act);
+  else act();
+}
+
 function connect(c: Conn) {
   if (!c.session || c.closed) return;
   c.retryTimer = null;
@@ -2403,9 +2418,9 @@ function connect(c: Conn) {
   for (const session of sessionsOf(c)) apart(c.host, session, (session) => statuses.begin(session));
   const ws = new WebSocket(socketAt(c.host));
   ws.binaryType = "arraybuffer";
-  ws.onmessage = (event) => {
+  const take = (data: ArrayBuffer) => {
     if (!c.session || c.socket !== ws) return;
-    const frame = new Uint8Array(event.data as ArrayBuffer);
+    const frame = new Uint8Array(data);
     // Each conversation's session takes only its own space's frames. One
     // that refuses a frame, or breaks on it, keeps it from no other.
     for (const session of sessionsOf(c)) {
@@ -2420,7 +2435,8 @@ function connect(c: Conn) {
     // and a save due now would count it as handled.
     after(c);
   };
-  ws.onclose = (closed) => {
+  ws.onmessage = (event) => afterKept(() => take(event.data as ArrayBuffer));
+  const ended = (closed: CloseEvent) => {
     if (c.socket !== ws) return;
     const wasSignedIn = c.signedIn;
     doubt(c.host);
@@ -2470,6 +2486,7 @@ function connect(c: Conn) {
     c.retryTimer = setTimeout(() => connect(c), wait);
     if (!wasSignedIn) void lookForDoor(c);
   };
+  ws.onclose = (closed) => afterKept(() => ended(closed));
   c.socket = ws;
 }
 
@@ -3587,6 +3604,8 @@ interface Keeper extends Wakeful {
   /// The session whose kept messages were shown, so a new one shows them
   /// again.
   keptFor: Session | null;
+  /// Resolves once they show.
+  keptShown?: Promise<void>;
   /// Some shown message's deletion or edit waits to be sent, or an edit
   /// wasn't taken.
   marked?: boolean;
@@ -4247,7 +4266,7 @@ function showKept(where: string, k: Keeper) {
   if (!place) return;
   k.keptFor = session;
   k.hidden = Math.max(k.hidden ?? 0, overAt(place));
-  void history.newest(place, KEPT_FIRST).then(
+  k.keptShown = history.newest(place, KEPT_FIRST).then(
     ({ messages, earlier }) => {
       if (sessionIn(k) !== session) return;
       for (const m of messages) addKept(where, k, m);
@@ -13471,7 +13490,7 @@ function openHome() {
 
 /// How long an opening waits for the account's homes before it shows what
 /// this device keeps.
-const KEYS_WAIT_MS = 2_500;
+const KEYS_WAIT_MS = 500;
 /// How long a start without an account waits for the kept messages.
 const HISTORY_WAIT_MS = 5000;
 
@@ -13613,9 +13632,18 @@ async function openAccount(step?: string): Promise<Opened> {
   const moved = await within(settled, KEYS_WAIT_MS);
   if (!saved) return { account: false };
   if (!moved) {
-    for (const host of Object.keys(saved.servers)) open(host);
+    // What is shown first, so that it is read first.
+    const from = (first: string | null) => (a: string, b: string) => Number(b === first) - Number(a === first);
+    for (const host of Object.keys(saved.servers).sort(from(active))) open(host);
     if (!saved.servers[saved.home]) openHome();
-    for (const key of Object.keys(saved.spaces)) openSpace(key);
+    for (const key of Object.keys(saved.spaces).sort(from(selected))) openSpace(key);
+    const c = conns.get(active);
+    const shown = (atHome && selected ? findSpace(selected) : (c?.community ?? c))?.keptShown;
+    if (shown) {
+      keptComing = within(shown, KEPT_WAIT_MS)
+        .catch((error: unknown) => console.error("moose: what is kept couldn't be shown:", error))
+        .then(() => void (keptComing = null));
+    }
   }
   opened = true;
   if (moved !== null) atWork();
