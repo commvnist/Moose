@@ -37,6 +37,12 @@ const AWAY_LEFT_SECONDS: u64 = 3_600;
 /// Pauses before a refused request is made again.
 const LIMITED_MS: u64 = 10_000;
 const AGAIN_MS: u64 = 60_000;
+/// How often the same status is posted within a minute, and how long it then
+/// waits: a server that goes on giving out an older one would otherwise have
+/// it posted without end.
+const POSTS: u32 = 4;
+const POSTS_WITHIN_MS: u64 = 60_000;
+const POSTED_OFTEN_MS: u64 = 60 * 60 * 1000;
 /// How long a server that wasn't told whether its member appears offline
 /// waits for it, and this device before it lets on that it is there.
 pub(crate) const UNDECIDED_MS: u64 = 10_000;
@@ -105,6 +111,10 @@ pub(crate) struct Statuses {
     turn_at: u64,
     posting: bool,
     again_at: u64,
+    /// How often the status wished for was posted since the time given, and
+    /// until when it isn't.
+    posts: (u64, u32),
+    rests_until: u64,
     /// Whether the server says this member is offline, where it told.
     pub(crate) hidden: Option<bool>,
     /// Since when this connection is signed in (ms).
@@ -142,6 +152,19 @@ impl Statuses {
         self.since = None;
         self.idle_told = false;
         self.served = false;
+    }
+
+    fn count_post(&mut self, now: u64) {
+        let (since, count) = self.posts;
+        self.posts = if now < since + POSTS_WITHIN_MS {
+            (since, count + 1)
+        } else {
+            (now, 1)
+        };
+        if self.posts.1 >= POSTS {
+            self.posts = (0, 0);
+            self.rests_until = now + POSTED_OFTEN_MS;
+        }
     }
 
     /// What the server has of `member`, where it opens and none newer was
@@ -252,6 +275,16 @@ impl Engine {
             from => from,
         };
         let s = &mut self.statuses;
+        let same = |(before, _): &(Wish, Source)| {
+            let words = match (&before.status, &wish.status) {
+                (Some(a), Some(b)) => a.state == b.state && same_words(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            };
+            words && before.hidden == wish.hidden
+        };
+        if from == Source::Chosen || !s.wish.as_ref().is_some_and(same) {
+            (s.posts, s.rests_until) = ((0, 0), 0);
+        }
         match from {
             Source::Chosen => {
                 s.owed.clone_from(&wish.status);
@@ -830,6 +863,7 @@ impl Engine {
             return;
         }
         let due = hidden.is_some() || self.now_ms >= s.turn_at;
+        let due = due && self.now_ms >= s.rests_until;
         let status = self.status_to_post().filter(|_| due);
         if status.is_none() && hidden.is_none() {
             return;
@@ -850,6 +884,7 @@ impl Engine {
         }
         if status.is_some() {
             self.statuses.under_older = self.statuses.key_missing.is_some();
+            self.statuses.count_post(self.now_ms);
         }
         let me = self.identity();
         let replaces = self.statuses.rows.get(&me).map(|r| r.tag.clone());
@@ -931,7 +966,8 @@ impl Engine {
                 if hidden.is_some_and(|h| h || s.own_known()) {
                     return Some(s.again_at);
                 }
-                self.status_to_post().map(|_| s.again_at.max(s.turn_at))
+                self.status_to_post()
+                    .map(|_| s.again_at.max(s.turn_at).max(s.rests_until))
             })
             .flatten();
         let key = self.waits_for_key().filter(|_| s.wish.is_some());
@@ -1673,6 +1709,71 @@ mod tests {
             assert_eq!(there.text, text);
             assert_eq!(r.e.status_of(&me), Some(there));
             assert_eq!(server.asked, asked + 1, "once");
+        }
+    }
+
+    /// A server that gives out an older status whatever it is asked, either
+    /// as its answer or right after it took the newer one.
+    #[test]
+    fn a_status_the_server_keeps_older_is_posted_a_few_times_an_hour() {
+        for takes in [false, true] {
+            let (mut r, mut server) = (Read::owned(), Server::default());
+            let me = r.e.identity();
+            connect(&mut r, false);
+            give(&mut r, wish(State::DoNotDisturb, "old"), true);
+            server.serve(&mut [&mut r]);
+            let old = server.rows[me.as_bytes().as_slice()].clone();
+            pass(&mut r, 60_000);
+            give(&mut r, wish(State::DoNotDisturb, "busy"), true);
+            server.serve(&mut [&mut r]);
+
+            let told = E::StatusChanged(pb::StatusChanged {
+                row: Some(old.clone()),
+            });
+            let now = r.e.now_ms;
+            r.e.receive(&event(told.clone()), now).unwrap();
+            let keeps = |r: &mut Read, ms: u64| {
+                let mut posts = 0;
+                for _ in 0..50 {
+                    let asked = r.requests();
+                    for (id, request) in asked {
+                        let Request::SetStatus(s) = request else {
+                            continue;
+                        };
+                        posts += u32::from(s.sealed.is_some());
+                        let answer = pb::StatusKept {
+                            taken: takes,
+                            tag: old.tag.clone(),
+                            sealed: if takes {
+                                Vec::new()
+                            } else {
+                                old.sealed.clone()
+                            },
+                        };
+                        let now = r.e.now_ms;
+                        r.e.receive(&response(id, Reply::StatusKept(answer)), now)
+                            .unwrap();
+                        r.e.receive(&event(told.clone()), now).unwrap();
+                    }
+                    pass(r, ms);
+                }
+                posts
+            };
+            // Beside the first, which it took.
+            assert_eq!(keeps(&mut r, 1_000), POSTS - 1, "takes: {takes}");
+            assert_eq!(
+                r.e.statuses_wakeup(),
+                Some(r.e.statuses.rests_until),
+                "nothing before"
+            );
+            // Given again by the app, it is still the same.
+            give(&mut r, wish(State::DoNotDisturb, "busy"), false);
+            assert_eq!(keeps(&mut r, 1_000), 0, "takes: {takes}");
+            // An hour on, and at once for another choice.
+            pass(&mut r, POSTED_OFTEN_MS);
+            assert_eq!(keeps(&mut r, 1_000), POSTS, "takes: {takes}");
+            give(&mut r, wish(State::DoNotDisturb, "lunch"), true);
+            assert_eq!(keeps(&mut r, 1_000), POSTS, "takes: {takes}");
         }
     }
 
