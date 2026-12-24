@@ -1019,7 +1019,50 @@ test("the key from before a lock is gone from the browser's files once they are 
   }
 });
 
-test("an account that a sleeping tab of 0.9.2 writes back after a new sign-in isn't opened", async ({ tab }) => {
+test("a lock that a version before set, or a key made anew under one, has the files rid of the key before too", async ({ tab }) => {
+  const page = await tab();
+  const found = await page.evaluate(async () => {
+    const { Store } = await import("/src/store.ts" as string);
+    // What is written for it is not looked at here.
+    crypto.getRandomValues = ((bytes: Uint8Array) => bytes) as any;
+    const { put } = IDBObjectStore.prototype;
+    IDBObjectStore.prototype.put = function (value, key) {
+      return put.call(this, String(key).startsWith("traces/") ? 0 : value, key);
+    };
+    const kv = (run: (s: IDBObjectStore) => void) =>
+      new Promise<void>((done) => {
+        const asked = indexedDB.open("moose");
+        asked.onsuccess = () => {
+          const tx = asked.result.transaction("kv", "readwrite");
+          run(tx.objectStore("kv"));
+          tx.oncomplete = () => (asked.result.close(), done());
+        };
+      });
+    const starts = async () => {
+      const all: boolean[] = [];
+      for (let i = 0; i < 3; i += 1) {
+        const at = await Store.open();
+        await at.unlock({ kind: "system", secret: is.secrets.system }, true, null);
+        all.push(await at.hasTraces());
+        await at.wipeTraces();
+      }
+      return all;
+    };
+    const unlocked = await (await Store.open()).hasTraces();
+    await store.save({ servers: {} }, []);
+    await is.keep(["system"]);
+    // 0.10.0 left no number.
+    await kv((s) => s.delete("traces"));
+    const before = await starts();
+    const at = await Store.open();
+    await at.unlock({ kind: "system", secret: is.secrets.system }, true, null);
+    await at.startKeeping([is.way("system")], is.seal, false, null, is.proof("system"));
+    return { unlocked, before, renewed: await starts() };
+  });
+  expect(found).toEqual({ unlocked: false, before: [true, true, false], renewed: [true, true, false] });
+});
+
+test("an account that a sleeping tab of 0.9.2 writes back after a new sign-in isn't opened, and goes", async ({ tab }) => {
   const page = await tab();
   const found = await page.evaluate(async () => {
     const { Store } = await import("/src/store.ts" as string);

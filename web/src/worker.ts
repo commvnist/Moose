@@ -6914,6 +6914,8 @@ const PICTURES_SPARE = 1_000_000_000;
 /// can't tell how much room there is.
 async function wipeTraces() {
   if (!store || !(await store.hasTraces())) return;
+  // Up to 100 MB of an earlier start may take the room that is asked for.
+  await store.dropFiller();
   const { kind } = await askSystem("keyStore");
   const free = await freeBytes();
   if (kind === "android" || typeof free !== "number" || free < PICTURES_SPARE) return;
