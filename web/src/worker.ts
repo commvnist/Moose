@@ -2796,6 +2796,9 @@ type EngineEvent =
   /// What this device waits for before it can write in `channel`; null: for
   /// nothing any more.
   | { type: "awaits"; channel: number; what: "ownDevice" | "others" | null }
+  /// A change on its way as the connection dropped wasn't made, and isn't any
+  /// more.
+  | { type: "changeLost"; message: string }
   /// Whether `channel` has messages here that no key held opens yet.
   | { type: "lacksKeys"; channel: number; lacks: boolean }
   | { type: "place"; channel: number; place: "contested"; by: string[] }
@@ -3278,6 +3281,11 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         break;
       case "editRefused":
         editRefused(c.host, c, event.edit, event.message);
+        changed = true;
+        break;
+      case "changeLost":
+        screen.changesLost = [...(screen.changesLost ?? []), event.message];
+        screen.failures += 1;
         changed = true;
         break;
       case "failed":
@@ -6925,6 +6933,11 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         break;
       case "editRefused":
         editRefused(s.key, s, event.edit, (isGroup(s) && groupWords(event.message, false)) || event.message);
+        changed = true;
+        break;
+      case "changeLost":
+        screen.changesLost = [...(screen.changesLost ?? []), event.message];
+        screen.failures += 1;
         changed = true;
         break;
       case "failed":
@@ -14738,6 +14751,13 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       flush(c);
       push();
       return c.screen.failures === failures;
+    }
+    case "changeLostRead": {
+      const screen = (request.key !== undefined ? findSpace(request.key) : conns.get(on ?? active))?.screen;
+      const [first, ...rest] = screen?.changesLost ?? [];
+      if (screen && first === request.text) screen.changesLost = rest;
+      push();
+      return null;
     }
     case "sendAnyway": {
       const c = shown(on);

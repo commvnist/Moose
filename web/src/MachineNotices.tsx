@@ -1,7 +1,9 @@
 // What is wrong with the machines Moose runs on, before it stops anyone from
 // writing: the server's, told to its owner, and this computer's own disk.
+// Also what a dropped connection undid.
 
 import { useEffect, useState } from "react";
+import type { Client } from "./client";
 import { desktop } from "./desktop";
 import { putAway, stillAway, toTell, type Trouble } from "./host";
 import { localSettings } from "./localSettings";
@@ -35,6 +37,20 @@ export function ServerTrouble({ state, trouble }: { state: HostState; trouble: T
       <p role="status">{trouble.text.split("`").map((part, i) => (i % 2 ? <code key={i}>{part}</code> : part))}</p>
       <div className="row">
         <button type="button" onClick={() => settings.set({ away: putAway(state, settings.get().away, trouble) })}>
+          OK
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/// What wasn't made of the changes in the place shown, one at a time.
+export function ChangeLost({ client, text, conversation }: { client: Client; text: string; conversation?: string }) {
+  return (
+    <div className="banner" role="region" aria-label="A change that wasn't made">
+      <p role="alert">{text}</p>
+      <div className="row">
+        <button type="button" onClick={() => void client.request({ op: "changeLostRead", text, key: conversation })}>
           OK
         </button>
       </div>

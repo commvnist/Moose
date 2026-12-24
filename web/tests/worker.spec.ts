@@ -2186,3 +2186,13 @@ test("the page learns whom a channel waits for", async ({ context }) => {
   await says(one, HOME, { space: "7", events: [{ type: "awaits", channel: 1, what: null }] });
   expect(await awaits()).toEqual({ 2: "others" });
 });
+
+test("changes lost with the connection are kept where they were made, in their order", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  const lost = (place: string) => one.worker.evaluate((place) => (globalThis as any).inside.sessionOf(place).screen.changesLost, place);
+  for (const [place, space] of [[ROOM, "7"], [HOME, ""]] as const) {
+    for (const message of ["The channel wasn't renamed.", "The role wasn't made."]) await says(one, HOME, { space, events: [{ type: "changeLost", message }] });
+    expect(await lost(place)).toEqual(["The channel wasn't renamed.", "The role wasn't made."]);
+  }
+});

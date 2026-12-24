@@ -234,6 +234,9 @@ export type Request =
   /// written there from now on, though the entry `entry` opened it
   /// (`Channel.opened`).
   | { op: "sendAnyway"; channel: number; entry: number }
+  /// `text`, the first of `changesLost` of the community shown or of
+  /// conversation `key`, was read.
+  | { op: "changeLostRead"; text: string; key?: string }
   /// Reports a message of the shown community to its moderators: answers
   /// how many moderators it reached.
   | { op: "report"; channel: number; id: number; reason: ReportReason; comment: string }
@@ -1224,6 +1227,9 @@ export interface Screen {
   /// takes more than a moment: another device of this account, or somebody
   /// else's here.
   awaits: Record<number, "ownDevice" | "others">;
+  /// Changes that weren't made as the connection dropped, each until it was
+  /// read ("changeLostRead"), the oldest first.
+  changesLost?: string[];
   /// Channels with messages this device has no keys for yet: it gets them
   /// from another device that is open.
   lacking: number[];
@@ -1469,6 +1475,7 @@ export interface ConversationScreen {
   /// As `Screen.waiting`, `Screen.earlier` and `Screen.spans`.
   waiting: number[];
   awaits: Screen["awaits"];
+  changesLost?: string[];
   lacking: number[];
   earlier: number[];
   spans: Record<number, Span>;

@@ -49,7 +49,7 @@ import {
   passkeysLikely,
   usePasskey,
 } from "./passkey";
-import { LowRoom, ServerTrouble, useLowRoom, useServerTrouble } from "./MachineNotices";
+import { ChangeLost, LowRoom, ServerTrouble, useLowRoom, useServerTrouble } from "./MachineNotices";
 import {
   CategorySettings,
   ChannelSettings,
@@ -2003,6 +2003,8 @@ function Shell({
   useCallSounds();
   const lowRoom = useLowRoom();
   const trouble = useServerTrouble(screen.home?.hostState);
+  const conversation = screen.atHome ? (screen.home?.conversation ?? null) : null;
+  const lost = (screen.atHome ? conversation : screen)?.changesLost?.[0];
   const inCall = useInCall();
   useMuteKey(calls, inCall);
   useTalkKey(calls, inCall);
@@ -2018,6 +2020,7 @@ function Shell({
         <PasswordChanged change={screen.home.passwordChanged} />
       ) : (
         (screen.home?.newSignIns && <NewSignIns change={screen.home.newSignIns} />) ||
+        (lost && <ChangeLost client={client} text={lost} conversation={conversation?.key} />) ||
         // One at a time over the chat: a warning there goes first.
         (!screen.warning &&
           ((!!screen.home?.listsFrom && <ListsFrom at={screen.home.listsFrom / 1000} />) ||

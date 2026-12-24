@@ -199,3 +199,22 @@ test("a channel says whom it waits for, also once something is written there", a
   await show(page, { awaits: {}, ready: [1] });
   await expect(page.getByText(/^Waiting for (your|the)/)).toHaveCount(0);
 });
+
+test("changes that weren't made are said one after the other, each until it was read", async ({ page }) => {
+  const line = page.getByRole("region", { name: "A change that wasn't made" });
+  const long =
+    "The connection dropped before your change to a channel was saved, so it wasn't made, and neither were the changes after it: the new role, your change to a member's roles, the new invite and a nickname. Someone has changed the same thing since. Check how things are now, then try again.";
+  const next = "The connection dropped before the new channel was saved, so it wasn't made. Check how things are now, then try again.";
+  await open(page, screen());
+  await expect(line).toHaveCount(0);
+  await show(page, { changesLost: [long] });
+  await expect(line.getByRole("alert")).toHaveText(long);
+  await show(page, { changesLost: [long, next], notice: null });
+  await expect(line.getByRole("alert")).toHaveText(long);
+  await look(page, "126-changes-lost");
+  await line.getByRole("button", { name: "OK" }).click();
+  const asked = () => page.workers()[0].evaluate(() => (self as unknown as { asked: { op: string }[] }).asked.filter((r) => r.op === "changeLostRead"));
+  await expect.poll(asked).toEqual([{ op: "changeLostRead", text: long }]);
+  await show(page, { changesLost: [next] });
+  await expect(line.getByRole("alert")).toHaveText(next);
+});
