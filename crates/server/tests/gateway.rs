@@ -1971,3 +1971,55 @@ async fn the_devices_of_someone_who_left_cannot_be_listed_by_another() {
     let refused = client.submit(entry).await.unwrap_err();
     assert_eq!(code(&refused), ErrorCode::NotPermitted);
 }
+
+/// What the server's machine noted is told as it stands now, to the owner
+/// of the server's community and to nobody else, and a file that is gone or
+/// damaged is no trouble.
+#[tokio::test]
+async fn only_the_owner_is_told_how_the_machine_is_doing() {
+    let folder = media_dir();
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("state");
+    let (server, owner, mut at_owner) =
+        founded_with(|c| c.host_state = Some(folder.join("state"))).await;
+    let ask = || Request::GetHostState(pb::GetHostState {});
+    async fn told(client: &mut Client, request: Request) -> pb::HostState {
+        match client.request(request).await.unwrap() {
+            Reply::HostState(state) => state,
+            other => panic!("unexpected reply {other:?}"),
+        }
+    }
+    let state = told(&mut at_owner, ask()).await;
+    assert!(state.now.abs_diff(now()) < 60);
+    assert_eq!((state.written, state.stale), (0, false), "no file yet");
+
+    // Put in place as the machine does it.
+    let note = |text: &[u8]| {
+        std::fs::write(folder.join("new"), text).unwrap();
+        std::fs::rename(folder.join("new"), &file).unwrap();
+    };
+    note(b"format: 1\nwritten: 2026-01-02T03:04:05Z\nrenamed: later\n");
+    let state = told(&mut at_owner, ask()).await;
+    assert_eq!((state.written, state.stale), (1_767_323_045, true));
+    note(&[0xff; 100_000]);
+    assert_eq!(told(&mut at_owner, ask()).await.written, 0);
+
+    let entry = at_owner.entry(&owner.identity, invite(b"welcome")).await;
+    at_owner.submit(entry).await.unwrap();
+    let (alice, stranger) = (Person::new(), Person::new());
+    let (mut at_alice, _) = Client::login(&server, &alice).await;
+    let entry = at_alice
+        .entry(&alice.identity, join(&alice, b"welcome"))
+        .await;
+    at_alice.submit(entry).await.unwrap();
+    // The owner of a conversation beside the community is nobody here.
+    make_home_account(&server, &alice, "alice").await;
+    let space = at_alice.create_space(pb::SpaceKind::Group).await.unwrap();
+    assert_ne!(space, 0);
+    let (mut at_stranger, _) = Client::login(&server, &stranger).await;
+    for client in [&mut at_alice, &mut at_stranger] {
+        let refused = client.request(ask()).await.unwrap_err();
+        assert_eq!(code(&refused), ErrorCode::NotPermitted);
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}

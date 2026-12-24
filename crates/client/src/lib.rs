@@ -1355,6 +1355,7 @@ fn kept_for(request: &Request) -> Keep {
         | Request::GetStatuses(_)
         | Request::SetStatus(_)
         | Request::SetIdle(_)
+        | Request::GetHostState(_)
         | Request::GetSendTokens(_)
         | Request::GetWebhookPosts(_)
         | Request::PreviewInvite(_)
