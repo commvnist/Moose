@@ -54,7 +54,7 @@ use crate::gateway::client_ip;
 use crate::identity::Session;
 use crate::json::Json;
 use crate::limits::{ClientLimiter, Limiter};
-use crate::servers::{body_within, only_private};
+use crate::servers::{Names, body_within};
 use crate::{App, random_bytes};
 
 /// The shortest time between two pushes to one device for one place: a
@@ -191,6 +191,8 @@ pub struct Push {
     /// `Config::push_any_endpoint` (tests).
     client: reqwest::Client,
     any_endpoint: bool,
+    /// The look-ups of push services' names as devices give them.
+    names: Names,
     /// When each session was last pushed for each place, and whether that
     /// push was urgent.
     recent: Mutex<HashMap<SessionPlace, (Instant, bool)>>,
@@ -318,6 +320,7 @@ impl Push {
             subject: format!("https://{}", config.domain),
             client,
             any_endpoint: config.push_any_endpoint,
+            names: Names::default(),
             recent: Mutex::new(HashMap::new()),
             by_session: Limiter::new(PUSHES_PER_MINUTE / 60.0, PUSHES_PER_MINUTE),
             queue,
@@ -604,15 +607,17 @@ pub async fn subscribe(
     headers: HeaderMap,
     Json(s): Json<Subscription>,
 ) -> Result<StatusCode, Failure> {
-    let session = session_of(&app, &headers).await?;
+    let person = signed_in(&app.pool, &headers).await?;
+    let session = bearer_hash(&headers)?;
     let (url, p256dh, auth) = checked(&s, app.push.any_endpoint)
         .ok_or_else(|| Failure::bad_request("That push subscription isn't valid."))?;
     // Nothing would ever arrive there, and the person would never learn why.
-    if !app.push.any_endpoint && only_private(url.host_str().unwrap_or_default()).await {
+    let host = url.host_str().unwrap_or_default();
+    if !app.push.any_endpoint && app.push.names.only_private(&person, host).await {
         return Err(Failure::new(
             StatusCode::FORBIDDEN,
             ErrorCode::NotPermitted,
-            "This server sends pushes only to public addresses, and that push service has none.",
+            "This server finds no public address for that push service, and sends pushes to no other.",
         ));
     }
     sqlx::query(
