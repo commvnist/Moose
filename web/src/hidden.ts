@@ -97,14 +97,25 @@ export async function withoutHidden(file: File, { clean }: Cleaner, name: string
   }
 }
 
+/// What a camera's `file` that can't be cleaned is, for its name.
+export function cameraKind(file: File): Pick<Cleaner, "sort" | "ends"> {
+  const end = endOf(file.name);
+  const sort = RAW.includes(end) || file.type.startsWith("image/") || /^(jp2|psd)$/.test(end)
+    ? "photo"
+    : file.type.startsWith("audio/") || /^(amr|caf|aif|aiff|ape|wv|mka)$/.test(end)
+      ? "recording"
+      : "video";
+  return { sort, ends: end ? [end] : [] };
+}
+
 /// A name that says only what `file` is, unlike all `taken`. Cameras and apps
 /// put the time into names, or the street a voice memo was made in; music, by
 /// the kinds of file that is mostly in, keeps its own.
-export function plainName(file: File, { sort, ends }: Cleaner, taken: string[]): string {
-  const end = ends.includes(endOf(file.name)) ? endOf(file.name) : ends[0];
+export function plainName(file: File, { sort, ends }: Pick<Cleaner, "sort" | "ends">, taken: string[]): string {
+  const end = ends.includes(endOf(file.name)) ? endOf(file.name) : (ends[0] ?? "");
   if (sort === "recording" && /^(mp3|flac)$/.test(end) && !/\d{4}|record|voice|memo/i.test(file.name)) return file.name;
   for (let n = 1; ; n++) {
-    const name = `${sort}${n > 1 ? `-${n}` : ""}.${end}`;
+    const name = `${sort}${n > 1 ? `-${n}` : ""}${end && `.${end}`}`;
     if (!taken.includes(name)) return name;
   }
 }

@@ -146,6 +146,13 @@ export const leadingTo = (host: string): string | null => {
 /// The door kept for `host`, or null.
 export const doorOf = (host: string): string | null => ways.get(host)?.door ?? null;
 
+/// The likeliest door of `host`'s that this device was given, tried or not:
+/// asks nobody.
+export const anyDoorOf = (host: string): string | null => {
+  const w = ways.get(host);
+  return w ? (w.door ?? w.offered ?? w.spares[0] ?? w.guest ?? null) : null;
+};
+
 // -- Getting in ------------------------------------------------------------------
 
 /// Asks whether `door` leads to `host`, which renews a browser's cookie there

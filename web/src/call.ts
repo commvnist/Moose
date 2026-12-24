@@ -21,6 +21,7 @@ import { KeySchedule, SLOTS, type Keyring } from "./callKeys";
 import { mayPlay } from "./callMedia";
 import { OFFLINE_LIMIT_MS, REJOIN_DELAYS_MS, RejoinTries, rejoins, waitToRejoin } from "./callReconnect";
 import { isSilenced, onPersonVolumes, personVolume, Playback } from "./callVolume";
+import { askNoOthers } from "./callAddresses";
 import { type Hush, sendEvenly } from "./callSound";
 import { CallStore, type CallEnd, type CallPlace, type CallState, type CallStats, type Quality } from "./callState";
 import type { Client } from "./client";
@@ -63,7 +64,12 @@ const screenCapture = (lk: LiveKit) => {
     contentHint: hint,
   } as const;
 };
-const screenPublish = (lk: LiveKit) => ({ screenShareEncoding: screenPreset(lk, voiceSettings().screen).preset.encoding });
+/// Its sound may be in stereo, which below this shows in each packet how what
+/// it plays is coded (callSound.ts).
+const screenPublish = (lk: LiveKit) => ({
+  screenShareEncoding: screenPreset(lk, voiceSettings().screen).preset.encoding,
+  audioPreset: { maxBitrate: AUDIO_BITRATE.max },
+});
 
 /// Whether this browser can share a screen at all: Android's and iOS's
 /// cannot.
@@ -149,6 +155,7 @@ function loadLiveKit(): Promise<LiveKit> {
       // Below this it writes the call server's whole address to the console.
       lk.setLogLevel("warn");
       sendEvenly();
+      askNoOthers();
       return lk;
     },
     (e: unknown) => {

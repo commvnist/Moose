@@ -221,19 +221,141 @@ pub fn issue_device_certificate(
     label: &str,
     now: u64,
 ) -> Signed {
-    certify(identity, device_key, label, now, None)
+    certify(identity, device_key, label, now, DeviceStart::default())
 }
 
-/// [`issue_device_certificate`], saying from which of the account's saved
-/// lists the device started ([`crate::account::VaultKey::seal_start`]).
-pub fn issue_started_certificate(
+/// What a certificate says to the account's own devices alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Details {
+    /// The device's name, such as "Firefox on Linux".
+    pub label: String,
+    /// Unix seconds.
+    pub issued_at: u64,
+}
+
+/// How exactly a certificate says to anyone when it was issued.
+const DAY: u64 = 24 * 60 * 60;
+/// The longest name kept in a certificate, in bytes; "Firefox on Windows"
+/// has 18.
+const MAX_LABEL: usize = 24;
+/// [`Details`] before sealing: a time, a length and the padded name.
+const DETAILS: usize = 8 + 1 + MAX_LABEL;
+
+/// The key that seals [`Details`]: each of the account's devices has the
+/// identity key's seed.
+fn details_key(identity: &SigningKey) -> Zeroizing<[u8; 32]> {
+    let mut key = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(None, identity.to_seed().as_ref())
+        .expand(b"moose.v1 device-details", key.as_mut())
+        .expect("32 bytes is a valid HKDF length");
+    key
+}
+
+/// Bound into the details, so they stand for no other device.
+fn details_of(device: &PublicKey) -> Vec<u8> {
+    [b"moose.v1 device-details".as_slice(), device.as_bytes()].concat()
+}
+
+fn seal_details(identity: &SigningKey, device: &PublicKey, details: &Details) -> Vec<u8> {
+    let mut end = details.label.len().min(MAX_LABEL);
+    while !details.label.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut plain = [0u8; DETAILS];
+    plain[..8].copy_from_slice(&details.issued_at.to_le_bytes());
+    plain[8] = end as u8;
+    plain[9..9 + end].copy_from_slice(&details.label.as_bytes()[..end]);
+    crate::account::seal(&details_key(identity), &details_of(device), &plain)
+}
+
+fn open_details(identity: &SigningKey, device: &PublicKey, sealed: &[u8]) -> Option<Details> {
+    let plain = crate::account::open(&details_key(identity), &details_of(device), sealed).ok()?;
+    let (time, rest) = plain.split_first_chunk::<8>()?;
+    let (length, label) = rest.split_first()?;
+    Some(Details {
+        label: String::from_utf8(label.get(..usize::from(*length))?.to_vec()).ok()?,
+        issued_at: u64::from_le_bytes(*time),
+    })
+}
+
+/// A certificate for one of the account's own devices: `label` and the time
+/// are only for the account's other devices ([`own_details`]), and anyone
+/// else reads the day alone. With `saved_lists`, it says from which of the
+/// account's saved lists the device started
+/// ([`crate::account::VaultKey::seal_start`]).
+pub fn issue_own_certificate(
     identity: &SigningKey,
     device_key: PublicKey,
     label: &str,
     now: u64,
-    saved_lists: Vec<u8>,
+    saved_lists: Option<Vec<u8>>,
 ) -> Signed {
-    certify(identity, device_key, label, now, Some(saved_lists))
+    let details = Details {
+        label: label.to_string(),
+        issued_at: now,
+    };
+    let start = DeviceStart {
+        saved_lists,
+        details: Some(seal_details(identity, &device_key, &details)),
+    };
+    certify(identity, device_key, "", now - now % DAY, start)
+}
+
+/// What the certificates of `document`'s devices say to the account's own
+/// devices, which have `identity`: nothing for one up to 0.13, which says it
+/// to anyone, or one that can't be read.
+pub fn own_details(
+    identity: &SigningKey,
+    document: &Signed,
+) -> Result<Vec<(PublicKey, Details)>, IdentityError> {
+    let verified = verify_document(document)?;
+    let body: IdentityDocument = decode(&document.body)?;
+    let devices = verified.devices.iter().zip(&body.devices);
+    Ok(devices
+        .filter_map(|(device, certificate)| {
+            let sealed = DeviceStart::decode(certificate.body.as_slice())
+                .ok()?
+                .details?;
+            let details = open_details(identity, &device.device_key, &sealed)?;
+            Some((device.device_key, details))
+        })
+        .collect())
+}
+
+/// `current`'s next version, where a certificate that names its device to
+/// anyone, as those up to 0.13 do, is issued anew as
+/// [`issue_own_certificate`] does; `None` where none does.
+pub fn hide_details(
+    identity: &SigningKey,
+    current: &Signed,
+) -> Result<Option<Signed>, IdentityError> {
+    let verified = verify_document(current)?;
+    if verified
+        .devices
+        .iter()
+        .all(|device| device.label.is_empty())
+    {
+        return Ok(None);
+    }
+    next_document(identity, current, |content| {
+        for certificate in &mut content.devices {
+            let Ok(device) = verify_device_certificate(&identity.public(), certificate) else {
+                continue;
+            };
+            if device.label.is_empty() {
+                continue;
+            }
+            let start = DeviceStart::decode(certificate.body.as_slice()).unwrap_or_default();
+            *certificate = issue_own_certificate(
+                identity,
+                device.device_key,
+                &device.label,
+                device.issued_at,
+                start.saved_lists,
+            );
+        }
+    })
+    .map(Some)
 }
 
 fn certify(
@@ -241,7 +363,7 @@ fn certify(
     device_key: PublicKey,
     label: &str,
     now: u64,
-    saved_lists: Option<Vec<u8>>,
+    start: DeviceStart,
 ) -> Signed {
     let certificate = DeviceCertificate {
         identity_key: identity.public().to_vec(),
@@ -250,7 +372,7 @@ fn certify(
         label: label.to_string(),
     };
     let mut body = certificate.encode_to_vec();
-    body.extend(DeviceStart { saved_lists }.encode_to_vec());
+    body.extend(start.encode_to_vec());
     identity.sign(Purpose::DeviceCertificate, body)
 }
 

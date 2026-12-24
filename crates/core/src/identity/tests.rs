@@ -998,7 +998,7 @@ fn a_certificate_says_which_saved_lists_its_device_started_from() {
     let (identity, vault) = (SigningKey::generate(), VaultKey::generate());
     let devices: Vec<PublicKey> = (0..5).map(|_| SigningKey::generate().public()).collect();
     let started = |device: &PublicKey, start| {
-        issue_started_certificate(&identity, *device, "Laptop", 7, start)
+        issue_own_certificate(&identity, *device, "Laptop", 7, Some(start))
     };
     // One whose field is of another type.
     let mut odd = decode::<DeviceCertificate>(&started(&devices[3], vec![]).body)
@@ -1051,4 +1051,82 @@ fn a_certificate_says_which_saved_lists_its_device_started_from() {
         &verify_document(&next).unwrap(),
     );
     assert_eq!(device_starts(&as_member).unwrap(), []);
+}
+
+#[test]
+fn a_devices_name_and_time_are_only_for_the_accounts_own_devices() {
+    let f = Fixture::new();
+    let device = SigningKey::generate().public();
+    let time = 20_000 * 86_400 + 12_345;
+    let own = issue_own_certificate(&f.identity, device, "Firefox on Linux", time, None);
+    let seen = verify_device_certificate(&f.identity.public(), &own).unwrap();
+    assert_eq!((seen.label.as_str(), seen.issued_at), ("", 20_000 * 86_400));
+    assert!(!own.body.windows(7).any(|w| w == b"Firefox"));
+
+    let base = f.document(&f.identity, 1, vec![]);
+    let next = next_document(&f.identity, &base, |c| add_device(c, &own)).unwrap();
+    let details = Details {
+        label: "Firefox on Linux".into(),
+        issued_at: time,
+    };
+    assert_eq!(
+        own_details(&f.identity, &next).unwrap(),
+        vec![(device, details)]
+    );
+    // Nobody else's key opens it.
+    assert_eq!(own_details(&SigningKey::generate(), &next).unwrap(), vec![]);
+    // Every name makes it as long.
+    let long = issue_own_certificate(&f.identity, device, &"é".repeat(40), time, None);
+    let short = issue_own_certificate(&f.identity, device, "", time, None);
+    assert_eq!(long.body.len(), short.body.len());
+    let with_long = next_document(&f.identity, &base, |c| add_device(c, &long)).unwrap();
+    assert_eq!(
+        own_details(&f.identity, &with_long).unwrap()[0].1.label,
+        "é".repeat(12)
+    );
+}
+
+#[test]
+fn names_a_document_gave_to_anyone_are_hidden_by_its_next_version() {
+    let f = Fixture::new();
+    let phone = SigningKey::generate().public();
+    let started = certify(
+        &f.identity,
+        phone,
+        "Phone",
+        90_000,
+        DeviceStart {
+            saved_lists: Some(vec![7; 48]),
+            details: None,
+        },
+    );
+    let base = next_document(&f.identity, &f.document(&f.identity, 1, vec![]), |c| {
+        add_device(c, &started)
+    })
+    .unwrap();
+    let hidden = hide_details(&f.identity, &base).unwrap().unwrap();
+    let (before, after) = (
+        verify_document(&base).unwrap(),
+        verify_document(&hidden).unwrap(),
+    );
+    assert_eq!(after.version, before.version + 1);
+    let keys = |d: &Document| d.devices.iter().map(|d| d.device_key).collect::<Vec<_>>();
+    assert_eq!(keys(&after), keys(&before));
+    assert!(
+        after
+            .devices
+            .iter()
+            .all(|d| d.label.is_empty() && d.issued_at % 86_400 == 0)
+    );
+    let own = own_details(&f.identity, &hidden).unwrap();
+    assert!(own.contains(&(
+        phone,
+        Details {
+            label: "Phone".into(),
+            issued_at: 90_000
+        }
+    )));
+    assert_eq!(device_starts(&hidden).unwrap(), vec![(phone, vec![7; 48])]);
+    // A second time there is nothing to hide.
+    assert_eq!(hide_details(&f.identity, &hidden), Ok(None));
 }

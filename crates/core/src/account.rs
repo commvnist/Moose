@@ -212,7 +212,7 @@ impl VaultKey {
     }
 
     /// The counter of the saved lists `device` started from, for its
-    /// certificate ([`crate::identity::issue_started_certificate`]).
+    /// certificate ([`crate::identity::issue_own_certificate`]).
     pub fn seal_start(&self, device: &PublicKey, counter: u64) -> Vec<u8> {
         seal(&self.0, &start_label(device), &counter.to_le_bytes())
     }
@@ -289,7 +289,7 @@ fn derive(input: &[u8], info: &[u8]) -> Zeroizing<[u8; 32]> {
     out
 }
 
-fn seal(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+pub(crate) fn seal(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
     let mut nonce = [0u8; NONCE];
     rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce);
     let cipher = XChaCha20Poly1305::new(key.into());
@@ -307,7 +307,11 @@ fn seal(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
     out
 }
 
-fn open(key: &[u8; 32], aad: &[u8], sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+pub(crate) fn open(
+    key: &[u8; 32],
+    aad: &[u8],
+    sealed: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     let (nonce, ciphertext) = sealed
         .split_at_checked(NONCE)
         .ok_or(VaultError::Malformed)?;

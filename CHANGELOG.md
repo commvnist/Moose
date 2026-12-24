@@ -31,6 +31,21 @@ this version; until then they go as before.
   you hear, and as much for what you send.
 - **Voice is sent at 96 kbps, or 128 with "High".** The 64 kbps setting is gone:
   below about 80 kbps the way speech is coded shows in each packet.
+- **Strangers' servers don't see your network address.** Someone who asks to be
+  your friend, or is in a community with you, may be on a server of their own.
+  Your server now looks them up and fetches their picture, instead of your
+  device. To suggest a nearer server for a conversation or a call, your device
+  contacts only friends' servers and those you are connected to. To add someone
+  whose server your own can't reach, as one at a home network's address, add
+  that server first.
+- **Calls no longer contact Google and Twilio.** Your browser asked their public
+  servers for its own address as each call began. Calls don't need it.
+- **Your devices' names are hidden.** Anyone could read which browsers and
+  systems you use, and the second you signed in on each. Only your own devices
+  can now. The first of your devices to open this version hides those already
+  there. Until your other devices have this version, they show "Unnamed device".
+- **Camera files that can't be cleaned lose their name** when "Remove hidden
+  data" is ticked, as it often is the time they were made.
 - **A member can send some 30 messages an hour that notify others without the
   server knowing the sender.** More than that are sent with it.
 

@@ -23,7 +23,7 @@ use moose_core::attachment;
 use moose_core::community::{Id, Joined};
 use moose_core::encryption::HeldKey;
 use moose_core::identity::{
-    DocumentContent, RecoveryKey, add_device, issue_device_certificate, issue_started_certificate,
+    DocumentContent, RecoveryKey, add_device, issue_device_certificate, issue_own_certificate,
     next_document, revoke_device, sign_document, verify_document,
 };
 use moose_core::keys::{self, CodeCheck, PublicKey, SigningKey};
@@ -211,8 +211,13 @@ pub fn new_identity(
     let identity = SigningKey::generate();
     let device = SigningKey::generate();
     let recovery = RecoveryKey::generate();
-    let certificate =
-        issue_device_certificate(&identity, device.public(), label, (now_ms / 1000.0) as u64);
+    let certificate = issue_own_certificate(
+        &identity,
+        device.public(),
+        label,
+        (now_ms / 1000.0) as u64,
+        None,
+    );
     let document = sign_document(
         &identity,
         &DocumentContent {
@@ -486,13 +491,13 @@ fn listing(
     document: impl Fn(&Signed) -> Result<Signed, moose_core::identity::IdentityError>,
 ) -> Result<(Signed, Signed), JsError> {
     let now = (now_ms / 1000.0) as u64;
-    if let Some(start) = start {
-        let certificate = issue_started_certificate(identity, *device, label, now, start);
+    if start.is_some() {
+        let certificate = issue_own_certificate(identity, *device, label, now, start);
         if let Ok(next) = document(&certificate) {
             return Ok((certificate, next));
         }
     }
-    let certificate = issue_device_certificate(identity, *device, label, now);
+    let certificate = issue_own_certificate(identity, *device, label, now, None);
     let next = document(&certificate).map_err(err)?;
     Ok((certificate, next))
 }
@@ -766,7 +771,7 @@ pub fn change_keys(
     let identity = SigningKey::generate();
     let device = SigningKey::generate();
     let now = (now_ms / 1000.0) as u64;
-    let certificate = issue_device_certificate(&identity, device.public(), label, now);
+    let certificate = issue_own_certificate(&identity, device.public(), label, now, None);
     let (statement, next) = moose_core::identity::rotate_identity(
         &recovery,
         &signed(document)?,
@@ -948,24 +953,50 @@ pub fn without_device(
 
 /// What a signed identity document says, as JSON: `identity`, `version`,
 /// `address`, `displayName`, `devices` ([{device, label, issuedAt}]) and
-/// `revoked` (device keys); keys unpadded base64url.
+/// `revoked` (device keys); keys unpadded base64url. With `identity_seed`,
+/// the seed of the identity it is of, what its certificates say of their
+/// devices to the account's own alone.
 #[wasm_bindgen]
-pub fn document_info(document: &str) -> Result<String, JsError> {
-    let d = verify_document(&signed(document)?).map_err(err)?;
+pub fn document_info(document: &str, identity_seed: Option<String>) -> Result<String, JsError> {
+    let document = signed(document)?;
+    let d = verify_document(&document).map_err(err)?;
+    let details: std::collections::BTreeMap<_, _> = match identity_seed {
+        Some(seed) => moose_core::identity::own_details(&signing_key(&seed)?, &document)
+            .map_err(err)?
+            .into_iter()
+            .collect(),
+        None => Default::default(),
+    };
+    let said = |x: &moose_core::identity::Device| match details.get(&x.device_key) {
+        Some(own) => (own.label.clone(), own.issued_at),
+        None => (x.label.clone(), x.issued_at),
+    };
     Ok(json!({
         "identity": b64(d.identity_key.as_bytes()),
         "version": d.version,
         "address": d.address.to_string(),
         "displayName": d.display_name,
-        "devices": d.devices.iter().filter(|x| !d.revoked.contains(&x.device_key)).map(|x| json!({
-            "device": b64(x.device_key.as_bytes()),
-            "label": x.label,
-            "issuedAt": x.issued_at,
-        })).collect::<Vec<_>>(),
+        "devices": d.devices.iter().filter(|x| !d.revoked.contains(&x.device_key)).map(|x| {
+            let (label, issued_at) = said(x);
+            json!({
+                "device": b64(x.device_key.as_bytes()),
+                "label": label,
+                "issuedAt": issued_at,
+            })
+        }).collect::<Vec<_>>(),
         "revoked": d.revoked.iter().map(|k| b64(k.as_bytes())).collect::<Vec<_>>(),
         "recovery": b64(d.recovery.sign_key.as_bytes()),
     })
     .to_string())
+}
+
+/// `document`'s next version, which names none of the account's devices to
+/// anyone but the account's own; nothing where it names none now.
+#[wasm_bindgen]
+pub fn hide_details(identity_seed: &str, document: &str) -> Result<Option<String>, JsError> {
+    let next = moose_core::identity::hide_details(&signing_key(identity_seed)?, &signed(document)?)
+        .map_err(err)?;
+    Ok(next.map(|next| b64(&next.encode_to_vec())))
 }
 
 /// Whether a document heard of at `version` is higher than changes lead at

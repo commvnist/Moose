@@ -4356,6 +4356,60 @@ async fn a_sealed_profile_is_stored_by_its_account_and_served_to_anyone() {
     assert_eq!(get("nobody").await.unwrap().status(), 404);
 }
 
+/// An app has its home read what another server publishes of somebody, so
+/// that server never sees the app's address.
+#[tokio::test]
+async fn a_home_reads_a_document_and_a_profile_elsewhere_for_its_accounts() {
+    let servers = servers(&[DOMAIN, "b.example"]).await;
+    let (here, there) = (Http::new(&servers[0]), Http::new(&servers[1]));
+    let made = password_register(&here, "owner", "pw", &Person::new(), claim(&servers[0])).await;
+    let token = made.body["token"].as_str().unwrap().to_string();
+    let bob = Person::new();
+    let document = bob.document_at("bob@b.example", 1);
+    sqlx::query(
+        "INSERT INTO identities (identity_key, document, version, recovery_key, address)
+         VALUES ($1, $2, 1, $3, 'bob@b.example')",
+    )
+    .bind(bob.id().as_bytes().as_slice())
+    .bind(document.encode_to_vec())
+    .bind(bob.recovery.signing_key().public().to_vec())
+    .execute(&servers[1].pool)
+    .await
+    .unwrap();
+    make_home_account(&servers[1], &bob, "bob").await;
+    sqlx::query("INSERT INTO profiles (name, sealed) VALUES ('bob', $1)")
+        .bind([7u8; 100].as_slice())
+        .execute(&servers[1].pool)
+        .await
+        .unwrap();
+    let get = async |path: &str, token: &str| {
+        let url = format!("{}/v1/account/elsewhere/{path}", here.base);
+        let response = here.client.get(url).bearer_auth(token).send();
+        let response = response.await.unwrap();
+        let status = response.status().as_u16();
+        (status, response.bytes().await.unwrap().to_vec())
+    };
+    let published = there
+        .client
+        .get(format!("{}/.well-known/moose/id/bob", there.base))
+        .send();
+    let published = published.await.unwrap().bytes().await.unwrap().to_vec();
+    assert_eq!(get("b.example/id/bob", &token).await, (200, published));
+    assert_eq!(
+        get("b.example/profile/bob", &token).await,
+        (200, vec![7; 100])
+    );
+    assert_eq!(get("b.example/id/nobody", &token).await.0, 404);
+    assert_eq!(get("b.example/profile/nobody", &token).await.0, 404);
+    // Only for its own accounts, only what is published there, and never at
+    // an address that isn't public.
+    assert_eq!(get("b.example/id/bob", "AAAA").await.0, 401);
+    assert_eq!(get("b.example/id/..%2Fserver", &token).await.0, 400);
+    assert_eq!(get("127.0.0.1/id/bob", &token).await.0, 400);
+    assert_eq!(get(&format!("{DOMAIN}/id/owner"), &token).await.0, 400);
+    assert_eq!(get("localhost/id/bob", &token).await.0, 502);
+}
+
 #[tokio::test]
 async fn open_sign_up_makes_accounts_without_an_invite_only_where_turned_on() {
     // Off by default: no invite, no account.

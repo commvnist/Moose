@@ -11,7 +11,7 @@ import { pathToFileURL } from "node:url";
 import AxeBuilder from "@axe-core/playwright";
 import { test, expect, type Browser, type BrowserContext, type Locator, type Page, type Route } from "@playwright/test";
 import { Encryption_Type, SignalResponse, type ParticipantInfo } from "@livekit/protocol";
-import { DOMAIN_B, LIVEKIT_API_PORT, LIVEKIT_PORT, PORT, PORT_B } from "../playwright.config";
+import { DOMAIN_B, LIVEKIT_API_PORT, LIVEKIT_PORT, PEERS, PORT, PORT_B, originsOf } from "../playwright.config";
 import { watchConsole } from "./console";
 
 watchConsole();
@@ -788,6 +788,7 @@ async function startServer(db: string, domain: string, port: number, env: Record
       MOOSE_WEB_ORIGIN: `http://${domain}:${port}`,
       MOOSE_WEB_DIR: "dist",
       MOOSE_MEDIA_DIR: mediaDir(db),
+      MOOSE_PEER_ORIGINS: PEERS,
       ...env,
     },
     stdio: "ignore",
@@ -2079,6 +2080,11 @@ test.describe.serial("a community from its setup link", () => {
       (url) => url.host === "localhost",
       (route) => route.continue({ url: route.request().url().replace("http://localhost/", `${ORIGIN}/`) }),
     );
+    // Whoever asks to be a friend names a home of their choosing: Bea's
+    // device asks it nothing, so it never learns her network address.
+    const asked: string[] = [];
+    const ask = (request: { url: () => string }) => void (new URL(request.url()).hostname === "localhost" && asked.push(request.url()));
+    bea.context().on("request", ask);
     const erinRail = erin.getByRole("navigation", { name: "Servers" });
     const beaRail = bea.getByRole("navigation", { name: "Servers" });
 
@@ -2098,6 +2104,8 @@ test.describe.serial("a community from its setup link", () => {
     const asks = bea.getByRole("region", { name: "Friend requests" });
     await expect(asks).toContainText("erin@localhost");
     await screen(bea, "10-friend-request");
+    expect(asked).toEqual([]);
+    bea.context().off("request", ask);
     // Erin's home turns away Bea's answer once; the conversation invite
     // queued after it waits for it rather than arriving first.
     let answers = 0;
@@ -2180,7 +2188,7 @@ test.describe.serial("a community from its setup link", () => {
     // Neither asked to keep direct messages at home, so the conversation
     // is on the server of Bea, who accepted.
     const directOn = (db: string) =>
-      execFileSync("psql", [databaseUrl(db), "-tAc", "SELECT count(*) FROM spaces WHERE kind = 1"]).toString().trim();
+      execFileSync("psql", [databaseUrl(db), "-tAc", "SELECT count(*) FROM spaces WHERE kind = 1 AND NOT replica"]).toString().trim();
     expect([directOn(DB), directOn(`${DB}_b`)]).toEqual(["0", "1"]);
 
     // A group on Erin's server; Bea's server is out of reach for the
@@ -2262,7 +2270,7 @@ test.describe.serial("a community from its setup link", () => {
     // A request whose sender's home doesn't confirm the address it claims
     // isn't shown, and a home that never answers holds nothing else up;
     // once the home confirms it, it is shown.
-    const unconfirmed = (url: URL) => /^\/\.well-known\/moose\/id\/erin\d{4}$/.test(url.pathname);
+    const unconfirmed = (url: URL) => /^\/v1\/account\/elsewhere\/localhost\/id\/erin\d{4}$/.test(url.pathname);
     await bea.context().route(unconfirmed, () => new Promise<void>(() => {}));
     await sam.context().route(
       (url) => url.host === DOMAIN_B,
@@ -2734,6 +2742,16 @@ test.describe.serial("a community from its setup link", () => {
     await expect(inLounge(erin).locator("li.speaking", { hasText: "Ada" })).toBeVisible({ timeout: 5_000 });
     await screen(owner, "14-voice");
 
+    // No server beside the call's own is asked for this device's address,
+    // though LiveKit names some.
+    for (const page of [owner, erin]) {
+      const asked = await page.evaluate(() =>
+        ((globalThis as { __peers?: RTCPeerConnection[] }).__peers ?? []).map((c) => (c.getConfiguration().iceServers ?? []).flatMap((s) => s.urls)),
+      );
+      expect(asked.length).toBeGreaterThan(0);
+      expect(asked.flat()).toEqual([]);
+    }
+
     // Neither the call server nor the network can tell when someone speaks
     // (callSound.ts): the browser's test sound beeps with silence between,
     // and a packet of one size leaves every 20 ms all the same.
@@ -3082,7 +3100,7 @@ test.describe.serial("a community from its setup link", () => {
     // Until told otherwise, Erin hears from Bea's home that Bea's key is
     // the one she had: as when someone holding a stolen key of a friend's
     // moves it in a log of their own, the home doesn't back the log.
-    const beaLookup = (url: URL) => url.pathname === "/.well-known/moose/id/bea";
+    const beaLookup = (url: URL) => url.pathname.endsWith("/id/bea");
     const oldLookup = await erin.context().request.get(`http://127.0.0.1:${PORT_B}/.well-known/moose/id/bea`, {
       headers: { origin: ORIGIN },
     });
@@ -3650,7 +3668,7 @@ test.describe.serial("a community from its setup link", () => {
       await page.getByRole("button", { name: "Sign in", exact: true }).click();
     };
     const directOn = (db: string) =>
-      Number(execFileSync("psql", [databaseUrl(db), "-tAc", "SELECT count(*) FROM spaces WHERE kind = 1"]).toString().trim());
+      Number(execFileSync("psql", [databaseUrl(db), "-tAc", "SELECT count(*) FROM spaces WHERE kind = 1 AND NOT replica"]).toString().trim());
     let serverM = await startServer(dbM, domainM, portM);
     try {
       // Uma founds Moss club at her home and joins Book club on the first
@@ -4686,7 +4704,8 @@ test("a conversation's call runs on the server nearest its callers, which admits
     const veraFriends = vera.page.getByRole("region", { name: "Your friends" });
     await veraFriends.getByRole("button", { name: "Message" }).click({ timeout: 60_000 });
     await expect(vera.page.getByRole("log", { name: "Messages in Hana" }).getByText("Say hello!")).toBeVisible({ timeout: 60_000 });
-    const spaces = (db: string) => execFileSync("psql", [databaseUrl(db), "-tAc", "SELECT count(*) FROM spaces WHERE kind = 1"]).toString().trim();
+    // Vera's home keeps a copy.
+    const spaces = (db: string) => execFileSync("psql", [databaseUrl(db), "-tAc", "SELECT count(*) FROM spaces WHERE kind = 1 AND NOT replica"]).toString().trim();
     expect([spaces(dbH), spaces(dbV)]).toEqual(["1", "0"]);
 
     // From Vera, Hana's home answers 200 ms later than her own.
@@ -4735,8 +4754,9 @@ test("a device keeps showing what it received after the server that hosted it is
   const origin = (s: typeof x) => `http://${s.domain}:${s.port}`;
   freshDatabase(x.db);
   freshDatabase(y.db);
-  const serverX = await startServer(x.db, x.domain, x.port);
-  const serverY = await startServer(y.db, y.domain, y.port);
+  const peers = { MOOSE_PEER_ORIGINS: originsOf([x, y]) };
+  const serverX = await startServer(x.db, x.domain, x.port, peers);
+  const serverY = await startServer(y.db, y.domain, y.port, peers);
   try {
     // Each home answers at its domain alone; here each has a port.
     const browserFor = async (prepare?: (c: BrowserContext) => Promise<void>) => {
@@ -6280,7 +6300,8 @@ test("a replaced recovery key opens the account's vault, and still changes keys 
   const [x, y] = [at(62, "r"), at(63, "v")];
   freshDatabase(x.db);
   freshDatabase(y.db);
-  const servers = [await startServer(x.db, x.domain, x.port), await startServer(y.db, y.domain, y.port)];
+  const peers = { MOOSE_PEER_ORIGINS: originsOf([x, y]) };
+  const servers = [await startServer(x.db, x.domain, x.port, peers), await startServer(y.db, y.domain, y.port, peers)];
   const contexts: BrowserContext[] = [];
   try {
     const found = async (s: typeof x, community: string, name: string) => {
@@ -6384,7 +6405,7 @@ async function startedMove(
   try {
     for (const s of [x, y]) {
       freshDatabase(s.db);
-      servers.push(await startServer(s.db, s.domain, s.port));
+      servers.push(await startServer(s.db, s.domain, s.port, { MOOSE_PEER_ORIGINS: originsOf([x, y]) }));
     }
     const found = async (s: typeof x, community: string, name: string) => {
       const { context, page } = await person(browser, true, long);

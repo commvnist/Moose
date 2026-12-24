@@ -2,6 +2,7 @@
 // connection is asked for even sound, and each packet is made one size.
 
 import { test, expect } from "@playwright/test";
+import { withoutStun } from "../src/callAddresses";
 import { evenly, evenMessage, evenTransformer, hush, padded, silent } from "../src/callSound";
 
 const ANSWER = [
@@ -18,6 +19,24 @@ const ANSWER = [
   "a=fmtp:96 max-fs=12288",
   "",
 ].join("\r\n");
+
+test("a call asks no server for this device's address, and keeps its relays", () => {
+  const relay = { username: "u", credential: "c" };
+  const given = {
+    iceTransportPolicy: "all" as const,
+    iceServers: [
+      { urls: ["stun:stun.l.google.com:19302", "stun:global.stun.twilio.com:3478"] },
+      { urls: "stuns:stun.example:5349" },
+      { urls: ["stun:own.example:3478", "turns:own.example:443?transport=tcp"], ...relay },
+    ],
+  };
+  expect(withoutStun(given)).toEqual({
+    iceTransportPolicy: "all",
+    iceServers: [{ urls: ["turns:own.example:443?transport=tcp"], ...relay }],
+  });
+  expect(withoutStun(undefined)).toBeUndefined();
+  expect(withoutStun({})).toEqual({});
+});
 
 test("the connection is asked for a constant bitrate, silence sent as sound is, and no loudness", () => {
   const lines = evenly(ANSWER).split("\r\n");

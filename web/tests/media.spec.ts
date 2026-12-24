@@ -2,7 +2,7 @@
 // made here with hidden data put in, cleaned, and played again by a browser.
 
 import { test, expect, type Page } from "@playwright/test";
-import { lookInto, plainName, Uncleanable, type Cleaner, withoutHidden } from "../src/hidden";
+import { cameraKind, lookInto, plainName, Uncleanable, type Cleaner, withoutHidden } from "../src/hidden";
 import { watchConsole } from "./console";
 
 watchConsole();
@@ -376,4 +376,10 @@ test("a name says only the kind of file; music keeps its own", () => {
   expect(named("Voice Memo.m4a", how("recording", "m4a"))).toBe("recording.m4a");
   expect(named("Main Street 12.m4a", how("recording", "m4a"))).toBe("recording.m4a");
   expect(named("Adagio in G.mp3", how("recording", "mp3"))).toBe("Adagio in G.mp3");
+  // Those that can't be cleaned lose their name at least.
+  const camera = (name: string, type = "", ...taken: string[]) => plainName(new File([], name, { type }), cameraKind(new File([], name, { type })), taken);
+  expect(camera("DSC_20261224.NEF")).toBe("photo.nef");
+  expect(camera("20261224_170811.mts", "", "video.mts")).toBe("video-2.mts");
+  expect(camera("Main Street.amr", "audio/amr")).toBe("recording.amr");
+  expect(camera("clip", "video/x-new")).toBe("video");
 });

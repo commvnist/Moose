@@ -18,9 +18,12 @@ message Signed {
 message DeviceCertificate {
   bytes identity_key = 1; // Ed25519 public key, 32 bytes
   bytes device_key = 2;   // Ed25519 public key, 32 bytes
-  uint64 issued_at = 3;   // Unix seconds
-  string label = 4;       // Shown to the user, e.g. "Firefox on Linux"
-  reserved 90;            // DeviceStart.saved_lists
+  // Unix seconds; since 0.14 the start of the day, as anyone can read it.
+  uint64 issued_at = 3;
+  // Shown to the user, e.g. "Firefox on Linux". Empty since 0.14: it is in
+  // DeviceStart.details.
+  string label = 4;
+  reserved 90, 91;        // DeviceStart.saved_lists, DeviceStart.details
 }
 
 // Read from the same bytes as a DeviceCertificate, apart from it: a field
@@ -32,6 +35,11 @@ message DeviceStart {
   // 48 bytes. The account's other devices tell by it that it was given
   // older lists. Never in a member key's certificate.
   optional bytes saved_lists = 90;
+  // When the certificate was issued (Unix seconds, 8 bytes, little-endian)
+  // and the device's name (its length in one byte, then 24 bytes, zero
+  // padded), sealed for this device under a key only the account's devices
+  // have, from the identity key's seed: always 73 bytes.
+  optional bytes details = 91;
 }
 
 // The public half of a recovery key.

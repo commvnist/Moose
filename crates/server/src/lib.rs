@@ -16,6 +16,7 @@ pub mod db;
 pub mod delivery;
 pub mod device_lock;
 pub mod doors;
+pub mod elsewhere;
 pub mod error;
 pub mod expiry;
 pub mod failover;
@@ -294,6 +295,8 @@ pub struct App {
     pub swept: tokio::sync::watch::Sender<bool>,
     pub accounts: Accounts,
     pub inbox: inbox::Limits,
+    /// What accounts here may have read at other servers.
+    pub elsewhere: elsewhere::Limits,
     /// The link relay's limits and wake-ups.
     pub link: link::Relay,
     /// Calls, when LiveKit is set up.
@@ -466,6 +469,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         swept: tokio::sync::watch::channel(false).0,
         accounts,
         inbox: inbox::Limits::default(),
+        elsewhere: elsewhere::Limits::default(),
         link: link::Relay::default(),
         calls,
         media,
@@ -621,6 +625,14 @@ pub fn router(app: Arc<App>) -> Router {
         .route(
             "/.well-known/moose/profile/{name}",
             get(profile::get).layer(axum::middleware::map_response(account::any_origin)),
+        )
+        .route(
+            "/v1/account/elsewhere/{domain}/id/{name}",
+            get(elsewhere::identity),
+        )
+        .route(
+            "/v1/account/elsewhere/{domain}/profile/{name}",
+            get(elsewhere::profile),
         )
         .route(
             "/.well-known/moose/id/{name}",

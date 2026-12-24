@@ -21,6 +21,7 @@ import init, {
   add_this_device,
   change_keys,
   document_info,
+  hide_details,
   identity_of,
   inbox_item,
   link_code,
@@ -156,7 +157,7 @@ import {
   REPORTED,
 } from "./protocol";
 import { Sent } from "./changes";
-import { lookInto, plainName, Uncleanable, withoutHidden } from "./hidden";
+import { cameraKind, lookInto, plainName, Uncleanable, withoutHidden } from "./hidden";
 import { roomFor } from "./pictures";
 import { isRow, Reading } from "./reading";
 import { deletionKey, disappeared, emptied } from "./deletions";
@@ -232,7 +233,7 @@ import { heardState } from "./host";
 import { MIN_PASSWORD, giveCommon, passwordProblem } from "./password";
 import { KEY_STORES_OFFERED, freeUp, keeperFailed, type KeyStoreAnswer, type KeyStoreCall, type KeyStoreError, type KeyStoreKind, likelyStore } from "./keyStore";
 import { noAnswer, refusalOf } from "./refusal";
-import { ShutOut, afterFailing, asksFirst, doorOf, doubt, enter, fetch, isHidden, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./ways";
+import { ShutOut, afterFailing, anyDoorOf, asksFirst, doorOf, doubt, enter, fetch, isHidden, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./ways";
 
 /// How long this device keeps a recovery key nobody has saved yet. After
 /// it, the account can never have one: replacing it takes the old one.
@@ -3089,7 +3090,7 @@ async function callServerRoundTrip(origin: string, domain: string): Promise<numb
 /// The server whose LiveKit `channel`'s call at `where` should use, by
 /// this device's round trips: the conversation's host, or the one
 /// answering sooner by more than the margin of the homes of its members
-/// that serve every one of them and the host's network peers (as it last
+/// (that `mayTime` allows) that serve every one of them and the host's network peers (as it last
 /// listed them) that its log names to keep copies. A call under way, or a
 /// community's, stays with its host, which names the server it already
 /// uses.
@@ -3110,7 +3111,7 @@ async function chooseCallServer(where: string, channel: number): Promise<string>
     return there?.screen.view?.community?.members.some((m) => m.id === member.id) ?? false;
   };
   const homes = new Set(members.map((m) => domainOf(m.address)).filter((d): d is string => d !== null && d !== hub));
-  const candidates = [...homes].filter((home) => members.every((m) => serves(home, m)));
+  const candidates = [...homes].filter((home) => mayTime(home) && members.every((m) => serves(home, m)));
   // A peer redeems the host's tickets for anyone, so it needn't serve them.
   const keepers = view.community.replicaServers;
   for (const peer of networkOf(host)) {
@@ -6872,6 +6873,10 @@ function cleanUpload(id: string, clean: boolean) {
   // Nothing can be taken out of it: the same file goes.
   if (was.known && was.hidden !== "goes" && was.hidden !== "stuck") {
     was.clean = clean;
+    if (was.hidden === "stays-camera") {
+      const taken = [...uploads.values()].filter((o) => o !== was && o.where === was.where && o.channel === was.channel).map((o) => o.name);
+      was.name = clean ? plainName(was.chosen, cameraKind(was.chosen), taken) : was.chosen.name;
+    }
     return push();
   }
   // Its place in the message stays.
@@ -6889,13 +6894,15 @@ async function prepare(u: Upload, gone: () => boolean): Promise<boolean> {
   if (gone()) return true;
   u.known = true;
   if (found === null) return true;
+  const taken = () => [...uploads.values()].filter((o) => o !== u && o.where === u.where && o.channel === u.channel).map((o) => o.name);
   if (typeof found === "string") {
     u.hidden = found === "author" ? "stays-author" : "stays-camera";
+    // Its name goes at least: it often is the time.
+    if (found === "camera" && u.clean) u.name = plainName(u.chosen, cameraKind(u.chosen), taken());
     return true;
   }
   u.hidden = "goes";
   if (!u.clean) return true;
-  const taken = () => [...uploads.values()].filter((o) => o !== u && o.where === u.where && o.channel === u.channel).map((o) => o.name);
   u.name = plainName(u.chosen, found, taken());
   push();
   let file: File;
@@ -8246,7 +8253,7 @@ function heardScreen(): HomeScreen["heardMove"] {
 // -- Friends and the inbox ------------------------------------------------------
 
 /// Calls this account's own server's account API.
-async function account(method: string, path: string, body?: unknown): Promise<Response> {
+async function account(method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<Response> {
   const token = saved?.token;
   if (!token) throw new Problem("Sign in again on this device to use friends.");
   // The old home of an account that moved keeps nothing new of it.
@@ -8254,7 +8261,56 @@ async function account(method: string, path: string, body?: unknown): Promise<Re
   if (moved && method !== "GET") {
     throw new Problem(`Your account moved to ${moved.address}. Sign in there to keep using it on this device.`);
   }
-  return authed(token, method, path, body);
+  return authed(token, method, path, body, headers);
+}
+
+/// A host of `domain`'s that this device deals with anyway: a server in its
+/// list, or a private one whose door it has, of a friend or somebody it asked
+/// to be one. Null for one that others named, which would learn this device's
+/// network address from being asked anything.
+function knownHost(domain: string): string | null {
+  const joined = hostNaming(conns.keys(), domain);
+  if (joined) return joined;
+  return anyDoorOf(domain) && (homeOfFriend(domain) || homeOfAsked(domain)) ? domain : null;
+}
+
+function homeOfFriend(domain: string): boolean {
+  return present(saved?.friends ?? []).some((f) => domainOf(f.address) === domain);
+}
+
+function homeOfAsked(domain: string): boolean {
+  return Object.values(saved?.asked ?? {}).some((a) => domainOf(a.address) === domain);
+}
+
+/// Reads under way through the home, and those waiting for a place: a
+/// community's profiles are all wanted at once.
+let viaHome = 0;
+const viaHomeNext: (() => void)[] = [];
+const VIA_HOME_AT_ONCE = 6;
+
+/// What `domain`'s server publishes of `name`: from it, where this device
+/// deals with it, else through the home. Throws where neither answers.
+async function published(domain: string, what: "id" | "profile", name: string): Promise<Response> {
+  const path = `${what}/${encodeURIComponent(name)}`;
+  const known = domain === serverName(saved!.home) ? "" : knownHost(domain);
+  if (known !== null) {
+    return fetch(`${known && originOf(known)}/.well-known/moose/${path}`, {
+      cache: what === "id" ? "default" : "no-store",
+      signal: AbortSignal.timeout(HOME_TIMEOUT_MS),
+    });
+  }
+  if (viaHome >= VIA_HOME_AT_ONCE) await new Promise<void>((next) => viaHomeNext.push(next));
+  else viaHome++;
+  try {
+    // Whoever asks from a private server gave its door along, which the home
+    // needs to get in there.
+    const door = anyDoorOf(domain);
+    return await account("GET", `/v1/account/elsewhere/${domain}/${path}`, undefined, door ? { "moose-door-there": door } : {});
+  } finally {
+    const next = viaHomeNext.shift();
+    if (next) next();
+    else viaHome--;
+  }
 }
 
 /// The identity an address names, read from its home server.
@@ -8266,17 +8322,19 @@ async function lookUp(
   const domain = domainOf(text);
   const name = text.slice(0, at);
   if (at <= 0 || !domain) throw new Problem("Enter an address such as ada@chat.example.");
-  let response: Response;
-  try {
-    response = await fetch(`${originOf(domain)}/.well-known/moose/id/${encodeURIComponent(name)}`, {
-      signal: AbortSignal.timeout(HOME_TIMEOUT_MS),
-    });
-  } catch {
-    throw new Problem(
+  const away = () =>
+    new Problem(
       `${domain} can't be reached right now. Check the address, or try again later. If it's a private server, ask them to add you, or paste its link under "Add a server" first.`,
       "UNREACHABLE",
     );
+  let response: Response;
+  try {
+    response = await published(domain, "id", name);
+  } catch (error) {
+    // The home's own words, where it is the one that can't be asked.
+    throw error instanceof Problem ? error : away();
   }
+  if (response.status === 502) throw away();
   if (response.status === 404) throw new Problem(`No one has the address ${text}.`);
   if (!response.ok) throw new Problem(await refusalOf(response, domain));
   const found = JSON.parse(identity_of(new Uint8Array(await response.arrayBuffer()))) as {
@@ -9135,10 +9193,18 @@ const loads = new Map<string, { readAt: number; load: Load | null }>();
 /// A round of placement is under way.
 let placing = false;
 
+/// Whether this device times its round trips to `domain`'s server, which
+/// shows that server its network address: this account's own home, a
+/// friend's, or one this device deals with. A group's other members named
+/// theirs themselves.
+function mayTime(domain: string): boolean {
+  return domain === serverName(saved!.home) || homeOfFriend(domain) || knownHost(domain) !== null;
+}
+
 /// The servers conversation `s` may move to by placement: its members'
-/// homes, and each server whose own community, still hosted there, every
-/// member belongs to, as this device's copy of its log says; but the one
-/// it is on. A server of the second kind takes it only if its card says
+/// homes that `mayTime` allows, and each server whose own community, still
+/// hosted there, every member belongs to, as this device's copy of its log
+/// says; but the one it is on. A server of the second kind takes it only if its card says
 /// it hosts for its community's members.
 function placementCandidates(s: Space): string[] {
   const members = s.screen.view?.community?.members ?? [];
@@ -9153,7 +9219,7 @@ function placementCandidates(s: Space): string[] {
       return community && members.every((m) => community.members.some((n) => n.id === m.id));
     })
     .map((c) => serverName(c.host));
-  return [...new Set([...homes, ...shared])].filter((d) => d !== here).sort();
+  return [...new Set([...homes.filter(mayTime), ...shared])].filter((d) => d !== here).sort();
 }
 
 /// Whether `domain` is the home of a member of conversation `s`.
@@ -10830,13 +10896,17 @@ const infos = new Map<string, DocumentInfo>();
 const INFOS_KEPT = 32;
 
 function info(document: string): DocumentInfo {
-  let known = infos.get(document);
-  if (known) infos.delete(document);
+  // The names of this account's own devices are only for those that have
+  // its key.
+  const seed = saved ? keysOf(saved).identitySeed : undefined;
+  const of = `${seed ?? ""} ${document}`;
+  let known = infos.get(of);
+  if (known) infos.delete(of);
   else {
-    const read = JSON.parse(document_info(document)) as DocumentInfo;
+    const read = JSON.parse(document_info(document, seed)) as DocumentInfo;
     known = { ...read, displayName: legible(read.displayName) };
   }
-  infos.set(document, known);
+  infos.set(of, known);
   if (infos.size > INFOS_KEPT) infos.delete(infos.keys().next().value!);
   return known;
 }
@@ -11525,6 +11595,22 @@ async function lookForRemoval() {
   const document = saved && (await homeDocument(homeName(saved)));
   if (document) await adopt(document);
   if (saved?.heardMove) await adopt(saved.heardMove, "heard");
+  await hideDeviceNames();
+}
+
+/// Up to 0.13 the account's document named its devices, and the second each
+/// was added, to anyone who asks for it. It is made anew without, once.
+async function hideDeviceNames() {
+  if (!saved?.token || saved.heardMove || saved.keyChange || keysUnsettled || accountLost || movedTo()) return;
+  const { identitySeed, document } = keysOf(saved);
+  const hidden = (current: string) => hide_details(identitySeed, current) ?? null;
+  try {
+    const first = hidden(document);
+    if (first !== null) await adopt(await storeDocument(saved.token, first, hidden));
+  } catch (error) {
+    // Tried again at the next start.
+    console.warn("moose: the names of this account's devices are still in its document:", error);
+  }
 }
 
 /// The home an account came from, for its other devices: it goes in the
@@ -12463,7 +12549,7 @@ async function dropPendingUnlessFor(name: string) {
 
 /// A request to this account's home with `token`; a network failure is
 /// a Problem the person can act on.
-async function authed(token: string, method: string, path: string, body?: unknown): Promise<Response> {
+async function authed(token: string, method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<Response> {
   try {
     // Bytes go as they are; anything else as JSON.
     const raw = body instanceof Uint8Array;
@@ -12471,6 +12557,7 @@ async function authed(token: string, method: string, path: string, body?: unknow
       method,
       headers: {
         authorization: `Bearer ${token}`,
+        ...headers,
         ...(body ? { "content-type": raw ? "application/octet-stream" : "application/json" } : {}),
       },
       body: raw ? (body as Uint8Array<ArrayBuffer>) : body ? JSON.stringify(body) : undefined,
@@ -13498,13 +13585,12 @@ async function readProfile(address: string) {
   const at = address.lastIndexOf("@");
   const domain = domainOf(address);
   if (at <= 0 || !domain) return;
+  if ((unreachable.get(domain) ?? 0) > Date.now()) return;
   profileReads.add(address);
   const before = profiles.get(address);
   try {
-    const response = await fetch(
-      `${originOf(domain)}/.well-known/moose/profile/${encodeURIComponent(address.slice(0, at))}`,
-      { cache: "no-store", signal: AbortSignal.timeout(HOME_TIMEOUT_MS) },
-    );
+    const response = await published(domain, "profile", address.slice(0, at));
+    if (response.status === 502) unreachable.set(domain, Date.now() + ASK_AGAIN_MS);
     if (response.status !== 200 && response.status !== 404) return;
     const profile =
       response.status === 200 ? openProfile(key, address, new Uint8Array(await response.arrayBuffer())) : null;

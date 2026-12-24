@@ -1071,6 +1071,31 @@ impl Peers {
         body_within(answer, domain, path, max_bytes).await
     }
 
+    /// As [`Peers::get_public`], and through `door` where that server isn't
+    /// reached as this one knows it; `None` where something other than Moose
+    /// answered. The door isn't kept: only an app here vouches for it.
+    pub(crate) async fn get_published(
+        &self,
+        domain: &Host,
+        path: &str,
+        door: Option<&Door>,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<Option<Answer>, String> {
+        let request = |client: &reqwest::Client, url| client.get(url).timeout(timeout);
+        let mut answer = self.ask(domain, path, request).await;
+        if answer.as_ref().is_ok_and(astray)
+            && let Some(door) = door
+        {
+            let (client, url) = self.locate(domain, path, Some(door));
+            answer = request(client, url).send().await;
+        }
+        if answer.as_ref().is_ok_and(astray) {
+            return Ok(None);
+        }
+        body_within(answer, domain, path, max_bytes).await.map(Some)
+    }
+
     async fn read(&self, domain: &Host) -> Result<Card, String> {
         let answer = self.ask(domain, CARD_PATH, |client, url| client.get(url));
         card_of(answer.await, domain).await

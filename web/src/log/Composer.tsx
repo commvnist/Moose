@@ -72,7 +72,7 @@ const thumbs = new Map<string, string>();
 function hiddenNote(f: UploadChip): string | null {
   if (f.hidden === "stuck") return "Hidden data can't be removed";
   if (f.hidden === "stays-author") return "May name its author";
-  if (f.hidden === "stays-camera") return "May say where it was made";
+  if (f.hidden === "stays-camera") return "Hidden data stays: it may say where it was made";
   return null;
 }
 
@@ -391,7 +391,7 @@ export function Composer({
           })}
         </ul>
       )}
-      {files.some((f) => f.hidden === "goes" || f.hidden === "stuck") && (
+      {files.some((f) => f.hidden === "goes" || f.hidden === "stuck" || f.hidden === "stays-camera") && (
         <label className="upload-clean">
           <input
             type="checkbox"
