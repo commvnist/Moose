@@ -610,6 +610,25 @@ test("a reply that stays keeps the place of its thread, whichever came first, al
   expect(found.twice).toEqual(["(1)", "(2)", "reply 5", "reply 8"]);
 });
 
+test("what a message its sender deleted leaves goes when the message was due", async ({ tab }) => {
+  const page = await tab();
+  await sweeping(page);
+  const found = await page.evaluate(
+    async ([place, m, other]) => {
+      const { messages: history, sweep } = globalThis as any;
+      history.keep(place, m);
+      history.keep(place, other);
+      const its = await new Promise((done) => history.empty(place, 1, m.id, m.sender, m.ref, false, done));
+      const ids = async () => (await history.newest(place, 9)).messages.map((each: any) => [each.id, !!each.deleted]);
+      const before = await ids();
+      await sweep(150);
+      return { its, before, after: await ids() };
+    },
+    [place, timed(1, "deleted"), timed(2, "later", { disappearsAfter: 500 })] as const,
+  );
+  expect(found).toEqual({ its: true, before: [[1, true], [2, false]], after: [[2, false]] });
+});
+
 test("the place of a thread stays while its server counted replies this device doesn't have", async ({ tab }) => {
   const page = await tab();
   await sweeping(page);
