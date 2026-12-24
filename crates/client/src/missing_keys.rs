@@ -8,7 +8,7 @@ use moose_core::encryption::{Group, KeyringTaken};
 use moose_core::permissions::Permissions;
 
 use crate::sealed::random_below;
-use crate::{BTreeMap, BTreeSet, Engine, Id, Opened, Outgoing, PublicKey, pb};
+use crate::{BTreeMap, BTreeSet, Engine, Event, Id, Opened, Outgoing, PublicKey, pb};
 
 /// Messages remembered per channel; past this the oldest are forgotten
 /// (reading back to them finds them again).
@@ -96,6 +96,11 @@ impl MissingKeys {
     #[cfg(test)]
     pub(crate) fn remembers(&self, id: u64) -> bool {
         self.messages.contains_key(&id)
+    }
+
+    /// Whether some message waits for a key.
+    fn lacks_any(&self) -> bool {
+        !self.messages.is_empty()
     }
 
     /// Message `id` opened, or never will.
@@ -494,6 +499,21 @@ impl Engine {
         ch.keyring.push(secret);
         ch.outbox.push_back(Outgoing::Control(request));
         self.sync_channel(channel);
+    }
+
+    /// Tells the app of each channel where messages began or ceased to wait
+    /// for keys. Where this member may not read history, nobody sends those,
+    /// so it is never told to wait.
+    pub(crate) fn tell_lacking(&mut self) {
+        let differs = |(&channel, ch): (&Id, &crate::Channel)| {
+            let lacks = ch.missing.lacks_any() && self.reads_history(channel);
+            (lacks != ch.lacks_told).then_some((channel, lacks))
+        };
+        let changed: Vec<(Id, bool)> = self.channels.iter().filter_map(differs).collect();
+        for (channel, lacks) in changed {
+            self.channels.entry(channel).or_default().lacks_told = lacks;
+            self.events.push(Event::LacksKeys { channel, lacks });
+        }
     }
 
     pub(crate) fn missing_keys_wakeup(&self) -> Option<u64> {

@@ -81,7 +81,7 @@ impl Disk {
     }
 }
 
-async fn disk_of(config: &Config) -> Option<Disk> {
+pub(crate) async fn disk_of(config: &Config) -> Option<Disk> {
     let folder = config.media_dir.clone();
     tokio::task::spawn_blocking(move || Disk::of(&folder))
         .await

@@ -46,7 +46,7 @@ pub use moderation::{Report, Reported};
 pub use moose_core::gossip::Trust;
 use opened::Openings;
 pub use opened::{HOLDS_OPENED, Opening};
-pub use place::Place;
+pub use place::{Awaits, Place};
 use place::{Outside, Restarts};
 pub use restored::Restored;
 use restored::Restoring;
@@ -322,6 +322,18 @@ pub enum Event {
     /// Whether any device of this account is in use
     /// ([`Engine::set_idle`]).
     AccountActivity { active: bool },
+    /// Whether messages were found in `channel` whose keys only another
+    /// device can bring, which they may: they show once one that has them is
+    /// online. Told when it changes; not so until told.
+    LacksKeys { channel: Id, lacks: bool },
+    /// What this device waits for before it can write in `channel`, once
+    /// that takes long enough to say; `None`: nothing any more.
+    Awaits { channel: Id, what: Option<Awaits> },
+    /// A change to the community on its way as the connection dropped wasn't
+    /// made, and isn't made any more: `message` says which and why.
+    ChangeLost { message: String },
+    /// How the server's machine is doing ([`Engine::fetch_host_state`]).
+    HostState(Box<pb::HostState>),
     /// A server pushed a document of this device's own identity, or the
     /// log holds a newer one than this device's, which another device
     /// changed (a device added, say): the app keeps the highest version
@@ -829,6 +841,7 @@ enum Pending {
     Attestations,
     Attest(Signed),
     Presence,
+    HostState,
     /// The statuses after one key through another, of which `held` were
     /// named as held.
     Statuses {
@@ -894,6 +907,16 @@ enum Pending {
     RestartLease {
         slot: Id,
     },
+    /// Where `channel` ran in every group so far, for the slot's group, which
+    /// is left once this is known ([`Engine::before_switch`]); `tries` failed.
+    LeftSegments {
+        slot: Id,
+        channel: Id,
+        tries: usize,
+    },
+    /// The entries this device missed, looked through before it leaves its
+    /// groups ([`Engine::before_switch`]).
+    LogAhead,
     Groups,
     /// The newest rows of a channel that carry keys and show nothing.
     ControlRows {
@@ -1345,6 +1368,7 @@ fn kept_for(request: &Request) -> Keep {
         | Request::GetStatuses(_)
         | Request::SetStatus(_)
         | Request::SetIdle(_)
+        | Request::GetHostState(_)
         | Request::GetSendTokens(_)
         | Request::GetWebhookPosts(_)
         | Request::PreviewInvite(_)
@@ -1506,6 +1530,8 @@ struct Channel {
     keyring: Vec<KeyringSecret>,
     /// What it lacks keys for, and the asking.
     missing: MissingKeys,
+    /// Whether the app was told so ([`Event::LacksKeys`]).
+    lacks_told: bool,
     /// Keyring requests this device claimed on this connection, so one
     /// seen again in history isn't answered twice.
     keyring_claimed: BTreeSet<u64>,
@@ -1543,6 +1569,18 @@ struct Channel {
     /// The deletions made while this device was away are asked for: an edit
     /// waits for them, as its message may be among those deleted.
     asking_deletions: bool,
+}
+
+/// What signing in waits for where the server forms its groups the other way
+/// now ([`Engine::settle_before_switch`]).
+struct BeforeSwitch {
+    /// The server's answer, to go on with.
+    ready: pb::Ready,
+    /// The log and its readers with the entries this device missed.
+    log: Community,
+    tracker: ReaderTracker,
+    /// Questions still unanswered.
+    left: usize,
 }
 
 pub struct Engine {
@@ -1707,6 +1745,11 @@ pub struct Engine {
     /// The key packages sent with the last entry, until the server says it
     /// stored them: an entry that met another is sent again with the same.
     offered: Option<pb::PublishKeyPackages>,
+    /// The server forms its groups the other way since: signing in goes on
+    /// once what the groups held still need is known.
+    before_switch: Option<Box<BeforeSwitch>>,
+    /// The channel the person looks at ([`Engine::set_open_channel`]).
+    open_channel: Option<Id>,
     fetching_entries: bool,
     /// Whether this connection has published key packages, or found the
     /// server holding enough of them.
@@ -1851,6 +1894,8 @@ impl Engine {
             retried: false,
             races: 0,
             offered: None,
+            before_switch: None,
+            open_channel: None,
             fetching_entries: false,
             published: false,
             packages_held: (Vec::new(), 0),
@@ -2644,20 +2689,25 @@ impl Engine {
             .collect();
         let replay_from = self.replay_from();
         // A restored engine starts working out readers at `replay_from`,
-        // and takes these names for the groups it finds there.
-        let names: Vec<pb::GroupNames> =
-            if self.shared() && self.naming.is_none() && replay_from > 0 {
-                self.assignment
-                    .names_at(replay_from)
-                    .into_iter()
-                    .map(|(group, channels)| pb::GroupNames {
-                        group,
-                        channels: channels.into_iter().collect(),
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+        // and takes these names for the groups it finds there; where that is
+        // 0, at the entry that first let this device read.
+        let names_at = if replay_from > 0 {
+            replay_from
+        } else {
+            self.tracker.reads_from(&self.device.device_key())
+        };
+        let names: Vec<pb::GroupNames> = if self.shared() && self.naming.is_none() && names_at > 0 {
+            self.assignment
+                .names_at(names_at)
+                .into_iter()
+                .map(|(group, channels)| pb::GroupNames {
+                    group,
+                    channels: channels.into_iter().collect(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut state = pb::ClientState {
             identity_seed: self.keys.identity.to_seed().to_vec(),
             device_seed: self.keys.device.to_seed().to_vec(),
@@ -2686,7 +2736,7 @@ impl Engine {
             replay_from,
             saved_groups,
             shared_groups: self.shared(),
-            names_at: if names.is_empty() { 0 } else { replay_from },
+            names_at: if names.is_empty() { 0 } else { names_at },
             names,
             measurements: self.measured.saved(),
             deletions: self
@@ -3083,10 +3133,33 @@ impl Engine {
         if std::mem::replace(&mut self.names_told, names) != names {
             self.events.push(Event::CommunityChanged);
         }
+        self.tell_lacking();
         (
             std::mem::take(&mut self.out),
             std::mem::take(&mut self.events),
         )
+    }
+
+    /// The channel the person looks at, if any: what it needs isn't kept
+    /// waiting by what others ask for.
+    pub fn set_open_channel(&mut self, channel: Option<Id>) {
+        self.open_channel = channel;
+    }
+
+    /// Asks how the machine of this server is doing, for the owner of its
+    /// own community: [`Event::HostState`] follows. Nothing does for anybody
+    /// else, nor from a server that doesn't tell.
+    pub fn fetch_host_state(&mut self, now_ms: u64) {
+        self.set_time(now_ms);
+        let me = self.identity();
+        let owns = |c: &Community| c.kind == pb::SpaceKind::Community && c.acts_as_owner(&me);
+        if self.space == 0 && self.signed_in && self.community.as_ref().is_some_and(owns) {
+            self.request(
+                Pending::HostState,
+                Request::GetHostState(pb::GetHostState {}),
+            );
+            self.pump();
+        }
     }
 
     /// Whether an entry joined the log since the last call. A
@@ -3471,6 +3544,7 @@ impl Engine {
         }
         self.requests.clear();
         self.queue.clear();
+        self.before_switch = None;
         self.submitted = None;
         // An announcement may have been missed while away.
         self.unclaimable.clear();
@@ -5391,6 +5465,16 @@ impl Engine {
             }
             (Pending::WebhookPosts, Reply::WebhookPosts(p)) => self.take_posts(p.posts),
             (Pending::Tokens, Reply::SendTokens(t)) => self.tokens_came(t),
+            (Pending::HostState, Reply::HostState(h)) => {
+                self.events.push(Event::HostState(Box::new(h)));
+            }
+            (Pending::LogAhead, Reply::Entries(e)) => self.looked_ahead(e),
+            (Pending::LeftSegments { slot, channel, .. }, Reply::Segments(mut list)) => {
+                list.segments.retain(|s| s.channel == channel);
+                self.place(slot, &list.segments);
+                self.hand_on_left(slot);
+                self.settled_before_switch();
+            }
             (Pending::Segments { slot, page, .. }, Reply::Segments(list)) => {
                 if let Some(s) = self.slots.get_mut(&slot) {
                     s.segments_failed = 0;
@@ -5704,6 +5788,8 @@ impl Engine {
             Pending::Attest(_) => self.attest_failed(),
             // Shown as offline until the next connection asks again.
             Pending::Presence => {}
+            // Not this server's owner, or a server that doesn't tell.
+            Pending::HostState => {}
             Pending::Statuses { .. } => self.statuses_refused(code),
             Pending::Status { .. } => self.status_refused(code),
             // Told again when it changes, or on the next connection.
@@ -5842,6 +5928,26 @@ impl Engine {
                     }
                 }
             }
+            Pending::LogAhead => self.settled_before_switch(),
+            Pending::LeftSegments {
+                slot,
+                channel,
+                tries,
+            } => {
+                let failed = matches!(code, ErrorCode::Internal | ErrorCode::Unavailable);
+                match SEGMENTS_FAILED_WAITS_MS.get(tries).filter(|_| failed) {
+                    Some(wait) => self.queue.push_back((
+                        self.now_ms + wait,
+                        Pending::LeftSegments {
+                            slot,
+                            channel,
+                            tries: tries + 1,
+                        },
+                        Request::GetSegments(pb::GetSegments { channel, group: 0 }),
+                    )),
+                    None => self.settled_before_switch(),
+                }
+            }
             // The server failed at it: asked again a few times, as following
             // the group without an answer loses the keys it would bring.
             Pending::Segments { slot, of, page }
@@ -5921,22 +6027,129 @@ impl Engine {
 
     // -- Signing in and the log ---------------------------------------------
 
-    fn ready(&mut self, ready: pb::Ready) {
-        self.statuses_ready(ready.statuses, ready.hidden);
+    fn ready(&mut self, mut ready: pb::Ready) {
+        self.statuses_ready(std::mem::take(&mut ready.statuses), ready.hidden);
         if self.only_signs_in {
             self.signed_in = true;
             self.events.push(Event::SignedIn { member: false });
             return;
         }
-        if let Some(side) = ready.superseded
+        if let Some(side) = ready.superseded.take()
             && self.give_way(side)
         {
             return;
         }
-        if let Some(side) = ready.lost_branch {
+        if let Some(side) = ready.lost_branch.take() {
             // Carried once caught up.
             self.offered_lost_branch(side);
         }
+        self.settle_before_switch(ready);
+    }
+
+    /// Where the server forms its groups the other way now, every group held
+    /// is left ([`Engine::switch_mode`]) and with it the keys of a channel it
+    /// ran for that this device doesn't know the start of yet
+    /// ([`Engine::lacks`]). So that is asked first, for channels it has read
+    /// ever since by the entries it missed too; the state saved until then is
+    /// the one from before.
+    fn settle_before_switch(&mut self, ready: pb::Ready) {
+        let lacks = |slot: &Id| !self.lacks(*slot).is_empty();
+        let needs = ready.shared_groups != self.shared() && self.slots.keys().any(lacks);
+        let Some(log) = self.community.clone().filter(|_| needs) else {
+            return self.ready_on(ready);
+        };
+        let head = ready.head.clone();
+        self.before_switch = Some(Box::new(BeforeSwitch {
+            ready,
+            log,
+            tracker: self.tracker.clone(),
+            left: 0,
+        }));
+        self.look_ahead(head);
+    }
+
+    /// Asks for the entries this device missed up to `head`; once there are
+    /// none, where the channels start. A log that differs from the server's
+    /// says nothing of who may read.
+    fn look_ahead(&mut self, head: Option<pb::Head>) {
+        let (Some(ahead), Some(head)) = (&self.before_switch, head) else {
+            return self.settled_before_switch();
+        };
+        let log = &ahead.log;
+        if log.head_sequence < head.sequence {
+            let after = log.head_sequence;
+            return self.request(
+                Pending::LogAhead,
+                Request::GetEntries(pb::GetEntries {
+                    after,
+                    from_start: false,
+                    limit: ENTRIES_PAGE,
+                    reads_take_over: true,
+                }),
+            );
+        }
+        let same = log.head_sequence == head.sequence && log.head_hash[..] == head.hash[..];
+        let mut asks = Vec::new();
+        for (&slot, s) in self.slots.iter().filter(|_| same) {
+            let of = s.group.as_ref().and_then(Group::head);
+            let since = of.map_or(0, |h| h.sequence);
+            let me = self.device.device_key();
+            let lacks = self.lacks(slot).into_iter().map(|(channel, _)| channel);
+            let reads = lacks.filter(|&c| ahead.tracker.read_since(c, &me, since));
+            asks.extend(reads.map(|channel| (slot, channel)));
+        }
+        asks.dedup();
+        if asks.is_empty() {
+            return self.settled_before_switch();
+        }
+        self.before_switch.as_mut().expect("looked at above").left = asks.len();
+        for (slot, channel) in asks {
+            let tries = 0;
+            self.request(
+                Pending::LeftSegments {
+                    slot,
+                    channel,
+                    tries,
+                },
+                Request::GetSegments(pb::GetSegments { channel, group: 0 }),
+            );
+        }
+    }
+
+    fn looked_ahead(&mut self, e: pb::Entries) {
+        let Some(ahead) = &mut self.before_switch else {
+            return;
+        };
+        let before = ahead.log.head_sequence;
+        for entry in &e.entries {
+            let Ok(applied) = ahead.log.apply(entry) else {
+                return self.settled_before_switch();
+            };
+            ahead
+                .tracker
+                .observe(&ahead.log, &applied.effect, &|_| None);
+        }
+        if ahead.log.head_sequence == before {
+            return self.settled_before_switch();
+        }
+        self.look_ahead(e.head);
+    }
+
+    /// One question of [`Engine::settle_before_switch`] is done with.
+    fn settled_before_switch(&mut self) {
+        let Some(mut ahead) = self.before_switch.take() else {
+            return;
+        };
+        if ahead.left > 1 {
+            ahead.left -= 1;
+            self.before_switch = Some(ahead);
+        } else {
+            self.ready_on(ahead.ready);
+        }
+    }
+
+    /// Goes on signing in, once nothing of the groups held is needed.
+    fn ready_on(&mut self, ready: pb::Ready) {
         self.signed_in = true;
         self.hub_clears = ready.message_timer;
         self.door = ready.door;
@@ -8138,17 +8351,11 @@ impl Engine {
     /// with the keys it held, and one that moved out since gives its keys up
     /// to there. A segment is taken only for a channel the log places in
     /// the group: the server can delay a channel, never move it.
-    fn segments(
-        &mut self,
-        slot: Id,
-        segments: &[pb::Segment],
-        page: Option<Box<CommitsPage>>,
-    ) -> Result<(), ClientError> {
+    fn place(&mut self, slot: Id, segments: &[pb::Segment]) {
         let channels = self.slot_channels(slot);
         let lacks = self.lacks(slot);
         let Some(group) = self.slots.get_mut(&slot).and_then(|s| s.group.as_mut()) else {
-            self.idle(slot);
-            return Ok(());
+            return;
         };
         let carried = group.channels();
         let epoch = group.epoch();
@@ -8204,6 +8411,17 @@ impl Engine {
             // saved before anything here is read or sent.
             self.keep(Keep::State);
         }
+    }
+
+    /// Takes the answer about segments ([`Engine::place`]) and goes on with
+    /// what waited for it.
+    fn segments(
+        &mut self,
+        slot: Id,
+        segments: &[pb::Segment],
+        page: Option<Box<CommitsPage>>,
+    ) -> Result<(), ClientError> {
+        self.place(slot, segments);
         for channel in self.hand_on_left(slot) {
             self.keys_came(channel);
         }

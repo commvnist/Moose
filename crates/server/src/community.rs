@@ -1307,6 +1307,11 @@ impl CommunityService {
             .newest(channel)
     }
 
+    /// Whether text channels with the same readers share a group.
+    pub fn shares_groups(&self) -> bool {
+        self.events.group_mode() == GroupMode::Shared
+    }
+
     /// The group `channel` is in now, if it is a text channel.
     pub fn group_of(&self, channel: Id) -> Option<Id> {
         self.views
@@ -1923,6 +1928,12 @@ impl CommunityService {
     pub async fn is_member(&self, identity: &PublicKey) -> bool {
         let guard = self.state.read().await;
         guard.as_ref().is_some_and(|c| c.is_member(identity)) && !self.held_out(identity)
+    }
+
+    /// Whether `identity` is the owner here and may act as one.
+    pub async fn is_owner(&self, identity: &PublicKey) -> bool {
+        let guard = self.state.read().await;
+        guard.as_ref().is_some_and(|c| c.acts_as_owner(identity)) && !self.held_out(identity)
     }
 
     /// The keys banned, as [`Self::is_banned`] tells of each.
