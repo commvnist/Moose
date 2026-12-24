@@ -199,8 +199,12 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
         raised.retainAll(there);
         PushBook.Entry entry = book.of(origin);
         String kept = entry != null && there.contains(entry.distributor()) ? entry.distributor() : null;
+        // Another address than the one it gave: it was installed anew, or lost
+        // what it had. It began again out of sight, so once more from the start.
+        boolean anew = kept != null && movedOn(entry);
+        if (anew) raised.remove(kept);
         // A token that failed or ended isn't used again.
-        if (entry != null && (kept == null || !entry.vapid().equals(vapid) || book.heard(entry.token()).failed() != null)) {
+        if (entry != null && (kept == null || anew || !entry.vapid().equals(vapid) || book.heard(entry.token()).failed() != null)) {
             drop(entry);
             entry = null;
         }
@@ -218,6 +222,11 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
                 else begin(work, make(origin, chosen, vapid), true, done);
             })));
         }
+    }
+
+    private boolean movedOn(PushBook.Entry entry) {
+        String now = book.heard(entry.token()).endpoint();
+        return now != null && entry.given() != null && !now.equals(entry.given());
     }
 
     private PushBook.Entry make(String origin, String distributor, String vapid) throws IOException, GeneralSecurityException {
@@ -244,14 +253,11 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
      * with its first registration: without that, ntfy gave an address and
      * fetched nothing until it was next opened. So it is brought up for that,
      * but by itself only once, as the page asks again when it is back in sight.
-     * Another address than the one it gave means that it was installed anew or
-     * lost what it had, so it began again.
      */
     private void begin(Executor work, PushBook.Entry entry, boolean ask, Consumer<String> done) throws IOException {
         book.front(entry.origin());
-        String endpoint = book.heard(entry.token()).endpoint();
-        boolean anew = endpoint != null && entry.given() != null && !endpoint.equals(entry.given());
-        phone.register(entry, anew || (endpoint == null && (raised.add(entry.distributor()) || ask)));
+        boolean first = book.heard(entry.token()).endpoint() == null;
+        phone.register(entry, first && (raised.add(entry.distributor()) || ask));
         look(work, entry.token(), LOOKS, done);
     }
 

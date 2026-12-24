@@ -187,11 +187,12 @@ public class PushBridgeTest {
         assertEquals(List.of("raise and register ntfy"), phone.did);
         // It gives another address once it was installed anew unnoticed.
         phone.did.clear();
-        phone.says = null;
-        book.hear(book.of(ORIGIN).token(), new PushBook.Heard("https://push.example/other", null));
+        String token = book.of(ORIGIN).token();
+        book.hear(token, new PushBook.Heard("https://push.example/other", null));
         say("register", VAPID, "0");
         say("register", VAPID, "0");
-        assertEquals(List.of("raise and register ntfy", "register ntfy"), phone.did);
+        assertEquals(List.of("unregister ntfy", "raise and register ntfy", "register ntfy"), phone.did);
+        assertNotEquals(token, book.of(ORIGIN).token());
     }
 
     @Test
