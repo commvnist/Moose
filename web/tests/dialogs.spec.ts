@@ -412,3 +412,22 @@ test("a browser from before popovers shows the app and its panels", async ({ pag
   await page.keyboard.press("Escape");
   await expect(panel).toHaveCount(0);
 });
+
+test("signing out says how many messages were never sent", async ({ page }) => {
+  for (const [waiting, said] of [[0, null], [1, "1 message you wrote hasn't been sent, and is deleted too."], [3, "3 messages you wrote haven't been sent, and are deleted too."]] as const) {
+    await page.unroute(/\/assets\/worker-[\w-]+\.js$/);
+    await open(page, {}, { unsentCount: waiting });
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await page.getByRole("navigation", { name: "Settings" }).getByRole("button", { name: "Account" }).click();
+    await page.getByRole("button", { name: "Sign out of this device…" }).first().click();
+    const dialog = page.getByRole("dialog", { name: "Sign out of this device?" });
+    await expect(dialog.getByRole("button", { name: "Sign out", exact: true })).toBeVisible();
+    if (said) await expect(dialog.getByText(said)).toBeVisible();
+    else await expect(dialog.getByText("been sent")).toHaveCount(0);
+  }
+  const dir = process.env.E2E_SHOTS;
+  if (!dir) return;
+  await page.screenshot({ path: `${dir}/130-sign-out-unsent.png` });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.screenshot({ path: `${dir}/130-sign-out-unsent-phone.png` });
+});

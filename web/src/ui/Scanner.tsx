@@ -31,6 +31,9 @@ const SIDE = 800;
 /// How long one picture may take, and the first, which waits for the reader.
 const READ_MS = 5_000;
 const START_MS = 20_000;
+/// So many of the app's own readers in a row that read no picture: no other
+/// one will either.
+const BROKEN = 3;
 
 function ownReader(): Reader {
   const worker = new Worker(new URL("../scan.worker.ts", import.meta.url), { type: "module" });
@@ -39,12 +42,13 @@ function ownReader(): Reader {
     const bytes = await response.arrayBuffer();
     worker.postMessage({ engine: bytes } satisfies ScanPicture, [bytes]);
   });
+  // Said with the first picture.
+  engine.catch(() => {});
   let started = false;
   const canvas = document.createElement("canvas");
   const context = canvas.getContext("2d", { willReadFrequently: true })!;
   return {
     async read(video) {
-      await engine;
       const scale = Math.min(1, SIDE / Math.max(video.videoWidth, video.videoHeight));
       const width = (canvas.width = Math.round(video.videoWidth * scale));
       const height = (canvas.height = Math.round(video.videoHeight * scale));
@@ -65,7 +69,13 @@ function ownReader(): Reader {
           clearTimeout(timer);
           failed(new Error(event.message));
         };
-        worker.postMessage({ width, height, light } satisfies ScanPicture, [light.buffer]);
+        engine.then(
+          () => worker.postMessage({ width, height, light } satisfies ScanPicture, [light.buffer]),
+          (error: Error) => {
+            clearTimeout(timer);
+            failed(error);
+          },
+        );
       });
     },
     end: () => worker.terminate(),
@@ -91,11 +101,19 @@ export function Scanner(props: { label: string; instead: string; onCode: (code: 
     let stream: MediaStream | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let stopped = false;
+    let broken = 0;
+    const end = () => {
+      stopped = true;
+      codes?.end();
+      if (timer) clearTimeout(timer);
+      for (const track of stream?.getTracks() ?? []) track.stop();
+    };
     const look = async () => {
       if (stopped || !video.current) return;
       try {
         codes ??= reader();
         const found = await codes.read(video.current);
+        broken = 0;
         if (found !== null && !stopped) {
           stopped = true;
           handlers.current.onCode(found);
@@ -106,6 +124,10 @@ export function Scanner(props: { label: string; instead: string; onCode: (code: 
         // with a new reader.
         codes?.end();
         codes = null;
+        if (inPhoneApp && ++broken === BROKEN && !stopped) {
+          end();
+          handlers.current.onError(`Codes can't be read here just now. Try again later, or ${handlers.current.instead}.`);
+        }
       }
       if (!stopped) timer = setTimeout(() => void look(), 250);
     };
@@ -124,12 +146,7 @@ export function Scanner(props: { label: string; instead: string; onCode: (code: 
       .catch(() => {
         if (!stopped) handlers.current.onError(`The camera couldn't be opened. Allow it for this ${inPhoneApp ? "app" : "site"}, or ${handlers.current.instead}.`);
       });
-    return () => {
-      stopped = true;
-      codes?.end();
-      if (timer) clearTimeout(timer);
-      for (const track of stream?.getTracks() ?? []) track.stop();
-    };
+    return end;
   }, []);
   return <video ref={video} className="scanner" muted playsInline aria-label={label} />;
 }

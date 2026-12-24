@@ -844,6 +844,24 @@ async fn a_device_that_got_two_messages_and_closed_its_connection_is_not_woken()
     c.erin_browser.none().await;
 }
 
+/// An app closed just after a message may have had no time to speak, but not
+/// if it was silent after an earlier one: it slept, and a proxy that stops
+/// closed its connection in good order.
+#[tokio::test]
+async fn a_device_whose_app_slept_is_woken_as_its_connection_is_closed_in_good_order() {
+    let mut c = community_with(pb::WakeLevel::Mentions, within(2)).await;
+    let mut at_erin = c.erin_speaking().await;
+    c.mention_erin().await;
+    for _ in 0..5 {
+        read_a_moment(&mut at_erin).await;
+    }
+    c.mention_erin().await;
+    read_a_moment(&mut at_erin).await;
+    at_erin.socket.close(None).await.unwrap();
+    assert_eq!(c.erin_browser.next().await["k"], "mention");
+    c.erin_browser.none().await;
+}
+
 /// Of an older app nobody knows whether it was read: as in 0.10, it isn't
 /// woken for what its browser got.
 #[tokio::test]
@@ -931,6 +949,24 @@ async fn a_vanished_device_whose_connection_is_closed_for_it_is_woken() {
     };
     let closed = WsMessage::Close(Some(away));
     unread.socket.send(closed).await.unwrap();
+    assert_eq!(c.erin_browser.next().await["k"], "mention");
+    c.erin_browser.none().await;
+}
+
+/// The same where it had answered for an earlier message.
+#[tokio::test]
+async fn a_device_that_vanished_after_an_answer_and_is_closed_for_it_is_woken() {
+    let mut c = community_with(pb::WakeLevel::Mentions, within(2)).await;
+    let mut at_erin = c.erin_speaking().await;
+    c.mention_erin().await;
+    for _ in 0..3 {
+        read_a_moment(&mut at_erin).await;
+    }
+    at_erin.head().await;
+    c.mention_erin().await;
+    // The ping behind it goes, and nobody reads it.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    at_erin.socket.send(WsMessage::Close(None)).await.unwrap();
     assert_eq!(c.erin_browser.next().await["k"], "mention");
     c.erin_browser.none().await;
 }
@@ -1088,211 +1124,99 @@ async fn reads_and_speaks(client: &mut Client) {
     }
 }
 
-/// The hub learns from the home that a device vanished, and only then has
-/// it woken.
-#[tokio::test]
-async fn a_device_that_vanished_from_a_relayed_conversation_is_woken_once() {
-    let all = servers_with(&[A, B], |c| {
+async fn two_servers() -> Vec<TestServer> {
+    servers_with(&[A, B], |c| {
         c.push_any_endpoint = true;
         c.group_mode = GroupMode::PerChannel;
         c.answer_within = Duration::from_secs(2);
     })
+    .await
+}
+
+/// Bob's device at a.example itself, in an app that says something after a
+/// message.
+async fn bob_directly(a: &TestServer, bob: &Person) -> Client {
+    let (mut client, challenge) = Client::open(a).await;
+    client.says_got = true;
+    let document = bob.document_at("bob@b.example", 1);
+    let ready = client.sign_in(bob, document, challenge).await;
+    ready.unwrap();
+    client
+}
+
+async fn until_gone(a: &TestServer, space: u64, person: &Person) {
+    until("the device's connection closing", || {
+        let (app, device) = (a.app.clone(), person.device.public());
+        async move { !app.events.is_connected(space, &device) }
+    })
     .await;
+}
+
+/// As in 0.10: while its home keeps the conversation open for it, a device
+/// isn't woken, and once it doesn't, the next message wakes it.
+#[tokio::test]
+async fn a_relayed_device_is_woken_only_once_its_home_ended_the_relay() {
+    let all = two_servers().await;
     let mut r = relayed(&all[0], &all[1]).await;
     let (alice, channel) = (&mut r.chat.at_a_alice, r.chat.channel);
-    // He reads, and speaks after it.
+    send(alice, channel, r.epoch, None).await;
+    reads_and_speaks(&mut r.at_b_bob).await;
+    // This one stays unread.
+    send(alice, channel, r.epoch, None).await;
+    r.browser.none().await;
+    r.browser.none().await;
+    drop(r.at_b_bob);
+    until_gone(&all[0], r.chat.space, &r.chat.bob).await;
+    r.browser.none().await;
+    r.browser.none().await;
+    send(alice, channel, r.epoch, None).await;
+    assert_eq!(r.browser.next().await["k"], "message");
+    r.browser.none().await;
+}
+
+/// Its other connection to the conversation's server, on which its app says
+/// nothing of a message it read through its home, isn't judged by it.
+#[tokio::test]
+async fn a_relayed_device_with_a_connection_of_its_own_is_not_woken_for_what_it_read() {
+    let all = two_servers().await;
+    let mut r = relayed(&all[0], &all[1]).await;
+    let (alice, channel) = (&mut r.chat.at_a_alice, r.chat.channel);
+    let direct = bob_directly(&all[0], &r.chat.bob).await;
+    send(alice, channel, r.epoch, None).await;
+    reads_and_speaks(&mut r.at_b_bob).await;
+    drop(direct);
+    r.browser.none().await;
+    r.browser.none().await;
+    // One that has the conversation open too, and is dead.
+    let mut direct = bob_directly(&all[0], &r.chat.bob).await;
+    direct.open_space(r.chat.space).await.unwrap();
     send(alice, channel, r.epoch, None).await;
     reads_and_speaks(&mut r.at_b_bob).await;
     r.browser.none().await;
     r.browser.none().await;
-    // Then he is gone, and gone again as soon as he is back.
-    send(alice, channel, r.epoch, None).await;
+}
+
+/// It missed a message on a connection of its own, and then opened the
+/// conversation through its home.
+#[tokio::test]
+async fn a_device_that_came_back_through_its_home_is_not_woken() {
+    let all = two_servers().await;
+    let mut r = relayed(&all[0], &all[1]).await;
+    let (space, replica) = (r.chat.space, r.at_b_bob.space);
+    drop(r.at_b_bob);
+    until_gone(&all[0], space, &r.chat.bob).await;
+    let mut direct = bob_directly(&all[0], &r.chat.bob).await;
+    direct.open_space(space).await.unwrap();
+    send(&mut r.chat.at_a_alice, r.chat.channel, r.epoch, None).await;
+    drop(direct);
     let document = r.chat.bob.document_at("bob@b.example", 1);
-    let _again = Client::login_with(&all[1], &r.chat.bob, document).await;
-    assert_eq!(r.browser.next().await["k"], "message");
+    let (mut back, _) = Client::login_with(&all[1], &r.chat.bob, document).await;
+    back.space = replica;
+    let open = Request::OpenSpace(pb::OpenSpace::default());
+    through_home(&mut back, &r.chat.bob, space, open)
+        .await
+        .unwrap();
     r.browser.none().await;
-}
-
-/// `person`'s device of `space`, silent for a second.
-fn unheard(space: u64, person: &Person) -> pb::UnheardDevice {
-    pb::UnheardDevice {
-        space,
-        identity: person.id().to_vec(),
-        device: person.device.public().to_vec(),
-        seconds: 1,
-    }
-}
-
-/// `from` tells `to`, a process of a.example, of `devices`: the answer.
-async fn tells(from: &TestServer, to: &TestServer, devices: &[pb::UnheardDevice]) -> u16 {
-    let devices = devices.to_vec();
-    let body = pb::PeerUnheard { devices }.encode_to_vec();
-    let path = "/v1/peer/unheard";
-    let hub = moose_core::address::Host::parse(A).unwrap();
-    let signed = moose_server::peer::sign(&from.app, &hub, "POST", path, &body, now());
-    let answer = reqwest::Client::new()
-        .post(format!("http://{}{path}", to.addr))
-        .header("moose-peer", signed)
-        .body(body)
-        .send()
-        .await
-        .unwrap();
-    answer.status().as_u16()
-}
-
-/// A hub that is busy or fails for a moment is told once more, of all that
-/// was missed.
-#[tokio::test]
-async fn a_hub_that_failed_is_told_again() {
-    let between = Recorder::start().await;
-    let all = servers_with(&[A, B], |c| {
-        c.push_any_endpoint = true;
-        c.group_mode = GroupMode::PerChannel;
-        c.answer_within = Duration::from_secs(2);
-        if c.domain.to_string() == B {
-            between.between(c, A);
-        }
-    })
-    .await;
-    let mut r = relayed(&all[0], &all[1]).await;
-    let (alice, channel) = (&mut r.chat.at_a_alice, r.chat.channel);
-    send(alice, channel, r.epoch, None).await;
-    reads_and_speaks(&mut r.at_b_bob).await;
-    between.fail_next("/v1/peer/unheard");
-    send(alice, channel, r.epoch, None).await;
-    tokio::time::sleep(Duration::from_secs(8)).await;
     r.browser.none().await;
-    assert_eq!(r.browser.next().await["k"], "message");
-    let told = between.paths();
-    let told = told.iter().filter(|path| *path == "/v1/peer/unheard");
-    assert_eq!(told.count(), 2);
-}
-
-/// However often a home names a device, the other processes get one message
-/// for each request; and it may name only so many.
-#[tokio::test]
-async fn a_home_s_word_is_one_message_to_the_other_processes_and_has_its_measure() {
-    let valkey = std::env::var("MOOSE_TEST_VALKEY_URL").expect("set MOOSE_TEST_VALKEY_URL");
-    let all = servers_with(&[A, B], |c| {
-        c.push_any_endpoint = true;
-        c.group_mode = GroupMode::PerChannel;
-        c.answer_within = Duration::from_secs(600);
-        if c.domain.to_string() == A {
-            c.valkey_url = Some(valkey.clone());
-        }
-    })
-    .await;
-    let (a, b) = (&all[0], &all[1]);
-    let mut r = relayed(a, b).await;
-    // Another conversation with a member at b.example.
-    let (alice, bob) = (&r.chat.alice, &r.chat.bob);
-    let other = another_with(a, &mut r.chat.at_a_alice, alice, bob).await;
-    let database: String = sqlx::query_scalar("SELECT current_database()")
-        .fetch_one(&a.pool)
-        .await
-        .unwrap();
-    let client = redis::Client::open(valkey).unwrap();
-    let mut bus = client.get_async_pubsub().await.unwrap();
-    bus.subscribe(format!("moose:{A}:{database}:events"))
-        .await
-        .unwrap();
-    let mut silent = vec![unheard(r.chat.space, bob); 199];
-    silent.push(unheard(other, bob));
-    assert_eq!(tells(b, a, &silent).await, 200);
-    // Of the kind that tells of silent devices (bus.rs).
-    let mut words = std::pin::pin!(bus.on_message().filter_map(async |message| {
-        let message = message.get_payload_bytes();
-        (message[0] == 10).then_some(message.len())
-    }));
-    let second = Duration::from_secs(2);
-    let word = tokio::time::timeout(second, words.next()).await;
-    assert_eq!(word.unwrap(), Some(25 + 2 * 48));
-    let more = tokio::time::timeout(second, words.next()).await;
-    assert!(more.is_err(), "a second message for one request");
-    let mut refused = false;
-    for _ in 0..60 {
-        refused |= tells(b, a, &silent).await == 429;
-    }
-    assert!(refused, "a home may name any number");
-}
-
-/// Another conversation of `alice`'s on `a`, with `bob` in it.
-async fn another_with(a: &TestServer, client: &mut Client, alice: &Person, bob: &Person) -> u64 {
-    let was = client.space;
-    let space = client.create_space(pb::SpaceKind::Group).await.unwrap();
-    client.open_space(space).await.unwrap();
-    let founded = Change::Found(pb::Found {
-        name: "Another".into(),
-        owner_document: Some(alice.document_at("alice@a.example", 1)),
-        kind: pb::SpaceKind::Group.into(),
-        ..Default::default()
-    });
-    let founded = sign_entry(&alice.identity, 0, None, now(), founded);
-    client.submit(founded).await.unwrap();
-    join_by_invite(a, client, alice, bob, "bob@b.example").await;
-    client.open_space(was).await.unwrap();
-    space
-}
-
-/// One conversation that can't be read keeps no other's devices asleep.
-#[tokio::test]
-async fn a_home_s_word_of_a_damaged_conversation_is_passed_over() {
-    let valkey = std::env::var("MOOSE_TEST_VALKEY_URL").expect("set MOOSE_TEST_VALKEY_URL");
-    let all = servers_with(&[A, B], |c| {
-        c.push_any_endpoint = true;
-        c.group_mode = GroupMode::PerChannel;
-        c.answer_within = Duration::from_secs(600);
-        if c.domain.to_string() == A {
-            c.valkey_url = Some(valkey.clone());
-        }
-    })
-    .await;
-    let (a, b) = (&all[0], &all[1]);
-    let mut r = relayed(a, b).await;
-    let (alice, bob) = (&r.chat.alice, &r.chat.bob);
-    let damaged = another_with(a, &mut r.chat.at_a_alice, alice, bob).await;
-    sqlx::query("DELETE FROM governance_log WHERE space = $1 AND sequence = 1")
-        .bind(damaged as i64)
-        .execute(&a.pool)
-        .await
-        .unwrap();
-    let config = a.app.config.clone();
-    let second = TestServer::start_configured(a.pool.clone(), |c| *c = config).await;
-    assert!(second.app.spaces.get(damaged).await.is_err());
-    send(&mut r.chat.at_a_alice, r.chat.channel, r.epoch, None).await;
-    let silent = [unheard(damaged, bob), unheard(r.chat.space, bob)];
-    assert_eq!(tells(b, &second, &silent).await, 200);
-    assert_eq!(r.browser.next().await["k"], "message");
-}
-
-/// The word of a home reaches the process that stored the message, and only
-/// a member's own home is heard.
-#[tokio::test]
-async fn a_home_s_word_reaches_the_process_that_knows_what_was_missed() {
-    let valkey = std::env::var("MOOSE_TEST_VALKEY_URL").expect("set MOOSE_TEST_VALKEY_URL");
-    let all = servers_with(&[A, B, "c.example"], |c| {
-        c.push_any_endpoint = true;
-        c.group_mode = GroupMode::PerChannel;
-        // The word is given below.
-        c.answer_within = Duration::from_secs(600);
-        if c.domain.to_string() == A {
-            c.valkey_url = Some(valkey.clone());
-        }
-    })
-    .await;
-    let (a, b) = (&all[0], &all[1]);
-    let mut r = relayed(a, b).await;
-    let config = a.app.config.clone();
-    let second = TestServer::start_configured(a.pool.clone(), |c| *c = config).await;
-    send(&mut r.chat.at_a_alice, r.chat.channel, r.epoch, None).await;
-    let silent = [unheard(r.chat.space, &r.chat.bob)];
-    let tell = async |from: &TestServer| tells(from, &second, &silent).await;
-    // A stranger's word is passed over.
-    assert_eq!(tell(&all[2]).await, 200);
-    r.browser.none().await;
-    assert_eq!(tell(b).await, 200);
-    assert_eq!(r.browser.next().await["k"], "message");
-    // Told twice, it wakes once.
-    assert_eq!(tell(b).await, 200);
     r.browser.none().await;
 }

@@ -93,6 +93,18 @@ public class LeaveTest {
     }
 
     @Test
+    public void aPageThatAnswersOnceLoadedAnewAndThenHangsIsEnded() {
+        leave.ask();
+        after(3_000);
+        after(1_900);
+        answer.run();
+        after(4_900);
+        did("told", "loaded anew");
+        after(100);
+        did("told", "loaded anew", "ended");
+    }
+
+    @Test
     public void aSlowPageThatAnswersInTimeIsNotEnded() {
         leave.ask();
         after(4_900);

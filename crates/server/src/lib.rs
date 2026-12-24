@@ -272,8 +272,6 @@ pub struct App {
     pub peer_ip_limits: Limiter<String>,
     /// Other servers' requests per sending server, once verified.
     pub peer_limits: Limiter<moose_core::address::Host>,
-    /// Devices each home may tell of (missed.rs).
-    pub unheard_limits: Limiter<moose_core::address::Host>,
     /// Requests members' homes relay here, per sending network, before
     /// their signature is checked: a home relays for all its users.
     pub relay_ip_limits: Limiter<String>,
@@ -457,7 +455,6 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         missing_files: Limiter::new(2.0, 60.0),
         peer_ip_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
         peer_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
-        unheard_limits: Limiter::new(missed::DEVICES_PER_SECOND, missed::DEVICES_BURST),
         relay_ip_limits: Limiter::new(relay::NETWORK_PER_SECOND, relay::NETWORK_BURST),
         relay_limits: Limiter::new(relay::DEVICE_PER_SECOND, relay::DEVICE_BURST),
         webhook_posts: webhooks::post_limits(),
@@ -737,11 +734,6 @@ fn peer_routes(config: &Config) -> Router<Arc<App>> {
         relayed
             .route("/v1/peer/spaces/{space}/submit", post(relay::submit))
             .route("/v1/peer/spaces/{space}/listen", post(relay::listen))
-            .route(
-                "/v1/peer/unheard",
-                post(missed::unheard)
-                    .layer(axum::extract::DefaultBodyLimit::max(missed::MAX_BODY_BYTES)),
-            )
     } else {
         relayed
     };

@@ -417,7 +417,8 @@ export type Request =
   /// Whether this device is unused (activity.ts).
   | { op: "idle"; idle: boolean }
   | { op: "place"; place: string; level?: WakeLevel | null; until?: number | null }
-  /// The home's key for push subscriptions, base64url.
+  /// The home's key for push subscriptions, base64url; null where it
+  /// couldn't give it just now.
   | { op: "pushKey" }
   /// The browser's push subscription, made with `pushKey`, or why there
   /// is none. `by`: what the push service is called. Answers a PushTaken.
@@ -530,6 +531,8 @@ export type Request =
   /// This device's answer to password changes and sign-ins: they were the
   /// person's own.
   | { op: "noticesSeen"; ids: number[] }
+  /// The person read that the last copy of the recovery key ended.
+  | { op: "copyEndSeen" }
   /// Leaves what it can reach, then deletes the account by the recovery key,
   /// as typed (`Deleted`).
   | { op: "deleteAccount"; recovery: string; confirmed: string[] }
@@ -546,6 +549,8 @@ export type Request =
   /// What a key change must make: a new password when the account has one.
   /// `keyHere`: this device can show the recovery key it takes.
   | { op: "keyChangeNeeds" }
+  /// How many messages written on this device weren't sent, or not yet.
+  | { op: "unsentCount" }
   /// Starts a key change: checks the recovery key and asks the home for
   /// the new credentials' ceremonies; answers the passkey's creation
   /// options, or null when no passkey is made.
@@ -788,8 +793,9 @@ export interface Channel {
   /// longer: what is written there waits (Opened.tsx). `entry` stands for
   /// whom it is open to, and is another once that is anyone else. `seen` has
   /// some of those who see it and shouldn't, of `count`, and `everyone` says
-  /// that whoever joins will.
-  opened?: { by: string; entry: number; seen: string[]; count: number; everyone: boolean } | null;
+  /// that whoever joins will. `byInvite`: `by` is banned, and those of `seen`
+  /// joined by an invite of theirs.
+  opened?: { by: string; entry: number; seen: string[]; count: number; everyone: boolean; byInvite?: boolean } | null;
   /// The overwrites that apply here: the category's while synced.
   overwrites: Overwrite[];
   synced: boolean;
@@ -1281,6 +1287,8 @@ export interface Screen {
   /// The person typed it here while this device could show it, so it may come
   /// from here.
   recoveryTyped?: boolean;
+  /// The last copy of it here came to its end, and nobody was told yet.
+  recoveryLost?: boolean;
   /// What opens the copy that is left once the key goes, where there is one.
   recoveryCopied: "password" | "passkey" | null;
   /// Whether the recovery key opens what the home keeps for the account:
@@ -1362,11 +1370,11 @@ export interface PlaceChoice {
   muted: number | null;
 }
 
-/// This device's notification settings.
 /// Whether the home took this device's push address; `later`: it couldn't
 /// just now, and may still have an earlier one.
 export type PushTaken = "yes" | "no" | "later";
 
+/// This device's notification settings.
 export interface NotifyState {
   on: boolean;
   /// Notifications show the message's text.

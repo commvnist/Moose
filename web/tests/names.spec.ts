@@ -244,7 +244,7 @@ test("a channel opened against the rules says who did it, and sends only once as
   const members = [member(me, "Ada"), member(sam, "Sam"), member(eve, "Eve")];
   const pending = [{ key: "k", channel: 1, text: "for us alone", at: 1_700_000_000, files: [], failed: false }];
   await open(page, { channels: [opened, channel(2, "general")], roles: [role(0, "everyone")], members }, { pending });
-  const notice = page.getByText("Sam opened #plans to people who couldn't see it, without the right to.");
+  const notice = page.getByText("Sam let people into #plans, a channel Sam can't see.");
   await expect(notice).toBeVisible();
   await expect(page.getByRole("img", { name: "Waiting: read the notice below" })).toBeVisible();
   await expect(page.getByText("Eve can see it now.")).toBeVisible();
@@ -264,9 +264,22 @@ test("a channel opened against the rules says who did it, and sends only once as
   await expect(page.getByText("Ask whoever runs this community")).toBeVisible();
   await expect(page.getByRole("button", { name: "Who can see it…" })).toHaveCount(0);
 
+  // The reader isn't told of themselves, and nobody is taken out where nobody is in.
+  const words = async (set: Partial<NonNullable<Channel["opened"]>>, permissions?: number) => {
+    await open(page, { channels: [{ ...opened, opened: { ...opened.opened, ...set } }], members, ...(permissions === undefined ? {} : { permissions }) });
+    return page.locator(".notice.answered > span");
+  };
+  await expect(await words({ seen: [me, eve], count: 2 })).toContainText("Eve can see it now. Take out everyone who shouldn't see it, or send anyway.");
+  await expect(await words({ seen: [me], count: 1 })).toHaveText("Sam let people into #plans, a channel Sam can't see. What you write here waits, so they don't get to read it. Check who can see it, or send anyway.");
+  await expect(await words({ seen: [], count: 0, everyone: true })).toContainText("Everyone who joins will see it. Check who can see it, or send anyway.");
+  await expect(await words({ by: me })).toContainText("You let people into #plans, a channel you can't see.");
+  await expect(await words({ seen: [sam], count: 1 })).toContainText("a channel Sam couldn't see.");
+  await expect(await words({ byInvite: true })).toHaveText("Eve joined by an invite of Sam, who is banned. What you write here waits, so they don't get to read it. Remove Eve, or send anyway.");
+  await expect(await words({ byInvite: true }, 0)).toContainText("Ask whoever runs this community to remove Eve, or send anyway.");
+
   // Also once they left.
   await open(page, { channels: [wide], members: [members[0]], permissions: 0 }, { former: { [sam]: { identity: sam, address: "sam@home.example", name: "Sam", nickname: "" } } });
-  await expect(notice).toBeVisible();
+  await expect(page.getByText("Sam let people into #plans, a channel Sam couldn't see.")).toBeVisible();
 });
 
 test("a device started from older lists only where newer ones had been seen well before it was added", () => {
