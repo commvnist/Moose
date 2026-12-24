@@ -226,6 +226,7 @@ import { isEmoji, oneLine, type MemberStatus, type Presence, type StatusEntry } 
 import { Statuses, type Place as StatusPlace } from "./statuses";
 import { end, Saver, type Keep } from "./saver";
 import { GIVEN, NOT_WHOLE, type Given, type GivenFiles } from "./given";
+import { heardState } from "./host";
 import { MIN_PASSWORD, giveCommon, passwordProblem } from "./password";
 import { KEY_STORES_OFFERED, freeUp, keeperFailed, type KeyStoreAnswer, type KeyStoreCall, type KeyStoreError, type KeyStoreKind, likelyStore } from "./keyStore";
 import { noAnswer, refusalOf } from "./refusal";
@@ -3205,7 +3206,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         return;
       case "hostState": {
         const { type: _, ...state } = event;
-        c.hostState = state;
+        c.hostState = heardState(state);
         changed = true;
         break;
       }

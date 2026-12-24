@@ -26,6 +26,45 @@ const COPY = new Map(Object.entries({
   "disk-full": "its disk is full",
   busy: "something else was at work on your server for an hour",
 }));
+const REASONS = new Set([...BACKUP.keys(), ...COPY.keys()]);
+
+const VERSION = /^\d{1,5}(\.\d{1,5}){0,3}$/;
+/// The last second of the year 9999.
+const LAST = 253_402_300_799;
+
+/// What a server said of its machine, with only what this app can put in its
+/// own words: times, versions, numbers and the words above. The rest counts
+/// as not there, so nothing a server makes up reads as said by the app, or
+/// as a command to type.
+export function heardState(said: { [K in keyof HostState]?: unknown }): HostState {
+  const whole = (v: unknown, most: number) => (typeof v === "number" && Number.isInteger(v) && v > 0 && v <= most ? v : 0);
+  const time = (v: unknown) => whole(v, LAST);
+  const version = (v: unknown) => (typeof v === "string" && VERSION.test(v) ? v : "");
+  const parts = (v: unknown) => (v ?? {}) as Record<string, unknown>;
+  const failure = (v: unknown) => {
+    const { at, reason } = parts(v);
+    return time(at) ? { at: time(at), reason: REASONS.has(reason as string) ? (reason as string) : "other" } : null;
+  };
+  const failed = parts(said.updateFailed);
+  const gap = parts(said.gap);
+  return {
+    now: time(said.now),
+    written: time(said.written),
+    backup: time(said.backup),
+    stale: said.stale === true,
+    backupFailed: failure(said.backupFailed),
+    copyFailed: failure(said.copyFailed),
+    runs: version(said.runs),
+    newer: version(said.newer),
+    updatesAtNight: said.updatesAtNight === true,
+    updateFailed: time(failed.at) && version(failed.version) ? { at: time(failed.at), version: version(failed.version) } : null,
+    updateStuck: time(said.updateStuck),
+    undone: time(said.undone),
+    gap: time(gap.from) && time(gap.until) ? { from: time(gap.from), until: time(gap.until) } : null,
+    diskUsed: whole(said.diskUsed, 100),
+  };
+}
+
 const because = (why: Map<string, string>, reason: string) => (why.has(reason) ? `: ${why.get(reason)}` : "");
 
 /// From how full a disk is told of, and told of again; what was put away
