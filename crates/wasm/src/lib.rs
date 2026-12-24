@@ -20,7 +20,7 @@ use moose_client::{
 use moose_core::account::{Suite, VaultKey};
 use moose_core::address::{self, Address, Host};
 use moose_core::attachment;
-use moose_core::community::Id;
+use moose_core::community::{Id, Joined};
 use moose_core::encryption::HeldKey;
 use moose_core::identity::{
     DocumentContent, RecoveryKey, add_device, issue_device_certificate, issue_started_certificate,
@@ -2621,13 +2621,26 @@ impl Session {
                         // for someone who manages it to take out whom it let
                         // in: `seen` has the first of those, of `count`, and
                         // `everyone` is true where whoever joins sees it.
-                        // Else null.
+                        // Where all of `seen` and `count` joined against the
+                        // rules, only removing them undoes it, and `joined`
+                        // says why, else null: `banned` (`by`, who made
+                        // their invite, is banned; `byInvite` is true),
+                        // `timedOut` (`by` was timed out as they made it) or
+                        // `themselves` (`by` is who joined, back before
+                        // their time-out ended). `opened` is null where
+                        // nobody was let in.
                         "opened": self.engine.opening(*id).map(|o| json!({
                             "by": hex(&o.by),
                             "entry": o.mark(),
                             "seen": o.outside().iter().take(2).map(hex).collect::<Vec<_>>(),
                             "count": o.outside().len(),
                             "everyone": o.is_to_everyone(),
+                            "byInvite": o.joined == Some(Joined::ByBanned),
+                            "joined": o.joined.map(|why| match why {
+                                Joined::ByBanned => "banned",
+                                Joined::ByTimedOut => "timedOut",
+                                Joined::TimedOut => "themselves",
+                            }),
                         })),
                         "voice": self.engine.voice().get(id).into_iter().flatten().map(|(identity, device)| json!({
                             "identity": hex(identity),

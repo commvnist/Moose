@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 
-use moose_core::community::{Community, EVERYONE, Effect, Id, LetIn, Shadow, moves_sight};
+use moose_core::community::{Community, EVERYONE, Effect, Id, Joined, LetIn, OpenedBy, Shadow};
 use moose_core::keys::PublicKey;
 use moose_proto::v1::{self as pb, Signed};
 
@@ -27,6 +27,10 @@ pub const HOLDS_OPENED: bool = true;
 pub struct Opening {
     /// Who made the oldest entry that lets anyone in there now.
     pub by: PublicKey,
+    /// Where that let someone join, and so did whoever else is outside: why
+    /// they shouldn't be here. Taking them out of the channel is of no use
+    /// then, only out of the community.
+    pub joined: Option<Joined>,
     let_in: LetIn,
 }
 
@@ -205,8 +209,13 @@ impl Openings {
         });
         let mut by = shadow.opened_by(c, &open);
         for (channel, let_in) in open {
-            let by = by.remove(&channel).unwrap_or(c.owner);
-            self.open.insert(channel, Opening { by, let_in });
+            let opened = by.remove(&channel);
+            let OpenedBy { by, joined } = opened.unwrap_or(OpenedBy {
+                by: c.owner,
+                joined: None,
+            });
+            let opening = Opening { by, joined, let_in };
+            self.open.insert(channel, opening);
         }
     }
 }
@@ -246,9 +255,12 @@ impl Engine {
     pub(crate) fn judge_opening(&self, signed: &Signed, entry: &pb::CommunityEntry) -> Judged {
         let judges = self.openings.judges(entry.sequence);
         let community = self.community.as_ref().filter(|_| judges);
-        let before = community.filter(|c| match self.openings.shadow {
+        let before = community.filter(|c| match &self.openings.shadow {
             None => c.breaks_sight(signed),
-            Some(_) => entry.change.as_ref().is_some_and(moves_sight) || c.breaks_sight(signed),
+            Some(shadow) => {
+                let change = entry.change.as_ref();
+                change.is_some_and(|c| shadow.needs_before(c)) || c.breaks_sight(signed)
+            }
         });
         Judged(before.map(|c| Box::new(c.clone())))
     }
@@ -1664,6 +1676,81 @@ pub(crate) mod tests {
         let opening = r.e.opening(channel).unwrap();
         assert_eq!(*opening.outside(), [eve.public()].into());
         agrees(&r);
+    }
+
+    /// The remedy is another there: they are removed.
+    #[test]
+    fn whoever_joined_against_the_rules_is_told_apart_and_whose_invite_it_was() {
+        let (mut r, by, mallory) = private();
+        let channel = r.channel;
+        r.write(&by, sight(channel, Subject::Role(EVERYONE), true), None);
+        r.write(&by, may(EVERYONE, VIEW | Permissions::CREATE_INVITE), None);
+        let invites = |code: &[u8]| {
+            Change::CreateInvite(pb::CreateInvite {
+                code_hash: moose_core::community::invite_code_hash(code).to_vec(),
+                ..Default::default()
+            })
+        };
+        let timeout = |who: &SigningKey, until| {
+            Change::Timeout(pb::Timeout {
+                member: who.public().to_vec(),
+                until,
+                ..Default::default()
+            })
+        };
+        let [eve, bob, carol] = [(); 3].map(|()| SigningKey::generate());
+        let until = r.e.now + 3_600;
+        // Each joins by the invite whose code is their key.
+        step(&mut r, &mallory, invites(eve.public().as_bytes()));
+        step(&mut r, &by, timeout(&mallory, until));
+        assert_eq!(r.e.opening(channel), None);
+        step(&mut r, &mallory, invites(bob.public().as_bytes()));
+        assert_eq!(r.e.opening(channel), None);
+        // Made before, by one who is only timed out.
+        r.join(&eve);
+        agrees(&r);
+        assert_eq!(r.e.opening(channel), None);
+        r.join(&bob);
+        agrees(&r);
+        let opening = r.e.opening(channel).unwrap();
+        assert_eq!(opening.by, mallory.public());
+        assert_eq!(opening.joined, Some(Joined::ByTimedOut));
+        step(&mut r, &by, kicks(&bob));
+        assert_eq!(r.e.opening(channel), None);
+
+        r.admit(&carol);
+        step(&mut r, &by, timeout(&carol, until));
+        step(&mut r, &carol, Change::Leave(pb::Leave {}));
+        r.join(&carol);
+        agrees(&r);
+        let opening = r.e.opening(channel).unwrap();
+        assert_eq!(opening.by, carol.public());
+        assert_eq!(opening.joined, Some(Joined::TimedOut));
+        step(&mut r, &by, kicks(&carol));
+        assert_eq!(r.e.opening(channel), None);
+
+        step(&mut r, &by, kicks(&eve));
+        let ban = pb::Ban {
+            member: mallory.public().to_vec(),
+            ..Default::default()
+        };
+        step(&mut r, &by, Change::Ban(ban));
+        r.join(&eve);
+        agrees(&r);
+        let opening = r.e.opening(channel).unwrap();
+        assert_eq!(opening.by, mallory.public());
+        assert_eq!(opening.joined, Some(Joined::ByBanned));
+
+        // Beside someone let in otherwise, that is what it is about.
+        let [dana, fred] = admitted(&mut r);
+        let lead = role(&mut r, &by, &[&dana]);
+        step(&mut r, &by, may(lead, Permissions::MANAGE_ROLES));
+        step(&mut r, &by, sight(channel, member(&dana), false));
+        step(&mut r, &by, sight(channel, member(&fred), false));
+        step(&mut r, &dana, sight(channel, member(&fred), true));
+        let opening = r.e.opening(channel).unwrap();
+        assert_eq!(*opening.outside(), [eve.public(), fred.public()].into());
+        assert_eq!((opening.by, opening.joined), (dana.public(), None));
     }
 
     #[test]

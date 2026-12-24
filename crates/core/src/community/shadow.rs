@@ -24,7 +24,7 @@ use moose_proto::v1::community_entry::Change as PbChange;
 use moose_proto::v1::{self as pb, Signed, set_overwrite};
 
 use super::hidden::{Bits, Hidden, Overwrites, People, Views};
-use super::{Community, EVERYONE, Effect, Id, Subject, key, open_entry};
+use super::{Community, EVERYONE, Effect, Hash, Id, Subject, key, open_entry};
 use crate::keys::PublicKey;
 use crate::permissions::{Overwrite, Permissions};
 
@@ -94,6 +94,27 @@ enum Fact {
     Granted(PublicKey, Id),
 }
 
+/// Why whoever joined against the rules shouldn't have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Joined {
+    /// Whoever made their invite is banned.
+    ByBanned,
+    /// Whoever made their invite was timed out then.
+    ByTimedOut,
+    /// They went while timed out, and that hasn't ended.
+    TimedOut,
+}
+
+/// Who opened a channel against the rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenedBy {
+    pub by: PublicKey,
+    /// Where it was no change to the channel: whoever it is open to all
+    /// joined against the rules, the first of them so. `by` made their
+    /// invite, or is they themselves.
+    pub joined: Option<Joined>,
+}
+
 /// The state without what broke the rules, and what that was.
 #[derive(Clone, Debug)]
 pub struct Shadow {
@@ -104,6 +125,10 @@ pub struct Shadow {
     /// Who sees a channel only as someone not entitled to let them in did,
     /// though the state shows it to them.
     held: BTreeMap<(Id, Who), (u64, PublicKey)>,
+    /// Invites that still let people in, made by someone timed out then.
+    invites: BTreeSet<Hash>,
+    /// Who joined against the rules, and why they shouldn't have.
+    joined: BTreeMap<PublicKey, Joined>,
 }
 
 /// Whether `change` may change who sees a channel or category there is, but
@@ -130,7 +155,9 @@ impl Community {
     /// may. Any refusal of an edit that moves who sees its channel counts.
     pub fn breaks_sight(&self, signed: &Signed) -> bool {
         // Most entries can't, which costs no look at the signature.
-        let lets = |change: &PbChange| moves_sight(change) || matches!(change, PbChange::Join(_));
+        let lets = |change: &PbChange| {
+            moves_sight(change) || matches!(change, PbChange::Join(_) | PbChange::CreateInvite(_))
+        };
         let entry = pb::CommunityEntry::decode(signed.body.as_slice());
         if !entry.is_ok_and(|e| e.change.as_ref().is_some_and(lets)) {
             return false;
@@ -159,7 +186,9 @@ impl Community {
                             .with_change(&author, change, self.head_time)
                             .is_ok_and(|after| self.opens(&Hidden::all(self), &after))
             }
-            PbChange::AddBot(_) | PbChange::EditBot(_) => self.held_back(&author, time),
+            PbChange::AddBot(_) | PbChange::EditBot(_) | PbChange::CreateInvite(_) => {
+                self.held_back(&author, time)
+            }
             _ => false,
         }
     }
@@ -313,13 +342,6 @@ fn broken_join(before: Option<&Community>, entry: &pb::CommunityEntry) -> bool {
     before.is_some() && matches!(entry.change, Some(PbChange::Join(_)))
 }
 
-/// Who let in someone who joined `before` by an invite: whoever made that, or
-/// else they themselves.
-fn who_asked_in(before: &Community, join: &pb::Join) -> Option<PublicKey> {
-    let invite = super::invite_named(join).ok()??;
-    before.invites.get(&invite).map(|invite| invite.creator)
-}
-
 /// Sets for `who` what `to` says of `bits`.
 fn write_bits(set: &mut Overwrites, who: Subject, to: Overwrite, bits: Permissions) {
     let mut o = set.remove(&who).unwrap_or_default();
@@ -340,17 +362,47 @@ impl Shadow {
             state,
             left_out: BTreeMap::new(),
             held: BTreeMap::new(),
+            invites: BTreeSet::new(),
+            joined: BTreeMap::new(),
+        }
+    }
+
+    /// Whether [`Shadow::follow`] needs the state before `change`, whether or
+    /// not that breaks the rules by itself.
+    pub fn needs_before(&self, change: &PbChange) -> bool {
+        match change {
+            PbChange::Join(join) => self.asked_in_by_timed_out(join),
+            _ => moves_sight(change),
+        }
+    }
+
+    fn asked_in_by_timed_out(&self, join: &pb::Join) -> bool {
+        let invite = super::invite_named(join).ok().flatten();
+        invite.is_some_and(|invite| self.invites.contains(&invite))
+    }
+
+    /// Who let in `who`, who joined `before` against the rules, and why they
+    /// shouldn't have.
+    fn asked_in(&self, before: &Community, join: &pb::Join, who: PublicKey) -> (PublicKey, Joined) {
+        let invite = super::invite_named(join).ok().flatten();
+        let invite = invite.and_then(|invite| before.invites.get(&invite));
+        match invite {
+            Some(invite) if before.maker_banned(invite) => (invite.creator, Joined::ByBanned),
+            Some(invite) if self.asked_in_by_timed_out(join) => {
+                (invite.creator, Joined::ByTimedOut)
+            }
+            _ => (who, Joined::TimedOut),
         }
     }
 
     /// Whether the log's state shows everyone the same as this.
     pub fn is_even(&self) -> bool {
-        self.left_out.is_empty() && self.held.is_empty()
+        self.left_out.is_empty() && self.held.is_empty() && self.invites.is_empty()
     }
 
     /// Follows `entry`, with its `effect`, which made the log's state
-    /// `after`; `before` is what it was where [`moves_sight`] says so, or
-    /// the entry breaks the rules.
+    /// `after`; `before` is what it was where [`Shadow::needs_before`] says
+    /// so, or the entry breaks the rules.
     pub fn follow(
         &mut self,
         before: Option<&Community>,
@@ -397,10 +449,24 @@ impl Shadow {
             _ => {}
         }
         let maker = match (before, &entry.change) {
-            (Some(before), Some(PbChange::Join(join))) => who_asked_in(before, join),
-            _ => None,
+            (Some(before), Some(PbChange::Join(join))) => {
+                let (maker, why) = self.asked_in(before, join, by);
+                self.joined.insert(by, why);
+                maker
+            }
+            (Some(_), Some(PbChange::CreateInvite(c))) => {
+                self.invites.extend(Hash::try_from(c.code_hash.as_slice()));
+                by
+            }
+            _ => by,
         };
-        let maker = maker.unwrap_or(by);
+        self.invites.retain(|invite| {
+            after.invites.get(invite).is_some_and(|i| {
+                !i.revoked
+                    && (i.max_uses == 0 || i.uses < i.max_uses)
+                    && (i.expires_at == 0 || after.head_time <= i.expires_at)
+            })
+        });
         let mut broke = false;
         if let (Some(before), Some(change)) = (before, &entry.change) {
             broke = self.take(before, after, &by, barred, change);
@@ -456,6 +522,8 @@ impl Shadow {
             known.copied().unwrap_or((entry.sequence, maker))
         };
         self.left_out = differs.into_iter().map(|f| (f, made(&f))).collect();
+        self.joined
+            .retain(|who, _| self.left_out.contains_key(&Fact::Member(*who)));
     }
 
     /// Where `who` may let nobody in; `barred`, as they are timed out.
@@ -627,6 +695,9 @@ impl Shadow {
             ((id, who), (sequence, by))
         });
         self.held = renamed.collect();
+        if let Some(why) = self.joined.remove(&old) {
+            self.joined.insert(new, why);
+        }
     }
 
     /// What is new, or gone, whoever sees it.
@@ -910,12 +981,12 @@ impl Shadow {
     }
 
     /// For each channel of `open`, who made the oldest entry left out that
-    /// lets anyone in there.
+    /// lets anyone in there, or the invite by which that let someone join.
     pub fn opened_by(
         &self,
         real: &Community,
         open: &BTreeMap<Id, LetIn>,
-    ) -> BTreeMap<Id, PublicKey> {
+    ) -> BTreeMap<Id, OpenedBy> {
         let mut entries = BTreeMap::<_, Vec<Fact>>::new();
         for (fact, made) in &self.left_out {
             entries.entry(*made).or_default().push(*fact);
@@ -926,7 +997,10 @@ impl Shadow {
         let mut sought = BTreeMap::new();
         for (&id, let_in) in open {
             let (mut rows, mut bots) = (people.none(), Vec::new());
-            for who in let_in.all() {
+            // Beside others, who joined isn't what it is about.
+            let joined = |who: &Who| matches!(who, Who::Person(p) if self.joined.contains_key(p));
+            let all = let_in.all().all(|who| joined(&who));
+            for who in let_in.all().filter(|who| all || !joined(who)) {
                 if let Some(made) = self.held.get(&(id, who)) {
                     let first = named.entry(id).or_insert(*made);
                     *first = (*first).min(*made);
@@ -995,7 +1069,16 @@ impl Shadow {
                 !found
             });
         }
-        named.into_iter().map(|(id, (_, by))| (id, by)).collect()
+        let joins = self.joined.iter().filter_map(|(who, why)| {
+            let made = self.left_out.get(&Fact::Member(*who))?;
+            Some((*made, *why))
+        });
+        let joins: BTreeMap<_, _> = joins.collect();
+        let opened = named.into_iter().map(|(id, made)| {
+            let joined = joins.get(&made).copied();
+            (id, OpenedBy { by: made.1, joined })
+        });
+        opened.collect()
     }
 }
 
