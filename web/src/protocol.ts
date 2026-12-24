@@ -788,8 +788,9 @@ export interface Channel {
   /// longer: what is written there waits (Opened.tsx). `entry` stands for
   /// whom it is open to, and is another once that is anyone else. `seen` has
   /// some of those who see it and shouldn't, of `count`, and `everyone` says
-  /// that whoever joins will.
-  opened?: { by: string; entry: number; seen: string[]; count: number; everyone: boolean } | null;
+  /// that whoever joins will. `byInvite`: `by` is banned, and those of `seen`
+  /// joined by an invite of theirs.
+  opened?: { by: string; entry: number; seen: string[]; count: number; everyone: boolean; byInvite?: boolean } | null;
   /// The overwrites that apply here: the category's while synced.
   overwrites: Overwrite[];
   synced: boolean;

@@ -2,7 +2,7 @@
 // happening in words, the controls, and a way on. At the foot of the list,
 // or above what is open where the window has room for one pane.
 
-import { memo, useRef, useState } from "react";
+import { memo, useContext, useRef, useState } from "react";
 import { canShareScreens } from "../call";
 import { same, WAY_ON, type CallEnd, type CallState } from "../callState";
 import {
@@ -18,6 +18,8 @@ import {
   VideoIcon,
   VideoOffIcon,
 } from "../icons";
+import { CallAround, goOnAnyway, OpenedWords } from "../Opened";
+import { client } from "../session";
 import { Popover } from "../ui/Popover";
 import { CallDevices } from "../VoiceSettings";
 import { hotkeyName, useVoiceSettings } from "../voice";
@@ -61,6 +63,55 @@ function endText({ how, place }: CallEnd): string {
     case "removed":
       return "You're no longer in the call";
   }
+}
+
+/// How the engine begins to say that it left a call with someone let in
+/// against the rules (`LET_IN`, crates/client/src/call.rs).
+const LET_IN = /^You left the call: someone in it was let into this channel/;
+
+/// Left for someone let into the channel: who let them in, and the way on.
+/// In another place than the call's, what the engine said of it stands.
+function LeftForLetIn({ ended: { place, text } }: { ended: CallEnd }) {
+  const around = useContext(CallAround);
+  const channel = around?.where === place.where ? around.channels.find((c) => c.id === place.channel) : undefined;
+  const opened = !!channel?.opened;
+  const access = opened ? around?.access : undefined;
+  async function join() {
+    if (opened) await goOnAnyway(client, channel);
+    await calls.join(place);
+  }
+  return (
+    <section className="call-bar ended" aria-label="Call">
+      <div className="call-words" role="alert">
+        <strong>You left the call</strong>
+        <small className="muted">{place.title}</small>
+        <small>
+          {opened ? (
+            <OpenedWords channel={channel} me={around!.me} nameOf={around!.nameOf} may={!!access} />
+          ) : channel ? (
+            "Someone in it had been let into this channel by a person who can't see it."
+          ) : (
+            text
+          )}
+        </small>
+        {access && (
+          <button type="button" className="link" onClick={() => access(place.channel)}>
+            Who can see it…
+          </button>
+        )}
+      </div>
+      <div className="call-ways">
+        <button type="button" onClick={calls.dismiss}>
+          Close
+        </button>
+        {channel && (
+          <button type="button" className="primary" onPointerEnter={calls.warm} onClick={() => void join()}>
+            {opened ? "Join anyway" : "Join again"}
+          </button>
+        )}
+      </div>
+    </section>
+  );
 }
 
 function Ended({ ended }: { ended: CallEnd }) {
@@ -287,5 +338,6 @@ export function CallBar() {
       </section>
     );
   }
-  return ended && !ended.place.test ? <Ended ended={ended} /> : null;
+  if (!ended || ended.place.test) return null;
+  return LET_IN.test(ended.text) ? <LeftForLetIn ended={ended} /> : <Ended ended={ended} />;
 }

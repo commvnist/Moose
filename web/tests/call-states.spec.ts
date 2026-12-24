@@ -5,6 +5,7 @@
 import { test, expect, type Page } from "@playwright/test";
 import type { CallEvent, Channel, Member, Screen, View } from "../src/protocol";
 import { watchConsole } from "./console";
+import { permissionsOf } from "./fake/permissions";
 import { baseScreen } from "./fake/screen";
 
 watchConsole();
@@ -53,7 +54,7 @@ const screen: Screen = {
 };
 
 /// Answers every request, and passes on what the test has the engine say.
-const worker = `
+const worker = (screen: Screen) => `
   const test = new BroadcastChannel("worker");
   test.onmessage = ({ data }) => postMessage(data);
   const answers = { init: { account: true }, lockState: { pin: null, passkey: null, idle: 0, remote: false }, callNames: {} };
@@ -103,7 +104,7 @@ const livekit = `
     enter(identity) { this.remoteParticipants.set(identity, new Person(identity, identity)); this.handlers.ParticipantConnected(); }
   }`;
 
-async function open(page: Page) {
+async function open(page: Page, shown = screen, where = PLACE) {
   await page.clock.install();
   await page.addInitScript(() => {
     const bus = new BroadcastChannel("worker");
@@ -111,7 +112,7 @@ async function open(page: Page) {
     bus.onmessage = ({ data }) => requests.push(data);
     Object.assign(window, { requests, say: (message: unknown) => bus.postMessage(message) });
   });
-  await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) => route.fulfill({ contentType: "text/javascript", body: worker }));
+  await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) => route.fulfill({ contentType: "text/javascript", body: worker(shown) }));
   await page.route(/\/assets\/livekit-client[\w.-]+\.js$/, (route) => route.fulfill({ contentType: "text/javascript", body: livekit }));
   await page.goto("/");
   const bar = page.getByRole("region", { name: "Call", exact: true });
@@ -121,7 +122,8 @@ async function open(page: Page) {
     state: bar.getByRole("status"),
     mute: bar.getByRole("button", { name: "Mute" }),
     call: () => page.getByRole("button", { name: "Call", exact: true }).click(),
-    engine: (event: CallEvent) => page.evaluate((message) => (window as any).say(message), { type: "call", where: PLACE, event }),
+    engine: (event: CallEvent) => page.evaluate((message) => (window as any).say(message), { type: "call", where, event }),
+    show: (set: Partial<Screen>) => page.evaluate((message) => (window as any).say(message), { type: "screen", change: { set } }),
     asked: (op: string) => page.evaluate((op) => (window as any).requests.filter((r: any) => r.op === op), op),
     /// Runs `change` on the stand-in for LiveKit.
     lk: async (change: (lk: any) => unknown) => {
@@ -349,4 +351,68 @@ test("a tab whose release is gone loads anew as a call is joined, and not as a p
   expect([looked, await page.title()]).toEqual([0, expect.not.stringContaining("next")]);
   await app.call();
   await expect(page).toHaveTitle("the next release");
+});
+
+test("whoever left a call for someone let into its channel sees who it was, and joins anyway", async ({ page }) => {
+  const SAM = "03".repeat(32);
+  const opened = { by: SAM, entry: 42, seen: [ANA], count: 1, everyone: false };
+  const shown = (open: Channel["opened"], permissions = permissionsOf("manageRoles")): Partial<Screen> => {
+    const channels: Channel[] = [{ ...channel, id: 2, name: "general" }, { ...channel, name: "Evening", kind: "voice", opened: open }];
+    const role = { id: 0, name: "everyone", color: 0, permissions: 0, everyone: true, hoist: false, mentionable: false } as NonNullable<View["community"]>["roles"][number];
+    const members = [...community!.members, member(SAM, "Sam")];
+    return { atHome: false, view: { ...view, community: { ...community!, name: "Book club", channels, members, roles: [role], permissions } } };
+  };
+  const app = await open(page, { ...screen, ...shown(null), ready: [2], home: { ...screen.home!, conversation: null } }, "here.example");
+  const { bar } = app;
+  const LEFT = "You left the call: someone in it was let into this channel by a person who can't see it. Open the community to see who.";
+  /// In the call, until Sam lets Ana in.
+  const leftFor = async () => {
+    await token(app);
+    await keys(app, ["mine", ME], ["ana", ANA]);
+    await expect(app.state).toHaveText("Connected");
+    await app.engine({ type: "callLeft", channel: CHANNEL, message: LEFT });
+    await app.show(shown(opened));
+    await expect(bar).toContainText("You left the call");
+  };
+  await page.getByRole("button", { name: "Join Evening" }).click();
+  await leftFor();
+  await expect(bar).toContainText("Sam let people into Evening, a channel Sam can't see. You left, so they don't hear you. Ana can see it now. Take out everyone who shouldn't see it, or join anyway.");
+  await expect(bar).not.toContainText("Open the community");
+  const dir = process.env.E2E_SHOTS;
+  for (const [width, height, pane] of [[1280, 720, ""], [390, 844, "-phone"]] as const) {
+    await page.setViewportSize({ width, height });
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme });
+      await expect(bar).toBeInViewport({ ratio: 1 });
+      if (!dir) continue;
+      await page.clock.runFor(1_000);
+      await page.screenshot({ path: `${dir}/129-call-let-in${pane}${colorScheme === "dark" ? "-dark" : ""}.png` });
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  }
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await bar.getByRole("button", { name: "Who can see it…" }).click();
+  await expect(page.getByRole("dialog", { name: "Evening" }).getByRole("heading", { name: "Permissions", exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  // Who may not set it isn't told to.
+  await app.show(shown(opened, 0));
+  await expect(bar).toContainText("Ask whoever runs this community to check who can see the channel, or join anyway.");
+  await expect(bar.getByRole("button", { name: "Who can see it…" })).toHaveCount(0);
+
+  expect(await app.asked("sendAnyway")).toEqual([]);
+  await bar.getByRole("button", { name: "Join anyway" }).click();
+  await expect.poll(() => app.asked("sendAnyway")).toEqual([{ op: "sendAnyway", channel: CHANNEL, entry: 42 }]);
+  await app.show(shown(null));
+  await token(app);
+  await keys(app, ["mine", ME], ["ana", ANA]);
+  await expect(app.state).toHaveText("Connected");
+
+  // Taken out meanwhile: nothing to go on against.
+  await app.engine({ type: "callLeft", channel: CHANNEL, message: LEFT });
+  await bar.getByRole("button", { name: "Join again" }).click();
+  await token(app);
+  await keys(app, ["mine", ME]);
+  await expect(app.state).toHaveText("Connected");
+  expect(await app.asked("sendAnyway")).toHaveLength(1);
 });
