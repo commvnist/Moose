@@ -4,7 +4,7 @@
 
 import { expect, test, type Page } from "@playwright/test";
 import { putAway, stillAway, toTell, troubles } from "../src/host";
-import type { Channel, HostState, Member, Screen } from "../src/protocol";
+import type { Action, Channel, HostState, Member, Role, Screen } from "../src/protocol";
 import { watchConsole } from "./console";
 import { baseScreen } from "./fake/screen";
 
@@ -103,7 +103,7 @@ async function open(page: Page, first: Screen, pane?: "main") {
       contentType: "text/javascript",
       body: `self.show = (set) => postMessage({ type: "screen", change: { set } });
         onmessage = ({ data: { id, request } }) => {
-          const value = { init: { account: true }, lockState: { pin: null, passkey: null, idle: 0, remote: false } }[request.op] ?? null;
+          const value = { init: { account: true }, lockState: { pin: null, passkey: null, idle: 0, remote: false }, act: true }[request.op] ?? null;
           (self.asked ??= []).push(request);
           postMessage({ id, reply: { ok: true, value } });
           if (request.op === "init") self.show(${JSON.stringify(first)});
@@ -261,4 +261,70 @@ test("one thing at a time stands over a phone's messages", async ({ page }) => {
   await expect(card).toHaveCount(0);
   await expect(server).toBeVisible();
   await look("129-one-at-a-time-server");
+});
+
+test("making someone an administrator sends each step once, and says what comes of it when the owner is gone", async ({ page }) => {
+  const role = (id: number, name: string, permissions = 0): Role => ({ id, name, color: 0, permissions, everyone: id === 1, hoist: false, mentionable: false });
+  const person = (n: string, name: string, roles: number[] = []): Member => ({ ...ada, id: n.repeat(32), identity: n.repeat(32), name, address: `${name.toLowerCase()}@here.example`, owner: false, roles });
+  const [bea, cem] = [person("02", "Bea"), person("03", "Cem")];
+  const first = screen();
+  const now = (members: Member[], roles: Role[]) => ({ view: { ...first.view!, community: { ...first.view!.community!, members: [ada, ...members], roles } } });
+  const everyone = role(1, "everyone");
+  // A role of that name, which lets nobody do anything.
+  const named = role(2, "administrator");
+  await page.addInitScript(() => localStorage.setItem("moose.dataSeen", "1"));
+  await open(page, { ...first, ...now([bea, cem], [named, everyone]) });
+  const actions = () => page.workers()[0].evaluate(() => (self as unknown as { asked: { op: string; action?: Action }[] }).asked.filter((r) => r.op === "act").map((r) => r.action));
+  const make = { kind: "createRole", name: "Administrator 2", permissions: 1 };
+
+  await page.getByRole("button", { name: "Choose…" }).click();
+  const choose = page.getByRole("dialog", { name: "Choose an administrator" });
+  const member = choose.getByLabel("Member");
+  const give = choose.getByRole("button", { name: "Give role" });
+  await expect(choose).toContainText("After a week without you, they can't write in private channels until they have made two more people moderators");
+  await member.selectOption(bea.id);
+  await give.click();
+  await expect.poll(actions).toEqual([make]);
+  // Answered for, and undone by someone else since: not made again unasked.
+  await show(page, { changing: true });
+  // Shown before it changes again: two at once are drawn as one.
+  await page.waitForTimeout(300);
+  await expect(choose.getByRole("button", { name: "Saving…" })).toBeVisible();
+  await show(page, { changing: false });
+  await expect(give).toBeEnabled();
+  expect(await actions()).toEqual([make]);
+
+  // Who was chosen leaves.
+  await show(page, now([cem], [named, everyone]));
+  await expect(choose.getByText("Bea isn't here any more. Choose someone else.")).toBeVisible();
+  await expect(give).toBeDisabled();
+  await expect(member).toHaveValue("");
+  await member.selectOption(cem.id);
+  await expect(choose.getByText("isn't here any more")).toHaveCount(0);
+  await expect(give).toBeEnabled();
+  // And after the press, on the way.
+  await give.click();
+  await expect.poll(actions).toEqual([make, make]);
+  await show(page, now([bea], [named, everyone]));
+  await expect(choose.getByText("Cem isn't here any more. Choose someone else.")).toBeVisible();
+  await choose.getByRole("button", { name: "Cancel" }).click();
+
+  // With one administrator the settings still say what is missing.
+  const top = role(4, "Administrator 2", 1);
+  const away = page.getByText("After a week without you, private channels pause until two moderators besides whoever writes have been here.");
+  await show(page, now([{ ...bea, roles: [4] }, cem], [top, named, everyone]));
+  await page.getByRole("button", { name: "Community settings" }).click();
+  await expect(away).toContainText("and you have one.");
+  const dir = process.env.E2E_SHOTS;
+  if (dir) await page.screenshot({ path: `${dir}/89-while-away.png` });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole("button", { name: "Overview" }).click();
+  const helpers = role(5, "Helpers", 1 << 8);
+  const two = [{ ...bea, roles: [4] }, { ...cem, roles: [5] }];
+  await show(page, now(two, [top, helpers, everyone]));
+  await expect(away).toContainText("and you have two.");
+  if (dir) await page.screenshot({ path: `${dir}/89-phone-while-away.png` });
+  await show(page, now([...two, person("04", "Dan", [5])], [top, helpers, everyone]));
+  await expect(page.getByText("You own it. To leave")).toBeVisible();
+  await expect(away).toHaveCount(0);
 });

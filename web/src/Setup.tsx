@@ -223,6 +223,14 @@ export function SetupCard({ screen, onInvite, above }: { screen: Screen; onInvit
   );
 }
 
+/// `name`, or with a number where a role is called that already.
+function unused(name: string, roles: Role[]): string {
+  const taken = new Set(roles.map((r) => r.name.trim().toLowerCase()));
+  let free = name;
+  for (let n = 2; taken.has(free.toLowerCase()); n += 1) free = `${name} ${n}`;
+  return free;
+}
+
 /// The owner picks someone to be an administrator beside them: the role is
 /// made where the community has none, and stands above the others before
 /// anyone gets it, as nobody can change or remove who has a role above
@@ -233,7 +241,7 @@ export function SetupCard({ screen, onInvite, above }: { screen: Screen; onInvit
 /// engine's to send again or to give up: only then does the log say how
 /// things stand, and the owner presses again.
 function AppointAdmin({ screen, community, onClose }: { screen: Screen; community: Community; onClose: () => void }) {
-  const [chosen, setChosen] = useState("");
+  const [chosen, setChosen] = useState<{ id: string; name: string } | null>(null);
   /// Whom the last press was for, whoever is chosen since, and the failures
   /// there were then.
   const [asked, setAsked] = useState<{ id: string; name: string; failures: number } | null>(null);
@@ -249,6 +257,7 @@ function AppointAdmin({ screen, community, onClose }: { screen: Screen; communit
   const online = screen.connection === "online";
   const waits = !online || !!screen.changing;
   const member = people.find((m) => m.id === asked?.id);
+  const here = people.find((m) => m.id === chosen?.id);
   const done = !waits && !!role && !!member?.roles.includes(role.id);
   useEffect(() => {
     if (!asked) return;
@@ -265,7 +274,7 @@ function AppointAdmin({ screen, community, onClose }: { screen: Screen; communit
       return;
     }
     const [step, action]: [string, Action] = !role
-      ? ["make", { kind: "createRole", name: "Administrator", permissions: Number(P.administrator) }]
+      ? ["make", { kind: "createRole", name: unused("Administrator", community.roles), permissions: Number(P.administrator) }]
       : rises
         ? ["raise", { kind: "moveRole", role: role.id, position: community.roles.length - 1 }]
         : ["give", { kind: "setMemberRoles", member: member.id, roles: [...member.roles, role.id] }];
@@ -285,17 +294,19 @@ function AppointAdmin({ screen, community, onClose }: { screen: Screen; communit
         className="stack"
         onSubmit={(e) => {
           e.preventDefault();
-          const to = people.find((m) => m.id === chosen);
-          if (!to || waits || giving) return;
+          if (!here || waits || giving) return;
           sent.current = { steps: new Set(), seen: false };
-          setAsked({ id: to.id, name: to.nickname || to.name, failures: screen.failures });
+          setAsked({ id: here.id, name: here.nickname || here.name, failures: screen.failures });
           setState("giving");
         }}
       >
         <p>
           They can do almost everything here, and they see every channel, private ones too. They can't hand over the
-          community, or change or remove you or anyone else with this role. If you lose your account, they keep it going.
-          Choose only someone you trust.
+          community, or change or remove you or anyone else with this role. Choose only someone you trust.
+        </p>
+        <p>
+          If you lose your account, they can keep the community going. After a week without you, they can't write in private
+          channels until they have made two more people moderators, and both have been here.
         </p>
         {role && !giving && (
           <p>
@@ -308,7 +319,14 @@ function AppointAdmin({ screen, community, onClose }: { screen: Screen; communit
         )}
         <label>
           <span>Member</span>
-          <select value={chosen} onChange={(e) => setChosen(e.target.value)} disabled={giving}>
+          <select
+            value={here?.id ?? ""}
+            onChange={(e) => {
+              const m = people.find((m) => m.id === e.target.value);
+              setChosen(m ? { id: m.id, name: m.nickname || m.name } : null);
+            }}
+            disabled={giving}
+          >
             <option value="" disabled>
               Choose someone
             </option>
@@ -319,13 +337,14 @@ function AppointAdmin({ screen, community, onClose }: { screen: Screen; communit
             ))}
           </select>
         </label>
-        {state === "dropped" && (
+        {chosen && !here && !giving && <Notice kind="warning">{chosen.name} isn't here any more. Choose someone else.</Notice>}
+        {state === "dropped" && member && (
           <Notice kind="warning">
             The connection dropped before {asked!.name} was an administrator. Once it's back, press “Give role” again.
           </Notice>
         )}
         <Told fresh notice={screen.notice} failures={screen.failures} />
-        <FormEnd action="Give role" busy={giving && "Saving…"} disabled={!people.some((m) => m.id === chosen) || waits} onCancel={onClose} stops />
+        <FormEnd action="Give role" busy={giving && "Saving…"} disabled={!here || waits} onCancel={onClose} stops />
       </form>
     </Dialog>
   );

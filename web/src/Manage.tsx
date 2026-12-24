@@ -517,6 +517,13 @@ export function CommunitySettings({
   return <SettingsSurface title="Community settings" sections={sections} onClose={onClose} />;
 }
 
+/// Whether `m` can take someone out of the community, so that their word on
+/// what its server shows counts while the owner is away.
+function moderates(community: Community, m: Member): boolean {
+  const all = community.roles.reduce((bits, r) => (r.everyone || m.roles.includes(r.id) ? bits | BigInt(r.permissions) : bits), 0n);
+  return [P.administrator, P.kickMembers, P.banMembers, P.manageRoles].some((bit) => (all & bit) !== 0n);
+}
+
 /// What the community is, for every member, and the way out of it.
 function Overview({
   client,
@@ -539,6 +546,9 @@ function Overview({
   const form = useId();
   const manages = can(community.permissions, P.manageServer);
   const offered = community.members.find((m) => m.id === community.offeredTo);
+  const others = community.members.filter((m) => !m.owner && !m.bot && !m.former);
+  const moderators = others.filter((m) => moderates(community, m)).length;
+  const owns = community.members.some((m) => m.owner && m.id === screen.view?.me);
   return (
     <>
       {manages ? (
@@ -576,6 +586,12 @@ function Overview({
         </>
       )}
       {manages && screen.copies && <Copies client={client} place={screen.host} name={community.name} copies={screen.copies} waits={screen.moveWaits} />}
+      {owns && others.length > 0 && moderators < 3 && (
+        <Setting
+          name="While you're away"
+          about={`After a week without you, private channels pause until two moderators besides whoever writes have been here. Three are enough for everyone, and you have ${["none", "one", "two"][moderators]}. Moderators have a role that can remove or ban members, or manage roles.`}
+        />
+      )}
       <div className="apart">
         {onLeave ? (
           <Setting name="Leave community" about="The messages your devices kept of it are deleted.">

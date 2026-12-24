@@ -3384,6 +3384,63 @@ async fn after_a_week_without_a_moderator_sending_pauses_in_private_channels() {
     .await;
 }
 
+/// The owner lost their account, and one administrator is left: with nobody
+/// else in charge private channels pause for them after a week, and go on
+/// once two more they made moderators were there.
+#[tokio::test]
+async fn an_administrator_left_alone_makes_two_moderators_and_private_channels_go_on() {
+    use moose_core::permissions::Permissions;
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let (ann, bob, cem) = (Person::new(), Person::new(), Person::new());
+    let mut ann_peer = Peer::of(&server, &ann, joining()).await;
+    alongside(&mut owner_peer, ann_peer.ready(general)).await;
+    for person in [&bob, &cem] {
+        let mut peer = Peer::of(&server, person, joining()).await;
+        alongside(&mut owner_peer, peer.ready(general)).await;
+    }
+    let (mut admin, _) = Client::login(&server, &owner).await;
+    given_role(&mut admin, &owner, &ann, Permissions::ADMINISTRATOR.0).await;
+    let private = Change::SetOverwrite(pb::SetOverwrite {
+        target: Some(pb::set_overwrite::Target::Channel(general)),
+        subject: Some(pb::set_overwrite::Subject::Role(
+            moose_core::community::EVERYONE,
+        )),
+        allow: 0,
+        deny: Permissions::VIEW_CHANNEL.0,
+    });
+    let head = submitted(&mut admin, &owner, private).await;
+    alongside(&mut owner_peer, ann_peer.at_head(head)).await;
+    drop(owner_peer);
+
+    let week = 8 * 24 * HOUR_MS;
+    ann_peer.clock_ahead_ms = week;
+    ann_peer.engine.tick(ann_peer.clock());
+    ann_peer
+        .until(|e| *e == Event::Notice(Notice::Trust(Trust::Paused)))
+        .await;
+    let (mut hers, _) = Client::login(&server, &ann).await;
+    let fine = |e: &Event| *e == Event::Notice(Notice::Trust(Trust::Fine));
+    for (person, enough) in [(&bob, false), (&cem, true)] {
+        let kick = Permissions::KICK_MEMBERS.0;
+        let head = given_role(&mut hers, &ann, person, kick).await;
+        ann_peer.at_head(head).await;
+        let there = attested_later(&server, person, &ann_peer, week).await;
+        ann_peer.engine.receive(&there, ann_peer.clock()).unwrap();
+        if enough {
+            ann_peer.until(fine).await;
+        } else {
+            ann_peer.run_for(Duration::from_secs(1)).await;
+            assert!(!ann_peer.events.iter().any(fine), "one was enough");
+            ann_peer
+                .engine
+                .send_text(general, "still there?", ann_peer.clock());
+            ann_peer
+                .until(|e| matches!(e, Event::Failed { channel: Some(c), .. } if *c == general))
+                .await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_text_sent_again_from_a_state_saved_before_its_answer_is_stored_once() {
     let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
