@@ -245,6 +245,12 @@ test("one thing at a time stands over a phone's messages", async ({ page }) => {
   await expect(card).toBeVisible();
   await expect(server).toHaveCount(0);
   await look("128-one-at-a-time-card");
+  // A banner in the chat goes before it too.
+  await show(page, { warning: "You're signed out." });
+  await expect(page.getByRole("main").getByText("You're signed out.")).toBeVisible();
+  await expect(card).toHaveCount(0);
+  await show(page, { warning: null });
+  await expect(card).toBeVisible();
   await card.getByRole("button", { name: "Later" }).click();
   await expect(card).toHaveCount(0);
   await expect(server).toBeVisible();

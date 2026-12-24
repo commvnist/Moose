@@ -525,7 +525,9 @@ async function undecoded(page: Page, ms = 3_000): Promise<number> {
 /// server never told this device anything. `release()` closes it, so the
 /// app reconnects and catches up. While `__gateway.offline` is set, new
 /// connections to servers never open, as if they were out of reach; while
-/// `__gateway.mute` is set, the server is heard but nothing sent reaches it.
+/// `__gateway.mute` is set, the server is heard but nothing sent reaches it,
+/// and while `__gateway.deaf` is, what is sent does and no answer comes.
+/// What comes does so `__gateway.lag` milliseconds later.
 /// Connections whose address holds one of the strings in `self.__away`,
 /// set before it runs, never open. The worker's clock runs
 /// `__gateway.skew` milliseconds off. While `__gateway.hold` is set, the
@@ -542,6 +544,8 @@ const GATEWAY_CUT = `(() => {
     cut: false,
     offline: false,
     mute: false,
+    deaf: false,
+    lag: 0,
     /// Connections opened since mark() whose sends mute dropped.
     dropped: new Set(),
     old: new Set(),
@@ -570,7 +574,10 @@ const GATEWAY_CUT = `(() => {
       sockets.add(this);
       this.addEventListener("close", () => sockets.delete(this));
       this.addEventListener("message", (event) => {
-        if (self.__gateway.cut) event.stopImmediatePropagation();
+        const { cut, deaf, lag } = self.__gateway;
+        if (cut || deaf || (lag && !event.late)) event.stopImmediatePropagation();
+        if (!lag || event.late || cut || deaf) return;
+        setTimeout(() => this.dispatchEvent(Object.assign(new MessageEvent("message", { data: event.data }), { late: true })), lag);
       });
     }
     send(data) {
@@ -6807,7 +6814,7 @@ async function joinsQuilting(browser: Browser, owner: Page, name: string, app?: 
   await page.getByLabel("What should people call you?").fill(name);
   await page.getByRole("button", { name: "Use a passkey instead" }).click();
   if (!app) {
-    await expect(page.getByText("In the apps, sign in from a device that is signed in")).toBeVisible();
+    await expect(page.getByText("In the apps, choose “Use a signed-in device” to sign in")).toBeVisible();
     await screen(page, "89-with-a-passkey");
   }
   await page.getByRole("button", { name: "Join Quilting" }).click();
@@ -7960,6 +7967,118 @@ test("an owner makes someone an administrator once others have joined, and who j
   }
 });
 
+test("who becomes an administrator is who the owner pressed for, whatever the connection does, by one role above the others", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, sql, end } = await oneHome(browser, 126, "dr", cuttable);
+  const contexts: BrowserContext[] = [];
+  try {
+    await setupOf(page).getByRole("button", { name: "Show key" }).click();
+    await page.getByRole("button", { name: "I've saved it" }).click();
+    for (const name of ["Bea", "Cem"]) contexts.push((await joinsQuilting(browser, page, name)).context);
+    const roles = page.locator(".role-list li");
+    const settings = async () => {
+      await page.getByRole("button", { name: "Community settings" }).click();
+      await page.getByRole("button", { name: "Roles", exact: true }).click();
+    };
+    const close = () => page.getByRole("button", { name: "Close" }).click();
+    await settings();
+    await page.getByRole("button", { name: "New role…" }).click();
+    await page.getByLabel("New role name").fill("Helpers");
+    await page.getByRole("button", { name: "Create", exact: true }).click();
+    await expect(roles).toHaveCount(2, { timeout: 30_000 });
+    await close();
+    const setup = setupOf(page);
+    await setup.getByRole("button", { name: "Test a call" }).click();
+    const check = page.getByRole("dialog", { name: "Test a call" });
+    await check.getByRole("button", { name: "Test a call" }).click();
+    await check.getByRole("button", { name: /^(Done|Skip)$/ }).click({ timeout: 60_000 });
+    await expect(async () => {
+      if (!(await setup.textContent())?.includes("Administrator")) await setup.getByRole("button", { name: "Hide" }).click({ timeout: 1000 });
+      await expect(setup).toContainText("Give someone you trust the Administrator role", { timeout: 1000 });
+    }).toPass({ timeout: 30_000 });
+    await setup.getByRole("button", { name: "Choose…" }).click();
+    const choose = page.getByRole("dialog", { name: "Choose an administrator" });
+    const member = choose.getByLabel("Member");
+    const give = choose.getByRole("button", { name: "Give role" });
+    const pick = async (name: string) => member.selectOption((await member.locator("option", { hasText: name }).getAttribute("value"))!);
+    /// Presses with what is sent (mute) or answered (deaf) lost, and drops
+    /// the connection then; back, it has caught up.
+    const drops = async (how: "mute" | "deaf") => {
+      const entries = () => Number(sql("SELECT count(*) FROM governance_log"));
+      const before = entries();
+      await gatewayOf(page).evaluate((how) => void ((globalThis as any).__gateway[how] = true), how);
+      await give.click();
+      if (how === "deaf") await expect.poll(entries).toBe(before + 1);
+      else await expect(choose.getByRole("button", { name: "Saving…" })).toBeVisible();
+      await gatewayOf(page).evaluate(() => {
+        const g = (globalThis as any).__gateway;
+        g.offline = true;
+        g.mute = g.deaf = false;
+        g.lag = 1000;
+        g.release();
+      });
+      await expect(choose.getByText("The connection dropped before Bea was an administrator.")).toBeVisible({ timeout: 30_000 });
+      await expect(give).toBeDisabled();
+      await pick("Cem");
+      await gatewayOf(page).evaluate(() => void ((globalThis as any).__gateway.offline = false));
+      await expect(give).toBeEnabled({ timeout: 60_000 });
+      // Not before the log said what became of it.
+      expect(await choose.textContent()).toContain("They get the role “Administrator”, which is here already.");
+      await gatewayOf(page).evaluate(() => void ((globalThis as any).__gateway.lag = 0));
+      // Nothing more by itself.
+      await page.waitForTimeout(1500);
+      await expect(choose).toBeVisible();
+    };
+    /// The roles, highest first, and who has the first.
+    const stands = async () => {
+      await choose.getByRole("button", { name: "Cancel" }).click();
+      await settings();
+      const names = (await roles.allTextContents()).map((t) => t.trim());
+      await close();
+      const has: string[] = [];
+      for (const name of ["Bea", "Cem"]) {
+        await page.getByRole("complementary", { name: "Members" }).getByRole("button", { name: new RegExp(name) }).click();
+        if (await page.getByRole("checkbox", { name: "Administrator" }).isChecked().catch(() => false)) has.push(name);
+        await page.getByRole("dialog", { name }).getByRole("button", { name: "Close" }).click();
+      }
+      return { names, has };
+    };
+    // The role never left; made once all the same, and nobody has it.
+    await pick("Bea");
+    await drops("mute");
+    await expect(choose).toContainText("They get the role “Administrator”, which is here already. It moves above the other roles first.");
+    await screen(page, "88-administrator-dropped");
+    expect(await stands()).toEqual({ names: ["Helpers", "Administrator", "@everyone"], has: [] });
+
+    // Its move was made, and the answer lost.
+    await setup.getByRole("button", { name: "Choose…" }).click();
+    await pick("Bea");
+    await drops("deaf");
+    expect(await stands()).toEqual({ names: ["Administrator", "Helpers", "@everyone"], has: [] });
+
+    // The giving too: she has it, and nobody else, as asked.
+    await setup.getByRole("button", { name: "Choose…" }).click();
+    await pick("Bea");
+    await gatewayOf(page).evaluate(() => void ((globalThis as any).__gateway.deaf = true));
+    const before = Number(sql("SELECT count(*) FROM governance_log"));
+    await give.click();
+    await expect.poll(() => Number(sql("SELECT count(*) FROM governance_log"))).toBe(before + 1);
+    await gatewayOf(page).evaluate(() => {
+      const g = (globalThis as any).__gateway;
+      g.deaf = false;
+      g.release();
+    });
+    await expect(page.getByText("Bea is an administrator now.")).toBeVisible({ timeout: 60_000 });
+    await expect(choose).toHaveCount(0);
+    await expect(setup).toHaveCount(0);
+    await settings();
+    await expect(roles).toHaveText([/Administrator/, /Helpers/, /@everyone/]);
+  } finally {
+    for (const context of contexts) await context.close();
+    await end();
+  }
+});
+
 const DAYS = 24 * 3600 * 1000;
 
 /// Opens the recovery key kept on `page`'s device by `password`, and gives
@@ -8038,7 +8157,7 @@ test("a recovery key nobody saved is asked about in its last days, and then only
   try {
     const key = (await keptAccount(page)).recovery as string;
     const setup = setupOf(page);
-    await expect(setup).toContainText("it's the only way back in if you forget your password");
+    await expect(setup).toContainText("it's the only way back in if you lose your password or passkey");
     await expect.poll(() => keptCopies(page)).not.toBeNull();
     // As it lies there it says nothing of what it is.
     expect(await keptCopies(page)).not.toMatch(/wrap|recovery|password/);
@@ -8076,6 +8195,13 @@ test("a recovery key nobody saved is asked about in its last days, and then only
     await phones(page, leaving, "84-phone-sign-out");
     await leaving.getByRole("button", { name: "Cancel" }).click();
     await screen(page, "84-settings-copy");
+    // Where the key is asked for, it says that this device has it.
+    for (const [button, title] of [["Change keys…", "Change keys"], ["Delete account…", "Delete your account?"]]) {
+      await page.getByRole("button", { name: button }).click();
+      const asks = page.getByRole("dialog", { name: title });
+      await expect(asks).toContainText("This device still has it: “Save…” under Settings › Account shows it.");
+      await asks.getByRole("button", { name: "Cancel" }).click();
+    }
     await closeSettings(page);
 
     // With the device locked, its files don't open the copy, whatever
@@ -8146,9 +8272,11 @@ test("a recovery key nobody saved is asked about in its last days, and then only
     await replace.getByRole("button", { name: "Cancel" }).click();
     await screen(page, "85-phone-copy-shut");
     await page.setViewportSize({ width: 1280, height: 800 });
+    await expect(account.getByText("Nobody can make you another. Keep your password or passkey safe, and stay signed in on a second device.")).toBeVisible();
     // The key typed says that its owner has it.
     await account.getByRole("button", { name: "Check recovery key…" }).click();
     const check = page.getByRole("dialog", { name: "Check your recovery key" });
+    await expect(check).toContainText("nobody can make you another");
     await check.getByLabel("Recovery key").fill(key);
     await check.getByRole("button", { name: "Check", exact: true }).click();
     await check.getByRole("button", { name: "Done" }).click({ timeout: 30_000 });
@@ -8225,34 +8353,238 @@ test("someone whose app kept no copy of their recovery key is asked for one in i
   }
 });
 
-test("a password changes on a full disk too, and the copy of the recovery key that couldn't follow says that it can't be opened", async ({ browser }) => {
-  test.setTimeout(120_000);
+test("a password changes on a full disk too, or while another tab holds the copy of the recovery key, which is then shown for saving", async ({ browser }) => {
+  test.setTimeout(240_000);
   const { page, end } = await oneHome(browser, 124, "fd", cuttable);
-  const first = "correct horse battery";
-  const second = "a second horse battery";
+  const words = ["correct horse battery", "a second horse battery", "a third horse battery", "a fourth horse battery"];
+  const shown = page.getByRole("dialog", { name: "Save your recovery key" });
+  const shut = page.getByText("The copy on this device can't be opened any more");
+  const full = (on: boolean) => failWrites(page, "QuotaExceededError", on ? 1e9 : 0, "kv");
+  /// Keeps a copy of the key from the dialog that shows it.
+  const keeps = async (password: string) => {
+    await shown.getByRole("button", { name: "Keep a copy after that…" }).click();
+    await shown.getByLabel("Password").fill(password);
+    await shown.getByRole("button", { name: "Keep a copy" }).click();
+  };
   try {
+    const key = (await keptAccount(page)).recovery as string;
     await expect.poll(() => keptCopies(page)).not.toBeNull();
+    const old = await keptCopies(page);
+    await changeKept(page, { set: { recoveryMadeAt: Date.now() - 25 * DAYS } });
+    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+
+    // While the key itself is here, only the copy after it is missing.
+    await full(true);
+    await changesPassword(page, words[0], words[1]);
+    await expect(page.getByText("Your password was changed.")).toBeVisible();
+    await expect(shown).toHaveCount(0);
+    await page.getByRole("button", { name: "Save recovery key…" }).click();
+    await keeps(words[1]);
+    await expect(shown.getByRole("alert")).toHaveText("The copy couldn't be kept on this device. Save the key somewhere else.", { timeout: 30_000 });
+    expect(await keptCopies(page)).toBe(old);
+    await full(false);
+    await shown.getByRole("button", { name: "Keep a copy" }).click();
+    await expect(shown).toContainText("A copy stays that only your password", { timeout: 30_000 });
+    await shown.getByRole("button", { name: "Later" }).click();
+    await closeSettings(page);
+
+    // Once only the copy is left, a tab that holds it keeps nobody waiting,
+    // and the key shows a last time.
     await changeKept(page, { set: { recoveryMadeAt: Date.now() - 31 * DAYS } });
     await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
-    const before = await keptCopies(page);
-
-    await failWrites(page, "QuotaExceededError", 1e9, "kv");
-    await changesPassword(page, first, second);
+    expect(await keyBy(page, words[1])).toBe(key);
+    await page.evaluate(
+      () =>
+        new Promise<void>((held) => {
+          void navigator.locks.request("moose-recovery-copy", () => new Promise<void>((done) => (held(), ((globalThis as any).letGo = done))));
+        }),
+    );
+    await changesPassword(page, words[1], words[2]);
     await expect(page.getByText("Your password was changed.")).toBeVisible();
-    const shut = page.getByText("The copy on this device can't be opened any more");
+    await expect(shown.locator("code.recovery-key")).toHaveText(key);
+    await expect(shown).toContainText("couldn't keep a copy of your recovery key");
+    await screen(page, "85-last-sight");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await screen(page, "85-phone-last-sight");
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await shown.locator(".actions").getByRole("button", { name: "Close" }).click();
     await expect(shut).toBeVisible();
-    expect(await keptCopies(page)).toBe(before);
-    // With room again: still so, and the home has the new password alone.
+    await page.evaluate(() => (globalThis as any).letGo());
+
+    // Still so, and the home has the new password alone.
     await page.reload();
     const account = await settingsOf(page, "Account");
     await expect(shut).toBeVisible({ timeout: 30_000 });
     await expect(account.getByRole("button", { name: "Save recovery key…" })).toHaveCount(0);
     await closeSettings(page);
-    await changesPassword(page, first, "a third horse battery");
-    await expect(page.getByRole("dialog", { name: "Change password" }).getByRole("alert")).toBeVisible();
+    await changesPassword(page, words[1], words[3]);
+    await expect(page.getByRole("dialog", { name: "Change password" }).getByRole("alert")).toHaveText("That isn't your current password.");
     await page.reload();
-    await changesPassword(page, second, "a third horse battery");
+    await changesPassword(page, words[2], words[3]);
     await expect(page.getByText("Your password was changed.")).toBeVisible();
+    // It had nothing to lose, so nothing shows.
+    await expect(shown).toHaveCount(0);
+  } finally {
+    await end();
+  }
+});
+
+test("a recovery key's copy ends on a full disk with a word and the key, and saved there it stays saved", async ({ browser }) => {
+  test.setTimeout(120_000);
+  const { page, end } = await oneHome(browser, 125, "fe", cuttable);
+  try {
+    const key = (await keptAccount(page)).recovery as string;
+    await expect.poll(() => keptCopies(page)).not.toBeNull();
+    const before = await keptCopies(page);
+    await changeKept(page, { set: { recoveryMadeAt: Date.now() - 31 * DAYS } });
+    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    await failWrites(page, "QuotaExceededError", 1e9, "kv");
+    await changesPassword(page, "correct horse battery", "a second horse battery");
+    const shown = page.getByRole("dialog", { name: "Save your recovery key" });
+    await expect(shown.locator("code.recovery-key")).toHaveText(key);
+    expect(await keptCopies(page)).toBe(before);
+    await failWrites(page, "QuotaExceededError", 0, "kv");
+    await shown.getByRole("button", { name: "I've saved it" }).click();
+    await expect(shown).toHaveCount(0, { timeout: 30_000 });
+    await page.reload();
+    await expect((await settingsOf(page, "Account")).getByRole("button", { name: "Check recovery key…" })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText("Never saved")).toHaveCount(0);
+    expect(await keptCopies(page)).toBeNull();
+  } finally {
+    await end();
+  }
+});
+
+test("a new password leaves alone the copy of the recovery key that a passkey opens", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const { page, end } = await oneHome(browser, 127, "bw");
+  try {
+    const key = (await keptAccount(page)).recovery as string;
+    // The account has both from here on.
+    await (await settingsOf(page, "Account")).getByRole("button", { name: "Change keys…" }).click();
+    const change = page.getByRole("dialog", { name: "Change keys" });
+    await change.getByLabel("Recovery key").fill(key);
+    await change.getByLabel("New password").fill("staple horse battery");
+    await change.getByRole("button", { name: "Change keys" }).click();
+    await expect(change).toHaveCount(0, { timeout: 60_000 });
+    await page.getByRole("button", { name: "Sign out of this device…" }).click();
+    await page.getByRole("dialog", { name: "Sign out of this device?" }).getByRole("button", { name: /^Sign out/ }).click();
+    await expect(page.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
+    const byPasskey = page.getByRole("button", { name: "Sign in with your passkey" });
+    const instead = page.getByRole("button", { name: "Sign in with a passkey instead" });
+    await expect(byPasskey.or(instead)).toBeVisible();
+    if (await instead.isVisible()) await instead.click();
+    else await byPasskey.click();
+    if (await byPasskey.isVisible()) await byPasskey.click();
+    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 60_000 });
+    // A new key, right after the passkey was given, has a copy it opens.
+    await (await settingsOf(page, "Account")).getByRole("button", { name: "Replace recovery key…" }).click();
+    const replace = page.getByRole("dialog", { name: "New recovery key" });
+    await replace.getByLabel("Your current recovery key").fill(key);
+    await replace.getByRole("button", { name: "Make a new key" }).click();
+    const shown = page.getByRole("dialog", { name: "Save your recovery key" });
+    await expect(shown).toContainText("A copy stays that only your password or passkey opens", { timeout: 30_000 });
+    const fresh = (await shown.locator("code.recovery-key").textContent())!;
+    await shown.getByRole("button", { name: "Later" }).click();
+    await closeSettings(page);
+    await changeKept(page, { set: { recoveryMadeAt: Date.now() - 31 * DAYS } });
+    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+
+    await changesPassword(page, "staple horse battery", "a second horse battery");
+    await expect(page.getByText("Your password was changed.")).toBeVisible();
+    const account = page.getByRole("dialog", { name: "Settings", exact: true });
+    await expect(account.getByRole("button", { name: "Save recovery key…" })).toBeVisible();
+    await expect(account.getByText("can't be opened any more")).toHaveCount(0);
+    await account.getByRole("button", { name: "Sign out of this device…" }).click();
+    const leaving = page.getByRole("dialog", { name: "Sign out of this device?" });
+    await expect(leaving).toContainText("You haven't saved your recovery key");
+    await leaving.getByRole("button", { name: "Cancel" }).click();
+    await account.getByRole("button", { name: "Save recovery key…" }).click();
+    await shown.getByRole("button", { name: "Show key" }).click();
+    await expect(shown.locator("code.recovery-key")).toHaveText(fresh, { timeout: 30_000 });
+  } finally {
+    await end();
+  }
+});
+
+test("a recovery key that was saved or typed is never called unsaved again", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const dropsCopy = (page: Page) =>
+    page.evaluate(
+      () =>
+        new Promise<void>((done) => {
+          const opening = indexedDB.open("moose");
+          opening.onsuccess = () => {
+            const tx = opening.result.transaction("kv", "readwrite");
+            tx.objectStore("kv").delete("recovery-copy");
+            tx.oncomplete = () => done(opening.result.close());
+          };
+        }),
+    );
+  const { page, origin, end } = await oneHome(browser, 128, "sv");
+  try {
+    const key = (await keptAccount(page)).recovery as string;
+    await expect.poll(() => keptCopies(page)).not.toBeNull();
+    // Typed while the key is still here: it stays typed as the key goes.
+    await (await settingsOf(page, "Account")).getByRole("button", { name: "Change password…" }).click();
+    const dialog = page.getByRole("dialog", { name: "Change password" });
+    await dialog.getByRole("button", { name: "Use your recovery key" }).click();
+    await dialog.getByLabel("Recovery key").fill(key);
+    await dialog.getByLabel("New password").fill("a second horse battery");
+    await dialog.getByRole("button", { name: "Change", exact: true }).click();
+    await expect(page.getByText("Your password was changed.")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText("You typed it here, so you have it.")).toBeVisible();
+    await expect(page.getByText("Not saved yet")).toHaveCount(0);
+    await changeKept(page, { set: { recoveryMadeAt: Date.now() - 31 * DAYS } });
+    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    const account = await settingsOf(page, "Account");
+    await expect(account.getByText("You typed it here, so you have it. This device also has a copy")).toBeVisible({ timeout: 30_000 });
+    await dropsCopy(page);
+    await page.reload();
+    await settingsOf(page, "Account");
+    await expect(account.getByRole("button", { name: "Check recovery key…" })).toBeVisible({ timeout: 30_000 });
+    await expect(account.getByText("Never saved")).toHaveCount(0);
+
+    // Saved in one tab while another makes a copy: none is left.
+    await account.getByRole("button", { name: "Replace recovery key…" }).click();
+    const replace = page.getByRole("dialog", { name: "New recovery key" });
+    await replace.getByLabel("Your current recovery key").fill(key);
+    await replace.getByRole("button", { name: "Make a new key" }).click();
+    const shown = page.getByRole("dialog", { name: "Save your recovery key" });
+    await shown.getByRole("button", { name: "Later" }).click({ timeout: 30_000 });
+    await closeSettings(page);
+    await changeKept(page, { set: { recoveryMadeAt: Date.now() - 25 * DAYS } });
+    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    expect(await keptCopies(page)).toBeNull();
+    const tab = await page.context().newPage();
+    await tab.goto(origin);
+    await expect(tab.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    await setupOf(page).getByRole("button", { name: "Show key" }).click();
+    await shown.getByRole("button", { name: "Keep a copy after that…" }).click();
+    await shown.getByLabel("Password").fill("a second horse battery");
+    let letGo = () => {};
+    const waiting = new Promise<void>((done) => (letGo = done));
+    let asked = 0;
+    await page.context().route(
+      (url) => url.pathname === "/v1/account/vault",
+      async (route) => {
+        // The first says that the password is right, the second is for the copy.
+        if (route.request().method() === "GET" && ++asked === 2) await waiting;
+        await route.fallback();
+      },
+    );
+    await shown.getByRole("button", { name: "Keep a copy" }).click();
+    await expect.poll(() => asked).toBe(2);
+    await setupOf(tab).getByRole("button", { name: "Show key" }).click();
+    await tab.getByRole("button", { name: "I've saved it" }).click();
+    await expect(tab.getByRole("dialog")).toHaveCount(0, { timeout: 30_000 });
+    letGo();
+    await expect(shown).toHaveCount(0, { timeout: 30_000 });
+    await page.waitForTimeout(2000);
+    expect(await keptCopies(page)).toBeNull();
+    await page.reload();
+    await expect((await settingsOf(page, "Account")).getByRole("button", { name: "Check recovery key…" })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText("Never saved")).toHaveCount(0);
   } finally {
     await end();
   }
