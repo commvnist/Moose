@@ -144,6 +144,21 @@ impl Statuses {
         self.served = false;
     }
 
+    /// What the server has of `member`, where it opens and none newer was
+    /// seen here.
+    fn there(&self, member: &PublicKey) -> Option<&Status> {
+        let there = self.rows.get(member)?.opened.as_ref()?;
+        (!self.outdated(member)).then_some(there)
+    }
+
+    /// Whether what the server has of `member` is older than one seen here.
+    fn outdated(&self, member: &PublicKey) -> bool {
+        let there = self.rows.get(member).and_then(|r| r.opened.as_ref());
+        there
+            .zip(self.newest.get(member))
+            .is_some_and(|(there, (at, _))| there.changed_at < *at)
+    }
+
     fn own_known(&self) -> bool {
         matches!(self.reading, Reading::Rest { .. } | Reading::All)
     }
@@ -287,11 +302,7 @@ impl Engine {
     /// What `member` says of themselves now; `None` where they said
     /// nothing, or nothing that counts.
     pub fn status_of(&self, member: &PublicKey) -> Option<Status> {
-        let status = self.statuses.rows.get(member)?.opened.as_ref()?;
-        let newest = self.statuses.newest.get(member);
-        if newest.is_some_and(|(at, _)| status.changed_at < *at) {
-            return None;
-        }
+        let status = self.statuses.there(member)?;
         Some(settled(status, self.server_clock.at(self.now)))
     }
 
@@ -350,15 +361,14 @@ impl Engine {
         if !s.own_known() {
             return;
         }
+        let there = s.there(&me).map(Status::chosen_at);
+        let there = there.or_else(|| Some(s.newest.get(&me)?.0));
         let Some((wish, from)) = &mut s.wish else {
             return;
         };
         if *from == Source::Kept || *from == Source::Read && s.owed.is_none() {
             return;
         }
-        let there = s.rows.get(&me).and_then(|r| r.opened.as_ref());
-        let there = there.map(Status::chosen_at);
-        let there = there.or_else(|| Some(s.newest.get(&me)?.0));
         if let (Some(status), Some(at)) = (&mut wish.status, there) {
             status.changed_at = status.changed_at.max(at.saturating_add(1));
         }
@@ -649,8 +659,11 @@ impl Engine {
         if !s.own_known() {
             return;
         }
-        let there = s.rows.get(member).and_then(|r| r.opened.as_ref());
-        let shown = there.map_or_else(Status::default, |s| settled(s, now));
+        if s.outdated(member) {
+            return;
+        }
+        let shown = s.there(member);
+        let shown = shown.map_or_else(Status::default, |s| settled(s, now));
         let Some((wish, _)) = &mut s.wish else {
             return;
         };
@@ -755,15 +768,18 @@ impl Engine {
         if self.waits_for_key().is_some_and(|at| self.now_ms < at) {
             return None;
         }
-        let reseals = !wish.hidden && self.reseals();
+        // One older than others saw shows nobody anything, whatever it says:
+        // a server restored from a backup has it.
+        let outdated = s.outdated(&me);
+        let reseals = !wish.hidden && (outdated || self.reseals());
         let now = self.server_clock.at(self.now);
         let mut wanted = settled(wanted, now);
-        let there = row.and_then(|r| r.opened.as_ref());
+        let there = s.there(&me);
         let shown = there.map_or_else(Status::default, |s| settled(s, now));
         let words = same_words(&wanted, &shown);
         if wish.hidden {
             // Only what the person does shows them to be there.
-            if s.owed.is_none() || words {
+            if s.owed.is_none() || words && !outdated {
                 return None;
             }
         } else if wish.automatic {
@@ -1603,6 +1619,61 @@ mod tests {
         connect(&mut closed, false);
         told(&mut closed);
         assert_eq!(closed.e.status_of(&me).unwrap().text, "found");
+    }
+
+    /// The others saw a newer one than a server has that was restored from a
+    /// backup, and are shown nothing older.
+    #[test]
+    fn a_status_older_than_one_seen_is_posted_again() {
+        let mut nothing = wish(State::Online, "");
+        nothing.status.as_mut().unwrap().own_text = false;
+        let hidden = Wish {
+            hidden: true,
+            ..nothing.clone()
+        };
+        // The same words as before the backup, none, and none said while
+        // appearing offline.
+        let cases = [
+            (wish(State::DoNotDisturb, "busy"), false),
+            (nothing, false),
+            (hidden, true),
+        ];
+        for (n, restarted) in (0..6).map(|n| (n / 2, n % 2 == 1)) {
+            let (last, chosen) = cases[n].clone();
+            let (mut r, mut server) = (Read::owned(), Server::default());
+            let me = r.e.identity();
+            connect(&mut r, false);
+            give(&mut r, wish(State::DoNotDisturb, "busy"), true);
+            server.serve(&mut [&mut r]);
+            let backup = server.rows.clone();
+            for text in ["free", "busy"] {
+                pass(&mut r, 60_000);
+                give(&mut r, wish(State::DoNotDisturb, text), true);
+                server.serve(&mut [&mut r]);
+            }
+            let seen = server.status(&r, &me).unwrap();
+            assert_eq!(seen.text, "busy");
+
+            server.rows = backup;
+            r.e.disconnected();
+            if restarted {
+                r = twin(&r);
+            }
+            let asked = server.asked;
+            connect(&mut r, false);
+            server.serve(&mut [&mut r]);
+            assert_eq!(r.e.status_of(&me), None, "case {n}, {restarted}");
+            let text = last.status.as_ref().unwrap().text.clone();
+            give(&mut r, last, chosen);
+            pass(&mut r, TURN_MS);
+            server.serve(&mut [&mut r]);
+            let there = server.status(&r, &me).unwrap();
+            let newer = there.changed_at > seen.changed_at;
+            assert!(newer, "case {n}, restarted: {restarted}");
+            assert_eq!(there.text, text);
+            assert_eq!(r.e.status_of(&me), Some(there));
+            assert_eq!(server.asked, asked + 1, "once");
+        }
     }
 
     #[test]
