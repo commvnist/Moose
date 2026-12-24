@@ -394,8 +394,16 @@ kill "$(cat "$WORK/sshd.pid")"
 sleep 1
 fails_here backup --nightly
 check "a copy that doesn't get there leaves the backup, and is said" "told copy-failed | grep -q 'Z unreachable\$' && [ -z \"\$(told backup-failed)\" ] && doctor_says 'The last try to copy the backups to another machine, on .*, failed'"
+flock "$WORK/stack/.copy-lock" sleep 8 &
+sleep 1
+all_wait() { for c in "off" "now" "$OTHER@127.0.0.1:kept3 --port 2222 --readable"; do fails_here backup-copy $c; grep -q 'under way, or being set up' "$WORK/out" && [ -d "$WORK/stack/copies" ] || return 1; done; }
+check "while a copy is under way nothing about copies is changed" all_wait
+wait $!
 does_here backup-copy off
 check "turned off, nothing of it stays here" "[ ! -e '$WORK/stack/copies' ] && [ -z \"\$(told copy-failed)\$(told copied)\" ] && [ -d '$there/files' ]"
+
+does_here backup-copy off
+check "also when it is off already" "grep -q 'copied to another machine' '$WORK/out'"
 
 does_here uninstall
 check "uninstall takes away what runs at night and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."

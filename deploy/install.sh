@@ -2485,7 +2485,10 @@ back_up() { # back_up [--nightly]
     if [ "${1:-}" = --nightly ]; then
         look_for_newest
         update_at_night
-        if copies_on; then copy_now || fail "The copy to $(copy_part who) didn't work: $WHY The backup is here."; fi
+        if copies_on; then
+            alone_with_copies 3600 || { tell copy-failed "$(date -u +%FT%TZ) busy"; fail "No backup was copied to another machine, as an earlier copy or a set-up was under way for an hour. The backup is here."; }
+            copy_now || fail "The copy to $(copy_part who) didn't work: $WHY The backup is here."
+        fi
     fi
 }
 
@@ -2615,7 +2618,12 @@ put_nightly() { put_text "$1" "$2" && chmod 644 "$1"; } # put_nightly <file> <te
 
 COPIES="$DIR/copies"
 copies_on() { [ -f "$COPIES/on" ]; }
-copy_part() { sed -n "s/^$1 //p" "$COPIES/to" 2>/dev/null; } # copy_part <who | folder | port>
+# A copy, its set-up and `off` wait for each other, by a lock of their own, so
+# that a slow copy holds up nothing else.
+alone_with_copies() { # alone_with_copies [<seconds to wait>]
+    exec 8> "$DIR/.copy-lock" && flock -w "${1:-0}" 8
+}
+copy_part() { sed -n "s/^$1 //p" "$COPIES/to" 2>/dev/null || :; } # copy_part <who | folder | port>
 # Read there as it stands, whatever this machine asks for.
 copies_there() { printf 'umask 077; exec rsync --server -tOre.LsfxC --ignore-existing . %s/' "$1"; } # copies_there <folder>
 copy_ssh() {
@@ -2625,7 +2633,7 @@ copy_ssh() {
 
 # backup-copy: has backups copied to another machine each night.
 backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] | now | off]
-    local to port readable who folder kind said answer now again
+    local to port readable who folder kind said answer now busy
     to="" port=22 readable=""
     while [ "$#" -gt 0 ]; do
         case "$1" in
@@ -2638,6 +2646,7 @@ backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] |
     need_tools
     need_server
     SAFE="Nothing was changed, and the backups on this machine go on."
+    busy="A copy to another machine is under way, or being set up. Run this again once that is done. $SAFE"
     case "$to" in
         '')
             if ! copies_on; then say_how_to_copy; return; fi
@@ -2647,18 +2656,19 @@ backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] |
             return
             ;;
         off)
-            begin
+            alone_with_copies || fail "$busy"
             who="$(copy_part who)" folder="$(copy_part folder)"
             rm -rf "${COPIES:?}" "$COPIES.new"
             tell copied "" copy-failed ""
-            rm -f "$DIR/backups/.copied"
             [ -n "$who" ] || { ok "Backups aren't copied to another machine"; return; }
+            rm -f "$DIR/backups/.copied"
             ok "Backups are no longer copied. What is at $who:$folder stays"
             say "There, delete the line that ends in moose-backups from ~/.ssh/authorized_keys."
             return
             ;;
         now)
             copies_on || [ -f "$COPIES/to" ] || fail "No other machine is named yet. $(say_how_to_copy)"
+            alone_with_copies || fail "$busy"
             copy_now || fail "The copy didn't work: $WHY $SAFE"
             say_copied
             return
@@ -2685,8 +2695,9 @@ backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] |
             *) fail "That was neither yes nor no. $SAFE" ;;
         esac
     fi
-    # What works goes on until its owner has said that the new one is right: all
-    # of that is made ready beside it.
+    alone_with_copies || fail "$busy"
+    # What works stays until its owner has said that the new one is right, and
+    # that works too: all of it is made ready beside the other.
     now="$COPIES"
     ! copies_on || COPIES="$now.new"
     doing "Asking ${who#*@} for its key"
@@ -2726,18 +2737,13 @@ folder $folder" || fail "$(no_room) $SAFE"
     say "   $(ssh-keygen -lf "$COPIES/known" 2>/dev/null | cut -d ' ' -f 2)"
     say ""
     SAFE="Paste that line there, then run: sudo $MOOSE backup-copy now. It copies each night once that has worked."
-    again="$SAFE"
-    [ "$COPIES" = "$now" ] || SAFE="Until you have done both, and pressed Enter after this same command at a terminal, all stays as it was: copies go on to $(sed -n 's/^who //p' "$now/to"):$(sed -n 's/^folder //p' "$now/to")."
+    [ "$COPIES" = "$now" ] || SAFE="Until this has worked, all stays as it was: copies go on to $(sed -n 's/^who //p' "$now/to"):$(sed -n 's/^folder //p' "$now/to"). To go on, give this same command again at a terminal."
     answer="$(ask "Once both are done, press Enter (Ctrl-C to stop):")" || { say "$SAFE"; return; }
+    copy_now || fail "The copy didn't work: $WHY $SAFE"
     if [ "$COPIES" != "$now" ]; then
-        exec 8> "$now/.lock"
-        flock -n 8 || fail "A copy is still under way. Run this again once it is done. $SAFE"
-        # If the new one doesn't work, that is told each night.
-        : > "$COPIES/on" && rm -rf "${now:?}" && mv "$COPIES" "$now" || fail "$(no_room) $SAFE"
+        rm -rf "${now:?}" && mv "$COPIES" "$now" || fail "$(no_room) $SAFE"
         COPIES="$now"
     fi
-    SAFE="$again"
-    copy_now || fail "The copy didn't work: $WHY $SAFE"
     say_copied
 }
 
@@ -2761,17 +2767,15 @@ say_copied() {
 
 # Copies what isn't there yet. What goes is put together under the lock, as
 # links, so other commands needn't wait for a slow line. Sets WHY and WHY_WORD
-# when it fails.
+# when it fails. Called after `alone_with_copies`.
 copy_now() {
     WHY="" WHY_WORD=other
-    exec 8> "$COPIES/.lock"
-    flock -n 8 || { WHY="another copy is still under way."; return 1; }
     JOB=copy
     begin 3600
     JOB=""
     ! copy_them || return 0
-    # It may have been turned off meanwhile.
-    [ ! -f "$COPIES/to" ] || tell copy-failed "$(date -u +%FT%TZ) $WHY_WORD"
+    # One that is only being set up is told to who sits there.
+    [ "$COPIES" != "$DIR/copies" ] || tell copy-failed "$(date -u +%FT%TZ) $WHY_WORD"
     return 1
 }
 copy_them() {
@@ -2811,7 +2815,6 @@ copy_them() {
         esac
         return 1
     fi
-    [ -f "$COPIES/to" ] || { WHY="copying was turned off meanwhile."; return 1; }
     : > "$COPIES/on"
     touch "$DIR/backups/.copied"
     tell copied "$(date -u +%FT%TZ)" copy-failed ""
@@ -4086,7 +4089,7 @@ uninstall() { # uninstall [--delete-data]
         docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^moose-backup:' -e '^moose-good:' -e '^moose-release:' \
             | xargs -r docker rmi >/dev/null 2>&1 || :
         # Only what this script made: the folder may hold other things.
-        for f in backups backup.log start.log state good copies copies.new .auto-update .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
+        for f in backups backup.log start.log state good copies copies.new .copy-lock .auto-update .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
         ok "Everything of $domain is deleted from this machine"
         return
     fi
