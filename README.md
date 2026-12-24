@@ -187,6 +187,9 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
   react or join a call knows that you are there. The servers know it too.
 - **A phone with Android 15 or newer shows you as offline** a few seconds
   after you leave the app, unless you are in a call.
+- **"Away" goes by your use of Moose alone** on the website, and in the desktop
+  app under Linux with Wayland. Elsewhere the desktop app goes by the whole
+  computer.
 - **Calls don't work in networks that let out only web pages** (port 443), as
   in some hotels and offices. Messages do.
 - **Push to talk** works only while Moose is the window in front.
