@@ -2423,6 +2423,17 @@ function onDisk(): Promise<void> | null {
 
 const ownsIt = (view: View | null) => !!view?.community?.members.some((m) => m.owner && m.id === view.me);
 
+/// Whether changes made in `c`'s community wait for its server. An engine
+/// that broke off answers nothing: none do then, and the page still hears
+/// all else.
+function isChanging(c: Conn): boolean {
+  try {
+    return (engineOf(c)?.changes_waiting() ?? 0) > 0;
+  } catch {
+    return false;
+  }
+}
+
 function pushNow() {
   if (!pushing) return;
   pushing = false;
@@ -2438,7 +2449,7 @@ function pushNow() {
   const changed = sentToPage.change({
     ...screen,
     badges: c ? badges(c.host, c).channels : {},
-    changing: !!c && (engineOf(c)?.changes_waiting() ?? 0) > 0,
+    changing: !!c && isChanging(c),
     host: active,
     servers,
     uploads: uploadsFor(active),
