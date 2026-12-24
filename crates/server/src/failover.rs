@@ -95,6 +95,11 @@ impl peer::Page for pb::PeerFailoverAnswer {
     /// Each entry has a signature of 64 bytes.
     const ROWS: usize = ANSWER_BYTES / 64;
 }
+impl peer::Page for pb::PeerReach {
+    const BYTES: usize = REACH_REPORTS_BYTES;
+    /// Each report has a signature of 64 bytes.
+    const ROWS: usize = REACH_REPORTS_BYTES / 64;
+}
 /// The most entries of a log read to settle a split; past it a copy is
 /// left as it is (a conversation's log is far smaller).
 const MAX_LOG: i64 = 200_000;
@@ -534,7 +539,7 @@ async fn ask_reports(app: &App, state: &Community, old_hub: &community::Hub) -> 
             .await
         {
             Ok(answer) if answer.status == reqwest::StatusCode::OK => {
-                pb::PeerReach::decode(answer.body.as_slice())
+                peer::read_page::<pb::PeerReach>(&answer.body)
                     .map_or_else(|_| Vec::new(), |r| r.reports)
             }
             answer => {

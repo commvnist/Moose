@@ -128,6 +128,27 @@ async fn the_app_loads_at_its_pages_with_headers_that_keep_its_code_its_own() {
     assert!(header(&compressed, "content-type").contains("javascript"));
     assert_eq!(compressed.bytes().await.unwrap().as_ref(), b"gzip bytes");
 
+    // As browsers ask over TLS: the smallest there is, also where a build
+    // made only the other.
+    std::fs::write(dir.join("assets/late-def456.js"), "late").unwrap();
+    std::fs::write(dir.join("assets/late-def456.js.br"), b"brotli bytes").unwrap();
+    std::fs::write(dir.join("assets/late-def456.js.gz"), b"more gzip bytes").unwrap();
+    for (name, encoding, bytes) in [
+        ("late-def456.js", "br", &b"brotli bytes"[..]),
+        ("index-abc123.js", "gzip", b"gzip bytes"),
+    ] {
+        let answer = reqwest::Client::new()
+            .get(format!("http://{}/assets/{name}", server.addr))
+            .header("accept-encoding", "gzip, deflate, br, zstd")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(header(&answer, "content-encoding"), encoding);
+        assert!(header(&answer, "content-type").contains("javascript"));
+        assert!(header(&answer, "cache-control").contains("immutable"));
+        assert_eq!(answer.bytes().await.unwrap().as_ref(), bytes);
+    }
+
     // A missing asset is missing, not the page: a stale page asking for an
     // old file fails visibly instead of running HTML as a script.
     let missing = get(&server, "/assets/index-old.js").await;
