@@ -1932,14 +1932,17 @@ stop_server() { containers moosed | xargs -r $HELD docker stop -t 30 >> "$LOG" 2
 # Puts a backup's files back beside those there now. None are deleted:
 # what the database doesn't name, the server leaves alone.
 put_files_back() { # put_files_back <the backup's folder>
-    local to
+    local to owner mode
     to="$(files_folder)"
     [ -d "$to" ] || fail "Members' files have no folder on this machine's disk (the Docker volume moose_media). $SAFE"
+    # The folder in the backup gives its own to it.
+    owner="$(stat -c %u:%g "$to")" mode="$(stat -c %a "$to")"
     if [ -d "$1/files" ]; then
         cp -aln "$1/files/." "$to/" 2>/dev/null || cp -an "$1/files/." "$to/" 2>> "$LOG" || return 1
     fi
-    # A copy made by another account belongs to that one.
-    chown -R --reference="$to" "$to"
+    # A copy made by another account belongs to that one, and may be for it
+    # alone. Every file is the server's own here.
+    chown -R "$owner" "$to" && chmod "$mode" "$to" && chmod -R u+rwX "$to" || return 1
     # The database that names them is on the disk by itself.
     sync -f "$to" 2>> "$LOG"
 }

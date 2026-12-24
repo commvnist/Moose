@@ -234,6 +234,16 @@ release "$WORK/r7" 99.7.0 "$WORK/key" "$WORK/key"
 night "$WORK/r7"
 check "after a rollback it stays where it is at night too" "runs 99.3.0 && [ \"\$(told newer)\" = yes ]"
 
+# A backup that came by another account's hands isn't the server's own.
+in_files() { docker exec moose-moosed-1 sh -c "echo '$2' > /var/lib/moose/media/$1"; } # in_files <name> <what is in it>
+in_files m0 zero
+does_here backup
+mkdir "$WORK/away" && cp -r "$(newest)" "$WORK/away/b"
+chown -R 0:0 "$WORK/away"
+chmod -R go-rwx "$WORK/away"
+does_here restore "$WORK/away/b" --yes
+check "a backup copied by another account is put back, and the server can write files" "docker exec moose-moosed-1 cat /var/lib/moose/media/m0 | grep -qx zero && in_files m0 again"
+
 does_here uninstall
 check "uninstall takes away what runs at night and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."
 
