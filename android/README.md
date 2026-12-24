@@ -59,6 +59,10 @@ the page tells the app of it (`mooseCall`, `web/src/phoneCall.ts`), and
 `CallService` runs until it ends, with a notification that leads back and can
 leave the call. It says only that there is a call, as a locked screen shows it.
 
+If the page doesn't leave the call when asked to there, it is loaded anew
+after 3 seconds; one that gives no sign for 5 seconds is ended with the app's
+process, so that it can't keep the microphone (`Leave.java`).
+
 Servers in the person's own network: from Android 17 on they don't answer an
 app without a permission. The app asks for it when such a server is opened,
 and never otherwise (`HomeNetwork.java`).

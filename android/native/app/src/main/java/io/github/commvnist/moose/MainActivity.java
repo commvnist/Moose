@@ -35,7 +35,7 @@ public class MainActivity extends BridgeActivity {
         client = new AppWebViewClient(bridge, this, servers);
         bridge.setWebViewClient(client);
         Questions questions = new Questions(this);
-        call = new InCall(this, bridge.getWebView(), questions, () -> room.left());
+        call = new InCall(this, bridge.getWebView(), questions, () -> room.left(), () -> room.restart());
         home = new HomeNetwork(this, bridge.getWebView(), questions);
         AppChromeClient chrome = new AppChromeClient(bridge, this, servers, questions, call::allowed);
         bridge.getWebView().setWebChromeClient(chrome);
