@@ -31,7 +31,7 @@ pub struct Opening {
 }
 
 impl Opening {
-    /// Who sees the channel and shouldn't.
+    /// Who sees the channel and shouldn't, but for this person.
     pub fn outside(&self) -> &BTreeSet<PublicKey> {
         &self.let_in.people
     }
@@ -181,22 +181,28 @@ impl Openings {
     }
 
     /// It is replayed.
-    pub(crate) fn replayed(&mut self, community: Option<&Community>) {
+    pub(crate) fn replayed(&mut self, community: Option<&Community>, me: &PublicKey) {
         self.replays = false;
         if let Some(c) = community {
-            self.look(c);
+            self.look(c, me);
         }
     }
 
-    /// Finds anew which channels are open, and to whom.
-    fn look(&mut self, c: &Community) {
+    /// Finds anew which channels are open, and to whom besides `me`: nobody
+    /// is kept from their own words.
+    fn look(&mut self, c: &Community, me: &PublicKey) {
         self.open.clear();
         let Some(shadow) = &self.shadow else {
             return;
         };
         let accepted = self.accepted.iter();
         let accepted = accepted.map(|(&channel, a)| (channel, a.let_in.clone()));
-        let open = shadow.let_in(c, &accepted.collect());
+        let mut open = shadow.let_in(c, &accepted.collect());
+        open.retain(|_, let_in| {
+            let_in.people.remove(me);
+            // A role nobody holds who shouldn't see it shows it to nobody.
+            !let_in.people.is_empty() || let_in.roles.contains(&EVERYONE)
+        });
         let mut by = shadow.opened_by(c, &open);
         for (channel, let_in) in open {
             let by = by.remove(&channel).unwrap_or(c.owner);
@@ -255,6 +261,7 @@ impl Engine {
         effect: &Effect,
         Judged(before): Judged,
     ) -> Vec<Id> {
+        let me = self.identity();
         let openings = &mut *self.openings;
         let Some(c) = &self.community else {
             return Vec::new();
@@ -291,7 +298,7 @@ impl Engine {
             return Vec::new();
         }
         let waited: Vec<Id> = openings.open.keys().copied().collect();
-        openings.look(c);
+        openings.look(c, &me);
         let still = |channel: &Id| openings.open.contains_key(channel);
         waited.into_iter().filter(|ch| !still(ch)).collect()
     }
@@ -1118,7 +1125,9 @@ pub(crate) mod tests {
             sight(channel, Subject::Role(guests), true),
         );
         says(&mut r, "secret");
-        waits_for(&mut r, &[]);
+        // Which shows it to nobody yet.
+        assert!(r.e.openings.shadow.is_some());
+        assert_eq!(r.e.opening(channel), None);
         gives(&mut r, &by, &nina, vec![guests]);
         step(&mut r, &by, sight(channel, member(&bob), true));
         waits_for(&mut r, &[&nina]);
@@ -1628,6 +1637,33 @@ pub(crate) mod tests {
         assert_eq!(r.e.opening(channel), None);
         step(&mut r, &by, sight(channel, Subject::Role(EVERYONE), false));
         waits_for(&mut r, &[&dana]);
+    }
+
+    /// Mallory's own app, where she let herself in: her words go out. Once
+    /// Eve is in too they wait, and name Eve alone.
+    #[test]
+    fn whoever_was_let_in_isn_t_kept_from_their_own_words() {
+        let mut r = Read::joined();
+        let me = SigningKey::from_seed(&r.e.keys.identity.to_seed());
+        let (by, channel, [eve]) = (r.owner_key(), r.channel, admitted(&mut r));
+        let role = Change::CreateRole(pb::CreateRole {
+            name: "Keepers".into(),
+            permissions: Permissions::MANAGE_ROLES.0,
+            ..Default::default()
+        });
+        r.write(&by, role, None);
+        let keepers = r.log().head_sequence;
+        gives(&mut r, &by, &me, vec![keepers]);
+        r.write(&by, sight(channel, Subject::Role(EVERYONE), false), None);
+        r.e.openings.start(r.log().head_sequence);
+        r.write(&me, sight(channel, member(&me), true), None);
+        assert!(r.e.openings.shadow.is_some());
+        assert_eq!(r.e.opening(channel), None);
+        // By the rules, as she sees it now, but not without the first.
+        r.write(&me, sight(channel, member(&eve), true), None);
+        let opening = r.e.opening(channel).unwrap();
+        assert_eq!(*opening.outside(), [eve.public()].into());
+        agrees(&r);
     }
 
     #[test]

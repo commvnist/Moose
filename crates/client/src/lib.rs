@@ -2953,7 +2953,8 @@ impl Engine {
         for entry in &state.log {
             let _ = engine.take_entry(entry);
         }
-        engine.openings.replayed(engine.community.as_ref());
+        let me = engine.identity();
+        (engine.openings).replayed(engine.community.as_ref(), &me);
         engine.fetching_entries = false;
         engine.statuses_were_seen(&state.statuses_seen);
         engine.restore_unanswered(state.unanswered);
@@ -9378,7 +9379,8 @@ impl Engine {
         for entry in &log {
             let _ = self.take_entry(entry);
         }
-        self.openings.replayed(self.community.as_ref());
+        let me = self.identity();
+        self.openings.replayed(self.community.as_ref(), &me);
         self.events.truncate(events);
         Ok(())
     }
