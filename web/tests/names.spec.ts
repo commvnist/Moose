@@ -216,7 +216,7 @@ test("anyone in a group starts its name anew once nobody came for long", async (
     await page.getByRole("button", { name: "Group details" }).click();
   };
   await show(Date.now() + 2 * 86_400_000);
-  await expect(details.getByText(/If nobody who can read it comes, you can start it anew on /)).toBeVisible();
+  await expect(details.getByText(/If nobody whose app can comes, you can start it anew on /)).toBeVisible();
   await expect(details.getByLabel("Group name")).toHaveCount(0);
   await look(page, "124-group-name-start");
   await show(Date.now() - 1);

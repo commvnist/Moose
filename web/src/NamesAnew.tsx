@@ -128,8 +128,8 @@ export function GroupNameUnread({ client, group, community }: { client: Client; 
     <>
       <p className="muted">
         {due
-          ? "The group's name can't be read on this device, and nobody came who can read it. You can start it anew."
-          : `The group's name can't be read on this device yet. A message from another member brings it back. ${sentence(`If nobody who can read it comes, you can start it anew ${when(from / 1000)}`)}`}
+          ? "This device can't read or change the group's name, and nobody came whose app can. You can start it anew."
+          : `This device can't read or change the group's name yet. A message from another member brings that back. ${sentence(`If nobody whose app can comes, you can start it anew ${when(from / 1000)}`)}`}
       </p>
       {due && (
         <button type="button" onClick={() => void start()}>
