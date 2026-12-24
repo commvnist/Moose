@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package moose.v1;
 
+import "moose/v1/community.proto";
 import "moose/v1/identity.proto";
 import "moose/v1/encryption.proto";
 
@@ -87,6 +88,16 @@ message ClientState {
   // When the newest status seen of each member was set: an older one shown
   // after a restart isn't taken for theirs.
   repeated StatusSeen statuses_seen = 71;
+  // A change sent to the server whose answer hasn't come.
+  UnansweredChange unanswered = 72;
+  // Since when this device has held no key of the names here, Unix ms.
+  uint64 names_lacked_since_ms = 73;
+}
+
+message UnansweredChange {
+  Signed entry = 1;
+  CommunityEntry change = 2; // its `change` alone, the names in it plain
+  bool again = 3;            // the entry went a second time
 }
 
 message StatusSeen {

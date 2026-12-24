@@ -27,6 +27,7 @@ mod status;
 mod telling;
 mod timer;
 mod trust;
+mod unanswered;
 
 pub use call::{ADD_WAIT_MS, COMMIT_WAIT_MS, FrameKey, LEFT_GRACE_MS, UPDATE_EVERY_MS};
 pub use catch_up::MAX_MEMBER_ENTRIES;
@@ -1651,6 +1652,8 @@ pub struct Engine {
     /// key that links others, as that was drawn.
     names_key_due_at: Option<u64>,
     names_key_due_after: Option<KeyId>,
+    /// Since when this device has held no key of the names here, Unix ms.
+    names_lacked_since: Option<u64>,
     /// The changes on their way that may name a key though others may hold
     /// one ([`Engine::change_anew`]).
     anew: Vec<Change>,
@@ -1749,6 +1752,11 @@ pub struct Engine {
     /// The change submitted last, its names plain: signed again, they are
     /// sealed under the key the log names by then.
     submitted: Option<Change>,
+    /// The entry submitted last went out before, on an earlier connection.
+    sent_again: bool,
+    /// One whose answer never came, until the log shows what became of it;
+    /// those queued wait for that.
+    unanswered: Option<unanswered::Unanswered>,
     /// The change at the front was refused once and is being signed again.
     retried: bool,
     /// Times in a row the entry sent last was told STALE_HEAD and is signed
@@ -1820,7 +1828,7 @@ pub struct Engine {
     names_moved: bool,
     /// What the last [`Engine::take`] told of [`Engine::names_lost`] and
     /// [`Engine::may_name_anew`].
-    names_told: (bool, bool),
+    names_told: (bool, bool, Option<u64>),
 }
 
 impl Engine {
@@ -1859,6 +1867,7 @@ impl Engine {
             names_key_telling: None,
             names_key_due_at: None,
             names_key_due_after: None,
+            names_lacked_since: None,
             anew: Vec::new(),
             names_key_row_at: None,
             names_key_looked: false,
@@ -1905,6 +1914,8 @@ impl Engine {
             changes: VecDeque::new(),
             submitting: false,
             submitted: None,
+            sent_again: false,
+            unanswered: None,
             retried: false,
             races: 0,
             offered: None,
@@ -1937,7 +1948,7 @@ impl Engine {
             events: Vec::new(),
             log_moved: false,
             names_moved: false,
-            names_told: (false, false),
+            names_told: (false, false, None),
         })
     }
 
@@ -2772,6 +2783,8 @@ impl Engine {
             names_key_telling: self.names_key_telling.as_ref().map(Telling::saved),
             introduced: self.statuses.introduced,
             statuses_seen: self.statuses_seen(),
+            unanswered: self.unanswered_saved(),
+            names_lacked_since_ms: self.names_lacked_since.unwrap_or_default(),
             sent: self
                 .sent
                 .iter()
@@ -2907,6 +2920,8 @@ impl Engine {
         }
         engine.fetching_entries = false;
         engine.statuses_were_seen(&state.statuses_seen);
+        engine.unanswered = Self::unanswered_restored(state.unanswered);
+        engine.names_lacked_since = Some(state.names_lacked_since_ms).filter(|&at| at != 0);
         engine.measured = placement::Measured::restore(state.measurements, 0);
         for rows in &state.empty_rows {
             if rows.oldest < rows.before {
@@ -3146,7 +3161,12 @@ impl Engine {
     /// Frames to send, in order, and events to show, since the last call.
     pub fn take(&mut self) -> (Vec<Vec<u8>>, Vec<Event>) {
         // These follow from what was read and answered, which has no event.
-        let names = (self.names_lost(), self.may_name_anew());
+        self.note_names_lacked();
+        let names = (
+            self.names_lost(),
+            self.may_name_anew(),
+            self.may_name_anew_at(),
+        );
         if std::mem::replace(&mut self.names_told, names) != names {
             self.events.push(Event::CommunityChanged);
         }
@@ -3565,6 +3585,7 @@ impl Engine {
                 message: "The connection dropped before the upload began. Try again.".into(),
             });
         }
+        self.unanswered = self.unanswered();
         self.requests.clear();
         self.queue.clear();
         self.before_switch = None;
@@ -4801,7 +4822,7 @@ impl Engine {
 
     /// How many changes the server hasn't answered for yet.
     pub fn changes_waiting(&self) -> usize {
-        self.changes.len() + usize::from(self.submitting)
+        self.changes.len() + usize::from(self.submitting || self.unanswered.is_some())
     }
 
     /// When [`Engine::tick`] should next be called (Unix ms): requests
@@ -5776,6 +5797,12 @@ impl Engine {
                 let racing = code == ErrorCode::StaleHead && self.races < tries;
                 self.races = if racing { self.races + 1 } else { 0 };
                 let submitted = self.submitted.take();
+                if std::mem::take(&mut self.sent_again) && code == ErrorCode::StaleHead {
+                    if let Some(change) = submitted {
+                        self.unanswered_refused(&entry, change);
+                    }
+                    return Ok(());
+                }
                 if submitted.as_ref().is_some_and(|c| self.renews_names_key(c)) {
                     // Another entry landed first, or this server takes none
                     // like it: nobody asked for it, so nobody is told.
@@ -6398,6 +6425,7 @@ impl Engine {
         };
         self.submitting = true;
         self.submitted = None;
+        self.sent_again = false;
         self.request(
             Pending::Submit(entry.clone()),
             Request::SubmitEntry(pb::SubmitEntry {
@@ -6450,7 +6478,11 @@ impl Engine {
     }
 
     fn submit_next(&mut self) {
-        if self.submitting || self.fetching_entries || self.giving_back() {
+        if self.submitting
+            || self.fetching_entries
+            || self.giving_back()
+            || self.unanswered.is_some()
+        {
             return;
         }
         let Some(change) = self.changes.pop_front() else {
@@ -6482,7 +6514,12 @@ impl Engine {
         let renews = self.renews_names_key(&change);
         let change = if renews {
             // Another app has named a key, or the nickname is another.
-            let Some(change) = self.nickname_again(c) else {
+            let again = if self.names_keys.roots().is_empty() {
+                self.nickname_anew(c)
+            } else {
+                self.nickname_again(c)
+            };
+            let Some(change) = again else {
                 return self.submit_next();
             };
             change
@@ -6498,7 +6535,19 @@ impl Engine {
         let community = c.kind == pb::SpaceKind::Community;
         let plain = change.clone();
         let mut change = change;
-        let (key, step) = self.names_key_for(c, &change);
+        let (key, step) = if renews && self.names_keys.roots().is_empty() {
+            let (key, step) = names::next_step(&self.keys.identity, c, &self.names_keys);
+            if let Change::SetNickname(n) = &mut change
+                && n.sealed_nickname == [0]
+            {
+                let mine = c.members.get(&self.identity());
+                let plain = mine.map_or("", |m| m.nickname.as_str());
+                n.sealed_nickname = names::seal(&key, names::Field::Nickname, plain.as_bytes());
+            }
+            (Some(key), Some(step))
+        } else {
+            self.names_key_for(c, &change)
+        };
         if let Some(key) = key {
             names::seal_change(&mut change, &key, community);
         }
@@ -6895,6 +6944,7 @@ impl Engine {
         let unnamed = c.names_key_id.is_none() && c.acts_as_owner(&me);
         self.member = c.is_member(&me);
         if !self.member {
+            self.unanswered = None;
             return self.all_outside_ended();
         }
         self.removed = false;
@@ -6908,6 +6958,10 @@ impl Engine {
             let intent = std::mem::replace(&mut self.intent, Intent::SignIn);
             let missing = self.setup_missing(&intent);
             self.changes.extend(missing);
+            if founding {
+                // Part of that setup, which was just judged on the log.
+                self.unanswered = None;
+            }
         }
         if self.signed_in {
             self.publish_report_key();
@@ -6944,6 +6998,7 @@ impl Engine {
         } else {
             self.publish_once_listed();
         }
+        self.settle_unanswered();
         self.submit_next();
         // An unlisted device is refused every channel until its entry lands.
         if listed {
@@ -7357,6 +7412,7 @@ impl Engine {
             self.member = false;
             self.removed = true;
             self.changes.clear();
+            self.unanswered = None;
             self.all_outside_ended();
             let mut written = Vec::new();
             for (&id, ch) in &mut self.channels {
