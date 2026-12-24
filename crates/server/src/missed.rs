@@ -382,18 +382,26 @@ impl Inner {
             }
             return;
         }
-        let of_home = new.relayed.as_ref().map(|home| {
-            let its = self.relayed.get(home).copied().unwrap_or_default();
-            its < MOST_OF_A_HOME && self.count_relayed < MOST_RELAYED
-        });
-        if self.count >= MOST || of_home == Some(false) {
+        let home = new.relayed.as_ref();
+        let of_home = home.map_or(0, |h| self.relayed.get(h).copied().unwrap_or_default());
+        let full = if self.count >= MOST {
+            Some(("in all", MOST))
+        } else if home.is_some() && self.count_relayed >= MOST_RELAYED {
+            Some(("at other homes", MOST_RELAYED))
+        } else if of_home >= MOST_OF_A_HOME {
+            Some(("at this home", MOST_OF_A_HOME))
+        } else {
+            None
+        };
+        if let Some((counted, most)) = full {
             let now = Instant::now();
             if self.warned.is_none_or(|at| now >= at + WARN_EVERY) {
                 self.warned = Some(now);
                 tracing::warn!(
-                    home = new.relayed,
-                    waiting = self.count,
-                    "too many devices may have vanished; more aren't woken late (they catch up when opened)"
+                    home,
+                    counted,
+                    most,
+                    "as many messages as may wait for a sign that a device took them; for one more, a device that vanished isn't woken (it catches up when opened)"
                 );
             }
             return;
