@@ -2454,11 +2454,17 @@ impl CommunityService {
     }
 
     /// Whether a server is still to be told of the failover that brought
-    /// this conversation here.
+    /// this conversation here, and it isn't over a week old: one gone for
+    /// good must not keep a community with its owner.
     async fn failover_open(&self) -> Result<bool, ServerError> {
-        let open =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM failover_notices WHERE space = $1)");
-        Ok(open.bind(self.sql_space()).fetch_one(&self.pool).await?)
+        let open = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM failover_notices
+             WHERE space = $1 AND created_at > now() - make_interval(days => $2))",
+        );
+        let open = open
+            .bind(self.sql_space())
+            .bind(crate::failover::TELL_FOR_DAYS);
+        Ok(open.fetch_one(&self.pool).await?)
     }
 
     fn remember_refused(&self, hash: [u8; 32], now: u64) {
