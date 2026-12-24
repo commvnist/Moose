@@ -1471,7 +1471,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
   const [previewError, setPreviewError] = useState<string | null>(null);
   // Whether the setup link still works; null until the server said.
   const [linkWorks, setLinkWorks] = useState<boolean | null>(founding ? null : true);
-  const [displayName, setDisplayName] = useTypedName("join");
+  const [displayName, setDisplayName] = useTypedName(`join ${"code" in route ? route.code : "token" in route ? route.token : route.page}`);
   /// The name to sign in with: what the display name gives, the one the
   /// person chose instead, and the one the account got.
   const [given, setGiven] = useState(moving ? moving.address.split("@")[0] : "");

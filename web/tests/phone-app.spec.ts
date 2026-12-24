@@ -33,12 +33,13 @@ async function open(page: Page, path: string, account: boolean, phone = true) {
       contentType: "text/javascript",
       body: `self.asked = [];
         const values = { init: { account: ${account} }, lockState: { pin: null, passkey: null, idle: 0, remote: false },
-          preview: { name: "Book club", member_count: 3 }, linkAccept: { address: "ada@here.example" } };
+          preview: { name: "Book club", member_count: 3 }, linkAccept: { address: "ada@here.example" },
+          userName: "ada", passwordRegister: "ada" };
         onmessage = ({ data }) => {
           if (!("id" in data)) return;
           self.asked.push(data.request);
           postMessage({ id: data.id, reply: { ok: true, value: values[data.request.op] ?? null } });
-          if (data.request.op === "init" && ${account}) postMessage({ type: "screen", change: { set: ${JSON.stringify(screen)} } });
+          if ((data.request.op === "init" && ${account}) || data.request.op === "passwordRegister") postMessage({ type: "screen", change: { set: ${JSON.stringify(screen)} } });
         };`,
     }),
   );
@@ -82,6 +83,42 @@ test("the name typed at an invite is there when the app opens it again, and the 
   await expect(nameField(again)).toBeVisible();
   await again.waitForTimeout(300);
   await expect(nameField(again)).toHaveValue("");
+});
+
+/// How many names are kept.
+const keptNames = (page: Page) =>
+  page.evaluate(
+    () =>
+      new Promise<number>((done) => {
+        const opening = indexedDB.open("moose-typed", 1);
+        opening.onsuccess = () => {
+          const count = opening.result.transaction("names").objectStore("names").count();
+          count.onsuccess = () => (opening.result.close(), done(count.result));
+        };
+      }),
+  );
+
+test("the name shows at no other invite, a day at most, and is gone once they are in", async ({ page, context }) => {
+  await open(page, "/invite#abc", false);
+  await nameField(page).fill("Ada");
+  await expect.poll(() => keptNames(page)).toBe(1);
+  const other = await context.newPage();
+  await open(other, "/invite#def", false);
+  await expect(nameField(other)).toBeVisible();
+  await other.waitForTimeout(300);
+  await expect(nameField(other)).toHaveValue("");
+  const late = await context.newPage();
+  await late.clock.install({ time: Date.now() + 25 * 60 * 60 * 1000 });
+  await open(late, "/invite#abc", false);
+  await expect.poll(() => keptNames(late)).toBe(0);
+  await expect(nameField(late)).toHaveValue("");
+
+  await nameField(page).fill("Ada L");
+  await expect.poll(() => keptNames(page)).toBe(1);
+  await page.getByLabel("Choose a password").fill("a long secret of hers");
+  await page.getByRole("button", { name: "Join Book club" }).click();
+  await expect(nameField(page)).toHaveCount(0);
+  await expect.poll(() => keptNames(page)).toBe(0);
 });
 
 test("the website keeps no name", async ({ page, context }) => {
