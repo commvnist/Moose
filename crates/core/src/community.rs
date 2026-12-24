@@ -26,6 +26,7 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, CommunityEntry, Signed, community_entry::Change as PbChange};
@@ -392,6 +393,10 @@ pub struct Community {
     pub removed_bots: BTreeSet<PublicKey>,
     /// Every key that has been a member's here, a member's now included.
     pub been_members: BTreeSet<PublicKey>,
+    /// The entry that first had each identity list each device (by device,
+    /// then identity), kept once it goes: whose a device is that two members
+    /// list ([`Community::lists_before`]).
+    listings: Arc<BTreeMap<(PublicKey, PublicKey), u64>>,
     /// Every key that was a member's and is no longer: its holder went, or
     /// changed to another key.
     pub gone: BTreeMap<PublicKey, Gone>,
@@ -663,7 +668,7 @@ impl Community {
                 bot: None,
             },
         );
-        let community = Community {
+        let mut community = Community {
             kind,
             root_hash: hash,
             head_sequence: 0,
@@ -701,6 +706,7 @@ impl Community {
             retired: BTreeSet::new(),
             removed_bots: BTreeSet::new(),
             been_members: BTreeSet::from([author]),
+            listings: Arc::default(),
             gone: BTreeMap::new(),
             webhooks: BTreeMap::new(),
             hub: None,
@@ -713,6 +719,7 @@ impl Community {
             replica_servers: BTreeSet::new(),
             rights: 0,
         };
+        community.note_listings(&author, 0);
         let applied = Applied {
             sequence: 0,
             hash,
@@ -762,6 +769,14 @@ impl Community {
         let narrows = narrows_rights(&change);
         let was_member = self.is_member(&author);
         let effect = self.change(&context, change)?;
+        match &effect {
+            Effect::MemberJoined(m)
+            | Effect::MemberChanged(m)
+            | Effect::IdentityRotated { new: m, .. } => {
+                self.note_listings(m, entry.sequence);
+            }
+            _ => {}
+        }
         if let Some((who, revoked, listed)) = before {
             // Counted as every release does, since servers and apps compare
             // this number.
@@ -882,6 +897,23 @@ impl Community {
         };
         self.names_steps.insert(names::check_of(&id), step);
         self.names_ids.push(id);
+    }
+
+    fn note_listings(&mut self, member: &PublicKey, sequence: u64) {
+        for device in self.listed_devices(member) {
+            if !self.listings.contains_key(&(device, *member)) {
+                Arc::make_mut(&mut self.listings).insert((device, *member), sequence);
+            }
+        }
+    }
+
+    /// Whether `one` listed `device` before `other` did. A document lists
+    /// devices without their say, and the log shows nobody whose one is; so
+    /// it stays with whoever listed it first, also when they were out since,
+    /// and nobody takes it from them by listing it too.
+    pub(crate) fn lists_before(&self, device: PublicKey, one: PublicKey, other: PublicKey) -> bool {
+        let since = |who| self.listings.get(&(device, who)).copied();
+        (since(one).unwrap_or(u64::MAX), one) < (since(other).unwrap_or(u64::MAX), other)
     }
 
     /// For an `UpdateIdentity`, its subject, how many devices the log holds
