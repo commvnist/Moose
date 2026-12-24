@@ -448,10 +448,10 @@ impl Signer for DeviceSigner<'_> {
 #[derive(Default)]
 struct Verified(std::cell::RefCell<std::collections::HashMap<[u8; 32], (PublicKey, PublicKey)>>);
 
-/// The most certificates a group's [`Verified`] keeps for opening
-/// messages; past this it starts again. A member can sign any number of
+/// The most certificates a group's [`Verified`] keeps; past this, one a
+/// message brings has it start again. A member can sign any number of
 /// device certificates for its own identity.
-const MAX_VERIFIED_SENDERS: usize = 4096;
+const MAX_VERIFIED: usize = 4096;
 
 impl Verified {
     /// Who a message's device certificate belongs to, verified once per
@@ -465,7 +465,7 @@ impl Verified {
         }
         let owner = certificate_owner(certificate)?;
         let mut known = self.0.borrow_mut();
-        if known.len() >= MAX_VERIFIED_SENDERS {
+        if known.len() >= MAX_VERIFIED {
             known.clear();
         }
         known.insert(digest, owner);
@@ -489,7 +489,12 @@ impl Verified {
                 let certificate =
                     Signed::decode(basic.identity()).map_err(|_| EncryptionError::BadCredential)?;
                 let owner = certificate_owner(&certificate)?;
-                self.0.borrow_mut().insert(digest, owner);
+                let mut known = self.0.borrow_mut();
+                // Not begun again here: a group with more leaves than fit
+                // would find none of them the next time.
+                if known.len() < MAX_VERIFIED {
+                    known.insert(digest, owner);
+                }
                 owner
             }
         };
@@ -1754,8 +1759,8 @@ pub struct Group {
     leaving: BTreeMap<(Id, u64), Leaving>,
     /// A key a keyring offered became one held ([`Group::took_offered`]).
     took_offered: bool,
-    /// Device certificates of the messages opened so far.
-    senders: Verified,
+    /// Device certificates of its members and of the messages opened so far.
+    verified: Verified,
     /// The log head the group was last committed under: set by the last
     /// commit, from its group context or, for an add-only commit, its
     /// authenticated data. Kept beside the MLS state.
@@ -2167,7 +2172,7 @@ impl Group {
             channels: BTreeMap::new(),
             leaving: BTreeMap::new(),
             took_offered: false,
-            senders: Verified::default(),
+            verified: Verified::default(),
             head: group_head(mls.extensions()),
             pending_head: None,
             mls,
@@ -2446,7 +2451,7 @@ impl Group {
 
     /// The (identity, device) of every member.
     pub fn members(&self) -> Vec<(PublicKey, PublicKey)> {
-        let verified = Verified::default();
+        let verified = &self.verified;
         self.mls
             .members()
             .filter_map(|m| verified.leaf_owner(&m.credential, &m.signature_key).ok())
@@ -2598,7 +2603,7 @@ impl Group {
             .members()
             .find(|m| m.signature_key == opened.device.as_bytes().as_slice())
             .and_then(|m| {
-                Verified::default()
+                self.verified
                     .leaf_owner(&m.credential, &m.signature_key)
                     .ok()
             });
@@ -2646,7 +2651,7 @@ impl Group {
     fn open_with(&self, envelope: &[u8]) -> Result<(Opened, KeyUsed, bool), EncryptionError> {
         let id = envelope_hash(envelope);
         let (envelope, channel, plaintext, used, committed) = self.decrypt(envelope)?;
-        let checked = verify_sealed_by(&plaintext, &self.senders)?;
+        let checked = verify_sealed_by(&plaintext, &self.verified)?;
         // The signature covers the group and epoch, so a member cannot
         // replay another's message into another group or epoch.
         if checked.channel != channel || checked.epoch != envelope.epoch {
