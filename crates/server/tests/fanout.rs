@@ -648,6 +648,90 @@ async fn a_process_cut_off_from_valkey_sends_its_clients_away_and_the_others_cat
     );
 }
 
+/// A process that hasn't heard yet that a channel moved to another group
+/// doesn't take the group it left for one left behind, which its devices
+/// would start again.
+#[tokio::test]
+async fn a_process_behind_the_log_calls_no_group_in_use_left_behind() {
+    let proxy = Proxy::start().await;
+    let a = shared(fresh_database().await).await;
+    let owner = Person::new();
+    let (mut on_a, _) = Client::login(&a, &owner).await;
+    let token = a.claim_token.clone().unwrap();
+    on_a.submit_with_token(found(&owner), &token).await.unwrap();
+    let bob = Person::new();
+    let entry = on_a.entry(&owner.identity, invite(b"welcome")).await;
+    on_a.submit(entry).await.unwrap();
+    let (mut bob_on_a, _) = Client::login(&a, &bob).await;
+    let entry = bob_on_a.entry(&bob.identity, join(&bob, b"welcome")).await;
+    bob_on_a.submit(entry).await.unwrap();
+    let mut channels = [0i64; 2];
+    for (id, name) in channels.iter_mut().zip(["general", "random"]) {
+        let channel = Change::CreateChannel(pb::CreateChannel {
+            name: name.into(),
+            kind: pb::ChannelKind::Text as i32,
+            ..Default::default()
+        });
+        let entry = on_a.entry(&owner.identity, channel).await;
+        *id = on_a.submit(entry).await.unwrap().sequence as i64;
+    }
+    let [general, random] = channels;
+    // Both in one group, at its fifth epoch.
+    sqlx::query(
+        "INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch)
+         VALUES (0, $1, 5, $2, 0)",
+    )
+    .bind(general)
+    .bind(random)
+    .execute(&a.pool)
+    .await
+    .unwrap();
+    let placed = |channel: i64, start: i64, group: i64| {
+        sqlx::query(
+            "INSERT INTO group_segments (space, channel, channel_start, group_name, group_start)
+             VALUES (0, $1, $2, $3, 0)",
+        )
+        .bind(channel)
+        .bind(start)
+        .bind(group)
+        .execute(&a.pool)
+    };
+    placed(general, 0, general).await.unwrap();
+    placed(random, 0, general).await.unwrap();
+    let b = TestServer::start_configured(a.pool.clone(), |config| {
+        config.valkey_url = Some(proxy.url.clone())
+    })
+    .await;
+    let (mut on_b, _) = Client::login(&b, &owner).await;
+    let commits = async |on_b: &mut Client| {
+        let request = Request::GetCommits(pb::GetCommits {
+            channel: general as u64,
+            ..Default::default()
+        });
+        match on_b.request(request).await.unwrap() {
+            Reply::Commits(c) => c.epoch,
+            other => panic!("unexpected reply {other:?}"),
+        }
+    };
+    assert_eq!(commits(&mut on_b).await, 5);
+
+    // Nothing tells it of the next entry but its own look at the log, every
+    // few seconds.
+    proxy.freeze();
+    let hidden = Change::SetOverwrite(pb::SetOverwrite {
+        target: Some(pb::set_overwrite::Target::Channel(random as u64)),
+        subject: Some(pb::set_overwrite::Subject::Role(
+            moose_core::community::EVERYONE,
+        )),
+        allow: 0,
+        deny: moose_core::permissions::Permissions::VIEW_CHANNEL.0,
+    });
+    let entry = on_a.entry(&owner.identity, hidden).await;
+    on_a.submit(entry).await.unwrap();
+    placed(random, 6, random).await.unwrap();
+    assert_eq!(commits(&mut on_b).await, 5);
+}
+
 #[tokio::test]
 async fn when_valkey_fails_for_every_process_all_keep_serving() {
     let proxy = Proxy::start().await;
