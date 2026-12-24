@@ -7182,7 +7182,8 @@ test("once the device is locked and message text is off, no name is kept for a p
           if (call === "names") kept.splice(0, Infinity, ...rest.map((v) => new TextDecoder().decode(Uint8Array.from(atob(v), (c) => c.charCodeAt(0)))));
           // The keys of RFC 8291's example.
           const keys = { p256dh: "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4", auth: "BTBZMqHH6r4Tts7J_aSIgg" };
-          const answer = call === "register" ? { endpoint: "https://push.example/up", ...keys, by: "ntfy" } : { allowed: "yes", by: "ntfy", endpoint: "https://push.example/up" };
+          const endpoint = (globalThis as { pushAt?: string }).pushAt ?? "https://push.example/up";
+          const answer = call === "register" ? { endpoint, ...keys, by: "ntfy" } : { allowed: "yes", by: "ntfy", endpoint };
           setTimeout(() => bridge.onmessage?.({ data: JSON.stringify({ id, ...answer }) }));
         },
       };
@@ -7209,7 +7210,46 @@ test("once the device is locked and message text is off, no name is kept for a p
   const inApp = () => page.evaluate(() => (globalThis as unknown as { namesKept: string[] }).namesKept.join(" "));
   try {
     const settings = await settingsOf(page, "Notifications");
-    await settings.getByRole("checkbox", { name: /Show notifications/ }).check();
+    // An ntfy only the home network has, then a home that is busy.
+    let status = 403;
+    let slow = 0;
+    const did: string[] = [];
+    await page.context().route("**/v1/push/subscription", async (route) => {
+      const method = route.request().method();
+      if (method === "PUT" && slow) await new Promise((done) => setTimeout(done, slow));
+      did.push(method);
+      return status ? route.fulfill({ status, json: {} }) : route.fallback();
+    });
+    const shown = settings.getByRole("checkbox", { name: /Show notifications/ });
+    await shown.check();
+    await expect(settings.getByText("Your server can't reach ntfy's server, which is only in your own network.")).toBeVisible({ timeout: 30_000 });
+    const back = () => page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    status = 503;
+    await back();
+    await expect(settings.getByText("Your server couldn't take this device's push address just now.")).toBeVisible({ timeout: 30_000 });
+    status = 0;
+    await back();
+    await expect(settings.getByText("closed too, through ntfy.")).toBeVisible({ timeout: 30_000 });
+    // Busy later on, it still has the address it took: nothing is taken away.
+    status = 503;
+    await page.evaluate(() => {
+      Object.assign(globalThis, { pushAt: "https://push.example/up2" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await expect(settings.getByText("Your server couldn't take this device's push address just now. Moose tries again.")).toBeVisible({ timeout: 30_000 });
+    status = 0;
+    await back();
+    await expect(settings.getByText("closed too, through ntfy.")).toBeVisible({ timeout: 30_000 });
+    // Turned off while the home still takes it, nothing stays there.
+    await shown.uncheck();
+    slow = 1_500;
+    await shown.check();
+    await page.waitForTimeout(700);
+    await shown.uncheck();
+    did.length = 0;
+    await expect.poll(() => did.join(" "), { timeout: 10_000 }).toMatch(/PUT DELETE$/);
+    slow = 0;
+    await shown.check();
     await expect(settings.getByText("closed too, through ntfy.")).toBeVisible({ timeout: 30_000 });
     await expect.poll(inApp, { timeout: 30_000 }).toContain("Quilting");
     await table({ id: "AAAAAAAAAAA", name: "Knitting", place: "away.example", conversation: false, until: null });

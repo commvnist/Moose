@@ -132,6 +132,7 @@ import type {
   Deleted,
   PendingMessage,
   Profile,
+  PushTaken,
   ThreadRef,
   ReplyEnvelope,
   Request,
@@ -15221,16 +15222,30 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "pushSubscription": {
       const notify = notifySettings();
       if (!notify || !saved?.token) throw new Problem("Sign in again on this device to turn on push.");
+      let taken: PushTaken = "yes";
       if (!request.subscription) {
         notify.push = { on: false, problem: request.problem ?? "This browser can't receive pushes." };
       } else {
         const r = await authed(saved.token, "PUT", "/v1/push/subscription", request.subscription);
-        notify.push = r.ok ? { on: true } : { on: false, problem: "Your server refused this device's push address." };
+        // 403: its push service has no public address, where a home sends nothing.
+        const lan = `Your server can't reach ${request.by ? `${request.by}'s server` : "this browser's push service"}, which is only in your own network.`;
+        if (!notify.on) {
+          // Turned off meanwhile: the home may have forgotten the earlier one before it took this one.
+          taken = "no";
+          await authed(saved.token, "DELETE", "/v1/push/subscription").catch(() => null);
+        } else if (r.ok) notify.push = { on: true };
+        else if (r.status === 429 || r.status >= 500) {
+          taken = "later";
+          if (!notify.push?.on) notify.push = { on: false, problem: `Your server couldn't take this device's push address just now. ${request.by ? "It is tried again." : "Turn this off and on again later."}` };
+        } else {
+          taken = "no";
+          notify.push = { on: false, problem: r.status === 403 ? lan : "Your server refused this device's push address." };
+        }
       }
       await persist();
       wakeAll();
       push();
-      return null;
+      return taken;
     }
     case "home": {
       const back = saved?.conversations.find((e) => e.conversation === selected);

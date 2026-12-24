@@ -53,7 +53,8 @@ final class Pushes {
                 if (sent.endpoint != null && sent.endpoint.startsWith("http://")) {
                     // The home sends to none of those.
                     book.hear(entry.token(), null, "insecure");
-                    return new Outcome(entry, entry.given() == null ? null : stopped(entry), true);
+                    // No news where none was given yet: the page asked for this one itself.
+                    return new Outcome(entry, entry.given() == null ? null : stopped(entry), entry.given() != null);
                 }
                 if (sent.endpoint == null || !ENDPOINT.matcher(sent.endpoint).matches()) return IGNORED;
                 book.hear(entry.token(), sent.endpoint, null);
@@ -63,7 +64,7 @@ final class Pushes {
             case TEMP_UNAVAILABLE:
                 // It gives the address again once its server is back.
                 book.hear(entry.token(), before.endpoint(), "wait");
-                return new Outcome(entry, null, true);
+                return new Outcome(entry, null, !"wait".equals(before.failed()));
             case REGISTRATION_FAILED:
                 if (before.endpoint() == null) book.hear(entry.token(), null, "ACTION_REQUIRED".equals(sent.reason) ? "action" : "failed");
                 return new Outcome(entry, null, false);

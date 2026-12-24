@@ -150,19 +150,26 @@ public class PushesTest {
         book.keep(book.find(TOKEN).gave(AT));
         // Its server is down: the address stays, and it says so again later.
         Pushes.Outcome down = sent(Pushes.TEMP_UNAVAILABLE, TOKEN, null, null, null, null);
+        assertTrue(down.news());
+        assertFalse(sent(Pushes.TEMP_UNAVAILABLE, TOKEN, null, null, null, null).news());
         assertNotNull(down.entry());
         assertNull(down.notice());
-        assertEquals(new PushBook.Heard(AT, "wait", 3), book.heard(TOKEN));
+        assertEquals(new PushBook.Heard(AT, "wait", 4), book.heard(TOKEN));
         assertTrue(sent(Pushes.NEW_ENDPOINT, TOKEN, null, AT, null, null).news());
-        assertEquals(new PushBook.Heard(AT, null, 4), book.heard(TOKEN));
+        assertEquals(new PushBook.Heard(AT, null, 5), book.heard(TOKEN));
         assertTrue(sent(Pushes.NEW_ENDPOINT, TOKEN, null, AT + "2", null, null).news());
         assertTrue(sent(Pushes.UNREGISTERED, TOKEN, null, null, null, null).news());
     }
 
     @Test
     public void anAddressWithoutHttpsIsSaidToBeOne() throws Exception {
-        assertNull(sent(Pushes.NEW_ENDPOINT, TOKEN, null, "http://192.168.1.2/up", null, null).notice());
+        Pushes.Outcome first = sent(Pushes.NEW_ENDPOINT, TOKEN, null, "http://192.168.1.2/up", null, null);
+        assertNull(first.notice());
+        // Said to the page as the answer to its own question, not as news: it would ask again without end.
+        assertFalse(first.news());
         assertEquals(new PushBook.Heard(null, "insecure", 1), book.heard(TOKEN));
+        book.keep(book.find(TOKEN).gave(AT));
+        assertTrue(sent(Pushes.NEW_ENDPOINT, TOKEN, null, "http://192.168.1.2/up", null, null).news());
     }
 
     @Test
@@ -182,6 +189,25 @@ public class PushesTest {
         PushBook.Entry entry = new PushBook.Entry("ef".repeat(32), ORIGIN, "io.heckel.ntfy", "key", keys, null, Map.of());
         assertThrows(IOException.class, () -> book.keep(entry));
         assertArrayEquals(new String[] { "ef".repeat(32) }, at.list());
+    }
+
+    @Test
+    public void whatComesLateLeavesTheAppsOwnWritesAlone() throws Exception {
+        File writing = new File(folder.getRoot(), "push/" + "cd".repeat(32) + ".new");
+        Files.write(writing.toPath(), new byte[] { 1 });
+        book.hear("ef".repeat(32), AT, null);
+        assertTrue(writing.exists());
+        assertFalse(new File(folder.getRoot(), "push/" + "ef".repeat(32) + ".heard").exists());
+    }
+
+    @Test
+    public void openedAServerTakesAwayItsOwnNotificationsOnly() {
+        String own = Notices.tag(ORIGIN, "k"), other = Notices.tag("https://chat.example.org", "k");
+        assertTrue(Notices.shownBy(ORIGIN, own, Notices.MESSAGE_ID));
+        assertTrue(Notices.shownBy(ORIGIN, Notices.tag(ORIGIN, null), Notices.STOPPED_ID));
+        assertFalse(Notices.shownBy(ORIGIN, own, Notices.ACCOUNT_ID));
+        assertFalse(Notices.shownBy(ORIGIN, other, Notices.MESSAGE_ID));
+        assertFalse(Notices.shownBy(ORIGIN, null, Notices.MESSAGE_ID));
     }
 
     @Test

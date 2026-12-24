@@ -123,7 +123,7 @@ import { mentionOptions } from "./mentions";
 import { KEEPER, KEYRING_AWAY, likelyStore, upper } from "./keyStore";
 import { inApp, useKeyStoreSlow } from "./system";
 import { useTypedName } from "./typedName";
-import { clearBrowser, useNotifications, useOpenedFor } from "./notify";
+import { clearBrowser, noPushes, useNotifications, useOpenedFor } from "./notify";
 import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./protocol";
 import { known, lastActivity, pinned, refOf, repliesOf, replyCount, replyCounts, topLevel } from "./threads";
 import type {
@@ -261,6 +261,7 @@ export function App() {
         setAccount(r.account);
         setArrived(r.account);
         if (!r.account) {
+          noPushes();
           void client
             .request<boolean>({ op: "signupOpen" })
             .then((open) => setSignup((now) => (open && now === "closed" ? "open" : now)));
