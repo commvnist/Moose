@@ -2807,3 +2807,12 @@ test("a change that wasn't made is forgotten with the place it was made in", asy
   await app.worker.evaluate((room) => (globalThis as any).inside.forgetKept(room), ROOM);
   expect(await lostIn()).toEqual([0, 1]);
 });
+
+test("the messages of this device that weren't sent are counted, wherever they were written", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  expect(await ask(app, { op: "unsentCount" })).toBe(0);
+  await write(app, "one");
+  await write(app, "two", OTHER);
+  expect(await ask(app, { op: "unsentCount" })).toBe(2);
+});

@@ -546,6 +546,8 @@ export type Request =
   /// What a key change must make: a new password when the account has one.
   /// `keyHere`: this device can show the recovery key it takes.
   | { op: "keyChangeNeeds" }
+  /// How many messages written on this device weren't sent, or not yet.
+  | { op: "unsentCount" }
   /// Starts a key change: checks the recovery key and asks the home for
   /// the new credentials' ceremonies; answers the passkey's creation
   /// options, or null when no passkey is made.
