@@ -14,6 +14,8 @@ test("a name keeps its letters and loses what nobody sees", () => {
   expect(personName("Ana\u202Egnp\u200B\u0000\n\tB")).toBe("Anagnp B");
   expect(personName("\u3164\u2800\u200B")).toBe("No name");
   expect([...personName("x".repeat(8000))]).toHaveLength(64);
+  // What goes can leave a letter and its accent to become one, and with it what stood behind.
+  expect(personName("e\u200B\u0301\u200D")).toBe("\u00e9");
   for (const real of ["José Ñandú", "می‌خواهم", "क्‍ष", "👩‍👩‍👧 Zoë", "❤️", "李小龍", "O’Brien-Smith"]) expect(personName(real)).toBe(real.normalize("NFC"));
 });
 
