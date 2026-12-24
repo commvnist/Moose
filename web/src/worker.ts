@@ -14759,6 +14759,25 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       push();
       return null;
     }
+    case "nameAnew": {
+      if (request.key !== undefined) {
+        const s = groupOf(request.key);
+        const { failures } = s.screen;
+        s.screen.notice = null;
+        const may = s.session!.name_anew(Date.now());
+        afterSpace(connOf(s)!, s);
+        push();
+        return may && s.screen.failures === failures;
+      }
+      const c = shown(on);
+      const { failures } = c.screen;
+      if (cantTake(c)) return false;
+      c.screen.notice = null;
+      const may = engineOf(c)!.name_anew(Date.now());
+      flush(c);
+      push();
+      return may && c.screen.failures === failures;
+    }
     case "sendAnyway": {
       const c = shown(on);
       engineOf(c)!.send_anyway(request.channel, request.entry, Date.now());

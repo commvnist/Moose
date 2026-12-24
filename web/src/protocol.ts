@@ -237,6 +237,9 @@ export type Request =
   /// `text`, the first of `changesLost` of the community shown or of
   /// conversation `key`, was read.
   | { op: "changeLostRead"; text: string; key?: string }
+  /// Starts the names of the community shown, or of group `key`, anew
+  /// (`nameAnewAt`).
+  | { op: "nameAnew"; key?: string }
   /// Reports a message of the shown community to its moderators: answers
   /// how many moderators it reached.
   | { op: "report"; channel: number; id: number; reason: ReportReason; comment: string }
@@ -923,6 +926,12 @@ export interface View {
     /// This device can open none of the names, others may, and this member
     /// may write them anew by saying so.
     mayNameAnew?: boolean;
+    /// From when on (Unix ms) this member may start the names anew though
+    /// they manage nothing here, as nobody who can read them came; null: not
+    /// at all.
+    nameAnewAt?: number | null;
+    /// Who last did, or named everything anew, and when (Unix seconds).
+    namedAnew?: { by: string; at: number } | null;
     channels: Channel[];
     categories: Category[];
     members: Member[];

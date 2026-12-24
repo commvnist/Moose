@@ -23,7 +23,7 @@ import { goToMessage, Keyboard, lastChannel, useChannelKeys, useWantedChannel } 
 import { useTitle } from "./title";
 import { APP } from "./name";
 import { isLoading, lacksNames } from "./names";
-import { NamesUnread } from "./NamesAnew";
+import { GroupNameUnread, NamedAnew, NamesUnread } from "./NamesAnew";
 import { OpenedNotice } from "./Opened";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
@@ -2536,6 +2536,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
           </ul>
         )}
         <NamesUnread client={client} screen={screen} community={community} />
+        <NamedAnew community={community} />
         <nav aria-label="Channels">
           {(manageChannels || groups[0]?.id === null) && (
             <h3 className="category">
@@ -4955,7 +4956,8 @@ function GroupDetails({
   return (
     <Dialog title="Group details" onClose={onClose} start="dialog">
       <div className="stack">
-        {can(community.permissions, P.manageServer) && !fixed ? (
+        {!fixed && <GroupNameUnread client={client} group={group} community={community} />}
+        {can(community.permissions, P.manageServer) && !fixed && (community.nameAnewAt ?? null) === null ? (
           <form
             className="field-row"
             onSubmit={(e) => {
