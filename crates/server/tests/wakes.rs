@@ -735,11 +735,11 @@ impl Community {
         client
     }
 
-    /// The same in an app that says something as it is hidden.
+    /// The same in an app that says something after a message.
     async fn erin_speaking(&self) -> Client {
         let document = self.erin.document_at(&format!("erin@{DOMAIN}"), 1);
         let (mut client, challenge) = Client::open(&self.server).await;
-        client.speaks_hidden = true;
+        client.says_got = true;
         let ready = client.sign_in(&self.erin, document, challenge).await;
         ready.unwrap();
         client
@@ -790,7 +790,7 @@ async fn a_vanished_device_that_asked_for_every_message_is_woken_for_any() {
 }
 
 /// It answers, and its app speaks after the message: even once its
-/// connection ends as idle, it isn't woken.
+/// connection ends as idle, or breaks off, it isn't woken.
 #[tokio::test]
 async fn a_device_that_took_the_message_is_not_woken() {
     let mut c = community_with(pb::WakeLevel::Mentions, |c| {
@@ -798,7 +798,7 @@ async fn a_device_that_took_the_message_is_not_woken() {
         c.idle_timeout = Duration::from_secs(4);
     })
     .await;
-    let mut at_erin = c.erin_back().await;
+    let mut at_erin = c.erin_speaking().await;
     c.mention_erin().await;
     // Reads the event and the ping behind it, and answers.
     for _ in 0..2 {
@@ -812,6 +812,50 @@ async fn a_device_that_took_the_message_is_not_woken() {
         .await
         .expect("a silent connection is closed as idle")
         .unwrap();
+    c.erin_browser.none().await;
+}
+
+/// The second message comes too soon after the first for a ping of its own.
+#[tokio::test]
+async fn a_device_whose_app_spoke_after_two_messages_is_not_woken_as_its_connection_breaks_off() {
+    let mut c = community_with(pb::WakeLevel::Mentions, within(2)).await;
+    let mut at_erin = c.erin_speaking().await;
+    for _ in 0..2 {
+        c.mention_erin().await;
+        read_a_moment(&mut at_erin).await;
+    }
+    at_erin.head().await;
+    drop(at_erin);
+    c.erin_browser.none().await;
+    c.erin_browser.none().await;
+}
+
+/// The same with the app closed before it said anything.
+#[tokio::test]
+async fn a_device_that_got_two_messages_and_closed_its_connection_is_not_woken() {
+    let mut c = community_with(pb::WakeLevel::Mentions, within(2)).await;
+    let mut at_erin = c.erin_speaking().await;
+    for _ in 0..2 {
+        c.mention_erin().await;
+        read_a_moment(&mut at_erin).await;
+    }
+    at_erin.socket.close(None).await.unwrap();
+    c.erin_browser.none().await;
+    c.erin_browser.none().await;
+}
+
+/// Of an older app nobody knows whether it was read: as in 0.10, it isn't
+/// woken for what its browser got.
+#[tokio::test]
+async fn a_device_whose_older_app_got_the_messages_is_not_woken_as_its_connection_breaks_off() {
+    let mut c = community_with(pb::WakeLevel::Mentions, within(2)).await;
+    let mut at_erin = c.erin_back().await;
+    for _ in 0..2 {
+        c.mention_erin().await;
+        read_a_moment(&mut at_erin).await;
+    }
+    drop(at_erin);
+    c.erin_browser.none().await;
     c.erin_browser.none().await;
 }
 
@@ -833,7 +877,7 @@ async fn a_device_whose_app_sleeps_is_woken_once_its_connection_ends_as_idle() {
     c.erin_browser.none().await;
 }
 
-/// An app that isn't known to speak as it is hidden may have been read just
+/// An app that isn't known to speak after a message may have been read just
 /// before it slept: its device isn't woken then, as in 0.10.
 #[tokio::test]
 async fn a_device_whose_older_app_sleeps_is_not_woken_at_the_idle_end() {
@@ -866,7 +910,7 @@ async fn a_device_that_came_back_and_vanished_again_unheard_is_woken() {
 #[tokio::test]
 async fn a_device_whose_connection_broke_off_with_its_app_silent_is_woken() {
     let mut c = community_with(pb::WakeLevel::Mentions, within(2)).await;
-    let mut at_erin = c.erin_back().await;
+    let mut at_erin = c.erin_speaking().await;
     c.mention_erin().await;
     read_a_moment(&mut at_erin).await;
     drop(at_erin);
@@ -1029,6 +1073,21 @@ async fn relayed(a: &TestServer, b: &TestServer) -> Relayed {
     }
 }
 
+/// Reads for two seconds, and says something now and then.
+async fn reads_and_speaks(client: &mut Client) {
+    for id in 9000..9004 {
+        let half = Duration::from_millis(500);
+        while tokio::time::timeout(half, client.frame()).await.is_ok() {}
+        let asks = pb::ClientFrame {
+            request_id: id,
+            space: client.space,
+            request: Some(Request::GetHead(pb::GetHead::default())),
+        };
+        let asks = WsMessage::Binary(asks.encode_to_vec().into());
+        client.socket.send(asks).await.unwrap();
+    }
+}
+
 /// The hub learns from the home that a device vanished, and only then has
 /// it woken.
 #[tokio::test]
@@ -1043,17 +1102,7 @@ async fn a_device_that_vanished_from_a_relayed_conversation_is_woken_once() {
     let (alice, channel) = (&mut r.chat.at_a_alice, r.chat.channel);
     // He reads, and speaks after it.
     send(alice, channel, r.epoch, None).await;
-    for id in 9000..9004 {
-        let half = Duration::from_millis(500);
-        while tokio::time::timeout(half, r.at_b_bob.frame()).await.is_ok() {}
-        let asks = pb::ClientFrame {
-            request_id: id,
-            space: r.at_b_bob.space,
-            request: Some(Request::GetHead(pb::GetHead::default())),
-        };
-        let asks = WsMessage::Binary(asks.encode_to_vec().into());
-        r.at_b_bob.socket.send(asks).await.unwrap();
-    }
+    reads_and_speaks(&mut r.at_b_bob).await;
     r.browser.none().await;
     r.browser.none().await;
     // Then he is gone, and gone again as soon as he is back.
@@ -1062,6 +1111,33 @@ async fn a_device_that_vanished_from_a_relayed_conversation_is_woken_once() {
     let _again = Client::login_with(&all[1], &r.chat.bob, document).await;
     assert_eq!(r.browser.next().await["k"], "message");
     r.browser.none().await;
+}
+
+/// `person`'s device of `space`, silent for a second.
+fn unheard(space: u64, person: &Person) -> pb::UnheardDevice {
+    pb::UnheardDevice {
+        space,
+        identity: person.id().to_vec(),
+        device: person.device.public().to_vec(),
+        seconds: 1,
+    }
+}
+
+/// `from` tells `to`, a process of a.example, of `devices`: the answer.
+async fn tells(from: &TestServer, to: &TestServer, devices: &[pb::UnheardDevice]) -> u16 {
+    let devices = devices.to_vec();
+    let body = pb::PeerUnheard { devices }.encode_to_vec();
+    let path = "/v1/peer/unheard";
+    let hub = moose_core::address::Host::parse(A).unwrap();
+    let signed = moose_server::peer::sign(&from.app, &hub, "POST", path, &body, now());
+    let answer = reqwest::Client::new()
+        .post(format!("http://{}{path}", to.addr))
+        .header("moose-peer", signed)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    answer.status().as_u16()
 }
 
 /// The word of a home reaches the process that stored the message, and only
@@ -1084,28 +1160,8 @@ async fn a_home_s_word_reaches_the_process_that_knows_what_was_missed() {
     let config = a.app.config.clone();
     let second = TestServer::start_configured(a.pool.clone(), |c| *c = config).await;
     send(&mut r.chat.at_a_alice, r.chat.channel, r.epoch, None).await;
-    let body = pb::PeerUnheard {
-        devices: vec![pb::UnheardDevice {
-            space: r.chat.space,
-            identity: r.chat.bob.id().to_vec(),
-            device: r.chat.bob.device.public().to_vec(),
-            seconds: 1,
-        }],
-    }
-    .encode_to_vec();
-    let tell = async |from: &TestServer| {
-        let path = "/v1/peer/unheard";
-        let hub = moose_core::address::Host::parse(A).unwrap();
-        let signed = moose_server::peer::sign(&from.app, &hub, "POST", path, &body, now());
-        let answer = reqwest::Client::new()
-            .post(format!("http://{}{path}", second.addr))
-            .header("moose-peer", signed)
-            .body(body.clone())
-            .send()
-            .await
-            .unwrap();
-        answer.status().as_u16()
-    };
+    let silent = [unheard(r.chat.space, &r.chat.bob)];
+    let tell = async |from: &TestServer| tells(from, &second, &silent).await;
     // A stranger's word is passed over.
     assert_eq!(tell(&all[2]).await, 200);
     r.browser.none().await;

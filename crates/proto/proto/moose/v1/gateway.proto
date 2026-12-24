@@ -138,11 +138,10 @@ message Auth {
   // on it. One that isn't told announces nobody it holds nothing on until
   // the app says so (SetStatus.hidden), for 10 seconds at most.
   Hidden hidden = 4;
-  // The app says something, as GetHead, when it is hidden having got a
-  // message, and on each it gets while hidden. So one that stays silent
-  // after a message until its connection is closed as idle was put to sleep
-  // before it, and is woken.
-  bool speaks_hidden = 5;
+  // The app says something, as GetHead, within about a second of each
+  // message, wherever its device has a wake set. So one whose connection
+  // ends before that hasn't got it, and is woken.
+  bool says_got = 5;
 }
 
 enum Hidden {

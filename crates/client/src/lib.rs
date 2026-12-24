@@ -5362,7 +5362,7 @@ impl Engine {
                 challenge_signature: Some(signature),
                 hidden: self.hidden_said().into(),
                 // By `keep_open`, which the app calls then.
-                speaks_hidden: true,
+                says_got: true,
             }),
         );
         Ok(())

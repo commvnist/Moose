@@ -1859,7 +1859,7 @@ test("a connection that has sent nothing for a minute asks its server something,
   expect(await at(120_000)).toBe(2);
 });
 
-test("an app that got a message tells its server so as it is hidden, and on each message while it is", async ({ context }) => {
+test("an app that got a message tells its server so, where this device has a wake set", async ({ context }) => {
   await device(context);
   const app = await tab(context);
   await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
@@ -1883,21 +1883,36 @@ test("an app that got a message tells its server so as it is hidden, and on each
   // A length of two bytes, then the event's kind (gateway.proto).
   const message = [0x1a, 0x80, 0x01, 0x32, 0x00];
   const presence = [0x1a, 0x02, 0x3a, 0x00];
-  await gets(...presence);
-  await ask(app, { op: "hidden", hidden: true });
-  expect(await asked()).toBe(0);
-  await ask(app, { op: "hidden", hidden: false });
+  const wake = (level: string, room: string | null) =>
+    app.worker.evaluate(
+      ([home, level, room]) => {
+        const c = (globalThis as any).inside.conns.get(home);
+        (room ? c.spaces.get(room) : c).wakeAsked = level;
+      },
+      [HOME, level, room] as const,
+    );
+  const quiet = async (so: number) => {
+    await app.page.waitForTimeout(1500);
+    expect(await asked()).toBe(so);
+  };
+  // No wake is set there.
+  await wake("none", null);
   await gets(...message);
-  expect(await asked()).toBe(0);
-  await ask(app, { op: "hidden", hidden: true });
-  expect(await asked()).toBe(1);
-  // Hidden still: another passed on by a hub, and an answer, which is none.
-  await gets(0x2a, 0x07, ...message);
-  await expect.poll(asked).toBe(2);
+  await quiet(0);
+  // Set for the community: once for two together, and not for what is no
+  // message.
+  await wake("mentions", null);
+  await gets(...message);
+  await gets(...message);
+  await quiet(1);
   await gets(0x12, 0x00);
   await gets(...presence);
-  await app.page.waitForTimeout(1500);
-  expect(await asked()).toBe(2);
+  await quiet(1);
+  // For a conversation alone, whose hub passed one on.
+  await wake("none", null);
+  await wake("all", ROOM);
+  await gets(0x2a, 0x07, ...message);
+  await quiet(2);
 });
 
 test("what a community followed at another server says is kept, shown at the next start, and goes when it is due", async ({ context }) => {

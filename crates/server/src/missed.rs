@@ -9,18 +9,15 @@
 //! asked of a device nothing arrived for, so a phone at rest is left alone,
 //! and one is asked at most once every `ASK_EVERY`. Then:
 //!
-//! - It answers, and its app says something afterwards: it has the message.
 //! - It doesn't answer within `Config::answer_within`: it is woken.
-//! - The connection breaks off before the app said something: the device is
-//!   woken, unless it is back within as much time and its app speaks.
-//! - The connection is closed in good order: so too, but an answer is enough.
-//!   A proxy in front of this server closes a dead one like that as well.
-//! - It answers, and the app stays silent until the connection is closed as
-//!   idle: the network is there and the app sleeps. It is woken then, if the
-//!   app is one that speaks as it is hidden (`Auth.speaks_hidden`). Of
-//!   another nobody knows whether it was read just before.
-//!
-//! A new connection shows nothing until its app has said something on it.
+//! - It answers, and its app is one that says something after a message
+//!   (`Auth.says_got`, from 0.11): only that shows that it has it. If the
+//!   connection ends before, the device is woken: at once where it was closed
+//!   as idle, as the app sleeps, else unless it is back within as much time
+//!   and its app speaks. One closed in good order with nothing unanswered
+//!   isn't. A proxy in front of this server closes a dead one like that too.
+//! - It answers, and its app is older: it isn't woken, as before 0.11, since
+//!   nobody knows whether the message was read.
 //!
 //! A conversation relayed through the device's home (relay.rs) has its
 //! message at the hub and its connection at the home. So the home asks, and
@@ -105,8 +102,8 @@ pub struct Line {
     device: PublicKey,
     opened: Instant,
     within: Duration,
-    /// Its app says something as it is hidden, if it got a message.
-    speaks_hidden: bool,
+    /// Its app says something after each message (`Auth.says_got`).
+    says_got: bool,
     state: Mutex<Signs>,
     wanted: Notify,
 }
@@ -133,7 +130,7 @@ impl Line {
         identity: PublicKey,
         device: PublicKey,
         within: Duration,
-        speaks_hidden: bool,
+        says_got: bool,
     ) -> Self {
         let now = Instant::now();
         Self {
@@ -142,7 +139,7 @@ impl Line {
             device,
             opened: now,
             within,
-            speaks_hidden,
+            says_got,
             state: Mutex::new(Signs {
                 heard: None,
                 reached: None,
@@ -225,6 +222,27 @@ impl Line {
         true
     }
 
+    /// Until when its app had all there was. `end` is how the connection
+    /// ended, if it did.
+    fn had(&self, end: Option<End>) -> Option<Instant> {
+        let now = Instant::now();
+        let signs = self.signs();
+        if self.says_got && end != Some(End::Closed) {
+            return signs.heard;
+        }
+        // What came since the last answer, too soon for another ping, counts
+        // as arrived.
+        let all = end.is_some() && signs.asked.is_none() && signs.due.is_none_or(|due| due > now);
+        let arrived = signs.reached.map(|at| if all { now } else { at });
+        // An older app that speaks read what came before it signed in.
+        let heard = if self.says_got {
+            signs.heard
+        } else {
+            signs.heard.map(|_| self.opened)
+        };
+        heard.max(arrived)
+    }
+
     /// Whether it left a ping unanswered, or couldn't even be sent one.
     fn is_silent(&self, now: Instant) -> bool {
         let signs = self.signs();
@@ -232,25 +250,9 @@ impl Line {
         since.is_some_and(|since| now >= since + self.within)
     }
 
-    fn reached(&self) -> Option<Instant> {
-        self.signs().reached
-    }
-
     /// When it last gave a sign of life.
     fn alive(&self) -> Instant {
-        self.reached().unwrap_or(self.opened)
-    }
-
-    /// Until when its app had all there was: once it speaks it reads what
-    /// came before it signed in.
-    fn had(&self) -> Option<Instant> {
-        let signs = self.signs();
-        let heard = signs.heard?;
-        Some(
-            signs
-                .reached
-                .map_or(self.opened, |r| r.min(heard).max(self.opened)),
-        )
+        self.signs().reached.unwrap_or(self.opened)
     }
 }
 
@@ -263,16 +265,11 @@ pub(crate) struct Held {
 }
 
 impl Held {
-    pub fn new(
-        app: &Arc<App>,
-        identity: PublicKey,
-        device: PublicKey,
-        speaks_hidden: bool,
-    ) -> Self {
+    pub fn new(app: &Arc<App>, identity: PublicKey, device: PublicKey, says_got: bool) -> Self {
         let within = app.config.answer_within;
         Self {
             app: app.clone(),
-            line: app.missed.open(identity, device, within, speaks_hidden),
+            line: app.missed.open(identity, device, within, says_got),
             end: End::Broken,
         }
     }
@@ -454,12 +451,12 @@ impl Missed {
         identity: PublicKey,
         device: PublicKey,
         within: Duration,
-        speaks_hidden: bool,
+        says_got: bool,
     ) -> Arc<Line> {
         let mut inner = self.inner();
         inner.opened += 1;
         let number = inner.opened;
-        let line = Arc::new(Line::new(number, identity, device, within, speaks_hidden));
+        let line = Arc::new(Line::new(number, identity, device, within, says_got));
         // It may vanish before its app reads what waits.
         if inner.waiting.contains_key(&device) {
             line.want(line.opened);
@@ -477,20 +474,15 @@ impl Missed {
                 inner.lines.remove(&line.device);
             }
         }
+        let had = line.had(Some(end));
         inner.keep(&line.device, |_, waiting| {
             if waiting.relayed.is_some() {
                 return true;
             }
             // It may be on its way back.
-            waiting.due = now + line.within;
-            let had = match end {
-                End::Broken => line.had(),
-                End::Closed => line.had().max(line.reached()),
-                End::Idle => {
-                    waiting.due = now;
-                    let answered = line.reached().filter(|_| !line.speaks_hidden);
-                    line.had().max(answered)
-                }
+            waiting.due = match end {
+                End::Idle => now,
+                End::Closed | End::Broken => now + line.within,
             };
             let Some(had) = had else { return true };
             waiting.since = waiting.since.max(had);
@@ -587,8 +579,7 @@ impl Missed {
             .collect();
         for device in devices {
             let lines = inner.lines.get(&device).cloned().unwrap_or_default();
-            let had = lines.iter().filter_map(|l| l.had()).max();
-            let reached = lines.iter().filter_map(|l| l.reached()).max();
+            let had = lines.iter().filter_map(|l| l.had(None)).max();
             let answers = lines.iter().any(|l| !l.is_silent(now));
             inner.keep(&device, |space, waiting| {
                 if waiting.due > now {
@@ -598,18 +589,15 @@ impl Missed {
                 {
                     return false;
                 }
-                // What arrived is missed only if the app turns out asleep.
-                let mut what = waiting.what.clone();
-                let arrived = reached.is_some_and(|reached| !what.left_after(reached));
-                if answers || arrived {
+                if answers {
                     waiting.due = now + LOOK_EVERY;
                     return true;
                 }
                 found.push(Miss {
                     space,
                     device,
-                    what,
-                    since: reached.map_or(waiting.since, |r| r.max(waiting.since)),
+                    what: waiting.what.clone(),
+                    since: had.map_or(waiting.since, |had| had.max(waiting.since)),
                 });
                 false
             });

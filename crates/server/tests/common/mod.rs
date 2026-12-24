@@ -303,8 +303,8 @@ pub struct Client {
     pub space: u64,
     /// The space of every frame received, in order.
     pub frame_spaces: Vec<u64>,
-    /// Said as it signs in (`Auth.speaks_hidden`).
-    pub speaks_hidden: bool,
+    /// Said as it signs in (`Auth.says_got`).
+    pub says_got: bool,
 }
 
 impl Client {
@@ -346,7 +346,7 @@ impl Client {
             events: Vec::new(),
             space: 0,
             frame_spaces: Vec::new(),
-            speaks_hidden: false,
+            says_got: false,
         };
         let Frame::Challenge(challenge) = client.frame().await else {
             panic!("expected a challenge first")
@@ -406,7 +406,7 @@ impl Client {
             device_key: person.device.public().to_vec(),
             challenge_signature: Some(signature),
             hidden: hidden.into(),
-            speaks_hidden: self.speaks_hidden,
+            says_got: self.says_got,
         };
         match self.request(Request::Auth(auth)).await {
             Ok(Reply::Ready(ready)) => Ok(ready),
