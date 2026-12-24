@@ -7786,7 +7786,7 @@ test("someone who forgot their password gets on with the recovery key, a new rol
     await dialog.getByLabel("New password").fill("a horse quite new to it");
     await dialog.getByRole("button", { name: "Change", exact: true }).click();
     await expect(dialog.getByRole("alert")).toHaveText("That isn't your current password.", { timeout: 30_000 });
-    await expect(dialog).toContainText("You can still add a device from this one, under Devices.");
+    await expect(dialog).toContainText("you can still add a device from this one, under Devices.");
     await phones(page, dialog, "80-phone-forgot-password");
     await screen(page, "80-forgot-password");
     await dialog.getByRole("button", { name: "Use your recovery key" }).click();
