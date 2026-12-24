@@ -1,12 +1,16 @@
 package io.github.commvnist.moose;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.junit.Before;
@@ -70,7 +74,7 @@ public class PushesTest {
                 assertNull(outcome.notice());
             }
         }
-        assertEquals(new PushBook.Heard(null, null), book.heard(TOKEN));
+        assertEquals(new PushBook.Heard(null, null, 0), book.heard(TOKEN));
         assertEquals(1, new File(folder.getRoot(), "push").list().length);
     }
 
@@ -122,20 +126,62 @@ public class PushesTest {
         assertNull(sent(Pushes.NEW_ENDPOINT, TOKEN, null, AT, null, null).notice());
         // A failure after an address doesn't count.
         assertNotNull(sent(Pushes.REGISTRATION_FAILED, TOKEN, null, null, null, "NETWORK").entry());
-        assertEquals(new PushBook.Heard(AT, null), book.heard(TOKEN));
+        // Said again it is an answer all the same.
+        assertEquals(new PushBook.Heard(AT, null, 2), book.heard(TOKEN));
         assertEquals(Pushes.What.STOPPED, sent(Pushes.NEW_ENDPOINT, TOKEN, null, AT + "2", null, null).notice().what());
         assertEquals(AT + "2", book.heard(TOKEN).endpoint());
         assertEquals(Pushes.What.STOPPED, sent(Pushes.UNREGISTERED, TOKEN, null, null, null, null).notice().what());
         assertNull(sent(Pushes.UNREGISTERED, TOKEN, null, null, null, null).notice());
-        assertEquals(new PushBook.Heard(null, "gone"), book.heard(TOKEN));
+        assertEquals(new PushBook.Heard(null, "gone", 5), book.heard(TOKEN));
     }
 
     @Test
     public void anAddressThatIsNoneIsNotTaken() throws Exception {
-        for (String at : new String[] { null, "", "http://push.example/a", "https://", "https://a b", "https://a\"b", "https://a\\b", "https://a\nb", "https://" + "a".repeat(1000) }) {
+        for (String at : new String[] { null, "", "ftp://push.example/a", "https://", "https://a b", "https://a\"b", "https://a\\b", "https://a\nb", "https://" + "a".repeat(1000) }) {
             assertNull(sent(Pushes.NEW_ENDPOINT, TOKEN, null, at, null, null).entry());
         }
         assertNull(book.heard(TOKEN).endpoint());
+    }
+
+    @Test
+    public void theAppIsToldWhenPushesComeElsewhereOrAgain() throws Exception {
+        assertTrue(sent(Pushes.NEW_ENDPOINT, TOKEN, null, AT, null, null).news());
+        assertFalse(sent(Pushes.NEW_ENDPOINT, TOKEN, null, AT, null, null).news());
+        book.keep(book.find(TOKEN).gave(AT));
+        // Its server is down: the address stays, and it says so again later.
+        Pushes.Outcome down = sent(Pushes.TEMP_UNAVAILABLE, TOKEN, null, null, null, null);
+        assertNotNull(down.entry());
+        assertNull(down.notice());
+        assertEquals(new PushBook.Heard(AT, "wait", 3), book.heard(TOKEN));
+        assertTrue(sent(Pushes.NEW_ENDPOINT, TOKEN, null, AT, null, null).news());
+        assertEquals(new PushBook.Heard(AT, null, 4), book.heard(TOKEN));
+        assertTrue(sent(Pushes.NEW_ENDPOINT, TOKEN, null, AT + "2", null, null).news());
+        assertTrue(sent(Pushes.UNREGISTERED, TOKEN, null, null, null, null).news());
+    }
+
+    @Test
+    public void anAddressWithoutHttpsIsSaidToBeOne() throws Exception {
+        assertNull(sent(Pushes.NEW_ENDPOINT, TOKEN, null, "http://192.168.1.2/up", null, null).notice());
+        assertEquals(new PushBook.Heard(null, "insecure", 1), book.heard(TOKEN));
+    }
+
+    @Test
+    public void aWriteCutShortLeavesNoKeys() throws Exception {
+        File at = new File(folder.getRoot(), "push");
+        // Android ended the app in the middle of one.
+        for (String each : new String[] { TOKEN, "cd".repeat(32), TOKEN + ".heard" }) Files.write(new File(at, each + ".new").toPath(), new byte[] { 1 });
+        book.forget(TOKEN);
+        assertArrayEquals(new String[0], at.list());
+        // One that no entry is there for goes with the next one that is kept.
+        Files.write(new File(at, "cd".repeat(32) + ".new").toPath(), new byte[] { 1 });
+        keep(Map.of());
+        assertArrayEquals(new String[] { TOKEN }, at.list());
+        book.forget(TOKEN);
+        // It failed: something else is where the entry goes.
+        Files.createDirectories(new File(at, "ef".repeat(32) + "/in").toPath());
+        PushBook.Entry entry = new PushBook.Entry("ef".repeat(32), ORIGIN, "io.heckel.ntfy", "key", keys, null, Map.of());
+        assertThrows(IOException.class, () -> book.keep(entry));
+        assertArrayEquals(new String[] { "ef".repeat(32) }, at.list());
     }
 
     @Test
@@ -143,7 +189,7 @@ public class PushesTest {
         sent(Pushes.NEW_ENDPOINT, TOKEN, null, AT, null, null);
         book.forget(TOKEN);
         assertNull(sent(Pushes.NEW_ENDPOINT, TOKEN, null, AT, null, null).entry());
-        book.hear(TOKEN, new PushBook.Heard(AT, null));
+        book.hear(TOKEN, AT, null);
         assertEquals(0, new File(folder.getRoot(), "push").list().length);
         assertNull(book.of(ORIGIN));
     }

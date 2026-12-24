@@ -7,7 +7,7 @@
 import { useEffect, useReducer, useRef, useState, useSyncExternalStore } from "react";
 import { askToKeep, forgetHadAccount } from "./keep";
 import { APP } from "./name";
-import { phonePush, type PhoneState } from "./phonePush";
+import { phonePush, type PhoneState, type PhoneSubscription } from "./phonePush";
 import type { Client, Notice } from "./client";
 import type { NotifyState, Screen, ServerTab, WakeLevel } from "./protocol";
 import { inPhoneApp } from "./system";
@@ -35,6 +35,15 @@ function phoneSaid(state: PhoneState) {
   phoneState = state;
   for (const listener of phoneListeners) listener();
 }
+
+/// The phone's registration for pushes that is under way, if any: one at a
+/// time, as another one beside it can keep it from ever working.
+let registering: Promise<unknown> = Promise.resolve();
+/// Whether the app that delivers pushes answered the latest registration with
+/// an address. One it gave before may be from before it was installed anew.
+let confirmed = false;
+/// The address this page gave the account's home.
+let given: { client: Client; endpoint: string } | null = null;
 
 const onPhone = (changed: () => void) => {
   phoneListeners.add(changed);
@@ -176,26 +185,36 @@ export function useNotifications(client: Client, notify: NotifyState | null | un
     }
     const phone = phonePush;
     // Also after another tab or device turned them off.
-    if (on === false) void phone.off();
-    let given: string | null = null;
+    if (on === false) void phoneOff().catch((e: unknown) => console.warn("moose: pushes not ended:", e));
     // On each return to the app, as the person may have allowed them in
     // Android's settings or installed what delivers them, and that may have
     // given another address.
+    let gone = false;
     const look = async () => {
       if (document.visibilityState !== "visible") return;
+      phoneSaid(await phone.state());
+      await registering;
       const state = await phone.state();
       phoneSaid(state);
-      if (!on || state.allowed !== "yes" || (given && state.endpoint === given)) return;
-      given = await subscribeOnPhone(client, false, comes.current);
+      if (gone || !on || state.allowed !== "yes" || (given?.client === client && state.endpoint === given.endpoint)) return;
+      await subscribeOnPhone(client, false, comes.current);
       phoneSaid(await phone.state());
     };
-    const looks = () => void look();
+    // One after the other: a second one finds what the first one did.
+    let looking: Promise<void> = Promise.resolve();
+    const looks = () => {
+      looking = looking.then(look).catch((e: unknown) => console.warn("moose: notifications not looked at:", e));
+    };
     looks();
+    // The app that delivers them gave another address, or is back.
+    addEventListener("moosepush", looks);
     document.addEventListener("visibilitychange", looks);
     addEventListener("online", looks);
     const names = new BroadcastChannel("moose-push");
     names.onmessage = () => void phone.names();
     return () => {
+      gone = true;
+      removeEventListener("moosepush", looks);
       document.removeEventListener("visibilitychange", looks);
       removeEventListener("online", looks);
       names.close();
@@ -235,21 +254,27 @@ async function subscribe(client: Client) {
   }
 }
 
-/// The same in the Android app. Gives the address the home has now, or null.
+/// The same in the Android app.
 /// `choosing`: the person is there to be asked which app delivers them.
 /// `comes`: pushes came so far, which a home out of reach now doesn't end.
-async function subscribeOnPhone(client: Client, choosing: boolean, comes: boolean): Promise<string | null> {
+async function subscribeOnPhone(client: Client, choosing: boolean, comes: boolean) {
+  given = null;
+  confirmed = false;
   const fail = (problem: string) =>
-    client.request({ op: "pushSubscription", subscription: null, problem }).then(() => null, () => null);
+    client.request({ op: "pushSubscription", subscription: null, problem }).catch(() => {});
   try {
-    const got = await phonePush!.register(await client.request<string>({ op: "pushKey" }), choosing);
-    if (got.error !== undefined) return fail(phoneProblem(got.error, got.by));
+    const key = await client.request<string>({ op: "pushKey" });
+    const got = await phonePush!.register(key, choosing).catch((): PhoneSubscription => ({ error: "failed" }));
+    // The address stays, and it says when it is back.
+    if (got.error === "wait" && comes) return;
+    if (got.error !== undefined) return await fail(phoneProblem(got.error, got.by));
+    confirmed = true;
     const { endpoint, p256dh, auth } = got;
     await client.request({ op: "pushSubscription", subscription: { endpoint, p256dh, auth } });
-    return endpoint;
+    given = { client, endpoint };
   } catch (e) {
-    if (comes) return null;
-    return fail(`Notifications couldn't be set up for when ${APP} is closed (${e instanceof Error ? e.message : String(e)}).`);
+    if (comes) return;
+    await fail(`Notifications couldn't be set up for when ${APP} is closed (${e instanceof Error ? e.message : String(e)}).`);
   }
 }
 
@@ -258,6 +283,8 @@ function phoneProblem(error: string, by: string | null | undefined): string {
   if (error === "none") return `To be notified while ${APP} is closed, install the app ntfy, open it once, then come back here.`;
   if (error === "choose") return `To be notified while ${APP} is closed, turn this off and on again and choose the app that delivers notifications.`;
   if (error === "action") return `To be notified while ${APP} is closed, open ${by ?? "the app that delivers notifications"}, finish setting it up, then come back here.`;
+  if (error === "wait") return `${by ?? "The app that delivers notifications"} can't reach its server just now. Notifications come once it can.`;
+  if (error === "insecure") return `${by ?? "The app that delivers notifications"} uses a server without HTTPS, and ${APP} can't send to one. Choose one with https:// there, then come back here.`;
   return `${by ?? "The app that delivers notifications"} didn't answer, so you aren't notified while ${APP} is closed. Open it, then come back here.`;
 }
 
@@ -274,9 +301,15 @@ export async function clearBrowser() {
   }
 }
 
+function phoneOff() {
+  given = null;
+  confirmed = false;
+  return phonePush?.off() ?? Promise.resolve();
+}
+
 /// Ends this browser's push subscription.
 export async function unsubscribe() {
-  await phonePush?.off();
+  await phoneOff();
   const registration = await navigator.serviceWorker?.getRegistration("/");
   await (await registration?.pushManager.getSubscription())?.unsubscribe();
 }
@@ -288,7 +321,8 @@ export function NotificationSettings({ client }: { client: Client }) {
   const servers: ServerTab[] = screen?.servers.filter((s) => s.member) ?? [];
   const [asked, setAsked] = useState(false);
   useSyncExternalStore(onPhone, () => phoneState);
-  const blocked = supported && permission() === "denied";
+  // Taken back in Android's settings, Android says it may ask again.
+  const blocked = supported && (permission() === "denied" || (notify?.on === true && phoneState?.allowed === "ask"));
   // Shown as asked at once, while the browser asks and the worker saves.
   const [wanted, setWanted] = useState<boolean | null>(null);
   useEffect(() => setWanted(null), [notify?.on]);
@@ -305,11 +339,14 @@ export function NotificationSettings({ client }: { client: Client }) {
       }
       // Some browsers keep the data of a site that may notify.
       void askToKeep(false);
-      await client.request({ op: "notify", on: true });
-      if (phonePush) {
-        await subscribeOnPhone(client, true, false);
-        phoneSaid(await phonePush.state());
-      } else await subscribe(client);
+      const turned = async () => {
+        await client.request({ op: "notify", on: true });
+        await (phonePush ? subscribeOnPhone(client, true, false) : subscribe(client));
+      };
+      const turning = turned();
+      registering = turning.catch(() => {});
+      await turning;
+      if (phonePush) phoneSaid(await phonePush.state());
     } else {
       await unsubscribe().catch(() => {});
       await client.request({ op: "notify", on: false });
@@ -353,7 +390,8 @@ export function NotificationSettings({ client }: { client: Client }) {
         <p className="fine">The browser blocks notifications for this site. Allow them in its site settings, then come back here.</p>
       )}
       {notify?.on && !blocked && notify.push && !notify.push.on && <p className="fine">{notify.push.problem}</p>}
-      {notify?.on && !blocked && notify.push?.on && (
+      {notify?.on && !blocked && notify.push?.on && phoneState?.waits && <p className="fine">{phoneProblem("wait", phoneState.by)}</p>}
+      {notify?.on && !blocked && notify.push?.on && !phoneState?.waits && (!phonePush || confirmed) && (
         <p className="fine">
           They reach this device with {APP} closed too{phoneState?.by ? `, through ${phoneState.by}` : ""}. Pushes carry no message text: it is read here once
           opened.

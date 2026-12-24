@@ -5814,7 +5814,12 @@ function forgetKept(place: string) {
   for (const written of [typed, keptEdits, lost]) for (const key of written.keys()) if (here(key)) written.delete(key);
   (history ?? held)?.forget(place);
   if (saved?.read) delete saved.read[place];
-  if (saved?.notify) delete saved.notify.tokens[place];
+  const token = saved?.notify?.tokens[place];
+  if (saved?.notify && token) {
+    delete saved.notify.tokens[place];
+    // Its name goes too, which a notification could still show.
+    void changePushNames((names) => names.delete(pushId(token))).catch((error: unknown) => console.error("moose: a name push notifications show wasn't deleted:", error));
+  }
 }
 
 /// Whether the shared list says the account left the community of `host`.
@@ -6289,8 +6294,8 @@ async function wake(place: string, k: Keeper, conversation: boolean) {
       notify.tokens[place] ??= made.token;
       void persist();
     }
-    // The account went meanwhile, and what names its places with it.
-    if (!saved) return;
+    // The account or the place went meanwhile, and what names it with it.
+    if (!saved || !notify.tokens[place]) return;
     const token = notify.tokens[place];
     await nameToken(token, place, k, conversation);
     if (!asks || k.session !== session || k.wakeAsked !== level) return;
@@ -6310,6 +6315,9 @@ function wakeNameOf(place: string, k: Keeper, conversation: boolean): string {
   return entry ? title(entry, findSpace(place)) : "a conversation";
 }
 
+/// What a push calls the place `token` is for.
+const pushId = (token: string) => b64(unb64(token).slice(0, 8));
+
 /// What a push with `token`'s id shows: the place's name, kept where the
 /// service worker reads it (it has no other way to know). Where the app is
 /// locked and message text is off, no name is kept, so a locked phone shows
@@ -6317,7 +6325,7 @@ function wakeNameOf(place: string, k: Keeper, conversation: boolean): string {
 async function nameToken(token: string, place: string, k: Keeper, conversation: boolean) {
   const name = (k.wakeName = wakeNameOf(place, k, conversation));
   const hidden = hidesNames();
-  const id = b64(unb64(token).slice(0, 8));
+  const id = pushId(token);
   // While a mute lasts, the service worker shows its pushes without a sound.
   const until = placesNow().get(place)?.until ?? null;
   await changePushNames((names) => names.put({ id, name: hidden ? null : name, place, conversation, until })).catch(() => {});

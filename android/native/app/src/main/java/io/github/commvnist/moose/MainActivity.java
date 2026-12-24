@@ -1,11 +1,15 @@
 package io.github.commvnist.moose;
 
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.net.Uri;
 import android.os.Bundle;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import androidx.activity.EdgeToEdge;
+import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
 import java.util.List;
 import org.json.JSONObject;
@@ -23,6 +27,14 @@ public class MainActivity extends BridgeActivity {
     private RoomWatch room;
     private InCall call;
     private HomeNetwork home;
+
+    private final BroadcastReceiver pushNews = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            WebView view = bridge.getWebView();
+            if (Routes.isAppPage(view.getUrl())) view.evaluateJavascript("dispatchEvent(new Event('moosepush'))", null);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -82,7 +94,9 @@ public class MainActivity extends BridgeActivity {
         super.onStart();
         updates.check();
         room.started();
-        new Notices(this).opened();
+        String shown = Routes.appOrigin(bridge.getWebView().getUrl());
+        if (shown != null) new Notices(this).opened(shown);
+        ContextCompat.registerReceiver(this, pushNews, new IntentFilter(PushReceiver.NEWS), ContextCompat.RECEIVER_NOT_EXPORTED);
         // The microphone may have been allowed in the settings meanwhile.
         call.allowed();
         home.opened(bridge.getWebView().getUrl());
@@ -91,6 +105,8 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onStop() {
         super.onStop();
+        // Out of sight it isn't needed: the page looks again when it is back.
+        unregisterReceiver(pushNews);
         room.stopped();
     }
 

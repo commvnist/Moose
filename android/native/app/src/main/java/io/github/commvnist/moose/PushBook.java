@@ -24,6 +24,7 @@ final class PushBook {
     private static final Pattern TOKEN = Pattern.compile("[0-9a-f]{64}");
     private static final String HEARD = ".heard";
     private static final String FRONT = "front";
+    private static final String NEXT = ".new";
 
     /** A place a push can come from, as the page calls it; `name` is null where none may be kept. */
     record Place(String name, String place, boolean conversation, Long until) {
@@ -44,8 +45,13 @@ final class PushBook {
         }
     }
 
-    /** What the distributor said last: an address, or why there is none. */
-    record Heard(String endpoint, String failed) {}
+    /**
+     * What the distributor said last: an address, or why there is none, or
+     * "wait" beside the address while its server is down. `answers` counts all
+     * it said, also the same again: only that tells an answer to a registration
+     * from what was there before it.
+     */
+    record Heard(String endpoint, String failed, long answers) {}
 
     private final File at;
 
@@ -81,6 +87,7 @@ final class PushBook {
     }
 
     void keep(Entry entry) throws IOException {
+        sweep();
         Properties kept = new Properties();
         put(kept, "origin", entry.origin());
         put(kept, "distributor", entry.distributor());
@@ -106,19 +113,23 @@ final class PushBook {
     void forget(String token) throws IOException {
         Files.deleteIfExists(new File(at, token).toPath());
         Files.deleteIfExists(new File(at, token + HEARD).toPath());
+        Files.deleteIfExists(new File(at, token + HEARD + NEXT).toPath());
+        sweep();
         String[] left = at.list();
         if (left != null && Arrays.stream(left).noneMatch(name -> TOKEN.matcher(name).matches())) Files.deleteIfExists(new File(at, FRONT).toPath());
     }
 
     Heard heard(String token) {
         Properties kept = read(token + HEARD);
-        return kept == null ? new Heard(null, null) : new Heard(kept.getProperty("endpoint"), kept.getProperty("failed"));
+        return kept == null ? new Heard(null, null, 0) : new Heard(kept.getProperty("endpoint"), kept.getProperty("failed"), Long.parseLong(kept.getProperty("answers", "0")));
     }
 
-    void hear(String token, Heard heard) throws IOException {
+    void hear(String token, String endpoint, String failed) throws IOException {
+        long before = heard(token).answers();
         Properties kept = new Properties();
-        put(kept, "endpoint", heard.endpoint());
-        put(kept, "failed", heard.failed());
+        put(kept, "endpoint", endpoint);
+        put(kept, "failed", failed);
+        put(kept, "answers", Long.toString(before + 1));
         write(token + HEARD, kept);
         // Forgotten meanwhile.
         if (!new File(at, token).exists()) forget(token);
@@ -135,6 +146,15 @@ final class PushBook {
         Properties kept = new Properties();
         put(kept, "origin", origin);
         write(FRONT, kept);
+    }
+
+    /** Deletes what a write of an entry left that was cut short: it holds the keys. Only the app writes those, one after the other. */
+    private void sweep() throws IOException {
+        String[] names = at.list();
+        if (names == null) return;
+        for (String name : names) {
+            if (name.endsWith(NEXT) && TOKEN.matcher(name.substring(0, name.length() - NEXT.length())).matches()) Files.deleteIfExists(new File(at, name).toPath());
+        }
     }
 
     private static void put(Properties kept, String name, String value) {
@@ -157,10 +177,14 @@ final class PushBook {
     /** Whole or not at all, as another process may read it or this one may end. */
     private void write(String name, Properties kept) throws IOException {
         Files.createDirectories(at.toPath());
-        File next = new File(at, name + ".new");
-        try (OutputStream out = new FileOutputStream(next)) {
-            kept.store(out, null);
+        File next = new File(at, name + NEXT);
+        try {
+            try (OutputStream out = new FileOutputStream(next)) {
+                kept.store(out, null);
+            }
+            Files.move(next.toPath(), new File(at, name).toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } finally {
+            Files.deleteIfExists(next.toPath());
         }
-        Files.move(next.toPath(), new File(at, name).toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
     }
 }

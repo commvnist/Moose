@@ -14,6 +14,7 @@ import android.provider.Settings;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.lifecycle.Lifecycle;
 import java.util.List;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -45,6 +46,15 @@ final class PushPhone implements PushBridge.Phone {
     }
 
     @Override
+    public long installed(String distributor) {
+        try {
+            return activity.getPackageManager().getPackageInfo(distributor, 0).firstInstallTime;
+        } catch (PackageManager.NameNotFoundException e) {
+            return 0;
+        }
+    }
+
+    @Override
     public String label(String distributor) {
         PackageManager packages = activity.getPackageManager();
         try {
@@ -71,18 +81,18 @@ final class PushPhone implements PushBridge.Phone {
     }
 
     @Override
-    public void register(PushBook.Entry entry, boolean raise) {
-        Runnable register = () -> send(new Intent(REGISTER).putExtra("vapid", entry.vapid()), entry);
-        if (!raise) {
-            register.run();
-            return;
-        }
+    public void register(PushBook.Entry entry) {
+        send(new Intent(REGISTER).putExtra("vapid", entry.vapid()), entry);
+    }
+
+    @Override
+    public void raise(String distributor, Runnable then) {
         activity.runOnUiThread(() -> {
             wasUp();
-            once = register;
+            once = then;
             try {
                 // The page a distributor has for this: it closes by itself.
-                up.launch(new Intent(Intent.ACTION_VIEW, Uri.parse("unifiedpush://link")).setPackage(entry.distributor()));
+                up.launch(new Intent(Intent.ACTION_VIEW, Uri.parse("unifiedpush://link")).setPackage(distributor));
             } catch (ActivityNotFoundException | SecurityException | IllegalStateException e) {
                 wasUp();
             }
@@ -145,6 +155,13 @@ final class PushPhone implements PushBridge.Phone {
     @Override
     public void clear(String origin) {
         notices.clear(origin);
+    }
+
+    @Override
+    public void opened(String origin) {
+        activity.runOnUiThread(() -> {
+            if (activity.getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.STARTED)) notices.opened(origin);
+        });
     }
 
     @Override

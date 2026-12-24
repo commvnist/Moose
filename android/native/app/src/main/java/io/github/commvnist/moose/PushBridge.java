@@ -11,7 +11,9 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -33,7 +35,7 @@ import java.util.regex.Pattern;
  * The page sends "&lt;id&gt; &lt;call&gt;" and the call's values, each in
  * base64 after a space, and gets JSON with the same id:
  *
- *   state                     whether Android lets the app notify, which app brings pushes and to what address
+ *   state                     whether Android lets the app notify, which app brings pushes, to what address, and whether that one waits for its server
  *   allow                     the same, once the person was asked
  *   register vapid ask        the address and keys for the home, or why there are none; only with ask "1" may it ask the person
  *   names (id name place conversation until)*   what a push's places are called
@@ -52,6 +54,10 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
     /** How often, and how many times, an address is looked for: a distributor may have to reach its server first. */
     private static final long LOOK_MS = 250;
     private static final int LOOKS = 60;
+    /** What Pushes hears while the distributor's server is down. */
+    private static final String WAIT = "wait";
+    /** The reasons for no address that the page has its own words for. */
+    private static final Set<String> TOLD = Set.of("action", "insecure", WAIT);
     private static final SecureRandom RANDOM = new SecureRandom();
     /** One at a time, so that no two calls write one file, also over an activity made again. */
     private static final ScheduledExecutorService WORK = Executors.newSingleThreadScheduledExecutor();
@@ -60,12 +66,15 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
     interface Phone {
         /** The packages that can deliver pushes. */
         List<String> distributors();
+        /** When `distributor` was installed, or 0 if it isn't there. */
+        long installed(String distributor);
         /** What the person knows `distributor` by. */
         String label(String distributor);
         /** Asks which of `distributors` to use; null if none was chosen. */
         void choose(List<String> distributors, Consumer<String> chosen);
-        /** `raise`: brings the distributor before the person for a moment first. */
-        void register(PushBook.Entry entry, boolean raise);
+        /** Brings `distributor` before the person for a moment; then, or if that can't be, runs `up` once. */
+        void raise(String distributor, Runnable up);
+        void register(PushBook.Entry entry);
         void unregister(PushBook.Entry entry);
         boolean allowed();
         /** Whether Android may still ask the person. */
@@ -75,7 +84,24 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
         void show(String origin, String place, boolean conversation, String title, String body);
         void close(String origin, String place);
         void clear(String origin);
+        /** The page of `origin` is there now: if the person looks at it, it shows itself what is new. */
+        void opened(String origin);
         void settings();
+    }
+
+    /** A registration the distributor hasn't answered yet, and the page's calls that wait for that. */
+    private static final class Asked {
+        final String origin;
+        final String token;
+        final List<Consumer<String>> waiting = new ArrayList<>();
+        boolean raised;
+        /** Counts how often it was begun: only the last one is looked at. */
+        int round;
+
+        Asked(PushBook.Entry entry) {
+            origin = entry.origin();
+            token = entry.token();
+        }
     }
 
     private final PushBook book;
@@ -83,6 +109,14 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
     private final Set<String> appOrigins;
     /** The distributors that were brought before the person since the app started. */
     private final Set<String> raised = new HashSet<>();
+    /** What waits until a distributor is up. Registered before, it would begin out of sight, which being brought up then doesn't mend. */
+    private final Map<String, List<Runnable>> rising = new HashMap<>();
+    /** By the page's origin. */
+    private final Map<String, Asked> open = new HashMap<>();
+    /** When the distributor that last answered for an origin was installed. */
+    private final Map<String, Long> installs = new HashMap<>();
+    /** Whether Android answered for the person, who refused for good. */
+    private boolean refused;
 
     PushBridge(PushBook book, Phone phone, Set<String> appOrigins) {
         this.book = book;
@@ -99,6 +133,7 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
 
     /** The app shows the page of `origin`. */
     void front(String origin) {
+        phone.opened(origin);
         WORK.execute(() -> {
             try {
                 book.front(origin);
@@ -149,13 +184,28 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
         }
     }
 
+    private void attempt(Asked asked, Step step) {
+        attempt(answer -> answer(asked, answer), step);
+    }
+
+    private void answer(Asked asked, String fields) {
+        asked.round++;
+        open.remove(asked.origin, asked);
+        List<Consumer<String>> waiting = List.copyOf(asked.waiting);
+        asked.waiting.clear();
+        for (Consumer<String> each : waiting) each.accept(fields);
+    }
+
     private void call(Executor work, String origin, String call, String[] with, Consumer<String> done) throws IOException, GeneralSecurityException {
         String ok = "\"ok\":true";
         switch (call.equals("names") ? call : call + " " + with.length) {
-            case "state 0" -> done.accept(state(origin, phone.asks()));
+            case "state 0" -> done.accept(state(origin));
             case "allow 0" -> {
-                if (phone.allowed()) done.accept(state(origin, true));
-                else phone.ask(asked -> work.execute(() -> attempt(done, () -> done.accept(state(origin, asked)))));
+                if (phone.allowed()) done.accept(state(origin));
+                else phone.ask(asked -> work.execute(() -> attempt(done, () -> {
+                    refused = !asked;
+                    done.accept(state(origin));
+                })));
             }
             case "register 2" -> register(work, origin, with[0], with[1].equals("1"), done);
             case "names" -> {
@@ -184,10 +234,17 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
         }
     }
 
-    private String state(String origin, boolean asks) {
+    private String state(String origin) {
         PushBook.Entry entry = book.of(origin);
-        String endpoint = entry == null ? null : book.heard(entry.token()).endpoint();
-        return "\"allowed\":\"" + (phone.allowed() ? "yes" : asks ? "ask" : "no") + "\",\"endpoint\":" + quoted(endpoint) + ",\"by\":" + by(entry);
+        PushBook.Heard heard = entry == null ? null : book.heard(entry.token());
+        // Gone or installed anew since it answered, it brings nothing there any
+        // more: the page registers again.
+        Long since = installs.get(origin);
+        boolean same = heard != null && (since == null || since == phone.installed(entry.distributor()));
+        boolean allowed = phone.allowed();
+        if (allowed) refused = false;
+        return "\"allowed\":\"" + (allowed ? "yes" : phone.asks() && !refused ? "ask" : "no") + "\",\"endpoint\":" + quoted(same ? heard.endpoint() : null)
+                + ",\"by\":" + by(entry) + ",\"waits\":" + (heard != null && WAIT.equals(heard.failed()));
     }
 
     private void register(Executor work, String origin, String vapid, boolean ask, Consumer<String> done) throws IOException, GeneralSecurityException {
@@ -199,12 +256,9 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
         raised.retainAll(there);
         PushBook.Entry entry = book.of(origin);
         String kept = entry != null && there.contains(entry.distributor()) ? entry.distributor() : null;
-        // Another address than the one it gave: it was installed anew, or lost
-        // what it had. It began again out of sight, so once more from the start.
-        boolean anew = kept != null && movedOn(entry);
-        if (anew) raised.remove(kept);
+        String failed = entry == null ? null : book.heard(entry.token()).failed();
         // A token that failed or ended isn't used again.
-        if (entry != null && (kept == null || anew || !entry.vapid().equals(vapid) || book.heard(entry.token()).failed() != null)) {
+        if (entry != null && (kept == null || !entry.vapid().equals(vapid) || (failed != null && !failed.equals(WAIT)))) {
             drop(entry);
             entry = null;
         }
@@ -222,11 +276,6 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
                 else begin(work, make(origin, chosen, vapid), true, done);
             })));
         }
-    }
-
-    private boolean movedOn(PushBook.Entry entry) {
-        String now = book.heard(entry.token()).endpoint();
-        return now != null && entry.given() != null && !now.equals(entry.given());
     }
 
     private PushBook.Entry make(String origin, String distributor, String vapid) throws IOException, GeneralSecurityException {
@@ -253,29 +302,70 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
      * with its first registration: without that, ntfy gave an address and
      * fetched nothing until it was next opened. So it is brought up for that,
      * but by itself only once, as the page asks again when it is back in sight.
+     * One registration at a time: who asks meanwhile gets the same answer.
      */
     private void begin(Executor work, PushBook.Entry entry, boolean ask, Consumer<String> done) throws IOException {
         book.front(entry.origin());
-        boolean first = book.heard(entry.token()).endpoint() == null;
-        phone.register(entry, first && (raised.add(entry.distributor()) || ask));
-        look(work, entry.token(), LOOKS, done);
+        Asked before = open.get(entry.origin());
+        boolean joins = before != null && before.token.equals(entry.token());
+        Asked asked = joins ? before : new Asked(entry);
+        if (!joins) open.put(entry.origin(), asked);
+        asked.waiting.add(done);
+        if (joins && asked.raised) return;
+        String by = entry.distributor();
+        boolean raise = book.heard(entry.token()).endpoint() == null && (raised.add(by) || ask);
+        if (joins && !raise) return;
+        asked.raised = raise;
+        int round = ++asked.round;
+        Runnable register = () -> attempt(asked, () -> send(work, asked, round));
+        if (rising.containsKey(by)) {
+            rising.get(by).add(register);
+        } else if (raise) {
+            rising.put(by, new ArrayList<>(List.of(register)));
+            phone.raise(by, () -> work.execute(() -> rising.remove(by).forEach(Runnable::run)));
+        } else {
+            register.run();
+        }
     }
 
-    private void look(Executor work, String token, int left, Consumer<String> done) throws IOException {
-        PushBook.Entry entry = book.find(token);
-        PushBook.Heard heard = book.heard(token);
-        if (entry == null || heard.failed() != null || (heard.endpoint() == null && left == 0)) {
-            done.accept("\"error\":\"" + ("action".equals(heard.failed()) ? "action" : "failed") + "\",\"by\":" + by(entry));
-            return;
-        }
-        if (heard.endpoint() == null) {
-            Runnable again = () -> attempt(done, () -> look(work, token, left - 1, done));
+    private void send(Executor work, Asked asked, int round) throws IOException, GeneralSecurityException {
+        if (asked.round != round) return;
+        PushBook.Entry entry = book.find(asked.token);
+        // Turned off meanwhile, it isn't registered after all.
+        long before = book.heard(asked.token).answers();
+        if (entry != null) phone.register(entry);
+        look(work, asked, round, before, LOOKS);
+    }
+
+    /** Waits until the distributor said something after `before`: what it said earlier may be from before it was installed anew. */
+    private void look(Executor work, Asked asked, int round, long before, int left) throws IOException, GeneralSecurityException {
+        if (asked.round != round) return;
+        PushBook.Entry entry = book.find(asked.token);
+        PushBook.Heard heard = book.heard(asked.token);
+        boolean answered = heard.answers() != before;
+        if (entry != null && !answered && left > 0) {
+            Runnable again = () -> attempt(asked, () -> look(work, asked, round, before, left - 1));
             if (work instanceof ScheduledExecutorService timed) timed.schedule(again, LOOK_MS, TimeUnit.MILLISECONDS);
             else work.execute(again);
             return;
         }
-        if (!heard.endpoint().equals(entry.given())) book.keep(entry.gave(heard.endpoint()));
-        done.accept("\"endpoint\":" + quoted(heard.endpoint()) + ",\"p256dh\":" + quoted(entry.keys().p256dh())
+        if (entry == null || heard.failed() != null || !answered) {
+            String why = entry != null && heard.failed() != null && TOLD.contains(heard.failed()) ? heard.failed() : "failed";
+            answer(asked, "\"error\":\"" + why + "\",\"by\":" + by(entry));
+            return;
+        }
+        if (entry.given() != null && !heard.endpoint().equals(entry.given())) {
+            // It was installed anew, or lost what it had, and began again out
+            // of sight: once more from the start, with it in sight.
+            raised.remove(entry.distributor());
+            open.remove(asked.origin, asked);
+            PushBook.Entry next = make(entry.origin(), entry.distributor(), entry.vapid());
+            for (Consumer<String> each : asked.waiting) attempt(each, () -> begin(work, next, false, each));
+            return;
+        }
+        installs.put(asked.origin, phone.installed(entry.distributor()));
+        if (entry.given() == null) book.keep(entry.gave(heard.endpoint()));
+        answer(asked, "\"endpoint\":" + quoted(heard.endpoint()) + ",\"p256dh\":" + quoted(entry.keys().p256dh())
                 + ",\"auth\":" + quoted(entry.keys().auth()) + ",\"by\":" + by(entry));
     }
 
