@@ -934,6 +934,29 @@ test("a picture goes with its message, whichever way that goes, and those shown 
   expect(found.past).toContain(5);
 });
 
+test("a kept picture stays through a first lock", async ({ tab }) => {
+  const page = await tab();
+  const found = await page.evaluate(
+    async ([place, one]) => {
+      const history = await store.openHistory(() => {});
+      await store.save({ servers: {} }, []);
+      const file = { blob: "b1", readSecret: "s", key: "k", name: "p.png", type: "image/png", size: 3 };
+      history.keep(place, { ...one, attachments: [file] });
+      await history.keepFile(place, 1, one.id, 0, "b1", new Uint8Array([1, 2, 3]));
+      await is.lock(history);
+      const has = async () => [...((await history.file(place, 1, one.id, 0, "b1")) ?? [])];
+      const locked = await has();
+      await history.tidyFiles();
+      const tidied = await has();
+      history.drop(place, 1, one.id);
+      await history.newest(place, 1);
+      return [locked, tidied, await has()];
+    },
+    [place, message(1, "stays")] as const,
+  );
+  expect(found).toEqual([[1, 2, 3], [1, 2, 3], []]);
+});
+
 test("the key from before a lock is gone from the browser's files once they are written anew", async ({ playwright }) => {
   const profile = mkdtempSync(join(tmpdir(), "moose-traces-"));
   // Not of readable bytes: compressed, those would look gone.
