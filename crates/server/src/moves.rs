@@ -164,6 +164,8 @@ impl peer::Page for pb::PeerLog {
     const ROWS: usize = peer::LOG_PAGE as usize + MAX_ENTRIES as usize;
 }
 impl peer::Page for pb::PeerGroups {
+    /// Five numbers and a flag a row, at most 60 bytes with their tags.
+    const BYTES: usize = 64 * MAX_GROUP_ROWS;
     const ROWS: usize = MAX_GROUP_ROWS;
 }
 impl peer::Page for pb::PeerCommits {
@@ -1561,7 +1563,7 @@ impl From<PullError> for Copying {
             return Copying::Later(wait);
         }
         match e {
-            PullError::Unreachable(e) => Copying::Unreachable(e),
+            PullError::Unreachable(e) | PullError::Unreadable(e) => Copying::Unreachable(e),
             refused @ PullError::Refused { .. } => Copying::Refused(refused.to_string()),
         }
     }

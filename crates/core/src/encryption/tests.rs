@@ -211,6 +211,44 @@ fn group_of(
 
 // -- Readers ------------------------------------------------------------------
 
+/// A group remembers whose its leaves are, never whether one's key fits.
+#[test]
+fn a_certificate_verified_once_still_needs_its_own_leaf_key() {
+    let person = Person::new();
+    let credential = |c: &Signed| Credential::from(BasicCredential::new(c.encode_to_vec()));
+    let verified = Verified::default();
+    let (mine, key) = (credential(&person.certificate), person.device_key());
+    let owner = (person.id(), key);
+    assert_eq!(verified.leaf_owner(&mine, key.as_bytes()).unwrap(), owner);
+    let other = Person::new().device_key();
+    assert!(verified.leaf_owner(&mine, other.as_bytes()).is_err());
+
+    // Full, it takes no more and answers the same.
+    for n in 0..MAX_VERIFIED {
+        let digest = Sha256::digest(n.to_be_bytes()).into();
+        verified.0.borrow_mut().insert(digest, owner);
+    }
+    let full = verified.0.borrow().len();
+    let late = Person::new();
+    let theirs = credential(&late.certificate);
+    let key = late.device_key();
+    let answer = verified.leaf_owner(&theirs, key.as_bytes()).unwrap();
+    assert_eq!(answer, (late.id(), key));
+    assert_eq!(verified.0.borrow().len(), full);
+}
+
+#[test]
+fn a_groups_members_are_verified_once() {
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    let channel = log.channel(&owner);
+    let head = log.readers(channel).head;
+    let group = owner.device().create_group(channel, 0, head).unwrap();
+    assert!(group.verified.0.borrow().is_empty());
+    assert_eq!(group.members(), [(owner.id(), owner.device_key())]);
+    assert_eq!(group.verified.0.borrow().len(), 1);
+}
+
 #[test]
 fn readers_are_the_devices_of_members_who_may_view_and_history_needs_its_permission() {
     let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
