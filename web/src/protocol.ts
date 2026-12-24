@@ -521,7 +521,9 @@ export type Request =
   /// link opens. Resolves once the server has said, or can't be asked.
   | { op: "fromBefore"; claim: string | null }
   /// Puts password `next` in place of `current`.
-  /// `recovery`: the recovery key as typed, in place of `current`.
+  /// `recovery`: the recovery key as typed, in place of `current`. Answers
+  /// the recovery key where nobody saved it and this device couldn't keep a
+  /// copy for `next`: string | null.
   | { op: "changePassword"; current: string; next: string; recovery?: string }
   /// Joins the community shown again, as `Screen.joinsAgain` says.
   | { op: "joinAgain" }
@@ -542,6 +544,7 @@ export type Request =
   /// what it kept.
   | { op: "followKeys" }
   /// What a key change must make: a new password when the account has one.
+  /// `keyHere`: this device can show the recovery key it takes.
   | { op: "keyChangeNeeds" }
   /// Starts a key change: checks the recovery key and asks the home for
   /// the new credentials' ceremonies; answers the passkey's creation
@@ -1271,6 +1274,8 @@ export interface Screen {
   /// don't open any more; that it went unsaved; that the person has it; or
   /// nothing ("unknown"), as after linking.
   recoveryState: "plain" | "copy" | "shut" | "gone" | "held" | "unknown";
+  /// The person typed it here, so they have it, whatever is left of it here.
+  recoveryTyped?: boolean;
   /// What opens the copy that is left once the key goes, where there is one.
   recoveryCopied: "password" | "passkey" | null;
   /// Whether the recovery key opens what the home keeps for the account:

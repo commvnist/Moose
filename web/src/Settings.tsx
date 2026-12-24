@@ -33,7 +33,7 @@ import { useListsHere } from "./ui/listsHere";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, say } from "./ui/Notice";
-import { CheckRecoveryKey, RecoverySetting } from "./recovery";
+import { CheckRecoveryKey, KEY_HERE, RecoverySetting } from "./recovery";
 import { SaveRecoveryKey } from "./Setup";
 import { ChangePassword, DeleteAccount, SignOut } from "./SignIn";
 import { CopyButton, useCopy } from "./ui/Copy";
@@ -194,8 +194,8 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
       {open === "save" && <SaveRecoveryKey screen={screen} onClose={close} />}
       {open === "check" && <CheckRecoveryKey client={client} onClose={close} />}
       {open === "keys" && <ChangeKeys onClose={close} />}
-      {open === "password" && <ChangePassword home={home} onClose={close} />}
-      {open === "delete" && <DeleteAccount home={home} onClose={close} />}
+      {open === "password" && <ChangePassword home={home} screen={screen} onClose={close} />}
+      {open === "delete" && <DeleteAccount home={home} keyHere={screen.recoveryState === "plain" || screen.recoveryState === "copy"} onClose={close} />}
       {open === "out" && <SignOut home={home} screen={screen} onClose={close} />}
       {open === "move" && <MoveHome address={home.address} servers={screen.servers} onClose={close} />}
     </>
@@ -331,15 +331,15 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
 export function ChangeKeys({ onClose }: { onClose: () => void }) {
   const [recovery, setRecovery] = useState("");
   const [password, setPassword] = useState("");
-  const [needs, setNeeds] = useState<{ password: boolean; passkey: boolean; names: string[] } | null>(null);
+  const [needs, setNeeds] = useState<{ password: boolean; passkey: boolean; names: string[]; keyHere: boolean } | null>(null);
   const [stage, setStage] = useState<"form" | "working" | "passkey">("form");
   const [error, setError] = useState<string | null>(null);
   /// The server left out some of the account's lists: asked again, the
   /// change goes on without them.
   const [lost, setLost] = useState(false);
   useEffect(() => {
-    Promise.all([client.request<{ password: boolean; names: string[] }>({ op: "keyChangeNeeds" }), passkeysLikely()])
-      .then(([account, passkey]) => setNeeds({ password: account.password || !passkey, passkey, names: account.names }))
+    Promise.all([client.request<{ password: boolean; names: string[]; keyHere: boolean }>({ op: "keyChangeNeeds" }), passkeysLikely()])
+      .then(([account, passkey]) => setNeeds({ password: account.password || !passkey, passkey, names: account.names, keyHere: account.keyHere }))
       .catch((e: Error) => setError(e.message));
   }, []);
 
@@ -410,7 +410,7 @@ export function ChangeKeys({ onClose }: { onClose: () => void }) {
             autoFocus data-autofocus
           />
           <small className="muted">
-            You need your recovery key to change keys. Without it, remove the device and change your passkey
+            You need your recovery key to change keys. {needs?.keyHere && `${KEY_HERE} `}Without it, remove the device and change your passkey
             provider's and password's own security.
           </small>
         </label>
@@ -1034,7 +1034,7 @@ function KeyStoreOffer({ system, locked, onChanged }: { system: SystemState; loc
         ? `${upper(storage)} can't start yet: the app couldn't tell how much room this device has left. Update the app, or quit it and open it again.`
         : `${freeUp(system.short)} on this device to use ${storage}, then quit the app and open it again.`,
     signedOut: "Sign in to finish protecting what's stored here.",
-    recovery: "Save your recovery key first. It's the way back if you forget your password.",
+    recovery: "Save your recovery key first. It's the way back in if you lose your password or passkey.",
     password: `Enter your account password once, and ${keeper} keeps the key to what's stored here. ${COPY_OPENS_NOTHING.then}`,
     own: `Enter your device password once, and ${keeper} keeps the key to what's stored here. ${COPY_OPENS_NOTHING.then}`,
     noPassword: `Set a device password to use ${storage}. Your account has no password that could open this device otherwise.`,

@@ -22,7 +22,7 @@ type Step = "recovery" | "call" | "data" | "invite" | "admin";
 
 const WORDS: Record<Step, { about: string; open: string }> = {
   recovery: {
-    about: "Save your recovery key: it's the only way back in if you forget your password.",
+    about: "Save your recovery key: it's the only way back in if you lose your password or passkey.",
     open: "Show key",
   },
   call: { about: "Check that people can call each other here.", open: "Test a call" },
@@ -150,7 +150,7 @@ export function SetupCard({ screen, onInvite, above }: { screen: Screen; onInvit
   const community = screen.view?.member ? screen.view.community : null;
   const people = community?.members.filter((m) => !m.bot && !m.former) ?? [];
   const owns = people.some((m) => m.owner && m.id === screen.view?.me);
-  if (screen.recoveryState === "plain" || (screen.recoveryState === "copy" && owns)) left.push("recovery");
+  if (screen.recoveryState === "plain" || (screen.recoveryState === "copy" && owns && !screen.recoveryTyped)) left.push("recovery");
   if (voice) left.push("call");
   const alone = people.length === 1 && people[0].owner && people[0].joinedAt * 1000 > Date.now() - NEW_MS;
   if (data) left.push("data");
@@ -332,16 +332,17 @@ function AppointAdmin({ screen, community, onClose }: { screen: Screen; communit
 }
 
 /// The recovery key, to be kept elsewhere; this device forgets it then. Once
-/// only a copy is left here, it shows by the password or passkey.
-export function SaveRecoveryKey({ screen, onClose }: { screen: Screen; onClose: () => void }) {
+/// only a copy is left here, it shows by the password or passkey. `last`: the
+/// key itself, where no copy could be kept and this is the last sight of it.
+export function SaveRecoveryKey({ screen, last, onClose }: { screen: Screen; last?: string; onClose: () => void }) {
   const [opened, setOpened] = useState<string | null>(null);
-  const recovery = screen.recovery ?? opened;
+  const recovery = last ?? screen.recovery ?? opened;
   // Saved, here or in another tab.
-  if (screen.recoveryState === "held") return null;
+  if (screen.recoveryState === "held" && !last) return null;
   return (
     <Dialog title="Save your recovery key" onClose={onClose}>
       {recovery ? (
-        <ShownKey screen={screen} recovery={recovery} onClose={onClose} />
+        <ShownKey screen={screen} recovery={recovery} last={!!last} onClose={onClose} />
       ) : (
         <GiveSignIn about="see your recovery key" action="Show key" by={screen.recoveryCopied} onGiven={setOpened} onClose={onClose} />
       )}
@@ -349,7 +350,7 @@ export function SaveRecoveryKey({ screen, onClose }: { screen: Screen; onClose: 
   );
 }
 
-function ShownKey({ screen, recovery, onClose }: { screen: Screen; recovery: string; onClose: () => void }) {
+function ShownKey({ screen, recovery, last, onClose }: { screen: Screen; recovery: string; last: boolean; onClose: () => void }) {
   const copying = useCopy(recovery, "key");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -369,8 +370,14 @@ function ShownKey({ screen, recovery, onClose }: { screen: Screen; recovery: str
   if (copy) return <GiveSignIn about="keep a copy on this device that only it opens" action="Keep a copy" onGiven={() => setCopy(false)} onClose={() => setCopy(false)} />;
   return (
     <div className="stack">
+      {last && (
+        <Notice kind="warning">
+          Your new password works, but this device couldn't keep a copy of your recovery key for it. Save the key now: nobody
+          can show it again once you close this.
+        </Notice>
+      )}
       <p>
-        It's the only way back in if you forget your password or lose your passkey, and it locks out a lost device. Keep it
+        It's the only way back in if you lose your password or passkey, and it locks out a lost device. Keep it
         somewhere safe and not only on this device, like a password manager.
       </p>
       <code className="recovery-key">{recovery}</code>
@@ -381,23 +388,25 @@ function ShownKey({ screen, recovery, onClose }: { screen: Screen; recovery: str
           You sign in as <strong>{screen.home.address}</strong>: keep that with it.
         </p>
       )}
-      <p className="fine">
-        {!plain
-          ? "This is a copy that your password or passkey opens, so it doesn't help if you forget it."
-          : `Until you say that you've saved it, anyone using this device can see it here. This device keeps it until ${date(Math.floor(screen.recoveryUntil / 1000))}, and nobody can give your account another one after that.${
-              screen.recoveryCopied ? " A copy stays that only your password or passkey opens, which doesn't help if you forget it." : ""
-            }`}
-        {goesSoon(screen) && !screen.recoveryCopied && (
-          <>
-            {" "}
-            <button type="button" className="link" onClick={() => setCopy(true)}>
-              Keep a copy after that…
-            </button>
-          </>
-        )}
-      </p>
+      {!last && (
+        <p className="fine">
+          {!plain
+            ? "This is a copy that your password or passkey opens, so it doesn't help if you lose that."
+            : `Until you say that you've saved it, anyone using this device can see it here. This device keeps it until ${date(Math.floor(screen.recoveryUntil / 1000))}, and nobody can give your account another one after that.${
+                screen.recoveryCopied ? " A copy stays that only your password or passkey opens, which doesn't help if you lose that." : ""
+              }`}
+          {goesSoon(screen) && !screen.recoveryCopied && (
+            <>
+              {" "}
+              <button type="button" className="link" onClick={() => setCopy(true)}>
+                Keep a copy after that…
+              </button>
+            </>
+          )}
+        </p>
+      )}
       {error && <Notice kind="error">{error}</Notice>}
-      <FormEnd action="I've saved it" busy={busy && "Saving…"} onAction={() => void saved()} cancel="Later" onCancel={onClose} />
+      <FormEnd action="I've saved it" busy={busy && "Saving…"} onAction={() => void saved()} cancel={last ? "Close" : "Later"} onCancel={onClose} />
     </div>
   );
 }
