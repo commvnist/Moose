@@ -3570,6 +3570,55 @@ async function fetchPinned(c: Conn, channel: number) {
   session.load_messages(channel, JSON.stringify(rest));
 }
 
+/// Messages asked for by id as this device may keep them without their time,
+/// as `wanted`.
+const untimed = new Set<string>();
+/// How many are asked for at once (the server's most), and how long the
+/// answer may take.
+const ASKED_AT_ONCE = 50;
+const ASKED_WAIT_MS = 5_000;
+
+/// Asks the servers again for messages that 0.9.2 kept here, which knows no
+/// time after which they go: they would stay for good. Once for each channel
+/// where messages disappear; what a server has no more stays as it is.
+async function askTimes() {
+  for (const [where, k] of keepers()) {
+    const session = sessionIn(k);
+    const place = placeOf(where, k);
+    const at = where.includes("/") ? connOf(findSpace(where)!) : conns.get(where);
+    if (!history || !session || !place || !at?.signedIn) continue;
+    if (!k.screen.view?.community?.messageTimer && !(await history.hasTimed(place))) continue;
+    for (const channel of [...(k.screen as { ready?: number[] }).ready ?? []]) {
+      const ids = await history.untimed(place, channel);
+      for (let i = 0; i < ids.length; i += ASKED_AT_ONCE) {
+        const part = ids.slice(i, i + ASKED_AT_ONCE);
+        if (sessionIn(k) !== session) break;
+        for (const id of part) untimed.add(`${where}#${channel}:${id}`);
+        session.load_messages(channel, JSON.stringify(part));
+        sessionOf(where)?.flush();
+        await new Promise((done) => setTimeout(done, ASKED_WAIT_MS));
+        for (const id of part) untimed.delete(`${where}#${channel}:${id}`);
+      }
+      // Lost on the way: asked for again at the next start.
+      if (sessionIn(k) !== session || !at.signedIn) break;
+      if (ids.length > 0) await sweepDue([[where, k]]);
+      await history.asked(place, channel);
+    }
+  }
+}
+
+/// Gives a message kept without its time the one `m` says, as its server
+/// has it.
+async function takeTime(where: string, k: Keeper, m: KeptMessage) {
+  const place = placeOf(where, k);
+  const [kept] = place && m.disappearsAfter && history ? await history.some(place, m.channel, [m.id]).catch(() => []) : [];
+  if (!kept || kept.disappearsAfter || kept.deleted || kept.sender !== m.sender || kept.ref !== m.ref) return;
+  const { disappearsAfter } = m;
+  history!.keep(place!, { ...kept, disappearsAfter });
+  const list = k.screen.messages[m.channel];
+  if (list) change(list, m.id, { disappearsAfter });
+}
+
 /// Shows `m` beside its channel's pages, unless it is there; answers
 /// whether it was new.
 function showBeside(where: string, screen: Pick<Screen, "loaded">, m: KeptMessage): boolean {
@@ -3734,6 +3783,10 @@ function received(
     ...rich(event),
     received: Math.floor(Date.now() / 1000),
   });
+  if (untimed.delete(`${where}#${m.channel}:${m.id}`)) {
+    void takeTime(where, k, m);
+    return null;
+  }
   const session = m.disappearsAfter ? sessionIn(k) : null;
   if (session) m.received = hadAt(clockOf(session).view, Date.now() / 1000, m.serverTime, m.sender === k.screen.view?.me);
   // One its server still gives after its time: at most its place, for the
@@ -13725,6 +13778,7 @@ function atWork() {
   // Not in the way of what the start reads and writes.
   setTimeout(() => {
     void history?.tidyFiles().catch(() => undefined);
+    void askTimes().catch((error: unknown) => console.warn(`moose: what 0.9.2 kept wasn't asked for again: ${error instanceof Error ? error.name : typeof error}`));
   }, TIDY_AFTER_MS);
   void flushOutbox();
   void signedInAtHome()

@@ -784,8 +784,8 @@ test("after a while on 0.9.2, which knows no such messages, they go as before an
     ] as const,
   );
   expect(found.shown).toEqual(["a root, edited", "over", "stays", "a root, edited", "reply 6", "new there"]);
-  // The place of 1 is counted with 4, 5 and 6; the edit, which is no row of its own, goes with the sweep.
-  expect(found.read).toEqual([4, ["(1)", "stays", "a root, edited", "reply 6", "new there", "new here"]]);
+  // The place of 1 is counted with 4 and 6; the edit, kept without a time, shows no more than what it edits.
+  expect(found.read).toEqual([3, ["(1)", "stays", "reply 6", "new there", "new here"]]);
   expect(found.after).toEqual(["(1)", "stays", "reply 6", "new there", "new here"]);
 });
 

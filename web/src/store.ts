@@ -2781,6 +2781,15 @@ type LinkKey = [typeof NAMES | typeof ANSWERS, string, string, number, number, n
 /// notes them last changed any. Any other figure means that an app from
 /// before messages disappeared did since: they are looked for anew.
 const LINKED = "linked";
+/// In `META`: the channels where the messages that a version which knows no
+/// times may have kept without theirs were asked for again, as `[TIMED,
+/// where, root, channel]`.
+const TIMED = "timed";
+/// None that disappears is older: the first version with them is of
+/// December 2026.
+const TIMED_SINCE = Date.UTC(2026, 11, 1) / 1000;
+/// How many of a channel are asked for again at most.
+const TIMED_MOST = 500;
 const NOTED = "noted";
 /// In `META`: the pictures of kept messages, sealed as their server has them
 /// (the message holds the key), as `[FILE, where, root, channel, id, index]`,
@@ -3134,6 +3143,9 @@ export class History {
         request<string | undefined>(meta.get(SIGN_IN)),
       ]);
       if (kept === undefined && this.generation !== null) meta.put(this.generation, GENERATION);
+      // Another version wrote since.
+      const [bytes, was] = await Promise.all([request<unknown>(meta.get(BYTES)), request<unknown>(meta.get(NOTED))]);
+      if (bytes !== was) meta.delete(IDBKeyRange.bound([TIMED], [TIMED, []]));
       if (signIn !== this.signIn && this.signIn !== undefined) meta.put(this.signIn, SIGN_IN);
     });
   }
@@ -3641,6 +3653,10 @@ export class History {
   /// What is over and still kept of the channels at `place`, or of one.
   private async hidden(tx: IDBTransaction, place: Place, channel?: number): Promise<Map<number, Hidden>> {
     const found = new Map<number, Hidden>();
+    const naming = async (kind: typeof NAMES | typeof ANSWERS, of: number) => {
+      const from = [kind, place.where, place.root, of];
+      return request<LinkKey[]>(tx.objectStore(META).getAllKeys(IDBKeyRange.bound(from, [...from, []])));
+    };
     for (const [, , where, root, of, id] of await dueKeys(tx, this.over(place))) {
       if (where !== place.where || root !== place.root || (channel !== undefined && of !== channel)) continue;
       const hidden = found.get(of) ?? { gone: new Set(), places: new Set() };
@@ -3648,13 +3664,16 @@ export class History {
       found.set(of, hidden);
     }
     for (const [of, { gone, places }] of found) {
-      const from = [ANSWERS, place.where, place.root, of];
-      const links = await request<LinkKey[]>(tx.objectStore(META).getAllKeys(IDBKeyRange.bound(from, [...from, []])));
+      // An edit says what its message did, with a time of its own or none (as
+      // a version that knows no times kept it).
+      const changing = (await naming(NAMES, of)).filter((l) => gone.has(l[4])).map((l) => l[5]);
+      const links = await naming(ANSWERS, of);
       const store = tx.objectStore(MESSAGES);
       const wanted = links.filter((l) => gone.has(l[4]) && !gone.has(l[5]));
       const there = await Promise.all(wanted.map((l) => l[5] === 0 || request<Key | undefined>(store.getKey([place.where, place.root, of, l[5]]))));
       wanted.forEach((l, i) => there[i] && places.add(l[4]));
       for (const id of places) gone.delete(id);
+      for (const id of changing) gone.add(id);
     }
     return found;
   }
@@ -3688,7 +3707,7 @@ export class History {
         const meta = tx.objectStore(META);
         const due = await request<DueKey[]>(meta.getAllKeys(IDBKeyRange.bound([DUE], [DUE, []])));
         for (const key of due) if (key[2] === where) meta.delete(key);
-        for (const kind of [NAMES, ANSWERS, LINKED]) meta.delete(IDBKeyRange.bound([kind, where], [kind, where, []]));
+        for (const kind of [NAMES, ANSWERS, LINKED, TIMED]) meta.delete(IDBKeyRange.bound([kind, where], [kind, where, []]));
       });
       await this.index.forget(where);
     });
@@ -3706,7 +3725,7 @@ export class History {
         const meta = tx.objectStore(META);
         tx.objectStore(MESSAGES).clear();
         countBytes(meta, 0);
-        for (const kind of [DUE, NAMES, ANSWERS, LINKED, FILE, FILES]) meta.delete(IDBKeyRange.bound([kind], [kind, []]));
+        for (const kind of [DUE, NAMES, ANSWERS, LINKED, TIMED, FILE, FILES]) meta.delete(IDBKeyRange.bound([kind], [kind, []]));
         meta.put(signIn, SIGN_IN);
         // It may name a lock that went with that account.
         if (this.generation === null) meta.delete(GENERATION);
@@ -3986,6 +4005,46 @@ export class History {
       countBytes(meta, bytes);
       for (const kind of [FILE, FILES]) meta.delete(IDBKeyRange.bound([kind, ...range.lower], [kind, ...range.upper, []]));
     });
+  }
+
+  /// Whether messages of `place` are kept that disappear.
+  async hasTimed(place: Place): Promise<boolean> {
+    const due = await this.run("look for messages that disappear", () => transaction(this.db, "readonly", (tx) => dueKeys(tx, Infinity)));
+    return due.some((k) => k[2] === place.where && k[3] === place.root);
+  }
+
+  /// The newest messages of `channel` that a version which knows no times
+  /// kept, and which may have one: their server says so where it still has
+  /// them. None once they were `asked` for.
+  untimed(place: Place, channel: number): Promise<number[]> {
+    const from = [place.where, place.root, channel];
+    return this.run("look for messages kept without their time", async () => {
+      const rows = await transaction(this.db, "readonly", async (tx) => {
+        const rows: Row[] = [];
+        if (await request(tx.objectStore(META).get([TIMED, ...from]))) return rows;
+        let cursor = await request<IDBCursorWithValue | null>(tx.objectStore(MESSAGES).openCursor(IDBKeyRange.bound(from, [...from, []]), "prev"));
+        while (cursor && rows.length < TIMED_MOST) {
+          const row = cursor.value as Row;
+          if (row.t < TIMED_SINCE) break;
+          if (row.due === undefined && !row.left) rows.push(row);
+          cursor.continue();
+          cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
+        }
+        return rows;
+      });
+      // Every version since notes when it had a message.
+      return (await this.open(rows)).filter((m) => m.received === undefined && !m.deleted && !m.disappeared).map((m) => m.id).sort((a, b) => b - a);
+    });
+  }
+
+  /// Those of `untimed` were asked for.
+  asked(place: Place, channel: number): Promise<void> {
+    return this.run("note what was asked for", () =>
+      transaction(this.db, "readwrite", async (tx) => {
+        await this.checkGeneration(tx);
+        tx.objectStore(META).put(true, [TIMED, place.where, place.root, channel]);
+      }),
+    );
   }
 
   // -- Pictures ---------------------------------------------------------------

@@ -38,7 +38,7 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter };
+globalThis.inside = { askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -436,6 +436,36 @@ test("a place that a reply needs shows once it is known, without a server too", 
   await expect.poll(() => shows(two)).toEqual(["stays", "", "a reply", "another"]);
   // The page hears that one lies before them.
   await expect.poll(() => two.worker.evaluate((room) => (globalThis as any).inside.spans(room)[1]?.before, ROOM)).toBe(1);
+});
+
+test("what 0.9.2 kept without its time is asked for again, and goes in time", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await says(one, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  await says(one, HOME, { space: "7", clock: { serverAhead: 0 }, events: [{ type: "ready", channel: 1 }] });
+  // As 0.9.2 keeps them: neither their time nor when this device had them.
+  await one.worker.evaluate(
+    async ([where, all]) => {
+      const { inside } = globalThis as any;
+      for (const { type, disappearsAfter, ...m } of all as unknown as any[]) {
+        for (const k of ["replyTo", "targetRef", "reaction", "edit", "thread"]) if (m[k] === null) delete m[k];
+        inside.kept().keep({ where, root: "root 7" }, m);
+      }
+      await inside.kept().count({ where, root: "root 7" }, 1, 1);
+    },
+    [ROOM, [day(1, "timed", 86_398), day(2, "gone at the server", 90_000), day(3, "stays", 50)]] as const,
+  );
+  // One had since, with its time, shows that messages disappear here.
+  await says(one, HOME, { space: "7", events: [day(4, "new", 10)] });
+  await expect.poll(() => keeps(one)).toHaveLength(4);
+  const asking = one.worker.evaluate(() => (globalThis as any).inside.askTimes());
+  await expect.poll(() => one.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.asked, ROOM)).toEqual([[3, 2, 1]]);
+  await says(one, HOME, { space: "7", events: [day(1, "timed", 86_398), day(3, "stays", 50, { disappearsAfter: null })] });
+  await asking;
+  await expect.poll(() => keeps(one)).toEqual(["gone at the server", "new", "stays"]);
+  // Once is enough.
+  await one.worker.evaluate(() => (globalThis as any).inside.askTimes());
+  expect(await one.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.asked, ROOM)).toEqual([[3, 2, 1]]);
 });
 
 test("a picture sent is shown and kept without being fetched, and goes with its message", async ({ context }) => {
