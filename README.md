@@ -184,8 +184,8 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 - **The Android app needs an app that delivers pushes,** such as ntfy, to
   notify you while it is closed. Without one it notifies you only while it is
   open. If the phone loses its network, messages from a conversation on another
-  server may not notify you for up to two minutes. A notification stays there until you open Moose, also if you read the
-  message on another device.
+  server may not notify you for up to two minutes. A notification stays there
+  until you open Moose, also if you read the message on another device.
 - **"Appear offline" hides your status, not what you do.** Who sees you write,
   react or join a call knows that you are there. The servers know it too.
 - **A phone with Android 15 or newer shows you as offline** a few seconds

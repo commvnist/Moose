@@ -135,28 +135,35 @@ What the two owners then do:
    other**, before anybody gets a new link: they are still members there, and
    would read it and what the others write. Neither server learns of what
    changed at the other: members, roles, channels and bans.
-3. **Bring the others over to the kept one.** Those who already see its new
-   messages have nothing to do.
+3. **Bring the others over to the kept one.**
 
-   *If you keep yours*, those with an account on another server than the old
-   one open a new invite link made at yours, and have their place and roles
-   again. Those with an account on the old server first join your server's own
-   community, then move their account to your server (Settings › Account ›
-   Move home), and only then open the link. Whoever opens it before moving
-   comes in as a new member without roles, and the community's owner can't
-   become its owner again. The owner can't leave the community at the old
-   server, and needn't; the others can once they are at yours.
+   *If you keep yours*, everybody opens a new invite link made at yours, also
+   those who already see its new messages. Otherwise a device they sign in on
+   later opens the old one, or nothing once that is off. Those with an account
+   on the old server first join your server's own community, then move their
+   account to your server (Settings › Account › Move home), and only then open
+   the link, in the window where the account is now. All have their place and
+   roles again. Whoever with an account there opens it before moving comes in
+   as a new member without roles, and the community's owner can't become its
+   owner again.
 
-   *If you keep the old one*, those whose app shows yours sign out of the app
-   and in again on each device, and are back at the old one with their place
-   and roles. Signing out deletes the messages kept on that device. Those who
-   joined only since the takeover need a new invite link made there.
+   The app may then list the community twice. Nobody needs to leave the old
+   one, and whoever's app already showed yours must not: it may name the old
+   server for the kept community, and leaving takes them out of that.
+
+   *If you keep the old one*, those who already see its new messages have
+   nothing to do. Those whose app shows yours sign out of the app and in again
+   on each device, and are back at the old one with their place and roles.
+   Signing out deletes the messages kept on that device. Those who joined only
+   since the takeover need a new invite link made there.
 4. Before switching the other server off for good, have everybody whose
-   account is still there move it to another server.
+   account is still there move it to another server. If you kept yours, they
+   then open the link.
 
 What is lost: what was written since the takeover at the server that isn't
 kept. People's apps still show what they had received there until they leave
-or sign out. Copy what matters first.
+or sign out. Whoever signs out may also lose older messages, from before the
+takeover. Copy what matters first.
 
 The same happens in these cases, sometimes without a line in the app:
 

@@ -171,14 +171,14 @@ something new is wrong.
 | The server noted nothing for some days | If it was only switched off: `sudo moose restored no`. If its disk was put back to an earlier state: `sudo moose restored yes` |
 | A change was cut off, so it was undone | `sudo moose doctor` shows how the server is now |
 | A new version didn't start, or the update at night didn't work | `sudo moose update` tries again and says why |
-| A community may be going on in two places | Your server took it over, and its old server is back after more than a week. [Agree with its owner on which one to keep](other-servers.md#when-a-server-is-gone). If everyone is at yours already, there is nothing to do |
+| A community may be going on in two places | Your server took it over, and its old server is back after more than a week. [Agree with its owner on which one to keep](other-servers.md#when-a-server-is-gone) |
 | A new version is out | `sudo moose update --newest` installs it |
 
 To know of new versions, the server asks GitHub each night which one is the
 newest, as `sudo moose update` does, and changes nothing. One you built
 yourself doesn't ask. An old server in private mode that came back with
-another link isn't noticed, so nothing is said of it. If the server is down altogether, the app can't say why:
-[start here](#when-something-is-wrong).
+another link isn't noticed, so nothing is said of it. If the server is down
+altogether, the app can't say why: [start here](#when-something-is-wrong).
 
 ## Private mode
 
