@@ -38,7 +38,7 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, askHostState, forgetKept, lostIn };
+globalThis.inside = { homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, askHostState, forgetKept, lostIn, uploadsFor };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -611,7 +611,7 @@ test("a photo goes without its hidden data unless that is unticked, and one that
     const id = await attach([...start, ...picture], "p.jpg");
     await inside.serve({ op: "send", conversation: room, key: "k1", channel: 1, text: "clean", files: [id] });
     const files = () => screen.pending.map((p: any) => p.files.map((f: any) => [f.name, f.size]));
-    const chips = () => screen.uploads.map((u: any) => [u.name, u.hidden, u.clean, u.ready]);
+    const chips = () => inside.uploadsFor(room).map((u: any) => [u.name, u.hidden, u.clean, u.ready]);
     const sent = files();
     const bad = await attach(start, "bad.jpg");
     const good = await attach([...start, ...picture], "p.jpg");

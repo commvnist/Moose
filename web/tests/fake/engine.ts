@@ -149,9 +149,11 @@ class Engine {
   roomAsked: number[] = [];
   create_upload(_channel: number, sealed: number) {
     this.roomAsked.push(sealed);
-    this.events.push({ type: "uploadReady", handle: 1, blob: b64(new Uint8Array(16).fill(7)), token: "t" });
-    return 1;
+    const handle = this.roomAsked.length;
+    this.events.push({ type: "uploadReady", handle, blob: b64(new Uint8Array(16).fill(7)), token: "t" });
+    return handle;
   }
+  remove_upload() {}
   join_call() {
     this.out.push(bytes({ joins: this.space }));
   }
