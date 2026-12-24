@@ -9348,29 +9348,27 @@ function sayWhere(due: (c: Conn) => boolean) {
 const SPEAK_AFTER_MS = 1000;
 let speakTimer: ReturnType<typeof setTimeout> | undefined;
 
-/// Whether this device has a wake set for something that comes over `c`:
-/// other servers needn't know that its app runs.
+/// Whether this device has a wake set at `c`'s server: others needn't know
+/// that its app runs. For a conversation relayed through `c` it is set at
+/// that one's own server.
 const wokenOver = (c: Conn) =>
-  [c, ...c.spaces.values()].some((k) => k.wakeAsked && !["due", "failed", "none"].includes(k.wakeAsked));
+  [c, ...[...c.spaces.values()].filter((s) => !s.relayed)].some(
+    (k) => k.wakeAsked && !["due", "failed", "none"].includes(k.wakeAsked),
+  );
 
 function speak() {
   speakTimer = undefined;
   sayWhere((c) => c.gotAt >= c.sentAt);
 }
 
-/// Whether a ServerFrame (gateway.proto) is the event of a message, also
-/// one passed on from a conversation's hub.
+/// Whether a ServerFrame (gateway.proto) is the event of a message. One
+/// passed on from a conversation's own server isn't: no wake waits for it.
 function tellsOfMessage(frame: Uint8Array): boolean {
-  let at = 0;
-  const into = (tag: number) => {
-    if (frame[at] !== tag) return false;
-    // Past the length.
-    while (frame[++at]! >= 0x80);
-    at++;
-    return true;
-  };
-  into(0x2a); // from_hub
-  return into(0x1a) && frame[at] === 0x32; // event, message
+  if (frame[0] !== 0x1a) return false; // event
+  let at = 1;
+  // Past the length.
+  while (frame[at]! >= 0x80) at++;
+  return frame[at + 1] === 0x32; // message
 }
 
 setInterval(keepOpen, PLACEMENT_TICK_MS);

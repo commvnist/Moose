@@ -929,7 +929,11 @@ pub async fn after_message(
             continue;
         };
         if app.events.is_connected(space, &device) {
-            app.missed.waits(space, &device, &home, m.channel, why);
+            // One reached through its home is the home's to know of.
+            let streams = app.relay_streams.lock().expect("relay streams lock");
+            if !streams.has(&(device, space)) {
+                app.missed.waits(space, &device, m.channel, why);
+            }
             continue;
         }
         if !fresh(&app.push.woken, &(space, device), kind) {

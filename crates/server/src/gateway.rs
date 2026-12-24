@@ -1004,7 +1004,7 @@ async fn run(
     let mut idle_limit = Bucket::new(SET_IDLE_PER_SECOND, SET_IDLE_BURST);
     let idle = tokio::time::sleep(idle_timeout);
     tokio::pin!(idle);
-    let mut line = crate::missed::Held::new(&app, session.identity, session.device, says_got);
+    let mut line = crate::missed::Held::new(&app, session.device, says_got);
     // The spaces whose events this connection gets: the community, and
     // each conversation opened since.
     let mut opened = Opened::new(app.events.clone(), session.device);
@@ -1247,7 +1247,7 @@ async fn run(
                 drop(large);
             }
             Some(relayed) = from_relays.recv() => {
-                let crate::relay::ToDevice { frame, held, message } = relayed;
+                let crate::relay::ToDevice { frame, held } = relayed;
                 // As for a large reply: a connection that stops reading
                 // gives back what is held for it by being closed.
                 let bound = app.config.large_reply_timeout
@@ -1260,9 +1260,6 @@ async fn run(
                     .map_err(|_| "relayed frame not taken in time")?
                     .map_err(|_| "send failed")?;
                 drop(held);
-                if let Some((space, hub, hub_space)) = message {
-                    app.missed.passed(&line, space, hub, hub_space);
-                }
             }
             event = events.recv() => {
                 match event {

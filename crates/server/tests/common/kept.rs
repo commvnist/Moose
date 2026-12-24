@@ -355,8 +355,6 @@ pub struct Recorder {
     /// Where requests go on to; without one, each is answered as by a proxy
     /// whose server is off.
     behind: Arc<Mutex<Option<webauthn_rs::prelude::Url>>>,
-    /// The next request for each of these fails.
-    failing: Arc<Mutex<Vec<String>>>,
 }
 
 impl Recorder {
@@ -368,7 +366,6 @@ impl Recorder {
                 .unwrap(),
             asked: Arc::default(),
             behind: Arc::default(),
-            failing: Arc::default(),
         };
         let noting = recorder.clone();
         let router = axum::Router::new()
@@ -398,11 +395,6 @@ impl Recorder {
         asked.map(|(_, door)| door.clone()).collect()
     }
 
-    /// Has the next request for `path` fail, as at a server in trouble.
-    pub fn fail_next(&self, path: &str) {
-        self.failing.lock().unwrap().push(path.to_owned());
-    }
-
     pub fn forget(&self) {
         self.asked.lock().unwrap().clear();
     }
@@ -415,14 +407,6 @@ impl Recorder {
         let door = parts.headers.get(moose_server::doors::HEADER);
         let door = door.map(|door| door.to_str().unwrap().to_owned());
         self.asked.lock().unwrap().push((path.clone(), door));
-        let failing = {
-            let mut failing = self.failing.lock().unwrap();
-            let at = failing.iter().position(|p| *p == path);
-            at.map(|at| failing.remove(at))
-        };
-        if failing.is_some() {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
         let behind = self.behind.lock().unwrap().clone();
         let Some(behind) = behind else {
             return StatusCode::BAD_GATEWAY.into_response();

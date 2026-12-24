@@ -89,10 +89,6 @@ const KIND_REJOINED: u8 = 8;
 /// (status.rs): space (8 bytes), then identity (32 bytes) and whether they
 /// are connected and shown (1 byte), or nothing for all of the space's.
 const KIND_STATUS: u8 = 9;
-/// A home had no sign of life from a member's device since it passed
-/// something of a space on to it (missed.rs): space (8 bytes), device (32
-/// bytes), and how many milliseconds ago (8 bytes).
-const KIND_UNHEARD: u8 = 10;
 /// Before an identity, in the sets and the messages of the presence script:
 /// its account is in use, not only connected.
 const IN_USE: u8 = b'a';
@@ -339,21 +335,6 @@ impl Events {
         }
     }
 
-    /// Tells the other processes, one of which may have stored what it
-    /// missed, of `silent`, a home's devices, in one message: each one's
-    /// space, and for how long its home heard nothing of it.
-    pub(crate) fn unheard(&self, silent: &[(u64, PublicKey, Duration)]) {
-        if let Some(shared) = &self.shared {
-            let mut body = Vec::with_capacity(silent.len() * UNHEARD_BYTES);
-            for (space, device, ago) in silent {
-                body.extend_from_slice(&space.to_be_bytes());
-                body.extend_from_slice(device.as_bytes());
-                body.extend_from_slice(&(ago.as_millis() as u64).to_be_bytes());
-            }
-            shared.publish(KIND_UNHEARD, &body);
-        }
-    }
-
     /// The number the next message to other processes gets; 0 without any.
     fn next_number(&self) -> u64 {
         let shared = self.shared.as_ref();
@@ -509,23 +490,6 @@ impl Shared {
             );
         }
     }
-}
-
-/// One device's part of a `KIND_UNHEARD` message.
-const UNHEARD_BYTES: usize = 8 + 32 + 8;
-
-fn read_unheard(body: &[u8]) -> Option<Vec<(u64, PublicKey, Duration)>> {
-    let one = |part: &[u8]| {
-        let (space, rest) = part.split_first_chunk::<8>()?;
-        let (device, ago) = rest.split_last_chunk::<8>()?;
-        let ago = Duration::from_millis(u64::from_be_bytes(*ago));
-        Some((
-            u64::from_be_bytes(*space),
-            PublicKey::from_bytes(device).ok()?,
-            ago.min(Duration::from_secs(3600)),
-        ))
-    };
-    body.chunks(UNHEARD_BYTES).map(one).collect()
 }
 
 fn encode_event(out: &Outgoing) -> Vec<u8> {
@@ -1242,7 +1206,7 @@ pub(crate) fn read_status_notice(body: &[u8]) -> Option<(u64, Option<(PublicKey,
 }
 
 /// Acts on one bus message.
-async fn deliver(app: &Arc<App>, bus: &Bus, publishers: &mut Publishers, payload: &[u8]) {
+async fn deliver(app: &App, bus: &Bus, publishers: &mut Publishers, payload: &[u8]) {
     let Some(received) = parse(payload) else {
         tracing::warn!(bytes = payload.len(), "unreadable fan-out message ignored");
         return;
@@ -1306,10 +1270,6 @@ async fn deliver(app: &Arc<App>, bus: &Bus, publishers: &mut Publishers, payload
                 crate::status::heard(app, space, identity, here).await;
             }
             None => tracing::warn!("unreadable status notice from another process ignored"),
-        },
-        KIND_UNHEARD => match read_unheard(received.body) {
-            Some(silent) => crate::missed::unheard_here(app, &silent),
-            None => tracing::warn!("unreadable word of silent devices ignored"),
         },
         KIND_LEAVE => {
             publishers.remove(&received.publisher);
