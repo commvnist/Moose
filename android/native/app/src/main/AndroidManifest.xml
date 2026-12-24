@@ -60,12 +60,42 @@
             android:exported="false"
             android:process=":room" />
 
+        <!-- UnifiedPush: what the app the person chose for pushes sends, in the
+             process without a WebView (PushReceiver.java). Any app can send
+             these; only one with a token of this app's counts. -->
+        <receiver
+            android:name=".PushReceiver"
+            android:exported="true"
+            android:process=":room">
+            <intent-filter>
+                <action android:name="org.unifiedpush.android.connector.NEW_ENDPOINT" />
+                <action android:name="org.unifiedpush.android.connector.MESSAGE" />
+                <action android:name="org.unifiedpush.android.connector.UNREGISTERED" />
+                <action android:name="org.unifiedpush.android.connector.REGISTRATION_FAILED" />
+            </intent-filter>
+        </receiver>
+        <service
+            android:name=".PushReceiver$Raise"
+            android:exported="true"
+            android:process=":room">
+            <intent-filter>
+                <action android:name="org.unifiedpush.android.connector.RAISE_TO_FOREGROUND" />
+            </intent-filter>
+        </service>
+
         <!-- Runs only during a call, so that it goes on out of sight. -->
         <service
             android:name=".CallService"
             android:exported="false"
             android:foregroundServiceType="microphone|mediaPlayback" />
     </application>
+
+    <!-- Which apps can deliver pushes. -->
+    <queries>
+        <intent>
+            <action android:name="org.unifiedpush.android.distributor.REGISTER" />
+        </intent>
+    </queries>
 
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- Calls: Android asks the person the first time a call needs them. -->

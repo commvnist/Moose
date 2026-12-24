@@ -63,6 +63,27 @@ If the page doesn't leave the call when asked to there, it is loaded anew
 after 3 seconds; one that gives no sign for 5 seconds is ended with the app's
 process, so that it can't keep the microphone (`Leave.java`).
 
+Notifications: while the app runs, its page hands them to the phone
+(`moosePush`, `web/src/phonePush.ts`). With the app closed they come by
+[UnifiedPush](https://unifiedpush.org): an app the person installs for it, such
+as ntfy, holds the one connection, and the server pushes to the address that
+app gave. No Google service and no library is used, and nothing is asked for
+until somebody turns notifications on. `PushBridge.java`
+registers and keeps what a push needs in the app's private files: its keys
+(RFC 8291, `WebPush.java`), and for each place a random token, its name, and
+whether it is muted. No name is kept where the device is locked and message
+text in notifications is off. Before the first registration the app opens the
+distributor's `unifiedpush://link` page for a moment, as Android lets an app
+that nobody opened, such as ntfy, start its connection only then.
+A push never starts the WebView, which may not run while the phone is short of
+room (above): `PushReceiver` runs in the process that has none and shows the
+notification itself. It says that there is a message or a mention, and where,
+never what. Any app can send it such an intent, so one counts only with a
+token of this app's and, where Android tells who sent it, from the app that was
+chosen; and a push shows something only if it opens with the phone's own keys
+and names a place kept here.
+Tapped, a notification opens its place in the page that runs, so a call goes on.
+
 Servers in the person's own network: from Android 17 on they don't answer an
 app without a permission. The app asks for it when such a server is opened,
 and never otherwise (`HomeNetwork.java`).
@@ -79,8 +100,8 @@ in the phone's security chip where there is one. What was sealed opens only on
 this phone, and only for the page of the server it was sealed on; the app
 keeps none of it. The page reaches this through a message listener
 (`KeyBridge.java`), which answers the app's own page and no frame within it.
-A WebView too old for such a listener has no key store. The key goes when the
-app is uninstalled or its data is cleared.
+A WebView too old for such a listener has no key store and no notifications.
+The key goes when the app is uninstalled or its data is cleared.
 Before Android 12 a Keystore that fails can't be told from one without the key,
 so the app remembers that it made one, and makes no other. A key that failed in
 5 runs in a row is told as lost, and kept.

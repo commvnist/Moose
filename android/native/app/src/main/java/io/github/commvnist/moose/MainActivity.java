@@ -4,9 +4,11 @@ import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
 import android.webkit.WebSettings;
+import android.webkit.WebView;
 import androidx.activity.EdgeToEdge;
 import com.getcapacitor.BridgeActivity;
 import java.util.List;
+import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
     /** The launcher shortcut that shows the setup page and the saved servers. */
@@ -32,9 +34,9 @@ public class MainActivity extends BridgeActivity {
         EdgeToEdge.enable(this);
         servers = new Servers(this);
         updates = new Updates(this);
-        client = new AppWebViewClient(bridge, this, servers);
-        bridge.setWebViewClient(client);
         Questions questions = new Questions(this);
+        client = new AppWebViewClient(bridge, this, servers, new PushPhone(this, questions));
+        bridge.setWebViewClient(client);
         call = new InCall(this, bridge.getWebView(), questions, () -> room.left(), () -> room.restart());
         home = new HomeNetwork(this, bridge.getWebView(), questions);
         AppChromeClient chrome = new AppChromeClient(bridge, this, servers, questions, call::allowed);
@@ -79,6 +81,7 @@ public class MainActivity extends BridgeActivity {
         super.onStart();
         updates.check();
         room.started();
+        new Notices(this).opened();
         // The microphone may have been allowed in the settings meanwhile.
         call.allowed();
         home.opened(bridge.getWebView().getUrl());
@@ -104,6 +107,10 @@ public class MainActivity extends BridgeActivity {
         // Capacitor also calls this while it makes the activity, before the
         // rest of onCreate, which opens the intent itself.
         if (client == null) return;
+        if (place(intent) != null) {
+            openPlace(intent, place(intent));
+            return;
+        }
         // Over a page of the app (a call, say), a link opens only once the
         // person agrees, as in the desktop app.
         String link = linkIn(intent);
@@ -129,12 +136,37 @@ public class MainActivity extends BridgeActivity {
         String url;
         if (link != null) {
             url = link;
+        } else if (place(intent) != null) {
+            url = place(intent);
         } else if (!ACTION_SERVERS.equals(intent.getAction()) && !saved.isEmpty()) {
             url = saved.get(0) + "/";
         } else {
             url = Routes.SETUP_ORIGIN + "/" + (saved.isEmpty() ? "" : "?servers=" + Uri.encode(String.join(",", saved)));
         }
         client.open(bridge.getWebView(), url);
+    }
+
+    /**
+     * The page a notification opens (Notices), or null. Any app can ask for
+     * one, so only on a server the person has here, whose page opens only
+     * what is this account's own (web/src/notify.tsx, useOpenedFor).
+     */
+    private String place(Intent intent) {
+        String url = intent.getDataString();
+        return Notices.ACTION_PLACE.equals(intent.getAction()) && Routes.isAppRoot(url) && servers.list().contains(Routes.appOrigin(url)) ? url : null;
+    }
+
+    /** Has the page that is open go there, so a call in it goes on; another server's page is asked about first. */
+    private void openPlace(Intent intent, String url) {
+        WebView view = bridge.getWebView();
+        if (Routes.isAppPage(view.getUrl()) && !Routes.appOrigin(url).equals(Routes.appOrigin(view.getUrl()))) {
+            AppWebViewClient.askToLeave(this, url, () -> open(intent));
+        } else if (!Routes.isAppPage(view.getUrl()) || view.getProgress() < 100) {
+            open(intent);
+        } else {
+            String query = Uri.parse(url).getEncodedQuery();
+            if (query != null) view.evaluateJavascript("dispatchEvent(new CustomEvent('mooseopen',{detail:" + JSONObject.quote(query) + "}))", null);
+        }
     }
 
     /** The link `intent` carries (shared text, a moose:// link), or null. */

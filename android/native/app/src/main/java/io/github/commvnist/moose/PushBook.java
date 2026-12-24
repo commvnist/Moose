@@ -1,0 +1,166 @@
+package io.github.commvnist.moose;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Properties;
+import java.util.regex.Pattern;
+
+/**
+ * What this phone keeps to be woken by pushes, in files both of the app's
+ * processes read: a file for each server's page that turned notifications on,
+ * named by the token its distributor knows it by. The app writes those, and
+ * PushReceiver, in its own process, writes what it hears beside them, so no
+ * file has two writers.
+ */
+final class PushBook {
+    private static final Pattern TOKEN = Pattern.compile("[0-9a-f]{64}");
+    private static final String HEARD = ".heard";
+    private static final String FRONT = "front";
+
+    /** A place a push can come from, as the page calls it; `name` is null where none may be kept. */
+    record Place(String name, String place, boolean conversation, Long until) {
+        /** Whether nothing of it may show: until a time, or (0) until that is changed. */
+        boolean quiet(long now) {
+            return until != null && (until == 0 || until > now);
+        }
+    }
+
+    /** One server's page. `given`: the address its home was last given. */
+    record Entry(String token, String origin, String distributor, String vapid, WebPush keys, String given, Map<String, Place> places) {
+        Entry gave(String endpoint) {
+            return new Entry(token, origin, distributor, vapid, keys, endpoint, places);
+        }
+
+        Entry named(Map<String, Place> now) {
+            return new Entry(token, origin, distributor, vapid, keys, given, now);
+        }
+    }
+
+    /** What the distributor said last: an address, or why there is none. */
+    record Heard(String endpoint, String failed) {}
+
+    private final File at;
+
+    /** In the folder `at`, made when it is first needed. */
+    PushBook(File at) {
+        this.at = at;
+    }
+
+    /** The entry `token` belongs to, or null. */
+    Entry find(String token) {
+        if (token == null || !TOKEN.matcher(token).matches()) return null;
+        Properties kept = read(token);
+        if (kept == null || kept.getProperty("origin") == null || kept.getProperty("distributor") == null) return null;
+        Map<String, Place> places = new LinkedHashMap<>();
+        for (int i = 0; kept.getProperty("id." + i) != null; i++) {
+            String until = kept.getProperty("until." + i);
+            places.put(kept.getProperty("id." + i), new Place(kept.getProperty("name." + i), kept.getProperty("place." + i, ""),
+                    kept.getProperty("conversation." + i) != null, until == null ? null : Long.valueOf(until)));
+        }
+        WebPush keys = new WebPush(kept.getProperty("secret"), kept.getProperty("p256dh"), kept.getProperty("auth"));
+        return new Entry(token, kept.getProperty("origin"), kept.getProperty("distributor"), kept.getProperty("vapid", ""), keys, kept.getProperty("given"), places);
+    }
+
+    /** The entry of the page at `origin`, or null. */
+    Entry of(String origin) {
+        String[] names = at.list();
+        if (names == null) return null;
+        for (String name : names) {
+            Entry entry = find(name);
+            if (entry != null && entry.origin().equals(origin)) return entry;
+        }
+        return null;
+    }
+
+    void keep(Entry entry) throws IOException {
+        Properties kept = new Properties();
+        put(kept, "origin", entry.origin());
+        put(kept, "distributor", entry.distributor());
+        put(kept, "vapid", entry.vapid());
+        put(kept, "secret", entry.keys().secret());
+        put(kept, "p256dh", entry.keys().p256dh());
+        put(kept, "auth", entry.keys().auth());
+        put(kept, "given", entry.given());
+        int i = 0;
+        for (Map.Entry<String, Place> each : entry.places().entrySet()) {
+            Place place = each.getValue();
+            put(kept, "id." + i, each.getKey());
+            put(kept, "name." + i, place.name());
+            put(kept, "place." + i, place.place());
+            put(kept, "conversation." + i, place.conversation() ? "yes" : null);
+            put(kept, "until." + i, place.until() == null ? null : place.until().toString());
+            i++;
+        }
+        write(entry.token(), kept);
+    }
+
+    /** Leaves nothing of `token`: what comes with it from now on is nobody's. */
+    void forget(String token) throws IOException {
+        Files.deleteIfExists(new File(at, token).toPath());
+        Files.deleteIfExists(new File(at, token + HEARD).toPath());
+        String[] left = at.list();
+        if (left != null && Arrays.stream(left).noneMatch(name -> TOKEN.matcher(name).matches())) Files.deleteIfExists(new File(at, FRONT).toPath());
+    }
+
+    Heard heard(String token) {
+        Properties kept = read(token + HEARD);
+        return kept == null ? new Heard(null, null) : new Heard(kept.getProperty("endpoint"), kept.getProperty("failed"));
+    }
+
+    void hear(String token, Heard heard) throws IOException {
+        Properties kept = new Properties();
+        put(kept, "endpoint", heard.endpoint());
+        put(kept, "failed", heard.failed());
+        write(token + HEARD, kept);
+        // Forgotten meanwhile.
+        if (!new File(at, token).exists()) forget(token);
+    }
+
+    /** The server whose page the app shows, or showed last; kept only where there are pushes. */
+    String front() {
+        Properties kept = read(FRONT);
+        return kept == null ? null : kept.getProperty("origin");
+    }
+
+    void front(String origin) throws IOException {
+        if (!at.isDirectory() || origin.equals(front())) return;
+        Properties kept = new Properties();
+        put(kept, "origin", origin);
+        write(FRONT, kept);
+    }
+
+    private static void put(Properties kept, String name, String value) {
+        if (value != null) kept.setProperty(name, value);
+    }
+
+    /** What the file `name` holds, or null where there is none that can be read. */
+    private Properties read(String name) {
+        File file = new File(at, name);
+        if (!file.isFile()) return null;
+        Properties kept = new Properties();
+        try (InputStream in = Files.newInputStream(file.toPath())) {
+            kept.load(in);
+            return kept;
+        } catch (IOException | IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    /** Whole or not at all, as another process may read it or this one may end. */
+    private void write(String name, Properties kept) throws IOException {
+        Files.createDirectories(at.toPath());
+        File next = new File(at, name + ".new");
+        try (OutputStream out = new FileOutputStream(next)) {
+            kept.store(out, null);
+        }
+        Files.move(next.toPath(), new File(at, name).toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    }
+}

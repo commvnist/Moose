@@ -1,0 +1,196 @@
+// Notifications in the Android app, on the built app: its worker and the
+// phone's side (PushBridge.java) are stood in for.
+
+import { test, expect, type Page } from "@playwright/test";
+import type { NotifyState, Screen } from "../src/protocol";
+import { watchConsole } from "./console";
+import { baseScreen } from "./fake/screen";
+
+watchConsole();
+
+const screen = {
+  ...baseScreen(),
+  host: "here.example",
+  atHome: true,
+  servers: [{ host: "here.example", name: "Book club", connection: "online", unread: false, mentions: 0, home: true, member: true, out: null, confirmed: true, heard: true }],
+  home: {
+    friends: [], requests: [], asked: [], conversations: [], conversation: null, dmsAtHome: false, devices: [],
+    address: "ada@here.example", displayName: "Ada", moved: null, notice: null,
+    passwordChanged: null, newSignIns: null, heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, signedOut: [],
+  },
+} as unknown as Screen;
+
+const off: NotifyState = { on: false, text: true, levels: {}, push: null, refused: [] };
+const KEY = "B".repeat(87);
+const ENDPOINT = "https://push.example/up";
+
+interface Phone {
+  allowed: "yes" | "ask" | "no";
+  /// What Android says once the person was asked.
+  then: "yes" | "ask" | "no";
+  register: Record<string, unknown>;
+  endpoint: string | null;
+  /// Every call but `state`, with its values.
+  calls: string[][];
+}
+
+const works = { endpoint: ENDPOINT, p256dh: "p", auth: "a", by: "ntfy" };
+
+async function open(page: Page, notify: NotifyState, phone: Partial<Phone> = {}, path = "/") {
+  await page.addInitScript((given) => {
+    const phone = { allowed: "ask", then: "yes", endpoint: null, calls: [], ...given } as unknown as Phone;
+    const bridge = {
+      onmessage: null as ((event: { data: string }) => void) | null,
+      postMessage(text: string) {
+        const [id, call, ...rest] = text.split(" ");
+        const values = rest.map((v) => new TextDecoder().decode(Uint8Array.from(atob(v), (c) => c.charCodeAt(0))));
+        if (call !== "state") phone.calls.push([call, ...values]);
+        if (call === "allow") phone.allowed = phone.then;
+        if (call === "register" && phone.register.endpoint) phone.endpoint = phone.register.endpoint as string;
+        const state = { allowed: phone.allowed, by: phone.endpoint && "ntfy", endpoint: phone.endpoint };
+        const answer = call === "state" || call === "allow" ? state : call === "register" ? phone.register : { ok: true };
+        setTimeout(() => bridge.onmessage?.({ data: JSON.stringify({ id, ...answer }) }));
+      },
+    };
+    Object.assign(globalThis, { moosePush: bridge, phone });
+  }, { register: works, ...phone });
+  await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) =>
+    route.fulfill({
+      contentType: "text/javascript",
+      body: `self.asked = [];
+        const screen = ${JSON.stringify({ ...screen, notify })};
+        const show = () => postMessage({ type: "screen", change: { set: screen } });
+        onmessage = ({ data: { id, request } }) => {
+          self.asked.push(request);
+          let value = null;
+          if (request.op === "init") value = { account: true };
+          if (request.op === "lockState") value = { pin: null, passkey: null, idle: 0, remote: false };
+          if (request.op === "pushKey") value = "${KEY}";
+          if (request.op === "notify") screen.notify = { ...screen.notify, ...(request.on === undefined ? {} : { on: request.on, push: null }) };
+          if (request.op === "pushSubscription") screen.notify = { ...screen.notify, push: request.subscription ? { on: true } : { on: false, problem: request.problem } };
+          postMessage({ id, reply: { ok: true, value } });
+          if (["init", "notify", "pushSubscription"].includes(request.op)) show();
+        };`,
+    }),
+  );
+  await page.goto(path);
+  await expect(page.getByRole("button", { name: "Settings", exact: true })).toBeVisible();
+}
+
+const calls = (page: Page) => page.evaluate(() => (globalThis as unknown as { phone: Phone }).phone.calls);
+const change = (page: Page, to: Partial<Phone>) =>
+  page.evaluate((to) => {
+    Object.assign((globalThis as unknown as { phone: Phone }).phone, to, { calls: [] });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, to);
+const asked = (page: Page, op: string) =>
+  page.workers()[0].evaluate((op) => (self as unknown as { asked: { op: string }[] }).asked.filter((r) => r.op === op), op);
+
+/// Puts a place where the worker keeps those a push can name.
+const name = (page: Page, row: object) =>
+  page.evaluate(
+    (row) =>
+      new Promise<void>((done) => {
+        const opening = indexedDB.open("moose-push", 1);
+        opening.onupgradeneeded = () => opening.result.createObjectStore("names", { keyPath: "id" });
+        opening.onsuccess = () => {
+          const tx = opening.result.transaction("names", "readwrite");
+          tx.objectStore("names").put(row);
+          tx.oncomplete = () => {
+            opening.result.close();
+            const channel = new BroadcastChannel("moose-push");
+            channel.postMessage("changed");
+            channel.close();
+            done();
+          };
+        };
+      }),
+    row,
+  );
+
+async function settings(page: Page) {
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Settings" });
+  await dialog.getByRole("navigation", { name: "Settings" }).getByRole("button", { name: "Notifications" }).click();
+  return dialog;
+}
+
+test("the phone is asked for nothing until notifications are turned on, and then told where they come from", async ({ page }) => {
+  await open(page, off);
+  const dialog = await settings(page);
+  const box = dialog.getByRole("checkbox", { name: /Show notifications/ });
+  await expect(box).toBeEnabled();
+  await name(page, { id: "id1", name: "Büro", place: "here.example", conversation: false, until: null });
+  expect((await calls(page)).filter(([call]) => call !== "off" && call !== "names")).toEqual([]);
+
+  await box.check();
+  await expect(dialog.getByText("They reach this device with Moose closed too, through ntfy.")).toBeVisible();
+  const made = await calls(page);
+  expect(made.map(([call]) => call)).toContain("allow");
+  // The person is there to choose an app.
+  expect(made).toContainEqual(["register", KEY, "1"]);
+  expect(made.filter(([call]) => call === "names").at(-1)).toEqual(["names", "id1", "Büro", "here.example", "0", ""]);
+  expect((await asked(page, "pushSubscription")).at(-1)).toEqual({ op: "pushSubscription", subscription: { endpoint: ENDPOINT, p256dh: "p", auth: "a" } });
+  await page.screenshot({ path: "test-results/phone-push-on.png" });
+
+  await name(page, { id: "quiet", until: 0 });
+  await expect.poll(async () => (await calls(page)).at(-1)).toEqual(["names", "id1", "Büro", "here.example", "0", "", "quiet", "", "", "0", "0"]);
+
+  await box.uncheck();
+  await expect.poll(async () => (await calls(page)).at(-1)).toEqual(["off"]);
+});
+
+test("without an app that delivers them the settings say which to install, and coming back is enough", async ({ page }) => {
+  await open(page, off, { register: { error: "none" } });
+  const dialog = await settings(page);
+  await dialog.getByRole("checkbox", { name: /Show notifications/ }).check();
+  await expect(dialog.getByText("To be notified while Moose is closed, install the app ntfy, open it once, then come back here.")).toBeVisible();
+  await page.screenshot({ path: "test-results/phone-push-none.png" });
+  await change(page, { register: works });
+  await expect(dialog.getByText("They reach this device with Moose closed too, through ntfy.")).toBeVisible();
+  // Not asked again without need, but where the address changed.
+  await change(page, {});
+  await page.waitForTimeout(300);
+  expect(await calls(page)).toEqual([]);
+  await change(page, { endpoint: `${ENDPOINT}2`, register: { ...works, endpoint: `${ENDPOINT}2` } });
+  await expect.poll(async () => ((await asked(page, "pushSubscription")).at(-1) as unknown as { subscription: { endpoint: string } }).subscription.endpoint).toBe(`${ENDPOINT}2`);
+  expect(await calls(page)).toContainEqual(["register", KEY, "0"]);
+});
+
+test("refused in Android, the settings say so and lead to where it is allowed", async ({ page }) => {
+  await open(page, off, { then: "no" });
+  const dialog = await settings(page);
+  const box = dialog.getByRole("checkbox", { name: /Show notifications/ });
+  await box.click();
+  await expect(dialog.getByText("Android doesn't let Moose show notifications.")).toBeVisible();
+  await expect(box).toBeDisabled();
+  await page.screenshot({ path: "test-results/phone-push-refused.png" });
+  await dialog.getByRole("button", { name: "Open Android's settings" }).click();
+  expect((await calls(page)).at(-1)).toEqual(["settings"]);
+  await change(page, { allowed: "yes" });
+  await expect(box).toBeEnabled();
+});
+
+test("a message shows by the phone while nobody looks, goes when it is deleted, and a tap opens its place", async ({ page }) => {
+  await open(page, { ...off, on: true, push: { on: true } }, { allowed: "yes" });
+  await expect.poll(async () => (await calls(page)).map(([call]) => call)).toContain("register");
+  const says = (message: object) => page.workers()[0].evaluate((m) => postMessage(m), message);
+  const notice = { type: "notify", title: "Ada in Büro", body: "hi", tag: "here.example", place: "here.example", conversation: false, message: 7 };
+  await page.evaluate(() => (document.hasFocus = () => true));
+  await says(notice);
+  await page.waitForTimeout(200);
+  expect((await calls(page)).filter(([call]) => call === "show")).toEqual([]);
+  await page.evaluate(() => (document.hasFocus = () => false));
+  await says(notice);
+  await expect.poll(async () => (await calls(page)).at(-1)).toEqual(["show", "here.example", "0", "Ada in Büro", "hi"]);
+  await says({ type: "unnotify", place: "here.example", message: 6 });
+  await says({ type: "unnotify", place: "here.example", message: 7 });
+  await expect.poll(async () => (await calls(page)).filter(([call]) => call === "close")).toEqual([["close", "here.example"]]);
+
+  const tap = (query: string) => page.evaluate((detail) => dispatchEvent(new CustomEvent("mooseopen", { detail })), query);
+  await tap("open=elsewhere.example&c=0");
+  await page.waitForTimeout(200);
+  expect(await asked(page, "switch")).toEqual([]);
+  await tap("open=here.example&c=0");
+  await expect.poll(() => asked(page, "switch")).toEqual([{ op: "switch", host: "here.example" }]);
+});
