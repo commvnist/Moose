@@ -1512,9 +1512,9 @@ encrypt_old_backups() {
     PROBE=""
     [ "$done" != 0 ] || return 0
     ok "$done older backup$(s_if "$done") here $([ "$done" = 1 ] && echo is || echo are) encrypted now too"
-    say "If you copied any to another machine, those copies are still readable: delete"
-    say "postgres.dump and .env there, in each backup's folder, once the encrypted files"
-    say "are there too."
+    say "If you copied any to another machine, those copies are still readable. Once a"
+    say "newer, encrypted one is there, delete each folder there that holds a"
+    say "postgres.dump. Those that are still here are then copied anew, encrypted."
 }
 
 # How many backups here hold readable files.
@@ -1933,12 +1933,14 @@ gather_files() { # gather_files <the backup's folder>
     local pool size f
     pool="$(dirname "$1")/files"
     [ ! -e "$1/files" ] && [ -f "$1/files.list" ] && [ ! -f "$1/files-not-kept" ] && [ -d "$pool" ] && [ ! -L "$pool" ] || return 0
-    mkdir -m 700 "$1/files" 2>> "$LOG" || fail "$(no_room) $SAFE"
+    rm -rf "${1:?}/files.part"
+    mkdir -m 700 "$1/files.part" 2>> "$LOG" || fail "$(no_room) $SAFE"
     while read -r size f; do
         case "/$f/" in *[!A-Za-z0-9/._-]* | */../* | */./* | *//*) continue ;; esac
         [ -f "$pool/$f" ] && [ ! -L "$pool/$f" ] || continue
-        { mkdir -p "$(dirname "$1/files/$f")" && { cp -l "$pool/$f" "$1/files/$f" 2>/dev/null || cp "$pool/$f" "$1/files/$f"; }; } 2>> "$LOG" || fail "$(no_room) $SAFE"
+        { mkdir -p "$(dirname "$1/files.part/$f")" && { cp -l "$pool/$f" "$1/files.part/$f" 2>/dev/null || cp "$pool/$f" "$1/files.part/$f"; }; } 2>> "$LOG" || fail "$(no_room) $SAFE"
     done < "$1/files.list"
+    mv "$1/files.part" "$1/files" 2>> "$LOG" || fail "$(no_room) $SAFE"
 }
 
 # shellcheck disable=SC2086 # setsid and its option, or nothing
@@ -2613,7 +2615,7 @@ COPIES="$DIR/copies"
 copies_on() { [ -f "$COPIES/on" ]; }
 copy_part() { sed -n "s/^$1 //p" "$COPIES/to" 2>/dev/null; } # copy_part <who | folder | port>
 # Read there as it stands, whatever this machine asks for.
-copies_there() { printf 'umask 077; exec rsync --server -tre.LsfxC --ignore-existing . %s/' "$1"; } # copies_there <folder>
+copies_there() { printf 'umask 077; exec rsync --server -tOre.LsfxC --ignore-existing . %s/' "$1"; } # copies_there <folder>
 copy_ssh() {
     printf 'ssh -F none -i %s -p %s -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=%s -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=4' \
         "$COPIES/key" "$(copy_part port)" "$COPIES/known"
@@ -2665,8 +2667,8 @@ backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] |
     case "$to" in *:*) ;; *) who="" ;; esac
     case "$who" in ?*@?*) ;; *) who="" ;; esac
     case "$who" in -* | *[!A-Za-z0-9@._-]* | *@-* | *@*@*) who="" ;; esac
-    case "/$folder/" in // | */../* | */-* | *[!A-Za-z0-9/._-]*) who="" ;; esac
-    [ -n "$who" ] || fail "'$to' doesn't name a machine and a folder there, such as backup@nas.example.net:moose-backups. Letters, digits and . _ - / can be in it. $SAFE"
+    case "/$folder/" in // | */.* | */-* | *[!A-Za-z0-9/._-]*) who="" ;; esac
+    [ -n "$who" ] || fail "'$to' doesn't name a machine and a folder there, such as backup@nas.example.net:moose-backups. Letters, digits and . _ - / can be in it, and no part of it starts with a dot. $SAFE"
     case "$port" in '' | *[!0-9]*) fail "--port takes a number, such as 22. $SAFE" ;; esac
     for said in rsync ssh ssh-keygen ssh-keyscan; do command -v "$said" >/dev/null 2>&1 || fail "$said isn't installed. Install the packages rsync and openssh-client, then run this again. $SAFE"; done
     # Before anything leaves this machine.
@@ -2689,8 +2691,9 @@ backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] |
     done
     [ -n "$said" ] || { copies_on || rm -rf "${COPIES:?}"; fail "${who#*@} doesn't answer to SSH on port $port. Check its name, that it is on and that it lets this machine in. $SAFE"; }
     clear_line
-    # Another machine or folder starts anew.
-    rm -f "$COPIES/on" "$COPIES/done"
+    # Another machine or folder gets a key of its own: the line for the old one
+    # goes on naming the old folder.
+    if [ "$(copy_part who):$(copy_part folder)" != "$who:$folder" ]; then rm -f "$COPIES/on" "$COPIES/key" "$COPIES/key.pub"; fi
     { [ -s "$COPIES/key" ] || ssh-keygen -q -t ed25519 -N '' -C moose-backups -f "$COPIES/key" 2>> "$LOG"; } \
         && put_text "$COPIES/known" "$said" && put_text "$COPIES/to" "who $who
 port $port
@@ -2716,7 +2719,9 @@ folder $folder" || fail "$(no_room) $SAFE"
 say_line_there() { # say_line_there <folder> <kind of its host key>
     local key
     key="$(cut -d ' ' -f 1,2 "$COPIES/key.pub")"
-    printf '%s\n' "mkdir -p ~/.ssh $1/files && chmod 700 ~/.ssh $1 && { grep -qsF '${key#* }' ~/.ssh/authorized_keys || echo 'restrict,command=\"$(copies_there "$1")\" $key moose-backups' >> ~/.ssh/authorized_keys; } && chmod 600 ~/.ssh/authorized_keys && command -v rsync && ssh-keygen -lf /etc/ssh/ssh_host_$2_key.pub"
+    # The home folder, or one it is in, would let the key add files that run at
+    # the next sign-in. The last line of the file with the keys may have no end.
+    printf '%s\n' "mkdir -p ~/.ssh $1/files && if case \"\$(cd && pwd -P)/\" in \"\$(cd $1 && pwd -P)\"/*) true ;; *) false ;; esac; then echo 'Not into the home folder: choose a folder of its own.'; else chmod 700 ~/.ssh $1 && { grep -qsF '${key#* }' ~/.ssh/authorized_keys || { echo; echo 'restrict,command=\"$(copies_there "$1")\" $key moose-backups'; } >> ~/.ssh/authorized_keys; } && chmod 600 ~/.ssh/authorized_keys && command -v rsync && ssh-keygen -lf /etc/ssh/ssh_host_$2_key.pub; fi"
 }
 
 say_copied() {
@@ -2726,6 +2731,7 @@ say_copied() {
     if crontab -l 2>/dev/null | grep -v '^ *#' | grep -q "rsync.*$DIR/backups"; then
         warn "The line with rsync that you added to sudo crontab -e copies them too. Delete it there, unless it is for yet another machine."
     fi
+    warn_not_nightly
 }
 
 # Copies what isn't there yet. What goes is put together under the lock, as
@@ -2742,14 +2748,18 @@ copy_now() {
     names=""
     (umask 077; mkdir -p "$out/files") 2>> "$LOG" || { WHY="$(no_room)"; return 1; }
     for b in $(backups); do
-        ! grep -qsx "$b" "$COPIES/done" || [ "$b" = "$(backups | tail -n 1)" ] || continue
+        # One that couldn't be encrypted, for want of room, say.
+        if has_key && { [ -e "$DIR/backups/$b/postgres.dump" ] || [ -e "$DIR/backups/$b/.env" ]; }; then
+            warn "The backup $b is still readable, so it isn't copied. To encrypt it: sudo $MOOSE backup"
+            continue
+        fi
         mkdir -m 700 "$out/$b" && names="$names $b" || { WHY="$(no_room)"; return 1; }
         for f in "$DIR/backups/$b/"* "$DIR/backups/$b/".[!.]*; do
             [ ! -f "$f" ] || cp -al "$f" "$out/$b/" 2>> "$LOG" || { WHY="$(no_room)"; return 1; }
         done
         [ ! -d "$DIR/backups/$b/files" ] || cp -aln "$DIR/backups/$b/files/." "$out/files/" 2>> "$LOG" || :
     done
-    [ -n "$names" ] || { WHY="there is no backup yet. Make one: sudo $MOOSE backup."; return 1; }
+    [ -n "$names" ] || { WHY="there is no backup to copy yet. Make one: sudo $MOOSE backup."; return 1; }
     unlock
     doing "Copying to $(copy_part who)"
     code=0
@@ -2769,7 +2779,6 @@ copy_now() {
         tell copy-failed "$(date -u +%FT%TZ) $WHY_WORD"
         return 1
     fi
-    for b in $names; do grep -qsx "$b" "$COPIES/done" || echo "$b" >> "$COPIES/done"; done
     : > "$COPIES/on"
     touch "$DIR/backups/.copied"
     tell copied "$(date -u +%FT%TZ)" copy-failed ""
@@ -3898,7 +3907,7 @@ look_at_copies() {
         return
     fi
     if [ -e "$DIR/backups/.copied" ]; then
-        attention "The backups haven't been copied to another machine since $(date -u -r "$DIR/backups/.copied" '+%-d %b %Y')" "See why: $(if copies_on; then echo "sudo $MOOSE backup-copy now"; else echo "run the rsync command from sudo crontab -l yourself."; fi)"
+        attention "The backups haven't been copied to another machine since $(date -u -r "$DIR/backups/.copied" '+%-d %b %Y')" "See why: $(if [ -f "$COPIES/to" ]; then echo "sudo $MOOSE backup-copy now"; else echo "run the rsync command from sudo crontab -l yourself."; fi)"
         return
     fi
     here="$(df -P "$DIR/backups" 2>/dev/null | awk 'NR == 2 { print $1 }')"

@@ -427,17 +427,19 @@ at once, and `off` stops it. When copies stop coming through, the app and
 one folder, and nothing else. Whoever takes over your server then has that key.
 They can't read, change or delete what is there, nor sign in. They can fill
 that disk, and add false backups beside the real ones: after a break-in, put
-back one from before it.
+back one that you know from before it. Give the copies a folder of their own,
+not one in which something else looks for files.
 
 **Old copies stay** until you delete them there; nothing else does. That goes
 for files too that members have deleted since. To delete the backups of more
 than 60 days ago, with the files that no newer one names, run this there now
-and then, in that folder:
+and then, in that folder. Look first whether new ones still arrive:
 
 ```sh
-find . -maxdepth 1 -name '20*Z' -mtime +60 -exec rm -r {} +
+export LC_ALL=C; old=$(date -d "@$(($(date +%s) - 60 * 86400))" +%Y%m%d)
+for b in 20*Z; do [ "${b%%T*}" -ge "$old" ] || rm -r "$b"; done
 cat 20*Z/files.list | cut -d ' ' -f 2- | sort -u > names
-(cd files && find . -type f) | cut -c 3- | sort | comm -23 - names | (cd files && xargs -r -d '\n' rm)
+find files -type f | grep -x 'files/[A-Za-z0-9._/-]*' | cut -c 7- | sort | comm -23 - names | while read -r f; do rm -f "files/$f"; done
 ```
 
 **To put one back,** copy its folder and the folder `files` beside it to the
@@ -488,9 +490,10 @@ What this does and doesn't do:
 - The server's own disk still holds the database as it is, and its settings.
   Someone who takes that disk needs no backup. Only encrypting the whole disk
   helps there.
-- Copies you made elsewhere before stay readable, as nothing is deleted there:
-  delete `postgres.dump` and `.env` in each folder there yourself. What is
-  deleted can be recovered from a disk for a while, here too.
+- Copies you made elsewhere before stay readable, as nothing is deleted there.
+  Once a newer, encrypted one has arrived, delete each folder there that holds
+  a `postgres.dump`. Those still on this machine are then copied anew,
+  encrypted. What is deleted can be recovered from a disk for a while, here too.
 - Put back only copies that nobody else could write to: whoever has
   `/opt/moose/backup-recipient` can make a false one that opens with your key.
 - The key stays on the screen until you press Enter, and is cleared from it
