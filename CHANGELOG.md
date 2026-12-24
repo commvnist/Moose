@@ -8,6 +8,8 @@ doesn't exist.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-24
+
 To update a server from 0.9.0 or later, run `sudo moose update`. The Android
 and desktop apps need this version too before they remove hidden data from
 photos.
@@ -20,7 +22,7 @@ photos.
   compressed again. This covers JPEG, PNG, WebP, GIF, HEIC and AVIF. A photo
   that can't be read well enough for that isn't sent, and the app says so. What
   a phone adds to a photo, such as a short film or extra brightness for HDR
-  screens, can go with it. Videos and other files are still sent as they are.
+  screens, is removed too. Videos and other files are still sent as they are.
 
 ### Fixed
 
@@ -2611,6 +2613,7 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
+[0.12.0]: https://github.com/commvnist/Moose/releases/tag/v0.12.0
 [0.11.0]: https://github.com/commvnist/Moose/releases/tag/v0.11.0
 [0.10.0]: https://github.com/commvnist/Moose/releases/tag/v0.10.0
 [0.9.2]: https://github.com/commvnist/Moose/releases/tag/v0.9.2
