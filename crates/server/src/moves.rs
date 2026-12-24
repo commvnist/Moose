@@ -1563,7 +1563,7 @@ impl From<PullError> for Copying {
             return Copying::Later(wait);
         }
         match e {
-            PullError::Unreachable(e) => Copying::Unreachable(e),
+            PullError::Unreachable(e) | PullError::Unreadable(e) => Copying::Unreachable(e),
             refused @ PullError::Refused { .. } => Copying::Refused(refused.to_string()),
         }
     }
