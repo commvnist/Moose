@@ -978,23 +978,17 @@ async fn the_setup_link_founds_a_community_that_invited_people_chat_in() {
     owner_peer
         .engine
         .send_text(general, "hello alice", now_ms());
-    // She joined by an invite carrying no names key, and takes it from the
-    // owner's messages, which carry it. No server tells it again, so the
-    // app is told to save it at once.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    let got = tokio::join!(owner_peer.text(general, "hello alice"), async {
-        while alice_peer.engine.names_key().is_none() {
-            assert!(tokio::time::Instant::now() < deadline, "no names key came");
-            alice_peer.flush().await;
-            alice_peer.step(deadline).await;
-        }
-        assert_eq!(alice_peer.engine.take_keep(), Keep::State);
-        assert!(
-            alice_peer.engine.take_names_moved(),
-            "names shown as before"
-        );
-        alice_peer.text(general, "hello alice").await
-    });
+    // She joined by an invite carrying no names key, and was told it as the
+    // owner's device let her in.
+    assert!(alice_peer.engine.names_key().is_some());
+    assert!(
+        alice_peer.engine.take_names_moved(),
+        "names shown as before"
+    );
+    let got = tokio::join!(
+        owner_peer.text(general, "hello alice"),
+        alice_peer.text(general, "hello alice")
+    );
     assert_eq!(got.1.sender, owner.id());
     // A reply and a reaction travel sealed like a text, naming the message
     // by its server id.
