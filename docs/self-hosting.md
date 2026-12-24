@@ -255,7 +255,7 @@ machine is there:
 - Traffic: who connects, when and how much. A call looks like a call.
 - What search engines, archives or people saw before you turned it on.
 - To the services that deliver notifications, the server's name; to GitHub,
-  that it fetches updates.
+  that it asks for updates, which it does each night.
 - To everyone who ever had the link, that the server is there. A new link
   doesn't make them forget.
 - On a device that opened the link: the browser may keep it in its history,
@@ -288,7 +288,9 @@ Then it checks your settings with the new version while the server runs on,
 backs up the database, reads that backup back, and starts the new version.
 If that doesn't start, or HTTPS stops working, it goes back by itself to the
 version that ran, and says why. Then nothing was lost. An update that would
-leave less than 1 GB free stops with nothing changed.
+leave less than 1 GB free stops with nothing changed. If the power goes in the
+middle of it, or of another change, the server goes back too, once the machine
+is on again.
 
 **From 0.8.1,** run this once, also if you built the server yourself:
 
@@ -351,6 +353,12 @@ update. Each backup is a folder in `/opt/moose/backups`, readable only by
 root and named by its time (UTC). It holds the database, members' files,
 `.env` with the server's secrets, and which version ran. It is read back
 once it is written. Files are stored once, however many backups hold them.
+
+**You needn't look at the machine to know that it works.** The app tells the
+server's owner, and nobody else, when a backup failed or none was made for two
+days, when the disk is nearly full, and when a newer version is out. For that
+the server asks GitHub each night which version is the newest, as `sudo moose
+update` does, and changes nothing. One you built yourself doesn't ask.
 
 Kept are all backups of the last 24 hours, the newest of each of the last 7
 days and 4 weeks, and the newest of an earlier version, for `rollback`.

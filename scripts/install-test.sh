@@ -1280,34 +1280,11 @@ check "a restore asks nothing about private mode, but says that strangers will s
 check "a new machine gets the server back" "(cd '$WORK/new' && docker compose exec -T moosed cat /var/lib/moose/media/kept) | grep -qx sealed && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 rm -rf "$WORK/stack" && mv "$WORK/new" "$WORK/stack"
 
-# Signed releases, with keys of this test's own in place of the real one.
-# `release` makes one from an image, in a folder; `signed` runs a command on
-# such a folder, by the server's own script or the one $script names.
-ssh-keygen -q -t ed25519 -N '' -C test -f "$WORK/key"
+# Signed releases, with keys of this test's own in place of the real one:
+# `signed` runs a command on the folder of one, by the server's own script or
+# the one $script names.
+ready_to_release
 ssh-keygen -q -t ed25519 -N '' -C test -f "$WORK/new-key"
-release() { # release <folder> <version> <signed with> <key its script trusts>...
-    folder="$1" version="$2" signer="$3"
-    shift 3
-    mkdir "$folder"
-    cp deploy/compose.yaml deploy/Caddyfile deploy/livekit.yaml deploy/after-restore.sql "$folder"
-    for key in "$@"; do echo "releases@moose namespaces=\"git,moose-release\" $(cut -d ' ' -f 1,2 "$key.pub")"; done > "$WORK/keys"
-    sed -e "s/^OWN_VERSION=.*/OWN_VERSION=$version/" -e "/^releases@moose /{r $WORK/keys" -e 'd}' deploy/install.sh > "$folder/install.sh"
-    echo "# $version" >> "$folder/install.sh"
-    cat > "$WORK/moosed" <<EOF
-#!/bin/sh
-[ "\$1" = version ] || exec /usr/local/bin/moosed-real "\$@"
-echo "moosed $version"
-EOF
-    # The first is as those before 0.10.0, whose image had no age.
-    rm_age=true
-    [ "$version" != 99.0.0 ] || rm_age='rm /usr/local/bin/age /usr/local/bin/age-keygen'
-    cp "$WORK/age-file/moose-age.tar.gz" "$folder"
-    printf 'FROM %s\nUSER 0\nRUN '"$rm_age"' && mv /usr/local/bin/moosed /usr/local/bin/moosed-real && rm -rf /usr/share/moose/web\nCOPY app /usr/share/moose/web\nCOPY --chmod=0755 moosed /usr/local/bin/moosed\nUSER 10001:10001\n' "$IMAGE" | docker build --quiet -t "moose-release:$version" -f - "$WORK" >/dev/null
-    docker save "moose-release:$version" | gzip -1 > "$folder/moose-image-linux-amd64.tar.gz"
-    docker rmi "moose-release:$version" >/dev/null
-    (cd "$folder" && sizes="$(stat -c 'size %s %n' -- *)" && printf 'Moose v%s\ncommit 0\ndate 2026-01-02\n%s\n' "$version" "$sizes" > RELEASE && sums="$(sha256sum -- *)" && printf '%s\n' "$sums" > SHA256SUMS)
-    ssh-keygen -Y sign -q -f "$signer" -n moose-release "$folder/SHA256SUMS" 2>/dev/null
-}
 signed() { # signed <folder> <command>...
     from="$1"
     shift
@@ -1316,13 +1293,6 @@ signed() { # signed <folder> <command>...
 does() { # does <folder> <command>...
     signed "$@" > "$WORK/outs" 2>&1 || { cat "$WORK/outs"; exit 1; }
 }
-# A small web app in those releases' images, of each type of file one has.
-mkdir -p "$WORK/app/assets"
-echo '<!doctype html><title>app</title>' > "$WORK/app/index.html"
-for f in sw.js favicon.svg icon.png manifest.webmanifest assets/a-1.js assets/a-1.css assets/a-1.wasm assets/a-1.woff2; do echo "$f" > "$WORK/app/$f"; done
-gzip -9 -n -k "$WORK"/app/assets/*.js "$WORK"/app/assets/*.css "$WORK"/app/assets/*.wasm
-sh scripts/web-files.sh "$WORK/app" "$WORK"
-docker build --quiet --target age-file --output "type=local,dest=$WORK/age-file" -f deploy/Dockerfile . >/dev/null
 release "$WORK/r1" 99.0.0 "$WORK/key" "$WORK/key"
 release "$WORK/r2" 99.1.0 "$WORK/key" "$WORK/key"
 release "$WORK/r3" 99.2.0 "$WORK/key" "$WORK/key" "$WORK/new-key"

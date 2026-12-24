@@ -40,7 +40,7 @@ cleanup() {
     rm -f "$WORK/full"
     umount "$WORK/after" 2>/dev/null || true
     [ ! -f "$WORK/disk" ] || docker compose -p moose down -v >/dev/null 2>&1 || true
-    umount "$WORK/stack" 2>/dev/null || true
+    umount -l "$WORK/stack" 2>/dev/null || true
     ! grep -q ' /etc/cron.d tmpfs ' /proc/mounts || umount /etc/cron.d
     for stack in none away stack new old; do
         (cd "$WORK/$stack" 2>/dev/null && docker compose down -v >/dev/null 2>&1) || true
@@ -81,3 +81,39 @@ fi
 CADDY="$(sed -n 's/^ *image: *\(caddy:.*\)$/\1/p' deploy/compose.yaml)"
 
 export MOOSE_IMAGE="$IMAGE" MOOSE_SOURCE="$PWD/deploy" MOOSE_TLS=internal MOOSE_PULL=never
+
+# Signed releases, with a key of this test's own, $WORK/key, in place of the
+# real one. `release` makes one from the image under test, in a folder. Their
+# images hold a small web app, of each type of file one has. $released is its date.
+ready_to_release() {
+    ssh-keygen -q -t ed25519 -N '' -C test -f "$WORK/key"
+    mkdir -p "$WORK/app/assets"
+    echo '<!doctype html><title>app</title>' > "$WORK/app/index.html"
+    for f in sw.js favicon.svg icon.png manifest.webmanifest assets/a-1.js assets/a-1.css assets/a-1.wasm assets/a-1.woff2; do echo "$f" > "$WORK/app/$f"; done
+    gzip -9 -n -k "$WORK"/app/assets/*.js "$WORK"/app/assets/*.css "$WORK"/app/assets/*.wasm
+    sh scripts/web-files.sh "$WORK/app" "$WORK"
+    docker build --quiet --target age-file --output "type=local,dest=$WORK/age-file" -f deploy/Dockerfile . >/dev/null
+}
+release() { # release <folder> <version> <signed with> <key its script trusts>...
+    folder="$1" version="$2" signer="$3"
+    shift 3
+    mkdir "$folder"
+    cp deploy/compose.yaml deploy/Caddyfile deploy/livekit.yaml deploy/after-restore.sql "$folder"
+    for key in "$@"; do echo "releases@moose namespaces=\"git,moose-release\" $(cut -d ' ' -f 1,2 "$key.pub")"; done > "$WORK/keys"
+    sed -e "s/^OWN_VERSION=.*/OWN_VERSION=$version/" -e "/^releases@moose /{r $WORK/keys" -e 'd}' deploy/install.sh > "$folder/install.sh"
+    echo "# $version" >> "$folder/install.sh"
+    cat > "$WORK/moosed" <<EOF
+#!/bin/sh
+[ "\$1" = version ] || exec /usr/local/bin/moosed-real "\$@"
+echo "moosed $version"
+EOF
+    # The first is as those before 0.10.0, whose image had no age.
+    rm_age=true
+    [ "$version" != 99.0.0 ] || rm_age='rm /usr/local/bin/age /usr/local/bin/age-keygen'
+    cp "$WORK/age-file/moose-age.tar.gz" "$folder"
+    printf 'FROM %s\nUSER 0\nRUN '"$rm_age"' && mv /usr/local/bin/moosed /usr/local/bin/moosed-real && rm -rf /usr/share/moose/web\nCOPY app /usr/share/moose/web\nCOPY --chmod=0755 moosed /usr/local/bin/moosed\nUSER 10001:10001\n' "$IMAGE" | docker build --quiet -t "moose-release:$version" -f - "$WORK" >/dev/null
+    docker save "moose-release:$version" | gzip -1 > "$folder/moose-image-linux-amd64.tar.gz"
+    docker rmi "moose-release:$version" >/dev/null
+    (cd "$folder" && sizes="$(stat -c 'size %s %n' -- *)" && printf 'Moose v%s\ncommit 0\ndate %s\n%s\n' "$version" "${released:-2026-01-02}" "$sizes" > RELEASE && sums="$(sha256sum -- *)" && printf '%s\n' "$sums" > SHA256SUMS)
+    ssh-keygen -Y sign -q -f "$signer" -n moose-release "$folder/SHA256SUMS" 2>/dev/null
+}

@@ -67,6 +67,9 @@ AGE_DIR="$DIR/.age"
 AGE="$AGE_DIR/age"
 AGE_KEYGEN="$AGE_DIR/age-keygen"
 AGE_FILE=moose-age.tar.gz
+# What the machine tells the server, for its owner (see "What the owner is
+# told").
+TOLD="$DIR/state/state"
 # There once the owner confirmed a key for backups: when it was made and its
 # id, then its public half, which encrypts and can't open.
 RECIPIENT="$DIR/backup-recipient"
@@ -110,6 +113,9 @@ SKIP_DNS_CHECK=""
 MADE=""
 # What a failure or Ctrl-C means for the server, until a command says more.
 SAFE="Nothing was changed."
+# What the owner is told has failed if this script ends now, and why, where the
+# one who comes to know it is the one to say: see `job_failed`.
+JOB="" WHY_WORD=""
 
 # ---- Saying what happens ----
 
@@ -120,7 +126,7 @@ doing() { if [ -t 1 ]; then printf ' … %s' "$1" || :; fi; }
 clear_line() { if [ -t 1 ]; then printf '\r\033[K' 2>/dev/null || :; fi; }
 ok() { clear_line; say " ✓ $*"; }
 warn() { clear_line; say " ! $*"; }
-fail() { clear_line; printf '\n ✗ %s\n' "$*" >&2 || :; exit 1; }
+fail() { clear_line; printf '\n ✗ %s\n' "$*" >&2 || :; job_failed; exit 1; }
 
 # The last line of what a command said, without colours.
 last_line() { sed 's/\x1b\[[0-9;]*m//g' | grep -v -e '^[[:space:]]*$' -e '^age: report unexpected' | tail -n 1 | cut -c 1-300; }
@@ -265,7 +271,7 @@ need_tools() {
 lock() { # lock [<seconds to wait>]
     mkdir -p "$DIR" 2>/dev/null || fail "Couldn't make the folder $DIR."
     exec 9>"$DIR/.lock" || fail "Couldn't write in $DIR."
-    flock -w "${1:-0}" 9 || fail "Another update, backup or change of this server is running. Wait until it's done, then run this again. $SAFE"
+    flock -w "${1:-0}" 9 || { WHY_WORD=busy; fail "Another update, backup or change of this server is running. Wait until it's done, then run this again. $SAFE"; }
 }
 
 # Lets other runs go ahead while someone is asked, who may not be there. From
@@ -292,13 +298,14 @@ begin() { # begin [<seconds to wait for another run>]
     forget_loaded
 }
 
-let_interrupt() { HELD=""; trap 'restore_terminal; clear_line; say "Stopped. $SAFE"; exit 130' INT TERM HUP QUIT; }
+let_interrupt() { HELD=""; trap 'JOB=""; restore_terminal; clear_line; say "Stopped. $SAFE"; exit 130' INT TERM HUP QUIT; }
 # From here it goes on to its end, also when the terminal goes away or
 # Ctrl-C is pressed.
 no_interrupt() { HELD="setsid -w"; trap '' INT TERM HUP QUIT; }
 
 tidy_up() {
     local f
+    job_failed
     restore_terminal
     forget_loaded
     rm -rf "${NEXT:?}" "${AGE_DIR:?}.part" "${DIR:?}/backups/"*.part
@@ -931,6 +938,7 @@ put_in_place() { # put_in_place <file>...
 # ---- Running it ----
 
 start_stack() {
+    { mkdir -p "$DIR/state" && chmod 755 "$DIR/state"; } 2>> "$LOG" || :
     make_page \
         && caddy_first \
         && compose up -d >> "$LOG" 2>&1 \
@@ -951,6 +959,111 @@ make_page() {
     { mkdir -p "$DIR/page" && chmod 755 "$DIR/page" && : > "$DIR/page/.new" && chmod 644 "$DIR/page/.new" \
         && touch -d "@$at" "$DIR/page/.new" && mv "$DIR/page/.new" "$DIR/page/index.html"; } 2>> "$LOG"
 }
+
+# ---- What the owner is told (state/) ----
+#
+# Who runs a server doesn't look at it each day. So the server shows its owner,
+# and nobody else, what the machine has to say: when the last backup was made,
+# whether the last try failed, which version is the newest. It reads that in
+# state/state, a "name: value" in each line. Every program here can read it, so
+# it holds no server's name, address or path, and says why something failed in
+# one word of a few. Its folder is what the server's container has, since a file
+# that is replaced would stay the old one there.
+
+told() { sed -n "s/^$1: //p" "$TOLD" 2>/dev/null | head -n 1; } # told <name>
+seconds_of() { date -u -d "$1" +%s 2>/dev/null || echo 0; } # seconds_of <time>
+day_of() { date -u -d "$1" '+%-d %b %Y' 2>/dev/null; } # day_of <time>
+
+# Writes it anew: what the machine has now, the names given with their values
+# (none takes the line out), and of the others what it said before. Where it
+# can't, nothing else fails for it.
+tell() { # tell [<name> <value>]...
+    local given text name value
+    given=""
+    while [ "$#" -gt 0 ]; do
+        given="$given$1: $2
+"
+        shift 2
+    done
+    text="$(
+        now="$(date -u +%FT%TZ)"
+        line() { [ -z "$2" ] || printf '%s: %s\n' "$1" "$2"; }
+        still() { if printf '%s' "$given" | grep -q "^$1:"; then printf '%s' "$given" | sed -n "s/^$1: //p"; else told "$1"; fi; }
+        echo "format: 1"
+        line written "$now"
+        runs="$(versions_in "$GOOD/version" | newest_of)" newest="$(still newest)"
+        line runs "$runs"
+        if [ -n "$newest" ]; then
+            line newest "$newest"
+            line newest-date "$(still newest-date)"
+            [ -z "$runs" ] || line newer "$(is_newer "$newest" "$runs" && echo yes || echo no)"
+            line asked "$(still asked)"
+        fi
+        last="$(backups | tail -n 1)"
+        [ -z "$last" ] || line backup "$(date -u -d "@$(made_at "$DIR/backups/$last")" +%FT%TZ)"
+        for name in backup-failed undone; do line "$name" "$(still "$name")"; done
+        df -Pk "$(docker info -f '{{.DockerRootDir}}' 2>/dev/null)" "$DIR" 2>/dev/null \
+            | awk 'NR > 1 { share = $5 + 0; if (share >= used) { used = share; free = int($4 / 1024) } } END { if (NR > 1) printf "disk-used-percent: %d\ndisk-free-mb: %d\n", used, free }'
+    )" || return 0
+    (umask 022; mkdir -p "$DIR/state") 2>> "$LOG" || return 0
+    # On a full disk this is to be written all the same. So it takes the place
+    # of the one before the last, which has its room on the disk already, and
+    # all are of one size.
+    { printf '%s\n' "$text"; head -c 4096 /dev/zero | tr '\0' '\n'; } | head -c 4096 \
+        | dd of="$TOLD.next" bs=4096 count=1 iflag=fullblock conv=notrunc status=none 2>> "$LOG" || return 0
+    chmod 644 "$TOLD.next"
+    rm -f "$TOLD.last"
+    [ ! -f "$TOLD" ] || ln "$TOLD" "$TOLD.last" 2>> "$LOG" || return 0
+    put_in_use "$TOLD.next" "$TOLD" || return 0
+    [ ! -f "$TOLD.last" ] || mv -f "$TOLD.last" "$TOLD.next"
+}
+
+is_newer() { [ "$1" != "$2" ] && [ "$(printf '%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]; } # is_newer <version> <than>
+
+# Notes that JOB failed, if there is one, with a word for why: the one at hand,
+# or what is seen to be wrong here.
+job_failed() {
+    local job
+    [ -n "$JOB" ] || return 0
+    job="$JOB" JOB=""
+    [ -n "$WHY_WORD" ] || WHY_WORD="$(backup_trouble)"
+    (tell "$job-failed" "$(date -u +%FT%TZ) $WHY_WORD") 2>/dev/null || :
+}
+backup_trouble() {
+    local free
+    free="$(free_kb "$DIR")"
+    if [ "${free:-0}" -lt 1048576 ]; then echo disk-full
+    elif has_key && ! is_whole_recipient; then echo key-damaged
+    elif ! docker info >/dev/null 2>&1; then echo docker
+    elif ! is_healthy "$(container postgres)"; then echo database
+    elif [ ! -d "$(files_folder)" ]; then echo files
+    else echo other; fi
+}
+say_word() { # say_word <one of those words>: ", as the disk is full", or nothing
+    case "$1" in
+        disk-full) printf ', as the disk is full' ;;
+        key-damaged) printf ', as the public half of the backup key is damaged' ;;
+        docker) printf ", as Docker didn't answer" ;;
+        database) printf ", as the database didn't run" ;;
+        files) printf ", as members' files weren't there" ;;
+        busy) printf ', as another command was at work on the server for an hour' ;;
+    esac
+}
+
+# Learns which version is the newest, by the three small files that `update`
+# asks for first, and as signed. A server its owner builds has none to ask for.
+# Without an answer, what was known stays.
+look_for_newest() {
+    local found
+    runs_release || return 0
+    found="$(
+        NEXT="$NEXT/look" SOURCE=""
+        get_release newest >/dev/null 2>> "$LOG"
+        printf '%s %s' "$VERSION" "$(released_on)"
+    )" || return 0
+    tell newest "${found% *}" newest-date "${found#* }" asked "$(date -u +%FT%TZ)"
+}
+released_on() { sed -n 's/^date \([0-9]\{4\}-[0-9][0-9]-[0-9][0-9]\)$/\1/p' "$NEXT/RELEASE" 2>/dev/null; }
 
 # Waits for each of the server's containers to be well: up to 10 minutes, for a version
 # that has much to change in a big database, but not for one that keeps
@@ -1052,6 +1165,7 @@ save_good() {
     mv "$GOOD.part" "$GOOD" || return 1
     write_names "$DIR"
     rm -rf "${GOOD:?}.old"
+    tell
 }
 
 # After a change that is in place. Where good/ can't be made anew, `late` says
@@ -1204,6 +1318,7 @@ recover() {
     go_back "$(setting MOOSE_DOMAIN "$GOOD/.env")"
     let_interrupt
     [ "$BACK" = yes ] || fail "A change was cut off half way ($cut), and $good doesn't start either. Messages and files are untouched. To start it: sudo $MOOSE start.${KEPT:+ $KEPT} Why: $(why_not)"
+    tell undone "$(date -u +%FT%TZ)"
     ok "Back on $good, as a change was cut off half way ($cut)"
     [ -z "$KEPT" ] || warn "$KEPT"
     say_shown
@@ -1456,9 +1571,10 @@ copy_files() { # copy_files <the backup's folder>
         mkdir "$1/files"
         [ -z "$last" ] || cp -al "$last/." "$1/files/" 2>> "$LOG" || fail "Couldn't link members' files. $(last_line < "$LOG") $SAFE"
         need="$( (cd "$from" && find . -type f ! -name '*.part') | while read -r f; do [ -e "$1/files/$f" ] || du -k "$from/$f"; done | awk '{ n += $1 } END { print n + 0 }')"
-        free="$(free_kb "$1")"
+        free="$(free_kb "$1")" WHY_WORD=disk-full
         [ "${free:-0}" -gt $((need + 1048576)) ] \
             || fail "The disk is nearly full: members' new files need $((need / 1024)) MB in the backup, which must leave 1 GB free, and $DIR/backups has $((${free:-0} / 1024)) MB. $SAFE"
+        WHY_WORD=""
         cp -an "$from/." "$1/files/" 2>> "$LOG" || fail "Couldn't copy members' files. $(last_line < "$LOG") $SAFE"
         (cd "$1/files" && find . -type f | while read -r f; do [ -e "$from/$f" ] || rm -f "${f:?}"; done)
     fi
@@ -1475,7 +1591,7 @@ list_files() { (cd "$1/files" && find . -type f -printf '%s %P\n' | LC_ALL=C sor
 # with nothing changed, if any of it can't be done.
 take_backup() {
     local part old_umask f need free encrypts
-    encrypts=""
+    encrypts="" JOB=backup WHY_WORD=""
     # Never a readable one because something is wrong with the key.
     if has_key; then encrypts=1; start_encrypting; fi
     BACKUP="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -1497,8 +1613,10 @@ take_backup() {
         || fail "The database didn't answer, so it couldn't be backed up. $(last_line < "$LOG") $SAFE"
     free="$(free_kb "$part")"
     # It must leave 1 GB free, for the database.
+    WHY_WORD=disk-full
     [ "${free:-0}" -gt $((need + 1048576)) ] \
         || fail "The disk is nearly full: a backup needs up to $((need / 1024)) MB and must leave 1 GB free, and $DIR/backups has $((${free:-0} / 1024)) MB. Free some space, then run this again (older backups in $DIR/backups can go). $SAFE"
+    WHY_WORD=""
     # What is read back is all of what is on the disk, so a copy cut short or
     # damaged is found now. A pipe says only how its last part ended: .whole
     # says that the first did well too.
@@ -1522,6 +1640,8 @@ take_backup() {
     find "$part" \( -type d -o -type f -links 1 \) -exec sync {} + 2>> "$LOG" || fail "Couldn't write the backup to the disk. $(last_line < "$LOG") $SAFE"
     mv "$part" "$DIR/backups/$BACKUP" 2>> "$LOG" && sync "$DIR/backups" 2>> "$LOG" || fail "Couldn't finish the backup. $(last_line < "$LOG") $SAFE"
     umask "$old_umask"
+    JOB=""
+    tell backup-failed ""
 }
 
 # Writes a backup's SHA256SUMS: of the encrypted files if they are there.
@@ -1982,6 +2102,7 @@ run_installed() { # run_installed <domain> [restored]
     [ -n "${2:-}" ] || show_claim_link "$1"
     back_up_nightly
     recover_at_start
+    tell undone ""
     [ -n "${2:-}" ] || offer_key
 }
 
@@ -2054,7 +2175,7 @@ apply_next() { # apply_next <domain> <what to call the change: The update, say>
         ok "Backup taken and read back: $DIR/backups/$BACKUP"
     fi
     doing "Starting the server"
-    ! switch "$1" "$before" || return 0
+    ! switch "$1" "$before" || { tell undone ""; return 0; }
     good="$(cat "$GOOD/version")"
     [ -z "${ROLLBACK:-}" ] || WHY="$WHY If that version can't use the database as it is now, you can put back its own, which loses everything since $(backup_time "$DIR/backups/$ROLLBACK"): sudo $MOOSE rollback $ROLLBACK --with-data"
     [ "$BACK" = yes ] || fail "$2 didn't work, and $good doesn't start again either, so the server is DOWN. Messages and files are untouched.${BACKUP:+ The database from before is in $DIR/backups/$BACKUP.} To start it: sudo $MOOSE start.${KEPT:+ $KEPT} Why: $WHY. Now: $(why_not)"
@@ -2145,6 +2266,7 @@ update() { # update [--newest] [--releases]
     add_command
     back_up_nightly
     recover_at_start
+    is_held || [ -n "$SOURCE" ] || tell newest "$VERSION" newest-date "$(released_on)" asked "$(date -u +%FT%TZ)"
     if [ -z "$done_text" ]; then
         set_up=""
         [ -n "$had_command" ] || [ ! -e "$OWN_COMMAND" ] || set_up="the $MOOSE command"
@@ -2252,7 +2374,7 @@ no_such_backup() {
 
 # backup: takes one now. The nightly one waits for a change under way.
 back_up() { # back_up [--nightly]
-    if [ "${1:-}" = --nightly ]; then begin 3600; else begin; fi
+    if [ "${1:-}" = --nightly ]; then JOB=backup; begin 3600; else begin; fi
     untouched
     need_server
     need_database
@@ -2263,6 +2385,7 @@ back_up() { # back_up [--nightly]
     # What a cut-off run left readable, if anything.
     ! has_key || encrypt_old_backups
     [ -e "$DIR/backups/.copied" ] || look_at_copies
+    [ "${1:-}" != --nightly ] || look_for_newest
 }
 
 # backup-key: has backups encrypted. check: whether a key opens the newest.
@@ -3171,6 +3294,7 @@ attention() { # attention <what> [<what to do>]
 }
 
 look_at_change() {
+    [ -z "$(told undone)" ] || attention "A change was cut off and then undone, on $(date -u -d "$(told undone)" '+%-d %b %Y at %H:%M UTC')" "If you still want it, give its command again."
     flock -n "$DIR/.lock" true || return 0
     ! was_cut_off || wrong "A change was cut off half way" "To put back what ran before it: sudo $MOOSE start"
 }
@@ -3201,12 +3325,16 @@ look_at_parts() {
 
 # The server's side: what it finds when it uses each of them.
 look_at_server() {
-    local c said name value errors
+    local c said name value errors newest out
     c="$(container moosed)"
     [ -n "$c" ] && [ "$(docker inspect -f '{{.State.Status}}' "$c")" = running ] || return 0
     said="$(docker exec "$c" moosed status 2>&1 | sed 's/\x1b\[[0-9;]*m//g')"
     value="$(printf '%s\n' "$said" | sed -n 's/^version: //p')"
-    if is_held; then attention "It runs $value and stays on it, since a rollback" "For the newest version: sudo $MOOSE update --newest"
+    newest="$(told newest)"
+    if [ -n "$newest" ] && is_newer "$newest" "$value"; then out="$newest is out, since $(day_of "$(told newest-date)")"; else out=""; fi
+    if is_held; then attention "It runs $value and stays on it, since a rollback${out:+. $out}" "For the newest version: sudo $MOOSE update --newest"
+    elif [ -n "$out" ]; then attention "It runs version $value, and $out" "To go over to it: sudo $MOOSE update. What is new: $RELEASES"
+    elif [ -n "$newest" ] && [ "$(($(date +%s) - $(seconds_of "$(told asked)")))" -lt 259200 ]; then ok "It runs version $value, the newest there was on $(day_of "$(told asked)")"
     else ok "It runs version $value. To see if there's a newer one: sudo $MOOSE update"; fi
     for name in database conversations valkey calls servers; do
         value="$(printf '%s\n' "$said" | sed -n "s/^$name: //p")"
@@ -3312,8 +3440,9 @@ look_at_clock() {
 }
 
 look_at_backups() {
-    local last age old without b
-    last="$(backups | tail -n 1)"
+    local last age old without b failed
+    last="$(backups | tail -n 1)" failed="$(told backup-failed)"
+    [ -z "$failed" ] || wrong "The last try to back up, on $(day_of "${failed% *}"), failed$(say_word "${failed#* }")" "To try again, and see what is wrong: sudo $MOOSE backup"
     if [ -z "$last" ]; then
         wrong "There's no backup" "Make one: sudo $MOOSE backup"
         return
@@ -3483,7 +3612,7 @@ uninstall() { # uninstall [--delete-data]
         docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^moose-backup:' -e '^moose-good:' -e '^moose-release:' \
             | xargs -r docker rmi >/dev/null 2>&1 || :
         # Only what this script made: the folder may hold other things.
-        for f in backups backup.log start.log good .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
+        for f in backups backup.log start.log state good .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
         ok "Everything of $domain is deleted from this machine"
         return
     fi

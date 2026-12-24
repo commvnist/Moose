@@ -7,8 +7,15 @@ cd "$(dirname "$0")/.."
 
 . scripts/install-test-setup.sh
 
+# The server runs signed releases, and MOOSE_RELEASE stands for the page they are on.
+unset MOOSE_SOURCE MOOSE_IMAGE MOOSE_PULL
+ready_to_release
+release "$WORK/r1" 99.1.0 "$WORK/key" "$WORK/key"
+export MOOSE_RELEASE="$WORK/r1"
+
 moose_here() { MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" "$@"; }
 does_here() { moose_here "$@" > "$WORK/out" 2>&1 < /dev/null || { cat "$WORK/out"; echo "FAIL moose $1"; exit 1; }; }
+doctor_says() { moose_here doctor > "$WORK/out" 2>&1 < /dev/null || true; grep -q "$1" "$WORK/out" || { cat "$WORK/out"; return 1; }; } # doctor_says <pattern>
 of_env() { sed -n "s/^MOOSE_$1=//p" "${2:-$WORK/stack}/.env"; } # of_env <setting without MOOSE_> [<folder>]
 newest() { ls -d "$WORK/stack/backups"/*Z | tail -n 1; }
 docker="$(command -v docker)"
@@ -24,7 +31,7 @@ in_use() { mkdir -p "$WORK/stack" && mount -o loop,commit=600,noauto_da_alloc "$
 flushes() { date > "$WORK/stack/flushed" && sync "$WORK/stack/flushed"; }
 # Looks at what a power cut would leave now, in $WORK/after.
 cut() {
-    [ ! -d "$WORK/after" ] || umount "$WORK/after"
+    umount "$WORK/after" 2>/dev/null || true
     cp --sparse=always "$WORK/disk" "$WORK/disk-after"
     mkdir -p "$WORK/after"
     mount -o loop "$WORK/disk-after" "$WORK/after"
@@ -33,7 +40,7 @@ in_use "$WORK/disk"
 rmdir "$WORK/stack/lost+found"
 
 echo "127.0.0.1 $DOMAIN" >> /etc/hosts
-MOOSE_DIR="$WORK/stack" sh deploy/install.sh "$DOMAIN" > "$WORK/out" 2>&1 || { cat "$WORK/out"; exit 1; }
+MOOSE_DIR="$WORK/stack" sh "$WORK/r1/install.sh" "$DOMAIN" > "$WORK/out" 2>&1 || { cat "$WORK/out"; exit 1; }
 flushes
 cut
 same_as_here() { for f in "$@"; do [ -s "$WORK/stack/$f" ] && cmp -s "$WORK/stack/$f" "$WORK/after/$f" || { echo "$f isn't on the disk"; return 1; }; done; }
@@ -92,10 +99,45 @@ check "with nothing to undo, it leaves the server alone" "[ \"\$(docker inspect 
 recovers() { [ -e /etc/cron.d/moose-recover ] || [ -e /etc/systemd/system/moose-recover.service ]; }
 rm -f /etc/cron.d/moose-recover /etc/systemd/system/moose-recover.service
 [ ! -d /run/systemd/system ] || systemctl daemon-reload
-moose_here doctor > "$WORK/out" 2>&1 || true
-check "doctor misses that" "grep -q \"the server won't go back by itself\" '$WORK/out'"
+check "doctor misses that" "doctor_says \"the server won't go back by itself\""
 does_here update
-check "an update sets it up, and doctor has nothing to say of it" "recovers && grep -q 'Set up going back by itself after a power cut' '$WORK/out' && ! moose_here doctor | grep -q \"won't go back by itself\""
+check "an update sets it up, and doctor has nothing to say of it" "recovers && grep -q 'Set up going back by itself after a power cut' '$WORK/out' && ! doctor_says \"won't go back by itself\" >/dev/null"
+
+# What the server is told for its owner, as its container has it.
+told() { docker exec moose-moosed-1 cat /var/lib/moose/host/state | sed -n "s/^$1: //p"; } # told <name>
+check "the server hears from the machine when the last backup was and what runs" "[ \"\$(docker exec moose-moosed-1 head -n 1 /var/lib/moose/host/state)\" = 'format: 1' ] && [ \"\$(told runs)\" = 99.1.0 ] && [ \"\$(told newer)\" = no ] && [ \"\$(told backup | tr -d ':-')\" = '$(basename "$(newest)")' ] && [ \$((\$(date +%s) - \$(date -d \"\$(told written)\" +%s))) -lt 60 ]"
+check "it can't change that" "! docker exec -u 0 moose-moosed-1 sh -c 'echo x > /var/lib/moose/host/state' 2>/dev/null"
+power_cut_in set MOOSE_BOTS=no
+does_power_come_back
+check "it hears that a change was undone, and doctor says so" "[ -n \"\$(told undone)\" ] && doctor_says 'A change was cut off and then undone, on '"
+does_here set MOOSE_BOTS=no
+check "no more once a change worked" "[ -z \"\$(told undone)\" ]"
+release "$WORK/r2" 99.2.0 "$WORK/key" "$WORK/key"
+cp -r "$WORK/r2" "$WORK/forged" && sed -i 's/99.2.0/99.9.9/' "$WORK/forged/RELEASE"
+MOOSE_RELEASE="$WORK/forged" does_here backup --nightly
+check "a version that isn't as signed isn't told of, and the backup is made" "[ \"\$(told newest)\" = 99.1.0 ] && [ -z \"\$(told backup-failed)\" ]"
+MOOSE_RELEASE="$WORK/r2" does_here backup --nightly
+check "each night it learns which version is the newest, and changes nothing" "[ \"\$(told newest) \$(told newest-date) \$(told newer) \$(told runs)\" = '99.2.0 2026-01-02 yes 99.1.0' ] && [ ! -e '$WORK/stack/next' ]"
+check "doctor names it" "doctor_says 'It runs version .*, and 99.2.0 is out, since 2 Jan 2026'"
+fill() {
+    fallocate -l "$(df --output=avail -B1 "$WORK/stack" | tail -n 1)" "$WORK/stack/filler" 2>/dev/null || true
+    cat /dev/zero >> "$WORK/stack/filler" 2>/dev/null || true
+}
+fails_here() { if moose_here "$@" > "$WORK/out" 2>&1 < /dev/null; then cat "$WORK/out"; echo "FAIL moose $1 should have failed"; exit 1; fi; }
+last="$(told backup)"
+echo damaged > "$WORK/stack/backup-recipient"
+fails_here backup --nightly
+check "it hears that a backup failed, and why, in a word" "[ \"\$(told backup)\" = '$last' ] && told backup-failed | grep -q '^20.*Z key-damaged\$' && [ \"\$(told newest)\" = 99.2.0 ]"
+rm "$WORK/stack/backup-recipient"
+fill
+fails_here backup --nightly
+check "also with the disk full to the last byte" "[ \"\$(df --output=avail '$WORK/stack' | tail -n 1 | tr -d ' ')\" = 0 ] && told backup-failed | grep -q 'Z disk-full\$' && [ \"\$(told disk-free-mb)\" = 0 ] && [ \"\$(told disk-used-percent)\" = 100 ]"
+check "doctor says so too" "doctor_says 'The last try to back up, on .*, failed, as the disk is full'"
+rm "$WORK/stack/filler"
+sleep 1
+(PATH="$WORK/stand-in:$PATH"; does_here backup) || exit 1
+check "no more once a backup was made, by whatever command" "[ -z \"\$(told backup-failed)\" ] && [ \"\$(told backup)\" != '$last' ]"
+check "it says no name, address or path" "! grep -q -e '$DOMAIN' -e / -e '[0-9]\\.[0-9]*\\.[0-9]*\\.[0-9]' '$WORK/stack/state/state' && [ \"\$(stat -c '%s %a' '$WORK/stack/state/state')\" = '4096 644' ]"
 
 does_here uninstall
 check "uninstall takes away what runs at night and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."

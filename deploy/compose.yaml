@@ -131,9 +131,13 @@ services:
       MOOSE_MEDIA_MAX_GB: ${MOOSE_MEDIA_MAX_GB:-20}
       # One encryption group per set of readers (shared), or per channel.
       MOOSE_GROUP_MODE: ${MOOSE_GROUP_MODE:-shared}
+      # What install.sh has to say to the owner: the last backup, the newest
+      # version. A folder, as the file in it is replaced each time.
+      MOOSE_HOST_STATE: /var/lib/moose/host/state
       RUST_LOG: info,sqlx=warn
     volumes:
       - media:/var/lib/moose/media
+      - ./state:/var/lib/moose/host:ro
 
   livekit:
     <<: *rights
