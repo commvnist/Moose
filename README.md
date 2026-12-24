@@ -28,8 +28,10 @@ and Caddy (for HTTPS).
   desktop app, so readers never fetch the link. Search finds messages on
   your own device, from an encrypted index the server never sees.
 - **Notifications.** Unread and mention badges, and notifications for
-  direct messages, groups and mentions, also with the app closed: the
-  push that wakes it carries no message.
+  direct messages, groups and mentions. They also come with the app closed:
+  on the website through the browser, in the Android app through an app such
+  as ntfy. The desktop app shows them only while it runs. The push that wakes
+  a device carries no message.
 - **Deleting.** Your own messages go from the server and, as they connect,
   from everyone's devices; what someone kept elsewhere stays theirs.
 - **Moderation.** Invite links with an optional expiry and use limit, kick,
@@ -141,6 +143,90 @@ is wrong, and every setting.
 The desktop and Android apps sign in with a password; passkeys are web
 only for now. Releases from 0.9 on have both, except for macOS; their READMEs
 say how to install them, and how to build them from source.
+
+## What Moose can't do
+
+What to know before you choose Moose, and while you use it. What only matters
+to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
+
+**Your account**
+
+- **Nobody can let you back in.** If you forgot your password, have no
+  signed-in device and no recovery key, the account is lost. Nobody can make
+  another key for you, whoever runs your server included.
+- **Save the recovery key soon,** outside the device. In the first 30 days
+  after you signed up, someone who has your unlocked phone can read it there
+  and take the account.
+- **A removed device still knows your account's keys** until you use "Change
+  keys". Do that for a lost or stolen device.
+- **If your account's server is gone for good,** only a device that is still
+  signed in can move the account, to another server you belong to.
+
+**Messages**
+
+- **What others received, they can keep:** with a screenshot, a saved file or
+  a changed app. Deleting and disappearing messages can't reach that, nor
+  backups of the server.
+- **Files are sent exactly as they are.** A photo's hidden data, such as where
+  it was taken, goes to everyone in the chat, though not to the server.
+- **Some older messages may not open** where Read Message History is off:
+  those written while your device was away, if meanwhile people joined or a
+  channel's access was changed, or if the app was closed before it had used
+  the keys it was sent. Turning Read Message History on lets other members'
+  devices give those keys back.
+- **After a server fails, not everything is sent again.** If another server
+  took a conversation over, your app sends again the texts the new one lacks:
+  the newest 200 of each device, without files, reactions and edits.
+- **Link previews** are made only in the desktop app.
+
+**Being reached**
+
+- **The Android app needs an app that delivers pushes,** such as ntfy, to
+  notify you while it is closed. Without one it notifies you only while it is
+  open. If the phone loses its network, messages from a conversation on another
+  server may not notify you for up to two minutes. A notification stays there
+  until you open Moose, also if you read the message on another device.
+- **"Appear offline" hides your status, not what you do.** Who sees you write,
+  react or join a call knows that you are there. The servers know it too.
+- **A phone with Android 15 or newer shows you as offline** a few seconds
+  after you leave the app, unless you are in a call.
+- **"Away" goes by your use of Moose alone** on the website, and in the desktop
+  app under Linux with Wayland. Elsewhere the desktop app goes by the whole
+  computer.
+- **Calls don't work in networks that let out only web pages** (port 443), as
+  in some hotels and offices. Messages do.
+- **Push to talk** works only while Moose is the window in front.
+
+**The website**
+
+- **A browser can delete what Moose stored,** your messages included, when the
+  device's disk is nearly full. Safari does so after 7 days without a visit,
+  unless Moose is on the Home Screen or in the Dock. A page can't see how much
+  room the device has. The desktop app warns you, and the Android app stops in
+  time. Settings › Devices says what helps.
+- **After you lock a device,** traces of the old key can stay in the browser's
+  files for a while. That is so in the Android app too; the desktop app clears
+  them after its next two starts.
+- **An invite to a server in private mode** can't be passed on to your own app
+  if your account is on another server: copy the link and paste it there,
+  under "Add a server".
+
+**Servers**
+
+- **Whoever runs a server sees who is there and when,** though not what is
+  said ([Security model](#security-model)). They can keep the encrypted
+  messages, hold them back or switch the server off. They can also try to
+  guess your password, as often as they like: a long one holds.
+- **A server's name can't change.** Accounts and invites carry it.
+- **A ban doesn't keep a person out for good:** a new account costs them
+  little.
+
+**Not there yet**
+
+- **iPhones** have no app; use the website there.
+- **Passkeys** work only on the website. The apps ask for a password.
+- **macOS** has no ready app; build it from source.
+- **Servers with an ARM processor,** such as a Raspberry Pi, aren't supported.
 
 ## Build and test from source
 

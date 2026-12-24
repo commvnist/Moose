@@ -8,16 +8,202 @@ doesn't exist.
 
 ## [Unreleased]
 
+**Update the server first, then the apps:** most of what is new is in the apps.
+To update a server from 0.9.0 or later, run `sudo moose update`. It backs up
+first and goes back by itself if the new version doesn't start. From 0.8.1,
+run `sudo moose update --newest --releases` once.
+
+If the server of a community still runs 0.9, up-to-date apps can warn there of
+something a moderator may do: letting people into a channel they can't see
+themselves. So have that server updated before the apps.
+
+What Moose can't do now stands in one place, in the
+[README](README.md#what-moose-cant-do).
+
+### Added
+
+- **The Android app notifies you of messages,** also while it is closed. For
+  that, install an app that delivers pushes, such as ntfy, open it once, then
+  turn on Settings › Notifications in Moose. A push says only that there is a
+  message or a mention, never what it says. Without such an app Moose notifies
+  you only while it is open. No Google service is used.
+- **Scan a new device's code in the Android app,** under Settings › Devices ›
+  "Link a device".
+- **A recovery key you never saved isn't lost after 30 days.** After that, the
+  device keeps a copy that only your password or passkey opens, under
+  Settings › Account, also after you change your password or keys on it. Once
+  the device can't show the key any more, a card says so. The copy doesn't help
+  if you forget the password, so save the key.
+- **Forgot your password on a device that is signed in?** "Change password…"
+  takes your recovery key too.
+- **The app says which name you sign in with** as you make an account, beside
+  your recovery key and as you sign out. Accounts made with a passkey are told
+  how to sign in in the apps.
+- **Signing out says how many messages were never sent** and would be deleted.
+- **Names that nobody can read any more can be replaced,** also in a group or
+  a conversation of two. After three days, any member who may change their own
+  nickname can press "Start names anew…". Everyone is shown who did it. Whoever
+  manages the community can then give new names.
+- **Communities can keep copies on other servers, and move there.** Where a
+  community's server is in a network, members with "Manage community" find
+  "Copies on other servers" in its settings. Nothing is copied until one of
+  them chooses it. With copies on, a community whose server can't be reached
+  for 15 minutes moves to one of them by itself, for a week at least. **Its
+  webhooks and bots don't follow, and don't work again after it moved back.**
+  See [Your server and other servers](docs/other-servers.md).
+- **Owners are asked to make someone they trust an administrator** once others
+  have joined, so that the community can go on if they lose their account.
+  Private channels pause a week after the owner was last there, until two
+  moderators besides whoever writes have been there. The app says so, and an
+  administrator can make people moderators.
+- **After you move your account, a device that was locked offers its lock
+  again,** where the old server runs 0.11 too. The lock doesn't move along.
+- The desktop app says when the computer's disk is nearly full.
+
+### Changed
+
+- **The app starts sooner,** most in big communities and on slow phones: your
+  messages show first. The first visit to the website loads less.
+- **The first message after opening the app goes out sooner** in communities
+  with many channels. With 200 channels it took about a minute.
+- **Pictures are kept on the device,** encrypted as they came, up to 100 MB.
+  They show without loading again, also offline, and go with their message.
+- **A new device gets into a channel sooner** when only your other devices can
+  let it in: within about 12 seconds instead of up to a minute. Meanwhile it
+  says whom it waits for.
+- "Finish setting up" says what the recovery key is for, and comes back in the
+  key's last 7 days whatever "Later" said.
+- Names are taken as people type them: `mary-jane` and `mary_jane` stay as
+  they are. Accounts made before go on working.
+- If you moved your account again, or back, a device still signed in at the
+  server in between asks whether to follow, if the account came there with
+  0.11.
+- On a phone, one notice at a time stands over the messages.
+
 ### Fixed
 
+- **A change to a community isn't lost when the connection drops** or the app
+  is closed. The app makes it once if it still fits. Otherwise a notice says
+  what wasn't saved, until you have read it. Until now such a change could also
+  overwrite what someone else had just changed.
+- **When a server refuses one change, the others waiting behind it are still
+  made.** Until now a message could seem deleted that wasn't.
 - **Messages sent while your device was away open in more cases,** in
-  channels where Read Message History is off. Until now some stayed
-  unreadable on that device for good:
-  - if someone joined while it was away, and then a channel was made, or one
-    was closed to other members;
-  - if the app was closed just as the device was let into a channel;
-  - if the app was closed right after another member's app had sent it the
-    keys to older messages.
+  channels where Read Message History is off. Until now some stayed unreadable
+  on that device for good.
+- **A phone or browser that loses its connection without a word is notified of
+  what it missed.** Until now a device that was switched off, lost its network
+  or was put to sleep counted as connected for up to two minutes, and nothing
+  told it of messages from that time. It is now woken within about half a
+  minute, or within about two minutes if only the app sleeps. This holds for
+  servers the device is connected to directly. Conversations on another server
+  that it reaches through yours stay as they were.
+- **A new device shows the names of channels at once,** also where nobody has
+  written yet.
+- **A message no longer waits without end** when a server leaves out what is
+  needed to send it without your name. After about 30 seconds it goes out with
+  it, as in a direct conversation.
+- In the Android app:
+  - "Scan their code" in "Verify" no longer closes the app, and a call with it.
+  - "Leave" in the notification of a call ends the call and frees the
+    microphone even if the app hangs.
+  - Where Android System WebView is too old, the app says what to update,
+    instead of closing or staying white.
+  - The name you typed at an invite stays when you look at another app for a
+    moment, for a day at most. Your password isn't kept.
+- If a change of your password or keys leaves no copy of your recovery key on
+  the device, the app says so and shows the key for saving. Settings says what
+  to do when the key is lost.
+- Messages that came while an older version of the app was open, and should
+  disappear, now do, where their server still has them. A long channel opens at
+  once after that.
+- Leaving a community counts also where the connection dropped before the
+  server's answer.
+- A status shows again after a server was restored from a backup.
+- An empty channel no longer says "Say hello!" before its messages are there.
+- A join refused because this device's clock was wrong goes on by itself once
+  the clock is right.
+- A channel says why it waits when someone else lists your device as theirs:
+  who that is, and what ends it.
+
+### For whoever runs a server
+
+- **Before you update:** nothing has to be set.
+- **The app tells you when something is wrong with your server,** and nobody
+  else: a backup that failed or is long due, a disk that is nearly full, an
+  update or a copy that didn't work, and a new version. It is one line, with
+  what to do ([What the app tells you](docs/self-hosting.md#what-the-app-tells-you)).
+  To know of new versions, the server asks GitHub each night which is the
+  newest, as `sudo moose update` does.
+- **Backups can go to another machine each night:** `sudo moose backup-copy
+  backup@nas.example.net:moose-backups`. The key it uses can only add files to
+  that one folder. A line of your own in `sudo crontab -e` goes on working;
+  delete it once `backup-copy` works.
+- **New versions can be installed at night:** `sudo moose auto-update on`. They
+  come 3 days after they are out, wait while people are in a call, and are
+  taken back if they don't start. It is off unless you turn it on.
+- **After a power cut in the middle of an update, a restore or another
+  change,** the server goes back by itself to what ran, once the machine is on
+  again.
+- When the machine was off for more than a day and a half, or its disk was put
+  back to an earlier state, the app asks you which it was.
+- **A takeover is final after a week.** If a server took a community over and
+  the old one comes back later than that, both go on, as before. The owner of
+  the new server is now told in the app, and
+  [the guide](docs/other-servers.md#when-a-server-is-gone) says what the two
+  owners can do. Within the week, an old server restored from a backup made
+  before copies were turned on is told of the takeover until it takes it.
+- **Channels in which nobody could send after
+  `sudo moose set MOOSE_GROUP_MODE=per-channel` work again** once the server is
+  updated.
+- A backup that another account had copied can be put back. Until now the
+  server didn't start after it.
+- With a full disk, commands say so. `sudo moose doctor` says when nightly
+  backups are off, and how to turn them on.
+- Notifications need an ntfy server with a public address. Where your server
+  finds none, as with one only in your own network, the app now says so
+  ([Notifications](docs/self-hosting.md#notifications)).
+
+### Security
+
+- **The server learns less about who wrote a message:** the app is stricter
+  about what it accepts from a server for sending without your name. A device
+  whose clock is off by an hour or more sends with it.
+- **If a server lets someone let people into a channel they can't see
+  themselves,** which the community's rules don't allow, the app says who did
+  it. What you write there waits until you send it anyway, or until someone who
+  may set who sees the channel puts it right. In a voice channel you leave the
+  call, and can join anyway. Whoever was let in gets no keys to older messages
+  from your app. A bot's posts wait there too, and nobody is told of those.
+- **A device that was signed out leaves the groups at once, for every app,**
+  also where it was somebody's only one.
+- **An older status is never shown as the current one,** also after the app
+  was closed and opened.
+- **On computers, traces of the key from before a device was locked are
+  cleared** from the app's files after the next two starts, where there is
+  room. On Android and in browsers they can still stay for a while.
+- All apps agree on whose a device is and on who reads a channel, whenever
+  they joined.
+- One member's messages can't push out the keys to names that others sent.
+- A tab of an older version, left open while you signed out and in again, no
+  longer brings the old account back.
+
+### Going back to 0.10
+
+- **To go back,** run `sudo moose rollback`: 0.10 runs again with your
+  messages, files and settings as they are now, and
+  `sudo moose update --newest` brings 0.11 back.
+- The app doesn't tell you any more how the server is doing, nor of an old
+  server that comes back after a takeover; `sudo moose doctor` says the first.
+  Backups and their copies go on. Nothing new is installed at night until you
+  updated again.
+- A community that keeps copies goes on working. In the web app nobody can stop
+  its copies or move it until the server runs 0.11 again; desktop and Android
+  apps of 0.11 still can.
+- An app of 0.10 forgets changes that the server hadn't taken yet, without a
+  word, and sends what waited in a channel somebody was let into against the
+  rules. In the Android app, notifications stop while Moose is closed. They
+  come again once 0.11 was opened.
 
 ## [0.10.0] - 2026-12-23
 

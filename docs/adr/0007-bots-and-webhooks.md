@@ -10,6 +10,7 @@ decision-makers: Nick (project owner)
 
 - 2026-12-15: drafted; status proposed until the plan's review and the branch review pass. The owner asked for the build ("Want me to start building this after the current work?" answered "If you can do it in parallel with other agents. Then do so", 2026-12-15).
 - 2026-12-16: accepted; both reviews passed, the build merged to main (pull request #21) and ships in 0.3.0 with `MOOSE_BOTS` off by default.
+- 2026-12-24: still off by default in 0.11. The step in item 9 that turns it on hasn't been taken: it is the owner's decision. Bots and webhooks don't follow a community that moves to another server, also when it moves there by itself (docs/other-servers.md).
 
 ## Context and Problem Statement
 

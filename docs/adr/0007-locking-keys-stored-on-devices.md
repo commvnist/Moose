@@ -49,4 +49,10 @@ Option 3. The device keeps a random 256-bit storage key, held only wrapped: once
 
 ## More Information
 
-Supersedes the at-rest part of record 0001's item 4 (`safeStorage` and Keystore wraps), which was never built.
+Supersedes the at-rest part of record 0001's item 4 (`safeStorage` and Keystore wraps), as it was planned there.
+
+Since then:
+
+- 0.10 added the system's key store as one more way to unlock, on Android and Linux, beside the ways above (option 2 as an addition; docs/design/0003-device-lock.md, "The system's key store").
+- 0.11 clears traces of the old key on computers: the desktop app has the files written anew at the next two starts after the change, where there is room. On Android and in browsers they can still stay for a while.
+- 0.11 says after a move of home that the lock stayed behind, and offers to set it again.

@@ -132,7 +132,7 @@ Repeats: `PUT` of the same body is the same row, with its count at 0; `open` wit
 
 ### Moving home
 
-Not built. The app runs on its home's site, and its data belongs to that site's origin, so a device keeps unlocking at the site it was locked on, whose row stays there, also once the account left behind is deleted. A removal or key change made at a new home reaches only shares the new home keeps: such a device's share stays at the old home (a move back after a key change deletes the old account's shares with its sessions). Turning remote wipe off, then on at the new home's site, moves it.
+The lock doesn't move along. Since 0.11 the app says so at the end of a move, "This device isn't locked here yet.", and offers to set it again, where the old server runs 0.11 too. The app runs on its home's site, and its data belongs to that site's origin, so a device keeps unlocking at the site it was locked on, whose row stays there, also once the account left behind is deleted. A removal or key change made at a new home reaches only shares the new home keeps: such a device's share stays at the old home (a move back after a key change deletes the old account's shares with its sessions). Turning remote wipe off, then on at the new home's site, moves it.
 
 ### The system's key store
 

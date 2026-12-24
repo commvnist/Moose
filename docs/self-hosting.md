@@ -2,10 +2,10 @@
 
 - [Before you start](#before-you-start): the machine, Docker, the name
 - [Install](#install)
-- [Day to day](#day-to-day): the commands, and the settings most people look for
+- [Day to day](#day-to-day): the commands, the settings most people look for, and [what the app tells you](#what-the-app-tells-you)
 - [Updating](#updating), going back a version, and [new versions at night](#new-versions-at-night)
 - [Backups](#backups), [copies elsewhere](#copies-on-another-machine), [putting one back](#putting-a-backup-back), [a new machine](#moving-to-a-new-machine)
-- [When something is wrong](#when-something-is-wrong)
+- [When something is wrong](#when-something-is-wrong), and [what members may ask you](#what-members-may-ask-you)
 - [Taking the server down](#taking-the-server-down)
 - [Every setting](#every-setting)
 - [More](#more): checking what you run, building it yourself, calls on strict networks, privacy, bots
@@ -156,6 +156,30 @@ has answered, or a week later.
 Notifications need no setting up, unless members use an ntfy server of their
 own (see [Notifications](#notifications)).
 
+### What the app tells you
+
+You needn't look at the machine to know that it works. When something needs
+you, the app shows one line about it to the owner of the server's community,
+and to nobody else, with what to do. **OK** puts it away until
+something new is wrong.
+
+| The app says | What to do |
+|---|---|
+| The last backup failed, or none was made for two days | `sudo moose doctor` says why and what helps |
+| The disk is 90, 95 or 99% full | Free some space or add a disk: once it's full, nobody can send |
+| The last backup wasn't copied to your other machine | `sudo moose doctor` |
+| The server noted nothing for some days | If it was only switched off: `sudo moose restored no`. If its disk was put back to an earlier state: `sudo moose restored yes` |
+| A change was cut off, so it was undone | `sudo moose doctor` shows how the server is now |
+| A new version didn't start, or the update at night didn't work | `sudo moose update` tries again and says why |
+| A community may be going on in two places | Your server took it over, and its old server is back after more than a week. [Agree with its owner on which one to keep](other-servers.md#when-a-server-is-gone) |
+| A new version is out | `sudo moose update --newest` installs it |
+
+To know of new versions, the server asks GitHub each night which one is the
+newest, as `sudo moose update` does, and changes nothing. One you built
+yourself doesn't ask. An old server in private mode that came back with
+another link isn't noticed, so nothing is said of it. If the server is down
+altogether, the app can't say why: [start here](#when-something-is-wrong).
+
 ## Private mode
 
 Anyone who opens your server's address sees that it is a Moose server. In
@@ -255,7 +279,8 @@ machine is there:
 - Its name: in DNS, in the public logs of certificates (for good, also those
   from before), and in each connection to it.
 - A web server (Caddy, which many sites use) with an empty page, and an open
-  TCP port 7881, for calls.
+  TCP port 7881, for calls. UDP 7882 answers only someone who was let into a
+  call. To anyone else it stays silent.
 - Traffic: who connects, when and how much. A call looks like a call.
 - What search engines, archives or people saw before you turned it on.
 - To the services that deliver notifications, the server's name; to GitHub,
@@ -296,6 +321,9 @@ leave less than 1 GB free stops with nothing changed. If the power goes in the
 middle of it, or of another change, the server goes back too, once the machine
 is on again.
 
+Update the server before the apps. With a server of 0.9, up-to-date apps can
+[warn of something](#what-members-may-ask-you) that a moderator may do there.
+
 **From 0.8.1,** run this once, also if you built the server yourself:
 
 ```sh
@@ -327,7 +355,8 @@ backup: `sudo moose rollback 20261219T101500Z`.
 While a version before 0.10 runs, people who set themselves to appear
 offline show as online, and "Do not disturb" holds back no notifications on
 devices whose app is closed. Both work again after the next update; nobody
-has to set anything anew.
+has to set anything anew. Files that people had attached but not yet sent have
+to be attached again.
 
 A version before 0.10 has no private mode. If yours is on, the rollback
 stops and says so, since strangers would see the server; `--visible` goes back
@@ -382,11 +411,7 @@ root and named by its time (UTC). It holds the database, members' files,
 `.env` with the server's secrets, and which version ran. It is read back
 once it is written. Files are stored once, however many backups hold them.
 
-**You needn't look at the machine to know that it works.** The app tells the
-server's owner, and nobody else, when a backup failed or none was made for two
-days, when the disk is nearly full, and when a newer version is out. For that
-the server asks GitHub each night which version is the newest, as `sudo moose
-update` does, and changes nothing. One you built yourself doesn't ask.
+If one fails, [the app tells you](#what-the-app-tells-you).
 
 Kept are all backups of the last 24 hours, the newest of each of the last 7
 days and 4 weeks, and the newest of an earlier version, for `rollback`.
@@ -672,6 +697,36 @@ with `ERROR` matter; `WARN` ones are worth a look if they repeat. Times are
 in UTC. What Docker said during the last change is in
 `/opt/moose/last.log`.
 
+### What members may ask you
+
+| What they see | Why | What helps |
+|---|---|---|
+| Older messages in a channel don't open | Read Message History is off there. Messages written while a device was away can stay unreadable on it, if people joined or the channel's access was changed meanwhile, or the app was closed before it had used the keys it was sent | Turn Read Message History on: other members' devices then give the keys back |
+| Names of channels or people can't be read | The device lacks the key to them. A message from someone who has it brings it | If nobody had it for three days, any member who may change their own nickname can press **Start names anew…**. Whoever manages the community then gives new names. In an app of 0.9.2, whoever pressed it shows as "…" if they have no nickname |
+| "This device is also on the device list of …" | That member's app was changed, and claims a device that isn't theirs. Others' apps may not let the real owner's device in | Remove the member it names |
+| Names stay unreadable for many, or statuses don't show, again and again | A member with a changed app can cause this. It opens no messages to them | If the community's audit log shows one member making new keys for the names again and again, remove them. Not every such trick leaves a trace there |
+| "… let people into #…, a channel … can't see" | A server let someone do what the community's rules don't allow. What people write in that channel waits until they press **Send anyway**; in a voice channel they leave the call, and can press **Join anyway**. A bot's posts wait too, and nobody is told of those. A device added to an account later doesn't hold what was opened before; the person's other devices do | Someone who may set who sees the channel presses **Who can see it…** and takes out who shouldn't be there. If the community's server still runs 0.9, a moderator may have done nothing wrong: update that server, best before the apps |
+| "… joined by an invite of …, who is banned" | The same, by an invite | Remove who joined that way, unless they belong there |
+| "This device can't show your recovery key any more" | The copy the app kept is gone or doesn't open, as after a change of password on another device | If they saved the key, nothing. If not, they keep the password or passkey safe and stay signed in on a second device: nobody can make them another key |
+| "Codes can't be read here just now" in the Android app | The phone's reader of codes failed several times | Try again later, or link the device the way the app names |
+| The Android app doesn't start, or stays white | Its Android System WebView is too old. Moose says so where it can tell the age, but not for makes of their own, such as Huawei's | Update Android System WebView, or use a browser |
+| A phone shows as offline though its owner only left the app | Android 15 and newer cut an app off a few seconds after it is left | Nothing: messages still notify them |
+| A closed phone stays silent though "Do not disturb" was ended on another device | The server their account is on is older than 0.10 | Open Moose on the phone once, or have that server updated |
+| What Moose stored on the device was deleted | The disk was full and the browser or Android made room, or somebody cleared it | Sign in again with the password, passkey or recovery key. Messages come back from the person's other devices or the people they talk with, as far as those still have them. Without another device, the recovery key is the only way back if the password is forgotten |
+| An invite to a private server opens in the browser, but their account is elsewhere | The page can't pass the server's link on | Copy the invite and paste it in their own app, under "Add a server" |
+| A community they left is still in their list | The app was closed before the server had answered | Leave it again |
+| An empty place in a thread | A reply names a message that this device never had | Nothing |
+
+In browsers, deleting on a full disk can't be prevented: a page isn't told how
+much room is left. The desktop app warns when less than 1 GB is free, and the
+Android app stops before it comes to that. Only when more than 4 GB are written
+while Android has put the app to sleep can its data still go.
+
+When somebody leaves a community, its names and statuses get a new key with the
+next change, or by the app of someone online who may change their own nickname,
+usually within ten minutes. Statuses set before that could still be read by the
+person who left, if the server helped them.
+
 ## Taking the server down
 
 `sudo moose uninstall` stops the server and keeps its data. The command
@@ -875,7 +930,8 @@ sends no friend requests to people here, and webhooks it made take nothing
 meanwhile. A bot it added goes on, as an account of its own. For up to two
 hours a changed app could still send a few messages or files without a name,
 which it prepared before; removing the person from the community ends that at
-once.
+once. The same goes for a device removed from an account that has had more
+than 100 devices removed.
 
 Changes to a community or conversation that the person signs while suspended
 aren't taken from other members' apps either. Those apps keep offering them,
@@ -980,7 +1036,13 @@ memory only, so a restart of the server drops it. In a conversation on another
 server that the app reaches through yours, as it normally does
 (`MOOSE_RELAY`), a phone that loses its connection counts as connected for up
 to two minutes. Messages sent in that time may not notify it; the next one
-after it does.
+after it does. A message from another server
+that comes just as yours restarts may wake nobody either; it is there once the
+app is opened.
+
+**On Android** the app needs another app that delivers pushes, such as ntfy;
+Moose's settings say what to do. If someone clears that app's data, pushes
+come again once they have opened Moose.
 
 Pushes need outbound HTTPS from the server to the push services, which a
 default install has. The desktop app shows notifications only while it runs.

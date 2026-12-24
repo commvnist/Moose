@@ -6,6 +6,10 @@ decision-makers: Nick (project owner; 2026-12-15: "Go with your recommendation")
 
 # Content-free push wakes: Web Push from the home, woken by other servers with per-server tokens
 
+## Status and changes
+
+- 2026-12-24: the Android app's half is built (0.11), as Web Push to a UnifiedPush app the person installs, such as ntfy. There is no FCM fallback: a phone without such an app is notified only while Moose is open. A home sends pushes only to public addresses over HTTPS.
+
 ## Context and Problem Statement
 
 A device learns of a message only while it holds a gateway connection to the server that stores it. A phone with the app closed, or a browser with no Moose tab, learns of a direct message or a mention only when it is next opened. Record 0001 (item 13) planned "content-free wake-up pushes through FCM, with UnifiedPush as an option", and design 0001 names a `push` module owning `push_targets`, but neither says which server sends a push or how a server that isn't the device's home reaches it.

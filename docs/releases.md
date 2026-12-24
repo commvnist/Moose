@@ -218,6 +218,12 @@ and changes the version and date here.
 
 ## Making a release (maintainers)
 
+Before that, where the release takes a new Electron, or Android's WebView has a
+new major version: read again when Chromium deletes what pages stored as a disk
+fills up. The Android app goes by that rule (`Room.java`, and
+[android/README.md](../android/README.md) under "Room on the phone"). Run
+`RoomOnPhoneTest` on an emulator, and change both if the rule did.
+
 1. On `main`, a release commit sets the version (Cargo.toml, desktop,
    Android with a higher `versionCode`, `sdk/bot`, `OWN_VERSION` in
    `deploy/install.sh`) and dates the changelog's section. The fuzz targets'
