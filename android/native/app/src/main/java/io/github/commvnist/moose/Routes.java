@@ -10,7 +10,8 @@ import java.util.regex.Pattern;
  * Which addresses the app opens as its own pages: the Android twin of
  * desktop/src/setup/routes.js, which the setup page itself runs. Change both
  * together. Unlike the desktop app, only HTTPS: the phone is no server, and
- * https://localhost is Capacitor's own origin for the setup page.
+ * https://localhost is Capacitor's own origin for the setup page. And no
+ * window for an account that moves (`mayMove` there), as there is one view.
  */
 final class Routes {
     /** The setup page's origin (Capacitor's local server). */
@@ -29,6 +30,11 @@ final class Routes {
     private static final Pattern DOOR_LAST = Pattern.compile("![0-9a-f]{32}$");
 
     private Routes() {}
+
+    /** Whether `url` is the setup page's. */
+    static boolean isSetup(String url) {
+        return url != null && (url.equals(SETUP_ORIGIN) || url.startsWith(SETUP_ORIGIN + "/"));
+    }
 
     /** `text` as a URI, or null when it isn't one. */
     private static URI parse(String text) {

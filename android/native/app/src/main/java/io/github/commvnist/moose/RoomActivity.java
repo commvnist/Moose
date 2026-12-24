@@ -82,7 +82,7 @@ public class RoomActivity extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
-        boolean account = !new Servers(this).list().isEmpty();
+        boolean account = new Servers(this).hold();
         Room.Kept kept = account ? Room.kept(this) : Room.Kept.UNKNOWN;
         int why = kept == Room.Kept.YES ? R.string.room_why : kept == Room.Kept.NO ? R.string.room_why_gone : R.string.room_why_new;
         ((TextView) findViewById(R.id.room_why)).setText(why);

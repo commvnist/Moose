@@ -54,7 +54,7 @@ final class RoomWatch {
     private final WebView page;
     /** Whether the person is in another app to pick a file for the page, which gets it only if it is still there. */
     private final BooleanSupplier choosing;
-    /** Whether the app has no server yet, so nothing stored to lose. */
+    /** Whether the app never had a server, so nothing stored to lose. */
     private final BooleanSupplier empty;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final HandlerThread thread = new HandlerThread("room");

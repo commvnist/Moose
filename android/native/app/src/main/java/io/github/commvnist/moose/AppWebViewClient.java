@@ -161,13 +161,11 @@ final class AppWebViewClient extends BridgeWebViewClient {
                 .show();
     }
 
-    /** Remembers a server once a link has done its job there (the app moves to "/"). */
+    /** A server's page is there once a link has done its job (the app moves to "/"). */
     @Override
     public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
         super.doUpdateVisitedHistory(view, url, isReload);
-        if (!Routes.isAppRoot(url)) return;
-        servers.remember(Routes.appOrigin(url));
-        pushes.front(Routes.appOrigin(url));
+        if (Routes.isAppRoot(url)) pushes.front(Routes.appOrigin(url));
     }
 
     /** Opens a web link in the person's browser instead. */

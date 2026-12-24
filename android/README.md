@@ -20,9 +20,11 @@ share one to Moose from another app. A `moose://chat.example/invite#…`
 (or `…/claim#…`) link from a browser or another app opens the app at
 that link too
 (`Routes.linkFromAppLink`); over a page of the app, such as a call, it
-asks before leaving it, as it does for an invite link in a message. Once a link has done its job, the app opens that
-server at each start. Long-press the app icon for "Servers and invites"
-to open another link or switch to another server you have an account on.
+asks before leaving it, as it does for an invite link in a message. Once you are signed in, the app opens that
+server at each start. "Use another server", on a page where nobody is signed in, leads back to the setup page,
+as does "Servers and invites" when you long-press the app icon: it opens another
+link, switches to another server you have an account on, or takes one off the list, which deletes nothing
+(`ServersBridge.java`). An account can't move home in this app, whose one view can't show both servers' pages.
 A private server's link has its door first in the path; the app opens it at the
 page's own address, as the desktop app does (desktop/README.md).
 

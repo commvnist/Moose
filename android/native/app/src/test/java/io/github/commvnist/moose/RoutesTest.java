@@ -122,6 +122,24 @@ public class RoutesTest {
         }
     }
 
+    @Test
+    public void thePageOfAMoveAndANewDevicesLinkOpenNowhere() {
+        for (String page : new String[] { "https://b.example/move", behind("https://b.example/move#!{D}"), "https://b.example/link#id.key" }) {
+            assertFalse(page, Routes.isAppPage(page));
+            assertFalse(page, Routes.mayNavigate(HOME, page));
+            assertFalse(page, Routes.mayNavigate(SETUP, page));
+        }
+    }
+
+    @Test
+    public void onlyTheAppsOwnFirstPageIsTheSetupPage() {
+        assertTrue(Routes.isSetup("https://localhost/?servers=x"));
+        assertTrue(Routes.isSetup("https://localhost"));
+        for (String page : new String[] { null, HOME, "https://localhost.example/", "https://localhost:8443/", "http://localhost/" }) {
+            assertFalse(page, Routes.isSetup(page));
+        }
+    }
+
     /** From a private server's invite to the person's own server: the door at the link's end is the other server's. */
     @Test
     public void theWayFromAPrivateInviteHomeKeepsItsDoor() {
@@ -135,7 +153,7 @@ public class RoutesTest {
     }
 
     @Test
-    public void anotherServersRootOpensOnlyWithItsDoorAndIsKeptOnlyOnceTheDoorIsGone() {
+    public void anotherServersRootOpensOnlyWithItsDoor() {
         String root = behind("https://b.example/#!{D}");
         assertTrue(Routes.mayNavigate(HOME, root));
         assertTrue(Routes.mayNavigate(SETUP, root));

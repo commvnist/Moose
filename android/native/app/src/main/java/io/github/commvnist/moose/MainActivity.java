@@ -21,6 +21,13 @@ public class MainActivity extends BridgeActivity {
     /** In the saved state: the link of a page that has not done its job yet (an invite, say). */
     private static final String UNFINISHED = "unfinished";
 
+    /**
+     * In the saved state: the front page of a server nobody signed in to yet,
+     * as someone who fetches their password from another app comes back to it.
+     * Kept apart from links: another app can hand over a link, and not this.
+     */
+    private static final String SIGNING_IN = "signing-in";
+
     private Servers servers;
     private AppWebViewClient client;
     private Updates updates;
@@ -54,7 +61,7 @@ public class MainActivity extends BridgeActivity {
         home = new HomeNetwork(this, bridge.getWebView(), questions);
         AppChromeClient chrome = new AppChromeClient(bridge, this, servers, questions, call::allowed);
         bridge.getWebView().setWebChromeClient(chrome);
-        room = new RoomWatch(this, bridge.getWebView(), chrome::choosing, () -> servers.list().isEmpty());
+        room = new RoomWatch(this, bridge.getWebView(), chrome::choosing, () -> !servers.hold());
         // The page needs none of these: no files, no content providers, no
         // location, no windows opened by script.
         WebSettings settings = bridge.getWebView().getSettings();
@@ -73,9 +80,13 @@ public class MainActivity extends BridgeActivity {
         });
         bridge.getWebView().addJavascriptInterface(new FilesBridge(saves), "mooseFiles");
         bridge.getWebView().addJavascriptInterface(call, "mooseCall");
+        WebView view = bridge.getWebView();
+        view.addJavascriptInterface(new ServersBridge(view::getUrl, servers::remember, servers::forget, to -> client.open(view, setupPage(to)), view::post), "mooseServers");
         // Capacitor loads the bare setup page whenever the activity is made,
         // also when Android recreates it.
-        open(asked);
+        String signingIn = savedInstanceState == null ? null : savedInstanceState.getString(SIGNING_IN);
+        if (Routes.isAppRoot(signingIn)) client.open(view, signingIn);
+        else open(asked);
     }
 
     /** What to open after the app ended: the link the person was at, or the latest server. */
@@ -86,7 +97,9 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
-        out.putString(UNFINISHED, Routes.linkToOpen(bridge.getWebView().getUrl()));
+        String url = bridge.getWebView().getUrl();
+        out.putString(UNFINISHED, Routes.linkToOpen(url));
+        if (Routes.isAppRoot(url) && !servers.list().contains(Routes.appOrigin(url))) out.putString(SIGNING_IN, Routes.appOrigin(url) + "/");
     }
 
     @Override
@@ -158,9 +171,18 @@ public class MainActivity extends BridgeActivity {
         } else if (!ACTION_SERVERS.equals(intent.getAction()) && !saved.isEmpty()) {
             url = saved.get(0) + "/";
         } else {
-            url = Routes.SETUP_ORIGIN + "/" + (saved.isEmpty() ? "" : "?servers=" + Uri.encode(String.join(",", saved)));
+            url = setupPage("");
         }
         client.open(bridge.getWebView(), url);
+    }
+
+    /** The setup page with the servers listed, and `to` filled in. */
+    private String setupPage(String to) {
+        Uri.Builder page = Uri.parse(Routes.SETUP_ORIGIN + "/").buildUpon();
+        List<String> saved = servers.list();
+        if (!saved.isEmpty()) page.appendQueryParameter("servers", String.join(",", saved));
+        if (!to.isEmpty()) page.appendQueryParameter("to", to);
+        return page.toString();
     }
 
     /**
@@ -170,7 +192,7 @@ public class MainActivity extends BridgeActivity {
      */
     private String place(Intent intent) {
         String url = intent.getDataString();
-        return Notices.ACTION_PLACE.equals(intent.getAction()) && Routes.isAppRoot(url) && servers.list().contains(Routes.appOrigin(url)) ? url : null;
+        return Notices.ACTION_PLACE.equals(intent.getAction()) && Routes.isAppRoot(url) && servers.knows(Routes.appOrigin(url)) ? url : null;
     }
 
     /** Has the page that is open go there, so a call in it goes on; another server's page is asked about first. */
