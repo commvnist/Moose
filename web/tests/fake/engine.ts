@@ -54,6 +54,10 @@ class Engine {
 
   constructor(readonly space: string) {}
 
+  changes_waiting() {
+    return 0;
+  }
+
   snapshot() {
     return bytes({ space: this.space, texts: this.texts });
   }
