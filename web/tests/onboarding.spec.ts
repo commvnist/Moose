@@ -12241,6 +12241,33 @@ test("a status holds on every device of the account, the later choice wins, and 
   }
 });
 
+test("an account isn't away while one of its devices is used, and is once none of them is", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page: laptop, here, signIn, end } = await oneHome(browser, 120, "si");
+  const contexts: BrowserContext[] = [];
+  try {
+    const made = await joinsQuilting(browser, laptop, "Pete");
+    contexts.push(made.context);
+    const tablet = await signIn();
+    const quinn = memberAt(made.page, here);
+    await expect(quinn.locator(".status-mark.online")).toBeVisible({ timeout: 30_000 });
+    // The laptop is left, and says so at its next look, 20 seconds apart.
+    await laptop.clock.setSystemTime(Date.now() + 11 * 60_000);
+    for (let i = 0; i < 9; i++) {
+      await tablet.mouse.move(300, 300 + i);
+      await tablet.waitForTimeout(5_000);
+      await expect(quinn.locator(".status-mark.online")).toBeVisible();
+    }
+    await tablet.clock.setSystemTime(Date.now() + 11 * 60_000);
+    await expect(quinn.locator(".status-mark.away")).toBeVisible({ timeout: 45_000 });
+    await laptop.mouse.move(300, 300);
+    await expect(quinn.locator(".status-mark.online")).toBeVisible({ timeout: 30_000 });
+  } finally {
+    for (const context of contexts) await context.close();
+    await end();
+  }
+});
+
 test("someone blocked sees no status in a shared community and offline in their chat, and both again once unblocked", async ({ browser }) => {
   test.setTimeout(240_000);
   const { page: quinn, here, origin, end } = await oneHome(browser, 135, "sb", (context) => atItsDomain(context, `http://sb.localhost:${PORT + 135}`));
