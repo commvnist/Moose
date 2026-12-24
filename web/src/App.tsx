@@ -3631,7 +3631,7 @@ function Conversation({
   channel: Channel;
   /// The community's webhooks, whose posts show under their names.
   webhooks?: Webhook[];
-  screen: Pick<Screen, "view" | "messages" | "pending" | "uploads" | "ready" | "waiting" | "lacking" | "spans" | "banner" | "notice" | "connection">;
+  screen: Pick<Screen, "view" | "messages" | "pending" | "uploads" | "ready" | "waiting" | "awaits" | "lacking" | "spans" | "banner" | "notice" | "connection">;
   /// The server's host, or the conversation's key: where its files live.
   where: string;
   members: Map<string, Member>;
@@ -3804,7 +3804,11 @@ function Conversation({
   const ready = screen.ready.includes(channel.id);
   const settingUp = screen.waiting.includes(channel.id)
     ? "Waiting for someone else here to come online. Their app lets this device in, and then you can read and write."
-    : "Setting up encryption for this conversation…";
+    : screen.awaits[channel.id] === "ownDevice"
+      ? "Waiting for your other device to let this one in. If it isn't open, that takes a few seconds."
+      : screen.awaits[channel.id] === "others"
+        ? "Waiting for the app of someone here to let this device in. That can take a minute."
+        : "Setting up encryption for this conversation…";
   /// What an empty channel says: nothing of its start before its name came
   /// or while it has messages that this device can't open yet.
   const nothingHere = (start: string) =>
@@ -4343,6 +4347,11 @@ function Conversation({
       )}
       <OpenedNotice client={client} channel={channel} nameOf={(id) => label(members.get(id))} onAccess={onAccess} />
       <Told notice={screen.notice} />
+      {!ready && channel.id in screen.awaits && messages.length + pending.length > 0 && (
+        <p className="timer-line muted" role="status">
+          {settingUp}
+        </p>
+      )}
       <TimerLine place={screen} />
       <MentionOptions value={options}>
         <Composer

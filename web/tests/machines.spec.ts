@@ -182,3 +182,20 @@ test("the desktop app says that its disk is nearly full, once until there is muc
   await room(9e8);
   await expect(line).toBeVisible();
 });
+
+test("a channel says whom it waits for, also once something is written there", async ({ page }) => {
+  const own = "Waiting for your other device to let this one in. If it isn't open, that takes a few seconds.";
+  const setting = "Setting up encryption for this conversation…";
+  await open(page, screen(undefined, { ready: [] }));
+  await expect(page.getByText(setting)).toBeVisible();
+  await show(page, { awaits: { 1: "ownDevice" } });
+  await expect(page.getByText(own)).toBeVisible();
+  await look(page, "119-waits-own-device");
+  await show(page, { pending: [{ key: "k", channel: 1, text: "Hello", at: 1_700_000_000, files: [], failed: false }] });
+  await expect(page.getByText(own)).toHaveCount(1);
+  await look(page, "120-waits-written");
+  await show(page, { awaits: { 1: "others" } });
+  await expect(page.getByText("Waiting for the app of someone here to let this device in. That can take a minute.")).toBeVisible();
+  await show(page, { awaits: {}, ready: [1] });
+  await expect(page.getByText(/^Waiting for (your|the)/)).toHaveCount(0);
+});

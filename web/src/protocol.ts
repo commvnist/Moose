@@ -1220,6 +1220,10 @@ export interface Screen {
   ready: number[];
   /// Channels this device can read only once somebody else there is online.
   waiting: number[];
+  /// Whom a channel waits for before this device can write there, where that
+  /// takes more than a moment: another device of this account, or somebody
+  /// else's here.
+  awaits: Record<number, "ownDevice" | "others">;
   /// Channels with messages this device has no keys for yet: it gets them
   /// from another device that is open.
   lacking: number[];
@@ -1464,6 +1468,7 @@ export interface ConversationScreen {
   ready: number[];
   /// As `Screen.waiting`, `Screen.earlier` and `Screen.spans`.
   waiting: number[];
+  awaits: Screen["awaits"];
   lacking: number[];
   earlier: number[];
   spans: Record<number, Span>;

@@ -19,6 +19,7 @@ export function baseScreen(): Screen {
     uploads: [],
     ready: [],
     waiting: [],
+    awaits: {},
     lacking: [],
     earlier: [],
     spans: {},

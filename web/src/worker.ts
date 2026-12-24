@@ -1711,6 +1711,7 @@ function emptyScreen(host: string): Screen {
     uploads: [],
     ready: [],
     waiting: [],
+    awaits: {},
     lacking: [],
     earlier: [],
     spans: {},
@@ -2792,6 +2793,9 @@ type EngineEvent =
   /// else online, "contested" while the members `by` list the device as
   /// theirs (none: they did, and this member has to join again).
   | { type: "place"; channel: number; place: "in" | "out" | "waiting" }
+  /// What this device waits for before it can write in `channel`; null: for
+  /// nothing any more.
+  | { type: "awaits"; channel: number; what: "ownDevice" | "others" | null }
   /// Whether `channel` has messages here that no key held opens yet.
   | { type: "lacksKeys"; channel: number; lacks: boolean }
   | { type: "place"; channel: number; place: "contested"; by: string[] }
@@ -3184,6 +3188,11 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
       case "place":
         screen.waiting = screen.waiting.filter((id) => id !== event.channel);
         if (event.place === "waiting") screen.waiting.push(event.channel);
+        changed = true;
+        break;
+      case "awaits":
+        if (event.what) screen.awaits[event.channel] = event.what;
+        else delete screen.awaits[event.channel];
         changed = true;
         break;
       case "lacksKeys":
@@ -4719,6 +4728,7 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   for (const w of [...wanted]) if (w.startsWith(`${c.host}#`)) wanted.delete(w);
   c.screen.ready = [];
   c.screen.waiting = [];
+  c.screen.awaits = {};
   c.screen.lacking = [];
   c.screen.earlier = [];
   c.screen.spans = {};
@@ -5071,6 +5081,7 @@ function hostCommunity(
       uploads: [],
       ready: [],
       waiting: [],
+      awaits: {},
       lacking: [],
       earlier: [],
     spans: {},
@@ -5241,6 +5252,7 @@ function giveWayCommunity(c: Conn, domain: string, space: string) {
   c.screen.messages = {};
   c.screen.ready = [];
   c.screen.waiting = [];
+  c.screen.awaits = {};
   c.screen.lacking = [];
   c.screen.earlier = [];
   c.screen.spans = {};
@@ -6628,6 +6640,7 @@ function openSpace(key: string) {
       uploads: [],
       ready: [],
       waiting: [],
+      awaits: {},
       lacking: [],
       earlier: [],
     spans: {},
@@ -6705,6 +6718,7 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
   s.screen.messages = {};
   s.screen.ready = [];
   s.screen.waiting = [];
+  s.screen.awaits = {};
   s.screen.lacking = [];
   s.screen.earlier = [];
   s.screen.spans = {};
@@ -6851,6 +6865,11 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       case "place":
         screen.waiting = screen.waiting.filter((id) => id !== event.channel);
         if (event.place === "waiting") screen.waiting.push(event.channel);
+        changed = true;
+        break;
+      case "awaits":
+        if (event.what) screen.awaits[event.channel] = event.what;
+        else delete screen.awaits[event.channel];
         changed = true;
         break;
       case "lacksKeys":
@@ -8451,6 +8470,7 @@ function giveWay(from: Conn, s: Space, domain: string, space: string) {
   s.screen.messages = {};
   s.screen.ready = [];
   s.screen.waiting = [];
+  s.screen.awaits = {};
   s.screen.lacking = [];
   s.screen.earlier = [];
   s.screen.spans = {};

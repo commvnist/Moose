@@ -8945,6 +8945,43 @@ test("names whose key a change of keys lost are given anew", async ({ browser })
   }
 });
 
+test("a new device says that it waits for another of its member's, or for somebody else's", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page: laptop, signIn, end } = await oneHome(browser, 123, "aw", (context) => cuttable(context));
+  const joined = await person(browser);
+  // Still connected, as far as the server knows, and silent.
+  const silent = (page: Page) => gatewayOf(page).evaluate(() => void ((globalThis as unknown as { __gateway: { cut: boolean } }).__gateway.cut = true));
+  try {
+    await send(laptop, "the first word");
+    await arrived(laptop, "the first word");
+    await laptop.getByRole("button", { name: "Invite people" }).click();
+    const invite = await laptop.getByLabel("Community invite link", { exact: true }).inputValue();
+    await laptop.getByRole("button", { name: "Close" }).click();
+    await silent(laptop);
+    const tablet = await signIn();
+    await expect(tablet.getByText("Waiting for your other device to let this one in.")).toBeVisible({ timeout: 20_000 });
+    await send(tablet, "from the tablet");
+    await arrived(tablet, "from the tablet");
+    await expect(tablet.getByText("Waiting for your other device")).toHaveCount(0);
+
+    await cuttable(joined.context);
+    await joined.page.goto(invite);
+    await joined.page.getByLabel("What should people call you?").fill("Pete");
+    await joined.page.getByRole("button", { name: "Use a passkey instead" }).click();
+    await joined.page.getByRole("button", { name: /^Join / }).click();
+    await arrived(tablet, "from the tablet");
+    await send(joined.page, "from Pete");
+    await arrived(tablet, "from Pete");
+    await silent(tablet);
+    await silent(joined.page);
+    const phone = await signIn();
+    await expect(phone.getByText("Waiting for the app of someone here to let this device in.")).toBeVisible({ timeout: 30_000 });
+  } finally {
+    await joined.context.close();
+    await end();
+  }
+});
+
 test("a change of keys the home took goes on into the community though storing it fails, and another waits for it", async ({ browser }) => {
   test.setTimeout(240_000);
   const { page, change, onceTaken, says, end } = await homeToChangeKeys(browser, 97, "ra");

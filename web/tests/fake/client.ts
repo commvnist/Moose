@@ -206,6 +206,7 @@ const screen: Screen = {
   uploads: [],
   ready: [1, 2],
   waiting: [],
+  awaits: {},
     lacking: [],
   earlier: [],
   spans: {},
