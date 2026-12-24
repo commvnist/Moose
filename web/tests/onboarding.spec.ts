@@ -2270,7 +2270,7 @@ test.describe.serial("a community from its setup link", () => {
     // A request whose sender's home doesn't confirm the address it claims
     // isn't shown, and a home that never answers holds nothing else up;
     // once the home confirms it, it is shown.
-    const unconfirmed = (url: URL) => /^\/v1\/account\/elsewhere\/localhost\/id\/erin\d{4}$/.test(url.pathname);
+    const unconfirmed = (url: URL) => /\/id\/erin\d{4}$/.test(url.pathname);
     await bea.context().route(unconfirmed, () => new Promise<void>(() => {}));
     await sam.context().route(
       (url) => url.host === DOMAIN_B,
