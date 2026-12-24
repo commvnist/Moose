@@ -19,7 +19,7 @@ use moose_proto::v1::member_status::State;
 use moose_proto::v1::{self as pb, ErrorCode};
 
 use crate::sealed::random_below;
-use crate::{Engine, Event, Pending};
+use crate::{Engine, Event, Keep, Pending};
 
 /// How many held statuses one request names.
 const PAGE: usize = 500;
@@ -598,15 +598,44 @@ impl Engine {
             return;
         };
         let opened = status::open_signed(c, &self.names_keys, member, &row.sealed);
+        let mut newer = false;
         if let Some((status, device)) = &opened {
             let newest = self.statuses.newest.get(member);
             if newest.is_none_or(|(at, _)| *at < status.changed_at) {
                 let set = (status.changed_at, *device);
                 self.statuses.newest.insert(*member, set);
+                newer = true;
             }
         }
         row.opened = opened.map(|(status, _)| status);
+        if newer {
+            self.keep(Keep::Soon);
+        }
         self.own_settled(member);
+    }
+
+    /// The newest one seen of each member, for the saved state.
+    pub(crate) fn statuses_seen(&self) -> Vec<pb::StatusSeen> {
+        let newest = self.statuses.newest.iter();
+        let seen = newest.map(|(member, (at, device))| pb::StatusSeen {
+            member: member.to_vec(),
+            changed_at: *at,
+            device: device.to_vec(),
+        });
+        seen.collect()
+    }
+
+    /// Takes in what was saved of that, for whoever the log has now.
+    pub(crate) fn statuses_were_seen(&mut self, saved: &[pb::StatusSeen]) {
+        let Some(c) = &self.community else { return };
+        let seen = saved.iter().filter_map(|s| {
+            let member = PublicKey::from_bytes(&s.member).ok()?;
+            let device = PublicKey::from_bytes(&s.device).ok()?;
+            let document = c.members.get(&member)?.identity.document();
+            document.device(&device).ok()?;
+            Some((member, (s.changed_at, device)))
+        });
+        self.statuses.newest = seen.collect();
     }
 
     /// Where what is there of this member's own is what this device wants,
@@ -656,7 +685,7 @@ impl Engine {
     /// After an entry of the log: whoever is out has no status here, and one
     /// counts by the devices its member has now.
     pub(crate) fn statuses_after(&mut self, entry: &pb::CommunityEntry) {
-        if self.statuses.rows.is_empty() {
+        if self.statuses.rows.is_empty() && self.statuses.newest.is_empty() {
             return;
         }
         let Some(c) = &self.community else { return };
@@ -1548,15 +1577,32 @@ mod tests {
         };
         let real = wish(State::Online, "found").status.unwrap();
         let seal = |status, device| status::seal(r.log(), &key, device, status).unwrap();
-        for sealed in [seal(&far, &phone), seal(&real, &r.e.keys.device)] {
+        let (far, real) = (seal(&far, &phone), seal(&real, &r.e.keys.device));
+        for sealed in [far, real.clone()] {
             let row = server.put(me.as_bytes(), sealed);
             let told = event(E::StatusChanged(pb::StatusChanged { row: Some(row) }));
             let now = r.e.now_ms;
             r.e.receive(&told, now).unwrap();
         }
         assert_eq!(r.e.status_of(&me), None);
+        // Nor where the app was closed when the device was removed.
+        let mut closed = twin(&r);
         r.write(&by, update(&without), None);
         assert_eq!(r.e.status_of(&me).unwrap().text, "found");
+        connect(&mut closed, false);
+        let mut told = |closed: &mut Read| {
+            let row = server.put(me.as_bytes(), real.clone());
+            let told = event(E::StatusChanged(pb::StatusChanged { row: Some(row) }));
+            let now = closed.e.now_ms;
+            closed.e.receive(&told, now).unwrap();
+        };
+        told(&mut closed);
+        assert_eq!(closed.e.status_of(&me), None);
+        let mut closed = twin(&closed);
+        closed.write(&by, update(&without), None);
+        connect(&mut closed, false);
+        told(&mut closed);
+        assert_eq!(closed.e.status_of(&me).unwrap().text, "found");
     }
 
     #[test]

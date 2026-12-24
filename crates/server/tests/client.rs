@@ -7393,6 +7393,105 @@ async fn devices_follow_a_server_that_stops_sharing_groups_and_keep_their_histor
     alongside(&mut owner_peer, bob_peer.text(random, "apart, owner")).await;
 }
 
+/// Whoever was away while groups were formed the other way for a time finds
+/// them formed as before, and needs nobody who was there meanwhile.
+async fn sends_after_there_and_back(mode: moose_core::encryption::GroupMode) {
+    use moose_core::encryption::GroupMode::{PerChannel, Shared};
+    let other = if mode == Shared { PerChannel } else { Shared };
+    let (server, owner, mut owner_peer, general) = set_up_in(mode).await;
+    let mut admin = Client::login(&server, &owner).await.0;
+    let entry = admin.entry(&owner.identity, create_channel("random")).await;
+    admin.submit(entry).await.unwrap();
+    let random = owner_peer.channel_after("random").await;
+    owner_peer.ready(random).await;
+    let mut bob_peer = Peer::of(&server, &Person::new(), joining()).await;
+    alongside(&mut owner_peer, async {
+        bob_peer.ready(general).await;
+        bob_peer.ready(random).await;
+    })
+    .await;
+    both_talk(&mut owner_peer, &mut bob_peer, [general, random], "before").await;
+    let (owner_state, bob_state) = (away(owner_peer).await, away(bob_peer).await);
+
+    let server = restarted_in(server, other).await;
+    let mut owner_peer = opened_from(&server, &owner_state, 0, Double::default()).await;
+    for channel in [general, random] {
+        owner_peer.send(channel, "meanwhile").await;
+    }
+    let owner_state = away(owner_peer).await;
+
+    let server = restarted_in(server, mode).await;
+    let mut bob_peer = opened_from(&server, &bob_state, 0, Double::default()).await;
+    for channel in [random, general] {
+        bob_peer.send(channel, "alone").await;
+    }
+    let mut owner_peer = opened_from(&server, &owner_state, 0, Double::default()).await;
+    for channel in [general, random] {
+        alongside(&mut bob_peer, owner_peer.text(channel, "alone")).await;
+    }
+    both_talk(&mut owner_peer, &mut bob_peer, [general, random], "after").await;
+    for channel in [general, random] {
+        alongside(&mut owner_peer, bob_peer.text(channel, "meanwhile")).await;
+    }
+}
+
+#[tokio::test]
+async fn whoever_was_away_while_groups_were_shared_for_a_time_can_send() {
+    sends_after_there_and_back(moose_core::encryption::GroupMode::PerChannel).await;
+}
+
+#[tokio::test]
+async fn whoever_was_away_while_groups_were_not_shared_for_a_time_can_send() {
+    sends_after_there_and_back(moose_core::encryption::GroupMode::Shared).await;
+}
+
+/// Nothing members do while groups are shared makes a server take one for
+/// left behind and have it started again.
+#[tokio::test]
+async fn groups_in_use_are_never_taken_for_left_behind() {
+    let (server, owner, mut owner_peer, general, random) = set_up_shared().await;
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, async {
+        bob_peer.ready(general).await;
+        bob_peer.ready(random).await;
+    })
+    .await;
+    // Out of the group and back in, twice, with commits in between.
+    for said in ["once", "twice"] {
+        close_to_others(&server, &owner, random, &[]).await;
+        owner_peer.send(random, said).await;
+        let everyone = pb::set_overwrite::Subject::Role(moose_core::community::EVERYONE);
+        overwrite(
+            &server,
+            &owner,
+            random,
+            everyone,
+            Permissions(0),
+            Permissions(0),
+        )
+        .await;
+        both_talk(&mut owner_peer, &mut bob_peer, [general, random], said).await;
+    }
+    let carol = Person::new();
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    alongside(&mut owner_peer, carol_peer.ready(random)).await;
+    take_out(&server, &owner, &carol, 0, Gone::Kicked).await;
+    let state = away(bob_peer).await;
+    let mut admin = Client::login(&server, &owner).await.0;
+    let entry = admin.entry(&owner.identity, create_channel("plans")).await;
+    admin.submit(entry).await.unwrap();
+    let plans = owner_peer.channel_after("plans").await;
+    owner_peer.send(plans, "new").await;
+    let mut bob_peer = opened_from(&server, &state, 0, Double::default()).await;
+    both_talk(&mut owner_peer, &mut bob_peer, [plans, random], "last").await;
+    let highest: i64 = sqlx::query_scalar("SELECT max(epoch) FROM groups")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert!(highest < 1 << 20, "a group was started again: {highest}");
+}
+
 /// Before 0.11 a server that stopped sharing groups went on counting a
 /// channel's epochs from the shared group, while its devices counted those of
 /// the channel's own: nothing could be sent there. It works again by itself.

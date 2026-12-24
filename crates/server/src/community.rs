@@ -1342,6 +1342,19 @@ impl CommunityService {
             .placed_at(channel)
     }
 
+    /// The channels of `group` placed in it at the entry at `head` or before.
+    pub fn channels_placed_by(&self, group: Id, head: u64) -> Vec<Id> {
+        let views = self.views.read().expect("views lock");
+        let channels = views.groups.group(group).map(|g| &g.channels);
+        let placed = |c: &&Id| views.groups.placed_at(**c).is_some_and(|at| at <= head);
+        channels
+            .into_iter()
+            .flatten()
+            .filter(placed)
+            .copied()
+            .collect()
+    }
+
     /// Every group standing after the entry at `at` with its channels;
     /// `None` past the head.
     pub async fn groups_at(&self, at: u64) -> Option<Vec<(Id, Vec<Id>)>> {

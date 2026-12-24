@@ -110,6 +110,9 @@ const OPENED_KEPT: usize = 4096;
 /// Names keys kept that the log doesn't name: a link's or a message's, from
 /// before the entry that names it was seen.
 const NAMES_KEYS_WAITING: usize = 8;
+/// And of those, how many of one member's messages: one who sends wrong ones
+/// pushes out their own.
+const NAMES_KEYS_WAITING_OF_ONE: usize = 2;
 /// Requests sent per second at most, and in a burst: below the server's
 /// per-connection limit (20 a second, bursts of 60), so a sign-in to a
 /// community with many channels is paced rather than refused.
@@ -1326,6 +1329,8 @@ impl Queued {
 
 /// The names keys a message carried, and the device that sent it.
 struct CarriedNamesKeys {
+    /// Whose message it was.
+    from: PublicKey,
     first: Option<NamesKey>,
     newest: Option<NamesKey>,
 }
@@ -1333,6 +1338,7 @@ struct CarriedNamesKeys {
 impl CarriedNamesKeys {
     fn of(opened: &Opened) -> Self {
         Self {
+            from: opened.identity,
             first: opened.names_key,
             newest: opened.newest_names_key,
         }
@@ -1629,8 +1635,9 @@ pub struct Engine {
     names_keys: NamesKeys,
     /// Keys offered (by an invite, a link or a message) that the log doesn't
     /// name, or not yet; at most [`NAMES_KEYS_WAITING`] but for those
-    /// restored, until the log is replayed.
-    names_keys_waiting: Vec<NamesKey>,
+    /// restored, until the log is replayed. Each with the member whose
+    /// message brought it, where one did since the app started.
+    names_keys_waiting: Vec<(NamesKey, Option<PublicKey>)>,
     /// How many names keys the log named when `names_keys` was last brought
     /// in step with it.
     names_keys_named: usize,
@@ -2764,6 +2771,7 @@ impl Engine {
             names_key_told: self.names_keys_told.iter().map(|id| id.to_vec()).collect(),
             names_key_telling: self.names_key_telling.as_ref().map(Telling::saved),
             introduced: self.statuses.introduced,
+            statuses_seen: self.statuses_seen(),
             sent: self
                 .sent
                 .iter()
@@ -2884,7 +2892,7 @@ impl Engine {
         engine.names_keys_waiting = state
             .names_keys
             .iter()
-            .filter_map(|k| k.as_slice().try_into().ok())
+            .filter_map(|k| Some((k.as_slice().try_into().ok()?, None)))
             .collect();
         for plain in &state.member_profiles {
             engine.keep_profile(plain);
@@ -2898,6 +2906,7 @@ impl Engine {
             let _ = engine.take_entry(entry);
         }
         engine.fetching_entries = false;
+        engine.statuses_were_seen(&state.statuses_seen);
         engine.measured = placement::Measured::restore(state.measurements, 0);
         for rows in &state.empty_rows {
             if rows.oldest < rows.before {
@@ -3218,7 +3227,7 @@ impl Engine {
     pub fn kept_names_keys(&self) -> impl Iterator<Item = NamesKey> {
         let first = self.first_names_key();
         let roots = self.names_keys.roots().iter().copied();
-        let waiting = self.names_keys_waiting.iter().copied();
+        let waiting = self.names_keys_waiting.iter().map(|(k, _)| *k);
         let others = roots.filter(move |k| Some(*k) != first);
         waiting.chain(others).chain(first)
     }
@@ -3230,24 +3239,30 @@ impl Engine {
     /// Offers a names key (from an invite, a link or an engine before this
     /// one): kept, and used once the log names its id.
     pub fn offer_names_key(&mut self, key: NamesKey) {
-        if self.take_names_key(key) {
+        if self.take_names_key(key, None) {
             self.names_moved = true;
             self.keep(Keep::State);
         }
     }
 
     /// Takes a names key in, among those held where the log names it and
-    /// those waiting otherwise; false where this device has it.
-    fn take_names_key(&mut self, key: NamesKey) -> bool {
-        if self.names_keys.holds(&key) || self.names_keys_waiting.contains(&key) {
+    /// those waiting otherwise; false where this device has it. `from`: the
+    /// member whose message brought it.
+    fn take_names_key(&mut self, key: NamesKey, from: Option<PublicKey>) -> bool {
+        let waiting = &mut self.names_keys_waiting;
+        if self.names_keys.holds(&key) || waiting.iter().any(|(k, _)| *k == key) {
             return false;
         }
         let community = self.community.as_ref();
         if !community.is_some_and(|c| self.names_keys.learn(c, key)) {
-            if self.names_keys_waiting.len() >= NAMES_KEYS_WAITING {
-                self.names_keys_waiting.remove(0);
+            let theirs = |(_, of): &(NamesKey, Option<PublicKey>)| from.is_some() && *of == from;
+            let many = waiting.iter().filter(|w| theirs(w)).count() >= NAMES_KEYS_WAITING_OF_ONE;
+            if many && let Some(oldest) = waiting.iter().position(theirs) {
+                waiting.remove(oldest);
+            } else if waiting.len() >= NAMES_KEYS_WAITING {
+                waiting.remove(0);
             }
-            self.names_keys_waiting.push(key);
+            waiting.push((key, from));
         }
         self.carry_names_key();
         self.statuses.reopen();
@@ -3383,7 +3398,7 @@ impl Engine {
                 self.heard_names_key(channel, id);
             }
             None => {
-                self.take_names_key(key);
+                self.take_names_key(key, Some(heard.from));
             }
         }
     }
@@ -3408,9 +3423,9 @@ impl Engine {
         for key in made {
             self.names_keys.learn(c, key);
         }
-        for key in std::mem::take(&mut self.names_keys_waiting) {
+        for (key, from) in std::mem::take(&mut self.names_keys_waiting) {
             if c.names_key(&names::check(&key)).is_none() {
-                self.names_keys_waiting.push(key);
+                self.names_keys_waiting.push((key, from));
             } else {
                 self.names_keys.learn(c, key);
             }

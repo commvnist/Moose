@@ -12,6 +12,7 @@ mod common;
 
 use app::*;
 use common::*;
+use moose_client::Engine;
 use moose_core::names::{self, Field, NamesKey, NamesKeys};
 use moose_core::status::{self, Status};
 use moose_core::tokens::{self, Class, TokenKey};
@@ -102,6 +103,15 @@ async fn nobody_is_shown_a_status_its_member_does_not_have_there() {
     assert_eq!(shows(&app, &bob), None);
 
     // None of it keeps his own from being shown.
+    told_status(&mut app, &bob, &second);
+    assert_eq!(shows(&app, &bob).as_deref(), Some("back"));
+
+    // Nor does an earlier one count once the app was closed and opened.
+    let engine = Engine::restore(&app.engine.snapshot(), DOMAIN).unwrap();
+    let mut app = App::connect(&server, engine, 0).await;
+    app.engine.use_statuses();
+    told_status(&mut app, &bob, &first);
+    assert_eq!(shows(&app, &bob), None);
     told_status(&mut app, &bob, &second);
     assert_eq!(shows(&app, &bob).as_deref(), Some("back"));
 }
@@ -204,6 +214,8 @@ struct Issuer {
     /// The key it says that is.
     says: [u8; 32],
     rights: u64,
+    /// How many hours ago it makes them out for.
+    hours_ago: u64,
 }
 
 impl Issuer {
@@ -211,7 +223,7 @@ impl Issuer {
         let Request::GetSendTokens(asked) = request else {
             return None;
         };
-        let period = tokens::period(now());
+        let period = tokens::period(now()) - self.hours_ago;
         let batches = asked.batches.iter().map(|b| {
             let class = Class::from_u32(b.class).unwrap();
             let info = tokens::info(0, class, b.channel, self.rights, period);
@@ -255,19 +267,19 @@ async fn goes_sealed(app: &mut App, channel: u64, body: &str, issuer: Issuer) ->
 #[tokio::test]
 async fn tokens_made_to_know_their_member_again_are_never_spent() {
     let (server, _owner, mut owner_app, general) = set_up(|_| ()).await;
-    let people = [(); 3].map(|()| Person::new());
+    let people = [(); 4].map(|()| Person::new());
     let mut apps = Vec::new();
     for person in &people {
         apps.push(App::joining(&server, person).await);
     }
-    let [honest, proof, rights] = &mut apps[..] else {
+    let [honest, proof, rights, hour] = &mut apps[..] else {
         unreachable!()
     };
     say(
         &mut owner_app,
         general,
         "hello",
-        [&mut *honest, &mut *proof, &mut *rights],
+        [&mut *honest, &mut *proof, &mut *rights, &mut *hour],
     )
     .await;
     let log_rights = owner_app.engine.community().unwrap().rights;
@@ -278,6 +290,7 @@ async fn tokens_made_to_know_their_member_again_are_never_spent() {
         key,
         says: everyones.public(),
         rights,
+        hours_ago: 0,
     };
     let fair = issuer(everyone(), log_rights);
     assert!(goes_sealed(honest, general, "one", fair).await);
@@ -287,4 +300,32 @@ async fn tokens_made_to_know_their_member_again_are_never_spent() {
     // Made out for rights that only one member is told of.
     let ahead = issuer(everyone(), log_rights + 1);
     assert!(!goes_sealed(rights, general, "three", ahead).await);
+    // Made out for the hour before, where everyone else has this one's.
+    let before = Issuer {
+        hours_ago: 1,
+        ..issuer(everyone(), log_rights)
+    };
+    assert!(!goes_sealed(hour, general, "four", before).await);
+}
+
+/// Where a member's clock and the server's are in different hours, their
+/// texts go out all the same.
+#[tokio::test]
+async fn a_text_goes_out_whatever_the_time_is_on_its_members_device() {
+    let (server, _owner, mut owner_app, general) = set_up(|_| ()).await;
+    let alice = Person::new();
+    let mut app = App::joining(&server, &alice).await;
+    say(&mut owner_app, general, "hello", [&mut app]).await;
+    for (n, hours) in [1, -1, 5, -5].into_iter().enumerate() {
+        let engine = Engine::restore(&app.engine.snapshot(), DOMAIN).unwrap();
+        app = App::connect(&server, engine, hours * 3_600_000).await;
+        app.engine.set_sealed_sending(true);
+        let text = format!("from {hours} hours away");
+        app.say(general, &text);
+        run("the text read", [&mut owner_app, &mut app], |[owner, _]| {
+            owner.heard(&text)
+        })
+        .await;
+        assert!(app.sent.len() < 100, "try {n}: {} requests", app.sent.len());
+    }
 }

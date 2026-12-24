@@ -609,8 +609,9 @@ async fn current_segment(
 }
 
 /// How far a group's epoch is put past the one its devices hold where its
-/// channel's epochs were counted differently, so that they see it was lost
-/// and start it again: as far as a restored server's.
+/// channels went on in other groups while groups were formed the other way,
+/// or were counted differently, so that they see it was lost and start it
+/// again: as far as a restored server's.
 const EPOCHS_APART: u64 = 1 << 20;
 
 /// Where `group` stands: its epoch, the head it was committed under and the
@@ -618,7 +619,9 @@ const EPOCHS_APART: u64 = 1 << 20;
 /// channel's epochs as its group's. A channel that shared a group before
 /// went on counting from there, so its own group goes on past the last of
 /// those epochs: it stands there, committed under no head, until a device
-/// starts it.
+/// starts it. So does a group whose channels the other way of forming groups
+/// took on: a device away all that time holds it still, and would wait for
+/// one that wasn't.
 async fn group_state(
     community: &CommunityService,
     conn: &mut sqlx::PgConnection,
@@ -636,6 +639,11 @@ async fn group_state(
     let held = row(group, lock).fetch_optional(&mut *conn).await?;
     let held = held.map(|(e, h, s)| (u(e), u(h), u(s)));
     if community.shares_groups() {
+        if let Some((epoch, head, start)) = held
+            && left_behind(community, conn, group, head, start).await?
+        {
+            return Ok(Some((epoch + EPOCHS_APART, 0, start)));
+        }
         return Ok(held);
     }
     let Some((channel_start, of, group_start)) =
@@ -644,6 +652,7 @@ async fn group_state(
         return Ok(held);
     };
     let (epoch, _, start) = held.unwrap_or_default();
+    let apart = held.map_or(0, |(epoch, ..)| epoch + EPOCHS_APART);
     let last = if of != group {
         // Where the shared group was when it was left: another channel's
         // own group may have started under its name since.
@@ -651,12 +660,49 @@ async fn group_state(
         let (at, _, since) = shared.unwrap_or_default();
         let at = if u(since) >= group_start { since } else { at };
         channel_start + u(at).saturating_sub(group_start)
-    } else if channel_start != group_start && group_start >= start {
-        (channel_start + epoch.saturating_sub(group_start)).max(epoch + EPOCHS_APART)
+    } else if group_start < start {
+        // Replaced without the channel, which had just left it: its last
+        // epoch there was the one the replacing group started at.
+        channel_start + (start - group_start)
+    } else if channel_start != group_start {
+        channel_start + epoch.saturating_sub(group_start)
     } else {
         return Ok(held);
     };
-    Ok(Some((epoch.max(last), 0, start)))
+    Ok(Some((last.max(apart), 0, start)))
+}
+
+/// Whether a channel that `group`, committed at `head`, must have carried by
+/// then goes on elsewhere: in another group, or in this one before it was
+/// replaced at `start`. While groups are shared every commit carries all of
+/// them ([`Delivery::record_segments`]), so only groups formed the other way
+/// since leave one behind.
+async fn left_behind(
+    community: &CommunityService,
+    conn: &mut sqlx::PgConnection,
+    group: u64,
+    head: u64,
+    start: u64,
+) -> Result<bool, ServerError> {
+    let carried: Vec<i64> = community
+        .channels_placed_by(group, head)
+        .into_iter()
+        .map(i)
+        .collect();
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM unnest($2::bigint[]) AS c (channel)
+             CROSS JOIN LATERAL (
+                 SELECT group_name, group_start FROM group_segments
+                 WHERE space = $1 AND channel = c.channel
+                 ORDER BY channel_start DESC LIMIT 1) AS s
+             WHERE s.group_name <> $3 OR s.group_start < $4)",
+    )
+    .bind(sp(community))
+    .bind(carried)
+    .bind(i(group))
+    .bind(i(start))
+    .fetch_one(&mut *conn)
+    .await?)
 }
 
 impl Delivery {
