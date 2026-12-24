@@ -47,17 +47,19 @@ export function OpenedWords({ channel, me, nameOf, may }: { channel: Channel; me
   const waits = call ? "You left, so they don't hear you. " : "What you write here waits, so they don't get to read it. ";
   if (joined && them) {
     const besides = others.filter((id) => id !== by).length + more;
+    // `by` and why are known of the first alone.
+    const how = others.length + more > 1 ? "joined against the rules, the first of them by an invite" : "joined by an invite";
     return (
       <>
         <strong>
           {joined === "banned" && (
             <>
-              <bdi>{them}</bdi> joined by an invite of <bdi>{nameOf(by)}</bdi>, who is banned.
+              <bdi>{them}</bdi> {how} of <bdi>{nameOf(by)}</bdi>, who is banned.
             </>
           )}
           {joined === "timedOut" && (
             <>
-              <bdi>{them}</bdi> joined by an invite that {mine ? "you" : author} made while timed out.
+              <bdi>{them}</bdi> {how} that {mine ? "you" : author} made while timed out.
             </>
           )}
           {joined === "themselves" && (

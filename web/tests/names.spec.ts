@@ -279,6 +279,7 @@ test("a channel opened against the rules says who did it, and sends only once as
   const remover = permissionsOf("kickMembers");
   const waits = "What you write here waits, so they don't get to read it.";
   await expect(await words({ joined: "banned" }, remover)).toHaveText(`Eve joined by an invite of Sam, who is banned. ${waits} Remove Eve, or send anyway.`);
+  await expect(await words({ joined: "banned", seen: [eve, sam], count: 3 }, remover)).toContainText("joined against the rules, the first of them by an invite of");
   await expect(await words({ joined: "timedOut" }, remover)).toHaveText(`Eve joined by an invite that Sam made while timed out. ${waits} Remove Eve, or send anyway.`);
   await expect(await words({ joined: "timedOut", by: me }, remover)).toContainText("Eve joined by an invite that you made while timed out.");
   await expect(await words({ joined: "themselves", by: eve, seen: [eve, sam], count: 3 }, remover)).toHaveText(`Eve was timed out, left and joined again before that ended. 2 more joined against the rules. ${waits} Remove Eve, Sam and 1 more, or send anyway.`);

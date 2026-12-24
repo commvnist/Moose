@@ -172,7 +172,7 @@ What Moose can't do now stands in one place, in the
 - **If a server lets someone let people into a channel they can't see
   themselves,** which the community's rules don't allow, the app says who did
   it. What you write there waits until you send it anyway, or until someone who
-  may set who sees the channel puts it right. In a voice channel you leave the
+  may put it right does so. In a voice channel you leave the
   call, and can join anyway. Whoever was let in gets no keys to older messages
   from your app. A bot's posts wait there too, and nobody is told of those.
 - **A device that was signed out leaves the groups at once, for every app,**
