@@ -235,6 +235,7 @@ const screen: Screen = {
   home: null,
   notify: null,
   copies: null,
+  moved: false,
 };
 
 const readings = new Map<number, Reading>();

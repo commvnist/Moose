@@ -9,7 +9,7 @@ import {
   type RefObject,
 } from "react";
 import { flushSync } from "react-dom";
-import { ListsFrom, NewSignIns, PasswordChanged } from "./AccountNotices";
+import { ListsFrom, LockLeft, NewSignIns, PasswordChanged } from "./AccountNotices";
 import { BlockButton, BlockSetting, BlockedBanner, useBlocked } from "./Blocking";
 import { CallBar } from "./calls/CallBar";
 import { CallSide } from "./calls/CallStage";
@@ -2016,7 +2016,8 @@ function Shell({
       ) : (
         (screen.home?.newSignIns && <NewSignIns change={screen.home.newSignIns} />) ||
         // One at a time over the chat: a warning there goes first.
-        (!!screen.home?.listsFrom && !screen.warning && <ListsFrom at={screen.home.listsFrom / 1000} />)
+        (!!screen.home?.listsFrom && !screen.warning && <ListsFrom at={screen.home.listsFrom / 1000} />) ||
+        (screen.home?.lockLeft && !screen.warning && <LockLeft />)
       )}
       <ServerRail screen={screen} onAdd={() => setAdding(true)} />
       {screen.atHome && screen.home ? (

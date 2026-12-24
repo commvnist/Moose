@@ -44,6 +44,8 @@ export interface Handover {
   /// Member keys (the vault's `members`), so a community the account took
   /// part in under one admits the move.
   members?: MemberEntry[];
+  /// Its device asks for a PIN or a passkey, which stays with that page.
+  locked?: true;
 }
 
 export type Request =
@@ -383,6 +385,8 @@ export type Request =
   | { op: "warningSeen"; warning: string }
   /// The person read when the lists this device signed in with changed.
   | { op: "listsFromSeen" }
+  /// The person has read that this device's lock didn't come along.
+  | { op: "lockLeftSeen" }
   /// The person has read the warning that `warningEnds` says ends so.
   | { op: "warningDone" }
   /// Has what this device holds of the vault's `items`, which `lacking`
@@ -454,6 +458,8 @@ export type Request =
   | { op: "setCommunityCopies"; on: boolean }
   /// Moves the community shown to `to`, a server keeping its copy.
   | { op: "moveCommunity"; to: string }
+  /// Answers with a `CopyState` by server, for each its log names.
+  | { op: "copyStates" }
   /// Revokes each live invite link of the community shown that is for
   /// anyone and reveals its code when used: none may stand while servers
   /// keep copies of it.
@@ -1299,6 +1305,9 @@ export interface Screen {
   /// member who may manage it where the app writes them and its server
   /// keeps them; null otherwise.
   copies: CommunityCopies | null;
+  /// The community shown has moved, or moved back: its webhooks and bots
+  /// stayed with what it was on the server it began on.
+  moved: boolean;
 }
 
 /// What notifies a device about a server's messages.
@@ -1350,18 +1359,44 @@ export interface KeyChange {
   hold: boolean;
 }
 
+/// What a server's machine says of itself. Times in Unix seconds, 0 or ""
+/// where not known, null where there is nothing to tell.
+export interface HostState {
+  /// The server's clock as it answered.
+  now: number;
+  written: number;
+  backup: number;
+  /// Nothing was written, or no backup made, for longer than it should be.
+  stale: boolean;
+  backupFailed: { at: number; reason: string } | null;
+  copyFailed: { at: number; reason: string } | null;
+  /// The version it runs, and a newer one that is out.
+  runs: string;
+  newer: string;
+  updatesAtNight: boolean;
+  updateFailed: { at: number; version: string } | null;
+  undone: number;
+  gap: { from: number; until: number } | null;
+  /// Percent of the fuller disk.
+  diskUsed: number;
+}
+
+/// How a server named to keep a copy of a community says its copy is;
+/// `unknown` where it doesn't answer.
+export type CopyState = "ready" | "copying" | "none" | "unknown";
+
 export interface CommunityCopies {
   /// The server hosting it now.
   hub: string;
   /// The servers in a network with its server that keep copies of
   /// communities, and are not yet named.
   network: string[];
-  /// The servers its log names to keep copies of it.
+  /// The servers its log names to keep copies of it, but the one it is on.
   named: string[];
   /// Live invite links for anyone that reveal their code: revoked first.
   revealing: number;
   /// The servers it may move to: those named that keep copies of
-  /// communities, but the one it is on.
+  /// communities.
   moveTo: string[];
 }
 
@@ -1562,6 +1597,9 @@ export interface HomeScreen {
   listsChangedAt: number | null;
   /// The same as this device signed in, while the person hasn't read it.
   listsFrom: number | null;
+  /// This device was locked at the home the account moved from, and isn't
+  /// here, until the person has read so.
+  lockLeft?: true;
   /// The vault's items of which neither the home nor this device has the
   /// newest copy known, and what the person knows them as; null where there
   /// are none.
@@ -1569,6 +1607,9 @@ export interface HomeScreen {
   /// This device heard that the account's keys were changed, and no home of
   /// the account has word of it: the person is asked.
   heardKeys: boolean;
+  /// How the machine of the account's own server is doing, for the owner of
+  /// that server's community, where the server says.
+  hostState?: HostState;
   /// Devices off the account that nobody told to delete what they kept.
   signedOut: { device: string; label: string }[];
   notice: string | null;

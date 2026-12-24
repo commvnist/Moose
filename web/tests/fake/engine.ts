@@ -95,6 +95,16 @@ class Engine {
   set_sealed_sending() {}
   set_profile_key() {}
   set_member_profile() {}
+  /// The channel said to be open last, and how often the machine's state was
+  /// asked for.
+  open: number | null = null;
+  set_open_channel(channel?: number) {
+    this.open = channel ?? null;
+  }
+  hostAsked = 0;
+  fetch_host_state() {
+    this.hostAsked += 1;
+  }
   /// What it was told of this device's use.
   idles: boolean[] = [];
   set_idle(idle: boolean) {
@@ -126,6 +136,15 @@ class Engine {
   }
   inherit_names_keys() {}
   relay_through() {}
+  /// The messages asked for by id, each time.
+  asked: number[][] = [];
+  load_messages(_channel: number, ids: string) {
+    this.asked.push(JSON.parse(ids));
+  }
+  create_upload() {
+    this.events.push({ type: "uploadReady", handle: 1, blob: b64(new Uint8Array(16).fill(7)), token: "t" });
+    return 1;
+  }
   join_call() {
     this.out.push(bytes({ joins: this.space }));
   }
@@ -215,7 +234,7 @@ function session(space: string): Session {
   const engine = new Engine(space);
   return new Proxy(engine, {
     get(_, name) {
-      if (name === "texts" || name === "idles") return engine[name];
+      if (name === "texts" || name === "idles" || name === "asked" || name === "open" || name === "hostAsked") return engine[name];
       const call = (engine as unknown as Record<PropertyKey, unknown>)[name];
       return (...args: unknown[]) => {
         if (engine.broken) throw new Error("recursive use of an object detected");
@@ -251,8 +270,28 @@ export const identity_of = (document?: Uint8Array) => {
   const identity = document?.length ? "me, new keys" : "me";
   return JSON.stringify({ identity, hex: identity });
 };
-export const document_info = () =>
-  JSON.stringify({ identity: "me", version: 1, displayName: "Ada", address: "ada@here.example", devices: [], recovery: "" });
+/// Says what a test has the document say (`documents`, by its text), and
+/// counts itself (`documentsRead`), both where the worker's code can reach.
+export const document_info = (document = "") => {
+  const g = globalThis as { documentsRead?: number; documents?: Record<string, object> };
+  g.documentsRead = (g.documentsRead ?? 0) + 1;
+  return JSON.stringify({ identity: "me", version: 1, displayName: "Ada", address: "ada@here.example", devices: [], recovery: "", ...g.documents?.[document] });
+};
+/// A file is sealed by 16 bytes more in each chunk, which say its place.
+const CHUNK = 65_536;
+export const attachment_chunk = () => [CHUNK, CHUNK + 16];
+export const attachment_seal_chunk = (_key: string, index: number, _last: boolean, chunk: Uint8Array) => {
+  const sealed = new Uint8Array(chunk.length + 16).fill(index);
+  sealed.set(chunk);
+  return sealed;
+};
+export const attachment_open_chunk = (_key: string, index: number, _last: boolean, sealed: Uint8Array) => {
+  if (sealed.at(-1) !== index) throw new Error("not sealed so");
+  return sealed.slice(0, -16);
+};
+export const attachment_keys = () => JSON.stringify({ key: "its key", secret: "s", readHash: "h" });
+export const attachment_sealed_len = (size: number) => size + 16 * Math.max(1, Math.ceil(size / CHUNK));
+export const attachment_fetch_len = (size: number) => size + 16 * Math.max(1, Math.ceil(size / CHUNK));
 export const member_identity = () => JSON.stringify({ document: "", profile: "BB" });
 export const public_key_of = () => "device";
 /// What is sealed can be read by a test, and by the worker again.
@@ -265,6 +304,8 @@ export const inbox_item = (_identity: string, id: string, recipient: string, _no
 /// A card is its own JSON.
 export const server_card = (card: Uint8Array) => new TextDecoder().decode(card);
 export const merge_servers = (list: string) => list;
+export const mark_server = (list: string, server: string, present: boolean, now: number) =>
+  JSON.stringify([...JSON.parse(list).filter((e: { server: string }) => e.server !== server), { server, addedAt: now, ...(present ? {} : { left: true }) }]);
 export const invite_id = (code: string) => `id of ${code}`;
 /// Only where a test has it (`marks`): one needs it to fail.
 export const mark_entry = (list: string, key: string, id: string, present: boolean, now: number, extra: string) => {

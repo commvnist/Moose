@@ -285,6 +285,9 @@ export interface Saved {
   /// friend may reach this account here and each direct conversation the
   /// old home hosted is started again here.
   movedFrom?: string;
+  /// The same home and the account's name there, for good: a sign-in there
+  /// makes it the account's home again.
+  cameFrom?: { host: string; name: string };
   /// A document of this identity that names another address or leaves this
   /// device out, while the home has no word of a signed-in device doing so:
   /// followed only once it has, or the person says it was them.
@@ -372,6 +375,9 @@ export interface Saved {
   /// When the lists this device signed in with last changed, until the person
   /// has read so.
   listsFrom?: number;
+  /// This device asked for a PIN or a passkey at the home the account moved
+  /// from, until the person locked it here or has read that it isn't.
+  lockLeft?: true;
   /// The system's key store is to keep this device's key: the person proved
   /// here that they have the account's password, or a password of the
   /// device's own, which open it where the store is lost.
@@ -991,6 +997,33 @@ const EPOCH = "epoch";
 /// change of the account's keys keeps it. In the messages' database too
 /// (`META`). A tab writes and deletes only under the one it opened with.
 const SIGN_IN = "signIn";
+/// The devices signed out here lately, as `deviceMark` names them: a device
+/// that signed out never comes back, as each sign-in makes a new one.
+const SIGNED_OUT = "signedOut";
+const SIGNED_OUT_KEPT = 16;
+/// How many times the files are still to be rid of a key that opened what is
+/// kept here before a lock (`wipeTraces`), and what is written for that.
+const TRACES = "traces";
+const FILLER = "traces/filler";
+const FILLER_OWN = IDBKeyRange.bound(`${FILLER}/`, `${FILLER}/\uffff`);
+/// 100 MB at a time, in records the browser keeps in the database itself
+/// (larger ones get files of their own).
+const FILLER_ROUNDS = 20;
+const FILLER_RECORDS = 84;
+const FILLER_BYTES = 60_000;
+
+/// Names the device of `account`, and says nothing about it.
+async function deviceMark(account: { identity?: unknown } | null): Promise<string | null> {
+  if (typeof account?.identity !== "string") return null;
+  try {
+    const { deviceSeed } = JSON.parse(account.identity) as { deviceSeed?: string };
+    if (!deviceSeed) return null;
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`moose signed out ${deviceSeed}`)));
+    return Array.from(digest.subarray(0, 16), (b) => b.toString(16).padStart(2, "0")).join("");
+  } catch {
+    return null;
+  }
+}
 /// Set until the messages of an account no longer here are deleted, which
 /// the next start does if this one can't.
 const FORGETTING = "forgetting";
@@ -1090,6 +1123,8 @@ export class Store {
   room: (took?: number) => Promise<number | null> = () => Promise.resolve(null);
   /// Hears that something that didn't open was set aside.
   onAside: () => void = () => {};
+  /// The device of the account here, as `deviceMark` names it.
+  private device: string | null = null;
 
   /// Opens this browser's store, locked when a lock was set.
   static async open(): Promise<Store> {
@@ -1849,11 +1884,52 @@ export class Store {
       delete done.took;
       return done;
     });
-    await this.exclusive(() => this.guarded(lock.generation, (s) => s.delete("key")));
+    await this.exclusive(() =>
+      this.guarded(lock.generation, (s) => {
+        // Once now, and once more at the next start: not all goes at once.
+        s.put(2, TRACES);
+        return s.delete("key");
+      }),
+    );
   }
 
+  /// Whether the files may still hold a key from before the lock.
+  async hasTraces(): Promise<boolean> {
+    return !this.isUnfinished() && ((await call<number | undefined>(this.db, "readonly", (s) => s.get(TRACES))) ?? 0) > 0;
+  }
+
+  /// Has the browser write its files anew, without the key deleted from
+  /// them: it leaves deleted bytes until enough is written beside them. What
+  /// is written is random and goes again. Cut short, the next start does it
+  /// over.
+  async wipeTraces(): Promise<void> {
+    const left = (await call<number | undefined>(this.db, "readonly", (s) => s.get(TRACES))) ?? 0;
+    if (left <= 0 || this.isUnfinished()) return;
+    const write = (run: (s: IDBObjectStore) => IDBRequest) => this.exclusive(() => this.guarded(this.lock?.generation ?? null, run));
+    try {
+      for (let round = 0; round < FILLER_ROUNDS; round += 1) {
+        const filler = Array.from({ length: FILLER_RECORDS }, () => crypto.getRandomValues(new Uint8Array(FILLER_BYTES)));
+        await write((s) => filler.map((bytes, i) => s.put(bytes, `${FILLER}/${round}/${i}`)).at(-1)!);
+      }
+    } finally {
+      await write((s) => s.delete(FILLER_OWN));
+    }
+    await write((s) => (left > 1 ? s.put(left - 1, TRACES) : s.delete(TRACES)));
+  }
+
+  ///
+  /// Not one that was signed out here: a tab of 0.9.2, asleep since before
+  /// that, wrote it over the account here now, and what is kept isn't its own.
   async load(): Promise<Saved | SavedV1 | null> {
-    return this.read<Saved | SavedV1>(ACCOUNT);
+    const account = await this.read<Saved | SavedV1>(ACCOUNT);
+    const device = await deviceMark(account);
+    const out = device && (await call<string[] | undefined>(this.db, "readonly", (s) => s.get(SIGNED_OUT)));
+    if (out && out.includes(device)) {
+      console.error("moose: the account kept here is one that was signed out: it isn't opened");
+      return null;
+    }
+    this.device = device;
+    return account;
   }
 
   /// The texts queued since what `load` reads was saved. None where another
@@ -1884,10 +1960,12 @@ export class Store {
       const at = ACCOUNT.indexOf(name);
       // Both read before anything is awaited, so that they agree.
       const unkept = (this.held ?? this.history)?.unwritten() ?? [];
-      const [sealed, rest] = await Promise.all([
+      const [sealed, rest, device] = await Promise.all([
         seal(this.key!, saved),
         unkept.length > 0 ? seal(this.key!, unkept) : null,
+        deviceMark(saved),
       ]);
+      this.device = device;
       const queued = texts.length > 0 ? await seal(this.key!, { after: mark(sealed), texts } satisfies Beside) : null;
       const epoch = anew ? randomId() : this.epoch;
       // No account is kept without one: there was no room for it at first.
@@ -2061,10 +2139,15 @@ export class Store {
       for (const name of [...ACCOUNT, ...Object.values(QUEUED), ...SIGNING_IN, ...DESK, ...DRAFTS, ...UNKEPT, "lock", AUTHS, RECOVERY, TRIAL]) s.delete(name);
       for (const name of UNKEPT) s.delete(since(name));
       s.delete(IDBKeyRange.bound(`${ASIDE}/`, `${ASIDE}/\uffff`));
+      if (this.device) {
+        const out = (await request<string[] | undefined>(s.get(SIGNED_OUT))) ?? [];
+        s.put([...out.filter((each) => each !== this.device), this.device].slice(-SIGNED_OUT_KEPT), SIGNED_OUT);
+      }
       s.put(next, SIGN_IN);
       s.put(true, FORGETTING);
     });
     this.signIn = next;
+    this.device = null;
     this.lock = null;
     this.history?.end();
     this.history = null;
@@ -2733,8 +2816,9 @@ interface Row extends Sealed {
   left?: true;
 }
 
-/// A row to write, with what its message names.
-type Writing = Row & { links?: Link[] };
+/// A row to write, with what its message names, and whether it is without
+/// files.
+type Writing = Row & { links?: Link[]; bare?: boolean };
 
 /// Messages of one channel that went, and what is left of those whose place
 /// stays.
@@ -2780,7 +2864,34 @@ type LinkKey = [typeof NAMES | typeof ANSWERS, string, string, number, number, n
 /// notes them last changed any. Any other figure means that an app from
 /// before messages disappeared did since: they are looked for anew.
 const LINKED = "linked";
+/// In `META`: the channels where the messages that a version which knows no
+/// times may have kept without theirs were asked for again, as `[TIMED,
+/// where, root, channel]`.
+const TIMED = "timed";
+/// None that disappears is older: the first version with them is of
+/// December 2026.
+const TIMED_SINCE = Date.UTC(2026, 11, 1) / 1000;
+/// How many of a channel are asked for again at most.
+const TIMED_MOST = 500;
 const NOTED = "noted";
+/// In `META`: the pictures of kept messages, sealed as their server has them
+/// (the message holds the key), as `[FILE, where, root, channel, id, index]`,
+/// and beside each what is known of it, as `[FILES, ...]`: when it was last
+/// shown, its size, the file it is, and the row it was kept for. They go
+/// with their message, and past the limit below those shown longest ago do.
+const FILE = "file";
+const FILES = "files";
+type FileKey = [typeof FILE | typeof FILES, ...Key, number];
+interface KeptFile {
+  at: number;
+  n: number;
+  blob: string;
+  iv: Uint8Array;
+}
+export const FILES_LIMIT = 100_000_000;
+const FILES_MOST = 1000;
+/// When one was shown is written at most this often.
+const FILE_SHOWN_MS = 3_600_000;
 /// Messages that are due deleted at a time, so that whatever else is read or
 /// written takes its turn between; and those looked through for links.
 const SWEPT = 100;
@@ -2862,6 +2973,13 @@ export class History {
   /// Up to when the messages of a place are over (expiry.ts): whatever reads
   /// what is kept leaves them out, though they may still be here.
   over: (place: Place) => number = () => 0;
+  /// Hears that places which replies need are known in a channel that was
+  /// read without them.
+  linked: (place: Place, channel: number) => void = () => {};
+  /// The channels being looked through for what names what (`link`), and
+  /// those of them where a message kept meanwhile got a time.
+  private linking = new Map<string, Promise<void>>();
+  private linkAgain = new Set<string>();
 
   /// Whether the search index is kept up here (not in `adoptAll`'s copy).
   private live = true;
@@ -3108,6 +3226,9 @@ export class History {
         request<string | undefined>(meta.get(SIGN_IN)),
       ]);
       if (kept === undefined && this.generation !== null) meta.put(this.generation, GENERATION);
+      // Another version wrote since.
+      const [bytes, was] = await Promise.all([request<unknown>(meta.get(BYTES)), request<unknown>(meta.get(NOTED))]);
+      if (bytes !== was) meta.delete(IDBKeyRange.bound([TIMED], [TIMED, []]));
       if (signIn !== this.signIn && this.signIn !== undefined) meta.put(this.signIn, SIGN_IN);
     });
   }
@@ -3275,7 +3396,7 @@ export class History {
       batch.map(async ({ row, message }) => {
         const sealed = await seal(this.key, message, row.k);
         // The sealed text, and about what its key and fields take.
-        return { ...row, ...sealed, n: sealed.data.byteLength + 64, ...noted(message), links: linksOf(message) };
+        return { ...row, ...sealed, n: sealed.data.byteLength + 64, ...noted(message), links: linksOf(message), bare: !message.attachments?.length };
       }),
     );
     const { replaced, dropped } = await this.put(rows);
@@ -3350,7 +3471,7 @@ export class History {
     }
     const message = emptied(kept, hidden);
     const sealed = await seal(this.key, message, at(id));
-    const { dropped } = await this.put([{ k: at(id), t: kept.serverTime, ...sealed, n: sealed.data.byteLength + 64, ...noted(message) }]);
+    const { dropped } = await this.put([{ k: at(id), t: kept.serverTime, ...sealed, n: sealed.data.byteLength + 64, ...noted(message), bare: true }]);
     return async () => {
       await told();
       await this.index.added([{ k: at(id), message, replaced: true }]);
@@ -3471,7 +3592,7 @@ export class History {
         store.delete(row.k);
         if (row.due !== undefined) meta.delete([DUE, row.due, ...row.k]);
         for (const link of linksOf(byId.get(id)!)) meta.delete(key(link, id));
-        for (const kind of [NAMES, ANSWERS]) meta.delete(linkRange(kind, row.k));
+        for (const kind of [NAMES, ANSWERS, FILE, FILES]) meta.delete(linkRange(kind, row.k));
         expired.gone.push(id);
       }
       for (const { id, message, row } of stay) {
@@ -3480,6 +3601,7 @@ export class History {
         bytes += row.n - old.n;
         store.put(row);
         if (!message.replies) meta.delete(key([ANSWERS, id, 0], id));
+        if (places.has(id)) for (const kind of [FILE, FILES]) meta.delete(linkRange(kind, row.k));
         if (places.has(id)) expired.left.push(message);
       }
       // Not of one that is still there: it changed, or didn't open now.
@@ -3514,45 +3636,61 @@ export class History {
 
   /// Notes what names what in `channel`, unless that is noted: an app from
   /// before messages disappeared may have kept some of it since. It wrote no
-  /// time either beside a message it kept again. `run`: how each part of it
-  /// waits its turn.
-  private async link(place: Place, channel: number, run: <T>(what: string, job: () => Promise<T>) => Promise<T> = (what, job) => this.run(what, job)): Promise<void> {
+  /// time either beside a message it kept again. In parts, each in its turn;
+  /// `from`: after which message, where that is known.
+  private link(place: Place, channel: number, from: number | null = null): Promise<void> {
+    const name = channelName(place, channel);
+    const under = this.linking.get(name);
+    if (under) return under;
+    const linking = (async () => {
+      let after = from ?? (await this.run("look for replies", () => this.unlinked(place, channel)));
+      while (after !== null && !this.ended) {
+        const from: number = after;
+        after = await this.run("look for replies", () => this.linkPart(place, channel, from));
+      }
+    })().finally(() => this.linking.delete(name));
+    this.linking.set(name, linking);
+    return linking;
+  }
+
+  /// After which message of `channel` there may be some that name one which
+  /// disappears and aren't noted; null where all are.
+  private unlinked(place: Place, channel: number): Promise<number | null> {
+    this.linkAgain.delete(channelName(place, channel));
+    return transaction(this.db, "readonly", async (tx) => {
+      const meta = tx.objectStore(META);
+      const [bytes, was, linked] = await Promise.all([BYTES, NOTED, [LINKED, place.where, place.root, channel]].map((k) => request<unknown>(meta.get(k))));
+      if (linked && bytes === was) return null;
+      // What names a message that disappears comes after it.
+      const ids = (await dueKeys(tx, Infinity)).filter((k) => k[2] === place.where && k[3] === place.root && k[4] === channel).map((k) => k[5]);
+      return ids.length > 0 ? ids.reduce((least, id) => Math.min(least, id)) - 1 : null;
+    });
+  }
+
+  /// One part of `link`, after message `from`; answers where the next begins.
+  private async linkPart(place: Place, channel: number, from: number): Promise<number | null> {
     const at = (id: number): Key => [place.where, place.root, channel, id];
-    const done = [LINKED, place.where, place.root, channel];
-    let after = await run("look for replies", () =>
-      transaction(this.db, "readonly", async (tx) => {
-        const meta = tx.objectStore(META);
-        const [bytes, was, linked] = await Promise.all([BYTES, NOTED, done].map((k) => request<unknown>(meta.get(k))));
-        if (linked && bytes === was) return null;
-        // What names a message that disappears comes after it.
-        const ids = (await dueKeys(tx, Infinity)).filter((k) => k[2] === place.where && k[3] === place.root && k[4] === channel).map((k) => k[5]);
-        return ids.length > 0 ? ids.reduce((least, id) => Math.min(least, id)) - 1 : null;
-      }),
-    );
-    while (after !== null) {
-      const from: number = after;
-      after = await run("look for replies", async () => {
-        const rows = await readAll<Row>(this.db, MESSAGES, IDBKeyRange.bound(at(from), at(Infinity), true), LOOKED);
-        const messages = await this.open(rows);
-        const iv = new Map(rows.map((row) => [row.k[3], row.iv]));
-        const more = rows.length === LOOKED;
-        await transaction(this.db, "readwrite", async (tx) => {
-          await this.checkGeneration(tx);
-          const [store, meta] = [tx.objectStore(MESSAGES), tx.objectStore(META)];
-          for (const m of messages) {
-            const row = await request<Row | undefined>(store.get(at(m.id)));
-            if (!row || !sameBytes(row.iv, iv.get(m.id)!)) continue;
-            const say = noted(m);
-            if (row.due !== say.due || row.left !== say.left) store.put({ ...row, ...say });
-            await note(store, meta, { ...row, ...say }, linksOf(m));
-          }
-          if (more) return;
-          countBytes(meta, await bytesIn(meta));
-          meta.put(true, done);
-        });
-        return more ? rows[rows.length - 1].k[3] : null;
-      });
-    }
+    const rows = await readAll<Row>(this.db, MESSAGES, IDBKeyRange.bound(at(from), at(Infinity), true), LOOKED);
+    const messages = await this.open(rows);
+    const iv = new Map(rows.map((row) => [row.k[3], row.iv]));
+    const more = rows.length === LOOKED;
+    // One kept meanwhile has a time now, and what names it lies behind.
+    const again = !more && this.linkAgain.has(channelName(place, channel));
+    await transaction(this.db, "readwrite", async (tx) => {
+      await this.checkGeneration(tx);
+      const [store, meta] = [tx.objectStore(MESSAGES), tx.objectStore(META)];
+      for (const m of messages) {
+        const row = await request<Row | undefined>(store.get(at(m.id)));
+        if (!row || !sameBytes(row.iv, iv.get(m.id)!)) continue;
+        const say = noted(m);
+        if (row.due !== say.due || row.left !== say.left) store.put({ ...row, ...say });
+        await note(store, meta, { ...row, ...say }, linksOf(m));
+      }
+      if (more || again) return;
+      countBytes(meta, await bytesIn(meta));
+      meta.put(true, [LINKED, place.where, place.root, channel]);
+    });
+    return more ? rows[rows.length - 1].k[3] : again ? this.unlinked(place, channel) : null;
   }
 
   /// Whether messages of `place` are kept that are over after `from`, up to
@@ -3565,13 +3703,29 @@ export class History {
 
   /// As a read begins: notes what names what in the channels at `place`, or
   /// in one, that have messages which are over, so that none is read without
-  /// the place it belongs to.
+  /// the place it belongs to. What takes more than one part goes on beside
+  /// the reading, which shows nothing of what is over until then: once all is
+  /// noted, `linked` hears of it.
   private async linkOver(place: Place, channel?: number): Promise<void> {
     const until = this.over(place);
     const due = await transaction(this.db, "readonly", (tx) => dueKeys(tx, until));
     const channels = new Set(due.filter((k) => k[2] === place.where && k[3] === place.root && (channel === undefined || k[4] === channel)).map((k) => k[4]));
+    let looked = false;
     try {
-      for (const of of channels) await this.link(place, of, (_, job) => job());
+      for (const of of channels) {
+        if (this.linking.has(channelName(place, of))) continue;
+        let after = await this.unlinked(place, of);
+        if (after !== null && !looked) {
+          looked = true;
+          after = await this.linkPart(place, of, after);
+        }
+        if (after === null) continue;
+        void this.link(place, of, after).then(
+          () => this.ended || this.linked(place, of),
+          // Said by `run`; the next read tries again.
+          () => undefined,
+        );
+      }
     } catch (error) {
       if (error instanceof StaleKey) throw error;
       // The disk is full, say: what is there can still be read.
@@ -3582,6 +3736,10 @@ export class History {
   /// What is over and still kept of the channels at `place`, or of one.
   private async hidden(tx: IDBTransaction, place: Place, channel?: number): Promise<Map<number, Hidden>> {
     const found = new Map<number, Hidden>();
+    const naming = async (kind: typeof NAMES | typeof ANSWERS, of: number) => {
+      const from = [kind, place.where, place.root, of];
+      return request<LinkKey[]>(tx.objectStore(META).getAllKeys(IDBKeyRange.bound(from, [...from, []])));
+    };
     for (const [, , where, root, of, id] of await dueKeys(tx, this.over(place))) {
       if (where !== place.where || root !== place.root || (channel !== undefined && of !== channel)) continue;
       const hidden = found.get(of) ?? { gone: new Set(), places: new Set() };
@@ -3589,13 +3747,16 @@ export class History {
       found.set(of, hidden);
     }
     for (const [of, { gone, places }] of found) {
-      const from = [ANSWERS, place.where, place.root, of];
-      const links = await request<LinkKey[]>(tx.objectStore(META).getAllKeys(IDBKeyRange.bound(from, [...from, []])));
+      // An edit says what its message did, with a time of its own or none (as
+      // a version that knows no times kept it).
+      const changing = (await naming(NAMES, of)).filter((l) => gone.has(l[4])).map((l) => l[5]);
+      const links = await naming(ANSWERS, of);
       const store = tx.objectStore(MESSAGES);
       const wanted = links.filter((l) => gone.has(l[4]) && !gone.has(l[5]));
       const there = await Promise.all(wanted.map((l) => l[5] === 0 || request<Key | undefined>(store.getKey([place.where, place.root, of, l[5]]))));
       wanted.forEach((l, i) => there[i] && places.add(l[4]));
       for (const id of places) gone.delete(id);
+      for (const id of changing) gone.add(id);
     }
     return found;
   }
@@ -3629,7 +3790,7 @@ export class History {
         const meta = tx.objectStore(META);
         const due = await request<DueKey[]>(meta.getAllKeys(IDBKeyRange.bound([DUE], [DUE, []])));
         for (const key of due) if (key[2] === where) meta.delete(key);
-        for (const kind of [NAMES, ANSWERS, LINKED]) meta.delete(IDBKeyRange.bound([kind, where], [kind, where, []]));
+        for (const kind of [NAMES, ANSWERS, LINKED, TIMED]) meta.delete(IDBKeyRange.bound([kind, where], [kind, where, []]));
       });
       await this.index.forget(where);
     });
@@ -3647,7 +3808,7 @@ export class History {
         const meta = tx.objectStore(META);
         tx.objectStore(MESSAGES).clear();
         countBytes(meta, 0);
-        for (const kind of [DUE, NAMES, ANSWERS, LINKED]) meta.delete(IDBKeyRange.bound([kind], [kind, []]));
+        for (const kind of [DUE, NAMES, ANSWERS, LINKED, TIMED, FILE, FILES]) meta.delete(IDBKeyRange.bound([kind], [kind, []]));
         meta.put(signIn, SIGN_IN);
         // It may name a lock that went with that account.
         if (this.generation === null) meta.delete(GENERATION);
@@ -3852,14 +4013,18 @@ export class History {
         const store = tx.objectStore(MESSAGES);
         const meta = tx.objectStore(META);
         let bytes = await bytesIn(meta);
-        for (const { links = [], ...row } of rows) {
+        for (const { links = [], bare, ...row } of rows) {
           const old = await request<Row | undefined>(store.get(row.k));
+          if (old && bare) for (const kind of [FILE, FILES]) meta.delete(linkRange(kind, row.k));
           if (old) replaced.add(JSON.stringify(row.k));
           bytes += row.n - (old?.n ?? 0);
           store.put(row);
           if (old?.due !== undefined && old.due !== row.due) meta.delete([DUE, old.due, ...row.k]);
           // What names it wasn't noted while it was to stay.
-          if (old && !old.left && old.due === undefined && row.due !== undefined) meta.delete([LINKED, ...row.k.slice(0, 3)]);
+          if (old && !old.left && old.due === undefined && row.due !== undefined) {
+            meta.delete([LINKED, ...row.k.slice(0, 3)]);
+            this.linkAgain.add(channelName({ where: row.k[0], root: row.k[1] }, row.k[2]));
+          }
           await note(store, meta, row, links);
         }
         bytes = await this.dropOldest(store, bytes, this.limit, dropped);
@@ -3869,7 +4034,10 @@ export class History {
     } catch (error) {
       // Once for what is tried again and again: where something else fills
       // the disk, each time would cost another tenth.
-      if (retried || !isFull(error) || this.failures > 0) throw error;
+      if (retried || !isFull(error)) throw error;
+      // Pictures can be fetched again, messages can't.
+      if (await this.dropFiles()) return this.put(rows);
+      if (this.failures > 0) throw error;
       const freed = await this.dropOldestTenth();
       const again = await this.put(rows, true);
       return { replaced: again.replaced, dropped: [...freed, ...again.dropped] };
@@ -3897,6 +4065,7 @@ export class History {
       const row = cursor.value as Row;
       bytes -= row.n;
       dropped.push(row.k);
+      for (const kind of [FILE, FILES]) store.transaction.objectStore(META).delete(linkRange(kind, row.k));
       cursor.delete();
       cursor.continue();
       cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
@@ -3917,9 +4086,153 @@ export class History {
         cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
       }
       countBytes(meta, bytes);
+      for (const kind of [FILE, FILES]) meta.delete(IDBKeyRange.bound([kind, ...range.lower], [kind, ...range.upper, []]));
     });
   }
+
+  /// Whether messages of `place` are kept that disappear.
+  async hasTimed(place: Place): Promise<boolean> {
+    const due = await this.run("look for messages that disappear", () => transaction(this.db, "readonly", (tx) => dueKeys(tx, Infinity)));
+    return due.some((k) => k[2] === place.where && k[3] === place.root);
+  }
+
+  /// The newest messages of `channel` that a version which knows no times
+  /// kept, and which may have one: their server says so where it still has
+  /// them. None once they were `asked` for.
+  untimed(place: Place, channel: number): Promise<number[]> {
+    const from = [place.where, place.root, channel];
+    return this.run("look for messages kept without their time", async () => {
+      const rows = await transaction(this.db, "readonly", async (tx) => {
+        const rows: Row[] = [];
+        if (await request(tx.objectStore(META).get([TIMED, ...from]))) return rows;
+        let cursor = await request<IDBCursorWithValue | null>(tx.objectStore(MESSAGES).openCursor(IDBKeyRange.bound(from, [...from, []]), "prev"));
+        while (cursor && rows.length < TIMED_MOST) {
+          const row = cursor.value as Row;
+          if (row.t < TIMED_SINCE) break;
+          if (row.due === undefined && !row.left) rows.push(row);
+          cursor.continue();
+          cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
+        }
+        return rows;
+      });
+      // Every version since notes when it had a message.
+      return (await this.open(rows)).filter((m) => m.received === undefined && !m.deleted && !m.disappeared).map((m) => m.id).sort((a, b) => b - a);
+    });
+  }
+
+  /// Those of `untimed` were asked for.
+  asked(place: Place, channel: number): Promise<void> {
+    return this.run("note what was asked for", () =>
+      transaction(this.db, "readwrite", async (tx) => {
+        await this.checkGeneration(tx);
+        tx.objectStore(META).put(true, [TIMED, place.where, place.root, channel]);
+      }),
+    );
+  }
+
+  // -- Pictures ---------------------------------------------------------------
+
+  /// Keeps `sealed`, file `index` of the kept message `id`, known as `blob`,
+  /// unless that message is gone or has it no more.
+  keepFile(place: Place, channel: number, id: number, index: number, blob: string, sealed: Uint8Array): Promise<void> {
+    const k: Key = [place.where, place.root, channel, id];
+    return this.run("keep a picture", async () => {
+      if (sealed.length > FILES_LIMIT / 4) return;
+      const row = await this.rowWith(k, index, blob);
+      if (!row) return;
+      await transaction(this.db, "readwrite", async (tx) => {
+        await this.checkGeneration(tx);
+        const now = await request<Row | undefined>(tx.objectStore(MESSAGES).get(k));
+        if (!now || !sameBytes(now.iv, row.iv)) return;
+        const meta = tx.objectStore(META);
+        const its = [...k, index] as const;
+        meta.put(sealed, [FILE, ...its] satisfies FileKey);
+        meta.put({ at: Date.now(), n: sealed.length, blob, iv: row.iv } satisfies KeptFile, [FILES, ...its] satisfies FileKey);
+        const all = await filesIn(meta);
+        let [bytes, count] = [all.reduce((sum, { of }) => sum + of.n, 0), all.length];
+        for (const { key, of } of all.sort((a, b) => a.of.at - b.of.at)) {
+          if (bytes <= FILES_LIMIT && count <= FILES_MOST) break;
+          for (const kind of [FILE, FILES]) meta.delete([kind, ...key.slice(1)]);
+          bytes -= of.n;
+          count -= 1;
+        }
+      });
+    });
+  }
+
+  /// File `index` of message `id`, known as `blob`, as it was kept; null
+  /// where it isn't.
+  file(place: Place, channel: number, id: number, index: number, blob: string): Promise<Uint8Array | null> {
+    const its = [place.where, place.root, channel, id, index] as const;
+    return this.run("read a picture", async () => {
+      const [of, sealed] = await transaction(this.db, "readonly", (tx) => {
+        const meta = tx.objectStore(META);
+        return Promise.all([request<KeptFile | undefined>(meta.get([FILES, ...its])), request<Uint8Array | undefined>(meta.get([FILE, ...its]))]);
+      });
+      if (!of || !sealed || of.blob !== blob) return null;
+      if (Date.now() - of.at > FILE_SHOWN_MS) {
+        await transaction(this.db, "readwrite", async (tx) => {
+          const meta = tx.objectStore(META);
+          if (await request(meta.getKey([FILES, ...its]))) meta.put({ ...of, at: Date.now() }, [FILES, ...its]);
+        });
+      }
+      return sealed;
+    });
+  }
+
+  /// Deletes the pictures whose message went, or was emptied, under a version
+  /// of the app that knows nothing of them.
+  tidyFiles(): Promise<void> {
+    return this.run("look for pictures whose message is gone", async () => {
+      for (const { key, of } of await transaction(this.db, "readonly", (tx) => filesIn(tx.objectStore(META)))) {
+        const [, where, root, channel, id, index] = key;
+        const k: Key = [where, root, channel, id];
+        const row = (await readAll<Row>(this.db, MESSAGES, IDBKeyRange.only(k)))[0];
+        if (row && sameBytes(row.iv, of.iv)) continue;
+        // Written again since: read once, and known from then on.
+        const still = row && (await this.rowWith(k, index, of.blob));
+        await transaction(this.db, "readwrite", async (tx) => {
+          await this.checkGeneration(tx);
+          const meta = tx.objectStore(META);
+          if (still) meta.put({ ...of, iv: still.iv }, key);
+          else for (const kind of [FILE, FILES]) meta.delete([kind, ...key.slice(1)]);
+        });
+      }
+    });
+  }
+
+  /// The row kept under `k`, where its message carries `blob` as file `index`.
+  private async rowWith(k: Key, index: number, blob: string): Promise<Row | null> {
+    const [row] = await readAll<Row>(this.db, MESSAGES, IDBKeyRange.only(k));
+    const [message] = row ? await this.open([row]) : [];
+    return message && !message.deleted && !message.disappeared && message.attachments?.[index]?.blob === blob ? row : null;
+  }
+
+  /// Deletes every picture; answers whether there were any.
+  private dropFiles(): Promise<boolean> {
+    return transaction(this.db, "readwrite", async (tx) => {
+      await this.checkGeneration(tx);
+      const meta = tx.objectStore(META);
+      const any = (await request<number>(meta.count(IDBKeyRange.bound([FILES], [FILES, []])))) > 0;
+      if (any) for (const kind of [FILE, FILES]) meta.delete(IDBKeyRange.bound([kind], [kind, []]));
+      return any;
+    });
+  }
+
+  /// `dropFiles`, in its turn: for room that something else needs.
+  makeRoom(): Promise<boolean> {
+    return this.run("delete pictures", () => this.dropFiles());
+  }
 }
+
+/// The pictures kept, by the keys of what is known of them.
+async function filesIn(meta: IDBObjectStore): Promise<{ key: FileKey; of: KeptFile }[]> {
+  const range = IDBKeyRange.bound([FILES], [FILES, []]);
+  const [keys, all] = await Promise.all([request<FileKey[]>(meta.getAllKeys(range)), request<KeptFile[]>(meta.getAll(range))]);
+  return keys.map((key, i) => ({ key, of: all[i] }));
+}
+
+const channelName = (place: Place, channel: number) => JSON.stringify([place.where, place.root, channel]);
 
 /// What a row says of `message` for the sweep, beside the sealed text.
 const noted = (message: KeptMessage): Pick<Row, "due" | "left"> => {

@@ -51,5 +51,6 @@ export function baseScreen(): Screen {
     status: null,
     notify: null,
     copies: null,
+    moved: false,
   };
 }

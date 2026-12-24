@@ -113,6 +113,8 @@ import type {
   FriendRequest,
   Handover,
   HomeScreen,
+  HostState,
+  CopyState,
   FoundMessage,
   Opened,
   Remembered as Desk,
@@ -266,7 +268,11 @@ function b64(bytes: Uint8Array): string {
 
 function unb64(text: string): Uint8Array {
   const s = atob(text.replace(/-/g, "+").replace(/_/g, "/"));
-  return Uint8Array.from(s, (c) => c.charCodeAt(0));
+  // A plain loop: through a function for each character this took most of
+  // the time of reading an engine's state.
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+  return out;
 }
 
 async function hexDigest(bytes: Uint8Array): Promise<string> {
@@ -982,7 +988,8 @@ const ROOM_UNKNOWN = "The app couldn't tell how much room this device has left, 
 
 /// `Store.room` for this app.
 async function needRoom(took?: number): Promise<number | null> {
-  const room = await roomToSeal(took);
+  let room = await roomToSeal(took);
+  if (took === undefined && typeof room !== "string" && room.short > 0 && (await history?.makeRoom().catch(() => false))) room = await roomToSeal(took);
   // What began isn't held up by a missing answer, which may never come.
   if (room === "none" || (room === "later" && took !== undefined)) return null;
   if (room === "later") throw new Problem(ROOM_UNKNOWN);
@@ -1610,6 +1617,14 @@ async function setLock(request: Extract<Request, { op: "lockSet" }>) {
   lockChannel.postMessage(firstLock && (pin || passkey) ? "locked" : "changed");
 }
 
+/// Once it is locked, what a move left unlocked needs no word any more.
+async function lockedHere() {
+  if (!saved?.lockLeft || !store?.asksProof()) return;
+  delete saved.lockLeft;
+  await persist();
+  push();
+}
+
 /// The proof for a change of a kept device's lock: what is asked for each
 /// time, or else the secrets this open device keeps itself.
 async function keptProof(current: { pin: string } | { byAccount: true } | undefined): Promise<Proof> {
@@ -1743,6 +1758,7 @@ function emptyScreen(host: string): Screen {
     blocked: { keys: [], people: [] },
     places: {},
     copies: null,
+    moved: false,
   };
 }
 
@@ -1792,6 +1808,10 @@ interface Conn extends Wakeful {
   signedInAt: number;
   /// When a frame last went out on this connection (`keepOpen`).
   sentAt: number;
+  /// How this server's machine is doing, told to the owner of its own
+  /// community, and when that was asked.
+  hostState?: HostState;
+  hostStateAsked?: number;
   /// Conversations hosted on this server, by key.
   spaces: Map<string, Space>;
   /// Spaces asked for, answered in order.
@@ -1800,6 +1820,7 @@ interface Conn extends Wakeful {
   moving: ((answer: MoveAnswer) => void)[];
   keptFor: Session | null;
   marked?: boolean;
+  keptShown?: Promise<void>;
   dropped: Set<string>;
   /// Signed in with a member key (its community's), so it hosts no
   /// conversations: those go on a connection signed in with the identity.
@@ -1857,6 +1878,7 @@ interface Space extends Wakeful {
     | "people"
   > & { failures: number };
   keptFor: Session | null;
+  keptShown?: Promise<void>;
   marked?: boolean;
   dropped: Set<string>;
   /// The intent its session began with: null for one restored, which only
@@ -2064,11 +2086,19 @@ function outOf(c: Conn): Out | null {
 
 /// What the newest entry of the log `session` holds about `own`'s place in
 /// it says. Only "left" is their own doing: messages are deleted for
-/// nothing less.
+/// nothing less, or for being out after asking to leave (`leftNow`).
 function lastOwn(session: Session, own: string): string | null {
   const log = JSON.parse(session.audit()) as AuditEntry[];
   const last = log.find((e) => (e.author === own && /^(left|joined)$/.test(e.kind)) || (e.target === own && /^(kicked|banned)$/.test(e.kind)));
   return last?.kind ?? null;
+}
+
+/// Whether an account that asked to leave, and is out, left. Where the
+/// connection ended before the server's answer, the log here doesn't say:
+/// a server tells someone who is out no more of it. Then what they asked
+/// for counts, unless the log says somebody else took them out.
+function leftNow(session: Session, own: string): boolean {
+  return !/^(kicked|banned)$/.test(lastOwn(session, own) ?? "");
 }
 
 function tabs(): ServerTab[] {
@@ -2101,10 +2131,10 @@ function tabs(): ServerTab[] {
 
 /// Whether the app writes what apps before 0.3.0 refuse in a community:
 /// invites that a join proves rather than reveals, a community's copies on
-/// its server's network, and moving or failing one over (off unless built
-/// with `VITE_MOOSE_COMMUNITY_COPIES=1`; design 0002, "Older apps").
+/// its server's network, and moving or failing one over (on unless built
+/// with `VITE_MOOSE_COMMUNITY_COPIES=0`; design 0002, "Older apps").
 /// Apps read them either way.
-const COMMUNITY_COPIES = import.meta.env.VITE_MOOSE_COMMUNITY_COPIES === "1";
+const COMMUNITY_COPIES = import.meta.env.VITE_MOOSE_COMMUNITY_COPIES !== "0";
 const MANAGE_SERVER = 1n << 1n;
 /// Whether each server's card says it keeps and serves copies of
 /// communities, by host, and when it was read; asked once at a time.
@@ -2140,23 +2170,33 @@ function keepsCommunityCopies(host: string): boolean {
 }
 
 /// The copies of community `c` its member may turn on or off, where the
-/// app writes them, the member may manage the server and its server's
-/// card says it keeps copies of communities.
+/// app writes them, the member may manage the server, and its server is in a
+/// network and says on its card that it keeps copies of communities, or some
+/// are named already.
 function communityCopies(c: Conn | undefined): CommunityCopies | null {
   const community = c?.screen.view?.community;
   if (!COMMUNITY_COPIES || !c || !engineOf(c) || !community || !c.screen.view?.member) return null;
+  // Read from a copy, nothing about it can change.
+  if (c.community && readOnly(c.community)) return null;
   const hub = c.community?.host ?? c.host;
-  if ((BigInt(community.permissions) & MANAGE_SERVER) === 0n || !keepsCommunityCopies(hub)) return null;
-  const named = community.replicaServers;
-  const network = networkOf(hub).filter((d) => {
+  if ((BigInt(community.permissions) & MANAGE_SERVER) === 0n) return null;
+  // The server it moved to is one its log names: not another beside itself.
+  // Its former one isn't, and may be named to have it back.
+  const named = community.replicaServers.filter((d) => d !== serverName(hub));
+  const peers = networkOf(hub);
+  // Those named can be told to stop, whatever this server's card says.
+  const takes = keepsCommunityCopies(hub);
+  if (named.length === 0 && (peers.length === 0 || !takes)) return null;
+  const network = peers.filter((d) => {
+    if (!takes) return false;
     const host = hostFor(d);
-    return !named.includes(d) && host !== null && keepsCommunityCopies(host);
+    return !named.includes(d) && d !== serverName(hub) && host !== null && keepsCommunityCopies(host);
   });
-  // A move goes only to a server its log names to keep a copy, never to
-  // the one it is on.
+  // A move goes only to a server its log names to keep a copy.
   const moveTo = named.filter((d) => {
+    if (!takes) return false;
     const host = hostFor(d);
-    return d !== serverName(hub) && host !== null && keepsCommunityCopies(host);
+    return host !== null && keepsCommunityCopies(host);
   });
   return { hub: serverName(hub), network, named, revealing: community.revealingInvites, moveTo };
 }
@@ -2170,9 +2210,8 @@ function setCommunityCopies(on: boolean, page?: string) {
   const copies = communityCopies(c);
   if (!copies) throw new Problem("Copies of this community can't be kept on other servers from this app.");
   if (on && copies.revealing > 0) throw new Problem("Revoke the invite links for anyone first.");
-  const add = on ? copies.network.slice(0, 16 - copies.named.length) : [];
-  // The hub keeps the copy it serves the community from.
-  const remove = on ? [] : copies.named.filter((d) => d !== copies.hub);
+  const add = on ? copies.network.slice(0, 16 - c.screen.view!.community!.replicaServers.length) : [];
+  const remove = on ? [] : copies.named;
   if (add.length === 0 && remove.length === 0) {
     throw new Problem(on ? "No other server in this server's network keeps copies of communities now." : "No copies are kept on other servers.");
   }
@@ -2181,6 +2220,53 @@ function setCommunityCopies(on: boolean, page?: string) {
     throw new Problem(c.screen.notice ?? "The change couldn't be signed.");
   }
   flush(c);
+}
+
+/// Asks `target`'s server for its copy of the community `root` that `hub`
+/// hosts; null where it doesn't answer in `ms`.
+async function askCopy(target: Conn, hub: { host: string; space: string }, root: string, ms: number): Promise<ReplicaAnswer | null> {
+  const from = serverName(hub.host);
+  let done!: (answer: ReplicaAnswer) => void;
+  const answer = new Promise<ReplicaAnswer>((resolve) => (done = resolve));
+  target.keeping.push({ from, space: hub.space, done });
+  target.session!.ask_replica(from, hub.space, root, Date.now());
+  after(target);
+  const a = await within(answer, ms);
+  if (a === null) target.keeping = target.keeping.filter((k) => k.done !== done);
+  return a;
+}
+
+/// How long the servers named to keep copies may take to say how theirs is.
+const COPY_STATE_MS = 10_000;
+
+/// How the copy of the shown community is at each server its log names to
+/// keep one: being named doesn't mean that it holds one.
+async function copyStates(page?: string): Promise<Record<string, CopyState>> {
+  const c = shown(page);
+  const root = engineOf(c)?.root_hash();
+  const hub = c.community ? { host: c.community.host, space: c.community.space } : { host: c.host, space: "0" };
+  const states = (communityCopies(c)?.named ?? []).map(async (to): Promise<[string, CopyState]> => {
+    const host = hostFor(to);
+    if (!host || !root) return [to, "unknown"];
+    if (!c.member && !conns.has(host)) copyConns.add(host);
+    const target = c.member ? memberConnFor(c.host, host) : connFor(host);
+    const until = Date.now() + COPY_STATE_MS;
+    target.movesHere++;
+    try {
+      while (!target.signedIn || !target.session) {
+        if (Date.now() > until) return [to, "unknown"];
+        await new Promise((done) => setTimeout(done, 200));
+      }
+      const a = await askCopy(target, hub, root, Math.max(0, until - Date.now()));
+      if (a === null) return [to, "unknown"];
+      if (a.type === "replicaRefused") return [to, "none"];
+      return [to, a.stage === "ready" ? "ready" : "copying"];
+    } finally {
+      target.movesHere--;
+      closeIfIdle(target);
+    }
+  });
+  return Object.fromEntries(await Promise.all(states));
 }
 
 /// Moves the shown community to `to`, a server its log names to keep a
@@ -2217,19 +2303,10 @@ async function moveCommunity(to: string, page?: string) {
           continue;
         }
         moveWaitsFor(to, null);
-        const from = serverName(hub.host);
-        const a = await within(
-          new Promise<ReplicaAnswer>((done) => {
-            target.keeping.push({ from, space: hub.space, done });
-            target.session!.ask_replica(from, hub.space, root, Date.now());
-            after(target);
-          }),
-          Math.min(ASK_TIMEOUT_MS, deadline - Date.now()),
-        );
+        const a = await askCopy(target, hub, root, Math.min(ASK_TIMEOUT_MS, deadline - Date.now()));
         if (a === null) {
           why = `${to} didn't answer in time.`;
           moveWaitsFor(to, why);
-          target.keeping = target.keeping.filter((k) => k.from !== from || k.space !== hub.space);
           continue;
         }
         if (a.type === "replicaRefused") throw notMoved("community", a.message);
@@ -2361,6 +2438,7 @@ function pushNow() {
       })),
     },
     copies: communityCopies(c),
+    moved: !!c?.community && (hubOf(c.community).host !== c.host || hubOf(c.community).space !== "0"),
     moveWaits: Object.fromEntries(moveWaits),
   });
   if (changed) postMessage({ type: "screen", change: changed } satisfies Push);
@@ -2377,6 +2455,19 @@ function setConnection(c: Conn, connection: Connection) {
 /// were changed, or didn't in time: until then no connection opens, and no
 /// inbox item or server list is sent.
 let keysUnsettled = false;
+
+/// While the account opens and what this device kept of the place shown is
+/// read: what servers say meanwhile waits for it, as working through that
+/// can take a slow device seconds.
+let keptComing: Promise<void> | null = null;
+/// How long it waits at most.
+const KEPT_WAIT_MS = 3_000;
+
+/// Does `act` once what was kept shows, one after another as they came.
+function afterKept(act: () => void) {
+  if (keptComing) void keptComing.then(act);
+  else act();
+}
 
 function connect(c: Conn) {
   if (!c.session || c.closed) return;
@@ -2399,9 +2490,9 @@ function connect(c: Conn) {
   for (const session of sessionsOf(c)) apart(c.host, session, (session) => statuses.begin(session));
   const ws = new WebSocket(socketAt(c.host));
   ws.binaryType = "arraybuffer";
-  ws.onmessage = (event) => {
+  const take = (data: ArrayBuffer) => {
     if (!c.session || c.socket !== ws) return;
-    const frame = new Uint8Array(event.data as ArrayBuffer);
+    const frame = new Uint8Array(data);
     // Each conversation's session takes only its own space's frames. One
     // that refuses a frame, or breaks on it, keeps it from no other.
     for (const session of sessionsOf(c)) {
@@ -2416,7 +2507,8 @@ function connect(c: Conn) {
     // and a save due now would count it as handled.
     after(c);
   };
-  ws.onclose = (closed) => {
+  ws.onmessage = (event) => afterKept(() => take(event.data as ArrayBuffer));
+  const ended = (closed: CloseEvent) => {
     if (c.socket !== ws) return;
     const wasSignedIn = c.signedIn;
     doubt(c.host);
@@ -2466,6 +2558,7 @@ function connect(c: Conn) {
     c.retryTimer = setTimeout(() => connect(c), wait);
     if (!wasSignedIn) void lookForDoor(c);
   };
+  ws.onclose = (closed) => afterKept(() => ended(closed));
   c.socket = ws;
 }
 
@@ -2782,6 +2875,7 @@ type EngineEvent =
   | { type: "moveRefused"; message: string; again: boolean }
   | { type: "replicaProgress"; from: string; space: string; stage: "copying" | "ready" | "hub"; to: string }
   | { type: "replicaRefused"; from: string; space: string; message: string }
+  | ({ type: "hostState" } & HostState)
   | { type: "relayEnded"; reason: string }
   | { type: "inboxChanged" }
   | { type: "changed" }
@@ -3047,6 +3141,12 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
       case "joinMoved":
         joinAt(c, event.domain, event.space);
         return;
+      case "hostState": {
+        const { type: _, ...state } = event;
+        c.hostState = state;
+        changed = true;
+        break;
+      }
       case "ownDocument":
         // A member key's own document is made here from the identity's.
         if (!c.member) void adopt(event.document, "heard");
@@ -3125,6 +3225,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         }
         askForCopies(c);
         backToHub(c);
+        queueMicrotask(askHostState);
         // The account's work at home. A member key's connection reaching
         // another community there doesn't start it; the home's own
         // connection does, even one signed in with a member key (after a
@@ -3350,9 +3451,8 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
   }
   if (c.leaving && screen.view.removed) {
     c.leaving = false;
-    // Taken out meanwhile, or the server's answer was lost: not theirs to
-    // delete what was kept.
-    if (lastOwn(engine, screen.view.me) === "left") {
+    // Taken out meanwhile: not theirs to delete what was kept.
+    if (!kept?.banned && leftNow(engine, screen.view.me)) {
       if (c.host !== saved?.home) {
         forget(c.host);
         return;
@@ -3438,7 +3538,11 @@ function addMessage(
   // Kept by the message that carries them, so another message naming the
   // same file with other secrets changes nothing of this one's. A message
   // shown from what this device kept takes them again as it arrives.
-  m.attachments.forEach((a, index) =>
+  // One given up may have arrived all the same, its answer lost.
+  const sent = m.ref ? screen.pending.find((p) => p.ref === m.ref) : undefined;
+  const files = sent && outgoing.get(sent.key)?.files;
+  m.attachments.forEach((a, index) => {
+    const its = files?.[index];
     fileSecrets.set(where, m.channel, m.id, index, {
       blob: a.blob,
       readSecret: a.readSecret,
@@ -3446,10 +3550,9 @@ function addMessage(
       type: a.type,
       size: a.size,
       paddedSize: a.paddedSize ?? 0,
-    }),
-  );
-  // One given up may have arrived all the same, its answer lost.
-  const sent = m.ref ? screen.pending.find((p) => p.ref === m.ref) : undefined;
+      ...(its && its.blob === a.blob && its.key === a.key && shownInline(a.type, a.size) ? { sent: its.file } : {}),
+    });
+  });
   if (sent) {
     screen.pending = screen.pending.filter((p) => p !== sent);
     settled(sent.key, "arrived");
@@ -3545,6 +3648,55 @@ async function fetchPinned(c: Conn, channel: number) {
   session.load_messages(channel, JSON.stringify(rest));
 }
 
+/// Messages asked for by id as this device may keep them without their time,
+/// as `wanted`.
+const untimed = new Set<string>();
+/// How many are asked for at once (the server's most), and how long the
+/// answer may take.
+const ASKED_AT_ONCE = 50;
+const ASKED_WAIT_MS = 5_000;
+
+/// Asks the servers again for messages that 0.9.2 kept here, which knows no
+/// time after which they go: they would stay for good. Once for each channel
+/// where messages disappear; what a server has no more stays as it is.
+async function askTimes() {
+  for (const [where, k] of keepers()) {
+    const session = sessionIn(k);
+    const place = placeOf(where, k);
+    const at = where.includes("/") ? connOf(findSpace(where)!) : conns.get(where);
+    if (!history || !session || !place || !at?.signedIn) continue;
+    if (!k.screen.view?.community?.messageTimer && !(await history.hasTimed(place))) continue;
+    for (const channel of [...(k.screen as { ready?: number[] }).ready ?? []]) {
+      const ids = await history.untimed(place, channel);
+      for (let i = 0; i < ids.length; i += ASKED_AT_ONCE) {
+        const part = ids.slice(i, i + ASKED_AT_ONCE);
+        if (sessionIn(k) !== session) break;
+        for (const id of part) untimed.add(`${where}#${channel}:${id}`);
+        session.load_messages(channel, JSON.stringify(part));
+        sessionOf(where)?.flush();
+        await new Promise((done) => setTimeout(done, ASKED_WAIT_MS));
+        for (const id of part) untimed.delete(`${where}#${channel}:${id}`);
+      }
+      // Lost on the way: asked for again at the next start.
+      if (sessionIn(k) !== session || !at.signedIn) break;
+      if (ids.length > 0) await sweepDue([[where, k]]);
+      await history.asked(place, channel);
+    }
+  }
+}
+
+/// Gives a message kept without its time the one `m` says, as its server
+/// has it.
+async function takeTime(where: string, k: Keeper, m: KeptMessage) {
+  const place = placeOf(where, k);
+  const [kept] = place && m.disappearsAfter && history ? await history.some(place, m.channel, [m.id]).catch(() => []) : [];
+  if (!kept || kept.disappearsAfter || kept.deleted || kept.sender !== m.sender || kept.ref !== m.ref) return;
+  const { disappearsAfter } = m;
+  history!.keep(place!, { ...kept, disappearsAfter });
+  const list = k.screen.messages[m.channel];
+  if (list) change(list, m.id, { disappearsAfter });
+}
+
 /// Shows `m` beside its channel's pages, unless it is there; answers
 /// whether it was new.
 function showBeside(where: string, screen: Pick<Screen, "loaded">, m: KeptMessage): boolean {
@@ -3583,6 +3735,8 @@ interface Keeper extends Wakeful {
   /// The session whose kept messages were shown, so a new one shows them
   /// again.
   keptFor: Session | null;
+  /// Resolves once they show.
+  keptShown?: Promise<void>;
   /// Some shown message's deletion or edit waits to be sent, or an edit
   /// wasn't taken.
   marked?: boolean;
@@ -3707,6 +3861,10 @@ function received(
     ...rich(event),
     received: Math.floor(Date.now() / 1000),
   });
+  if (untimed.delete(`${where}#${m.channel}:${m.id}`)) {
+    void takeTime(where, k, m);
+    return null;
+  }
   const session = m.disappearsAfter ? sessionIn(k) : null;
   if (session) m.received = hadAt(clockOf(session).view, Date.now() / 1000, m.serverTime, m.sender === k.screen.view?.me);
   // One its server still gives after its time: at most its place, for the
@@ -4243,7 +4401,7 @@ function showKept(where: string, k: Keeper) {
   if (!place) return;
   k.keptFor = session;
   k.hidden = Math.max(k.hidden ?? 0, overAt(place));
-  void history.newest(place, KEPT_FIRST).then(
+  k.keptShown = history.newest(place, KEPT_FIRST).then(
     ({ messages, earlier }) => {
       if (sessionIn(k) !== session) return;
       for (const m of messages) addKept(where, k, m);
@@ -4709,6 +4867,7 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   session.set_sealed_sending(SEALED_SENDING);
   if (saved?.profileKey) session.set_profile_key(saved.profileKey);
   if (c.member) session.set_member_profile(communityKeys(c.via ?? c.host).profile ?? "");
+  if (viewing.place === c.host) session.set_open_channel(viewing.channel ?? undefined);
   statuses.begin(session);
   c.signedIn = false;
   spacesOffline(c);
@@ -6561,6 +6720,41 @@ async function fetchFile(where: string, channel: number, message: number, index:
   } catch {
     throw new Problem(UNOPENABLE);
   }
+  const opens = (sealed: Uint8Array) => {
+    const type = shownInline(f.type, f.size) || SOUND_TYPES.includes(f.type) || VIDEO_TYPES.includes(f.type) ? f.type : "application/octet-stream";
+    return cutToSize(openFile(sealed, f.key, type), f.size, type);
+  };
+  // Only pictures: they show by themselves, at each start.
+  const k = shownInline(f.type, f.size) ? placeKnown(where) : null;
+  const place = k && placeOf(where, k);
+  const keep = async (sealed: Uint8Array) => {
+    if (place && (await roomForPictures())) await history?.keepFile(place, channel, message, index, f.blob, sealed);
+  };
+  const unkept = (error: unknown) => console.warn(`moose: a picture isn't kept: ${error instanceof Error ? error.name : typeof error}`);
+  if (f.sent) {
+    const { sent } = f;
+    delete f.sent;
+    try {
+      // Sealed as it was for the server: a file's key seals the same bytes
+      // the same way.
+      const sealed = new Uint8Array(await (await sealFile(sent, f.key)).arrayBuffer());
+      if (sealed.length === expected) {
+        const opened = opens(sealed);
+        void keep(sealed).catch(unkept);
+        return opened;
+      }
+    } catch {
+      // Changed or gone on this device since: the server has it.
+    }
+  }
+  if (place) {
+    const kept = await history?.file(place, channel, message, index, f.blob).catch(() => null);
+    try {
+      if (kept?.length === expected) return opens(kept);
+    } catch {
+      // Damaged here: fetched again.
+    }
+  }
   let response: Response;
   try {
     response = await fetch(`${originOf(host)}/v1/media/${hexOf(f.blob)}${named}`, {
@@ -6579,11 +6773,36 @@ async function fetchFile(where: string, channel: number, message: number, index:
     throw new Problem(e instanceof WrongLength ? UNOPENABLE : "The download was cut off. Try again.");
   }
   try {
-    const type = shownInline(f.type, f.size) || SOUND_TYPES.includes(f.type) || VIDEO_TYPES.includes(f.type) ? f.type : "application/octet-stream";
-    return cutToSize(openFile(sealed, f.key, type), f.size, type);
+    const opened = opens(sealed);
+    void keep(sealed).catch(unkept);
+    return opened;
   } catch {
     throw new Problem(UNOPENABLE);
   }
+}
+
+/// How long after the start what another version left here is looked through.
+const TIDY_AFTER_MS = 30_000;
+/// Less room than this, and no pictures are kept.
+const PICTURES_SPARE = 1_000_000_000;
+
+/// Rids the files of a key from before the lock, on a computer with room
+/// for it. Android's browser keeps such bytes all the same, and a website
+/// can't tell how much room there is.
+async function wipeTraces() {
+  if (!store || !(await store.hasTraces())) return;
+  const { kind } = await askSystem("keyStore");
+  const free = await freeBytes();
+  if (kind === "android" || typeof free !== "number" || free < PICTURES_SPARE) return;
+  await store.wipeTraces();
+}
+
+/// Whether this device has room to spare for pictures, as far as it says.
+async function roomForPictures(): Promise<boolean> {
+  const free = await freeBytes();
+  if (typeof free === "number" && free < PICTURES_SPARE) return false;
+  const { usage = 0, quota = Infinity } = (await navigator.storage?.estimate?.()) ?? {};
+  return quota - usage >= PICTURES_SPARE / 2;
 }
 
 // -- Conversations --------------------------------------------------------------
@@ -6973,7 +7192,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   if ((dropped || raced) && !screen.view.removed) s.leaving = false;
   if (s.leaving && screen.view.removed) {
     s.leaving = false;
-    if (lastOwn(s.session, screen.view.me) === "left") {
+    if (leftNow(s.session, screen.view.me)) {
       dropConversation(s.key);
       return;
     }
@@ -7556,8 +7775,31 @@ function presenceIn(s: Space | null): Presence | null {
   return other ? { online: other.online, ...(other.status ? { status: other.status } : {}) } : null;
 }
 
+/// How often the owner's app asks how its server's machine is doing.
+const HOST_STATE_MS = 3_600_000;
+
+/// Asks this account's own server how its machine is doing, once this
+/// account owns the community there and an hour has gone by. A server before
+/// 0.11 refuses, and nothing shows.
+function askHostState() {
+  const c = saved?.home ? conns.get(saved.home) : undefined;
+  if (!ownsServer(c) || !c.signedIn || !c.session || Date.now() - (c.hostStateAsked ?? 0) < HOST_STATE_MS) return;
+  c.hostStateAsked = Date.now();
+  c.session.fetch_host_state(Date.now());
+  flush(c);
+}
+
+setInterval(askHostState, 60_000);
+
+/// Whether this account owns the community of `c`'s own server.
+function ownsServer(c: Conn | undefined): c is Conn {
+  const view = !c || c.community ? null : c.screen.view;
+  return !!view?.community?.members.some((m) => m.id === view.me && m.owner);
+}
+
 function homeScreen(): HomeScreen | null {
   if (!saved) return null;
+  const home = saved.home ? conns.get(saved.home) : undefined;
   const waiting = new Set(saved.outbox.map((o) => o.recipient));
   // A direct conversation with someone blocked is off the list, once it is
   // no longer the one shown.
@@ -7637,9 +7879,11 @@ function homeScreen(): HomeScreen | null {
     heardMove: heardScreen(),
     listsChangedAt,
     listsFrom: saved.listsFrom ?? null,
+    ...(saved.lockLeft && !store?.asksProof() ? { lockLeft: true } : {}),
     lacking: listsLacking.length > 0 ? { items: listsLacking, names: itemNames(listsLacking) } : null,
     heardKeys: saved.heardKeys === true,
     // One listed again since it was signed out is shown as listed only.
+    ...(ownsServer(home) && home.hostState ? { hostState: home.hostState } : {}),
     signedOut: signedOut.filter((d) => !info(keysOf(saved!).document).devices.some((l) => l.device === d.device)),
     notice: homeNotice,
   };
@@ -7787,6 +8031,8 @@ function confirmedVersion(who: { identity: string; address: string }): number | 
 
 /// How long a home is given to answer a lookup or take an item.
 const HOME_TIMEOUT_MS = 10_000;
+/// How often the home before this one is asked whether the account is back.
+const LOOK_BACK_MS = 3_600_000;
 /// How long a request of the account's may take, its answer included.
 const ACCOUNT_TIMEOUT_MS = 30_000;
 /// Those that can carry megabytes: the vault, read or sent with changed
@@ -8792,8 +9038,8 @@ function replicaAnswered(home: Conn, event: Extract<EngineEvent, { type: "replic
 /// it reads only with this on) when its server has been out of reach for
 /// 15 minutes (on unless the app is built with `VITE_MOOSE_FAILOVER=0`).
 /// A community, read from a copy a server keeps for its network, fails
-/// over the same way, but only with `VITE_MOOSE_COMMUNITY_COPIES=1` as
-/// well, and only by a member who may manage its server.
+/// over the same way, unless built with `VITE_MOOSE_COMMUNITY_COPIES=0`, and
+/// only by a member who may manage its server.
 const FAILOVER = import.meta.env.VITE_MOOSE_FAILOVER !== "0";
 /// How long a conversation's server stays out of reach before the app
 /// fails it over to the copy it reads, as that copy's server itself
@@ -10224,20 +10470,34 @@ function keysOf(state: Saved): Keys {
   return JSON.parse(state.identity) as Keys;
 }
 
+/// Shared by all who ask (`info`), so nobody changes it.
 interface DocumentInfo {
-  identity: string;
-  version: number;
-  address: string;
-  displayName: string;
-  devices: { device: string; label: string; issuedAt: number }[];
-  revoked: string[];
+  readonly identity: string;
+  readonly version: number;
+  readonly address: string;
+  readonly displayName: string;
+  readonly devices: readonly Readonly<{ device: string; label: string; issuedAt: number }>[];
+  readonly revoked: readonly string[];
   /// The recovery key it pins: its public signing key.
-  recovery: string;
+  readonly recovery: string;
 }
 
+/// What the documents asked for last say, by their text, the last used at
+/// the end. Reading one checks all its signatures, and each push asks for
+/// this account's own once for every member shown.
+const infos = new Map<string, DocumentInfo>();
+const INFOS_KEPT = 32;
+
 function info(document: string): DocumentInfo {
-  const read = JSON.parse(document_info(document)) as DocumentInfo;
-  return { ...read, displayName: legible(read.displayName) };
+  let known = infos.get(document);
+  if (known) infos.delete(document);
+  else {
+    const read = JSON.parse(document_info(document)) as DocumentInfo;
+    known = { ...read, displayName: legible(read.displayName) };
+  }
+  infos.set(document, known);
+  if (infos.size > INFOS_KEPT) infos.delete(infos.keys().next().value!);
+  return known;
 }
 
 /// The sessions of communities whose names no key on this device opens
@@ -10921,6 +11181,28 @@ async function lookForRemoval() {
   if (document) await adopt(document);
   if (saved?.heardMove) await adopt(saved.heardMove, "heard");
 }
+
+/// Asks the home this account moved here from whether it is back there: a
+/// sign-in there makes it the home again, and nothing tells this one. What it
+/// says counts as heard: the person is asked. Only while this device connects
+/// to it anyway, so it learns nothing of this account.
+async function lookBack() {
+  const from = saved?.cameFrom;
+  if (!saved || !from || movedTo() || !conns.has(from.host)) return;
+  try {
+    const url = await reach(`${originOf(from.host)}/.well-known/moose/id/${encodeURIComponent(from.name)}`);
+    const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(HOME_TIMEOUT_MS) });
+    if (!response.ok) return;
+    const document = b64(new Uint8Array(await response.arrayBuffer()));
+    const mine = saved && info(keysOf(saved).document);
+    const there = info(document);
+    if (!mine || there.identity !== mine.identity || there.version <= mine.version) return;
+    if (domainOf(there.address) === serverName(from.host)) await adopt(document, "heard");
+  } catch {
+    // Asked again later.
+  }
+}
+setInterval(() => void lookBack(), LOOK_BACK_MS);
 
 /// The person removed this device, or changed the account's keys on another
 /// one, as a device signed in to the account said: everything it kept goes,
@@ -13269,6 +13551,7 @@ function handOver(port: MessagePort) {
     profileKey: saved.profileKey,
     profile: profiles.get(info(keys.document).address)?.profile ?? null,
     members: saved.members,
+    ...(store?.asksProof() ? { locked: true } : {}),
   };
   port.postMessage({ handover });
   const timer = setTimeout(() => port.close(), 10 * 60_000);
@@ -13370,10 +13653,12 @@ function movedAccount(name: string) {
     recoveryMadeAt: 0,
     ...socialDefaults(),
     movedFrom: new URL(moving!.from).host,
+    cameFrom: { host: new URL(moving!.from).host, name: oldName },
     ...(name === oldName ? {} : { renamedFrom: oldName }),
     ...(profileKey ? { profileKey } : {}),
     // This server's community may know the account by a member key.
     ...(members ? { members } : {}),
+    ...(movingHandover().locked ? { lockLeft: true } : {}),
   };
   return { document: made.document, vaultKey, items, state };
 }
@@ -13453,7 +13738,7 @@ function openHome() {
 
 /// How long an opening waits for the account's homes before it shows what
 /// this device keeps.
-const KEYS_WAIT_MS = 2_500;
+const KEYS_WAIT_MS = 500;
 /// How long a start without an account waits for the kept messages.
 const HISTORY_WAIT_MS = 5000;
 
@@ -13463,6 +13748,12 @@ async function openHistory(): Promise<History> {
     push();
   });
   opened.over = overAt;
+  opened.linked = (place, channel) => {
+    const k = placeKnown(place.where);
+    if (!k || placeOf(place.where, k)?.root !== place.root) return;
+    // One may lie before all that is shown: the page asks for it then.
+    void showLeft(place.where, k, [channel]).then(() => readingOf(place.where, k, channel, true)?.count());
+  };
   return opened;
 }
 
@@ -13595,9 +13886,18 @@ async function openAccount(step?: string): Promise<Opened> {
   const moved = await within(settled, KEYS_WAIT_MS);
   if (!saved) return { account: false };
   if (!moved) {
-    for (const host of Object.keys(saved.servers)) open(host);
+    // What is shown first, so that it is read first.
+    const from = (first: string | null) => (a: string, b: string) => Number(b === first) - Number(a === first);
+    for (const host of Object.keys(saved.servers).sort(from(active))) open(host);
     if (!saved.servers[saved.home]) openHome();
-    for (const key of Object.keys(saved.spaces)) openSpace(key);
+    for (const key of Object.keys(saved.spaces).sort(from(selected))) openSpace(key);
+    const c = conns.get(active);
+    const shown = (atHome && selected ? findSpace(selected) : (c?.community ?? c))?.keptShown;
+    if (shown) {
+      keptComing = within(shown, KEPT_WAIT_MS)
+        .catch((error: unknown) => console.error("moose: what is kept couldn't be shown:", error))
+        .then(() => void (keptComing = null));
+    }
   }
   opened = true;
   if (moved !== null) atWork();
@@ -13617,6 +13917,12 @@ function atWork() {
   void syncList();
   void readVault();
   void tendKey();
+  // Not in the way of what the start reads and writes.
+  setTimeout(() => {
+    void history?.tidyFiles().catch(() => undefined);
+    void wipeTraces().catch((error: unknown) => console.warn(`moose: the files weren't rid of the old key yet: ${error instanceof Error ? error.name : typeof error}`));
+    void askTimes().catch((error: unknown) => console.warn(`moose: what 0.9.2 kept wasn't asked for again: ${error instanceof Error ? error.name : typeof error}`));
+  }, TIDY_AFTER_MS);
   void flushOutbox();
   void signedInAtHome()
     .then(lookForRemoval)
@@ -13624,6 +13930,7 @@ function atWork() {
       moveAsked = true;
       push();
       if (movedTo()) return tellHome();
+      return lookBack();
     });
   void lookAtSignedOut();
   if (saved.token) {
@@ -13857,6 +14164,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return null;
     case "systemSet":
       await keeping(() => setKept(request));
+      await lockedHere();
       return null;
     case "systemStop":
       await keeping(() => stopSystem(request.current));
@@ -13868,6 +14176,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return null;
     case "lockSet":
       await keeping(() => setLock(request));
+      await lockedHere();
       return null;
     case "lockCheck": {
       if (!store) throw new Problem("Make an account first.");
@@ -14343,6 +14652,11 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       await persist();
       push();
       return null;
+    case "lockLeftSeen":
+      delete saved?.lockLeft;
+      await persist();
+      push();
+      return null;
     case "listsFromSeen":
       delete saved?.listsFrom;
       await persist();
@@ -14371,6 +14685,10 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         openedAt.set(`${request.place}#${request.channel}`, saved?.read?.[request.place]?.channels[request.channel] ?? null);
       }
       viewing = { place: request.place, channel: request.channel, visible: request.visible };
+      if (left.place !== viewing.place || left.channel !== viewing.channel) {
+        if (left.place !== null && left.place !== viewing.place) sessionOf(left.place)?.session.set_open_channel(undefined);
+        if (viewing.place !== null) sessionOf(viewing.place)?.session.set_open_channel(viewing.channel ?? undefined);
+      }
       // Before the page is looked at after a while.
       sweepIfTime();
       if (left.place !== null && left.channel !== null && (left.place !== viewing.place || left.channel !== viewing.channel)) {
@@ -14612,6 +14930,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       push();
       return null;
     }
+    case "copyStates":
+      return copyStates(on);
     case "moveCommunity":
       await moveCommunity(request.to, on);
       push();
