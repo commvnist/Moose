@@ -561,7 +561,7 @@ impl Engine {
                 continue;
             };
             let request = &late.request;
-            if self.let_in(channel, &request.identity) {
+            if self.gets_no_keys(channel, &request.identity) {
                 continue;
             }
             if let Ok(answer) = self.device.answer_keyring(group, request, &readers, newest) {

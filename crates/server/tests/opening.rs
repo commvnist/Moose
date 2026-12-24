@@ -186,7 +186,7 @@ async fn opened() -> Plans {
     })
     .await;
     let opening = p.owner_app.engine.opening(plans).unwrap();
-    assert_eq!((opening.by, opening.sequence), (p.mallory.id(), head));
+    assert_eq!(opening.by, p.mallory.id());
 
     p.owner_app.say(plans, "secret");
     // Other channels go on.
@@ -197,6 +197,8 @@ async fn opened() -> Plans {
     for app in [&p.owner_app, &p.mallory_app, &p.bob_app] {
         assert!(!app.heard("secret"));
     }
+    // Nor does the owner's app give them the keys of what was said before.
+    assert!(!p.mallory_app.heard("before") && !p.bob_app.heard("before"));
     p
 }
 
@@ -207,13 +209,16 @@ async fn what_is_written_in_a_channel_a_server_let_someone_open_waits_for_the_pe
     }
     let mut p = opened().await;
     let now = p.owner_app.clock();
-    p.owner_app.engine.send_anyway(p.plans, p.head, now);
+    let mark = p.owner_app.engine.opening(p.plans).unwrap().mark();
+    p.owner_app.engine.send_anyway(p.plans, mark, now);
     let both = [&mut p.owner_app, &mut p.bob_app];
     run("the text", both, |apps| {
         apps.iter().all(|a| a.heard("secret"))
     })
     .await;
-    // What was said before stays with who could see it.
+    // What was said before stays with who could see it, though Bob's app
+    // asks for its keys.
+    p.bob_app = again(&p.server, p.bob_app).await;
     run_for(Duration::from_secs(5), [&mut p.owner_app, &mut p.bob_app]).await;
     assert!(!p.bob_app.heard("before"));
 }

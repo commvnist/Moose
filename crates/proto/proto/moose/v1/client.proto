@@ -10,6 +10,7 @@ import "moose/v1/encryption.proto";
 // rest by the app, since it holds the device's secrets) so that a reload
 // keeps this device's place in every channel group. Never sent anywhere.
 message ClientState {
+  reserved 69;
   bytes identity_seed = 1;
   bytes device_seed = 2;
   Signed document = 3;
@@ -71,20 +72,20 @@ message ClientState {
   // never among them.
   repeated bytes names_key_told = 63;
   // The log sequence from which this device judges by the rules for new
-  // entries what an entry opens; 0: not set yet.
+  // entries what an entry opens: the first that broke them, or else the next
+  // one; 0: not set yet.
   uint64 judges_from = 64;
-  // Where the person chose to send although an entry opened the channel
-  // against those rules.
+  // Where the person chose to send although a channel is open against those
+  // rules.
   repeated OpenedAnyway opened_anyway = 65;
   // A text of this member's own was seen here, so the others know who they
   // are and may be shown their status.
   bool introduced = 66;
   // The names key being told to others.
   NamesKeyTelling names_key_telling = 67;
-  // The log sequence up to which entries were judged so (exclusive), and
-  // what stands of what they opened: a restart judges only what came since.
+  // The log sequence up to which (exclusive) `opened_anyway` counts whoever
+  // was let in by then.
   uint64 judged_to = 68;
-  repeated ChannelOpening openings = 69;
   // Where rows that show nothing fill a channel's history, so that reading
   // back passes them at once.
   repeated EmptyRows empty_rows = 70;
@@ -96,6 +97,9 @@ message ClientState {
   repeated UnansweredChange unanswered = 72;
   // Since when this device has held no key of the names here, Unix ms.
   uint64 names_lacked_since_ms = 73;
+  // The first `judges_from` this device ever had: another side of the log is
+  // judged from there.
+  uint64 judged_first = 74;
   // Where this device's own entries landed while changes waited (their
   // sequences).
   repeated uint64 changes_landed = 80;
@@ -117,32 +121,6 @@ message StatusSeen {
   bytes device = 3; // the device of theirs that set it
 }
 
-// What was granted in a channel against the rules for new entries, the
-// newest last.
-message ChannelOpening {
-  uint64 channel = 1;
-  repeated OpeningGrant grants = 2;
-}
-
-// Who may see the channel by an entry of someone who wasn't entitled to let
-// them in.
-message OpeningGrant {
-  enum Kind {
-    KIND_UNSPECIFIED = 0;
-    KIND_SET = 1;         // set for `role`, or else `member`, in the channel
-    KIND_SET_DENIED = 2;  // the same, where they were kept out before
-    KIND_PERMISSIONS = 3; // `role` may do `permissions` more
-    KIND_GIVEN = 4;       // `member` got `role`, which sees it
-    KIND_TAKEN = 5;       // `member` lost `role`, which is kept out
-  }
-  uint64 sequence = 1;    // of the entry
-  bytes by = 2;           // its author
-  Kind kind = 3;
-  bytes member = 4;
-  optional uint64 role = 5;
-  uint64 permissions = 6;
-}
-
 // Of `channel`, the messages with ids from `oldest` to below `before`.
 message EmptyRows {
   uint64 channel = 1;
@@ -158,9 +136,13 @@ message NamesKeyTelling {
   bool newcomers = 3;
 }
 
+// Whom the person sends to in a channel though they were let in against the
+// rules.
 message OpenedAnyway {
   uint64 channel = 1;
-  uint64 sequence = 2; // of the entry that opened it
+  uint64 at = 2;             // the log's head when they last chose to
+  repeated bytes people = 3;
+  repeated uint64 roles = 4; // whoever holds one; 0: everyone
 }
 
 message HeardDeletions {

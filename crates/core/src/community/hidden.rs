@@ -12,19 +12,19 @@ use crate::permissions::{Overwrite, Permissions};
 
 const VIEW: Permissions = Permissions::VIEW_CHANNEL;
 
-type Overwrites = BTreeMap<Subject, Overwrite>;
+pub(super) type Overwrites = BTreeMap<Subject, Overwrite>;
 
 /// A set of [`People`], one bit for each. The spare bits of the last word
 /// stand for people who hold no role, whom a role of its own row does too.
 #[derive(Clone, PartialEq, Eq)]
-struct Bits(Vec<u64>);
+pub(super) struct Bits(Vec<u64>);
 
 impl Bits {
-    fn all(of: usize, held: bool) -> Self {
+    pub(super) fn all(of: usize, held: bool) -> Self {
         Self(vec![if held { u64::MAX } else { 0 }; of.div_ceil(64)])
     }
 
-    fn set(&mut self, at: usize, held: bool) {
+    pub(super) fn set(&mut self, at: usize, held: bool) {
         let bit = 1 << (at % 64);
         if held {
             self.0[at / 64] |= bit;
@@ -33,20 +33,28 @@ impl Bits {
         }
     }
 
+    pub(super) fn has(&self, at: usize) -> bool {
+        self.0[at / 64] & (1 << (at % 64)) != 0
+    }
+
     fn fill(&mut self, held: bool) {
         self.0.fill(if held { u64::MAX } else { 0 });
     }
 
-    fn add(&mut self, others: &Self) {
+    pub(super) fn add(&mut self, others: &Self) {
         for (word, other) in self.0.iter_mut().zip(&others.0) {
             *word |= other;
         }
     }
 
-    fn remove(&mut self, others: &Self) {
+    pub(super) fn remove(&mut self, others: &Self) {
         for (word, other) in self.0.iter_mut().zip(&others.0) {
             *word &= !other;
         }
+    }
+
+    pub(super) fn meets(&self, others: &Self) -> bool {
+        self.0.iter().zip(&others.0).any(|(a, b)| a & b != 0)
     }
 
     fn within(&self, others: &Self) -> bool {
@@ -58,18 +66,18 @@ impl Bits {
 /// for each role someone who holds it alone, since nobody may hold it yet;
 /// and whoever an overwrite names who isn't a member, since they may come
 /// back. These hold no role then.
-struct People<'a> {
-    members: Vec<&'a PublicKey>,
-    roles: Vec<Id>,
-    gone: Vec<&'a PublicKey>,
+pub(super) struct People<'a> {
+    pub(super) members: Vec<&'a PublicKey>,
+    pub(super) roles: Vec<Id>,
+    pub(super) gone: Vec<&'a PublicKey>,
 }
 
 impl People<'_> {
-    fn count(&self) -> usize {
+    pub(super) fn count(&self) -> usize {
         self.members.len() + self.roles.len() + self.gone.len()
     }
 
-    fn row(&self, person: &PublicKey) -> Option<usize> {
+    pub(super) fn row(&self, person: &PublicKey) -> Option<usize> {
         let member = self.members.binary_search(&person).ok();
         let first_gone = self.members.len() + self.roles.len();
         member.or_else(|| {
@@ -80,18 +88,18 @@ impl People<'_> {
 }
 
 /// What decides who sees the places of one state.
-struct Views<'a> {
-    people: &'a People<'a>,
+pub(super) struct Views<'a> {
+    pub(super) people: &'a People<'a>,
     /// Who holds each role.
-    holders: BTreeMap<Id, Bits>,
+    pub(super) holders: BTreeMap<Id, Bits>,
     /// Who sees a place without overwrites.
-    base: Bits,
+    pub(super) base: Bits,
     /// Who sees every place whatever its overwrites say.
-    administrators: Bits,
+    pub(super) administrators: Bits,
 }
 
 impl<'a> Views<'a> {
-    fn of(state: &Community, people: &'a People) -> Self {
+    pub(super) fn of(state: &Community, people: &'a People) -> Self {
         Self::with(state, people, Self::holders(state, people))
     }
 
@@ -104,6 +112,8 @@ impl<'a> Views<'a> {
         };
         let mut rows = people.members.iter().enumerate().peekable();
         for (key, member) in &state.members {
+            // Whoever isn't a member of this state holds nothing in it.
+            while rows.next_if(|(_, person)| **person < key).is_some() {}
             if let Some((at, _)) = rows.next_if(|(_, person)| **person == key) {
                 member.roles.iter().for_each(|&role| hold(role, at));
             }
@@ -137,9 +147,31 @@ impl<'a> Views<'a> {
         }
     }
 
+    /// The member in row `at` holds `roles` now, and nothing else.
+    pub(super) fn hold(&mut self, state: &Community, at: usize, roles: &BTreeSet<Id>) {
+        for held in self.holders.values_mut() {
+            held.set(at, false);
+        }
+        let none = Bits::all(self.people.count(), false);
+        for &role in roles {
+            let held = self.holders.entry(role).or_insert_with(|| none.clone());
+            held.set(at, true);
+        }
+        let with = |permission| {
+            let mut roles = roles.iter().chain([&EVERYONE]);
+            roles.any(|r| {
+                let role = state.roles.get(r);
+                role.is_some_and(|r| r.permissions.contains(permission))
+            })
+        };
+        self.base.set(at, with(VIEW));
+        self.administrators
+            .set(at, with(Permissions::ADMINISTRATOR));
+    }
+
     /// Who sees a place with these overwrites, as
     /// [`crate::permissions::in_channel`] says it of one.
-    fn viewers(&self, overwrites: &Overwrites) -> Bits {
+    pub(super) fn viewers(&self, overwrites: &Overwrites) -> Bits {
         let mut viewers = self.base.clone();
         let everyone = overwrites.get(&Subject::Role(EVERYONE));
         if let Some(allowed) = everyone.and_then(|o| decides(*o)) {
@@ -185,6 +217,31 @@ fn decides(o: Overwrite) -> Option<bool> {
     }
 }
 
+/// Channels and categories someone doesn't see.
+pub(super) struct Hidden {
+    channels: Vec<Id>,
+    categories: Vec<Id>,
+}
+
+impl Hidden {
+    /// Every place of `state`, as whoever may let nobody in anywhere sees
+    /// them.
+    pub(super) fn all(state: &Community) -> Self {
+        Self {
+            channels: state.channels.keys().copied().collect(),
+            categories: state.categories.keys().copied().collect(),
+        }
+    }
+
+    pub(super) fn hides(&self, channel: Id) -> bool {
+        self.channels.contains(&channel)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.channels.is_empty() && self.categories.is_empty()
+    }
+}
+
 impl Community {
     /// Refuses `author`'s `change` where it lets into a channel or category
     /// that `who` can't see a member who can't see it now, someone gone who
@@ -198,60 +255,59 @@ impl Community {
         author: &PublicKey,
         change: &PbChange,
     ) -> Result<(), EntryError> {
-        if self.opens_hidden(who, author, change, false).is_empty() {
-            Ok(())
-        } else {
-            Err(EntryError::OpensHiddenChannel)
-        }
-    }
-
-    /// The places [`Community::check_hidden`] refuses `change` for: channels
-    /// by their id, a category as none. Only the first unless `all`.
-    pub(super) fn opens_hidden(
-        &self,
-        who: &PublicKey,
-        author: &PublicKey,
-        change: &PbChange,
-        all: bool,
-    ) -> Vec<Option<Id>> {
         if self.leaves_views(change) {
-            return Vec::new();
+            return Ok(());
         }
-        let hidden = |overwrites: &Overwrites| {
-            let permissions = self.member_permissions(who, overwrites, self.head_time);
-            !permissions.contains(VIEW)
-        };
-        let channels = self
-            .channels
-            .iter()
-            .map(|(id, c)| (id, self.overwrites_of(c)));
-        let channels: Vec<_> = channels.filter(|(_, now)| hidden(now)).collect();
-        let categories = self.categories.iter().map(|(id, c)| (id, &c.overwrites));
-        let categories: Vec<_> = categories.filter(|(_, now)| hidden(now)).collect();
-        if channels.is_empty() && categories.is_empty() {
-            return Vec::new();
+        let hidden = self.hidden_from(who);
+        if hidden.is_empty() {
+            return Ok(());
         }
         // As at the log's last time: neither what these changes do nor who
         // sees a place depends on it, whichever time-out or wait for new
         // members has ended since.
         let Ok(after) = self.with_change(author, change, self.head_time) else {
-            return Vec::new();
+            return Ok(());
         };
+        if self.opens(&hidden, &after) {
+            Err(EntryError::OpensHiddenChannel)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The channels and categories `who` doesn't see.
+    pub(super) fn hidden_from(&self, who: &PublicKey) -> Hidden {
+        let hidden = |overwrites: &Overwrites| {
+            let permissions = self.member_permissions(who, overwrites, self.head_time);
+            !permissions.contains(VIEW)
+        };
+        let channels = self.channels.iter();
+        let channels = channels.filter(|(_, c)| hidden(self.overwrites_of(c)));
+        let categories = self.categories.iter();
+        let categories = categories.filter(|(_, c)| hidden(&c.overwrites));
+        Hidden {
+            channels: channels.map(|(id, _)| *id).collect(),
+            categories: categories.map(|(id, _)| *id).collect(),
+        }
+    }
+
+    /// Whether someone who doesn't see one of the `hidden` places does in
+    /// `after`, one change on.
+    pub(super) fn opens(&self, hidden: &Hidden, after: &Self) -> bool {
         // The overwrites of each place now and then.
-        let channels = channels.into_iter().filter_map(|(id, now)| {
-            let then = after.channels.get(id)?;
-            Some((Some(*id), now, after.overwrites_of(then)))
+        let channels = hidden.channels.iter().filter_map(|id| {
+            let (now, then) = (self.channels.get(id)?, after.channels.get(id)?);
+            Some((self.overwrites_of(now), after.overwrites_of(then)))
         });
-        let categories = categories.into_iter().filter_map(|(id, now)| {
-            let then = after.categories.get(id)?;
-            Some((None, now, &then.overwrites))
+        let categories = hidden.categories.iter().filter_map(|id| {
+            let (now, then) = (self.categories.get(id)?, after.categories.get(id)?);
+            Some((&now.overwrites, &then.overwrites))
         });
-        let places: Vec<(Option<Id>, &Overwrites, &Overwrites)> =
-            channels.chain(categories).collect();
+        let places: Vec<(&Overwrites, &Overwrites)> = channels.chain(categories).collect();
 
         let named = places
             .iter()
-            .flat_map(|(_, now, then)| now.iter().chain(*then));
+            .flat_map(|(now, then)| now.iter().chain(*then));
         let gone: BTreeSet<&PublicKey> = named
             .filter(|(_, overwrite)| decides(**overwrite).is_some())
             .filter_map(|(subject, _)| match subject {
@@ -272,17 +328,15 @@ impl Community {
         let roles = self.members.values().map(|m| &m.roles);
         let moved = !roles.eq(after.members.values().map(|m| &m.roles));
         let then = if moved {
-            Views::of(&after, &people)
+            Views::of(after, &people)
         } else {
-            Views::with(&after, &people, now.holders.clone())
+            Views::with(after, &people, now.holders.clone())
         };
         let same = !moved && now.base == then.base && now.administrators == then.administrators;
-        let opened = places.into_iter().filter(|(_, before, after)| {
+        places.into_iter().any(|(before, after)| {
             let same = same && before == after;
             !same && !then.viewers(after).within(&now.viewers(before))
-        });
-        let most = if all { usize::MAX } else { 1 };
-        opened.map(|(place, ..)| place).take(most).collect()
+        })
     }
 
     /// Whether `change` plainly moves nobody's sight of anything: one that
