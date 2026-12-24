@@ -695,7 +695,21 @@ can show it to someone who helps.
 `https` for the other parts, and `-f` to go on reading as it writes. Lines
 with `ERROR` matter; `WARN` ones are worth a look if they repeat. Times are
 in UTC. What Docker said during the last change is in
-`/opt/moose/last.log`.
+`/opt/moose/last.log`. Lines about a conversation give its number (`space`).
+They name another server only where you may have to talk to its owner, and a
+member only by the first 8 characters of their key, when they fill a
+community's log: the app shows the same for someone whose name it can't read.
+
+Docker keeps up to 50 MB of log for each part and deletes the oldest beyond
+that. It has no limit by age, so a quiet server's logs can go back months,
+though `moose logs` shows 2 days. A part's log starts anew whenever its
+container is made again: the server's with each update, the others' when their
+version or settings change. To delete all logs now, make the containers again,
+which takes the server away for some seconds and ends calls:
+
+```sh
+cd /opt/moose && sudo docker compose up -d --force-recreate
+```
 
 ### What members may ask you
 
@@ -893,11 +907,24 @@ Caddy keeps no log of visits. It notes a request only when it fails on the
 way, as while the server restarts: when, which method, and what went wrong,
 never who asked or the address asked for. Its rate limits
 by network address live in memory only and reset when it restarts. For each
-account it keeps the last 10 places its owner signed in from, each for 180
+account it keeps the last 10 places its owner signed in from, each for 100
 days, so that others guessing the password can't keep them out there. They
-are kept as a hash made with the server's key, not as addresses, but whoever
-has the database or a backup has that key too, and can work out the IPv4
-addresses by trying them all. Backups
+are kept as a hash and with the day, not as addresses. A key for that hash is
+in a file beside members' files (`.places-key.part`), which backups leave out:
+from the database or a backup alone nobody can work out the addresses. Someone
+with the whole disk has the key too, and can find the IPv4 ones by trying them
+all. Backups made by 0.13 or earlier, as the one an update to 0.14 takes
+first, hold hashes made without that key, so they still tell the addresses
+until they are deleted. A server put back on another machine has a new key, and learns
+the places again as people sign in there. So does one that went back to 0.13,
+which can't read them.
+
+Of each sign-in the server keeps when it was made and on which day (UTC) it
+was last used, not at what time. While a friend request or invite waits in
+someone's inbox, their server can see who sent it, as the item itself says so.
+It also keeps, readable, whose answers and invites each account takes: its
+friends, and for 44 days those it asked. Only by that can it refuse them from
+strangers while the person's apps are closed. Backups
 hold what the server held when they were taken: up to 4 weeks of it here,
 and as long as you keep the copies you make.
 
@@ -1140,7 +1167,8 @@ can't keep them from ending it.
 
 What doesn't fit waits and goes through later, or the app says when to try
 again. The server's log has one warning for each spell in which a limit is
-met. For a limit people share, `most` names the keys that wrote the most.
+met. For a limit people share, `most` names those who wrote the
+most, by the first 8 characters of their keys.
 If it is about people who joined within the last day, close the invites
 they came by and remove them: until then other newcomers may have to wait,
 but nobody else does. If it is about members without a role that manages,
