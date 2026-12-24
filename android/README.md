@@ -49,6 +49,9 @@ is opened again.
 `RoomOnPhoneTest` finds on an emulator whether a WebView still keeps to that
 rule; it fills the disk, so it runs only when asked for, as the file says.
 
+A name typed at a server's invite or sign-in is there again then
+(`web/src/typedName.ts`); a password is never kept.
+
 Microphone and camera: Capacitor gives them only to pages at its own address,
 and the app's pages have a server's, so `AppChromeClient` asks Android itself
 (`Captures.java` has who gets them). After an update of Capacitor or of the

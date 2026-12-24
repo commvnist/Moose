@@ -120,6 +120,7 @@ import { SearchDialog } from "./SearchDialog";
 import { mentionOptions } from "./mentions";
 import { KEEPER, KEYRING_AWAY, likelyStore, upper } from "./keyStore";
 import { inApp, useKeyStoreSlow } from "./system";
+import { useTypedName } from "./typedName";
 import { clearBrowser, useNotifications, useOpenedFor } from "./notify";
 import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./protocol";
 import { known, lastActivity, pinned, refOf, repliesOf, replyCount, replyCounts, topLevel } from "./threads";
@@ -527,7 +528,7 @@ function SignIn({
   const [password, setPassword] = useState(true);
   const [passkeyOffered, setPasskeyOffered] = useState(false);
   const [recovering, setRecovering] = useState(false);
-  const [name, setName] = useState(own ?? "");
+  const [name, setName] = useTypedName(own === undefined ? "sign-in" : null, own);
   const [secret, setSecret] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -1402,7 +1403,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
   const [previewError, setPreviewError] = useState<string | null>(null);
   // Whether the setup link still works; null until the server said.
   const [linkWorks, setLinkWorks] = useState<boolean | null>(founding ? null : true);
-  const [displayName, setDisplayName] = useState("");
+  const [displayName, setDisplayName] = useTypedName("join");
   const [communityName, setCommunityName] = useState("");
   const [password, setPassword] = useState("");
   const [stage, setStage] = useState<Stage>({ step: "form" });
