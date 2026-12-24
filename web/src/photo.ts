@@ -2,7 +2,8 @@
 // what, by whom, a small copy from before they were cut. Before one is sent,
 // all of that is left out and the picture itself copied as it is, never
 // compressed anew. What a kind of file may keep is listed, so that whatever
-// isn't known here goes too.
+// isn't known here goes too; only of the properties of a HEIC or AVIF is it
+// listed what goes.
 
 type Bytes = Uint8Array<ArrayBuffer>;
 
@@ -314,7 +315,7 @@ const META_KEPT = ["hdlr", "pitm", "iloc", "iinf", "iprp", "iref", "idat", "dinf
 /// What a picture is made of. Everything else it holds is a note.
 const HEIF_PICTURE = "hvc1 hev1 lhv1 av01 avc1 vvc1 jpeg j2k1 unci grid iovl iden tmap".split(" ");
 /// Properties that say something of a picture: words, times.
-const HEIF_SAID = ["udes", "altt", "crtt", "mdft", "uuid"];
+const HEIF_SAID = ["udes", "altt", "crtt", "mdft", "itai", "uuid"];
 
 /// These name where each part lies in the file, so nothing is moved: hidden
 /// data is written over. Which way up the picture is stands elsewhere.
@@ -329,7 +330,11 @@ function heif(b: Bytes): Bytes[] {
   need(tops.some((t) => t.kind === "meta"));
   const kept = b.subarray(0, tops.at(-1)!.end);
   for (const top of tops) {
-    if (top.kind === "meta") overwriteItems(kept, top);
+    if (top.kind === "meta") {
+      const drawn = overwriteItems(kept, top);
+      // Frames of a moving picture are found otherwise.
+      if (!tops.some((t) => t.kind === "moov")) overwriteBetween(kept, tops.filter((t) => t.kind === "mdat"), drawn);
+    }
     // Frames of a moving picture, with notes of their own.
     else if (top.kind === "moov") overwriteNotes(b, top);
     else if (!HEIF_KEPT.includes(top.kind)) b.fill(0, top.from, top.end);
@@ -337,10 +342,29 @@ function heif(b: Bytes): Bytes[] {
   return [kept];
 }
 
-/// Boxes with notes in a film become empty room.
+/// What no picture is made of in `room` goes: notes an app no longer names.
+function overwriteBetween(b: Uint8Array, room: Box[], drawn: [number, number][]) {
+  drawn.sort(([a], [b]) => a - b);
+  for (const { from, end } of room) {
+    let at = from;
+    for (const [start, stop] of drawn) {
+      if (start > at) b.fill(0, at, Math.min(start, end));
+      at = Math.max(at, stop);
+      if (at >= end) break;
+    }
+    if (at < end) b.fill(0, at, end);
+  }
+}
+
+/// Boxes with notes in a film become empty room, and it loses its times.
 function overwriteNotes(b: Uint8Array, within: Box) {
   for (const box of boxes(b, within.from, within.end)) {
-    if (box.kind === "trak") overwriteNotes(b, box);
+    if (box.kind === "trak" || box.kind === "mdia") overwriteNotes(b, box);
+    else if (box.kind === "mvhd" || box.kind === "tkhd" || box.kind === "mdhd") {
+      const times = b[box.from] === 1 ? 16 : 8;
+      need(box.from + 4 + times <= box.end);
+      b.fill(0, box.from + 4, box.from + 4 + times);
+    }
     else if (box.kind === "udta" || box.kind === "meta" || box.kind === "uuid") {
       b.set(bytesOf("free"), box.at + 4);
       b.fill(0, box.from, box.end);
@@ -348,7 +372,8 @@ function overwriteNotes(b: Uint8Array, within: Box) {
   }
 }
 
-function overwriteItems(b: Uint8Array, meta: Box) {
+/// Answers where in the file the pictures lie.
+function overwriteItems(b: Uint8Array, meta: Box): [number, number][] {
   const v = viewOf(b);
   const parts = [...boxes(b, meta.from + 4, meta.end)];
   const only = (kind: string) => {
@@ -368,6 +393,7 @@ function overwriteItems(b: Uint8Array, meta: Box) {
       for (const said of boxes(b, list.from, list.end)) if (HEIF_SAID.includes(said.kind)) b.fill(0, said.from, said.end);
     }
   }
+  const drawn: [number, number][] = [];
   const pictures = new Set<number>();
   const exifs = new Set<number>();
   for (const item of boxes(b, named.from + (b[named.from] === 0 ? 6 : 8), named.end)) {
@@ -410,7 +436,11 @@ function overwriteItems(b: Uint8Array, meta: Box) {
       const from = method === 0 ? offset : inside!.from + offset;
       // A picture cut short is no picture.
       need(from + length <= (method === 0 ? b.length : inside!.end));
-      if (picture) continue;
+      if (picture) {
+        // No length: all there is.
+        if (method === 0) drawn.push([from, length > 0 ? from + length : b.length]);
+        continue;
+      }
       // No length: all there is, which can't be told here.
       need(length > 0);
       b.fill(exifs.has(id) ? 0 : 0x20, from, from + length);
@@ -418,4 +448,5 @@ function overwriteItems(b: Uint8Array, meta: Box) {
       if (exifs.has(id) && p === 0 && length >= 18) b.set([0x4d, 0x4d, 0, 42, 0, 0, 0, 8], from + 4);
     }
   }
+  return drawn;
 }

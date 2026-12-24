@@ -198,6 +198,12 @@ test("an AVIF or HEIC has its notes written over where they stand", async ({ pag
   const dirty = await avif(page);
   // A maker's own part, and a film's notes and bytes after the picture.
   const more = cat(box("mpvd", text(SECRET)), box("moov", box("udta", text(SECRET)), box("trak", box("meta", text(SECRET)))));
+  // When it was made, in a film's three heads.
+  const made = (kind: string) => full(kind, 0, text("WHENWHEN"), Buffer.alloc(12));
+  const film = box("moov", made("mvhd"), box("trak", made("tkhd"), box("mdia", made("mdhd"))));
+  expect((await clean(cat(dirty, film), "a.avif", "image/avif")).includes("WHEN")).toBe(false);
+  // Old notes that nothing in the file names any more.
+  await cleans(page, cat(dirty, box("mdat", text(SECRET))), "image/avif");
   const left = await cleans(page, cat(dirty, more, text(SECRET)), "image/avif");
   expect(left.length).toBe(dirty.length + more.length);
   for (const brand of ["heic", "MiHE"]) expect((await clean(await avif(page, brand), "IMG_1.HEIC", "image/heic")).includes(SECRET), brand).toBe(false);
