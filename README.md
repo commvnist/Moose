@@ -251,6 +251,7 @@ cd native && ./gradlew --no-daemon testDebugUnitTest assembleDebug
 docker build -f deploy/Dockerfile -t moose .
 cargo build --release --locked -p moose-server
 sudo env "PATH=$PATH" "HOME=$HOME" sh scripts/install-test.sh
+sudo env "PATH=$PATH" "HOME=$HOME" sh scripts/install-test-care.sh
 ```
 
 `scripts/install-test.sh` installs a server on this machine as a
@@ -259,7 +260,9 @@ needs root and free ports 80, 443, 7881 and UDP 7882. **Run it on a machine
 that never had a Moose server:** it uses a real server's names and deletes
 what is under them at its end. Where it finds a server, or something left of
 one, it stops before changing anything, and says how to clear what an
-interrupted test left.
+interrupted test left. `scripts/install-test-care.sh` does the same for what a
+server does by itself: nightly backups, their copies, updates at night, and
+getting over a power cut or a full disk.
 
 ## Security model
 
