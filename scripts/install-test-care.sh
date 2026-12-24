@@ -255,7 +255,9 @@ release "$WORK/r6" 99.6.0 "$WORK/key" "$WORK/key"
 MOOSE_RELEASE="$WORK/r6" does_here update
 check "a release the owner names is installed, and from then on none by itself" "runs 99.6.0 && [ \"\$(told updates)\" = off ] && [ -z \"\$(told update-failed)\" ] && grep -q 'named a release yourself' '$WORK/out'"
 does_here auto-update on
+sed -i '1a update-stuck: 2026-01-02T03:04:05Z' "$WORK/stack/state/state"
 MOOSE_RELEASE="$WORK/r6" does_here rollback
+check "a rollback takes back that an update got stuck" "[ -z \"\$(told update-stuck)\" ]"
 release "$WORK/r7" 99.7.0 "$WORK/key" "$WORK/key"
 night "$WORK/r7"
 check "after a rollback it stays where it is at night too" "runs 99.3.0 && [ \"\$(told newer)\" = yes ]"

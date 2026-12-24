@@ -2453,6 +2453,8 @@ rollback() { # rollback [<backup>] [--with-data] [--yes] [--visible] [--key-file
         ROLLBACK="$from"
         apply_next "$domain" "Going back to $TO"
     fi
+    # It stays on this one, so no update is due.
+    tell update-stuck ""
     add_command
     say_https "$domain"
     [ -z "$with_data" ] || say_restored "$DIR/backups/$from"
