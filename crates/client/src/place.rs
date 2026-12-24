@@ -60,10 +60,11 @@ pub enum Place {
     /// Nor has it got one in minutes: somebody in the channel has to be
     /// online to let it in.
     Waiting,
-    /// Members' apps can't tell whose device it is, so none lets it in: the
-    /// members `by` list it as theirs. Once one is removed, or with `by`
-    /// empty, where they are gone, this member reads here again by leaving
-    /// and joining again.
+    /// The members `by` list the device as theirs too. Apps hold it for
+    /// whoever listed it first, and those of 0.10.0 don't agree on whose it
+    /// is. Where it is held for one of `by`, it is let in once they are out.
+    /// With `by` empty they are: apps let it in as any other, except those of
+    /// 0.10.0, which do once this member has left and joined again.
     Contested { by: Vec<PublicKey> },
 }
 
@@ -163,9 +164,11 @@ impl Engine {
         readers.devices.get(&self.device.device_key()) == Some(&self.identity())
     }
 
-    /// Whether another member lists this device as theirs. Members' apps may
-    /// then disagree on whose it is, for good, so one that starts a group
-    /// only has it replaced: this device starts none.
+    /// Whether another member lists this device as theirs. Apps now hold it
+    /// for whoever listed it first (`Community::lists_before`), but those of
+    /// 0.10.0 may disagree with them and with each other. They would replace
+    /// a group this device started, again and again, so while such apps are
+    /// about it starts none.
     pub(crate) fn contested(&self) -> bool {
         self.community
             .as_ref()
@@ -335,6 +338,13 @@ impl Engine {
         }
     }
 
+    /// Whether the log gives this device to its own member in the slot's
+    /// channels, whoever else lists it.
+    fn held_as_mine(&self, slot: Id) -> bool {
+        self.current_readers(self.lead(slot))
+            .is_some_and(|r| self.holds_me(&r))
+    }
+
     /// This device is out of the slot's group: counts for how long, tells
     /// what keeps it out of the channels, if that changed, and sets when to
     /// look again.
@@ -344,9 +354,8 @@ impl Engine {
             .iter()
             .flat_map(|c| self.contenders(c))
             .collect();
-        // Once that member is gone, the device stays nobody's to the server
-        // and the others' apps until its own joins again, whatever this app
-        // makes of it.
+        // Once that member is gone the device is its own member's again, but
+        // to apps of 0.10.0 it stays nobody's until that member joins again.
         let me = self.identity();
         let community = self.community.as_ref();
         let joined = community
@@ -373,7 +382,10 @@ impl Engine {
         ];
         let s = self.slots.entry(slot).or_default();
         s.outside.look_at = next.into_iter().flatten().min().map(|after| now + after);
-        let place = if contested {
+        // Where the log holds it for its own member, apps let it in as any
+        // other: only one that waits longer has met those of 0.10.0.
+        let mine = self.held_as_mine(slot);
+        let place = if contested && (!mine || out_ms >= TOLD_AFTER_MS) {
             Place::Contested { by }
         } else if out_ms < TOLD_AFTER_MS {
             Place::In
@@ -467,8 +479,7 @@ impl Engine {
 
     /// The log gives this device no place in `channels`. Where this member
     /// may view one and lists the device, that is because another member
-    /// listed it: once they are gone, apps give it to nobody until this
-    /// member comes back.
+    /// listed it first: once they are out, it is this member's.
     pub(crate) fn tell_unlisted(&mut self, channels: &[Id]) {
         if !self.log_lists_this_device() {
             return;

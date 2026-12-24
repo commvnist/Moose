@@ -907,10 +907,15 @@ impl Community {
         }
     }
 
-    /// Whether `one` listed `device` before `other` did. A document lists
-    /// devices without their say, and the log shows nobody whose one is; so
-    /// it stays with whoever listed it first, also when they were out since,
-    /// and nobody takes it from them by listing it too.
+    /// Whether `one` listed `device` before `other` did: of members who list
+    /// one device, it is held for the first, also when they were out since.
+    /// That can be the wrong one. A document lists devices without their say,
+    /// and the log doesn't show whose one is: only its key packages do, which
+    /// a server asks before it takes an entry (`check_listing`), and apps
+    /// can't, as each may see others. That all apps agree counts more: those
+    /// that hold different readers refuse each other's changes to a group,
+    /// which stops everyone there, not one device. The one it is kept from
+    /// has it once the other is out.
     pub(crate) fn lists_before(&self, device: PublicKey, one: PublicKey, other: PublicKey) -> bool {
         let since = |who| self.listings.get(&(device, who)).copied();
         (since(one).unwrap_or(u64::MAX), one) < (since(other).unwrap_or(u64::MAX), other)

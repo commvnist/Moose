@@ -4879,8 +4879,8 @@ async fn a_device_another_member_lists_starts_no_group_and_keeps_its_connection(
             true => set_up().await,
             false => set_up_per_channel().await,
         };
-        // Someone lists Bob's device before he joins. Whose it is to an app
-        // that starts with both in the log goes by their keys' order.
+        // Someone lists Bob's device before he joins, so every app holds it
+        // for them, whichever of the two keys is higher.
         let mut people = [Person::new(), Person::new()];
         people.sort_by_key(|p| p.id().to_vec());
         let [lister, bob] = people;
@@ -4906,16 +4906,18 @@ async fn a_device_another_member_lists_starts_no_group_and_keeps_its_connection(
             std::slice::from_ref(&by_lister)
         );
 
-        // Its listing gone, he is in by coming back.
+        // Its listing gone, he is let in without coming back.
         let entry = raw
             .entry(&lister.identity, Change::Leave(pb::Leave {}))
             .await;
         raw.submit(entry).await.unwrap();
-        pass(&mut owner_peer, &mut bob_peer, 1).await;
+        alongside(&mut owner_peer, bob_peer.ready(general)).await;
         assert_eq!(
             told_of_place(&bob_peer, general).0,
-            [by_lister, contested(vec![])]
+            [by_lister, contested(vec![]), Place::In]
         );
+        owner_peer.send(general, "in").await;
+        alongside(&mut owner_peer, bob_peer.text(general, "in")).await;
         take_out(&server, &owner, &bob, 0, Gone::Left).await;
         let again = Intent::Join {
             invite_code: b"again".to_vec(),
@@ -4925,6 +4927,41 @@ async fn a_device_another_member_lists_starts_no_group_and_keeps_its_connection(
         owner_peer.send(general, "welcome").await;
         alongside(&mut owner_peer, bob_peer.text(general, "welcome")).await;
     }
+}
+
+/// A device that its own member listed first is let in as any other, and
+/// nothing is said of who lists it too while that goes well.
+#[tokio::test]
+async fn a_device_listed_first_by_its_member_is_let_in() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let (lister, bob) = (Person::new(), Person::new());
+    for who in [&bob, &lister] {
+        let (mut raw, _) = Client::login(&server, who).await;
+        let entry = raw.entry(&who.identity, join(who, b"welcome")).await;
+        raw.submit(entry).await.unwrap();
+    }
+    let (mut raw, _) = Client::login(&server, &lister).await;
+    let document = document_listing(&lister, &[&lister.device, &bob.device], 2);
+    let list = Change::UpdateIdentity(pb::UpdateIdentity {
+        document: Some(document),
+    });
+    let entry = raw.entry(&lister.identity, list).await;
+    raw.submit(entry).await.unwrap();
+
+    let mut bob_peer = Peer::of(&server, &bob, Intent::SignIn).await;
+    // Nobody is there to let him in yet.
+    bob_peer.run_for(Duration::from_secs(1)).await;
+    assert_eq!(told_of_place(&bob_peer, general).0, []);
+    bob_peer.clock_ahead_ms += 11_000;
+    bob_peer.run_for(Duration::from_secs(1)).await;
+    let by = vec![lister.id()];
+    assert_eq!(
+        told_of_place(&bob_peer, general).0,
+        [Place::Contested { by }]
+    );
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    owner_peer.send(general, "welcome").await;
+    alongside(&mut owner_peer, bob_peer.text(general, "welcome")).await;
 }
 
 /// `members` join with 16 devices each, about as many as a document has room

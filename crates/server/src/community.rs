@@ -2504,14 +2504,16 @@ impl CommunityService {
     }
 
     /// Refuses an entry with `effect`, taking `c` to `next`, that lists
-    /// another member's device as its subject's own. Apps hold a device two
-    /// members list for one of them, so it would stop the other reading. A
-    /// document lists devices without their say, but a device signs its key
-    /// packages and they name the member it belongs to: so the packages it
-    /// published here decide, not who listed it first, which would keep
-    /// someone out whose devices were listed before they joined. They decide
+    /// another member's device as its subject's own. Once such an entry is in
+    /// the log, apps hold the device for whoever listed it first
+    /// (`Community::lists_before`), even where that isn't whose it is: the
+    /// log is all they share, it doesn't show that, and apps that hold
+    /// different readers refuse each other's changes to a group, which stops
+    /// everyone. So what can be known here is asked before: a device signs
+    /// its key packages, and they name the member it belongs to. They decide
     /// for someone who left too, or their devices could be taken while they
-    /// are out. A device with none here is taken as listed.
+    /// are out. A device with none here is taken as listed, and stays with
+    /// whoever that lists it for until they are out.
     ///
     /// The device's own word also counts: `session`, the identity and the
     /// device that submit the entry, may list itself.

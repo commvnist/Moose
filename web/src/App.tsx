@@ -2903,6 +2903,16 @@ function addressOf(home: HomeScreen, c: ConversationTab): string {
   return friend?.address ?? c.key;
 }
 
+/// Why a channel waits whose device the members `names` list as theirs too,
+/// and what ends that. With none left, apps of 0.10.0 let the device in only
+/// once its member has joined again.
+function listedToo(names: string[], conversation: boolean): string {
+  if (!names.length)
+    return `Waiting for the app of someone here to let this device in. If that takes more than a few minutes, ${conversation ? "leave this conversation and ask to be added again" : "leave this community and join again"}.`;
+  const them = names.join(" and ");
+  return `This device is also on the device list of ${them}, so the apps of others here may not let it in. That ends once ${conversation ? `${them} is out of this conversation` : `whoever manages this community removes ${them}`}.`;
+}
+
 function label(m: Member | undefined): string {
   return m ? m.nickname || m.name : "Someone";
 }
@@ -3814,11 +3824,14 @@ function Conversation({
   const maySend = channel.canSend && !readOnly && !held;
   const mayAttach = maySend && channel.canAttach;
   const ready = screen.ready.includes(channel.id);
-  const settingUp = screen.waiting.includes(channel.id)
+  const awaits = screen.awaits[channel.id];
+  const settingUp = typeof awaits === "object"
+    ? listedToo(awaits.by.map((id) => label(members.get(id))), conversation !== undefined)
+    : screen.waiting.includes(channel.id)
     ? "Waiting for someone else here to come online. Their app lets this device in, and then you can read and write."
-    : screen.awaits[channel.id] === "ownDevice"
+    : awaits === "ownDevice"
       ? "Waiting for your other device to let this one in. If it isn't open, that takes a few seconds."
-      : screen.awaits[channel.id] === "others"
+      : awaits === "others"
         ? "Waiting for the app of someone here to let this device in. That can take a minute."
         : "Setting up encryption for this conversation…";
   /// What an empty channel says: nothing of its start before its name came

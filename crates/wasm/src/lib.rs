@@ -2956,8 +2956,8 @@ fn host_state_json(s: &pb::HostState) -> Value {
 /// An engine event as JSON: `{type: "signedIn", member}`, `{type:
 /// "changed"}`, `{type: "ready", channel}`, `{type: "historyRead", channel,
 /// newest}`, `{type: "place", channel, place: "in" | "out" | "waiting" |
-/// "contested", by}` (`by`, the members who list this device, only with
-/// "contested"), `{type: "takenOut", channels, by, times}`,
+/// "contested", by}` (`by`, the members who list this device too, only with
+/// "contested"; none once they are gone), `{type: "takenOut", channels, by, times}`,
 /// `{type: "lacksKeys", channel, lacks}`, `{type: "awaits", channel, what:
 /// "ownDevice" | "others" | null}`, `{type: "changeLost", message}`,
 /// `{type: "hostState", ...}` ([`host_state_json`]),

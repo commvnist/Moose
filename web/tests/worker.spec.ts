@@ -2701,6 +2701,12 @@ test("the page learns whom a channel waits for", async ({ context }) => {
   await says(one, HOME, { space: "7", events: [{ type: "awaits", channel: 1, what: "others" }, { type: "awaits", channel: 2, what: "others" }] });
   await says(one, HOME, { space: "7", events: [{ type: "awaits", channel: 1, what: null }] });
   expect(await awaits()).toEqual({ 2: "others" });
+  // Members who list this device too say more than whom it waits for.
+  const place = (of: object) => ({ space: "7", events: [{ type: "place", channel: 2, ...of }, { type: "awaits", channel: 2, what: null }] });
+  await says(one, HOME, place({ place: "contested", by: ["b0b"] }));
+  expect(await awaits()).toEqual({ 2: { by: ["b0b"] } });
+  await says(one, HOME, place({ place: "in" }));
+  expect(await awaits()).toEqual({});
 });
 
 test("changes lost with the connection are kept where they were made until they were read", async ({ context }) => {
