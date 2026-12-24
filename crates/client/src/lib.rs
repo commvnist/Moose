@@ -5904,6 +5904,7 @@ impl Engine {
                     return Ok(());
                 }
                 let submitted = submitted.or_else(|| open_change(&entry).map(Asked::from));
+                let refused = submitted.clone();
                 let change = submitted.filter(|_| self.member && (!self.retried || racing));
                 if let (Some(change), ErrorCode::EntryRefused | ErrorCode::StaleHead) =
                     (change, code)
@@ -5918,12 +5919,16 @@ impl Engine {
                     self.request(Pending::Head, Request::GetHead(self.head_request()));
                 } else {
                     self.retried = false;
+                    if self.member {
+                        self.change_refused_for_good(refused, e.message);
+                        return Ok(());
+                    }
                     self.changes.clear();
                     let admission = matches!(
                         open_change(&entry),
                         Some(Change::Join(_) | Change::Found(_) | Change::RotateIdentity(_))
                     );
-                    if admission && !self.member {
+                    if admission {
                         let rotating =
                             matches!(open_change(&entry), Some(Change::RotateIdentity(_)));
                         let message = if code == ErrorCode::StaleHead && rotating {

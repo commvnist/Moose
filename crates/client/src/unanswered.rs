@@ -9,7 +9,8 @@
 //! touched what it changes since the person made it, no change before it that
 //! touched the same was lost, and, where the connection dropped, little time
 //! went by. Otherwise the person is told that it wasn't made
-//! ([`Event::ChangeLost`]) and decides again.
+//! ([`Event::ChangeLost`]) and decides again. One the server refuses takes
+//! along only those behind it that touch the same.
 
 use std::collections::BTreeMap;
 
@@ -313,6 +314,24 @@ impl Engine {
         }
     }
 
+    /// The server won't have `asked`, and says why: those queued behind it go
+    /// on, but for what touched the same.
+    pub(crate) fn change_refused_for_good(&mut self, asked: Option<Asked>, why: String) {
+        let mut lost = Lost::default();
+        let me = self.identity();
+        if let Some(Asked { change, .. }) = &asked {
+            lost.add(change, things(change, me.as_bytes()), why.clone());
+        }
+        let waiting = self.changes.len();
+        let lost = self.with_what_relied_on(lost);
+        if self.changes.len() == waiting {
+            self.fail(None, why);
+        } else {
+            self.tell_lost(&lost);
+        }
+        self.submit_next();
+    }
+
     /// Settles what is unanswered, the log being whole.
     pub(crate) fn settle_unanswered(&mut self) {
         if !self.signed_in || self.fetching_entries || self.submitting || self.is_reading() {
@@ -457,8 +476,13 @@ impl Engine {
         self.tell_lost(&lost);
     }
 
-    /// Drops with `lost` whatever queued relied on it.
-    fn drop_lost(&mut self, mut lost: Lost) {
+    /// Drops with `lost` whatever queued relied on it, and says so.
+    fn drop_lost(&mut self, lost: Lost) {
+        let lost = self.with_what_relied_on(lost);
+        self.tell_lost(&lost);
+    }
+
+    fn with_what_relied_on(&mut self, mut lost: Lost) -> Lost {
         let me = self.identity();
         self.changes.retain(|asked| {
             let about = things(&asked.change, me.as_bytes());
@@ -470,7 +494,7 @@ impl Engine {
             }
             alone
         });
-        self.tell_lost(&lost);
+        lost
     }
 
     /// One notice for all of `lost`.
@@ -883,6 +907,50 @@ mod tests {
                 panic!("closed: {closed}");
             };
             assert!(e.topic.is_some() && e.slowmode_seconds.is_none());
+        }
+    }
+
+    /// What is said once the entry in flight was refused.
+    fn refused(r: &mut Read, code: ErrorCode) -> (Vec<String>, Vec<String>) {
+        r.e.events.clear();
+        answered(r, Some(code));
+        let (mut failed, mut lost) = (Vec::new(), Vec::new());
+        for e in &r.e.events {
+            match e {
+                Event::Failed { message, .. } => failed.push(message.clone()),
+                Event::ChangeLost { message } => lost.push(message.clone()),
+                _ => {}
+            }
+        }
+        (failed, lost)
+    }
+
+    #[test]
+    fn a_refused_change_takes_along_only_what_touched_the_same() {
+        let deletion = |channel| {
+            Change::DeleteMessage(pb::DeleteMessage {
+                channel,
+                message_id: 7u64.to_be_bytes().to_vec(),
+            })
+        };
+        for code in [ErrorCode::NotPermitted, ErrorCode::Internal] {
+            let (mut r, member, _) = two_changes();
+            let (now, channel) = (r.e.now_ms, r.channel);
+            assert!(r.e.change(renamed(channel, "plans"), now));
+            assert!(r.e.change(deletion(channel), now));
+            let (failed, lost) = refused(&mut r, code);
+            assert_eq!((failed.len(), lost.len()), (0, 1), "one notice");
+            let both = "your change to a channel (2 times).";
+            assert!(lost[0].contains(both), "{lost:?}");
+            let next = submitted(&mut r).and_then(|s| open_change(&s));
+            assert_eq!(next, Some(unban(&member)));
+            // Nothing relied on this one: told as ever.
+            let (failed, lost) = refused(&mut r, code);
+            assert_eq!((failed.len(), lost.len()), (1, 0));
+            let next = submitted(&mut r).and_then(|s| open_change(&s));
+            assert_eq!(next, Some(deletion(channel)));
+            answered(&mut r, None);
+            assert_eq!(r.e.changes_waiting(), 0);
         }
     }
 
