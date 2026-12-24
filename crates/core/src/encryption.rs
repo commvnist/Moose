@@ -3002,6 +3002,24 @@ impl ReaderTracker {
         Some(readers)
     }
 
+    /// The first entry this tracker knows of after which `device` read a
+    /// channel; 0 if none.
+    pub fn reads_from(&self, device: &PublicKey) -> u64 {
+        let first = |(channel, changes): (&Id, &Vec<ReadersChange>)| {
+            let added = |c: &&ReadersChange| c.added.iter().any(|(d, _)| d == device);
+            let from = changes.iter().find(added).or_else(|| {
+                // There from the start, as far as is known.
+                let now = self.readers.get(channel)?;
+                now.devices
+                    .contains_key(device)
+                    .then(|| changes.first())
+                    .flatten()
+            });
+            from.map(|c| c.sequence)
+        };
+        self.changes.iter().filter_map(first).min().unwrap_or(0)
+    }
+
     /// Whether `device` has read `channel` without a break since the entry
     /// at `sequence`, that one and the newest included.
     pub fn read_since(&self, channel: Id, device: &PublicKey, sequence: u64) -> bool {

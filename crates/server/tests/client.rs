@@ -6774,6 +6774,100 @@ async fn restarted_in(
     TestServer::start_configured(server.pool.clone(), |c| c.group_mode = mode).await
 }
 
+/// As above, but meanwhile the server is started again with its groups formed
+/// the other way.
+#[tokio::test]
+async fn a_device_closed_as_soon_as_it_is_in_a_group_reads_it_after_the_groups_are_formed_anew() {
+    use moose_core::encryption::GroupMode;
+    for (from, to) in [
+        (GroupMode::Shared, GroupMode::PerChannel),
+        (GroupMode::PerChannel, GroupMode::Shared),
+    ] {
+        for frames in [0, 4, 8, 14] {
+            println!("{from:?} to {to:?}, closed after {frames}");
+            let (server, owner, mut owner_peer, general) = set_up_in(from).await;
+            let mut admin = Client::login(&server, &owner).await.0;
+            let entry = admin.entry(&owner.identity, create_channel("random")).await;
+            admin.submit(entry).await.unwrap();
+            let random = owner_peer.channel_after("random").await;
+            owner_peer.ready(random).await;
+            no_history(&server, &owner, &[general, random]).await;
+            let mut bob_peer = Peer::of(&server, &Person::new(), joining()).await;
+            bob_peer.disk = Some(bob_peer.engine.snapshot());
+            if from == GroupMode::Shared {
+                bob_peer.double.hold_segments = true;
+                alongside(&mut owner_peer, bob_peer.until_held()).await;
+            } else {
+                alongside(&mut owner_peer, bob_peer.ready(random)).await;
+                alongside(&mut owner_peer, bob_peer.ready(general)).await;
+            }
+            let state = bob_peer.disk.take().unwrap();
+            drop(bob_peer);
+            owner_peer.send(general, "while he was away").await;
+            owner_peer.send(random, "there too").await;
+
+            let owner_state = away(owner_peer).await;
+            let server = restarted_in(server, to).await;
+            let mut owner_peer = opened_from(&server, &owner_state, 0, Double::default()).await;
+            let state = closed_after(&server, &state, frames).await;
+            let mut bob_peer = opened_from(&server, &state, 0, Double::default()).await;
+            alongside(&mut owner_peer, async {
+                bob_peer.ready(general).await;
+                bob_peer.ready(random).await;
+            })
+            .await;
+            owner_peer
+                .engine
+                .send_text(random, "since the change", now_ms());
+            alongside(&mut owner_peer, bob_peer.text(random, "since the change")).await;
+            alongside(&mut owner_peer, bob_peer.text(random, "there too")).await;
+            alongside(&mut owner_peer, bob_peer.text(general, "while he was away")).await;
+        }
+    }
+}
+
+/// Such a switch gives nobody keys of a channel they couldn't read for a
+/// while since.
+#[tokio::test]
+async fn groups_formed_anew_give_no_keys_of_a_channel_that_was_closed_meanwhile() {
+    use moose_core::encryption::GroupMode;
+    let (server, owner, mut owner_peer, general, random) = set_up_shared().await;
+    no_history(&server, &owner, &[general, random]).await;
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    bob_peer.disk = Some(bob_peer.engine.snapshot());
+    bob_peer.double.hold_segments = true;
+    alongside(&mut owner_peer, bob_peer.until_held()).await;
+    let state = bob_peer.disk.take().unwrap();
+    drop(bob_peer);
+    owner_peer.send(general, "while he was away").await;
+    owner_peer.send(random, "there too").await;
+    let bobs = || pb::set_overwrite::Subject::Member(bob.id().to_vec());
+    let (view, none) = (Permissions::VIEW_CHANNEL, Permissions(0));
+    overwrite(&server, &owner, random, bobs(), none, view).await;
+    owner_peer.send(random, "without him").await;
+    overwrite(&server, &owner, random, bobs(), none, none).await;
+    owner_peer.send(random, "with him again").await;
+
+    let owner_state = away(owner_peer).await;
+    let server = restarted_in(server, GroupMode::PerChannel).await;
+    let mut owner_peer = opened_from(&server, &owner_state, 0, Double::default()).await;
+    let mut bob_peer = opened_from(&server, &state, 0, Double::default()).await;
+    alongside(&mut owner_peer, async {
+        bob_peer.ready(general).await;
+        bob_peer.ready(random).await;
+    })
+    .await;
+    owner_peer
+        .engine
+        .send_text(random, "since the change", now_ms());
+    alongside(&mut owner_peer, bob_peer.text(random, "since the change")).await;
+    alongside(&mut owner_peer, bob_peer.text(general, "while he was away")).await;
+    alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(2))).await;
+    assert!(!bob_peer.heard("there too"));
+    assert!(!bob_peer.heard("without him"));
+}
+
 /// A server that won't say where channels start keeps nobody in a group that
 /// was replaced: what was said there stays unread, and what follows is read.
 #[tokio::test]
