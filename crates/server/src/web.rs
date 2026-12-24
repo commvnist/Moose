@@ -8,7 +8,7 @@
 //! served now, one rolled back included. The service worker (`/sw.js`) is
 //! never kept at all. An asset with a `.br` or `.gz` copy beside it goes
 //! compressed to browsers that accept it, as `.br`, the smaller, where both
-//! are there.
+//! are there, and says so to caches in between (`Vary`).
 
 use axum::Router;
 use axum::http::{HeaderName, HeaderValue, header};
@@ -36,7 +36,11 @@ pub fn routes<S: Clone + Send + Sync + 'static>(config: &Config) -> Option<Route
                 .precompressed_br()
                 .precompressed_gzip(),
         )
-        .layer(axum::middleware::map_response(cache_found_assets));
+        .layer(axum::middleware::map_response(cache_found_assets))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::VARY,
+            HeaderValue::from_static("accept-encoding"),
+        ));
     let worker = Router::new()
         .route_service("/sw.js", ServeFile::new(dir.join("sw.js")))
         .layer(SetResponseHeaderLayer::overriding(
