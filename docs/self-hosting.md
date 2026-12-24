@@ -160,7 +160,7 @@ own (see [Notifications](#notifications)).
 
 You needn't look at the machine to know that it works. When something needs
 you, the app shows one line about it to the owner of the server's community,
-and to nobody else, with the command to type. **OK** puts it away until
+and to nobody else, with what to do. **OK** puts it away until
 something new is wrong.
 
 | The app says | What to do |
@@ -171,12 +171,13 @@ something new is wrong.
 | The server noted nothing for some days | If it was only switched off: `sudo moose restored no`. If its disk was put back to an earlier state: `sudo moose restored yes` |
 | A change was cut off, so it was undone | `sudo moose doctor` shows how the server is now |
 | A new version didn't start, or the update at night didn't work | `sudo moose update` tries again and says why |
-| A community may be going on in two places | Your server took it over, and its old server is back after more than a week. [Agree with its owner on one](other-servers.md#when-a-server-is-gone) |
+| A community may be going on in two places | Your server took it over, and its old server is back after more than a week. [Agree with its owner on which one to keep](other-servers.md#when-a-server-is-gone). If everyone is at yours already, there is nothing to do |
 | A new version is out | `sudo moose update --newest` installs it |
 
 To know of new versions, the server asks GitHub each night which one is the
 newest, as `sudo moose update` does, and changes nothing. One you built
-yourself doesn't ask. If the server is down altogether, the app can't say why:
+yourself doesn't ask. An old server in private mode that came back with
+another link isn't noticed, so nothing is said of it. If the server is down altogether, the app can't say why:
 [start here](#when-something-is-wrong).
 
 ## Private mode
@@ -319,6 +320,9 @@ version that ran, and says why. Then nothing was lost. An update that would
 leave less than 1 GB free stops with nothing changed. If the power goes in the
 middle of it, or of another change, the server goes back too, once the machine
 is on again.
+
+Update the server before the apps. With a server of 0.9, up-to-date apps can
+[warn of something](#what-members-may-ask-you) that a moderator may do there.
 
 **From 0.8.1,** run this once, also if you built the server yourself:
 
@@ -701,7 +705,11 @@ in UTC. What Docker said during the last change is in
 | Names of channels or people can't be read | The device lacks the key to them. A message from someone who has it brings it | If nobody had it for three days, any member who may change their own nickname can press **Start names anew…**. Whoever manages the community then gives new names. In an app of 0.9.2, whoever pressed it shows as "…" if they have no nickname |
 | "This device is also on the device list of …" | That member's app was changed, and claims a device that isn't theirs. Others' apps may not let the real owner's device in | Remove the member it names |
 | Names stay unreadable for many, or statuses don't show, again and again | A member with a changed app can cause this. It opens no messages to them | If the community's audit log shows one member making new keys for the names again and again, remove them. Not every such trick leaves a trace there |
-| "… opened #… to people who couldn't see it, without the right to" | A server let someone do what the community's rules don't allow. What people write in that channel waits, a bot's posts too, though nothing tells of those. A device added to an account later doesn't hold what was opened before; the person's other devices do. On a server of 0.9.2 a moderator who meant no harm can cause this too | Someone who may set who sees the channel presses **Who can see it…** and takes out who shouldn't be there |
+| "… let people into #…, a channel … can't see" | A server let someone do what the community's rules don't allow. What people write in that channel waits until they press **Send anyway**; in a voice channel they leave the call, and can press **Join anyway**. A bot's posts wait too, and nobody is told of those. A device added to an account later doesn't hold what was opened before; the person's other devices do | Someone who may set who sees the channel presses **Who can see it…** and takes out who shouldn't be there. If the community's server still runs 0.9, a moderator may have done nothing wrong: update that server, best before the apps |
+| "… joined by an invite of …, who is banned" | The same, by an invite | Remove who joined that way, unless they belong there |
+| "This device can't show your recovery key any more" | The copy the app kept is gone or doesn't open, as after a change of password on another device | If they saved the key, nothing. If not, they keep the password or passkey safe and stay signed in on a second device: nobody can make them another key |
+| "Codes can't be read here just now" in the Android app | The phone's reader of codes failed several times | Try again later, or link the device the way the app names |
+| The Android app doesn't start, or stays white | Its Android System WebView is too old. Moose says so where it can tell the age, but not for makes of their own, such as Huawei's | Update Android System WebView, or use a browser |
 | A phone shows as offline though its owner only left the app | Android 15 and newer cut an app off a few seconds after it is left | Nothing: messages still notify them |
 | A closed phone stays silent though "Do not disturb" was ended on another device | The server their account is on is older than 0.10 | Open Moose on the phone once, or have that server updated |
 | What Moose stored on the device was deleted | The disk was full and the browser or Android made room, or somebody cleared it | Sign in again with the password, passkey or recovery key. Messages come back from the person's other devices or the people they talk with, as far as those still have them. Without another device, the recovery key is the only way back if the password is forgotten |
