@@ -6,6 +6,8 @@ use crate::identity::{
 use crate::names::{NamesKey, NamesKeys, PLACEHOLDER};
 use moose_proto::encoding::{WireType, encode_key, encode_varint};
 
+mod shadows;
+
 struct Person {
     key: SigningKey,
     recovery: RecoveryKey,
@@ -4621,11 +4623,11 @@ fn manage_channels_alone_opens_no_private_channel_though_older_logs_that_did_sti
         let signed = seen.next(&keeper.key, way);
         assert_eq!(seen.state.check_new(&signed), Ok(()));
     }
-    // An app that gets one all the same names the channel, whichever rule it
+    // An app that gets one all the same judges it so, whichever rule it
     // breaks first.
     let out = || edit(&|e| e.category = Some(open));
     let by_mallory = log.next(&mallory.key, out());
-    assert_eq!(log.state.opened_against_rules(&by_mallory), [room]);
+    assert!(log.state.breaks_sight(&by_mallory));
     let none = Permissions::NONE;
     let (speaks, moderates) = (Permissions::SEND_MESSAGES, Permissions::MANAGE_MESSAGES);
     let above = Subject::Member(mallory.id());
@@ -4657,7 +4659,7 @@ fn manage_channels_alone_opens_no_private_channel_though_older_logs_that_did_sti
         log.by(&owner, change);
         let signed = log.next(&keeper.key, out());
         assert_eq!(log.state.check_new(&signed), Err(refused));
-        assert_eq!(log.state.opened_against_rules(&signed), [room]);
+        assert!(log.state.breaks_sight(&signed));
         let mut taken = log.state.clone();
         taken.apply(&signed).unwrap();
         assert!(

@@ -1117,56 +1117,22 @@ impl Community {
         let Some(m) = self.members.get(member) else {
             return Permissions::NONE;
         };
+        let get = |s: Subject| overwrites.get(&s).copied().unwrap_or_default();
         permissions::in_channel(&Evaluation {
+            is_owner: self.acts_as_owner(member),
+            everyone: self.roles[&EVERYONE].permissions,
+            roles: m
+                .roles
+                .iter()
+                .filter_map(|id| self.roles.get(id))
+                .map(|r| r.permissions)
+                .collect(),
+            everyone_overwrite: get(Subject::Role(EVERYONE)),
+            role_overwrites: m.roles.iter().map(|&id| get(Subject::Role(id))).collect(),
+            member_overwrite: get(Subject::Member(*member)),
             timed_out: m.timeout_until > now,
             unverified: self.is_unverified(member, now),
-            ..self.evaluation(
-                Some(member),
-                &m.roles,
-                |id| self.permissions_of(id),
-                overwrites,
-            )
         })
-    }
-
-    fn permissions_of(&self, role: Id) -> Option<Permissions> {
-        self.roles.get(&role).map(|r| r.permissions)
-    }
-
-    /// What decides what `who`, or someone nothing is set for, may do where
-    /// `overwrites` apply, holding `roles`, each of these `permissions`.
-    fn evaluation(
-        &self,
-        who: Option<&PublicKey>,
-        roles: &BTreeSet<Id>,
-        permissions: impl Fn(Id) -> Option<Permissions>,
-        overwrites: &BTreeMap<Subject, Overwrite>,
-    ) -> Evaluation {
-        let get = |s: Subject| overwrites.get(&s).copied().unwrap_or_default();
-        Evaluation {
-            is_owner: who.is_some_and(|who| self.acts_as_owner(who)),
-            everyone: permissions(EVERYONE).unwrap_or_default(),
-            roles: roles.iter().filter_map(|&id| permissions(id)).collect(),
-            everyone_overwrite: get(Subject::Role(EVERYONE)),
-            role_overwrites: roles.iter().map(|&id| get(Subject::Role(id))).collect(),
-            member_overwrite: who.map_or_else(Overwrite::default, |w| get(Subject::Member(*w))),
-            timed_out: false,
-            unverified: false,
-        }
-    }
-
-    /// Whether a person would see a channel, were these their roles, what
-    /// each role may do, and what is set in the channel. `who` is none for
-    /// anyone nothing is set for.
-    pub fn would_see(
-        &self,
-        who: Option<&PublicKey>,
-        roles: &BTreeSet<Id>,
-        permissions: impl Fn(Id) -> Option<Permissions>,
-        overwrites: &BTreeMap<Subject, Overwrite>,
-    ) -> bool {
-        permissions::in_channel(&self.evaluation(who, roles, permissions, overwrites))
-            .contains(Permissions::VIEW_CHANNEL)
     }
 
     /// What a member holding `role` and no other could do in one channel,
@@ -1183,17 +1149,21 @@ impl Community {
         role: Id,
         overwrites: &BTreeMap<Subject, Overwrite>,
     ) -> Permissions {
-        if !self.roles.contains_key(&role) {
+        let Some(r) = self.roles.get(&role) else {
             return Permissions::NONE;
-        }
-        let held = Some(role).filter(|&role| role != EVERYONE);
-        let roles = held.into_iter().collect();
-        permissions::in_channel(&self.evaluation(
-            None,
-            &roles,
-            |id| self.permissions_of(id),
-            overwrites,
-        ))
+        };
+        let get = |id| overwrites.get(&Subject::Role(id)).copied();
+        let held = role != EVERYONE;
+        permissions::in_channel(&Evaluation {
+            is_owner: false,
+            everyone: self.roles[&EVERYONE].permissions,
+            roles: held.then_some(r.permissions).into_iter().collect(),
+            everyone_overwrite: get(EVERYONE).unwrap_or_default(),
+            role_overwrites: held.then(|| get(role)).flatten().into_iter().collect(),
+            member_overwrite: Overwrite::default(),
+            timed_out: false,
+            unverified: false,
+        })
     }
 
     /// Whether the verification level still holds a member back at `now`:
@@ -1568,23 +1538,7 @@ impl Community {
                 if before == after {
                     return Ok(());
                 }
-                self.require(who, Permissions::MANAGE_ROLES)
-                    .map_err(|_| EntryError::OpensChannel)?;
-                for subject in before.keys().chain(after.keys()) {
-                    let was = before.get(subject).copied().unwrap_or_default();
-                    let is = after.get(subject).copied().unwrap_or_default();
-                    if was == is {
-                        continue;
-                    }
-                    let changed = (was.allow.0 ^ is.allow.0) | (was.deny.0 ^ is.deny.0);
-                    self.require_grantable(who, Permissions::from_bits(changed))?;
-                    match subject {
-                        Subject::Role(EVERYONE) => {}
-                        Subject::Role(role) => self.require_role_below(who, *role)?,
-                        Subject::Member(member) if member == who => {}
-                        Subject::Member(member) => self.require_above(who, member)?,
-                    }
-                }
+                self.may_set(who, before, after)?;
                 self.check_hidden(who, author, change)
             }
             Some(
@@ -1595,6 +1549,37 @@ impl Community {
             ) => self.check_hidden(who, author, change),
             _ => Ok(()),
         }
+    }
+
+    /// Whether `who` may set all that differs between `before` and `after`
+    /// in one channel.
+    fn may_set(
+        &self,
+        who: &PublicKey,
+        before: &BTreeMap<Subject, Overwrite>,
+        after: &BTreeMap<Subject, Overwrite>,
+    ) -> Result<(), EntryError> {
+        if before == after {
+            return Ok(());
+        }
+        self.require(who, Permissions::MANAGE_ROLES)
+            .map_err(|_| EntryError::OpensChannel)?;
+        for subject in before.keys().chain(after.keys()) {
+            let was = before.get(subject).copied().unwrap_or_default();
+            let is = after.get(subject).copied().unwrap_or_default();
+            if was == is {
+                continue;
+            }
+            let changed = (was.allow.0 ^ is.allow.0) | (was.deny.0 ^ is.deny.0);
+            self.require_grantable(who, Permissions::from_bits(changed))?;
+            match subject {
+                Subject::Role(EVERYONE) => {}
+                Subject::Role(role) => self.require_role_below(who, *role)?,
+                Subject::Member(member) if member == who => {}
+                Subject::Member(member) => self.require_above(who, member)?,
+            }
+        }
+        Ok(())
     }
 
     /// Refuses an identity document of a version after which there may be no
@@ -1628,34 +1613,6 @@ impl Community {
         };
         after.change(&context, change.clone())?;
         Ok(after)
-    }
-
-    /// The channels `signed`, the next entry, opens to someone against the
-    /// rules for new entries. A server that keeps them never gives an app
-    /// such an entry; one that doesn't, or an older one, may. Any refusal of
-    /// an edit that moves who sees its channel counts.
-    pub fn opened_against_rules(&self, signed: &Signed) -> Vec<Id> {
-        let Ok((entry, author)) = open_entry(signed) else {
-            return Vec::new();
-        };
-        let Some(
-            change @ (PbChange::EditChannel(_)
-            | PbChange::SetOverwrite(_)
-            | PbChange::SetMemberRoles(_)
-            | PbChange::EditRole(_)
-            | PbChange::DeleteRole(_)),
-        ) = &entry.change
-        else {
-            return Vec::new();
-        };
-        let places = self.opens_hidden(&author, &author, change, true);
-        let mut opened: BTreeSet<Id> = places.into_iter().flatten().collect();
-        if let PbChange::EditChannel(c) = change
-            && self.check_standing(&author, &author, Some(change)).is_err()
-        {
-            opened.insert(c.channel);
-        }
-        opened.into_iter().collect()
     }
 
     /// Whether whoever made `invite` is banned from this community: it
@@ -1825,6 +1782,38 @@ impl Community {
         Ok(())
     }
 
+    /// Whether there was one; its channels keep the overwrites they had
+    /// through it.
+    fn drop_category(&mut self, id: Id) -> bool {
+        let Some(category) = self.categories.remove(&id) else {
+            return false;
+        };
+        let channels = self.channels.values_mut();
+        for channel in channels.filter(|ch| ch.category == Some(id)) {
+            if channel.synced {
+                channel.overwrites = category.overwrites.clone();
+            }
+            channel.category = None;
+            channel.synced = false;
+        }
+        true
+    }
+
+    fn drop_role(&mut self, id: Id) {
+        self.roles.remove(&id);
+        self.role_order.retain(|&role| role != id);
+        for member in self.members.values_mut() {
+            member.roles.remove(&id);
+        }
+        let subject = Subject::Role(id);
+        for channel in self.channels.values_mut() {
+            channel.overwrites.remove(&subject);
+        }
+        for category in self.categories.values_mut() {
+            category.overwrites.remove(&subject);
+        }
+    }
+
     fn change(&mut self, cx: &Context, change: PbChange) -> Result<Effect, EntryError> {
         let author = cx.author;
         self.check_bot_author(&author, &change)?;
@@ -1940,21 +1929,8 @@ impl Community {
             }
             PbChange::DeleteCategory(c) => {
                 self.require(&author, Permissions::MANAGE_CHANNELS)?;
-                let category = self
-                    .categories
-                    .remove(&c.category)
-                    .ok_or(EntryError::NotFound("category"))?;
-                // Channels keep the overwrites they had through the category.
-                for channel in self
-                    .channels
-                    .values_mut()
-                    .filter(|ch| ch.category == Some(c.category))
-                {
-                    if channel.synced {
-                        channel.overwrites = category.overwrites.clone();
-                    }
-                    channel.category = None;
-                    channel.synced = false;
+                if !self.drop_category(c.category) {
+                    return Err(EntryError::NotFound("category"));
                 }
                 Ok(Effect::None)
             }
@@ -2123,18 +2099,7 @@ impl Community {
                     return Err(EntryError::Invalid("@everyone cannot be deleted"));
                 }
                 self.require_role_below(&author, c.role)?;
-                self.roles.remove(&c.role);
-                self.role_order.retain(|&id| id != c.role);
-                for member in self.members.values_mut() {
-                    member.roles.remove(&c.role);
-                }
-                let subject = Subject::Role(c.role);
-                for channel in self.channels.values_mut() {
-                    channel.overwrites.remove(&subject);
-                }
-                for category in self.categories.values_mut() {
-                    category.overwrites.remove(&subject);
-                }
+                self.drop_role(c.role);
                 Ok(Effect::AccessChanged)
             }
             PbChange::MoveRole(c) => {
@@ -3693,7 +3658,9 @@ pub struct ReplayBenchmark {
 mod hidden;
 mod later_fields;
 mod lengths;
+mod shadow;
 pub use lengths::check_lengths;
+pub use shadow::{LetIn, Shadow, moves_sight};
 
 mod bots;
 pub use bots::{

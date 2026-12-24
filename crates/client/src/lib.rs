@@ -2949,9 +2949,11 @@ impl Engine {
             .import_store(state.store.into_iter().map(|e| (e.key, e.value)).collect());
         engine.statuses.introduced = state.introduced;
         *engine.openings = openings;
+        engine.openings.replay();
         for entry in &state.log {
             let _ = engine.take_entry(entry);
         }
+        engine.openings.replayed(engine.community.as_ref());
         engine.fetching_entries = false;
         engine.statuses_were_seen(&state.statuses_seen);
         engine.restore_unanswered(state.unanswered);
@@ -6883,11 +6885,7 @@ impl Engine {
         state.log.truncate(base + 1);
         state.changes_landed.retain(|&at| at <= base as u64);
         // What the winning side holds is new here.
-        state.judges_from = state.judges_from.min(base as u64 + 1);
-        // What stood there by then, the log says again.
-        state.judged_to = 0;
-        state.openings.clear();
-        state.opened_anyway.retain(|o| o.sequence <= base as u64);
+        opened::on_another_side(&mut state, base as u64);
         state.log.extend(side.entries.iter().cloned());
         if !lost.is_empty() {
             state.replay_from = state.replay_from.min(base as u64);
@@ -9373,9 +9371,11 @@ impl Engine {
         self.assignment = Assignment::new(mode);
         self.naming = None;
         self.saved_names = None;
+        self.openings.replay();
         for entry in &log {
             let _ = self.take_entry(entry);
         }
+        self.openings.replayed(self.community.as_ref());
         self.events.truncate(events);
         Ok(())
     }
@@ -9544,7 +9544,7 @@ impl Engine {
     fn keyring_content(&mut self, channel: Id, id: u64, opened: &Opened, newest: u64) {
         let readers = self.current_readers(channel);
         let mine = self.keys.device.public();
-        let let_in = self.let_in(channel, &opened.identity);
+        let let_in = self.gets_no_keys(channel, &opened.identity);
         let asks_names = match &opened.content.kind {
             Some(pb::content::Kind::KeyringRequest(r)) => r.for_names && opened.device != mine,
             _ => false,

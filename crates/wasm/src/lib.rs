@@ -2047,8 +2047,8 @@ impl Session {
         Ok(())
     }
 
-    /// The person chose to send in `channel` though the entry `entry`
-    /// opened it (its `opened`): what waits there goes out.
+    /// The person chose to send in `channel` though it was opened, as its
+    /// `opened` with this `entry` shows: what waits there goes out.
     pub fn send_anyway(&mut self, channel: f64, entry: f64, now_ms: f64) {
         let (channel, entry) = (channel as Id, entry as u64);
         self.engine.send_anyway(channel, entry, now_ms as u64);
@@ -2615,15 +2615,16 @@ impl Session {
                         "canShareScreen": p.contains(Permissions::SHARE_SCREEN),
                         "slowmode": ch.slowmode_seconds,
                         "slowWait": self.engine.slowmode_wait(*id),
-                        // Who opened it against the rules, and by which
-                        // entry: what is written there waits for the
-                        // person (`send_anyway`), or for someone who
-                        // manages it to take out whom it let in: `seen` has
-                        // the first of those, of `count`, and `everyone` is
-                        // true where whoever joins sees it. Else null.
+                        // Who opened it against the rules: what is written
+                        // there waits for the person (`send_anyway` with
+                        // `entry`, which stands for whom it is open to), or
+                        // for someone who manages it to take out whom it let
+                        // in: `seen` has the first of those, of `count`, and
+                        // `everyone` is true where whoever joins sees it.
+                        // Else null.
                         "opened": self.engine.opening(*id).map(|o| json!({
                             "by": hex(&o.by),
-                            "entry": o.sequence,
+                            "entry": o.mark(),
                             "seen": o.outside().iter().take(2).map(hex).collect::<Vec<_>>(),
                             "count": o.outside().len(),
                             "everyone": o.is_to_everyone(),

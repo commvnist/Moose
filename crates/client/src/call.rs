@@ -48,6 +48,8 @@ pub const PRESENCE_EVERY_MS: u64 = 60_000;
 /// How long a device whose call package couldn't be claimed waits before
 /// it is tried again, and how long a refused commit waits before the next.
 const CALL_RETRY_MS: u64 = COMMIT_WAIT_MS;
+/// Why this device left a call with someone let in against the rules.
+const LET_IN: &str = "You left the call: someone in it was let into this channel without the right to be. Open the channel to see who.";
 
 /// One member's frame key in a call's current epoch.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -262,10 +264,14 @@ impl Engine {
     }
 
     /// Who may be in `channel`'s call at the log's head, if this device
-    /// may.
+    /// may, but for those let in against the rules: this device adds none of
+    /// them.
     fn call_readers_with_me(&self, channel: Id) -> Option<Readers> {
         let c = self.community.as_ref()?;
-        let readers = Readers::of_call(c, channel, &|_| None, self.now);
+        let mut readers = Readers::of_call(c, channel, &|_| None, self.now);
+        let me = self.identity();
+        let devices = &mut readers.devices;
+        devices.retain(|_, who| *who == me || !self.let_in(channel, who));
         readers
             .devices
             .contains_key(&self.device.device_key())
@@ -360,6 +366,9 @@ impl Engine {
     pub(crate) fn sync_calls(&mut self) {
         let channels: Vec<Id> = self.calls.keys().copied().collect();
         for channel in channels {
+            if self.leaves_let_in(channel) {
+                continue;
+            }
             let call = self.calls.get_mut(&channel).expect("listed above");
             // A server reached again may have taken the silence as leaving.
             let present = call.present_at.is_some();
@@ -717,6 +726,9 @@ impl Engine {
         }
         if moved || lost {
             self.give_keys(channel)?;
+            if !self.calls.contains_key(&channel) {
+                return Ok(());
+            }
         }
         if behind {
             self.fetch_entries();
@@ -1055,8 +1067,29 @@ impl Engine {
         }
     }
 
+    /// Leaves `channel`'s call where its group holds someone let in there
+    /// against the rules, whom another app added: they would hear this
+    /// person. Whether it did.
+    fn leaves_let_in(&mut self, channel: Id) -> bool {
+        let group = self.calls.get(&channel).and_then(|c| c.group.as_ref());
+        let me = self.identity();
+        let let_in = group.is_some_and(|g| {
+            let members = g.members().into_iter();
+            members
+                .map(|(who, _)| who)
+                .any(|who| who != me && self.let_in(channel, &who))
+        });
+        if let_in {
+            self.leave_with(channel, LET_IN);
+        }
+        let_in
+    }
+
     /// Gives the app the current epoch's frame keys and who left.
     fn give_keys(&mut self, channel: Id) -> Result<(), ClientError> {
+        if self.leaves_let_in(channel) {
+            return Ok(());
+        }
         let call = self.calls.get_mut(&channel).expect("a call");
         let (keys, epoch) = match &call.group {
             Some(group) => (
@@ -1099,7 +1132,59 @@ fn drop_group(device: &Device, group: Option<Group>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::opened::tests::{member, private, sight};
     use crate::tests::{T0, engine};
+    use moose_core::community::invite_code_hash;
+    use moose_core::keys::SigningKey;
+
+    #[test]
+    fn a_call_holds_nobody_let_in_against_the_rules() {
+        let (mut r, by, mallory) = private();
+        let channel = r.channel;
+        let them = engine();
+        let eve = SigningKey::from_seed(&them.keys.identity.to_seed());
+        let invite = pb::CreateInvite {
+            code_hash: invite_code_hash(b"eve").to_vec(),
+            ..Default::default()
+        };
+        r.write(&by, Change::CreateInvite(invite), None);
+        let join = pb::Join {
+            invite_code: b"eve".to_vec(),
+            identity_document: Some(them.keys.document.clone()),
+            ..Default::default()
+        };
+        r.write(&eve, Change::Join(join), None);
+        r.write(&mallory, sight(channel, member(&eve), true), None);
+        let device = them.call_device.device_key();
+        let all = Readers::of_call(r.log(), channel, &|_| None, r.e.now);
+        assert!(all.devices.contains_key(&device));
+        let mine = r.e.call_readers_with_me(channel).unwrap();
+        assert!(!mine.devices.contains_key(&device));
+
+        // Another app added her all the same.
+        let mut group =
+            r.e.call_device
+                .create_call_group(channel, 0, all.head)
+                .unwrap();
+        let package = them.call_device.key_package().unwrap();
+        let packages = |d: &PublicKey| (*d == device).then(|| package.clone());
+        let device = &r.e.call_device;
+        device
+            .reconcile(&mut group, &all, &packages, false)
+            .unwrap()
+            .unwrap();
+        group.merge_own_commit(device).unwrap();
+        let call = Call {
+            group: Some(group),
+            ..Call::default()
+        };
+        r.e.calls.insert(channel, call);
+        let _ = r.e.take();
+        r.e.give_keys(channel).unwrap();
+        let (_, told) = r.e.take();
+        assert!(matches!(&told[..], [Event::CallLeft { channel: c, .. }] if *c == channel));
+        assert!(r.e.calls.is_empty());
+    }
 
     #[test]
     fn a_call_is_due_only_while_something_can_be_done_for_it() {
