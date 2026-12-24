@@ -13917,3 +13917,74 @@ test("in channels a server let someone open, words wait and a call is left, unti
     await stop(calls);
   }
 });
+
+test("a change made as the connection drops is made once, or said not to be where another came first", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const { page, sql, signIn, end } = await oneHome(browser, 146, "ch", cuttable);
+  try {
+    const other = await signIn();
+    const entries = () => Number(sql("SELECT count(*) FROM governance_log"));
+    const channel = (p: Page, name: string) => p.getByRole("navigation", { name: "Channels" }).getByRole("button", { name, exact: true });
+    const renames = async (p: Page, from: string, to: string) => {
+      await p.getByRole("button", { name: `Edit #${from}` }).click();
+      await p.getByLabel("Channel name").fill(to);
+      await p.getByRole("button", { name: "Save" }).click();
+    };
+    /// Renames with what is sent (mute) or answered (deaf) lost, and drops
+    /// the connection then.
+    const drops = async (how: "mute" | "deaf", from: string, to: string) => {
+      const before = entries();
+      await gatewayOf(page).evaluate((how) => void ((globalThis as any).__gateway[how] = true), how);
+      await renames(page, from, to);
+      if (how === "deaf") await expect.poll(entries).toBe(before + 1);
+      else await page.waitForTimeout(500);
+      await gatewayOf(page).evaluate(() => {
+        const g = (globalThis as any).__gateway;
+        g.offline = true;
+        g.mute = g.deaf = false;
+        g.release();
+      });
+    };
+    const back = () => gatewayOf(page).evaluate(() => void ((globalThis as any).__gateway.offline = false));
+    const lost = page.getByText("This wasn't saved");
+    await expect(channel(other, "general")).toBeVisible();
+
+    // It never left, and then: the server made it, and the answer was lost.
+    for (const [how, from, to] of [["mute", "general", "knitting"], ["deaf", "knitting", "sewing"]] as const) {
+      const before = entries();
+      await drops(how, from, to);
+      expect(entries()).toBe(before + (how === "deaf" ? 1 : 0));
+      await back();
+      await expect(channel(other, to)).toBeVisible({ timeout: 60_000 });
+      await page.getByRole("dialog").getByRole("button", { name: "Close" }).click();
+      await expect(channel(page, to)).toBeVisible({ timeout: 60_000 });
+      await page.waitForTimeout(1500);
+      expect(entries()).toBe(before + 1);
+      await expect(lost).toHaveCount(0);
+    }
+
+    // Somebody renamed it meanwhile. What asks about a sign-in goes before.
+    await page.getByRole("button", { name: "It was me" }).click();
+    const before = entries();
+    await drops("mute", "sewing", "weaving");
+    await renames(other, "sewing", "lace");
+    await expect.poll(entries).toBe(before + 1);
+    await back();
+    await page.getByRole("dialog").getByRole("button", { name: "Close" }).click();
+    const said = page.getByText("This wasn't saved: your change to a channel. It was changed since. Check how things are now, then try again.");
+    await expect(said).toBeVisible({ timeout: 60_000 });
+    await expect(channel(page, "lace")).toBeVisible();
+    await screen(page, "134-change-lost");
+    expect(entries()).toBe(before + 1);
+    // Until it is read, also by an app started anew.
+    await page.reload();
+    await expect(said).toBeVisible({ timeout: 30_000 });
+    await page.getByRole("button", { name: "OK", exact: true }).click();
+    await expect(lost).toHaveCount(0);
+    await page.reload();
+    await expect(channel(page, "lace")).toBeVisible({ timeout: 30_000 });
+    await expect(lost).toHaveCount(0);
+  } finally {
+    await end();
+  }
+});
