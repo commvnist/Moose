@@ -196,6 +196,11 @@ if [ -d /run/systemd/system ]; then nightly="/etc/systemd/system/moose-backup.ti
 check "doctor has nothing to say of nightly backups that are on" "! doctor_says \"isn't backed up each night\" > /dev/null"
 : > "${nightly%% *}"
 check "doctor says so when they are off, and how to turn them on" "doctor_says \"It isn't backed up each night\" && grep -qF 'sudo rm -f $nightly && sudo ' '$WORK/out'"
+away
+check "without them, a while without a backup isn't taken for a disk that went back" "[ -z \"\$(told gap)\" ]"
+does_here auto-update on
+check "and turning on night updates says that they need them" "grep -q 'That comes after the nightly backup, and there is none' '$WORK/out'"
+does_here auto-update off
 rm -f $nightly
 MOOSE_RELEASE="$WORK/r2" does_here update
 check "which does" "! doctor_says \"isn't backed up each night\" > /dev/null"
@@ -218,6 +223,14 @@ docker exec moose-valkey-1 valkey-cli hset rooms a b >/dev/null
 night "$WORK/r3"
 check "so does any while people are in a call" "runs 99.2.0 && grep -q 'People were in a call' '$WORK/out'"
 docker exec moose-valkey-1 valkey-cli del rooms >/dev/null
+# Nobody is in one when it is about to start, and then somebody is.
+cat > "$WORK/stand-in/docker" <<EOF
+#!/bin/sh
+case "\$*" in *' hlen '*) if [ -e "$WORK/called" ]; then echo 1; else : > "$WORK/called"; echo 0; fi; exit ;; esac
+exec "$docker" "\$@"
+EOF
+(PATH="$WORK/stand-in:$PATH"; night "$WORK/r3") || exit 1
+check "or when a call starts while it is made ready, and it isn't noted as failed" "[ -e '$WORK/called' ] && runs 99.2.0 && [ -z \"\$(told update-failed)\" ] && grep -q 'waits until tomorrow night' '$WORK/out'"
 night "$WORK/r3"
 check "then it is installed, and the server hears of it" "runs 99.3.0 && told updated | grep -q 'Z 99.2.0 99.3.0\$'"
 (broken=1; release "$WORK/r5" 99.5.0 "$WORK/key" "$WORK/key")

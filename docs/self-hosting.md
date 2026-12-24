@@ -361,7 +361,8 @@ as `sudo moose update` does it: checked, backed up first, and taken back if
 they don't start.
 
 - A version is installed once it has been out for 3 days, so that a fault
-  others meet first can still be mended. For one that can't wait, type
+  others meet first can still be mended. If a newer one comes out meanwhile,
+  the 3 days start again with that. For one that can't wait, type
   `sudo moose update` yourself.
 - While people are in a call it waits, for up to 2 hours, and otherwise until
   the next night. The server is away for some seconds, as at any update.

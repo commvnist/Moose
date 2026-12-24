@@ -1063,7 +1063,7 @@ gap_until() { # gap_until <now>: called where `tell_it` has its `still`
     before="$(told written)" gap="$(still gap)"
     c="$(container moosed)"
     if [ -n "$before" ] && ! printf '%s' "$given" | grep -q '^gap:' && [ $(($(seconds_of "$1") - $(seconds_of "$before"))) -gt 129600 ] \
-        && [ -n "$c" ] && [ "$(seconds_of "$(docker inspect -f '{{.State.StartedAt}}' "$c" 2>/dev/null)")" -gt "$(seconds_of "$before")" ]; then
+        && is_nightly_on && [ -n "$c" ] && [ "$(seconds_of "$(docker inspect -f '{{.State.StartedAt}}' "$c" 2>/dev/null)")" -gt "$(seconds_of "$before")" ]; then
         printf '%s %s' "$before" "$1"
     elif [ -n "$gap" ] && [ $(($(seconds_of "$1") - $(seconds_of "${gap#* }"))) -lt 2592000 ]; then printf '%s' "$gap"; fi
 }
@@ -2245,6 +2245,12 @@ apply_next() { # apply_next <domain> <what to call the change: The update, say>
         take_backup
         ok "Backup taken and read back: $DIR/backups/$BACKUP"
     fi
+    # Someone may have started a call since.
+    if [ -n "$AT_NIGHT" ] && is_in_call; then
+        tell update-failed "$TRIED"
+        warn "People are in a call, so the new version waits until tomorrow night"
+        exit 0
+    fi
     doing "Starting the server"
     ! switch "$1" "$before" || { tell undone ""; return 0; }
     good="$(cat "$GOOD/version")"
@@ -2806,6 +2812,7 @@ say_updates_on() {
     ok "New versions are installed at night, $DAYS_OUT days after they come out"
     say "Each is checked and backed up first, as by sudo $MOOSE update. One that doesn't"
     say "start is taken back and not tried again. It waits while a call is on."
+    warn_not_nightly
     ! is_held || say "Since the rollback the server stays on its version, also at night, until: sudo $MOOSE update --newest"
 }
 
@@ -3679,13 +3686,16 @@ look_at_change() {
 
 # Turned off, or never set up: an owner who did that on purpose reads it and
 # goes on.
-look_at_nightly() {
-    local f now name
+look_at_nightly() { is_nightly_on || attention "It isn't backed up each night$NIGHTLY_OFF" "$TURN_ON"; }
+# Sets NIGHTLY_OFF and TURN_ON where it isn't.
+is_nightly_on() {
+    local f name
+    NIGHTLY_OFF="" TURN_ON="To have that: sudo $MOOSE update"
     if [ -d /run/systemd/system ]; then
         if [ -s "$TIMER" ] && is_our_nightly "$TIMER" && [ -s "$TIMED" ] && is_our_nightly "$TIMED"; then
             ! systemctl is-enabled --quiet moose-backup.timer 2>/dev/null || ! systemctl is-active --quiet moose-backup.timer 2>/dev/null || return 0
-            attention "It isn't backed up each night, as that is turned off" "To turn it on: sudo systemctl enable --now moose-backup.timer"
-            return
+            NIGHTLY_OFF=", as that is turned off" TURN_ON="To turn it on: sudo systemctl enable --now moose-backup.timer"
+            return 1
         fi
         f="$TIMER $TIMED"
     else
@@ -3693,10 +3703,11 @@ look_at_nightly() {
         f="$CRON"
     fi
     # An empty file means that it was turned off, so an update leaves it.
-    now=""
-    for name in $f; do [ ! -e "$name" ] || now="sudo rm -f $f && "; done
-    attention "It isn't backed up each night" "To have that: ${now}sudo $MOOSE update"
+    for name in $f; do [ ! -e "$name" ] || TURN_ON="To have that: sudo rm -f $f && sudo $MOOSE update"; done
+    return 1
 }
+# Both belong to the nightly backup.
+warn_not_nightly() { is_nightly_on || warn "That comes after the nightly backup, and there is none$NIGHTLY_OFF. $TURN_ON"; }
 
 look_at_recover() {
     recovers_at_start || attention "If the power goes in the middle of a change, the server won't go back by itself" "To set that up: sudo $MOOSE update"
@@ -3733,7 +3744,7 @@ look_at_server() {
     if [ -n "$newest" ] && is_newer "$newest" "$value"; then out="$newest is out, since $(day_of "$(told newest-date)")"; else out=""; fi
     tried="$(told update-failed)"
     [ -z "$tried" ] || attention "${tried#* } was tried at night on $(day_of "${tried% *}") and did not run here, so $value runs on" "To try again and see why: sudo $MOOSE update"
-    ! updates_on || ok "New versions are installed at night, $DAYS_OUT days after they come out"
+    ! updates_on || ! is_nightly_on || ok "New versions are installed at night, $DAYS_OUT days after they come out"
     if is_held; then attention "It runs $value and stays on it, since a rollback${out:+. $out}" "For the newest version: sudo $MOOSE update --newest"
     elif [ -n "$out" ]; then attention "It runs version $value, and $out" "To go over to it: sudo $MOOSE update. What is new: $RELEASES"
     elif [ -n "$newest" ] && [ "$(($(date +%s) - $(seconds_of "$(told asked)")))" -lt 259200 ]; then ok "It runs version $value, the newest there was on $(day_of "$(told asked)")"
