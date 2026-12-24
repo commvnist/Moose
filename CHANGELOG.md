@@ -52,10 +52,10 @@ this version; until then they go as before.
   systems you use, and the second you signed in on each. A device you sign in
   on from now on shows them to your own devices alone. The first of your devices
   to open this version takes the names of those already there out of what your
-  server gives anyone who asks. In channels and conversations such a device is
-  in already, its name can still be read by the server and members' apps, until
-  you sign out on it and in again. Until your other devices have this version,
-  they show "Unnamed device".
+  server gives anyone who asks. Channels and conversations such a device is in
+  already keep its old name in their records, where the server and members' apps
+  can still read it. Until your other devices have this version, they show
+  "Unnamed device".
 - **Camera files that can't be cleaned lose their name** when "Remove hidden
   data" is ticked, as it often is the time they were made.
 - **The server writes down less.** It keeps the day, not the time, of a

@@ -201,6 +201,8 @@ export function linkFromAppLink(text) {
  */
 export function mayNavigate(from, to) {
   if (from.protocol === "moose-app:") return linkToOpen(to.href) !== null || isAppRoot(to);
+  // The window an account moves in, loading its page again.
+  if (isMovePage(from)) return to.href === from.href;
   if (!isAppPage(from) || !isAppPage(to)) return false;
   return to.pathname !== "/" || to.origin === from.origin || linkToOpen(to.href) !== null;
 }

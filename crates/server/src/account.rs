@@ -2885,6 +2885,7 @@ pub async fn session_put(
     let proved = sqlx::query_scalar(
         "UPDATE account_sessions
          SET device_key = $2,
+             made_under = coalesce(made_under, device_key),
              proved_device = CASE WHEN proved_device = $2 AND device_key = $2 THEN $2 END
          WHERE token_hash = $1 RETURNING proved_device IS NOT NULL",
     )
@@ -2962,12 +2963,13 @@ pub async fn session_prove(
 }
 
 /// Has `session`'s sign-in never told to its own device, which showed its
-/// key; names that device in the notice of one that named none, as when it
-/// came back by a signed-in device's link; and takes the notice back where that device is on the account, was
-/// never taken off it by the person, and has been for as long as a notice is
-/// kept: the person's own, signing in again. A newer one is still told, or
-/// someone who added theirs by a sign-in could sign in until the notice of
-/// the first was pushed out, and take back the rest.
+/// key; names that device in the notice of one that named none, or that a
+/// link made under a key only for that; and takes the notice back where that
+/// device is on the account, was never taken off it by the person, and has
+/// been for as long as a notice is kept: the person's own, signing in again.
+/// A newer one is still told, or someone who added theirs by a sign-in could
+/// sign in until the notice of the first was pushed out, and take back the
+/// rest.
 async fn settle_own_sign_in(
     app: &App,
     name: &str,
@@ -2992,13 +2994,27 @@ async fn settle_own_sign_in(
     if !on_account(&mut conn, &document, &device.to_vec()).await? {
         return Ok(());
     }
+    // Of a link's, only the notice written with this very session, at one
+    // time: whoever signs in later can name the same key, and is told as
+    // before. And only a key no device of the account has.
     let named = sqlx::query(
-        "UPDATE account_notices SET device_key = $3
-         WHERE name = $1 AND kind = 'sign-in' AND session = $2 AND device_key IS NULL",
+        "WITH named AS (
+             UPDATE account_notices n SET device_key = $3
+             FROM account_sessions s
+             WHERE s.token_hash = $2 AND n.name = $1 AND n.kind = 'sign-in'
+               AND (n.session = $2 AND n.device_key IS NULL
+                    OR n.device_key = s.made_under AND n.at = s.created_at AND NOT EXISTS (
+                        SELECT 1 FROM listed_devices l
+                        WHERE l.identity_key = $4 AND l.device_key = n.device_key))
+             RETURNING n.id)
+         INSERT INTO account_notices_seen (notice, session, device_key)
+         SELECT id, $2, $3 FROM named
+         ON CONFLICT (notice, session) DO UPDATE SET device_key = EXCLUDED.device_key",
     )
     .bind(name)
     .bind(session)
     .bind(device.to_vec())
+    .bind(document.identity_key.as_bytes().as_slice())
     .execute(&mut *conn)
     .await?
     .rows_affected();

@@ -11980,8 +11980,6 @@ async function readNotices() {
       ownSignIn = null;
       void noticesSeen([own.id]).catch((error: unknown) => console.warn("moose: this device's own sign-in is told of here:", error));
     }
-    const linked = accountNotices.filter((n) => n.kind === "sign-in" && n.device_key && askedUnder.has(n.device_key)).map((n) => n.id);
-    if (linked.length) void noticesSeen(linked).catch((error: unknown) => console.warn("moose: this device's own sign-in is told of here:", error));
     push();
   } catch (error) {
     console.warn("moose: the account's notices weren't read:", error);
@@ -12558,9 +12556,6 @@ let signInDevice: PendingDevice | null = null;
 /// The account a signed-in device sent to this one, which kept its own and is
 /// signed out of it, until the person confirms it.
 let sentAgain: LinkedAccount | null = null;
-/// The keys this device asked for such a session under. Its home tells of
-/// each as a sign-in, which here was this device's own.
-const askedUnder = new Set<string>();
 
 async function pendingDevice(): Promise<PendingDevice> {
   signInDevice ??= (await store?.loadSigningIn<PendingDevice>()) ?? null;
@@ -12733,7 +12728,6 @@ async function linkCode(): Promise<{ code: string }> {
   // that kept its account asks under a key made for this, and names its own
   // once it has the session (`linkAgain`).
   const { deviceKey } = saved ? (JSON.parse(new_device()) as { deviceKey: string }) : await pendingDevice();
-  if (saved) askedUnder.add(deviceKey);
   await relayPut(link, 2, link_seal_to_signed_in(signedIn, JSON.stringify({ deviceKey })));
   return { code: link_code(link.public, signedIn) };
 }
@@ -13690,7 +13684,10 @@ async function readProfile(address: string) {
   const before = profiles.get(address);
   try {
     const response = await published(domain, "profile", address.slice(0, at));
-    if (!response) return void unreachable.set(domain, Date.now() + ASK_AGAIN_MS);
+    if (!response || (response.status >= 500 && domain !== serverName(saved!.home))) {
+      unreachable.set(domain, Date.now() + ASK_AGAIN_MS);
+      return;
+    }
     if (response.status !== 200 && response.status !== 404) return;
     const profile =
       response.status === 200 ? openProfile(key, address, new Uint8Array(await response.arrayBuffer())) : null;

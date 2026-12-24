@@ -14,3 +14,8 @@ ALTER TABLE claimed_key_packages ADD COLUMN call BOOLEAN NOT NULL DEFAULT false;
 -- Whether `place` is hashed with the key outside the database as well
 -- (places.rs). Those of a version before are, once this one runs.
 ALTER TABLE sign_in_places ADD COLUMN sealed BOOLEAN NOT NULL DEFAULT false;
+-- The key a session named before it first said which device it is of; mostly
+-- that device's own. One that came back by a link was made under a key only
+-- for that, which the notice of its sign-in holds until the device shows its
+-- own.
+ALTER TABLE account_sessions ADD COLUMN made_under BYTEA;

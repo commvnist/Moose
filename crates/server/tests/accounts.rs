@@ -5885,6 +5885,75 @@ async fn a_sign_in_that_named_no_device_is_told_by_the_one_that_showed_its_key()
     assert_eq!(told().await, json!(key));
 }
 
+#[tokio::test]
+async fn a_device_back_by_a_link_is_named_in_the_notice_and_not_told_itself() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let made = password_register(&http, "owner", "pw", &owner, claim(&server)).await;
+    let laptop = token_of(&made);
+    assert_eq!(prove(&http, &laptop, &owner.device).await, 204);
+    let (phone, tablet) = (SigningKey::generate(), SigningKey::generate());
+    let listing = document_listing(
+        &owner,
+        &format!("owner@{DOMAIN}"),
+        2,
+        &[phone.public(), tablet.public()],
+        &owner.recovery,
+    );
+    assert_eq!(put_identity(&http, &laptop, &listing).await.status, 204);
+    let key = |device: &SigningKey| B64.encode(device.public().to_vec());
+    let tablets = token_of(&password_login_naming(&http, "owner", "pw", Some(key(&tablet))).await);
+    assert_eq!(prove(&http, &tablets, &tablet).await, 204);
+
+    // The laptop links it under a key made for that.
+    let under = key(&SigningKey::generate());
+    let asked = json!({ "device_key": under });
+    let reply = http
+        .post_json_as("/v1/account/sessions", &laptop, asked)
+        .await;
+    let phones = token_of(&reply);
+    let told = async |token: &str| notices(&http, token, "sign-in").await;
+    assert_eq!(told(&tablets).await[0]["device_key"], json!(under));
+    let named = json!({ "device_key": key(&phone) });
+    let reply = http.put_as("/v1/account/session", &phones, named).await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(prove(&http, &phones, &phone).await, 204);
+    assert_eq!(told(&tablets).await[0]["device_key"], json!(key(&phone)));
+    let own = told(&phones).await;
+    assert!(own.iter().all(|n| n["device_key"] != json!(key(&phone))));
+
+    // Someone who read that key and signs in naming it is told all the same.
+    let thief = password_login_naming(&http, "owner", "pw", Some(under.clone())).await;
+    assert_eq!(thief.status, 200, "{:?}", thief.body);
+    assert_eq!(prove(&http, &phones, &phone).await, 204);
+    for token in [&phones, &tablets] {
+        assert_eq!(told(token).await[0]["device_key"], json!(under));
+    }
+}
+
+#[tokio::test]
+async fn a_sign_in_naming_the_key_from_before_a_key_change_is_told_to_the_device_that_had_it() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let (owner, new) = (Person::new(), Person::new());
+    let laptop = token_of(&password_register(&http, "owner", "old", &owner, claim(&server)).await);
+    let old = B64.encode(owner.device.public().to_vec());
+    let named = json!({ "device_key": old });
+    let reply = http.put_as("/v1/account/session", &laptop, named).await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    let address = format!("owner@{DOMAIN}");
+    let change = key_change(&owner, &new, &address, &owner.recovery, Some("new"));
+    assert_eq!(rotate(&http, &laptop, &change).await.0.status, 204);
+
+    let thief = password_login_naming(&http, "owner", "new", Some(old.clone())).await;
+    assert_eq!(thief.status, 200, "{:?}", thief.body);
+    assert_eq!(prove(&http, &laptop, &new.device).await, 204);
+    let told = notices(&http, &laptop, "sign-in").await;
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0]["device_key"], json!(old));
+}
+
 /// The new password is to be rid of whoever learned the old one: of the
 /// other sessions only those stay that showed the key of a listed device.
 #[tokio::test]

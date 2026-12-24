@@ -51,6 +51,7 @@ async fn times_kept_by_0_13_become_days_and_it_can_go_on_writing_its_own() {
     let pool = fresh_database().await;
     sqlx::raw_sql(
         "ALTER TABLE sign_in_places DROP COLUMN sealed;
+         ALTER TABLE account_sessions DROP COLUMN made_under;
          ALTER TABLE claimed_key_packages DROP COLUMN call,
              ALTER COLUMN claimed_at SET DEFAULT now();
          DELETE FROM _sqlx_migrations WHERE version = 290;

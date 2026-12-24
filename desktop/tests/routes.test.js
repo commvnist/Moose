@@ -201,6 +201,8 @@ test("only an app's front page opens the window an account moves in, and no page
   }
   for (const from of [HOME, SETUP, new URL("https://b.example/")]) assert.ok(!mayNavigate(from, move), from.href);
   assert.ok(!mayNavigate(move, new URL("https://c.example/invite#x")));
+  assert.ok(!mayNavigate(move, new URL("https://b.example/")));
+  assert.ok(mayNavigate(move, move), "its Reload button");
   assert.ok(isMovePage(move) && !isAppPage(move));
 });
 

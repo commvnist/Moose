@@ -890,7 +890,7 @@ function EraseDevice({ why, title, onBack }: { why: string; title: string; onBac
     </button>
   );
   return (
-    <Centered>
+    <SignedOut>
       <Logo />
       <h1>{title}</h1>
       <p className="muted">{why}</p>
@@ -962,7 +962,7 @@ function EraseDevice({ why, title, onBack }: { why: string; title: string; onBac
         </>
       )}
       {error && <Notice kind="error">{error}</Notice>}
-    </Centered>
+    </SignedOut>
   );
 }
 
@@ -2103,7 +2103,8 @@ function Shell({
   useEffect(() => {
     // The invite's code or the link is held here now; keep it out of the
     // address bar.
-    if (join || link) forgetLink();
+    // A setup link that someone signed in opened has nothing left to do.
+    if (join || link || location.pathname === "/claim") forgetLink();
   }, [join, link]);
   return (
     <div className="shell">
