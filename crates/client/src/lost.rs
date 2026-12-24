@@ -48,6 +48,8 @@ const NAMES_ASKS: u32 = 3;
 
 const OR_ANEW: &str = "The names here can't be read on this device. A message from someone who can read them brings them back, or you can name everything anew.";
 const NOT_YET: &str = "The names here can't be read on this device yet. Try again once it is connected and has read the newest messages.";
+/// Said once such an entry was refused twice.
+const NOT_NAMED: &str = "The names couldn't be named anew just now. Try again in a moment.";
 const BY_MESSAGE: &str = "The names here can't be read on this device. A message from someone who can read them brings them back.";
 
 impl Engine {
@@ -84,7 +86,8 @@ impl Engine {
 
     /// From when on this member may name the names anew though they manage
     /// nothing here ([`Engine::name_anew`]), Unix ms: nobody who can read
-    /// them came in all that time. None where they never may, or needn't.
+    /// them came in all that time, nor did anyone name a key, who tells it.
+    /// None where they never may, or needn't.
     pub fn may_name_anew_at(&self) -> Option<u64> {
         let c = self.community.as_ref()?;
         let may = c.names_key_newest.is_some()
@@ -93,9 +96,14 @@ impl Engine {
             && c.base_permissions(&self.identity())
                 .contains(Permissions::CHANGE_NICKNAME)
             && self.has_read_all();
-        self.names_lacked_since
-            .filter(|_| may)
-            .map(|since| since + NAMED_ANEW_AFTER_MS)
+        let steps = c.names_steps.values();
+        let named = steps.map(|s| s.at.saturating_mul(1000)).max();
+        let since = self.names_lacked_since.filter(|_| may)?;
+        Some(
+            since
+                .max(named.unwrap_or(0))
+                .saturating_add(NAMED_ANEW_AFTER_MS),
+        )
     }
 
     /// Notes from when on this device lacks every key of the names here.
@@ -172,6 +180,26 @@ impl Engine {
         self.submit_next();
         self.pump();
         true
+    }
+
+    /// The server refused such an entry, or another came first: the same
+    /// goes once more where it still may, and then its member is told.
+    pub(crate) fn not_named_anew(&mut self, stale: bool) {
+        if stale && !self.retried {
+            self.retried = true;
+            let me = self.identity().to_vec();
+            let again = Change::SetNickname(pb::SetNickname {
+                member: me,
+                nickname: names::PLACEHOLDER.to_owned(),
+                sealed_nickname: vec![0],
+            });
+            // Written as the log has it by then ([`Engine::nickname_anew`]).
+            self.changes.push_front(again.into());
+            return self.fetch_entries();
+        }
+        self.retried = false;
+        self.fail(None, NOT_NAMED);
+        self.submit_next();
     }
 
     /// Whether such a change is on its way.

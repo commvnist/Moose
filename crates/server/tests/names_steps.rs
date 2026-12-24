@@ -673,6 +673,59 @@ async fn two_who_write_names_anew_at_once_read_each_others() {
     joined_by_the_next(app, bob, &["lobby", "plans"]).await;
 }
 
+/// Bob and Carol, who manage nothing, have held no key for three days, and
+/// both say that names are to be named anew: one does it, the other is told,
+/// and once whoever holds the older key is back everyone reads all of them.
+#[tokio::test]
+async fn two_who_name_everything_anew_at_once_name_one_key_and_get_the_old_names_back() {
+    let (server, _owner, mut app, _) = set_up(|_| ()).await;
+    let mut bob = App::joining(&server, &Person::new()).await;
+    let mut carol = App::joining(&server, &Person::new()).await;
+    run("both joined", [&mut app, &mut bob, &mut carol], |a| {
+        a.iter().all(|a| members(a) == 3 && shows(a, "general"))
+    })
+    .await;
+    let kept = app.engine.snapshot();
+    drop(app);
+    let without_keys = |app: App| {
+        let mut state = pb::ClientState::decode(app.engine.snapshot().as_slice()).unwrap();
+        state.names_keys.clear();
+        state.names_keys_from.clear();
+        state.names_lacked_since_ms = app.clock() - 3 * 24 * 60 * 60 * 1000 - 1_000;
+        Engine::restore(&state.encode_to_vec(), DOMAIN).unwrap()
+    };
+    let mut bob = App::connect(&server, without_keys(bob), 0).await;
+    let mut carol = App::connect(&server, without_keys(carol), 0).await;
+    let may = |a: &App| {
+        let at = a.engine.may_name_anew_at();
+        at.is_some_and(|at| at <= a.clock())
+    };
+    let both = [&mut bob, &mut carol];
+    run("both may", both, |a| a.iter().all(|a| may(a))).await;
+    assert!(!shows(&bob, "general") && !shows(&carol, "general"));
+    for app in [&mut bob, &mut carol] {
+        let at = app.clock();
+        assert!(app.engine.name_anew(at));
+    }
+    let both = [&mut bob, &mut carol];
+    run("one key, told", both, |a| a.iter().all(|a| roots(a) == 1)).await;
+    let log = bob.engine.community().unwrap();
+    assert_eq!(log.names_steps.len(), 1);
+    let failed = |a: &App| a.events.iter().any(|e| matches!(e, Event::Failed { .. }));
+    assert!(failed(&bob) != failed(&carol), "whose came second is told");
+
+    let engine = Engine::restore(&kept, DOMAIN).unwrap();
+    let mut app = App::connect(&server, engine, 0).await;
+    let all = [&mut app, &mut bob, &mut carol];
+    run("the new key", all, |[a, _, _]| roots(a) == 2).await;
+    let at = app.clock();
+    assert!(app.engine.change(channel("plans"), at));
+    run("every name", [&mut app, &mut bob, &mut carol], |a| {
+        a.iter().all(|a| shows(a, "general") && shows(a, "plans"))
+    })
+    .await;
+}
+
 /// Both read `names`; the next name written joins the keys that open them.
 async fn joined_by_the_next(mut app: App, mut bob: App, names: &[&str]) {
     let whole = |a: &App| names.iter().all(|n| shows(a, n));

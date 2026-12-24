@@ -5880,6 +5880,10 @@ impl Engine {
                 };
                 let renews = |a: &Asked| self.renews_names_key(&a.change);
                 if submitted.as_ref().is_some_and(renews) {
+                    if self.names_keys.roots().is_empty() {
+                        self.not_named_anew(code == ErrorCode::StaleHead);
+                        return Ok(());
+                    }
                     // Another entry landed first, or this server takes none
                     // like it: nobody asked for it, so nobody is told.
                     self.retried = false;
@@ -6592,12 +6596,17 @@ impl Engine {
         let renews = self.renews_names_key(&change);
         let change = if renews {
             // Another app has named a key, or the nickname is another.
-            let again = if self.names_keys.roots().is_empty() {
+            let anew = self.names_keys.roots().is_empty();
+            let again = if anew {
                 self.nickname_anew(c)
             } else {
                 self.nickname_again(c)
             };
             let Some(change) = again else {
+                let retried = std::mem::take(&mut self.retried);
+                if anew && retried {
+                    self.fail(None, self.no_names_key());
+                }
                 return self.submit_next();
             };
             change
