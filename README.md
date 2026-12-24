@@ -167,6 +167,8 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 - **What others received, they can keep:** with a screenshot, a saved file or
   a changed app. Deleting and disappearing messages can't reach that, nor
   backups of the server.
+- **Files are sent exactly as they are.** A photo's hidden data, such as where
+  it was taken, goes to everyone in the chat, though not to the server.
 - **Some older messages may not open** where Read Message History is off:
   those written while your device was away, if meanwhile people joined or a
   channel's access was changed, or if the app was closed before it had used
@@ -181,7 +183,8 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 
 - **The Android app needs an app that delivers pushes,** such as ntfy, to
   notify you while it is closed. Without one it notifies you only while it is
-  open. A notification stays there until you open Moose, also if you read the
+  open. If the phone loses its network, messages from a conversation on another
+  server may not notify you for up to two minutes. A notification stays there until you open Moose, also if you read the
   message on another device.
 - **"Appear offline" hides your status, not what you do.** Who sees you write,
   react or join a call knows that you are there. The servers know it too.
