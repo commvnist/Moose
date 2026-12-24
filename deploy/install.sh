@@ -116,8 +116,9 @@ SAFE="Nothing was changed."
 # What the owner is told has failed if this script ends now, and why, where the
 # one who comes to know it is the one to say: see `job_failed`.
 JOB="" WHY_WORD=""
-# While a new version is put in at night: the one that failed there before.
-AT_NIGHT="" TRIED=""
+# Whether this is the night's update, the version that is put in, and whether the
+# lock was let go already.
+AT_NIGHT="" TRYING="" UNLOCKED=""
 
 # ---- Saying what happens ----
 
@@ -286,6 +287,9 @@ lock() { # lock [<seconds to wait>]
 # Lets other runs go ahead while someone is asked, who may not be there. From
 # here on this one leaves the server's folder alone, until it calls `lock`.
 unlock() {
+    # Once is enough. After that, what lies there may be another command's.
+    [ -z "$UNLOCKED" ] || return 0
+    UNLOCKED=1
     tidy_up
     trap restore_terminal EXIT
     flock -u 9
@@ -294,6 +298,7 @@ unlock() {
 
 begin() { # begin [<seconds to wait for another run>]
     need_tools
+    UNLOCKED=""
     # A script this one handed over to holds its lock already.
     if [ -z "${MOOSE_HANDED_OVER:-}" ]; then
         lock "$@"
@@ -1037,7 +1042,7 @@ tell_it() {
         last="$(backups | tail -n 1)"
         [ -z "$last" ] || line backup "$(date -u -d "@$(made_at "$DIR/backups/$last")" +%FT%TZ)"
         line updates "$(updates_on && echo on || echo off)"
-        for name in updated update-failed backup-failed copied copy-failed undone; do line "$name" "$(still "$name")"; done
+        for name in updated update-failed update-stuck backup-failed copied copy-failed undone; do line "$name" "$(still "$name")"; done
         line gap "$(gap_until "$now")"
         df -Pk "$(docker info -f '{{.DockerRootDir}}' 2>/dev/null)" "$DIR" 2>/dev/null \
             | awk 'NR > 1 { share = $5 + 0; if (share >= used) { used = share; free = int($4 / 1024) } } END { if (NR > 1) printf "disk-used-percent: %d\ndisk-free-mb: %d\n", used, free }'
@@ -1077,8 +1082,6 @@ job_failed() {
     [ -n "$JOB" ] || return 0
     job="$JOB" JOB=""
     [ -n "$WHY_WORD" ] || WHY_WORD="$(backup_trouble)"
-    # A backup that fails says nothing against the version it was for.
-    [ -z "$AT_NIGHT" ] || (tell update-failed "$TRIED") 2>/dev/null || :
     (tell "$job-failed" "$(date -u +%FT%TZ) $WHY_WORD") 2>/dev/null || :
 }
 backup_trouble() {
@@ -1930,17 +1933,18 @@ swap_back() {
 # Puts those of one backup into it, without taking a name for more than a file
 # in there.
 gather_files() { # gather_files <the backup's folder>
-    local pool size f
+    local pool size f to
     pool="$(dirname "$1")/files"
-    [ ! -e "$1/files" ] && [ -f "$1/files.list" ] && [ ! -f "$1/files-not-kept" ] && [ -d "$pool" ] && [ ! -L "$pool" ] || return 0
-    rm -rf "${1:?}/files.part"
-    mkdir -m 700 "$1/files.part" 2>> "$LOG" || fail "$(no_room) $SAFE"
+    [ -f "$1/files.list" ] && [ -d "$pool" ] && [ ! -L "$pool" ] && [ ! -L "$1/files" ] || return 0
+    mkdir -p "$1/files" 2>> "$LOG" || fail "$(no_room) $SAFE"
     while read -r size f; do
         case "/$f/" in *[!A-Za-z0-9/._-]* | */../* | */./* | *//*) continue ;; esac
-        [ -f "$pool/$f" ] && [ ! -L "$pool/$f" ] || continue
-        { mkdir -p "$(dirname "$1/files.part/$f")" && { cp -l "$pool/$f" "$1/files.part/$f" 2>/dev/null || cp "$pool/$f" "$1/files.part/$f"; }; } 2>> "$LOG" || fail "$(no_room) $SAFE"
+        to="$1/files/$f"
+        # What an earlier try took over stays.
+        [ "$(stat -c %s "$to" 2>/dev/null)" != "$size" ] || continue
+        [ -f "$pool/$f" ] && [ ! -L "$pool/$f" ] && [ "$(stat -c %s "$pool/$f")" = "$size" ] || continue
+        { mkdir -p "$(dirname "$to")" && rm -f "$to" && { ln "$pool/$f" "$to" 2>/dev/null || cp "$pool/$f" "$to"; }; } 2>> "$LOG" || fail "$(no_room) $SAFE"
     done < "$1/files.list"
-    mv "$1/files.part" "$1/files" 2>> "$LOG" || fail "$(no_room) $SAFE"
 }
 
 # shellcheck disable=SC2086 # setsid and its option, or nothing
@@ -2249,10 +2253,12 @@ apply_next() { # apply_next <domain> <what to call the change: The update, say>
     fi
     # Someone may have started a call since.
     if [ -n "$AT_NIGHT" ] && is_in_call; then
-        tell update-failed "$TRIED"
         warn "People are in a call, so the new version waits until tomorrow night"
         exit 0
     fi
+    # Noted before it is tried: if even that stops the machine, it isn't tried
+    # again each night.
+    [ -z "$TRYING" ] || tell update-failed "$(date -u +%FT%TZ) $TRYING"
     doing "Starting the server"
     ! switch "$1" "$before" || { tell undone ""; return 0; }
     good="$(cat "$GOOD/version")"
@@ -2325,14 +2331,10 @@ update() { # update [--newest] [--releases]
     had_recover=""; ! recovers_at_start || had_recover=1
     had_guide=""; ! grep -q '^# Settings' "$DIR/.env" || had_guide=1
     if differs; then
-        # Noted before it is tried: if even that stops the machine, it isn't
-        # tried again each night.
-        if [ -n "$nightly" ]; then
-            AT_NIGHT=1 TRIED="$(told update-failed)"
-            tell update-failed "$(date -u +%FT%TZ) $VERSION"
-        fi
+        AT_NIGHT="$nightly"
+        [ "$was" = "$new" ] || [ -n "$SOURCE" ] || is_held || TRYING="$VERSION"
         apply_next "$domain" "The update to $new"
-        AT_NIGHT=""
+        AT_NIGHT="" TRYING=""
         tell update-failed "" ${nightly:+updated "$(date -u +%FT%TZ) $was $VERSION"}
         done_text="Updated: $was → $new"
         [ "$was" != "$new" ] || done_text="Updated. The version is still $new; its files, settings or other parts changed."
@@ -2360,7 +2362,7 @@ update() { # update [--newest] [--releases]
     add_command
     back_up_nightly
     recover_at_start
-    is_held || [ -n "$SOURCE" ] || tell newest "$VERSION" newest-date "$(released_on)" asked "$(date -u +%FT%TZ)"
+    is_held || [ -n "$SOURCE" ] || tell update-stuck "" newest "$VERSION" newest-date "$(released_on)" asked "$(date -u +%FT%TZ)"
     if [ -z "$done_text" ]; then
         set_up=""
         [ -n "$had_command" ] || [ ! -e "$OWN_COMMAND" ] || set_up="the $MOOSE command"
@@ -2694,6 +2696,12 @@ backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] |
     # Another machine or folder gets a key of its own: the line for the old one
     # goes on naming the old folder.
     if [ "$(copy_part who):$(copy_part folder)" != "$who:$folder" ]; then rm -f "$COPIES/on" "$COPIES/key" "$COPIES/key.pub"; fi
+    # Nothing goes to a machine that shows another key than before, until its
+    # owner has said that it's the right one.
+    if [ -s "$COPIES/known" ] && [ "$(cat "$COPIES/known")" != "$said" ]; then
+        rm -f "$COPIES/on"
+        warn "${who#*@} doesn't show the fingerprint it had before. Unless you set it up anew or changed its SSH, something else may answer under its name"
+    fi
     { [ -s "$COPIES/key" ] || ssh-keygen -q -t ed25519 -N '' -C moose-backups -f "$COPIES/key" 2>> "$LOG"; } \
         && put_text "$COPIES/known" "$said" && put_text "$COPIES/to" "who $who
 port $port
@@ -2869,7 +2877,8 @@ update_at_night() {
         [ "$i" -le 24 ] || { warn "People were in a call all the time, so the new version waits until tomorrow night"; return 0; }
         sleep "${MOOSE_NIGHT_WAIT:-300}"
     done
-    MOOSE_DIR="$DIR" sh "$DIR/install.sh" update --nightly || :
+    MOOSE_DIR="$DIR" sh "$DIR/install.sh" update --nightly && i="" || i="$(date -u +%FT%TZ)"
+    tell update-stuck "$i"
 }
 
 # Whether that is set up, and is this server's.
@@ -3744,7 +3753,7 @@ look_at_parts() {
 
 # The server's side: what it finds when it uses each of them.
 look_at_server() {
-    local c said name value errors newest out tried
+    local c said name value errors newest out tried said_stuck
     c="$(container moosed)"
     [ -n "$c" ] && [ "$(docker inspect -f '{{.State.Status}}' "$c")" = running ] || return 0
     said="$(docker exec "$c" moosed status 2>&1 | sed 's/\x1b\[[0-9;]*m//g')"
@@ -3752,7 +3761,9 @@ look_at_server() {
     newest="$(told newest)"
     if [ -n "$newest" ] && is_newer "$newest" "$value"; then out="$newest is out, since $(day_of "$(told newest-date)")"; else out=""; fi
     tried="$(told update-failed)"
-    [ -z "$tried" ] || attention "${tried#* } was tried at night on $(day_of "${tried% *}") and did not run here, so $value runs on" "To try again and see why: sudo $MOOSE update"
+    [ -z "$tried" ] || attention "${tried#* } was tried on $(day_of "${tried% *}") and did not run here, so $value runs on" "To try again and see why: sudo $MOOSE update"
+    said_stuck="$(told update-stuck)"
+    [ -n "$tried" ] || [ -z "$said_stuck" ] || ! updates_on || attention "The update on the night of $(day_of "$said_stuck") didn't get as far as starting the new version" "To try again and see why: sudo $MOOSE update"
     ! updates_on || ! is_nightly_on || ok "New versions are installed at night, $DAYS_OUT days after they come out"
     if is_held; then attention "It runs $value and stays on it, since a rollback${out:+. $out}" "For the newest version: sudo $MOOSE update --newest"
     elif [ -n "$out" ]; then attention "It runs version $value, and $out" "To go over to it: sudo $MOOSE update. What is new: $RELEASES"
@@ -3783,8 +3794,8 @@ look_at_server() {
 look_at_restored() {
     local mark gap
     gap="$(told gap)"
-    [ -z "$gap" ] || attention "Nothing ran on this machine from $(day_of "${gap% *}") to $(day_of "${gap#* }"). Only you know whether it was off, or its disk was put back to an earlier state" \
-        "If the disk was put back, so that what was written after is missing: sudo $MOOSE restored yes. If it was only off: sudo $MOOSE restored no"
+    [ -z "$gap" ] || attention "Nothing ran on this machine from $(day_of "${gap% *}") to $(day_of "${gap#* }"). Only you know whether it was off or had no nightly backup then, or its disk was put back to an earlier state" \
+        "If the disk was put back, so that what was written after is missing: sudo $MOOSE restored yes. If not: sudo $MOOSE restored no"
     mark="$(restore_mark 2>/dev/null)" || return 0
     case "$mark" in 'false false '*) ;; *) return 0 ;; esac
     attention "The database was put in place by hand, noticed on $(date -u -d "@${mark##* }" '+%-d %b %Y'). Only you know whether it went back in time" \

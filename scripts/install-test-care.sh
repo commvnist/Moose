@@ -231,13 +231,26 @@ exec "$docker" "\$@"
 EOF
 (PATH="$WORK/stand-in:$PATH"; night "$WORK/r3") || exit 1
 check "or when a call starts while it is made ready, and it isn't noted as failed" "[ -e '$WORK/called' ] && runs 99.2.0 && [ -z \"\$(told update-failed)\" ] && grep -q 'waits until tomorrow night' '$WORK/out'"
+# No room for it, say.
+cat > "$WORK/stand-in/docker" <<EOF
+#!/bin/sh
+[ "\$1" != load ] || { echo no space left >&2; exit 1; }
+exec "$docker" "\$@"
+EOF
+docker rmi -f moose-release:99.3.0 >/dev/null 2>&1 || true
+(PATH="$WORK/stand-in:$PATH"; night "$WORK/r3") || exit 1
+check "one that can't even be fetched is said, and isn't noted as one that failed" "runs 99.2.0 && [ -z \"\$(told update-failed)\" ] && told update-stuck | grep -q Z && doctor_says 'get as far as starting the new version'"
 night "$WORK/r3"
 check "then it is installed, and the server hears of it" "runs 99.3.0 && told updated | grep -q 'Z 99.2.0 99.3.0\$'"
 (broken=1; release "$WORK/r5" 99.5.0 "$WORK/key" "$WORK/key")
 night "$WORK/r5"
-check "one that doesn't start is taken back, and the server hears of that" "runs 99.3.0 && told update-failed | grep -q 'Z 99.5.0\$' && doctor_says '99.5.0 was tried at night on .* and did not run here'"
+check "one that doesn't start is taken back, and the server hears of that" "runs 99.3.0 && told update-failed | grep -q 'Z 99.5.0\$' && doctor_says '99.5.0 was tried on .* and did not run here'"
 night "$WORK/r5"
 check "it isn't tried again" "runs 99.3.0 && ! grep -q 'didn.t work' '$WORK/out' && told update-failed | grep -q 'Z 99.5.0\$'"
+sed -i '/^update-failed/d' "$WORK/stack/state/state"
+export MOOSE_RELEASE="$WORK/r5"; fails_here update; export MOOSE_RELEASE="$WORK/r1"
+night "$WORK/r5"
+check "nor is one that went back when its owner tried it" "runs 99.3.0 && ! grep -q 'didn.t work' '$WORK/out' && told update-failed | grep -q 'Z 99.5.0\$'"
 release "$WORK/r6" 99.6.0 "$WORK/key" "$WORK/key"
 MOOSE_RELEASE="$WORK/r6" does_here update
 check "a release the owner names is installed, and from then on none by itself" "runs 99.6.0 && [ \"\$(told updates)\" = off ] && [ -z \"\$(told update-failed)\" ] && grep -q 'named a release yourself' '$WORK/out'"
@@ -311,12 +324,19 @@ check "the key can't read, change or delete what is there, run anything or go fu
 
 mkdir "$WORK/back" && cp -r "$there/$(basename "$(newest)")" "$there/files" "$WORK/back"
 in_files m3 three
-does_here restore "$WORK/back/$(basename "$(newest)")" --yes
+# It lost its own files here to save room, and the copy was cut short.
+back="$WORK/back/$(basename "$(newest)")"
+mv "$WORK/back/files/m2" "$WORK/m2"
+fails_here restore "$back" --yes
+check "a copy that lacks a file isn't put back" "grep -q 'some of members. files are missing' '$WORK/out'"
+mv "$WORK/m2" "$WORK/back/files/m2"
+date > "$back/files-not-kept"
+does_here restore "$back" --yes
 check "a backup is put back from there, with members' files" "grep -q 'The backup is whole' '$WORK/out' && docker exec moose-moosed-1 cat /var/lib/moose/media/m2 | grep -qx two"
 
 # The lines of the guide that clear out old ones.
 clear_old() {
-    sed -n '/^export LC_ALL=C; old=/,/^```/p' docs/self-hosting.md | grep -v '^```' > "$WORK/clear"
+    sed -n '/^($/,/^)$/p' docs/self-hosting.md > "$WORK/clear"
     [ -s "$WORK/clear" ] || return 1
     before="$(cd "$there" && find 2*Z files -type f | sort)"
     mkdir "$there/20200101T000000Z" && echo '4 gone' > "$there/20200101T000000Z/files.list" && echo abc > "$there/files/gone"
@@ -325,10 +345,23 @@ clear_old() {
 precious" && echo a > "$there/precious/m" && echo a > "$there/files/x
 precious/m"
     (cd "$there" && sh "$WORK/clear") || return 1
+    # Where no new ones came for long, or this machine can't tell the date.
+    mkdir -p "$WORK/stopped/20200101T000000Z" "$WORK/stopped/files" && echo a > "$WORK/stopped/files/m" && echo '2 m' > "$WORK/stopped/20200101T000000Z/files.list"
+    ! (cd "$WORK/stopped" && sh "$WORK/clear") || return 1
+    printf '#!/bin/sh\n[ "$*" = +%%s ] && exec /bin/date +%%s\nexit 1\n' > "$WORK/stand-in/date" && chmod +x "$WORK/stand-in/date"
+    mkdir "$WORK/stopped/20990101T000000Z"
+    ! (cd "$WORK/stopped" && PATH="$WORK/stand-in:$PATH" sh "$WORK/clear") || return 1
+    rm "$WORK/stand-in/date"
+    [ -e "$WORK/stopped/files/m" ] && [ -e "$WORK/stopped/20200101T000000Z/files.list" ] || return 1
     [ -e "$there/precious/m" ] && rm -r "$there/precious" "$there/files/x
 precious" && [ "$(cd "$there" && find 2*Z files -type f | sort)" = "$before" ]
 }
 check "the guide's lines delete old copies there and what only they name, and no more" clear_old
+
+# Something else answers under its name.
+echo 'nas ssh-ed25519 AAAA' > "$WORK/stack/copies/known"
+set_up kept
+check "with another fingerprint than before, nothing goes there until its owner says so" "[ ! -e '$WORK/stack/copies/on' ] && grep -q 'show the fingerprint it had before' '$WORK/out'"
 
 # Another folder there, and backups that are encrypted from now on.
 set_up kept2

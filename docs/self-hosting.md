@@ -433,13 +433,21 @@ not one in which something else looks for files.
 **Old copies stay** until you delete them there; nothing else does. That goes
 for files too that members have deleted since. To delete the backups of more
 than 60 days ago, with the files that no newer one names, run this there now
-and then, in that folder. Look first whether new ones still arrive:
+and then, in that folder. It deletes nothing if no backup newer than that is
+there:
 
 ```sh
-export LC_ALL=C; old=$(date -d "@$(($(date +%s) - 60 * 86400))" +%Y%m%d)
+(
+set -e
+export LC_ALL=C
+old=$(date -d "@$(($(date +%s) - 5184000))" +%Y%m%d 2>/dev/null || date -v-60d +%Y%m%d)
+new=$(ls -d 20*Z | tail -n 1)
+[ "${new%%T*}" -ge "$old" ] || { echo "No newer copies are here, so nothing was deleted."; exit 1; }
 for b in 20*Z; do [ "${b%%T*}" -ge "$old" ] || rm -r "$b"; done
 cat 20*Z/files.list | cut -d ' ' -f 2- | sort -u > names
+[ -s names ] || exit 0
 find files -type f | grep -x 'files/[A-Za-z0-9._/-]*' | cut -c 7- | sort | comm -23 - names | while read -r f; do rm -f "files/$f"; done
+)
 ```
 
 **To put one back,** copy its folder and the folder `files` beside it to the
