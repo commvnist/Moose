@@ -115,6 +115,9 @@ const NAMES_KEYS_WAITING: usize = 8;
 /// community with many channels is paced rather than refused.
 const REQUESTS_PER_SECOND: f64 = 15.0;
 const REQUEST_BURST: f64 = 40.0;
+/// One request in so many is a read of a channel's messages, where any waits
+/// ([`Engine::next_request`]).
+const READS_ONE_IN: u32 = 4;
 /// How long a request the server refused as too fast waits to go again.
 const RATE_LIMITED_WAIT_MS: u64 = 1_000;
 /// How long a member's grant to copy a conversation for a move runs: as
@@ -1750,6 +1753,8 @@ pub struct Engine {
     before_switch: Option<Box<BeforeSwitch>>,
     /// The channel the person looks at ([`Engine::set_open_channel`]).
     open_channel: Option<Id>,
+    /// Requests sent since the last read of a channel's messages.
+    since_read: u32,
     fetching_entries: bool,
     /// Whether this connection has published key packages, or found the
     /// server holding enough of them.
@@ -1896,6 +1901,7 @@ impl Engine {
             offered: None,
             before_switch: None,
             open_channel: None,
+            since_read: 0,
             fetching_entries: false,
             published: false,
             packages_held: (Vec::new(), 0),
@@ -5018,7 +5024,47 @@ impl Engine {
         self.queue.push_back((0, pending, request));
     }
 
-    /// Sends queued requests, oldest first, as the rate allows.
+    /// Which queued request goes next, if any may now. They go oldest first,
+    /// but reads of channels' messages step back behind everything else: a
+    /// start asks for some of every channel, and what was just written would
+    /// wait for them all. One request in [`READS_ONE_IN`] is a read all the
+    /// same, so that whoever adds many people still sees messages. Reads of
+    /// the channel the person looks at come before the others', as do those
+    /// an edit waits for.
+    fn next_request(&self) -> Option<usize> {
+        let uploading = self.uploading();
+        let (mut other, mut wanted, mut read) = (None, None, None);
+        for (i, (at, _, request)) in self.queue.iter().enumerate() {
+            if *at > self.now_ms || (uploading && Self::in_parts(request)) {
+                continue;
+            }
+            let first = match request {
+                Request::GetHistory(g) if self.wants_reads(g.channel) => &mut wanted,
+                Request::GetHistory(_) => &mut read,
+                _ => &mut other,
+            };
+            first.get_or_insert(i);
+            if other.is_some() && wanted.is_some() {
+                break;
+            }
+        }
+        let reads = wanted.or(read);
+        if self.since_read + 1 >= READS_ONE_IN {
+            reads.or(other)
+        } else {
+            other.or(reads)
+        }
+    }
+
+    fn wants_reads(&self, channel: Id) -> bool {
+        self.open_channel == Some(channel)
+            || self.channels.get(&channel).is_some_and(|ch| {
+                ch.asking_deletions
+                    && matches!(ch.outbox.front(), Some(Outgoing::Text(t)) if t.edits().is_some())
+            })
+    }
+
+    /// Sends queued requests as the rate allows ([`Engine::next_request`]).
     fn pump(&mut self) {
         self.statuses_due();
         self.sealing_tick();
@@ -5026,14 +5072,15 @@ impl Engine {
         self.tokens = (self.tokens + elapsed * REQUESTS_PER_SECOND).min(REQUEST_BURST);
         self.refilled_ms = self.now_ms;
         while self.tokens >= 1.0 {
-            let uploading = self.uploading();
-            let Some(i) = self.queue.iter().position(|(at, _, request)| {
-                *at <= self.now_ms && !(uploading && Self::in_parts(request))
-            }) else {
+            let Some(i) = self.next_request() else {
                 return;
             };
             let (_, pending, request) = self.queue.remove(i).expect("found above");
             self.tokens -= 1.0;
+            self.since_read = match request {
+                Request::GetHistory(_) => 0,
+                _ => self.since_read.saturating_add(1),
+            };
             self.keep(kept_for(&request));
             if self.relaying {
                 self.send_relayed(pending, request);
@@ -10102,6 +10149,70 @@ mod tests {
     use super::*;
 
     /// `cargo test --release -p moose-client engine_benchmark -- --ignored --nocapture`
+    /// What goes out of a full queue, in order: each read's channel and the
+    /// kind it is of, or 0 and the head a commit claim names.
+    fn sent_in_order(e: &mut Engine) -> Vec<(u64, u64)> {
+        let mut order = Vec::new();
+        while !e.queue.is_empty() {
+            let now = e.now_ms + 1000;
+            e.tick(now);
+            for frame in e.take().0 {
+                let frame = pb::ClientFrame::decode(frame.as_slice()).unwrap();
+                match frame.request.unwrap() {
+                    Request::GetHistory(g) => order.push((g.channel, g.before)),
+                    Request::ClaimCommit(c) => order.push((0, c.head_sequence)),
+                    _ => {}
+                }
+            }
+        }
+        order
+    }
+
+    fn queue_reads_then_claims(e: &mut Engine, channels: u64, claims: u64) {
+        for channel in 1..=channels {
+            for page in 1..=3 {
+                e.ask_pins(channel, page, 1);
+            }
+        }
+        for head_sequence in 1..=claims {
+            let claim = pb::ClaimCommit {
+                group: 1,
+                head_sequence,
+                restart_at: 0,
+            };
+            e.request(
+                Pending::Lease { slot: 1, head: 0 },
+                Request::ClaimCommit(claim),
+            );
+        }
+    }
+
+    #[test]
+    fn what_isnt_a_read_passes_the_reads_of_all_channels_and_keeps_its_order() {
+        let mut e = engine();
+        queue_reads_then_claims(&mut e, 200, 3);
+        let order = sent_in_order(&mut e);
+        assert_eq!(order[..3], [(0, 1), (0, 2), (0, 3)]);
+        let reads: Vec<_> = (1..=200)
+            .flat_map(|c| (1..=3).map(move |page| (c, page)))
+            .collect();
+        assert_eq!(order[3..], reads);
+    }
+
+    #[test]
+    fn the_open_channels_reads_keep_one_request_in_four() {
+        let mut e = engine();
+        queue_reads_then_claims(&mut e, 50, 100);
+        e.set_open_channel(Some(30));
+        let order = sent_in_order(&mut e);
+        let at = |wanted| order.iter().position(|o| *o == wanted).unwrap();
+        assert_eq!([at((30, 1)), at((30, 2)), at((30, 3))], [3, 7, 11]);
+        // Then the others', so that nothing keeps any of them for good.
+        assert_eq!(at((1, 1)), 15);
+        let claims: Vec<_> = order.iter().filter(|o| o.0 == 0).map(|o| o.1).collect();
+        assert_eq!(claims, (1..=100).collect::<Vec<_>>());
+    }
+
     #[test]
     #[ignore = "run by hand with --release"]
     fn engine_benchmark_a_year_of_a_1000_member_community() {
