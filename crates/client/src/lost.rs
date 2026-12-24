@@ -147,7 +147,10 @@ impl Engine {
                     && g.head()
                         .is_some_and(|h| h.sequence >= self.slot_newest(slot))
             })
-            && !self.asked(|p| matches!(p, Pending::Commits { slot: of, .. } if *of == slot))
+            && !self.asked(|p| {
+                // An answer about segments may have commits waiting for it.
+                matches!(p, Pending::Commits { slot: of, .. } | Pending::Segments { slot: of, .. } if *of == slot)
+            })
     }
 
     /// Whether the server still owes an answer to such a request.

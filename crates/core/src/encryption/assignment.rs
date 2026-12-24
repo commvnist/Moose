@@ -150,6 +150,22 @@ impl Assignment {
             .map(|(_, group)| *group)
     }
 
+    /// The channels in `group` after the entry at `sequence`, as this
+    /// assignment followed them, each with the entry that took it out of
+    /// there since, if one did.
+    pub fn stays_in(&self, group: Id, sequence: u64) -> Vec<(Id, Option<u64>)> {
+        let mut stays = Vec::new();
+        for (&channel, placed) in &self.history {
+            let deleted = self.deleted.get(&channel).copied();
+            let next = placed.partition_point(|(at, _)| *at <= sequence);
+            let here = next.checked_sub(1).is_some_and(|i| placed[i].1 == group);
+            if here && deleted.is_none_or(|at| at > sequence) {
+                stays.push((channel, placed.get(next).map(|(at, _)| *at).or(deleted)));
+            }
+        }
+        stays
+    }
+
     /// The sequence of the entry that placed `channel` in the group it is
     /// in now.
     pub fn placed_at(&self, channel: Id) -> Option<u64> {

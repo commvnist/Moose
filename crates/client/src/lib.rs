@@ -58,7 +58,8 @@ use moose_core::community::{
 use moose_core::deletion::{self, MAX_DELETIONS};
 use moose_core::encryption::{
     Assignment, AssignmentChange, Device, EncryptionError, Group, GroupMode, Head, HeldKey,
-    KeyringSecret, Opened, ReaderTracker, Readers, commit_frame, group_id, parse_group_id,
+    KeyringSecret, LeavingChannel, Opened, ReaderTracker, Readers, commit_frame, group_id,
+    parse_group_id,
 };
 use moose_core::identity::Document;
 use moose_core::keys::{PublicKey, Purpose, SigningKey};
@@ -161,6 +162,9 @@ const BEYOND_FETCHES: u32 = catch_up::MAX_TRIES;
 /// The first is tried again at once, as two devices often change a group
 /// together.
 const REFUSED_WAITS_MS: [u64; 7] = [0, 1_000, 2_000, 5_000, 15_000, 30_000, 60_000];
+/// How long a slot waits before it asks again where its channels start, each
+/// time in a row the server failed at it; then its group is followed without.
+const SEGMENTS_FAILED_WAITS_MS: [u64; 3] = [1_000, 2_000, 5_000];
 /// How many of a group's newest commits are searched for a welcome that
 /// adds this device.
 const WELCOME_SEARCH: u64 = 20;
@@ -873,8 +877,12 @@ enum Pending {
         /// The newest names key, where it carried one that isn't the first.
         names_key: Option<KeyId>,
     },
+    /// Where the channels a group carries start in it, or where the channel
+    /// `of` ran, in every group so far; `page` waits to be read until then.
     Segments {
         slot: Id,
+        of: Option<Id>,
+        page: Option<Box<CommitsPage>>,
     },
     /// Taking the change the slot's group needs at `head` before
     /// committing it.
@@ -991,6 +999,14 @@ impl Pending {
                 | Pending::CallCommit { .. }
         )
     }
+}
+
+/// A page of a group's commits, part of which may be read already.
+#[derive(Debug)]
+struct CommitsPage {
+    commits: pb::Commits,
+    /// Some commit of it was new to this device.
+    moved: bool,
 }
 
 /// What [`Engine::my_turn`] found.
@@ -1412,6 +1428,13 @@ struct Slot {
     /// The group epoch at which the server was last asked where the
     /// segments of channels the group doesn't carry yet start.
     segments_asked: Option<u64>,
+    /// The channels whose whole run the server was asked for on this
+    /// connection, as this group lacks them where it stands, each with the
+    /// entry that took it out of here ([`Engine::lacks`]): asked for once,
+    /// whatever came of it, so a group never waits on them again.
+    traced: BTreeSet<(Id, Option<u64>)>,
+    /// Questions about segments in a row that the server failed at.
+    segments_failed: usize,
     /// With shared groups: the sequence of the entry that started (or
     /// formed again) the group under this name, as this device replayed
     /// it: until a commit names that entry or a later one, no device holds
@@ -3475,6 +3498,8 @@ impl Engine {
             slot.busy = false;
             slot.claims.clear();
             slot.segments_asked = None;
+            slot.traced.clear();
+            slot.segments_failed = 0;
             slot.refusals = 0;
             slot.retry_at = None;
         }
@@ -5205,8 +5230,9 @@ impl Engine {
             (Pending::Attest(signed), Reply::Ok(_)) => self.attested(&signed),
             (Pending::Publish, Reply::Ok(_)) => self.newest_set_held(),
             (Pending::PublishIdentity, Reply::Ok(_)) => {}
-            (Pending::Commits { slot, searching }, Reply::Commits(c)) => {
-                self.commits(slot, searching, c)?;
+            (Pending::Commits { slot, searching }, Reply::Commits(commits)) => {
+                let moved = false;
+                self.commits(slot, searching, CommitsPage { commits, moved })?;
             }
             (
                 Pending::Welcome {
@@ -5365,8 +5391,11 @@ impl Engine {
             }
             (Pending::WebhookPosts, Reply::WebhookPosts(p)) => self.take_posts(p.posts),
             (Pending::Tokens, Reply::SendTokens(t)) => self.tokens_came(t),
-            (Pending::Segments { slot }, Reply::Segments(list)) => {
-                self.segments(slot, list.segments)?;
+            (Pending::Segments { slot, page, .. }, Reply::Segments(list)) => {
+                if let Some(s) = self.slots.get_mut(&slot) {
+                    s.segments_failed = 0;
+                }
+                self.segments(slot, &list.segments, page)?;
             }
             (Pending::Lease { slot, head }, Reply::CommitLease(_)) => {
                 // Synced again from the start: the group and log may have
@@ -5813,9 +5842,37 @@ impl Engine {
                     }
                 }
             }
-            Pending::Segments { slot } => {
-                self.idle(slot);
-                self.group_refused(slot, code, e.message);
+            // The server failed at it: asked again a few times, as following
+            // the group without an answer loses the keys it would bring.
+            Pending::Segments { slot, of, page }
+                if matches!(code, ErrorCode::Internal | ErrorCode::Unavailable)
+                    && self
+                        .slots
+                        .get(&slot)
+                        .is_some_and(|s| s.segments_failed < SEGMENTS_FAILED_WAITS_MS.len()) =>
+            {
+                let (channel, group) = of.map_or_else(|| (self.lead(slot), slot), |c| (c, 0));
+                let s = self.slots.get_mut(&slot).expect("checked above");
+                let at = self.now_ms + SEGMENTS_FAILED_WAITS_MS[s.segments_failed];
+                s.segments_failed += 1;
+                self.queue.push_back((
+                    at,
+                    Pending::Segments { slot, of, page },
+                    Request::GetSegments(pb::GetSegments { channel, group }),
+                ));
+            }
+            // The group is followed all the same, without the keys the answer
+            // would have brought.
+            Pending::Segments { slot, of, page } => {
+                let waiting = of.is_some() || page.is_some();
+                if of.is_none() {
+                    self.group_refused(slot, code, e.message);
+                }
+                if waiting {
+                    self.after_segments(slot, page)?;
+                } else {
+                    self.idle(slot);
+                }
             }
             Pending::Lease { slot, .. } => match code {
                 // Another device holds the change, or made it: the sync
@@ -7384,7 +7441,29 @@ impl Engine {
         }
     }
 
-    fn commits(&mut self, slot: Id, searching: bool, page: pb::Commits) -> Result<(), ClientError> {
+    fn commits(&mut self, slot: Id, searching: bool, page: CommitsPage) -> Result<(), ClientError> {
+        let mut came = BTreeSet::new();
+        let read = self.read_commits(slot, searching, page, &mut came);
+        // Once for the page: each asks the server for messages again.
+        for channel in came {
+            self.keys_came(channel);
+        }
+        read
+    }
+
+    /// Reads the page for [`Engine::commits`]; `came` gets the channels in
+    /// use whose older messages may open now.
+    fn read_commits(
+        &mut self,
+        slot: Id,
+        searching: bool,
+        page: CommitsPage,
+        came: &mut BTreeSet<Id>,
+    ) -> Result<(), ClientError> {
+        let CommitsPage {
+            commits: page,
+            mut moved,
+        } = page;
         let has_group = self.slots.get(&slot).is_some_and(|s| s.group.is_some());
         if !has_group {
             if page.epoch == 0 {
@@ -7424,12 +7503,18 @@ impl Engine {
             return self.let_go_of_lost(slot, candidates);
         }
         let head = self.community.as_ref().map_or(0, |c| c.head_sequence);
-        let mut last = None;
+        let mut ask = None;
         for commit in &page.commits {
             let s = &self.slots[&slot];
             let group = s.group.as_ref().expect("checked above");
             if commit.epoch < group.epoch() {
                 continue;
+            }
+            // The next epoch replaces this one's secrets, so every channel
+            // the group ran for here is carried first.
+            ask = self.ask_segments(slot);
+            if ask.is_some() {
+                break;
             }
             if let Some(sent) = self.slots[&slot].sent_commit.clone() {
                 // The answer to this device's commit was lost with a
@@ -7440,7 +7525,8 @@ impl Engine {
                 let group = s.group.as_mut().expect("checked above");
                 if sent == commit.commit {
                     group.merge_own_commit(&self.device)?;
-                    last = Some(commit.epoch);
+                    moved = true;
+                    came.extend(self.hand_on_left(slot));
                     self.keep(Keep::Now);
                     continue;
                 }
@@ -7526,7 +7612,7 @@ impl Engine {
                     return Ok(());
                 }
             };
-            last = Some(commit.epoch);
+            moved = true;
             s.beyond = None;
             s.refusals = 0;
             if let Some(group) = s.group.take_if(|g| !g.is_active()) {
@@ -7545,9 +7631,19 @@ impl Engine {
                 self.unready(slot);
                 break;
             }
+            came.extend(self.hand_on_left(slot));
+        }
+        // Before a commit of this device's own, too.
+        if let Some((of, request)) = ask.or_else(|| self.ask_segments(slot)) {
+            let page = Some(Box::new(CommitsPage {
+                commits: page,
+                moved,
+            }));
+            self.request(Pending::Segments { slot, of, page }, request);
+            return Ok(());
         }
         let epoch = self.slots[&slot].group.as_ref().map_or(0, Group::epoch);
-        if page.epoch > epoch && last.is_some() {
+        if page.epoch > epoch && moved {
             self.get_commits(slot, epoch, 0, false);
             return Ok(());
         }
@@ -7879,6 +7975,7 @@ impl Engine {
                 s.group = Some(group);
                 s.unordered = false;
                 s.busy = false;
+                s.traced.clear();
                 self.outside_ended(slot);
                 // Catch up with the commits after the one that added it.
                 self.sync_slot(slot);
@@ -7967,57 +8064,127 @@ impl Engine {
         self.in_step(slot)
     }
 
-    /// With shared groups: whether the group carries every channel the log
-    /// placed in it by the group's head. Asks the server where the missing
-    /// ones' segments start (once per group epoch) and answers false while
-    /// that is under way.
-    fn carries_all(&mut self, slot: Id) -> bool {
-        if !self.shared() {
-            return true;
-        }
-        let Some(group) = self.slots.get(&slot).and_then(|s| s.group.as_ref()) else {
-            return true;
+    /// With shared groups: the channels the slot's group ran for where it
+    /// stands, by the log, whose segment there isn't known: a group is joined
+    /// without any, and a channel is placed in one, or moved out of it again,
+    /// while this device is away. Each comes with the entry that took it out
+    /// since, if one did. Only channels this device has read ever since that
+    /// point: what it stopped reading in between, it gets no keys of.
+    fn lacks(&self, slot: Id) -> Vec<(Id, Option<u64>)> {
+        let Some(s) = self.slots.get(&slot).filter(|_| self.shared()) else {
+            return Vec::new();
+        };
+        let ordered = s.group.as_ref().filter(|_| !s.unordered);
+        let Some(group) = ordered.filter(|_| self.naming.is_none()) else {
+            return Vec::new();
         };
         let head = group.head().map_or(0, |h| h.sequence);
-        let carried = group.channels();
-        let missing = self.slot_channels(slot).into_iter().any(|c| {
-            !carried.contains(&c) && self.assignment.placed_at(c).is_some_and(|at| at <= head)
+        let me = self.device.device_key();
+        let mut stays = self.assignment.stays_in(slot, head);
+        stays.retain(|&(channel, until)| {
+            let known = match until {
+                None => group.channel_epoch(channel).is_some(),
+                Some(until) => group
+                    .leaving()
+                    .any(|l| (l.channel, l.until) == (channel, until)),
+            };
+            !known && self.tracker.read_since(channel, &me, head)
         });
-        let epoch = group.epoch();
-        let s = self.slots.get_mut(&slot).expect("present");
-        if !missing || s.segments_asked == Some(epoch) {
-            return true;
-        }
-        s.segments_asked = Some(epoch);
+        stays
+    }
+
+    /// What to ask the server for the channels the slot's group lacks
+    /// ([`Engine::lacks`]), if it wasn't asked yet: where each channel the
+    /// group carries starts, once per group epoch; then, for one that
+    /// doesn't say of (the group was replaced since, or the channel moved
+    /// out), that channel's whole run.
+    fn ask_segments(&mut self, slot: Id) -> Option<(Option<Id>, Request)> {
+        let lacks = self.lacks(slot);
         let channel = self.lead(slot);
-        self.request(
-            Pending::Segments { slot },
-            Request::GetSegments(pb::GetSegments {
-                channel,
-                group: slot,
-            }),
-        );
+        let s = self.slots.get_mut(&slot)?;
+        let epoch = s.group.as_ref()?.epoch();
+        let (of, request) =
+            if lacks.iter().any(|(_, until)| until.is_none()) && s.segments_asked != Some(epoch) {
+                s.segments_asked = Some(epoch);
+                (
+                    None,
+                    pb::GetSegments {
+                        channel,
+                        group: slot,
+                    },
+                )
+            } else {
+                let next = lacks.into_iter().find(|l| s.traced.insert(*l))?;
+                let (channel, _) = next;
+                (Some(channel), pb::GetSegments { channel, group: 0 })
+            };
+        Some((of, Request::GetSegments(request)))
+    }
+
+    /// Whether the slot's group carries every channel the log places there,
+    /// or the server was asked all there is to ask; else asks it.
+    fn carries_all(&mut self, slot: Id) -> bool {
+        let Some((of, request)) = self.ask_segments(slot) else {
+            return true;
+        };
+        let page = None;
+        self.request(Pending::Segments { slot, of, page }, request);
         false
     }
 
-    /// The server's current segments of the channels `slot`'s group
-    /// carries: each channel the log places there that the group doesn't
-    /// carry yet is carried from where its segment starts, with the keys
-    /// it held. A segment is taken only for a channel the log places in
+    /// The segments of the channels `slot`'s group carries now, or of one
+    /// channel from its first: each channel the log places there that the
+    /// group doesn't carry yet is carried from where its segment starts,
+    /// with the keys it held, and one that moved out since gives its keys up
+    /// to there. A segment is taken only for a channel the log places in
     /// the group: the server can delay a channel, never move it.
-    fn segments(&mut self, slot: Id, segments: Vec<pb::Segment>) -> Result<(), ClientError> {
+    fn segments(
+        &mut self,
+        slot: Id,
+        segments: &[pb::Segment],
+        page: Option<Box<CommitsPage>>,
+    ) -> Result<(), ClientError> {
         let channels = self.slot_channels(slot);
+        let lacks = self.lacks(slot);
         let Some(group) = self.slots.get_mut(&slot).and_then(|s| s.group.as_mut()) else {
             self.idle(slot);
             return Ok(());
         };
         let carried = group.channels();
+        let epoch = group.epoch();
+        let current = segments.iter().filter(|s| {
+            s.group == slot
+                && s.ended_at_head == 0
+                && channels.contains(&s.channel)
+                && !carried.contains(&s.channel)
+        });
+        // The one that ran at the group's epoch, where that is over.
+        let past = lacks.iter().filter_map(|&(channel, until)| {
+            let at = |s: &pb::Segment| {
+                let run = epoch.checked_sub(s.group_start)?;
+                s.channel_start.checked_add(run)
+            };
+            let of = || segments.iter().filter(|s| s.channel == channel);
+            let ran = of().find(|s| {
+                let next = of().map(|n| n.channel_start);
+                let next = next.filter(|n| *n > s.channel_start).min();
+                // A channel's run in a group it left stands open until the
+                // next one carries it.
+                s.group == slot
+                    && (s.ended_at_head != 0 || until.is_some())
+                    && at(s).is_some_and(|e| next.is_none_or(|n| e < n))
+            })?;
+            Some((ran, until))
+        });
         let mut taken = false;
-        for segment in segments {
-            if segment.group != slot
-                || !channels.contains(&segment.channel)
-                || carried.contains(&segment.channel)
-            {
+        for (segment, until) in current.map(|s| (s, None)).chain(past) {
+            if let Some(until) = until {
+                group.follow_leaving(LeavingChannel {
+                    channel: segment.channel,
+                    channel_start: segment.channel_start,
+                    group_start: segment.group_start,
+                    until,
+                });
                 continue;
             }
             let ch = self.channels.entry(segment.channel).or_default();
@@ -8037,7 +8204,67 @@ impl Engine {
             // saved before anything here is read or sent.
             self.keep(Keep::State);
         }
-        self.follow_log(slot)
+        for channel in self.hand_on_left(slot) {
+            self.keys_came(channel);
+        }
+        self.after_segments(slot, page)
+    }
+
+    /// Goes on with what waited for an answer about segments.
+    fn after_segments(
+        &mut self,
+        slot: Id,
+        page: Option<Box<CommitsPage>>,
+    ) -> Result<(), ClientError> {
+        let held = self.slots.get(&slot).is_some_and(|s| s.group.is_some());
+        match page {
+            // A group that ended meanwhile reads nothing more.
+            _ if !held => {
+                self.idle(slot);
+                Ok(())
+            }
+            Some(page) => self.commits(slot, false, *page),
+            None => self.follow_log(slot),
+        }
+    }
+
+    /// Hands on the keys the slot's group reached for channels on their way
+    /// out of it ([`Group::leave`]): to the group that carries the channel
+    /// now, else kept for it, as those held when it left were. The channels
+    /// in use that got some, for [`Engine::keys_came`].
+    fn hand_on_left(&mut self, slot: Id) -> Vec<Id> {
+        let mut came = Vec::new();
+        let group = self.slots.get_mut(&slot).and_then(|s| s.group.as_mut());
+        let left = group.map(Group::take_left).unwrap_or_default();
+        for (channel, mut keys) in left {
+            let now = self.slot_of(channel).and_then(|to| self.slots.get_mut(&to));
+            let carrying = now.into_iter().flat_map(|s| {
+                let groups = [s.group.as_mut(), s.previous.as_mut()];
+                groups.into_iter().flatten()
+            });
+            let mut handed = false;
+            for group in carrying {
+                let Some(start) = group.segment_start(channel) else {
+                    continue;
+                };
+                // From there on the channel's epochs are that group's.
+                keys.retain(|k| k.epoch < start);
+                group.adopt_channel_keys(channel, keys.clone());
+                handed = true;
+            }
+            let ch = self.channels.entry(channel).or_default();
+            if handed {
+                if ch.ready {
+                    came.push(channel);
+                }
+            } else {
+                let held = |k: &HeldKey| (k.epoch, k.key);
+                keys.retain(|k| !ch.kept_keys.iter().any(|h| held(h) == held(k)));
+                ch.kept_keys.extend(keys);
+            }
+            self.keep(Keep::Now);
+        }
+        came
     }
 
     /// The group follows the log (as far as devices with packages go):
@@ -8574,10 +8801,19 @@ impl Engine {
     /// Takes in what one entry changed in the groups: a channel that left a
     /// group (moved, or deleted) is no longer carried there, its keys kept
     /// for the group it moves to; a group with no channel left is dropped.
+    /// Commits made before a channel moved may not be read yet, as after
+    /// time away: its keys at the epochs they start are handed on too
+    /// ([`Engine::hand_on_left`]), unless this device reads it no more.
     fn groups_changed(&mut self, change: &AssignmentChange, sequence: u64) {
         for &name in &change.started {
             self.slots.entry(name).or_default().started_at = Some(sequence);
         }
+        let me = self.device.device_key();
+        let readers = &self.tracker.readers;
+        let reads = |c: Id| {
+            let of = readers.get(&c);
+            of.is_some_and(|r| r.devices.contains_key(&me))
+        };
         let slots: Vec<Id> = self.slots.keys().copied().collect();
         for slot in slots {
             let channels = self.slot_channels(slot);
@@ -8590,10 +8826,15 @@ impl Engine {
                     if channels.contains(&channel) {
                         continue;
                     }
-                    let keys = group.uncarry(channel).unwrap_or_default();
+                    let keys = group.leave(channel, sequence).unwrap_or_default();
                     let ch = self.channels.entry(channel).or_default();
                     ch.kept_keys.extend(keys);
                     ch.ready = false;
+                }
+                // One this device reads no more is followed no further.
+                let leaving: Vec<Id> = group.leaving().map(|l| l.channel).collect();
+                for channel in leaving.into_iter().filter(|&c| !reads(c)) {
+                    group.uncarry(channel);
                 }
             }
         }
@@ -8929,21 +9170,31 @@ impl Engine {
                         self.ask_keyring(channel, false, None, BTreeSet::new());
                     }
                 } else {
-                    // Older messages may open now; a later page of keys, if
-                    // any is still missing or wrong, is asked for from there.
-                    let opens = ch.missing.may_open(group, channel);
-                    for ids in opens.chunks(MAX_PINS) {
-                        self.load_messages(channel, ids.to_vec());
-                    }
-                    self.ask_newest(channel);
-                    // Pin lists and deletions sealed before this device's
-                    // keys open now too.
-                    self.ask_pins(channel, 0, 1);
-                    self.ask_deletions(channel);
+                    self.keys_came(channel);
                 }
             }
             _ => {}
         }
+    }
+
+    /// Older messages of `channel` may open now, by keys its group took in; a
+    /// later page of keys, if any is still missing or wrong, is asked for
+    /// from there.
+    fn keys_came(&mut self, channel: Id) {
+        let slot = self.slot_of(channel).and_then(|slot| self.slots.get(&slot));
+        let Some(group) = slot.and_then(|s| s.group.as_ref()) else {
+            return;
+        };
+        let missing = self.channels.get(&channel).map(|ch| &ch.missing);
+        let opens = missing.map_or_else(Vec::new, |m| m.may_open(group, channel));
+        for ids in opens.chunks(MAX_PINS) {
+            self.load_messages(channel, ids.to_vec());
+        }
+        self.ask_newest(channel);
+        // Pin lists and deletions sealed before this device's keys open now
+        // too.
+        self.ask_pins(channel, 0, 1);
+        self.ask_deletions(channel);
     }
 
     /// Asks for `channel`'s newest page, and further back while what came
@@ -9223,6 +9474,11 @@ impl Engine {
                 heads.push((m.id, o.device, gossip, m.server_time));
             }
             pages.push((m, o));
+        }
+        if group.took_offered() {
+            // A reload would have to ask for these keys again, and nobody
+            // may be there, or allowed, to give them.
+            self.keep(Keep::Now);
         }
         pages.sort_by_key(|(m, _)| m.id);
         let mut pins_counted = false;

@@ -8,6 +8,17 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Messages sent while your device was away open in more cases,** in
+  channels where Read Message History is off. Until now some stayed
+  unreadable on that device for good:
+  - if someone joined while it was away, and then a channel was made, or one
+    was closed to other members;
+  - if the app was closed just as the device was let into a channel;
+  - if the app was closed right after another member's app had sent it the
+    keys to older messages.
+
 ## [0.10.0] - 2026-12-23
 
 To update a server from 0.9.0 or later, run `sudo moose update`. It backs up

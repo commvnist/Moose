@@ -1504,6 +1504,53 @@ fn a_channel_placed_in_a_group_counts_its_own_epochs_and_keeps_its_keys_when_it_
     ));
 }
 
+/// Bob reads the group's commits after the channel moved out at entry
+/// `until`: he gets its keys up to there, however he came to follow it, and
+/// none from the first commit that knows of the move on.
+#[test]
+fn a_channel_that_left_a_group_gives_its_keys_up_to_the_entry_that_moved_it() {
+    let (owner_device, mut group, bob_device, mut bob_group, readers) = shared_of(&[10, 20]);
+    let until = readers.head.sequence + 2;
+    let held = bob_group.leave(20, until).unwrap();
+    assert_eq!(held.iter().map(|k| k.epoch).collect::<Vec<_>>(), [1]);
+    assert!(bob_group.take_left().is_empty(), "handed on when it left");
+    // A group loaded again is told anew, before the commits are read.
+    let mut kept: Vec<LeavingChannel> = bob_group.leaving().collect();
+    assert_eq!(kept.len(), 1);
+    bob_group.uncarry(20);
+    assert_eq!(bob_group.leaving().count(), 0);
+    bob_group.follow_leaving(kept.remove(0));
+    let again = bob_group.take_left().remove(0).1;
+    assert_eq!((again[0].epoch, again[0].key), (1, held[0].key));
+
+    // The head that moved it is `until`: one commit before, one at it, and
+    // one after.
+    let mut gained = Vec::new();
+    for step in 1..=3 {
+        let mut at = readers.clone();
+        at.head.sequence += step;
+        let commit = owner_device
+            .reconcile(&mut group, &at, &|_| None, false)
+            .unwrap()
+            .unwrap();
+        group.merge_own_commit(&owner_device).unwrap();
+        bob_device
+            .process_commit(&mut bob_group, &commit.commit, |_| Ok(at.clone()))
+            .unwrap();
+        gained.extend(bob_group.take_left());
+        assert_eq!(bob_group.leaving().count(), usize::from(step < 2));
+    }
+    assert_eq!(gained.len(), 1);
+    let (channel, keys) = gained.remove(0);
+    assert_eq!((channel, keys.len()), (20, 1));
+    let sent = group.channel_keys(20);
+    let right = sent.iter().find(|k| k.epoch == 2).unwrap();
+    assert_eq!((keys[0].epoch, keys[0].key), (2, right.key));
+    // Only messages show whether the epoch was the channel's.
+    assert!(!keys[0].is_confirmed());
+    assert!(bob_group.channel_keys(20).is_empty());
+}
+
 #[test]
 fn a_restored_group_keeps_each_channels_segment_and_keys() {
     let (owner, bob) = (Person::new(), Person::new());

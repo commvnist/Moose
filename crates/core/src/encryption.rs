@@ -1748,6 +1748,12 @@ pub struct Group {
     /// epoch, which seals nothing.
     epoch_key: Option<Zeroizing<[u8; 32]>>,
     channels: BTreeMap<Id, Carried>,
+    /// Channels that moved to another group, while commits made before they
+    /// did may still come ([`Group::leave`]), each by the entry that moved
+    /// it too: one may leave, come back and leave again.
+    leaving: BTreeMap<(Id, u64), Leaving>,
+    /// A key a keyring offered became one held ([`Group::took_offered`]).
+    took_offered: bool,
     /// Device certificates of the messages opened so far.
     senders: Verified,
     /// The log head the group was last committed under: set by the last
@@ -1776,6 +1782,24 @@ struct Carried {
     /// it: tried after the held keys, never kept across a restart or
     /// passed on.
     candidates: BTreeMap<u64, Vec<Candidate>>,
+}
+
+/// A channel on its way out of the group, and its keys at the epochs reached
+/// since it is, until they are taken.
+struct Leaving {
+    place: LeavingChannel,
+    keys: Vec<HeldKey>,
+}
+
+/// A channel that left a group at log entry `until`: the epochs the group
+/// reached under an older head were still the channel's, counted from its
+/// segment. Holds no secret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeavingChannel {
+    pub channel: Id,
+    pub channel_start: u64,
+    pub group_start: u64,
+    pub until: u64,
 }
 
 /// A key held for an epoch.
@@ -1950,7 +1974,8 @@ impl Carried {
     /// proves nothing. Only a message whose signed body commits to the key
     /// (`committed`) confirms it: without that a member holding the right
     /// key could seal another member's signed body again under a wrong
-    /// one. Others vouch as the signer's own would.
+    /// one. Others vouch as the signer's own would. True if a candidate is
+    /// held now.
     fn opened_with(
         &mut self,
         epoch: u64,
@@ -1958,10 +1983,11 @@ impl Carried {
         signer: &PublicKey,
         in_its_epoch: bool,
         committed: bool,
-    ) {
+    ) -> bool {
         if !in_its_epoch {
-            return;
+            return false;
         }
+        let offered = matches!(used, KeyUsed::Candidate(_));
         let index = match used {
             KeyUsed::Held(index) => index,
             KeyUsed::Candidate(index) => {
@@ -1971,7 +1997,7 @@ impl Carried {
                     .and_then(|c| c.get(index))
                     .map(|c| c.from)
                 else {
-                    return;
+                    return false;
                 };
                 let held = self.keys.get(&epoch).map(Vec::as_slice).unwrap_or_default();
                 let full = held.len() >= MAX_HELD;
@@ -1980,12 +2006,12 @@ impl Carried {
                     // keys one member vouches for never crowd out another's.
                     if full || held.iter().any(|h| h.vouched_by == [from]) {
                         // Still tried, as a candidate.
-                        return;
+                        return false;
                     }
                 } else if full {
                     // Confirmed at once: takes an unconfirmed key's place.
                     let Some(last) = held.iter().rposition(|h| !h.is_confirmed()) else {
-                        return;
+                        return false;
                     };
                     self.keys.get_mut(&epoch).expect("full").remove(last);
                 }
@@ -2004,7 +2030,7 @@ impl Carried {
             }
         };
         let Some(held) = self.keys.get_mut(&epoch) else {
-            return;
+            return false;
         };
         if let Some(h) = held.get_mut(index) {
             if h.unchecked {
@@ -2015,6 +2041,7 @@ impl Carried {
             }
         }
         held.sort_by_key(|h| !h.is_confirmed());
+        offered
     }
 
     /// The channel's epoch at group epoch `epoch`; `None` before the
@@ -2138,6 +2165,8 @@ impl Group {
             call,
             epoch_key: None,
             channels: BTreeMap::new(),
+            leaving: BTreeMap::new(),
+            took_offered: false,
             senders: Verified::default(),
             head: group_head(mls.extensions()),
             pending_head: None,
@@ -2174,7 +2203,72 @@ impl Group {
     /// Stops carrying `channel` (it moved to another group): returns
     /// every key held for it, for the group that carries it next.
     pub fn uncarry(&mut self, channel: Id) -> Option<Vec<HeldKey>> {
+        self.leaving.retain(|&(c, _), _| c != channel);
         self.channels.remove(&channel).map(|c| c.held_keys())
+    }
+
+    /// As [`Group::uncarry`], for a channel this device still reads, which
+    /// moved at log entry `until`: its keys at epochs reached from now on by
+    /// commits made under an older head come with [`Group::take_left`].
+    pub fn leave(&mut self, channel: Id, until: u64) -> Option<Vec<HeldKey>> {
+        let c = self.channels.remove(&channel)?;
+        let place = LeavingChannel {
+            channel,
+            channel_start: c.channel_start,
+            group_start: c.group_start,
+            until,
+        };
+        let keys = Vec::new();
+        self.leaving
+            .insert((channel, until), Leaving { place, keys });
+        Some(c.held_keys())
+    }
+
+    /// Gives the keys of a channel on its way out from the current epoch on,
+    /// this one's included, as [`Group::leave`] does.
+    pub fn follow_leaving(&mut self, place: LeavingChannel) {
+        if self.call {
+            return;
+        }
+        let keys = Vec::new();
+        self.leaving
+            .insert((place.channel, place.until), Leaving { place, keys });
+        self.derive_channel_keys();
+    }
+
+    /// The channels on their way out. The group's first commit under the head
+    /// that moved one, or a later head, ends it. Not stored with the group:
+    /// one loaded again is told of them anew.
+    pub fn leaving(&self) -> impl Iterator<Item = LeavingChannel> {
+        self.leaving.values().map(|l| l.place)
+    }
+
+    /// Takes the keys of the channels on their way out, at the epochs
+    /// reached since they were last taken. Unchecked: a commit under an
+    /// older head may be ordered once the channel's next group runs, and
+    /// its epoch is then none of the channel's.
+    pub fn take_left(&mut self) -> Vec<(Id, Vec<HeldKey>)> {
+        let head = self.head.map_or(0, |h| h.sequence);
+        let mut taken = Vec::new();
+        self.leaving.retain(|&(channel, _), l| {
+            if !l.keys.is_empty() {
+                taken.push((channel, std::mem::take(&mut l.keys)));
+            }
+            l.place.until > head
+        });
+        taken
+    }
+
+    /// The channel epoch `channel`'s segment here starts at.
+    pub fn segment_start(&self, channel: Id) -> Option<u64> {
+        self.channels.get(&channel).map(|c| c.channel_start)
+    }
+
+    /// Whether a key another member's keyring offered became one this group
+    /// holds since this was last asked: only then is it kept across a
+    /// restart.
+    pub fn took_offered(&mut self) -> bool {
+        std::mem::take(&mut self.took_offered)
     }
 
     /// The channels the group carries.
@@ -2219,6 +2313,19 @@ impl Group {
                 vec![Held::confirmed(channel_key(epoch_key, channel))],
             );
             carried.candidates.remove(&channel_epoch);
+        }
+        let head = self.head.map_or(0, |h| h.sequence);
+        for (&(channel, _), l) in &mut self.leaving {
+            let Some(since) = epoch.checked_sub(l.place.group_start) else {
+                continue;
+            };
+            let Some(channel_epoch) = l.place.channel_start.checked_add(since) else {
+                continue;
+            };
+            if head < l.place.until && l.keys.iter().all(|k| k.epoch != channel_epoch) {
+                let key = channel_key(epoch_key, channel);
+                l.keys.push(HeldKey::unchecked(channel_epoch, key));
+            }
         }
     }
 
@@ -2523,7 +2630,7 @@ impl Group {
     ) -> Result<Opened, EncryptionError> {
         let (opened, used, committed) = self.open_with(envelope)?;
         if let Some(carried) = self.channels.get_mut(&opened.channel) {
-            carried.opened_with(
+            self.took_offered |= carried.opened_with(
                 opened.epoch,
                 used,
                 &opened.identity,
@@ -2893,6 +3000,22 @@ impl ReaderTracker {
             change.undo(&mut readers);
         }
         Some(readers)
+    }
+
+    /// Whether `device` has read `channel` without a break since the entry
+    /// at `sequence`, that one and the newest included.
+    pub fn read_since(&self, channel: Id, device: &PublicKey, sequence: u64) -> bool {
+        let Some(changes) = self.changes.get(&channel) else {
+            return false;
+        };
+        let reads = self.readers.get(&channel);
+        let mut later = changes.iter().rev().take_while(|c| c.sequence > sequence);
+        changes.first().is_some_and(|c| c.sequence <= sequence)
+            && reads.is_some_and(|r| r.devices.contains_key(device))
+            && later.all(|c| {
+                let mut moved = c.added.iter().chain(&c.removed);
+                moved.all(|(d, _)| d != device)
+            })
     }
 
     /// Takes in the state after one more entry and what it did (for the
