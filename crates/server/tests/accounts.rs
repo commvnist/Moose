@@ -868,6 +868,70 @@ async fn wrong_passwords_are_limited_per_site_and_per_name_across_networks() {
 }
 
 #[tokio::test]
+async fn a_place_signed_in_from_is_told_by_no_copy_of_the_database() {
+    use hmac::{Hmac, Mac};
+    use sha2::{Digest, Sha256};
+    let server = TestServer::start_configured(fresh_database().await, |c| {
+        c.web_origin = Url::parse(ORIGIN).unwrap();
+        c.behind_proxy = true;
+    })
+    .await;
+    let mut http = Http::new(&server);
+    http.forwarded_for = Some("10.1.0.1".into());
+    password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
+    let places = async || -> Vec<(Vec<u8>, bool)> {
+        sqlx::query_as("SELECT place, sealed FROM sign_in_places")
+            .fetch_all(&server.pool)
+            .await
+            .unwrap()
+    };
+    let stored = places().await;
+
+    // As versions up to 0.13 stored it: with what the database holds alone.
+    let seed: Vec<u8> = sqlx::query_scalar("SELECT seed FROM server_key")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    let key = Sha256::digest([&b"sign-in places"[..], &seed].concat());
+    let mut mac = Hmac::<Sha256>::new_from_slice(&key).unwrap();
+    mac.update(b"owner\x0010.1.0.1/32");
+    let before = mac.finalize().into_bytes().to_vec();
+    assert_ne!(stored, [(before.clone(), true)]);
+
+    // One stored so counts on, whether or not the place is known already.
+    for known in [false, true] {
+        if !known {
+            sqlx::query("DELETE FROM sign_in_places")
+                .execute(&server.pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO sign_in_places (name, place) VALUES ('owner', $1)")
+            .bind(&before)
+            .execute(&server.pool)
+            .await
+            .unwrap();
+        server.app.places.seal_earlier(&server.pool).await.unwrap();
+        assert_eq!(places().await, stored, "known before: {known}");
+    }
+    let exact: bool = sqlx::query_scalar(
+        "SELECT bool_or(last_at <> date_trunc('day', last_at, 'UTC')) FROM sign_in_places",
+    )
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    assert!(!exact, "the time of a sign-in is kept");
+
+    // Backups leave the key out by its file's ending.
+    let files = std::fs::read_dir(&server.app.config.media_dir).unwrap();
+    for file in files.map(|f| f.unwrap()) {
+        let held = std::fs::read(file.path()).unwrap();
+        let name = file.file_name().into_string().unwrap();
+        assert!(held.len() != 32 || name.ends_with(".part"), "{name}");
+    }
+}
+
+#[tokio::test]
 async fn expiry_removes_only_expired_sessions() {
     let server = server().await;
     let http = Http::new(&server);
@@ -984,10 +1048,13 @@ async fn each_use_renews_a_session_for_30_days() {
     let http = Http::new(&server);
     let made = password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
     let token = made.body["token"].as_str().unwrap().to_string();
-    sqlx::query("UPDATE account_sessions SET expires_at = now() + interval '1 day'")
-        .execute(&server.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE account_sessions SET expires_at = now() + interval '1 day',
+             used_at = now() - interval '1 day', created_at = now() - interval '9 days'",
+    )
+    .execute(&server.pool)
+    .await
+    .unwrap();
     assert_eq!(http.get_as("/v1/account/me", &token).await.status, 200);
     let renewed: bool =
         sqlx::query_scalar("SELECT expires_at > now() + interval '29 days' FROM account_sessions")
@@ -998,15 +1065,81 @@ async fn each_use_renews_a_session_for_30_days() {
 }
 
 #[tokio::test]
+async fn a_session_s_use_is_kept_by_the_day() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let made = password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
+    let token = token_of(&made);
+    let other = token_of(&password_login(&http, "owner", "pw").await);
+    // Last used yesterday, a day ahead by a clock since set right, and
+    // earlier today.
+    for (days, written) in [(1, true), (-1, true), (0, false)] {
+        sqlx::query(
+            "UPDATE account_sessions SET created_at = now() - interval '9 days',
+                 used_at = date_trunc('day', now(), 'UTC') - make_interval(days => $1)",
+        )
+        .bind(days)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+        let version = "SELECT string_agg(xmin::text, ' ' ORDER BY id) FROM account_sessions";
+        let read = async || -> String {
+            let version = sqlx::query_scalar(version).fetch_one(&server.pool);
+            version.await.unwrap()
+        };
+        let before = read().await;
+        assert_eq!(http.get_as("/v1/account/me", &token).await.status, 200);
+        assert_eq!(read().await != before, written, "{days} days ago");
+        let days_alone: bool = sqlx::query_scalar(
+            "SELECT used_at = date_trunc('day', now(), 'UTC')
+                 AND (NOT $1 OR expires_at = used_at + interval '30 days')
+             FROM account_sessions ORDER BY id LIMIT 1",
+        )
+        .bind(written)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+        assert!(days_alone, "{days} days ago");
+    }
+
+    // The list gives a time within the day, never one to come.
+    let day = 86_400;
+    let today = now() as i64 / day * day;
+    sqlx::query("UPDATE account_sessions SET used_at = to_timestamp($1)")
+        .bind((today - 3 * day) as f64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let list = async |token: &str| {
+        let reply = http.get_as("/v1/account/sessions", token).await;
+        let listed = reply.body["sessions"].as_array().unwrap().clone();
+        let used = |s: &Value| (s["current"] == true, s["used"].as_i64().unwrap());
+        listed.iter().map(used).collect::<Vec<_>>()
+    };
+    let listed = list(&token).await;
+    assert!(listed[0].0 && listed[0].1 >= today, "{listed:?}");
+    assert_eq!(listed[1], (false, today - 3 * day + day / 2));
+    // Midday, or midnight until then: it doesn't move along with the clock,
+    // as if someone were there.
+    let listed = list(&other).await;
+    let expected = [today, today + day / 2];
+    assert!(expected.contains(&listed[1].1), "{listed:?}");
+    assert!(listed[1].1 <= now() as i64, "{listed:?}");
+}
+
+#[tokio::test]
 async fn a_session_ends_90_days_after_it_was_made_however_often_used() {
     let server = server().await;
     let http = Http::new(&server);
     let made = password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
     let token = made.body["token"].as_str().unwrap().to_string();
-    sqlx::query("UPDATE account_sessions SET created_at = now() - interval '89 days'")
-        .execute(&server.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE account_sessions SET created_at = now() - interval '89 days',
+             used_at = now() - interval '1 day'",
+    )
+    .execute(&server.pool)
+    .await
+    .unwrap();
     assert_eq!(http.get_as("/v1/account/me", &token).await.status, 200);
     let ends_at_90: bool = sqlx::query_scalar(
         "SELECT expires_at <= created_at + interval '90 days' FROM account_sessions",

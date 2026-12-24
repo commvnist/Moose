@@ -1138,7 +1138,9 @@ async fn store(
 /// Ends `channel`'s call group in `space`, unless it moved after `read_at`
 /// (a call that started again since the reading keeps it): its commits go,
 /// and its start moves to its epoch, so the next call's devices start a
-/// new group rather than carry on in one whose members have left.
+/// new group rather than carry on in one whose members have left. Which
+/// devices key packages were claimed for goes with the last call of the
+/// space, as a claim doesn't say for which call it is.
 async fn end_call_group(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     space: u64,
@@ -1156,6 +1158,14 @@ async fn end_call_group(
     .bind(space as i64)
     .bind(channel as i64)
     .bind(read_at)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM claimed_key_packages WHERE space = $1 AND call
+           AND NOT EXISTS (SELECT 1 FROM call_rooms WHERE space = $1)
+           AND NOT EXISTS (SELECT 1 FROM call_commits WHERE space = $1)",
+    )
+    .bind(space as i64)
     .execute(&mut **tx)
     .await?;
     Ok(())

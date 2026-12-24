@@ -624,3 +624,97 @@ async fn call_packages_are_kept_apart_and_each_publish_replaces_the_last() {
         "a channel claim never takes a call package"
     );
 }
+
+/// Who was handed out for calls in this space, and for channels, and whether
+/// a row says more of when than the day.
+async fn claims(server: &TestServer) -> (i64, i64) {
+    let (calls, channels, exact): (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE call), count(*) FILTER (WHERE NOT call),
+                count(*) FILTER (WHERE claimed_at <> date_trunc('day', now(), 'UTC'))
+         FROM claimed_key_packages",
+    )
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!(exact, 0, "a claim's time is kept");
+    (calls, channels)
+}
+
+#[tokio::test]
+async fn whom_key_packages_were_claimed_for_goes_with_the_last_call() {
+    let rooms = empty_room_service().await;
+    let (server, owner, mut owner_client) = founded_with_rooms(&rooms).await;
+    let lounge = create_channel(&mut owner_client, &owner, pb::ChannelKind::Voice, "Lounge").await;
+    let (bob, mut bob_client) = member_joins(&server, &owner, &mut owner_client, b"bob").await;
+    let (his, hers) = (device(&bob), device(&owner));
+    let packages = [(); 2].map(|()| his.key_package().unwrap());
+    publish(&mut bob_client, &[&packages[0]], &packages[0], false).await;
+    publish(&mut bob_client, &[&packages[1]], &packages[1], true).await;
+    let bob_device = bob.device.public();
+    claim(&mut owner_client, &bob_device, false).await.unwrap();
+    let package = claim(&mut owner_client, &bob_device, true).await.unwrap();
+
+    let readers = call_readers(&mut owner_client, lounge).await;
+    let mut group = hers.create_call_group(lounge, 0, readers.head).unwrap();
+    let add = hers
+        .reconcile(&mut group, &readers, &|_| Some(package.clone()), false)
+        .unwrap()
+        .unwrap();
+    let head = readers.head.sequence;
+    let sent = owner_client.request(submit(lounge, 0, &add, head, true));
+    accepted(sent.await);
+    // While the call runs, he finds his welcome, also when asked again.
+    for _ in 0..2 {
+        welcome(&mut bob_client, lounge, 0).await.unwrap();
+    }
+    assert_eq!(claims(&server).await, (1, 1));
+
+    // The call ends while another runs, which a claim may be for as well.
+    sqlx::query(
+        "INSERT INTO call_rooms (room, space, channel, participants) VALUES ('other', $1, 1, '[]')",
+    )
+    .bind(server.app.community.space() as i64)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    read_room(&server, lounge).await;
+    assert_eq!(claims(&server).await, (1, 1));
+    sqlx::query("DELETE FROM call_rooms")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    read_room(&server, lounge).await;
+    assert_eq!(
+        claims(&server).await,
+        (0, 1),
+        "a channel's welcome may wait"
+    );
+}
+
+#[tokio::test]
+async fn a_claim_is_forgotten_no_sooner_than_the_commit_that_names_it() {
+    let (server, ..) = founded().await;
+    // On which day, and what of it is left by the hourly expiry.
+    for (call, days, left) in [(true, 1, 1), (true, 3, 0), (false, 30, 1), (false, 32, 0)] {
+        sqlx::query("DELETE FROM claimed_key_packages")
+            .execute(&server.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO claimed_key_packages (space, device_key, reference, call, claimed_at)
+             VALUES (0, '', '', $1, date_trunc('day', now(), 'UTC') - make_interval(days => $2))",
+        )
+        .bind(call)
+        .bind(days)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+        let app = &server.app;
+        app.delivery.expire(&app.community).await.unwrap();
+        let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM claimed_key_packages")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+        assert_eq!(kept, left, "for a call: {call}, {days} days ago");
+    }
+}

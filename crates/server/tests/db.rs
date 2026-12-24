@@ -45,6 +45,78 @@ async fn an_index_whose_build_was_cut_off_is_built_again() {
     assert!(valid);
 }
 
+/// As a 0.13 leaves them, and as it goes on writing them after a rollback.
+#[tokio::test]
+async fn times_kept_by_0_13_become_days_and_it_can_go_on_writing_its_own() {
+    let pool = fresh_database().await;
+    sqlx::raw_sql(
+        "ALTER TABLE sign_in_places DROP COLUMN sealed;
+         ALTER TABLE claimed_key_packages DROP COLUMN call,
+             ALTER COLUMN claimed_at SET DEFAULT now();
+         DELETE FROM _sqlx_migrations WHERE version = 290;
+         INSERT INTO identities (identity_key, document, version, recovery_key, address)
+             VALUES (repeat('a', 32)::bytea, '', 1, '', 'ada@localhost');
+         INSERT INTO home_accounts (name, identity_key, user_handle) VALUES ('ada', repeat('a', 32)::bytea, 'ada');
+         INSERT INTO account_sessions (token_hash, name, created_at, used_at, expires_at) VALUES
+             ('old', 'ada', '2026-12-01 09:10Z', '2026-12-05 11:12Z', '2027-01-04 11:12Z'),
+             ('new', 'ada', '2026-12-05 09:10Z', '2026-12-05 11:12Z', '2027-01-04 11:12Z'),
+             ('end', 'ada', '2026-10-01 09:10Z', '2026-12-05 11:12Z', '2026-12-30 09:10Z');
+         INSERT INTO claimed_key_packages (space, device_key, reference, claimed_at)
+             VALUES (0, 'd', 'before', '2026-12-05 11:12Z');
+         INSERT INTO sign_in_places (name, place, last_at)
+             VALUES ('ada', repeat('b', 32)::bytea, '2026-12-05 11:12Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    moose_server::db::migrate(&pool).await.unwrap();
+    let read = async |sql: &'static str| -> Vec<String> {
+        sqlx::query_scalar(sql).fetch_all(&pool).await.unwrap()
+    };
+    assert_eq!(
+        read(
+            "SELECT concat_ws(' ', convert_from(token_hash, 'UTF8'),
+                 to_char(used_at AT TIME ZONE 'UTC', 'MM-DD HH24:MI'),
+                 to_char(expires_at AT TIME ZONE 'UTC', 'MM-DD HH24:MI'))
+             FROM account_sessions ORDER BY created_at"
+        )
+        .await,
+        [
+            "end 12-05 00:00 12-30 09:10",
+            "old 12-05 00:00 01-04 00:00",
+            // Used on the day it was made, so no earlier than that.
+            "new 12-05 09:10 01-04 09:10",
+        ]
+    );
+
+    sqlx::raw_sql(
+        "INSERT INTO claimed_key_packages (space, device_key, reference) VALUES (0, 'd', 'after')
+             ON CONFLICT (space, device_key, reference) DO UPDATE SET claimed_at = now();
+         INSERT INTO sign_in_places (name, place) VALUES ('ada', repeat('a', 32)::bytea)
+             ON CONFLICT (name, place) DO UPDATE SET last_at = now()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        read(
+            "SELECT concat_ws(' ', convert_from(reference, 'UTF8'), call,
+                 claimed_at = date_trunc('day', claimed_at, 'UTC'))
+             FROM claimed_key_packages ORDER BY claimed_at"
+        )
+        .await,
+        ["before f t", "after f t"]
+    );
+    assert_eq!(
+        read(
+            "SELECT concat_ws(' ', left(convert_from(place, 'UTF8'), 1), sealed)
+             FROM sign_in_places ORDER BY last_at"
+        )
+        .await,
+        ["b f", "a f"]
+    );
+}
+
 #[tokio::test]
 async fn a_server_that_is_set_up_keeps_its_name() {
     let pool = fresh_database().await;

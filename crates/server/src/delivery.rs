@@ -870,15 +870,19 @@ impl Delivery {
             package.ok_or_else(|| Failure::from(not_found("key package for that device")))?;
         // Kept so this device is later given only its own welcome entries.
         // A package that names no reference (bytes no member could add)
-        // keeps none, and the device finds no welcome for it.
+        // keeps none, and the device finds no welcome for it. Only the day
+        // is noted, which is all that forgetting it goes by.
         if let Some(reference) = moose_core::encryption::key_package_ref(&package) {
             sqlx::query(
-                "INSERT INTO claimed_key_packages (space, device_key, reference) VALUES ($1, $2, $3)
-                 ON CONFLICT (space, device_key, reference) DO UPDATE SET claimed_at = now()",
+                "INSERT INTO claimed_key_packages (space, device_key, reference, claimed_at, call)
+                 VALUES ($1, $2, $3, date_trunc('day', now(), 'UTC'), $4)
+                 ON CONFLICT (space, device_key, reference) DO UPDATE
+                 SET claimed_at = EXCLUDED.claimed_at, call = claimed_key_packages.call AND EXCLUDED.call",
             )
             .bind(sp(community))
             .bind(key)
             .bind(reference)
+            .bind(call)
             .execute(&mut *tx)
             .await
             .map_err(ServerError::from)?;
@@ -919,7 +923,7 @@ impl Delivery {
                 .execute(&self.pool)
                 .await
             {
-                tracing::warn!(error = ?e, group, "ending the lease of a refused commit failed");
+                tracing::warn!(error = %e, group, "ending the lease of a refused commit failed");
             }
         }
         result
@@ -2224,7 +2228,7 @@ impl Delivery {
         // failure here is logged rather than refused, which would make the
         // client send it again.
         if let Err(e) = community.catch_up().await {
-            tracing::warn!(error = ?e, "catching up before announcing a message failed");
+            tracing::warn!(error = %e, "catching up before announcing a message failed");
         }
         if let Some(readers) = community.readers(m.channel) {
             self.events.send(Outgoing::to_readers(
@@ -2481,7 +2485,11 @@ impl Delivery {
         .execute(&self.pool)
         .await?;
         sqlx::query(
-            "DELETE FROM claimed_key_packages WHERE claimed_at < now() - make_interval(days => $1)",
+            // By the day they were claimed on, so one more than the commits;
+            // those for calls, where the call's end took none (calls.rs,
+            // `end_call_group`), once that day and the next are over.
+            "DELETE FROM claimed_key_packages
+             WHERE claimed_at < now() - make_interval(days => CASE WHEN call THEN 2 ELSE $1 + 1 END)",
         )
         .bind(COMMIT_DAYS)
         .execute(&self.pool)

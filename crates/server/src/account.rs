@@ -79,9 +79,9 @@ const WRONG_PASSWORDS_PER_SITE: f64 = 20.0;
 /// what a person uses, while guesses past `WRONG_PASSWORDS_PER_NAME` stay
 /// within these many sites' shares.
 const PLACES_KEPT: i64 = 10;
-/// How long one is remembered after its last sign-in: twice as long as a
-/// session can last, so signing in again where one lapsed finds it.
-const PLACE_DAYS: i32 = 2 * SESSION_MAX_DAYS;
+/// How long one is remembered after its last sign-in: a little longer than a
+/// session can last, so signing in again where one ended finds it.
+const PLACE_DAYS: i32 = SESSION_MAX_DAYS + 10;
 
 pub struct Accounts {
     webauthn: Webauthn,
@@ -782,7 +782,6 @@ impl OpenSignUps {
             .and_then(|()| self.all.take(&(), now));
         if taken.is_err() && self.refused.first((), now) {
             tracing::warn!(
-                from = wide,
                 "open sign-ups come faster than this server takes them; more are asked to wait. Invites still work; if nobody expects this many, turn off MOOSE_OPEN_SIGNUP"
             );
         }
@@ -1586,12 +1585,14 @@ async fn new_session(
         .await?;
     if sessions > MAX_SESSIONS {
         let listed = listed_devices(conn, name).await?;
+        // Of those used on the same day, one made earlier has been come back
+        // to, so many sign-ins at once push out each other.
         sqlx::query(
             "DELETE FROM account_sessions WHERE token_hash IN (
                  SELECT token_hash FROM account_sessions WHERE name = $1
                  ORDER BY token_hash = $3 DESC, coalesce(device_key = ANY($4), false) DESC,
                           coalesce(proved_device = device_key, false) DESC,
-                          expires_at DESC, created_at DESC OFFSET $2)",
+                          date_trunc('day', expires_at, 'UTC') DESC, created_at OFFSET $2)",
         )
         .bind(name)
         .bind(MAX_SESSIONS)
@@ -1656,17 +1657,25 @@ async fn account_document(
 /// The account a bearer token signs in, renewing it for another 30 days,
 /// up to 90 days from its making. None that is suspended: a version up to
 /// 0.8.1, run in between, makes sessions for those too.
+///
+/// It is renewed by its first use of a day (UTC), counted from that day's
+/// start, so what is stored says on which day it was used and not when.
 pub(crate) async fn signed_in(pool: &PgPool, headers: &HeaderMap) -> Result<String, Failure> {
     let name: Option<String> = sqlx::query_scalar(
-        "UPDATE account_sessions
-         SET used_at = now(),
-             expires_at = LEAST(now() + make_interval(days => $2),
-                                created_at + make_interval(days => $3))
-         WHERE token_hash = $1 AND expires_at > now()
-           AND created_at > now() - make_interval(days => $3)
-           AND NOT EXISTS (SELECT 1 FROM home_accounts a
-                           WHERE a.name = account_sessions.name AND a.suspended_at IS NOT NULL)
-         RETURNING name",
+        "WITH live AS (
+             SELECT token_hash, name FROM account_sessions s
+             WHERE token_hash = $1 AND expires_at > now()
+               AND created_at > now() - make_interval(days => $3)
+               AND NOT EXISTS (SELECT 1 FROM home_accounts a
+                               WHERE a.name = s.name AND a.suspended_at IS NOT NULL)),
+         renewed AS (
+             UPDATE account_sessions s
+             SET used_at = date_trunc('day', now(), 'UTC'),
+                 expires_at = LEAST(date_trunc('day', now(), 'UTC') + make_interval(days => $2),
+                                    created_at + make_interval(days => $3))
+             FROM live WHERE s.token_hash = live.token_hash
+               AND s.used_at NOT BETWEEN date_trunc('day', now(), 'UTC') AND now())
+         SELECT name FROM live",
     )
     .bind(bearer_hash(headers)?)
     .bind(SESSION_DAYS)
@@ -2081,7 +2090,8 @@ pub async fn password_login_finish(
 
 /// The place `ip` is for the account `name`, as it is stored: its site, so
 /// hashed with the name and a secret of this server that a row names no
-/// address, nor shows that two accounts signed in from one place.
+/// address, nor shows that two accounts signed in from one place; and hashed
+/// again with a key that isn't in the database (places.rs).
 fn place(app: &App, name: &str, ip: IpAddr) -> Vec<u8> {
     let key = app.server.secret(b"sign-in places");
     let mut mac = HmacSha256::new_from_slice(&key).expect("any key length");
@@ -2089,28 +2099,33 @@ fn place(app: &App, name: &str, ip: IpAddr) -> Vec<u8> {
     // Ends the name, which can't hold it.
     mac.update(&[0]);
     mac.update(community::site(ip).as_bytes());
-    mac.finalize().into_bytes().to_vec()
+    app.places.sealed(&mac.finalize().into_bytes())
 }
 
 /// Notes where `name` just signed in from. The sign-in stands without it, so
 /// a failure is only logged.
 async fn remember_place(app: &App, peer: SocketAddr, headers: &HeaderMap, name: &str) {
     let ip = client_ip(app.config.behind_proxy, peer, headers);
+    let place = place(app, name, ip);
     let noted = async {
         sqlx::query(
-            "INSERT INTO sign_in_places (name, place) VALUES ($1, $2)
-             ON CONFLICT (name, place) DO UPDATE SET last_at = now()",
+            "INSERT INTO sign_in_places (name, place, last_at, sealed)
+             VALUES ($1, $2, date_trunc('day', now(), 'UTC'), true)
+             ON CONFLICT (name, place) DO UPDATE SET last_at = EXCLUDED.last_at",
         )
         .bind(name)
-        .bind(place(app, name, ip))
+        .bind(&place)
         .execute(&app.pool)
         .await?;
+        // This one stays, whichever others are of the same day.
         sqlx::query(
             "DELETE FROM sign_in_places WHERE name = $1 AND place IN (
-                 SELECT place FROM sign_in_places WHERE name = $1 ORDER BY last_at DESC OFFSET $2)",
+                 SELECT place FROM sign_in_places WHERE name = $1
+                 ORDER BY place = $3 DESC, last_at DESC OFFSET $2)",
         )
         .bind(name)
         .bind(PLACES_KEPT)
+        .bind(&place)
         .execute(&app.pool)
         .await
     };
@@ -3341,7 +3356,10 @@ pub struct AccountSession {
     pub proved: bool,
     /// Whether it is the one asking.
     pub current: bool,
-    /// When it signed in and was last used, in seconds since 1970.
+    /// When it signed in and was last used, in seconds since 1970. Of the
+    /// use only the day is known: this is its midday (UTC), the same day
+    /// nearly everywhere, or its start while that is still to come. The one
+    /// asking is used now.
     pub created: i64,
     pub used: i64,
 }
@@ -3361,11 +3379,18 @@ pub async fn sessions(
     type Row = (i64, Option<Vec<u8>>, bool, bool, i64, i64);
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT id, device_key, coalesce(proved_device = device_key, false), token_hash = $2,
-                extract(epoch FROM created_at)::bigint, extract(epoch FROM used_at)::bigint
+                extract(epoch FROM created_at)::bigint,
+                extract(epoch FROM CASE
+                    WHEN token_hash = $2 THEN now()
+                    WHEN used_at = created_at THEN created_at
+                    ELSE GREATEST(created_at, date_trunc('day', used_at, 'UTC') + CASE
+                        WHEN now() - date_trunc('day', used_at, 'UTC') < interval '12 hours'
+                        THEN interval '0' ELSE interval '12 hours' END)
+                END)::bigint AS used
          FROM account_sessions
          WHERE name = $1 AND expires_at > now()
            AND created_at > now() - make_interval(days => $3)
-         ORDER BY used_at DESC, id DESC",
+         ORDER BY used DESC, id DESC",
     )
     .bind(&name)
     .bind(bearer_hash(&headers)?)

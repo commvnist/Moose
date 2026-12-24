@@ -40,6 +40,7 @@ pub mod network;
 pub mod open_files;
 pub mod operator;
 pub mod peer;
+pub mod places;
 pub mod presence;
 pub mod profile;
 pub mod push;
@@ -303,6 +304,8 @@ pub struct App {
     pub calls: calls::Calls,
     /// Attachments' sealed files.
     pub media: media::Media,
+    /// The key over where accounts signed in from.
+    pub places: places::Places,
     /// Reports of messages to moderators.
     pub reports: reports::Reports,
     /// This server's key and card.
@@ -425,6 +428,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         bus.clone(),
     )
     .await?;
+    let places = places::Places::load(&config.media_dir)?;
     let shares = media.shares.clone();
     let clock = expiry::Clock::start(&pool, gateway::now_seconds()).await?;
     let delivery = delivery::Delivery::new(pool.clone(), events.clone(), shares, clock);
@@ -473,6 +477,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         link: link::Relay::default(),
         calls,
         media,
+        places,
         reports,
         server,
         peers,
@@ -850,6 +855,9 @@ pub async fn serve(
             }
             if let Err(e) = account::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring account sessions failed; retrying in an hour");
+            }
+            if let Err(e) = expiring.places.seal_earlier(&expiring.pool).await {
+                tracing::warn!(error = %e, "hashing anew where accounts signed in from failed; retrying in an hour");
             }
             if let Err(e) = servers::expire(&expiring).await {
                 tracing::warn!(error = %e, "forgetting servers not met any more failed; retrying in an hour");
