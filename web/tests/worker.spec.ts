@@ -1674,6 +1674,24 @@ test("the engine is told which channel is open", async ({ context }) => {
   expect(await open()).toBe(null);
 });
 
+test("another channel is opened, shown and saved as read where the engine broke off", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  await ask(app, { op: "viewing", place: HOME, channel: 5, visible: true });
+  await app.worker.evaluate((home) => {
+    const { inside } = globalThis as any;
+    const c = inside.conns.get(home);
+    const breaks = () => {
+      throw new Error("recursive use of an object detected");
+    };
+    c.session = new Proxy(c.session, { get: (s, name) => (name === "set_open_channel" || name === "changes_waiting" ? breaks : s[name]) });
+  }, HOME);
+  // Left and come to.
+  for (const [place, channel] of [[HOME, 6], [ROOM, 1], [HOME, 5]] as const) {
+    expect(await ask(app, { op: "viewing", place, channel, visible: true })).toBeNull();
+  }
+});
+
 test("a conversation started again as its engine breaks is told which channel is open", async ({ context }) => {
   await device(context);
   const app = await tab(context);

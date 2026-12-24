@@ -552,6 +552,8 @@ export type Request =
   /// the new credentials' ceremonies; answers the passkey's creation
   /// options, or null when no passkey is made.
   | { op: "changeKeysStart"; recovery: string; passkey: boolean; password: string | null; anyway?: boolean }
+  /// Answers the recovery key where nobody saved it and this device couldn't
+  /// keep a copy for the new sign-in: string | null.
   | {
       op: "changeKeysFinish";
       passkey: { credential: unknown; prfOutput: string; credentialId: string } | null;
@@ -1277,7 +1279,8 @@ export interface Screen {
   /// don't open any more; that it went unsaved; that the person has it; or
   /// nothing ("unknown"), as after linking.
   recoveryState: "plain" | "copy" | "shut" | "gone" | "held" | "unknown";
-  /// The person typed it here, so they have it, whatever is left of it here.
+  /// The person typed it here while this device could show it, so it may come
+  /// from here.
   recoveryTyped?: boolean;
   /// What opens the copy that is left once the key goes, where there is one.
   recoveryCopied: "password" | "passkey" | null;

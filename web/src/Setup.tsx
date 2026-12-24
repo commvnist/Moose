@@ -1,7 +1,7 @@
 // What is left to do after someone signs up or sets a server up: one small
 // card at the foot of the lists, whose steps open a dialog each.
 
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import { calls, useCall } from "./calls/live";
 import { date } from "./dates";
 import { CopyIcon } from "./icons";
@@ -150,7 +150,7 @@ export function SetupCard({ screen, onInvite, above }: { screen: Screen; onInvit
   const community = screen.view?.member ? screen.view.community : null;
   const people = community?.members.filter((m) => !m.bot && !m.former) ?? [];
   const owns = people.some((m) => m.owner && m.id === screen.view?.me);
-  if (screen.recoveryState === "plain" || (screen.recoveryState === "copy" && owns && !screen.recoveryTyped)) left.push("recovery");
+  if (screen.recoveryState === "plain" || (screen.recoveryState === "copy" && owns)) left.push("recovery");
   if (voice) left.push("call");
   const alone = people.length === 1 && people[0].owner && people[0].joinedAt * 1000 > Date.now() - NEW_MS;
   if (data) left.push("data");
@@ -223,6 +223,14 @@ export function SetupCard({ screen, onInvite, above }: { screen: Screen; onInvit
   );
 }
 
+/// `name`, or with a number where a role is called that already.
+function unused(name: string, roles: Role[]): string {
+  const taken = new Set(roles.map((r) => r.name.trim().toLowerCase()));
+  let free = name;
+  for (let n = 2; taken.has(free.toLowerCase()); n += 1) free = `${name} ${n}`;
+  return free;
+}
+
 /// The owner picks someone to be an administrator beside them: the role is
 /// made where the community has none, and stands above the others before
 /// anyone gets it, as nobody can change or remove who has a role above
@@ -233,7 +241,7 @@ export function SetupCard({ screen, onInvite, above }: { screen: Screen; onInvit
 /// engine's to send again or to give up: only then does the log say how
 /// things stand, and the owner presses again.
 function AppointAdmin({ screen, community, onClose }: { screen: Screen; community: Community; onClose: () => void }) {
-  const [chosen, setChosen] = useState("");
+  const [chosen, setChosen] = useState<{ id: string; name: string } | null>(null);
   /// Whom the last press was for, whoever is chosen since, and the failures
   /// there were then.
   const [asked, setAsked] = useState<{ id: string; name: string; failures: number } | null>(null);
@@ -249,6 +257,7 @@ function AppointAdmin({ screen, community, onClose }: { screen: Screen; communit
   const online = screen.connection === "online";
   const waits = !online || !!screen.changing;
   const member = people.find((m) => m.id === asked?.id);
+  const here = people.find((m) => m.id === chosen?.id);
   const done = !waits && !!role && !!member?.roles.includes(role.id);
   useEffect(() => {
     if (!asked) return;
@@ -265,7 +274,7 @@ function AppointAdmin({ screen, community, onClose }: { screen: Screen; communit
       return;
     }
     const [step, action]: [string, Action] = !role
-      ? ["make", { kind: "createRole", name: "Administrator", permissions: Number(P.administrator) }]
+      ? ["make", { kind: "createRole", name: unused("Administrator", community.roles), permissions: Number(P.administrator) }]
       : rises
         ? ["raise", { kind: "moveRole", role: role.id, position: community.roles.length - 1 }]
         : ["give", { kind: "setMemberRoles", member: member.id, roles: [...member.roles, role.id] }];
@@ -285,17 +294,19 @@ function AppointAdmin({ screen, community, onClose }: { screen: Screen; communit
         className="stack"
         onSubmit={(e) => {
           e.preventDefault();
-          const to = people.find((m) => m.id === chosen);
-          if (!to || waits || giving) return;
+          if (!here || waits || giving) return;
           sent.current = { steps: new Set(), seen: false };
-          setAsked({ id: to.id, name: to.nickname || to.name, failures: screen.failures });
+          setAsked({ id: here.id, name: here.nickname || here.name, failures: screen.failures });
           setState("giving");
         }}
       >
         <p>
           They can do almost everything here, and they see every channel, private ones too. They can't hand over the
-          community, or change or remove you or anyone else with this role. If you lose your account, they keep it going.
-          Choose only someone you trust.
+          community, or change or remove you or anyone else with this role. Choose only someone you trust.
+        </p>
+        <p>
+          If you lose your account, they can keep the community going. After a week without you, they can't write in private
+          channels until they have made two more people moderators, and both have been here.
         </p>
         {role && !giving && (
           <p>
@@ -308,7 +319,14 @@ function AppointAdmin({ screen, community, onClose }: { screen: Screen; communit
         )}
         <label>
           <span>Member</span>
-          <select value={chosen} onChange={(e) => setChosen(e.target.value)} disabled={giving}>
+          <select
+            value={here?.id ?? ""}
+            onChange={(e) => {
+              const m = people.find((m) => m.id === e.target.value);
+              setChosen(m ? { id: m.id, name: m.nickname || m.name } : null);
+            }}
+            disabled={giving}
+          >
             <option value="" disabled>
               Choose someone
             </option>
@@ -319,30 +337,61 @@ function AppointAdmin({ screen, community, onClose }: { screen: Screen; communit
             ))}
           </select>
         </label>
-        {state === "dropped" && (
+        {chosen && !here && !giving && <Notice kind="warning">{chosen.name} isn't here any more. Choose someone else.</Notice>}
+        {state === "dropped" && member && (
           <Notice kind="warning">
             The connection dropped before {asked!.name} was an administrator. Once it's back, press “Give role” again.
           </Notice>
         )}
         <Told fresh notice={screen.notice} failures={screen.failures} />
-        <FormEnd action="Give role" busy={giving && "Saving…"} disabled={!people.some((m) => m.id === chosen) || waits} onCancel={onClose} stops />
+        <FormEnd action="Give role" busy={giving && "Saving…"} disabled={!here || waits} onCancel={onClose} stops />
       </form>
     </Dialog>
   );
 }
 
+/// A recovery key no copy here holds any more, and what was done.
+interface Last {
+  key: string;
+  after: string;
+}
+
+let last: Last | null = null;
+const lastSeen = new Set<() => void>();
+
+/// Shows `next` once more, whatever becomes of the dialog or notice that led
+/// to it.
+export function showLast(next: Last | null) {
+  last = next;
+  for (const tell of lastSeen) tell();
+}
+
+/// Where `showLast` shows it; once in the app.
+export function LastSight({ screen }: { screen: Screen }) {
+  const now = useSyncExternalStore(
+    (changed) => {
+      lastSeen.add(changed);
+      return () => void lastSeen.delete(changed);
+    },
+    () => last,
+  );
+  // Whoever is here next doesn't see it.
+  useEffect(() => () => showLast(null), []);
+  return now && <SaveRecoveryKey screen={screen} last={now} onClose={() => showLast(null)} />;
+}
+
 /// The recovery key, to be kept elsewhere; this device forgets it then. Once
-/// only a copy is left here, it shows by the password or passkey. `last`: the
-/// key itself, where no copy could be kept and this is the last sight of it.
-export function SaveRecoveryKey({ screen, last, onClose }: { screen: Screen; last?: string; onClose: () => void }) {
+/// only a copy is left here, it shows by the password or passkey. `last`:
+/// where no copy could be kept and this is the last sight of it.
+export function SaveRecoveryKey({ screen, last, onClose }: { screen: Screen; last?: Last; onClose: () => void }) {
   const [opened, setOpened] = useState<string | null>(null);
-  const recovery = last ?? screen.recovery ?? opened;
+  const recovery = last?.key ?? screen.recovery ?? opened;
   // Saved, here or in another tab.
   if (screen.recoveryState === "held" && !last) return null;
   return (
     <Dialog title="Save your recovery key" onClose={onClose}>
       {recovery ? (
-        <ShownKey screen={screen} recovery={recovery} last={!!last} onClose={onClose} />
+        <ShownKey screen={screen} recovery={recovery} last={last?.after} onClose={onClose} />
       ) : (
         <GiveSignIn about="see your recovery key" action="Show key" by={screen.recoveryCopied} onGiven={setOpened} onClose={onClose} />
       )}
@@ -350,7 +399,7 @@ export function SaveRecoveryKey({ screen, last, onClose }: { screen: Screen; las
   );
 }
 
-function ShownKey({ screen, recovery, last, onClose }: { screen: Screen; recovery: string; last: boolean; onClose: () => void }) {
+function ShownKey({ screen, recovery, last, onClose }: { screen: Screen; recovery: string; last?: string; onClose: () => void }) {
   const copying = useCopy(recovery, "key");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -372,8 +421,8 @@ function ShownKey({ screen, recovery, last, onClose }: { screen: Screen; recover
     <div className="stack">
       {last && (
         <Notice kind="warning">
-          Your new password works, but this device couldn't keep a copy of your recovery key for it. Save the key now: nobody
-          can show it again once you close this.
+          {last}, but this device couldn't keep a copy of your recovery key. Save the key now: nobody can show it again once
+          you close this.
         </Notice>
       )}
       <p>

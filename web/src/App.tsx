@@ -94,7 +94,7 @@ import { FriendSetting } from "./Befriend";
 import { ChangeKeys, LOCK_CHANGED, LinkDevice, OwnSettings, openSettings, useRun } from "./Settings";
 import { time } from "./dates";
 import { InviteDialog } from "./Invites";
-import { SetupCard } from "./Setup";
+import { LastSight, SetupCard } from "./Setup";
 import { ListsMissing, SignInRecovery } from "./SignIn";
 import { RemoveDialog, deleting, listed } from "./Moderate";
 import { ConversationTimer, DISAPPEARED, TimerDialog, TimerLine, TimerMark } from "./Disappearing";
@@ -2022,6 +2022,7 @@ function Shell({
   }, [join, link]);
   return (
     <div className="shell">
+      <LastSight screen={screen} />
       {screen.home?.passwordChanged ? (
         <PasswordChanged change={screen.home.passwordChanged} />
       ) : (

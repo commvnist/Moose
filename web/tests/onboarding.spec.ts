@@ -8393,12 +8393,7 @@ test("a password changes on a full disk too, or while another tab holds the copy
     await changeKept(page, { set: { recoveryMadeAt: Date.now() - 31 * DAYS } });
     await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
     expect(await keyBy(page, words[1])).toBe(key);
-    await page.evaluate(
-      () =>
-        new Promise<void>((held) => {
-          void navigator.locks.request("moose-recovery-copy", () => new Promise<void>((done) => (held(), ((globalThis as any).letGo = done))));
-        }),
-    );
+    await holdsCopies(page);
     await changesPassword(page, words[1], words[2]);
     await expect(page.getByText("Your password was changed.")).toBeVisible();
     await expect(shown.locator("code.recovery-key")).toHaveText(key);
@@ -8409,7 +8404,7 @@ test("a password changes on a full disk too, or while another tab holds the copy
     await page.setViewportSize({ width: 1280, height: 720 });
     await shown.locator(".actions").getByRole("button", { name: "Close" }).click();
     await expect(shut).toBeVisible();
-    await page.evaluate(() => (globalThis as any).letGo());
+    await letGo(page);
 
     // Still so, and the home has the new password alone.
     await page.reload();
@@ -8444,12 +8439,111 @@ test("a recovery key's copy ends on a full disk with a word and the key, and sav
     await expect(shown.locator("code.recovery-key")).toHaveText(key);
     expect(await keptCopies(page)).toBe(before);
     await failWrites(page, "QuotaExceededError", 0, "kv");
+    // What is left of it goes at the next start where another tab holds it.
+    await holdsCopies(page);
     await shown.getByRole("button", { name: "I've saved it" }).click();
     await expect(shown).toHaveCount(0, { timeout: 30_000 });
+    await letGo(page);
+    expect(await keptCopies(page)).toBe(before);
     await page.reload();
     await expect((await settingsOf(page, "Account")).getByRole("button", { name: "Check recovery key…" })).toBeVisible({ timeout: 30_000 });
     await expect(page.getByText("Never saved")).toHaveCount(0);
-    expect(await keptCopies(page)).toBeNull();
+    await expect.poll(() => keptCopies(page)).toBeNull();
+  } finally {
+    await end();
+  }
+});
+
+/// Holds the lock on the copies of the recovery key, as another tab may,
+/// until `letGo`.
+const holdsCopies = (page: Page) =>
+  page.evaluate(
+    () =>
+      new Promise<void>((held) => {
+        void navigator.locks.request("moose-recovery-copy", () => new Promise<void>((done) => (held(), ((globalThis as any).__letGo = done))));
+      }),
+  );
+
+test("changed keys take the copy of a recovery key nobody saved along, or show it, and pasting it doesn't count as having it", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, end } = await oneHome(browser, 129, "kc");
+  const account = page.getByRole("dialog", { name: "Settings", exact: true });
+  const shown = page.getByRole("dialog", { name: "Save your recovery key" });
+  const change = page.getByRole("dialog", { name: "Change keys" });
+  const changes = async (key: string, password: string) => {
+    await (await settingsOf(page, "Account")).getByRole("button", { name: "Change keys…" }).click();
+    await expect(change).toContainText("This device still has it");
+    await change.getByLabel("Recovery key").fill(key);
+    await change.getByLabel("New password").fill(password);
+    await change.getByRole("button", { name: "Change keys" }).click();
+  };
+  try {
+    const key = (await keptAccount(page)).recovery as string;
+    await expect.poll(() => keptCopies(page)).not.toBeNull();
+    await changeKept(page, { set: { recoveryMadeAt: Date.now() - 31 * DAYS } });
+    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    expect(await keyBy(page, "correct horse battery")).toBe(key);
+    await changes(key, "a second horse battery");
+    await expect(change).toHaveCount(0, { timeout: 60_000 });
+    await expect(shown).toHaveCount(0);
+    await expect(account.getByText("You typed it here, but haven't said that you saved it. This device has a copy")).toBeVisible({ timeout: 30_000 });
+    await account.getByRole("button", { name: "Sign out of this device…" }).click();
+    const leaving = page.getByRole("dialog", { name: "Sign out of this device?" });
+    await expect(leaving).toContainText("You haven't saved your recovery key");
+    await leaving.getByRole("button", { name: "Cancel" }).click();
+    await closeSettings(page);
+
+    // The copy shows at the start though the home doesn't answer, and the
+    // new password opens it.
+    let answer = () => {};
+    const silent = new Promise<void>((done) => (answer = done));
+    const asked = (url: URL) => url.pathname.startsWith("/.well-known/moose/rotation/");
+    await page.context().route(asked, async (route) => {
+      await silent;
+      await route.fallback().catch(() => undefined);
+    });
+    await page.reload();
+    await settingsOf(page, "Account");
+    await expect(account.getByText("This device has a copy")).toBeVisible({ timeout: 8_000 });
+    answer();
+    await page.context().unroute(asked);
+    await page.reload();
+    expect(await keyBy(page, "a second horse battery")).toBe(key);
+
+    // Another tab holds the copies, and the answer is lost: it shows once
+    // more, and nobody waits long.
+    await holdsCopies(page);
+    const finish = (url: URL) => url.pathname === "/v1/account/rotate/finish";
+    await page.context().route(finish, async (route) => {
+      const taken = await route.fetch({ url: route.request().url().replace("kc.localhost", "127.0.0.1") });
+      expect(taken.ok()).toBe(true);
+      await route.abort();
+    });
+    await changes(key, "a third horse battery");
+    await expect(shown.locator("code.recovery-key")).toHaveText(key, { timeout: 30_000 });
+    await expect(shown).toContainText("Your keys were changed, but this device couldn't keep a copy of your recovery key.");
+    await screen(page, "85-last-sight-keys");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await screen(page, "85-phone-last-sight-keys");
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await shown.locator(".actions").getByRole("button", { name: "Close" }).click();
+    await expect(account.getByText("This device doesn't know whether you saved it.")).toBeVisible();
+
+    // Typed now, it can't come from here: they have it, whatever still lies
+    // behind the lock.
+    await account.getByRole("button", { name: "Check recovery key…" }).click();
+    const check = page.getByRole("dialog", { name: "Check your recovery key" });
+    await check.getByLabel("Recovery key").fill(key);
+    await check.getByRole("button", { name: "Check", exact: true }).click();
+    await expect(check).toContainText("right", { timeout: 30_000 });
+    await page.keyboard.press("Escape");
+    await expect(account.getByText(/Never saved|doesn't know whether/)).toHaveCount(0);
+    await letGo(page);
+    await page.reload();
+    await settingsOf(page, "Account");
+    await expect(account.getByRole("button", { name: "Check recovery key…" })).toBeVisible({ timeout: 30_000 });
+    await expect(account.getByText(/Never saved|doesn't know whether/)).toHaveCount(0);
+    await expect.poll(() => keptCopies(page)).toBeNull();
   } finally {
     await end();
   }
@@ -8507,7 +8601,7 @@ test("a new password leaves alone the copy of the recovery key that a passkey op
   }
 });
 
-test("a recovery key that was saved or typed is never called unsaved again", async ({ browser }) => {
+test("a recovery key that was saved or typed is never called one that wasn't", async ({ browser }) => {
   test.setTimeout(180_000);
   const dropsCopy = (page: Page) =>
     page.evaluate(
@@ -8533,17 +8627,18 @@ test("a recovery key that was saved or typed is never called unsaved again", asy
     await dialog.getByLabel("New password").fill("a second horse battery");
     await dialog.getByRole("button", { name: "Change", exact: true }).click();
     await expect(page.getByText("Your password was changed.")).toBeVisible({ timeout: 30_000 });
-    await expect(page.getByText("You typed it here, so you have it.")).toBeVisible();
+    await expect(page.getByText("You typed it here, but haven't said that you saved it.")).toBeVisible();
     await expect(page.getByText("Not saved yet")).toHaveCount(0);
     await changeKept(page, { set: { recoveryMadeAt: Date.now() - 31 * DAYS } });
     await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
     const account = await settingsOf(page, "Account");
-    await expect(account.getByText("You typed it here, so you have it. This device also has a copy")).toBeVisible({ timeout: 30_000 });
+    await expect(account.getByText("You typed it here, but haven't said that you saved it. This device has a copy")).toBeVisible({ timeout: 30_000 });
     await dropsCopy(page);
     await page.reload();
     await settingsOf(page, "Account");
     await expect(account.getByRole("button", { name: "Check recovery key…" })).toBeVisible({ timeout: 30_000 });
     await expect(account.getByText("Never saved")).toHaveCount(0);
+    await expect(account.getByText("This device doesn't know whether you saved it.")).toBeVisible();
 
     // Saved in one tab while another makes a copy: none is left.
     await account.getByRole("button", { name: "Replace recovery key…" }).click();
