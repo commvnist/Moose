@@ -417,7 +417,8 @@ export type Request =
   /// Whether this device is unused (activity.ts).
   | { op: "idle"; idle: boolean }
   | { op: "place"; place: string; level?: WakeLevel | null; until?: number | null }
-  /// The home's key for push subscriptions, base64url.
+  /// The home's key for push subscriptions, base64url; null where it
+  /// couldn't give it just now.
   | { op: "pushKey" }
   /// The browser's push subscription, made with `pushKey`, or why there
   /// is none. `by`: what the push service is called. Answers a PushTaken.
@@ -1362,11 +1363,11 @@ export interface PlaceChoice {
   muted: number | null;
 }
 
-/// This device's notification settings.
 /// Whether the home took this device's push address; `later`: it couldn't
 /// just now, and may still have an earlier one.
 export type PushTaken = "yes" | "no" | "later";
 
+/// This device's notification settings.
 export interface NotifyState {
   on: boolean;
   /// Notifications show the message's text.
