@@ -3354,7 +3354,7 @@ fn channels_that_were_read_alike_part_where_one_entry_changes_them_differently()
     log.admit(&owner, &bob);
     log.admit(&owner, &carol);
     let (plans, notes) = (log.channel(&owner), log.channel(&owner));
-    let mut tracker = ReaderTracker::default();
+    let mut tracker = ReaderTracker::with_history();
     let changed = tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
     start_assigned(&log, &tracker, &changed);
     let [both, first, second] = ["both", "first", "second"].map(|name| {
