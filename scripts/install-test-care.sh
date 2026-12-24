@@ -408,8 +408,9 @@ sleep 1
 sleep 15
 check "nor does the nightly one keep other commands waiting for it" "kill -0 $nightly_run && moose_here backup > '$WORK/out' 2>&1 < /dev/null"
 wait "$other" "$nightly_run" || true # nothing answers there any more
+mkdir "$WORK/stack/backups/.out"
 does_here backup-copy off
-check "turned off, nothing of it stays here" "[ ! -e '$WORK/stack/copies' ] && [ -z \"\$(told copy-failed)\$(told copied)\" ] && [ -d '$there/files' ]"
+check "turned off, nothing of it stays here" "[ ! -e '$WORK/stack/backups/.out' ] && [ ! -e '$WORK/stack/copies' ] && [ -z \"\$(told copy-failed)\$(told copied)\" ] && [ -d '$there/files' ]"
 
 does_here backup-copy off
 check "also when it is off already" "grep -q 'copied to another machine' '$WORK/out'"

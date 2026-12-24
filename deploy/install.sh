@@ -2619,14 +2619,10 @@ put_nightly() { put_text "$1" "$2" && chmod 644 "$1"; } # put_nightly <file> <te
 
 COPIES="$DIR/copies"
 copies_on() { [ -f "$COPIES/on" ]; }
+COPIES_BUSY="A copy to another machine is under way, or being set up. Run this again once that is done, or press Ctrl-C where it runs."
 # A copy, its set-up and `off` wait for each other, by a lock of their own, so
 # that a slow copy holds up nothing else. Who has it may wait for the other lock
 # (`begin`), so it is never waited for with that one in hand.
-copies_busy() { # copies_busy: what to say when something else has it
-    printf '%s' "A copy to another machine is under way, or being set up. Run this again once that is done, or stop it: with Ctrl-C where it runs"
-    [ "$(systemctl is-active moose-backup.service 2>/dev/null)" != activating ] || printf '%s' ", or this one, which is the nightly one, with: sudo systemctl stop moose-backup.service"
-    printf '%s' ". $SAFE"
-}
 alone_with_copies() { # alone_with_copies [<seconds to wait>]
     exec 8> "$DIR/.copy-lock" && flock -w "${1:-0}" 8
 }
@@ -2640,7 +2636,7 @@ copy_ssh() {
 
 # backup-copy: has backups copied to another machine each night.
 backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] | now | off]
-    local to port readable who folder kind said answer now
+    local to port readable who folder kind said answer now busy
     to="" port=22 readable=""
     while [ "$#" -gt 0 ]; do
         case "$1" in
@@ -2653,6 +2649,7 @@ backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] |
     need_tools
     need_server
     SAFE="Nothing was changed, and the backups on this machine go on."
+    busy="$COPIES_BUSY $SAFE"
     case "$to" in
         '')
             if ! copies_on; then say_how_to_copy; return; fi
@@ -2662,9 +2659,9 @@ backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] |
             return
             ;;
         off)
-            alone_with_copies || fail "$(copies_busy)"
+            alone_with_copies || fail "$busy"
             who="$(copy_part who)" folder="$(copy_part folder)"
-            rm -rf "${COPIES:?}" "$COPIES.new"
+            rm -rf "${COPIES:?}" "$COPIES.new" "$DIR/backups/.out"
             tell copied "" copy-failed ""
             [ -n "$who" ] || { ok "Backups aren't copied to another machine"; return; }
             rm -f "$DIR/backups/.copied"
@@ -2674,7 +2671,7 @@ backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] |
             ;;
         now)
             copies_on || [ -f "$COPIES/to" ] || fail "No other machine is named yet. $(say_how_to_copy)"
-            alone_with_copies || fail "$(copies_busy)"
+            alone_with_copies || fail "$busy"
             copy_now || fail "The copy didn't work: $WHY $SAFE"
             say_copied
             return
@@ -2701,7 +2698,7 @@ backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] |
             *) fail "That was neither yes nor no. $SAFE" ;;
         esac
     fi
-    alone_with_copies || fail "$(copies_busy)"
+    alone_with_copies || fail "$busy"
     # What works stays until its owner has said that the new one is right, and
     # that works too: all of it is made ready beside the other.
     now="$COPIES"
@@ -4074,7 +4071,7 @@ accounts() { # accounts [suspend | resume | delete <name> [--owner]]
 # and the domain is typed in full.
 uninstall() { # uninstall [--delete-data]
     local domain typed v f
-    [ ! -f "$DIR/.env" ] || alone_with_copies || fail "$(copies_busy)"
+    [ ! -f "$DIR/.env" ] || alone_with_copies || fail "$COPIES_BUSY $SAFE"
     begin
     need_server
     domain="$(setting MOOSE_DOMAIN)"
