@@ -1515,6 +1515,35 @@ fn others_who_ask_for_the_names_put_ones_own_request_off_by_minutes() {
     assert!(due(&r).is_some_and(|at| at > later && at < start + 20 * 60_000));
 }
 
+/// Whoever joined after a key was named, and got an older one alone, soon
+/// asks for it; who was there before waits until it is told.
+#[test]
+fn whoever_joined_after_a_key_was_named_asks_for_it_soon() {
+    for joined_after in [true, false] {
+        let mut r = Read::of(engine(), SigningKey::generate());
+        let me = SigningKey::from_seed(&r.e.keys.identity.to_seed());
+        for joins in [!joined_after, joined_after] {
+            r.e.set_time(r.e.now_ms + 60_000);
+            if joins {
+                r.admit(&me);
+            } else {
+                r.step("plans");
+            }
+        }
+        r.e.member = true;
+        r.e.names_ask = None;
+        assert!(!r.e.names_keys.roots().is_empty());
+        r.e.plan_names_ask();
+        let ask = r.e.names_ask.as_ref().and_then(|a| a.wakeup());
+        let wait = ask.expect("it is planned") - r.e.now_ms;
+        if joined_after {
+            assert!((10_000..15_000).contains(&wait), "{wait}");
+        } else {
+            assert!(wait >= 12 * 60_000, "{wait}");
+        }
+    }
+}
+
 fn nickname(of: &SigningKey, nickname: &str) -> Change {
     Change::SetNickname(pb::SetNickname {
         member: of.public().to_vec(),

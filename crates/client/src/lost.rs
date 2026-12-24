@@ -52,8 +52,8 @@ const NAMES_ASKS: u32 = 3;
 /// holds older ones asks nobody.
 const NAMES_TOLD_MS: u64 = TELL_EVERY_MS + 2 * 60 * 1000;
 /// All who lack a key notice it at once. They ask at some moment within this
-/// time, the shorter one where they can read no name at all, and the first
-/// one's answer reaches the others.
+/// time, the shorter one where they can read no name at all or joined after
+/// the key was named, and the first one's answer reaches the others.
 const NAMES_ASK_APART_MS: (u64, u64) = (5_000, 5 * 60 * 1000);
 
 /// When this device asks for the newest names key, which it lacks.
@@ -192,8 +192,15 @@ impl Engine {
         } else {
             let c = self.community.as_ref();
             let step = c.and_then(|c| c.names_steps.get(&names::check_of(&id)));
-            let named = step.map_or(0, |s| s.at.saturating_mul(1000)).min(now);
-            (now.max(named + NAMES_TOLD_MS), NAMES_ASK_APART_MS.1)
+            let named = step.map_or(0, |s| s.at);
+            let me = c.and_then(|c| c.members.get(&self.identity()));
+            if me.is_some_and(|m| m.joined_at > named) {
+                // It came with the welcome, or whoever let them in lacked it.
+                (now, NAMES_ASK_APART_MS.0)
+            } else {
+                let named = named.saturating_mul(1000).min(now);
+                (now.max(named + NAMES_TOLD_MS), NAMES_ASK_APART_MS.1)
+            }
         };
         self.names_ask = Some(NamesAsk {
             id,
