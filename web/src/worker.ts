@@ -6005,9 +6005,9 @@ function formerOf(k: Keeper, id: string): Former | undefined {
   return (JSON.parse(session.former(JSON.stringify([id]))) as Record<string, Former>)[id];
 }
 
-/// Names on `c`'s screen those its messages are from or name who are no
-/// longer members, as its log and their own messages last named them.
-/// Nothing is asked of the server for it.
+/// Names on `c`'s screen those its messages are from or name, and whoever
+/// opened a channel to others, who are no longer members, as its log and
+/// their own messages last named them. Nothing is asked of the server for it.
 function nameFormer(c: Conn) {
   const community = c.screen.view?.community;
   const engine = engineOf(c);
@@ -6015,6 +6015,7 @@ function nameFormer(c: Conn) {
   const here = new Set(community.members.map((m) => m.id));
   const missing = new Set<string>();
   const add = (id: string) => id && !here.has(id) && missing.add(id);
+  for (const channel of community.channels) if (channel.opened) add(channel.opened.by);
   for (const lists of [c.screen.messages, c.screen.loaded]) {
     for (const m of Object.values(lists).flat()) {
       add(m.sender);

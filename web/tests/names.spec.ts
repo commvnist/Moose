@@ -263,6 +263,10 @@ test("a channel opened against the rules says who did it, and sends only once as
   await expect(page.getByText("Sam, Eve and 3 more can see it now. Everyone who joins will see it too.")).toBeVisible();
   await expect(page.getByText("Ask whoever runs this community")).toBeVisible();
   await expect(page.getByRole("button", { name: "Who can see it…" })).toHaveCount(0);
+
+  // Also once they left.
+  await open(page, { channels: [wide], members: [members[0]], permissions: 0 }, { former: { [sam]: { identity: sam, address: "sam@home.example", name: "Sam", nickname: "" } } });
+  await expect(notice).toBeVisible();
 });
 
 test("a device started from older lists only where newer ones had been seen well before it was added", () => {

@@ -233,8 +233,8 @@ export type Request =
   /// person said so (NamesAnew.tsx).
   | { op: "act"; action: Action & { anew?: true } }
   /// Sends what waits in a channel of the shown community, and what is
-  /// written there from now on, though the entry `entry` opened it
-  /// (`Channel.opened`).
+  /// written there from now on, though it was opened to those
+  /// `entry` stands for (`Channel.opened`).
   | { op: "sendAnyway"; channel: number; entry: number }
   /// `text`, the first of `changesLost` of the community shown or of
   /// conversation `key`, was read.
@@ -784,10 +784,11 @@ export interface Channel {
   /// When (Unix ms) its call was seen to begin, for a call that began
   /// while this device was connected; null otherwise.
   callStarted: number | null;
-  /// Who opened it to others against the rules (hex), and by which entry:
-  /// what is written there waits (Opened.tsx). `seen` has some of those who
-  /// see it and shouldn't, of `count`, and `everyone` says that whoever
-  /// joins will.
+  /// Who opened it to others against the rules (hex), a member or not any
+  /// longer: what is written there waits (Opened.tsx). `entry` stands for
+  /// whom it is open to, and is another once that is anyone else. `seen` has
+  /// some of those who see it and shouldn't, of `count`, and `everyone` says
+  /// that whoever joins will.
   opened?: { by: string; entry: number; seen: string[]; count: number; everyone: boolean } | null;
   /// The overwrites that apply here: the category's while synced.
   overwrites: Overwrite[];
