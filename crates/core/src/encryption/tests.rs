@@ -3695,6 +3695,31 @@ fn channels_worked_out_together_have_the_readers_each_has_by_itself() {
     assert!(shared.iter().all(|&n| n > 50), "{shared:?}");
 }
 
+fn lists(document: &Signed) -> Change {
+    Change::UpdateIdentity(pb::UpdateIdentity {
+        document: Some(document.clone()),
+    })
+}
+
+/// Someone whose document no longer lists any device reads nowhere, also
+/// for a tracker that never saw them change before.
+#[test]
+fn a_member_without_a_device_is_no_reader() {
+    let (founder, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&founder);
+    let general = log.channel(&founder);
+    log.admit(&founder, &bob);
+    let mut followed = Followed::begun(&log);
+    let none = crate::identity::next_document(&bob.identity, &bob.document(), |c| {
+        c.devices.clear();
+        c.revoked.push(bob.device_key());
+    });
+    let applied = log.by(&bob, lists(&none.unwrap()));
+    followed.take_in(&log, &applied.effect);
+    let readers = &followed.tracker.readers[&general];
+    assert_eq!(readers.devices.len(), 1);
+}
+
 #[test]
 fn a_commits_framing_names_its_group_and_epoch_and_nothing_else_passes_for_one() {
     let (owner, bob) = (Person::new(), Person::new());
