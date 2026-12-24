@@ -216,6 +216,10 @@ struct Double {
     page_omits: Vec<u64>,
     /// Texts the device sends are kept here rather than sent.
     swallow_sends: bool,
+    /// Changes to the community the device makes are kept here rather than
+    /// sent.
+    swallow_entries: bool,
+    swallowed_entries: Vec<Signed>,
     /// This many claims of keyring requests are answered as claimed by
     /// another device, without reaching the server.
     refuse_keyring_claims: usize,
@@ -592,6 +596,10 @@ impl Peer {
                     continue;
                 }
                 Some(Request::SendMessage(m)) if m.control => self.double.sent_control += 1,
+                Some(Request::SubmitEntry(s)) if self.double.swallow_entries => {
+                    self.double.swallowed_entries.extend(s.entry.clone());
+                    continue;
+                }
                 Some(Request::SendMessage(m)) if self.double.swallow_sends => {
                     self.double.swallowed.push(m.clone());
                     continue;
@@ -13640,4 +13648,75 @@ async fn a_deletion_that_asks_first_gives_back_the_edit_it_kept_from_going() {
     let back =
         |e: &Event| matches!(e, Event::EditRefused { edit, .. } if edit.edit.body == "better");
     assert!(bob_peer.events.iter().any(back));
+}
+
+/// What became of a change on its way as the connection dropped.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Meanwhile {
+    Nothing,
+    /// The server had taken it.
+    Landed,
+    /// Somebody changed something else.
+    Another,
+    /// Somebody changed the same.
+    TheSame,
+}
+
+/// It is made once, or the person is told that it wasn't; whether the app
+/// went on or was closed.
+#[tokio::test]
+async fn a_change_on_its_way_as_the_connection_drops_is_made_once_or_said_to_be_lost() {
+    use Meanwhile::*;
+    let slow = |channel, seconds| {
+        Change::EditChannel(pb::EditChannel {
+            channel,
+            slowmode_seconds: Some(seconds),
+            ..Default::default()
+        })
+    };
+    for closed in [false, true] {
+        for meanwhile in [Nothing, Landed, Another, TheSame] {
+            let what = format!("{meanwhile:?}, closed: {closed}");
+            let (server, owner, mut peer, general) = set_up().await;
+            peer.double.swallow_entries = true;
+            assert!(peer.engine.change(slow(general, 5), now_ms()));
+            peer.run_for(Duration::from_millis(100)).await;
+            let entry = peer.double.swallowed_entries.pop().expect("it went out");
+            let state = peer.engine.snapshot();
+            peer.socket.close(None).await.unwrap();
+            let mut admin = Client::login(&server, &owner).await.0;
+            let before = admin.head().await.sequence;
+            let theirs = match meanwhile {
+                Nothing => None,
+                Landed => Some(entry),
+                Another => Some(admin.entry(&owner.identity, create_channel("plans")).await),
+                TheSame => Some(admin.entry(&owner.identity, slow(general, 9)).await),
+            };
+            if let Some(entry) = theirs {
+                admin.submit(entry).await.unwrap();
+            }
+
+            let mut again = opened_from(&server, &state, 0, Double::default()).await;
+            if !closed {
+                peer.engine.disconnected();
+                peer.double.swallow_entries = false;
+                peer.socket = again.socket;
+                again = peer;
+            }
+            again.run_for(Duration::from_secs(1)).await;
+            let entries = if meanwhile == Another { 2 } else { 1 };
+            assert_eq!(admin.head().await.sequence, before + entries, "{what}");
+            let log = again.engine.community().unwrap();
+            assert_eq!(log.head_sequence, before + entries, "{what}");
+            let seconds = if meanwhile == TheSame { 9 } else { 5 };
+            assert_eq!(log.channels[&general].slowmode_seconds, seconds, "{what}");
+            let told = |e: &Event| matches!(e, Event::ChangeLost { .. });
+            assert_eq!(
+                again.events.iter().any(told),
+                meanwhile == TheSame,
+                "{what}"
+            );
+            assert_eq!(again.engine.changes_waiting(), 0, "{what}");
+        }
+    }
 }
