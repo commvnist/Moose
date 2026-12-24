@@ -71,6 +71,9 @@ export function dayOf(seconds: number): string {
   return at.getFullYear() === new Date().getFullYear() ? THIS_YEAR.format(at) : date(seconds);
 }
 
+/// The day of something whose hour isn't known, inside a sentence.
+export const onDay = (at: number) => (sameDay(at, Date.now() / 1000) ? "today" : dayOf(at));
+
 /// When something was, inside a sentence.
 export const when = (at: number) => (sameDay(at, Date.now() / 1000) ? `today at ${clock(at)}` : `on ${time(at)}`);
 

@@ -46,6 +46,15 @@ this version; until then they go as before.
   there. Until your other devices have this version, they show "Unnamed device".
 - **Camera files that can't be cleaned lose their name** when "Remove hidden
   data" is ticked, as it often is the time they were made.
+- **The server writes down less.** It keeps the day, not the time, of a
+  session's last use and of the last sign-in from a place, so Settings shows only
+  the day too. The places an account signed in from are kept 100 days instead of
+  180, and no new backup holds what it takes to read them. Backups made before
+  0.14 can still give away IPv4 addresses: delete old copies you no longer need.
+- **The server's log names nobody** in calls, no network anyone connects from,
+  and other servers only where you may have to talk to their owner. The
+  database's log no longer shows the values of rows it refuses. The self-hosting
+  guide says how long logs last and how to clear them.
 - **A member can send some 30 messages an hour that notify others without the
   server knowing the sender.** More than that are sent with it.
 

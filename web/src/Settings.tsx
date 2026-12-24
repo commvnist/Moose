@@ -5,7 +5,7 @@
 import { useEffect, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { WorkerError } from "./client";
 import { setAppearance, useAppearance, type TextSize, type Theme } from "./appearance";
-import { date, sentence, time, when } from "./dates";
+import { date, onDay, sentence, time, when } from "./dates";
 import { BlockedPeople } from "./Blocking";
 import { CopyIcon, ScanQrCodeIcon, TrashIcon } from "./icons";
 import { ShortcutsList } from "./Keyboard";
@@ -468,7 +468,7 @@ function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
   /// The last use of a device's sign-ins, for one that has any.
   const lastUsed = (device: string) => {
     const used = (signIns ?? []).filter((s) => s.device === device).map((s) => s.used);
-    return used.length > 0 ? ` · Last used ${time(Math.max(...used))}` : "";
+    return used.length > 0 ? ` · Last used ${onDay(Math.max(...used))}` : "";
   };
   const others = (signIns ?? []).filter((s) => s.device === null && !s.current);
   return (
@@ -555,7 +555,7 @@ function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
                 <span className="who">
                   <strong>{s.claims === null ? "Unknown device" : `Says it is ${s.claims || "an unnamed device"}`}</strong>
                   <small className="muted">
-                    Signed in {time(s.created)} · Last used {time(s.used)}
+                    Signed in {time(s.created)} · Last used {onDay(s.used)}
                   </small>
                 </span>
                 <button
