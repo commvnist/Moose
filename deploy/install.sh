@@ -1636,7 +1636,8 @@ copy_files() { # copy_files <the backup's folder>
         cp -an "$from/." "$1/files/" 2>> "$LOG" || fail "Couldn't copy members' files. $(last_line < "$LOG") $SAFE"
         (cd "$1/files" && find . -type f | while read -r f; do [ -e "$from/$f" ] || rm -f "${f:?}"; done)
     fi
-    # Uploads still under way.
+    # Uploads still under way, and the key over where accounts signed in from
+    # (.places-key.part), so that no backup tells that (places.rs).
     find "$1/files" -name '*.part' -type f -delete
 }
 
