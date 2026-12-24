@@ -1024,7 +1024,8 @@ test("a lock that a version before set, or a key made anew under one, has the fi
   const found = await page.evaluate(async () => {
     const { Store } = await import("/src/store.ts" as string);
     // What is written for it is not looked at here.
-    crypto.getRandomValues = ((bytes: Uint8Array) => bytes) as any;
+    const random = crypto.getRandomValues.bind(crypto);
+    crypto.getRandomValues = ((bytes: Uint8Array) => (bytes.length < 60_000 ? random(bytes as any) : bytes)) as any;
     const { put } = IDBObjectStore.prototype;
     IDBObjectStore.prototype.put = function (value, key) {
       return put.call(this, String(key).startsWith("traces/") ? 0 : value, key);
@@ -1057,9 +1058,19 @@ test("a lock that a version before set, or a key made anew under one, has the fi
     const at = await Store.open();
     await at.unlock({ kind: "system", secret: is.secrets.system }, true, null);
     await at.startKeeping([is.way("system")], is.seal, false, null, is.proof("system"));
-    return { unlocked, before, renewed: await starts() };
+    const renewed = await starts();
+    // 0.10.0 leaves this one's record as it is, at a sign-out and at a lock.
+    const [[, done]] = await is.records("traces");
+    const next = await Store.open();
+    await next.unlock({ kind: "system", secret: is.secrets.system }, true, null);
+    await next.forget();
+    await next.begin();
+    await next.save({ servers: {} }, []);
+    await next.startKeeping([is.way("system")], is.seal, false, null);
+    await kv((s) => s.put(done, "traces"));
+    return { unlocked, before, renewed, back: await starts() };
   });
-  expect(found).toEqual({ unlocked: false, before: [true, true, false], renewed: [true, true, false] });
+  expect(found).toEqual({ unlocked: false, before: [true, true, false], renewed: [true, true, false], back: [true, true, false] });
 });
 
 test("an account that a sleeping tab of 0.9.2 writes back after a new sign-in isn't opened, and goes", async ({ tab }) => {
