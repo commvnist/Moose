@@ -119,7 +119,7 @@ impl Engine {
         let again = c.filter(|_| self.appears_offline().is_some());
         let change = again.and_then(|c| self.nickname_again(c));
         if let Some(change) = change {
-            self.changes.push_back(change);
+            self.changes.push_back(change.into());
             self.submit_next();
         } else if waits || again.is_none() {
             self.plan_names_key();

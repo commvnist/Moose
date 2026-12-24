@@ -419,6 +419,73 @@ fn a_welcome_at_a_head_this_device_has_not_replayed_is_refused() {
     assert_eq!(refused.err(), Some(EncryptionError::UnknownHead));
 }
 
+/// Whoever is let into a channel's group learns the names keys with that, and
+/// nobody else does by what is sent; a call's group tells none.
+#[test]
+fn a_welcome_tells_the_names_keys_to_those_it_adds() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (first, newest) = ([5; 32], [6; 32]);
+    for (call, carried) in [(false, None), (false, Some(newest)), (true, Some(newest))] {
+        let (mut owner_device, bob_device) = (owner.device(), bob.device());
+        owner_device.carry_names_key(first);
+        owner_device.carry_newest_names_key(carried);
+        let mut group = if call {
+            owner_device.create_call_group(1, 0, readers.head).unwrap()
+        } else {
+            owner_device.create_group(1, 0, readers.head).unwrap()
+        };
+        let package = bob_device.key_package().unwrap();
+        let commit = owner_device
+            .reconcile(&mut group, &readers, &|_| Some(package.clone()), false)
+            .unwrap()
+            .unwrap();
+        let (welcome, tree) = (commit.welcome.unwrap(), commit.tree.unwrap());
+        for sent in [&commit.commit, &welcome, &tree] {
+            for key in [first, newest] {
+                assert!(!sent.windows(32).any(|w| w == key));
+            }
+        }
+        let hint = commit_head_hint(&commit.commit);
+        let joined = bob_device.join_at(&welcome, &tree, hint, |_| Ok(readers.clone()));
+        let mut joined = joined.unwrap();
+        let told = joined.take_names_keys();
+        let told = told.map(|t| (t.by, t.first, t.newest));
+        let expected = (!call).then_some((owner.id(), Some(first), carried));
+        assert_eq!(told, expected);
+        assert!(joined.take_names_keys().is_none(), "once");
+    }
+}
+
+/// 0.10.0 joins by such a welcome with this very call.
+#[test]
+fn a_welcome_that_tells_names_keys_is_joined_by_apps_that_know_of_none() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (mut owner_device, bob_device) = (owner.device(), bob.device());
+    owner_device.carry_names_key([5; 32]);
+    owner_device.carry_newest_names_key(Some([6; 32]));
+    let (group, commit, _) = adding(&owner_device, &[&bob_device], &readers);
+    let welcome = MlsMessageIn::tls_deserialize_exact(commit.welcome.unwrap()).unwrap();
+    let MlsMessageBodyIn::Welcome(welcome) = welcome.extract() else {
+        panic!("a welcome");
+    };
+    let tree = RatchetTreeIn::tls_deserialize_exact(commit.tree.unwrap()).unwrap();
+    let config = MlsGroupJoinConfig::builder()
+        .use_ratchet_tree_extension(false)
+        .build();
+    let provider = &bob_device.provider;
+    let staged = StagedWelcome::new_from_welcome(provider, &config, welcome, Some(tree)).unwrap();
+    let joined = staged.into_group(provider).unwrap();
+    assert_eq!((joined.members().count(), group.members().len()), (2, 1));
+}
+
 #[test]
 fn a_commit_adding_a_device_the_receivers_replay_does_not_entitle_is_refused() {
     let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
@@ -2592,8 +2659,8 @@ impl Assigned {
         let before = self.shared.clone();
         let change = self.shared.update(state, tracker, changed);
         // Digests shared by channels that changed alike are those each has.
-        let mut plain = before.clone().one_by_one();
-        assert_eq!(plain.update(state, tracker, changed), change);
+        let mut plain = before.clone();
+        assert_eq!(plain.update_one_by_one(state, tracker, changed), change);
         assert_eq!(plain, self.shared);
         // The groups after every entry so far, deleted channels' included,
         // are still answered for that entry.
@@ -2614,9 +2681,12 @@ impl Assigned {
         }
         let all: Vec<Id> = state.channels.keys().copied().collect();
         self.full.update(state, tracker, &all);
-        let mut plain = self.per_channel.clone().one_by_one();
+        let mut plain = self.per_channel.clone();
         let change_here = self.per_channel.update(state, tracker, changed);
-        assert_eq!(plain.update(state, tracker, changed), change_here);
+        assert_eq!(
+            plain.update_one_by_one(state, tracker, changed),
+            change_here
+        );
         assert_eq!(plain, self.per_channel);
 
         // One group per channel, named by it, committed at the channel's
@@ -3387,10 +3457,172 @@ fn channels_that_were_read_alike_part_where_one_entry_changes_them_differently()
     }
     let group_of = |id| ASSIGNED.with(|a| a.borrow().shared.group_of(id));
     assert_eq!(group_of(plans), group_of(notes));
+    // Digests are shared after an entry that changed one person alone.
+    let head = |log: &Log| log.state.head_sequence;
+    let alike = tracker.alike(head(&log)).expect("carol's roles changed");
+    assert_eq!(alike.get(&plans), alike.get(&notes));
+    assert!(alike.contains_key(&plans));
     let gone = Change::DeleteRole(pb::DeleteRole { role: both });
     track(&mut log, &mut tracker, &owner, gone);
+    assert!(tracker.alike(head(&log)).is_none());
     assert_ne!(log.readers(plans).devices, log.readers(notes).devices);
     assert_ne!(group_of(plans), group_of(notes));
+}
+
+/// Two groups of two channels each, one read by Bob and one by Carol: Dana
+/// comes to read one channel of each by the same entry, and those two have
+/// different readers still.
+#[test]
+fn channels_that_change_alike_stay_apart_where_others_read_them() {
+    let people: [Person; 4] = std::array::from_fn(|_| Person::new());
+    let [owner, bob, carol, dana] = &people;
+    let mut log = Log::found(owner);
+    for who in [bob, carol, dana] {
+        log.admit(owner, who);
+    }
+    let channels: [Id; 4] = std::array::from_fn(|_| log.channel(owner));
+    let mut tracker = ReaderTracker::with_history();
+    let changed = tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
+    start_assigned(&log, &tracker, &changed);
+    let role = Change::CreateRole(pb::CreateRole {
+        name: "guests".into(),
+        ..Default::default()
+    });
+    track(&mut log, &mut tracker, owner, role);
+    let guests = log.state.head_sequence;
+    let opens = |channel, subject| {
+        Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Channel(channel)),
+            subject: Some(subject),
+            allow: Permissions::VIEW_CHANNEL.0,
+            deny: 0,
+        })
+    };
+    for (channel, who) in channels.into_iter().zip([bob, bob, carol, carol]) {
+        let closed = deny_everyone(channel, Permissions::VIEW_CHANNEL);
+        track(&mut log, &mut tracker, owner, closed);
+        let who = pb::set_overwrite::Subject::Member(who.id().to_vec());
+        track(&mut log, &mut tracker, owner, opens(channel, who));
+    }
+    let [plans, more_plans, notes, more_notes] = channels;
+    for channel in [plans, notes] {
+        let guests = pb::set_overwrite::Subject::Role(guests);
+        track(&mut log, &mut tracker, owner, opens(channel, guests));
+    }
+    let group_of = |id| ASSIGNED.with(|a| a.borrow().shared.group_of(id));
+    assert_eq!(group_of(plans), group_of(more_plans));
+    assert_eq!(group_of(notes), group_of(more_notes));
+    let given = Change::SetMemberRoles(pb::SetMemberRoles {
+        member: dana.id().to_vec(),
+        roles: vec![guests],
+    });
+    track(&mut log, &mut tracker, owner, given);
+    let alike = tracker.alike(log.state.head_sequence).expect("one person");
+    assert!(alike.contains_key(&plans));
+    assert_eq!(alike.get(&plans), alike.get(&notes));
+    assert_ne!(group_of(plans), group_of(notes));
+}
+
+/// One role opens the view of one channel and the history of another: both
+/// are read alike while Carol has it, and not once it is taken from her.
+#[test]
+fn channels_part_where_a_role_taken_away_opened_them_differently() {
+    let (owner, carol) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &carol);
+    let (history, view) = (log.channel(&owner), log.channel(&owner));
+    let mut tracker = ReaderTracker::with_history();
+    let changed = tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
+    start_assigned(&log, &tracker, &changed);
+    let role = Change::CreateRole(pb::CreateRole {
+        name: "keyholders".into(),
+        ..Default::default()
+    });
+    track(&mut log, &mut tracker, &owner, role);
+    let keyholders = log.state.head_sequence;
+    let rights = [
+        (history, Permissions::READ_MESSAGE_HISTORY),
+        (view, Permissions::VIEW_CHANNEL),
+    ];
+    for (channel, right) in rights {
+        track(
+            &mut log,
+            &mut tracker,
+            &owner,
+            deny_everyone(channel, right),
+        );
+        let opens = Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Channel(channel)),
+            subject: Some(pb::set_overwrite::Subject::Role(keyholders)),
+            allow: right.0,
+            deny: 0,
+        });
+        track(&mut log, &mut tracker, &owner, opens);
+    }
+    let group_of = |id| ASSIGNED.with(|a| a.borrow().shared.group_of(id));
+    let roles = |roles| {
+        Change::SetMemberRoles(pb::SetMemberRoles {
+            member: carol.id().to_vec(),
+            roles,
+        })
+    };
+    for _ in 0..2 {
+        track(&mut log, &mut tracker, &owner, roles(vec![keyholders]));
+        assert_eq!(group_of(history), group_of(view));
+        track(&mut log, &mut tracker, &owner, roles(vec![]));
+        assert_ne!(log.readers(history).devices, log.readers(view).devices);
+        assert_ne!(group_of(history), group_of(view));
+    }
+}
+
+/// An assignment that wasn't told of an entry shares no digest from then
+/// on: those it holds may be old ones.
+#[test]
+fn an_assignment_that_missed_an_entry_works_out_each_channel() {
+    let people: [Person; 3] = std::array::from_fn(|_| Person::new());
+    let [owner, bob, carol] = &people;
+    let mut log = Log::found(owner);
+    log.admit(owner, bob);
+    log.admit(owner, carol);
+    let (plans, notes) = (log.channel(owner), log.channel(owner));
+    let mut tracker = ReaderTracker::with_history();
+    tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
+    let mut assignment = Assignment::new(GroupMode::Shared);
+    assignment.update(&log.state, &tracker, &[plans, notes]);
+    let one_channel = |channel, who: &Person| {
+        Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Channel(channel)),
+            subject: Some(pb::set_overwrite::Subject::Member(who.id().to_vec())),
+            allow: 0,
+            deny: Permissions::VIEW_CHANNEL.0,
+        })
+    };
+    // The first of these the assignment isn't told of; the next changes no
+    // reader.
+    let left_out = one_channel(notes, bob);
+    let nothing = Change::CreateCategory(pb::CreateCategory {
+        name: "projects".into(),
+        ..Default::default()
+    });
+    let entries = [
+        left_out,
+        nothing,
+        Change::Kick(pb::Kick {
+            member: carol.id().to_vec(),
+            ..Default::default()
+        }),
+    ];
+    for (n, change) in entries.into_iter().enumerate() {
+        let applied = log.by(owner, change);
+        let changed = tracker.observe(&log.state, &applied.effect, &|_| None);
+        if n > 0 {
+            assignment.update(&log.state, &tracker, &changed);
+        }
+    }
+    let alike = tracker.alike(log.state.head_sequence).expect("one went");
+    assert_eq!(alike.get(&plans), alike.get(&notes));
+    assert_ne!(log.readers(plans).devices, log.readers(notes).devices);
+    assert_ne!(assignment.group_of(plans), assignment.group_of(notes));
 }
 
 /// A tracker, and what it must know of the log since it was begun, found

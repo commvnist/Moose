@@ -25,7 +25,9 @@ const NOBODY_ON_WAIT_MS: u64 = 3_000;
 const NOBODY_ON_SPREAD_MS: u64 = 3_000;
 /// The same where only this member's own other devices might add it. Who is
 /// online is told by person, so whether one of them is open isn't known; an
-/// open one adds this device in a moment.
+/// open one adds this device within seconds ([`crate::OWN_TURN_MS`]), but in
+/// 0.10.0 only where the server ranks it, which it doesn't where the member
+/// appears offline.
 const OWN_WAIT_MS: u64 = 8_000;
 const OWN_SPREAD_MS: u64 = 4_000;
 /// How long a device is out before the app says what it waits for.
@@ -359,7 +361,11 @@ impl Engine {
         if (SAVED_EACH_MS..=SAVED_UP_TO_MS).contains(&waited) {
             self.keep(Keep::Soon);
         }
+        // Whom it waits for turns on whether its member appears offline too.
+        self.online_changed();
+        let undecided = self.statuses_undecided_until();
         let next = [
+            undecided.map(|until| until.saturating_sub(now)),
             (out_ms < AWAITS_AFTER_MS).then(|| AWAITS_AFTER_MS - out_ms),
             (out_ms < TOLD_AFTER_MS).then(|| TOLD_AFTER_MS - out_ms),
             (out_ms < WAITING_AFTER_MS).then(|| WAITING_AFTER_MS - out_ms),
@@ -565,7 +571,8 @@ impl Engine {
         };
         s.outside.start_at = Some((wait, at));
         self.tell_awaits(slot);
-        if wait == WaitFor::Turns && devices > RESTART_DEVICES {
+        let others = matches!(wait, WaitFor::Turns | WaitFor::Own);
+        if others && devices > RESTART_DEVICES {
             return self.idle(slot);
         }
         let s = self.slots.entry(slot).or_default();
@@ -601,13 +608,17 @@ impl Engine {
         if !self.presence_known || there.clone().any(others) {
             WaitFor::Turns
         } else if there.any(|who| *who == me) {
-            WaitFor::Own
+            match self.appears_offline() {
+                Some(false) => WaitFor::Own,
+                _ => WaitFor::Turns,
+            }
         } else {
             WaitFor::Nobody
         }
     }
 
-    /// Who is online changed: where that changes what this device waits for
+    /// Who is online, or whether this member appears so, may have changed:
+    /// where that changes what this device waits for
     /// to be in a group, it looks again now.
     pub(crate) fn online_changed(&mut self) {
         let waiting: Vec<Id> = self

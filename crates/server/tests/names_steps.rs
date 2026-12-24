@@ -472,6 +472,89 @@ async fn names_are_written_anew_beside_a_friend_who_cannot_open_them_either() {
     assert_eq!((roots(&app), roots(&bob)), (1, 1));
 }
 
+/// The person of `person`'s phone, listed beside their laptop.
+async fn phone_of(server: &TestServer, person: &Person) -> App {
+    let phone = SigningKey::generate();
+    let mut listed = person.document(1, vec![]);
+    let certificate = issue_device_certificate(&person.identity, phone.public(), "Phone", 1);
+    listed = moose_core::identity::next_document(&person.identity, &listed, |c| {
+        moose_core::identity::add_device(c, &certificate);
+    })
+    .unwrap();
+    let keys = Keys {
+        identity: SigningKey::from_seed(&person.identity.to_seed()),
+        device: phone,
+        document: listed,
+        certificate,
+    };
+    let engine = Engine::new(keys, DOMAIN, Intent::SignIn).unwrap();
+    App::connect(server, engine, 0).await
+}
+
+/// Nobody has written a message: whoever lets the device in tells it the
+/// names, be it its person's own laptop or a friend, themselves let in so.
+#[tokio::test]
+async fn a_new_device_reads_the_names_before_anyone_writes() {
+    for friend in [false, true] {
+        println!("let in by a friend: {friend}");
+        let (server, _, mut first, _) = set_up(|_| ()).await;
+        // Whoever began it could work its first key out again.
+        let (bob, carol) = (Person::new(), Person::new());
+        let mut laptop = App::joining(&server, &bob).await;
+        let both = [&mut first, &mut laptop];
+        run("Bob's names", both, |[_, b]| shows(b, "general")).await;
+        let mut other = if friend {
+            let mut carol = App::joining(&server, &carol).await;
+            let all = [&mut first, &mut laptop, &mut carol];
+            run("Carol's names", all, |[_, _, c]| shows(c, "general")).await;
+            drop(laptop);
+            carol
+        } else {
+            laptop
+        };
+        drop(first);
+        let mut phone = phone_of(&server, &bob).await;
+        let began = std::time::Instant::now();
+        let both = [&mut other, &mut phone];
+        run("the phone's names", both, |[_, p]| shows(p, "general")).await;
+        assert!(began.elapsed() < Duration::from_secs(8));
+        // Nor did it ask, or anyone say anything.
+        for app in [&other, &phone] {
+            let send = |r: &Request| matches!(r, Request::SendMessage(_));
+            assert!(!app.sent.iter().any(send));
+        }
+    }
+}
+
+/// The phone started the group itself, with nobody to tell it the names, and
+/// asks for them once someone is there.
+#[tokio::test]
+async fn a_device_nobody_told_the_names_asks_for_them() {
+    let (server, _, mut first, _) = set_up(|_| ()).await;
+    let bob = Person::new();
+    let mut laptop = App::joining(&server, &bob).await;
+    let both = [&mut first, &mut laptop];
+    run("Bob's names", both, |[_, b]| shows(b, "general")).await;
+    let state = laptop.engine.snapshot();
+    drop((first, laptop));
+    let mut phone = phone_of(&server, &bob).await;
+    run_for(Duration::from_secs(1), [&mut phone]).await;
+    phone.ahead_ms = 13_000;
+    let ready = |a: &App| {
+        let ready = |e: &Event| matches!(e, Event::ChannelReady { .. });
+        a.events.iter().any(ready)
+    };
+    run("the group", [&mut phone], |[p]| ready(p)).await;
+    assert!(!shows(&phone, "general"));
+    let engine = Engine::restore(&state, DOMAIN).unwrap();
+    let mut laptop = App::connect(&server, engine, 0).await;
+    let both = [&mut laptop, &mut phone];
+    run("the laptop let in", both, |[l, _]| ready(l)).await;
+    phone.ahead_ms = 30_000;
+    let both = [&mut laptop, &mut phone];
+    run("the phone's names", both, |[_, p]| shows(p, "general")).await;
+}
+
 /// A phone listed beside the laptop that changed the keys: neither was
 /// handed the older one.
 #[tokio::test]
@@ -588,6 +671,59 @@ async fn two_who_write_names_anew_at_once_read_each_others() {
     say(&mut app, general, "hello", [&mut bob]).await;
     say(&mut bob, general, "hi", [&mut app]).await;
     joined_by_the_next(app, bob, &["lobby", "plans"]).await;
+}
+
+/// Bob and Carol, who manage nothing, have held no key for three days, and
+/// both say that names are to be named anew: one does it, the other is told,
+/// and once whoever holds the older key is back everyone reads all of them.
+#[tokio::test]
+async fn two_who_name_everything_anew_at_once_name_one_key_and_get_the_old_names_back() {
+    let (server, _owner, mut app, _) = set_up(|_| ()).await;
+    let mut bob = App::joining(&server, &Person::new()).await;
+    let mut carol = App::joining(&server, &Person::new()).await;
+    run("both joined", [&mut app, &mut bob, &mut carol], |a| {
+        a.iter().all(|a| members(a) == 3 && shows(a, "general"))
+    })
+    .await;
+    let kept = app.engine.snapshot();
+    drop(app);
+    let without_keys = |app: App| {
+        let mut state = pb::ClientState::decode(app.engine.snapshot().as_slice()).unwrap();
+        state.names_keys.clear();
+        state.names_keys_from.clear();
+        state.names_lacked_since_ms = app.clock() - 3 * 24 * 60 * 60 * 1000 - 1_000;
+        Engine::restore(&state.encode_to_vec(), DOMAIN).unwrap()
+    };
+    let mut bob = App::connect(&server, without_keys(bob), 0).await;
+    let mut carol = App::connect(&server, without_keys(carol), 0).await;
+    let may = |a: &App| {
+        let at = a.engine.may_name_anew_at();
+        at.is_some_and(|at| at <= a.clock())
+    };
+    let both = [&mut bob, &mut carol];
+    run("both may", both, |a| a.iter().all(|a| may(a))).await;
+    assert!(!shows(&bob, "general") && !shows(&carol, "general"));
+    for app in [&mut bob, &mut carol] {
+        let at = app.clock();
+        assert!(app.engine.name_anew(at));
+    }
+    let both = [&mut bob, &mut carol];
+    run("one key, told", both, |a| a.iter().all(|a| roots(a) == 1)).await;
+    let log = bob.engine.community().unwrap();
+    assert_eq!(log.names_steps.len(), 1);
+    let failed = |a: &App| a.events.iter().any(|e| matches!(e, Event::Failed { .. }));
+    assert!(failed(&bob) != failed(&carol), "whose came second is told");
+
+    let engine = Engine::restore(&kept, DOMAIN).unwrap();
+    let mut app = App::connect(&server, engine, 0).await;
+    let all = [&mut app, &mut bob, &mut carol];
+    run("the new key", all, |[a, _, _]| roots(a) == 2).await;
+    let at = app.clock();
+    assert!(app.engine.change(channel("plans"), at));
+    run("every name", [&mut app, &mut bob, &mut carol], |a| {
+        a.iter().all(|a| shows(a, "general") && shows(a, "plans"))
+    })
+    .await;
 }
 
 /// Both read `names`; the next name written joins the keys that open them.
