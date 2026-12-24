@@ -24,6 +24,10 @@ use crate::{Engine, Event, Keep, Pending, change_refused, decode_entry, open_cha
 /// clock.
 const STILL_MEANT_SECONDS: u64 = 4 * 60;
 
+/// An entry signed longer ago than this may have grown too old for a server
+/// whose clock is ahead.
+const SENT_JUST_NOW_SECONDS: u64 = 10;
+
 const CHANGED: &str = "It was changed since.";
 
 /// A change to sign and submit.
@@ -318,9 +322,26 @@ impl Engine {
         }
     }
 
-    /// The server won't have `asked`, and says why: those queued behind it go
-    /// on, but for what touched the same.
-    pub(crate) fn change_refused_for_good(&mut self, asked: Option<Asked>, why: String) {
+    /// The server won't have `entry`, which stood for `asked`, and says why:
+    /// those queued behind it go on, but for what touched the same. `anew`:
+    /// it may only have been too old by the server's clock, which is ahead of
+    /// this one.
+    pub(crate) fn change_refused_for_good(
+        &mut self,
+        entry: &Signed,
+        asked: Option<Asked>,
+        anew: bool,
+        why: String,
+    ) {
+        let sent_at = decode_entry(entry).map_or(self.now, |e| e.created_at);
+        if anew
+            && let Some(asked) = asked.as_ref().filter(|a| a.made.is_some())
+            && self.now.abs_diff(sent_at) > SENT_JUST_NOW_SECONDS
+        {
+            self.retried = true;
+            self.changes.push_front(asked.clone());
+            return self.submit_next();
+        }
         let mut lost = Lost::default();
         let me = self.identity();
         if let Some(Asked { change, .. }) = &asked {
@@ -983,6 +1004,29 @@ mod tests {
         }
         // Another setting of the channel has nothing to do with it.
         assert!(!meet(about(&slow(5, 9)).as_ref(), about(&open).as_ref()));
+    }
+
+    #[test]
+    fn a_change_too_old_by_the_servers_clock_is_signed_anew_once() {
+        for refusals in [1, 2] {
+            let (mut r, sent) = on_its_way(slow(Read::owned().channel, 5));
+            r.e.set_time(r.e.now_ms + 3 * 60_000);
+            assert_eq!(back(&mut r), (Some(sent.clone()), None));
+            let told = refused(&mut r, ErrorCode::Clock);
+            assert_eq!(told, (vec![], vec![]));
+            let anew = submitted(&mut r).expect("it goes once more");
+            assert_eq!(open_change(&anew), open_change(&sent));
+            assert_eq!(decode_entry(&anew).unwrap().created_at, r.e.now);
+            if refusals == 1 {
+                answered(&mut r, None);
+            } else {
+                r.e.set_time(r.e.now_ms + 60_000);
+                let (failed, _) = refused(&mut r, ErrorCode::Clock);
+                assert_eq!(failed.len(), 1);
+                assert_eq!(submitted(&mut r), None);
+            }
+            assert_eq!(r.e.changes_waiting(), 0);
+        }
     }
 
     #[test]

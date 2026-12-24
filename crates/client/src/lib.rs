@@ -5918,9 +5918,10 @@ impl Engine {
                     // Another entry landed between the head and the join.
                     self.request(Pending::Head, Request::GetHead(self.head_request()));
                 } else {
-                    self.retried = false;
+                    let again = std::mem::take(&mut self.retried);
                     if self.member {
-                        self.change_refused_for_good(refused, e.message);
+                        let anew = code == ErrorCode::Clock && !again;
+                        self.change_refused_for_good(&entry, refused, anew, e.message);
                         return Ok(());
                     }
                     self.changes.clear();
