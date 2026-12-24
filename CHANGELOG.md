@@ -191,6 +191,10 @@ What Moose can't do now stands in one place, in the
 - **The server learns less about who wrote a message:** the app is stricter
   about what it accepts from a server for sending without your name. A device
   whose clock is off by an hour or more sends with it.
+- **If a server lets someone open a channel against the rules,** the app says
+  who opened it. What you write there waits until you send it anyway, or until
+  someone who may set who sees the channel does so. Whoever was let in gets no
+  keys to older messages from your app.
 - **A device that was signed out leaves the groups at once, for every app,**
   also where it was somebody's only one.
 - **An older status is never shown as the current one,** also after the app
