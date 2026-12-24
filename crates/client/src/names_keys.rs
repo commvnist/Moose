@@ -1245,6 +1245,7 @@ fn names_wait_for_an_entry_a_message_tells_of() {
     let (key, step) = names::next_step(&owner, r.log(), &NamesKeys::default());
     let entry = r.signed(&owner, channel("plans"), Some(step));
     let carried = CarriedNamesKeys {
+        from: owner.public(),
         first: None,
         newest: Some(key),
     };
@@ -1253,6 +1254,29 @@ fn names_wait_for_an_entry_a_message_tells_of() {
     r.e.heard(r.channel, 1, device, entry, T0);
     assert!(!r.e.heads_settled() && r.e.fetching_entries);
     assert!(!r.e.names_lost() && !r.e.may_name_anew());
+}
+
+/// Keys no entry names yet wait, and no one member can crowd the others'
+/// out.
+#[test]
+fn one_member_pushes_out_no_key_another_brought() {
+    let mut r = lost();
+    let owner = r.owner_key();
+    let (key, step) = names::next_step(&owner, r.log(), &NamesKeys::default());
+    let from = |who: &SigningKey, newest| CarriedNamesKeys {
+        from: who.public(),
+        first: None,
+        newest: Some(newest),
+    };
+    let channel_id = r.channel;
+    r.e.offer_carried_names_keys(channel_id, &from(&owner, key));
+    let mallory = SigningKey::generate();
+    for n in 0..20 {
+        r.e.offer_carried_names_keys(channel_id, &from(&mallory, [n; 32]));
+    }
+    assert_eq!(r.e.names_keys_waiting.len(), 1 + NAMES_KEYS_WAITING_OF_ONE);
+    r.write(&owner, channel("plans"), Some(step));
+    assert!(r.e.names_keys.holds(&key));
 }
 
 #[test]
@@ -1382,6 +1406,7 @@ fn a_message_cannot_put_in_a_names_key_the_log_does_not_name() {
     let mut r = Read::joined();
     let key = r.step("plans");
     let carried = |newest: NamesKey| CarriedNamesKeys {
+        from: SigningKey::generate().public(),
         first: Some([1; 32]),
         newest: Some(newest),
     };
