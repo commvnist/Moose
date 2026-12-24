@@ -122,7 +122,7 @@ impl Lost {
 /// Whether two changes about these have something in common.
 fn meet(a: Option<&Vec<Thing>>, b: Option<&Vec<Thing>>) -> bool {
     match (a, b) {
-        (Some(a), Some(b)) => a.iter().any(|t| b.contains(t)),
+        (Some(a), Some(b)) => a.iter().any(|t| b.iter().any(|u| t.meets(u) || u.meets(t))),
         _ => true,
     }
 }
@@ -141,8 +141,39 @@ enum Thing {
     Invite(Vec<u8>),
     Webhook(u64),
     Message(u64, Vec<u8>),
-    /// Who may do what in channels, as their category has it.
-    Synced,
+    /// Rights set for one channel alone: from then on it no longer follows
+    /// its category, and keeps the category's other rights as they are then.
+    ChannelRights,
+    /// Rights set for a category, and so for the channels that follow it.
+    CategoryRights,
+    /// Whether a channel follows a category, and which.
+    Follows,
+    /// The end of a category: what followed it follows none.
+    CategoryGone,
+    /// Whose rights in channels are set. Setting them in two channels has
+    /// nothing in common.
+    RightsOfRole(u64),
+    RightsOfMember(Vec<u8>),
+}
+
+impl Thing {
+    /// Whether they are the same, or this one bears on `other`.
+    fn meets(&self, other: &Self) -> bool {
+        use Thing::*;
+        match (self, other) {
+            // A change of a category's rights names none of the channels it
+            // reaches, nor does one of a channel name its category.
+            (CategoryRights, ChannelRights | Follows) | (CategoryGone, Follows) => true,
+            (RightsOfRole(a), Role(b)) => a == b,
+            (RightsOfMember(a), Member(b)) => a == b,
+            (
+                ChannelRights | CategoryRights | Follows | CategoryGone | RightsOfRole(_)
+                | RightsOfMember(_),
+                _,
+            ) => false,
+            _ => self == other,
+        }
+    }
 }
 
 /// What `change` by `author` is about; `None`: anything.
@@ -153,12 +184,12 @@ fn things(change: &Change, author: &[u8]) -> Option<Vec<Thing>> {
         Change::SetCommunity(_) => vec![Community],
         Change::CreateCategory(_) => vec![],
         Change::EditCategory(c) => vec![Category(c.category)],
-        Change::DeleteCategory(c) => vec![Category(c.category)],
+        Change::DeleteCategory(c) => vec![Category(c.category), CategoryGone],
         Change::CreateChannel(c) => vec![Category(c.category)],
         Change::EditChannel(c) => {
             let into = c.category.map(Category);
-            let synced = c.synced_with_category.map(|_| Synced);
-            let also = into.into_iter().chain(synced);
+            let follows = c.category.is_some() || c.synced_with_category.is_some();
+            let also = into.into_iter().chain(follows.then_some(Follows));
             also.chain([Channel(c.channel)]).collect()
         }
         Change::DeleteChannel(c) => vec![Channel(c.channel)],
@@ -173,12 +204,12 @@ fn things(change: &Change, author: &[u8]) -> Option<Vec<Thing>> {
         Change::SetOverwrite(o) => {
             use set_overwrite::{Subject, Target};
             let target = match o.target.as_ref()? {
-                Target::Channel(c) => vec![Channel(*c)],
-                Target::Category(c) => vec![Category(*c), Synced],
+                Target::Channel(c) => vec![Channel(*c), ChannelRights],
+                Target::Category(c) => vec![Category(*c), CategoryRights],
             };
             let subject = match o.subject.as_ref()? {
-                Subject::Role(r) => Role(*r),
-                Subject::Member(m) => member(m),
+                Subject::Role(r) => RightsOfRole(*r),
+                Subject::Member(m) => RightsOfMember(m.clone()),
             };
             target.into_iter().chain([subject]).collect()
         }
@@ -979,31 +1010,259 @@ mod tests {
         }
     }
 
+    fn rights(target: set_overwrite::Target, whose: set_overwrite::Subject, deny: bool) -> Change {
+        let view = Permissions::VIEW_CHANNEL.0;
+        Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(target),
+            subject: Some(whose),
+            allow: if deny { 0 } else { view },
+            deny: if deny { view } else { 0 },
+        })
+    }
+
+    /// Who sees a channel: every two changes that bear on it, and whether
+    /// they meet. Where the outcome depends on which comes first, they do.
     #[test]
-    fn a_channel_that_follows_its_category_meets_what_changes_the_category() {
-        let category = 9;
-        let follows = Change::EditChannel(pb::EditChannel {
-            channel: 5,
+    fn changes_to_who_sees_a_channel_meet_where_their_order_matters() {
+        use set_overwrite::Subject::{Member as Whom, Role as Whose};
+        use set_overwrite::Target::{Category as Cat, Channel as Ch};
+        let mut r = Read::owned();
+        let (owner, member) = (r.owner_key(), SigningKey::generate());
+        r.admit(&member);
+        let mut made = |change| {
+            r.write(&owner, change, None);
+            r.log().head_sequence
+        };
+        let (a, b) = (made(category("a")), made(category("b")));
+        let mut inside = |name: &str, category| {
+            made(Change::CreateChannel(pb::CreateChannel {
+                name: name.into(),
+                kind: pb::ChannelKind::Text.into(),
+                category,
+                ..Default::default()
+            }))
+        };
+        // Two channels that follow the first category, one of the second
+        // with rights of its own.
+        let (one, two, three) = (inside("1", a), inside("2", a), inside("3", b));
+        let role = made(Change::CreateRole(pb::CreateRole {
+            name: "crew".into(),
+            ..Default::default()
+        }));
+        made(rights(Ch(three), Whose(role), false));
+        let edit = |channel, category, synced_with_category| {
+            Change::EditChannel(pb::EditChannel {
+                channel,
+                category,
+                synced_with_category,
+                ..Default::default()
+            })
+        };
+        let permits = |role, permissions: Permissions| {
+            Change::EditRole(pb::EditRole {
+                role,
+                permissions: Some(permissions.0),
+                ..Default::default()
+            })
+        };
+        let whom = member.public().to_vec();
+        let all: Vec<(&str, Change)> = vec![
+            ("1: a role", rights(Ch(one), Whose(role), false)),
+            ("1: everyone", rights(Ch(one), Whose(0), false)),
+            ("2: a role", rights(Ch(two), Whose(role), true)),
+            ("2: a member", rights(Ch(two), Whom(whom.clone()), true)),
+            ("a: everyone", rights(Cat(a), Whose(0), true)),
+            ("b: everyone", rights(Cat(b), Whose(0), true)),
+            ("1 follows none", edit(one, None, Some(false))),
+            ("3 follows", edit(three, None, Some(true))),
+            ("1 into b", edit(one, Some(b), None)),
+            ("2 into none", edit(two, Some(0), None)),
+            (
+                "new in a",
+                Change::CreateChannel(pb::CreateChannel {
+                    name: "new".into(),
+                    kind: pb::ChannelKind::Text.into(),
+                    category: a,
+                    ..Default::default()
+                }),
+            ),
+            (
+                "1 deleted",
+                Change::DeleteChannel(pb::DeleteChannel { channel: one }),
+            ),
+            (
+                "a deleted",
+                Change::DeleteCategory(pb::DeleteCategory { category: a }),
+            ),
+            ("the role", permits(role, Permissions::VIEW_CHANNEL)),
+            ("everyone", permits(0, Permissions::NONE)),
+            (
+                "a member's roles",
+                Change::SetMemberRoles(pb::SetMemberRoles {
+                    member: whom,
+                    roles: vec![role],
+                }),
+            ),
+            (
+                "the role deleted",
+                Change::DeleteRole(pb::DeleteRole { role }),
+            ),
+        ];
+        // Each with those after it in the list that it meets.
+        let meets: [(&str, &[&str]); 17] = [
+            (
+                "1: a role",
+                &[
+                    "1: everyone",
+                    "a: everyone",
+                    "b: everyone",
+                    "1 follows none",
+                    "1 into b",
+                    "1 deleted",
+                    "the role",
+                    "a member's roles",
+                    "the role deleted",
+                ],
+            ),
+            (
+                "1: everyone",
+                &[
+                    "a: everyone",
+                    "b: everyone",
+                    "1 follows none",
+                    "1 into b",
+                    "1 deleted",
+                    "everyone",
+                ],
+            ),
+            (
+                "2: a role",
+                &[
+                    "2: a member",
+                    "a: everyone",
+                    "b: everyone",
+                    "2 into none",
+                    "the role",
+                    "a member's roles",
+                    "the role deleted",
+                ],
+            ),
+            (
+                "2: a member",
+                &[
+                    "a: everyone",
+                    "b: everyone",
+                    "2 into none",
+                    "a member's roles",
+                ],
+            ),
+            (
+                "a: everyone",
+                &[
+                    "1 follows none",
+                    "3 follows",
+                    "1 into b",
+                    "2 into none",
+                    "new in a",
+                    "a deleted",
+                    "everyone",
+                ],
+            ),
+            (
+                "b: everyone",
+                &[
+                    "1 follows none",
+                    "3 follows",
+                    "1 into b",
+                    "2 into none",
+                    "everyone",
+                ],
+            ),
+            ("1 follows none", &["1 into b", "1 deleted", "a deleted"]),
+            ("3 follows", &["a deleted"]),
+            ("1 into b", &["1 deleted", "a deleted"]),
+            ("2 into none", &["a deleted"]),
+            ("new in a", &["a deleted"]),
+            ("1 deleted", &[]),
+            ("a deleted", &[]),
+            ("the role", &["a member's roles", "the role deleted"]),
+            ("everyone", &[]),
+            ("a member's roles", &["the role deleted"]),
+            ("the role deleted", &[]),
+        ];
+        // Who may do what in each channel, by its name, after both.
+        let after = |first: &Change, then: &Change| {
+            let mut c = r.log().clone();
+            for change in [first, then] {
+                let (next, head) = (c.head_sequence + 1, Some(c.head_hash));
+                let entry = sign_entry(&owner, next, head, r.e.now, change.clone());
+                c.check_new(&entry).ok()?;
+                c.apply(&entry).ok()?;
+            }
+            let shown = c.channels.values().map(|ch| {
+                let rights = c.overwrites_of(ch).clone();
+                (ch.name.clone(), (ch.category, ch.synced, rights))
+            });
+            let shown: BTreeMap<_, _> = shown.collect();
+            let roles = c.roles.iter().map(|(id, role)| (*id, role.permissions));
+            let held = c.members.values().map(|m| m.roles.clone());
+            let (roles, held): (Vec<_>, Vec<_>) = (roles.collect(), held.collect());
+            Some((shown, roles, held))
+        };
+        let about = |c: &Change| things(c, &[]);
+        let mut wrong = Vec::new();
+        for (n, ((name, change), (row, with))) in all.iter().zip(meets).enumerate() {
+            assert_eq!(*name, row);
+            for (other, theirs) in &all[n + 1..] {
+                let expected = with.contains(other);
+                let matters = after(change, theirs) != after(theirs, change);
+                assert!(expected || !matters, "{name} and {other}: the table");
+                for (x, y) in [(change, theirs), (theirs, change)] {
+                    if meet(about(x).as_ref(), about(y).as_ref()) != expected {
+                        wrong.push((*name, *other, expected));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+        // Another setting of a channel has nothing to do with any of it.
+        let slower = about(&slow(two, 9));
+        assert!(!meet(slower.as_ref(), about(&all[4].1).as_ref()));
+    }
+
+    /// The channel set apart keeps the rights its category had: closing the
+    /// category wouldn't close it any more.
+    #[test]
+    fn a_category_isn_t_closed_over_a_channel_set_apart_meanwhile() {
+        use set_overwrite::{Subject, Target};
+        let mut r = Read::owned();
+        let (owner, general) = (r.owner_key(), r.channel);
+        r.write(&owner, category("a"), None);
+        let a = r.log().head_sequence;
+        let into = Change::EditChannel(pb::EditChannel {
+            channel: general,
+            category: Some(a),
             synced_with_category: Some(true),
             ..Default::default()
         });
-        let moved = Change::EditChannel(pb::EditChannel {
-            channel: 5,
-            category: Some(category),
+        r.write(&owner, into, None);
+        let role = Change::CreateRole(pb::CreateRole {
+            name: "crew".into(),
             ..Default::default()
         });
-        let open = Change::SetOverwrite(pb::SetOverwrite {
-            target: Some(set_overwrite::Target::Category(category)),
-            subject: Some(set_overwrite::Subject::Role(0)),
-            ..Default::default()
-        });
-        let about = |c: &Change| things(c, &[]);
-        for channel in [&follows, &moved] {
-            assert!(meet(about(channel).as_ref(), about(&open).as_ref()));
-            assert!(meet(about(&open).as_ref(), about(channel).as_ref()));
-        }
-        // Another setting of the channel has nothing to do with it.
-        assert!(!meet(about(&slow(5, 9)).as_ref(), about(&open).as_ref()));
+        r.write(&owner, role, None);
+        let role = r.log().head_sequence;
+        r.requests();
+        let now = r.e.now_ms;
+        let closed = rights(Target::Category(a), Subject::Role(0), true);
+        assert!(r.e.change(closed, now));
+        assert!(submitted(&mut r).is_some());
+        r.e.disconnected();
+        let apart = rights(Target::Channel(general), Subject::Role(role), false);
+        r.write(&owner, apart, None);
+        let (sent, told) = back(&mut r);
+        assert_eq!(sent, None);
+        assert!(told.is_some_and(|t| t.contains("your change to who may do what")));
     }
 
     #[test]
