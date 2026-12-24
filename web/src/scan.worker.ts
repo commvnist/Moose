@@ -5,15 +5,22 @@
 import init, { qr_read } from "./wasm/moose_wasm.js";
 
 export type ScanPicture = { engine: ArrayBuffer } | { width: number; height: number; light: Uint8Array };
-export type ScanFound = { text: string | null };
+/// `failed`: the reader broke, and is of no more use.
+export type ScanFound = { text: string | null; failed?: boolean };
 
 let ready: Promise<unknown>;
 
 onmessage = async ({ data }: MessageEvent<ScanPicture>) => {
   if ("engine" in data) {
     ready = init({ module_or_path: data.engine });
+    // Said with the first picture.
+    ready.catch(() => {});
     return;
   }
-  await ready;
-  postMessage({ text: qr_read(data.width, data.height, data.light) ?? null } satisfies ScanFound);
+  try {
+    await ready;
+    postMessage({ text: qr_read(data.width, data.height, data.light) ?? null } satisfies ScanFound);
+  } catch {
+    postMessage({ text: null, failed: true } satisfies ScanFound);
+  }
 };

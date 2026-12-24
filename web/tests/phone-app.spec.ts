@@ -133,7 +133,13 @@ test("the website keeps no name", async ({ page, context }) => {
   expect(await again.evaluate(async () => (await indexedDB.databases()).map((each) => each.name))).not.toContain("moose-typed");
 });
 
-test("a new device's code is scanned in the app, and the camera is asked for only then", async ({ page }) => {
+/// The first reader breaks, or stops answering after its first picture.
+for (const reader of ["works", "breaks", "hangs"] as const)
+  test(`a new device's code is scanned in the app, and the camera is asked for only then${reader === "works" ? "" : `, also where the reader ${reader}`}`, async ({ page }) => {
+    await scans(page, reader);
+  });
+
+async function scans(page: Page, reader: "works" | "breaks" | "hangs") {
   await page.addInitScript(() => {
     // An Android WebView has a reader that ends the app.
     Object.assign(globalThis, {
@@ -192,6 +198,18 @@ test("a new device's code is scanned in the app, and the camera is asked for onl
   await page.setViewportSize({ width: 390, height: 800 });
   await page.screenshot({ path: "test-results/phone-scan.png" });
   expect(await cameras()).toEqual([]);
+  // Only now: the page got the engine for itself before.
+  let first = true;
+  if (reader !== "works")
+    await page.route(reader === "breaks" ? /\.wasm$/ : /\/assets\/scan\.worker-[\w-]+\.js$/, (route) => {
+      if (!first) return route.fallback();
+      first = false;
+      if (reader === "breaks") return route.fulfill({ contentType: "application/wasm", body: "nothing of the kind" });
+      return route.fulfill({
+        contentType: "text/javascript",
+        body: "let said = false; onmessage = ({ data }) => { if (!('engine' in data) && !said) { said = true; postMessage({ text: null }); } };",
+      });
+    });
   await scan.click();
   await expect.poll(cameras).toEqual(["live"]);
   await page.waitForTimeout(500);
@@ -200,4 +218,5 @@ test("a new device's code is scanned in the app, and the camera is asked for onl
   const asked = await page.workers()[0].evaluate(() => (self as unknown as { asked: { op: string; link?: string }[] }).asked.filter((r) => r.op === "linkAccept"));
   expect(asked).toEqual([{ op: "linkAccept", link: LINK }]);
   expect(await cameras()).toEqual(["ended"]);
-});
+  expect(first).toBe(reader === "works");
+}

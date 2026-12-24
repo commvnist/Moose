@@ -28,6 +28,10 @@ interface Reader {
 /// Longer sides than this take longer and find no more.
 const SIDE = 800;
 
+/// How long one picture may take, and the first, which waits for the reader.
+const READ_MS = 5_000;
+const START_MS = 20_000;
+
 function ownReader(): Reader {
   const worker = new Worker(new URL("../scan.worker.ts", import.meta.url), { type: "module" });
   const engine = fetch(engineUrl).then(async (response) => {
@@ -35,6 +39,7 @@ function ownReader(): Reader {
     const bytes = await response.arrayBuffer();
     worker.postMessage({ engine: bytes } satisfies ScanPicture, [bytes]);
   });
+  let started = false;
   const canvas = document.createElement("canvas");
   const context = canvas.getContext("2d", { willReadFrequently: true })!;
   return {
@@ -49,8 +54,17 @@ function ownReader(): Reader {
       const light = new Uint8Array(width * height);
       for (let i = 0; i < light.length; i++) light[i] = (data[i * 4] * 77 + data[i * 4 + 1] * 150 + data[i * 4 + 2] * 29) >> 8;
       return new Promise((found, failed) => {
-        worker.onmessage = ({ data }: MessageEvent<ScanFound>) => found(data.text);
-        worker.onerror = (event) => failed(new Error(event.message));
+        const timer = setTimeout(() => failed(new Error("the reader didn't answer")), started ? READ_MS : START_MS);
+        worker.onmessage = ({ data }: MessageEvent<ScanFound>) => {
+          clearTimeout(timer);
+          started = true;
+          if (data.failed) failed(new Error("the reader broke"));
+          else found(data.text);
+        };
+        worker.onerror = (event) => {
+          clearTimeout(timer);
+          failed(new Error(event.message));
+        };
         worker.postMessage({ width, height, light } satisfies ScanPicture, [light.buffer]);
       });
     },
