@@ -220,11 +220,12 @@ test("a photo is known by its bytes, whatever it is called; other files go as th
   const dirty = cat(plain.subarray(0, 2), segment(0xfe, text(SECRET)), plain.subarray(2));
   expect((await clean(dirty, "holiday.bin", "")).includes(SECRET)).toBe(false);
   for (const other of [text(`notes ${SECRET}`), Buffer.alloc(0)]) expect(await lookInto(new File([new Uint8Array(other)], "x"))).toBe(null);
-  // A bare JPEG XL holds nothing else; what Moose can't clean is told of.
+  // What Moose can't clean is told of.
   const told = async (start: string, name: string, type = "") => lookInto(new File([new Uint8Array(text(start))], name, { type }));
-  expect(await told("\xff\x0a...", "a.jxl", "image/jxl")).toBe(null);
   for (const raw of ["a.DNG", "a.cr2", "a.nef"]) expect(await told("II*\0", raw)).toBe("camera");
   expect(await told("RIFF....AVI ", "a.avi", "video/x-msvideo")).toBe("camera");
+  // Where the browser doesn't know what it is.
+  expect(await told("\0\0\0\0G@", "00001.MTS")).toBe("camera");
   expect(await told("%PDF-1.7", "a", "application/pdf")).toBe("author");
   expect(await told("PK\x03\x04", "Letter.docx")).toBe("author");
 });
@@ -318,6 +319,9 @@ test("a TIFF keeps its pages and nothing said of them", async () => {
   const kept = [254, 256, 257, 262, 273, 279];
   expect(pages).toEqual([[kept, "PAGE-ONE"], [kept, "PAGE-TWO"]]);
   expect(await clean(left, "scan.tif", "image/tiff")).toEqual(left);
+  // A JPEG in it as old programs wrote it can't be told apart from its notes.
+  const old: [number, number, number, Buffer] = [259, 3, 1, short(6)];
+  await expect(clean(tiffOf([...page("PAGE-ONE").slice(0, 3), old, ...page("PAGE-ONE").slice(3)]), "old.tif", "image/tiff")).rejects.toBeInstanceOf(Uncleanable);
 });
 
 test("a JPEG XL keeps its picture alone", async () => {
@@ -325,4 +329,5 @@ test("a JPEG XL keeps its picture alone", async () => {
   const picture = box("jxlc", text("\xff\x0apicture"));
   const dirty = cat(head, box("Exif", u32(0), text(SECRET)), box("xml ", text(SECRET)), picture, box("brob", text(`Exif${SECRET}`)));
   expect(await clean(dirty, "a.jxl", "image/jxl")).toEqual(cat(head, picture));
+  expect(await clean(text("\xff\x0apicture"), "b.jxl", "image/jxl")).toEqual(text("\xff\x0apicture"));
 });

@@ -482,6 +482,8 @@ export function tiff(b: Bytes): Bytes[] {
     };
     // A small copy of another page.
     if ((numbers(254)?.[0] ?? 0) & 1) continue;
+    // An old way to hold a JPEG, whose parts lie where other tags say.
+    need(numbers(259)?.[0] !== 6);
     const tiled = tags.has(324);
     const [starts, lengths] = [numbers(tiled ? 324 : 273), numbers(tiled ? 325 : 279)];
     need(!!starts && !!lengths && starts.length === lengths.length);

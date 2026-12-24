@@ -21,16 +21,18 @@ in the apps, so the Android and desktop apps need this version too.
   name.
 - **Videos and sound are covered too:** MP4, MOV, WebM and MKV; MP3, M4A, AAC,
   WAV, FLAC and Ogg. The tracks in which phones, action cameras and drones
-  write their position are removed, and with them subtitles inside the file.
+  write their position are removed, and with them subtitles inside the file. A
+  WebM or MKV with subtitles can't be cleaned, and Moose tells you so.
   Music loses its title, artist and cover.
 - **TIFF and JPEG XL photos are covered too,** and a HEIC or AVIF photo loses
   its small preview and depth picture, which can show it as it was before you
   cut it.
 - **File names say less.** With the box ticked, photos are sent as `photo.jpg`,
-  videos as `video.mp4` and so on, as cameras write the time into names. Music
-  keeps its name.
+  videos as `video.mp4` and so on, as cameras write the time into names. MP3
+  and FLAC files keep their names, unless they look like a recording's.
 - **A note on files Moose can't clean:** PDF and Office files, which may name
-  their author, and raw camera files and other kinds of video.
+  their author, and raw camera files and other kinds of video
+  and sound.
 
 ### Changed
 

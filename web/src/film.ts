@@ -26,6 +26,7 @@ export function mp4(b: Bytes): Bytes[] {
     const at = tops.at(-1)?.end ?? 0;
     need(!TOP_KEPT.includes(ascii(b, at + 4, 4)));
   }
+  need(tops.length > 0);
   const kept = b.subarray(0, tops.at(-1)!.end);
   const films = tops.filter((t) => t.kind === "moov");
   need(films.length === 1);
@@ -217,16 +218,20 @@ function clearName(b: Uint8Array, box: Box) {
 // -- WebM and Matroska --------------------------------------------------------------
 
 const [SEGMENT, CLUSTER, INFO, TRACKS, TAGS, ATTACHED, VOID] = [0x18538067, 0x1f43b675, 0x1549a966, 0x1654ae6b, 0x1254c367, 0x1941a469, 0xec];
-/// What stands in a segment, beside the notes above: where to find what,
-/// places to jump to, chapters.
-const IN_SEGMENT = [CLUSTER, INFO, TRACKS, TAGS, ATTACHED, 0x114d9b74, 0x1c53bb6b, 0x1043a770];
+/// A sum of what stands beside it, which no longer holds.
+const SUM = 0xbf;
+const CHAPTERS = 0x1043a770;
+/// What stands in a segment: the above, where to find what, places to jump to.
+const IN_SEGMENT = [CLUSTER, INFO, TRACKS, TAGS, ATTACHED, CHAPTERS, 0x114d9b74, 0x1c53bb6b];
+/// What a cluster is played from.
+const IN_CLUSTER = [0xe7, 0xa7, 0xab, 0xa3, 0xa0, 0xaf, 0x5854, SUM];
 /// A title, a time, names of files, numbers that tell this film from others.
 const INFO_NOTES = [0x7ba9, 0x4461, 0x7384, 0x3c83ab, 0x3e83bb, 0x73a4, 0x3cb923, 0x3eb923, 0x4444, 0x6924];
 /// The apps that wrote it, which must be there.
 const INFO_APPS = [0x4d80, 0x5741];
 /// A track's name, its coder's and what is attached to it.
 const TRACK_NOTES = [0x536e, 0x258688, 0x7446];
-const [TRACK, TRACK_KIND, SUM] = [0xae, 0x83, 0xbf];
+const [TRACK, TRACK_KIND] = [0xae, 0x83];
 
 interface Element {
   id: number;
@@ -274,7 +279,7 @@ export function matroska(b: Bytes): Bytes[] {
     const e = elementAt(b, at);
     if (e.id === CLUSTER) {
       played = true;
-      at = e.end === null ? clusterEnd(b, e.from, end) : Math.min(e.end, end);
+      at = cleanCluster(b, e.from, e.end === null ? end : Math.min(e.end, end), e.end === null);
       continue;
     }
     need(e.end !== null && e.end <= end);
@@ -291,23 +296,26 @@ export function matroska(b: Bytes): Bytes[] {
           continue;
         }
         for (const part of elements(b, track.from, track.end)) {
-          // Film, sound or words to read along.
-          if (part.id === TRACK_KIND) need([1, 2, 3, 0x11].includes(b[part.end - 1]));
-          if (TRACK_NOTES.includes(part.id) || part.id === SUM) toVoid(b, part.at, part.end);
+          // Film or sound. Words to read along can be places, and lie among
+          // the others.
+          if (part.id === TRACK_KIND) need([1, 2, 3].includes(b[part.end - 1]));
+          if (part.id === VOID || TRACK_NOTES.includes(part.id) || part.id === SUM) toVoid(b, part.at, part.end);
         }
       }
-    } else if (e.id === TAGS || !IN_SEGMENT.includes(e.id) || e.id === ATTACHED) toVoid(b, e.at, e.end);
+    } else if ([TAGS, ATTACHED, CHAPTERS].includes(e.id) || !IN_SEGMENT.includes(e.id)) toVoid(b, e.at, e.end);
     at = e.end;
   }
   need(played);
   return [b.subarray(0, end)];
 }
 
-function clusterEnd(b: Uint8Array, from: number, end: number): number {
+/// Answers where it ends: for an `open` one, where the next part starts.
+function cleanCluster(b: Uint8Array, from: number, end: number, open: boolean): number {
   for (let at = from; at < end; ) {
     const e = elementAt(b, at);
-    if (IN_SEGMENT.includes(e.id)) return at;
+    if (open && IN_SEGMENT.includes(e.id)) return at;
     need(e.end !== null);
+    if (!IN_CLUSTER.includes(e.id)) toVoid(b, at, Math.min(e.end, end));
     // The last one may be cut short, as the recording ended.
     at = e.end;
   }

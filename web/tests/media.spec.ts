@@ -200,6 +200,7 @@ test("a WebM loses its title, time, tags, attachments and what isn't known", asy
     element("1549a966", element("7ba9", text(SECRET)), element("4461", Buffer.alloc(8, "T")), element("2ad7b1", Buffer.from([0x0f, 0x42, 0x40])), element("4d80", text(SECRET)), element("5741", text(SECRET))),
     element("1254c367", long),
     element("1941a469", long),
+    element("1043a770", long),
     element("ec", text(SECRET)),
     element("4321", text(SECRET)),
   );
@@ -207,6 +208,9 @@ test("a WebM loses its title, time, tags, attachments and what isn't known", asy
   const left = await clean(dirty, "video/webm");
   expect([left.includes(SECRET), left.includes("TTTTTTTT"), left.length]).toEqual([false, false, dirty.length]);
   expect(await seen(page, left, "video/webm")).toBe(await seen(page, plain, "video/webm"));
+  // Words to read along lie among the pictures: such a film is refused.
+  const words = element("1654ae6b", element("ae", element("d7", Buffer.from([3])), element("83", Buffer.from([0x11]))));
+  await expect(clean(cat(plain.subarray(0, at), words, plain.subarray(at)), "video/webm")).rejects.toBeInstanceOf(Uncleanable);
 });
 
 /// A tone of `rate` samples, as WAV.
@@ -235,6 +239,9 @@ test("sound loses its notes and sounds the same", async ({ page }) => {
     expect([left.includes(SECRET), left.includes("someone"), left.length]).toEqual([false, false, one.length]);
     expect(await heard(page, left)).toBe(await heard(page, plain));
   }
+  // Stray bytes between its pages don't cost the rest of the sound.
+  const second = plain.indexOf("OggS", 4);
+  await expect(clean(cat(plain.subarray(0, second), text("????"), plain.subarray(second)), "audio/ogg")).rejects.toBeInstanceOf(Uncleanable);
 
   // MP3 and AAC are known here by how a frame starts.
   const frames = cat(Buffer.from([0xff, 0xfb, 0x90, 0]), Buffer.alloc(413, 7));
@@ -244,6 +251,10 @@ test("sound loses its notes and sounds the same", async ({ page }) => {
   const lyrics = cat(text(`LYRICSBEGIN${SECRET}`), text(String(11 + SECRET.length).padStart(6, "0")), text("LYRICS200"));
   const noted = cat(id3, id3, Buffer.alloc(9), frames, lyrics, ape(0xa0), text(SECRET), ape(0x80), v1);
   expect((await clean(noted, "audio/mpeg")).equals(frames)).toBe(true);
+  const foot = cat(id3, text("3DI\x04\0\x10"), id3.subarray(6, 10));
+  expect((await clean(cat(frames, foot, v1), "audio/mpeg")).equals(frames)).toBe(true);
+  // Files that were joined have notes in the middle.
+  for (const notes of [id3, v1]) await expect(clean(cat(frames, notes, frames), "audio/mpeg")).rejects.toBeInstanceOf(Uncleanable);
 
   const block = (kind: number, body: Buffer) => cat(Buffer.from([kind]), u32(body.length).subarray(1), body);
   const info = Buffer.alloc(34, 1);
@@ -297,6 +308,8 @@ function oggOf(packets: Buffer[]) {
 
 test("a film or a sound damaged anywhere is refused or cleaned, and it ends", async ({ page }) => {
   const kinds: [Buffer, string][] = [[film(await frame(page)), "video/mp4"], [await recorded(page, "video/webm"), "video/webm"], [wave(), "audio/wav"]];
+  // Nothing in it is whole.
+  await expect(clean(cat(u32(999), text("free")), "video/quicktime")).rejects.toBeInstanceOf(Uncleanable);
   for (const [whole, type] of kinds) {
     for (let at = 12; at < Math.min(whole.length, 4000); at += 5) {
       const hurt = Buffer.from(whole);
@@ -315,5 +328,6 @@ test("a name says only the kind of file; music keeps its own", () => {
   expect(named("Anna's house.jpeg", how("photo", "jpg", "jpeg"), "photo.jpeg", "photo-2.jpeg")).toBe("photo-3.jpeg");
   expect(named("GX010042.exe", how("video", "mp4", "mov"))).toBe("video.mp4");
   expect(named("Voice Memo.m4a", how("recording", "m4a"))).toBe("recording.m4a");
+  expect(named("Main Street 12.m4a", how("recording", "m4a"))).toBe("recording.m4a");
   expect(named("Adagio in G.mp3", how("recording", "mp3"))).toBe("Adagio in G.mp3");
 });

@@ -64,7 +64,8 @@ server sees is under [Security model](README.md#security-model).
   before they are sealed. PDF, Office and raw camera files and other videos are
   sent as they are, with a note to the sender; ZIP files and all others without
   one. What a coder writes into the picture or the sound itself, such as its own
-  name, stays. What older apps send isn't changed.
+  name, stays, as does the mark of an MP4's kind, which some makers have their
+  own of. What older apps send isn't changed.
 - **A bot's posts** wait without a word in a channel that a server let people
   into against the community's rules. Members' apps say so to people.
 - **Anyone with an account** can learn from the refusal of a push address

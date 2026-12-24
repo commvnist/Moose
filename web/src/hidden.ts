@@ -26,7 +26,9 @@ export interface Cleaner {
 export type Stays = "author" | "camera";
 
 const RAW = "3fr arw cr2 cr3 crw dcr dng erf gpr iiq kdc mos mrw nef nrw orf pef raf rw2 rwl sr2 srf srw x3f".split(" ");
-const WRITTEN = "pdf doc docx docm dot dotx xls xlsx xlsm ppt pptx pptm odt ods odp odg rtf pages numbers key epub".split(" ");
+/// Of these a browser may not know that they are pictures, films or sound.
+const OTHERS = "mts m2ts m2t ts avi wmv asf wma flv mpg mpeg vob dv amr caf aif aiff psd".split(" ");
+const WRITTEN = "pdf doc docx docm dot dotx dotm xls xlsx xlsm xlsb xlt xltx xltm ppt pptx pptm pps ppsx ppsm pot potx potm odt ods odp odg rtf pages numbers key epub".split(" ");
 
 const endOf = (name: string) => /\.([a-z0-9]+)$/i.exec(name)?.[1].toLowerCase() ?? "";
 
@@ -39,11 +41,8 @@ export async function lookInto(file: File): Promise<Cleaner | Stays | null> {
   const cleaner = cleanerOf(start, file, end);
   if (cleaner) return cleaner;
   if (WRITTEN.includes(end) || ascii(start, 0, 5) === "%PDF-") return "author";
-  return /^(image|video|audio)\//.test(file.type) && !/svg/.test(file.type) && !JXL_BARE(start) ? "camera" : null;
+  return /^(image|video|audio)\//.test(file.type) && !/svg/.test(file.type) || OTHERS.includes(end) ? "camera" : null;
 }
-
-/// A bare JPEG XL holds nothing but its picture.
-const JXL_BARE = (start: Uint8Array) => start[0] === 0xff && start[1] === 0x0a;
 
 const of = (sort: Cleaner["sort"], ends: string, clean: Cleaner["clean"]): Cleaner => ({ sort, ends: ends.split(" "), clean });
 
@@ -54,6 +53,8 @@ function cleanerOf(start: Uint8Array, { type }: File, end: string): Cleaner | "c
   if (starts("GIF87a") || starts("GIF89a")) return of("photo", "gif", gif);
   if (starts("RIFF") && starts("WEBP", 8)) return of("photo", "webp", webp);
   if (starts(JXL)) return of("photo", "jxl", jxl);
+  // A bare one holds nothing but its picture; only its name says more.
+  if (starts("\xff\x0a")) return of("photo", "jxl", (b) => [b]);
   if (starts("II*\0") || starts("MM\0*")) return starts("CR", 8) || isDng(start) ? "camera" : of("photo", "tif tiff", tiff);
   if (starts("ftyp", 4)) {
     if (starts("crx ", 8)) return "camera";
@@ -97,10 +98,11 @@ export async function withoutHidden(file: File, { clean }: Cleaner, name: string
 }
 
 /// A name that says only what `file` is, unlike all `taken`. Cameras and apps
-/// put the time into names, and people's own words stay with music.
+/// put the time into names, or the street a voice memo was made in; music, by
+/// the kinds of file that is mostly in, keeps its own.
 export function plainName(file: File, { sort, ends }: Cleaner, taken: string[]): string {
-  if (sort === "recording" && !/\d{4}|record|voice|memo/i.test(file.name)) return file.name;
   const end = ends.includes(endOf(file.name)) ? endOf(file.name) : ends[0];
+  if (sort === "recording" && /^(mp3|flac)$/.test(end) && !/\d{4}|record|voice|memo/i.test(file.name)) return file.name;
   for (let n = 1; ; n++) {
     const name = `${sort}${n > 1 ? `-${n}` : ""}.${end}`;
     if (!taken.includes(name)) return name;

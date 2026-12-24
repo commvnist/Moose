@@ -24,6 +24,7 @@ export function tagged(b: Bytes): Bytes[] {
   for (;;) {
     if (is(end - 128, "TAG")) end -= is(end - 355, "TAG+") ? 355 : 128;
     else if (is(end - 32, "APETAGEX")) end -= v.getUint32(end - 20, true) + (b[end - 9] & 0x80 ? 32 : 0);
+    else if (is(end - 10, "3DI")) end -= 20 + ((b[end - 4] << 21) | (b[end - 3] << 14) | (b[end - 2] << 7) | b[end - 1]);
     else if (is(end - 9, "LYRICS200")) end -= Number(ascii(b, end - 15, 6)) + 15;
     else if (is(end - 9, "LYRICSEND")) {
       const at = ascii(b, Math.max(from, end - 5100), Math.min(5100, end - from)).lastIndexOf("LYRICSBEGIN");
@@ -34,8 +35,23 @@ export function tagged(b: Bytes): Bytes[] {
   }
   const sound = b.subarray(from, end);
   if (ascii(sound, 0, 4) === "fLaC") return flac(sound);
-  need(sound[0] === 0xff && (sound[1] & 0xe0) === 0xe0);
+  need(sound[0] === 0xff && (sound[1] & 0xe0) === 0xe0 && !notedWithin(sound));
   return [sound];
+}
+
+/// Whether notes stand in the middle, as where files were joined.
+function notedWithin(b: Uint8Array): boolean {
+  const is = (at: number, what: string) => ascii(b, at, what.length) === what;
+  for (let at = 0; at + 10 <= b.length; at++) {
+    // "I", "A", "L" and "T"; looked at closer only where one stands.
+    const first = b[at];
+    if (first === 0x49 && is(at, "ID3") && b[at + 3] < 5 && b[at + 3] > 1 && b.subarray(at + 6, at + 10).every((n) => n < 128)) return true;
+    if (first === 0x41 && is(at, "APETAGEX")) return true;
+    if (first === 0x4c && is(at, "LYRICSBEGIN")) return true;
+    // Words alone, for as long as such notes are.
+    if (first === 0x54 && is(at, "TAG") && at + 128 <= b.length && b.subarray(at + 3, at + 127).every((n) => n === 0 || n >= 32)) return true;
+  }
+  return false;
 }
 
 // -- FLAC ---------------------------------------------------------------------------
@@ -142,7 +158,8 @@ export function ogg(b: Bytes): Bytes[] {
     at = end;
   }
   need(streams.size > 0 && [...streams.values()].every((s) => s.packet > 1));
-  // What follows the last page is no sound.
+  // What follows the last page is no sound, unless more pages come.
+  for (let next = b.indexOf(0x4f, at); next >= 0; next = b.indexOf(0x4f, next + 1)) need(ascii(b, next, 4) !== "OggS");
   return [b.subarray(0, at)];
 }
 
