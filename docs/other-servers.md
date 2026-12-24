@@ -76,7 +76,10 @@ is down or gone. Each copy is held to the same tenth of
 towards `MOOSE_MEDIA_MAX_GB`. A copy is deleted once no member of the
 conversation has an account on your server, or once any member turns copies
 on members' servers off for that conversation; your server can't make other
-servers delete theirs. Copies let your server see who is in those
+servers delete theirs. A copy whose stored log is damaged can't be opened. It
+is deleted once the hosting server gave no answer on 90 days on which nobody
+read the copy here; the log says so on each of the last 14. Copies let your
+server see who is in those
 conversations and when messages are sent, as the hosting server does, but
 not what they say. To keep no copies, run
 `sudo moose set MOOSE_REPLICAS=false`: the copies your server holds are
