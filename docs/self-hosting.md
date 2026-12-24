@@ -171,6 +171,7 @@ something new is wrong.
 | The server noted nothing for some days | If it was only switched off: `sudo moose restored no`. If its disk was put back to an earlier state: `sudo moose restored yes` |
 | A change was cut off, so it was undone | `sudo moose doctor` shows how the server is now |
 | A new version didn't start, or the update at night didn't work | `sudo moose update` tries again and says why |
+| A community may be going on in two places | Your server took it over, and its old server is back after more than a week. [Agree with its owner on one](other-servers.md#when-a-server-is-gone) |
 | A new version is out | `sudo moose update --newest` installs it |
 
 To know of new versions, the server asks GitHub each night which one is the

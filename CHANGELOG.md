@@ -134,6 +134,14 @@ What Moose can't do now stands in one place, in the
 - After a community moved, its settings no longer name its own server as one
   that keeps a copy beside it, and its former server can keep one again.
 - A status shows again after a server was restored from a backup.
+- **A takeover is final after a week.** A server that is gone longer changes
+  nothing any more at the one that took over from it: not who is a member, nor
+  where the community is. If it comes back, both go on, as before, but the
+  owner of the new server is now told in the app. What the two owners can do
+  then is in
+  [Your server and other servers](docs/other-servers.md#when-a-server-is-gone).
+- Within that week, an old server restored from a backup made before copies
+  were turned on is told of the takeover until it takes it.
 - An empty channel no longer says "Say hello!" before its messages are there.
 - A join refused because this device's clock was wrong goes on by itself once
   the clock is right, or with "Try again".
@@ -219,6 +227,8 @@ What Moose can't do now stands in one place, in the
 - The app doesn't tell you any more how the server is doing; `sudo moose doctor`
   does. Backups and their copies go on. Nothing new is installed at night until
   you updated again.
+- You aren't told any more of an old server that comes back more than a week
+  after a takeover.
 - A community that keeps copies goes on working. In the web app nobody can stop
   its copies or move it until the server runs 0.11 again; desktop and Android
   apps of 0.11 still can.
