@@ -15276,7 +15276,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     }
     case "pushKey": {
       if (!saved?.token) throw new Problem("Sign in again on this device to turn on push.");
-      const r = await authed(saved.token, "GET", "/v1/push/key");
+      const r = await authed(saved.token, "GET", "/v1/push/key").catch(() => null);
+      if (!r || r.status === 429 || r.status >= 500) return null;
       if (!r.ok) throw new Problem("Your server doesn't send pushes yet.");
       return ((await r.json()) as { key: string }).key;
     }
@@ -15287,15 +15288,15 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       if (!request.subscription) {
         notify.push = { on: false, problem: request.problem ?? "This browser can't receive pushes." };
       } else {
-        const r = await authed(saved.token, "PUT", "/v1/push/subscription", request.subscription);
-        // 403: its push service has no public address, where a home sends nothing.
-        const lan = `Your server can't reach ${request.by ? `${request.by}'s server` : "this browser's push service"}, which is only in your own network.`;
+        const r = await authed(saved.token, "PUT", "/v1/push/subscription", request.subscription).catch(() => null);
+        // 403: the home sends to public addresses only.
+        const lan = `Your server finds no public address for ${request.by ? `${request.by}'s server` : "this browser's push service"}, so it can't send there.`;
         if (!notify.on) {
           // Turned off meanwhile: the home may have forgotten the earlier one before it took this one.
           taken = "no";
           await authed(saved.token, "DELETE", "/v1/push/subscription").catch(() => null);
-        } else if (r.ok) notify.push = { on: true };
-        else if (r.status === 429 || r.status >= 500) {
+        } else if (r?.ok) notify.push = { on: true };
+        else if (!r || r.status === 429 || r.status >= 500) {
           taken = "later";
           if (!notify.push?.on) notify.push = { on: false, problem: `Your server couldn't take this device's push address just now. ${request.by ? "It is tried again." : "Turn this off and on again later."}` };
         } else {

@@ -7218,11 +7218,14 @@ test("once the device is locked and message text is off, no name is kept for a p
       const method = route.request().method();
       if (method === "PUT" && slow) await new Promise((done) => setTimeout(done, slow));
       did.push(method);
+      if (status < 0) return route.abort();
       return status ? route.fulfill({ status, json: {} }) : route.fallback();
     });
+    let key = 0;
+    await page.context().route("**/v1/push/key", (route) => (key < 0 ? route.abort() : key ? route.fulfill({ status: key, json: {} }) : route.fallback()));
     const shown = settings.getByRole("checkbox", { name: /Show notifications/ });
     await shown.check();
-    await expect(settings.getByText("Your server can't reach ntfy's server, which is only in your own network.")).toBeVisible({ timeout: 30_000 });
+    await expect(settings.getByText("Your server finds no public address for ntfy's server, so it can't send there.")).toBeVisible({ timeout: 30_000 });
     const back = () => page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
     status = 503;
     await back();
@@ -7240,6 +7243,20 @@ test("once the device is locked and message text is off, no name is kept for a p
     status = 0;
     await back();
     await expect(settings.getByText("closed too, through ntfy.")).toBeVisible({ timeout: 30_000 });
+    // Nor where it doesn't answer, or fails before it is given the address.
+    let at = 3;
+    for (const [putFails, keyFails] of [[-1, 0], [0, -1], [0, 503]]) {
+      status = putFails;
+      key = keyFails;
+      await page.evaluate((at) => {
+        Object.assign(globalThis, { pushAt: `https://push.example/up${at}` });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, at++);
+      await expect(settings.getByText("Your server couldn't take this device's push address just now. Moose tries again."), `${putFails} ${keyFails}`).toBeVisible({ timeout: 30_000 });
+      status = key = 0;
+      await back();
+      await expect(settings.getByText("closed too, through ntfy.")).toBeVisible({ timeout: 30_000 });
+    }
     // Turned off while the home still takes it, nothing stays there.
     await shown.uncheck();
     slow = 1_500;

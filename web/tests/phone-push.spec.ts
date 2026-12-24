@@ -76,7 +76,7 @@ async function open(page: Page, notify: NotifyState, phone: Partial<Phone> = {},
           let value = null;
           if (request.op === "init") value = { account: ${account} };
           if (request.op === "lockState") value = { pin: null, passkey: null, idle: 0, remote: false };
-          if (request.op === "pushKey") value = "${KEY}";
+          if (request.op === "pushKey") value = self.keyless ? null : "${KEY}";
           if (request.op === "notify") screen.notify = { ...screen.notify, ...(request.on === undefined ? {} : { on: request.on, push: null }) };
           if (request.op === "pushSubscription") screen.notify = { ...screen.notify, push: request.subscription ? { on: true } : { on: false, problem: request.problem } };
           if (request.op === "pushSubscription") value = self.takes ?? "yes";
@@ -287,6 +287,34 @@ test("nor is one that gives another address each time", async ({ page }) => {
   expect(await registered(page)).toBeLessThan(4);
 });
 
+test("an address that changes each time is asked for ever more seldom", async ({ page }) => {
+  await page.clock.install();
+  await open(page, { ...off, on: true, push: { on: true } }, { allowed: "yes", news: true, anew: true });
+  await expect.poll(() => registered(page)).toBeGreaterThan(0);
+  for (let s = 0; s < 240; s += 2) await page.clock.runFor(2_000);
+  expect(await registered(page)).toBeLessThan(10);
+});
+
+for (const comes of [true, false])
+  test(`where the home doesn't answer at all, that is said and tried again${comes ? ", with pushes that came before" : ""}`, async ({ page }) => {
+    await page.clock.install();
+    await open(page, comes ? { ...off, on: true, push: { on: true } } : off, { allowed: "yes" });
+    await page.workers()[0].evaluate(() => void Object.assign(self, { keyless: true }));
+    if (comes) await change(page, { endpoint: "https://push.example/other", register: { ...works, endpoint: "https://push.example/other" } });
+    const dialog = await settings(page);
+    if (!comes) await dialog.getByRole("checkbox", { name: /Show notifications/ }).check();
+    await expect(dialog.getByText("Your server couldn't take this device's push address just now. Moose tries again.")).toBeVisible();
+    await expect(dialog.getByText("They reach this device")).toHaveCount(0);
+    for (const round of [1, 2]) {
+      const before = (await asked(page, "pushKey")).length;
+      await page.clock.runFor(65_000);
+      await expect.poll(async () => (await asked(page, "pushKey")).length, { message: `round ${round}` }).toBe(before + 1);
+    }
+    await page.workers()[0].evaluate(() => void Object.assign(self, { keyless: false }));
+    await page.clock.runFor(65_000);
+    await expect(dialog.getByText("They reach this device with Moose closed too, through ntfy.")).toBeVisible();
+  });
+
 test("where the home can't take the address just now, that is said and tried again", async ({ page }) => {
   await page.clock.install();
   await open(page, off, { allowed: "yes" });
@@ -295,6 +323,12 @@ test("where the home can't take the address just now, that is said and tried aga
   await dialog.getByRole("checkbox", { name: /Show notifications/ }).check();
   await expect(dialog.getByText("Your server couldn't take this device's push address just now. Moose tries again.")).toBeVisible();
   await expect(dialog.getByText("They reach this device")).toHaveCount(0);
+  // Busy for two rounds more.
+  for (const round of [1, 2]) {
+    const before = await registered(page);
+    await page.clock.runFor(65_000);
+    await expect.poll(() => registered(page), { message: `round ${round}` }).toBe(before + 1);
+  }
   const before = await registered(page);
   await page.workers()[0].evaluate(() => void Object.assign(self, { takes: "yes" }));
   await page.clock.runFor(30_000);
