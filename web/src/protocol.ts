@@ -1350,6 +1350,28 @@ export interface KeyChange {
   hold: boolean;
 }
 
+/// What a server's machine says of itself. Times in Unix seconds, 0 or ""
+/// where not known, null where there is nothing to tell.
+export interface HostState {
+  /// The server's clock as it answered.
+  now: number;
+  written: number;
+  backup: number;
+  /// Nothing was written, or no backup made, for longer than it should be.
+  stale: boolean;
+  backupFailed: { at: number; reason: string } | null;
+  copyFailed: { at: number; reason: string } | null;
+  /// The version it runs, and a newer one that is out.
+  runs: string;
+  newer: string;
+  updatesAtNight: boolean;
+  updateFailed: { at: number; version: string } | null;
+  undone: number;
+  gap: { from: number; until: number } | null;
+  /// Percent of the fuller disk.
+  diskUsed: number;
+}
+
 export interface CommunityCopies {
   /// The server hosting it now.
   hub: string;
@@ -1569,6 +1591,9 @@ export interface HomeScreen {
   /// This device heard that the account's keys were changed, and no home of
   /// the account has word of it: the person is asked.
   heardKeys: boolean;
+  /// How the machine of the account's own server is doing, for the owner of
+  /// that server's community, where the server says.
+  hostState?: HostState;
   /// Devices off the account that nobody told to delete what they kept.
   signedOut: { device: string; label: string }[];
   notice: string | null;

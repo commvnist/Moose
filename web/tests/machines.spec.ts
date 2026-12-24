@@ -1,0 +1,184 @@
+// What an owner is told of their server's machine, everyone of a computer
+// that is nearly full, and whom a channel waits for: which words when, and
+// the built app with a stand-in for its worker.
+
+import { expect, test, type Page } from "@playwright/test";
+import { putAway, stillAway, toTell, troubles } from "../src/host";
+import type { Channel, HostState, Member, Screen } from "../src/protocol";
+import { watchConsole } from "./console";
+import { baseScreen } from "./fake/screen";
+
+watchConsole();
+
+const at = (when: string) => Date.parse(when) / 1000;
+const well: HostState = {
+  ...{ now: at("2026-12-23T12:00:00Z"), written: at("2026-12-23T03:41:07Z"), backup: at("2026-12-23T03:40:55Z"), stale: false },
+  ...{ backupFailed: null, copyFailed: null, runs: "0.11.0", newer: "", updatesAtNight: false, updateFailed: null, undone: 0, gap: null, diskUsed: 40 },
+};
+const failed = { at: at("2026-12-23T03:40:58Z"), reason: "disk-full" };
+const all: HostState = {
+  ...{ ...well, backup: at("2026-12-20T03:40:00Z"), stale: true, backupFailed: failed, copyFailed: { ...failed, reason: "unreachable" }, newer: "0.11.1" },
+  ...{ updateFailed: { at: 1, version: "0.11.1" }, undone: at("2026-12-23T04:10:00Z"), diskUsed: 91 },
+  gap: { from: at("2026-12-18T12:00:00Z"), until: at("2026-12-23T12:00:00Z") },
+};
+const kinds = (h: HostState) => troubles(h).map((t) => t.id.split(":")[0]);
+
+test("an owner is told the most pressing thing first, and nothing of a server that does well", () => {
+  expect(troubles(well)).toEqual([]);
+  // A machine that notes nothing, as of an older installer.
+  expect(troubles({ ...well, written: 0, backup: 0, runs: "", diskUsed: 0 })).toEqual([]);
+  expect(kinds(all)).toEqual(["backup", "stale", "disk", "gap", "undone", "update", "copy", "newer"]);
+  expect(kinds({ ...well, diskUsed: 89 })).toEqual([]);
+  // A reason this app doesn't know is left out.
+  for (const reason of ["other", "constructor", "later-word"]) {
+    expect(troubles({ ...well, backupFailed: { at: 1, reason } })[0].text).toBe("The last backup of your server failed. To see what helps, type on the server: `sudo moose doctor`");
+  }
+  for (const { text } of troubles(all)) expect(text).toMatch(/`sudo moose [a-z ]+`$/);
+});
+
+test("what was put away stays so until something new is wrong", () => {
+  const next = (h: HostState, away: string[]) => toTell(h, stillAway(h, away))?.id.split(":")[0] ?? null;
+  const away = putAway(all, [], toTell(all, [])!);
+  // Not a second line on the same backup.
+  expect(next(all, away)).toBe("disk");
+  // The same fault another night, and one of another kind.
+  const again = { ...well, backupFailed: failed };
+  const quiet = putAway(again, [], toTell(again, [])!);
+  expect(next({ ...again, backupFailed: { ...failed, at: failed.at + 86_400 } }, quiet)).toBeNull();
+  expect(next({ ...again, stale: true }, quiet)).toBe("stale");
+  expect(next({ ...again, backupFailed: { ...failed, reason: "docker" } }, quiet)).toBe("backup");
+  // Over, and back.
+  expect(next(again, stillAway(well, quiet))).toBe("backup");
+
+  const full = (diskUsed: number) => ({ ...well, diskUsed });
+  const disk = putAway(full(91), [], toTell(full(91), [])!);
+  expect([90, 94, 95, 99].map((n) => next(full(n), disk))).toEqual([null, null, "disk", "disk"]);
+  expect(next(full(91), stillAway(full(89), disk))).toBeNull();
+  expect(next(full(91), stillAway(full(80), disk))).toBe("disk");
+  const fuller = putAway(full(96), disk, toTell(full(96), disk)!);
+  expect(next(full(92), fuller)).toBeNull();
+});
+
+const me = "01".repeat(32);
+const ada: Member = {
+  ...{ id: me, identity: me, memberKey: false, name: "Ada", address: "ada@here.example", nickname: "", owner: true, roles: [] },
+  ...{ timeoutUntil: 0, online: true, joinedAt: 0, unverified: false, bot: null },
+};
+const general: Channel = {
+  ...{ id: 1, name: "general", topic: "", kind: "text", forum: false, category: null, position: 1, canView: true, canSend: true },
+  ...{ canMentionEveryone: true, canAttach: true, canManageMessages: true, canConnect: true, canSpeak: true, canVideo: true, canShareScreen: true },
+  ...{ slowmode: 0, slowWait: 0, voice: [], callStarted: null, overwrites: [], synced: true, viewers: null },
+};
+const screen = (hostState?: HostState, more: Partial<Screen> = {}): Screen => ({
+  ...baseScreen(),
+  host: "here.example",
+  servers: [{ host: "here.example", name: "Book club", connection: "online", unread: false, mentions: 0, home: true, member: true, out: null, confirmed: true, heard: true }],
+  view: {
+    ...{ me, member: true, removed: false, reading: false, hubClears: true, serverAhead: 0, newestSent: 0 },
+    community: {
+      ...{ name: "Book club", root: "", namesKey: null, channels: [general], categories: [], members: [ada], roles: [], bans: [], invited: [] },
+      ...{ replicasOnHomes: true, replicaServers: [], verification: "none", automod: [], verifyWait: 0, moderates: false, revealingInvites: 0 },
+      ...{ messageTimer: 0, mayChangeTimer: false, offeredTo: null, permissions: 1, webhooks: [] },
+    },
+  },
+  ready: [1],
+  home: {
+    ...{ friends: [], requests: [], asked: [], conversations: [], conversation: null, dmsAtHome: false, devices: [] },
+    ...{ address: "ada@here.example", displayName: "Ada", moved: null, notice: null, passwordChanged: null, newSignIns: null, heardMove: null },
+    ...{ heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, signedOut: [], ...(hostState ? { hostState } : {}) },
+  },
+  ...more,
+});
+
+async function open(page: Page, first: Screen) {
+  await page.unroute(/\/assets\/worker-[\w-]+\.js$/);
+  await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) =>
+    route.fulfill({
+      contentType: "text/javascript",
+      body: `self.show = (set) => postMessage({ type: "screen", change: { set } });
+        onmessage = ({ data: { id, request } }) => {
+          const value = { init: { account: true }, lockState: { pin: null, passkey: null, idle: 0, remote: false } }[request.op] ?? null;
+          (self.asked ??= []).push(request);
+          postMessage({ id, reply: { ok: true, value } });
+          if (request.op === "init") self.show(${JSON.stringify(first)});
+        };`,
+    }),
+  );
+  // Leaving the phone's width steps the history back, which calls off a
+  // page opened that moment.
+  await expect(() => page.goto("/")).toPass();
+  await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible();
+}
+const show = (page: Page, set: Partial<Screen>) => page.workers()[0].evaluate((set) => (self as unknown as { show(s: unknown): void }).show(set), set);
+
+/// The page in both themes, on a computer and on a phone.
+async function look(page: Page, name: string) {
+  const dir = process.env.E2E_SHOTS;
+  for (const [width, height] of [[1280, 720], [390, 844]] as const) {
+    await page.setViewportSize({ width, height });
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme });
+      await page.waitForTimeout(dir ? 1_300 : 0);
+      if (dir) await page.screenshot({ path: `${dir}/${name}${width === 390 ? "-phone" : ""}${colorScheme === "dark" ? "-dark" : ""}.png` });
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${name} at ${width}`).toBe(true);
+  }
+  await page.setViewportSize({ width: 1280, height: 720 });
+}
+
+test("the owner of a server has one line on its machine, puts it away, and hears of the next thing", async ({ page }) => {
+  const line = page.getByRole("region", { name: "Your server" });
+  await open(page, screen());
+  await expect(line).toHaveCount(0);
+  const { gap } = all;
+  await open(page, screen({ ...well, backupFailed: failed }));
+  await expect(line).toContainText("The last backup of your server failed: its disk is full.");
+  await expect(line.locator("code")).toHaveText("sudo moose doctor");
+  await look(page, "110-server-backup");
+  await line.getByRole("button", { name: "OK" }).click();
+  await expect(line).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible();
+  await expect(line).toHaveCount(0);
+  await open(page, screen({ ...well, backupFailed: failed, gap }));
+  await expect(line.locator("code")).toHaveText(["sudo moose restored no", "sudo moose restored yes"]);
+  await look(page, "111-server-off");
+  await show(page, { warning: "Your server gave this device an older copy." });
+  await expect(line).toHaveCount(0);
+  if (!process.env.E2E_SHOTS) return;
+  for (const [i, h] of [{ stale: true, backup: all.backup }, { diskUsed: 91 }, { undone: all.undone }, { updateFailed: all.updateFailed }, { copyFailed: all.copyFailed }, { newer: "0.11.1" }].entries()) {
+    await open(page, screen({ ...well, ...h }));
+    await expect(line).toBeVisible();
+    await look(page, `${112 + i}-server-${Object.keys(h)[0]}`);
+  }
+});
+
+test("the desktop app says that its disk is nearly full, once until there is much less", async ({ page }) => {
+  await page.clock.install();
+  await page.addInitScript(() => {
+    const at = globalThis as unknown as { room: number; mooseDesktop: unknown };
+    at.room = Number(localStorage.getItem("test-room") ?? 5e9);
+    at.mooseDesktop = { onMuteKey: () => () => {}, setMuteKey: async () => true, freeSpace: async () => (at.room < 0 ? { error: "later" } : { bytes: at.room }) };
+  });
+  const line = page.getByRole("region", { name: "This computer's disk" });
+  const room = async (bytes: number) => {
+    await page.evaluate((bytes) => ((globalThis as unknown as { room: number }).room = bytes), bytes);
+    await page.clock.runFor(10 * 60_000);
+  };
+  await open(page, screen());
+  await room(-1);
+  await expect(line).toHaveCount(0);
+  await room(8e8);
+  await expect(line).toContainText("almost full: 800.0 MB left.");
+  await look(page, "118-disk-low");
+  await line.getByRole("button", { name: "OK" }).click();
+  await expect(line).toHaveCount(0);
+  await room(5e8);
+  await expect(line).toHaveCount(0);
+  await room(3e8);
+  await expect(line).toBeVisible();
+  await room(2e9);
+  await expect(line).toHaveCount(0);
+  await room(9e8);
+  await expect(line).toBeVisible();
+});

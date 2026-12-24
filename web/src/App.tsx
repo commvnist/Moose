@@ -49,6 +49,7 @@ import {
   passkeysLikely,
   usePasskey,
 } from "./passkey";
+import { LowRoom, ServerTrouble, useLowRoom, useServerTrouble } from "./MachineNotices";
 import {
   CategorySettings,
   ChannelSettings,
@@ -2000,6 +2001,8 @@ function Shell({
   }, [invited?.confirmed, taken]);
   useUnreadSound(screen);
   useCallSounds();
+  const lowRoom = useLowRoom();
+  const trouble = useServerTrouble(screen.home?.hostState);
   const inCall = useInCall();
   useMuteKey(calls, inCall);
   useTalkKey(calls, inCall);
@@ -2016,7 +2019,10 @@ function Shell({
       ) : (
         (screen.home?.newSignIns && <NewSignIns change={screen.home.newSignIns} />) ||
         // One at a time over the chat: a warning there goes first.
-        (!!screen.home?.listsFrom && !screen.warning && <ListsFrom at={screen.home.listsFrom / 1000} />)
+        (!screen.warning &&
+          ((!!screen.home?.listsFrom && <ListsFrom at={screen.home.listsFrom / 1000} />) ||
+            (lowRoom !== null && <LowRoom free={lowRoom} />) ||
+            (trouble && <ServerTrouble state={screen.home!.hostState!} trouble={trouble} />)))
       )}
       <ServerRail screen={screen} onAdd={() => setAdding(true)} />
       {screen.atHome && screen.home ? (
