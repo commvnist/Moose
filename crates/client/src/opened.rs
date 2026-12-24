@@ -20,7 +20,7 @@ use crate::{Engine, Event, Outgoing};
 
 /// Whether entries are judged so at all. Off, nothing is judged or kept, and
 /// nothing waits: the server's own refusal is what there is.
-pub const HOLDS_OPENED: bool = false;
+pub const HOLDS_OPENED: bool = true;
 
 /// How a channel is open against the rules.
 #[derive(Clone, Debug, PartialEq, Eq)]
