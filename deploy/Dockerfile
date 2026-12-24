@@ -43,6 +43,8 @@ RUN --mount=type=secret,id=cacert,required=false \
     if [ -f /run/secrets/cacert ]; then export NODE_EXTRA_CA_CERTS=/run/secrets/cacert; fi; \
     npm ci --ignore-scripts
 COPY web ./
+# What the tests share with the desktop app: their types are checked too.
+COPY scripts/mutate.mjs scripts/mutate.d.mts /src/scripts/
 COPY --from=wasm /src/web/src/wasm src/wasm
 RUN npx tsc --noEmit && npx vite build && sh scripts/compress.sh
 # The web app as one archive, the same bytes from any build of a commit:
