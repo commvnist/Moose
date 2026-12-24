@@ -244,6 +244,64 @@ chmod -R go-rwx "$WORK/away"
 does_here restore "$WORK/away/b" --yes
 check "a backup copied by another account is put back, and the server can write files" "docker exec moose-moosed-1 cat /var/lib/moose/media/m0 | grep -qx zero && in_files m0 again"
 
+# Copies on another machine, for which a user of this one stands.
+[ -x /usr/sbin/sshd ] || { apt-get update -q && apt-get install -y -q openssh-server; } > "$WORK/out" 2>&1 || { cat "$WORK/out"; exit 1; }
+ssh-keygen -A >/dev/null
+useradd -m -s /bin/sh "$OTHER"
+mkdir -p /run/sshd
+printf 'Port 2222\nPidFile %s\nPasswordAuthentication no\nUsePAM yes\nHostKey /etc/ssh/ssh_host_ed25519_key\n' "$WORK/sshd.pid" > "$WORK/sshd_config"
+/usr/sbin/sshd -f "$WORK/sshd_config"
+there="/home/$OTHER/kept"
+in_files m1 one
+does_here backup
+fails_here backup-copy "$OTHER@127.0.0.1:kept" --port 2222
+check "a copy that others could read isn't set up unless asked for" "grep -q 'moose backup-key' '$WORK/out' && [ ! -e '$WORK/stack/copies' ]"
+for bad in 'kept' "$OTHER@127.0.0.1:" "$OTHER@127.0.0.1:../x" "-oProxyCommand=x@h:k" "$OTHER@127.0.0.1:a;b" "$OTHER@127.0.0.1:a b"; do fails_here backup-copy "$bad" --readable; done
+does_here backup-copy "$OTHER@127.0.0.1:kept" --port 2222 --readable
+cp "$WORK/out" "$WORK/said"
+line="$(grep '^mkdir -p ~/.ssh' "$WORK/out")"
+fails_here backup-copy now
+check "until the other machine lets it in, it says so" "grep -q 'let this server in' '$WORK/out' && told copy-failed | grep -q 'Z refused\$' && [ -z \"\$(told copied)\" ]"
+su - "$OTHER" -c "$line" > "$WORK/pasted"
+su - "$OTHER" -c "$line" >> "$WORK/pasted"
+check "the line for it shows the fingerprint that is to be compared, and adds itself once" "grep -qF \"\$(tail -n 1 '$WORK/pasted' | cut -d ' ' -f 2)\" '$WORK/said' && [ \"\$(wc -l < /home/$OTHER/.ssh/authorized_keys)\" = 1 ]"
+does_here backup-copy now
+whole_there() { (cd "$there/$1" && sha256sum -c --quiet SHA256SUMS && while read -r size f; do [ "$(stat -c %s "../files/$f")" = "$size" ] || exit 1; done < files.list); } # whole_there <backup>
+check "then all backups are there, with members' files once" "for b in \$(ls '$WORK/stack/backups'); do whole_there \"\$b\" || exit 1; done && [ \"\$(cat '$there/files/m1')\" = one ] && [ -z \"\$(find '$there' -name '*.part' -o -perm /077 ! -path '$there' ! -path '$there/files')\" ] && [ -n \"\$(told copied)\" ] && [ -z \"\$(told copy-failed)\" ]"
+in_files m2 two
+does_here backup --nightly
+check "each night the new one is added" "whole_there '$(basename "$(newest)")' && [ \"\$(cat '$there/files/m2')\" = two ] && doctor_says 'They were last copied to another machine on'"
+
+# Whoever takes over this server has the key.
+with_key() { ssh -F none -i "$WORK/stack/copies/key" -p 2222 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "$@"; }
+mkdir -p "$WORK/evil/files" && echo changed > "$WORK/evil/files/m1" && ln -s "/home/$OTHER/.ssh" "$WORK/evil/way"
+before="$(cd "$there" && find . -type f -exec sha256sum {} + | sort)"
+no_harm() {
+    with_key "$OTHER@127.0.0.1" cat kept/files/m1 < /dev/null > "$WORK/got" 2>&1 || true
+    ! grep -q one "$WORK/got" || return 1
+    with_key -W 127.0.0.1:2222 "$OTHER@127.0.0.1" < /dev/null > "$WORK/got" 2>&1 || true
+    ! grep -q SSH- "$WORK/got" || return 1
+    for how in "-rI" "-r --delete" "-rl --inplace" "-r --append" "-rl --remove-source-files --backup"; do
+        timeout 20 rsync $how --timeout=5 -e "ssh -F none -i $WORK/stack/copies/key -p 2222 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR" "$WORK/evil/" "$OTHER@127.0.0.1:kept/" >/dev/null 2>&1 || true
+        mkdir -p "$WORK/evil/files" && echo changed > "$WORK/evil/files/m1"
+    done
+    timeout 20 rsync -r --timeout=5 -e "ssh -F none -i $WORK/stack/copies/key -p 2222 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR" "$OTHER@127.0.0.1:kept/files/" "$WORK/pulled" >/dev/null 2>&1 || true
+    [ ! -e "$WORK/pulled/m1" ] && [ ! -L "$there/way" ] && [ "$(cd "$there" && find . -type f -exec sha256sum {} + | sort)" = "$before" ] && [ "$(wc -l < "/home/$OTHER/.ssh/authorized_keys")" = 1 ]
+}
+check "the key can't read, change or delete what is there, run anything or go further" no_harm
+
+mkdir "$WORK/back" && cp -r "$there/$(basename "$(newest)")" "$there/files" "$WORK/back"
+in_files m3 three
+does_here restore "$WORK/back/$(basename "$(newest)")" --yes
+check "a backup is put back from there, with members' files" "grep -q 'The backup is whole' '$WORK/out' && docker exec moose-moosed-1 cat /var/lib/moose/media/m2 | grep -qx two"
+
+kill "$(cat "$WORK/sshd.pid")"
+sleep 1
+fails_here backup --nightly
+check "a copy that doesn't get there leaves the backup, and is said" "told copy-failed | grep -q 'Z unreachable\$' && [ -z \"\$(told backup-failed)\" ] && doctor_says 'The last try to copy the backups to another machine, on .*, failed'"
+does_here backup-copy off
+check "turned off, nothing of it stays here" "[ ! -e '$WORK/stack/copies' ] && [ -z \"\$(told copy-failed)\$(told copied)\" ] && [ -d '$there/files' ]"
+
 does_here uninstall
 check "uninstall takes away what runs at night and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."
 

@@ -1037,7 +1037,7 @@ tell_it() {
         last="$(backups | tail -n 1)"
         [ -z "$last" ] || line backup "$(date -u -d "@$(made_at "$DIR/backups/$last")" +%FT%TZ)"
         line updates "$(updates_on && echo on || echo off)"
-        for name in updated update-failed backup-failed undone; do line "$name" "$(still "$name")"; done
+        for name in updated update-failed backup-failed copied copy-failed undone; do line "$name" "$(still "$name")"; done
         line gap "$(gap_until "$now")"
         df -Pk "$(docker info -f '{{.DockerRootDir}}' 2>/dev/null)" "$DIR" 2>/dev/null \
             | awk 'NR > 1 { share = $5 + 0; if (share >= used) { used = share; free = int($4 / 1024) } } END { if (NR > 1) printf "disk-used-percent: %d\ndisk-free-mb: %d\n", used, free }'
@@ -1926,6 +1926,21 @@ swap_back() {
     write_names "$DIR"
 }
 
+# Where backups were copied to, members' files lie once, in files/ beside them.
+# Puts those of one backup into it, without taking a name for more than a file
+# in there.
+gather_files() { # gather_files <the backup's folder>
+    local pool size f
+    pool="$(dirname "$1")/files"
+    [ ! -e "$1/files" ] && [ -f "$1/files.list" ] && [ ! -f "$1/files-not-kept" ] && [ -d "$pool" ] && [ ! -L "$pool" ] || return 0
+    mkdir -m 700 "$1/files" 2>> "$LOG" || fail "$(no_room) $SAFE"
+    while read -r size f; do
+        case "/$f/" in *[!A-Za-z0-9/._-]* | */../* | */./* | *//*) continue ;; esac
+        [ -f "$pool/$f" ] && [ ! -L "$pool/$f" ] || continue
+        { mkdir -p "$(dirname "$1/files/$f")" && { cp -l "$pool/$f" "$1/files/$f" 2>/dev/null || cp "$pool/$f" "$1/files/$f"; }; } 2>> "$LOG" || fail "$(no_room) $SAFE"
+    done < "$1/files.list"
+}
+
 # shellcheck disable=SC2086 # setsid and its option, or nothing
 stop_server() { containers moosed | xargs -r $HELD docker stop -t 30 >> "$LOG" 2>&1 || :; }
 
@@ -2460,6 +2475,7 @@ back_up() { # back_up [--nightly]
     if [ "${1:-}" = --nightly ]; then
         look_for_newest
         update_at_night
+        if copies_on; then copy_now || fail "The copy to $(copy_part who) didn't work: $WHY The backup is here."; fi
     fi
 }
 
@@ -2577,6 +2593,181 @@ WantedBy=timers.target" \
 
 # Whole or not at all: an empty one would count as turned off.
 put_nightly() { put_text "$1" "$2" && chmod 644 "$1"; } # put_nightly <file> <text>
+
+# ---- Copies on another machine (copies/) ----
+#
+# Each night, new backups go to a machine of the owner's by rsync over SSH. The
+# key for it is of no other use: whatever is asked for with it, the other
+# machine does one thing, which is to add files to one folder that aren't there
+# yet. So whoever takes over this server can't read, change or delete what was
+# copied before. Members' files lie there once, in files/, beside a folder for
+# each backup.
+
+COPIES="$DIR/copies"
+copies_on() { [ -f "$COPIES/on" ]; }
+copy_part() { sed -n "s/^$1 //p" "$COPIES/to" 2>/dev/null; } # copy_part <who | folder | port>
+# Read there as it stands, whatever this machine asks for.
+copies_there() { printf 'umask 077; exec rsync --server -tre.LsfxC --ignore-existing . %s/' "$1"; } # copies_there <folder>
+copy_ssh() {
+    printf 'ssh -F none -i %s -p %s -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=%s -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=4' \
+        "$COPIES/key" "$(copy_part port)" "$COPIES/known"
+}
+
+# backup-copy: has backups copied to another machine each night.
+backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] | now | off]
+    local to port readable who folder kind said answer
+    to="" port=22 readable=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --port) port="${2:-}"; [ "$#" = 1 ] || shift ;;
+            --readable) readable=1 ;;
+            *) to="$1" ;;
+        esac
+        shift
+    done
+    need_tools
+    need_server
+    SAFE="Nothing was changed, and the backups on this machine go on."
+    case "$to" in
+        '')
+            if ! copies_on; then say_how_to_copy; return; fi
+            say "Each night new backups are copied to $(copy_part who):$(copy_part folder)."
+            say "To copy now: sudo $MOOSE backup-copy now. To stop it: sudo $MOOSE backup-copy off"
+            look_at_copies
+            return
+            ;;
+        off)
+            [ -d "$COPIES" ] || { ok "Backups aren't copied to another machine"; return; }
+            who="$(copy_part who)" folder="$(copy_part folder)"
+            rm -rf "${COPIES:?}"
+            begin
+            tell copied "" copy-failed ""
+            rm -f "$DIR/backups/.copied"
+            ok "Backups are no longer copied. What is at $who:$folder stays"
+            say "There, delete the line that ends in moose-backups from ~/.ssh/authorized_keys."
+            return
+            ;;
+        now)
+            copies_on || [ -f "$COPIES/to" ] || fail "No other machine is named yet. $(say_how_to_copy)"
+            copy_now || fail "The copy didn't work: $WHY $SAFE"
+            say_copied
+            return
+            ;;
+    esac
+    who="${to%%:*}" folder="${to#*:}"
+    folder="${folder%/}"
+    case "$to" in *:*) ;; *) who="" ;; esac
+    case "$who" in ?*@?*) ;; *) who="" ;; esac
+    case "$who" in -* | *[!A-Za-z0-9@._-]* | *@-* | *@*@*) who="" ;; esac
+    case "/$folder/" in // | */../* | */-* | *[!A-Za-z0-9/._-]*) who="" ;; esac
+    [ -n "$who" ] || fail "'$to' doesn't name a machine and a folder there, such as backup@nas.example.net:moose-backups. Letters, digits and . _ - / can be in it. $SAFE"
+    case "$port" in '' | *[!0-9]*) fail "--port takes a number, such as 22. $SAFE" ;; esac
+    for said in rsync ssh ssh-keygen ssh-keyscan; do command -v "$said" >/dev/null 2>&1 || fail "$said isn't installed. Install the packages rsync and openssh-client, then run this again. $SAFE"; done
+    # Before anything leaves this machine.
+    if ! has_key && [ -z "$readable" ]; then
+        say "A copy of a backup tells whoever gets it who is on this server, and lets them"
+        say "pretend to be it. Encrypted, it tells nobody anything."
+        answer="$(ask "Encrypt your backups first? Type yes, or no to copy them readable:")" \
+            || fail "To encrypt them first: sudo $MOOSE backup-key. To copy them as they are: add --readable. $SAFE"
+        case "$answer" in
+            yes) (backup_key) && has_key || fail "The backups aren't encrypted yet, so they aren't copied either. $SAFE"; say "" ;;
+            no) ;;
+            *) fail "That was neither yes nor no. $SAFE" ;;
+        esac
+    fi
+    doing "Asking ${who#*@} for its key"
+    (umask 077; mkdir -p "$COPIES") 2>> "$LOG" || fail "$(no_room) $SAFE"
+    for kind in ed25519 ecdsa rsa; do
+        said="$(ssh-keyscan -T 20 -p "$port" -t "$kind" "${who#*@}" 2>/dev/null | grep -v '^#' | head -n 1)" || :
+        [ -z "$said" ] || break
+    done
+    [ -n "$said" ] || { copies_on || rm -rf "${COPIES:?}"; fail "${who#*@} doesn't answer to SSH on port $port. Check its name, that it is on and that it lets this machine in. $SAFE"; }
+    clear_line
+    # Another machine or folder starts anew.
+    rm -f "$COPIES/on" "$COPIES/done"
+    { [ -s "$COPIES/key" ] || ssh-keygen -q -t ed25519 -N '' -C moose-backups -f "$COPIES/key" 2>> "$LOG"; } \
+        && put_text "$COPIES/known" "$said" && put_text "$COPIES/to" "who $who
+port $port
+folder $folder" || fail "$(no_room) $SAFE"
+    say "1. Sign in on ${who#*@} as ${who%%@*}, and paste this there, all of it as one line:"
+    say ""
+    say_line_there "$folder" "$kind"
+    say ""
+    say "   It makes the folder and lets this server add backups to it. With the key for"
+    say "   that, nobody can read, change or delete anything there, or do anything else."
+    say ""
+    say "2. It ends by showing that machine's fingerprint. It has to be this one, or"
+    say "   something else answers under its name:"
+    say ""
+    say "   $(ssh-keygen -lf "$COPIES/known" 2>/dev/null | cut -d ' ' -f 2)"
+    say ""
+    SAFE="Paste that line there, then run: sudo $MOOSE backup-copy now. It copies each night once that has worked."
+    answer="$(ask "Once both are done, press Enter (Ctrl-C to stop):")" || { say "$SAFE"; return; }
+    copy_now || fail "The copy didn't work: $WHY $SAFE"
+    say_copied
+}
+
+say_line_there() { # say_line_there <folder> <kind of its host key>
+    local key
+    key="$(cut -d ' ' -f 1,2 "$COPIES/key.pub")"
+    printf '%s\n' "mkdir -p ~/.ssh $1/files && chmod 700 ~/.ssh $1 && { grep -qsF '${key#* }' ~/.ssh/authorized_keys || echo 'restrict,command=\"$(copies_there "$1")\" $key moose-backups' >> ~/.ssh/authorized_keys; } && chmod 600 ~/.ssh/authorized_keys && command -v rsync && ssh-keygen -lf /etc/ssh/ssh_host_$2_key.pub"
+}
+
+say_copied() {
+    ok "The backups are at $(copy_part who):$(copy_part folder), and new ones are added each night"
+    say "Nothing is deleted there, neither by this server nor by itself. The guide says"
+    say "how to clear out old ones: \"Copies on another machine\" in docs/self-hosting.md."
+    if crontab -l 2>/dev/null | grep -v '^ *#' | grep -q "rsync.*$DIR/backups"; then
+        warn "The line with rsync that you added to sudo crontab -e copies them too. Delete it there, unless it is for yet another machine."
+    fi
+}
+
+# Copies what isn't there yet. What goes is put together under the lock, as
+# links, so other commands needn't wait for a slow line. Sets WHY and WHY_WORD
+# when it fails.
+copy_now() {
+    local out b f code said names
+    WHY="" WHY_WORD=other
+    exec 8> "$COPIES/.lock"
+    flock -n 8 || { WHY="another copy is still under way."; return 1; }
+    out="$DIR/backups/.out"
+    begin 3600
+    rm -rf "${out:?}"
+    names=""
+    (umask 077; mkdir -p "$out/files") 2>> "$LOG" || { WHY="$(no_room)"; return 1; }
+    for b in $(backups); do
+        ! grep -qsx "$b" "$COPIES/done" || [ "$b" = "$(backups | tail -n 1)" ] || continue
+        mkdir -m 700 "$out/$b" && names="$names $b" || { WHY="$(no_room)"; return 1; }
+        for f in "$DIR/backups/$b/"* "$DIR/backups/$b/".[!.]*; do
+            [ ! -f "$f" ] || cp -al "$f" "$out/$b/" 2>> "$LOG" || { WHY="$(no_room)"; return 1; }
+        done
+        [ ! -d "$DIR/backups/$b/files" ] || cp -aln "$DIR/backups/$b/files/." "$out/files/" 2>> "$LOG" || :
+    done
+    [ -n "$names" ] || { WHY="there is no backup yet. Make one: sudo $MOOSE backup."; return 1; }
+    unlock
+    doing "Copying to $(copy_part who)"
+    code=0
+    # Members' files first, so that a backup that is there has them too.
+    said="$(cd "$out" && { rsync -rt --ignore-existing --timeout=600 -e "$(copy_ssh)" ./files "$(copy_part who):x" 2>&1 \
+        && rsync -rt --ignore-existing --timeout=600 --exclude=/files -e "$(copy_ssh)" ./ "$(copy_part who):x" 2>&1; })" || code=$?
+    rm -rf "${out:?}"
+    clear_line
+    if [ "$code" != 0 ]; then
+        printf '%s\n' "$said" >> "$LOG"
+        case "$said" in
+            *'Permission denied'* | *'verification failed'* | *'IDENTIFICATION HAS CHANGED'*) WHY_WORD=refused WHY="$(copy_part who) doesn't let this server in, or is another machine than when this was set up." ;;
+            *'No space left'* | *'quota exceeded'*) WHY_WORD=disk-full WHY="the disk of $(copy_part who) is full." ;;
+            *) case "$code" in 255 | 10 | 12 | 30 | 35) WHY_WORD=unreachable ;; esac
+                WHY="$(printf '%s\n' "$said" | grep -v '^rsync error' | last_line)." ;;
+        esac
+        tell copy-failed "$(date -u +%FT%TZ) $WHY_WORD"
+        return 1
+    fi
+    for b in $names; do grep -qsx "$b" "$COPIES/done" || echo "$b" >> "$COPIES/done"; done
+    : > "$COPIES/on"
+    touch "$DIR/backups/.copied"
+    tell copied "$(date -u +%FT%TZ)" copy-failed ""
+}
 
 # ---- New versions at night (.auto-update) ----
 #
@@ -2740,6 +2931,7 @@ restore() { # restore [latest|<name>|<folder>] [--yes] [--key-file <file>] [--sk
         *) folder="$DIR/backups/$which"; backups | grep -qxF "$which" || no_such_backup "$which" ;;
     esac
     doing "Checking the backup"
+    gather_files "$folder"
     check_backup "$folder"
     ok "The $([ -z "$NO_FILES" ] || echo "database of the ")backup is whole: $(backup_time "$folder")"
     open_backup "$folder"
@@ -3684,13 +3876,18 @@ look_at_key() {
 # Where the backups are: on the server's own disk they go with it. The line
 # the owner is given leaves a mark each time it has copied them.
 look_at_copies() {
-    local data here
+    local data here failed
+    failed="$(told copy-failed)"
+    if [ -n "$failed" ]; then
+        attention "The last try to copy the backups to another machine, on $(day_of "${failed% *}"), failed$(say_copy_word "${failed#* }")" "To try again, and see what is wrong: sudo $MOOSE backup-copy now"
+        return
+    fi
     if [ -n "$(find "$DIR/backups/.copied" -mtime -3 2>/dev/null)" ]; then
         ok "They were last copied to another machine on $(date -u -r "$DIR/backups/.copied" '+%-d %b %Y at %H:%M UTC')"
         return
     fi
     if [ -e "$DIR/backups/.copied" ]; then
-        attention "The backups haven't been copied to another machine since $(date -u -r "$DIR/backups/.copied" '+%-d %b %Y')" "See why: run the rsync command from sudo crontab -l yourself."
+        attention "The backups haven't been copied to another machine since $(date -u -r "$DIR/backups/.copied" '+%-d %b %Y')" "See why: $(if copies_on; then echo "sudo $MOOSE backup-copy now"; else echo "run the rsync command from sudo crontab -l yourself."; fi)"
         return
     fi
     here="$(df -P "$DIR/backups" 2>/dev/null | awk 'NR == 2 { print $1 }')"
@@ -3706,10 +3903,17 @@ look_at_copies() {
     say_how_to_copy | sed 's/^/     /'
 }
 
+say_copy_word() { # say_copy_word <why a copy failed, in a word>
+    case "$1" in
+        unreachable) printf ", as that machine wasn't reached" ;;
+        refused) printf ", as that machine didn't let this one in" ;;
+        disk-full) printf ', as the disk there is full' ;;
+    esac
+}
+
 say_how_to_copy() {
-    say "Copy them to another machine each night: run sudo crontab -e and add this line,"
-    say "with a machine of yours that root here can reach by SSH:"
-    say "30 5 * * * rsync -aH $DIR/backups/ backup@nas.example.net:moose-backups/ && touch $DIR/backups/.copied"
+    say "To copy them to another machine each night, one that root here can reach by SSH:"
+    say "sudo $MOOSE backup-copy backup@nas.example.net:moose-backups"
 }
 
 look_at_settings() {
@@ -3826,7 +4030,7 @@ uninstall() { # uninstall [--delete-data]
         docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^moose-backup:' -e '^moose-good:' -e '^moose-release:' \
             | xargs -r docker rmi >/dev/null 2>&1 || :
         # Only what this script made: the folder may hold other things.
-        for f in backups backup.log start.log state good .auto-update .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
+        for f in backups backup.log start.log state good copies .auto-update .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
         ok "Everything of $domain is deleted from this machine"
         return
     fi
@@ -3849,6 +4053,8 @@ usage() {
     use "auto-update on|off" "have new versions installed at night by themselves"
     use "rollback [<backup>]" "go back to the version before, keeping messages as they are"
     use backup "back up now (it also happens each night)"
+    use "backup-copy <user>@<machine>:<folder>"
+    use "" "copy each night's backup to another machine too"
     use "restore [latest | <backup> | <folder>]"
     use "" "put a backup's messages and accounts back, here or on"
     use "" "a new machine"
@@ -3900,6 +4106,7 @@ main() {
         set) change_settings "$@" ;;
         restored) restored "$@" ;;
         auto-update) auto_update "$@" ;;
+        backup-copy) backup_copy "$@" ;;
         private) private "$@" ;;
         start) start "$@" ;;
         doctor) doctor ;;

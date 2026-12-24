@@ -4,7 +4,7 @@
 - [Install](#install)
 - [Day to day](#day-to-day): the commands, and the settings most people look for
 - [Updating](#updating), going back a version, and [new versions at night](#new-versions-at-night)
-- [Backups](#backups), [putting one back](#putting-a-backup-back), [a new machine](#moving-to-a-new-machine)
+- [Backups](#backups), [copies elsewhere](#copies-on-another-machine), [putting one back](#putting-a-backup-back), [a new machine](#moving-to-a-new-machine)
 - [When something is wrong](#when-something-is-wrong)
 - [Taking the server down](#taking-the-server-down)
 - [Every setting](#every-setting)
@@ -89,6 +89,7 @@ machine has another public address, or its address changes, set it:
 | `sudo moose rollback` | go back to the version before |
 | `sudo moose auto-update on` | have new versions [installed at night](#new-versions-at-night) |
 | `sudo moose backup` | back up now; it also happens each night |
+| `sudo moose backup-copy` | copy each night's backup [to another machine](#copies-on-another-machine) too |
 | `sudo moose backup-key` | have backups [encrypted](#encrypted-backups) |
 | `sudo moose restore` | put a backup back, here or on a new machine |
 | `sudo moose restored yes` (or `no`) | after you put a database in place by hand: say whether it went back in time |
@@ -398,26 +399,59 @@ as much again as the files did. `sudo moose doctor` says how much it is, and
 with those files that are still on the server.
 
 **These are on the same disk as the server.** If the disk or the machine
-goes, so do they. Copy them elsewhere too, with a line like this in
-`sudo crontab -e`, for a machine you can reach by SSH as root does:
+goes, so do they. So have them [copied to another
+machine](#copies-on-another-machine) too.
+
+`sudo moose doctor` says when the last one was made. To turn them off:
+`sudo systemctl disable --now moose-backup.timer`. The server then neither
+looks for new versions nor copies backups at night.
+
+### Copies on another machine
+
+Any machine that this one reaches by SSH will do, such as a small rented one
+or a NAS at home, if it has `rsync` and room. Name a user there and a folder:
 
 ```sh
-30 5 * * * rsync -aH /opt/moose/backups/ backup@nas.example.net:moose-backups/ && touch /opt/moose/backups/.copied
+sudo moose backup-copy backup@nas.example.net:moose-backups
 ```
 
-`moose doctor` reads the mark it leaves at the end, and says so when
-the copies stop or were never made. It deletes nothing there, so that
-losing the backups here doesn't empty the copy too. Delete old ones
-there yourself now and then.
+It offers to [encrypt](#encrypted-backups) your backups first. Then it shows
+one line to paste on the other machine, signed in as that user, and copies
+once you did. From then on it copies each night, after the backup. If SSH
+there has another port, add `--port 2222`. `sudo moose backup-copy now` copies
+at once, and `off` stops it. When copies stop coming through, the app and
+`moose doctor` say so.
+
+**What the line allows.** It lets a key that this server made add files to that
+one folder, and nothing else. Whoever takes over your server then has that key.
+They can't read, change or delete what is there, nor sign in. They can fill
+that disk, and add false backups beside the real ones: after a break-in, put
+back one from before it.
+
+**Old copies stay** until you delete them there; nothing else does. That goes
+for files too that members have deleted since. To delete the backups of more
+than 60 days ago, with the files that no newer one names, run this there now
+and then, in that folder:
+
+```sh
+find . -maxdepth 1 -name '20*Z' -mtime +60 -exec rm -r {} +
+cat 20*Z/files.list | cut -d ' ' -f 2- | sort -u > names
+(cd files && find . -type f) | cut -c 3- | sort | comm -23 - names | (cd files && xargs -r -d '\n' rm)
+```
+
+**To put one back,** copy its folder and the folder `files` beside it to the
+server's machine, into one place, and name the first:
+`sudo moose restore /root/back/20261219T101500Z`. That is all it takes on a new
+machine too, with the [install script](#moving-to-a-new-machine).
+
+If you copied them with a line in `sudo crontab -e` until now, delete it once
+this works. It goes on working if you'd rather keep it.
 
 Whoever can read a copy can't read messages or files, which are end-to-end
 encrypted, but can see who is in what, when they wrote, who has set
 themselves to appear offline and until when they don't want to be disturbed,
 and can pretend to be your server. So have your backups
 [encrypted](#encrypted-backups), or keep copies where only you can read them.
-
-`sudo moose doctor` says when the last one was made. To turn them off:
-`sudo systemctl disable --now moose-backup.timer`.
 
 ### Encrypted backups
 
@@ -453,10 +487,9 @@ What this does and doesn't do:
 - The server's own disk still holds the database as it is, and its settings.
   Someone who takes that disk needs no backup. Only encrypting the whole disk
   helps there.
-- Copies you made elsewhere before stay readable. The line above copies the
-  encrypted files beside them and deletes nothing: delete `postgres.dump` and
-  `.env` in each folder there yourself. What is deleted can be recovered from
-  a disk for a while, here too.
+- Copies you made elsewhere before stay readable, as nothing is deleted there:
+  delete `postgres.dump` and `.env` in each folder there yourself. What is
+  deleted can be recovered from a disk for a while, here too.
 - Put back only copies that nobody else could write to: whoever has
   `/opt/moose/backup-recipient` can make a false one that opens with your key.
 - The key stays on the screen until you press Enter, and is cleared from it

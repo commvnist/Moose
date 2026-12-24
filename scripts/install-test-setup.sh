@@ -36,7 +36,11 @@ fi
 
 DOMAIN=chat.moose.test
 WORK="$(mktemp -d)"
+# A user who stands for one on another machine (install-test-care.sh).
+OTHER="moose-other-$$"
 cleanup() {
+    [ ! -f "$WORK/sshd.pid" ] || kill "$(cat "$WORK/sshd.pid")" 2>/dev/null || true
+    ! id "$OTHER" >/dev/null 2>&1 || userdel -r "$OTHER" >/dev/null 2>&1 || true
     rm -f "$WORK/full"
     umount "$WORK/after" 2>/dev/null || true
     [ ! -f "$WORK/disk" ] || docker compose -p moose down -v >/dev/null 2>&1 || true
