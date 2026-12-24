@@ -84,6 +84,15 @@ message ClientState {
   // Where rows that show nothing fill a channel's history, so that reading
   // back passes them at once.
   repeated EmptyRows empty_rows = 70;
+  // When the newest status seen of each member was set: an older one shown
+  // after a restart isn't taken for theirs.
+  repeated StatusSeen statuses_seen = 71;
+}
+
+message StatusSeen {
+  bytes member = 1;
+  uint64 changed_at = 2;
+  bytes device = 3; // the device of theirs that set it
 }
 
 // What was granted in a channel against the rules for new entries, the

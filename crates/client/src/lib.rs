@@ -2771,6 +2771,7 @@ impl Engine {
                     hub: t.hub.clone(),
                     space: t.space,
                     id: t.id,
+            statuses_seen: self.statuses_seen(),
                     channel: t.channel,
                     text: Some(t.text.saved()),
                     taken_at: t.taken_at,
@@ -2905,6 +2906,7 @@ impl Engine {
                 ch.empty = Some((rows.before, rows.oldest));
             }
         }
+        engine.statuses_were_seen(&state.statuses_seen);
         engine.sent = state
             .sent
             .into_iter()

@@ -12,6 +12,7 @@ mod common;
 
 use app::*;
 use common::*;
+use moose_client::Engine;
 use moose_core::names::{self, Field, NamesKey, NamesKeys};
 use moose_core::status::{self, Status};
 use moose_core::tokens::{self, Class, TokenKey};
@@ -102,6 +103,15 @@ async fn nobody_is_shown_a_status_its_member_does_not_have_there() {
     assert_eq!(shows(&app, &bob), None);
 
     // None of it keeps his own from being shown.
+    told_status(&mut app, &bob, &second);
+    assert_eq!(shows(&app, &bob).as_deref(), Some("back"));
+
+    // Nor does an earlier one count once the app was closed and opened.
+    let engine = Engine::restore(&app.engine.snapshot(), DOMAIN).unwrap();
+    let mut app = App::connect(&server, engine, 0).await;
+    app.engine.use_statuses();
+    told_status(&mut app, &bob, &first);
+    assert_eq!(shows(&app, &bob), None);
     told_status(&mut app, &bob, &second);
     assert_eq!(shows(&app, &bob).as_deref(), Some("back"));
 }
