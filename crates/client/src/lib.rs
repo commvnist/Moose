@@ -1652,6 +1652,8 @@ pub struct Engine {
     /// key that links others, as that was drawn.
     names_key_due_at: Option<u64>,
     names_key_due_after: Option<KeyId>,
+    /// Since when this device has held no key of the names here, Unix ms.
+    names_lacked_since: Option<u64>,
     /// The changes on their way that may name a key though others may hold
     /// one ([`Engine::change_anew`]).
     anew: Vec<Change>,
@@ -1826,7 +1828,7 @@ pub struct Engine {
     names_moved: bool,
     /// What the last [`Engine::take`] told of [`Engine::names_lost`] and
     /// [`Engine::may_name_anew`].
-    names_told: (bool, bool),
+    names_told: (bool, bool, Option<u64>),
 }
 
 impl Engine {
@@ -1865,6 +1867,7 @@ impl Engine {
             names_key_telling: None,
             names_key_due_at: None,
             names_key_due_after: None,
+            names_lacked_since: None,
             anew: Vec::new(),
             names_key_row_at: None,
             names_key_looked: false,
@@ -1945,7 +1948,7 @@ impl Engine {
             events: Vec::new(),
             log_moved: false,
             names_moved: false,
-            names_told: (false, false),
+            names_told: (false, false, None),
         })
     }
 
@@ -2781,6 +2784,7 @@ impl Engine {
             introduced: self.statuses.introduced,
             statuses_seen: self.statuses_seen(),
             unanswered: self.unanswered_saved(),
+            names_lacked_since_ms: self.names_lacked_since.unwrap_or_default(),
             sent: self
                 .sent
                 .iter()
@@ -2917,6 +2921,7 @@ impl Engine {
         engine.fetching_entries = false;
         engine.statuses_were_seen(&state.statuses_seen);
         engine.unanswered = Self::unanswered_restored(state.unanswered);
+        engine.names_lacked_since = Some(state.names_lacked_since_ms).filter(|&at| at != 0);
         engine.measured = placement::Measured::restore(state.measurements, 0);
         for rows in &state.empty_rows {
             if rows.oldest < rows.before {
@@ -3156,7 +3161,12 @@ impl Engine {
     /// Frames to send, in order, and events to show, since the last call.
     pub fn take(&mut self) -> (Vec<Vec<u8>>, Vec<Event>) {
         // These follow from what was read and answered, which has no event.
-        let names = (self.names_lost(), self.may_name_anew());
+        self.note_names_lacked();
+        let names = (
+            self.names_lost(),
+            self.may_name_anew(),
+            self.may_name_anew_at(),
+        );
         if std::mem::replace(&mut self.names_told, names) != names {
             self.events.push(Event::CommunityChanged);
         }
@@ -6504,7 +6514,12 @@ impl Engine {
         let renews = self.renews_names_key(&change);
         let change = if renews {
             // Another app has named a key, or the nickname is another.
-            let Some(change) = self.nickname_again(c) else {
+            let again = if self.names_keys.roots().is_empty() {
+                self.nickname_anew(c)
+            } else {
+                self.nickname_again(c)
+            };
+            let Some(change) = again else {
                 return self.submit_next();
             };
             change
@@ -6520,7 +6535,19 @@ impl Engine {
         let community = c.kind == pb::SpaceKind::Community;
         let plain = change.clone();
         let mut change = change;
-        let (key, step) = self.names_key_for(c, &change);
+        let (key, step) = if renews && self.names_keys.roots().is_empty() {
+            let (key, step) = names::next_step(&self.keys.identity, c, &self.names_keys);
+            if let Change::SetNickname(n) = &mut change
+                && n.sealed_nickname == [0]
+            {
+                let mine = c.members.get(&self.identity());
+                let plain = mine.map_or("", |m| m.nickname.as_str());
+                n.sealed_nickname = names::seal(&key, names::Field::Nickname, plain.as_bytes());
+            }
+            (Some(key), Some(step))
+        } else {
+            self.names_key_for(c, &change)
+        };
         if let Some(key) = key {
             names::seal_change(&mut change, &key, community);
         }

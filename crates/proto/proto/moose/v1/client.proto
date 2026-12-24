@@ -90,6 +90,8 @@ message ClientState {
   repeated StatusSeen statuses_seen = 71;
   // A change sent to the server whose answer hasn't come.
   UnansweredChange unanswered = 72;
+  // Since when this device has held no key of the names here, Unix ms.
+  uint64 names_lacked_since_ms = 73;
 }
 
 message UnansweredChange {
