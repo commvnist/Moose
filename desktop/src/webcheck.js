@@ -12,7 +12,8 @@ import { PAGES } from "./visitor.js";
 
 /** @typedef {{ status: number, headers: [string, string][] }} Head headers as they came */
 /** @typedef {(part: Uint8Array) => void} Take is given a body part by part, unpacked; the request ends with what it throws */
-/** @typedef {(path: string, packed: boolean, take: Take) => Promise<Head>} Get one request to the server (visitor.js), no redirect followed; rejects where no whole answer came */
+/** @typedef {boolean | "gzip"} Packed how an answer may be compressed: `true` as every browser asks, "gzip" that way alone, `false` not at all */
+/** @typedef {(path: string, packed: Packed, take: Take) => Promise<Head>} Get one request to the server (visitor.js), no redirect followed; rejects where no whole answer came */
 /** @typedef {Head & { size: number, hash: string, failed?: boolean }} Answer what is kept of one: a server could send more than memory holds. `failed`: no whole answer came */
 /** @typedef {(version: string, file: string) => Promise<Uint8Array>} Fetch a file of a release; rejects where there is none */
 /** @typedef {{ version: string, date: string, previous: string | null, files: Map<string, string> | null, headers: Map<string, Map<string, string>> }} Release `files` is null before 0.10.0 */
@@ -39,7 +40,7 @@ const BUSY = [429, 502, 503, 504];
 
 /// Limits: on the time until an answer goes on, on that of a whole check, and
 /// on the size of an answer and of all together, unpacked. A release's files,
-/// asked for twice, come to about 20 MB.
+/// asked for in each form, come to about 30 MB.
 export const LATE_MS = 30_000;
 export const WHOLE_MS = 15 * 60_000;
 const MOST_BYTES = 20 * 1024 * 1024;
@@ -83,6 +84,9 @@ class Unchecked extends Error {
     this.why = why;
   }
 }
+
+/// A compressed copy beside a file, sent in that one's place.
+const isCopy = (/** @type {string} */ file) => /\.(br|gz)$/.test(file);
 
 const sha256 = (/** @type {Uint8Array} */ bytes) => createHash("sha256").update(bytes).digest("hex");
 const text = (/** @type {Uint8Array} */ bytes) => Buffer.from(bytes).toString("utf8");
@@ -143,7 +147,7 @@ export async function checkServer({ get, newest, fetch, signers, current }) {
   }
 }
 
-/** @typedef {(path: string, packed: boolean) => Promise<Answer>} Ask */
+/** @typedef {(path: string, packed: Packed) => Promise<Answer>} Ask */
 
 /** @type {Answer} */
 const NOTHING = { status: 0, headers: [], size: 0, hash: "" };
@@ -157,7 +161,7 @@ function asker(/** @type {Get} */ get) {
   const asked = new Map();
   let left = MOST_IN_ALL;
   /** @returns {Promise<Answer>} */
-  const once = async (/** @type {string} */ path, /** @type {boolean} */ packed) => {
+  const once = async (/** @type {string} */ path, /** @type {Packed} */ packed) => {
     if (left < 0) return { ...NOTHING, failed: true };
     const hash = createHash("sha256");
     let size = 0;
@@ -177,7 +181,7 @@ function asker(/** @type {Get} */ get) {
       return error instanceof TooLong ? NOTHING : { ...NOTHING, failed: true };
     }
   };
-  const twice = async (/** @type {string} */ path, /** @type {boolean} */ packed) => {
+  const twice = async (/** @type {string} */ path, /** @type {Packed} */ packed) => {
     const answer = await once(path, packed);
     return answer.failed || BUSY.includes(answer.status) ? once(path, packed) : answer;
   };
@@ -206,7 +210,7 @@ async function sendsAppOf(/** @type {Release} */ release, /** @type {Ask} */ ask
 /// the pages it answered with an error, and whether another answer is missing.
 async function compare(/** @type {Release} */ release, /** @type {Ask} */ ask) {
   const files = release.files ?? new Map();
-  const others = [...files.keys()].filter((f) => f !== "index.html" && !f.endsWith(".gz")).map((f) => `/${f}`);
+  const others = [...files.keys()].filter((f) => f !== "index.html" && !isCopy(f)).map((f) => `/${f}`);
   // In the order of a visit: the page and what it loads, then the rest.
   const paths = ["/", ...others.filter((p) => p.startsWith("/assets/")), ...others.filter((p) => !p.startsWith("/assets/")), ...PAGES.slice(1)];
   /** @type {Set<string>} */
@@ -214,10 +218,11 @@ async function compare(/** @type {Release} */ release, /** @type {Ask} */ ask) {
   /** @type {Set<string>} */
   const busy = new Set();
   let failed = false;
-  // Compressed and not: the server keeps a compressed copy of some files,
-  // and could change one of the two alone. No visitor asks for the plain
-  // one, so those come last.
-  const work = async (/** @type {string[]} */ left, /** @type {boolean} */ packed) => {
+  // In each form: the server keeps compressed copies of some files, and
+  // could change one of them alone. Where it has two, a browser is sent the
+  // Brotli one, and only who takes no Brotli the other. Hardly any visitor
+  // asks for that or the plain file, so those come last.
+  const work = async (/** @type {string[]} */ left, /** @type {Packed} */ packed) => {
     for (let path = left.shift(); path; path = left.shift()) {
       const answer = await ask(path, packed);
       const hash = files.get(PAGES.includes(path) ? "index.html" : path.slice(1));
@@ -226,8 +231,9 @@ async function compare(/** @type {Release} */ release, /** @type {Ask} */ ask) {
       else if (answer.status !== 200 || answer.hash !== hash || !headersAre(release, path, answer.headers)) changed.add(path);
     }
   };
-  for (const packed of [true, false]) {
-    const left = [...paths];
+  const hasBoth = (/** @type {string} */ path) => files.has(`${path.slice(1)}.br`) && files.has(`${path.slice(1)}.gz`);
+  for (const packed of /** @type {Packed[]} */ ([true, "gzip", false])) {
+    const left = packed === "gzip" ? paths.filter(hasBoth) : [...paths];
     await Promise.all(Array.from({ length: AT_ONCE }, () => work(left, packed)));
   }
   const inOrder = (/** @type {Set<string>} */ found) => [...PAGES, ...others].filter((path) => found.has(path));
@@ -310,7 +316,7 @@ export function headersOf(/** @type {string} */ list) {
 
 /// Whether the two lists name all that a check has to compare.
 function isWhole(/** @type {Map<string, string>} */ files, /** @type {Map<string, Map<string, string>>} */ headers) {
-  const paths = [...files.keys()].filter((f) => !f.endsWith(".gz")).map((f) => (f === "index.html" ? "/" : `/${f}`));
+  const paths = [...files.keys()].filter((f) => !isCopy(f)).map((f) => (f === "index.html" ? "/" : `/${f}`));
   return (
     files.has("index.html") &&
     files.has("sw.js") &&

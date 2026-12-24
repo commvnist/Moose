@@ -111,6 +111,8 @@ async fn the_app_loads_at_its_pages_with_headers_that_keep_its_code_its_own() {
 
     let asset = get(&server, "/assets/index-abc123.js").await;
     assert_eq!(asset.status(), 200);
+    // For a cache in between, also where this one went out plain.
+    assert_eq!(header(&asset, "vary"), "accept-encoding");
     assert_eq!(header(&asset, "content-encoding"), "");
     assert_eq!(
         header(&asset, "cache-control"),
@@ -144,9 +146,27 @@ async fn the_app_loads_at_its_pages_with_headers_that_keep_its_code_its_own() {
             .await
             .unwrap();
         assert_eq!(header(&answer, "content-encoding"), encoding);
+        assert_eq!(header(&answer, "vary"), "accept-encoding");
         assert!(header(&answer, "content-type").contains("javascript"));
         assert!(header(&answer, "cache-control").contains("immutable"));
         assert_eq!(answer.bytes().await.unwrap().as_ref(), bytes);
+    }
+
+    // A copy asked for by its own name is a file as any, sent as
+    // scripts/web-files.sh says.
+    for (name, kind, bytes) in [
+        (
+            "late-def456.js.br",
+            "application/octet-stream",
+            &b"brotli bytes"[..],
+        ),
+        ("late-def456.js.gz", "application/gzip", b"more gzip bytes"),
+    ] {
+        let copy = get(&server, &format!("/assets/{name}")).await;
+        assert_eq!(copy.status(), 200);
+        assert_eq!(header(&copy, "content-type"), kind);
+        assert_eq!(header(&copy, "content-encoding"), "");
+        assert_eq!(copy.bytes().await.unwrap().as_ref(), bytes);
     }
 
     // A missing asset is missing, not the page: a stale page asking for an

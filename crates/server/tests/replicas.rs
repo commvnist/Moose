@@ -1152,6 +1152,72 @@ async fn a_damaged_replica_is_kept_while_its_hub_gives_no_log() {
     assert_eq!(stored(&b, id).await.len(), 1);
 }
 
+/// A copy whose stored log is damaged while this server runs is still read by
+/// its members, so no day of its hub's silence counts towards deleting it, nor
+/// one that another process counted. Once nobody serves it, days count.
+#[tokio::test]
+async fn a_damaged_replica_still_served_is_kept_however_long_its_hub_is_silent() {
+    let mut all = servers(&[A, B]).await;
+    let b = all.pop().unwrap();
+    let a = all.pop().unwrap();
+    let chat = conversation(&a, pb::SpaceKind::Direct).await;
+    let mut bob = at_home(&b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut bob, A, chat.space, &chat.root).await;
+    drop(bob);
+    let b = b
+        .restart_with(|c| c.recount_every = Duration::from_secs(1))
+        .await;
+    let document = chat.bob.document_at("bob@b.example", 1);
+    let (mut bob, _) = Client::login_with(&b, &chat.bob, document.clone()).await;
+    bob.open_space(id).await.unwrap();
+    a.stop().await;
+    sqlx::query("DELETE FROM governance_log WHERE space = $1 AND sequence = 1")
+        .bind(id as i64)
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    // As if silent for 90 days by yesterday, and asked of again now.
+    let silent = |pool: sqlx::PgPool| async move {
+        sqlx::query(
+            "UPDATE spaces SET progress_at = NULL, hub_unreachable_since = now() - interval '1 year',
+                 hub_silent_days = 90, hub_silent_on = (now() AT TIME ZONE 'UTC')::date - 1,
+                 hub_silent_from = now() - interval '1 year'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    };
+    let days = |pool: sqlx::PgPool| async move {
+        sqlx::query_scalar::<_, Option<i32>>("SELECT hub_silent_days FROM spaces WHERE id = $1")
+            .bind(id as i64)
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+            .flatten()
+    };
+    silent(b.pool.clone()).await;
+    // Several recounts, each of which reads the damaged log.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(days(b.pool.clone()).await, Some(90));
+    assert!(!sequences(&b, id).await.is_empty());
+    let (mut again, _) = Client::login_with(&b, &chat.bob, document).await;
+    again.open_space(id).await.unwrap();
+
+    // Of days another process counted, this one's hourly look leaves none.
+    b.app.spaces.sweep().await.unwrap();
+    assert_eq!(days(b.pool.clone()).await, None);
+
+    let b = b
+        .restart_with(|c| c.recount_every = Duration::from_secs(1))
+        .await;
+    silent(b.pool.clone()).await;
+    b.app.spaces.sweep().await.unwrap();
+    until("the copy nobody serves deleted", || async {
+        sequences(&b, id).await.is_empty()
+    })
+    .await;
+}
+
 /// A damaged copy, which only its hub could mend, is deleted once the hub
 /// gave no answer on 90 days, said in the log before; not for days counted
 /// before the hub last answered, nor while something else answers in its
@@ -1254,8 +1320,9 @@ async fn a_damaged_replica_is_deleted_once_its_hub_was_silent_for_90_days() {
         days(b.pool.clone()).await == Some(90)
     })
     .await;
-    let said = log.line("doesn't answer. Unless it does").await;
+    let said = log.line("and its server doesn't answer").await;
     assert!(said.contains("days_left=1"), "{said}");
+    assert!(said.contains("A backup of this server from before the damage"));
     assert!(!sequences(&b, damaged).await.is_empty());
 
     b = again(b).await;

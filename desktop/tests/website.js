@@ -15,7 +15,7 @@ import { brotliCompressSync, gzipSync, zstdCompressSync } from "node:zlib";
 /** @typedef {(path: string, reply: Reply, packed: boolean, headers: import("node:http").IncomingHttpHeaders) => Reply | "hang" | "cut" | "slow" | "endless" | void} Change `slow`: the reply, over 2 seconds; `endless`: a little at a time, for ever */
 
 const sha256 = (/** @type {string | Buffer} */ bytes) => createHash("sha256").update(bytes).digest("hex");
-const TYPES = { html: "text/html", js: "text/javascript", css: "text/css", wasm: "application/wasm", png: "image/png" };
+const TYPES = { html: "text/html", js: "text/javascript", css: "text/css", wasm: "application/wasm", png: "image/png", br: "application/octet-stream" };
 const typeOf = (/** @type {string} */ file) => TYPES[/** @type {keyof typeof TYPES} */ (file.split(".").pop())];
 
 /** @type {[string, string][]} */
@@ -26,9 +26,10 @@ export const SECURITY = [
   ["permissions-policy", "microphone=(self), camera=(self)"],
 ];
 
-/// The web files of `version`, whose app is `build`.
+/// The web files of `version`, whose app is `build`; with `brotli`, as
+/// releases since 0.11.0 have them.
 /** @returns {Record<string, Buffer>} */
-export function webFiles(/** @type {string} */ version, build = version.replaceAll(".", "")) {
+export function webFiles(/** @type {string} */ version, build = version.replaceAll(".", ""), brotli = false) {
   /** @type {Record<string, Buffer>} */
   const files = {
     "index.html": Buffer.from(`<!doctype html><script type="module" src="/assets/index-${build}.js"></script>`),
@@ -37,7 +38,11 @@ export function webFiles(/** @type {string} */ version, build = version.replaceA
     [`assets/index-${build}.js`]: Buffer.from(`// the app ${build}\n`.repeat(200)),
     "assets/engine-1.wasm": Buffer.from("the engine ".repeat(500)),
   };
-  for (const name of Object.keys(files)) if (/^assets\//.test(name)) files[`${name}.gz`] = gzipSync(files[name]);
+  for (const name of Object.keys(files)) {
+    if (!/^assets\//.test(name)) continue;
+    files[`${name}.gz`] = gzipSync(files[name]);
+    if (brotli) files[`${name}.br`] = brotliCompressSync(files[name]);
+  }
   return files;
 }
 
@@ -121,14 +126,15 @@ export async function serve(
     let reply = { status: 404, headers: [...SECURITY], body: "" };
     if (found) {
       const packed = takes.includes("gzip");
-      const kept = web[`${found}.gz`];
+      const brotli = takes.includes("br") && web[`${found}.br`];
+      const kept = brotli || web[`${found}.gz`];
       reply = {
         status: 200,
         headers: [...SECURITY, ["Content-Type", typeOf(found)], ["Vary", "Accept-Encoding"], ["Alt-Svc", 'h3=":443"']],
         // Caddy packs what the server keeps no packed copy of.
         body: packed ? (kept ?? (takes.includes("zstd") ? zstdCompressSync(web[found]) : gzipSync(web[found]))) : web[found],
       };
-      if (packed) reply.headers.push(["Content-Encoding", kept || !takes.includes("zstd") ? "gzip" : "zstd"]);
+      if (packed) reply.headers.push(["Content-Encoding", brotli ? "br" : kept || !takes.includes("zstd") ? "gzip" : "zstd"]);
     }
     const answer = change(at, reply, takes.includes("gzip"), request.headers) ?? reply;
     if (answer === "hang") return;

@@ -82,9 +82,12 @@ nothing else. Both files are UTF-8 text, there since 0.10.0.
 digits, two spaces, and its path, without a slash in front. A server sends
 `assets/x.js` at `/assets/x.js`, and `index.html`, the page, at `/` and at
 every path that is neither another file's, nor under `/assets/`, nor the
-server's own, `/invite` for one. Where a file has a copy that ends in `.gz`, a browser is sent that one's
-bytes, and a program that doesn't ask for `gzip` the other's: look at both.
-Caddy compresses the rest on the way, so compare those once unpacked.
+server's own, `/invite` for one. A file under `/assets/` may have compressed
+copies beside it, which end in `.br` (since 0.11.0) and `.gz`. A program that
+asks for the file and accepts Brotli (`br`) is sent the bytes of the first,
+one that accepts only `gzip` those of the second, and any other the file's
+own: look at each. Caddy compresses the rest on the way, so compare those once
+unpacked.
 
 `moose-web.headers` has a line for each header of each path, the page's
 under `/`:

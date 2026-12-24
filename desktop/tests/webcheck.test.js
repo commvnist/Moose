@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { gzipSync } from "node:zlib";
+import { brotliCompressSync, gzipSync } from "node:zlib";
 import https from "node:https";
 import { checkServer, headersOf, listOf, serverAt } from "../src/webcheck.js";
 import { visit } from "../src/visitor.js";
@@ -66,6 +66,23 @@ test("a server on an untouched release matches, each file asked for both ways", 
   for (const at of [...EVERYWHERE, "/sw.js", "/icon.png", APP, "/assets/engine-1.wasm"]) {
     const ways = new Set(asked.filter((a) => a.path === at).map((a) => a.headers["accept-encoding"]));
     assert.deepEqual([...ways].sort(), ["gzip, deflate, br, zstd", "identity"], at);
+  }
+});
+
+test("of a file with two compressed copies, each is compared", async () => {
+  const web = webFiles("0.11.0", undefined, true);
+  const with0110 = { served: web, releases: { "0.11.0": release(signing, { version: "0.11.0", web, previous: "0.10.0" }) }, current: "0.11.0" };
+  const match = { ...MATCH, version: "0.11.0", newest: "0.11.0" };
+  const [app, every] = ["/assets/index-0110.js", "gzip, deflate, br, zstd"];
+  const { asked, ...result } = await checked(undefined, with0110);
+  assert.deepEqual(result, match);
+  const waysOf = (/** @type {string} */ at) => asked.filter((a) => a.path === at).map((a) => a.headers["accept-encoding"]);
+  assert.deepEqual(waysOf(app), [every, "gzip", "identity"]);
+  assert.deepEqual(waysOf("/sw.js"), [every, "identity"]);
+  for (const [way, body] of /** @type {const} */ ([[every, brotliCompressSync("evil()")], ["gzip", gzipSync("evil()")], ["identity", "evil()"]])) {
+    /** @type {import("./website.js").Change} */
+    const change = (at, r, _, headers) => (at === app && headers["accept-encoding"] === way ? { ...r, body } : r);
+    assert.deepEqual(await said(change, with0110), { ...match, kind: "changed", what: [app] }, way);
   }
 });
 
