@@ -19,6 +19,10 @@ pub struct Config {
     /// How long a connection may send nothing before it is closed. Not read
     /// from the environment: clients are built around 120 seconds.
     pub idle_timeout: std::time::Duration,
+    /// How long a device may take to answer a ping before what it was sent
+    /// counts as missed, and the shortest time between two (missed.rs). Not
+    /// read from the environment.
+    pub answer_within: std::time::Duration,
     /// How long a reply that may approach the frame limit (commits, a
     /// welcome) may take to send, beyond the time its size needs on the
     /// slowest link, before the connection is closed. Not read from the
@@ -323,6 +327,7 @@ impl Config {
             listen,
             behind_proxy,
             idle_timeout: std::time::Duration::from_secs(120),
+            answer_within: std::time::Duration::from_secs(15),
             large_reply_timeout: std::time::Duration::from_secs(30),
             slowest_link_bytes_per_second: 131_072,
             commit_part_bytes: moose_proto::COMMIT_PART_BYTES,

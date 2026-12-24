@@ -33,6 +33,7 @@ pub mod link;
 pub mod log_allowance;
 pub mod media;
 pub mod metered;
+pub mod missed;
 pub mod moves;
 pub mod network;
 pub mod open_files;
@@ -319,6 +320,9 @@ pub struct App {
     pub doors: doors::Doors,
     /// Content-free pushes to this server's account's devices.
     pub push: push::Push,
+    /// Devices that may have vanished, and what they would have been woken
+    /// for.
+    pub missed: missed::Missed,
     /// The token key and free batches for sealed sending.
     pub tokens: sealed::Tokens,
     /// Reports other servers gave for each replica here, shared by the
@@ -475,6 +479,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         network,
         doors: doors::Doors::default(),
         push,
+        missed: missed::Missed::default(),
         tokens,
         gathered: failover::Gathered::default(),
         unable: health::Outage::default(),
@@ -729,6 +734,7 @@ fn peer_routes(config: &Config) -> Router<Arc<App>> {
         relayed
             .route("/v1/peer/spaces/{space}/submit", post(relay::submit))
             .route("/v1/peer/spaces/{space}/listen", post(relay::listen))
+            .route("/v1/peer/spaces/{space}/unheard", post(missed::unheard))
     } else {
         relayed
     };
@@ -970,6 +976,7 @@ pub async fn serve(
     // Pushes to this server's accounts' devices.
     let pushing = tokio::spawn(push::run(app.clone()));
     let waking = tokio::spawn(push::run_wakes(app.clone()));
+    let missing = tokio::spawn(missed::run(app.clone()));
     // The load card, measured a second after start, then each minute.
     let measuring = app.clone();
     let load = tokio::spawn(async move {
@@ -1020,6 +1027,7 @@ pub async fn serve(
     greeting.abort();
     pushing.abort();
     waking.abort();
+    missing.abort();
     files.abort();
     for task in bus.into_iter().chain(calls) {
         task.abort();

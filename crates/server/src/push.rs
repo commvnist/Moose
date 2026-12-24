@@ -15,7 +15,8 @@
 //! device that asked (`SetWake`), its home and a token, and after storing
 //! a message posts the token of each reader device it should wake, and
 //! that isn't connected to this process, to that device's home: batched
-//! per home, 100 to a request.
+//! per home, 100 to a request. One that is connected is woken later, if it
+//! turns out to have vanished (missed.rs).
 //!
 //! A device is pushed at most once each 30 seconds for one place (a wake
 //! token, or this server's own inbox) and 20 times a minute in all; a
@@ -136,6 +137,28 @@ impl Kind {
             Kind::All => "all",
             Kind::Account => "account",
             Kind::SignIn => "sign-in",
+        }
+    }
+}
+
+/// What a message is to a device that may be woken for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// A conversation's.
+    Direct,
+    /// It mentions the device's member.
+    Mention,
+    /// Neither: only who asked for every message is woken.
+    Other,
+}
+
+impl Why {
+    /// The wake it makes for a device that asked for `level`.
+    fn kind(self, level: i16) -> Option<Kind> {
+        match self {
+            Why::Direct => Some(Kind::Message),
+            Why::Mention => Some(Kind::Mention),
+            Why::Other => (level == LEVEL_ALL).then_some(Kind::All),
         }
     }
 }
@@ -880,16 +903,22 @@ pub async fn after_message(
         let Some(identity) = readers.devices.get(&device) else {
             continue;
         };
-        if Some(identity) == sender || app.events.is_connected(space, &device) {
+        if Some(identity) == sender {
             continue;
         }
-        let kind = match &mentioned {
-            None => Kind::Message,
-            Some(Mentioned::Everyone) => Kind::Mention,
-            Some(Mentioned::These(named)) if named.contains(identity) => Kind::Mention,
-            Some(_) if level == LEVEL_ALL => Kind::All,
-            Some(_) => continue,
+        let why = match &mentioned {
+            None => Why::Direct,
+            Some(Mentioned::Everyone) => Why::Mention,
+            Some(Mentioned::These(named)) if named.contains(identity) => Why::Mention,
+            Some(_) => Why::Other,
         };
+        let Some(kind) = why.kind(level) else {
+            continue;
+        };
+        if app.events.is_connected(space, &device) {
+            app.missed.waits(space, &device, m.channel, why);
+            continue;
+        }
         if !fresh(&app.push.woken, &(space, device), kind) {
             continue;
         }
@@ -910,6 +939,59 @@ pub async fn after_message(
             }
         });
     }
+}
+
+/// Wakes `device`, which seemed connected, for the messages of `places` it
+/// missed in `space`, having had everything until `since`: as it asks to be
+/// woken now, and only for channels it may still read. Until when to wait,
+/// where it was woken for something it has just before that.
+pub(crate) async fn wake_missed(
+    app: &App,
+    space: u64,
+    device: &PublicKey,
+    places: &[(tokio::time::Instant, u64, Why)],
+    since: Instant,
+) -> Option<Instant> {
+    let row: Result<Option<(String, Vec<u8>, i16)>, _> = sqlx::query_as(
+        "SELECT home, token, level FROM push_wakes WHERE space = $1 AND device = $2",
+    )
+    .bind(space as i64)
+    .bind(device.as_bytes().as_slice())
+    .fetch_optional(&app.pool)
+    .await;
+    let (home, token, level) = match row {
+        Ok(row) => row?,
+        Err(e) => {
+            tracing::warn!(error = %e, space, "reading a device to wake late failed; no wake for it");
+            return None;
+        }
+    };
+    let conversation = match space {
+        0 => None,
+        _ => Some(app.spaces.get(space).await.ok()??),
+    };
+    let community: &CommunityService = conversation.as_deref().unwrap_or(&app.community);
+    let kinds = places.iter().filter_map(|(_, channel, why)| {
+        let readers = community.readers(*channel)?;
+        let kind = why.kind(level)?;
+        readers.devices.contains_key(device).then_some(kind)
+    });
+    let kind = kinds.max_by_key(|kind| kind.urgent())?;
+    let key = (space, *device);
+    if !fresh(&app.push.woken, &key, kind) {
+        let woken = app.push.woken.lock().expect("recent lock");
+        // Woken since it vanished, it was told that there is something.
+        return woken
+            .get(&key)
+            .filter(|(at, _)| *at < since)
+            .map(|(at, _)| *at + PUSH_EVERY);
+    }
+    if home == app.config.domain.to_string() {
+        wake_own(app, &[(token, kind)], &[key]).await;
+    } else if let Err(e) = app.push.outbound.try_send((home, (token, kind))) {
+        tracing::warn!(error = %e, "wake queue full; wake dropped (the device catches up when opened)");
+    }
+    None
 }
 
 /// Wakes devices whose home is this server, each in its space of `places`,

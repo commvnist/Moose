@@ -89,6 +89,10 @@ const KIND_REJOINED: u8 = 8;
 /// (status.rs): space (8 bytes), then identity (32 bytes) and whether they
 /// are connected and shown (1 byte), or nothing for all of the space's.
 const KIND_STATUS: u8 = 9;
+/// A home had no sign of life from a member's device since it passed
+/// something of a space on to it (missed.rs): space (8 bytes), device (32
+/// bytes), and how many milliseconds ago (8 bytes).
+const KIND_UNHEARD: u8 = 10;
 /// Before an identity, in the sets and the messages of the presence script:
 /// its account is in use, not only connected.
 const IN_USE: u8 = b'a';
@@ -335,6 +339,17 @@ impl Events {
         }
     }
 
+    /// Tells the other processes, one of which may have stored what it
+    /// missed, that `device`'s home heard nothing of it for `ago`.
+    pub(crate) fn unheard(&self, space: u64, device: &PublicKey, ago: Duration) {
+        if let Some(shared) = &self.shared {
+            let mut body = space.to_be_bytes().to_vec();
+            body.extend_from_slice(device.as_bytes());
+            body.extend_from_slice(&(ago.as_millis() as u64).to_be_bytes());
+            shared.publish(KIND_UNHEARD, &body);
+        }
+    }
+
     /// The number the next message to other processes gets; 0 without any.
     fn next_number(&self) -> u64 {
         let shared = self.shared.as_ref();
@@ -490,6 +505,17 @@ impl Shared {
             );
         }
     }
+}
+
+fn read_unheard(body: &[u8]) -> Option<(u64, PublicKey, Duration)> {
+    let (space, rest) = body.split_first_chunk::<8>()?;
+    let (device, ago) = rest.split_last_chunk::<8>()?;
+    let ago = Duration::from_millis(u64::from_be_bytes(*ago));
+    Some((
+        u64::from_be_bytes(*space),
+        PublicKey::from_bytes(device).ok()?,
+        ago.min(Duration::from_secs(3600)),
+    ))
 }
 
 fn encode_event(out: &Outgoing) -> Vec<u8> {
@@ -1270,6 +1296,12 @@ async fn deliver(app: &App, bus: &Bus, publishers: &mut Publishers, payload: &[u
                 crate::status::heard(app, space, identity, here).await;
             }
             None => tracing::warn!("unreadable status notice from another process ignored"),
+        },
+        KIND_UNHEARD => match read_unheard(received.body) {
+            Some((space, device, ago)) => {
+                crate::missed::unheard_here(app, space, &device, ago).await;
+            }
+            None => tracing::warn!("unreadable word of a silent device ignored"),
         },
         KIND_LEAVE => {
             publishers.remove(&received.publisher);

@@ -878,6 +878,13 @@ message"). A message that names people but not its sender, as apps before
 0.9 send, arrives like any other, but the server wakes nobody for being
 named in it.
 
+A device that is connected gets messages directly and isn't woken. When one
+vanishes without closing its connection, as a phone that is switched off or
+loses its network does, the server notices after the next message for it and
+wakes it about half a minute later. It takes up to two minutes when the
+device still answers but the app sleeps. What waits for this is kept in
+memory only, so a restart of the server drops it.
+
 Pushes need outbound HTTPS from the server to the push services, which a
 default install has. The desktop app shows notifications only while it runs.
 
