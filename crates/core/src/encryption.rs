@@ -2841,9 +2841,19 @@ pub struct ReaderTracker {
     /// Whether `changes` is kept: only a tracker asked for readers at an
     /// earlier head needs it (a client); the server reads only the newest.
     history: bool,
+    /// What the newest entry changed: see [`ReaderTracker::alike`].
+    alike: Alike,
     /// While set, entries are taken in without reader work: see
     /// [`ReaderTracker::waiting_for`].
     wait: Option<Wait>,
+}
+
+/// The channels whose readers one entry changed by what it changed there.
+#[derive(Clone, Debug, Default)]
+struct Alike {
+    sequence: u64,
+    /// Channels with the same number had the same devices added and removed.
+    changes: BTreeMap<Id, usize>,
 }
 
 /// When a tracker that skips reader work starts it.
@@ -3055,6 +3065,7 @@ impl ReaderTracker {
         self.newest_change
             .retain(|id, _| after.channels.contains_key(id));
         self.changes.retain(|id, _| after.channels.contains_key(id));
+        self.alike = Alike::default();
         if let Some(wait) = &self.wait {
             let listed = after.head_sequence >= wait.from
                 && member_devices(after, wait.identity, documents)
@@ -3172,10 +3183,16 @@ impl ReaderTracker {
             }
             seen.keys = keys;
         }
+        let mut kinds = BTreeMap::new();
+        self.alike.sequence = after.head_sequence;
         for (channel, change) in changes {
             if change.is_empty() {
                 continue;
             }
+            let next = kinds.len();
+            let devices = (change.added.clone(), change.removed.clone());
+            let kind = *kinds.entry(devices).or_insert(next);
+            self.alike.changes.insert(channel, kind);
             self.newest_change.insert(channel, after.head_sequence);
             if self.history {
                 self.changes.entry(channel).or_default().push(change);
@@ -3273,6 +3290,13 @@ impl ReaderTracker {
             self.readers.insert(channel, now);
         }
         changed
+    }
+
+    /// Of the channels whose readers the entry at `sequence`, the newest,
+    /// changed, those known to have had the same devices added and removed:
+    /// they have the same number.
+    fn alike(&self, sequence: u64) -> Option<&BTreeMap<Id, usize>> {
+        (self.alike.sequence == sequence).then_some(&self.alike.changes)
     }
 
     /// Whether this tracker still skips reader work
