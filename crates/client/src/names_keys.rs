@@ -1467,6 +1467,30 @@ fn a_member_of_a_group_names_its_names_anew_after_three_days_without_a_key() {
     let _ = bob;
 }
 
+#[test]
+fn a_device_that_reads_no_name_plans_at_once_to_ask_for_the_key() {
+    let mut r = lost();
+    let start = r.e.now_ms;
+    // Nothing else is due by then, so the time to ask is what wakes it.
+    let _ = r.e.take();
+    let ask = r.e.names_ask.as_ref().and_then(|a| a.wakeup());
+    let ask = ask.expect("it is planned");
+    assert!((10_000..15_000).contains(&(ask - start)), "{}", ask - start);
+    assert!(r.e.next_wakeup().is_some_and(|at| at <= ask));
+    // The key came before that: nobody is asked, and the app saves it at
+    // once, as nobody may tell it again.
+    let heard = CarriedNamesKeys {
+        from: r.owner.public(),
+        first: Some(r.first),
+        newest: None,
+    };
+    r.e.take_keep();
+    r.e.offer_carried_names_keys(r.channel, &heard);
+    assert_eq!(r.e.take_keep(), Keep::State);
+    let _ = r.e.take();
+    assert!(r.e.names_ask.is_none());
+}
+
 fn nickname(of: &SigningKey, nickname: &str) -> Change {
     Change::SetNickname(pb::SetNickname {
         member: of.public().to_vec(),

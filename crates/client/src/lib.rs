@@ -3197,6 +3197,7 @@ impl Engine {
     pub fn take(&mut self) -> (Vec<Vec<u8>>, Vec<Event>) {
         // These follow from what was read and answered, which has no event.
         self.note_names_lacked();
+        self.plan_names_ask();
         let names = (
             self.names_lost(),
             self.may_name_anew(),
