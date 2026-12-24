@@ -456,5 +456,11 @@ test.describe.serial("the desktop app", () => {
     await moving.close();
     await page.getByRole("button", { name: "Continue" }).click();
     await expect(page.getByRole("heading", { name: /Chess club|Book club/ })).toBeVisible({ timeout: 60_000 });
+
+    // The menu brings back a window that was closed to the tray.
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].hide());
+    await fileMenu(app, "Open a Server or Link…");
+    expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isVisible())).toBe(true);
+    await expect(page.getByLabel("Server address or link")).toBeVisible();
   });
 });

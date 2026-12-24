@@ -887,7 +887,12 @@ if (!app.requestSingleInstanceLock()) {
     win.on("closed", () => (win = null));
     load(win.webContents, url);
   };
-  show = (url) => (win ? load(win.webContents, url) : open(url));
+  show = (url) => {
+    if (!win) return open(url);
+    load(win.webContents, url);
+    // It may be hidden in the tray, and this asked for in the window an account moved in.
+    reveal();
+  };
   const start = () => (servers.length ? `${servers[0]}/` : SETUP_URL);
   reveal = () => {
     if (!win) return open(start());
