@@ -6764,6 +6764,16 @@ async fn a_device_closed_as_soon_as_it_is_in_a_group_reads_what_was_said_while_i
     }
 }
 
+/// The same server, started again with its groups formed under `mode`.
+async fn restarted_in(
+    mut server: TestServer,
+    mode: moose_core::encryption::GroupMode,
+) -> TestServer {
+    let _ = server.stop.take().unwrap().send(());
+    server.task.abort();
+    TestServer::start_configured(server.pool.clone(), |c| c.group_mode = mode).await
+}
+
 /// A server that won't say where channels start keeps nobody in a group that
 /// was replaced: what was said there stays unread, and what follows is read.
 #[tokio::test]
@@ -7164,6 +7174,72 @@ async fn devices_follow_a_server_that_starts_sharing_groups_and_keep_their_histo
     // What was sent before still opens, from the keys each device kept.
     let old = alongside(&mut owner_peer, bob_peer.text(random, "per channel")).await;
     assert!(old.history);
+}
+
+/// Bob and the owner send in both channels, and read each other there.
+async fn both_talk(owner_peer: &mut Peer, bob_peer: &mut Peer, channels: [u64; 2], said: &str) {
+    for channel in channels {
+        let (hers, his) = (format!("{said}, owner"), format!("{said}, bob"));
+        owner_peer.engine.send_text(channel, &hers, now_ms());
+        alongside(owner_peer, bob_peer.text(channel, &hers)).await;
+        bob_peer.engine.send_text(channel, &his, now_ms());
+        alongside(bob_peer, owner_peer.text(channel, &his)).await;
+    }
+}
+
+#[tokio::test]
+async fn devices_follow_a_server_that_stops_sharing_groups_and_keep_their_history() {
+    let (server, _owner, mut owner_peer, general, random) = set_up_shared().await;
+    let mut bob_peer = Peer::of(&server, &Person::new(), joining()).await;
+    alongside(&mut owner_peer, async {
+        bob_peer.ready(general).await;
+        bob_peer.ready(random).await;
+    })
+    .await;
+    both_talk(&mut owner_peer, &mut bob_peer, [general, random], "shared").await;
+    let (owner_state, bob_state) = (away(owner_peer).await, away(bob_peer).await);
+    let server = restarted_in(server, moose_core::encryption::GroupMode::PerChannel).await;
+    let mut owner_peer = opened_from(&server, &owner_state, 0, Double::default()).await;
+    let mut bob_peer = opened_from(&server, &bob_state, 0, Double::default()).await;
+    both_talk(&mut owner_peer, &mut bob_peer, [general, random], "apart").await;
+    alongside(&mut owner_peer, bob_peer.text(random, "shared, owner")).await;
+
+    // And back again.
+    let (owner_state, bob_state) = (away(owner_peer).await, away(bob_peer).await);
+    let server = restarted_in(server, moose_core::encryption::GroupMode::Shared).await;
+    let mut owner_peer = opened_from(&server, &owner_state, 0, Double::default()).await;
+    let mut bob_peer = opened_from(&server, &bob_state, 0, Double::default()).await;
+    both_talk(&mut owner_peer, &mut bob_peer, [general, random], "again").await;
+    alongside(&mut owner_peer, bob_peer.text(random, "shared, owner")).await;
+    alongside(&mut owner_peer, bob_peer.text(random, "apart, owner")).await;
+}
+
+/// Before 0.11 a server that stopped sharing groups went on counting a
+/// channel's epochs from the shared group, while its devices counted those of
+/// the channel's own: nothing could be sent there. It works again by itself.
+#[tokio::test]
+async fn a_channel_whose_epochs_were_counted_differently_works_again() {
+    let (server, owner, mut owner_peer, general) = set_up_per_channel().await;
+    let mut admin = Client::login(&server, &owner).await.0;
+    let entry = admin.entry(&owner.identity, create_channel("random")).await;
+    admin.submit(entry).await.unwrap();
+    let random = owner_peer.channel_after("random").await;
+    owner_peer.ready(random).await;
+    let mut bob_peer = Peer::of(&server, &Person::new(), joining()).await;
+    alongside(&mut owner_peer, async {
+        bob_peer.ready(general).await;
+        bob_peer.ready(random).await;
+    })
+    .await;
+    let (owner_state, bob_state) = (away(owner_peer).await, away(bob_peer).await);
+    sqlx::query("UPDATE group_segments SET channel_start = channel_start + 4 WHERE channel = $1")
+        .bind(i64::try_from(random).unwrap())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let mut owner_peer = opened_from(&server, &owner_state, 0, Double::default()).await;
+    let mut bob_peer = opened_from(&server, &bob_state, 0, Double::default()).await;
+    both_talk(&mut owner_peer, &mut bob_peer, [general, random], "again").await;
 }
 
 #[tokio::test]

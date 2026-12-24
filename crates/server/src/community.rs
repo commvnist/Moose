@@ -1307,6 +1307,11 @@ impl CommunityService {
             .newest(channel)
     }
 
+    /// Whether text channels with the same readers share a group.
+    pub fn shares_groups(&self) -> bool {
+        self.events.group_mode() == GroupMode::Shared
+    }
+
     /// The group `channel` is in now, if it is a text channel.
     pub fn group_of(&self, channel: Id) -> Option<Id> {
         self.views
