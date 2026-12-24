@@ -23,6 +23,13 @@ const NOT_ADDED_SPREAD_MS: u64 = 15_000;
 /// wait for, only the other newcomers, of whom one starts the group.
 const NOBODY_ON_WAIT_MS: u64 = 3_000;
 const NOBODY_ON_SPREAD_MS: u64 = 3_000;
+/// The same where only this member's own other devices might add it. Who is
+/// online is told by person, so whether one of them is open isn't known; an
+/// open one adds this device in a moment.
+const OWN_WAIT_MS: u64 = 8_000;
+const OWN_SPREAD_MS: u64 = 4_000;
+/// How long a device is out before the app says what it waits for.
+const AWAITS_AFTER_MS: u64 = 3_000;
 /// The least time between one start of a slot's group and the next. The
 /// last is short on purpose: a member who keeps putting every device out
 /// silences the channel for that long each time.
@@ -83,6 +90,9 @@ enum WaitFor {
     /// The devices that could add it, each in its turn: somebody online may
     /// have one, or who is online isn't known.
     Turns,
+    /// Another device of this member: nobody else who could add it is
+    /// online.
+    Own,
     /// Nobody: no device that could add it is online.
     Nobody,
 }
@@ -221,6 +231,7 @@ impl Engine {
     pub(crate) fn outside_paused(&mut self) {
         let slots: Vec<Id> = self.slots.keys().copied().collect();
         for slot in slots {
+            self.set_awaits(slot, None);
             let waited = self.out_ms(slot);
             for channel in self.slot_channels(slot) {
                 if let Some(ch) = self.channels.get_mut(&channel) {
@@ -236,6 +247,7 @@ impl Engine {
     /// A group holds this device, or the log gives it no place in one: the
     /// next time it is out counts from nothing.
     pub(crate) fn outside_ended(&mut self, slot: Id) {
+        self.set_awaits(slot, None);
         for channel in self.slot_channels(slot) {
             if let Some(ch) = self.channels.get_mut(&channel)
                 && std::mem::take(&mut ch.out_ms) > 0
@@ -348,6 +360,7 @@ impl Engine {
             self.keep(Keep::Soon);
         }
         let next = [
+            (out_ms < AWAITS_AFTER_MS).then(|| AWAITS_AFTER_MS - out_ms),
             (out_ms < TOLD_AFTER_MS).then(|| TOLD_AFTER_MS - out_ms),
             (out_ms < WAITING_AFTER_MS).then(|| WAITING_AFTER_MS - out_ms),
             (waited < SAVED_UP_TO_MS).then(|| SAVED_EACH_MS - waited % SAVED_EACH_MS),
@@ -365,6 +378,31 @@ impl Engine {
         };
         for channel in self.slot_channels(slot) {
             self.set_place(channel, &place);
+        }
+        self.tell_awaits(slot);
+    }
+
+    /// Tells the app what the slot's channels wait for, if that changed.
+    fn tell_awaits(&mut self, slot: Id) {
+        let wait = self.slots.get(&slot).and_then(|s| s.outside.start_at);
+        let long = self.out_ms(slot) >= AWAITS_AFTER_MS && !self.contested();
+        let what = match wait.filter(|_| long) {
+            Some((WaitFor::Own, _)) => Some(Awaits::OwnDevice),
+            Some((WaitFor::Turns, _)) => Some(Awaits::Others),
+            // It is in within seconds.
+            Some((WaitFor::WayBack | WaitFor::Nobody, _)) | None => None,
+        };
+        self.set_awaits(slot, what);
+    }
+
+    fn set_awaits(&mut self, slot: Id, what: Option<Awaits>) {
+        for channel in self.slot_channels(slot) {
+            if let Some(ch) = self.channels.get_mut(&channel)
+                && ch.awaits != what
+            {
+                ch.awaits = what;
+                self.events.push(Event::Awaits { channel, what });
+            }
         }
     }
 
@@ -498,10 +536,8 @@ impl Engine {
         let alone = devices == 1;
         let wait = if taken_out {
             WaitFor::WayBack
-        } else if self.nobody_to_add_it(slot) {
-            WaitFor::Nobody
         } else {
-            WaitFor::Turns
+            self.who_could_add_it(slot)
         };
         let (now, out_ms) = (self.now_ms, self.out_ms(slot));
         let s = self.slots.entry(slot).or_default();
@@ -517,16 +553,22 @@ impl Engine {
                 let at = out_ms + NOBODY_ON_WAIT_MS + random_below(NOBODY_ON_SPREAD_MS);
                 before.map_or(at, |(_, before)| at.min(before))
             }
+            (WaitFor::Own, before) => {
+                let at = out_ms + OWN_WAIT_MS + random_below(OWN_SPREAD_MS);
+                before.map_or(at, |(_, before)| at.min(before))
+            }
             // Someone who could add it came online: their turn first.
-            (WaitFor::Turns, Some((WaitFor::Nobody, _))) => {
+            (WaitFor::Turns, Some((WaitFor::Nobody | WaitFor::Own, _))) => {
                 out_ms + TURN_WAIT_MS + random_below(NOBODY_ON_SPREAD_MS)
             }
             (WaitFor::Turns, _) => started + NOT_ADDED_WAIT_MS + random_below(NOT_ADDED_SPREAD_MS),
         };
         s.outside.start_at = Some((wait, at));
+        self.tell_awaits(slot);
         if wait == WaitFor::Turns && devices > RESTART_DEVICES {
             return self.idle(slot);
         }
+        let s = self.slots.entry(slot).or_default();
         if out_ms < at && !alone {
             s.turn_at = Some(now + (at - out_ms));
             return self.idle(slot);
@@ -536,27 +578,33 @@ impl Engine {
         self.get_commits(slot, 0, 1, false);
     }
 
-    /// Whether it is known that nobody online could have a device in the
-    /// slot's group: one that may read there, of a member who was one by the
-    /// group's last commit. Who is online is told by person, so another
-    /// device of this member's own counts as online.
-    fn nobody_to_add_it(&self, slot: Id) -> bool {
+    /// Who online could have a device in the slot's group: one that may read
+    /// there, of a member who was one by the group's last commit. Who is
+    /// online is told by person, so another device of this member's own may
+    /// be open or not. Not known: as if somebody could.
+    fn who_could_add_it(&self, slot: Id) -> WaitFor {
         let (Some(community), Some(readers), Some(at)) = (
             self.community.as_ref(),
             self.current_readers(self.lead(slot)),
             self.slots.get(&slot).and_then(|s| s.outside.group_head),
         ) else {
-            return false;
+            return WaitFor::Turns;
         };
         let (me, device) = (self.identity(), self.device.device_key());
         let was_there = |who| {
             let member = community.members.get(who);
             member.is_some_and(|m| m.joined_sequence <= at)
         };
-        self.presence_known
-            && !readers.devices.iter().any(|(d, who)| {
-                *d != device && (*who == me || self.online.contains(who)) && was_there(who)
-            })
+        let devices = readers.devices.iter().filter(|(d, _)| **d != device);
+        let mut there = devices.map(|(_, who)| who).filter(|who| was_there(who));
+        let others = |who: &PublicKey| *who != me && self.online.contains(who);
+        if !self.presence_known || there.clone().any(others) {
+            WaitFor::Turns
+        } else if there.any(|who| *who == me) {
+            WaitFor::Own
+        } else {
+            WaitFor::Nobody
+        }
     }
 
     /// Who is online changed: where that changes what this device waits for
@@ -565,13 +613,9 @@ impl Engine {
         let waiting: Vec<Id> = self
             .slots
             .iter()
-            .filter(|(slot, s)| {
-                let nobody = match s.outside.start_at {
-                    Some((WaitFor::Turns, _)) => false,
-                    Some((WaitFor::Nobody, _)) => true,
-                    Some((WaitFor::WayBack, _)) | None => return false,
-                };
-                nobody != self.nobody_to_add_it(**slot)
+            .filter(|(slot, s)| match s.outside.start_at {
+                Some((WaitFor::WayBack, _)) | None => false,
+                Some((wait, _)) => wait != self.who_could_add_it(**slot),
             })
             .map(|(&slot, _)| slot)
             .collect();

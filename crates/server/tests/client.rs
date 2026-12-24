@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use common::*;
 use moose_client::{
-    Engine, Event, Intent, Keep, Keys, MAX_MEMBER_ENTRIES, Message as Text, Notice, Place,
+    Awaits, Engine, Event, Intent, Keep, Keys, MAX_MEMBER_ENTRIES, Message as Text, Notice, Place,
     Restored, Signing, ThreadRef, Trust, rich,
 };
 use moose_core::permissions::Permissions;
@@ -4609,6 +4609,52 @@ async fn people_who_join_while_an_earlier_member_is_online_wait_for_them_to_add_
     drop(slow);
 }
 
+/// The owner's new device is let in by their other one, or after some ten
+/// seconds, where that one is closed, starts the group itself.
+#[tokio::test]
+async fn a_device_waits_only_briefly_for_its_persons_other_one() {
+    for open in [true, false] {
+        println!("the other is open: {open}");
+        let (server, owner, mut owner_peer, general) = set_up().await;
+        let second = SigningKey::generate();
+        let document = document_listing(&owner, &[&owner.device, &second], 2);
+        let keys = keys_for(&owner, &second, document);
+        let told = |p: &Peer| -> Vec<Option<Awaits>> {
+            let of = |e: &Event| match e {
+                Event::Awaits { what, .. } => Some(*what),
+                _ => None,
+            };
+            p.events.iter().filter_map(of).collect()
+        };
+        if open {
+            let mut second_peer = Peer::connect(&server, keys, Intent::SignIn).await;
+            alongside(&mut owner_peer, second_peer.ready(general)).await;
+            assert_eq!(second_peer.double.commits, 0);
+            assert_eq!(told(&second_peer), []);
+            continue;
+        }
+        let state = away(owner_peer).await;
+        let mut second_peer = Peer::connect(&server, keys, Intent::SignIn).await;
+        second_peer.run_for(Duration::from_secs(1)).await;
+        second_peer.clock_ahead_ms = 5_000;
+        second_peer.run_for(Duration::from_secs(1)).await;
+        assert_eq!(
+            second_peer.double.commits, 0,
+            "the other has its turn first"
+        );
+        assert_eq!(told(&second_peer), [Some(Awaits::OwnDevice)]);
+        second_peer.clock_ahead_ms = 12_000;
+        second_peer.send(general, "from the new one").await;
+        assert_eq!(told(&second_peer), [Some(Awaits::OwnDevice), None]);
+        let mut owner_peer = opened_from(&server, &state, 0, Double::default()).await;
+        alongside(
+            &mut second_peer,
+            owner_peer.text(general, "from the new one"),
+        )
+        .await;
+    }
+}
+
 /// The owner's app is connected but frozen: it has its turn first.
 #[tokio::test]
 async fn a_device_nobody_adds_starts_the_group_the_others_go_on_in() {
@@ -4634,6 +4680,9 @@ async fn a_device_nobody_adds_starts_the_group_the_others_go_on_in() {
         bob_peer.run_for(Duration::from_secs(1)).await;
         assert_eq!(bob_peer.double.commits, 0, "a member has its turn first");
         assert_eq!(told_of_place(&bob_peer, general).0, [Place::Out]);
+        let others =
+            |e: &Event| matches!(e, Event::Awaits { what: Some(w), .. } if *w == Awaits::Others);
+        assert!(bob_peer.events.iter().any(others));
         bob_peer.clock_ahead_ms = 60_000;
         bob_peer.ready(general).await;
         bob_peer.send(general, "alone").await;

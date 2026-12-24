@@ -1533,6 +1533,8 @@ struct Channel {
     keyring: Vec<KeyringSecret>,
     /// What it lacks keys for, and the asking.
     missing: MissingKeys,
+    /// What the app was told it waits for ([`Event::Awaits`]).
+    awaits: Option<Awaits>,
     /// Whether the app was told so ([`Event::LacksKeys`]).
     lacks_told: bool,
     /// Keyring requests this device claimed on this connection, so one
