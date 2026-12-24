@@ -294,6 +294,8 @@ export const inbox_item = (_identity: string, id: string, recipient: string, _no
 /// A card is its own JSON.
 export const server_card = (card: Uint8Array) => new TextDecoder().decode(card);
 export const merge_servers = (list: string) => list;
+export const mark_server = (list: string, server: string, present: boolean, now: number) =>
+  JSON.stringify([...JSON.parse(list).filter((e: { server: string }) => e.server !== server), { server, addedAt: now, ...(present ? {} : { left: true }) }]);
 export const invite_id = (code: string) => `id of ${code}`;
 /// Only where a test has it (`marks`): one needs it to fail.
 export const mark_entry = (list: string, key: string, id: string, present: boolean, now: number, extra: string) => {

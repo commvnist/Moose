@@ -1914,6 +1914,33 @@ test("a join closed for those signing in from everywhere says the server is busy
   await expect.poll(joined).toEqual(["hub.example is busy at the moment. Try again in a few minutes.", "JOIN_WAITED"]);
 });
 
+test("a leave whose answer was lost with the connection counts, unless somebody else took them out first", async ({ context }) => {
+  await device(context, false, { servers: { [HUB]: { snapshot: snapshotOf(""), intent: null, inviteLink: null } }, list: [{ server: HUB, addedAt: 1 }] });
+  const app = await tab(context);
+  const leave = (kicked: boolean) =>
+    app.worker.evaluate(
+      async ([hub, kicked]) => {
+        const { inside } = globalThis as any;
+        await inside.serve({ op: "switch", host: hub });
+        await inside.serve({ op: "leave" }, hub);
+        const c = inside.conns.get(hub);
+        const view = JSON.parse(c.session.view());
+        c.session.view = () => JSON.stringify({ ...view, member: false, removed: true });
+        if (kicked) c.session.audit = () => JSON.stringify([{ kind: "kicked", author: "other", target: view.me }]);
+      },
+      [HUB, kicked] as const,
+    );
+  const listed = () => app.worker.evaluate((hub) => hub in (globalThis as any).inside.saved().servers, HUB);
+  await says(app, HUB, { space: "", events: [{ type: "signedIn", member: true }] });
+  await leave(true);
+  await says(app, HUB, { space: "", events: [{ type: "signedIn", member: false }] });
+  expect(await listed()).toBe(true);
+  await leave(false);
+  await app.worker.evaluate((hub) => void ((globalThis as any).inside.conns.get(hub).session.audit = () => "[]"), HUB);
+  await says(app, HUB, { space: "", events: [{ type: "signedIn", member: false }] });
+  expect(await listed()).toBe(false);
+});
+
 test("someone removed, for whom the server has no place, isn't tried again and again", async ({ context }) => {
   test.setTimeout(60_000);
   await device(context, false, { servers: { [HUB]: { snapshot: snapshotOf(""), intent: null, inviteLink: null } } });

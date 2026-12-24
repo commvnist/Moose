@@ -2079,11 +2079,19 @@ function outOf(c: Conn): Out | null {
 
 /// What the newest entry of the log `session` holds about `own`'s place in
 /// it says. Only "left" is their own doing: messages are deleted for
-/// nothing less.
+/// nothing less, or for being out after asking to leave (`leftNow`).
 function lastOwn(session: Session, own: string): string | null {
   const log = JSON.parse(session.audit()) as AuditEntry[];
   const last = log.find((e) => (e.author === own && /^(left|joined)$/.test(e.kind)) || (e.target === own && /^(kicked|banned)$/.test(e.kind)));
   return last?.kind ?? null;
+}
+
+/// Whether an account that asked to leave, and is out, left. Where the
+/// connection ended before the server's answer, the log here doesn't say:
+/// a server tells someone who is out no more of it. Then what they asked
+/// for counts, unless the log says somebody else took them out.
+function leftNow(session: Session, own: string): boolean {
+  return !/^(kicked|banned)$/.test(lastOwn(session, own) ?? "");
 }
 
 function tabs(): ServerTab[] {
@@ -3380,9 +3388,8 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
   }
   if (c.leaving && screen.view.removed) {
     c.leaving = false;
-    // Taken out meanwhile, or the server's answer was lost: not theirs to
-    // delete what was kept.
-    if (lastOwn(engine, screen.view.me) === "left") {
+    // Taken out meanwhile: not theirs to delete what was kept.
+    if (!kept?.banned && leftNow(engine, screen.view.me)) {
       if (c.host !== saved?.home) {
         forget(c.host);
         return;
@@ -7110,7 +7117,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   if ((dropped || raced) && !screen.view.removed) s.leaving = false;
   if (s.leaving && screen.view.removed) {
     s.leaving = false;
-    if (lastOwn(s.session, screen.view.me) === "left") {
+    if (leftNow(s.session, screen.view.me)) {
       dropConversation(s.key);
       return;
     }
