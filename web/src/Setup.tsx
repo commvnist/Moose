@@ -1,7 +1,7 @@
 // What is left to do after someone signs up or sets a server up: one small
 // card at the foot of the lists, whose steps open a dialog each.
 
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import { calls, useCall } from "./calls/live";
 import { date } from "./dates";
 import { CopyIcon } from "./icons";
@@ -150,7 +150,7 @@ export function SetupCard({ screen, onInvite, above }: { screen: Screen; onInvit
   const community = screen.view?.member ? screen.view.community : null;
   const people = community?.members.filter((m) => !m.bot && !m.former) ?? [];
   const owns = people.some((m) => m.owner && m.id === screen.view?.me);
-  if (screen.recoveryState === "plain" || (screen.recoveryState === "copy" && owns && !screen.recoveryTyped)) left.push("recovery");
+  if (screen.recoveryState === "plain" || (screen.recoveryState === "copy" && owns)) left.push("recovery");
   if (voice) left.push("call");
   const alone = people.length === 1 && people[0].owner && people[0].joinedAt * 1000 > Date.now() - NEW_MS;
   if (data) left.push("data");
@@ -350,18 +350,48 @@ function AppointAdmin({ screen, community, onClose }: { screen: Screen; communit
   );
 }
 
+/// A recovery key no copy here holds any more, and what was done.
+interface Last {
+  key: string;
+  after: string;
+}
+
+let last: Last | null = null;
+const lastSeen = new Set<() => void>();
+
+/// Shows `next` once more, whatever becomes of the dialog or notice that led
+/// to it.
+export function showLast(next: Last | null) {
+  last = next;
+  for (const tell of lastSeen) tell();
+}
+
+/// Where `showLast` shows it; once in the app.
+export function LastSight({ screen }: { screen: Screen }) {
+  const now = useSyncExternalStore(
+    (changed) => {
+      lastSeen.add(changed);
+      return () => void lastSeen.delete(changed);
+    },
+    () => last,
+  );
+  // Whoever is here next doesn't see it.
+  useEffect(() => () => showLast(null), []);
+  return now && <SaveRecoveryKey screen={screen} last={now} onClose={() => showLast(null)} />;
+}
+
 /// The recovery key, to be kept elsewhere; this device forgets it then. Once
-/// only a copy is left here, it shows by the password or passkey. `last`: the
-/// key itself, where no copy could be kept and this is the last sight of it.
-export function SaveRecoveryKey({ screen, last, onClose }: { screen: Screen; last?: string; onClose: () => void }) {
+/// only a copy is left here, it shows by the password or passkey. `last`:
+/// where no copy could be kept and this is the last sight of it.
+export function SaveRecoveryKey({ screen, last, onClose }: { screen: Screen; last?: Last; onClose: () => void }) {
   const [opened, setOpened] = useState<string | null>(null);
-  const recovery = last ?? screen.recovery ?? opened;
+  const recovery = last?.key ?? screen.recovery ?? opened;
   // Saved, here or in another tab.
   if (screen.recoveryState === "held" && !last) return null;
   return (
     <Dialog title="Save your recovery key" onClose={onClose}>
       {recovery ? (
-        <ShownKey screen={screen} recovery={recovery} last={!!last} onClose={onClose} />
+        <ShownKey screen={screen} recovery={recovery} last={last?.after} onClose={onClose} />
       ) : (
         <GiveSignIn about="see your recovery key" action="Show key" by={screen.recoveryCopied} onGiven={setOpened} onClose={onClose} />
       )}
@@ -369,7 +399,7 @@ export function SaveRecoveryKey({ screen, last, onClose }: { screen: Screen; las
   );
 }
 
-function ShownKey({ screen, recovery, last, onClose }: { screen: Screen; recovery: string; last: boolean; onClose: () => void }) {
+function ShownKey({ screen, recovery, last, onClose }: { screen: Screen; recovery: string; last?: string; onClose: () => void }) {
   const copying = useCopy(recovery, "key");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -391,8 +421,8 @@ function ShownKey({ screen, recovery, last, onClose }: { screen: Screen; recover
     <div className="stack">
       {last && (
         <Notice kind="warning">
-          Your new password works, but this device couldn't keep a copy of your recovery key for it. Save the key now: nobody
-          can show it again once you close this.
+          {last}, but this device couldn't keep a copy of your recovery key. Save the key now: nobody can show it again once
+          you close this.
         </Notice>
       )}
       <p>

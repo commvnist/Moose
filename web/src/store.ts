@@ -313,8 +313,9 @@ export interface Saved {
   nameTaken?: string;
   /// What is known of the recovery key whose public half is `of`: "gone" as
   /// its time here was up unsaved, "held" once the person said that they
-  /// saved it, or typed it.
-  recoverySaid?: { of: string; is: "gone" | "held" };
+  /// saved it, or typed it where this device couldn't show it, "typed" where
+  /// it could.
+  recoverySaid?: { of: string; is: "gone" | "held" | "typed" };
   /// On a move's new home's device: the profile handed over (its picture
   /// base64url), kept until it is stored at the new home.
   profileToMove?: { status: string; about: string; picture: string | null; pictureType: string | null };

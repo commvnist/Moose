@@ -35,7 +35,7 @@ import { FormEnd } from "./ui/FormEnd";
 import { Notice, say } from "./ui/Notice";
 import { canScan, Scanner } from "./ui/Scanner";
 import { CheckRecoveryKey, KEY_HERE, RecoverySetting } from "./recovery";
-import { SaveRecoveryKey } from "./Setup";
+import { SaveRecoveryKey, showLast } from "./Setup";
 import { ChangePassword, DeleteAccount, SignOut } from "./SignIn";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { SettingsSurface, type Section } from "./ui/SettingsSurface";
@@ -195,7 +195,7 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
       {open === "save" && <SaveRecoveryKey screen={screen} onClose={close} />}
       {open === "check" && <CheckRecoveryKey client={client} onClose={close} />}
       {open === "keys" && <ChangeKeys onClose={close} />}
-      {open === "password" && <ChangePassword home={home} screen={screen} onClose={close} />}
+      {open === "password" && <ChangePassword home={home} onClose={close} />}
       {open === "delete" && <DeleteAccount home={home} keyHere={screen.recoveryState === "plain" || screen.recoveryState === "copy"} onClose={close} />}
       {open === "out" && <SignOut home={home} screen={screen} onClose={close} />}
       {open === "move" && <MoveHome address={home.address} servers={screen.servers} onClose={close} />}
@@ -368,8 +368,9 @@ export function ChangeKeys({ onClose }: { onClose: () => void }) {
         passkey = await makePasskey(options);
         setStage("working");
       }
-      await client.request({ op: "changeKeysFinish", passkey });
+      const left = await client.request<string | null>({ op: "changeKeysFinish", passkey });
       onClose();
+      if (left) showLast({ key: left, after: "Your keys were changed" });
       say("Your keys were changed. Every other device was signed out and deletes what it kept.");
     } catch (e) {
       setStage("form");
