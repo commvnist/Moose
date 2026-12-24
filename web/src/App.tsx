@@ -782,7 +782,10 @@ function LinkHere({
         </>
       ) : shown ? (
         <>
-          <p>On a phone or computer where you're signed in, scan this with its camera, or open this link there.</p>
+          <p>
+            On a phone or computer where you're signed in, scan this with its camera, or open this link there. In the Android
+            app, scan it under Settings › Devices › Link a device.
+          </p>
           <img
             className="qr"
             src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(shown.qr)}`}
