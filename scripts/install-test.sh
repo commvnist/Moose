@@ -334,7 +334,7 @@ check "a restore says when a backup's files weren't kept" "grep -q \"weren't kep
 # a shell has its background ignore.
 at_terminal() { # at_terminal <command of moose>
     rm -f "$WORK/typed" && mkfifo "$WORK/typed" && : > "$WORK/screen" && seen=1
-    MOOSE_DIR="$WORK/stack" env --default-signal=INT,QUIT script -qefc "sh '$WORK/stack/install.sh' $1" "$WORK/screen" < "$WORK/typed" > /dev/null 2>&1 &
+    MOOSE_DIR="$WORK/stack" env --default-signal=INT,QUIT script -qefc "exec sh '$WORK/stack/install.sh' $1" "$WORK/screen" < "$WORK/typed" > /dev/null 2>&1 &
     terminal=$!
     exec 7> "$WORK/typed"
 }
