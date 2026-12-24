@@ -7270,6 +7270,42 @@ async fn devices_follow_a_server_that_starts_sharing_groups_and_keep_their_histo
     assert!(old.history);
 }
 
+/// The app of someone let in while nobody was there says that earlier
+/// messages wait for a device that has their keys, until one brought them.
+#[tokio::test]
+async fn a_device_says_that_messages_wait_for_keys_until_they_are_read() {
+    let (server, owner, mut owner_peer, general, random) = set_up_shared().await;
+    owner_peer.send(general, "before he came").await;
+    let owner_state = away(owner_peer).await;
+    let mut bob_peer = Peer::of(&server, &Person::new(), joining()).await;
+    let lacks = |channel, lacks| move |e: &Event| *e == Event::LacksKeys { channel, lacks };
+    bob_peer.until(lacks(general, true)).await;
+    let mut owner_peer = opened_from(&server, &owner_state, 0, Double::default()).await;
+    alongside(&mut owner_peer, bob_peer.text(general, "before he came")).await;
+    alongside(&mut owner_peer, bob_peer.until(lacks(general, false))).await;
+
+    // Whom nobody may give them is told of none.
+    no_history(&server, &owner, &[general, random]).await;
+    owner_peer.send(general, "before she came").await;
+    drop((owner_peer, bob_peer));
+    let mut carol_peer = Peer::of(&server, &Person::new(), joining()).await;
+    carol_peer.ready(general).await;
+    carol_peer.run_for(Duration::from_secs(2)).await;
+    let told = |e: &Event| matches!(e, Event::LacksKeys { .. });
+    assert!(!carol_peer.events.iter().any(told));
+}
+
+#[tokio::test]
+async fn only_the_owner_asks_how_the_servers_machine_is_doing() {
+    let (_server, _owner, mut owner_peer, mut bob_peer, _general) = with_bob().await;
+    let told = |e: &Event| matches!(e, Event::HostState(_));
+    owner_peer.engine.fetch_host_state(now_ms());
+    owner_peer.until(told).await;
+    bob_peer.engine.fetch_host_state(now_ms());
+    bob_peer.run_for(Duration::from_secs(1)).await;
+    assert!(!bob_peer.events.iter().any(told));
+}
+
 /// Bob and the owner send in both channels, and read each other there.
 async fn both_talk(owner_peer: &mut Peer, bob_peer: &mut Peer, channels: [u64; 2], said: &str) {
     for channel in channels {

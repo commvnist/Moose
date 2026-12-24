@@ -46,7 +46,7 @@ pub use moderation::{Report, Reported};
 pub use moose_core::gossip::Trust;
 use opened::Openings;
 pub use opened::{HOLDS_OPENED, Opening};
-pub use place::Place;
+pub use place::{Awaits, Place};
 use place::{Outside, Restarts};
 pub use restored::Restored;
 use restored::Restoring;
@@ -322,6 +322,18 @@ pub enum Event {
     /// Whether any device of this account is in use
     /// ([`Engine::set_idle`]).
     AccountActivity { active: bool },
+    /// Whether messages were found in `channel` whose keys only another
+    /// device can bring, which they may: they show once one that has them is
+    /// online. Told when it changes; not so until told.
+    LacksKeys { channel: Id, lacks: bool },
+    /// What this device waits for before it can write in `channel`, once
+    /// that takes long enough to say; `None`: nothing any more.
+    Awaits { channel: Id, what: Option<Awaits> },
+    /// A change to the community on its way as the connection dropped wasn't
+    /// made, and isn't made any more: `message` says which and why.
+    ChangeLost { message: String },
+    /// How the server's machine is doing ([`Engine::fetch_host_state`]).
+    HostState(Box<pb::HostState>),
     /// A server pushed a document of this device's own identity, or the
     /// log holds a newer one than this device's, which another device
     /// changed (a device added, say): the app keeps the highest version
@@ -829,6 +841,7 @@ enum Pending {
     Attestations,
     Attest(Signed),
     Presence,
+    HostState,
     /// The statuses after one key through another, of which `held` were
     /// named as held.
     Statuses {
@@ -1517,6 +1530,8 @@ struct Channel {
     keyring: Vec<KeyringSecret>,
     /// What it lacks keys for, and the asking.
     missing: MissingKeys,
+    /// Whether the app was told so ([`Event::LacksKeys`]).
+    lacks_told: bool,
     /// Keyring requests this device claimed on this connection, so one
     /// seen again in history isn't answered twice.
     keyring_claimed: BTreeSet<u64>,
@@ -1733,6 +1748,8 @@ pub struct Engine {
     /// The server forms its groups the other way since: signing in goes on
     /// once what the groups held still need is known.
     before_switch: Option<Box<BeforeSwitch>>,
+    /// The channel the person looks at ([`Engine::set_open_channel`]).
+    open_channel: Option<Id>,
     fetching_entries: bool,
     /// Whether this connection has published key packages, or found the
     /// server holding enough of them.
@@ -1878,6 +1895,7 @@ impl Engine {
             races: 0,
             offered: None,
             before_switch: None,
+            open_channel: None,
             fetching_entries: false,
             published: false,
             packages_held: (Vec::new(), 0),
@@ -3115,10 +3133,33 @@ impl Engine {
         if std::mem::replace(&mut self.names_told, names) != names {
             self.events.push(Event::CommunityChanged);
         }
+        self.tell_lacking();
         (
             std::mem::take(&mut self.out),
             std::mem::take(&mut self.events),
         )
+    }
+
+    /// The channel the person looks at, if any: what it needs isn't kept
+    /// waiting by what others ask for.
+    pub fn set_open_channel(&mut self, channel: Option<Id>) {
+        self.open_channel = channel;
+    }
+
+    /// Asks how the machine of this server is doing, for the owner of its
+    /// own community: [`Event::HostState`] follows. Nothing does for anybody
+    /// else, nor from a server that doesn't tell.
+    pub fn fetch_host_state(&mut self, now_ms: u64) {
+        self.set_time(now_ms);
+        let me = self.identity();
+        let owns = |c: &Community| c.kind == pb::SpaceKind::Community && c.acts_as_owner(&me);
+        if self.space == 0 && self.signed_in && self.community.as_ref().is_some_and(owns) {
+            self.request(
+                Pending::HostState,
+                Request::GetHostState(pb::GetHostState {}),
+            );
+            self.pump();
+        }
     }
 
     /// Whether an entry joined the log since the last call. A
@@ -5424,6 +5465,9 @@ impl Engine {
             }
             (Pending::WebhookPosts, Reply::WebhookPosts(p)) => self.take_posts(p.posts),
             (Pending::Tokens, Reply::SendTokens(t)) => self.tokens_came(t),
+            (Pending::HostState, Reply::HostState(h)) => {
+                self.events.push(Event::HostState(Box::new(h)));
+            }
             (Pending::LogAhead, Reply::Entries(e)) => self.looked_ahead(e),
             (Pending::LeftSegments { slot, channel, .. }, Reply::Segments(mut list)) => {
                 list.segments.retain(|s| s.channel == channel);
@@ -5744,6 +5788,8 @@ impl Engine {
             Pending::Attest(_) => self.attest_failed(),
             // Shown as offline until the next connection asks again.
             Pending::Presence => {}
+            // Not this server's owner, or a server that doesn't tell.
+            Pending::HostState => {}
             Pending::Statuses { .. } => self.statuses_refused(code),
             Pending::Status { .. } => self.status_refused(code),
             // Told again when it changes, or on the next connection.

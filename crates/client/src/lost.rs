@@ -60,6 +60,32 @@ impl Engine {
                 .all(|(ch, _)| self.has_read(*ch))
     }
 
+    /// From when on this member may name the names anew though they manage
+    /// nothing here ([`Engine::name_anew`]), Unix ms: nobody who can read
+    /// them came in all that time. None where they never may, or needn't.
+    pub fn may_name_anew_at(&self) -> Option<u64> {
+        None
+    }
+
+    /// Names a new key for the names here, by a change this member may make
+    /// already and that changes nothing else, so that new names can be read
+    /// and written again. False, changing nothing, before
+    /// [`Engine::may_name_anew_at`].
+    pub fn name_anew(&mut self, _now_ms: u64) -> bool {
+        false
+    }
+
+    /// Who last named a names key that opens none of those before it, and
+    /// when, Unix seconds: older names stay closed to whoever lacks theirs.
+    pub fn named_anew(&self) -> Option<(PublicKey, u64)> {
+        let c = self.community.as_ref()?;
+        let first = c.names_ids.first();
+        let anew = c.names_steps.values();
+        let anew = anew.filter(|s| s.older.is_empty() && first != Some(&s.id));
+        let last = anew.max_by_key(|s| s.order)?;
+        Some((last.by, last.at))
+    }
+
     /// As [`Engine::change`], by someone who said that names are to be
     /// written anew though others may still open those there are: where this
     /// device holds no names key ([`Engine::may_name_anew`]), a change that

@@ -14,8 +14,8 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_client::{
-    Engine, Event, Intent, Keep, Keys, Lasting, MoveStage, Notice, Place, Restored, Sending,
-    Signing, Trust, Unsent, UnsentEdit, rich,
+    Awaits, Engine, Event, Intent, Keep, Keys, Lasting, MoveStage, Notice, Place, Restored,
+    Sending, Signing, Trust, Unsent, UnsentEdit, rich,
 };
 use moose_core::account::{Suite, VaultKey};
 use moose_core::address::{Address, Host, suggest_name as suggest};
@@ -2048,6 +2048,24 @@ impl Session {
         self.engine.set_idle(idle, now_ms as u64);
     }
 
+    /// The channel the person looks at, if any, of this community or
+    /// conversation: it isn't kept waiting by what others ask for.
+    pub fn set_open_channel(&mut self, channel: Option<f64>) {
+        self.engine.set_open_channel(channel.map(|c| c as Id));
+    }
+
+    /// Asks how the server's machine is doing, for the owner of its own
+    /// community: a `hostState` event follows, or nothing.
+    pub fn fetch_host_state(&mut self, now_ms: f64) {
+        self.engine.fetch_host_state(now_ms as u64);
+    }
+
+    /// Names the names here anew, once `nameAnewAt` has come; false where
+    /// this member may not.
+    pub fn name_anew(&mut self, now_ms: f64) -> bool {
+        self.changing().name_anew(now_ms as u64)
+    }
+
     /// `{served, hidden}` as JSON: whether this server keeps statuses, and
     /// whether it says this member is offline (null before it told).
     pub fn status_kept(&self) -> String {
@@ -2659,6 +2677,14 @@ impl Session {
                 // This device can open none of them, someone else may, and
                 // this member may write them anew by saying so.
                 "mayNameAnew": self.engine.may_name_anew(),
+                // From when on, Unix ms, this member may do so by `nameAnew`
+                // though they manage nothing here; null: not at all.
+                "nameAnewAt": self.engine.may_name_anew_at(),
+                // Who last did, and when (Unix seconds); null: nobody.
+                "namedAnew": self
+                    .engine
+                    .named_anew()
+                    .map(|(by, at)| json!({"by": hex(&by), "at": at})),
                 "channels": channels,
                 "categories": categories,
                 "members": members,
@@ -2867,11 +2893,41 @@ fn edit_json(u: &UnsentEdit) -> Value {
     })
 }
 
+/// `{type: "hostState", now, written, backup, stale, backupFailed: {at,
+/// reason}?, copyFailed: {at, reason}?, runs, newer, updatesAtNight,
+/// updateFailed: {at, version}?, undone, gap: {from, until}?, diskUsed}`: times
+/// in Unix seconds, 0 or "" where not known, null where there is nothing to
+/// tell; `diskUsed` in percent.
+fn host_state_json(s: &pb::HostState) -> Value {
+    let failure =
+        |f: &Option<pb::HostFailure>| f.as_ref().map(|f| json!({"at": f.at, "reason": f.reason}));
+    json!({
+        "type": "hostState",
+        "now": s.now,
+        "written": s.written,
+        "backup": s.backup,
+        "stale": s.stale,
+        "backupFailed": failure(&s.backup_failed),
+        "copyFailed": failure(&s.copy_failed),
+        "runs": s.runs,
+        "newer": s.newer,
+        "updatesAtNight": s.updates_at_night,
+        "updateFailed": (s.update_failed_at > 0)
+            .then(|| json!({"at": s.update_failed_at, "version": s.update_failed})),
+        "undone": s.undone,
+        "gap": (s.gap_from > 0).then(|| json!({"from": s.gap_from, "until": s.gap_until})),
+        "diskUsed": s.disk_used_percent,
+    })
+}
+
 /// An engine event as JSON: `{type: "signedIn", member}`, `{type:
 /// "changed"}`, `{type: "ready", channel}`, `{type: "historyRead", channel,
 /// newest}`, `{type: "place", channel, place: "in" | "out" | "waiting" |
 /// "contested", by}` (`by`, the members who list this device, only with
 /// "contested"), `{type: "takenOut", channels, by, times}`,
+/// `{type: "lacksKeys", channel, lacks}`, `{type: "awaits", channel, what:
+/// "ownDevice" | "others" | null}`, `{type: "changeLost", message}`,
+/// `{type: "hostState", ...}` ([`host_state_json`]),
 /// `{type: "restored", state: "over" | "settingUp" | "joinLost" |
 /// "differs"}`, `{type: "message", channel, id,
 /// sender, sentAt, serverTime, text, history}`, `{type: "failed",
@@ -3083,6 +3139,19 @@ fn event_json(event: &Event) -> Value {
         Event::AccountActivity { active } => {
             json!({"type": "accountActivity", "active": active})
         }
+        Event::LacksKeys { channel, lacks } => {
+            json!({"type": "lacksKeys", "channel": channel, "lacks": lacks})
+        }
+        Event::Awaits { channel, what } => json!({
+            "type": "awaits",
+            "channel": channel,
+            "what": what.map(|w| match w {
+                Awaits::OwnDevice => "ownDevice",
+                Awaits::Others => "others",
+            }),
+        }),
+        Event::ChangeLost { message } => json!({"type": "changeLost", "message": message}),
+        Event::HostState(state) => host_state_json(state),
         Event::DeviceRevoked => json!({"type": "deviceRevoked"}),
         Event::MemberKeysChanged { old, new } => json!({
             "type": "memberKeysChanged",

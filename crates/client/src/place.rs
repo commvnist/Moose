@@ -58,6 +58,16 @@ pub enum Place {
     Contested { by: Vec<PublicKey> },
 }
 
+/// What a device waits for that has no place in a channel's group yet
+/// ([`Event::Awaits`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Awaits {
+    /// Another device of the same person, which seems to be online.
+    OwnDevice,
+    /// Somebody in the channel.
+    Others,
+}
+
 /// How often the wait is saved while it lasts, so that an app opened for
 /// half a minute at a time gets to its end.
 const SAVED_EACH_MS: u64 = 5_000;
