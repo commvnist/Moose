@@ -1694,6 +1694,8 @@ export interface Draft {
   sendId?: string;
   why?: string;
   tab?: string;
+  /// Of a change that wasn't made: when it was told (Unix ms).
+  at?: number;
 }
 
 export type Push =

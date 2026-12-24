@@ -185,6 +185,7 @@ test("a member who manages nothing starts the names anew once nobody came for lo
   await look(page, "122-names-start");
   await page.getByRole("alertdialog", { name: "Start the names anew?" }).getByRole("button", { name: "Start anew" }).click();
   await expect.poll(() => asked(page, "nameAnew")).toHaveLength(1);
+  await expect(page.getByText("Whoever manages this community can give new names now.")).toBeVisible();
 
   const now = Date.now() / 1000;
   await open(page, { permissions: 0, namedAnew: { by: sam, at: now - 86_400 } });

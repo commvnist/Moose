@@ -105,7 +105,7 @@ const ANEW_STAYS = "The old ones stay unreadable, unless someone who can still r
 async function startAnew(client: Client) {
   const about = `Whoever manages this community can then give new names. ${ANEW_STAYS}`;
   if (!(await ask({ title: "Start the names anew?", about, act: "Start anew" }))) return;
-  if (await client.request<boolean>({ op: "nameAnew" })) say("New names can be given now.");
+  if (await client.request<boolean>({ op: "nameAnew" })) say("Whoever manages this community can give new names now.");
 }
 
 /// The same for a group, whose name anyone in it may change.

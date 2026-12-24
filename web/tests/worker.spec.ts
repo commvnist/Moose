@@ -38,7 +38,7 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter };
+globalThis.inside = { homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, askHostState, forgetKept, lostIn };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -1716,6 +1716,28 @@ test("an account that owns its server's community is told how the machine does, 
   await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
   await says(app, HOME, { space: "", events: [{ type: "hostState", ...state }] });
   expect([await asked(), await shown()]).toEqual([1, state]);
+  // Nothing else a server says of it gets into the app's words.
+  await says(app, HOME, { space: "", events: [{ type: "hostState", ...state, newer: "1`sudo sh`", undone: 1e18 }] });
+  expect(await shown()).toEqual(state);
+
+  // Asked again as it signs in again, at most once a minute, else each hour.
+  const minutesOn = (minutes: number) =>
+    app.worker.evaluate(
+      ([home, ms]) => {
+        const { inside } = globalThis as any;
+        inside.conns.get(home).hostStateAsked -= ms;
+        inside.askHostState();
+      },
+      [HOME, minutes * 60_000] as const,
+    );
+  await minutesOn(2);
+  expect(await asked()).toBe(1);
+  await minutesOn(60);
+  expect(await asked()).toBe(2);
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  expect(await asked()).toBe(2);
+  await minutesOn(2);
+  expect(await asked()).toBe(3);
 });
 
 test("the servers named to keep a community's copy say how it is, and one that doesn't answer holds up none", async ({ context }) => {
@@ -2701,6 +2723,14 @@ test("changes lost with the connection are kept where they were made until they 
   await other.worker.evaluate(() => (globalThis as any).inside.saver.settled());
   const third = await tab(context);
   expect(await lost(third, ROOM)).toEqual([both[1]]);
+  // Told of it too, each keeps it once.
+  for (const one of [other, third]) {
+    await says(one, HOME, { space: "7", events: [{ type: "changeLost", message: both[1] }] });
+    await one.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  }
+  const fourth = await tab(context);
+  expect(await lost(fourth, ROOM)).toEqual([both[1]]);
+  await fourth.page.close();
   // Read in one tab, it is in the others.
   await ask(third, { op: "changeLostRead", key: ROOM, text: both[1] });
   await expect.poll(() => lost(other, ROOM)).toEqual([]);
@@ -2723,4 +2753,18 @@ test("changes lost with the connection are kept where they were made until they 
   expect(await drafts()).toBe(true);
   await ask(last, { op: "signOutHere", anyway: true });
   expect(await drafts()).toBe(null);
+  // Nor does the next account opened in this tab hear of it.
+  await device(context);
+  await last.worker.evaluate(() => (globalThis as any).inside.serve({ op: "init" }));
+  expect(await last.worker.evaluate((room) => (globalThis as any).inside.lostIn(room), ROOM)).toEqual([]);
+});
+
+test("a change that wasn't made is forgotten with the place it was made in", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  for (const space of ["7", "8"]) await says(app, HOME, { space, events: [{ type: "changeLost", message: "The role wasn't made." }] });
+  const lostIn = () => app.worker.evaluate((rooms) => rooms.map((room) => (globalThis as any).inside.lostIn(room).length), [ROOM, OTHER]);
+  expect(await lostIn()).toEqual([1, 1]);
+  await app.worker.evaluate((room) => (globalThis as any).inside.forgetKept(room), ROOM);
+  expect(await lostIn()).toEqual([0, 1]);
 });

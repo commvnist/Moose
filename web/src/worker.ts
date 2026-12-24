@@ -226,6 +226,7 @@ import { isEmoji, oneLine, type MemberStatus, type Presence, type StatusEntry } 
 import { Statuses, type Place as StatusPlace } from "./statuses";
 import { end, Saver, type Keep } from "./saver";
 import { GIVEN, NOT_WHOLE, type Given, type GivenFiles } from "./given";
+import { heardState } from "./host";
 import { MIN_PASSWORD, giveCommon, passwordProblem } from "./password";
 import { KEY_STORES_OFFERED, freeUp, keeperFailed, type KeyStoreAnswer, type KeyStoreCall, type KeyStoreError, type KeyStoreKind, likelyStore } from "./keyStore";
 import { noAnswer, refusalOf } from "./refusal";
@@ -1848,6 +1849,8 @@ interface Conn extends Wakeful {
   /// community, and when that was asked.
   hostState?: HostState;
   hostStateAsked?: number;
+  /// It signed in since.
+  hostStateDue?: boolean;
   /// Conversations hosted on this server, by key.
   spaces: Map<string, Space>;
   /// Spaces asked for, answered in order.
@@ -3205,7 +3208,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         return;
       case "hostState": {
         const { type: _, ...state } = event;
-        c.hostState = state;
+        c.hostState = heardState(state);
         changed = true;
         break;
       }
@@ -3287,6 +3290,8 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         }
         askForCopies(c);
         backToHub(c);
+        // What was wrong with the server may be mended by now.
+        c.hostStateDue = true;
         queueMicrotask(askHostState);
         // The account's work at home. A member key's connection reaching
         // another community there doesn't start it; the home's own
@@ -5607,32 +5612,34 @@ const over = (was: Required<WrittenChanges>, now: Required<WrittenChanges>): Req
 const isNothing = (changes: Required<WrittenChanges>) => Object.values(changes).every((by) => Object.keys(by).length === 0);
 
 /// The changes that weren't made as the connection dropped, by the key each
-/// is kept under with the drafts, sealed as they are, until it was read.
-const lost = new Map<string, string>();
+/// is kept under with the drafts, sealed as they are, until it was read. The
+/// key ends in the text, so that tabs told of one change keep it once.
+const lost = new Map<string, { text: string; at: number }>();
 const LOST = "\u0000lost ";
 
 /// Those of the community or conversation `place`, the oldest first.
 const lostIn = (place: string) =>
   [...lost]
     .filter(([key]) => key.startsWith(place + LOST))
-    .sort(([a], [b]) => (a < b ? -1 : 1))
-    .map(([, text]) => text);
+    .sort(([, a], [, b]) => a.at - b.at)
+    .map(([, { text }]) => text);
 
 /// Kept in the write that takes what the engine now holds of it: nothing.
 function keepLost(place: string, text: string) {
-  const at = String(Date.now()).padStart(15, "0");
-  const key = `${place}${LOST}${at} ${String(lost.size).padStart(4, "0")} ${TAB}`;
-  lost.set(key, text);
-  along.drafts[key] = { text };
+  const key = place + LOST + text;
+  if (lost.has(key)) return;
+  const kept = { text, at: Date.now() };
+  lost.set(key, kept);
+  along.drafts[key] = kept;
   keepSoon();
 }
 
 /// The first of `place` was read, if it is `text`.
 function lostRead(place: string, text: string) {
-  const [first] = [...lost.keys()].filter((key) => key.startsWith(place + LOST)).sort();
-  if (first === undefined || lost.get(first) !== text) return;
-  lost.delete(first);
-  along.drafts[first] = null;
+  if (lostIn(place)[0] !== text) return;
+  const key = place + LOST + text;
+  lost.delete(key);
+  along.drafts[key] = null;
   keepSoon();
 }
 
@@ -7966,16 +7973,19 @@ function presenceIn(s: Space | null): Presence | null {
   return other ? { online: other.online, ...(other.status ? { status: other.status } : {}) } : null;
 }
 
-/// How often the owner's app asks how its server's machine is doing.
+/// How often the owner's app asks how its server's machine is doing, and
+/// after how long at the soonest once it signed in again.
 const HOST_STATE_MS = 3_600_000;
+const HOST_STATE_AGAIN_MS = 60_000;
 
 /// Asks this account's own server how its machine is doing, once this
-/// account owns the community there and an hour has gone by. A server before
+/// account owns the community there and it is time. A server before
 /// 0.11 refuses, and nothing shows.
 function askHostState() {
   const c = saved?.home ? conns.get(saved.home) : undefined;
-  if (!ownsServer(c) || !c.signedIn || !c.session || Date.now() - (c.hostStateAsked ?? 0) < HOST_STATE_MS) return;
+  if (!ownsServer(c) || !c.signedIn || !c.session || Date.now() - (c.hostStateAsked ?? 0) < (c.hostStateDue ? HOST_STATE_AGAIN_MS : HOST_STATE_MS)) return;
   c.hostStateAsked = Date.now();
+  c.hostStateDue = false;
   c.session.fetch_host_state(Date.now());
   flush(c);
 }
@@ -14327,7 +14337,7 @@ async function openAccount(step?: string): Promise<Opened> {
     for (const [key, kept] of Object.entries(written.unsent)) unsent.set(key, kept);
     for (const [id, how] of Object.entries(written.gone)) gone.set(id, how);
     for (const [key, edit] of Object.entries(written.drafts)) if (edit.ref) keptEdits.set(key, edit as KeptEdit);
-    for (const [key, { text }] of Object.entries(written.drafts)) if (key.includes(LOST)) lost.set(key, text);
+    for (const [key, { text, at = 0 }] of Object.entries(written.drafts)) if (key.includes(LOST)) lost.set(key, { text, at });
     postMessage({ type: "drafts", drafts: written.drafts } satisfies Push);
   }
   store.onAside = () => void lookForAside();
