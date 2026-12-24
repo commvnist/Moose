@@ -1917,6 +1917,21 @@ test("kept messages open while the home takes requests and answers none, and not
   await expect.poll(() => connections(next, HOME)).toBe(1);
 });
 
+test("the account's own document is read once, not at each change of the screen", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const read = await app.worker.evaluate(async () => {
+    const g = globalThis as any;
+    const before = g.documentsRead;
+    for (let i = 0; i < 20; i++) {
+      g.inside.push();
+      await new Promise((done) => setTimeout(done));
+    }
+    return [before > 0, g.documentsRead - before];
+  });
+  expect(read).toEqual([true, 0]);
+});
+
 test("what can be large is read from the home however long it takes, and the rest within a limit", async ({ context }) => {
   await device(context, false, { token: "a session", vaultKey: "a key" });
   const app = await loaded(context);

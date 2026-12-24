@@ -251,8 +251,28 @@ export const identity_of = (document?: Uint8Array) => {
   const identity = document?.length ? "me, new keys" : "me";
   return JSON.stringify({ identity, hex: identity });
 };
-export const document_info = () =>
-  JSON.stringify({ identity: "me", version: 1, displayName: "Ada", address: "ada@here.example", devices: [], recovery: "" });
+/// Says what a test has the document say (`documents`, by its text), and
+/// counts itself (`documentsRead`), both where the worker's code can reach.
+export const document_info = (document = "") => {
+  const g = globalThis as { documentsRead?: number; documents?: Record<string, object> };
+  g.documentsRead = (g.documentsRead ?? 0) + 1;
+  return JSON.stringify({ identity: "me", version: 1, displayName: "Ada", address: "ada@here.example", devices: [], recovery: "", ...g.documents?.[document] });
+};
+/// A file is sealed by 16 bytes more in each chunk, which say its place.
+const CHUNK = 65_536;
+export const attachment_chunk = () => [CHUNK, CHUNK + 16];
+export const attachment_seal_chunk = (_key: string, index: number, _last: boolean, chunk: Uint8Array) => {
+  const sealed = new Uint8Array(chunk.length + 16).fill(index);
+  sealed.set(chunk);
+  return sealed;
+};
+export const attachment_open_chunk = (_key: string, index: number, _last: boolean, sealed: Uint8Array) => {
+  if (sealed.at(-1) !== index) throw new Error("not sealed so");
+  return sealed.slice(0, -16);
+};
+export const attachment_keys = () => JSON.stringify({ key: "its key", secret: "s", readHash: "h" });
+export const attachment_sealed_len = (size: number) => size + 16 * Math.max(1, Math.ceil(size / CHUNK));
+export const attachment_fetch_len = (size: number) => size + 16 * Math.max(1, Math.ceil(size / CHUNK));
 export const member_identity = () => JSON.stringify({ document: "", profile: "BB" });
 export const public_key_of = () => "device";
 /// What is sealed can be read by a test, and by the worker again.

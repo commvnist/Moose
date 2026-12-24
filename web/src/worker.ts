@@ -266,7 +266,11 @@ function b64(bytes: Uint8Array): string {
 
 function unb64(text: string): Uint8Array {
   const s = atob(text.replace(/-/g, "+").replace(/_/g, "/"));
-  return Uint8Array.from(s, (c) => c.charCodeAt(0));
+  // A plain loop: through a function for each character this took most of
+  // the time of reading an engine's state.
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+  return out;
 }
 
 async function hexDigest(bytes: Uint8Array): Promise<string> {
@@ -10224,20 +10228,34 @@ function keysOf(state: Saved): Keys {
   return JSON.parse(state.identity) as Keys;
 }
 
+/// Shared by all who ask (`info`), so nobody changes it.
 interface DocumentInfo {
-  identity: string;
-  version: number;
-  address: string;
-  displayName: string;
-  devices: { device: string; label: string; issuedAt: number }[];
-  revoked: string[];
+  readonly identity: string;
+  readonly version: number;
+  readonly address: string;
+  readonly displayName: string;
+  readonly devices: readonly Readonly<{ device: string; label: string; issuedAt: number }>[];
+  readonly revoked: readonly string[];
   /// The recovery key it pins: its public signing key.
-  recovery: string;
+  readonly recovery: string;
 }
 
+/// What the documents asked for last say, by their text, the last used at
+/// the end. Reading one checks all its signatures, and each push asks for
+/// this account's own once for every member shown.
+const infos = new Map<string, DocumentInfo>();
+const INFOS_KEPT = 32;
+
 function info(document: string): DocumentInfo {
-  const read = JSON.parse(document_info(document)) as DocumentInfo;
-  return { ...read, displayName: legible(read.displayName) };
+  let known = infos.get(document);
+  if (known) infos.delete(document);
+  else {
+    const read = JSON.parse(document_info(document)) as DocumentInfo;
+    known = { ...read, displayName: legible(read.displayName) };
+  }
+  infos.set(document, known);
+  if (infos.size > INFOS_KEPT) infos.delete(infos.keys().next().value!);
+  return known;
 }
 
 /// The sessions of communities whose names no key on this device opens
