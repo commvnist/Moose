@@ -2,7 +2,6 @@ package io.github.commvnist.moose;
 
 import java.net.URI;
 import java.net.URISyntaxException;
-import java.util.List;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -134,15 +133,15 @@ final class Routes {
 
     /**
      * Whether a page at `from` may move the view to `to`. The setup page opens
-     * links and the servers this device holds an account on; an app page
+     * links and servers' front pages, where people sign in; an app page
      * opens other app pages, and another server's root only with its door. A
      * page behind a door is asked about as `pageOf` gives it.
      */
-    static boolean mayNavigate(String from, String to, List<String> servers) {
+    static boolean mayNavigate(String from, String to) {
         URI source = parse(from);
         if (source == null || parse(to) == null) return false;
         if ((source.getScheme() + "://" + source.getAuthority()).equals(SETUP_ORIGIN)) {
-            return linkToOpen(to) != null || (isAppRoot(to) && servers.contains(appOrigin(to)));
+            return linkToOpen(to) != null || isAppRoot(to);
         }
         if (!isAppPage(from) || !isAppPage(to)) return false;
         return !pathOf(parse(to)).equals("/") || appOrigin(to).equals(appOrigin(from)) || linkToOpen(to) != null;

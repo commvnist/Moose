@@ -137,7 +137,7 @@ final class AppWebViewClient extends BridgeWebViewClient {
         String asked = request.getUrl().toString();
         // Behind a door: opened at the page's own address, never asked of the server.
         String to = Routes.pageOf(asked);
-        if (request.isForMainFrame() && Routes.mayNavigate(view.getUrl(), to, servers.list())) {
+        if (request.isForMainFrame() && Routes.mayNavigate(view.getUrl(), to)) {
             if (Routes.asksFirst(view.getUrl(), to)) {
                 askToLeave(context, to, () -> open(view, to));
                 return true;

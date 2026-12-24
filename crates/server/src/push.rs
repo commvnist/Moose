@@ -46,7 +46,7 @@ use moose_core::keys::PublicKey;
 use moose_proto::v1::{self as pb, ErrorCode};
 
 use crate::account::{Failure, bearer_hash, signed_in};
-use crate::community::{CommunityService, Failure as Refusal, Mentioned};
+use crate::community::{CommunityService, Failure as Refusal, Mentioned, Mentioner};
 use crate::config::Config;
 use crate::error::ApiError;
 use crate::error::ServerError;
@@ -876,7 +876,7 @@ pub async fn set_wake(
 pub async fn after_message(
     app: &Arc<App>,
     community: &CommunityService,
-    sender: Option<&PublicKey>,
+    sender: Mentioner<'_>,
     m: &pb::SendMessage,
     now: u64,
 ) {
@@ -916,7 +916,7 @@ pub async fn after_message(
         let Some(identity) = readers.devices.get(&device) else {
             continue;
         };
-        if Some(identity) == sender {
+        if matches!(sender, Mentioner::Known(sender) if sender == identity) {
             continue;
         }
         let why = match &mentioned {

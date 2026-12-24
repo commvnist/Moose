@@ -33,7 +33,7 @@ pub use call::{ADD_WAIT_MS, COMMIT_WAIT_MS, FrameKey, LEFT_GRACE_MS, UPDATE_EVER
 pub use catch_up::MAX_MEMBER_ENTRIES;
 pub use moose_core::status::Status;
 pub use sealed::Signing;
-use sealed::{DeletionPlan, Pay};
+use sealed::{DeletionPlan, Pay, TextPlan};
 use status::Statuses;
 pub use status::{Source, Wish};
 use telling::Telling;
@@ -897,8 +897,9 @@ enum Pending {
         slot: Id,
         /// The SHA-256 of the envelope sent.
         hash: [u8; 32],
-        /// Sent sealed, paid with tokens.
-        sealed: bool,
+        /// Sent sealed, paid with tokens of these channels and classes; none
+        /// signed in.
+        paid: Vec<(Id, Class)>,
         /// An earlier try of it may be what the server has stored.
         repeat: bool,
         /// It says nothing: an edit whose message was deleted.
@@ -987,6 +988,8 @@ enum Pending {
     },
     Upload {
         handle: u64,
+        /// The file, where it was paid for with tokens.
+        sealed: Option<Box<sealed::Upload>>,
     },
     RemoveUpload,
     SetWake,
@@ -1130,6 +1133,9 @@ struct Queued {
     quiet: bool,
     /// How long it stays, fixed as it was queued.
     lasting: Lasting,
+    /// The attach secret of each of its files, empty for one uploaded signed
+    /// in; none where all were.
+    secrets: Vec<Vec<u8>>,
     /// An older app queued it, and may have sent it with no deletion tag:
     /// it goes with none, as that app's try did, and so finds that try and
     /// no other. Known again after a restart from `queued_at`.
@@ -1156,6 +1162,7 @@ impl Queued {
             pay: Pay::Control,
             quiet: false,
             lasting: Lasting::default(),
+            secrets: Vec::new(),
             untagged: false,
         }
     }
@@ -1189,6 +1196,7 @@ impl Queued {
             pay: Pay::Control,
             quiet: false,
             lasting: Lasting::default(),
+            secrets: Vec::new(),
             untagged: false,
         }
     }
@@ -1285,6 +1293,7 @@ impl Queued {
                 .collect(),
             signing: self.signing.saved(),
             edit: self.edit.as_deref().cloned(),
+            attach_secrets: self.secrets.clone(),
         }
     }
 
@@ -1332,6 +1341,7 @@ impl Queued {
                 after: timer::counted(q.disappears_after),
                 since: q.target_time,
             },
+            secrets: q.attach_secrets,
             untagged: older,
         }
     }
@@ -3638,16 +3648,17 @@ impl Engine {
     /// passing frames from a new connection.
     pub fn disconnected(&mut self) {
         // An upload asked for and not yet answered never will be.
-        let lost: Vec<u64> = self
+        let mut lost = self.uploads_dropped();
+        let asked = self
             .requests
             .values()
             .map(|(pending, _)| pending)
             .chain(self.queue.iter().map(|(_, pending, _)| pending))
             .filter_map(|pending| match pending {
-                Pending::Upload { handle } => Some(*handle),
+                Pending::Upload { handle, .. } => Some(*handle),
                 _ => None,
-            })
-            .collect();
+            });
+        lost.extend(asked);
         for handle in lost {
             self.events.push(Event::UploadRefused {
                 handle,
@@ -4120,10 +4131,11 @@ impl Engine {
             slot,
             emptied: false,
             ..
-        } = *pending
+        } = pending
         else {
             return false;
         };
+        let (channel, slot) = (*channel, *slot);
         if !self.taken_back(channel) {
             return false;
         }
@@ -4318,6 +4330,10 @@ impl Engine {
             text.edit = Some(Box::new(waiting.edit));
         }
         text.queued_at = self.now;
+        text.secrets = self.secrets_of(text.files());
+        if text.secrets.iter().all(Vec::is_empty) {
+            text.secrets.clear();
+        }
         self.keep_queued(channel, text.saved());
         self.channels
             .entry(channel)
@@ -4782,15 +4798,13 @@ impl Engine {
         self.set_time(now_ms);
         self.uploads += 1;
         let handle = self.uploads;
-        self.request(
-            Pending::Upload { handle },
-            Request::CreateUpload(pb::CreateUpload {
-                channel,
-                size,
-                read_hash,
-                payment: None,
-            }),
-        );
+        self.upload(sealed::Upload {
+            handle,
+            channel,
+            size,
+            read_hash,
+            refusals: 0,
+        });
         self.pump();
         handle
     }
@@ -4799,15 +4813,23 @@ impl Engine {
     /// up, so they stop counting against this member's waiting files at once.
     fn give_up(&mut self, channel: Id, text: &Queued) {
         self.done_with(channel, text);
-        for a in text.files() {
-            self.request(
-                Pending::RemoveUpload,
-                Request::RemoveUpload(pb::RemoveUpload {
-                    blob: a.blob.clone(),
-                    attach_secret: Vec::new(),
-                }),
-            );
+        for (i, a) in text.files().iter().enumerate() {
+            let known = self.secret_done(&a.blob);
+            let kept = text.secrets.get(i).cloned();
+            self.drop_upload(a.blob.clone(), kept.or(known).unwrap_or_default());
         }
+    }
+
+    /// Gives up the upload `blob`; `attach_secret` is empty for one uploaded
+    /// signed in.
+    fn drop_upload(&mut self, blob: Vec<u8>, attach_secret: Vec<u8>) {
+        self.request(
+            Pending::RemoveUpload,
+            Request::RemoveUpload(pb::RemoveUpload {
+                blob,
+                attach_secret,
+            }),
+        );
     }
 
     /// Asks this space's server to wake this device through its home
@@ -4829,13 +4851,8 @@ impl Engine {
     /// Gives up an upload not yet sent with a message.
     pub fn remove_upload(&mut self, blob: Vec<u8>, now_ms: u64) {
         self.set_time(now_ms);
-        self.request(
-            Pending::RemoveUpload,
-            Request::RemoveUpload(pb::RemoveUpload {
-                blob,
-                attach_secret: Vec::new(),
-            }),
-        );
+        let secret = self.secret_done(&blob);
+        self.drop_upload(blob, secret.unwrap_or_default());
         self.pump();
     }
 
@@ -5128,7 +5145,7 @@ impl Engine {
                     | Request::LeaveReport(_)
             )
         {
-            if let Pending::Upload { handle } = pending {
+            if let Pending::Upload { handle, .. } = pending {
                 self.events.push(Event::UploadRefused {
                     handle,
                     message: READING.into(),
@@ -5183,6 +5200,7 @@ impl Engine {
     fn pump(&mut self) {
         self.statuses_due();
         self.sealing_tick();
+        self.start_uploads();
         let elapsed = self.now_ms.saturating_sub(self.refilled_ms) as f64 / 1000.0;
         self.tokens = (self.tokens + elapsed * REQUESTS_PER_SECOND).min(REQUEST_BURST);
         self.refilled_ms = self.now_ms;
@@ -5507,13 +5525,14 @@ impl Engine {
                     channel,
                     slot,
                     hash,
-                    sealed,
+                    paid,
                     repeat,
                     names_key,
                     ..
                 },
                 Reply::MessageAccepted(a),
             ) => {
+                let sealed = !paid.is_empty();
                 self.slots.entry(slot).or_default().busy = false;
                 self.moved_on(slot);
                 self.server_clock.heard(a.server_time, self.now);
@@ -5540,6 +5559,9 @@ impl Engine {
                 self.tell_in(slot);
                 if let Some(Outgoing::Text(text)) = &sent {
                     self.done_with(channel, text);
+                    for file in text.files() {
+                        self.secret_done(&file.blob);
+                    }
                     if !a.deleted.contains(&a.id) {
                         self.name_in_deletion(channel, text, a.id, sealed, !repeat);
                     }
@@ -5659,7 +5681,8 @@ impl Engine {
                 self.restart_claimed(slot, lease.other);
             }
             (Pending::Groups, Reply::Groups(groups)) => self.named(groups),
-            (Pending::Upload { handle }, Reply::UploadReady(u)) => {
+            (Pending::Upload { handle, .. }, Reply::UploadReady(u)) => {
+                self.uploaded(&u.blob, u.attach_secret);
                 self.events.push(Event::UploadReady {
                     handle,
                     blob: u.blob,
@@ -5806,10 +5829,14 @@ impl Engine {
                 });
                 self.submit_next();
             }
-            Pending::Upload { handle } => self.events.push(Event::UploadRefused {
-                handle,
-                message: e.message,
-            }),
+            Pending::Upload { handle, sealed } => {
+                if !sealed.is_some_and(|upload| self.sealed_upload_refused(*upload, code)) {
+                    self.events.push(Event::UploadRefused {
+                        handle,
+                        message: e.message,
+                    });
+                }
+            }
             // The sweep deletes it either way.
             Pending::RemoveUpload => {}
             // A server that doesn't take it (an older one) gives this
@@ -6052,7 +6079,7 @@ impl Engine {
             Pending::Send {
                 channel,
                 slot,
-                sealed,
+                paid,
                 repeat,
                 ..
             } => {
@@ -6070,11 +6097,11 @@ impl Engine {
                     self.channels.get(&channel).and_then(|ch| ch.outbox.front()),
                     Some(Outgoing::Text(t)) if !t.deletes.is_empty()
                 );
-                let again = sealed
+                let again = !paid.is_empty()
                     && if deletion {
                         self.sealed_deletion_refused(channel, code)
                     } else {
-                        self.sealed_refused(channel, code)
+                        self.sealed_refused(channel, &paid, code)
                     };
                 let s = self.slots.entry(slot).or_default();
                 s.busy = false;
@@ -8973,16 +9000,22 @@ impl Engine {
             }
             return self.send_next(slot);
         }
-        // A text with no files goes sealed where the wallet pays for it;
-        // one waiting for tokens goes once they come. A relayed webhook
-        // post goes signed in: the server checks who may relay it. So does
-        // one that mentions anyone, @here too: the server knows who calls
-        // people, and wakes for a mention only from a sender it knows.
-        let plain = matches!(self.channels[&channel].outbox.front(),
-            Some(Outgoing::Text(t)) if t.files().is_empty()
-                && t.relay.is_none()
-                && !t.signed
-                && !mentions::mentions_anyone(t.body()));
+        // A text goes sealed where the wallet pays for it; one waiting for
+        // tokens goes once they come. A relayed webhook post goes signed in:
+        // the server checks who may relay it. So does one with a file that
+        // was uploaded signed in, whose uploader the server knows.
+        let plain = match self.channels[&channel].outbox.front() {
+            Some(Outgoing::Text(t)) if t.relay.is_none() && !t.signed => {
+                let files = t.files().len();
+                let sealed = t.secrets.iter().filter(|s| !s.is_empty()).count();
+                // About as long as it is sealed, or longer.
+                let bytes = t.content.encoded_len() + self.own_profile.len() + 1024;
+                let bytes = bytes.next_power_of_two() + 256;
+                (sealed == files).then(|| (files > 0, mentions::wake_hints(t.body()), bytes))
+            }
+            _ => None,
+        };
+        let mut mention = None;
         let deletion = match self.channels[&channel].outbox.front() {
             // One that went signed in stays so, as a text does.
             Some(Outgoing::Text(t)) if !t.deletes.is_empty() && t.signed => {
@@ -9014,10 +9047,14 @@ impl Engine {
                     return self.send_next(slot);
                 }
             }
-        } else if plain {
-            match self.sealed_plan(channel) {
-                Some(seal) => seal.then_some(Class::Send),
-                None => {
+        } else if let Some((files, wake, bytes)) = plain {
+            match self.text_plan(channel, files, wake.as_ref(), bytes) {
+                TextPlan::Sealed { class, mention: of } => {
+                    mention = of;
+                    Some(class)
+                }
+                TextPlan::Signed => None,
+                TextPlan::Wait => {
                     self.idle(slot);
                     return Ok(());
                 }
@@ -9094,6 +9131,10 @@ impl Engine {
         };
         let attachments = match next {
             Outgoing::Text(text) => text.files().iter().map(|a| a.blob.clone()).collect(),
+            Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => vec![],
+        };
+        let attach_secrets = match next {
+            Outgoing::Text(text) => text.secrets.clone(),
             Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => vec![],
         };
         let (delete_tag, deletes) = match next {
@@ -9178,7 +9219,8 @@ impl Engine {
         };
         let hash = moose_core::encryption::envelope_hash(&envelope);
         // One too long for the tokens held goes signed in.
-        let payment = seal.and_then(|class| self.pay(channel, class, envelope.len()));
+        let count = moose_core::tokens::tokens_for_message(envelope.len());
+        let payment = seal.and_then(|class| self.pay(channel, class, count));
         if deletion.is_some() && seal.is_some() && payment.is_none() {
             // Not one that deletes: it would tell who sent the messages.
             if let Some(Outgoing::Text(t)) = self
@@ -9191,6 +9233,10 @@ impl Engine {
             return self.send_next(slot);
         }
         let sealed = payment.is_some();
+        let mention = mention.filter(|_| sealed);
+        let mention_payment = mention.and_then(|(of, class)| self.pay(of, class, 1));
+        let paid = seal.filter(|_| sealed).map(|class| (channel, class));
+        let paid = paid.into_iter().chain(mention).collect();
         let mut repeat = false;
         if let Some(Outgoing::Text(text)) = self
             .channels
@@ -9211,7 +9257,7 @@ impl Engine {
                 channel,
                 slot,
                 hash,
-                sealed,
+                paid,
                 repeat,
                 emptied: taken_back,
                 names_key: carried_names_key,
@@ -9229,7 +9275,8 @@ impl Engine {
                 webhook_post,
                 quiet,
                 payment,
-                attach_secrets: Vec::new(),
+                attach_secrets,
+                mention_payment,
                 delete_tag,
                 deletes,
                 disappears_after,
@@ -12212,7 +12259,7 @@ mod tests {
                 channel: 1,
                 slot: 1,
                 hash: [0; 32],
-                sealed: false,
+                paid: Vec::new(),
                 repeat: false,
                 emptied: false,
                 names_key: None,
@@ -12263,7 +12310,7 @@ mod tests {
                 channel: 1,
                 slot: 1,
                 hash: [0; 32],
-                sealed: false,
+                paid: Vec::new(),
                 repeat: false,
                 emptied: false,
                 names_key: None,
@@ -12346,7 +12393,7 @@ mod tests {
                 channel: 1,
                 slot: 1,
                 hash: [0; 32],
-                sealed: false,
+                paid: Vec::new(),
                 repeat: false,
                 emptied: false,
                 names_key: None,

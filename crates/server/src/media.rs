@@ -278,12 +278,15 @@ impl Media {
         self.dir.join(format!("{}.{space:x}.part", hex(id)))
     }
 
-    /// Charges `amount` bytes to `member`'s upload allowance, if it holds
-    /// them.
-    pub(crate) fn charge(&self, member: &PublicKey, amount: f64) -> bool {
-        self.allowance
-            .take_amount(member, std::time::Instant::now(), amount)
-            .is_ok()
+    /// Charges `bytes` of sealed uploads to `member`'s upload allowance, if
+    /// it holds them: as many as signed in ([`Media::costs`]).
+    pub(crate) async fn charge(&self, member: &PublicKey, bytes: u64) -> Result<bool, ServerError> {
+        let used: i64 = sqlx::query_scalar("SELECT bytes FROM media_usage")
+            .fetch_one(&self.pool)
+            .await?;
+        let amount = self.costs(bytes, used as u64);
+        let now = Instant::now();
+        Ok(self.allowance.take_amount(member, now, amount).is_ok())
     }
 
     /// Whether `size` more bytes of copies from `from` fit within the share

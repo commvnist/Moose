@@ -8,6 +8,32 @@ doesn't exist.
 
 ## [Unreleased]
 
+To update a server from 0.9.0 or later, run `sudo moose update`. Files and
+mentions go without their sender once both the server and the sender's app have
+this version; until then they go as before.
+
+### Added
+
+- **Sign in to the desktop and Android apps by your server's name.** Type
+  `chat.example` on the first page, then your name and password. Until now the
+  page took only an invite or a setup link, which nobody who already had an
+  account was likely to have.
+
+### Changed
+
+- **In a community's channels, the server isn't told who sent a file, or who
+  mentioned someone.** Plain messages went so already. It still learns whom a
+  message mentions, to notify them. A channel with slow mode is the exception.
+- **Calls don't give away when you speak.** Your app sends the same number of
+  packets of the same size in silence as in speech, no longer tells the call
+  server how loud you are, and with push to talk sends silence while the key
+  isn't held. A call uses more data for it: about 60 MB an hour for each person
+  you hear, and as much for what you send.
+- **Voice is sent at 96 kbps, or 128 with "High".** The 64 kbps setting is gone:
+  below about 80 kbps the way speech is coded shows in each packet.
+- **A member can send some 30 messages an hour that notify others without the
+  server knowing the sender.** More than that are sent with it.
+
 ## [0.13.0] - 2026-12-24
 
 To update a server from 0.9.0 or later, run `sudo moose update`. What is new is

@@ -4268,6 +4268,107 @@ fn sealed_text(
     })
 }
 
+/// A sealed message that names people shows a token for it, spent with the
+/// message's own: one alone is refused, as is another class's, and one spent.
+#[tokio::test]
+async fn a_sealed_mention_is_paid_with_a_token_of_its_own() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let epoch = group.epoch();
+    let (answer, tokens) = fetch_tokens(
+        &mut client,
+        &[
+            (Class::Send, channel, 4),
+            (Class::Mention, 0, 2),
+            (Class::MentionAll, channel, 1),
+        ],
+    )
+    .await;
+    let everyone = pb::Wake {
+        everyone: true,
+        ..Default::default()
+    };
+    let named = pb::Wake {
+        identities: vec![owner.id().to_vec()],
+        ..Default::default()
+    };
+    let text = |n: usize, wake: Option<pb::Wake>, mention: &Token| {
+        Request::SendMessage(pb::SendMessage {
+            channel,
+            epoch,
+            envelope: vec![1; 64],
+            send_id: vec![u8::try_from(n).unwrap(); 16],
+            payment: Some(payment(&answer, &tokens[0][n..n + 1])),
+            mention_payment: Some(payment(&answer, std::slice::from_ref(mention))),
+            wake,
+            ..Default::default()
+        })
+    };
+    let spent = async || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM spent_tokens")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap()
+    };
+    // Names nobody, or is paid with a token for something else.
+    let err = sealed(&server, text(0, None, &tokens[1][0]))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::Malformed);
+    let err = sealed(&server, text(0, Some(named.clone()), &tokens[0][3]))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    assert_eq!(spent().await, 0);
+    sealed(&server, text(0, Some(named.clone()), &tokens[1][0]))
+        .await
+        .unwrap();
+    assert_eq!(spent().await, 2);
+    let err = sealed(&server, text(1, Some(named), &tokens[1][0]))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    // For everyone with either: the lesser token wakes fewer.
+    sealed(&server, text(1, Some(everyone.clone()), &tokens[2][0]))
+        .await
+        .unwrap();
+    sealed(&server, text(2, Some(everyone), &tokens[1][1]))
+        .await
+        .unwrap();
+    assert_eq!(spent().await, 6);
+}
+
+/// The tokens that let a member wake others without saying who they are run
+/// out within the hour, and one who may not mention everyone gets none for it.
+#[tokio::test]
+async fn mention_tokens_are_few_and_only_for_who_may_mention() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, _group, _) = channel_with_group(&owner, &mut client).await;
+    let mut given = 0;
+    for _ in 0..12 {
+        let (_, tokens) = fetch_tokens(&mut client, &[(Class::Mention, 0, 8)]).await;
+        given += tokens[0].len();
+    }
+    assert!((16..=64).contains(&given), "{given} tokens");
+    let (_, more) = fetch_tokens(&mut client, &[(Class::MentionAll, channel, 8)]).await;
+    let (_, texts) = fetch_tokens(&mut client, &[(Class::Send, channel, 8)]).await;
+    assert_eq!(more[0].len() % 8, 0);
+    assert_eq!(texts[0].len(), 8, "texts still go");
+
+    let erin = Person::new();
+    let entry = client.entry(&owner.identity, invite(b"welcome")).await;
+    client.submit(entry).await.unwrap();
+    let (mut at_erin, _) = Client::login(&server, &erin).await;
+    let entry = at_erin.entry(&erin.identity, join(&erin, b"welcome")).await;
+    at_erin.submit(entry).await.unwrap();
+    let (_, tokens) = fetch_tokens(
+        &mut at_erin,
+        &[(Class::Mention, 0, 1), (Class::MentionAll, channel, 1)],
+    )
+    .await;
+    assert_eq!((tokens[0].len(), tokens[1].len()), (1, 0));
+}
+
 /// Told to update as one signed in is, and only a sender who paid is.
 #[tokio::test]
 async fn a_sealed_message_that_states_no_lifetime_is_refused_while_messages_disappear() {

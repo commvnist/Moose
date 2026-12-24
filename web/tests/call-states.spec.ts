@@ -81,7 +81,7 @@ const livekit = `
     lk.asked = options;
     const track = new AudioContext().createMediaStreamDestination().stream.getAudioTracks()[0];
     const microphone = {
-      mediaStreamTrack: track, isMuted: false, stop() { track.stop(); }, getProcessor() {}, async getSenderStats() {}, async stopProcessor() {},
+      mediaStreamTrack: track, mediaStreamID: track.id, isMuted: false, stop() { track.stop(); }, getProcessor() {}, async getSenderStats() {}, async stopProcessor() {},
       async mute() { this.isMuted = true; track.enabled = false; },
       async unmute() { this.isMuted = false; track.enabled = true; },
     };
@@ -256,6 +256,49 @@ test("a voice is captured in mono, so a microphone on one side of a stereo devic
   const app = await open(page);
   await ringing(app);
   expect(await app.lk((lk) => lk.asked)).toMatchObject({ echoCancellation: true, channelCount: 1 });
+});
+
+test("with push to talk the microphone stays on as silence, and only a mute takes it off", async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem("moose.voice", JSON.stringify({ mode: "ptt", talkKey: "F8" }));
+    // What the page tells the worker that encrypts the call's packets.
+    const told: unknown[] = [];
+    Object.assign(window, { told });
+    const post = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function (this: Worker, message: any, ...rest: any[]) {
+      if (message?.kind === "hush") told.push(message);
+      return (post as any).call(this, message, ...rest);
+    };
+  });
+  const app = await open(page);
+  await app.call();
+  await token(app);
+  await keys(app, ["mine", ME]);
+  await expect(app.state).toHaveText("Calling…");
+  /// Whether the call server is told that the microphone is off, whether it
+  /// hears anything, and whether silence is sent in its place.
+  const microphone = () =>
+    page.evaluate(() => {
+      const { microphone } = (window as any).lk;
+      const told = (window as any).told.filter((m: any) => m.track === microphone?.mediaStreamID);
+      return { off: microphone?.isMuted, hears: microphone?.mediaStreamTrack.enabled, silence: told.at(-1)?.on };
+    });
+  const waiting = { off: false, hears: false, silence: true };
+  await expect.poll(microphone, "before the key is first held").toEqual(waiting);
+  await page.keyboard.down("F8");
+  await expect.poll(microphone).toEqual({ off: false, hears: true, silence: false });
+  await page.keyboard.up("F8");
+  await page.clock.runFor(1_000);
+  await expect.poll(microphone).toEqual(waiting);
+  await app.mute.click();
+  await expect.poll(microphone).toEqual({ off: true, hears: false, silence: true });
+  await page.keyboard.down("F8");
+  await page.clock.runFor(1_000);
+  expect(await heard(app), "muted, whatever key is held").toBe(false);
+  await page.keyboard.up("F8");
+  await page.clock.runFor(1_000);
+  await app.mute.click();
+  await expect.poll(microphone).toEqual(waiting);
 });
 
 test("a caller waits for someone who answers at the last moment, and no longer for no one", async ({ page }) => {

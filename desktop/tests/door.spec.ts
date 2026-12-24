@@ -51,7 +51,7 @@ test("the setup page isn't told how long the computer wasn't used", async () => 
 });
 
 test("a server's link with its door opens the page at its own address", async () => {
-  await page.getByLabel("Invite, server or setup link").fill(` ${origin}/${DOOR}/ `);
+  await page.getByLabel("Server address or link").fill(` ${origin}/${DOOR}/ `);
   await page.getByRole("button", { name: "Continue" }).click();
   await page.waitForURL(`${origin}/#!${DOOR}`);
   await expect(page).toHaveTitle(/Moose/);

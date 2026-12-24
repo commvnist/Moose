@@ -31,7 +31,7 @@ use tokio::sync::{MutexGuard, Semaphore, SemaphorePermit};
 
 use crate::Outgoing;
 use crate::bus::Events;
-use crate::community::{CommunityService, Failure};
+use crate::community::{CommunityService, Failure, MayMention};
 use crate::error::{ApiError, ServerError};
 use crate::identity::Session;
 use crate::limits::{Episodes, Limiter};
@@ -1662,14 +1662,16 @@ impl Delivery {
 
     /// Stores and forwards a sealed message at the group's current epoch.
     /// A message whose `send_id` this device already stored here is not
-    /// stored again: the first one's acceptance answers it.
+    /// stored again: the first one's acceptance answers it. Also answers
+    /// whom a sealed message wakes by naming them: nobody, for one that was
+    /// stored before, whose tokens aren't looked at.
     pub async fn send(
         &self,
         community: &CommunityService,
         sender: Sender<'_>,
         m: &pb::SendMessage,
         now: u64,
-    ) -> Result<pb::MessageAccepted, Failure> {
+    ) -> Result<(pb::MessageAccepted, MayMention), Failure> {
         if !(m.send_id.is_empty() || m.send_id.len() == 16) {
             return Err(ApiError::malformed().into());
         }
@@ -1678,13 +1680,27 @@ impl Delivery {
         // slow mode are judged by who sends, so those go signed in.
         let (sender_device, uploaders) = match sender {
             Sender::Signed(session) => {
-                if m.payment.is_some() || !m.attach_secrets.is_empty() {
+                // A file uploaded sealed can go with a message that has to
+                // be signed in after all: its secret shows whose it is.
+                let secrets = &m.attach_secrets;
+                if m.payment.is_some()
+                    || m.mention_payment.is_some()
+                    || !(secrets.is_empty()
+                        || community.space() == 0 && secrets.len() == m.attachments.len())
+                {
                     return Err(ApiError::malformed().into());
                 }
-                (
-                    session.device.to_vec(),
-                    vec![*session.identity.as_bytes(); m.attachments.len()],
-                )
+                let mine = *session.identity.as_bytes();
+                let uploaders = if secrets.is_empty() {
+                    vec![mine; m.attachments.len()]
+                } else {
+                    let of = |s: &Vec<u8>| match s.is_empty() {
+                        true => Ok(mine),
+                        false => crate::sealed::uploader_of(s),
+                    };
+                    secrets.iter().map(of).collect::<Result<_, _>>()?
+                };
+                (session.device.to_vec(), uploaders)
             }
             Sender::Sealed(_) => {
                 if community.space() != 0 || m.attach_secrets.len() != m.attachments.len() {
@@ -1737,14 +1753,14 @@ impl Delivery {
         if let Some(accepted) = self.sent_before(community, &sender_device, m).await?
             && (matches!(sender, Sender::Signed(_)) || !accepted.deleted.contains(&accepted.id))
         {
-            return Ok(accepted);
+            return Ok((accepted, MayMention::NoOne));
         }
         // Looked for after the row, which a deletion takes away as it leaves
         // the mark. A sealed sender is told once their tokens are checked.
         if matches!(sender, Sender::Signed(_)) {
             let mut conn = self.pool.acquire().await.map_err(ServerError::from)?;
             if let Some(accepted) = deleted_before(&mut conn, sp(community), m).await? {
-                return Ok(accepted);
+                return Ok((accepted, MayMention::NoOne));
             }
         }
         let paid = match sender {
@@ -1768,18 +1784,17 @@ impl Delivery {
                 } else {
                     moose_core::tokens::Class::SendFiles
                 };
-                Some(
-                    crate::sealed::check(
-                        tokens,
-                        community,
-                        m.payment.as_ref(),
-                        class,
-                        m.channel,
-                        moose_core::tokens::tokens_for_message(m.envelope.len()),
-                        now,
-                    )
-                    .await?,
+                let paid = crate::sealed::check(
+                    tokens,
+                    community,
+                    m.payment.as_ref(),
+                    class,
+                    m.channel,
+                    moose_core::tokens::tokens_for_message(m.envelope.len()),
+                    now,
                 )
+                .await?;
+                Some(crate::sealed::check_mentions(tokens, community, m, paid, now).await?)
             }
         };
         // A sealed sender's tokens stand for its right to send: issued for
@@ -1919,7 +1934,7 @@ impl Delivery {
         paid: Option<crate::sealed::Paid>,
         m: &pb::SendMessage,
         now: u64,
-    ) -> Result<pb::MessageAccepted, Failure> {
+    ) -> Result<(pb::MessageAccepted, MayMention), Failure> {
         let files = &m.attachments;
         let marks = match sender {
             Sender::Signed(session) if community.is_conversation() && !files.is_empty() => {
@@ -1968,13 +1983,13 @@ impl Delivery {
         // anything else is charged once stored with its files, and a refused
         // charge rolls the row back.
         if let Some(accepted) = self.sent_before(community, sender_device, m).await? {
-            return Ok(accepted);
+            return Ok((accepted, MayMention::NoOne));
         }
         // After a sealed sender's tokens, so only a reader is told.
         if matches!(sender, Sender::Sealed(_))
             && let Some(accepted) = deleted_before(&mut tx, sp(community), m).await?
         {
-            return Ok(accepted);
+            return Ok((accepted, MayMention::NoOne));
         }
         // A relayed webhook post isn't the relaying member's own words.
         if let Sender::Signed(session) = sender
@@ -2134,10 +2149,9 @@ impl Delivery {
         let Some(id) = id else {
             // An earlier try of it was stored meanwhile, by another process.
             drop(tx);
-            return self
-                .sent_before(community, sender_device, m)
-                .await?
-                .ok_or_else(|| ServerError::Corrupt("a repeated message vanished".into()).into());
+            let before = self.sent_before(community, sender_device, m).await?;
+            let vanished = || ServerError::Corrupt("a repeated message vanished".into());
+            return Ok((before.ok_or_else(vanished)?, MayMention::NoOne));
         };
         // Was it the newest until now, it stayed.
         if let Some(newest) = deleted.iter().max() {
@@ -2219,11 +2233,12 @@ impl Delivery {
                 pb::event::Event::Message(stored),
             ));
         }
-        Ok(pb::MessageAccepted {
+        let accepted = pb::MessageAccepted {
             id: u(id),
             server_time: now,
             deleted,
-        })
+        };
+        Ok((accepted, paid.map(|p| p.mentions).unwrap_or_default()))
     }
 
     /// The acceptance of the message already stored here with `m`'s send id

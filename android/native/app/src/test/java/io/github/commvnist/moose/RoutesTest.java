@@ -5,14 +5,12 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
-import java.util.List;
 import org.junit.Test;
 
 /** The checks that decide which addresses run as the app (desktop/tests/routes.test.js). */
 public class RoutesTest {
     private static final String SETUP = "https://localhost/?servers=https%3A%2F%2Fchat.example";
     private static final String HOME = "https://chat.example/";
-    private static final List<String> SAVED = List.of("https://chat.example");
 
     @Test
     public void onlyInviteAndSetupLinksOpenFromTheSetupPage() {
@@ -39,12 +37,12 @@ public class RoutesTest {
 
     @Test
     public void anAppPageMovesToLinksNotToOtherSites() {
-        assertTrue(Routes.mayNavigate(HOME, "https://chat.example/", SAVED));
-        assertTrue(Routes.mayNavigate(HOME, "https://home.example/join?server=chat.example#code", SAVED));
-        assertTrue(Routes.mayNavigate(HOME, "https://b.example/invite#code", SAVED));
-        assertFalse(Routes.mayNavigate(HOME, "https://news.example/", SAVED));
-        assertFalse(Routes.mayNavigate(HOME, "https://news.example/article", SAVED));
-        assertFalse(Routes.mayNavigate("https://chat.example/v1/x", "https://chat.example/", SAVED));
+        assertTrue(Routes.mayNavigate(HOME, "https://chat.example/"));
+        assertTrue(Routes.mayNavigate(HOME, "https://home.example/join?server=chat.example#code"));
+        assertTrue(Routes.mayNavigate(HOME, "https://b.example/invite#code"));
+        assertFalse(Routes.mayNavigate(HOME, "https://news.example/"));
+        assertFalse(Routes.mayNavigate(HOME, "https://news.example/article"));
+        assertFalse(Routes.mayNavigate("https://chat.example/v1/x", "https://chat.example/"));
     }
 
     /** Going there ends a call, so a link in a message must not do it by itself. */
@@ -60,11 +58,12 @@ public class RoutesTest {
     }
 
     @Test
-    public void theSetupPageOpensLinksAndSavedServersOnly() {
-        assertTrue(Routes.mayNavigate(SETUP, "https://b.example/invite#code", SAVED));
-        assertTrue(Routes.mayNavigate(SETUP, "https://chat.example/", SAVED));
-        assertFalse(Routes.mayNavigate(SETUP, "https://news.example/", SAVED));
-        assertFalse(Routes.mayNavigate(SETUP, "https://chat.example/v1/x", SAVED));
+    public void theSetupPageOpensLinksAndServersFrontPages() {
+        assertTrue(Routes.mayNavigate(SETUP, "https://b.example/invite#code"));
+        assertTrue(Routes.mayNavigate(SETUP, "https://chat.example/"));
+        assertTrue(Routes.mayNavigate(SETUP, "https://b.example/"));
+        assertFalse(Routes.mayNavigate(SETUP, "http://b.example/"));
+        assertFalse(Routes.mayNavigate(SETUP, "https://chat.example/v1/x"));
     }
 
     @Test
@@ -130,7 +129,7 @@ public class RoutesTest {
         String home = behind("https://chat.example/join?server=b.example#code!{D}");
         assertEquals(home, Routes.pageOf(home));
         assertTrue(Routes.isAppPage(home));
-        assertTrue(Routes.mayNavigate(invite, home, SAVED));
+        assertTrue(Routes.mayNavigate(invite, home));
         assertFalse(Routes.asksFirst(invite, home));
         assertTrue(Routes.asksFirst(HOME, home));
     }
@@ -138,11 +137,11 @@ public class RoutesTest {
     @Test
     public void anotherServersRootOpensOnlyWithItsDoorAndIsKeptOnlyOnceTheDoorIsGone() {
         String root = behind("https://b.example/#!{D}");
-        assertTrue(Routes.mayNavigate(HOME, root, SAVED));
-        assertTrue(Routes.mayNavigate(SETUP, root, SAVED));
+        assertTrue(Routes.mayNavigate(HOME, root));
+        assertTrue(Routes.mayNavigate(SETUP, root));
         assertTrue(Routes.asksFirst(HOME, root));
-        assertFalse(Routes.mayNavigate(HOME, behind("https://b.example/#x!{D}"), SAVED));
-        assertFalse(Routes.mayNavigate(HOME, behind("https://chat.example/{D}/"), SAVED));
+        assertFalse(Routes.mayNavigate(HOME, behind("https://b.example/#x!{D}")));
+        assertFalse(Routes.mayNavigate(HOME, behind("https://chat.example/{D}/")));
         assertFalse(Routes.isAppPage(behind("https://chat.example/{D}/")));
         assertTrue(Routes.isAppRoot(HOME));
         assertFalse(Routes.isAppRoot(root));

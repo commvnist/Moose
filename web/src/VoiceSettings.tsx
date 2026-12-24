@@ -37,9 +37,8 @@ const MODES: { value: VoiceMode; name: string; about: string }[] = [
 ];
 
 const QUALITIES: { value: AudioQuality; name: string; detail: string }[] = [
-  { value: "standard", name: "Standard", detail: "64 kbps" },
-  { value: "high", name: "High", detail: "96 kbps" },
-  { value: "max", name: "Max", detail: "128 kbps" },
+  { value: "high", name: "Standard", detail: "96 kbps" },
+  { value: "max", name: "High", detail: "128 kbps" },
 ];
 
 const SCREENS: { value: ScreenQuality; name: string; about: string }[] = [

@@ -109,12 +109,20 @@ const PICKER_HEADERS = {
   "referrer-policy": "no-referrer",
 };
 
-/// The setup page's, and the website check's.
-const SETUP_HEADERS = {
+/// The website check's.
+const CHECK_HEADERS = {
   "content-security-policy":
     "default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   "x-content-type-options": "nosniff",
   "referrer-policy": "no-referrer",
+};
+
+/// The setup page's, which asks the server someone names whether it is one.
+/// Its own policy (setup/index.html) says which addresses it may ask.
+const SETUP_HEADERS = {
+  ...CHECK_HEADERS,
+  "content-security-policy":
+    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src https: http:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
 };
 
 /// The files under `dir`, by the path they are served at ("/assets/x.js").
@@ -527,7 +535,7 @@ async function serveApp(/** @type {Electron.Session} */ ses) {
     if (url.host === "check") {
       // In the setup page's styles, which it shares.
       const file = check.get(url.pathname) ?? (url.pathname.endsWith(".css") ? setup.get(url.pathname) : undefined);
-      return file && !file.endsWith(".cjs") ? respond(file, SETUP_HEADERS) : new Response("Not found", { status: 404 });
+      return file && !file.endsWith(".cjs") ? respond(file, CHECK_HEADERS) : new Response("Not found", { status: 404 });
     }
     const file = url.host === "setup" ? setup.get(url.pathname) : undefined;
     return file ? respond(file, SETUP_HEADERS) : new Response("Not found", { status: 404 });

@@ -16,6 +16,7 @@ use common::kept::*;
 use common::*;
 use hkdf::Hkdf;
 use moose_core::encryption::GroupMode;
+use moose_server::community::{MayMention, Mentioner};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -333,25 +334,48 @@ async fn a_device_whose_wake_from_elsewhere_was_held_back_is_woken_once_it_may_b
     c.erin_browser.none().await;
 }
 
-/// A message sent with no sender wakes nobody for being named in it, only
-/// those who asked for every message.
+/// A message sent with no sender wakes those it names only as far as its
+/// token pays for, and those who asked for every message.
 #[tokio::test]
-async fn a_message_with_no_sender_wakes_nobody_it_names() {
-    for (level, wakes) in [
-        (pb::WakeLevel::Mentions, None),
-        (pb::WakeLevel::All, Some("all")),
+async fn a_message_with_no_sender_wakes_whom_its_token_pays_for() {
+    let all = Some(pb::Wake {
+        everyone: true,
+        ..Default::default()
+    });
+    for (level, may, named, wakes) in [
+        (pb::WakeLevel::Mentions, MayMention::NoOne, None, None),
+        (pb::WakeLevel::All, MayMention::NoOne, None, Some("all")),
+        (
+            pb::WakeLevel::Mentions,
+            MayMention::Named,
+            None,
+            Some("mention"),
+        ),
+        (
+            pb::WakeLevel::Mentions,
+            MayMention::Named,
+            all.clone(),
+            None,
+        ),
+        (
+            pb::WakeLevel::Mentions,
+            MayMention::Everyone,
+            all,
+            Some("mention"),
+        ),
     ] {
         let mut c = community(level).await;
         let sent = pb::SendMessage {
             channel: c.general,
             epoch: c.epoch,
             envelope: vec![1, 2, 3],
-            wake: mention(&c.erin),
+            wake: named.or_else(|| mention(&c.erin)),
             ..Default::default()
         };
         // As `/v1/sealed` does once it stored one.
         let app = &c.server.app;
-        moose_server::push::after_message(app, &app.community, None, &sent, 0).await;
+        moose_server::push::after_message(app, &app.community, Mentioner::Sealed(may), &sent, 0)
+            .await;
         match wakes {
             None => c.erin_browser.none().await,
             Some(kind) => assert_eq!(c.erin_browser.next().await["k"], kind),
@@ -372,7 +396,7 @@ async fn a_message_wakes_no_device_of_its_sender_s() {
     // As the gateway does once it stored one from another device of Erin's.
     let from = c.erin.identity.public();
     let app = &c.server.app;
-    moose_server::push::after_message(app, &app.community, Some(&from), &sent, 0).await;
+    moose_server::push::after_message(app, &app.community, Mentioner::Known(&from), &sent, 0).await;
     c.erin_browser.none().await;
     send(&mut c.at_bea, c.general, c.epoch, None).await;
     assert_eq!(c.erin_browser.next().await["k"], "all");

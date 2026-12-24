@@ -194,7 +194,7 @@ test.beforeAll(async () => {
   const link = `${ORIGIN}/claim#${out.match(/claim#(\S+)/)![1]}`;
   await app.close();
   ({ app, page } = await launch(READY, login.env));
-  await page.getByLabel("Invite, server or setup link").fill(link);
+  await page.getByLabel("Server address or link").fill(link);
   await page.getByRole("button", { name: "Continue" }).click();
   await page.getByLabel("Community name").fill("Book club");
   await page.getByLabel("What should people call you?").fill("Ada");
@@ -214,7 +214,7 @@ test.beforeAll(async () => {
   await page.getByRole("button", { name: "Close" }).click();
   mkdirSync(`${READY}-erin`, { recursive: true });
   const erin = await launch(`${READY}-erin`);
-  await erin.page.getByLabel("Invite, server or setup link").fill(invite);
+  await erin.page.getByLabel("Server address or link").fill(invite);
   await erin.page.getByRole("button", { name: "Continue" }).click();
   await erin.page.getByLabel("What should people call you?").fill("Erin");
   await erin.page.getByLabel("Choose a password").fill("battery staple horse");

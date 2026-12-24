@@ -495,8 +495,8 @@ message SendMessage {
   // Needs Attach Files as well as Send Messages.
   repeated bytes attachments = 6;
   // Whom the text mentions, so the server can wake their devices (SetWake).
-  // Not stored or logged. A non-control message only. Sent signed in: a
-  // sealed message is stored whatever it names, but wakes no one by it.
+  // Not stored or logged. A non-control message only. A sealed message
+  // wakes those it names only with `mention_payment`.
   Wake wake = 20;
   // Server-side indexes, so a thread or the pin lists list with one
   // GetHistory. Readers place messages by their sealed content alone.
@@ -514,7 +514,14 @@ message SendMessage {
   // its sealed CreateUpload returned. A sealed message is stored with an
   // empty sender device; SEND_SIGNED_IN for pins, or a channel with slow mode.
   TokenPayment payment = 30;
+  // Since 0.14 also signed in, with an empty one for each file this
+  // identity uploaded signed in.
   repeated bytes attach_secrets = 31;
+  // Sealed only, since 0.14: one more token, beside `payment`, for waking
+  // those `wake` names. MENTION wakes members, and members of roles anyone
+  // may mention; MENTION_ALL also @everyone and members of any role.
+  // Without it a sealed message is stored and wakes no one by `wake`.
+  TokenPayment mention_payment = 32;
   // The webhook post (GetWebhookPosts) this message relays, or 0. The
   // server deletes the post with the message's storing; a post already
   // gone (relayed by another device, expired, its webhook deleted) answers
@@ -802,18 +809,24 @@ message Response {
 // Space 0, a member's: tokens for each batch the member is entitled to now,
 // exactly as a signed-in request is judged (SEND: may send in `channel`;
 // SEND_FILES: and attach files; CONTROL: this device reads `channel`;
-// UPLOAD, channel 0: may attach files in some channel). At most 8 batches
+// UPLOAD, channel 0: may attach files in some channel; MENTION, channel 0:
+// a member not timed out; MENTION_ALL: may send in `channel` and mention
+// everyone there). At most 8 batches
 // of at most 64 inputs. The first 4 tokens a member gets for each channel
 // and class in an hour are free; the rest are charged to the hourly
 // allowances signed-in requests spend (4 KiB each to the store allowance;
-// UPLOAD 1 MiB each to the media allowance).
+// UPLOAD 1 MiB each to the media allowance, more as the space for files
+// fills; MENTION and MENTION_ALL to 30 an hour, both together).
+// A server from before 0.14 answers MALFORMED to a request that asks for
+// either of those two, whatever else it asks for.
 message GetSendTokens {
   repeated TokenBatch batches = 1;
 }
 
 message TokenBatch {
-  uint32 class = 1;            // 1 SEND, 2 SEND_FILES, 3 CONTROL, 4 UPLOAD
-  uint64 channel = 2;          // 0 for UPLOAD
+  // 1 SEND, 2 SEND_FILES, 3 CONTROL, 4 UPLOAD, 5 MENTION, 6 MENTION_ALL
+  uint32 class = 1;
+  uint64 channel = 2;          // 0 for UPLOAD and MENTION
   repeated bytes blinded = 3;  // POPRF blinded elements, 32 bytes each
 }
 

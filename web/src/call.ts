@@ -21,6 +21,7 @@ import { KeySchedule, SLOTS, type Keyring } from "./callKeys";
 import { mayPlay } from "./callMedia";
 import { OFFLINE_LIMIT_MS, REJOIN_DELAYS_MS, RejoinTries, rejoins, waitToRejoin } from "./callReconnect";
 import { isSilenced, onPersonVolumes, personVolume, Playback } from "./callVolume";
+import { type Hush, sendEvenly } from "./callSound";
 import { CallStore, type CallEnd, type CallPlace, type CallState, type CallStats, type Quality } from "./callState";
 import type { Client } from "./client";
 import { LevelMeter } from "./micLevel";
@@ -147,6 +148,7 @@ function loadLiveKit(): Promise<LiveKit> {
     (lk) => {
       // Below this it writes the call server's whole address to the console.
       lk.setLogLevel("warn");
+      sendEvenly();
       return lk;
     },
     (e: unknown) => {
@@ -238,6 +240,8 @@ interface Live {
   lk: LiveKit;
   state: CallState;
   room: Room | null;
+  /// Encrypts and decrypts the call's packets (callWorker.ts).
+  worker: Worker | null;
   provider: FrameKeys;
   keys: KeySchedule;
   meters: Map<string, Meter>;
@@ -482,6 +486,7 @@ export class Calls {
       lk,
       state,
       room: null,
+      worker: null,
       provider,
       keys: new KeySchedule(
         provider,
@@ -705,18 +710,27 @@ export class Calls {
 
   /// Stops the microphone at once. LiveKit's own way waits while it
   /// reconnects or publishes, when what is said may still be heard; a track
-  /// it has muted stays so when it is published or captured again.
+  /// it has muted stays so when it is published or captured again. With push
+  /// to talk it goes on as silence instead, so that nobody but the others in
+  /// the call can tell when the key is held.
   private silence(live: Live) {
     live.state.talking = false;
     const track = live.captured;
     if (!track) return;
     track.mediaStreamTrack.enabled = false;
-    void track.mute();
+    this.hush(live, track, true);
+    if (live.state.muted || !live.state.canSpeak) void track.mute();
+  }
+
+  /// Has the worker send silence for `track`, or what it hears: LiveKit
+  /// turns the microphone on by itself as it captures it again.
+  private hush(live: Live, track: LocalAudioTrack, on: boolean) {
+    live.worker?.postMessage({ kind: "hush", track: track.mediaStreamID, on } satisfies Hush);
   }
 
   /// Brings the microphone in line with mute and push to talk: captured
-  /// whenever unmuted, and sent only while it `sends`. With push to talk
-  /// the microphone is published already muted, so nothing is sent before
+  /// whenever unmuted, and heard only while it `sends`. With push to talk
+  /// the microphone is published as silence, so nothing is heard before
   /// the key is first held. What is chosen meanwhile counts, not what was
   /// when this began.
   private syncMicrophone(live: Live, failure = "Your microphone isn't available."): Promise<void> {
@@ -735,7 +749,7 @@ export class Calls {
           const track = await live.lk.createLocalAudioTrack(microphoneOptions());
           live.captured = track;
           try {
-            if (!this.sends(live)) await track.mute();
+            if (!this.sends(live)) this.silence(live);
             // Ended while the browser asked for the microphone.
             if (this.live !== live) throw new Error("the call ended");
             await participant.publishTrack(track, { source });
@@ -746,12 +760,15 @@ export class Calls {
             throw e;
           }
         }
-        if (this.sends(live)) {
+        if (state.canSpeak && !state.muted) {
           await participant.setMicrophoneEnabled(true);
-          const track = published();
+          const track = published() as LocalAudioTrack | undefined;
           // The talk key may have been let go meanwhile.
           if (!this.sends(live)) this.silence(live);
-          else if (track) track.mediaStreamTrack.enabled = true;
+          else if (track) {
+            this.hush(live, track, false);
+            track.mediaStreamTrack.enabled = true;
+          }
         }
         if (state.canSpeak && !state.muted) await this.denoise(live, false);
         if (this.sends(live)) state.talking = true;
@@ -988,6 +1005,7 @@ export class Calls {
     live.since ??= validFrom(token);
     const { Room, RoomEvent, Track, DisconnectReason } = live.lk;
     const { camera, speaker, quality } = voiceSettings();
+    live.worker = new Worker(new URL("./callWorker.ts", import.meta.url), { type: "module" });
     const room = new Room({
       audioCaptureDefaults: microphoneOptions(),
       ...(camera ? { videoCaptureDefaults: { deviceId: camera } } : {}),
@@ -997,16 +1015,16 @@ export class Calls {
       // the app shows video from the track itself.
       dynacast: true,
       publishDefaults: {
-        // Opus at the chosen bitrate, mono, with DTX for voice. RED is off
-        // under end-to-end encryption, so Opus's in-band FEC (on in
-        // browsers' default offer) covers lost packets.
+        // Opus at the chosen bitrate, mono, and sent alike whether anyone
+        // speaks or not (callSound.ts). RED is off under end-to-end
+        // encryption.
         audioPreset: { maxBitrate: AUDIO_BITRATE[quality] },
-        dtx: true,
+        dtx: false,
         forceStereo: false,
       },
       e2ee: {
         keyProvider: live.provider,
-        worker: new Worker(new URL("./callWorker.ts", import.meta.url), { type: "module" }),
+        worker: live.worker,
       },
     });
     live.room = room;

@@ -167,6 +167,9 @@ struct Double {
     /// Token fetches are refused MALFORMED without reaching the server,
     /// as a server from before sealed sending refuses them.
     refuse_tokens: bool,
+    /// Of those only the ones that ask for mention tokens, as a server from
+    /// before 0.14 refuses them.
+    refuse_mention_tokens: bool,
     /// Token fetches the device made.
     token_fetches: usize,
     /// Sealed requests the device posted, and the tries of them that
@@ -608,9 +611,10 @@ impl Peer {
                     self.double.swallowed.push(m.clone());
                     continue;
                 }
-                Some(Request::GetSendTokens(_)) => {
+                Some(Request::GetSendTokens(asked)) => {
                     self.double.token_fetches += 1;
-                    if self.double.refuse_tokens {
+                    let mentions = asked.batches.iter().any(|b| b.class > 4);
+                    if self.double.refuse_tokens || self.double.refuse_mention_tokens && mentions {
                         self.engine
                             .receive(&refuse(ErrorCode::Malformed).encode_to_vec(), self.clock())
                             .unwrap();
@@ -868,6 +872,48 @@ impl Peer {
             unreachable!()
         };
         *m
+    }
+
+    /// Uploads `bytes` for a message in `channel`: the file, ready to send.
+    async fn uploaded(
+        &mut self,
+        server: &TestServer,
+        channel: u64,
+        bytes: &[u8],
+    ) -> pb::Attachment {
+        use moose_core::attachment;
+        let (key, secret) = ([3u8; 32], moose_server::random_bytes::<32>());
+        let sealed = attachment::seal(&key, bytes);
+        let handle = self.engine.create_upload(
+            channel,
+            sealed.len() as u64,
+            attachment::read_hash(&secret).to_vec(),
+            self.clock(),
+        );
+        let Event::UploadReady { blob, token, .. } = self
+            .until(|e| matches!(e, Event::UploadReady { handle: h, .. } if *h == handle))
+            .await
+        else {
+            unreachable!()
+        };
+        let id: String = blob.iter().map(|b| format!("{b:02x}")).collect();
+        let put = reqwest::Client::new()
+            .put(format!("http://{}/v1/media/{id}", server.addr))
+            .bearer_auth(&token)
+            .body(sealed)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put.status().as_u16(), 204);
+        pb::Attachment {
+            blob,
+            read_secret: secret.to_vec(),
+            key: key.to_vec(),
+            name: "minutes.txt".into(),
+            r#type: "text/plain".into(),
+            size: bytes.len() as u64,
+            ..Default::default()
+        }
     }
 
     async fn send(&mut self, channel: u64, body: &str) {
@@ -11262,10 +11308,9 @@ async fn texts_in_a_slow_mode_channel_go_signed_in() {
     assert_eq!(owner_peer.double.sealed_posts, 0);
 }
 
-#[tokio::test]
-async fn a_text_that_mentions_anyone_goes_signed_in_and_a_plain_one_sealed() {
-    let (server, owner, mut owner_peer, general) = set_up().await;
-    owner_peer.engine.set_sealed_sending(true);
+/// The texts a member may name people in: everyone, who is online, `member`
+/// and a role anyone may mention, which this creates.
+async fn naming_texts(owner_peer: &mut Peer, member: &Person) -> [String; 4] {
     let now = owner_peer.clock();
     let loud = Change::CreateRole(pb::CreateRole {
         name: "loud".into(),
@@ -11276,28 +11321,129 @@ async fn a_text_that_mentions_anyone_goes_signed_in_and_a_plain_one_sealed() {
     owner_peer.run_for(Duration::from_secs(1)).await;
     let roles = &owner_peer.engine.community().unwrap().roles;
     let loud = roles.iter().find(|(_, r)| r.mentionable).unwrap().0;
-    let role = format!("<@&{loud}>");
-    // The server wakes for a mention only from a sender it knows, and open
-    // apps notify of @here.
-    let member: String = owner
+    let member: String = member
         .id()
         .as_bytes()
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    for named in [
-        "@everyone".into(),
-        "@here".into(),
-        format!("<@{member}>"),
-        role,
-    ] {
-        owner_peer
-            .send(general, &format!("{named} the hall is open"))
-            .await;
-        assert_eq!(sealed_texts(&server).await, 0, "a text naming {named}");
+    [
+        "@everyone the hall is open".into(),
+        "@here the hall is open".into(),
+        format!("<@{member}> the hall is open"),
+        format!("<@&{loud}> the hall is open"),
+    ]
+}
+
+#[tokio::test]
+async fn a_text_that_mentions_people_goes_sealed_as_any_other() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    let texts = naming_texts(&mut owner_peer, &owner).await;
+    owner_peer.engine.set_sealed_sending(true);
+    bob_peer.engine.set_sealed_sending(true);
+    for text in &texts {
+        owner_peer.send(general, text).await;
+        let read = alongside(&mut owner_peer, bob_peer.text(general, text)).await;
+        assert_eq!(read.sender, owner.id());
+        // Bob may not mention everyone: his goes sealed all the same, and
+        // wakes only whom he may.
+        let text = format!("{text}, says Bob");
+        alongside(&mut owner_peer, bob_peer.send(general, &text)).await;
     }
-    owner_peer.send(general, "and the kettle is on").await;
+    assert_eq!(sealed_texts(&server).await, 8);
+    assert_eq!(signed_texts(&server).await, 0);
+}
+
+/// A server from before 0.14 has no tokens for mentions, and takes a file
+/// uploaded sealed with sealed texts alone.
+#[tokio::test]
+async fn an_older_server_gets_files_and_mentions_signed_in_and_plain_texts_sealed() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    let texts = naming_texts(&mut owner_peer, &owner).await;
+    owner_peer.double.refuse_mention_tokens = true;
+    owner_peer.engine.set_sealed_sending(true);
+    owner_peer.send(general, &texts[2]).await;
+    assert_eq!(signed_texts(&server).await, 1);
+    let file = owner_peer.uploaded(&server, general, b"minutes").await;
+    owner_peer
+        .engine
+        .send_message(general, "the file", vec![file], now_ms());
+    alongside(&mut owner_peer, bob_peer.text(general, "the file")).await;
+    assert_eq!(signed_texts(&server).await, 2);
+    assert_eq!(sealed_texts(&server).await, 0);
+    owner_peer.send(general, "and a plain one").await;
     assert_eq!(sealed_texts(&server).await, 1);
+}
+
+/// Whether the server recorded `who` as the one that uploaded a file.
+async fn uploads_of(server: &TestServer, who: &Person) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM blobs WHERE uploader = $1")
+        .bind(who.id().to_vec())
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn files_go_with_no_word_of_who_sent_them_and_are_given_up_the_same_way() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    owner_peer.engine.set_sealed_sending(true);
+    let file = owner_peer.uploaded(&server, general, b"minutes").await;
+    owner_peer
+        .engine
+        .send_message(general, "the minutes", vec![file.clone()], now_ms());
+    let read = alongside(&mut owner_peer, bob_peer.text(general, "the minutes")).await;
+    assert_eq!(read.sender, owner.id());
+    assert_eq!(read.attachments, vec![file.clone()]);
+    assert_eq!(uploads_of(&server, &owner).await, 0);
+    assert_eq!(sealed_texts(&server).await, 1);
+    let blob_exists = async |blob: &[u8]| {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT count(*) > 0 FROM blobs WHERE id = $1 AND NOT removed",
+        )
+        .bind(blob)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+    };
+    assert!(blob_exists(&file.blob).await);
+
+    // One chosen and taken out again before it was sent.
+    let dropped = owner_peer.uploaded(&server, general, b"not this").await;
+    assert!(blob_exists(&dropped.blob).await);
+    owner_peer
+        .engine
+        .remove_upload(dropped.blob.clone(), now_ms());
+    owner_peer.run_for(Duration::from_secs(1)).await;
+    assert!(!blob_exists(&dropped.blob).await);
+    assert_eq!(uploads_of(&server, &owner).await, 0);
+}
+
+/// Where the text itself must be signed in, as with slow mode, a file
+/// uploaded before with no word of who did goes with it.
+#[tokio::test]
+async fn a_file_uploaded_sealed_goes_with_a_text_that_must_be_signed_in() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    owner_peer.engine.set_sealed_sending(true);
+    let file = owner_peer.uploaded(&server, general, b"minutes").await;
+    owner_peer.engine.change(
+        Change::EditChannel(pb::EditChannel {
+            channel: general,
+            slowmode_seconds: Some(5),
+            ..Default::default()
+        }),
+        now_ms(),
+    );
+    owner_peer
+        .until(|e| matches!(e, Event::CommunityChanged))
+        .await;
+    owner_peer
+        .engine
+        .send_message(general, "slowly", vec![file.clone()], now_ms());
+    let read = alongside(&mut owner_peer, bob_peer.text(general, "slowly")).await;
+    assert_eq!(read.attachments, vec![file]);
+    assert_eq!(signed_texts(&server).await, 1);
+    assert_eq!(sealed_texts(&server).await, 0);
 }
 
 #[tokio::test]

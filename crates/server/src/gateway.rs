@@ -1854,11 +1854,11 @@ async fn handle(
                 )
                 .await
             {
-                Ok(accepted) => {
+                Ok((accepted, _)) => {
                     crate::push::after_message(
                         app,
                         community,
-                        Some(&session.identity),
+                        crate::community::Mentioner::Known(&session.identity),
                         &m,
                         now_seconds(),
                     )

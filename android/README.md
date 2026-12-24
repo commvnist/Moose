@@ -15,7 +15,7 @@ with the phone and a USB cable can read the app's data from.
 API, other servers and the WebSocket go to the network unchanged. Web links open in the browser.
 
 On first start the app shows a setup page (shared with the desktop app):
-paste an invite link, a private server's link or your server's setup link, or
+type a server's name to sign in to an account there, paste an invite link, a private server's link or your server's setup link, or
 share one to Moose from another app. A `moose://chat.example/invite#…`
 (or `…/claim#…`) link from a browser or another app opens the app at
 that link too

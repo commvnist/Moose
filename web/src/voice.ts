@@ -14,9 +14,13 @@ export type NoiseSuppression = "off" | "standard" | "strong";
 /// only while the talk key is held.
 export type VoiceMode = "voice" | "ptt";
 
-/// The Opus bitrate the microphone is sent at: 64, 96 or 128 kbps.
-export type AudioQuality = "standard" | "high" | "max";
-export const AUDIO_BITRATE: Record<AudioQuality, number> = { standard: 64_000, high: 96_000, max: 128_000 };
+/// The Opus bitrate the microphone is sent at, all the time (callSound.ts).
+/// Below some 80 kbps Opus codes speech and other sounds in two ways, which
+/// can be told apart from outside; 96 leaves room for a phone's slower
+/// encoder and for lost packets, both of which move that point up.
+/// Named as they are stored: up to 0.13 there was "standard" too, at 64.
+export type AudioQuality = "high" | "max";
+export const AUDIO_BITRATE: Record<AudioQuality, number> = { high: 96_000, max: 128_000 };
 
 /// What a shared screen is captured and sent as. "source" keeps the
 /// screen's own size.
@@ -45,7 +49,7 @@ export const DEFAULT_VOICE: VoiceSettings = {
   microphone: null,
   speaker: null,
   camera: null,
-  quality: "standard",
+  quality: "high",
   screen: "1080p30",
 };
 
@@ -131,7 +135,7 @@ const store = localSettings<VoiceSettings>("moose.voice", (saved) => {
     microphone: deviceId(s.microphone),
     speaker: deviceId(s.speaker),
     camera: deviceId(s.camera),
-    quality: oneOf(s.quality, ["standard", "high", "max"], DEFAULT_VOICE.quality),
+    quality: oneOf(s.quality, ["high", "max"], DEFAULT_VOICE.quality),
     screen: oneOf(s.screen, ["720p60", "1080p30", "1080p60", "source"], DEFAULT_VOICE.screen),
   };
 });

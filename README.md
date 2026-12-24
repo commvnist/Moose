@@ -54,7 +54,7 @@ and Caddy (for HTTPS).
   voice activity or push to talk; a mute key, which works with the desktop
   app in the background; your own volume for each person, up to 200%, or
   mute them for you alone; your choice of microphone, speaker and camera,
-  with a microphone test; voice sent at 64, 96 or 128 kbps; screens shared
+  with a microphone test; voice sent at 96 or 128 kbps; screens shared
   at up to 1080p and 60 frames a second, or at their own size. Each person
   shows when they're muted and how good their connection is, and a call
   that drops reconnects by itself.
@@ -133,11 +133,13 @@ is wrong, and every setting.
     your address (`you@your.server`); you join from your own server's app.
   - Add a friend by their address under **Home**; join more servers with
     **Add a server**.
-- **Desktop.** On first start, paste an invite link or your server's setup
-  link. **File › Open Invite Link…** adds another, and the **File** menu
+- **Desktop.** On first start, type your server's name (`chat.example`) to
+  sign in to an account you have, or paste an invite link or your server's
+  setup link. **File › Open Invite Link…** adds another, and the **File** menu
   switches between servers. See [desktop/README.md](desktop/README.md).
-- **Android.** On first start, paste an invite link or your server's setup
-  link, or share an invite link to Moose from another app. Long-press the
+- **Android.** On first start, type your server's name to sign in to an
+  account you have, paste an invite link or your server's setup link, or
+  share an invite link to Moose from another app. Long-press the
   app icon for **Servers and invites**. See
   [android/README.md](android/README.md).
 
@@ -390,19 +392,22 @@ getting over a power cut or a full disk.
   list pins, though a device fetching a pinned message older than the page
   it loaded shows the server that message's id. LiveKit sees who is in
   which call.
-- **Who wrote a message.** In a community's channels the app normally
-  sends plain texts without telling the server who wrote them. **A
-  message that mentions a member, a role, @everyone or @here does tell
-  it:** the server learns who sent it and which members and roles it
-  names, and keeps the sender with the message (as do servers holding
-  copies of it). It wakes no device for a mention in a message that came
-  without its sender; devices set to notify of every message are still
-  woken by one, and an open app still shows a mention that an older or
-  changed app sent so. An edit goes as a plain text does, whatever it
-  names, and its mentions notify nobody. The server is also told the
-  sender of a message with files and of any text in a channel with slow
-  mode. By the time and the network address, whoever runs a server can
-  often tell the sender of the others too.
+- **When you speak in a call.** Neither the call server nor anyone watching
+  the network can tell from your voice's packets when you speak, how loudly
+  or what: your app sends as many of one size in silence as in speech, and
+  with push to talk also while the key isn't held. That takes about 60 MB
+  an hour for each person you hear, and the same for what you send.
+  They can tell whether you are muted, and when your camera or screen is
+  on; the size of a picture follows how much moves in it. The others in the
+  call must have 0.14 or later for theirs to be sent so.
+- **Who wrote a message.** In a community's channels the app sends
+  messages without telling the server who wrote them, and so with files
+  and messages that mention someone. The server does learn which members
+  and roles a message names, so that it can notify them, and how large
+  its files are, roughly. It is told the sender in a channel with slow
+  mode, of a pin, and where it runs a version before 0.14 or gives the app
+  no way to send without. By the time and the network address, whoever
+  runs a server can often tell the sender of the others too.
 
   In direct and group conversations the server sees who sends each
   message as it arrives, and uses that to check that they may. It doesn't

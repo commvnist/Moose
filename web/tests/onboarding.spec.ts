@@ -2734,6 +2734,32 @@ test.describe.serial("a community from its setup link", () => {
     await expect(inLounge(erin).locator("li.speaking", { hasText: "Ada" })).toBeVisible({ timeout: 5_000 });
     await screen(owner, "14-voice");
 
+    // Neither the call server nor the network can tell when someone speaks
+    // (callSound.ts): the browser's test sound beeps with silence between,
+    // and a packet of one size leaves every 20 ms all the same.
+    for (const page of [owner, erin]) {
+      const sent = await page.evaluate(async () => {
+        const connections = (globalThis as { __peers?: RTCPeerConnection[] }).__peers ?? [];
+        const read = async () => {
+          for (const c of connections.filter((c) => c.connectionState === "connected")) {
+            for (const s of (await c.getStats()).values()) if (s.type === "outbound-rtp" && s.kind === "audio") return s as { packetsSent: number; bytesSent: number };
+          }
+          throw new Error("no sound is sent");
+        };
+        const rates: { packets: number; size: number }[] = [];
+        for (let i = 0, before = await read(); i < 12; i++) {
+          await new Promise((done) => setTimeout(done, 250));
+          const now = await read();
+          rates.push({ packets: now.packetsSent - before.packetsSent, size: (now.bytesSent - before.bytesSent) / (now.packetsSent - before.packetsSent) });
+          before = now;
+        }
+        return { rates, told: connections.map((c) => c.remoteDescription?.sdp ?? "").filter((sdp) => sdp.includes("ssrc-audio-level")).length };
+      });
+      expect(new Set(sent.rates.map((r) => r.size)).size, JSON.stringify(sent.rates)).toBe(1);
+      expect(Math.min(...sent.rates.map((r) => r.packets)), JSON.stringify(sent.rates)).toBeGreaterThan(5);
+      expect(sent.told).toBe(0);
+    }
+
     // Ada turns Erin down for herself alone: Erin's voice goes silent on
     // Ada's device and comes back, and Erin's own device is untouched.
     const audibleFor = (page: Page) => () =>

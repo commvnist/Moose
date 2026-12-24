@@ -44,15 +44,35 @@ pub enum Class {
     Control,
     /// An upload in the space (channel 0).
     Upload,
+    /// Waking those a message names, beside what pays for the message
+    /// (channel 0): members, and roles anyone may mention.
+    Mention,
+    /// As [`Class::Mention`], in one channel, for who may mention everyone
+    /// there: also @everyone and any role.
+    MentionAll,
 }
 
 impl Class {
+    /// Whether a token of this class is for the whole space, not for one
+    /// channel: it names channel 0.
+    pub fn is_for_space(self) -> bool {
+        matches!(self, Class::Upload | Class::Mention)
+    }
+
+    /// Whether servers have issued this class only since 0.14. One from
+    /// before refuses a whole request that asks for it.
+    pub fn is_for_mentions(self) -> bool {
+        matches!(self, Class::Mention | Class::MentionAll)
+    }
+
     pub fn to_u32(self) -> u32 {
         match self {
             Class::Send => 1,
             Class::SendFiles => 2,
             Class::Control => 3,
             Class::Upload => 4,
+            Class::Mention => 5,
+            Class::MentionAll => 6,
         }
     }
 
@@ -62,13 +82,15 @@ impl Class {
             2 => Class::SendFiles,
             3 => Class::Control,
             4 => Class::Upload,
+            5 => Class::Mention,
+            6 => Class::MentionAll,
             _ => return None,
         })
     }
 }
 
 /// What a token pays for, as the POPRF's public input: `space`, `class`,
-/// `channel` (0 for uploads), the log's `rights` sequence and the `period`
+/// `channel` (0 for one of the whole space), the log's `rights` sequence and the `period`
 /// it was issued in.
 pub fn info(space: u64, class: Class, channel: u64, rights: u64, period: u64) -> Vec<u8> {
     let mut info = INFO_LABEL.to_vec();

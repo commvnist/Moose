@@ -105,6 +105,32 @@ export function typedLink(text) {
 }
 
 /**
+ * The front page of the server someone named by its domain, or by an account
+ * on it (`ada@chat.example`): where people who have an account there sign in.
+ * `"number"` for an IP address, which no server goes by, as its certificate
+ * and its accounts name its domain. Null for anything else.
+ * @param {string} text
+ * @returns {URL | "number" | null}
+ */
+export function typedServer(text) {
+  const typed = text.trim().replace(/^@/, "");
+  const named = /^[^\s@/:?#]+@([^@]+)$/.exec(typed)?.[1] ?? typed;
+  let url;
+  try {
+    url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(named) ? named : `https://${named}`);
+  } catch {
+    return null;
+  }
+  const local = isAppOrigin(url) && url.protocol === "http:";
+  if (!local && /^(\d+(\.\d+){3}|\[.*\])$/.test(url.hostname)) return "number";
+  // The website's own address, however it was copied.
+  if (url.protocol === "http:" && !local && !url.port) url.protocol = "https:";
+  if (url.hostname.endsWith(".")) url.hostname = url.hostname.slice(0, -1);
+  if (!isAppOrigin(url) || !(local || url.hostname.includes(".")) || !isAppRoot(url) || url.search || url.hash) return null;
+  return url;
+}
+
+/**
  * The link of those a `moose://` link stands for, the scheme the
  * app is registered for: `moose://chat.example/invite#…` is
  * `https://chat.example/invite#…`. Null for anything else.
@@ -125,7 +151,7 @@ export function linkFromAppLink(text) {
 
 /**
  * Whether a page at `from` may move the window to `to`. The setup page
- * opens only links (`linkToOpen`); an app page opens other app pages, and
+ * opens links (`linkToOpen`) and servers' front pages; an app page opens other app pages, and
  * another server's root only with its door (never a bare address, which is
  * an ordinary web link to open in the browser). A page behind a door is
  * asked about as `pageOf` gives it.
@@ -133,7 +159,7 @@ export function linkFromAppLink(text) {
  * @param {URL} to
  */
 export function mayNavigate(from, to) {
-  if (from.protocol === "moose-app:") return linkToOpen(to.href) !== null;
+  if (from.protocol === "moose-app:") return linkToOpen(to.href) !== null || isAppRoot(to);
   if (!isAppPage(from) || !isAppPage(to)) return false;
   return to.pathname !== "/" || to.origin === from.origin || linkToOpen(to.href) !== null;
 }

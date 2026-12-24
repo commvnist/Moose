@@ -25,10 +25,11 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
 use crate::App;
-use crate::community::{CommunityService, Failure};
+use crate::community::{CommunityService, Failure, MayMention, Mentioner};
 use crate::error::{ApiError, ServerError};
 use crate::gateway::{To, client_ip, now_seconds};
 use crate::identity::Session;
+use crate::limits::Limiter;
 use moose_proto::v1::response::Result as Reply;
 
 /// Batches one `GetSendTokens` may ask for.
@@ -44,6 +45,10 @@ pub const MAX_BODY_BYTES: usize = crate::delivery::MAX_ENVELOPE_BYTES + 16 * 102
 /// sent it.
 const PER_SECOND: f64 = 10.0;
 const BURST: f64 = 200.0;
+/// Mention tokens a member gets an hour beyond the free ones. A sealed
+/// message that wakes people names nobody the server could stop, so this
+/// bounds how many one member can send.
+const MENTIONS_PER_HOUR: f64 = 30.0;
 
 /// A member, channel and class whose free tokens are counted.
 type FreeKey = (PublicKey, u64, Class);
@@ -58,6 +63,8 @@ pub struct Tokens {
     free: Mutex<HashMap<FreeKey, (u64, u32)>>,
     /// Sealed requests per client network.
     pub limits: crate::limits::ClientLimiter,
+    /// Mention tokens each member may still have, of both classes.
+    mentions: Limiter<PublicKey>,
 }
 
 impl Tokens {
@@ -83,7 +90,18 @@ impl Tokens {
             public,
             free: Mutex::new(HashMap::new()),
             limits: crate::limits::ClientLimiter::new(PER_SECOND, BURST),
+            mentions: Limiter::new(MENTIONS_PER_HOUR / 3600.0, MENTIONS_PER_HOUR),
         })
+    }
+
+    /// Charges `count` mention tokens to `member`, if they may have them.
+    fn charge_mentions(&self, member: &PublicKey, count: u32) -> bool {
+        let count = f64::from(count);
+        count <= MENTIONS_PER_HOUR
+            && self
+                .mentions
+                .take_amount(member, Instant::now(), count)
+                .is_ok()
     }
 
     /// How many of `count` tokens for `member`, `channel` and `class` in
@@ -152,6 +170,23 @@ async fn entitled(
                     .await
                 && community.may_attach_somewhere(&session.identity, now).await
         }
+        // The message's own token says that they may send in its channel.
+        Class::Mention => {
+            channel == 0
+                && community
+                    .is_member_device_of(&session.identity, &session.device)
+                    .await
+                && !community.timed_out(&session.identity, now).await
+        }
+        Class::MentionAll => {
+            app.delivery
+                .may_send(community, session, channel, now)
+                .await
+                && community
+                    .channel_permissions(&session.identity, channel, now)
+                    .await
+                    .contains(Permissions::MENTION_EVERYONE)
+        }
     }
 }
 
@@ -180,7 +215,7 @@ pub async fn issue(
         let Some(class) = Class::from_u32(b.class) else {
             return Err(ApiError::malformed().into());
         };
-        if (class == Class::Upload) != (b.channel == 0) {
+        if class.is_for_space() != (b.channel == 0) {
             return Err(ApiError::malformed().into());
         }
         asked.push(class);
@@ -203,10 +238,13 @@ pub async fn issue(
                 .take_free(session.identity, b.channel, class, period, count);
         let paid = charged == 0
             || match class {
-                Class::Upload => app.media.charge(
-                    &session.identity,
-                    f64::from(charged) * token::UPLOAD_TOKEN_BYTES as f64,
-                ),
+                Class::Upload => {
+                    let bytes = u64::from(charged) * token::UPLOAD_TOKEN_BYTES;
+                    app.media.charge(&session.identity, bytes).await?
+                }
+                Class::Mention | Class::MentionAll => {
+                    app.tokens.charge_mentions(&session.identity, charged)
+                }
                 _ => app
                     .delivery
                     .charge_bytes(&session.identity, charged as usize * token::TOKEN_BYTES),
@@ -264,8 +302,11 @@ fn not_paid() -> ApiError {
 /// stores it.
 pub(crate) struct Paid {
     hashes: Vec<Vec<u8>>,
-    period: u64,
+    /// The period each was issued in.
+    periods: Vec<i64>,
     pub(crate) class: Class,
+    /// Whom the message may wake by naming them.
+    pub(crate) mentions: MayMention,
 }
 
 /// The tokens of `payment`, if they are `count` distinct ones and whole.
@@ -313,28 +354,66 @@ pub(crate) async fn check(
     if !valid {
         return Err(not_paid().into());
     }
+    let period = i64::try_from(payment.period).unwrap_or(i64::MAX);
     Ok(Paid {
         hashes: payment
             .tokens
             .iter()
             .map(|t| Sha256::digest(&t.input).to_vec())
             .collect(),
-        period: payment.period,
+        periods: vec![period; payment.tokens.len()],
         class,
+        mentions: MayMention::NoOne,
     })
 }
 
+/// Checks the mention token of the sealed message `m`, if it shows one, and
+/// adds it to `paid`. One of members and open roles is taken too where the
+/// message names more, which it then doesn't wake.
+pub(crate) async fn check_mentions(
+    tokens: &Tokens,
+    community: &CommunityService,
+    m: &pb::SendMessage,
+    paid: Paid,
+    now: u64,
+) -> Result<Paid, Failure> {
+    let Some(payment) = &m.mention_payment else {
+        return Ok(paid);
+    };
+    let Some(wake) = m.wake.as_ref().filter(|_| !m.control) else {
+        return Err(ApiError::malformed().into());
+    };
+    let of = |class, channel| check(tokens, community, Some(payment), class, channel, 1, now);
+    if community.needs_mention_all(wake).await {
+        match of(Class::MentionAll, m.channel).await {
+            Ok(all) => return Ok(paid.with(all, MayMention::Everyone)),
+            Err(Failure::Refused(e)) if e.code == ErrorCode::NotPermitted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let named = of(Class::Mention, 0).await?;
+    Ok(paid.with(named, MayMention::Named))
+}
+
 impl Paid {
+    /// These tokens and `more`, which pays for `mentions`.
+    fn with(mut self, more: Paid, mentions: MayMention) -> Self {
+        self.hashes.extend(more.hashes);
+        self.periods.extend(more.periods);
+        self.mentions = mentions;
+        self
+    }
+
     /// Records the tokens as spent in `tx`, the transaction that stores
     /// what they pay for; refused when any was spent before.
     pub(crate) async fn spend(&self, tx: &mut sqlx::PgConnection) -> Result<(), Failure> {
         let spent = sqlx::query(
             "INSERT INTO spent_tokens (hash, period)
-             SELECT h, $2 FROM unnest($1::bytea[]) AS h
+             SELECT h, p FROM unnest($1::bytea[], $2::bigint[]) AS t(h, p)
              ON CONFLICT (hash) DO NOTHING",
         )
         .bind(&self.hashes)
-        .bind(i64::try_from(self.period).unwrap_or(i64::MAX))
+        .bind(&self.periods)
         .execute(&mut *tx)
         .await
         .map_err(ServerError::from)?
@@ -412,8 +491,9 @@ pub async fn post(
                 )
                 .await
             {
-                Ok(accepted) => {
-                    crate::push::after_message(&app, community, None, &m, now).await;
+                Ok((accepted, mentions)) => {
+                    let sender = Mentioner::Sealed(mentions);
+                    crate::push::after_message(&app, community, sender, &m, now).await;
                     to.reply(id, Reply::MessageAccepted(accepted))
                 }
                 Err(f) => to.failure(id, f),

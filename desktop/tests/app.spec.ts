@@ -92,6 +92,8 @@ test.describe.serial("the desktop app", () => {
   let owner: { app: ElectronApplication; page: Page };
   let erin: { app: ElectronApplication; page: Page };
   let invite: string;
+  /// The name Erin signs in with.
+  let erinsName: string;
 
   test.afterAll(async () => {
     await owner?.app.close();
@@ -111,11 +113,18 @@ test.describe.serial("the desktop app", () => {
           ?.submenu?.items.find((i) => i.label === "Keep Running in the Tray When Closed")?.checked,
     );
     expect(keptInTray).toBe(process.platform === "darwin" ? undefined : process.platform === "win32");
-    await page.getByLabel("Invite, server or setup link").fill("chat.example");
+    const typed = page.getByLabel("Server address or link");
+    await typed.fill("not a server");
     await page.getByRole("button", { name: "Continue" }).click();
-    await expect(page.getByRole("alert")).toContainText("isn't a link from a Moose server");
+    await expect(page.getByRole("alert")).toContainText("isn't a server's address or a link from one");
+    await typed.fill("203.0.113.7");
+    await page.getByRole("button", { name: "Continue" }).click();
+    await expect(page.getByRole("alert")).toContainText("can't be opened by an IP address");
+    await typed.fill("http://localhost:9");
+    await page.getByRole("button", { name: "Continue" }).click();
+    await expect(page.getByRole("alert")).toContainText("No Moose server answers at localhost:9");
 
-    await page.getByLabel("Invite, server or setup link").fill(setupLink());
+    await page.getByLabel("Server address or link").fill(setupLink());
     await page.getByRole("button", { name: "Continue" }).click();
     await page.getByLabel("Community name").fill("Book club");
     await page.getByLabel("What should people call you?").fill("Ada");
@@ -204,14 +213,32 @@ test.describe.serial("the desktop app", () => {
   test("a second person joins from the invite link and they chat", async () => {
     erin = await launch(mkdtempSync(path.join(tmpdir(), "moose-erin-")));
     const { page } = erin;
-    await page.getByLabel("Invite, server or setup link").fill(invite);
+    await page.getByLabel("Server address or link").fill(invite);
     await page.getByRole("button", { name: "Continue" }).click();
     await page.getByLabel("What should people call you?").fill("Erin");
     await page.getByLabel("Choose a password").fill("battery staple horse");
+    const name = page.getByLabel("You'll sign in as");
+    await expect(name).toHaveValue(/^erin/);
+    erinsName = await name.inputValue();
     await page.getByRole("button", { name: "Join Book club" }).click();
     await send(page, "hello from the desktop");
     await expect(log(owner.page).getByText("hello from the desktop")).toBeVisible({ timeout: 60_000 });
     await expect(log(page).getByText("the club starts here")).toBeVisible({ timeout: 60_000 });
+  });
+
+  test("someone with an account signs in on another device by their server's name", async () => {
+    const { app, page } = await launch(mkdtempSync(path.join(tmpdir(), "moose-second-")));
+    try {
+      await page.getByLabel("Server address or link").fill(ORIGIN);
+      await page.getByRole("button", { name: "Continue" }).click();
+      await page.getByLabel("Your name here").fill(erinsName);
+      await page.getByLabel("Password", { exact: true }).fill("battery staple horse");
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+      await expect(page.getByRole("button", { name: /^Book club/ })).toBeVisible({ timeout: 60_000 });
+      expect(await entry(page)).toBe(PACKAGED_ENTRY);
+    } finally {
+      await app.close();
+    }
   });
 
   test("the page learns for how long the computer wasn't used", async () => {
@@ -354,7 +381,7 @@ test.describe.serial("the desktop app", () => {
   test("an account on a second server leaves the first one a menu item away", async () => {
     const { app, page } = owner;
     await fileMenu(app, "Open Invite Link…");
-    await page.getByLabel("Invite, server or setup link").fill(setupLink(`${DB}_b`, DOMAIN_B, ORIGIN_B));
+    await page.getByLabel("Server address or link").fill(setupLink(`${DB}_b`, DOMAIN_B, ORIGIN_B));
     await page.getByRole("button", { name: "Continue" }).click();
     await page.getByLabel("Community name").fill("Chess club");
     await page.getByLabel("What should people call you?").fill("Ada");

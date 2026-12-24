@@ -41,10 +41,11 @@ pub fn wake_hints(body: &str) -> Option<pb::Wake> {
     (wake.everyone || !wake.identities.is_empty() || !wake.roles.is_empty()).then_some(wake)
 }
 
-/// Whether `body` mentions anyone: one the server may wake for it, or, by
-/// `@here`, who is online, whose apps show it themselves.
-pub(crate) fn mentions_anyone(body: &str) -> bool {
-    wake_hints(body).is_some() || has_word(body, "@here")
+/// Whether waking all that `wake` names takes the right to mention everyone:
+/// it names @everyone, or a role not everyone may mention.
+pub fn needs_all(c: &Community, wake: &pb::Wake) -> bool {
+    let open = |r: &Id| c.roles.get(r).is_none_or(|role| role.mentionable);
+    wake.everyone || !wake.roles.iter().all(open)
 }
 
 /// Whether a message `sender` wrote in `channel` mentions `me`, by the
@@ -90,7 +91,12 @@ pub fn mentions_me(
     })
 }
 
-fn may_mention_everyone(c: &Community, sender: &PublicKey, channel: Id, now: u64) -> bool {
+pub(crate) fn may_mention_everyone(
+    c: &Community,
+    sender: &PublicKey,
+    channel: Id,
+    now: u64,
+) -> bool {
     c.channel_permissions(sender, channel, now)
         .contains(Permissions::MENTION_EVERYONE)
 }

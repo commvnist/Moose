@@ -16,8 +16,9 @@ server (docs/adr/0001-technology-stack.md). That holds for a release's app
 (below), and for one you built from source or got from someone you trust to
 have done so.
 
-On first start the app asks for an invite link, a private server's link or a
-server's setup link.
+On first start the app asks for a server's name, such as `chat.example`, to
+sign in to an account there, or for an invite link, a private server's link or
+a server's setup link.
 Once a link has done its job, the app remembers that server and opens it on
 the next start. File › Open Invite Link… (Ctrl+O, ⌘O) opens another link,
 and File lists every server the app holds an account on, to switch between

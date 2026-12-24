@@ -29,7 +29,7 @@ const secret = Array.from({ length: 32 }, (_, i) => i * 7);
 
 /// Opens an app page of `origin` from the setup page.
 async function enter(page: Page, origin = ORIGIN) {
-  await page.getByLabel("Invite, server or setup link").fill(`${origin}/invite#nothing`);
+  await page.getByLabel("Server address or link").fill(`${origin}/invite#nothing`);
   await page.getByRole("button", { name: "Continue" }).click();
   await page.waitForURL(`${origin}/**`);
 }

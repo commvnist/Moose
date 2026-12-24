@@ -205,8 +205,8 @@ been open since the server was updated to a version with private mode: each
 app learns the link by itself then. So update first, and turn private mode on
 some days later. `private on` says how many devices haven't learned it, and
 asks before it goes on. For each of those, and for each new device, open the
-link there; in the desktop and Android apps, paste it where they ask for an
-invite. The same goes for a browser whose data was cleared. An app put on an
+link there; in the desktop and Android apps, paste it where they ask for a
+server's address. The same goes for a browser whose data was cleared. An app put on an
 iPhone's home screen takes it along from the browser from iOS 17.2.
 
 Invite links made before stop working, so make new ones. So do the addresses
@@ -1019,13 +1019,12 @@ device stays connected to it, and which accounts, on whichever servers, share
 one device. It sees nothing else. Servers send these wakes to their
 members' homes over HTTPS (`POST /v1/push/wake`); the home pushes to its own
 accounts' devices only. The server holding a community learns which members
-each message mentions, so it can wake them; it stores none of it. It also
-learns who sent a message that mentions anyone, and keeps that with the
-message, as it does for messages with files; most other texts in a
-community's channels reach it without their sender (README.md, "Who wrote a
-message"). A message that names people but not its sender, as apps before
-0.9 send, arrives like any other, but the server wakes nobody for being
-named in it.
+each message mentions, so it can wake them; it stores none of it. In a
+community's channels it isn't told who sent the message (README.md, "Who
+wrote a message"). So that nobody can wake others without end that way, each
+member may send some 30 such messages an hour without their name; the app
+sends any more signed in. The server wakes nobody for a mention that comes
+with neither, as from apps before 0.9.
 
 A device that is connected gets messages directly and isn't woken. When one
 vanishes without closing its connection, as a phone that is switched off or

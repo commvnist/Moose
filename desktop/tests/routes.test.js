@@ -3,7 +3,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isAppOrigin, isAppPage, isAppRoot, linkFromAppLink, linkToOpen, mayNavigate, typedLink } from "../src/setup/routes.js";
+import { isAppOrigin, isAppPage, isAppRoot, linkFromAppLink, linkToOpen, mayNavigate, typedLink, typedServer } from "../src/setup/routes.js";
 
 const SETUP = new URL("moose-app://setup/index.html");
 const HOME = new URL("https://chat.example/");
@@ -45,7 +45,9 @@ test("an app page moves to links, not to other sites", () => {
   assert.ok(!at("http://chat.example/"));
   assert.ok(!mayNavigate(new URL("https://chat.example/v1/x"), new URL("https://chat.example/")));
   assert.ok(mayNavigate(SETUP, new URL("https://chat.example/invite#code")));
-  assert.ok(!mayNavigate(SETUP, new URL("https://chat.example/")));
+  assert.ok(mayNavigate(SETUP, new URL("https://chat.example/")));
+  assert.ok(!mayNavigate(SETUP, new URL("https://chat.example/v1/x")));
+  assert.ok(!mayNavigate(SETUP, new URL("http://chat.example/")));
 });
 
 test("a moose:// link opens only the invite or setup link it stands for", () => {
@@ -112,6 +114,38 @@ test("what people type may lack https://, and nothing else", () => {
   assert.equal(typedLink("http://localhost:8091/invite#AbC")?.href, "http://localhost:8091/invite#AbC");
   for (const text of ["chat.example", "", "http://chat.example/invite#AbC", "javascript:alert(1)//invite#x", behind("{D}")]) {
     assert.equal(typedLink(text), null, text);
+  }
+});
+
+test("a server is found by its domain, however it was typed, or by an account on it", () => {
+  for (const text of [
+    "chat.example",
+    " Chat.Example/ ",
+    "chat.example.",
+    "https://chat.example",
+    "http://chat.example/",
+    "ada@chat.example",
+    "@ada@chat.example",
+  ]) {
+    assert.equal(String(typedServer(text)), "https://chat.example/", text);
+  }
+  assert.equal(String(typedServer("chat.example:8443")), "https://chat.example:8443/");
+  assert.equal(String(typedServer("http://localhost:8091")), "http://localhost:8091/");
+  for (const text of ["203.0.113.7", "https://203.0.113.7/", "203.0.113.7:8443", "[2001:db8::1]"]) {
+    assert.equal(typedServer(text), "number", text);
+  }
+  for (const text of [
+    "",
+    "ada",
+    "chat example",
+    "chat.example/invite",
+    "https://chat.example/?x=1",
+    "https://user:pw@chat.example/",
+    "http://chat.example:8080/",
+    "javascript:alert(1)",
+    "file:///x",
+  ]) {
+    assert.equal(typedServer(text), null, text);
   }
 });
 
