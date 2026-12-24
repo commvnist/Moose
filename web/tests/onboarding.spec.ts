@@ -4,7 +4,7 @@
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac, createPrivateKey, createPublicKey, sign } from "node:crypto";
 import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
@@ -6748,13 +6748,19 @@ async function core(): Promise<Core> {
 /// Quinn's home alone, with the community Quilting, and Quinn's first
 /// browser there: `signIn` adds another, `sql` asks the home's database,
 /// and `document` and `store` read and write the document the home serves,
-/// as one brought at its gateway is. `prepare` is given each browser first.
-async function oneHome(browser: Browser, port: number, name: string, prepare = async (_: BrowserContext) => {}) {
+/// as one brought at its gateway is. `prepare` is given each browser first, and
+/// the server `env`; `restart` does something while it is stopped.
+async function oneHome(browser: Browser, port: number, name: string, prepare = async (_: BrowserContext) => {}, env: Record<string, string> = {}) {
   const s = { port: PORT + port, domain: `${name}.localhost`, db: `${DB}_${name}` };
   const origin = `http://${s.domain}:${s.port}`;
   const contexts: BrowserContext[] = [];
   freshDatabase(s.db);
-  const server = await startServer(s.db, s.domain, s.port);
+  let server = await startServer(s.db, s.domain, s.port, env);
+  const restart = async (meanwhile: () => void) => {
+    await stop(server);
+    meanwhile();
+    server = await startServer(s.db, s.domain, s.port, env);
+  };
   const end = async () => {
     for (const context of contexts) await context.close();
     await stop(server);
@@ -6794,7 +6800,7 @@ async function oneHome(browser: Browser, port: number, name: string, prepare = a
       return devicesIn(await settingsOf(p, "Devices"));
     };
     const keys = async (p: Page) => JSON.parse((await keptAccount(p)).identity as string) as { identitySeed: string; deviceSeed: string };
-    return { page, origin, here, signIn, sql, document, store, devices, keys, end };
+    return { page, origin, here, signIn, sql, document, store, devices, keys, restart, end };
   } catch (error) {
     await end();
     throw error;
@@ -13734,5 +13740,180 @@ test("the web app of 0.9.2 opens an account whose saved lists this version wrote
   } finally {
     for (const context of contexts) await context.close();
     await end();
+  }
+});
+
+// -- What a server lets through ----------------------------------------------
+
+/// The fields of a protocol message, by number: numbers and bytes.
+function fieldsOf(message: Buffer): Map<number, bigint | Buffer> {
+  const fields = new Map<number, bigint | Buffer>();
+  let at = 0;
+  const varint = () => {
+    let value = 0n;
+    for (let shift = 0n; ; shift += 7n) {
+      const byte = message[at++];
+      value |= BigInt(byte & 127) << shift;
+      if (byte < 128) return value;
+    }
+  };
+  while (at < message.length) {
+    const tag = Number(varint());
+    if (tag % 8 === 0) fields.set(tag >> 3, varint());
+    else {
+      const length = Number(varint());
+      fields.set(tag >> 3, message.subarray(at, (at += length)));
+    }
+  }
+  return fields;
+}
+
+/// A protocol message of these fields, in their order.
+function messageOf(...fields: [number, bigint | Buffer][]): Buffer {
+  const varint = (value: bigint) => {
+    const bytes: number[] = [];
+    for (; value > 127n; value >>= 7n) bytes.push(Number(value & 127n) | 128);
+    return Buffer.from([...bytes, Number(value)]);
+  };
+  return Buffer.concat(
+    fields.flatMap(([n, value]) => (typeof value === "bigint" ? [varint(BigInt(n * 8)), varint(value)] : [varint(BigInt(n * 8 + 2)), varint(BigInt(value.length)), value])),
+  );
+}
+
+/// Has everyone see `channel`, signed with `seed`, in the log of the stopped
+/// server that `sql` asks: as one that doesn't keep the community's rules
+/// takes it from a member who can't see the channel.
+function letIn(sql: (query: string) => string, seed: string, channel: bigint) {
+  const key = createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), Buffer.from(seed, "base64url")]), format: "der", type: "pkcs8" });
+  const author = createPublicKey(key).export({ format: "der", type: "spki" }).subarray(-32);
+  const [last, hash] = sql("SELECT sequence, encode(hash, 'hex') FROM governance_log WHERE space = 0 ORDER BY sequence DESC LIMIT 1").split("|");
+  const sequence = BigInt(last) + 1n;
+  const VIEW = 1n << 16n;
+  const overwrite = messageOf([1, channel], [3, 0n], [5, VIEW]);
+  const body = messageOf([1, sequence], [2, Buffer.from(hash, "hex")], [3, author], [4, BigInt(Math.floor(Date.now() / 1000))], [23, overwrite]);
+  const entry = messageOf([1, body], [2, sign(null, Buffer.concat([Buffer.from("moose.v1 community-entry\0"), body]), key)]);
+  sql(`INSERT INTO governance_log (space, sequence, hash, entry) VALUES (0, ${sequence}, '\\x${createHash("sha256").update(body).digest("hex")}', '\\x${entry.toString("hex")}')`);
+}
+
+test("in channels a server let someone open, words wait and a call is left, until the person goes on or takes them out", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const livekit = LIVEKIT_PORT + 43;
+  const calls = await startLiveKit(livekit, PORT + 142);
+  const contexts: BrowserContext[] = [];
+  let done = async () => {};
+  try {
+    const { page, sql, keys, restart, end } = await oneHome(browser, 142, "op", undefined, {
+      MOOSE_LIVEKIT_URL: `ws://127.0.0.1:${livekit}`,
+      MOOSE_LIVEKIT_API_URL: `http://127.0.0.1:${livekit}`,
+      MOOSE_LIVEKIT_API_KEY: "moose",
+      MOOSE_LIVEKIT_API_SECRET: "e2e-livekit-secret-of-at-least-32-characters",
+    });
+    done = end;
+    const mallory = await joinsQuilting(browser, page, "Mallory");
+    contexts.push(mallory.context);
+    const channels = (p: Page) => p.getByRole("navigation", { name: "Channels" });
+    const close = () => page.getByRole("button", { name: "Close" }).click();
+
+    // Mallory manages roles, and sees neither #plans, #attic nor the call.
+    await page.getByRole("button", { name: "Community settings" }).click();
+    await page.getByRole("button", { name: "Roles", exact: true }).click();
+    await page.getByRole("button", { name: "New role…" }).click();
+    await page.getByLabel("New role name").fill("Keepers");
+    await page.getByRole("button", { name: "Create", exact: true }).click();
+    await page.getByRole("button", { name: "Keepers" }).click();
+    await page.getByRole("checkbox", { name: "Manage roles" }).check();
+    await close();
+    await page.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /Mallory/ }).click();
+    await page.getByRole("checkbox", { name: "Keepers" }).check();
+    await close();
+    const setPrivate = async (name: string) => {
+      await page.getByRole("button", { name: `Edit ${name}` }).click();
+      await page.getByRole("button", { name: "Permissions", exact: true }).click();
+      await page.getByRole("checkbox", { name: /Private channel/ }).check();
+      await close();
+    };
+    for (const name of ["plans", "attic"]) {
+      await page.getByRole("button", { name: "Create channel", exact: true }).click();
+      await page.getByLabel("Channel name").fill(name);
+      await page.getByRole("button", { name: "Create channel" }).last().click();
+      await expect(channels(page).getByRole("button", { name, exact: true })).toBeVisible({ timeout: 30_000 });
+      await setPrivate(`#${name}`);
+    }
+    await setPrivate("General");
+    const theirs = channels(mallory.page);
+    await expect(theirs.getByRole("button", { name: "general", exact: true })).toBeVisible();
+    for (const name of ["plans", "attic", "Join General"]) await expect(theirs.getByRole("button", { name, exact: true })).toHaveCount(0, { timeout: 30_000 });
+
+    // The channels made, by their place in the log: #general, the call's, and the two.
+    const made = sql("SELECT sequence, encode(entry, 'hex') FROM governance_log WHERE space = 0 ORDER BY sequence")
+      .split("\n")
+      .map((line) => line.split("|"))
+      .filter(([, entry]) => fieldsOf(fieldsOf(Buffer.from(entry, "hex")).get(1) as Buffer).has(15))
+      .map(([sequence]) => BigInt(sequence));
+    expect(made).toHaveLength(4);
+    const { identitySeed } = await keys(mallory.page);
+    await restart(() => made.slice(1).forEach((channel) => letIn(sql, identitySeed, channel)));
+    await expect(theirs.getByRole("button", { name: "Join General", exact: true })).toBeVisible({ timeout: 60_000 });
+
+    const inside = (p: Page, name: string) => p.getByRole("log", { name: `Messages in ${name}` });
+    const writes = async (name: string, text: string) => {
+      await channels(page).getByRole("button", { name, exact: true }).click();
+      await page.getByRole("textbox", { name: `Message #${name}` }).fill(text);
+      await page.getByRole("textbox", { name: `Message #${name}` }).press("Enter");
+    };
+    const waits = (name: string, text: string) => inside(page, name).locator(".message.pending", { hasText: text });
+    const sent = (p: Page, name: string, text: string) => inside(p, name).locator(".message:not(.pending)", { hasText: text });
+    const notice = page.locator(".notice.answered");
+    await theirs.getByRole("button", { name: "plans", exact: true }).click();
+    await writes("plans", "for the few");
+    await expect(notice).toContainText(
+      "Mallory let people into #plans, a channel Mallory couldn't see. What you write here waits, so they don't get to read it. Mallory can see it now. Everyone who joins will see it too. Take out everyone who shouldn't see it, or send anyway.",
+      { timeout: 30_000 },
+    );
+    await expect(waits("plans", "for the few")).toBeVisible();
+    // Elsewhere all goes on; what waits still does.
+    await channels(page).getByRole("button", { name: "general", exact: true }).click();
+    await says(page, "for all");
+    await channels(page).getByRole("button", { name: "plans", exact: true }).click();
+    await expect(waits("plans", "for the few")).toBeVisible();
+    await expect(inside(mallory.page, "plans").getByText("for the few")).toHaveCount(0);
+    await screen(page, "132-opened-by-a-server");
+    await page.getByRole("button", { name: "Send anyway" }).click();
+    await expect(sent(mallory.page, "plans", "for the few")).toBeVisible({ timeout: 30_000 });
+    await expect(sent(page, "plans", "for the few")).toBeVisible();
+    await expect(notice).toHaveCount(0);
+
+    // The owner takes her out: what waited goes out, and not to her.
+    await theirs.getByRole("button", { name: "attic", exact: true }).click();
+    await writes("attic", "not for her");
+    await expect(waits("attic", "not for her")).toBeVisible();
+    await page.getByRole("button", { name: "Who can see it…" }).click();
+    await page.getByRole("checkbox", { name: /Private channel/ }).check();
+    await close();
+    await expect(sent(page, "attic", "not for her")).toBeVisible({ timeout: 30_000 });
+    await expect(notice).toHaveCount(0);
+    await expect(theirs.getByRole("button", { name: "attic", exact: true })).toHaveCount(0, { timeout: 30_000 });
+    await expect(mallory.page.getByText("not for her")).toHaveCount(0);
+
+    // In the call, until she is.
+    const bar = page.getByRole("region", { name: "Call" });
+    const speaks = (p: Page, name: string) => p.getByRole("list", { name: "In General" }).locator("li.speaking", { hasText: name });
+    await page.getByRole("button", { name: "Join General", exact: true }).click();
+    await expect(bar).toContainText("Connected", { timeout: 30_000 });
+    await mallory.page.getByRole("button", { name: "Join General", exact: true }).click();
+    await expect(bar).toContainText("You left the call", { timeout: 30_000 });
+    await expect(bar).toContainText("Mallory let people into General, a channel Mallory couldn't see. You left, so they don't hear you. Mallory can see it now.");
+    await expect(mallory.page.getByRole("region", { name: "Call" })).toContainText("Connected", { timeout: 30_000 });
+    await expect(speaks(mallory.page, "Quinn")).toHaveCount(0);
+    await screen(page, "133-call-left-for-who-was-let-in");
+    await bar.getByRole("button", { name: "Join anyway" }).click();
+    await expect(bar).toContainText("Connected", { timeout: 30_000 });
+    // Each hears the other: this shows only where a browser decrypted it.
+    await expect(speaks(mallory.page, "Quinn")).toBeVisible({ timeout: 30_000 });
+    await expect(speaks(page, "Mallory")).toBeVisible({ timeout: 30_000 });
+  } finally {
+    for (const context of contexts) await context.close();
+    await done();
+    await stop(calls);
   }
 });
