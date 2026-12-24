@@ -204,6 +204,36 @@ if [ -d /run/systemd/system ]; then
     check "doctor sees a timer that is turned off" "doctor_says 'sudo systemctl enable --now moose-backup.timer'"
 fi
 
+# New versions at night: off until the owner turns it on.
+night() { MOOSE_NIGHT_WAIT=0 MOOSE_RELEASE="$1" does_here backup --nightly; } # night <release on the page>
+runs() { [ "$(docker exec moose-moosed-1 moosed version)" = "moosed $1" ] && [ "$(told runs)" = "$1" ] && curl -fsSk "https://$DOMAIN/healthz" >/dev/null; } # runs <version>
+release "$WORK/r3" 99.3.0 "$WORK/key" "$WORK/key"
+night "$WORK/r3"
+check "a new version isn't installed at night unless the owner wants it" "runs 99.2.0 && [ \"\$(told newer) \$(told updates)\" = 'yes off' ]"
+does_here auto-update on
+(released="$(date -u -d '-1 day' +%F)"; release "$WORK/r4" 99.4.0 "$WORK/key" "$WORK/key")
+night "$WORK/r4"
+check "turned on, one that came out a day ago waits" "runs 99.2.0 && [ \"\$(told newest) \$(told updates)\" = '99.4.0 on' ]"
+docker exec moose-valkey-1 valkey-cli hset rooms a b >/dev/null
+night "$WORK/r3"
+check "so does any while people are in a call" "runs 99.2.0 && grep -q 'People were in a call' '$WORK/out'"
+docker exec moose-valkey-1 valkey-cli del rooms >/dev/null
+night "$WORK/r3"
+check "then it is installed, and the server hears of it" "runs 99.3.0 && told updated | grep -q 'Z 99.2.0 99.3.0\$'"
+(broken=1; release "$WORK/r5" 99.5.0 "$WORK/key" "$WORK/key")
+night "$WORK/r5"
+check "one that doesn't start is taken back, and the server hears of that" "runs 99.3.0 && told update-failed | grep -q 'Z 99.5.0\$' && doctor_says '99.5.0 was tried at night on .* and did not run here'"
+night "$WORK/r5"
+check "it isn't tried again" "runs 99.3.0 && ! grep -q 'didn.t work' '$WORK/out' && told update-failed | grep -q 'Z 99.5.0\$'"
+release "$WORK/r6" 99.6.0 "$WORK/key" "$WORK/key"
+MOOSE_RELEASE="$WORK/r6" does_here update
+check "a release the owner names is installed, and from then on none by itself" "runs 99.6.0 && [ \"\$(told updates)\" = off ] && [ -z \"\$(told update-failed)\" ] && grep -q 'named a release yourself' '$WORK/out'"
+does_here auto-update on
+MOOSE_RELEASE="$WORK/r6" does_here rollback
+release "$WORK/r7" 99.7.0 "$WORK/key" "$WORK/key"
+night "$WORK/r7"
+check "after a rollback it stays where it is at night too" "runs 99.3.0 && [ \"\$(told newer)\" = yes ]"
+
 does_here uninstall
 check "uninstall takes away what runs at night and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."
 

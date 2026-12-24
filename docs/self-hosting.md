@@ -3,7 +3,7 @@
 - [Before you start](#before-you-start): the machine, Docker, the name
 - [Install](#install)
 - [Day to day](#day-to-day): the commands, and the settings most people look for
-- [Updating](#updating), and going back a version
+- [Updating](#updating), going back a version, and [new versions at night](#new-versions-at-night)
 - [Backups](#backups), [putting one back](#putting-a-backup-back), [a new machine](#moving-to-a-new-machine)
 - [When something is wrong](#when-something-is-wrong)
 - [Taking the server down](#taking-the-server-down)
@@ -87,6 +87,7 @@ machine has another public address, or its address changes, set it:
 | `sudo moose doctor` | see how the server is doing, and what to mend |
 | `sudo moose update` | start a newer version (see [Updating](#updating)) |
 | `sudo moose rollback` | go back to the version before |
+| `sudo moose auto-update on` | have new versions [installed at night](#new-versions-at-night) |
 | `sudo moose backup` | back up now; it also happens each night |
 | `sudo moose backup-key` | have backups [encrypted](#encrypted-backups) |
 | `sudo moose restore` | put a backup back, here or on a new machine |
@@ -346,6 +347,29 @@ account made meanwhile with a deleted account's name stays. One made with a
 deleted account's keys stays too, and its person can sign in, but their app
 can't connect. Look at `sudo moose accounts` then, and delete those you don't
 want.
+
+### New versions at night
+
+```sh
+sudo moose auto-update on
+```
+
+It is off unless you turn it on, and an install or update at a terminal asks
+about it once. New versions are then installed after the nightly backup, just
+as `sudo moose update` does it: checked, backed up first, and taken back if
+they don't start.
+
+- A version is installed once it has been out for 3 days, so that a fault
+  others meet first can still be mended. For one that can't wait, type
+  `sudo moose update` yourself.
+- While people are in a call it waits, for up to 2 hours, and otherwise until
+  the next night. The server is away for some seconds, as at any update.
+- One that didn't start isn't tried again. The app tells you, and `sudo moose update`
+  says why.
+- After a `rollback` the server stays on its version, at night too. A server
+  you built yourself is left alone.
+
+It needs no backup key. `sudo moose auto-update off` turns it off again.
 
 ## Backups
 
@@ -748,15 +772,16 @@ installer tries to download them.
 
 ### Pinning a release
 
-Nothing updates the server by itself. To install or update to a particular
-release rather than the newest, name where it is:
+Nothing updates the server by itself unless you [turned that
+on](#new-versions-at-night). To install or update to a particular release
+rather than the newest, name where it is:
 
 ```sh
 sudo MOOSE_RELEASE=https://github.com/commvnist/Moose/releases/download/v0.9.0 moose update
 ```
 
-It must be signed like any other, and no older than what has run. To go back,
-use `sudo moose rollback`.
+It must be signed like any other, and no older than what has run. New versions
+at night are off from then on. To go back, use `sudo moose rollback`.
 
 ### What the server keeps about people
 

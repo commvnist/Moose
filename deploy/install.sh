@@ -116,6 +116,8 @@ SAFE="Nothing was changed."
 # What the owner is told has failed if this script ends now, and why, where the
 # one who comes to know it is the one to say: see `job_failed`.
 JOB="" WHY_WORD=""
+# While a new version is put in at night: the one that failed there before.
+AT_NIGHT="" TRIED=""
 
 # ---- Saying what happens ----
 
@@ -1034,7 +1036,8 @@ tell_it() {
         fi
         last="$(backups | tail -n 1)"
         [ -z "$last" ] || line backup "$(date -u -d "@$(made_at "$DIR/backups/$last")" +%FT%TZ)"
-        for name in backup-failed undone; do line "$name" "$(still "$name")"; done
+        line updates "$(updates_on && echo on || echo off)"
+        for name in updated update-failed backup-failed undone; do line "$name" "$(still "$name")"; done
         line gap "$(gap_until "$now")"
         df -Pk "$(docker info -f '{{.DockerRootDir}}' 2>/dev/null)" "$DIR" 2>/dev/null \
             | awk 'NR > 1 { share = $5 + 0; if (share >= used) { used = share; free = int($4 / 1024) } } END { if (NR > 1) printf "disk-used-percent: %d\ndisk-free-mb: %d\n", used, free }'
@@ -1074,6 +1077,8 @@ job_failed() {
     [ -n "$JOB" ] || return 0
     job="$JOB" JOB=""
     [ -n "$WHY_WORD" ] || WHY_WORD="$(backup_trouble)"
+    # A backup that fails says nothing against the version it was for.
+    [ -z "$AT_NIGHT" ] || (tell update-failed "$TRIED") 2>/dev/null || :
     (tell "$job-failed" "$(date -u +%FT%TZ) $WHY_WORD") 2>/dev/null || :
 }
 backup_trouble() {
@@ -2151,7 +2156,7 @@ run_installed() { # run_installed <domain> [restored]
     back_up_nightly
     recover_at_start
     tell undone ""
-    [ -n "${2:-}" ] || offer_key
+    [ -n "${2:-}" ] || { offer_key; offer_updates; }
 }
 
 show_claim_link() { # show_claim_link <domain>
@@ -2234,12 +2239,12 @@ apply_next() { # apply_next <domain> <what to call the change: The update, say>
 is_held() { [ -f "$DIR/.held" ] && [ ! -f "$NEXT/.newest" ]; }
 
 update() { # update [--newest] [--releases]
-    local domain f was a to_newest to_releases new done_text had_command had_nightly had_recover had_guide set_up
-    to_newest="" to_releases=""
+    local domain f was a to_newest to_releases nightly new done_text had_command had_nightly had_recover had_guide set_up
+    to_newest="" to_releases="" nightly=""
     for a in "$@"; do
-        case "$a" in --newest) to_newest=1 ;; --releases) to_releases=1 ;; esac
+        case "$a" in --newest) to_newest=1 ;; --releases) to_releases=1 ;; --nightly) nightly=1 ;; esac
     done
-    begin
+    begin ${nightly:+3600}
     untouched
     need_server
     read_tls
@@ -2267,6 +2272,9 @@ update() { # update [--newest] [--releases]
             # Asked again, as Docker may have been too busy to tell when the
             # version was noted.
             get_newest "$({ versions_in "$GOOD/version" "$DIR/.newest-ran"; version_of "$(image_of moosed)"; echo; } | newest_of)"
+            # Another may have come out since it was looked for, or the owner
+            # changed something.
+            [ -z "$nightly" ] || { updates_on && runs_release && is_due "$VERSION" "$(released_on)"; } || exit 0
             hand_over --update "$@"
         fi
     fi
@@ -2291,7 +2299,15 @@ update() { # update [--newest] [--releases]
     had_recover=""; ! recovers_at_start || had_recover=1
     had_guide=""; ! grep -q '^# Settings' "$DIR/.env" || had_guide=1
     if differs; then
+        # Noted before it is tried: if even that stops the machine, it isn't
+        # tried again each night.
+        if [ -n "$nightly" ]; then
+            AT_NIGHT=1 TRIED="$(told update-failed)"
+            tell update-failed "$(date -u +%FT%TZ) $VERSION"
+        fi
         apply_next "$domain" "The update to $new"
+        AT_NIGHT=""
+        tell update-failed "" ${nightly:+updated "$(date -u +%FT%TZ) $was $VERSION"}
         done_text="Updated: $was → $new"
         [ "$was" != "$new" ] || done_text="Updated. The version is still $new; its files, settings or other parts changed."
     else
@@ -2310,6 +2326,10 @@ update() { # update [--newest] [--releases]
         ok "The script you ran is now the server's own: $DIR/install.sh"
     fi
     is_held || { rm -f "${DIR:?}/.held"; drop_old_releases; renew_age; }
+    if [ -n "${MOOSE_RELEASE:-}" ] && [ -z "$nightly" ] && updates_on && put_text "$NIGHTLY_UPDATES" off; then
+        warn "You named a release yourself, so from now on none is installed at night. To have that again: sudo $MOOSE auto-update on"
+        tell
+    fi
     drop_old_backups
     add_command
     back_up_nightly
@@ -2328,6 +2348,7 @@ update() { # update [--newest] [--releases]
     say "$done_text"
     [ "$was" = "$new" ] || say "If something is wrong with it, go back with: sudo $MOOSE rollback"
     offer_key
+    offer_updates
 }
 
 # Fills next/ with the version a backup holds. Sets to to its name.
@@ -2433,7 +2454,10 @@ back_up() { # back_up [--nightly]
     # What a cut-off run left readable, if anything.
     ! has_key || encrypt_old_backups
     [ -e "$DIR/backups/.copied" ] || look_at_copies
-    [ "${1:-}" != --nightly ] || look_for_newest
+    if [ "${1:-}" = --nightly ]; then
+        look_for_newest
+        update_at_night
+    fi
 }
 
 # backup-key: has backups encrypted. check: whether a key opens the newest.
@@ -2550,6 +2574,93 @@ WantedBy=timers.target" \
 
 # Whole or not at all: an empty one would count as turned off.
 put_nightly() { put_text "$1" "$2" && chmod 644 "$1"; } # put_nightly <file> <text>
+
+# ---- New versions at night (.auto-update) ----
+#
+# Off unless whoever runs the server turned it on: the file then holds "on".
+# "off" means they were asked, so that nobody is asked twice.
+
+NIGHTLY_UPDATES="$DIR/.auto-update"
+updates_on() { [ "$(cat "$NIGHTLY_UPDATES" 2>/dev/null)" = on ]; }
+# How many days a version has been out before it's installed at night, so that
+# a fault others meet first can still be mended.
+DAYS_OUT=3
+
+auto_update() { # auto_update [on | off]
+    need_tools
+    need_server
+    case "${1:-}" in
+        on)
+            begin
+            untouched
+            runs_release || fail "This server runs a build of yours, not a signed release, so there is nothing to install by itself. $SAFE"
+            put_text "$NIGHTLY_UPDATES" on || fail "$(no_room) $SAFE"
+            tell
+            say_updates_on
+            ;;
+        off)
+            begin
+            put_text "$NIGHTLY_UPDATES" off || fail "$(no_room) $SAFE"
+            tell
+            ok "New versions are installed only when you type: sudo $MOOSE update"
+            ;;
+        '') if updates_on; then say_updates_on; else say "New versions are installed only when you type: sudo $MOOSE update"; say "To have it done at night: sudo $MOOSE auto-update on"; fi ;;
+        *) fail "That is on or off: sudo $MOOSE auto-update on. Nothing was changed." ;;
+    esac
+}
+say_updates_on() {
+    ok "New versions are installed at night, $DAYS_OUT days after they come out"
+    say "Each is checked and backed up first, as by sudo $MOOSE update. One that doesn't"
+    say "start is taken back and not tried again. It waits while a call is on."
+    ! is_held || say "Since the rollback the server stays on its version, also at night, until: sudo $MOOSE update --newest"
+}
+
+# Asked once, of someone at a terminal.
+offer_updates() {
+    local answer
+    [ ! -e "$NIGHTLY_UPDATES" ] && runs_release && ! is_held && [ -z "${MOOSE_RELEASE:-}" ] && [ -t 1 ] && has_terminal || return 0
+    unlock
+    SAFE="The server runs as it is."
+    let_interrupt
+    say ""
+    say "New versions can install themselves at night, $DAYS_OUT days after they come out. One"
+    say "that doesn't start is taken back by itself."
+    printf '%s ' "Turn that on? Type yes, or press Enter to go on updating yourself:" > /dev/tty
+    answer="$(typed)" || { answer=""; say ""; }
+    if [ "$answer" = yes ]; then (auto_update on) || :
+    else
+        put_text "$NIGHTLY_UPDATES" off || :
+        say "To turn it on later: sudo $MOOSE auto-update on"
+    fi
+}
+
+# Whether a version may be installed at night: it is newer than what runs, has
+# been out long enough and isn't one that went back here.
+is_due() { # is_due <version> <the day it came out>
+    local tried
+    tried="$(told update-failed)"
+    is_newer "$1" "$(versions_in "$GOOD/version" | newest_of)" && [ "$1" != "${tried#* }" ] \
+        && [ "$(seconds_of "$2")" != 0 ] && [ $(($(date +%s) - $(seconds_of "$2"))) -ge $((DAYS_OUT * 86400)) ]
+}
+
+# The call server notes each call in Valkey while someone is in it.
+is_in_call() { [ "$(docker exec "$(container valkey)" valkey-cli --raw hlen rooms 2>/dev/null)" -gt 0 ] 2>/dev/null; }
+
+# After the nightly backup. Servers don't all ask at once, and a call isn't cut
+# off: it waits for its end for 2 hours, and then until the next night.
+update_at_night() {
+    local i
+    updates_on && runs_release && ! is_held && is_due "$(told newest)" "$(told newest-date)" || return 0
+    unlock
+    sleep "${MOOSE_NIGHT_WAIT:-$((0x$(random_hex | cut -c 1-4) % 2400))}"
+    i=0
+    while is_in_call; do
+        i=$((i + 1))
+        [ "$i" -le 24 ] || { warn "People were in a call all the time, so the new version waits until tomorrow night"; return 0; }
+        sleep "${MOOSE_NIGHT_WAIT:-300}"
+    done
+    MOOSE_DIR="$DIR" sh "$DIR/install.sh" update --nightly || :
+}
 
 # Whether that is set up, and is this server's.
 recovers_at_start() {
@@ -2872,6 +2983,7 @@ restore_new() { # restore_new <folder>
     say ""
     say_seen "$domain" "$older"
     offer_key
+    offer_updates
 }
 
 # Whether strangers see a server that was set up from a backup, and which
@@ -3417,13 +3529,16 @@ look_at_parts() {
 
 # The server's side: what it finds when it uses each of them.
 look_at_server() {
-    local c said name value errors newest out
+    local c said name value errors newest out tried
     c="$(container moosed)"
     [ -n "$c" ] && [ "$(docker inspect -f '{{.State.Status}}' "$c")" = running ] || return 0
     said="$(docker exec "$c" moosed status 2>&1 | sed 's/\x1b\[[0-9;]*m//g')"
     value="$(printf '%s\n' "$said" | sed -n 's/^version: //p')"
     newest="$(told newest)"
     if [ -n "$newest" ] && is_newer "$newest" "$value"; then out="$newest is out, since $(day_of "$(told newest-date)")"; else out=""; fi
+    tried="$(told update-failed)"
+    [ -z "$tried" ] || attention "${tried#* } was tried at night on $(day_of "${tried% *}") and did not run here, so $value runs on" "To try again and see why: sudo $MOOSE update"
+    ! updates_on || ok "New versions are installed at night, $DAYS_OUT days after they come out"
     if is_held; then attention "It runs $value and stays on it, since a rollback${out:+. $out}" "For the newest version: sudo $MOOSE update --newest"
     elif [ -n "$out" ]; then attention "It runs version $value, and $out" "To go over to it: sudo $MOOSE update. What is new: $RELEASES"
     elif [ -n "$newest" ] && [ "$(($(date +%s) - $(seconds_of "$(told asked)")))" -lt 259200 ]; then ok "It runs version $value, the newest there was on $(day_of "$(told asked)")"
@@ -3707,7 +3822,7 @@ uninstall() { # uninstall [--delete-data]
         docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^moose-backup:' -e '^moose-good:' -e '^moose-release:' \
             | xargs -r docker rmi >/dev/null 2>&1 || :
         # Only what this script made: the folder may hold other things.
-        for f in backups backup.log start.log state good .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
+        for f in backups backup.log start.log state good .auto-update .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
         ok "Everything of $domain is deleted from this machine"
         return
     fi
@@ -3727,6 +3842,7 @@ usage() {
     use "update --newest" "the same, after a rollback"
     use "update --releases" "the same, to change from an image you built to the"
     use "" "signed releases"
+    use "auto-update on|off" "have new versions installed at night by themselves"
     use "rollback [<backup>]" "go back to the version before, keeping messages as they are"
     use backup "back up now (it also happens each night)"
     use "restore [latest | <backup> | <folder>]"
@@ -3779,6 +3895,7 @@ main() {
         restore) restore "$@" ;;
         set) change_settings "$@" ;;
         restored) restored "$@" ;;
+        auto-update) auto_update "$@" ;;
         private) private "$@" ;;
         start) start "$@" ;;
         doctor) doctor ;;

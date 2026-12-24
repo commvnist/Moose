@@ -84,7 +84,8 @@ export MOOSE_IMAGE="$IMAGE" MOOSE_SOURCE="$PWD/deploy" MOOSE_TLS=internal MOOSE_
 
 # Signed releases, with a key of this test's own, $WORK/key, in place of the
 # real one. `release` makes one from the image under test, in a folder. Their
-# images hold a small web app, of each type of file one has. $released is its date.
+# images hold a small web app, of each type of file one has. $released is its
+# date, and with $broken its server stops as it starts.
 ready_to_release() {
     ssh-keygen -q -t ed25519 -N '' -C test -f "$WORK/key"
     mkdir -p "$WORK/app/assets"
@@ -104,6 +105,7 @@ release() { # release <folder> <version> <signed with> <key its script trusts>..
     echo "# $version" >> "$folder/install.sh"
     cat > "$WORK/moosed" <<EOF
 #!/bin/sh
+${broken:+[ "\$1" != serve ] || exit 1}
 [ "\$1" = version ] || exec /usr/local/bin/moosed-real "\$@"
 echo "moosed $version"
 EOF
