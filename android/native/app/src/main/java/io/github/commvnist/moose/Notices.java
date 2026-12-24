@@ -81,9 +81,10 @@ final class Notices {
         manager.cancel(tag(origin, place), MESSAGE_ID);
     }
 
-    /** The app is before the person and shows itself what is new. What concerns the account stays until it is opened. */
-    void opened() {
+    /** The page of `origin` is before the person and shows itself what is new. What concerns the account stays until it is opened. */
+    void opened(String origin) {
         for (StatusBarNotification each : manager.getActiveNotifications()) {
+            if (each.getTag() == null || !each.getTag().startsWith(tag(origin, null))) continue;
             if (each.getId() == MESSAGE_ID || each.getId() == STOPPED_ID) manager.cancel(each.getTag(), each.getId());
         }
     }

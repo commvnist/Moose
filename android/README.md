@@ -86,14 +86,19 @@ registers and keeps what a push needs in the app's private files: its keys
 whether it is muted. No name is kept where the device is locked and message
 text in notifications is off. Before the first registration the app opens the
 distributor's `unifiedpush://link` page for a moment, as Android lets an app
-that nobody opened, such as ntfy, start its connection only then.
+that nobody opened, such as ntfy, start its connection only then; nothing is
+registered there before that page was up. Settings say that pushes come only
+once the distributor answered the registration at hand, not for an address it
+gave earlier.
 A push never starts the WebView, which may not run while the phone is short of
 room (above): `PushReceiver` runs in the process that has none and shows the
 notification itself. It says that there is a message or a mention, and where,
 never what. Any app can send it such an intent, so one counts only with a
-token of this app's and, where Android tells who sent it, from the app that was
-chosen; and a push shows something only if it opens with the phone's own keys
-and names a place kept here.
+token of this app's, which only the app that was chosen was given. From Android
+14 on, one that Android says comes from another app is refused as well; that
+never acts with ntfy, which doesn't let Android name it. A push shows something
+only if it opens with the phone's own keys. One for a place not known here shows
+as "New message", without a name.
 Tapped, a notification opens its place in the page that runs, so a call goes on.
 
 Servers in the person's own network: from Android 17 on they don't answer an

@@ -10,14 +10,16 @@ import java.util.regex.Pattern;
  * What the app makes of what a distributor sends it, by UnifiedPush's intents
  * for Android (https://unifiedpush.org/developers/spec/android/, AND_3.1.0).
  * Any app can send those, so one counts only with a token the app gave its
- * distributor, which nobody else learns, and where Android names the sender,
- * only from that distributor. A push says which place woke the phone and what
+ * distributor, which nobody else learns. Android names the sender only from 14
+ * on, and only of an app that lets it, as ntfy doesn't; where it does, one from
+ * another app than that distributor is refused as well. A push says which place woke the phone and what
  * kind of wake it is, nothing else (crates/server/src/push.rs, `payload`).
  */
 final class Pushes {
     static final String NEW_ENDPOINT = "org.unifiedpush.android.connector.NEW_ENDPOINT";
     static final String MESSAGE = "org.unifiedpush.android.connector.MESSAGE";
     static final String UNREGISTERED = "org.unifiedpush.android.connector.UNREGISTERED";
+    static final String TEMP_UNAVAILABLE = "org.unifiedpush.android.connector.TEMP_UNAVAILABLE";
     static final String REGISTRATION_FAILED = "org.unifiedpush.android.connector.REGISTRATION_FAILED";
 
     /** An address as the bridge can pass it on: no quote and no backslash in it. */
@@ -35,10 +37,10 @@ final class Pushes {
     /** What to show for one, on the page of `origin`; `place` is null where it isn't known. */
     record Notice(What what, String origin, PushBook.Place place) {}
 
-    /** `entry` is null where the intent isn't to be heeded, `notice` where there is nothing to show. */
-    record Outcome(PushBook.Entry entry, Notice notice) {}
+    /** `entry` is null where the intent isn't to be heeded, `notice` where there is nothing to show; `news`: pushes come to another address, or stopped, or come again. */
+    record Outcome(PushBook.Entry entry, Notice notice, boolean news) {}
 
-    private static final Outcome IGNORED = new Outcome(null, null);
+    private static final Outcome IGNORED = new Outcome(null, null, false);
 
     private Pushes() {}
 
@@ -48,18 +50,28 @@ final class Pushes {
         PushBook.Heard before = book.heard(entry.token());
         switch (sent.action) {
             case NEW_ENDPOINT:
+                if (sent.endpoint != null && sent.endpoint.startsWith("http://")) {
+                    // The home sends to none of those.
+                    book.hear(entry.token(), null, "insecure");
+                    return new Outcome(entry, entry.given() == null ? null : stopped(entry), true);
+                }
                 if (sent.endpoint == null || !ENDPOINT.matcher(sent.endpoint).matches()) return IGNORED;
-                if (!sent.endpoint.equals(before.endpoint())) book.hear(entry.token(), new PushBook.Heard(sent.endpoint, null));
+                book.hear(entry.token(), sent.endpoint, null);
                 // Only the page can tell the home of a new one.
-                return new Outcome(entry, entry.given() == null || entry.given().equals(sent.endpoint) ? null : stopped(entry));
+                return new Outcome(entry, entry.given() == null || entry.given().equals(sent.endpoint) ? null : stopped(entry),
+                        before.failed() != null || !sent.endpoint.equals(before.endpoint()));
+            case TEMP_UNAVAILABLE:
+                // It gives the address again once its server is back.
+                book.hear(entry.token(), before.endpoint(), "wait");
+                return new Outcome(entry, null, true);
             case REGISTRATION_FAILED:
-                if (before.endpoint() == null) book.hear(entry.token(), new PushBook.Heard(null, "ACTION_REQUIRED".equals(sent.reason) ? "action" : "failed"));
-                return new Outcome(entry, null);
+                if (before.endpoint() == null) book.hear(entry.token(), null, "ACTION_REQUIRED".equals(sent.reason) ? "action" : "failed");
+                return new Outcome(entry, null, false);
             case UNREGISTERED:
-                book.hear(entry.token(), new PushBook.Heard(null, "gone"));
-                return new Outcome(entry, entry.given() == null || before.endpoint() == null ? null : stopped(entry));
+                book.hear(entry.token(), null, "gone");
+                return new Outcome(entry, entry.given() == null || before.endpoint() == null ? null : stopped(entry), true);
             case MESSAGE:
-                return new Outcome(entry, message(entry, sent.body, now));
+                return new Outcome(entry, message(entry, sent.body, now), false);
             default:
                 return IGNORED;
         }

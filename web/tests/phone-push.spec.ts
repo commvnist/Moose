@@ -30,6 +30,11 @@ interface Phone {
   then: "yes" | "ask" | "no";
   register: Record<string, unknown>;
   endpoint: string | null;
+  waits: boolean;
+  /// How long the other app takes to answer a registration.
+  slow: number;
+  /// A call the phone never answers.
+  silent: string;
   /// Every call but `state`, with its values.
   calls: string[][];
 }
@@ -47,9 +52,10 @@ async function open(page: Page, notify: NotifyState, phone: Partial<Phone> = {},
         if (call !== "state") phone.calls.push([call, ...values]);
         if (call === "allow") phone.allowed = phone.then;
         if (call === "register" && phone.register.endpoint) phone.endpoint = phone.register.endpoint as string;
-        const state = { allowed: phone.allowed, by: phone.endpoint && "ntfy", endpoint: phone.endpoint };
+        const state = { allowed: phone.allowed, by: phone.endpoint && "ntfy", endpoint: phone.endpoint, waits: !!phone.waits };
         const answer = call === "state" || call === "allow" ? state : call === "register" ? phone.register : { ok: true };
-        setTimeout(() => bridge.onmessage?.({ data: JSON.stringify({ id, ...answer }) }));
+        if (call === phone.silent) return;
+        setTimeout(() => bridge.onmessage?.({ data: JSON.stringify({ id, ...answer }) }), call === "register" ? (phone.slow ?? 0) : 0);
       },
     };
     Object.assign(globalThis, { moosePush: bridge, phone });
@@ -193,4 +199,64 @@ test("a message shows by the phone while nobody looks, goes when it is deleted, 
   expect(await asked(page, "switch")).toEqual([]);
   await tap("open=here.example&c=0");
   await expect.poll(() => asked(page, "switch")).toEqual([{ op: "switch", host: "here.example" }]);
+});
+
+test("turned on, the phone is asked once for an address, also while its answer takes long", async ({ page }) => {
+  await open(page, off, { slow: 700 });
+  const dialog = await settings(page);
+  await dialog.getByRole("checkbox", { name: /Show notifications/ }).check();
+  await expect.poll(async () => (await calls(page)).filter(([call]) => call === "register").length).toBe(1);
+  // Back from the other app, which Android showed for a moment.
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(dialog.getByText("They reach this device with Moose closed too, through ntfy.")).toBeVisible();
+  await page.waitForTimeout(1000);
+  expect((await calls(page)).filter(([call]) => call === "register")).toEqual([["register", KEY, "1"]]);
+});
+
+test("another address that comes while the app is looked at goes to the home, and a server that is down is said", async ({ page }) => {
+  await open(page, { ...off, on: true, push: { on: true } }, { allowed: "yes" });
+  await expect.poll(async () => (await asked(page, "pushSubscription")).length).toBe(1);
+  const dialog = await settings(page);
+  const news = (to: Partial<Phone>) =>
+    page.evaluate((to) => {
+      Object.assign((globalThis as unknown as { phone: Phone }).phone, to);
+      dispatchEvent(new Event("moosepush"));
+    }, to);
+  await news({ endpoint: `${ENDPOINT}2`, register: { ...works, endpoint: `${ENDPOINT}2` } });
+  await expect.poll(async () => ((await asked(page, "pushSubscription")).at(-1) as unknown as { subscription: { endpoint: string } }).subscription.endpoint).toBe(`${ENDPOINT}2`);
+  await news({ waits: true });
+  await expect(dialog.getByText("ntfy can't reach its server just now. Notifications come once it can.")).toBeVisible();
+  await expect(dialog.getByText("They reach this device")).toHaveCount(0);
+  await news({ waits: false });
+  await expect(dialog.getByText("They reach this device with Moose closed too, through ntfy.")).toBeVisible();
+});
+
+test("an address nobody confirmed isn't said to work, nor one without HTTPS", async ({ page }) => {
+  await open(page, { ...off, on: true, push: { on: true } }, { allowed: "yes", endpoint: ENDPOINT, register: { error: "failed", by: "ntfy" }, slow: 1000 });
+  const dialog = await settings(page);
+  await expect(dialog.getByRole("checkbox", { name: /Show notifications/ })).toBeChecked();
+  await expect(dialog.getByText("They reach this device")).toHaveCount(0, { timeout: 1 });
+  await expect(dialog.getByText("ntfy didn't answer, so you aren't notified while Moose is closed. Open it, then come back here.")).toBeVisible();
+  // Asked again on each return, as nothing was given to the home.
+  await change(page, { register: { error: "insecure", by: "ntfy" } });
+  await expect(dialog.getByText("ntfy uses a server without HTTPS, and Moose can't send to one.", { exact: false })).toBeVisible();
+});
+
+test("allowed no more in Android's settings, that is said where they are on", async ({ page }) => {
+  await open(page, { ...off, on: true, push: { on: true } }, { allowed: "ask" });
+  const dialog = await settings(page);
+  await expect(dialog.getByText("Android doesn't let Moose show notifications.")).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Open Android's settings" })).toBeVisible();
+  await expect(dialog.getByText("They reach this device")).toHaveCount(0);
+  await expect(dialog.getByRole("checkbox", { name: /Show notifications/ })).not.toBeChecked();
+});
+
+test("an answer the phone loses doesn't keep it from being told the names later", async ({ page }) => {
+  await page.clock.install();
+  await open(page, { ...off, on: true, push: { on: true } }, { allowed: "yes", silent: "names" });
+  await expect.poll(async () => (await calls(page)).filter(([call]) => call === "names").length).toBe(1);
+  await change(page, { silent: "" });
+  await name(page, { id: "id1", name: "Büro", place: "here.example", conversation: false, until: null });
+  await page.clock.runFor(31_000);
+  await expect.poll(async () => (await calls(page)).at(-1)).toEqual(["names", "id1", "Büro", "here.example", "0", ""]);
 });

@@ -867,7 +867,9 @@ it in the database.
 A push carries no message: only which of the device's wake tokens woke it
 and whether it was a message or a mention, encrypted to the device and
 padded to one size. The push service sees when a device is woken and which
-home server sent the push, nothing else. Servers send these wakes to their
+home server sent the push. It also sees the device's network address, as the
+device stays connected to it, and which accounts, on whichever servers, share
+one device. It sees nothing else. Servers send these wakes to their
 members' homes over HTTPS (`POST /v1/push/wake`); the home pushes to its own
 accounts' devices only. The server holding a community learns which members
 each message mentions, so it can wake them; it stores none of it. It also

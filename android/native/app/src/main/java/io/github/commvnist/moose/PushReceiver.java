@@ -20,6 +20,8 @@ import java.io.IOException;
  */
 public final class PushReceiver extends BroadcastReceiver {
     private static final String ACK = "org.unifiedpush.android.distributor.MESSAGE_ACK";
+    /** Tells the app, if it is before the person, that its page has to look at where pushes go. */
+    static final String NEWS = "io.github.commvnist.moose.PUSH_NEWS";
     private static final int LONGEST_ID = 100;
 
     static PushBook book(Context context) {
@@ -50,6 +52,7 @@ public final class PushReceiver extends BroadcastReceiver {
         if (id != null && id.length() <= LONGEST_ID) {
             context.sendBroadcast(new Intent(ACK).setPackage(outcome.entry().distributor()).putExtra("token", outcome.entry().token()).putExtra("id", id));
         }
+        if (outcome.news()) context.sendBroadcast(new Intent(NEWS).setPackage(context.getPackageName()));
         // Looked at, the page shows what arrived itself.
         if (outcome.notice() == null || (inFront(context) && outcome.notice().origin().equals(book.front()))) return;
         new Notices(context).show(outcome.notice());

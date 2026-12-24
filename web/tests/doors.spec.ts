@@ -763,8 +763,8 @@ test("with the app closed, a push from a private server shows, and a click on it
   await expect(settings.getByText("They reach this device with", { exact: false })).toBeVisible({ timeout: 30_000 });
   await closeSettings(ada);
   await goesTo(ada, "Night owls");
-  const named = () =>
-    ada.evaluate(
+  const named = (at = ada) =>
+    at.evaluate(
       () =>
         new Promise<{ id: string; place: string; name?: string }[]>((done) => {
           const opening = indexedDB.open("moose-push");
@@ -837,6 +837,17 @@ test("with the app closed, a push from a private server shows, and a click on it
   await page.close();
   await push();
   await expect.poll(async () => (await shown()).map((n) => [n.title, n.body, n.silent]), { timeout: 30_000 }).toEqual([heard, ["New message", "In Day birds", true]]);
+
+  // Once left, the place isn't named for a push any more.
+  const last = await context.newPage();
+  await last.goto(hidden.origin);
+  await goesTo(last, "Day birds");
+  expect((await named(last)).map((n) => n.name)).toContain("Day birds");
+  await last.getByRole("button", { name: "Community settings" }).click();
+  await last.getByRole("button", { name: "Leave Day birds" }).click();
+  await last.getByRole("alertdialog").locator(".actions > button").last().click();
+  await expect.poll(async () => (await named(last)).map((n) => n.name), { timeout: 30_000 }).not.toContain("Day birds");
+  expect((await named(last)).map((n) => n.name)).toContain("Night owls");
   expect(told).toEqual([]);
 });
 
