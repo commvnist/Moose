@@ -6,10 +6,10 @@ import { calls, useCall } from "./calls/live";
 import { date } from "./dates";
 import { CopyIcon } from "./icons";
 import { atRisk } from "./keep";
-import { act, type Community } from "./Manage";
+import { act, roleName, type Community } from "./Manage";
 import { Cancelled, openWithPasskey } from "./passkey";
 import { P } from "./permissions";
-import type { Role, Screen } from "./protocol";
+import type { Action, Role, Screen } from "./protocol";
 import { client } from "./session";
 import { openSettings } from "./Settings";
 import { useOnePane } from "./steps";
@@ -224,50 +224,91 @@ export function SetupCard({ screen, onInvite, above }: { screen: Screen; onInvit
 }
 
 /// The owner picks someone to be an administrator beside them: the role is
-/// made where the community has none.
+/// made where the community has none, and stands above the others before
+/// anyone gets it, as nobody can change or remove who has a role above
+/// their own.
+///
+/// Each step goes out once for a press, and the next once the server has
+/// answered for it. A change on its way as the connection dropped is the
+/// engine's to send again or to give up: only then does the log say how
+/// things stand, and the owner presses again.
 function AppointAdmin({ screen, community, onClose }: { screen: Screen; community: Community; onClose: () => void }) {
   const [chosen, setChosen] = useState("");
-  /// The failures there were when it was asked for.
-  const [asked, setAsked] = useState<number | null>(null);
+  /// Whom the last press was for, whoever is chosen since, and the failures
+  /// there were then.
+  const [asked, setAsked] = useState<{ id: string; name: string; failures: number } | null>(null);
+  const [state, setState] = useState<"idle" | "giving" | "dropped">("idle");
+  /// The steps sent since that press, and whether the last was on its way.
+  const sent = useRef({ steps: new Set<string>(), seen: false });
   const people = community.members.filter((m) => !m.bot && !m.former && !m.owner);
   const role = community.roles.find(administers);
-  const member = people.find((m) => m.id === chosen);
-  const busy = asked === screen.failures && screen.connection === "online";
-  const done = !!role && !!member?.roles.includes(role.id);
-  // The role first, then who gets it, each once the one before is there.
+  const above = role ? community.roles.indexOf(role) : 0;
+  // One that people have already stands where someone put it.
+  const rises = above > 0 && !community.members.some((m) => !m.owner && m.roles.includes(role!.id));
+  const giving = state === "giving";
+  const online = screen.connection === "online";
+  const waits = !online || !!screen.changing;
+  const member = people.find((m) => m.id === asked?.id);
+  const done = !waits && !!role && !!member?.roles.includes(role.id);
   useEffect(() => {
-    if (!busy || !member) return;
+    if (!asked) return;
     if (done) {
-      say(`${member.nickname || member.name} is an administrator now.`);
+      say(`${asked.name} is an administrator now.`);
       onClose();
       return;
     }
-    void act(
-      client,
-      role
-        ? { kind: "setMemberRoles", member: member.id, roles: [...member.roles, role.id] }
-        : { kind: "createRole", name: "Administrator", permissions: Number(P.administrator) },
-    ).then(
-      (taken) => taken || setAsked(null),
-      () => setAsked(null),
-    );
-  }, [busy, role?.id, done]);
+    if (!giving) return;
+    if (!online) return setState("dropped");
+    if (!member || screen.failures !== asked.failures) return setState(member && !screen.notice ? "dropped" : "idle");
+    if (screen.changing) {
+      sent.current.seen = true;
+      return;
+    }
+    const [step, action]: [string, Action] = !role
+      ? ["make", { kind: "createRole", name: "Administrator", permissions: Number(P.administrator) }]
+      : rises
+        ? ["raise", { kind: "moveRole", role: role.id, position: community.roles.length - 1 }]
+        : ["give", { kind: "setMemberRoles", member: member.id, roles: [...member.roles, role.id] }];
+    if (sent.current.steps.has(step)) {
+      // Answered for, and someone undid it.
+      if (sent.current.seen) setState("idle");
+      return;
+    }
+    sent.current.steps.add(step);
+    sent.current.seen = false;
+    const stop = () => setState((now) => (now === "giving" ? "idle" : now));
+    void act(client, action).then((taken) => taken || stop(), stop);
+  }, [asked, giving, online, screen.changing, screen.failures, done, !member, role?.id, rises]);
   return (
     <Dialog title="Choose an administrator" onClose={onClose}>
       <form
         className="stack"
         onSubmit={(e) => {
           e.preventDefault();
-          if (member) setAsked(screen.failures);
+          const to = people.find((m) => m.id === chosen);
+          if (!to || waits || giving) return;
+          sent.current = { steps: new Set(), seen: false };
+          setAsked({ id: to.id, name: to.nickname || to.name, failures: screen.failures });
+          setState("giving");
         }}
       >
         <p>
-          They can do everything here except hand over the community, and they see every channel, private ones too. If you
-          lose your account, they keep it going. Choose only someone you trust.
+          They can do almost everything here, and they see every channel, private ones too. They can't hand over the
+          community, or change or remove you or anyone else with this role. If you lose your account, they keep it going.
+          Choose only someone you trust.
         </p>
+        {role && !giving && (
+          <p>
+            They get the role “{roleName(role)}”, which is here already.
+            {above > 0 &&
+              (rises
+                ? " It moves above the other roles first."
+                : ` It stands below ${above === 1 ? "another role" : `${above} other roles`}, so they can't change or remove anyone who has ${above === 1 ? "that one" : "one of those"}. You can move it up in the community settings, under Roles.`)}
+          </p>
+        )}
         <label>
           <span>Member</span>
-          <select value={chosen} onChange={(e) => setChosen(e.target.value)} disabled={busy}>
+          <select value={chosen} onChange={(e) => setChosen(e.target.value)} disabled={giving}>
             <option value="" disabled>
               Choose someone
             </option>
@@ -278,8 +319,13 @@ function AppointAdmin({ screen, community, onClose }: { screen: Screen; communit
             ))}
           </select>
         </label>
+        {state === "dropped" && (
+          <Notice kind="warning">
+            The connection dropped before {asked!.name} was an administrator. Once it's back, press “Give role” again.
+          </Notice>
+        )}
         <Told fresh notice={screen.notice} failures={screen.failures} />
-        <FormEnd action="Give role" busy={busy && "Saving…"} disabled={!member} onCancel={onClose} stops />
+        <FormEnd action="Give role" busy={giving && "Saving…"} disabled={!people.some((m) => m.id === chosen) || waits} onCancel={onClose} stops />
       </form>
     </Dialog>
   );

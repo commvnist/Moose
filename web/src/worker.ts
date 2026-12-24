@@ -2433,6 +2433,7 @@ function pushNow() {
   const changed = sentToPage.change({
     ...screen,
     badges: c ? badges(c.host, c).channels : {},
+    changing: !!c && (engineOf(c)?.changes_waiting() ?? 0) > 0,
     host: active,
     servers,
     uploads: uploadsFor(active),

@@ -1249,6 +1249,9 @@ export interface Screen {
   /// Changes that weren't made as the connection dropped, each until it was
   /// read ("changeLostRead"), the oldest first.
   changesLost?: string[];
+  /// Changes made here are on their way still, or were as the connection
+  /// dropped and the log hasn't said yet whether they were made.
+  changing?: boolean;
   /// Channels with messages this device has no keys for yet: it gets them
   /// from another device that is open.
   lacking: number[];

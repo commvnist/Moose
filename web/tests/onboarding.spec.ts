@@ -525,7 +525,9 @@ async function undecoded(page: Page, ms = 3_000): Promise<number> {
 /// server never told this device anything. `release()` closes it, so the
 /// app reconnects and catches up. While `__gateway.offline` is set, new
 /// connections to servers never open, as if they were out of reach; while
-/// `__gateway.mute` is set, the server is heard but nothing sent reaches it.
+/// `__gateway.mute` is set, the server is heard but nothing sent reaches it,
+/// and while `__gateway.deaf` is, what is sent does and no answer comes.
+/// What comes does so `__gateway.lag` milliseconds later.
 /// Connections whose address holds one of the strings in `self.__away`,
 /// set before it runs, never open. The worker's clock runs
 /// `__gateway.skew` milliseconds off. While `__gateway.hold` is set, the
@@ -542,6 +544,8 @@ const GATEWAY_CUT = `(() => {
     cut: false,
     offline: false,
     mute: false,
+    deaf: false,
+    lag: 0,
     /// Connections opened since mark() whose sends mute dropped.
     dropped: new Set(),
     old: new Set(),
@@ -570,7 +574,10 @@ const GATEWAY_CUT = `(() => {
       sockets.add(this);
       this.addEventListener("close", () => sockets.delete(this));
       this.addEventListener("message", (event) => {
-        if (self.__gateway.cut) event.stopImmediatePropagation();
+        const { cut, deaf, lag } = self.__gateway;
+        if (cut || deaf || (lag && !event.late)) event.stopImmediatePropagation();
+        if (!lag || event.late || cut || deaf) return;
+        setTimeout(() => this.dispatchEvent(Object.assign(new MessageEvent("message", { data: event.data }), { late: true })), lag);
       });
     }
     send(data) {
@@ -7869,6 +7876,118 @@ test("an owner makes someone an administrator once others have joined, and who j
     await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
     await page.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /Bea/ }).click();
     await expect(page.getByRole("checkbox", { name: "Administrator" })).toBeChecked();
+  } finally {
+    for (const context of contexts) await context.close();
+    await end();
+  }
+});
+
+test("who becomes an administrator is who the owner pressed for, whatever the connection does, by one role above the others", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, sql, end } = await oneHome(browser, 126, "dr", cuttable);
+  const contexts: BrowserContext[] = [];
+  try {
+    await setupOf(page).getByRole("button", { name: "Show key" }).click();
+    await page.getByRole("button", { name: "I've saved it" }).click();
+    for (const name of ["Bea", "Cem"]) contexts.push((await joinsQuilting(browser, page, name)).context);
+    const roles = page.locator(".role-list li");
+    const settings = async () => {
+      await page.getByRole("button", { name: "Community settings" }).click();
+      await page.getByRole("button", { name: "Roles", exact: true }).click();
+    };
+    const close = () => page.getByRole("button", { name: "Close" }).click();
+    await settings();
+    await page.getByRole("button", { name: "New role…" }).click();
+    await page.getByLabel("New role name").fill("Helpers");
+    await page.getByRole("button", { name: "Create", exact: true }).click();
+    await expect(roles).toHaveCount(2, { timeout: 30_000 });
+    await close();
+    const setup = setupOf(page);
+    await setup.getByRole("button", { name: "Test a call" }).click();
+    const check = page.getByRole("dialog", { name: "Test a call" });
+    await check.getByRole("button", { name: "Test a call" }).click();
+    await check.getByRole("button", { name: /^(Done|Skip)$/ }).click({ timeout: 60_000 });
+    await expect(async () => {
+      if (!(await setup.textContent())?.includes("Administrator")) await setup.getByRole("button", { name: "Hide" }).click({ timeout: 1000 });
+      await expect(setup).toContainText("Give someone you trust the Administrator role", { timeout: 1000 });
+    }).toPass({ timeout: 30_000 });
+    await setup.getByRole("button", { name: "Choose…" }).click();
+    const choose = page.getByRole("dialog", { name: "Choose an administrator" });
+    const member = choose.getByLabel("Member");
+    const give = choose.getByRole("button", { name: "Give role" });
+    const pick = async (name: string) => member.selectOption((await member.locator("option", { hasText: name }).getAttribute("value"))!);
+    /// Presses with what is sent (mute) or answered (deaf) lost, and drops
+    /// the connection then; back, it has caught up.
+    const drops = async (how: "mute" | "deaf") => {
+      const entries = () => Number(sql("SELECT count(*) FROM governance_log"));
+      const before = entries();
+      await gatewayOf(page).evaluate((how) => void ((globalThis as any).__gateway[how] = true), how);
+      await give.click();
+      if (how === "deaf") await expect.poll(entries).toBe(before + 1);
+      else await expect(choose.getByRole("button", { name: "Saving…" })).toBeVisible();
+      await gatewayOf(page).evaluate(() => {
+        const g = (globalThis as any).__gateway;
+        g.offline = true;
+        g.mute = g.deaf = false;
+        g.lag = 1000;
+        g.release();
+      });
+      await expect(choose.getByText("The connection dropped before Bea was an administrator.")).toBeVisible({ timeout: 30_000 });
+      await expect(give).toBeDisabled();
+      await pick("Cem");
+      await gatewayOf(page).evaluate(() => void ((globalThis as any).__gateway.offline = false));
+      await expect(give).toBeEnabled({ timeout: 60_000 });
+      // Not before the log said what became of it.
+      expect(await choose.textContent()).toContain("They get the role “Administrator”, which is here already.");
+      await gatewayOf(page).evaluate(() => void ((globalThis as any).__gateway.lag = 0));
+      // Nothing more by itself.
+      await page.waitForTimeout(1500);
+      await expect(choose).toBeVisible();
+    };
+    /// The roles, highest first, and who has the first.
+    const stands = async () => {
+      await choose.getByRole("button", { name: "Cancel" }).click();
+      await settings();
+      const names = (await roles.allTextContents()).map((t) => t.trim());
+      await close();
+      const has: string[] = [];
+      for (const name of ["Bea", "Cem"]) {
+        await page.getByRole("complementary", { name: "Members" }).getByRole("button", { name: new RegExp(name) }).click();
+        if (await page.getByRole("checkbox", { name: "Administrator" }).isChecked().catch(() => false)) has.push(name);
+        await page.getByRole("dialog", { name }).getByRole("button", { name: "Close" }).click();
+      }
+      return { names, has };
+    };
+    // The role never left; made once all the same, and nobody has it.
+    await pick("Bea");
+    await drops("mute");
+    await expect(choose).toContainText("They get the role “Administrator”, which is here already. It moves above the other roles first.");
+    await screen(page, "88-administrator-dropped");
+    expect(await stands()).toEqual({ names: ["Helpers", "Administrator", "@everyone"], has: [] });
+
+    // Its move was made, and the answer lost.
+    await setup.getByRole("button", { name: "Choose…" }).click();
+    await pick("Bea");
+    await drops("deaf");
+    expect(await stands()).toEqual({ names: ["Administrator", "Helpers", "@everyone"], has: [] });
+
+    // The giving too: she has it, and nobody else, as asked.
+    await setup.getByRole("button", { name: "Choose…" }).click();
+    await pick("Bea");
+    await gatewayOf(page).evaluate(() => void ((globalThis as any).__gateway.deaf = true));
+    const before = Number(sql("SELECT count(*) FROM governance_log"));
+    await give.click();
+    await expect.poll(() => Number(sql("SELECT count(*) FROM governance_log"))).toBe(before + 1);
+    await gatewayOf(page).evaluate(() => {
+      const g = (globalThis as any).__gateway;
+      g.deaf = false;
+      g.release();
+    });
+    await expect(page.getByText("Bea is an administrator now.")).toBeVisible({ timeout: 60_000 });
+    await expect(choose).toHaveCount(0);
+    await expect(setup).toHaveCount(0);
+    await settings();
+    await expect(roles).toHaveText([/Administrator/, /Helpers/, /@everyone/]);
   } finally {
     for (const context of contexts) await context.close();
     await end();
