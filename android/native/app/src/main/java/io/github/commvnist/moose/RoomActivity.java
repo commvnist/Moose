@@ -38,14 +38,19 @@ public class RoomActivity extends AppCompatActivity {
 
     /** This page in place of the app, which was opened with `asked` (null: by itself). */
     static Intent insteadOf(Activity activity, Intent asked) {
-        Intent intent = new Intent(activity, RoomActivity.class);
+        return insteadOf(activity, RoomActivity.class, asked);
+    }
+
+    static Intent insteadOf(Activity activity, Class<? extends Activity> page, Intent asked) {
+        Intent intent = new Intent(activity, page);
         if (asked == null) return intent;
         return intent.putExtra(ACTION, asked.getAction()).putExtra(LINK, asked.getDataString()).putExtra(TEXT, asked.getStringExtra(Intent.EXTRA_TEXT));
     }
 
-    private Intent asked() {
-        Intent held = getIntent();
-        Intent asked = new Intent(held.getStringExtra(ACTION), null, this, MainActivity.class);
+    /** The app, as it was opened before `page` came in its place. */
+    static Intent asked(Activity page) {
+        Intent held = page.getIntent();
+        Intent asked = new Intent(held.getStringExtra(ACTION), null, page, MainActivity.class);
         if (held.getStringExtra(LINK) != null) asked.setData(Uri.parse(held.getStringExtra(LINK)));
         return asked.putExtra(SAID, true).putExtra(Intent.EXTRA_TEXT, held.getStringExtra(TEXT));
     }
@@ -55,14 +60,17 @@ public class RoomActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
         setContentView(R.layout.room);
-        View page = findViewById(R.id.room_page);
+        keepClearOfBars(findViewById(R.id.room_page));
+        findViewById(R.id.room_make).setOnClickListener(v -> makeRoom(this, Room.GO));
+        findViewById(R.id.room_settings).setOnClickListener(v -> open(this, storage(), new Intent(Settings.ACTION_SETTINGS)));
+    }
+
+    static void keepClearOfBars(View page) {
         ViewCompat.setOnApplyWindowInsetsListener(page, (view, insets) -> {
             Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
             view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
             return insets;
         });
-        findViewById(R.id.room_make).setOnClickListener(v -> makeRoom(this, Room.GO));
-        findViewById(R.id.room_settings).setOnClickListener(v -> open(this, storage(), new Intent(Settings.ACTION_SETTINGS)));
     }
 
     @Override
@@ -91,7 +99,7 @@ public class RoomActivity extends AppCompatActivity {
     private void look() {
         Room room = Room.now(this);
         if (!room.within(Room.GO)) {
-            startActivity(asked());
+            startActivity(asked(this));
             finish();
             return;
         }
@@ -115,7 +123,7 @@ public class RoomActivity extends AppCompatActivity {
     }
 
     /** Opens the first of `pages` that the phone has. */
-    private static void open(Activity activity, Intent... pages) {
+    static void open(Activity activity, Intent... pages) {
         for (Intent page : pages) {
             try {
                 activity.startActivity(page);

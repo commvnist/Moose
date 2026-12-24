@@ -282,3 +282,14 @@ message PeerReach {
   bool out_of_reach = 1;
   repeated Signed reports = 90; // Reachability, signed by its member
 }
+
+// POST /v1/peer/spaces/{space}/unheard: the home of a member's device passed
+// a message of this conversation on to it (`listen`), and since then had no
+// sign of life from it. The hub wakes the device for what it would have woken
+// it for, had it not been connected. Answered with an empty message; servers
+// before 0.11 know no such path.
+message PeerUnheard {
+  bytes identity = 1;
+  bytes device = 2;
+  uint64 milliseconds = 3;  // how long ago the device last had everything
+}

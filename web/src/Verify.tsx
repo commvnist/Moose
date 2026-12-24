@@ -3,7 +3,7 @@
 // screen. A server that answered a lookup with a key of its own would show
 // a different number on each side.
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { APP } from "./name";
 import { Client } from "./client";
 import { Setting } from "./Manage";
@@ -12,17 +12,7 @@ import { ScanQrCodeIcon, ShieldCheckIcon } from "./icons";
 import type { Contacts, KeyChange } from "./protocol";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice } from "./ui/Notice";
-
-/// The part of the Barcode Detection API used here, which TypeScript's DOM
-/// types don't include yet.
-interface BarcodeDetectorLike {
-  detect(source: HTMLVideoElement): Promise<{ rawValue: string }[]>;
-}
-type BarcodeDetectorClass = new (options: { formats: string[] }) => BarcodeDetectorLike;
-
-function detectorClass(): BarcodeDetectorClass | null {
-  return (globalThis as { BarcodeDetector?: BarcodeDetectorClass }).BarcodeDetector ?? null;
-}
+import { canScan, Scanner } from "./ui/Scanner";
 
 /// A small mark beside the name of someone this account verified.
 export function VerifiedBadge({ identity, contacts }: { identity: string; contacts: Contacts }) {
@@ -84,7 +74,6 @@ export function VerifyDialog({
   const [result, setResult] = useState<keyof typeof RESULTS | null>(null);
   const [scanning, setScanning] = useState(false);
   const verified = contacts.verified.includes(identity);
-  const canScan = detectorClass() !== null && navigator.mediaDevices !== undefined;
 
   useEffect(() => {
     client
@@ -134,15 +123,22 @@ export function VerifyDialog({
         ) : (
           !error && <p className="muted">Loading…</p>
         )}
-        {scanning && <Scanner onCode={(code) => void scanned(code)} onError={(m) => {
+        {scanning && (
+          <Scanner
+            label="Camera, looking for their code"
+            instead="compare the numbers"
+            onCode={(code) => void scanned(code)}
+            onError={(m) => {
               setScanning(false);
               setError(m);
-            }} />}
+            }}
+          />
+        )}
         {result && <p role="status">{RESULTS[result](name)}</p>}
         {error && (
           <Notice kind="error">{error}</Notice>
         )}
-        {canScan && (
+        {canScan() && (
           <Setting name={`${name}'s code`} about="This device's camera compares it for you.">
             <button
               type="button"
@@ -181,54 +177,4 @@ export function VerifyDialog({
       </div>
     </Dialog>
   );
-}
-
-/// The camera's picture, read for a QR code until one is found.
-function Scanner({ onCode, onError }: { onCode: (code: string) => void; onError: (message: string) => void }) {
-  const video = useRef<HTMLVideoElement>(null);
-  const handlers = useRef({ onCode, onError });
-  handlers.current = { onCode, onError };
-  useEffect(() => {
-    const Detector = detectorClass();
-    if (!Detector) return;
-    const detector = new Detector({ formats: ["qr_code"] });
-    let stream: MediaStream | null = null;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    let stopped = false;
-    const look = async () => {
-      if (stopped || !video.current) return;
-      try {
-        const [found] = await detector.detect(video.current);
-        if (found && !stopped) {
-          stopped = true;
-          handlers.current.onCode(found.rawValue);
-          return;
-        }
-      } catch {
-        // A frame not ready yet: look at the next one.
-      }
-      timer = setTimeout(() => void look(), 250);
-    };
-    navigator.mediaDevices
-      .getUserMedia({ video: { facingMode: "environment" } })
-      .then(async (s) => {
-        stream = s;
-        if (stopped || !video.current) {
-          for (const track of s.getTracks()) track.stop();
-          return;
-        }
-        video.current.srcObject = s;
-        await video.current.play();
-        void look();
-      })
-      .catch(() => {
-        if (!stopped) handlers.current.onError("The camera couldn't be opened. Allow it for this site, or compare the numbers.");
-      });
-    return () => {
-      stopped = true;
-      if (timer) clearTimeout(timer);
-      for (const track of stream?.getTracks() ?? []) track.stop();
-    };
-  }, []);
-  return <video ref={video} className="scanner" muted playsInline aria-label="Camera, looking for their code" />;
 }

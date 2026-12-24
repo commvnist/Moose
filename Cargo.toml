@@ -55,7 +55,7 @@ base64 = "0.22"
 # To raise the limit on open files.
 rustix = { version = "1", features = ["process"] }
 redis = { version = "1.8", default-features = false, features = ["tokio-comp", "connection-manager", "script"] }
-# Test-only: an independent QR decoder to check the core's encoder.
+# Reads QR codes in the Android app, and checks the core's encoder in tests.
 rqrr = { version = "0.11", default-features = false }
 
 # Optimise dependencies (the cryptography above all) in debug builds, so

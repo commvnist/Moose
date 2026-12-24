@@ -9,6 +9,7 @@ import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
 import type { Deleted, HomeScreen, Screen } from "./protocol";
 import { client } from "./session";
+import { KEY_HERE } from "./recovery";
 import { SaveRecoveryKey } from "./Setup";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
@@ -50,7 +51,7 @@ export function SignOut({ home, screen, onClose }: { home: HomeScreen; screen: S
           Your account, friends and servers stay. To come back, sign in as <strong>{home.address}</strong> with your
           password or passkey: no one can reset it for you.
         </p>
-        {(screen.recoveryState === "plain" || screen.recoveryState === "copy") && (
+        {(screen.recoveryState === "plain" || screen.recoveryState === "copy") && !screen.recoveryTyped && (
           <Notice
             kind="warning"
             still
@@ -79,7 +80,7 @@ export function SignOut({ home, screen, onClose }: { home: HomeScreen; screen: S
   );
 }
 
-export function ChangePassword({ home, onClose }: { home: HomeScreen; onClose: () => void }) {
+export function ChangePassword({ home, screen, onClose }: { home: HomeScreen; screen: Screen; onClose: () => void }) {
   const [needs, setNeeds] = useState<{ password: boolean; names: string[] } | null>(null);
   const [current, setCurrent] = useState("");
   /// The recovery key as typed, in place of a password that was forgotten.
@@ -87,6 +88,9 @@ export function ChangePassword({ home, onClose }: { home: HomeScreen; onClose: (
   const [next, setNext] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /// The recovery key, where this device could keep no copy of it for the
+  /// new password.
+  const [unkept, setUnkept] = useState<string | null>(null);
   useEffect(() => {
     client
       .request<{ password: boolean; names: string[] }>({ op: "keyChangeNeeds" })
@@ -99,14 +103,16 @@ export function ChangePassword({ home, onClose }: { home: HomeScreen; onClose: (
     try {
       const problem = recovery === null && next === current ? "That's the password you have now." : await passwordProblem(next, needs?.names ?? []);
       if (problem) throw new Error(problem);
-      await client.request({ op: "changePassword", current, next, ...(recovery === null ? {} : { recovery }) });
-      onClose();
+      const left = await client.request<string | null>({ op: "changePassword", current, next, ...(recovery === null ? {} : { recovery }) });
+      if (left) setUnkept(left);
+      else onClose();
       say("Your password was changed.");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setBusy(false);
     }
   }
+  if (unkept) return <SaveRecoveryKey screen={screen} last={unkept} onClose={onClose} />;
   if (needs && !needs.password) {
     return (
       <Dialog title="Change password" onClose={onClose}>
@@ -308,7 +314,7 @@ export function SignInRecovery({
 
 /// Says what goes and what can't, and deletes the account by its recovery
 /// key.
-export function DeleteAccount({ home, onClose }: { home: HomeScreen; onClose: () => void }) {
+export function DeleteAccount({ home, keyHere, onClose }: { home: HomeScreen; keyHere: boolean; onClose: () => void }) {
   const [recovery, setRecovery] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -366,7 +372,7 @@ export function DeleteAccount({ home, onClose }: { home: HomeScreen; onClose: ()
             disabled={busy}
             autoFocus data-autofocus
           />
-          <small className="muted">Asked for so that nobody who only learned your password can do this.</small>
+          <small className="muted">{keyHere && `${KEY_HERE} `}Asked for so that nobody who only learned your password can do this.</small>
         </label>
         {unread.length > 0 && (
           <Notice kind="error">

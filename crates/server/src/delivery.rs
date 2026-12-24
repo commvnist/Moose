@@ -1461,7 +1461,18 @@ impl Delivery {
         let state = match kind {
             Kind::Channel => {
                 let mut conn = self.pool.acquire().await.map_err(ServerError::from)?;
-                group_state(community, &mut conn, group, "").await?
+                let state = group_state(community, &mut conn, group, "").await?;
+                drop(conn);
+                match state {
+                    // Left behind, unless another process stored the entry
+                    // that moved a channel on and this one hasn't heard yet.
+                    Some((_, 0, _)) if community.shares_groups() => {
+                        community.hear_others().await?;
+                        let mut conn = self.pool.acquire().await.map_err(ServerError::from)?;
+                        group_state(community, &mut conn, group, "").await?
+                    }
+                    state => state,
+                }
             }
             Kind::Call => sqlx::query_as::<_, (i64, i64, i64)>(
                 "SELECT epoch, head_sequence, start_epoch FROM call_groups

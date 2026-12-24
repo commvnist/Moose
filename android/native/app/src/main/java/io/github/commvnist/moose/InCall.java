@@ -23,8 +23,6 @@ import androidx.appcompat.app.AppCompatActivity;
 final class InCall {
     /** What the page is told when the person leaves the call in the notification. */
     private static final String LEAVE = "dispatchEvent(new Event('moosecallleave'))";
-    /** How long the page has to leave before it is loaded anew, which ends any call. */
-    private static final long LEFT_MS = 3_000;
     private static final String ASKED = "asked-notifications";
 
     /** The one whose call the service keeps going. */
@@ -36,16 +34,42 @@ final class InCall {
     /** Runs when the call is over. */
     private final Runnable over;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final Runnable reload;
+    private final Leave leave;
     private final OnBackPressedCallback back;
     private boolean on;
 
-    InCall(AppCompatActivity activity, WebView view, Questions questions, Runnable over) {
+    /** `end`: ends the app's process, and the call with it. */
+    InCall(AppCompatActivity activity, WebView view, Questions questions, Runnable over, Runnable end) {
         this.activity = activity;
         this.view = view;
         this.questions = questions;
         this.over = over;
-        reload = view::reload;
+        leave = new Leave(new Leave.Phone() {
+            @Override
+            public void tell(Runnable answered) {
+                view.evaluateJavascript(LEAVE, said -> answered.run());
+            }
+
+            @Override
+            public void later(Runnable what, long ms) {
+                main.postDelayed(what, ms);
+            }
+
+            @Override
+            public void forget(Runnable what) {
+                main.removeCallbacks(what);
+            }
+
+            @Override
+            public void reload() {
+                view.reload();
+            }
+
+            @Override
+            public void end() {
+                end.run();
+            }
+        });
         // Up to Android 11, Back would close the app and the call with it.
         back = new OnBackPressedCallback(false) {
             @Override
@@ -88,7 +112,7 @@ final class InCall {
 
     /** The call ended, or the page or the app that was in it is gone. */
     void end() {
-        main.removeCallbacks(reload);
+        leave.over();
         if (!on) return;
         on = false;
         if (current == this) current = null;
@@ -101,9 +125,7 @@ final class InCall {
     static boolean leave() {
         InCall call = current;
         if (call == null) return false;
-        call.view.evaluateJavascript(LEAVE, null);
-        call.main.removeCallbacks(call.reload);
-        call.main.postDelayed(call.reload, LEFT_MS);
+        call.leave.ask();
         return true;
     }
 

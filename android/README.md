@@ -26,6 +26,10 @@ to open another link or switch to another server you have an account on.
 A private server's link has its door first in the path; the app opens it at the
 page's own address, as the desktop app does (desktop/README.md).
 
+Android's WebView shows the pages. Below version 102 the app doesn't start,
+and a page without a WebView says what to update (`WebViewVersion.java`); the
+lowest version it was tried with is 113.
+
 The app signs in with a password (OPAQUE: the server never learns it).
 Passkeys in an Android app need each server to publish a Digital Asset
 Links file naming the app and the server to accept the app's origin, so
@@ -49,15 +53,48 @@ is opened again.
 `RoomOnPhoneTest` finds on an emulator whether a WebView still keeps to that
 rule; it fills the disk, so it runs only when asked for, as the file says.
 
+A name typed at a server's invite or sign-in is there again then
+(`web/src/typedName.ts`); a password is never kept.
+
 Microphone and camera: Capacitor gives them only to pages at its own address,
 and the app's pages have a server's, so `AppChromeClient` asks Android itself
 (`Captures.java` has who gets them). After an update of Capacitor or of the
 Android tools, make a call from an emulator to a browser.
+The camera also reads another device's code under Settings › Devices › "Link a
+device", and a person's in "Verify". The WebView's own reader
+(`BarcodeDetector`) needs a Google library in the app and ends an app without
+one, so the app brings a reader (`web/src/ui/Scanner.tsx`), which runs apart
+from the account.
 
 A call goes on while the person is in another app or the screen is locked:
 the page tells the app of it (`mooseCall`, `web/src/phoneCall.ts`), and
 `CallService` runs until it ends, with a notification that leads back and can
 leave the call. It says only that there is a call, as a locked screen shows it.
+
+If the page doesn't leave the call when asked to there, it is loaded anew
+after 3 seconds; one that gives no sign for 5 seconds is ended with the app's
+process, so that it can't keep the microphone (`Leave.java`).
+
+Notifications: while the app runs, its page hands them to the phone
+(`moosePush`, `web/src/phonePush.ts`). With the app closed they come by
+[UnifiedPush](https://unifiedpush.org): an app the person installs for it, such
+as ntfy, holds the one connection, and the server pushes to the address that
+app gave. No Google service and no library is used, and nothing is asked for
+until somebody turns notifications on. `PushBridge.java`
+registers and keeps what a push needs in the app's private files: its keys
+(RFC 8291, `WebPush.java`), and for each place a random token, its name, and
+whether it is muted. No name is kept where the device is locked and message
+text in notifications is off. Before the first registration the app opens the
+distributor's `unifiedpush://link` page for a moment, as Android lets an app
+that nobody opened, such as ntfy, start its connection only then.
+A push never starts the WebView, which may not run while the phone is short of
+room (above): `PushReceiver` runs in the process that has none and shows the
+notification itself. It says that there is a message or a mention, and where,
+never what. Any app can send it such an intent, so one counts only with a
+token of this app's and, where Android tells who sent it, from the app that was
+chosen; and a push shows something only if it opens with the phone's own keys
+and names a place kept here.
+Tapped, a notification opens its place in the page that runs, so a call goes on.
 
 Servers in the person's own network: from Android 17 on they don't answer an
 app without a permission. The app asks for it when such a server is opened,
@@ -75,8 +112,8 @@ in the phone's security chip where there is one. What was sealed opens only on
 this phone, and only for the page of the server it was sealed on; the app
 keeps none of it. The page reaches this through a message listener
 (`KeyBridge.java`), which answers the app's own page and no frame within it.
-A WebView too old for such a listener has no key store. The key goes when the
-app is uninstalled or its data is cleared.
+A WebView too old for such a listener has no key store and no notifications.
+The key goes when the app is uninstalled or its data is cleared.
 Before Android 12 a Keystore that fails can't be told from one without the key,
 so the app remembers that it made one, and makes no other. A key that failed in
 5 runs in a row is told as lost, and kept.

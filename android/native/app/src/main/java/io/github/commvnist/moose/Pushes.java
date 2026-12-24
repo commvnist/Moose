@@ -1,0 +1,94 @@
+package io.github.commvnist.moose;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * What the app makes of what a distributor sends it, by UnifiedPush's intents
+ * for Android (https://unifiedpush.org/developers/spec/android/, AND_3.1.0).
+ * Any app can send those, so one counts only with a token the app gave its
+ * distributor, which nobody else learns, and where Android names the sender,
+ * only from that distributor. A push says which place woke the phone and what
+ * kind of wake it is, nothing else (crates/server/src/push.rs, `payload`).
+ */
+final class Pushes {
+    static final String NEW_ENDPOINT = "org.unifiedpush.android.connector.NEW_ENDPOINT";
+    static final String MESSAGE = "org.unifiedpush.android.connector.MESSAGE";
+    static final String UNREGISTERED = "org.unifiedpush.android.connector.UNREGISTERED";
+    static final String REGISTRATION_FAILED = "org.unifiedpush.android.connector.REGISTRATION_FAILED";
+
+    /** An address as the bridge can pass it on: no quote and no backslash in it. */
+    private static final Pattern ENDPOINT = Pattern.compile("https://[!#-\\[\\]-~]{1,992}");
+    private static final Pattern PLACE = Pattern.compile("\"t\"\\s*:\\s*\"([A-Za-z0-9_-]{1,64})\"");
+    private static final Pattern KIND = Pattern.compile("\"k\"\\s*:\\s*\"([a-z-]{1,32})\"");
+    /** Under this name the page keeps until when the account is at Do not disturb. */
+    private static final String QUIET = "quiet";
+
+    /** An intent, as far as it matters. `sender` is null where Android doesn't name it. */
+    record Sent(String action, String token, String sender, String endpoint, byte[] body, String reason) {}
+
+    enum What { MESSAGE, MENTION, ACCOUNT, SIGN_IN, STOPPED }
+
+    /** What to show for one, on the page of `origin`; `place` is null where it isn't known. */
+    record Notice(What what, String origin, PushBook.Place place) {}
+
+    /** `entry` is null where the intent isn't to be heeded, `notice` where there is nothing to show. */
+    record Outcome(PushBook.Entry entry, Notice notice) {}
+
+    private static final Outcome IGNORED = new Outcome(null, null);
+
+    private Pushes() {}
+
+    static Outcome received(PushBook book, Sent sent, long now) throws IOException {
+        PushBook.Entry entry = book.find(sent.token);
+        if (entry == null || (sent.sender != null && !sent.sender.equals(entry.distributor())) || sent.action == null) return IGNORED;
+        PushBook.Heard before = book.heard(entry.token());
+        switch (sent.action) {
+            case NEW_ENDPOINT:
+                if (sent.endpoint == null || !ENDPOINT.matcher(sent.endpoint).matches()) return IGNORED;
+                if (!sent.endpoint.equals(before.endpoint())) book.hear(entry.token(), new PushBook.Heard(sent.endpoint, null));
+                // Only the page can tell the home of a new one.
+                return new Outcome(entry, entry.given() == null || entry.given().equals(sent.endpoint) ? null : stopped(entry));
+            case REGISTRATION_FAILED:
+                if (before.endpoint() == null) book.hear(entry.token(), new PushBook.Heard(null, "ACTION_REQUIRED".equals(sent.reason) ? "action" : "failed"));
+                return new Outcome(entry, null);
+            case UNREGISTERED:
+                book.hear(entry.token(), new PushBook.Heard(null, "gone"));
+                return new Outcome(entry, entry.given() == null || before.endpoint() == null ? null : stopped(entry));
+            case MESSAGE:
+                return new Outcome(entry, message(entry, sent.body, now));
+            default:
+                return IGNORED;
+        }
+    }
+
+    private static Notice stopped(PushBook.Entry entry) {
+        return new Notice(What.STOPPED, entry.origin(), null);
+    }
+
+    private static Notice message(PushBook.Entry entry, byte[] body, long now) {
+        String text;
+        try {
+            text = new String(entry.keys().open(body), StandardCharsets.UTF_8);
+        } catch (GeneralSecurityException | IllegalArgumentException e) {
+            // Not from the home, which alone was given the keys.
+            return null;
+        }
+        String kind = first(KIND, text);
+        if ("account".equals(kind)) return new Notice(What.ACCOUNT, entry.origin(), null);
+        if ("sign-in".equals(kind)) return new Notice(What.SIGN_IN, entry.origin(), null);
+        PushBook.Place quiet = entry.places().get(QUIET);
+        String id = first(PLACE, text);
+        PushBook.Place place = id == null || id.equals(QUIET) ? null : entry.places().get(id);
+        if ((quiet != null && quiet.quiet(now)) || (place != null && place.quiet(now))) return null;
+        return new Notice("mention".equals(kind) ? What.MENTION : What.MESSAGE, entry.origin(), place);
+    }
+
+    private static String first(Pattern pattern, String text) {
+        Matcher found = pattern.matcher(text);
+        return found.find() ? found.group(1) : null;
+    }
+}

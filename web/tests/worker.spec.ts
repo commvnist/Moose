@@ -38,7 +38,7 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter };
+globalThis.inside = { homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -460,12 +460,60 @@ test("what 0.9.2 kept without its time is asked for again, and goes in time", as
   await expect.poll(() => keeps(one)).toHaveLength(4);
   const asking = one.worker.evaluate(() => (globalThis as any).inside.askTimes());
   await expect.poll(() => one.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.asked, ROOM)).toEqual([[3, 2, 1]]);
-  await says(one, HOME, { space: "7", events: [day(1, "timed", 86_398), day(3, "stays", 50, { disappearsAfter: null })] });
+  // The first is over by the time the answer comes.
+  await one.page.waitForTimeout(2_500);
+  await says(one, HOME, { space: "7", events: [day(1, "timed", 86_398), day(3, "stays", 50, { disappearsAfter: null }), { type: "historyRead", channel: 1, newest: 3 }] });
   await asking;
   await expect.poll(() => keeps(one)).toEqual(["gone at the server", "new", "stays"]);
   // Once is enough.
   await one.worker.evaluate(() => (globalThis as any).inside.askTimes());
   expect(await one.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.asked, ROOM)).toEqual([[3, 2, 1]]);
+});
+
+test("an answer that comes late still gives what 0.9.2 kept its time, and one that never comes is asked for at the next start", async ({ context }) => {
+  await device(context);
+  const start = async () => {
+    const app = await tab(context);
+    await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+    await says(app, HOME, { space: "7", clock: { serverAhead: 0 }, events: [{ type: "ready", channel: 1 }] });
+    return app;
+  };
+  const asks = async (app: Tab) => {
+    await app.worker.evaluate(() => (globalThis as any).inside.askTimes());
+    return app.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.asked, ROOM);
+  };
+  const one = await start();
+  await one.worker.evaluate(
+    async ([where, all]) => {
+      const { inside } = globalThis as any;
+      for (const { type, disappearsAfter, ...m } of all as unknown as any[]) {
+        for (const k of ["replyTo", "targetRef", "reaction", "edit", "thread"]) if (m[k] === null) delete m[k];
+        inside.kept().keep({ where, root: "root 7" }, m);
+      }
+      await inside.kept().count({ where, root: "root 7" }, 1, 1);
+    },
+    [ROOM, [day(1, "old one", 50), day(2, "old two", 50), day(3, "old three", 50)]] as const,
+  );
+  await one.page.close();
+  const two = await start();
+  await says(two, HOME, { space: "7", events: [day(4, "new", 10)] });
+  await expect.poll(() => shows(two)).toEqual(["old one", "old two", "old three", "new"]);
+  await expect.poll(() => keeps(two)).toHaveLength(4);
+  // Nobody answers in time.
+  expect(await asks(two)).toEqual([[3, 2, 1]]);
+  await says(two, HOME, { space: "7", events: [day(1, "old one", 86_500), { type: "historyRead", channel: 1, newest: 1 }] });
+  await expect.poll(() => two.worker.evaluate(async (where) => (await (globalThis as any).inside.kept().some({ where, root: "root 7" }, 1, [1]))[0]?.disappearsAfter, ROOM)).toBe(86_400);
+  expect(await shows(two)).toEqual(["old one", "old two", "old three", "new"]);
+  await two.page.close();
+  const three = await start();
+  await expect.poll(() => shows(three)).toContain("old two");
+  // Two is given again with the first page, before it is asked for.
+  await says(three, HOME, { space: "7", events: [day(2, "old two", 50)] });
+  const asking = asks(three);
+  await expect.poll(() => three.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.asked.length, ROOM)).toBe(1);
+  await says(three, HOME, { space: "7", events: [{ type: "historyRead", channel: 1, newest: null }] });
+  expect(await asking).toEqual([[3]]);
+  expect(await asks(three)).toEqual([[3]]);
 });
 
 test("a picture sent is shown and kept without being fetched, and goes with its message", async ({ context }) => {
@@ -1626,6 +1674,23 @@ test("the engine is told which channel is open", async ({ context }) => {
   expect(await open()).toBe(null);
 });
 
+test("a conversation started again as its engine breaks is told which channel is open", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  await ask(app, { op: "viewing", place: ROOM, channel: 1, visible: true });
+  const room = () =>
+    app.worker.evaluate((at) => {
+      const g = globalThis as any;
+      const now = g.inside.sessionOf(at)?.session;
+      g.first ??= now;
+      return !now || now === g.first ? "the first" : now.open;
+    }, ROOM);
+  expect(await room()).toBe("the first");
+  await says(app, HOME, { space: "7", breaks: "taking" });
+  await expect.poll(room).not.toBe("the first");
+  expect(await room()).toBe(1);
+});
+
 test("an account that owns its server's community is told how the machine does, and nobody else asks", async ({ context }) => {
   await device(context);
   const app = await tab(context);
@@ -2292,6 +2357,53 @@ test("the home in between asks the person once the account is back at the home i
   expect(await back(`ada@${HUB}`, "BAUG")).toBe("BAUG");
 });
 
+test("the home an account came from is known on a device that signs in later", async ({ context }) => {
+  const signsIn = async (cameFrom: unknown) => {
+    const app = await loaded(context);
+    const known = await app.worker.evaluate(async (cameFrom) => {
+      const g = globalThis as any;
+      await g.inside.serve({ op: "init" });
+      g.documents = { "": { address: `ada@${location.hostname}`, devices: [{ device: "device", label: "", issuedAt: 1 }] } };
+      const held = { identitySeed: "seed", document: "", list: [], friends: [], conversations: [], cameFrom };
+      const items = g.inside.sealedLists("a vault key", held, "a seed").map((i: object) => ({ version: 1, ...i }));
+      await g.inside.signInWith({ token: "t", name: "ada" }, { deviceSeed: "s", deviceKey: "device", certificate: "c", certified: "ada" }, "a vault key", items, { anyway: true });
+      return g.inside.saved().cameFrom ?? null;
+    }, cameFrom);
+    await ask(app, { op: "signOutHere", anyway: true });
+    await app.page.close();
+    return known;
+  };
+  expect(await signsIn({ host: HUB, name: "ada" })).toEqual({ host: HUB, name: "ada" });
+  expect(await signsIn(undefined)).toBe(null);
+  expect(await signsIn({ host: 5 })).toBe(null);
+});
+
+test("what was written to rid the files of an old key goes though there is no room to write it again", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const filler = (add: boolean) =>
+    app.worker.evaluate(
+      (add) =>
+        new Promise<number>((done) => {
+          const asked = indexedDB.open("moose");
+          asked.onsuccess = () => {
+            const kv = asked.result.transaction("kv", "readwrite").objectStore("kv");
+            if (add) kv.put(new Uint8Array(9), "traces/filler/0");
+            const count = kv.count(IDBKeyRange.bound("traces/filler/", "traces/filler/~"));
+            count.onsuccess = () => (asked.result.close(), done(count.result));
+          };
+        }),
+      add,
+    );
+  expect(await filler(true)).toBe(1);
+  await app.worker.evaluate(() => {
+    const { inside } = globalThis as any;
+    inside.store().hasTraces = async () => true;
+    void inside.wipeTraces();
+  });
+  await expect.poll(() => filler(false)).toBe(0);
+});
+
 test("a profile just saved isn't replaced by an answer from before", async ({ context }) => {
   await device(context);
   const app = await tab(context);
@@ -2528,12 +2640,46 @@ test("the page learns whom a channel waits for", async ({ context }) => {
   expect(await awaits()).toEqual({ 2: "others" });
 });
 
-test("changes lost with the connection are kept where they were made, in their order", async ({ context }) => {
+test("changes lost with the connection are kept where they were made until they were read", async ({ context }) => {
   await device(context);
-  const one = await tab(context);
-  const lost = (place: string) => one.worker.evaluate((place) => (globalThis as any).inside.sessionOf(place).screen.changesLost, place);
-  for (const [place, space] of [[ROOM, "7"], [HOME, ""]] as const) {
-    for (const message of ["The channel wasn't renamed.", "The role wasn't made."]) await says(one, HOME, { space, events: [{ type: "changeLost", message }] });
-    expect(await lost(place)).toEqual(["The channel wasn't renamed.", "The role wasn't made."]);
-  }
+  const first = await tab(context);
+  const lost = (tab: Tab, place: string) => tab.worker.evaluate((place) => (globalThis as any).inside.sessionOf(place).screen.changesLost, place);
+  const both = ["Bea's ban wasn't made.", "The role wasn't made."];
+  for (const message of both) await says(first, HOME, { space: "7", events: [{ type: "changeLost", message }] });
+  expect(await lost(first, ROOM)).toEqual(both);
+  expect(await lost(first, OTHER)).toEqual([]);
+  await first.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  const other = await tab(context);
+  expect(await lost(other, ROOM)).toEqual(both);
+  await first.page.close();
+
+  await ask(other, { op: "changeLostRead", key: ROOM, text: both[1] });
+  expect(await lost(other, ROOM)).toEqual(both);
+  await ask(other, { op: "changeLostRead", key: ROOM, text: both[0] });
+  expect(await lost(other, ROOM)).toEqual([both[1]]);
+  await other.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  const third = await tab(context);
+  expect(await lost(third, ROOM)).toEqual([both[1]]);
+  // Read in one tab, it is in the others.
+  await ask(third, { op: "changeLostRead", key: ROOM, text: both[1] });
+  await expect.poll(() => lost(other, ROOM)).toEqual([]);
+  await third.page.close();
+  await other.page.close();
+  const last = await tab(context);
+  expect(await lost(last, ROOM)).toEqual([]);
+
+  // Signing out leaves none, and what is on the disk before is sealed.
+  await says(last, HOME, { space: "7", events: [{ type: "changeLost", message: both[0] }] });
+  await last.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  const drafts = () =>
+    last.page.evaluate(async () => {
+      const db = await new Promise<IDBDatabase>((done) => (indexedDB.open("moose").onsuccess = (e) => done((e.target as IDBOpenDBRequest).result)));
+      const all = db.transaction("kv").objectStore("kv").get("drafts");
+      const kept = await new Promise<any>((done) => (all.onsuccess = () => done(all.result)));
+      db.close();
+      return kept === undefined ? null : kept.data instanceof ArrayBuffer && !new TextDecoder().decode(kept.data).includes("Bea");
+    });
+  expect(await drafts()).toBe(true);
+  await ask(last, { op: "signOutHere", anyway: true });
+  expect(await drafts()).toBe(null);
 });

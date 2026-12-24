@@ -122,6 +122,7 @@ import { SearchDialog } from "./SearchDialog";
 import { mentionOptions } from "./mentions";
 import { KEEPER, KEYRING_AWAY, likelyStore, upper } from "./keyStore";
 import { inApp, useKeyStoreSlow } from "./system";
+import { useTypedName } from "./typedName";
 import { clearBrowser, useNotifications, useOpenedFor } from "./notify";
 import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./protocol";
 import { known, lastActivity, pinned, refOf, repliesOf, replyCount, replyCounts, topLevel } from "./threads";
@@ -529,7 +530,7 @@ function SignIn({
   const [password, setPassword] = useState(true);
   const [passkeyOffered, setPasskeyOffered] = useState(false);
   const [recovering, setRecovering] = useState(false);
-  const [name, setName] = useState(own ?? "");
+  const [name, setName] = useTypedName(own === undefined ? "sign-in" : null, own);
   const [secret, setSecret] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -781,7 +782,10 @@ function LinkHere({
         </>
       ) : shown ? (
         <>
-          <p>On a phone or computer where you're signed in, scan this with its camera, or open this link there.</p>
+          <p>
+            On a phone or computer where you're signed in, scan this with its camera, or open this link there. In the Android
+            app, scan it under Settings › Devices › Link a device.
+          </p>
           <img
             className="qr"
             src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(shown.qr)}`}
@@ -1466,7 +1470,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
   const [previewError, setPreviewError] = useState<string | null>(null);
   // Whether the setup link still works; null until the server said.
   const [linkWorks, setLinkWorks] = useState<boolean | null>(founding ? null : true);
-  const [displayName, setDisplayName] = useState("");
+  const [displayName, setDisplayName] = useTypedName("join");
   /// The name to sign in with: what the display name gives, the one the
   /// person chose instead, and the one the account got.
   const [given, setGiven] = useState(moving ? moving.address.split("@")[0] : "");
@@ -1749,7 +1753,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
           </button>
         )}
       </form>
-      {!passwordMode && <p className="fine">In the apps, sign in from a device that is signed in: they can't use passkeys.</p>}
+      {!passwordMode && <p className="fine">In the apps, choose “Use a signed-in device” to sign in: they can't use passkeys.</p>}
       <p className="fine">
         Your account lives on <strong>{location.hostname}</strong>. Messages are end-to-end encrypted.
       </p>

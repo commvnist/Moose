@@ -842,6 +842,9 @@ enum Pending {
     /// Asked only so the connection isn't closed as idle; its answer
     /// changes nothing.
     KeepOpen,
+    /// Asked after tokens (at this time, Unix ms) that are long in coming:
+    /// once it is answered, they aren't waited for.
+    TokensOverdue(u64),
     Head,
     Entries,
     Submit(Signed),
@@ -5051,6 +5054,8 @@ impl Engine {
                         if e.code == ErrorCode::RateLimited as i32
                             && (!matches!(pending, Pending::Auth) || self.opens_own_space())
                             && !self.refusal_stands(&request)
+                            // Any answer to it will do.
+                            && !matches!(pending, Pending::TokensOverdue(_))
                             // Made anew: there may be a newer one by then.
                             && !matches!(request, Request::SetStatus(_)) =>
                     {
@@ -5398,6 +5403,7 @@ impl Engine {
             }
             (Pending::LeaveReport, Reply::Ok(_)) => {}
             (Pending::KeepOpen, _) => {}
+            (Pending::TokensOverdue(asked), _) => self.tokens_unanswered(asked),
             (Pending::CreateSpace, Reply::SpaceCreated(created)) => {
                 self.events.push(Event::SpaceCreated {
                     space: created.space,
@@ -5778,6 +5784,7 @@ impl Engine {
             Pending::LeaveReport => {}
             // The next one is sent a minute later.
             Pending::KeepOpen => {}
+            Pending::TokensOverdue(asked) => self.tokens_unanswered(asked),
             // The home or the hub refused the relay: the app reaches the
             // hub another way.
             Pending::Auth if self.relaying => self.relay_ended(e.message),

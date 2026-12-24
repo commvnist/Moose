@@ -7,7 +7,7 @@ import { WorkerError } from "./client";
 import { setAppearance, useAppearance, type TextSize, type Theme } from "./appearance";
 import { date, sentence, time, when } from "./dates";
 import { BlockedPeople } from "./Blocking";
-import { CopyIcon, TrashIcon } from "./icons";
+import { CopyIcon, ScanQrCodeIcon, TrashIcon } from "./icons";
 import { ShortcutsList } from "./Keyboard";
 import { askToKeep, atRisk, canAsk, firefox, forgetsUnvisited } from "./keep";
 import { freeUp, KEEPER, KEY_STORAGE, KEYRING_AWAY, likelyStore, upper, type KeyStoreKind } from "./keyStore";
@@ -25,7 +25,7 @@ import { canPreview, setPreviewSetting, usePreviewSetting } from "./previews";
 import { NewRecoveryKey, ProfileSettings } from "./profiles";
 import type { HomeScreen, KeyStoreState, LockState, Request, Screen, ServerTab, SignedIn, SystemState } from "./protocol";
 import { client, profiles } from "./session";
-import { inApp } from "./system";
+import { inApp, inPhoneApp } from "./system";
 import { StatusRow } from "./Status";
 import { play, setSoundSettings, useSoundSettings } from "./sounds";
 import { ask } from "./ui/ask";
@@ -33,7 +33,8 @@ import { useListsHere } from "./ui/listsHere";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, say } from "./ui/Notice";
-import { CheckRecoveryKey, RecoverySetting } from "./recovery";
+import { canScan, Scanner } from "./ui/Scanner";
+import { CheckRecoveryKey, KEY_HERE, RecoverySetting } from "./recovery";
 import { SaveRecoveryKey } from "./Setup";
 import { ChangePassword, DeleteAccount, SignOut } from "./SignIn";
 import { CopyButton, useCopy } from "./ui/Copy";
@@ -194,8 +195,8 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
       {open === "save" && <SaveRecoveryKey screen={screen} onClose={close} />}
       {open === "check" && <CheckRecoveryKey client={client} onClose={close} />}
       {open === "keys" && <ChangeKeys onClose={close} />}
-      {open === "password" && <ChangePassword home={home} onClose={close} />}
-      {open === "delete" && <DeleteAccount home={home} onClose={close} />}
+      {open === "password" && <ChangePassword home={home} screen={screen} onClose={close} />}
+      {open === "delete" && <DeleteAccount home={home} keyHere={screen.recoveryState === "plain" || screen.recoveryState === "copy"} onClose={close} />}
       {open === "out" && <SignOut home={home} screen={screen} onClose={close} />}
       {open === "move" && <MoveHome address={home.address} servers={screen.servers} onClose={close} />}
     </>
@@ -331,15 +332,15 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
 export function ChangeKeys({ onClose }: { onClose: () => void }) {
   const [recovery, setRecovery] = useState("");
   const [password, setPassword] = useState("");
-  const [needs, setNeeds] = useState<{ password: boolean; passkey: boolean; names: string[] } | null>(null);
+  const [needs, setNeeds] = useState<{ password: boolean; passkey: boolean; names: string[]; keyHere: boolean } | null>(null);
   const [stage, setStage] = useState<"form" | "working" | "passkey">("form");
   const [error, setError] = useState<string | null>(null);
   /// The server left out some of the account's lists: asked again, the
   /// change goes on without them.
   const [lost, setLost] = useState(false);
   useEffect(() => {
-    Promise.all([client.request<{ password: boolean; names: string[] }>({ op: "keyChangeNeeds" }), passkeysLikely()])
-      .then(([account, passkey]) => setNeeds({ password: account.password || !passkey, passkey, names: account.names }))
+    Promise.all([client.request<{ password: boolean; names: string[]; keyHere: boolean }>({ op: "keyChangeNeeds" }), passkeysLikely()])
+      .then(([account, passkey]) => setNeeds({ password: account.password || !passkey, passkey, names: account.names, keyHere: account.keyHere }))
       .catch((e: Error) => setError(e.message));
   }, []);
 
@@ -410,7 +411,7 @@ export function ChangeKeys({ onClose }: { onClose: () => void }) {
             autoFocus data-autofocus
           />
           <small className="muted">
-            You need your recovery key to change keys. Without it, remove the device and change your passkey
+            You need your recovery key to change keys. {needs?.keyHere && `${KEY_HERE} `}Without it, remove the device and change your passkey
             provider's and password's own security.
           </small>
         </label>
@@ -657,6 +658,7 @@ export function LinkDevice({ link, onClose }: { link?: string; onClose: () => vo
   const [code, setCode] = useState("");
   const [stage, setStage] = useState<"form" | "working" | "done" | "ended">("form");
   const [error, setError] = useState<string | null>(null);
+  const [scanning, setScanning] = useState(false);
 
   async function open(from: string) {
     setError(null);
@@ -720,6 +722,27 @@ export function LinkDevice({ link, onClose }: { link?: string; onClose: () => vo
             On the new device, open this site and choose "Use a signed-in device". Scan the QR code it shows with
             this device's camera, or paste its link here.
           </p>
+          {inPhoneApp && canScan() && (
+            <button type="button" disabled={busy} onClick={() => setScanning(!scanning)}>
+              {!scanning && <ScanQrCodeIcon size={16} />}
+              {scanning ? "Stop scanning" : "Scan the code"}
+            </button>
+          )}
+          {scanning && (
+            <Scanner
+              label="Camera, looking for the new device's code"
+              instead="paste the link"
+              onCode={(found) => {
+                setScanning(false);
+                setText(found);
+                void open(found);
+              }}
+              onError={(message) => {
+                setScanning(false);
+                setError(message);
+              }}
+            />
+          )}
           <label>
             <span>Link from the new device</span>
             <input value={text} onChange={(e) => setText(e.target.value)} disabled={busy} autoFocus data-autofocus />
@@ -1034,7 +1057,7 @@ function KeyStoreOffer({ system, locked, onChanged }: { system: SystemState; loc
         ? `${upper(storage)} can't start yet: the app couldn't tell how much room this device has left. Update the app, or quit it and open it again.`
         : `${freeUp(system.short)} on this device to use ${storage}, then quit the app and open it again.`,
     signedOut: "Sign in to finish protecting what's stored here.",
-    recovery: "Save your recovery key first. It's the way back if you forget your password.",
+    recovery: "Save your recovery key first. It's the way back in if you lose your password or passkey.",
     password: `Enter your account password once, and ${keeper} keeps the key to what's stored here. ${COPY_OPENS_NOTHING.then}`,
     own: `Enter your device password once, and ${keeper} keeps the key to what's stored here. ${COPY_OPENS_NOTHING.then}`,
     noPassword: `Set a device password to use ${storage}. Your account has no password that could open this device otherwise.`,

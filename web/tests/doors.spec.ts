@@ -437,6 +437,80 @@ test("a friend elsewhere answers someone on a private server, hears of its new l
   expect(told).toEqual([]);
 });
 
+/// Changes the keys of who is signed in on `page`, with the recovery key it still shows.
+async function changeKeys(page: Page) {
+  await page.getByRole("region", { name: "Finish setting up" }).getByRole("button", { name: "Show key" }).click({ timeout: 30_000 });
+  const shown = page.getByRole("dialog", { name: "Save your recovery key" });
+  const recovery = (await shown.locator("code.recovery-key").textContent())!.trim();
+  await shown.getByRole("button", { name: "Close" }).click();
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("dialog", { name: "Settings", exact: true }).getByRole("button", { name: "Account", exact: true }).click();
+  await page.getByRole("button", { name: "Change keys…" }).click();
+  const dialog = page.getByRole("dialog", { name: "Change keys" });
+  await dialog.getByLabel("Recovery key").fill(recovery);
+  await dialog.getByLabel("New password").fill("staple horse battery");
+  await dialog.getByRole("button", { name: "Change keys" }).click();
+  await expect.poll(() => dialog.allInnerTexts(), { timeout: 60_000 }).toEqual([]);
+  await closeSettings(page);
+}
+
+test("a friend whose checked keys changed hears the link again only once that is acknowledged, and a refusal after one's own change isn't the last word", async ({ browser }) => {
+  test.setTimeout(300_000);
+  await Promise.all([hidden.stop(), open.stop()]);
+  hidden = new Site("hidden.localhost", "127.0.0.1", PORT + 20);
+  open = new Site("open.localhost", "127.0.0.2", PORT + 21);
+  const [adas, eves] = [await browserOf(browser), await browserOf(browser)];
+  // Keys are changed with a password alone, as where there are no passkeys.
+  for (const each of [adas, eves]) await each.addInitScript(() => Reflect.deleteProperty(globalThis, "PublicKeyCredential"));
+  const [ada, eve] = [await adas.newPage(), await eves.newPage()];
+  // What Ada's app sent to Eve's inbox, and what came of it. She writes
+  // nothing meanwhile, so it is the link alone.
+  const sent: number[] = [];
+  adas.on("response", (r) => void (r.request().method() === "POST" && new URL(r.url()).pathname === "/v1/inbox/eve" && sent.push(r.status())));
+  await found(ada, await hidden.run({ door: FIRST, private: true }), "Night owls", "Ada");
+  await found(eve, await open.run({ door: THIRD, private: false }), "Day birds", "Eve");
+  await befriend(ada, eve, "eve@open.localhost", "Ada");
+  await direct([ada, "Ada"], [eve, "Eve"], "before any change");
+  await direct([eve, "Eve"], [ada, "Ada"], "and back");
+  await chats(ada).getByRole("button", { name: /^Friends/ }).click();
+  await ada.getByRole("region", { name: "Your friends" }).getByRole("button", { name: "Verify Eve" }).click();
+  const check = ada.getByRole("dialog", { name: "Verify Eve" });
+  await check.getByRole("button", { name: "Mark as verified" }).click();
+  await check.getByRole("button", { name: "Done" }).click();
+
+  await changeKeys(eve);
+  await chats(ada).getByRole("button", { name: /^Eve/ }).first().click();
+  const changed = ada.getByText("Eve's safety number changed.");
+  await expect(changed).toBeVisible({ timeout: 90_000 });
+  // Her app follows the new keys at once, and tells the link at each start.
+  sent.length = 0;
+  await ada.reload();
+  await expect(changed).toBeVisible({ timeout: 60_000 });
+  await ada.waitForTimeout(8_000);
+  expect(sent).toEqual([]);
+  // The link is the one Eve had; under her new keys she is told it anew.
+  await ada.getByRole("button", { name: "Continue" }).click();
+  await expect.poll(() => sent.filter((status) => status < 300).length, { timeout: 60_000 }).toBeGreaterThan(0);
+  await direct([ada, "Ada"], [eve, "Eve"], "with the new keys");
+
+  // With Eve away, her server knows Ada's new keys from nobody: it refuses.
+  await eve.close();
+  await changeKeys(ada);
+  sent.length = 0;
+  await hidden.run({ door: SECOND, before: FIRST, private: true });
+  await ada.reload();
+  await expect.poll(() => sent.filter((status) => status === 403).length, { timeout: 90_000 }).toBeGreaterThan(0);
+  const back = await eves.newPage();
+  await back.goto(`${open.origin}/`);
+  await toHome(back);
+  await chats(back).getByRole("button", { name: /^Ada/ }).first().click({ timeout: 60_000 });
+  await expect(back.getByText("Ada's safety number changed.")).toBeVisible({ timeout: 90_000 });
+  sent.length = 0;
+  await ada.reload();
+  await expect.poll(() => sent.filter((status) => status < 300).length, { timeout: 90_000 }).toBeGreaterThan(0);
+  expect(told).toEqual([]);
+});
+
 /// The door the app keeps for its own server.
 const ownDoor = (page: Page) =>
   page.evaluate(

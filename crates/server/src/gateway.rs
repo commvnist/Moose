@@ -1003,6 +1003,7 @@ async fn run(
     let mut idle_limit = Bucket::new(SET_IDLE_PER_SECOND, SET_IDLE_BURST);
     let idle = tokio::time::sleep(idle_timeout);
     tokio::pin!(idle);
+    let mut line = crate::missed::Held::new(&app, session.identity, session.device);
     // The spaces whose events this connection gets: the community, and
     // each conversation opened since.
     let mut opened = Opened::new(app.events.clone(), session.device);
@@ -1016,8 +1017,19 @@ async fn run(
         let due = assembly.as_ref().map(|a| a.due);
         tokio::select! {
             incoming = next_message(&mut rx) => {
+                let incoming = match incoming {
+                    // The browser's answer, which it gives for a page asleep.
+                    Ok(Said::Pong(answer)) if line.answered(&answer) => continue,
+                    Ok(incoming) => incoming,
+                    Err(why) => {
+                        if why == CLOSED {
+                            line.end = crate::missed::End::Closed;
+                        }
+                        return Err(why);
+                    }
+                };
                 idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
-                let incoming = incoming?;
+                line.heard();
                 // Before each frame, a ping too, so nobody keeps a member's
                 // place long after leaving or being removed.
                 match account.vouches(&app, &session.identity).await {
@@ -1039,7 +1051,8 @@ async fn run(
                     // Counted as before until the database answers again.
                     Err(e) => tracing::warn!(error = %e, "asking whether a connection's account is here failed"),
                 }
-                let Some(request) = incoming else { continue };
+                let Said::Frame(request) = incoming else { continue };
+                let request = *request;
                 let to = To(request.space);
                 // Every frame counts against the allowance, whatever space
                 // it names or whether that space exists.
@@ -1233,7 +1246,7 @@ async fn run(
                 drop(large);
             }
             Some(relayed) = from_relays.recv() => {
-                let crate::relay::ToDevice { frame, held } = relayed;
+                let crate::relay::ToDevice { frame, held, message } = relayed;
                 // As for a large reply: a connection that stops reading
                 // gives back what is held for it by being closed.
                 let bound = app.config.large_reply_timeout
@@ -1246,6 +1259,9 @@ async fn run(
                     .map_err(|_| "relayed frame not taken in time")?
                     .map_err(|_| "send failed")?;
                 drop(held);
+                if let Some((space, hub, hub_space)) = message {
+                    app.missed.passed(&line, space, hub, hub_space);
+                }
             }
             event = events.recv() => {
                 match event {
@@ -1323,7 +1339,12 @@ async fn run(
             } => {
                 assembly = None;
             }
+            // Behind the event it is to follow.
+            () = line.due(), if events.is_empty() => {
+                tx.send(WsMessage::Ping(line.ask())).await.map_err(|_| "send failed")?;
+            }
             () = &mut idle => {
+                line.end = crate::missed::End::Idle;
                 let _ = tx.send(WsMessage::Close(None)).await;
                 return Err("idle");
             }
@@ -1480,19 +1501,30 @@ pub(crate) async fn answer_relayed(
     reply.into_data()
 }
 
-/// The next client message: a frame, or `None` for a ping or pong (axum
-/// answers pings itself).
+/// What a client sent.
+enum Said {
+    Frame(Box<pb::ClientFrame>),
+    /// Which axum answers itself.
+    Ping,
+    Pong(axum::body::Bytes),
+}
+
+/// Why a connection ended that its client closed.
+const CLOSED: &str = "closed by the client";
+
+/// The next client message.
 async fn next_message(
     rx: &mut futures_util::stream::SplitStream<WebSocket>,
-) -> Result<Option<pb::ClientFrame>, &'static str> {
+) -> Result<Said, &'static str> {
     match rx.next().await {
         None => Err("closed"),
         Some(Err(_)) => Err("read failed"),
         Some(Ok(WsMessage::Binary(bytes))) => pb::ClientFrame::decode(bytes.as_ref())
-            .map(Some)
+            .map(|frame| Said::Frame(Box::new(frame)))
             .map_err(|_| "undecodable frame"),
-        Some(Ok(WsMessage::Close(_))) => Err("closed"),
-        Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => Ok(None),
+        Some(Ok(WsMessage::Close(_))) => Err(CLOSED),
+        Some(Ok(WsMessage::Ping(_))) => Ok(Said::Ping),
+        Some(Ok(WsMessage::Pong(answer))) => Ok(Said::Pong(answer)),
         Some(Ok(WsMessage::Text(_))) => Err("text frame"),
     }
 }
@@ -1502,8 +1534,8 @@ async fn next_frame(
     rx: &mut futures_util::stream::SplitStream<WebSocket>,
 ) -> Result<pb::ClientFrame, &'static str> {
     loop {
-        if let Some(frame) = next_message(rx).await? {
-            return Ok(frame);
+        if let Said::Frame(frame) = next_message(rx).await? {
+            return Ok(*frame);
         }
     }
 }
