@@ -148,6 +148,9 @@ public class CapturesTest {
         allowed.add(MIC);
         captures.answered();
         did("voice gets audio", "asks video");
+        // What nobody would be asked about doesn't wait for it.
+        wantAt("stranger", "https://stranger.example/", MIC);
+        did("stranger refused");
         captures.answered();
         did("video refused");
     }

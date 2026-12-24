@@ -1,13 +1,16 @@
 // System notifications: shown by the page for what arrives while it isn't
 // looked at, and by the service worker (sw/sw.js) for pushes that wake it
 // with the app closed. Pushes carry no content: they name only a wake
-// token, which the worker maps to a place's name (design 0011).
+// token, which the worker maps to a place's name (design 0011). In the
+// Android app, the app itself does both (phonePush.ts).
 
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useReducer, useRef, useState, useSyncExternalStore } from "react";
 import { askToKeep, forgetHadAccount } from "./keep";
 import { APP } from "./name";
+import { phonePush, type PhoneState } from "./phonePush";
 import type { Client, Notice } from "./client";
 import type { NotifyState, Screen, ServerTab, WakeLevel } from "./protocol";
+import { inPhoneApp } from "./system";
 
 function b64(bytes: ArrayBuffer | Uint8Array | null): string {
   if (!bytes) return "";
@@ -22,7 +25,34 @@ function unb64(text: string): Uint8Array<ArrayBuffer> {
   return Uint8Array.from(plain, (c) => c.charCodeAt(0));
 }
 
-const supported = typeof Notification !== "undefined";
+const supported = typeof Notification !== "undefined" || !!phonePush;
+
+/// What Android lets the app do, as it said last; null until then.
+let phoneState: PhoneState | null = null;
+const phoneListeners = new Set<() => void>();
+
+function phoneSaid(state: PhoneState) {
+  phoneState = state;
+  for (const listener of phoneListeners) listener();
+}
+
+const onPhone = (changed: () => void) => {
+  phoneListeners.add(changed);
+  return () => void phoneListeners.delete(changed);
+};
+
+/// Whether notifications may show, in the browser's words.
+function permission(): NotificationPermission {
+  if (!phonePush) return Notification.permission;
+  return !phoneState || phoneState.allowed === "ask" ? "default" : phoneState.allowed === "yes" ? "granted" : "denied";
+}
+
+/// Asks the person, where they may still be asked.
+async function askPerson(): Promise<NotificationPermission> {
+  if (!phonePush) return Notification.requestPermission();
+  phoneSaid(await phonePush.allow());
+  return permission();
+}
 
 /// Opens the place a notification names.
 function open(client: Client, place: string, conversation: boolean) {
@@ -36,12 +66,16 @@ function open(client: Client, place: string, conversation: boolean) {
 /// the app first showed a screen, after unlocking on a locked device.
 let openedFor: { place: string; conversation: boolean; since: number | null } | null = (() => {
   if (typeof location === "undefined" || location.pathname !== "/") return null;
-  const params = new URLSearchParams(location.search);
-  const place = params.get("open");
-  if (!place) return null;
-  history.replaceState(history.state, "", "/");
-  return { place, conversation: params.get("c") === "1", since: null };
+  const named = placeNamed(location.search);
+  if (named) history.replaceState(history.state, "", "/");
+  return named;
 })();
+
+function placeNamed(query: string): typeof openedFor {
+  const params = new URLSearchParams(query);
+  const place = params.get("open");
+  return place ? { place, conversation: params.get("c") === "1", since: null } : null;
+}
 
 /// How long after the app first shows a screen the place a notification
 /// named is still opened, once the app has loaded it: the time an unlock
@@ -52,6 +86,18 @@ const OPENED_FOR_MS = 15_000;
 /// screen lists it. Anyone can link to the app with a place named, so
 /// only a community or conversation of this account's own is opened.
 export function useOpenedFor(client: Client, screen: Screen | null) {
+  // Tapped while the page runs, the Android app's notifications name the
+  // place the same way (MainActivity.java).
+  const [tap, again] = useReducer((n: number) => n + 1, 0);
+  useEffect(() => {
+    if (!phonePush) return;
+    const tapped = (event: Event) => {
+      openedFor = placeNamed(String((event as CustomEvent).detail)) ?? openedFor;
+      again();
+    };
+    addEventListener("mooseopen", tapped);
+    return () => removeEventListener("mooseopen", tapped);
+  }, []);
   useEffect(() => {
     if (!openedFor || !screen) return;
     openedFor.since ??= Date.now();
@@ -66,7 +112,7 @@ export function useOpenedFor(client: Client, screen: Screen | null) {
     if (!ours) return;
     openedFor = null;
     open(client, place, conversation);
-  }, [client, screen]);
+  }, [client, screen, tap]);
 }
 
 /// Shows the worker's notices while the page isn't looked at, opens the
@@ -81,8 +127,14 @@ export function useNotifications(client: Client, notify: NotifyState | null | un
         if (last?.message === n.message) last.close();
         return;
       }
-      if (!supported || Notification.permission !== "granted") return;
+      if (!supported || permission() !== "granted") return;
       if (document.visibilityState === "visible" && document.hasFocus()) return;
+      if (phonePush) {
+        const { place, conversation, title, body } = n;
+        phonePush.show({ place, conversation, title, body });
+        shownHere.set(place, { message: n.message, close: () => phonePush?.close(place) });
+        return;
+      }
       const look = { body: n.body, tag: n.tag, icon: "/icon-192.png" };
       let shown: Notification;
       try {
@@ -113,9 +165,41 @@ export function useNotifications(client: Client, notify: NotifyState | null | un
       navigator.serviceWorker?.removeEventListener("message", opened);
     };
   }, [client]);
-  const on = notify?.on === true;
+  // Undefined while the account isn't known, or is locked.
+  const on = notify?.on;
+  const comes = useRef(false);
+  comes.current = notify?.push?.on === true;
   useEffect(() => {
-    if (on && supported && Notification.permission === "granted") void subscribe(client);
+    if (!phonePush) {
+      if (on && supported && permission() === "granted") void subscribe(client);
+      return;
+    }
+    const phone = phonePush;
+    // Also after another tab or device turned them off.
+    if (on === false) void phone.off();
+    let given: string | null = null;
+    // On each return to the app, as the person may have allowed them in
+    // Android's settings or installed what delivers them, and that may have
+    // given another address.
+    const look = async () => {
+      if (document.visibilityState !== "visible") return;
+      const state = await phone.state();
+      phoneSaid(state);
+      if (!on || state.allowed !== "yes" || (given && state.endpoint === given)) return;
+      given = await subscribeOnPhone(client, false, comes.current);
+      phoneSaid(await phone.state());
+    };
+    const looks = () => void look();
+    looks();
+    document.addEventListener("visibilitychange", looks);
+    addEventListener("online", looks);
+    const names = new BroadcastChannel("moose-push");
+    names.onmessage = () => void phone.names();
+    return () => {
+      document.removeEventListener("visibilitychange", looks);
+      removeEventListener("online", looks);
+      names.close();
+    };
   }, [client, on]);
 }
 
@@ -151,6 +235,32 @@ async function subscribe(client: Client) {
   }
 }
 
+/// The same in the Android app. Gives the address the home has now, or null.
+/// `choosing`: the person is there to be asked which app delivers them.
+/// `comes`: pushes came so far, which a home out of reach now doesn't end.
+async function subscribeOnPhone(client: Client, choosing: boolean, comes: boolean): Promise<string | null> {
+  const fail = (problem: string) =>
+    client.request({ op: "pushSubscription", subscription: null, problem }).then(() => null, () => null);
+  try {
+    const got = await phonePush!.register(await client.request<string>({ op: "pushKey" }), choosing);
+    if (got.error !== undefined) return fail(phoneProblem(got.error, got.by));
+    const { endpoint, p256dh, auth } = got;
+    await client.request({ op: "pushSubscription", subscription: { endpoint, p256dh, auth } });
+    return endpoint;
+  } catch (e) {
+    if (comes) return null;
+    return fail(`Notifications couldn't be set up for when ${APP} is closed (${e instanceof Error ? e.message : String(e)}).`);
+  }
+}
+
+/// Why no push reaches the Android app while it is closed, and what to do.
+function phoneProblem(error: string, by: string | null | undefined): string {
+  if (error === "none") return `To be notified while ${APP} is closed, install the app ntfy, open it once, then come back here.`;
+  if (error === "choose") return `To be notified while ${APP} is closed, turn this off and on again and choose the app that delivers notifications.`;
+  if (error === "action") return `To be notified while ${APP} is closed, open ${by ?? "the app that delivers notifications"}, finish setting it up, then come back here.`;
+  return `${by ?? "The app that delivers notifications"} didn't answer, so you aren't notified while ${APP} is closed. Open it, then come back here.`;
+}
+
 /// Deletes what the page itself keeps in this browser, once this device is
 /// signed out, removed or erased: its settings, which name people and
 /// places, and the push subscription. The worker deletes the rest.
@@ -166,6 +276,7 @@ export async function clearBrowser() {
 
 /// Ends this browser's push subscription.
 export async function unsubscribe() {
+  await phonePush?.off();
   const registration = await navigator.serviceWorker?.getRegistration("/");
   await (await registration?.pushManager.getSubscription())?.unsubscribe();
 }
@@ -176,7 +287,8 @@ export function NotificationSettings({ client }: { client: Client }) {
   const notify = screen?.notify;
   const servers: ServerTab[] = screen?.servers.filter((s) => s.member) ?? [];
   const [asked, setAsked] = useState(false);
-  const blocked = supported && Notification.permission === "denied";
+  useSyncExternalStore(onPhone, () => phoneState);
+  const blocked = supported && permission() === "denied";
   // Shown as asked at once, while the browser asks and the worker saves.
   const [wanted, setWanted] = useState<boolean | null>(null);
   useEffect(() => setWanted(null), [notify?.on]);
@@ -184,9 +296,9 @@ export function NotificationSettings({ client }: { client: Client }) {
     setWanted(on);
     if (on) {
       if (!supported) return;
-      const permission = await Notification.requestPermission();
+      const said = await askPerson();
       setAsked(true);
-      if (permission !== "granted") {
+      if (said !== "granted") {
         // Shown as blocked, or left off when the question was dismissed.
         setWanted(null);
         return;
@@ -194,7 +306,10 @@ export function NotificationSettings({ client }: { client: Client }) {
       // Some browsers keep the data of a site that may notify.
       void askToKeep(false);
       await client.request({ op: "notify", on: true });
-      await subscribe(client);
+      if (phonePush) {
+        await subscribeOnPhone(client, true, false);
+        phoneSaid(await phonePush.state());
+      } else await subscribe(client);
     } else {
       await unsubscribe().catch(() => {});
       await client.request({ op: "notify", on: false });
@@ -218,16 +333,31 @@ export function NotificationSettings({ client }: { client: Client }) {
           </small>
         </span>
       </label>
-      {!supported && <p className="fine">This browser can't show notifications.</p>}
-      {asked && !blocked && supported && Notification.permission === "default" && (
-        <p className="fine">The browser didn't say yes. Turn this on again to be asked once more.</p>
+      {!supported && (
+        <p className="fine">
+          {inPhoneApp ? "This phone's Android System WebView is too old to show notifications. Update it in the app store." : "This browser can't show notifications."}
+        </p>
       )}
-      {blocked && (
+      {asked && !blocked && supported && permission() === "default" && (
+        <p className="fine">{phonePush ? "Android" : "The browser"} didn't say yes. Turn this on again to be asked once more.</p>
+      )}
+      {blocked && phonePush && (
+        <p className="fine">
+          Android doesn't let {APP} show notifications.{" "}
+          <button type="button" className="link" onClick={() => phonePush?.settings()}>
+            Open Android's settings
+          </button>
+        </p>
+      )}
+      {blocked && !phonePush && (
         <p className="fine">The browser blocks notifications for this site. Allow them in its site settings, then come back here.</p>
       )}
       {notify?.on && !blocked && notify.push && !notify.push.on && <p className="fine">{notify.push.problem}</p>}
       {notify?.on && !blocked && notify.push?.on && (
-        <p className="fine">They reach this device with {APP} closed too. Pushes carry no message text: it is read here once opened.</p>
+        <p className="fine">
+          They reach this device with {APP} closed too{phoneState?.by ? `, through ${phoneState.by}` : ""}. Pushes carry no message text: it is read here once
+          opened.
+        </p>
       )}
       {notify?.on && notify.push?.on && notify.refused.length > 0 && (
         <p className="fine">No pushes come from {notify.refused.join(", ")}: the server refused this device's push setting.</p>

@@ -7,7 +7,7 @@ import { WorkerError } from "./client";
 import { setAppearance, useAppearance, type TextSize, type Theme } from "./appearance";
 import { date, sentence, time, when } from "./dates";
 import { BlockedPeople } from "./Blocking";
-import { CopyIcon, TrashIcon } from "./icons";
+import { CopyIcon, ScanQrCodeIcon, TrashIcon } from "./icons";
 import { ShortcutsList } from "./Keyboard";
 import { askToKeep, atRisk, canAsk, firefox, forgetsUnvisited } from "./keep";
 import { freeUp, KEEPER, KEY_STORAGE, KEYRING_AWAY, likelyStore, upper, type KeyStoreKind } from "./keyStore";
@@ -25,7 +25,7 @@ import { canPreview, setPreviewSetting, usePreviewSetting } from "./previews";
 import { NewRecoveryKey, ProfileSettings } from "./profiles";
 import type { HomeScreen, KeyStoreState, LockState, Request, Screen, ServerTab, SignedIn, SystemState } from "./protocol";
 import { client, profiles } from "./session";
-import { inApp } from "./system";
+import { inApp, inPhoneApp } from "./system";
 import { StatusRow } from "./Status";
 import { play, setSoundSettings, useSoundSettings } from "./sounds";
 import { ask } from "./ui/ask";
@@ -33,6 +33,7 @@ import { useListsHere } from "./ui/listsHere";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, say } from "./ui/Notice";
+import { canScan, Scanner } from "./ui/Scanner";
 import { CheckRecoveryKey, RecoverySetting } from "./recovery";
 import { SaveRecoveryKey } from "./Setup";
 import { ChangePassword, DeleteAccount, SignOut } from "./SignIn";
@@ -657,6 +658,7 @@ export function LinkDevice({ link, onClose }: { link?: string; onClose: () => vo
   const [code, setCode] = useState("");
   const [stage, setStage] = useState<"form" | "working" | "done" | "ended">("form");
   const [error, setError] = useState<string | null>(null);
+  const [scanning, setScanning] = useState(false);
 
   async function open(from: string) {
     setError(null);
@@ -720,6 +722,27 @@ export function LinkDevice({ link, onClose }: { link?: string; onClose: () => vo
             On the new device, open this site and choose "Use a signed-in device". Scan the QR code it shows with
             this device's camera, or paste its link here.
           </p>
+          {inPhoneApp && canScan() && (
+            <button type="button" disabled={busy} onClick={() => setScanning(!scanning)}>
+              {!scanning && <ScanQrCodeIcon size={16} />}
+              {scanning ? "Stop scanning" : "Scan the code"}
+            </button>
+          )}
+          {scanning && (
+            <Scanner
+              label="Camera, looking for the new device's code"
+              instead="paste the link"
+              onCode={(found) => {
+                setScanning(false);
+                setText(found);
+                void open(found);
+              }}
+              onError={(message) => {
+                setScanning(false);
+                setError(message);
+              }}
+            />
+          )}
           <label>
             <span>Link from the new device</span>
             <input value={text} onChange={(e) => setText(e.target.value)} disabled={busy} autoFocus data-autofocus />

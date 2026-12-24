@@ -2591,7 +2591,8 @@ function mark(sealed: Sealed): string {
 /// Changes the service worker's table of token ids (the first 8 bytes of a
 /// token, base64url, as a push names them) to the places they wake and
 /// their names. Closed after each change: a connection left open keeps the
-/// table from being deleted.
+/// table from being deleted. The Android app's page hears of it, as it hands
+/// the names on (notify.tsx).
 export function changePushNames(change: (names: IDBObjectStore) => void): Promise<void> {
   return new Promise((resolve, reject) => {
     const open = indexedDB.open(PUSH_DB, 1);
@@ -2601,7 +2602,13 @@ export function changePushNames(change: (names: IDBObjectStore) => void): Promis
       const db = open.result;
       const tx = db.transaction("names", "readwrite");
       change(tx.objectStore("names"));
-      tx.oncomplete = () => (db.close(), resolve());
+      tx.oncomplete = () => {
+        db.close();
+        const channel = new BroadcastChannel(PUSH_DB);
+        channel.postMessage("changed");
+        channel.close();
+        resolve();
+      };
       tx.onabort = () => (db.close(), reject(tx.error));
     };
   });

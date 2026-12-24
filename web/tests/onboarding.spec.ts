@@ -7141,6 +7141,70 @@ test("the browser is asked to keep what the app stores once an account is here, 
   }
 });
 
+test("once the device is locked and message text is off, no name is kept for a push, not of a place out of reach either", async ({ browser }) => {
+  test.setTimeout(120_000);
+  const { page, origin, end } = await oneHome(browser, 137, "pn", async (context) => {
+    // The Android app's side (PushBridge.java), which keeps what it is given.
+    await context.addInitScript(() => {
+      const kept: string[] = [];
+      const bridge = {
+        onmessage: null as ((event: { data: string }) => void) | null,
+        postMessage(text: string) {
+          const [id, call, ...rest] = text.split(" ");
+          if (call === "names") kept.splice(0, Infinity, ...rest.map((v) => new TextDecoder().decode(Uint8Array.from(atob(v), (c) => c.charCodeAt(0)))));
+          // The keys of RFC 8291's example.
+          const keys = { p256dh: "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4", auth: "BTBZMqHH6r4Tts7J_aSIgg" };
+          const answer = call === "register" ? { endpoint: "https://push.example/up", ...keys, by: "ntfy" } : { allowed: "yes", by: "ntfy", endpoint: "https://push.example/up" };
+          setTimeout(() => bridge.onmessage?.({ data: JSON.stringify({ id, ...answer }) }));
+        },
+      };
+      Object.assign(globalThis, { moosePush: bridge, namesKept: kept });
+    });
+  });
+  const table = (add?: object) =>
+    page.evaluate(
+      (add) =>
+        new Promise<string>((done) => {
+          const opening = indexedDB.open("moose-push");
+          opening.onsuccess = () => {
+            const names = opening.result.transaction("names", "readwrite").objectStore("names");
+            if (add) names.put(add);
+            const read = names.getAll();
+            read.onsuccess = () => {
+              opening.result.close();
+              done(JSON.stringify(read.result));
+            };
+          };
+        }),
+      add,
+    );
+  const inApp = () => page.evaluate(() => (globalThis as unknown as { namesKept: string[] }).namesKept.join(" "));
+  try {
+    const settings = await settingsOf(page, "Notifications");
+    await settings.getByRole("checkbox", { name: /Show notifications/ }).check();
+    await expect(settings.getByText("closed too, through ntfy.")).toBeVisible({ timeout: 30_000 });
+    await expect.poll(inApp, { timeout: 30_000 }).toContain("Quilting");
+    await table({ id: "AAAAAAAAAAA", name: "Knitting", place: "away.example", conversation: false, until: null });
+    const text = settings.getByRole("checkbox", { name: /Show message text/ });
+    if (await text.isChecked()) await text.click();
+    await expect(text).not.toBeChecked();
+    // Without a lock the names stay.
+    expect(await table()).toContain("Quilting");
+    await closeSettings(page);
+    const lock = await settingsOf(page, "Devices");
+    await lock.getByRole("button", { name: "Lock with a PIN or password…" }).click();
+    await lock.getByLabel("PIN or password").fill("a longer passphrase");
+    await lock.getByLabel("Again").fill("a longer passphrase");
+    await lock.getByRole("button", { name: "Lock", exact: true }).click();
+    await expect.poll(table, { timeout: 30_000 }).not.toMatch(/Quilting|Knitting/);
+    await expect.poll(inApp, { timeout: 30_000 }).not.toMatch(/Quilting|Knitting/);
+    // The place itself stays known: a push still says that something came.
+    expect(await table()).toContain(new URL(origin).hostname);
+  } finally {
+    await end();
+  }
+});
+
 test("a device left out while away keeps the one added meanwhile, and only Remove, or Erase it, deletes one", async ({ browser }) => {
   test.setTimeout(300_000);
   const { page: laptop, origin, signIn, document, store, devices, keys, end } = await oneHome(browser, 86, "qn");

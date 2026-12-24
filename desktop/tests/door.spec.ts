@@ -69,6 +69,17 @@ test("a link with a door in the page opens in the app, at the page's own address
   expect(asked.filter((url) => url.includes(DOOR))).toEqual([]);
 });
 
+test("the way from a private server's invite to one's own server keeps the other's door, and tells it to nobody", async () => {
+  const way = `${origin}/join?server=friend.example#AbC!${DOOR}`;
+  await page.evaluate((href) => location.assign(href), way);
+  await page.waitForURL((url) => url.pathname === "/join");
+  expect(await page.evaluate(() => typeof (globalThis as { mooseDesktop?: object }).mooseDesktop)).toBe("object");
+  expect(page.url()).toBe(way);
+  expect(asked.filter((url) => url.includes(DOOR))).toEqual([]);
+  await page.evaluate((href) => location.assign(href), `${origin}/${DOOR}/invite#AbC`);
+  await page.waitForURL(`${origin}/invite#AbC!${DOOR}`);
+});
+
 test("a server is kept once the page has put the door away, and not before", async () => {
   await page.evaluate((door) => history.replaceState(null, "", `/#!${door}`), DOOR);
   await page.evaluate(() => history.replaceState(null, "", "/invite#x"));

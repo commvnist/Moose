@@ -7,6 +7,13 @@
 set -eu
 cd "$(dirname "$0")/.."
 out="${WASM_OUT:-target/wasm-pkg}"
+# The engine names the source files a panic comes from. Without the folders of
+# whoever builds it, a commit's engine is the same bytes in the website and in
+# the apps, wherever each is built, so that they can be compared.
+cargo="${CARGO_HOME:-$HOME/.cargo}"
+between="$(printf '\037')"
+flags="${CARGO_ENCODED_RUSTFLAGS:-$(printf %s "${RUSTFLAGS:-}" | tr -s ' ' "$between")}"
+export CARGO_ENCODED_RUSTFLAGS="${flags:+$flags$between}--remap-path-prefix=$PWD=/moose$between--remap-path-prefix=$cargo=/cargo"
 cargo build -p moose-wasm --profile wasm --target wasm32-unknown-unknown
 target="${WASM_TARGET:-web}"
 case "${1:-}" in bench*) target=nodejs ;; esac
@@ -14,6 +21,10 @@ case "${1:-}" in bench*) target=nodejs ;; esac
 # compressed download. (The profile's `strip` would also drop the section
 # that tells wasm-bindgen which Wasm features the build uses.)
 wasm-bindgen --target "$target" --remove-name-section --out-dir "$out" "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/wasm/moose_wasm.wasm"
+if grep -qF -e "$PWD/crates/" -e "$cargo/registry/" "$out/moose_wasm_bg.wasm"; then
+  echo "The engine names folders of this machine, so it isn't the same bytes as one built elsewhere." >&2
+  exit 1
+fi
 if [ "${1:-}" = bench ]; then
   node -e "console.log(require(require('path').resolve(process.argv[1], 'moose_wasm.js')).benchmark(Number(process.argv[2])))" "$out" "${2:-100}"
 fi

@@ -6262,11 +6262,29 @@ function wakeNameOf(place: string, k: Keeper, conversation: boolean): string {
 /// none.
 async function nameToken(token: string, place: string, k: Keeper, conversation: boolean) {
   const name = (k.wakeName = wakeNameOf(place, k, conversation));
-  const hidden = !!store?.isLockSet() && !saved?.notify?.text;
+  const hidden = hidesNames();
   const id = b64(unb64(token).slice(0, 8));
   // While a mute lasts, the service worker shows its pushes without a sound.
   const until = placesNow().get(place)?.until ?? null;
   await changePushNames((names) => names.put({ id, name: hidden ? null : name, place, conversation, until })).catch(() => {});
+}
+
+/// Whether no name may be kept for the service worker.
+const hidesNames = () => !!store?.isLockSet() && !saved?.notify?.text;
+
+/// Takes the names out of what is kept for the service worker, also of places
+/// that aren't connected now, which `nameToken` comes to only later.
+function forgetNames() {
+  void changePushNames((names) => {
+    const rows = names.openCursor();
+    rows.onsuccess = () => {
+      const row = rows.result;
+      if (!row) return;
+      const kept = row.value as { name?: string | null };
+      if (kept.name) row.update({ ...kept, name: null });
+      row.continue();
+    };
+  }).catch((error: unknown) => console.error("moose: the names push notifications show weren't deleted:", error));
 }
 
 /// Places whose server refused this device's latest wake (an older
@@ -6283,6 +6301,7 @@ function refusedNames(): string[] {
 
 /// Every place's wake, again: after a change of settings or of push.
 function wakeAll() {
+  if (hidesNames() && Object.keys(saved?.notify?.tokens ?? {}).length > 0) forgetNames();
   for (const c of allConns()) {
     void wake(c.host, c.community ?? c, false);
     for (const s of c.spaces.values()) if (s.of === null) void wake(s.key, s, true);
@@ -15047,7 +15066,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         notify.push = { on: false, problem: request.problem ?? "This browser can't receive pushes." };
       } else {
         const r = await authed(saved.token, "PUT", "/v1/push/subscription", request.subscription);
-        notify.push = r.ok ? { on: true } : { on: false, problem: "Your server refused this browser's push address." };
+        notify.push = r.ok ? { on: true } : { on: false, problem: "Your server refused this device's push address." };
       }
       await persist();
       wakeAll();

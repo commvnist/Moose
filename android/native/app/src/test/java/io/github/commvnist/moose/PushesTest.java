@@ -1,0 +1,161 @@
+package io.github.commvnist.moose;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+
+import java.io.File;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import org.junit.Before;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+
+/** What the app heeds of what is sent to it as a push, and what it shows. */
+public class PushesTest {
+    private static final String TOKEN = "ab".repeat(32);
+    private static final String ORIGIN = "https://chat.example";
+    private static final String AT = "https://push.example/up1?up=1";
+    private static final long NOW = 1_000_000;
+
+    @Rule
+    public final TemporaryFolder folder = new TemporaryFolder();
+    private PushBook book;
+    private WebPush keys;
+
+    @Before
+    public void registered() throws Exception {
+        book = new PushBook(new File(folder.getRoot(), "push"));
+        keys = WebPush.make();
+        keep(Map.of("AAAAAAAAAAA", new PushBook.Place("Café 🫎 = club\n", "club.example", false, null)));
+    }
+
+    private void keep(Map<String, PushBook.Place> places) throws Exception {
+        book.keep(new PushBook.Entry(TOKEN, ORIGIN, "io.heckel.ntfy", "key", keys, null, places));
+    }
+
+    private Pushes.Outcome sent(String action, String token, String sender, String endpoint, byte[] body, String reason) throws Exception {
+        return Pushes.received(book, new Pushes.Sent(action, token, sender, endpoint, body, reason), NOW);
+    }
+
+    private Pushes.Notice push(String text) throws Exception {
+        return sent(Pushes.MESSAGE, TOKEN, null, null, WebPushTest.seal(keys, text), null).notice();
+    }
+
+    private static String payload(String place, String kind) {
+        return String.format("%-64s", "{\"t\":\"" + place + "\",\"k\":\"" + kind + "\"}");
+    }
+
+    @Test
+    public void namesThePlaceAPushIsFor() throws Exception {
+        PushBook.Place club = new PushBook.Place("Café 🫎 = club\n", "club.example", false, null);
+        assertEquals(new Pushes.Notice(Pushes.What.MESSAGE, ORIGIN, club), push(payload("AAAAAAAAAAA", "message")));
+        assertEquals(new Pushes.Notice(Pushes.What.MESSAGE, ORIGIN, club), push(payload("AAAAAAAAAAA", "all")));
+        assertEquals(new Pushes.Notice(Pushes.What.MENTION, ORIGIN, club), push(payload("AAAAAAAAAAA", "mention")));
+        assertEquals(new Pushes.Notice(Pushes.What.MESSAGE, ORIGIN, null), push(payload("", "message")));
+        assertEquals(new Pushes.Notice(Pushes.What.MESSAGE, ORIGIN, null), push(payload("BBBBBBBBBBB", "message")));
+        assertEquals(new Pushes.Notice(Pushes.What.MESSAGE, ORIGIN, null), push("what a later server sends"));
+    }
+
+    @Test
+    public void aWrongTokenChangesNothing() throws Exception {
+        byte[] body = WebPushTest.seal(keys, payload("AAAAAAAAAAA", "message"));
+        for (String token : new String[] { null, "", "cd".repeat(32), "../push/" + TOKEN, TOKEN.toUpperCase(), TOKEN + ".heard" }) {
+            for (String action : new String[] { Pushes.NEW_ENDPOINT, Pushes.MESSAGE, Pushes.UNREGISTERED, Pushes.REGISTRATION_FAILED }) {
+                Pushes.Outcome outcome = sent(action, token, null, AT, body, "NETWORK");
+                assertNull(outcome.entry());
+                assertNull(outcome.notice());
+            }
+        }
+        assertEquals(new PushBook.Heard(null, null), book.heard(TOKEN));
+        assertEquals(1, new File(folder.getRoot(), "push").list().length);
+    }
+
+    @Test
+    public void anotherAppThanTheChosenOneIsNotHeard() throws Exception {
+        byte[] body = WebPushTest.seal(keys, payload("AAAAAAAAAAA", "message"));
+        assertNull(sent(Pushes.MESSAGE, TOKEN, "com.example.other", null, body, null).entry());
+        assertNull(sent(Pushes.NEW_ENDPOINT, TOKEN, "com.example.other", AT, null, null).entry());
+        assertNull(book.heard(TOKEN).endpoint());
+        assertNotNull(sent(Pushes.MESSAGE, TOKEN, "io.heckel.ntfy", null, body, null).notice());
+        assertNull(sent("org.unifiedpush.android.connector.OTHER", TOKEN, null, AT, body, null).entry());
+        assertNull(sent(null, TOKEN, null, AT, body, null).entry());
+    }
+
+    @Test
+    public void aPushTheHomeDidNotSealShowsNothing() throws Exception {
+        assertNull(sent(Pushes.MESSAGE, TOKEN, null, null, payload("AAAAAAAAAAA", "message").getBytes(), null).notice());
+        assertNull(sent(Pushes.MESSAGE, TOKEN, null, null, null, null).notice());
+        assertNull(sent(Pushes.MESSAGE, TOKEN, null, null, WebPushTest.seal(WebPush.make(), payload("AAAAAAAAAAA", "account")), null).notice());
+    }
+
+    @Test
+    public void mutesAndDoNotDisturbHoldButNotForTheAccount() throws Exception {
+        for (Long until : new Long[] { 0L, NOW + 1 }) {
+            Map<String, PushBook.Place> places = new LinkedHashMap<>();
+            places.put("AAAAAAAAAAA", new PushBook.Place("Club", "club.example", false, until));
+            places.put("BBBBBBBBBBB", new PushBook.Place("Ada", "k", true, null));
+            keep(places);
+            assertNull(push(payload("AAAAAAAAAAA", "mention")));
+            assertNotNull(push(payload("BBBBBBBBBBB", "message")));
+            places.put("quiet", new PushBook.Place(null, "", false, until));
+            keep(places);
+            for (String kind : new String[] { "message", "mention", "all" }) {
+                assertNull(push(payload("BBBBBBBBBBB", kind)));
+                assertNull(push(payload("", kind)));
+            }
+            assertEquals(Pushes.What.ACCOUNT, push(payload("", "account")).what());
+            assertEquals(Pushes.What.SIGN_IN, push(payload("", "sign-in")).what());
+        }
+        keep(Map.of("AAAAAAAAAAA", new PushBook.Place("Club", "club.example", false, NOW), "quiet", new PushBook.Place(null, "", false, NOW)));
+        assertNotNull(push(payload("AAAAAAAAAAA", "message")));
+    }
+
+    @Test
+    public void anAddressIsKeptAndOnlyAnotherOneIsSaid() throws Exception {
+        assertNull(sent(Pushes.NEW_ENDPOINT, TOKEN, null, AT, null, null).notice());
+        assertEquals(AT, book.heard(TOKEN).endpoint());
+        book.keep(book.find(TOKEN).gave(AT));
+        assertNull(sent(Pushes.NEW_ENDPOINT, TOKEN, null, AT, null, null).notice());
+        // A failure after an address doesn't count.
+        assertNotNull(sent(Pushes.REGISTRATION_FAILED, TOKEN, null, null, null, "NETWORK").entry());
+        assertEquals(new PushBook.Heard(AT, null), book.heard(TOKEN));
+        assertEquals(Pushes.What.STOPPED, sent(Pushes.NEW_ENDPOINT, TOKEN, null, AT + "2", null, null).notice().what());
+        assertEquals(AT + "2", book.heard(TOKEN).endpoint());
+        assertEquals(Pushes.What.STOPPED, sent(Pushes.UNREGISTERED, TOKEN, null, null, null, null).notice().what());
+        assertNull(sent(Pushes.UNREGISTERED, TOKEN, null, null, null, null).notice());
+        assertEquals(new PushBook.Heard(null, "gone"), book.heard(TOKEN));
+    }
+
+    @Test
+    public void anAddressThatIsNoneIsNotTaken() throws Exception {
+        for (String at : new String[] { null, "", "http://push.example/a", "https://", "https://a b", "https://a\"b", "https://a\\b", "https://a\nb", "https://" + "a".repeat(1000) }) {
+            assertNull(sent(Pushes.NEW_ENDPOINT, TOKEN, null, at, null, null).entry());
+        }
+        assertNull(book.heard(TOKEN).endpoint());
+    }
+
+    @Test
+    public void nothingStaysOfWhatIsForgotten() throws Exception {
+        sent(Pushes.NEW_ENDPOINT, TOKEN, null, AT, null, null);
+        book.forget(TOKEN);
+        assertNull(sent(Pushes.NEW_ENDPOINT, TOKEN, null, AT, null, null).entry());
+        book.hear(TOKEN, new PushBook.Heard(AT, null));
+        assertEquals(0, new File(folder.getRoot(), "push").list().length);
+        assertNull(book.of(ORIGIN));
+    }
+
+    @Test
+    public void nothingIsWrittenBeforeNotificationsAreOn() throws Exception {
+        PushBook none = new PushBook(new File(folder.getRoot(), "none"));
+        none.front(ORIGIN);
+        assertNull(none.front());
+        assertFalse(new File(folder.getRoot(), "none").exists());
+        book.front(ORIGIN);
+        assertEquals(ORIGIN, book.front());
+        assertTrue(new File(folder.getRoot(), "push/front").exists());
+    }
+}
