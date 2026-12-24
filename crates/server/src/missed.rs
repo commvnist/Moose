@@ -36,7 +36,7 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use futures_util::StreamExt;
 use moose_core::address::Host;
@@ -83,6 +83,8 @@ pub const MAX_BODY_BYTES: usize = 32 * 1024;
 /// that can't be read.
 const NOT_ITS: usize = 10;
 const TELL_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long after a hub couldn't be told it is told once more.
+const TELL_AGAIN_AFTER: Duration = Duration::from_secs(10);
 /// Where a home tells its members' hubs.
 const PATH: &str = "/v1/peer/unheard";
 /// The most of an answer that is read, which says nothing.
@@ -669,24 +671,45 @@ async fn wake(app: &App, miss: Miss) {
 }
 
 async fn tell(app: &App, hub: Host, devices: Vec<pb::UnheardDevice>) {
+    let found = Instant::now();
     for devices in devices.chunks(DEVICES_PER_REQUEST) {
-        let body = pb::PeerUnheard {
-            devices: devices.to_vec(),
+        let mut told = tell_once(app, &hub, devices, found).await;
+        if told.is_err() {
+            tokio::time::sleep(TELL_AGAIN_AFTER).await;
+            told = tell_once(app, &hub, devices, found).await;
         }
-        .encode_to_vec();
-        let now = gateway::now_seconds();
-        let signature = peer::sign(app, &hub, "POST", PATH, &body, now);
-        let signed = (signature.as_str(), crate::doors::Give::IfTold);
-        let told = app
-            .peers
-            .post(&hub, PATH, signed, body, TELL_TIMEOUT, ANSWER_BYTES)
-            .await;
-        // A hub from before 0.11 knows no such path.
-        if let Err(e) = told {
-            tracing::debug!(error = %e, %hub, "a hub couldn't be told of devices that don't answer");
+        if let Err(error) = told {
+            tracing::warn!(error, %hub, "a conversation's server couldn't be told of devices that don't answer; they aren't woken for what they missed there");
             return;
         }
     }
+}
+
+/// Tells `hub` of `devices`, as `found` then.
+async fn tell_once(
+    app: &App,
+    hub: &Host,
+    devices: &[pb::UnheardDevice],
+    found: Instant,
+) -> Result<(), String> {
+    let mut devices = devices.to_vec();
+    for device in &mut devices {
+        device.seconds += found.elapsed().as_secs();
+    }
+    let body = pb::PeerUnheard { devices }.encode_to_vec();
+    let now = gateway::now_seconds();
+    let signature = peer::sign(app, hub, "POST", PATH, &body, now);
+    let signed = (signature.as_str(), crate::doors::Give::IfTold);
+    let (status, _) = app
+        .peers
+        .post(hub, PATH, signed, body, TELL_TIMEOUT, ANSWER_BYTES)
+        .await?;
+    // A hub from before 0.11 knows no such path.
+    let unknown = [StatusCode::NOT_FOUND, StatusCode::METHOD_NOT_ALLOWED];
+    if status.is_success() || unknown.contains(&status) {
+        return Ok(());
+    }
+    Err(format!("it answered {status}"))
 }
 
 /// `POST /v1/peer/unheard`: the home of members' devices passed something of

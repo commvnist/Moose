@@ -1140,6 +1140,34 @@ async fn tells(from: &TestServer, to: &TestServer, devices: &[pb::UnheardDevice]
     answer.status().as_u16()
 }
 
+/// A hub that is busy or fails for a moment is told once more, of all that
+/// was missed.
+#[tokio::test]
+async fn a_hub_that_failed_is_told_again() {
+    let between = Recorder::start().await;
+    let all = servers_with(&[A, B], |c| {
+        c.push_any_endpoint = true;
+        c.group_mode = GroupMode::PerChannel;
+        c.answer_within = Duration::from_secs(2);
+        if c.domain.to_string() == B {
+            between.between(c, A);
+        }
+    })
+    .await;
+    let mut r = relayed(&all[0], &all[1]).await;
+    let (alice, channel) = (&mut r.chat.at_a_alice, r.chat.channel);
+    send(alice, channel, r.epoch, None).await;
+    reads_and_speaks(&mut r.at_b_bob).await;
+    between.fail_next("/v1/peer/unheard");
+    send(alice, channel, r.epoch, None).await;
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    r.browser.none().await;
+    assert_eq!(r.browser.next().await["k"], "message");
+    let told = between.paths();
+    let told = told.iter().filter(|path| *path == "/v1/peer/unheard");
+    assert_eq!(told.count(), 2);
+}
+
 /// However often a home names a device, the other processes get one message
 /// for each request; and it may name only so many.
 #[tokio::test]
