@@ -2939,7 +2939,8 @@ type EngineEvent =
   /// What keeps this device out of a channel it may read: "in" for nothing,
   /// "out" while it is being let back in, "waiting" once that takes someone
   /// else online, "contested" while the members `by` list the device as
-  /// theirs (none: they did, and this member has to join again).
+  /// theirs too (none: they are gone, and only apps of 0.10.0 still keep it
+  /// out, until this member joins again).
   | { type: "place"; channel: number; place: "in" | "out" | "waiting" }
   /// What this device waits for before it can write in `channel`; null: for
   /// nothing any more.
@@ -3347,9 +3348,12 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
       case "place":
         screen.waiting = screen.waiting.filter((id) => id !== event.channel);
         if (event.place === "waiting") screen.waiting.push(event.channel);
+        if (event.place === "contested") screen.awaits[event.channel] = { by: event.by };
+        else if (typeof screen.awaits[event.channel] === "object") delete screen.awaits[event.channel];
         changed = true;
         break;
       case "awaits":
+        if (typeof screen.awaits[event.channel] === "object") break;
         if (event.what) screen.awaits[event.channel] = event.what;
         else delete screen.awaits[event.channel];
         changed = true;
@@ -7250,9 +7254,12 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       case "place":
         screen.waiting = screen.waiting.filter((id) => id !== event.channel);
         if (event.place === "waiting") screen.waiting.push(event.channel);
+        if (event.place === "contested") screen.awaits[event.channel] = { by: event.by };
+        else if (typeof screen.awaits[event.channel] === "object") delete screen.awaits[event.channel];
         changed = true;
         break;
       case "awaits":
+        if (typeof screen.awaits[event.channel] === "object") break;
         if (event.what) screen.awaits[event.channel] = event.what;
         else delete screen.awaits[event.channel];
         changed = true;

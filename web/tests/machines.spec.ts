@@ -206,6 +206,20 @@ test("a channel says whom it waits for, also once something is written there", a
   await expect(page.getByText(/^Waiting for (your|the)/)).toHaveCount(0);
 });
 
+test("a channel says who lists this device too, and what ends that", async ({ page }) => {
+  const kept =
+    "This device is also on the device list of Bob, so the apps of others here may not let it in. That ends once whoever manages this community removes Bob.";
+  const bob: Member = { ...ada, id: "0b".repeat(32), identity: "0b".repeat(32), name: "Bob", address: "bob@here.example", owner: false };
+  const first = screen(undefined, { ready: [], waiting: [1] });
+  first.view!.community!.members.push(bob);
+  await open(page, first);
+  await show(page, { awaits: { 1: { by: [bob.id] } } });
+  await expect(page.getByText(kept)).toBeVisible();
+  await look(page, "121-listed-too");
+  await show(page, { awaits: { 1: { by: [] } }, waiting: [] });
+  await expect(page.getByText(/^Waiting for the app of someone here .* leave this community and join again\.$/)).toBeVisible();
+});
+
 test("changes that weren't made are said one after the other, each until it was read", async ({ page }) => {
   const line = page.getByRole("region", { name: "A change that wasn't made" });
   const long =

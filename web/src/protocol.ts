@@ -1249,8 +1249,9 @@ export interface Screen {
   waiting: number[];
   /// Whom a channel waits for before this device can write there, where that
   /// takes more than a moment: another device of this account, or somebody
-  /// else's here.
-  awaits: Record<number, "ownDevice" | "others">;
+  /// else's here. Or the members `by` list this device as theirs, which can
+  /// keep it out (none: they are gone).
+  awaits: Record<number, "ownDevice" | "others" | { by: string[] }>;
   /// Changes that weren't made as the connection dropped, each until it was
   /// read ("changeLostRead"), the oldest first.
   changesLost?: string[];
