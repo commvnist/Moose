@@ -24,7 +24,7 @@ use crate::{Engine, Id, Keep, Outgoing};
 
 /// How long after one such message the next waits, where the key sealed no
 /// more than why someone went.
-const TELL_EVERY_MS: u64 = 10 * 60 * 1000;
+pub(crate) const TELL_EVERY_MS: u64 = 10 * 60 * 1000;
 /// How long the pages asked for on connecting have to come: one may show
 /// the key as told.
 pub(crate) const PAGES_COME_MS: u64 = 5_000;
