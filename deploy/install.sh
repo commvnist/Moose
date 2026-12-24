@@ -126,7 +126,14 @@ doing() { if [ -t 1 ]; then printf ' … %s' "$1" || :; fi; }
 clear_line() { if [ -t 1 ]; then printf '\r\033[K' 2>/dev/null || :; fi; }
 ok() { clear_line; say " ✓ $*"; }
 warn() { clear_line; say " ! $*"; }
-fail() { clear_line; printf '\n ✗ %s\n' "$*" >&2 || :; job_failed; exit 1; }
+fail() {
+    clear_line
+    printf '\n ✗ %s\n' "$*" >&2 || :
+    # Then even Docker can't look at anything, and gives reasons of its own.
+    case "$*" in *' MB free'* | *' MB. '* | *'disk is full'*) ;; *) ! is_full || printf '\n   The disk is full, which is likely why. Free some space first: old backups in\n   %s can go, say.\n' "$DIR/backups" >&2 || : ;; esac
+    job_failed
+    exit 1
+}
 
 # The last line of what a command said, without colours.
 last_line() { sed 's/\x1b\[[0-9;]*m//g' | grep -v -e '^[[:space:]]*$' -e '^age: report unexpected' | tail -n 1 | cut -c 1-300; }
@@ -435,6 +442,15 @@ media_cap() {
 # machine's memory, so one that runs wild ends alone and not the machine.
 memory_share() { awk '/^MemTotal:/ { mb = int($2 / 1024 / 5) } END { print (mb < 512 ? 512 : mb) }' /proc/meminfo; }
 
+# Whether the disk with the server's folder, or Docker's, has no room at all.
+is_full() {
+    local f free
+    for f in "$DIR" "$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || :)"; do
+        free="$(free_kb "${f:-/}")"
+        [ "${free:-1024}" -ge 1024 ] || return 0
+    done
+    return 1
+}
 free_kb() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print $4 }'; }
 
 # Points out names in .env that aren't settings: a misspelt one does
@@ -683,6 +699,12 @@ is_release_image() {
 
 # Stops unless it's plain what the server is to run: the signed releases, or
 # what its owner built, which nothing here can check, so they have to name it.
+# Makes the folder in which everything new is put together first, and sees that
+# what is small fits in it: on a full disk each step would fail in its own way.
+make_next() {
+    { mkdir -p -m 700 "$NEXT" && head -c 262144 /dev/zero > "$NEXT/.room" && rm "$NEXT/.room"; } 2>> "$LOG" || fail "$(no_room) $SAFE"
+}
+
 choose_software() { # choose_software <the image it followed until now, if any> <command to go over to releases>
     local image build
     image="${IMAGE:-$1}"
@@ -731,9 +753,9 @@ get_release() { # get_release <newest | its version>
     case "$(ssh-keygen -Y verify 2>&1 < /dev/null || :)" in
         *'unknown option'* | *'illegal option'*) fail "This machine's ssh-keygen is too old to check who signed a release: it takes OpenSSH 8.1 or later$(ssh -V 2>&1 | sed -n 's/^\(OpenSSH_[^ ,]*\).*/, and this is \1/p'). Update the system, then run this again. $SAFE" ;;
     esac
-    mkdir -p "$NEXT"
+    make_next
     for f in SHA256SUMS SHA256SUMS.sig; do download "$f" "$NEXT/$f" 1000000; done
-    printf '%s' "$SIGNERS" > "$NEXT/.signers"
+    printf '%s' "$SIGNERS" > "$NEXT/.signers" || fail "$(no_room) $SAFE"
     said="$(ssh-keygen -Y verify -f "$NEXT/.signers" -I releases@moose -n moose-release -s "$NEXT/SHA256SUMS.sig" < "$NEXT/SHA256SUMS" 2>&1)" \
         || fail "The release at $FROM isn't signed with a key this server trusts, so none of it was used. Someone may have changed it, or the release key was replaced. Don't get past this with another install script or key from that page or its repository: they may have been changed too. Ask people you know who run a server, or the maintainers elsewhere. More: \"If a release is refused\" in docs/releases.md. ssh-keygen said: $(printf '%s\n' "$said" | last_line) $SAFE"
     rm -f "${NEXT:?}/RELEASE"
@@ -792,7 +814,7 @@ fetch() { # fetch <name>
 # The newest version's own script, which knows best which files that version
 # has: get_rest, in that script, fetches them.
 get_newest() { # get_newest [<the newest version that ran here>]
-    mkdir -p "$NEXT"
+    make_next
     if [ -z "$SOURCE" ]; then
         get_release newest
         [ "$#" = 0 ] || refuse_older "$1"
@@ -1568,7 +1590,7 @@ copy_files() { # copy_files <the backup's folder>
     if cp -al "$from" "$1/files" 2>/dev/null; then :; else
         # Another disk: what the last backup has is linked, the rest copied.
         rm -rf "${1:?}/files"
-        mkdir "$1/files"
+        mkdir "$1/files" 2>> "$LOG" || fail "$(no_room) $SAFE"
         [ -z "$last" ] || cp -al "$last/." "$1/files/" 2>> "$LOG" || fail "Couldn't link members' files. $(last_line < "$LOG") $SAFE"
         need="$( (cd "$from" && find . -type f ! -name '*.part') | while read -r f; do [ -e "$1/files/$f" ] || du -k "$from/$f"; done | awk '{ n += $1 } END { print n + 0 }')"
         free="$(free_kb "$1")" WHY_WORD=disk-full
@@ -2134,7 +2156,7 @@ show_claim_link() { # show_claim_link <domain>
 prepare_next() {
     local f
     rm -rf "${NEXT:?}"
-    mkdir -m 700 "$NEXT"
+    make_next
     for f in "$DIR"/*.yaml "$DIR/Caddyfile" "$DIR/.env"; do [ ! -f "$f" ] || cp -p "$f" "$NEXT/" 2>> "$LOG" || fail "$(no_room) $SAFE"; done
 }
 
@@ -2935,6 +2957,11 @@ Nothing was changed." ;;
     say_apps_give_back
 }
 
+all_run() {
+    local s
+    for s in postgres valkey livekit moosed caddy; do is_healthy "$(container "$s")" || return 1; done
+}
+
 # start: runs the server as it is, after it or a part of it stopped. With
 # --at-boot, only what a change that was cut off needs: Docker may take a while
 # to be up then, and the nightly backup may go first and see to it.
@@ -2954,7 +2981,10 @@ start() { # start [--at-boot]
     SAFE="Messages and files are untouched. What's wrong: sudo $MOOSE doctor"
     check_door "$DIR"
     doing "Starting the server"
-    start_stack || fail "The server didn't start. $(why_not) $SAFE"
+    if ! start_stack; then
+        ! is_full || ! all_run || fail "The server runs, but its disk is full, so people can't send and nothing can be changed. Free some space (old backups in $DIR/backups can go, say), then run this again. $SAFE"
+        fail "The server didn't start. $(why_not) $SAFE"
+    fi
     # Without what ran before, `recover` left a change that was cut off as it is.
     [ -d "$GOOD" ] || rm -f "${DIR:?}/.changing"
     ok "The server runs"
@@ -3259,6 +3289,13 @@ doctor() {
     fi
     look_at_change
     look_at_parts
+    if is_full; then
+        look_at_disk
+        look_at_backups
+        say ""
+        say "With the disk full, nothing else can be told. Free some space, then run this again."
+        exit 1
+    fi
     look_at_server
     look_at_restored
     look_at_https "$(setting MOOSE_DOMAIN)"
@@ -3267,6 +3304,7 @@ doctor() {
     look_at_memory
     look_at_clock
     look_at_backups
+    look_at_nightly
     look_at_recover
     look_at_settings
     say ""
@@ -3297,6 +3335,27 @@ look_at_change() {
     [ -z "$(told undone)" ] || attention "A change was cut off and then undone, on $(date -u -d "$(told undone)" '+%-d %b %Y at %H:%M UTC')" "If you still want it, give its command again."
     flock -n "$DIR/.lock" true || return 0
     ! was_cut_off || wrong "A change was cut off half way" "To put back what ran before it: sudo $MOOSE start"
+}
+
+# Turned off, or never set up: an owner who did that on purpose reads it and
+# goes on.
+look_at_nightly() {
+    local f now name
+    if [ -d /run/systemd/system ]; then
+        if [ -s "$TIMER" ] && is_our_nightly "$TIMER" && [ -s "$TIMED" ] && is_our_nightly "$TIMED"; then
+            ! systemctl is-enabled --quiet moose-backup.timer 2>/dev/null || ! systemctl is-active --quiet moose-backup.timer 2>/dev/null || return 0
+            attention "It isn't backed up each night, as that is turned off" "To turn it on: sudo systemctl enable --now moose-backup.timer"
+            return
+        fi
+        f="$TIMER $TIMED"
+    else
+        ! { [ -s "$CRON" ] && is_our_nightly "$CRON"; } || return 0
+        f="$CRON"
+    fi
+    # An empty file means that it was turned off, so an update leaves it.
+    now=""
+    for name in $f; do [ ! -e "$name" ] || now="sudo rm -f $f && "; done
+    attention "It isn't backed up each night" "To have that: ${now}sudo $MOOSE update"
 }
 
 look_at_recover() {

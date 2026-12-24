@@ -30,7 +30,7 @@ mkfs.ext4 -q -F "$WORK/disk"
 in_use() { mkdir -p "$WORK/stack" && mount -o loop,commit=600,noauto_da_alloc "$1" "$WORK/stack"; } # in_use <disk>
 flushes() { date > "$WORK/stack/flushed" && sync "$WORK/stack/flushed"; }
 # Looks at what a power cut would leave now, in $WORK/after.
-cut() {
+lose_power() {
     umount "$WORK/after" 2>/dev/null || true
     cp --sparse=always "$WORK/disk" "$WORK/disk-after"
     mkdir -p "$WORK/after"
@@ -42,17 +42,17 @@ rmdir "$WORK/stack/lost+found"
 echo "127.0.0.1 $DOMAIN" >> /etc/hosts
 MOOSE_DIR="$WORK/stack" sh "$WORK/r1/install.sh" "$DOMAIN" > "$WORK/out" 2>&1 || { cat "$WORK/out"; exit 1; }
 flushes
-cut
+lose_power
 same_as_here() { for f in "$@"; do [ -s "$WORK/stack/$f" ] && cmp -s "$WORK/stack/$f" "$WORK/after/$f" || { echo "$f isn't on the disk"; return 1; }; done; }
 check "after an install, a power cut leaves all the server runs from" "same_as_here .env compose.yaml Caddyfile livekit.yaml install.sh after-restore.sql good/.env good/image good/compose.yaml"
 
 does_here backup
-cut
+lose_power
 backup="$(basename "$(newest)")"
 check "a backup that is done is on the disk" "(cd '$WORK/after/backups/$backup' && sha256sum -c --quiet SHA256SUMS) && [ -d '$WORK/after/backups/$backup/files' ]"
 
 does_here set MOOSE_BOTS=yes
-cut
+lose_power
 check "so is a setting that was changed, and nothing says it is still being changed" "same_as_here .env good/.env && [ \"\$(of_env BOTS '$WORK/after')\" = yes ] && [ ! -e '$WORK/after/.changing' ]"
 
 # The power goes in the middle of a change: its files are in place, and nothing
@@ -70,7 +70,7 @@ power_cut_in() { # power_cut_in <command of moose>...
     cutting=$!
     until [ -s "$WORK/asked" ]; do kill -0 "$cutting" 2>/dev/null || { cat "$WORK/out"; echo "FAIL the change ended before the power cut"; exit 1; }; sleep 0.05; done
     flushes
-    cut
+    lose_power
     kill -KILL "-$cutting" "$(cat "$WORK/asked")"
     wait "$cutting" 2>/dev/null || :
 }
@@ -138,6 +138,41 @@ sleep 1
 (PATH="$WORK/stand-in:$PATH"; does_here backup) || exit 1
 check "no more once a backup was made, by whatever command" "[ -z \"\$(told backup-failed)\" ] && [ \"\$(told backup)\" != '$last' ]"
 check "it says no name, address or path" "! grep -q -e '$DOMAIN' -e / -e '[0-9]\\.[0-9]*\\.[0-9]*\\.[0-9]' '$WORK/stack/state/state' && [ \"\$(stat -c '%s %a' '$WORK/stack/state/state')\" = '4096 644' ]"
+
+# A full disk is when somebody needs the commands most.
+MOOSE_RELEASE="$WORK/r2" does_here update
+: > "$WORK/stack/last.log"
+fill
+does_here start
+check "with the disk full, start starts it and says so" "grep -q 'The server runs' '$WORK/out'"
+says_no_room() { for c in "update" "rollback" "private on --yes" "set MOOSE_BOTS=yes"; do fails_here $c; grep -q "Couldn't write in .*, whose disk has 0 MB free\. Nothing was changed" "$WORK/out" || { cat "$WORK/out"; return 1; }; done; }
+check "what can't be done then stops and says that the disk is full" "says_no_room"
+# Where Docker's data is on that disk too, it can't look into a container.
+cat > "$WORK/stand-in/docker" <<EOF
+#!/bin/sh
+case " \$* " in *' exec '* | *' --force-recreate '*) echo 'OCI runtime exec failed: write /tmp/runc-process1: no space left on device' >&2; exit 126 ;; esac
+exec "$docker" "\$@"
+EOF
+full_all_over() (
+    PATH="$WORK/stand-in:$PATH"
+    fails_here start && grep -q 'The server runs, but its disk is full' "$WORK/out" || { cat "$WORK/out"; return 1; }
+    fails_here private on --yes && grep -q 'The disk is full, which is likely why' "$WORK/out" || { cat "$WORK/out"; return 1; }
+    doctor_says 'With the disk full, nothing else can be told'
+)
+check "so do start, private and doctor where Docker's data is on that disk too" "full_all_over"
+rm "$WORK/stack/filler"
+
+if [ -d /run/systemd/system ]; then nightly="/etc/systemd/system/moose-backup.timer /etc/systemd/system/moose-backup.service"; else nightly=/etc/cron.d/moose-backup; fi
+check "doctor has nothing to say of nightly backups that are on" "! doctor_says \"isn't backed up each night\" > /dev/null"
+: > "${nightly%% *}"
+check "doctor says so when they are off, and how to turn them on" "doctor_says \"It isn't backed up each night\" && grep -qF 'sudo rm -f $nightly && sudo ' '$WORK/out'"
+rm -f $nightly
+MOOSE_RELEASE="$WORK/r2" does_here update
+check "which does" "! doctor_says \"isn't backed up each night\" > /dev/null"
+if [ -d /run/systemd/system ]; then
+    systemctl disable --now moose-backup.timer 2>/dev/null
+    check "doctor sees a timer that is turned off" "doctor_says 'sudo systemctl enable --now moose-backup.timer'"
+fi
 
 does_here uninstall
 check "uninstall takes away what runs at night and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."
