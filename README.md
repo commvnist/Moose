@@ -167,8 +167,10 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 - **What others received, they can keep:** with a screenshot, a saved file or
   a changed app. Deleting and disappearing messages can't reach that, nor
   backups of the server.
-- **Files are sent exactly as they are.** A photo's hidden data, such as where
-  it was taken, goes to everyone in the chat, though not to the server.
+- **Videos and other files are sent exactly as they are.** Hidden data in them,
+  such as where a video was taken, goes to everyone in the chat, though not to
+  the server. From photos Moose removes it first (JPEG, PNG, WebP, GIF, HEIC
+  and AVIF), but not from raw camera files, TIFFs or photos inside a ZIP file.
 - **Some older messages may not open** where Read Message History is off:
   those written while your device was away, if meanwhile people joined or a
   channel's access was changed, or if the app was closed before it had used

@@ -398,6 +398,18 @@ test("a member shows their state and message, on the list and on their card", as
   await shot(page, "71-status-card");
 });
 
+test("one is listed as online from the start, before the server says who is, unless they appear offline", async ({ page }) => {
+  const first = screen();
+  const { community } = first.view!;
+  const unheard = { ...first.view!, community: { ...community!, members: members.map((m) => ({ ...m, online: false })) } } as View;
+  await open(page, { ...first, view: unheard });
+  const list = page.getByRole("complementary", { name: /^Members/ });
+  await expect(list.getByRole("region", { name: "Online, 1" })).toContainText("Ada");
+  await expect(list.getByRole("region", { name: "Offline, 4" })).toBeVisible();
+  await show(page, { status: { ...own, choice: "offline" } });
+  await expect(list.getByRole("region", { name: "Offline, 5" })).toContainText("Ada");
+});
+
 test("one's own is chosen at the foot, with a message that clears by itself", async ({ page }) => {
   await open(page, screen());
   await page.getByRole("button", { name: /^Ada\b.*, Online$/ }).click();

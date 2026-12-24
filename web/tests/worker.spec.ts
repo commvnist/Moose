@@ -580,6 +580,47 @@ test("a picture sent is shown and kept without being fetched, and goes with its 
   await expect.poll(() => files(two)).toBe(0);
 });
 
+test("a photo goes without its hidden data, and one that can't be read isn't added", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  const went = await one.worker.evaluate(async (room) => {
+    const g = globalThis as any;
+    const { inside } = g;
+    const { session, screen } = inside.sessionOf(room);
+    const bodies: number[] = [];
+    g.XMLHttpRequest = class {
+      upload = {};
+      status = 204;
+      open() {}
+      setRequestHeader() {}
+      send(this: any, body: Blob) {
+        bodies.push(body.size);
+        setTimeout(() => this.onload());
+      }
+    };
+    const secret = [...new TextEncoder().encode("GPS 52.3702N")];
+    const start = [0xff, 0xd8, 0xff, 0xfe, 0, 2 + secret.length, ...secret];
+    // As short as a scan can be: this reads no picture, only its parts.
+    const picture = [0xff, 0xda, 0, 3, 1, 9, 9, 9, 0xff, 0xd9];
+    const attach = async (bytes: number[], name: string) => {
+      const file = new File([new Uint8Array(bytes)], name, { type: "image/jpeg" });
+      const id = await inside.serve({ op: "attach", conversation: room, channel: 1, file });
+      await new Promise((done) => setTimeout(done, 300));
+      return id;
+    };
+    const id = await attach([...start, ...picture], "p.jpg");
+    await inside.serve({ op: "send", conversation: room, key: "k1", channel: 1, text: "clean", files: [id] });
+    const sizes = screen.pending.map((p: any) => p.files.map((f: any) => f.size));
+    await attach(start, "bad.jpg");
+    return { asked: session.roomAsked, bodies, sizes, notice: screen.notice };
+  }, ROOM);
+  expect(went.asked).toEqual(went.bodies);
+  expect(went.bodies.length).toBe(1);
+  // Two bytes for its start, and the picture.
+  expect(went.sizes).toEqual([[12]]);
+  expect(went.notice).toMatch(/^bad\.jpg: Its hidden data/);
+});
+
 test("one's own message keeps its time once a clock that was behind is put right", async ({ context }) => {
   await device(context);
   const one = await tab(context);

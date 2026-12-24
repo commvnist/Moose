@@ -1,0 +1,222 @@
+// What a photo loses before it is sent (src/photo.ts): made here in each
+// kind, with hidden data put in, cleaned, and drawn again by a browser.
+
+import { test, expect, type Page } from "@playwright/test";
+import { UNCLEANABLE, withoutHiddenData } from "../src/photo";
+import { watchConsole } from "./console";
+
+watchConsole();
+
+const SECRET = "GPS 52.3702N 4.8952E";
+const text = (s: string) => Buffer.from(s, "latin1");
+const u16 = (n: number) => Buffer.from([n >> 8, n & 255]);
+const u32 = (n: number) => Buffer.from([n >>> 24, (n >> 16) & 255, (n >> 8) & 255, n & 255]);
+const le32 = (n: number) => Buffer.from(u32(n)).reverse();
+const cat = (...parts: Uint8Array[]) => Buffer.concat(parts);
+
+/// Exif data as a camera writes it, little-endian: held `way`, and a secret.
+const exif = (way: number) =>
+  cat(text("II*\0"), le32(8), Buffer.from([2, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, way, 0, 0, 0, 0x0e, 1, 2, 0]), le32(SECRET.length), le32(38), le32(0), text(SECRET));
+
+const clean = async (bytes: Uint8Array, name = "IMG_1.jpg", type = "image/jpeg") => {
+  const file = await withoutHiddenData(new File([new Uint8Array(bytes)], name, { type }));
+  expect([file.name, file.type]).toEqual([name, type]);
+  return Buffer.from(await file.arrayBuffer());
+};
+
+/// A picture of 40 by 24, each corner of its own colour, as `type`.
+const drawn = async (page: Page, type: string) =>
+  Buffer.from(
+    await page.evaluate(async (type) => {
+      const canvas = new OffscreenCanvas(40, 24);
+      const c = canvas.getContext("2d")!;
+      ["red", "lime", "blue", "white"].forEach((colour, i) => {
+        c.fillStyle = colour;
+        c.fillRect((i % 2) * 20, i > 1 ? 12 : 0, 20, 12);
+      });
+      return [...new Uint8Array(await (await canvas.convertToBlob({ type, quality: 0.9 })).arrayBuffer())];
+    }, type),
+  );
+/// How a browser shows `bytes`: its width, height and every pixel.
+const seen = (page: Page, bytes: Uint8Array, type: string) =>
+  page.evaluate(
+    async ([bytes, type]) => {
+      const img = new Image();
+      img.src = URL.createObjectURL(new Blob([new Uint8Array(bytes as number[])], { type: type as string }));
+      await img.decode();
+      const canvas = new OffscreenCanvas(img.naturalWidth, img.naturalHeight);
+      const c = canvas.getContext("2d")!;
+      c.drawImage(img, 0, 0);
+      return `${canvas.width}x${canvas.height} ${c.getImageData(0, 0, canvas.width, canvas.height).data.join()}`;
+    },
+    [[...bytes], type] as const,
+  );
+/// `dirty` loses its secrets and looks the same; answers what is left.
+async function cleans(page: Page, dirty: Buffer, type: string): Promise<Buffer> {
+  expect(dirty.includes(SECRET)).toBe(true);
+  const left = await clean(dirty, "a photo", type);
+  expect(left.includes(SECRET)).toBe(false);
+  expect(await seen(page, left, type)).toBe(await seen(page, dirty, type));
+  // Cleaned already, it stays as it is.
+  expect(await clean(left, "a photo", type)).toEqual(left);
+  return left;
+}
+
+const segment = (marker: number, body: Buffer) => cat(Buffer.from([0xff, marker]), u16(body.length + 2), body);
+
+test("a JPEG keeps its picture, its colours and which way up it is, and nothing else", async ({ page }) => {
+  const plain = await drawn(page, "image/jpeg");
+  for (const way of [1, 6]) {
+    const icc = segment(0xe2, text("ICC_PROFILE\0\x01\x01not colours"));
+    const dirty = cat(
+      plain.subarray(0, 2),
+      segment(0xe1, cat(text("Exif\0\0"), exif(way))),
+      segment(0xe1, text(`http://ns.adobe.com/xap/1.0/\0${SECRET}`)),
+      segment(0xed, text(`Photoshop 3.0\0${SECRET}`)),
+      segment(0xe2, text(`MPF\0${SECRET}`)),
+      segment(0xfe, text(SECRET)),
+      segment(0xe7, text(`a maker's own ${SECRET}`)),
+      icc,
+      plain.subarray(2),
+      // A film after the picture, as phones put there.
+      text(`....ftypmp42${SECRET}`),
+    );
+    const left = await cleans(page, dirty, "image/jpeg");
+    expect(left.includes(icc)).toBe(true);
+    expect((await seen(page, left, "image/jpeg")).split(" ")[0]).toBe(way === 6 ? "24x40" : "40x24");
+  }
+});
+
+function pngPart(kind: string, body: Buffer) {
+  let crc = ~0;
+  for (const byte of cat(text(kind), body)) {
+    crc ^= byte;
+    for (let i = 0; i < 8; i++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+  }
+  return cat(u32(body.length), text(kind), body, u32(~crc >>> 0));
+}
+
+test("a PNG loses its words, times and unknown parts", async ({ page }) => {
+  const plain = await drawn(page, "image/png");
+  const parts = [["tEXt", `Comment\0${SECRET}`], ["iTXt", `XML:com.adobe.xmp\0\0\0\0\0${SECRET}`], ["prVt", SECRET]].map(([k, b]) => pngPart(k, text(b)));
+  const dirty = (way: number) => cat(plain.subarray(0, 33), ...parts, pngPart("eXIf", exif(way)), plain.subarray(33), text(SECRET));
+  expect(await cleans(page, dirty(1), "image/png")).toEqual(plain);
+  await cleans(page, dirty(6), "image/png");
+});
+
+test("a WebP loses its notes, and says so in its head", async ({ page }) => {
+  const plain = await drawn(page, "image/webp");
+  const part = (kind: string, body: Buffer) => cat(text(kind), le32(body.length), body, Buffer.alloc(body.length & 1));
+  // Exif and XMP, 40 by 24.
+  const head = part("VP8X", Buffer.from([0x0c, 0, 0, 0, 39, 0, 0, 23, 0, 0]));
+  // The picture's own part, whatever kind of WebP was made.
+  let at = 12;
+  while (!["VP8 ", "VP8L"].includes(plain.toString("latin1", at, at + 4))) at += 8 + ((plain.readUInt32LE(at + 4) + 1) & ~1);
+  const picture = plain.subarray(at, at + 8 + ((plain.readUInt32LE(at + 4) + 1) & ~1));
+  for (const way of [1, 6]) {
+    const body = cat(text("WEBP"), head, picture, part("EXIF", exif(way)), part("XMP ", text(SECRET)), part("ABCD", text(SECRET)));
+    const left = await cleans(page, cat(text("RIFF"), le32(body.length), body), "image/webp");
+    expect(left.readUInt32LE(4)).toBe(left.length - 8);
+    expect(left[20] & 0x0c).toBe(way === 1 ? 0 : 0x08);
+  }
+});
+
+test("a GIF goes on moving, without its comments", async ({ page }) => {
+  const plain = Buffer.from("R0lGODlhAQABAIAAAP8AAP///yH/C05FVFNDQVBFMi4wAwEAAAAh+QQAAAAAACwAAAAAAQABAAACAkQBADs=", "base64");
+  const block = cat(Buffer.from([SECRET.length]), text(SECRET), Buffer.from([0]));
+  const dirty = cat(plain.subarray(0, 19), Buffer.from([0x21, 0xfe]), block, Buffer.from([0x21, 0xff, 11]), text("XMP DataXMP"), block, plain.subarray(19), text(SECRET));
+  expect(await cleans(page, dirty, "image/gif")).toEqual(plain);
+});
+
+const box = (kind: string, ...body: Uint8Array[]) => cat(u32(8 + cat(...body).length), text(kind), ...body);
+const full = (kind: string, version: number, ...body: Uint8Array[]) => box(kind, Buffer.from([version, 0, 0, 0]), ...body);
+
+/// A frame of 64 by 64 in AV1, as AVIF, with Exif data and XMP beside it.
+async function avif(page: Page, brand = "avif") {
+  // Only a page of a server may make video.
+  if (!page.url().startsWith("http")) await page.goto("/");
+  const frame = Buffer.from(
+    await page.evaluate(async () => {
+      const canvas = new OffscreenCanvas(64, 64);
+      const c = canvas.getContext("2d")!;
+      c.fillStyle = "red";
+      c.fillRect(0, 0, 64, 64);
+      c.fillStyle = "blue";
+      c.fillRect(0, 0, 32, 20);
+      const out: number[] = [];
+      const encoder = new VideoEncoder({
+        output(chunk) {
+          const bytes = new Uint8Array(chunk.byteLength);
+          chunk.copyTo(bytes);
+          out.push(...bytes);
+        },
+        error: console.error,
+      });
+      encoder.configure({ codec: "av01.0.00M.08", width: 64, height: 64 });
+      const shown = new VideoFrame(canvas, { timestamp: 0 });
+      encoder.encode(shown, { keyFrame: true });
+      shown.close();
+      await encoder.flush();
+      return out;
+    }),
+  );
+  expect(frame.length).toBeGreaterThan(10);
+  const items = [frame, cat(u32(0), exif(1)), text(`<x:xmpmeta>${SECRET}</x:xmpmeta>`)];
+  const ftyp = box("ftyp", text(brand), u32(0), text(`${brand}mif1`));
+  const info = (id: number, kind: string, more = "") => full("infe", 2, u16(id), u16(0), text(`${kind}\0${more}`));
+  const build = (start: number) => {
+    let at = start;
+    const places = items.map((item, i) => {
+      const place = cat(u16(i + 1), u16(0), u16(1), u32(at), u32(item.length));
+      at += item.length;
+      return place;
+    });
+    return full(
+      "meta",
+      0,
+      full("hdlr", 0, u32(0), text("pict"), Buffer.alloc(13)),
+      full("pitm", 0, u16(1)),
+      full("iloc", 0, Buffer.from([0x44, 0]), u16(3), ...places),
+      full("iinf", 0, u16(3), info(1, "av01"), info(2, "Exif"), info(3, "mime", "application/rdf+xml\0")),
+      box(
+        "iprp",
+        box("ipco", full("ispe", 0, u32(64), u32(64)), box("av1C", Buffer.from([0x81, 0, 0x0c, 0])), full("pixi", 0, Buffer.from([3, 8, 8, 8]))),
+        full("ipma", 0, u32(1), u16(1), Buffer.from([3, 1, 0x82, 3])),
+      ),
+    );
+  };
+  const start = ftyp.length + build(0).length + 8;
+  return cat(ftyp, build(start), box("mdat", ...items));
+}
+
+test("an AVIF or HEIC has its notes written over where they stand", async ({ page }) => {
+  const dirty = await avif(page);
+  // A maker's own part, and a film's notes and bytes after the picture.
+  const more = cat(box("mpvd", text(SECRET)), box("moov", box("udta", text(SECRET)), box("trak", box("meta", text(SECRET)))));
+  const left = await cleans(page, cat(dirty, more, text(SECRET)), "image/avif");
+  expect(left.length).toBe(dirty.length + more.length);
+  expect((await clean(await avif(page, "heic"), "IMG_1.HEIC", "image/heic")).includes(SECRET)).toBe(false);
+});
+
+test("a photo is known by its bytes, whatever it is called; other files go as they are", async ({ page }) => {
+  const plain = await drawn(page, "image/jpeg");
+  const dirty = cat(plain.subarray(0, 2), segment(0xfe, text(SECRET)), plain.subarray(2));
+  expect((await clean(dirty, "holiday.bin", "")).includes(SECRET)).toBe(false);
+  for (const other of [text(`notes ${SECRET}`), Buffer.alloc(0), box("ftyp", text("mp42"), text(SECRET))]) {
+    const file = new File([new Uint8Array(other)], "x");
+    expect(await withoutHiddenData(file)).toBe(file);
+  }
+});
+
+test("a photo that can't be read isn't sent with its secrets", async ({ page }) => {
+  const kinds = [await drawn(page, "image/jpeg"), await drawn(page, "image/png"), await drawn(page, "image/webp"), await avif(page)];
+  for (const [i, whole] of kinds.entries()) {
+    await expect(clean(whole.subarray(0, 30)), `kind ${i}`).rejects.toThrow(UNCLEANABLE);
+    // Damaged anywhere, it is refused in words or cleaned, and it ends.
+    for (let at = 12; at < whole.length; at += 7) {
+      const hurt = Buffer.from(whole);
+      hurt[at] ^= 0xff;
+      await clean(hurt).catch((e: Error) => expect(e.message).toBe(UNCLEANABLE));
+    }
+  }
+});

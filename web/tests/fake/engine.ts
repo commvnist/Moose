@@ -145,7 +145,10 @@ class Engine {
   load_messages(_channel: number, ids: string) {
     this.asked.push(JSON.parse(ids));
   }
-  create_upload() {
+  /// The sizes, sealed, that room was asked for.
+  roomAsked: number[] = [];
+  create_upload(_channel: number, sealed: number) {
+    this.roomAsked.push(sealed);
     this.events.push({ type: "uploadReady", handle: 1, blob: b64(new Uint8Array(16).fill(7)), token: "t" });
     return 1;
   }
@@ -238,7 +241,7 @@ function session(space: string): Session {
   const engine = new Engine(space);
   return new Proxy(engine, {
     get(_, name) {
-      if (name === "texts" || name === "idles" || name === "asked" || name === "open" || name === "hostAsked") return engine[name];
+      if (name === "texts" || name === "idles" || name === "asked" || name === "roomAsked" || name === "open" || name === "hostAsked") return engine[name];
       const call = (engine as unknown as Record<PropertyKey, unknown>)[name];
       return (...args: unknown[]) => {
         if (engine.broken) throw new Error("recursive use of an object detected");

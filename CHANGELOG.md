@@ -8,6 +8,26 @@ doesn't exist.
 
 ## [Unreleased]
 
+To update a server from 0.9.0 or later, run `sudo moose update`. The Android
+and desktop apps need this version too before they remove hidden data from
+photos.
+
+### Added
+
+- **Photos are sent without their hidden data:** where and when they were
+  taken, with which camera, and what other apps wrote into them. It is removed
+  on your device before the photo is encrypted. The picture itself isn't
+  compressed again. This covers JPEG, PNG, WebP, GIF, HEIC and AVIF. A photo
+  that can't be read well enough for that isn't sent, and the app says so. What
+  a phone adds to a photo, such as a short film or extra brightness for HDR
+  screens, can go with it. Videos and other files are still sent as they are.
+
+### Fixed
+
+- **You are listed as online as soon as the member list shows.** Before, your
+  own name stood under "Offline" for a few seconds after a start, though its
+  mark was already green.
+
 ## [0.11.0] - 2026-12-24
 
 **Update the server first, then the apps:** most of what is new is in the apps.

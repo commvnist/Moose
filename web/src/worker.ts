@@ -156,6 +156,7 @@ import {
   REPORTED,
 } from "./protocol";
 import { Sent } from "./changes";
+import { withoutHiddenData } from "./photo";
 import { roomFor } from "./pictures";
 import { isRow, Reading } from "./reading";
 import { deletionKey, disappeared, emptied } from "./deletions";
@@ -6851,13 +6852,17 @@ function attach(where: string, channel: number, file: File, pixels?: Upload["pix
 async function putUpload(u: Upload, gone = () => false): Promise<void> {
   const target = sessionOf(u.where);
   if (!target) throw new Error("Not connected yet.");
+  // First, as the server makes room for the size that is sent.
+  const file = await withoutHiddenData(u.file);
+  if (gone()) return;
+  Object.assign(u, { file, size: file.size, total: attachment_sealed_len(file.size) });
   const handle = target.session.create_upload(u.channel, u.total, u.readHash, Date.now());
   const answered = new Promise<{ blob: string; token: string } | { message: string }>((resolve) =>
     uploadWaits.set(`${u.where}#${handle}`, resolve),
   );
   target.flush();
   // Sealed only once the server takes it, so a file over the limit is
-  // refused before any of it is read.
+  // refused before that work.
   const answer = await answered;
   if ("message" in answer) throw new Error(answer.message);
   u.blob = answer.blob;

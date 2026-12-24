@@ -86,7 +86,7 @@ import {
 } from "./icons";
 import { play } from "./sounds";
 import { ProfileDetails, useProfile } from "./profiles";
-import { Foot, isDndNow, PeerStatus, RailFoot, StatusLine, StatusWords, useLine, useStateOf } from "./Status";
+import { Foot, isDndNow, ownState, PeerStatus, RailFoot, StatusLine, StatusWords, useLine, useOwnStatus, useStateOf } from "./Status";
 import { stateOf, STATE_NAMES, type MemberStatus } from "./status";
 import { channelPlace } from "./levels";
 import { MutedMark, PlaceBell, PlaceMenu, isQuiet, placeRow, type Target } from "./PlaceMenu";
@@ -2817,7 +2817,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
 /// Who can see `channel`, as the member list shows them: online members
 /// under their highest hoisted role, then the other online members, then
 /// those offline.
-function memberGroups(community: Community, channel: Channel | null) {
+function memberGroups(community: Community, channel: Channel | null, here: (m: Member) => boolean) {
   const listed = community.members.filter((m) => !channel?.viewers || channel.viewers.includes(m.id));
   const hoisted = community.roles.filter((r) => r.hoist && !r.everyone);
   const groups: { key: string; title: string; role?: Role; members: Member[] }[] = hoisted.map((r) => ({
@@ -2829,7 +2829,7 @@ function memberGroups(community: Community, channel: Channel | null) {
   const online: Member[] = [];
   const offline: Member[] = [];
   for (const m of listed) {
-    if (!m.online) {
+    if (!here(m)) {
       offline.push(m);
       continue;
     }
@@ -2854,7 +2854,11 @@ function MemberList({
   contacts: Contacts;
   onPick: (id: string) => void;
 }) {
-  const groups = memberGroups(community, channel);
+  const own = ownState(useOwnStatus());
+  // This account's own as it chose it, like its mark: the server says who is
+  // online only a while after a start.
+  const here = (m: Member) => (m.id === me ? own !== "offline" : m.online);
+  const groups = memberGroups(community, channel, here);
   const blocked = useBlocked();
   return (
     <>
@@ -2868,7 +2872,7 @@ function MemberList({
               return (
                 <li key={m.id}>
                   <button
-                    className={m.online ? "member" : "member offline"}
+                    className={here(m) ? "member" : "member offline"}
                     title={m.address}
                     onClick={() => onPick(m.id)}
                   >

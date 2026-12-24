@@ -57,8 +57,11 @@ server sees is under [Security model](README.md#security-model).
   the person sets a lock. On Android and Linux the system can keep them. After
   a lock is set, traces of the old key can stay in the files for a while,
   except in the desktop app, which clears them where there is room.
-- **Hidden data in files,** such as a photo's location, is sent along to
-  everyone in the chat. The server can't read it.
+- **Hidden data in videos and other files,** such as where a video was taken, is
+  sent along to everyone in the chat. The server can't read it. The apps remove
+  it only from photos, as JPEG, PNG, WebP, GIF, HEIC or AVIF, before they are
+  sealed. A photo's name is sent as it is, and what bots and older apps send
+  isn't changed.
 - **A bot's posts** wait without a word in a channel that a server let people
   into against the community's rules. Members' apps say so to people.
 - **Anyone with an account** can learn from the refusal of a push address
