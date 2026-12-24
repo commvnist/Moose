@@ -112,6 +112,14 @@ test("the name shows at no other invite, a day at most, and is gone once they ar
   await open(late, "/invite#abc", false);
   await expect.poll(() => keptNames(late)).toBe(0);
   await expect(nameField(late)).toHaveValue("");
+  // Wherever the app opens next.
+  await nameField(page).fill("Ada K");
+  await expect.poll(() => keptNames(page)).toBe(1);
+  const elsewhere = await context.newPage();
+  // The clock is all the pages' one.
+  await elsewhere.clock.install({ time: Date.now() + 51 * 60 * 60 * 1000 });
+  await open(elsewhere, "/", true);
+  await expect.poll(() => keptNames(elsewhere)).toBe(0);
 
   await nameField(page).fill("Ada L");
   await expect.poll(() => keptNames(page)).toBe(1);

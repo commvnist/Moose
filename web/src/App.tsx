@@ -122,7 +122,7 @@ import { SearchDialog } from "./SearchDialog";
 import { mentionOptions } from "./mentions";
 import { KEEPER, KEYRING_AWAY, likelyStore, upper } from "./keyStore";
 import { inApp, useKeyStoreSlow } from "./system";
-import { useTypedName } from "./typedName";
+import { forgetOldNames, useTypedName } from "./typedName";
 import { clearBrowser, noPushes, useNotifications, useOpenedFor } from "./notify";
 import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./protocol";
 import { known, lastActivity, pinned, refOf, repliesOf, replyCount, replyCounts, topLevel } from "./threads";
@@ -241,6 +241,7 @@ export function App() {
   useOpenedFor(client, screen);
 
   useEffect(() => {
+    forgetOldNames();
     const stop = client.onScreen(setScreen);
     const stopRemoved = client.onRemoved((keysChanged) => {
       void clearBrowser();
