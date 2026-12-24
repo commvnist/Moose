@@ -663,7 +663,7 @@ function SignIn({
       {inApp && (
         <p className="fine">
           A passkey works only in a browser. If you have no password, sign in with your passkey at {location.host} in a
-          browser, then choose "Use a signed-in device" here.
+          browser, then choose "Use a signed-in device" here. A private server opens there only by its own link.
         </p>
       )}
     </>
@@ -2260,7 +2260,7 @@ function AddServer({ waits, onClose }: { waits: string | null; onClose: () => vo
         setAsking(false);
         if (found) return setBare(server);
         setError(
-          `No Moose server answers at ${server}. To join a community, paste the invite link you were sent, like ${location.protocol}//chat.example/invite#…${link.includes("@") ? " An e-mail address doesn't lead to one." : ""}`,
+          `No Moose server answers at ${server}. To join a community, paste the invite link you were sent, like ${location.protocol}//chat.example/invite#…, also for a private server.${link.includes("@") ? " An e-mail address doesn't lead to one." : ""}`,
         );
         return;
       }
