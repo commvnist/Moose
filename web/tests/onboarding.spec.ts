@@ -8318,6 +8318,7 @@ test("a recovery key nobody saved is asked about in its last days, and then only
     const account = await settingsOf(page, "Account");
     await expect(account.getByText("The copy on this device can't be opened any more")).toBeVisible({ timeout: 30_000 });
     await screen(page, "85-copy-shut");
+    await expect(setupOf(page)).toContainText("This device can't show your recovery key any more.");
     // Whoever lost the key hears that it takes the key to make a new one.
     await expect(account.getByText("If you lost it, nobody can give you a new one.")).toBeVisible();
     await account.getByRole("button", { name: "Replace recovery key…" }).click();
@@ -8481,6 +8482,18 @@ test("a password changes on a full disk too, or while another tab holds the copy
   }
 });
 
+/// Has the home take what is sent to `path`, and its answer be lost. Gives
+/// what ends that.
+async function losesAnswer(page: Page, path: string) {
+  const asked = (url: URL) => url.pathname === path;
+  await page.context().route(asked, async (route) => {
+    const taken = await route.fetch({ url: route.request().url().replace(/\/\/[a-z]+\.localhost:/, "//127.0.0.1:") });
+    expect(taken.ok()).toBe(true);
+    await route.abort();
+  });
+  return () => page.context().unroute(asked);
+}
+
 test("a recovery key's copy ends on a full disk with a word and the key, and saved there it stays saved", async ({ browser }) => {
   test.setTimeout(120_000);
   const { page, end } = await oneHome(browser, 125, "fe", cuttable);
@@ -8491,6 +8504,8 @@ test("a recovery key's copy ends on a full disk with a word and the key, and sav
     await changeKept(page, { set: { recoveryMadeAt: Date.now() - 31 * DAYS } });
     await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
     await failWrites(page, "QuotaExceededError", 1e9, "kv");
+    // The home took it, and its answer is lost.
+    await losesAnswer(page, "/v1/account/password/change/finish");
     await changesPassword(page, "correct horse battery", "a second horse battery");
     const shown = page.getByRole("dialog", { name: "Save your recovery key" });
     await expect(shown.locator("code.recovery-key")).toHaveText(key);
@@ -8570,12 +8585,7 @@ test("changed keys take the copy of a recovery key nobody saved along, or show i
     // Another tab holds the copies, and the answer is lost: it shows once
     // more, and nobody waits long.
     await holdsCopies(page);
-    const finish = (url: URL) => url.pathname === "/v1/account/rotate/finish";
-    await page.context().route(finish, async (route) => {
-      const taken = await route.fetch({ url: route.request().url().replace("kc.localhost", "127.0.0.1") });
-      expect(taken.ok()).toBe(true);
-      await route.abort();
-    });
+    await losesAnswer(page, "/v1/account/rotate/finish");
     await changes(key, "a third horse battery");
     await expect(shown.locator("code.recovery-key")).toHaveText(key, { timeout: 30_000 });
     await expect(shown).toContainText("Your keys were changed, but this device couldn't keep a copy of your recovery key.");
@@ -8601,6 +8611,111 @@ test("changed keys take the copy of a recovery key nobody saved along, or show i
     await expect(account.getByRole("button", { name: "Check recovery key…" })).toBeVisible({ timeout: 30_000 });
     await expect(account.getByText(/Never saved|doesn't know whether/)).toHaveCount(0);
     await expect.poll(() => keptCopies(page)).toBeNull();
+  } finally {
+    await end();
+  }
+});
+
+/// Changes the keys on `page`, whose connection fails once its home took
+/// them. The dialog stays open.
+async function keysCutOff(page: Page, key: string, password: string) {
+  const change = page.getByRole("dialog", { name: "Change keys" });
+  const there = await losesAnswer(page, "/v1/account/rotate/finish");
+  const asked = (url: URL) => url.pathname.startsWith("/.well-known/moose/rotation/");
+  await (await settingsOf(page, "Account")).getByRole("button", { name: "Change keys…" }).click();
+  await change.getByLabel("Recovery key").fill(key);
+  await change.getByLabel("New password").fill(password);
+  await page.context().route(asked, (route) => route.abort());
+  // Not before the last change has reached the community.
+  await expect(async () => {
+    await change.getByRole("button", { name: "Change keys" }).click();
+    await expect(change.getByRole("alert")).toContainText("doesn't know yet whether it took your new keys", { timeout: 10_000 });
+  }).toPass({ timeout: 60_000 });
+  await page.context().unroute(asked);
+  await there();
+  return change;
+}
+
+/// A device whose recovery key nobody saved, 31 days on: only the copy is left.
+async function copyAlone(page: Page): Promise<string> {
+  const key = (await keptAccount(page)).recovery as string;
+  await expect.poll(() => keptCopies(page)).not.toBeNull();
+  await changeKept(page, { set: { recoveryMadeAt: Date.now() - 31 * DAYS } });
+  await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+  return key;
+}
+
+test("a recovery key's copy outlives changed keys whose answer is lost and can't be asked for either", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const { page, end } = await oneHome(browser, 130, "kd");
+  try {
+    const key = await copyAlone(page);
+    // Pressed again.
+    const change = await keysCutOff(page, key, "a second horse battery");
+    await change.getByRole("button", { name: "Change keys" }).click();
+    await expect(change).toHaveCount(0, { timeout: 60_000 });
+    await expect(page.getByRole("dialog", { name: "Save your recovery key" })).toHaveCount(0);
+    await closeSettings(page);
+    expect(await keyBy(page, "a second horse battery")).toBe(key);
+
+    // The app started again.
+    await keysCutOff(page, key, "a third horse battery");
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    expect(await keyBy(page, "a third horse battery")).toBe(key);
+  } finally {
+    await end();
+  }
+});
+
+test("a recovery key whose copy couldn't be kept as the keys changed shows once more, or a card says that it's gone", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const { page, origin, end } = await oneHome(browser, 132, "kf");
+  const shown = page.getByRole("dialog", { name: "Save your recovery key" });
+  const card = setupOf(page).getByText("This device can't show your recovery key any more.");
+  const started = () => expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+  try {
+    const key = await copyAlone(page);
+    // Pressed again while another tab holds the copies.
+    const change = await keysCutOff(page, key, "a second horse battery");
+    await holdsCopies(page);
+    await change.getByRole("button", { name: "Change keys" }).click();
+    await expect(shown.locator("code.recovery-key")).toHaveText(key, { timeout: 60_000 });
+    await shown.locator(".actions").getByRole("button", { name: "Close" }).click();
+    await letGo(page);
+    await page.reload();
+    await started();
+    await page.waitForTimeout(2000);
+    await expect(card).toHaveCount(0);
+
+    // At a start nobody is there to be shown it: a card says so until it is
+    // read. The device has the key again for that.
+    await changeKept(page, { set: { recovery: key, recoveryMadeAt: Date.now() }, drop: ["copyEnded", "recoverySaid"] });
+    await started();
+    await changesPassword(page, "a second horse battery", "a third horse battery");
+    await copyAlone(page);
+    await keysCutOff(page, key, "a fourth horse battery");
+    const tab = await page.context().newPage();
+    await tab.route("**/held", (route) => route.fulfill({ contentType: "text/html", body: "" }));
+    await tab.goto(`${origin}/held`);
+    await holdsCopies(tab);
+    await page.reload();
+    await expect(card).toBeVisible({ timeout: 30_000 });
+    await tab.close();
+    await page.reload();
+    await expect(card).toBeVisible({ timeout: 30_000 });
+    await screen(page, "90-copy-ended");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await screen(page, "90-phone-copy-ended");
+    await page.setViewportSize({ width: 1280, height: 720 });
+    // The phone's own card goes a moment later.
+    await expect(card).toHaveCount(1);
+    await setupOf(page).getByRole("button", { name: "Hide" }).click();
+    await expect(card).toHaveCount(0);
+    await page.reload();
+    await started();
+    await page.waitForTimeout(2000);
+    await expect(card).toHaveCount(0);
   } finally {
     await end();
   }

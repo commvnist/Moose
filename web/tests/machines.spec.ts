@@ -317,7 +317,7 @@ test("making someone an administrator sends each step once, and says what comes 
   const choose = page.getByRole("dialog", { name: "Choose an administrator" });
   const member = choose.getByLabel("Member");
   const give = choose.getByRole("button", { name: "Give role" });
-  await expect(choose).toContainText("After a week without you, they can't write in private channels until they have made two more people moderators");
+  await expect(choose).toContainText("After a week without you, they can't write in private channels until two moderators other than them have been here. They can make people moderators.");
   await member.selectOption(bea.id);
   await give.click();
   await expect.poll(actions).toEqual([make]);
