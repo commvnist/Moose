@@ -164,6 +164,19 @@ test("of the notices about saved lists, the chat has one over it at a time, a wa
   await expect(page.getByRole("region", { name: "Your saved lists" })).toBeVisible();
 });
 
+test("after a move, a device that was locked is offered its lock again", async ({ page }) => {
+  await open(page, { home: { ...screen.home!, lockLeft: true } });
+  const notice = page.getByRole("region", { name: "This device isn't locked" });
+  await expect(notice).toContainText("didn't come along");
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 800 });
+    await notice.screenshot({ path: `test-results/lock-left-${width}.png` });
+  }
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await notice.getByRole("button", { name: "Lock this device…" }).click();
+  await expect(page.getByRole("dialog", { name: "Settings" }).getByRole("button", { name: "Devices" })).toHaveAttribute("aria-current", /.+/);
+});
+
 test("a move that fails is told to whoever asked, with its settings closed or open", async ({ page }) => {
   const copies = { hub: "here.example", network: [], named: ["there.example"], revealing: 0, moveTo: ["there.example"] };
   await open(page, { copies });

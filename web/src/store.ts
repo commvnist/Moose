@@ -372,6 +372,9 @@ export interface Saved {
   /// When the lists this device signed in with last changed, until the person
   /// has read so.
   listsFrom?: number;
+  /// This device asked for a PIN or a passkey at the home the account moved
+  /// from, until the person locked it here or has read that it isn't.
+  lockLeft?: true;
   /// The system's key store is to keep this device's key: the person proved
   /// here that they have the account's password, or a password of the
   /// device's own, which open it where the store is lost.

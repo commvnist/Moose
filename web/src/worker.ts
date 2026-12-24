@@ -1615,6 +1615,14 @@ async function setLock(request: Extract<Request, { op: "lockSet" }>) {
   lockChannel.postMessage(firstLock && (pin || passkey) ? "locked" : "changed");
 }
 
+/// Once it is locked, what a move left unlocked needs no word any more.
+async function lockedHere() {
+  if (!saved?.lockLeft || !store?.asksProof()) return;
+  delete saved.lockLeft;
+  await persist();
+  push();
+}
+
 /// The proof for a change of a kept device's lock: what is asked for each
 /// time, or else the secrets this open device keeps itself.
 async function keptProof(current: { pin: string } | { byAccount: true } | undefined): Promise<Proof> {
@@ -7766,6 +7774,7 @@ function homeScreen(): HomeScreen | null {
     heardMove: heardScreen(),
     listsChangedAt,
     listsFrom: saved.listsFrom ?? null,
+    ...(saved.lockLeft && !store?.asksProof() ? { lockLeft: true } : {}),
     lacking: listsLacking.length > 0 ? { items: listsLacking, names: itemNames(listsLacking) } : null,
     heardKeys: saved.heardKeys === true,
     // One listed again since it was signed out is shown as listed only.
@@ -13412,6 +13421,7 @@ function handOver(port: MessagePort) {
     profileKey: saved.profileKey,
     profile: profiles.get(info(keys.document).address)?.profile ?? null,
     members: saved.members,
+    ...(store?.asksProof() ? { locked: true } : {}),
   };
   port.postMessage({ handover });
   const timer = setTimeout(() => port.close(), 10 * 60_000);
@@ -13517,6 +13527,7 @@ function movedAccount(name: string) {
     ...(profileKey ? { profileKey } : {}),
     // This server's community may know the account by a member key.
     ...(members ? { members } : {}),
+    ...(movingHandover().locked ? { lockLeft: true } : {}),
   };
   return { document: made.document, vaultKey, items, state };
 }
@@ -14020,6 +14031,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return null;
     case "systemSet":
       await keeping(() => setKept(request));
+      await lockedHere();
       return null;
     case "systemStop":
       await keeping(() => stopSystem(request.current));
@@ -14031,6 +14043,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return null;
     case "lockSet":
       await keeping(() => setLock(request));
+      await lockedHere();
       return null;
     case "lockCheck": {
       if (!store) throw new Problem("Make an account first.");
@@ -14503,6 +14516,11 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return null;
     case "warningDone":
       if (saved?.olderLists) saved.olderLists.done = true;
+      await persist();
+      push();
+      return null;
+    case "lockLeftSeen":
+      delete saved?.lockLeft;
       await persist();
       push();
       return null;

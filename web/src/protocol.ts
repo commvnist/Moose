@@ -44,6 +44,8 @@ export interface Handover {
   /// Member keys (the vault's `members`), so a community the account took
   /// part in under one admits the move.
   members?: MemberEntry[];
+  /// Its device asks for a PIN or a passkey, which stays with that page.
+  locked?: true;
 }
 
 export type Request =
@@ -383,6 +385,8 @@ export type Request =
   | { op: "warningSeen"; warning: string }
   /// The person read when the lists this device signed in with changed.
   | { op: "listsFromSeen" }
+  /// The person has read that this device's lock didn't come along.
+  | { op: "lockLeftSeen" }
   /// The person has read the warning that `warningEnds` says ends so.
   | { op: "warningDone" }
   /// Has what this device holds of the vault's `items`, which `lacking`
@@ -1562,6 +1566,9 @@ export interface HomeScreen {
   listsChangedAt: number | null;
   /// The same as this device signed in, while the person hasn't read it.
   listsFrom: number | null;
+  /// This device was locked at the home the account moved from, and isn't
+  /// here, until the person has read so.
+  lockLeft?: true;
   /// The vault's items of which neither the home nor this device has the
   /// newest copy known, and what the person knows them as; null where there
   /// are none.
