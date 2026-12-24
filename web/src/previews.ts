@@ -23,14 +23,15 @@ const KEY = "moose.previews";
 
 const listeners = new Set<() => void>();
 
-/// Whether the person lets this device fetch the links they write.
+/// Whether the person lets this device fetch the links they write: not until
+/// they turn it on, as the sites see this device's address.
 export function usePreviewSetting(): boolean {
   return useSyncExternalStore(
     (changed) => {
       listeners.add(changed);
       return () => listeners.delete(changed);
     },
-    () => canPreview && localStorage.getItem(KEY) !== "off",
+    () => canPreview && localStorage.getItem(KEY) === "on",
   );
 }
 

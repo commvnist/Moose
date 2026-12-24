@@ -57,12 +57,14 @@ server sees is under [Security model](README.md#security-model).
   the person sets a lock. On Android and Linux the system can keep them. After
   a lock is set, traces of the old key can stay in the files for a while,
   except in the desktop app, which clears them where there is room.
-- **Hidden data in videos and other files,** such as where a video was taken, is
-  sent along to everyone in the chat. The server can't read it. The apps remove
-  it only from photos, as JPEG, PNG, WebP, GIF, HEIC or AVIF, before they are
-  sealed. A photo's name is sent as it is, and what bots and older apps send
-  isn't changed. A HEIC photo keeps its small preview and depth picture, which
-  can show it as it was before an edit.
+- **Hidden data in files,** such as who wrote a document, is sent along to
+  everyone in the chat. The server can't read it. The apps remove it, unless the
+  sender unticks that, from photos (JPEG, PNG, WebP, GIF, HEIC, AVIF, TIFF, JPEG
+  XL), videos (MP4, MOV, WebM, MKV) and sound (MP3, M4A, AAC, WAV, FLAC, Ogg)
+  before they are sealed. PDF, Office and raw camera files and other videos are
+  sent as they are, with a note to the sender; ZIP files and all others without
+  one. What a coder writes into the picture or the sound itself, such as its own
+  name, stays. What older apps send isn't changed.
 - **A bot's posts** wait without a word in a channel that a server let people
   into against the community's rules. Members' apps say so to people.
 - **Anyone with an account** can learn from the refusal of a push address

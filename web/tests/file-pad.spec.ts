@@ -1,5 +1,4 @@
-// Reading a file its sender padded before sealing, as apps will send them
-// from the release after this one: the reader fetches the padded length
+// A file is padded before it is sealed: the reader fetches the padded length
 // sealed, opens it and cuts it back to the file's size.
 
 import { test, expect } from "@playwright/test";
@@ -10,7 +9,7 @@ import {
   attachment_sealed_len,
   initSync,
 } from "../src/wasm/moose_wasm.js";
-import { cutToSize, openFile, sealFile } from "../src/files";
+import { cutToSize, openFile, padFile, sealFile } from "../src/files";
 import { watchConsole } from "./console";
 
 watchConsole();
@@ -25,7 +24,7 @@ test("a padded file opens to exactly its own bytes", async () => {
     const padded = attachment_padme(size);
     expect(padded).toBeGreaterThanOrEqual(size);
     const sealed = new Uint8Array(
-      await (await sealFile(new Blob([bytes, new Uint8Array(padded - size)]), KEY)).arrayBuffer(),
+      await (await sealFile(padFile(new Blob([bytes]), padded), KEY)).arrayBuffer(),
     );
     // What the reader fetches is exactly what the sender sealed.
     expect(sealed.length).toBe(attachment_fetch_len(size, padded));

@@ -1,0 +1,328 @@
+// Films say where and when they were taken and with what, in notes and in
+// tracks of their own beside the picture and the sound. All of that is
+// written over where it stands, so nothing the film is played from moves or
+// is compressed anew.
+
+import { ascii, boxes, type Box, type Bytes, bytesOf, clearTimes, Damaged, need, overwriteBetween, viewOf } from "./bytes";
+
+// -- MP4 and MOV, also with sound alone ---------------------------------------------
+
+const TOP_KEPT = ["ftyp", "styp", "moov", "moof", "mdat", "sidx", "ssix", "mfra", "wide"];
+const MOOV_KEPT = ["mvhd", "trak", "mvex", "iods"];
+const TRAK_KEPT = ["tkhd", "edts", "mdia", "tref", "tapt", "load", "txas"];
+const NOTES = ["udta", "meta", "uuid"];
+/// Pictures and sound. Places, a camera's movements and the time of day stand
+/// in tracks of other kinds, some drones' among the words to read along.
+const PLAYED = ["vide", "soun", "auxv", "pict"];
+
+export function mp4(b: Bytes): Bytes[] {
+  const tops: Box[] = [];
+  try {
+    for (const top of boxes(b, 0, b.length)) tops.push(top);
+  } catch (e) {
+    if (!(e instanceof Damaged)) throw e;
+    // What a maker put after the film isn't in a box: it is cut off. A film
+    // that is itself cut short isn't.
+    const at = tops.at(-1)?.end ?? 0;
+    need(!TOP_KEPT.includes(ascii(b, at + 4, 4)));
+  }
+  const kept = b.subarray(0, tops.at(-1)!.end);
+  const films = tops.filter((t) => t.kind === "moov");
+  need(films.length === 1);
+  const pieces = tops.some((t) => t.kind === "moof");
+  const tracks: Track[] = [];
+  const left = new Set<number>();
+  for (const part of boxes(kept, films[0].from, films[0].end)) {
+    // Packed, it can't be read here.
+    need(part.kind !== "cmov");
+    if (!MOOV_KEPT.includes(part.kind)) empty(kept, part);
+    else if (part.kind === "mvhd") clearTimes(kept, part);
+    else if (part.kind === "trak") {
+      const track = trackOf(kept, part);
+      tracks.push(track);
+      if (track.played) continue;
+      left.add(track.id);
+    }
+  }
+  need(tracks.some((t) => t.played));
+  // Where a film comes in pieces, those of one track aren't looked for.
+  need(!pieces || left.size === 0);
+  if (!pieces) {
+    const chunks = tracks.map((t) => chunksOf(kept, t));
+    const starts = [...new Set(chunks.flatMap((c) => c.map(([from]) => from)))].sort((x, y) => x - y);
+    const played: [number, number][] = [];
+    tracks.forEach((track, i) => {
+      if (!track.played) return;
+      for (const [from, to] of chunks[i]) {
+        need(to <= kept.length);
+        // Old sound gives one size that needn't be its bytes: up to what follows.
+        played.push([from, track.sized ? to : Math.max(to, after(starts, from) ?? kept.length)]);
+      }
+    });
+    overwriteBetween(kept, tops.filter((t) => t.kind === "mdat"), played);
+  }
+  for (const track of tracks) {
+    if (track.played) cleanTrack(kept, track.box, left);
+    else empty(kept, track.box);
+  }
+  for (const top of tops) {
+    if (top.kind === "moof") emptyNotes(kept, top);
+    else if (!TOP_KEPT.includes(top.kind)) empty(kept, top);
+  }
+  return [kept];
+}
+
+/// The first of `starts`, in order, past `at`.
+function after(starts: number[], at: number): number | undefined {
+  let [low, high] = [0, starts.length];
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (starts[mid] > at) high = mid;
+    else low = mid + 1;
+  }
+  return starts[low];
+}
+
+interface Track {
+  box: Box;
+  id: number;
+  played: boolean;
+  /// Its samples' sizes are given one by one.
+  sized: boolean;
+  /// How they lie in the file.
+  table: Box[];
+}
+
+const inside = (b: Uint8Array, box: Box, kind: string) => [...boxes(b, box.from, box.end)].find((p) => p.kind === kind);
+function within(b: Uint8Array, box: Box, kind: string): Box {
+  const found = inside(b, box, kind);
+  need(!!found);
+  return found;
+}
+
+function trackOf(b: Uint8Array, box: Box): Track {
+  const v = viewOf(b);
+  const head = within(b, box, "tkhd");
+  const media = within(b, box, "mdia");
+  const kind = ascii(b, within(b, media, "hdlr").from + 8, 4);
+  const table = [...(() => {
+    const tables = within(b, within(b, media, "minf"), "stbl");
+    return boxes(b, tables.from, tables.end);
+  })()];
+  const sizes = table.find((t) => t.kind === "stsz");
+  return {
+    box,
+    id: v.getUint32(head.from + (b[head.from] === 1 ? 20 : 12)),
+    played: PLAYED.includes(kind),
+    sized: !sizes || v.getUint32(sizes.from + 4) === 0,
+    table,
+  };
+}
+
+/// Where in the file each run of a track's samples lies.
+function chunksOf(b: Uint8Array, { table }: Track): [number, number][] {
+  const v = viewOf(b);
+  const of = (kind: string) => table.find((t) => t.kind === kind);
+  const [runs, places, far, sizes, small] = [of("stsc"), of("stco"), of("co64"), of("stsz"), of("stz2")];
+  const placed = places ?? far;
+  need(!!runs && !!placed && (!!sizes || !!small));
+  const count = v.getUint32(placed.from + 4);
+  const step = places ? 4 : 8;
+  need(placed.from + 8 + count * step <= placed.end);
+  const samples = v.getUint32((sizes ?? small)!.from + 8);
+  const one = sizes ? v.getUint32(sizes.from + 4) : 0;
+  const bits = small ? b[small.from + 7] : 32;
+  const from = (sizes ?? small)!.from + 12;
+  need(one > 0 || ([4, 8, 16, 32].includes(bits) && from + Math.ceil((samples * bits) / 8) <= (sizes ?? small)!.end));
+  const sizeOf = (i: number) => {
+    if (one > 0) return one;
+    if (bits === 32) return v.getUint32(from + i * 4);
+    if (bits === 16) return v.getUint16(from + i * 2);
+    if (bits === 8) return b[from + i];
+    return i & 1 ? b[from + (i >> 1)] & 15 : b[from + (i >> 1)] >> 4;
+  };
+  const kinds = v.getUint32(runs.from + 4);
+  need(runs.from + 8 + kinds * 12 <= runs.end && (count === 0 || kinds > 0));
+  const out: [number, number][] = [];
+  let sample = 0;
+  for (let chunk = 0, run = 0; chunk < count; chunk++) {
+    while (run + 1 < kinds && v.getUint32(runs.from + 8 + (run + 1) * 12) <= chunk + 1) run++;
+    const holds = Math.min(v.getUint32(runs.from + 12 + run * 12), samples - sample);
+    const at = placed.from + 8 + chunk * step;
+    const start = step === 4 ? v.getUint32(at) : Number(v.getBigUint64(at));
+    let length = 0;
+    if (one > 0) length = holds * one;
+    else for (let i = 0; i < holds; i++) length += sizeOf(sample + i);
+    sample += holds;
+    out.push([start, start + length]);
+  }
+  // Samples no place is given for: the tables don't fit each other.
+  need(sample === samples);
+  return out;
+}
+
+function cleanTrack(b: Uint8Array, track: Box, left: Set<number>) {
+  const v = viewOf(b);
+  for (const part of boxes(b, track.from, track.end)) {
+    if (!TRAK_KEPT.includes(part.kind)) empty(b, part);
+    else if (part.kind === "tkhd") clearTimes(b, part);
+    else if (part.kind === "tref") {
+      // It no longer names a track that is gone.
+      for (const ref of boxes(b, part.from, part.end)) {
+        const ids = Array.from({ length: (ref.end - ref.from) >> 2 }, (_, i) => v.getUint32(ref.from + i * 4));
+        if (ids.some((id) => left.has(id))) empty(b, ref);
+      }
+    }
+  }
+  const media = within(b, track, "mdia");
+  for (const part of boxes(b, media.from, media.end)) {
+    if (part.kind === "mdhd") clearTimes(b, part);
+    else if (part.kind === "hdlr") clearName(b, part);
+    else if (NOTES.includes(part.kind)) empty(b, part);
+  }
+  const how = within(b, media, "minf");
+  for (const part of boxes(b, how.from, how.end)) if (part.kind === "hdlr") clearName(b, part);
+  const tables = within(b, how, "stbl");
+  for (const part of boxes(b, tables.from, tables.end)) {
+    if (NOTES.includes(part.kind)) empty(b, part);
+    if (part.kind !== "stsd") continue;
+    const film = ascii(b, within(b, media, "hdlr").from + 8, 4) === "vide";
+    for (const entry of boxes(b, part.from + 8, part.end)) {
+      // Whose coder made it, and that one's name.
+      if (entry.end - entry.from >= 16) b.fill(0, entry.from + 12, entry.from + 16);
+      if (film && entry.end - entry.from >= 78) b.fill(0, entry.from + 42, entry.from + 74);
+    }
+  }
+}
+
+/// `box` becomes empty room.
+function empty(b: Uint8Array, box: Box) {
+  b.set(bytesOf("free"), box.at + 4);
+  b.fill(0, box.from, box.end);
+}
+
+function emptyNotes(b: Uint8Array, box: Box) {
+  for (const part of boxes(b, box.from, box.end)) {
+    if (NOTES.includes(part.kind)) empty(b, part);
+    else if (part.kind === "traf") emptyNotes(b, part);
+  }
+}
+
+/// After what kind of track it is, who makes it and what they call it.
+function clearName(b: Uint8Array, box: Box) {
+  need(box.from + 12 <= box.end);
+  b.fill(0, box.from + 12, box.end);
+}
+
+// -- WebM and Matroska --------------------------------------------------------------
+
+const [SEGMENT, CLUSTER, INFO, TRACKS, TAGS, ATTACHED, VOID] = [0x18538067, 0x1f43b675, 0x1549a966, 0x1654ae6b, 0x1254c367, 0x1941a469, 0xec];
+/// What stands in a segment, beside the notes above: where to find what,
+/// places to jump to, chapters.
+const IN_SEGMENT = [CLUSTER, INFO, TRACKS, TAGS, ATTACHED, 0x114d9b74, 0x1c53bb6b, 0x1043a770];
+/// A title, a time, names of files, numbers that tell this film from others.
+const INFO_NOTES = [0x7ba9, 0x4461, 0x7384, 0x3c83ab, 0x3e83bb, 0x73a4, 0x3cb923, 0x3eb923, 0x4444, 0x6924];
+/// The apps that wrote it, which must be there.
+const INFO_APPS = [0x4d80, 0x5741];
+/// A track's name, its coder's and what is attached to it.
+const TRACK_NOTES = [0x536e, 0x258688, 0x7446];
+const [TRACK, TRACK_KIND, SUM] = [0xae, 0x83, 0xbf];
+
+interface Element {
+  id: number;
+  at: number;
+  from: number;
+  /// Not known for one written as it came.
+  end: number | null;
+}
+
+function elementAt(b: Uint8Array, at: number): Element {
+  const width = Math.clz32(b[at]) - 23;
+  need(b[at] > 0 && width <= 4 && at + width < b.length);
+  let id = 0;
+  for (let i = 0; i < width; i++) id = id * 256 + b[at + i];
+  const from = at + width;
+  const wide = Math.clz32(b[from]) - 23;
+  need(b[from] > 0 && from + wide <= b.length);
+  let size = b[from] & (0xff >> wide);
+  let open = size === 0xff >> wide;
+  for (let i = 1; i < wide; i++) {
+    size = size * 256 + b[from + i];
+    open &&= b[from + i] === 0xff;
+  }
+  return { id, at, from: from + wide, end: open ? null : from + wide + size };
+}
+
+function* elements(b: Uint8Array, from: number, end: number): Generator<Element & { end: number }> {
+  for (let at = from; at < end; ) {
+    const e = elementAt(b, at);
+    need(e.end !== null && e.end <= end);
+    yield { ...e, end: e.end };
+    at = e.end;
+  }
+}
+
+export function matroska(b: Bytes): Bytes[] {
+  const head = elementAt(b, 0);
+  need(head.end !== null && head.end < b.length);
+  const segment = elementAt(b, head.end);
+  need(segment.id === SEGMENT);
+  const end = Math.min(segment.end ?? b.length, b.length);
+  let played = false;
+  let at = segment.from;
+  while (at < end) {
+    const e = elementAt(b, at);
+    if (e.id === CLUSTER) {
+      played = true;
+      at = e.end === null ? clusterEnd(b, e.from, end) : Math.min(e.end, end);
+      continue;
+    }
+    need(e.end !== null && e.end <= end);
+    if (e.id === INFO) {
+      for (const part of elements(b, e.from, e.end)) {
+        if (INFO_NOTES.includes(part.id) || part.id === SUM) toVoid(b, part.at, part.end);
+        else if (INFO_APPS.includes(part.id)) b.fill(0x20, part.from, part.end);
+        else if (part.id === VOID) b.fill(0, part.from, part.end);
+      }
+    } else if (e.id === TRACKS) {
+      for (const track of elements(b, e.from, e.end)) {
+        if (track.id !== TRACK) {
+          toVoid(b, track.at, track.end);
+          continue;
+        }
+        for (const part of elements(b, track.from, track.end)) {
+          // Film, sound or words to read along.
+          if (part.id === TRACK_KIND) need([1, 2, 3, 0x11].includes(b[part.end - 1]));
+          if (TRACK_NOTES.includes(part.id) || part.id === SUM) toVoid(b, part.at, part.end);
+        }
+      }
+    } else if (e.id === TAGS || !IN_SEGMENT.includes(e.id) || e.id === ATTACHED) toVoid(b, e.at, e.end);
+    at = e.end;
+  }
+  need(played);
+  return [b.subarray(0, end)];
+}
+
+function clusterEnd(b: Uint8Array, from: number, end: number): number {
+  for (let at = from; at < end; ) {
+    const e = elementAt(b, at);
+    if (IN_SEGMENT.includes(e.id)) return at;
+    need(e.end !== null);
+    // The last one may be cut short, as the recording ended.
+    at = e.end;
+  }
+  return end;
+}
+
+/// What stands from `at` to `end` becomes empty room.
+function toVoid(b: Uint8Array, at: number, end: number) {
+  const size = end - at;
+  b.fill(0, at, end);
+  b[at] = VOID;
+  if (size < 129) b[at + 1] = 0x80 | (size - 2);
+  else {
+    b[at + 1] = 0x01;
+    // Seven bytes, of which files here need the last six.
+    for (let i = 0, rest = size - 9; i < 6; i++, rest = Math.floor(rest / 256)) b[at + 8 - i] = rest % 256;
+  }
+}

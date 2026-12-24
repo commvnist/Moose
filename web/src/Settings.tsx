@@ -1453,7 +1453,7 @@ function Messages({ home }: { home: HomeScreen | null }) {
           <span>
             <strong>Link previews</strong>
             <small className="muted">
-              This device fetches the links you write and sends a preview, encrypted, with your message. The sites see
+              Off unless you turn it on. This device then fetches the links you write and sends a preview, encrypted, with your message. The sites see
               this device's address; the people reading never fetch anything. Kept on this device.
             </small>
           </span>

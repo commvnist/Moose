@@ -24,8 +24,8 @@ and Caddy (for HTTPS).
   a member list grouped by role that shows who is online.
 - **Messages.** Replies, reactions and edits; formatting (bold, italic,
   spoilers, code, quotes, lists); custom emoji; @mentions of members and
-  roles; pinned messages and threads; link previews made by the sender's
-  desktop app, so readers never fetch the link. Search finds messages on
+  roles; pinned messages and threads; link previews, if the sender turns them
+  on, made by their desktop app, so readers never fetch the link. Search finds messages on
   your own device, from an encrypted index the server never sees.
 - **Notifications.** Unread and mention badges, and notifications for
   direct messages, groups and mentions. They also come with the app closed:
@@ -59,7 +59,8 @@ and Caddy (for HTTPS).
   shows when they're muted and how good their connection is, and a call
   that drops reconnects by itself.
 - **Files.** Attach files of up to 100 MB (the server's owner can change the
-  limit); images show in the message.
+  limit); images show in the message. For photos, videos and recordings a box,
+  ticked unless you untick it, removes hidden data such as the place and time.
 - **Sign-up in one step.** A new user opens an invite link, types a display
   name and chooses a password, or a passkey instead where the browser
   supports one. A server's owner can also let anyone sign up without an
@@ -167,10 +168,12 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 - **What others received, they can keep:** with a screenshot, a saved file or
   a changed app. Deleting and disappearing messages can't reach that, nor
   backups of the server.
-- **Videos and other files are sent exactly as they are.** Hidden data in them,
-  such as where a video was taken, goes to everyone in the chat, though not to
-  the server. From photos Moose removes it first (JPEG, PNG, WebP, GIF, HEIC
-  and AVIF), but not from raw camera files, TIFF, JPEG XL or photos inside a ZIP file.
+- **Hidden data stays in some files,** such as who wrote a PDF or Office file,
+  or where a raw camera file was made. It goes to everyone in the chat, though
+  not to the server; Moose notes it by such a file before you send it. It
+  removes it from photos (JPEG, PNG, WebP, GIF, HEIC, AVIF, TIFF, JPEG XL),
+  videos (MP4, MOV, WebM, MKV) and sound (MP3, M4A, AAC, WAV, FLAC, Ogg), but
+  not from files inside a ZIP file, nor what can be seen or heard in them.
 - **Some older messages may not open** where Read Message History is off:
   those written while your device was away, if meanwhile people joined or a
   channel's access was changed, or if the app was closed before it had used
@@ -179,7 +182,7 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 - **After a server fails, not everything is sent again.** If another server
   took a conversation over, your app sends again the texts the new one lacks:
   the newest 200 of each device, without files, reactions and edits.
-- **Link previews** are made only in the desktop app.
+- **Link previews** are made only in the desktop app, once you turn them on.
 
 **Being reached**
 
@@ -379,8 +382,8 @@ getting over a power cut or a full disk.
   copy of the app and never load code from a server. They ask GitHub, not
   your server, whether a newer version is out, and tell you; see
   [desktop/README.md](desktop/README.md#when-a-newer-version-is-out).
-- **What servers see.** A server sees membership, timing, message and file
-  sizes, and the IP addresses of the devices that connect to it. It also
+- **What servers see.** A server sees membership, timing, the rough sizes of
+  messages and files, and the IP addresses of the devices that connect to it. It also
   sees which messages share a thread and how many replies each has, and
   when a pin list changes and who sent it. It doesn't see which messages a
   list pins, though a device fetching a pinned message older than the page

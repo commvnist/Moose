@@ -212,10 +212,14 @@ export type Request =
   | { op: "command"; channel: number; community: string; bot: string; name: string; args: string }
   /// A bot card's name and commands, from its code: BotCard.
   | { op: "botCard"; code: string }
-  /// Seals and uploads `file` for the channel; answers the upload's id at
+  /// Seals and uploads `file` for the channel, without its hidden data unless
+  /// `clean` is false; answers the upload's id at
   /// once, its progress showing in `uploads`.
   /// `size`: a picture's or video's, in pixels, where the page could tell.
-  | { op: "attach"; channel: number; community?: string; conversation?: string; file: File; size?: { width: number; height: number } }
+  | { op: "attach"; channel: number; community?: string; conversation?: string; file: File; size?: { width: number; height: number }; clean?: boolean }
+  /// Uploads the files `ids` in the composer again, with or without their
+  /// hidden data.
+  | { op: "cleanUploads"; ids: string[]; clean: boolean }
   /// Stores drafts as they now are, by key (drafts.ts); null erases one.
   | { op: "keepDrafts"; drafts: Record<string, Draft | null> }
   /// The emoji last used here, the newest first, to keep with the account.
@@ -1186,6 +1190,11 @@ export interface UploadChip {
   sent: number;
   total: number;
   ready: boolean;
+  /// What it says besides what it shows (hidden.ts): "goes" is taken out
+  /// where `clean`; "stuck" can't be, so it isn't uploaded; the others say
+  /// what stays in it. Absent where nothing is known.
+  hidden?: "goes" | "stuck" | "stays-author" | "stays-camera";
+  clean: boolean;
 }
 
 export type Connection = "connecting" | "online" | "offline";

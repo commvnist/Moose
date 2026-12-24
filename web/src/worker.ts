@@ -78,7 +78,7 @@ import init, {
   wrap_for_password,
 } from "./wasm/moose_wasm.js";
 import wasmUrl from "./wasm/moose_wasm_bg.wasm?url";
-import { UNOPENABLE, cutToSize, openFile, putSealed, sealFile } from "./files";
+import { UNOPENABLE, cutToSize, openFile, padFile, paddedSize, putSealed, sealFile } from "./files";
 import { FileSecrets, WrongLength, readSealed } from "./fileRead";
 import { cleaned, personName, thingName, visible } from "./clean";
 import { plain } from "./markdown";
@@ -156,7 +156,7 @@ import {
   REPORTED,
 } from "./protocol";
 import { Sent } from "./changes";
-import { withoutHiddenData } from "./photo";
+import { lookInto, plainName, Uncleanable, withoutHidden } from "./hidden";
 import { roomFor } from "./pictures";
 import { isRow, Reading } from "./reading";
 import { deletionKey, disappeared, emptied } from "./deletions";
@@ -6688,6 +6688,7 @@ function deliverMessage(pending: PendingMessage, request: SendRequest, where: st
       name: u.name,
       type: u.type,
       size: u.size,
+      paddedSize: paddedSize(u.size),
       ...(u.pixels ?? {}),
     })),
     replyTo: request.replyTo?.id,
@@ -6752,7 +6753,14 @@ interface Upload {
   name: string;
   type: string;
   size: number;
+  /// What is sent; `chosen` until its hidden data is taken out.
   file: File;
+  chosen: File;
+  /// Whether the person wants its hidden data taken out.
+  clean: boolean;
+  hidden?: UploadChip["hidden"];
+  /// Whether it was looked into for hidden data yet.
+  known: boolean;
   /// A picture's or video's width and height.
   pixels?: { width: number; height: number };
   key: string;
@@ -6786,6 +6794,8 @@ function uploadsFor(where: string): UploadChip[] {
       ...unplaced(u),
       sent: u.sent,
       total: u.total,
+      ...(u.hidden ? { hidden: u.hidden } : {}),
+      clean: u.clean,
       ready: u.blob !== null && u.put === null && u.sent >= u.total,
     }));
 }
@@ -6819,7 +6829,7 @@ function uploadAnswered(
   answer?.(event.type === "uploadReady" ? { blob: event.blob, token: event.token } : { message: event.message });
 }
 
-function newUpload(where: string, channel: number, file: File, pixels?: Upload["pixels"]): Upload {
+function newUpload(where: string, channel: number, file: File, pixels?: Upload["pixels"], clean = false): Upload {
   const keys = JSON.parse(attachment_keys()) as { key: string; secret: string; readHash: string };
   return {
     id: crypto.randomUUID(),
@@ -6829,33 +6839,82 @@ function newUpload(where: string, channel: number, file: File, pixels?: Upload["
     type: file.type,
     size: file.size,
     file,
+    chosen: file,
+    clean,
+    known: false,
     ...(pixels ? { pixels } : {}),
     ...keys,
     blob: null,
     sent: 0,
-    total: attachment_sealed_len(file.size),
+    total: sealedSize(file),
     put: null,
   };
 }
 
-/// Starts sealing and uploading `file`; answers its id at once.
-function attach(where: string, channel: number, file: File, pixels?: Upload["pixels"]): string {
+const sealedSize = (file: File) => attachment_sealed_len(paddedSize(file.size));
+
+/// Starts sealing and uploading `file`, without its hidden data where `clean`;
+/// answers its id at once.
+function attach(where: string, channel: number, file: File, pixels: Upload["pixels"], clean: boolean): string {
   if (!sessionOf(where)) throw new Problem("Not connected yet.");
-  const u = newUpload(where, channel, file, pixels);
+  const u = newUpload(where, channel, file, pixels, clean);
   uploads.set(u.id, u);
   push();
   void upload(u);
   return u.id;
 }
 
+/// Uploads the file `id` in a composer again, now with or without its hidden
+/// data, where that changes what is sent.
+function cleanUpload(id: string, clean: boolean) {
+  const was = uploads.get(id);
+  if (!was || was.clean === clean) return;
+  // Nothing can be taken out of it: the same file goes.
+  if (was.known && was.hidden !== "goes" && was.hidden !== "stuck") {
+    was.clean = clean;
+    return push();
+  }
+  // Its place in the message stays.
+  const u = { ...newUpload(was.where, was.channel, was.chosen, was.pixels, clean), id, ...(was.hidden ? { hidden: "goes" as const } : {}) };
+  uploads.set(id, u);
+  abandon(was);
+  push();
+  void upload(u);
+}
+
+/// Looks for hidden data in `u`, and takes it out where that is wanted.
+/// Answers false where it can't be, so that nothing is sent.
+async function prepare(u: Upload, gone: () => boolean): Promise<boolean> {
+  const found = await lookInto(u.chosen);
+  if (gone()) return true;
+  u.known = true;
+  if (found === null) return true;
+  if (typeof found === "string") {
+    u.hidden = found === "author" ? "stays-author" : "stays-camera";
+    return true;
+  }
+  u.hidden = "goes";
+  if (!u.clean) return true;
+  const taken = () => [...uploads.values()].filter((o) => o !== u && o.where === u.where && o.channel === u.channel).map((o) => o.name);
+  u.name = plainName(u.chosen, found, taken());
+  push();
+  let file: File;
+  try {
+    file = await withoutHidden(u.chosen, found, u.name);
+  } catch (e) {
+    if (!(e instanceof Uncleanable)) throw e;
+    u.hidden = "stuck";
+    u.name = u.chosen.name;
+    return false;
+  }
+  Object.assign(u, { file, size: file.size, total: sealedSize(file) });
+  return true;
+}
+
 /// Seals and uploads `u`; `gone` tells that it is no longer wanted.
 async function putUpload(u: Upload, gone = () => false): Promise<void> {
   const target = sessionOf(u.where);
   if (!target) throw new Error("Not connected yet.");
-  // First, as the server makes room for the size that is sent.
-  const file = await withoutHiddenData(u.file);
-  if (gone()) return;
-  Object.assign(u, { file, size: file.size, total: attachment_sealed_len(file.size) });
   const handle = target.session.create_upload(u.channel, u.total, u.readHash, Date.now());
   const answered = new Promise<{ blob: string; token: string } | { message: string }>((resolve) =>
     uploadWaits.set(`${u.where}#${handle}`, resolve),
@@ -6868,7 +6927,7 @@ async function putUpload(u: Upload, gone = () => false): Promise<void> {
   u.blob = answer.blob;
   // Removed while the server made room for it.
   if (gone()) return removeBlob(u);
-  const sealed = await sealFile(u.file, u.key);
+  const sealed = await sealFile(padFile(u.file, paddedSize(u.size)), u.key);
   if (gone()) return removeBlob(u);
   const url = await reach(`${originOf(target.host)}/v1/media/${hexOf(answer.blob)}`);
   const put = putSealed(url, answer.token, sealed, (sent) => {
@@ -6885,12 +6944,15 @@ async function putUpload(u: Upload, gone = () => false): Promise<void> {
 }
 
 async function upload(u: Upload) {
+  // Removed, or uploaded again in another form.
+  const gone = () => uploads.get(u.id) !== u;
   try {
-    await putUpload(u, () => !uploads.has(u.id));
+    // First, as the server makes room for the size that is sent.
+    if ((await prepare(u, gone)) && !gone()) await putUpload(u, gone);
     push();
   } catch (e) {
     u.put = null;
-    if (!uploads.has(u.id)) return;
+    if (gone()) return;
     // A failed upload says why and leaves the composer.
     uploads.delete(u.id);
     if (u.blob) removeBlob(u);
@@ -6903,6 +6965,10 @@ async function upload(u: Upload) {
 /// Takes an upload out of the composer, giving up its room at the server.
 function dropUpload(u: Upload) {
   uploads.delete(u.id);
+  abandon(u);
+}
+
+function abandon(u: Upload) {
   if (u.put) {
     u.put();
     u.put = null;
@@ -6951,7 +7017,7 @@ async function fetchFile(where: string, channel: number, message: number, index:
     try {
       // Sealed as it was for the server: a file's key seals the same bytes
       // the same way.
-      const sealed = new Uint8Array(await (await sealFile(sent, f.key)).arrayBuffer());
+      const sealed = new Uint8Array(await (await sealFile(padFile(sent, f.paddedSize ?? 0), f.key)).arrayBuffer());
       if (sealed.length === expected) {
         const opened = opens(sealed);
         void keep(sealed).catch(unkept);
@@ -15188,7 +15254,10 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       await keepDrafts(request.drafts);
       return null;
     case "attach":
-      return attach(writtenAt(request), request.channel, request.file, request.size);
+      return attach(writtenAt(request), request.channel, request.file, request.size, request.clean ?? true);
+    case "cleanUploads":
+      for (const id of request.ids) cleanUpload(id, request.clean);
+      return null;
     case "contactCheck": {
       const theirs = contactKey(request.identity);
       return JSON.parse(contact_check(me!.identity, theirs)) as { number: string; qr: string };

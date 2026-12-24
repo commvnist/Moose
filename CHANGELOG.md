@@ -8,6 +8,41 @@ doesn't exist.
 
 ## [Unreleased]
 
+To update a server from 0.9.0 or later, run `sudo moose update`. What is new is
+in the apps, so the Android and desktop apps need this version too.
+
+### Added
+
+- **"Remove hidden data", a box to tick for each message.** It shows when you
+  attach a photo, a video or a recording, and is ticked unless you untick it.
+  Ticked, your device takes out where and when the file was made, with what,
+  and other notes, before the file is encrypted. The picture and sound aren't
+  compressed again. Unticked, the file goes exactly as it is, under its own
+  name.
+- **Videos and sound are covered too:** MP4, MOV, WebM and MKV; MP3, M4A, AAC,
+  WAV, FLAC and Ogg. The tracks in which phones, action cameras and drones
+  write their position are removed, and with them subtitles inside the file.
+  Music loses its title, artist and cover.
+- **TIFF and JPEG XL photos are covered too,** and a HEIC or AVIF photo loses
+  its small preview and depth picture, which can show it as it was before you
+  cut it.
+- **File names say less.** With the box ticked, photos are sent as `photo.jpg`,
+  videos as `video.mp4` and so on, as cameras write the time into names. Music
+  keeps its name.
+- **A note on files Moose can't clean:** PDF and Office files, which may name
+  their author, and raw camera files and other kinds of video.
+
+### Changed
+
+- **A server no longer sees the exact size of new files.** They are padded
+  before they are encrypted, which takes up to 12% more room. What you save is
+  the same file, byte for byte.
+- **Link previews in the desktop app are off until you turn them on** under
+  Settings, Messages. To make one, your device visits the site, which then sees
+  your address. If you had set this yourself before, your choice stays.
+- **A file that can't be read well enough to clean it stays in your message**
+  and says so, so that you can untick the box or remove it.
+
 ## [0.12.0] - 2026-12-24
 
 To update a server from 0.9.0 or later, run `sudo moose update`. The Android

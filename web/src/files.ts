@@ -3,7 +3,7 @@
 // file. The sealing itself is the shared core's (attachment_* in wasm).
 
 import { refusalIn } from "./refusal";
-import { attachment_chunk, attachment_open_chunk, attachment_seal_chunk } from "./wasm/moose_wasm.js";
+import { attachment_chunk, attachment_open_chunk, attachment_padme, attachment_seal_chunk } from "./wasm/moose_wasm.js";
 
 export const UNOPENABLE = "This file couldn't be opened.";
 
@@ -23,6 +23,15 @@ export async function sealFile(file: Blob, key: string): Promise<Blob> {
     }
   }
   return new Blob(parts);
+}
+
+/// What `file` is padded to before sealing, so that its size tells the server
+/// little of which file it is. The receiver cuts it back (`cutToSize`).
+export const paddedSize = (size: number) => attachment_padme(size);
+
+/// `file` with zero bytes after it, `padded` long; as it is for 0.
+export function padFile(file: Blob, padded: number): Blob {
+  return padded > file.size ? new Blob([file, new Uint8Array(padded - file.size)]) : file;
 }
 
 /// Opens a fetched sealed file, as a blob of `type`; throws UNOPENABLE

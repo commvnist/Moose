@@ -1105,11 +1105,13 @@ test.describe.serial("a community from its setup link", () => {
     }, [...png]);
     await owner.getByRole("textbox", { name: "Message #general" }).dispatchEvent("drop", { dataTransfer: drop });
     const chips = owner.getByRole("list", { name: "Files to send" });
-    await expect(chips.getByText("cover.png")).toBeVisible();
+    // By what it is, not the name it had.
+    await expect(chips.getByText("photo.png")).toBeVisible();
+    await expect(owner.getByRole("checkbox", { name: /^Remove hidden data/ })).toBeChecked();
     await owner.getByRole("textbox", { name: "Message #general" }).press("Enter");
     await expect(owner.getByRole("button", { name: "Sending after upload…" })).toBeDisabled();
     await owner.waitForTimeout(500);
-    await expect(chips.getByText("cover.png")).toBeVisible();
+    await expect(chips.getByText("photo.png")).toBeVisible();
     release();
     await expect(chips).toHaveCount(0, { timeout: 30_000 });
     await owner.context().unroute("**/v1/media/**");
@@ -1155,7 +1157,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(chips.getByRole("progressbar")).toHaveCount(0, { timeout: 30_000 });
     await send(owner, "the notes");
 
-    const image = log(erin).getByRole("button", { name: "Open cover.png" }).locator("img");
+    const image = log(erin).getByRole("button", { name: "Open photo.png" }).locator("img");
     await expect(image).toBeVisible({ timeout: 30_000 });
     // The page's security policy keeps it from fetching its own object
     // URLs, so the image is read back by its pixels: red, then blue.
@@ -1198,7 +1200,8 @@ test.describe.serial("a community from its setup link", () => {
 
     // A server that changes a stored file can't pass it off as the sender's.
     const dir = mediaDir(DB);
-    const stored = readdirSync(dir).find((name) => /^[0-9a-f]{32}$/.test(name) && readFileSync(`${dir}/${name}`).length === 200_064);
+    // Stored as long as its padding makes it, 200,704 bytes, sealed in four.
+    const stored = readdirSync(dir).find((name) => /^[0-9a-f]{32}$/.test(name) && readFileSync(`${dir}/${name}`).length === 200_768);
     expect(stored).toBeTruthy();
     const bytes = readFileSync(`${dir}/${stored}`);
     bytes[100_000] ^= 1;
@@ -1235,8 +1238,45 @@ test.describe.serial("a community from its setup link", () => {
     await owner.evaluate(() => (globalThis as { releasePictures?: () => void }).releasePictures!());
     await expect(chips).toHaveCount(0, { timeout: 30_000 });
     const late = log(erin).getByRole("article").filter({ hasText: "with the late picture" });
-    await expect(late.getByRole("button", { name: "Open late.png" })).toBeVisible({ timeout: 30_000 });
+    await expect(late.getByRole("button", { name: "Open photo.png" })).toBeVisible({ timeout: 30_000 });
 
+    // Unticked, a picture goes byte for byte, under its own name.
+    const noted = Buffer.concat([png, Buffer.from("GPS 52.3702N")]);
+    const hidden = owner.getByRole("checkbox", { name: /^Remove hidden data/ });
+    const add = (name: string, mimeType: string, buffer: Buffer) => owner.locator('form input[type="file"]').setInputFiles({ name, mimeType, buffer });
+    await add("trip.png", "image/png", noted);
+    await expect(chips.getByText("photo.png")).toBeVisible();
+    await screen(owner, "3c-hidden-data");
+    await hidden.uncheck();
+    await expect(chips.getByText("trip.png")).toBeVisible();
+    await box.fill("as it is");
+    await box.press("Enter");
+    await expect(chips).toHaveCount(0, { timeout: 30_000 });
+    const trip = log(erin).getByRole("article").filter({ hasText: "as it is" });
+    await trip.getByRole("button", { name: "Open trip.png" }).click({ timeout: 30_000 });
+    const kept = erin.waitForEvent("download");
+    await erin.getByRole("dialog").getByRole("button", { name: "Download" }).click();
+    expect(readFileSync((await (await kept).path())!).equals(noted)).toBe(true);
+    await erin.keyboard.press("Escape");
+
+    // The next message's is ticked again. One that can't be cleaned holds the
+    // message until it is taken out or the box unticked.
+    await add("half.png", "image/png", png.subarray(0, 40));
+    await expect(chips.getByText("Hidden data can't be removed")).toBeVisible();
+    await expect(hidden).toBeChecked();
+    await box.fill("with half a picture");
+    await box.press("Enter");
+    await expect(owner.getByText(/^Hidden data can't be removed from half\.png\./)).toBeVisible();
+    await expect(box).toHaveValue("with half a picture");
+    await owner.getByRole("button", { name: "Remove half.png" }).click();
+    await expect(chips).toHaveCount(0);
+    await box.fill("");
+    // What Moose can't clean is only said.
+    await add("letter.pdf", "application/pdf", Buffer.from("%PDF-1.7"));
+    await expect(chips.getByText("May name its author")).toBeVisible();
+    await expect(hidden).toHaveCount(0);
+    await owner.getByRole("button", { name: "Remove letter.pdf" }).click();
+    await expect(chips).toHaveCount(0);
   });
 
   test("members reply to, react to and edit messages, formatted and with their own emoji, all sealed", async () => {

@@ -317,8 +317,19 @@ test.describe.serial("the desktop app", () => {
     );
     await erin.app.evaluate(standIn, null);
     const box = owner.page.getByRole("textbox", { name: "Message #general" });
+    const fetched = () => owner.app.evaluate(() => (globalThis as unknown as { fetched: string[] }).fetched);
+    // Off until it is turned on.
+    await box.fill("see https://93.184.215.14/early");
+    await owner.page.waitForTimeout(1500);
+    expect(await fetched()).toEqual([]);
+    await box.fill("");
+    await owner.page.getByRole("button", { name: "Settings", exact: true }).click();
+    const settings = owner.page.getByRole("dialog", { name: "Settings", exact: true });
+    await settings.getByRole("button", { name: "Messages", exact: true }).click();
+    await settings.getByRole("checkbox", { name: /^Link previews/ }).check();
+    await settings.getByRole("button", { name: "Close" }).click();
     await box.fill("notes at https://93.184.215.14/notes");
-    await expect.poll(() => owner.app.evaluate(() => (globalThis as unknown as { fetched: string[] }).fetched)).toEqual([
+    await expect.poll(fetched).toEqual([
       "https://93.184.215.14/notes",
     ]);
     // Sent once the preview is in.

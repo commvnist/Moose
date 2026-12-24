@@ -68,6 +68,14 @@ export interface ComposerHandle {
 /// Small pictures of the files being sent, by upload, for this page's life.
 const thumbs = new Map<string, string>();
 
+/// What to know of `f`'s hidden data before it is sent.
+function hiddenNote(f: UploadChip): string | null {
+  if (f.hidden === "stuck") return "Hidden data can't be removed";
+  if (f.hidden === "stays-author") return "May name its author";
+  if (f.hidden === "stays-camera") return "May say where it was made";
+  return null;
+}
+
 function forgetThumb(id: string) {
   const url = thumbs.get(id);
   thumbs.delete(id);
@@ -125,6 +133,9 @@ export function Composer({
   const [problem, setProblem] = useState<string | null>(null);
   /// Sent once its files finish uploading.
   const [waiting, setWaiting] = useState(false);
+  /// Whether hidden data is taken out of this message's files: for each
+  /// message anew, unless the person says otherwise.
+  const [clean, setClean] = useState(() => files.every((f) => f.clean));
   /// Files chosen and not yet among `files`, each by a name of its own
   /// until the worker gives its id: a message sent meanwhile waits for them.
   const [adding, setAdding] = useState<string[]>([]);
@@ -134,9 +145,12 @@ export function Composer({
   const picker = useRef<HTMLInputElement>(null);
   const mentions = useMentions(draft, setDraft, options);
   const previewsFor = useLinkPreviews(maySend ? draft : "");
-  const uploading = adding.length > 0 || files.some((f) => !f.ready);
+  // One not yet as the person last chose isn't ready either.
+  const uploading = adding.length > 0 || files.some((f) => !f.ready || f.clean !== clean);
 
+  const stuck = clean ? files.find((f) => f.hidden === "stuck") : undefined;
   const chosen = files.length + adding.length;
+  if (chosen === 0 && !clean) setClean(true);
   /// How many files were here when the app closed, which went with it: said
   /// until others are chosen, the message goes, or the person has read it.
   const [gone, setGone] = useState(() => (files.length === 0 && keptDraft(keptAt)?.files) || 0);
@@ -180,6 +194,11 @@ export function Composer({
       setWaiting(false);
       return;
     }
+    if (stuck) {
+      setWaiting(false);
+      setProblem(`Hidden data can't be removed from ${stuck.name}. Take it out of the message, or untick "Remove hidden data" to send it as it is.`);
+      return;
+    }
     if (uploading) {
       setWaiting(true);
       return;
@@ -221,6 +240,7 @@ export function Composer({
       replyTo: replying,
     });
     for (const f of files) forgetThumb(f.id);
+    setClean(true);
     setReplying(null);
     setTitle("");
   }
@@ -229,13 +249,16 @@ export function Composer({
   // meanwhile leaves it unsent, the draft kept, so the reason is read
   // before anything goes.
   const count = useRef(files.length);
+  // As it is when a file is added, which can be after its size was read.
+  const cleaning = useRef(clean);
+  cleaning.current = clean;
   useEffect(() => {
     const lost = files.length < count.current;
     count.current = files.length;
     if (!waiting) return;
     if (lost) setWaiting(false);
-    else if (!uploading) send();
-  }, [waiting, uploading, files.length]);
+    else if (stuck || !uploading) send();
+  }, [waiting, uploading, stuck?.id, files.length]);
 
   async function attach(list: Iterable<File>) {
     const chosen = [...list];
@@ -257,8 +280,10 @@ export function Composer({
     const sizes = await Promise.all(taken.map(sizeOf));
     taken.forEach((file, i) => {
       const size = sizes[i];
-      client.request<string>({ op: "attach", channel, community: conversation ? undefined : where, conversation, file, ...(size ? { size } : {}) }).then(
+      const asked = cleaning.current;
+      client.request<string>({ op: "attach", channel, community: conversation ? undefined : where, conversation, file, clean: asked, ...(size ? { size } : {}) }).then(
         (id) => {
+          if (cleaning.current !== asked) void client.request({ op: "cleanUploads", ids: [id], clean: cleaning.current });
           if (IMAGE_TYPES.includes(file.type)) thumbs.set(id, URL.createObjectURL(file));
           setThumbs((n) => n + 1);
           setAdding((now) => now.map((x) => (x === names[i] ? id : x)));
@@ -345,8 +370,9 @@ export function Composer({
                 <span className="upload-picture">{thumb ? <img src={thumb} alt="" /> : <FileIcon size={20} />}</span>
                 <span className="file-name" title={f.name} dir="auto">
                   <span className="file-start">{f.name}</span>
+                  {hiddenNote(f) && <small className="muted">{hiddenNote(f)}</small>}
                 </span>
-                {!f.ready && <progress value={f.sent} max={f.total} aria-label={`Uploading ${f.name}`} />}
+                {!f.ready && f.hidden !== "stuck" && <progress value={f.sent} max={f.total} aria-label={`Uploading ${f.name}`} />}
                 <button
                   type="button"
                   className="icon-button small"
@@ -364,6 +390,23 @@ export function Composer({
             );
           })}
         </ul>
+      )}
+      {files.some((f) => f.hidden === "goes" || f.hidden === "stuck") && (
+        <label className="upload-clean">
+          <input
+            type="checkbox"
+            checked={clean}
+            onChange={(e) => {
+              setClean(e.target.checked);
+              setProblem(null);
+              void client.request({ op: "cleanUploads", ids: files.map((f) => f.id), clean: e.target.checked });
+            }}
+          />
+          <span>
+            Remove hidden data
+            <small className="muted">Place, time, device and file name of photos, videos and recordings</small>
+          </span>
+        </label>
       )}
       {previews.length > 0 && (
         <p className="composing-previews muted" aria-label="Link previews to send">

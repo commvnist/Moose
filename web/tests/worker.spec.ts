@@ -580,7 +580,7 @@ test("a picture sent is shown and kept without being fetched, and goes with its 
   await expect.poll(() => files(two)).toBe(0);
 });
 
-test("a photo goes without its hidden data, and one that can't be read isn't added", async ({ context }) => {
+test("a photo goes without its hidden data unless that is unticked, and one that can't be read waits for that", async ({ context }) => {
   await device(context);
   const one = await tab(context);
   const went = await one.worker.evaluate(async (room) => {
@@ -610,15 +610,29 @@ test("a photo goes without its hidden data, and one that can't be read isn't add
     };
     const id = await attach([...start, ...picture], "p.jpg");
     await inside.serve({ op: "send", conversation: room, key: "k1", channel: 1, text: "clean", files: [id] });
-    const sizes = screen.pending.map((p: any) => p.files.map((f: any) => f.size));
-    await attach(start, "bad.jpg");
-    return { asked: session.roomAsked, bodies, sizes, notice: screen.notice };
+    const files = () => screen.pending.map((p: any) => p.files.map((f: any) => [f.name, f.size]));
+    const chips = () => screen.uploads.map((u: any) => [u.name, u.hidden, u.clean, u.ready]);
+    const sent = files();
+    const bad = await attach(start, "bad.jpg");
+    const good = await attach([...start, ...picture], "p.jpg");
+    const ticked = chips();
+    await inside.serve({ op: "cleanUploads", ids: [bad, good], clean: false });
+    const early = await inside.serve({ op: "send", conversation: room, key: "k2", channel: 1, text: "", files: [bad, good] }).catch((e: Error) => e.message);
+    await new Promise((done) => setTimeout(done, 300));
+    const unticked = chips();
+    await inside.serve({ op: "send", conversation: room, key: "k2", channel: 1, text: "", files: [bad, good] });
+    return { asked: session.roomAsked, bodies, sent, ticked, early, unticked, after: files().at(-1), notice: screen.notice };
   }, ROOM);
   expect(went.asked).toEqual(went.bodies);
-  expect(went.bodies.length).toBe(1);
-  // Two bytes for its start, and the picture.
-  expect(went.sizes).toEqual([[12]]);
-  expect(went.notice).toMatch(/^bad\.jpg: Its hidden data/);
+  // The bad one only once as it is.
+  expect(went.bodies.length).toBe(4);
+  // Two bytes for its start, and the picture; and no name of its own.
+  expect(went.sent).toEqual([[["photo.jpg", 12]]]);
+  expect(went.ticked).toEqual([["bad.jpg", "stuck", true, false], ["photo.jpg", "goes", true, true]]);
+  expect(went.early).toBe("Wait for your files to finish uploading.");
+  expect(went.unticked).toEqual([["bad.jpg", "goes", false, true], ["p.jpg", "goes", false, true]]);
+  expect(went.after).toEqual([["bad.jpg", 18], ["p.jpg", 28]]);
+  expect(went.notice).toBe(null);
 });
 
 test("one's own message keeps its time once a clock that was behind is put right", async ({ context }) => {

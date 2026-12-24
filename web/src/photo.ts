@@ -5,57 +5,7 @@
 // isn't known here goes too; only of the properties of a HEIC or AVIF is it
 // listed what goes.
 
-type Bytes = Uint8Array<ArrayBuffer>;
-
-/// Why a photo isn't sent, after its name.
-export const UNCLEANABLE =
-  "Its hidden data, such as where it was taken, can't be removed, so it wasn't added. To send it with that data, put it in a ZIP file.";
-
-/// The largest photo read here, in bytes.
-const MOST = 512 * 1024 * 1024;
-const TOO_LARGE = "It's too large for its hidden data to be removed, so it wasn't added. To send it with that data, put it in a ZIP file.";
-/// What tells the kind of a file is within its first bytes.
-const START = 1024;
-
-const ascii = (b: Uint8Array, at: number, length: number) => String.fromCharCode(...b.subarray(at, at + length));
-const bytesOf = (text: string) => Uint8Array.from(text, (c) => c.charCodeAt(0));
-const viewOf = (b: Uint8Array) => new DataView(b.buffer, b.byteOffset, b.byteLength);
-
-/// Something in a photo isn't as its kind of file has it.
-class Damaged extends Error {}
-function need(holds: boolean): asserts holds {
-  if (!holds) throw new Damaged();
-}
-
-/// `file` without its hidden data where it is a photo of a kind known here,
-/// by its first bytes and not by its name; any other file as it is. Throws
-/// words for the person where a photo can't be read well enough for that.
-export async function withoutHiddenData(file: File): Promise<File> {
-  const clean = cleanerOf(new Uint8Array(await file.slice(0, START).arrayBuffer()));
-  if (!clean) return file;
-  if (file.size > MOST) throw new Error(TOO_LARGE);
-  try {
-    return new File(clean(new Uint8Array(await file.arrayBuffer())), file.name, { type: file.type });
-  } catch (e) {
-    if (e instanceof Damaged || e instanceof RangeError) throw new Error(UNCLEANABLE);
-    throw e;
-  }
-}
-
-function cleanerOf(start: Uint8Array): ((b: Bytes) => Bytes[]) | null {
-  if (start[0] === 0xff && start[1] === 0xd8 && start[2] === 0xff) return jpeg;
-  if (ascii(start, 0, 8) === "\x89PNG\r\n\x1a\n") return png;
-  if (/^GIF8[79]a$/.test(ascii(start, 0, 6))) return gif;
-  if (ascii(start, 0, 4) === "RIFF" && ascii(start, 8, 4) === "WEBP") return webp;
-  if (ascii(start, 4, 4) === "ftyp") {
-    // Its own brand, a version, and the others it can be read as.
-    const end = Math.min(start.length, viewOf(start).getUint32(0));
-    for (let at = 8; at + 4 <= end; at += 4) if (at !== 12 && HEIF_BRAND.test(ascii(start, at, 4))) return heif;
-  }
-  return null;
-}
-
-const HEIF_BRAND = /^(hei[cxmsf]|hev[cxms]|mif[123]|msf1|miaf|avi[fs]|avci)$/;
+import { ascii, boxes, type Box, type Bytes, bytesOf, clearTimes, Damaged, need, overwriteBetween, viewOf } from "./bytes";
 
 // -- Which way up -------------------------------------------------------------------
 
@@ -84,7 +34,7 @@ const onlyTurned = (way: number): Bytes =>
 
 const EXIF = "Exif\0\0";
 
-function jpeg(b: Bytes): Bytes[] {
+export function jpeg(b: Bytes): Bytes[] {
   const v = viewOf(b);
   const kept: Bytes[] = [];
   let way = 1;
@@ -158,7 +108,7 @@ function keeps(marker: number, body: Uint8Array): boolean {
 
 const PNG_KEPT = new Set("IHDR PLTE IDAT IEND tRNS cHRM gAMA iCCP sBIT sRGB cICP mDCV cLLI bKGD hIST pHYs sPLT acTL fcTL fdAT".split(" "));
 
-function png(b: Bytes): Bytes[] {
+export function png(b: Bytes): Bytes[] {
   const v = viewOf(b);
   const kept: Bytes[] = [b.subarray(0, 8)];
   let at = 8;
@@ -205,7 +155,7 @@ function pngPart(kind: string, body: Uint8Array): Bytes {
 /// How often it plays, and its colours.
 const GIF_KEPT = ["NETSCAPE2.0", "ANIMEXTS1.0", "ICCRGBG1012"];
 
-function gif(b: Bytes): Bytes[] {
+export function gif(b: Bytes): Bytes[] {
   need(b.length > 13);
   const colours = (flags: number) => (flags & 0x80 ? 3 << ((flags & 7) + 1) : 0);
   /// Past the blocks that start at `at`, or the end of a file cut short.
@@ -245,7 +195,7 @@ const WEBP_KEPT = ["VP8X", "VP8 ", "VP8L", "ALPH", "ANIM", "ANMF", "ICCP"];
 const WEBP_EXIF = 0x08;
 const WEBP_XMP = 0x04;
 
-function webp(b: Bytes): Bytes[] {
+export function webp(b: Bytes): Bytes[] {
   const v = viewOf(b);
   const kept: Bytes[] = [];
   let features: Bytes | null = null;
@@ -285,31 +235,6 @@ function webp(b: Bytes): Bytes[] {
 
 // -- HEIC and AVIF ------------------------------------------------------------------
 
-interface Box {
-  kind: string;
-  /// Where it starts, where what it holds starts, and where it ends.
-  at: number;
-  from: number;
-  end: number;
-}
-
-function* boxes(b: Uint8Array, from: number, end: number): Generator<Box> {
-  const v = viewOf(b);
-  for (let at = from; at < end; ) {
-    need(at + 8 <= end);
-    let size = v.getUint32(at);
-    let head = 8;
-    if (size === 1) {
-      need(at + 16 <= end);
-      size = Number(v.getBigUint64(at + 8));
-      head = 16;
-    } else if (size === 0) size = end - at;
-    need(size >= head && at + size <= end);
-    yield { kind: ascii(b, at + 4, 4), at, from: at + head, end: at + size };
-    at += size;
-  }
-}
-
 const HEIF_KEPT = ["ftyp", "meta", "mdat", "moov"];
 const META_KEPT = ["hdlr", "pitm", "iloc", "iinf", "iprp", "iref", "idat", "dinf", "grpl", "ipro"];
 /// What a picture is made of. Everything else it holds is a note.
@@ -317,9 +242,12 @@ const HEIF_PICTURE = "hvc1 hev1 lhv1 av01 avc1 vvc1 jpeg j2k1 unci grid iovl ide
 /// Properties that say something of a picture: words, times.
 const HEIF_SAID = ["udes", "altt", "crtt", "mdft", "itai", "uuid"];
 
+/// Whether a file that starts so, with what kinds it can be read as, is one.
+export const HEIF_BRAND = /^(hei[cxmsf]|hev[cxms]|mif[123]|msf1|miaf|avi[fs]|avci)$/;
+
 /// These name where each part lies in the file, so nothing is moved: hidden
 /// data is written over. Which way up the picture is stands elsewhere.
-function heif(b: Bytes): Bytes[] {
+export function heif(b: Bytes): Bytes[] {
   const tops: Box[] = [];
   try {
     for (const top of boxes(b, 0, b.length)) tops.push(top);
@@ -342,29 +270,11 @@ function heif(b: Bytes): Bytes[] {
   return [kept];
 }
 
-/// What no picture is made of in `room` goes: notes an app no longer names.
-function overwriteBetween(b: Uint8Array, room: Box[], drawn: [number, number][]) {
-  drawn.sort(([a], [b]) => a - b);
-  for (const { from, end } of room) {
-    let at = from;
-    for (const [start, stop] of drawn) {
-      if (start > at) b.fill(0, at, Math.min(start, end));
-      at = Math.max(at, stop);
-      if (at >= end) break;
-    }
-    if (at < end) b.fill(0, at, end);
-  }
-}
-
 /// Boxes with notes in a film become empty room, and it loses its times.
 function overwriteNotes(b: Uint8Array, within: Box) {
   for (const box of boxes(b, within.from, within.end)) {
     if (box.kind === "trak" || box.kind === "mdia") overwriteNotes(b, box);
-    else if (box.kind === "mvhd" || box.kind === "tkhd" || box.kind === "mdhd") {
-      const times = b[box.from] === 1 ? 16 : 8;
-      need(box.from + 4 + times <= box.end);
-      b.fill(0, box.from + 4, box.from + 4 + times);
-    }
+    else if (box.kind === "mvhd" || box.kind === "tkhd" || box.kind === "mdhd") clearTimes(b, box);
     else if (box.kind === "udta" || box.kind === "meta" || box.kind === "uuid") {
       b.set(bytesOf("free"), box.at + 4);
       b.fill(0, box.from, box.end);
@@ -395,13 +305,20 @@ function overwriteItems(b: Uint8Array, meta: Box): [number, number][] {
   }
   const drawn: [number, number][] = [];
   const pictures = new Set<number>();
+  const left = previews(b, parts);
   const exifs = new Set<number>();
   for (const item of boxes(b, named.from + (b[named.from] === 0 ? 6 : 8), named.end)) {
     const version = b[item.from];
     if (item.kind !== "infe" || version < 2) continue;
     const wide = version > 2;
     const id = wide ? v.getUint32(item.from + 4) : v.getUint16(item.from + 4);
-    const kind = ascii(b, item.from + (wide ? 10 : 8), 4);
+    const at = item.from + (wide ? 10 : 8);
+    if (left.has(id)) {
+      // Hidden, and of no kind a reader knows.
+      b[item.from + 3] |= 1;
+      b.set(bytesOf("free"), at);
+    }
+    const kind = ascii(b, at, 4);
     if (HEIF_PICTURE.includes(kind)) pictures.add(id);
     else if (kind === "Exif") exifs.add(id);
   }
@@ -449,4 +366,162 @@ function overwriteItems(b: Uint8Array, meta: Box): [number, number][] {
     }
   }
   return drawn;
+}
+
+/// The pictures beside the main one that it doesn't need and that may show it
+/// as it was before an edit: its small copy, and how far away things were.
+/// What refers to them no longer does.
+function previews(b: Uint8Array, parts: Box[]): Set<number> {
+  const v = viewOf(b);
+  const refs = parts.find((p) => p.kind === "iref");
+  const main = parts.find((p) => p.kind === "pitm");
+  const left = new Set<number>();
+  if (!refs) return left;
+  const wide = b[refs.from] > 0;
+  const id = (at: number) => (wide ? v.getUint32(at) : v.getUint16(at));
+  const step = wide ? 4 : 2;
+  const all = [...boxes(b, refs.from + 4, refs.end)].map((ref) => {
+    const count = v.getUint16(ref.from + step);
+    need(ref.from + step + 2 + count * step <= ref.end);
+    return { ref, from: id(ref.from), to: Array.from({ length: count }, (_, i) => id(ref.from + step + 2 + i * step)) };
+  });
+  const says = auxiliary(b, parts);
+  for (const { ref, from } of all) if (ref.kind === "thmb" || (ref.kind === "auxl" && !NEEDED.test(says.get(from) ?? ""))) left.add(from);
+  if (main) left.delete(b[main.from] === 0 ? v.getUint16(main.from + 4) : v.getUint32(main.from + 4));
+  // The tiles a picture left out is made of, where no other is.
+  for (let before = -1; before !== left.size; ) {
+    before = left.size;
+    const made = all.filter((r) => r.ref.kind === "dimg");
+    for (const { from, to } of made)
+      if (left.has(from)) for (const tile of to) if (made.every((r) => left.has(r.from) || !r.to.includes(tile))) left.add(tile);
+  }
+  for (const { ref, from } of all) if (left.has(from)) b.set(bytesOf("free"), ref.at + 4);
+  return left;
+}
+
+/// What can be seen through, and how bright it is.
+const NEEDED = /(auxid:1|alpha|hdrgainmap)$/;
+
+/// What each picture that goes with another says it is.
+function auxiliary(b: Uint8Array, parts: Box[]): Map<number, string> {
+  const v = viewOf(b);
+  const says = new Map<number, string>();
+  const props = parts.find((p) => p.kind === "iprp");
+  if (!props) return says;
+  const inside = [...boxes(b, props.from, props.end)];
+  const list = inside.find((p) => p.kind === "ipco");
+  const known = list ? [...boxes(b, list.from, list.end)] : [];
+  for (const of of inside.filter((p) => p.kind === "ipma")) {
+    const [wide, long] = [b[of.from] > 0, (b[of.from + 3] & 1) === 1];
+    let at = of.from + 8;
+    for (let i = v.getUint32(of.from + 4); i > 0; i--) {
+      const id = wide ? v.getUint32(at) : v.getUint16(at);
+      at += wide ? 4 : 2;
+      const count = b[at++];
+      need(at + count * (long ? 2 : 1) <= of.end);
+      for (let n = 0; n < count; n++, at += long ? 2 : 1) {
+        const prop = known[(long ? v.getUint16(at) & 0x7fff : b[at] & 0x7f) - 1];
+        if (prop?.kind === "auxC") says.set(id, ascii(b, prop.from + 4, Math.min(200, prop.end - prop.from - 4)).split("\0")[0]);
+      }
+    }
+  }
+  return says;
+}
+
+// -- TIFF ---------------------------------------------------------------------------
+
+/// What a page of a TIFF is drawn from.
+const TIFF_KEPT = new Set([
+  ...[254, 256, 257, 258, 259, 262, 266, 273, 274, 277, 278, 279, 280, 281, 282, 283, 284, 290, 291, 292, 293, 296, 297, 301, 317, 318, 319, 320],
+  ...[321, 322, 323, 324, 325, 332, 334, 336, 338, 339, 340, 341, 347, 529, 530, 531, 532, 34675],
+]);
+const TIFF_SIZES = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8];
+
+/// Written anew from its pages: what no page names stays behind.
+export function tiff(b: Bytes): Bytes[] {
+  const v = viewOf(b);
+  const little = b[0] === 0x49;
+  const short = (at: number) => v.getUint16(at, little);
+  const long = (at: number) => v.getUint32(at, little);
+  need(short(2) === 42);
+  const out: Bytes[] = [b.slice(0, 8)];
+  let size = 8;
+  const put = (bytes: Bytes) => {
+    const at = size;
+    out.push(bytes);
+    size += bytes.length;
+    if (size & 1) out.push(new Uint8Array(1)), size++;
+    return at;
+  };
+  /// Where the place of the next page is written.
+  let next = { in: out[0], at: 4 };
+  let pages = 0;
+  const seen = new Set<number>();
+  for (let at = long(4); at !== 0; ) {
+    need(!seen.has(at) && at + 2 <= b.length);
+    seen.add(at);
+    const count = short(at);
+    const last = at + 2 + count * 12;
+    need(last + 4 <= b.length);
+    const tags = new Map<number, { kind: number; count: number; value: Bytes }>();
+    for (let e = at + 2; e < last; e += 12) {
+      const [tag, kind, n] = [short(e), short(e + 2), long(e + 4)];
+      if (!TIFF_KEPT.has(tag)) continue;
+      const length = (TIFF_SIZES[kind] ?? 0) * n;
+      const from = length <= 4 ? e + 8 : long(e + 8);
+      need(length > 0 && from + length <= b.length);
+      tags.set(tag, { kind, count: n, value: b.slice(from, from + length) });
+    }
+    at = long(last);
+    const numbers = (tag: number) => {
+      const t = tags.get(tag);
+      if (!t) return null;
+      need(t.kind === 3 || t.kind === 4);
+      const of = viewOf(t.value);
+      return Array.from({ length: t.count }, (_, i) => (t.kind === 3 ? of.getUint16(i * 2, little) : of.getUint32(i * 4, little)));
+    };
+    // A small copy of another page.
+    if ((numbers(254)?.[0] ?? 0) & 1) continue;
+    const tiled = tags.has(324);
+    const [starts, lengths] = [numbers(tiled ? 324 : 273), numbers(tiled ? 325 : 279)];
+    need(!!starts && !!lengths && starts.length === lengths.length);
+    const places = new Uint8Array(starts.length * 4);
+    starts.forEach((start, i) => {
+      need(start + lengths[i] <= b.length);
+      viewOf(places).setUint32(i * 4, put(b.subarray(start, start + lengths[i])), little);
+    });
+    tags.set(tiled ? 324 : 273, { kind: 4, count: starts.length, value: places });
+    const page = new Uint8Array(6 + tags.size * 12);
+    const p = viewOf(page);
+    p.setUint16(0, tags.size, little);
+    [...tags].sort(([a], [b]) => a - b).forEach(([tag, t], i) => {
+      const e = 2 + i * 12;
+      p.setUint16(e, tag, little);
+      p.setUint16(e + 2, t.kind, little);
+      p.setUint32(e + 4, t.count, little);
+      if (t.value.length <= 4) page.set(t.value, e + 8);
+      else p.setUint32(e + 8, put(t.value), little);
+    });
+    viewOf(next.in).setUint32(next.at, put(page), little);
+    next = { in: page, at: page.length - 4 };
+    pages++;
+  }
+  need(pages > 0);
+  return out;
+}
+
+// -- JPEG XL ------------------------------------------------------------------------
+
+export const JXL = "\0\0\0\x0cJXL \r\n\x87\n";
+
+/// The bare picture holds no notes; the boxes it can stand in do.
+export function jxl(b: Bytes): Bytes[] {
+  const kept: Bytes[] = [];
+  let drawn = false;
+  for (const box of boxes(b, 0, b.length)) {
+    if (["JXL ", "ftyp", "jxll", "jxlc", "jxlp", "jxli"].includes(box.kind)) kept.push(b.subarray(box.at, box.end));
+    drawn ||= box.kind === "jxlc" || box.kind === "jxlp";
+  }
+  need(drawn);
+  return kept;
 }

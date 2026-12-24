@@ -297,6 +297,7 @@ export const attachment_open_chunk = (_key: string, index: number, _last: boolea
   return sealed.slice(0, -16);
 };
 export const attachment_keys = () => JSON.stringify({ key: "its key", secret: "s", readHash: "h" });
+export const attachment_padme = (size: number) => size;
 export const attachment_sealed_len = (size: number) => size + 16 * Math.max(1, Math.ceil(size / CHUNK));
 export const attachment_fetch_len = (size: number) => size + 16 * Math.max(1, Math.ceil(size / CHUNK));
 export const member_identity = () => JSON.stringify({ document: "", profile: "BB" });
