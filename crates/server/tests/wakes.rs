@@ -1140,6 +1140,103 @@ async fn tells(from: &TestServer, to: &TestServer, devices: &[pb::UnheardDevice]
     answer.status().as_u16()
 }
 
+/// However often a home names a device, the other processes get one message
+/// for each request; and it may name only so many.
+#[tokio::test]
+async fn a_home_s_word_is_one_message_to_the_other_processes_and_has_its_measure() {
+    let valkey = std::env::var("MOOSE_TEST_VALKEY_URL").expect("set MOOSE_TEST_VALKEY_URL");
+    let all = servers_with(&[A, B], |c| {
+        c.push_any_endpoint = true;
+        c.group_mode = GroupMode::PerChannel;
+        c.answer_within = Duration::from_secs(600);
+        if c.domain.to_string() == A {
+            c.valkey_url = Some(valkey.clone());
+        }
+    })
+    .await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut r = relayed(a, b).await;
+    // Another conversation with a member at b.example.
+    let (alice, bob) = (&r.chat.alice, &r.chat.bob);
+    let other = another_with(a, &mut r.chat.at_a_alice, alice, bob).await;
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&a.pool)
+        .await
+        .unwrap();
+    let client = redis::Client::open(valkey).unwrap();
+    let mut bus = client.get_async_pubsub().await.unwrap();
+    bus.subscribe(format!("moose:{A}:{database}:events"))
+        .await
+        .unwrap();
+    let mut silent = vec![unheard(r.chat.space, bob); 199];
+    silent.push(unheard(other, bob));
+    assert_eq!(tells(b, a, &silent).await, 200);
+    // Of the kind that tells of silent devices (bus.rs).
+    let mut words = std::pin::pin!(bus.on_message().filter_map(async |message| {
+        let message = message.get_payload_bytes();
+        (message[0] == 10).then_some(message.len())
+    }));
+    let second = Duration::from_secs(2);
+    let word = tokio::time::timeout(second, words.next()).await;
+    assert_eq!(word.unwrap(), Some(25 + 2 * 48));
+    let more = tokio::time::timeout(second, words.next()).await;
+    assert!(more.is_err(), "a second message for one request");
+    let mut refused = false;
+    for _ in 0..60 {
+        refused |= tells(b, a, &silent).await == 429;
+    }
+    assert!(refused, "a home may name any number");
+}
+
+/// Another conversation of `alice`'s on `a`, with `bob` in it.
+async fn another_with(a: &TestServer, client: &mut Client, alice: &Person, bob: &Person) -> u64 {
+    let was = client.space;
+    let space = client.create_space(pb::SpaceKind::Group).await.unwrap();
+    client.open_space(space).await.unwrap();
+    let founded = Change::Found(pb::Found {
+        name: "Another".into(),
+        owner_document: Some(alice.document_at("alice@a.example", 1)),
+        kind: pb::SpaceKind::Group.into(),
+        ..Default::default()
+    });
+    let founded = sign_entry(&alice.identity, 0, None, now(), founded);
+    client.submit(founded).await.unwrap();
+    join_by_invite(a, client, alice, bob, "bob@b.example").await;
+    client.open_space(was).await.unwrap();
+    space
+}
+
+/// One conversation that can't be read keeps no other's devices asleep.
+#[tokio::test]
+async fn a_home_s_word_of_a_damaged_conversation_is_passed_over() {
+    let valkey = std::env::var("MOOSE_TEST_VALKEY_URL").expect("set MOOSE_TEST_VALKEY_URL");
+    let all = servers_with(&[A, B], |c| {
+        c.push_any_endpoint = true;
+        c.group_mode = GroupMode::PerChannel;
+        c.answer_within = Duration::from_secs(600);
+        if c.domain.to_string() == A {
+            c.valkey_url = Some(valkey.clone());
+        }
+    })
+    .await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut r = relayed(a, b).await;
+    let (alice, bob) = (&r.chat.alice, &r.chat.bob);
+    let damaged = another_with(a, &mut r.chat.at_a_alice, alice, bob).await;
+    sqlx::query("DELETE FROM governance_log WHERE space = $1 AND sequence = 1")
+        .bind(damaged as i64)
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    let config = a.app.config.clone();
+    let second = TestServer::start_configured(a.pool.clone(), |c| *c = config).await;
+    assert!(second.app.spaces.get(damaged).await.is_err());
+    send(&mut r.chat.at_a_alice, r.chat.channel, r.epoch, None).await;
+    let silent = [unheard(damaged, bob), unheard(r.chat.space, bob)];
+    assert_eq!(tells(b, &second, &silent).await, 200);
+    assert_eq!(r.browser.next().await["k"], "message");
+}
+
 /// The word of a home reaches the process that stored the message, and only
 /// a member's own home is heard.
 #[tokio::test]

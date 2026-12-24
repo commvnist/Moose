@@ -29,7 +29,7 @@
 //! says who read what when. As before, a device connected to another process
 //! than the one that stores a message is woken at once.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -48,7 +48,7 @@ use tokio::time::Instant;
 
 use crate::account::Failure;
 use crate::push::Why;
-use crate::{App, gateway, peer};
+use crate::{App, ServerError, gateway, peer};
 
 /// How often what waits is looked through.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
@@ -74,9 +74,13 @@ const ON_ITS_WAY: Duration = Duration::from_secs(5);
 const TOLD_AT_ONCE: usize = 16;
 /// Devices one request tells of, and the most bytes it takes.
 const DEVICES_PER_REQUEST: usize = 200;
+/// Devices one home may tell of: at once, all that may wait for it.
+pub const DEVICES_PER_SECOND: f64 = DEVICES_PER_REQUEST as f64;
+pub const DEVICES_BURST: f64 = MOST_OF_A_HOME as f64;
 pub const MAX_BODY_BYTES: usize = 32 * 1024;
 /// Devices in a request that aren't the home's to tell of, as of members who
-/// left just now, before the rest isn't looked at.
+/// left just now, before the rest isn't looked at; and conversations in it
+/// that can't be read.
 const NOT_ITS: usize = 10;
 const TELL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Where a home tells its members' hubs.
@@ -637,9 +641,7 @@ pub async fn run(app: Arc<App>) {
         // Off the beat: a hub may take long to answer.
         let (to_wake, to_tell) = (app.clone(), app.clone());
         tokio::spawn(async move {
-            futures_util::stream::iter(wakes)
-                .for_each_concurrent(TOLD_AT_ONCE, |miss| wake(&to_wake, miss))
-                .await;
+            wake_all(&to_wake, wakes).await;
         });
         tokio::spawn(async move {
             futures_util::stream::iter(hubs)
@@ -647,6 +649,12 @@ pub async fn run(app: Arc<App>) {
                 .await;
         });
     }
+}
+
+async fn wake_all(app: &App, missed: Vec<Miss>) {
+    futures_util::stream::iter(missed)
+        .for_each_concurrent(TOLD_AT_ONCE, |miss| wake(app, miss))
+        .await;
 }
 
 async fn wake(app: &App, miss: Miss) {
@@ -698,18 +706,35 @@ pub async fn unheard(
         .ok()
         .filter(|said| said.devices.len() <= DEVICES_PER_REQUEST)
         .ok_or_else(|| Failure::bad_request("That couldn't be read."))?;
+    app.unheard_limits
+        .take_amount(&home, Instant::now().into_std(), said.devices.len() as f64)
+        .map_err(Failure::limited)?;
     let mut not_its = 0;
+    let mut unread = HashSet::new();
+    let mut looked_at = HashSet::new();
+    let mut silent = Vec::new();
     for said in said.devices {
-        let Some(device) = its_device(&app, &home, &said).await? else {
-            not_its += 1;
-            if not_its == NOT_ITS {
-                break;
-            }
+        if not_its == NOT_ITS || unread.len() == NOT_ITS {
+            break;
+        }
+        if unread.contains(&said.space) || !looked_at.insert((said.space, said.device.clone())) {
             continue;
-        };
-        let ago = Duration::from_secs(said.seconds).min(HOME_TELLS_WITHIN);
-        app.events.unheard(said.space, &device, ago);
-        unheard_here(&app, said.space, &device, ago).await;
+        }
+        match its_device(&app, &home, &said).await {
+            Ok(Some(device)) => {
+                let ago = Duration::from_secs(said.seconds).min(HOME_TELLS_WITHIN);
+                silent.push((said.space, device, ago));
+            }
+            Ok(None) => not_its += 1,
+            Err(e) => {
+                tracing::warn!(error = %e, space = said.space, %home, "a conversation can't be read; its members' devices that don't answer aren't woken");
+                unread.insert(said.space);
+            }
+        }
+    }
+    if !silent.is_empty() {
+        app.events.unheard(&silent);
+        unheard_here(&app, &silent);
     }
     Ok(peer::answer(pb::Empty {}))
 }
@@ -720,7 +745,7 @@ async fn its_device(
     app: &App,
     home: &Host,
     said: &pb::UnheardDevice,
-) -> Result<Option<PublicKey>, Failure> {
+) -> Result<Option<PublicKey>, ServerError> {
     let keys = (
         PublicKey::from_bytes(&said.identity),
         PublicKey::from_bytes(&said.device),
@@ -736,14 +761,23 @@ async fn its_device(
     Ok(its.then_some(device))
 }
 
-/// Wakes `device` for what waits for it in `space` in this process.
-pub(crate) async fn unheard_here(app: &App, space: u64, device: &PublicKey, ago: Duration) {
-    let Some(since) = Instant::now().checked_sub(ago + ON_ITS_WAY) else {
+/// Wakes each of `silent`, a space, a device and for how long its home had
+/// no sign of it, for what waits for it in this process.
+pub(crate) fn unheard_here(app: &Arc<App>, silent: &[(u64, PublicKey, Duration)]) {
+    let now = Instant::now();
+    let missed: Vec<Miss> = silent
+        .iter()
+        .filter_map(|(space, device, ago)| {
+            let since = now.checked_sub(*ago + ON_ITS_WAY)?;
+            app.missed.unheard(*space, device, since)
+        })
+        .collect();
+    if missed.is_empty() {
         return;
-    };
-    if let Some(miss) = app.missed.unheard(space, device, since) {
-        wake(app, miss).await;
     }
+    // Apart, so that neither the home nor the bus waits for it.
+    let app = app.clone();
+    tokio::spawn(async move { wake_all(&app, missed).await });
 }
 
 #[cfg(test)]
