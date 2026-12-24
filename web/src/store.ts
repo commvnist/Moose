@@ -1012,8 +1012,11 @@ const SIGN_IN = "signIn";
 const SIGNED_OUT = "signedOut";
 const SIGNED_OUT_KEPT = 16;
 /// How many times the files are still to be rid of a key that opened what is
-/// kept here before a lock (`wipeTraces`), and what is written for that.
+/// kept here before a lock (`wipeTraces`), and what is written for that. No
+/// number where a version before this one set the lock: twice then.
 const TRACES = "traces";
+/// Once at a start, and once more at the next: not all goes at once.
+const TRACES_WIPED = 2;
 const FILLER = "traces/filler";
 const FILLER_OWN = IDBKeyRange.bound(`${FILLER}/`, `${FILLER}/\uffff`);
 /// 100 MB at a time, in records the browser keeps in the database itself
@@ -1022,7 +1025,9 @@ const FILLER_ROUNDS = 20;
 const FILLER_RECORDS = 84;
 const FILLER_BYTES = 60_000;
 
-/// Names the device of `account`, and says nothing about it.
+/// Names the device of `account` by a hash of its secret seed, which goes with
+/// the account: nothing a server or anyone else has of the device or the
+/// account gives the same, and it leads back to neither.
 async function deviceMark(account: { identity?: unknown } | null): Promise<string | null> {
   if (typeof account?.identity !== "string") return null;
   try {
@@ -1748,7 +1753,8 @@ export class Store {
     const old = lock.renewing!;
     for (const [, name] of [ACCOUNT, SIGNING_IN, DESK, DRAFTS]) await this.exclusive(() => this.sealAgain(name, key, old));
     if (!(await this.adopted(key, old, history, opening))) return;
-    this.lock = await this.changeLock(lock, (stored) => {
+    this.lock = await this.changeLock(lock, (stored, s) => {
+      s.put(TRACES_WIPED, TRACES);
       const done: Lock = { ...stored };
       delete done.renewing;
       delete done.took;
@@ -1906,8 +1912,7 @@ export class Store {
     });
     await this.exclusive(() =>
       this.guarded(lock.generation, (s) => {
-        // Once now, and once more at the next start: not all goes at once.
-        s.put(2, TRACES);
+        s.put(TRACES_WIPED, TRACES);
         return s.delete("key");
       }),
     );
@@ -1915,7 +1920,17 @@ export class Store {
 
   /// Whether the files may still hold a key from before the lock.
   async hasTraces(): Promise<boolean> {
-    return !this.isUnfinished() && ((await call<number | undefined>(this.db, "readonly", (s) => s.get(TRACES))) ?? 0) > 0;
+    return (await this.traces()) > 0;
+  }
+
+  private async traces(): Promise<number> {
+    if (!this.lock || this.isUnfinished()) return 0;
+    return (await call<number | undefined>(this.db, "readonly", (s) => s.get(TRACES))) ?? TRACES_WIPED;
+  }
+
+  /// Deletes what `wipeTraces` wrote, where the app was stopped before it did.
+  async dropFiller(): Promise<void> {
+    await this.exclusive(() => this.guarded(this.lock?.generation ?? null, (s) => s.delete(FILLER_OWN)));
   }
 
   /// Has the browser write its files anew, without the key deleted from
@@ -1923,8 +1938,8 @@ export class Store {
   /// is written is random and goes again. Cut short, the next start does it
   /// over.
   async wipeTraces(): Promise<void> {
-    const left = (await call<number | undefined>(this.db, "readonly", (s) => s.get(TRACES))) ?? 0;
-    if (left <= 0 || this.isUnfinished()) return;
+    const left = await this.traces();
+    if (left <= 0) return;
     const write = (run: (s: IDBObjectStore) => IDBRequest) => this.exclusive(() => this.guarded(this.lock?.generation ?? null, run));
     try {
       for (let round = 0; round < FILLER_ROUNDS; round += 1) {
@@ -1934,7 +1949,7 @@ export class Store {
     } finally {
       await write((s) => s.delete(FILLER_OWN));
     }
-    await write((s) => (left > 1 ? s.put(left - 1, TRACES) : s.delete(TRACES)));
+    await write((s) => s.put(left - 1, TRACES));
   }
 
   ///
@@ -1945,11 +1960,33 @@ export class Store {
     const device = await deviceMark(account);
     const out = device && (await call<string[] | undefined>(this.db, "readonly", (s) => s.get(SIGNED_OUT)));
     if (out && out.includes(device)) {
-      console.error("moose: the account kept here is one that was signed out: it isn't opened");
+      console.error("moose: the account kept here is one that was signed out: it is deleted");
+      // Else the next start does it.
+      await this.dropAccount(device).catch((error: unknown) => console.warn("moose: it couldn't be deleted:", error));
       return null;
     }
     this.device = device;
     return account;
+  }
+
+  /// Deletes the account of `device`, with what is queued beside it, where it
+  /// is still the one here.
+  private dropAccount(device: string): Promise<void> {
+    return this.exclusive(async () => {
+      const name = this.account();
+      const [sealed] = await this.peek([name]);
+      if (!sealed || (await deviceMark(await unseal<Saved>(this.key!, sealed).catch(() => null))) !== device) return;
+      await this.guarded(this.lock?.generation ?? null, (s) => {
+        const now = s.get(name);
+        now.onsuccess = () => {
+          if (!now.result || mark(now.result as Sealed) !== mark(sealed)) return;
+          const unkept = UNKEPT[ACCOUNT.indexOf(name)];
+          for (const each of [name, QUEUED[name], unkept]) s.delete(each);
+          s.delete(since(unkept));
+        };
+        return now;
+      });
+    });
   }
 
   /// The texts queued since what `load` reads was saved. None where another
@@ -2156,8 +2193,9 @@ export class Store {
     const next = randomId();
     await inKv(this.db, async (s) => {
       await this.checkOwn(s);
-      for (const name of [...ACCOUNT, ...Object.values(QUEUED), ...SIGNING_IN, ...DESK, ...DRAFTS, ...UNKEPT, "lock", AUTHS, RECOVERY, RECOVERY_COPY, TRIAL]) s.delete(name);
+      for (const name of [...ACCOUNT, ...Object.values(QUEUED), ...SIGNING_IN, ...DESK, ...DRAFTS, ...UNKEPT, "lock", AUTHS, RECOVERY, RECOVERY_COPY, TRIAL, TRACES]) s.delete(name);
       for (const name of UNKEPT) s.delete(since(name));
+      s.delete(FILLER_OWN);
       s.delete(IDBKeyRange.bound(`${ASIDE}/`, `${ASIDE}/\uffff`));
       if (this.device) {
         const out = (await request<string[] | undefined>(s.get(SIGNED_OUT))) ?? [];
@@ -3217,15 +3255,20 @@ export class History {
             if (now && sameBytes(now.iv, was)) store.put(row);
           }
         });
-      try {
-        await put();
-      } catch (error) {
-        // The browser's quota reached: the oldest tenth goes, as when
-        // keeping messages, and the batch is tried once more. Once for each
-        // new key: on a full disk, each start would cost another tenth.
-        if (!drops || !isFull(error) || !(await this.mayDrop())) throw error;
-        await this.dropOldestTenth();
-        await put();
+      for (;;) {
+        try {
+          await put();
+          break;
+        } catch (error) {
+          if (!isFull(error)) throw error;
+          // Pictures can be fetched again, messages can't.
+          if (await this.dropFiles()) continue;
+          // The browser's quota reached: the oldest tenth goes, as when
+          // keeping messages, and the batch is tried once more. Once for each
+          // new key: on a full disk, each start would cost another tenth.
+          if (!drops || !(await this.mayDrop())) throw error;
+          await this.dropOldestTenth();
+        }
       }
       after = rows[rows.length - 1].k;
     }

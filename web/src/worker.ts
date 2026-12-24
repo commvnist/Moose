@@ -3157,6 +3157,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
   for (const event of events) {
     reached.set(events, event);
     if (callEvent(c.host, event)) continue;
+    if (event.type === "historyRead") for (const heard of [...readers]) heard(c.host, event.channel, event.newest);
     if (c.community && !elsewhere && event.type === "failed" && event.channel === null) {
       // Only signing in here, for what this server hosts besides the
       // community (conversations, the account's home), and refused: said
@@ -3699,16 +3700,22 @@ async function fetchPinned(c: Conn, channel: number) {
 }
 
 /// Messages asked for by id as this device may keep them without their time,
-/// as `wanted`.
-const untimed = new Set<string>();
+/// as `wanted`, each with the session that asked: as long as that runs, its
+/// answer may come.
+const untimed = new Map<string, Session>();
+/// The times on their way to what is kept.
+let timing: Promise<unknown> = Promise.resolve();
+/// Those who wait until a page of a channel's history was read.
+const readers = new Set<(where: string, channel: number, newest: number | null) => void>();
 /// How many are asked for at once (the server's most), and how long the
-/// answer may take.
+/// others wait for the answer.
 const ASKED_AT_ONCE = 50;
 const ASKED_WAIT_MS = 5_000;
 
 /// Asks the servers again for messages that 0.9.2 kept here, which knows no
 /// time after which they go: they would stay for good. Once for each channel
-/// where messages disappear; what a server has no more stays as it is.
+/// where messages disappear, or again at the next start where an answer is
+/// missing; what a server has no more stays as it is.
 async function askTimes() {
   for (const [where, k] of keepers()) {
     const session = sessionIn(k);
@@ -3718,21 +3725,40 @@ async function askTimes() {
     if (!k.screen.view?.community?.messageTimer && !(await history.hasTimed(place))) continue;
     for (const channel of [...(k.screen as { ready?: number[] }).ready ?? []]) {
       const ids = await history.untimed(place, channel);
-      for (let i = 0; i < ids.length; i += ASKED_AT_ONCE) {
+      let answered = true;
+      for (let i = 0; answered && i < ids.length; i += ASKED_AT_ONCE) {
         const part = ids.slice(i, i + ASKED_AT_ONCE);
         if (sessionIn(k) !== session) break;
-        for (const id of part) untimed.add(`${where}#${channel}:${id}`);
+        for (const id of part) untimed.set(`${where}#${channel}:${id}`, session);
+        const answer = pageRead(where, channel, part);
         session.load_messages(channel, JSON.stringify(part));
         sessionOf(where)?.flush();
-        await new Promise((done) => setTimeout(done, ASKED_WAIT_MS));
-        for (const id of part) untimed.delete(`${where}#${channel}:${id}`);
+        answered = await answer;
       }
       // Lost on the way: asked for again at the next start.
       if (sessionIn(k) !== session || !at.signedIn) break;
+      await timing;
       if (ids.length > 0) await sweepDue([[where, k]]);
-      await history.asked(place, channel);
+      if (answered) await history.asked(place, channel);
     }
   }
+}
+
+/// Whether a page that may be the answer for `ids` of `channel` was read in
+/// time: it holds some of them, or none is left there.
+function pageRead(where: string, channel: number, ids: number[]): Promise<boolean> {
+  return new Promise((resolve) => {
+    const done = (read: boolean) => {
+      clearTimeout(timer);
+      readers.delete(heard);
+      resolve(read);
+    };
+    const heard = (at: string, of: number, newest: number | null) => {
+      if (at === where && of === channel && (newest === null || ids.includes(newest))) done(true);
+    };
+    const timer = setTimeout(() => done(false), ASKED_WAIT_MS);
+    readers.add(heard);
+  });
 }
 
 /// Gives a message kept without its time the one `m` says, as its server
@@ -3911,8 +3937,11 @@ function received(
     ...rich(event),
     received: Math.floor(Date.now() / 1000),
   });
-  if (untimed.delete(`${where}#${m.channel}:${m.id}`)) {
-    void takeTime(where, k, m);
+  const name = `${where}#${m.channel}:${m.id}`;
+  const asker = untimed.get(name);
+  untimed.delete(name);
+  if (asker && asker === sessionIn(k)) {
+    timing = Promise.all([timing, takeTime(where, k, m)]);
     return null;
   }
   const session = m.disappearsAfter ? sessionIn(k) : null;
@@ -3960,6 +3989,8 @@ function received(
     // Its replies, by the server's count, keep its place once it is over.
     const counted = there?.disappearsAfter && m.replies !== undefined && m.replies !== there.replies;
     if (unnamed?.hash || counted) keepAgain(where, k, m.channel, m.id);
+    // Kept without its time, and shown before its server gave it again.
+    if (there && m.disappearsAfter && !there.disappearsAfter) timing = Promise.all([timing, takeTime(where, k, m)]);
     return null;
   }
   const target = m.edit && list.find((x) => x.id === m.edit!.target);
@@ -6902,6 +6933,8 @@ const PICTURES_SPARE = 1_000_000_000;
 /// can't tell how much room there is.
 async function wipeTraces() {
   if (!store || !(await store.hasTraces())) return;
+  // Up to 100 MB of an earlier start may take the room that is asked for.
+  await store.dropFiller();
   const { kind } = await askSystem("keyStore");
   const free = await freeBytes();
   if (kind === "android" || typeof free !== "number" || free < PICTURES_SPARE) return;
@@ -7021,6 +7054,7 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
   }
   if (saved?.profileKey) s.session.set_profile_key(saved.profileKey);
   if (keyed !== null) s.session.set_member_profile(communityKeys(keyed).profile ?? "");
+  if (viewing.place === (s.of ?? s.key)) s.session.set_open_channel(viewing.channel ?? undefined);
   statuses.begin(s.session);
   s.restored = restored !== null;
   s.began = restored ? null : intent;
@@ -7110,6 +7144,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   for (const event of events) {
     reached.set(events, event);
     if (callEvent(s.key, event)) continue;
+    if (event.type === "historyRead") for (const heard of [...readers]) heard(s.key, event.channel, event.newest);
     switch (event.type) {
       case "ownDocument":
         void adopt(event.document, "heard");
@@ -10221,7 +10256,7 @@ const vault = new VaultSync<VaultList>({
       if (!saved || keysUnsettled || saved.keyChange) return null;
       const { identitySeed, document } = keysOf(saved);
       if (held && held.identitySeed !== identitySeed) return null;
-      return { ...(saved.keysChangedAt ? { changedAt: saved.keysChangedAt } : {}), document, ...held, identitySeed };
+      return { ...cameFrom(saved), ...(saved.keysChangedAt ? { changedAt: saved.keysChangedAt } : {}), document, ...held, identitySeed };
     },
     // Another one there was made after this device's was given up.
     profile(held) {
@@ -11313,6 +11348,11 @@ async function lookForRemoval() {
   if (saved?.heardMove) await adopt(saved.heardMove, "heard");
 }
 
+/// The home an account came from, for its other devices: it goes in the
+/// vault with the identity. A version before this one leaves it there.
+const cameFrom = ({ cameFrom: from }: Pick<Saved, "cameFrom">): Pick<Saved, "cameFrom"> =>
+  typeof from?.host === "string" && typeof from.name === "string" ? { cameFrom: { host: from.host, name: from.name } } : {};
+
 /// Asks the home this account moved here from whether it is back there: a
 /// sign-in there makes it the home again, and nothing tells this one. What it
 /// says counts as heard: the person is asked. Only while this device connects
@@ -11818,7 +11858,7 @@ async function finishKeyChange(
     const texts: Record<string, string> = {
       // When the keys changed, so the account's later devices also retry
       // invites friends refuse until they follow.
-      identity: JSON.stringify({ identitySeed: keys.identitySeed, document: keys.document, changedAt: Date.now() }),
+      identity: JSON.stringify({ ...cameFrom(s), identitySeed: keys.identitySeed, document: keys.document, changedAt: Date.now() }),
     };
     // This device's lists with the vault's, whatever the home gave.
     for (const item of ["servers", ...VAULT_LISTS] as VaultList[]) {
@@ -12599,7 +12639,7 @@ async function signInWith(
       return null;
     }
   };
-  const kept = held<{ identitySeed: string; document: string; changedAt?: number }>("identity");
+  const kept = held<{ identitySeed: string; document: string; changedAt?: number } & Pick<Saved, "cameFrom">>("identity");
   if (!kept) throw new Problem("This account has no identity saved. Sign in on the device that made it.");
   const newest = await homeDocument(session.name);
   let current = newest ?? kept.document;
@@ -12694,6 +12734,7 @@ async function signInWith(
     vaultKey,
     token: session.token,
     keysChangedAt: kept.changedAt,
+    ...cameFrom(kept),
     recovery: null,
     recoveryMadeAt: 0,
     ...socialDefaults(),
@@ -13893,12 +13934,12 @@ async function takeHandover(port: MessagePort, from: string): Promise<{ address:
 
 /// The vault of an account made from what a device holds of it, whose seed
 /// is `deviceSeed` and which had `seen` a vault with the same key.
-function sealedLists(vaultKey: string, held: Omit<Handover, "profile">, deviceSeed: string, seen?: VaultSeen) {
+function sealedLists(vaultKey: string, held: Omit<Handover, "profile"> & Pick<Saved, "cameFrom">, deviceSeed: string, seen?: VaultSeen) {
   const { identitySeed, document, changedAt, list, friends, verified = [], blocked = [], places = [], status = [], conversations, profileKey, members } = held;
   return sealedVault(
     vaultKey,
     {
-      identity: { identitySeed, document, ...(changedAt ? { changedAt } : {}) },
+      identity: { identitySeed, document, ...(changedAt ? { changedAt } : {}), ...cameFrom(held) },
       ...{ servers: list, friends, verified, blocked, places, status, conversations },
       ...(profileKey ? { profile: { key: profileKey } } : {}),
       ...(members ? { members } : {}),
@@ -13933,7 +13974,8 @@ function movedAccount(name: string) {
   const vaultKey = vault_key();
   const listed = present(list).some((e) => e.server === host);
   const servers = listed ? list : [...list.filter((e) => e.server !== host), { server: host, addedAt: Date.now() }];
-  const items = sealedLists(vaultKey, { ...movingHandover(), document: made.document, list: servers }, device.deviceSeed);
+  const from = { host: new URL(moving!.from).host, name: oldName };
+  const items = sealedLists(vaultKey, { ...movingHandover(), document: made.document, list: servers, cameFrom: from }, device.deviceSeed);
   const root = servers.find((e) => e.server === host)?.root;
   const state: Saved = {
     home: host,
@@ -13955,7 +13997,7 @@ function movedAccount(name: string) {
     recoveryMadeAt: 0,
     ...socialDefaults(),
     movedFrom: new URL(moving!.from).host,
-    cameFrom: { host: new URL(moving!.from).host, name: oldName },
+    cameFrom: from,
     ...(name === oldName ? {} : { renamedFrom: oldName }),
     ...(profileKey ? { profileKey } : {}),
     // This server's community may know the account by a member key.

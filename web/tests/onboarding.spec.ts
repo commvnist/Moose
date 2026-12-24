@@ -636,7 +636,7 @@ function gatewayOf(page: Page) {
 }
 
 /// What the page's browser keeps for the app: only the key that would
-/// seal an account, once it keeps none.
+/// seal an account, once it keeps none, and marks that say nothing.
 function kept(page: Page) {
   return page.evaluate(
     () =>
@@ -654,6 +654,20 @@ function kept(page: Page) {
       }),
   );
 }
+/// How it names the devices that signed out there.
+const marks = (page: Page) =>
+  page.evaluate(
+    () =>
+      new Promise<string[]>((done, fail) => {
+        const request = indexedDB.open("moose");
+        request.onerror = () => fail(request.error);
+        request.onsuccess = () => {
+          const value = request.result.transaction("kv").objectStore("kv").get("signedOut");
+          value.onsuccess = () => (request.result.close(), done(value.result));
+          value.onerror = () => fail(value.error);
+        };
+      }),
+  );
 
 /// The size of the sealed record of what was written in the page's browser
 /// and not sent, 0 for none: it grows as a message is added.
@@ -2418,6 +2432,7 @@ test.describe.serial("a community from its setup link", () => {
     const version = (db: string) =>
       sql(db, `SELECT version FROM identities WHERE identity_key = decode('${beaKey}', 'hex')`);
     const before = Number(version(`${DB}_b`));
+    const listed = sql(`${DB}_b`, `SELECT encode(document, 'hex') FROM identities WHERE identity_key = decode('${beaKey}', 'hex')`);
 
     // Bea removes the two newest devices (each listed last) from her first
     // browser.
@@ -2436,8 +2451,11 @@ test.describe.serial("a community from its setup link", () => {
     await expect(phone.getByRole("heading", { name: "This device was removed from your account." })).toBeVisible({
       timeout: 30_000,
     });
-    expect(await kept(phone)).toEqual(["key", "signIn"]);
+    expect(await kept(phone)).toEqual(["key", "signIn", "signedOut"]);
+    expect(await marks(phone)).toEqual([expect.stringMatching(/^[0-9a-f]{32}$/)]);
     expect(await keptMessages(phone)).toBe(0);
+    // Its mark is none of what servers have of it: keys, address, names.
+    expect(listed).not.toContain((await marks(phone))[0]);
 
     // A conversation's server that isn't Bea's home learns of it without
     // anyone reconnecting, from her first browser.
@@ -2465,7 +2483,8 @@ test.describe.serial("a community from its setup link", () => {
     await expect(tablet.getByRole("heading", { name: "This device was removed from your account." })).toBeVisible({
       timeout: 30_000,
     });
-    expect(await kept(tablet)).toEqual(["key", "signIn"]);
+    expect(await kept(tablet)).toEqual(["key", "signIn", "signedOut"]);
+    expect(await marks(tablet)).toEqual([expect.stringMatching(/^[0-9a-f]{32}$/)]);
     expect(await keptMessages(tablet)).toBe(0);
     await expect(tablet.getByText("said after the removals")).toHaveCount(0);
     // Signing in again makes it a new device.
@@ -3065,7 +3084,8 @@ test.describe.serial("a community from its setup link", () => {
     await expect(phone.getByRole("heading", { name: "Your account's keys were changed on another device." })).toBeVisible({
       timeout: 30_000,
     });
-    expect(await kept(phone)).toEqual(["key", "signIn"]);
+    expect(await kept(phone)).toEqual(["key", "signIn", "signedOut"]);
+    expect(await marks(phone)).toEqual([expect.stringMatching(/^[0-9a-f]{32}$/)]);
 
     // The account goes on, with new keys, in her community and in both
     // conversations, the one hosted on Erin's server too.
@@ -3154,7 +3174,8 @@ test.describe.serial("a community from its setup link", () => {
     await expect(tablet.getByRole("heading", { name: "Your account's keys were changed on another device." })).toBeVisible({
       timeout: 30_000,
     });
-    expect(await kept(tablet)).toEqual(["key", "signIn"]);
+    expect(await kept(tablet)).toEqual(["key", "signIn", "signedOut"]);
+    expect(await marks(tablet)).toEqual([expect.stringMatching(/^[0-9a-f]{32}$/)]);
 
     // The old password opens nothing; the new one does, as a new device.
     await tablet.getByRole("button", { name: "Sign in", exact: true }).click();
@@ -10176,7 +10197,7 @@ test("a device locked with a PIN opens only with it, keeps what it kept through 
     // The browser keeps no key that opens anything, and nothing sealed
     // under the one it made.
     // What was queued beside the state joins it within moments.
-    await expect.poll(async () => (await storeShape(page)).keys.sort()).toEqual(["account@2", "desk@2", "lock", "lock-auths@2", "recovery-copy", "signIn"]);
+    await expect.poll(async () => (await storeShape(page)).keys.sort()).toEqual(["account@2", "desk@2", "lock", "lock-auths@2", "recovery-copy", "signIn", "traces"]);
     const shape = await storeShape(page);
     expect(shape.cryptoKeys).toEqual([]);
     expect(shape.lock).not.toContain("rekeying");
@@ -10521,7 +10542,7 @@ test("a device locked with a passkey opens with it, takes a PIN beside it, and d
     await settings.getByRole("button", { name: "Lock with a passkey…" }).click();
     await settings.getByRole("button", { name: "Lock with a passkey", exact: true }).click();
     await expect(settings.getByText("This device is locked with a passkey.")).toBeVisible({ timeout: 30_000 });
-    await expect.poll(async () => (await storeShape(page)).keys.sort()).toEqual(["account@2", "desk@2", "lock", "lock-auths@2", "recovery-copy", "signIn"]);
+    await expect.poll(async () => (await storeShape(page)).keys.sort()).toEqual(["account@2", "desk@2", "lock", "lock-auths@2", "recovery-copy", "signIn", "traces"]);
     expect((await storeShape(page)).cryptoKeys).toEqual([]);
     await reopened();
     await expect(page.getByLabel(/^Your (PIN|password)$/)).toHaveCount(0);
