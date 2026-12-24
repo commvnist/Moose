@@ -146,6 +146,9 @@ pub struct Config {
     /// Where attachments' sealed bytes are kept. Defaults to
     /// `/var/lib/moose/media`, where the image makes it.
     pub media_dir: std::path::PathBuf,
+    /// The file in which the machine notes for the owner how it is doing
+    /// (`MOOSE_HOST_STATE`, host.rs). Unset, there is none.
+    pub host_state: Option<std::path::PathBuf>,
     /// The largest file, in megabytes of 1,000,000 bytes, before sealing
     /// (`MOOSE_MAX_FILE_MB`, default 100).
     pub max_file_mb: u64,
@@ -267,6 +270,9 @@ impl Config {
             .filter(|d| !d.is_empty())
             .unwrap_or_else(|| "/var/lib/moose/media".into())
             .into();
+        let host_state = lookup("MOOSE_HOST_STATE")
+            .filter(|f| !f.is_empty())
+            .map(Into::into);
         let max_file_mb = positive(&lookup, "MOOSE_MAX_FILE_MB", 100)?;
         let media_max_gb = positive(&lookup, "MOOSE_MEDIA_MAX_GB", 20)?;
         let group_mode = match lookup("MOOSE_GROUP_MODE").as_deref() {
@@ -281,6 +287,7 @@ impl Config {
         };
         Ok(Config {
             media_dir,
+            host_state,
             max_file_mb,
             media_max_gb,
             move_max_bytes: media_max_gb.saturating_mul(100_000_000),
@@ -577,6 +584,7 @@ mod tests {
         assert_eq!(config.max_file_mb, 100);
         assert_eq!(config.media_max_gb, 20);
         assert_eq!(config.media_dir.to_str(), Some("/var/lib/moose/media"));
+        assert!(config.host_state.is_none());
         assert_eq!(config.group_mode, moose_core::encryption::GroupMode::Shared);
     }
 

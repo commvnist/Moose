@@ -1925,6 +1925,12 @@ impl CommunityService {
         guard.as_ref().is_some_and(|c| c.is_member(identity)) && !self.held_out(identity)
     }
 
+    /// Whether `identity` is the owner here and may act as one.
+    pub async fn is_owner(&self, identity: &PublicKey) -> bool {
+        let guard = self.state.read().await;
+        guard.as_ref().is_some_and(|c| c.acts_as_owner(identity)) && !self.held_out(identity)
+    }
+
     /// The keys banned, as [`Self::is_banned`] tells of each.
     pub(crate) async fn banned(&self) -> Vec<Vec<u8>> {
         let guard = self.state.read().await;

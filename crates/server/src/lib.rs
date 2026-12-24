@@ -24,6 +24,7 @@ pub mod failover;
 pub mod fuzzing;
 pub mod gateway;
 pub mod health;
+pub mod host;
 pub mod identity;
 pub mod inbox;
 pub mod json;
