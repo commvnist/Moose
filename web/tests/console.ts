@@ -7,6 +7,11 @@ import { test, type Browser, type BrowserContext, type Page } from "@playwright/
 /// What a test may see, by its title, each with why.
 const EXPECTED: { test: RegExp; seen: RegExp; why: string }[] = [
   {
+    test: /says so where its page can't read the engine/,
+    seen: /^shown Something went wrong/,
+    why: "the test keeps the engine from the page, and the app says so",
+  },
+  {
     test: /a message that can't be shown is kept/,
     seen: /^logged moose: (an event \(\w+\)|a kept message) couldn't be shown/,
     why: "the test hands the worker a message the page can't show",

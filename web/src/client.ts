@@ -2,8 +2,11 @@
 
 import { apply } from "./changes";
 import type { CallEvent, Draft, Envelope, Profile, Push, ReplyEnvelope, Request, Screen } from "./protocol";
-import { askKeyStore } from "./system";
+import type { Given } from "./given";
+import { readCommon } from "./password";
+import { askKeyStore, inPhoneApp } from "./system";
 import { say } from "./ui/Notice";
+import engineUrl from "./wasm/moose_wasm_bg.wasm?url";
 
 export type Notice = Extract<Push, { type: "notify" | "unnotify" }>;
 
@@ -17,7 +20,10 @@ export class WorkerError extends Error {
 }
 
 export class Client {
-  private worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
+  // Named as in given.ts: the build takes nothing but plain text here.
+  private worker = inPhoneApp
+    ? new Worker(new URL("./worker.ts", import.meta.url), { type: "module", name: "given" })
+    : new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
   /// Whether the worker sent anything yet: its script runs.
   private heard = false;
   private next = 1;
@@ -33,6 +39,7 @@ export class Client {
   private draftListeners = new Set<(drafts: Record<string, Draft>) => void>();
 
   constructor() {
+    if (inPhoneApp) void this.give();
     this.worker.onmessage = (event: MessageEvent<ReplyEnvelope | Push>) => {
       this.heard = true;
       const data = event.data;
@@ -77,6 +84,23 @@ export class Client {
       }
       this.waiting.clear();
     };
+  }
+
+  /// Hands the worker its files. It holds every request until then.
+  private async give() {
+    let given: Given = { missing: true };
+    try {
+      const read = async () => {
+        const response = await fetch(engineUrl, { cache: "no-store" });
+        if (!response.ok) throw new Error(`${engineUrl}: ${response.status}`);
+        return response.arrayBuffer();
+      };
+      const [engine, common] = await Promise.all([read(), readCommon()]);
+      given = { engine, common };
+    } catch (error) {
+      console.error("moose: the app's own files:", error);
+    }
+    this.worker.postMessage(given, "engine" in given ? [given.engine] : []);
   }
 
   /// Sends `request`, handing the worker `transfer` (a message port).

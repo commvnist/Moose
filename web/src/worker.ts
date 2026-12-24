@@ -221,7 +221,8 @@ import { Views } from "./views";
 import { isEmoji, oneLine, type MemberStatus, type Presence, type StatusEntry } from "./status";
 import { Statuses, type Place as StatusPlace } from "./statuses";
 import { end, Saver, type Keep } from "./saver";
-import { MIN_PASSWORD, passwordProblem } from "./password";
+import { GIVEN, NOT_WHOLE, type Given, type GivenFiles } from "./given";
+import { MIN_PASSWORD, giveCommon, passwordProblem } from "./password";
 import { KEY_STORES_OFFERED, freeUp, keeperFailed, type KeyStoreAnswer, type KeyStoreCall, type KeyStoreError, type KeyStoreKind, likelyStore } from "./keyStore";
 import { noAnswer, refusalOf } from "./refusal";
 import { ShutOut, afterFailing, asksFirst, doorOf, doubt, enter, fetch, isHidden, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./ways";
@@ -229,7 +230,25 @@ import { ShutOut, afterFailing, asksFirst, doorOf, doubt, enter, fetch, isHidden
 /// How long this device keeps a recovery key nobody has saved yet. After
 /// it, the account can never have one: replacing it takes the old one.
 const RECOVERY_KEPT_MS = 30 * 24 * 3600 * 1000;
-const ready = init({ module_or_path: wasmUrl });
+/// What the page of the Android app hands this worker (given.ts), on which
+/// every request waits; null elsewhere.
+const given =
+  self.name === GIVEN
+    ? new Promise<GivenFiles>((resolve, reject) => {
+        const take = (event: MessageEvent<Given | Envelope>) => {
+          if ("id" in event.data) return;
+          event.stopImmediatePropagation();
+          removeEventListener("message", take);
+          if ("missing" in event.data) reject(new Problem(NOT_WHOLE));
+          else resolve(event.data);
+        };
+        addEventListener("message", take);
+      })
+    : null;
+if (given) giveCommon(given.then(({ common }) => common));
+const ready = init({ module_or_path: given ? given.then(({ engine }) => engine) : wasmUrl });
+// What wasn't handed over is told to whoever asks for something.
+if (given) ready.catch(() => {});
 
 // -- Small helpers ----------------------------------------------------------
 
@@ -14993,6 +15012,7 @@ onmessage = async (event: MessageEvent<Envelope>) => {
   const { id, request, on } = event.data;
   let reply: ReplyEnvelope["reply"];
   try {
+    if (given) await given;
     reply = { ok: true, value: await serve(request, on) };
   } catch (error) {
     if (error instanceof Problem) {

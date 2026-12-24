@@ -17,6 +17,9 @@ const phone = (globalThis as { mooseKeys?: MooseKeys }).mooseKeys;
 /// Whether this is one of the apps, not the website.
 export const inApp = import.meta.env.VITE_MOOSE_PACKAGED === "1" || !!desktop || !!phone;
 
+/// Whether this is the Android app, whose worker is handed its files (given.ts).
+export const inPhoneApp = !!phone || (import.meta.env.VITE_MOOSE_PACKAGED === "1" && !desktop);
+
 /// An answer of the Android app's may never come, as while its page is left.
 const PHONE_WAIT_MS = 30_000;
 

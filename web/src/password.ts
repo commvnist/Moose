@@ -5,10 +5,22 @@ export const MIN_PASSWORD = 12;
 
 let common: Promise<Set<string>> | null = null;
 
+/// The list as it was read, for the worker that is handed it (given.ts).
+export const readCommon = () => import("./passwords/common.txt?raw").then((m) => m.default);
+
+const listOf = (text: string) => new Set(text.split(/\r?\n/).filter(Boolean));
+
+/// Has this worker use `text`, which it was handed.
+export function giveCommon(text: Promise<string>) {
+  common = text.then(listOf);
+  // Said where it is used.
+  common.catch(() => {});
+}
+
 /// The 10,000 most common passwords (src/passwords/README.md), loaded once,
 /// when first needed.
 function commonPasswords(): Promise<Set<string>> {
-  common ??= import("./passwords/common.txt?raw").then((m) => new Set(m.default.split(/\r?\n/).filter(Boolean)));
+  common ??= readCommon().then(listOf);
   return common;
 }
 
