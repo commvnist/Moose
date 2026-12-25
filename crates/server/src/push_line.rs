@@ -368,13 +368,14 @@ async fn fresh(
         return Ok(None);
     };
     if sent.len() > SENT_KEPT {
-        *sent = sqlx::query_scalar("SELECT id FROM push_waiting WHERE session = $1 AND id = ANY($2)")
-            .bind(&session)
-            .bind(sent.iter().collect::<Vec<_>>())
-            .fetch_all(&app.pool)
-            .await?
-            .into_iter()
-            .collect();
+        *sent =
+            sqlx::query_scalar("SELECT id FROM push_waiting WHERE session = $1 AND id = ANY($2)")
+                .bind(&session)
+                .bind(sent.iter().collect::<Vec<_>>())
+                .fetch_all(&app.pool)
+                .await?
+                .into_iter()
+                .collect();
     }
     let kinds: Vec<&str> = Kind::EVERY
         .into_iter()
