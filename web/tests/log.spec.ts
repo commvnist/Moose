@@ -194,7 +194,7 @@ test("on a phone a warning about the account counts as seen once it is in sight,
   await expect(line).toHaveCount(0);
   await unseen();
 
-  await page.getByRole("button", { name: "Settings", exact: true }).tap();
+  await page.getByRole("button", { name: "See how" }).tap();
   const settings = page.getByRole("dialog", { name: "Settings", exact: true });
   await expect(settings).toBeVisible();
   await set({ home });
