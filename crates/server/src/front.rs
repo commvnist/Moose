@@ -15,10 +15,13 @@
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt, copy};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 /// Where it listens, inside its container.
@@ -31,7 +34,7 @@ const CALLS: &str = "livekit:7881";
 
 /// How long a connection has to show what it is, and one of the two servers
 /// to take it.
-const FIRST_WITHIN: Duration = Duration::from_secs(10);
+const FIRST_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
 const REACHED_WITHIN: Duration = Duration::from_secs(5);
 /// After this long without a word, whoever connected is asked whether they
 /// are still there, and again as often, as Caddy does by itself.
@@ -41,6 +44,15 @@ const ASK_TIMES: u32 = 9;
 /// long whoever made it may keep their own side open. The server counts it as
 /// gone by then, so its limits wouldn't hold for more of them.
 const LINGER: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+/// How long whoever connected may take in nothing of what waits for them.
+/// The server may have closed long since, which shows only once all it sent
+/// is passed on.
+const STUCK: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 300 });
+/// How many connections there may be at once: what its memory in compose.yaml
+/// holds. More are closed as they come.
+const MOST: usize = 12_000;
+/// The most read at once.
+const PART: usize = 16 * 1024;
 /// How many connections may wait to be taken.
 const WAITING: u32 = 4096;
 /// How long to wait where taking one failed, as when no more files may be
@@ -141,12 +153,21 @@ fn listen(at: SocketAddr) -> io::Result<TcpListener> {
 
 /// Hands on each connection that comes.
 async fn take(listener: TcpListener, web: &'static str, calls: &'static str) {
+    take_most(listener, web, calls, MOST).await;
+}
+
+async fn take_most(listener: TcpListener, web: &'static str, calls: &'static str, most: usize) {
+    let places = Arc::new(Semaphore::new(most));
     let mut failing = false;
     loop {
         match listener.accept().await {
             Ok((stream, from)) => {
                 failing = false;
+                let Ok(place) = places.clone().try_acquire_owned() else {
+                    continue;
+                };
                 tokio::spawn(async move {
+                    let _place = place;
                     // Whoever left, or a server that is away: nobody to tell.
                     let _ = hand_on(stream, from, web, calls).await;
                 });
@@ -220,9 +241,27 @@ async fn pass_on(from: &mut TcpStream, to: &mut TcpStream) -> io::Result<()> {
     }
 }
 
+/// Passes on what `from` says until it ends. What it is read into is there
+/// only while there is something to read: most connections are silent.
+async fn copy(from: &mut ReadHalf<'_>, to: &mut WriteHalf<'_>) -> io::Result<()> {
+    loop {
+        from.readable().await?;
+        let mut part = vec![0; PART];
+        loop {
+            match from.try_read(&mut part) {
+                Ok(0) => return Ok(()),
+                Ok(n) => to.write_all(&part[..n]).await?,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
 /// Has the system find out when whoever is at the other end is gone without
 /// a word, as with a phone that lost its network. The server behind would
-/// never learn it: its connection is with this program.
+/// never learn it: its connection is with this program. The same for who is
+/// there and takes in nothing.
 fn ask_whether_there(stream: &TcpStream) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -231,9 +270,10 @@ fn ask_whether_there(stream: &TcpStream) -> io::Result<()> {
         sockopt::set_tcp_keepidle(stream, ASK_EVERY)?;
         sockopt::set_tcp_keepintvl(stream, ASK_EVERY)?;
         sockopt::set_tcp_keepcnt(stream, ASK_TIMES)?;
+        sockopt::set_tcp_user_timeout(stream, STUCK.as_millis() as u32)?;
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (stream, ASK_EVERY, ASK_TIMES);
+    let _ = (stream, ASK_EVERY, ASK_TIMES, STUCK);
     Ok(())
 }
 
@@ -436,6 +476,40 @@ mod tests {
             stream.write_all(b"more").await.unwrap();
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn whoever_takes_in_nothing_is_let_go() {
+        // More than the system keeps for either side.
+        let mut stream = asks(sends(40_000_000, false).await).await;
+        tokio::time::sleep(STUCK * 4).await;
+        let mut taken = 0;
+        let mut part = vec![0; 1 << 20];
+        while let Ok(n @ 1..) = stream.read(&mut part).await {
+            taken += n;
+        }
+        assert!(taken < 40_000_000, "all of it still came");
+    }
+
+    #[tokio::test]
+    async fn more_than_there_is_room_for_are_closed_as_they_come() {
+        let listener = listen("127.0.0.1:0".parse().unwrap()).unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(take_most(listener, answers("web ").await, "127.0.0.1:1", 2));
+        let one = TcpStream::connect(at).await.unwrap();
+        let _two = TcpStream::connect(at).await.unwrap();
+        let mut three = TcpStream::connect(at).await.unwrap();
+        let closed = timeout(Duration::from_secs(1), three.read_u8()).await;
+        assert!(closed.expect("still open").is_err());
+        // Once one has left there is room again.
+        drop(one);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut four = TcpStream::connect(at).await.unwrap();
+        four.write_all(b"GET").await.unwrap();
+        four.shutdown().await.unwrap();
+        let mut answer = Vec::new();
+        four.read_to_end(&mut answer).await.unwrap();
+        assert!(answer.starts_with(b"web "));
     }
 
     #[tokio::test]

@@ -3929,6 +3929,10 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
             say_who_is_out webhooks "Webhook%s that stop until the services get the new address"
             say_who_is_out invites "Invite link%s made before now that stop working"
             say_who_is_not_told
+            if shares "$DIR"; then
+                say "One packet to port 443 or 7881 still shows that calls are served here. Against"
+                say "that: sudo $MOOSE set MOOSE_CALLS_ON_443=no, and close port 7881."
+            fi
             say "To undo it: sudo $MOOSE private off"
             say ""
             agree "Turn it on?"

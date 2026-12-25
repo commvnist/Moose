@@ -1496,4 +1496,21 @@ backup="$(ls -d "$WORK/stack/backups"/*Z | head -n 1)"
 if signed "$WORK/old" restore "$backup" --yes --releases > "$WORK/outs" 2>&1; then echo "FAIL a restore took an older release"; exit 1; fi
 check "a restore of 0.8.1's backup refuses a release older than ran since" "grep -q '98.0.0, which is older than 99.0.0' '$WORK/outs'"
 
+# From 0.15.2 and back to it: port 443 stays Caddy's until the owner shares it,
+# and is Caddy's again with a version that knows of no sharing.
+last_unshared=ff97e073cfb94d1aaedefad5d0261b70d5b14becb09f23c6940a19f80e9edfc7
+repo cat-file -e "$last_unshared" 2>/dev/null || repo fetch -q --depth=1 https://github.com/commvnist/Moose "$last_unshared"
+mkdir "$WORK/unshared"
+for f in compose.yaml Caddyfile livekit.yaml after-restore.sql install.sh; do repo show "$last_unshared:deploy/$f" > "$WORK/unshared/$f"; done
+clear_server
+unshared() { docker port moose-caddy-1 443/tcp | grep -q '0.0.0.0:443' && [ -z "$(docker ps -aq --filter name=moose-front)" ] && curl -fsSk "https://$DOMAIN/healthz" >/dev/null; }
+MOOSE_IMAGE="$IMAGE" MOOSE_SOURCE="$WORK/unshared" MOOSE_DIR="$WORK/stack" sh "$WORK/unshared/install.sh" "$DOMAIN" > "$WORK/outs" 2>&1 || { cat "$WORK/outs"; exit 1; }
+MOOSE_DIR="$WORK/stack" sh deploy/install.sh update > "$WORK/outs" 2>&1 || { cat "$WORK/outs"; exit 1; }
+check "an update from 0.15.2 leaves port 443 as it was" "unshared && grep -q '^  front:' '$WORK/stack/compose.yaml'"
+moose_here set MOOSE_CALLS_ON_443=yes > "$WORK/outs" 2>&1 || { cat "$WORK/outs"; exit 1; }
+check "its owner can share it" "docker port moose-front-1 8443/tcp | grep -q '0.0.0.0:443' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
+early="$(ls -d "$WORK/stack/backups"/*Z | head -n 1)"
+moose_here rollback "$(basename "$early")" > "$WORK/outs" 2>&1 < /dev/null || { cat "$WORK/outs"; exit 1; }
+check "going back to 0.15.2 gives port 443 back to caddy" "unshared && cmp -s '$WORK/unshared/compose.yaml' '$WORK/stack/compose.yaml'"
+
 echo "install test passed"

@@ -179,7 +179,8 @@ services:
     <<: *rights
     image: ${MOOSE_IMAGE}
     command: ["front"]
-    mem_limit: ${MOOSE_MEMORY_MB:-1024}m
+    # Room for as many connections as it takes at once (front.rs).
+    mem_limit: 256m
     logging: *logging
     scale: 0${MOOSE_CALLS_ON_443:+1}
     # Each connection takes one of its own to the web server, from one
