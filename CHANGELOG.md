@@ -17,8 +17,10 @@ doesn't exist.
   waiting behind it. After 2 seconds it asks the server instead.
 - **"Remove hidden data" leaves no notes at the end of a sound that was cut.**
   They could pass for its last piece. The last piece of an MP3 or AAC, mostly
-  less than a tenth of a second, is now always silent, and an Ogg's last page
-  goes when it isn't whole. A WAV shorter than it says is refused, unless it
+  less than a tenth of a second, is now always silent. So is the one before a
+  joint, in an MP3 put together from several; an AAC like that is refused, and
+  an MP3 with room after most of its pieces. An Ogg's last page goes when it
+  isn't whole. A WAV shorter than it says is refused, unless it
   was recorded with its length unknown: then the notes after it go, or it is
   refused where their end can't be told.
 - A WebM keeps no words after what says how its Opus sound is played.

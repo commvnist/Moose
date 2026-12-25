@@ -411,6 +411,8 @@ test("of an MP3, an AAC or a FLAC only the sound is left, whatever stands around
     const roomy = clean(cat(one, one, Buffer.alloc(50), whole), type);
     if (one === aac) await expect(roomy).rejects.toBeInstanceOf(Uncleanable);
     else expect((await roomy).equals(cat(one, quiet(one), Buffer.alloc(50), sound))).toBe(true);
+    // Room after each frame.
+    await expect(clean(cat(...Array.from({ length: 30 }, () => cat(one, Buffer.alloc(1)))), type)).rejects.toBeInstanceOf(Uncleanable);
     // Files that were joined: what is sound and what isn't can't be told.
     for (const notes of [id3, v1, headed, text(SECRET)]) await expect(clean(cat(whole, notes, whole), type)).rejects.toBeInstanceOf(Uncleanable);
     for (const more of [one === mp3 ? three(aac) : three(mp3), cat(text("fLaC"), Buffer.from([0x80, 0, 0, 34]), Buffer.alloc(34, 1))]) await expect(clean(cat(whole, more), type)).rejects.toBeInstanceOf(Uncleanable);
@@ -497,6 +499,17 @@ function oggOf(packets: Buffer[]) {
   });
   return cat(...pages);
 }
+
+test("a large sound made of what looks like notes takes no minutes", async () => {
+  const size = 32 << 20;
+  const endless = cat(wave().subarray(0, 40), le32(0xffffffff));
+  const mp3 = cat(Buffer.from([0xff, 0xfb, 0x90, 0]), Buffer.alloc(413, "APETAGE"));
+  const began = performance.now();
+  for (const fill of ["A", "APETAGE", "LIS", "L\0\0\0", "ID3", "\0"]) await clean(cat(endless, Buffer.alloc(size, fill, "latin1")), "audio/wav").catch((e) => expect(e).toBeInstanceOf(Uncleanable));
+  await clean(Buffer.alloc(mp3.length * 80_000, mp3), "audio/mpeg");
+  // Some seconds at most, where each letter once took minutes.
+  expect(performance.now() - began).toBeLessThan(20_000);
+});
 
 test("a film or a sound damaged anywhere is refused or cleaned, and it ends", async ({ page }) => {
   const kinds: [Buffer, string][] = [[film(await frame(page)), "video/mp4"], [await recorded(page, "video/webm"), "video/webm"], [wave(), "audio/wav"]];

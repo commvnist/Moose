@@ -68,6 +68,9 @@ function frameAt(b: Uint8Array, at: number): Frame | null {
   return { size, alike: ((one & 0xfe) << 8) | (two & 0x0c) };
 }
 
+/// How many files put together an MP3 may be of, by the room between them.
+const MOST_JOINTS = 20;
+
 /// The whole frames that start at `from`, one right after the other. All after
 /// them is no sound, whatever it is, and goes; more sound after that would go
 /// with it, so then the file can't be cleaned. A frame that was cut short may
@@ -78,6 +81,7 @@ function frames(b: Bytes, from: number): Bytes[] {
   const alike = frameAt(b, from)?.alike;
   let end = from;
   let last = from;
+  let joints = 0;
   for (let at = from; ; ) {
     const frame = frameAt(b, at);
     if (!frame || frame.alike !== alike || at + frame.size > b.length) break;
@@ -89,7 +93,8 @@ function frames(b: Bytes, from: number): Bytes[] {
     const next = frameAt(b, at);
     if (!next || next.alike !== alike || at + next.size > b.length) continue;
     // An AAC's silence is shorter than what it takes the place of.
-    need((b[last + 1] & 0xf6) !== 0xf0);
+    // Room after frame upon frame is no joint, and most would go silent.
+    need((b[last + 1] & 0xf6) !== 0xf0 && ++joints <= MOST_JOINTS);
     b.set(silent(b.slice(last, end)), last);
   }
   // Whether three frames follow each other from `at` on, or fewer to the end.
@@ -107,18 +112,24 @@ function frames(b: Bytes, from: number): Bytes[] {
   return [b.subarray(from, last), silent(b.slice(last, last + frameAt(b, last)!.size))];
 }
 
+/// Whether `letters` stand at `at`. Asked of every byte, so it makes no text.
+function says(b: Uint8Array, at: number, letters: string): boolean {
+  for (let i = 0; i < letters.length; i++) if (b[at + i] !== letters.charCodeAt(i)) return false;
+  return true;
+}
+
 /// Whether a frame from `at` to `end` holds notes whose start is known by
 /// more than chance.
 function notesIn(b: Uint8Array, at: number, end: number): boolean {
-  if (b[end - 128] === 0x54 && end - at >= 128 && ascii(b, end - 128, 3) === "TAG") return true;
+  if (end - at >= 128 && says(b, end - 128, "TAG")) return true;
   for (let i = at + 4; i < end; i++) if ((b[i] === 0x49 || b[i] === 0x41) && notesStart(b, i)) return true;
   return false;
 }
 
 /// Whether an ID3v2 or an APE tag starts or ends at `at`.
 function notesStart(b: Uint8Array, at: number): boolean {
-  if (b[at] === 0x41) return ascii(b, at, 8) === "APETAGEX";
-  if (b[at + 1] !== 0x44 || b[at + 2] !== 0x33 || at + 10 > b.length) return false;
+  if (b[at] === 0x41) return says(b, at, "APETAGEX");
+  if (!says(b, at, "ID3") || at + 10 > b.length) return false;
   return b[at + 3] >= 2 && b[at + 3] <= 4 && b[at + 4] === 0 && (b[at + 5] & 15) === 0 && ((b[at + 6] | b[at + 7] | b[at + 8] | b[at + 9]) & 0x80) === 0;
 }
 
@@ -321,7 +332,6 @@ const UNKNOWN = 0x7ff00000;
 
 /// Chunks that hold notes.
 const WAV_NOTES = ["LIST", "bext", "iXML", "_PMX", "cart", "id3 ", "ID3 "];
-const WAV_FIRST = WAV_NOTES.map((name) => name.charCodeAt(0));
 
 /// Where samples of unknown length end that start at `from`: before the
 /// chunks after them, if the file ends in such, and before an ID3v1. With
@@ -330,17 +340,20 @@ function endOfSamples(b: Uint8Array, from: number): number {
   const v = viewOf(b);
   let end = b.length;
   if (end - from >= 128 && ascii(b, end - 128, 3) === "TAG") end -= 128;
-  const named = (at: number) => b.subarray(at, at + 4).every((letter) => letter >= 0x20 && letter < 0x7f);
+  const letter = (at: number) => b[at] >= 0x20 && b[at] < 0x7f;
+  const named = (at: number) => letter(at) && letter(at + 1) && letter(at + 2) && letter(at + 3);
   for (let at = end - 8; at >= from; at--) {
     const over = end - at - 8 - v.getUint32(at + 4, true);
     if ((over === 0 || over === 1) && named(at)) end = at;
   }
+  const first = new Uint8Array(256);
+  for (const name of [...WAV_NOTES, "APE", "TAG"]) first[name.charCodeAt(0)] = 1;
   for (let at = from; at < end; at++) {
-    const letter = b[at];
-    if (letter === 0x49 || letter === 0x41) need(!notesStart(b, at));
+    if (!first[b[at]]) continue;
+    need(!((b[at] === 0x49 || b[at] === 0x41) && notesStart(b, at)));
     // Of a length notes have: four letters alone come by chance.
-    if (WAV_FIRST.includes(letter) && at + 8 <= end && v.getUint32(at + 4, true) < 1 << 20) need(!WAV_NOTES.includes(ascii(b, at, 4)));
-    if (letter === 0x54 && at + 192 > end && at + 128 <= end) need(ascii(b, at, 3) !== "TAG");
+    if (at + 8 <= end && b[at + 7] === 0 && b[at + 6] < 16) need(!WAV_NOTES.some((name) => says(b, at, name)));
+    if (at + 192 > end && at + 128 <= end) need(!says(b, at, "TAG"));
   }
   return end;
 }
