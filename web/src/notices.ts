@@ -49,6 +49,9 @@ export interface NoticeItem {
 const ORDER = [
   "storage",
   "signed-out",
+  "friends-asked",
+  "friends-finish",
+  "friends-lapsed",
   "keys-heard",
   "moved",
   "password-reset",
@@ -57,6 +60,10 @@ const ORDER = [
   "forgets-unvisited",
   "recovery-key",
   "recovery-key-gone",
+  "friends-changed",
+  "friends-wrote",
+  "friends-ended",
+  "friends-few",
 ];
 
 /// What was put off, and which tips were read, on this device.

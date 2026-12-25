@@ -34,7 +34,7 @@ final class Pushes {
     /** An intent, as far as it matters. `sender` is null where Android doesn't name it. */
     record Sent(String action, String token, String sender, String endpoint, byte[] body, String reason) {}
 
-    enum What { MESSAGE, MENTION, ACCOUNT, SIGN_IN, STOPPED }
+    enum What { MESSAGE, MENTION, ACCOUNT, SIGN_IN, FRIENDS, STOPPED }
 
     /** What to show for one, on the page of `origin`; `place` is null where it isn't known. */
     record Notice(What what, String origin, PushBook.Place place) {}
@@ -95,6 +95,7 @@ final class Pushes {
         String kind = first(KIND, text);
         if ("account".equals(kind)) return new Notice(What.ACCOUNT, entry.origin(), null);
         if ("sign-in".equals(kind)) return new Notice(What.SIGN_IN, entry.origin(), null);
+        if ("friends".equals(kind)) return new Notice(What.FRIENDS, entry.origin(), null);
         PushBook.Place quiet = entry.places().get(QUIET);
         String id = first(PLACE, text);
         PushBook.Place place = id == null || id.equals(QUIET) || id.equals(PLAIN) ? null : entry.places().get(id);

@@ -4,6 +4,7 @@
 // and which it hands straight to the worker.
 
 import type { Change } from "./changes";
+import type { HelperEntry, HelpersRequest, HelpersScreen } from "./helpers";
 import type { KeyStoreAnswer, KeyStoreCall, KeyStoreError, KeyStoreKind } from "./keyStore";
 import type { PlaceEntry } from "./levels";
 import type { Choice, MemberStatus, OwnStatus, Presence, StatusEntry } from "./status";
@@ -39,6 +40,8 @@ export interface Handover {
   status?: StatusEntry[];
   /// Absent from a page of a release before stricter choices.
   strict?: StrictEntry[];
+  /// Absent from a page of a release before help from friends.
+  helpers?: HelperEntry[];
   conversations: ConversationEntry[];
   /// The key the account's profile is sealed with, and the profile itself
   /// as last read, to seal again for the new address.
@@ -426,6 +429,8 @@ export type Request =
   | { op: "strict"; choices: StrictChoice[]; on: boolean }
   /// Sets what `place` (levels.ts) notifies of, on all the account's
   /// devices: what is given changes. `until` as `PlaceEntry.until`.
+  /// Getting an account back through friends (helpers.ts).
+  | { op: "helpers"; ask: HelpersRequest }
   /// Chooses this account's state on all its devices, until then (Unix ms;
   /// null: until changed).
   | { op: "status"; choice: Choice; until: number | null }
@@ -1709,6 +1714,8 @@ export interface HomeScreen {
   noPassword?: true;
   /// Devices off the account that nobody told to delete what they kept.
   signedOut: { device: string; label: string }[];
+  /// The friends who can give the account back, and whom it helps.
+  helpers?: HelpersScreen;
   notice: string | null;
 }
 

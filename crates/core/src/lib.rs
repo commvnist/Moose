@@ -15,6 +15,7 @@ pub mod deletion;
 pub mod device_lock;
 pub mod encryption;
 pub mod gossip;
+pub mod helpers;
 pub mod identity;
 pub mod inbox;
 pub mod keys;

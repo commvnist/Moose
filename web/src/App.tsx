@@ -44,6 +44,7 @@ import { MoveTo, useMove } from "./ui/MoveTo";
 import { Notice, Told, say } from "./ui/Notice";
 import { NoticeBar, NoticeDialogs } from "./NoticeBar";
 import { RecoveryNotices } from "./RecoveryNotices";
+import { AskFriends, HelperNotices, HelpSetting, HelpThem } from "./HelpFromFriends";
 import {
   Cancelled,
   NoPrf,
@@ -141,6 +142,7 @@ import type {
   ConversationCall,
   ConversationTab,
   CustomEmoji,
+  Friend,
   HomeScreen,
   InitReply,
   Opened,
@@ -629,6 +631,7 @@ function SignIn({
   const [password, setPassword] = useState(true);
   const [passkeyOffered, setPasskeyOffered] = useState(false);
   const [recovering, setRecovering] = useState(false);
+  const [byFriends, setByFriends] = useState(false);
   const [name, setName] = useTypedName(own === undefined ? "sign-in" : null, own);
   const [secret, setSecret] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
@@ -666,6 +669,10 @@ function SignIn({
       .request<{ address: string } | null>({ op: "linkKept" })
       .then((kept) => kept && setLinkingHere(true))
       .catch((e: Error) => console.warn("couldn't read a kept linked account", e));
+    client
+      .request({ op: "helpers", ask: { do: "asking" } })
+      .then((asking) => asking && setByFriends(true))
+      .catch((e: Error) => console.warn("couldn't read what friends were asked for", e));
   }, []);
 
   async function withPasskey() {
@@ -713,15 +720,23 @@ function SignIn({
     return <ListsMissing about={missing} onDone={onDone} onBack={back} />;
   }
   if (linkingHere) return <LinkHere inviteCode={inviteCode} onDone={onDone} onBack={() => setLinkingHere(false)} onStopped={stopped} />;
+  if (byFriends) {
+    return <AskFriends name={name} fixed={!!own} onDone={onDone} onBack={() => setByFriends(false)} onStopped={stopped} />;
+  }
   if (recovering) {
     return (
       <SignInRecovery name={name} fixed={!!own} inviteCode={inviteCode} onDone={onDone} onBack={() => setRecovering(false)} onStopped={stopped} />
     );
   }
   const lostAll = busy === null && (
-    <button type="button" className="link" onClick={() => setRecovering(true)}>
-      Forgot your password? Use your recovery key
-    </button>
+    <>
+      <button type="button" className="link" onClick={() => setRecovering(true)}>
+        Forgot your password? Use your recovery key
+      </button>
+      <button type="button" className="link" onClick={() => setByFriends(true)}>
+        Lost everything? Ask your friends
+      </button>
+    </>
   );
   const fromDevice = busy === null && (
     <>
@@ -2247,6 +2262,7 @@ function Shell({
     <div className="shell">
       <LastSight screen={screen} />
       <RecoveryNotices screen={screen} />
+      {screen.home && <HelperNotices screen={screen} home={screen.home} />}
       {screen.home?.passwordChanged ? (
         <PasswordChanged change={screen.home.passwordChanged} />
       ) : (
@@ -3059,7 +3075,12 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
               onClose={close}
               profile={<MemberProfile member={m} me={screen.view?.me} />}
               first={screen.home && <FriendSetting member={m} name={label(m)} home={screen.home} onClose={close} />}
-              between={<BlockSetting person={{ identity: m.id, name: label(m), address: m.address }} />}
+              between={
+                <>
+                  {screen.home && <HelpSetting hex={m.identity} home={screen.home} />}
+                  <BlockSetting person={{ identity: m.id, name: label(m), address: m.address }} />
+                </>
+              }
             />
           ) : null;
         })()}
@@ -5500,6 +5521,7 @@ function Friends({
   contacts: Contacts;
 }) {
   const [verifying, setVerifying] = useState<{ identity: string; name: string } | null>(null);
+  const [helping, setHelping] = useState<Friend | null>(null);
   const [address, setAddress] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -5634,6 +5656,14 @@ function Friends({
                   >
                     <ShieldCheckIcon size={16} />
                   </button>
+                  <button
+                    className="icon-button small"
+                    aria-label={`Help ${f.name} get back in`}
+                    title="Help them get back in"
+                    onClick={() => setHelping(f)}
+                  >
+                    <LockIcon size={16} />
+                  </button>
                   <BlockButton person={{ identity: f.hex, name: f.name, address: f.address }} />
                   <button
                     className="icon-button small"
@@ -5655,6 +5685,7 @@ function Friends({
             </ul>
           )}
         </section>
+        {helping && <HelpThem friend={helping} home={home} onClose={() => setHelping(null)} />}
         {verifying && (
           <VerifyDialog
             client={client}

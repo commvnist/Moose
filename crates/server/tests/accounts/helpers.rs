@@ -1,0 +1,518 @@
+//! Getting an account back through friends, as its home handles it.
+
+use super::*;
+use moose_core::account::RecoveryOrder;
+use moose_core::address::Address;
+use moose_core::helpers::{self, HelperSet};
+
+/// An account "owner" with helpers, and a device that asks for it.
+struct Case {
+    server: TestServer,
+    http: Http,
+    owner: Person,
+    token: String,
+    address: Address,
+    friends: Vec<SigningKey>,
+    set: HelperSet,
+    /// The new device's token, secret and key.
+    asks: ([u8; 32], [u8; 32], [u8; 32]),
+}
+
+async fn case(count: usize) -> Case {
+    let server = TestServer::start_configured(fresh_database().await, |c| {
+        c.web_origin = Url::parse(ORIGIN).unwrap();
+        c.behind_proxy = true;
+    })
+    .await;
+    let mut http = Http::new(&server);
+    http.forwarded_for = Some("10.1.0.1".into());
+    let owner = Person::new();
+    let made = password_register(&http, "owner", "pw", &owner, claim(&server)).await;
+    let token = token_of(&made);
+    let address = Address::parse(&format!("owner@{DOMAIN}")).unwrap();
+    let friends: Vec<SigningKey> = (0..count).map(|_| SigningKey::generate()).collect();
+    let keys: Vec<PublicKey> = friends.iter().map(SigningKey::public).collect();
+    let set = HelperSet::make(&owner.identity, &address, &keys, &owner.recovery).unwrap();
+    let (secret, key) = helpers::request_key();
+    let case = Case {
+        server,
+        http,
+        owner,
+        token,
+        address,
+        friends,
+        set,
+        asks: ([5; 32], secret, key),
+    };
+    assert_eq!(case.puts(&case.owner.recovery).await, 204);
+    case
+}
+
+impl Case {
+    fn set_json(&self, signer: &RecoveryKey) -> Value {
+        let slots: Vec<Value> = self
+            .set
+            .slots
+            .iter()
+            .map(|s| {
+                json!({
+                    "token": B64.encode(s.token_hash),
+                    "answer_hash": B64.encode(s.answer_hash),
+                    "answer": B64.encode(&s.answer),
+                    "share": B64.encode(&s.share),
+                })
+            })
+            .collect();
+        json!({
+            "set": B64.encode(self.set.id),
+            "slots": slots,
+            "boxes": B64.encode(&self.set.boxes),
+            "order": ordered(signer, RecoveryOrder::Helpers(&self.set.digest()), &self.token),
+        })
+    }
+
+    async fn puts(&self, signer: &RecoveryKey) -> u16 {
+        let body = self.set_json(signer);
+        self.http
+            .put_as("/v1/account/helpers", &self.token, body)
+            .await
+            .status
+    }
+
+    async fn held(&self) -> Value {
+        self.http
+            .get_as("/v1/account/helpers", &self.token)
+            .await
+            .body
+    }
+
+    fn request(&self) -> [u8; 32] {
+        helpers::request_id(&self.asks.0)
+    }
+
+    async fn asks_as(&self, name: &str, token: [u8; 32], asked: u64) -> HttpReply {
+        let body = json!({
+            "name": name,
+            "token": B64.encode(token),
+            "key": B64.encode(self.asks.2),
+            "asked": asked,
+        });
+        self.http.post("/v1/helpers/ask", body).await
+    }
+
+    async fn asks(&self) -> Value {
+        let reply = self.asks_as("owner", self.asks.0, now()).await;
+        assert_eq!(reply.status, 200, "{:?}", reply.body);
+        reply.body
+    }
+
+    async fn looks(&self, name: &str, friend: &SigningKey) -> Value {
+        let owner = self.owner.id();
+        let token = helpers::token(friend, &owner, &owner, &self.address).unwrap();
+        let body = json!({ "name": name, "token": B64.encode(token.as_ref()) });
+        let reply = self.http.post("/v1/helpers/look", body).await;
+        assert_eq!(reply.status, 200, "{:?}", reply.body);
+        reply.body
+    }
+
+    /// The ids of the requests the first friend's app finds.
+    async fn open(&self) -> Vec<String> {
+        let found = self.looks("owner", &self.friends[0]).await;
+        let requests = found["found"]["requests"].as_array().unwrap().clone();
+        let id = |r: &Value| r["id"].as_str().unwrap().to_owned();
+        requests.iter().map(id).collect()
+    }
+
+    /// What friend `slot` sends to `/v1/helpers/{what}`.
+    async fn answers(&self, slot: usize, what: &str, more: Value) -> HttpReply {
+        let sealed = &self.set.slots[slot].answer;
+        let (own, id) = (&self.friends[slot], &self.set.id);
+        let key = helpers::open_answer(own, &self.address, id, slot as u8, sealed).unwrap();
+        let mut body = json!({
+            "name": "owner",
+            "request": B64.encode(self.request()),
+            "answer": B64.encode(key.as_ref()),
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        self.http.post(&format!("/v1/helpers/{what}"), body).await
+    }
+
+    async fn says(&self, slot: usize, what: &str) -> u16 {
+        self.answers(slot, what, json!({})).await.status
+    }
+
+    async fn passes(&self, slot: usize) -> u16 {
+        let shared = self.answers(slot, "share", json!({})).await;
+        if shared.status != 200 {
+            return shared.status;
+        }
+        let share = B64.decode(shared.body["share"].as_str().unwrap()).unwrap();
+        let sealed = helpers::pass_on(
+            &self.friends[slot],
+            &self.address,
+            &self.set.id,
+            slot as u8,
+            &share,
+            &self.request(),
+            &self.asks.2,
+        )
+        .unwrap();
+        let sealed = json!({ "sealed": B64.encode(sealed) });
+        self.answers(slot, "pass", sealed).await.status
+    }
+
+    /// Has `interval` go by for everything about helpers.
+    async fn later(&self, interval: &str) {
+        for sql in [
+            "UPDATE helper_requests SET asked_at = asked_at - $1::interval,
+                    put_at = put_at - $1::interval, first_yes = first_yes - $1::interval",
+            "UPDATE helper_sets SET drops_at = drops_at - $1::interval",
+            "UPDATE helper_slots SET drops_at = drops_at - $1::interval",
+        ] {
+            sqlx::query(sql)
+                .bind(interval)
+                .execute(&self.server.pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn notices(&self, token: &str) -> Vec<String> {
+        let listed = self.http.get_as("/v1/account/notices", token).await;
+        let all = listed.body["notices"].as_array().unwrap().clone();
+        let kind = |n: &Value| n["kind"].as_str().unwrap().to_owned();
+        let friends = |kind: &String| kind.starts_with("friends");
+        all.iter().map(kind).filter(friends).collect()
+    }
+
+    fn drop_json(&self, slot: Option<u8>, signer: Option<&RecoveryKey>) -> Value {
+        let digest = helpers::drop_digest(&self.set.id, slot);
+        let order = |r| ordered(r, RecoveryOrder::DropHelpers(&digest), &self.token);
+        json!({ "set": B64.encode(self.set.id), "slot": slot, "order": signer.map(order) })
+    }
+
+    async fn drops(&self, slot: Option<u8>, signer: Option<&RecoveryKey>) -> u16 {
+        let body = self.drop_json(slot, signer);
+        self.http
+            .post_json_as("/v1/account/helpers/drop", &self.token, body)
+            .await
+            .status
+    }
+}
+
+#[tokio::test]
+async fn enough_friends_give_the_recovery_key_back_after_seven_days_and_no_sooner() {
+    let case = case(4).await;
+    assert_eq!(case.asks().await["yes"], 0);
+    assert_eq!(
+        case.asks().await,
+        case.asks_as("nobody", [6; 32], now()).await.body
+    );
+    let found = case.looks("owner", &case.friends[2]).await["found"].clone();
+    assert_eq!(found["slot"], 2);
+    assert_eq!(found["requests"][0]["key"], B64.encode(case.asks.2));
+
+    for slot in 0..2 {
+        assert_eq!(case.says(slot, "yes").await, 200);
+    }
+    let waits = case.asks().await;
+    assert_eq!(
+        (waits["yes"].as_i64(), waits["needed"].as_i64()),
+        (Some(2), Some(3))
+    );
+    assert!(waits["ready_at"].as_u64().unwrap() >= now() + 7 * 24 * 3600 - 60);
+    case.later("6 days 23 hours").await;
+    assert_eq!(case.passes(0).await, 403);
+    case.later("1 hour").await;
+    for slot in 0..2 {
+        assert_eq!(case.passes(slot).await, 204);
+    }
+    // A majority is there only with the third, who has to have said yes.
+    assert_eq!(case.asks().await["given"], Value::Null);
+    assert_eq!(case.passes(2).await, 403);
+    assert_eq!(case.says(2, "yes").await, 200);
+    assert_eq!(case.passes(2).await, 204);
+    let given = case.asks().await["given"].clone();
+    let shares: Vec<(u8, Vec<u8>)> = given["shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            let sealed = B64.decode(s[1].as_str().unwrap()).unwrap();
+            (s[0].as_u64().unwrap() as u8, sealed)
+        })
+        .collect();
+    let boxes = B64.decode(given["boxes"].as_str().unwrap()).unwrap();
+    let (id, request) = (&case.set.id, case.request());
+    let back = helpers::give_back(&case.asks.1, &case.address, id, &request, &shares, &boxes);
+    let back = back.unwrap();
+    assert_eq!(back.to_display(), case.owner.recovery.to_display());
+
+    // It signs in, which ends the request.
+    assert_eq!(recovery_login(&case.http, "owner", &back).await.status, 200);
+    assert_eq!(
+        case.asks().await,
+        json!({ "ended": true, "yes": 0, "needed": null, "ready_at": null, "given": null })
+    );
+    assert_eq!(case.says(0, "yes").await, 404);
+}
+
+#[tokio::test]
+async fn whoever_can_use_the_account_is_told_of_a_request_and_ends_it() {
+    let case = case(4).await;
+    let phone = token_of(&password_login(&case.http, "owner", "pw").await);
+    let told = async || (case.notices(&case.token).await, case.notices(&phone).await);
+    // Not of one no friend took for the person's, which anybody can make.
+    case.asks().await;
+    assert_eq!(told().await, (vec![], vec!["friends-changed".into()]));
+    assert_eq!(case.says(0, "yes").await, 200);
+    let asked = String::from("friends");
+    assert_eq!(
+        told().await,
+        (
+            vec![asked.clone()],
+            vec![asked.clone(), "friends-changed".into()]
+        )
+    );
+    // Taken back, it is as if it had never been said.
+    assert_eq!(case.says(0, "no").await, 204);
+    assert_eq!(case.notices(&case.token).await, Vec::<String>::new());
+    assert_eq!(case.held().await["gives_at"], Value::Null);
+
+    // By "Stop it", on any device.
+    assert_eq!(case.says(0, "yes").await, 200);
+    assert!(case.held().await["gives_at"].as_u64().unwrap() > now());
+    let stopped = case.http.post_as("/v1/account/helpers/stop", &phone).await;
+    assert_eq!(stopped.status, 204);
+    assert_eq!(case.asks().await["ended"], true);
+    assert!(case.open().await.is_empty());
+    assert_eq!(case.notices(&case.token).await, Vec::<String>::new());
+
+    // And by a sign-in, with a request of its own each time.
+    let mut case = case;
+    for (nth, way) in ["password", "recovery key"].into_iter().enumerate() {
+        case.asks.0 = [40 + nth as u8; 32];
+        assert_eq!(case.asks().await["ended"], false);
+        assert_eq!(case.says(0, "yes").await, 200, "{way}");
+        let signed_in = match nth {
+            0 => password_login(&case.http, "owner", "pw").await,
+            _ => recovery_login(&case.http, "owner", &case.owner.recovery).await,
+        };
+        assert_eq!(signed_in.status, 200);
+        assert_eq!(case.asks().await["ended"], true, "{way}");
+    }
+}
+
+#[tokio::test]
+async fn an_answer_takes_the_helpers_own_key_which_no_device_of_the_account_has() {
+    let case = case(3).await;
+    case.asks().await;
+    // The owner's identity key, which a removed device has too, makes each
+    // friend's token, and finds the answer key sealed.
+    let owner = &case.owner;
+    let friend = case.friends[0].public();
+    let token = helpers::token(&owner.identity, &friend, &owner.id(), &case.address).unwrap();
+    let body = json!({ "name": "owner", "token": B64.encode(token.as_ref()) });
+    let found = case.http.post("/v1/helpers/look", body).await.body["found"].clone();
+    let sealed = B64.decode(found["answer"].as_str().unwrap()).unwrap();
+    let id = &case.set.id;
+    assert!(helpers::open_answer(&owner.identity, &case.address, id, 0, &sealed).is_err());
+    for what in ["yes", "no", "share", "pass"] {
+        let body = json!({
+            "name": "owner",
+            "request": B64.encode(case.request()),
+            "answer": B64.encode(token.as_ref()),
+            "sealed": B64.encode([0; helpers::SEALED_BYTES]),
+        });
+        let refused = case.http.post(&format!("/v1/helpers/{what}"), body).await;
+        assert_eq!(refused.status, 404, "{what}");
+    }
+
+    // Nothing tells a stranger who has helpers, or who they are.
+    let nothing = json!({ "found": null });
+    assert_eq!(case.looks("nobody", &case.friends[0]).await, nothing);
+    assert_eq!(case.looks("owner", &SigningKey::generate()).await, nothing);
+    // One friend's yes is of one request at a time.
+    let other = helpers::request_id(&[9; 32]);
+    case.asks_as("owner", [9; 32], now()).await;
+    assert_eq!(case.says(0, "yes").await, 200);
+    let body = json!({ "request": B64.encode(other) });
+    assert_eq!(case.answers(0, "yes", body).await.status, 200);
+    assert_eq!(case.asks().await["yes"], 0);
+}
+
+#[tokio::test]
+async fn a_flood_of_requests_keeps_out_no_real_one() {
+    let mut case = case(4).await;
+    let real = B64.encode(case.request());
+    let began = now() - 3600;
+    let asks_from = async |case: &mut Case, address: String, token: [u8; 32], asked| {
+        case.http.forwarded_for = Some(address);
+        assert_eq!(case.asks_as("owner", token, asked).await.status, 200);
+    };
+    // One site has 5 places, and one provider 10.
+    asks_from(&mut case, "10.1.0.1".into(), [5; 32], began).await;
+    let token = |n: u8, m: u8| {
+        let mut token = [n; 32];
+        token[0] = m;
+        token
+    };
+    for m in 0..20 {
+        asks_from(&mut case, "10.2.0.1".into(), token(100, m), now()).await;
+        asks_from(&mut case, format!("10.3.{m}.1"), token(101, m), now()).await;
+    }
+    assert_eq!(case.open().await.len(), 1 + 5 + 10);
+    // Many providers push it out; its device puts it back as it was.
+    for m in 0..60 {
+        asks_from(
+            &mut case,
+            format!("10.{}.0.1", 20 + m),
+            token(102, m),
+            now(),
+        )
+        .await;
+    }
+    assert_eq!(case.open().await.len(), 50);
+    assert!(!case.open().await.contains(&real));
+    asks_from(&mut case, "10.1.0.1".into(), [5; 32], began).await;
+    let found = case.looks("owner", &case.friends[0]).await;
+    let requests = found["found"]["requests"].as_array().unwrap().clone();
+    let back = requests.iter().find(|r| r["id"] == real.as_str()).unwrap();
+    assert_eq!(back["asked"].as_u64(), Some(began));
+    // With a yes it stays, whatever comes.
+    assert_eq!(case.says(0, "yes").await, 200);
+    for m in 0..60 {
+        asks_from(
+            &mut case,
+            format!("10.{}.0.1", 20 + m),
+            token(103, m),
+            now(),
+        )
+        .await;
+    }
+    assert!(case.open().await.contains(&real));
+    // The others go after two days, and one that is too old isn't taken.
+    case.later("2 days 1 minute").await;
+    assert_eq!(case.open().await, [real]);
+    let old = now() - 31 * 24 * 3600;
+    let refused = case.asks_as("owner", [77; 32], old).await;
+    assert_eq!(refused.body["ended"], true);
+}
+
+#[tokio::test]
+async fn only_the_recovery_key_sets_helpers_and_a_session_alone_drops_them_slowly() {
+    let case = case(4).await;
+    let phone = token_of(&password_login(&case.http, "owner", "pw").await);
+    let other = RecoveryKey::generate();
+    assert_eq!(case.puts(&other).await, 403);
+    let mut changed = case.set_json(&case.owner.recovery);
+    changed["slots"][0]["share"] = changed["slots"][1]["share"].clone();
+    let refused = case
+        .http
+        .put_as("/v1/account/helpers", &case.token, changed)
+        .await;
+    assert_eq!(refused.status, 403);
+    let mut short = case.set_json(&case.owner.recovery);
+    short["slots"].as_array_mut().unwrap().truncate(2);
+    let refused = case
+        .http
+        .put_as("/v1/account/helpers", &case.token, short)
+        .await;
+    assert_eq!(refused.status, 400);
+
+    // By a session alone: told, undone, and else done after 7 days.
+    let answered = case.http.get_as("/v1/account/notices", &phone).await;
+    let ids: Vec<i64> = answered.body["notices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"].as_i64().unwrap())
+        .collect();
+    let seen = json!({ "ids": ids });
+    case.http
+        .post_json_as("/v1/account/notices/seen", &phone, seen)
+        .await;
+    assert_eq!(case.notices(&phone).await, Vec::<String>::new());
+    assert_eq!(case.drops(None, None).await, 204);
+    assert_eq!(case.notices(&phone).await, ["friends-changed"]);
+    let soon = case.held().await["drops_at"].as_u64().unwrap();
+    assert!(soon >= now() + 7 * 24 * 3600 - 60);
+    case.later("6 days").await;
+    assert_eq!(
+        case.http
+            .post_as("/v1/account/helpers/undo", &phone)
+            .await
+            .status,
+        204
+    );
+    case.later("2 days").await;
+    assert_eq!(case.held().await["set"], B64.encode(case.set.id));
+
+    // One of four may go; with a second, all do, and the request with them.
+    case.asks().await;
+    assert_eq!(case.says(0, "yes").await, 200);
+    assert_eq!(case.drops(Some(3), Some(&other)).await, 403);
+    assert_eq!(case.drops(Some(3), Some(&case.owner.recovery)).await, 204);
+    assert_eq!(case.held().await["slots"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        case.looks("owner", &case.friends[3]).await["found"],
+        Value::Null
+    );
+    assert_eq!(case.drops(Some(2), None).await, 204);
+    assert_eq!(case.held().await["slots"].as_array().unwrap().len(), 3);
+    case.later("7 days").await;
+    assert_eq!(case.held().await["set"], Value::Null);
+    assert_eq!(case.asks().await["ended"], true);
+    assert_eq!(case.drops(None, None).await, 404);
+}
+
+#[tokio::test]
+async fn a_change_of_keys_address_or_recovery_key_ends_the_set() {
+    // Changed keys.
+    let case = case(3).await;
+    case.asks().await;
+    assert_eq!(case.says(0, "yes").await, 200);
+    let renewed = Person {
+        identity: SigningKey::generate(),
+        device: SigningKey::generate(),
+        recovery: RecoveryKey::parse(&case.owner.recovery.to_display()).unwrap(),
+    };
+    let address = case.address.to_string();
+    let change = key_change(
+        &case.owner,
+        &renewed,
+        &address,
+        &case.owner.recovery,
+        Some("new"),
+    );
+    let changed = rotate(&case.http, &case.token, &change).await.0;
+    assert_eq!(changed.status, 204, "{:?}", changed.body);
+    assert_eq!(case.held().await["set"], Value::Null);
+    assert_eq!(case.asks().await["ended"], true);
+    assert_eq!(case.notices(&case.token).await, Vec::<String>::new());
+
+    // Another recovery key, and another home; a new device changes nothing.
+    for (what, ends) in [("device", false), ("recovery key", true), ("address", true)] {
+        let case = self::case(3).await;
+        let owner = &case.owner;
+        let stored = signed_document(&case.http, "owner").await;
+        let device = SigningKey::generate().public();
+        let next = match what {
+            "device" => document_listing(owner, &address, 2, &[device], &owner.recovery),
+            "address" => {
+                document_listing(owner, "owner@elsewhere.example", 2, &[], &owner.recovery)
+            }
+            _ => {
+                let new = RecoveryKey::generate();
+                let (own, old) = (&owner.identity, &owner.recovery);
+                moose_core::identity::change_recovery(own, &stored, old, &new, now()).unwrap()
+            }
+        };
+        assert_eq!(prove(&case.http, &case.token, &owner.device).await, 204);
+        let put = put_identity(&case.http, &case.token, &next).await;
+        assert_eq!(put.status, 204, "{what}: {:?}", put.body);
+        assert_eq!(case.held().await["set"].is_null(), ends, "{what}");
+    }
+}

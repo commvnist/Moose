@@ -53,6 +53,13 @@ server sees is under [Security model](README.md#security-model).
   Someone with the files of that device, if it isn't locked, can then guess at
   the password, slowed down by the server; whoever runs the server can guess
   without a limit.
+- **Friends who can give an account back** can take it, if most of them work
+  with whoever runs its server. Whoever runs the server can do so alone where
+  most of these friends use its website or have weak passwords there. A server
+  that also keeps their chats can hide it. A stolen device that is still
+  signed in can stop such a request, and remove the friends after 7 days if
+  the person is signed in nowhere else. The reasons are in
+  [record 0014](docs/adr/0014-getting-back-in-through-friends.md).
 - **Keys on Windows, macOS and in browsers** lie beside what they open, unless
   the person sets a lock. On Android and Linux the system keeps them by itself,
   once the app has seen that the account's password opens them too. After

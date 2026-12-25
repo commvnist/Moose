@@ -37,6 +37,7 @@ import { FormEnd } from "./ui/FormEnd";
 import { Notice, say } from "./ui/Notice";
 import { canScan, Scanner } from "./ui/Scanner";
 import { CheckRecoveryKey, KEY_HERE, RecoverySetting } from "./recovery";
+import { ChooseHelpers, HelpersSetting } from "./HelpFromFriends";
 import { SaveRecoveryKey, showLast } from "./Setup";
 import { ChangePassword, DeleteAccount, SignOut } from "./SignIn";
 import { CopyButton, useCopy } from "./ui/Copy";
@@ -145,9 +146,17 @@ export function useRun() {
 // -- Account --------------------------------------------------------------------
 
 function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen }) {
-  const [open, setOpen] = useState<"save" | "check" | "recovery" | "keys" | "move" | "password" | "out" | "delete" | null>(null);
+  const [open, setOpen] = useState<"save" | "check" | "recovery" | "keys" | "move" | "password" | "out" | "delete" | "helpers" | null>(null);
+  /// Someone who could get them back in is distrusted: new keys come after
+  /// the new recovery key.
+  const [thenKeys, setThenKeys] = useState(false);
   const copying = useCopy(home.address, "address");
-  const close = () => setOpen(null);
+  const close = () => {
+    setThenKeys(false);
+    setOpen(null);
+  };
+  /// A new recovery key ended what the friends had, while it is at hand.
+  const afterKey = () => (thenKeys ? setOpen("keys") : home.helpers?.ended ? setOpen("helpers") : close());
   return (
     <>
       <Setting
@@ -182,6 +191,14 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
           Change…
         </button>
       </Setting>
+      <HelpersSetting
+        screen={screen}
+        home={home}
+        onDistrust={() => {
+          setThenKeys(true);
+          setOpen("recovery");
+        }}
+      />
       <h4 className="dialog-section">Home server</h4>
       <Setting name="Move home" about="Take your account to another server you're a member of.">
         <button type="button" aria-label="Move home…" onClick={() => setOpen("move")}>
@@ -201,7 +218,8 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
         </button>
       </Setting>
       {open === "recovery" && <NewRecoveryKey client={client} state={screen.recoveryState} onMade={() => setOpen("save")} onClose={close} />}
-      {open === "save" && <SaveRecoveryKey screen={screen} onClose={close} />}
+      {open === "save" && <SaveRecoveryKey screen={screen} onClose={afterKey} />}
+      {open === "helpers" && <ChooseHelpers screen={screen} home={home} onClose={close} />}
       {open === "check" && <CheckRecoveryKey client={client} onClose={close} />}
       {open === "keys" && <ChangeKeys onClose={close} />}
       {open === "password" && <ChangePassword home={home} onClose={close} />}
@@ -397,6 +415,10 @@ export function ChangeKeys({ onClose }: { onClose: () => void }) {
   /// The server left out some of the account's lists: asked again, the
   /// change goes on without them.
   const [lost, setLost] = useState(false);
+  const screen = useSyncExternalStore(client.subscribeScreen, client.screen);
+  const [chosen] = useState(() => !!screen?.home?.helpers?.set || !!screen?.home?.helpers?.ended);
+  /// The new keys ended what the friends had, while the recovery key is here.
+  const [again, setAgain] = useState(false);
   useEffect(() => {
     Promise.all([client.request<{ password: boolean; names: string[]; keyHere: boolean }>({ op: "keyChangeNeeds" }), passkeysLikely()])
       .then(([account, passkey]) => setNeeds({ password: account.password || !passkey, passkey, names: account.names, keyHere: account.keyHere }))
@@ -428,7 +450,8 @@ export function ChangeKeys({ onClose }: { onClose: () => void }) {
         setStage("working");
       }
       const left = await client.request<string | null>({ op: "changeKeysFinish", passkey });
-      onClose();
+      if (chosen) setAgain(true);
+      else onClose();
       if (left) showLast({ key: left, after: "Your keys were changed" });
       say("Your keys were changed. Every other device was signed out and deletes what it kept.");
     } catch (e) {
@@ -447,6 +470,7 @@ export function ChangeKeys({ onClose }: { onClose: () => void }) {
   }
 
   const busy = stage !== "form";
+  if (again && screen?.home) return <ChooseHelpers screen={screen} home={screen.home} recovery={recovery} onClose={onClose} />;
   return (
     <Dialog title="Change keys" onClose={onClose}>
       <form onSubmit={submit} className="stack">

@@ -226,6 +226,8 @@ import { legible } from "./legible";
 import { matches, terms, words } from "./search";
 import { Views } from "./views";
 import { isEmoji, oneLine, type MemberStatus, type Presence, type StatusEntry } from "./status";
+import { Helpers, type HelperEntry } from "./helpers";
+import { P } from "./permissions";
 import { isStrict, STRICT_CHOICES, strictOf, type Strict, type StrictChoice, type StrictEntry } from "./strict";
 import { Statuses, type Place as StatusPlace } from "./statuses";
 import { end, Saver, type Keep } from "./saver";
@@ -3367,6 +3369,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
           void syncInbox();
           void readVault();
           void readNotices();
+          void helpers.read();
           void startDms().catch((error: unknown) => console.warn("moose: direct conversations not started yet:", error));
         }
         changed = true;
@@ -3407,6 +3410,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         void syncInbox();
         void readVault();
         void readNotices();
+        void helpers.read();
         void lookForRemoval();
         break;
       case "changed":
@@ -4009,6 +4013,7 @@ function received(
     if (event.targetRef) takeDeletion(where, k, event.channel, event.deletion.target, event.sender, event.targetRef);
     return null;
   }
+  helpers.wrote(b64OfHex(k.screen.view?.community?.members.find((m) => m.id === event.sender)?.identity ?? event.sender) ?? "", event.sentAt * 1000);
   let m: KeptMessage = asLeft({
     id: event.id,
     channel: event.channel,
@@ -8339,6 +8344,7 @@ function homeScreen(): HomeScreen | null {
     ...(ownsServer(home) && home.hostState ? { hostState: named(home, home.hostState) } : {}),
     ...(passwordKnown === false && !movedTo() ? { noPassword: true } : {}),
     signedOut: signedOut.filter((d) => !info(keysOf(saved!).document).devices.some((l) => l.device === d.device)),
+    helpers: helpers.screen(),
     notice: homeNotice,
   };
 }
@@ -10540,6 +10546,110 @@ async function deliver(
   return { refused: error?.message ?? noAnswer(domain, response.status) };
 }
 
+// -- Getting back in through friends -------------------------------------------
+
+/// Whether `f` runs this account's home, as far as its community says.
+function runsHome(f: FriendEntry): boolean {
+  const community = saved?.home ? conns.get(saved.home)?.screen.view?.community : null;
+  const them = community?.members.find((m) => m.identity === hexOf(f.identity));
+  if (!community || !them) return false;
+  const held = community.roles.filter((r) => r.everyone || them.roles.includes(r.id));
+  return them.owner || held.some((r) => (BigInt(r.permissions) & P.administrator) !== 0n);
+}
+
+/// The first text channel of the direct conversation with `f`, and what was
+/// written there as far as this device shows it.
+function chatWith(f: FriendEntry) {
+  const space = f.dm ? findSpace(f.dm) : null;
+  const channel = conversationChannel(space?.screen.view ?? null);
+  return space && channel && !readOnly(space) ? { space, channel: channel.id } : null;
+}
+
+const helpers = new Helpers({
+  me() {
+    if (!saved?.token || movedTo()) return null;
+    const { identitySeed, document } = keysOf(saved);
+    const { identity, address } = info(document);
+    return { seed: identitySeed, identity, address };
+  },
+  list: () => saved?.helpers ?? [],
+  async mark(id, on, fields) {
+    if (!saved) return;
+    saved.helpers = JSON.parse(mark_entry(JSON.stringify(saved.helpers ?? []), "id", id, on, Date.now(), JSON.stringify(fields))) as HelperEntry[];
+    await persist();
+    void syncVault("helpers");
+  },
+  account: (method, path, body) => account(method, path, body),
+  refusal: async (response) => void (await refusal(response)),
+  async post(domain, path, body) {
+    const own = domain === null || (saved && domain === serverName(saved.home));
+    try {
+      return await fetch(`${own ? "" : originOf(domain)}${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(HOME_TIMEOUT_MS),
+      });
+    } catch {
+      throw new Problem(own ? "Can't reach your server. Check your connection and try again." : `${domain} can't be reached right now. Try again in a moment.`);
+    }
+  },
+  order: (recovery, order, digest) => recovery_order(recovery, location.hostname, order, digest, saved!.token!),
+  unsaved: unsavedRecovery,
+  friends: shownFriends,
+  trouble(f) {
+    if (!isVerified(f.identity)) return present(saved?.verified ?? []).some((v) => v.changedTo === f.identity) ? "changed" : "unverified";
+    return runsHome(f) ? "runs" : null;
+  },
+  ownServer: () => ownsServer(saved?.home ? conns.get(saved.home) : undefined),
+  async wroteSince(f, since) {
+    const { screen } = chatWith(f)?.space ?? {};
+    const me = screen?.view?.me;
+    return Object.values(screen?.messages ?? {}).some((l) => l.some((m) => m.sender !== me && Math.max(m.sentAt, m.serverTime) * 1000 > since));
+  },
+  async write(f, text) {
+    const chat = chatWith(f);
+    if (!chat) return false;
+    try {
+      await serve({ op: "send", key: crypto.randomUUID(), channel: chat.channel, conversation: f.dm!, text });
+      return true;
+    } catch (error) {
+      console.warn("moose: the friend who asks for help wasn't written to:", error);
+      return false;
+    }
+  },
+  notices: (kind) => accountNotices.filter((n) => n.kind === kind && !answeredNotices.has(n.id)).map((n) => n.id),
+  loadRequest: async () => store?.loadAsking(),
+  async saveRequest(request) {
+    if (!store) throw new Problem("This browser can't save anything for this site. Allow site data and try again.");
+    await store.saveAsking(request);
+  },
+  nameHere: (typed) => namesHere(typed)[0] ?? "",
+  signIn: (name, recovery, password) => signInRecovery(name, recovery, password, undefined, true),
+  replaceKeys: replaceAfterFriends,
+  finishing: () => !!saved?.cameBack && saved.cameBack.identity === info(keysOf(saved).document).identity,
+  push,
+  problem: (message) => new Problem(message),
+});
+
+/// After friends gave the account back: a new recovery key first, as the old
+/// one opened what they held, then new keys, which signs every other device
+/// out. Goes on where it stopped.
+async function replaceAfterFriends(password: string): Promise<string | null> {
+  if (!saved?.cameBack) return null;
+  const { recovery } = saved.cameBack;
+  await settleRecoveryChange();
+  if (isRecoveryKey(recovery)) await changeRecovery(recovery);
+  const fresh = unsavedRecovery();
+  if (!fresh) throw new Problem("Change your keys under Settings › Account, with the recovery key you saved.");
+  await serve({ op: "changeKeysStart", recovery: fresh, passkey: false, password, anyway: true });
+  const left = (await serve({ op: "changeKeysFinish", passkey: null })) as string | null;
+  if (saved) delete saved.cameBack;
+  await persist();
+  push();
+  return left;
+}
+
 // -- The shared server list ---------------------------------------------------
 
 let syncing: Promise<void> = Promise.resolve();
@@ -10670,7 +10780,7 @@ async function syncOnce() {
   await syncVault("servers", listing);
 }
 
-type VaultList = "servers" | "friends" | "conversations" | "verified" | "blocked" | "places" | "members" | "status" | "strict";
+type VaultList = "servers" | "friends" | "conversations" | "verified" | "blocked" | "places" | "members" | "status" | "strict" | "helpers";
 
 /// `items`, the account's vault as its home gave it just now.
 function noteVault(items: VaultItem[]): VaultItem[] {
@@ -10685,7 +10795,7 @@ function noteVault(items: VaultItem[]): VaultItem[] {
 /// In the order a reading takes them: the keys communities open with, then
 /// the conversations, as one another device took off the list is deleted
 /// here however soon this page closes again.
-const VAULT_LISTS: Exclude<VaultList, "servers">[] = ["members", "conversations", "friends", "verified", "blocked", "places", "status", "strict"];
+const VAULT_LISTS: Exclude<VaultList, "servers">[] = ["members", "conversations", "friends", "verified", "blocked", "places", "status", "strict", "helpers"];
 
 const ENTRY_KEY: Record<Exclude<VaultList, "servers">, string> = {
   friends: "identity",
@@ -10696,6 +10806,7 @@ const ENTRY_KEY: Record<Exclude<VaultList, "servers">, string> = {
   places: "place",
   status: "kind",
   strict: "choice",
+  helpers: "id",
 };
 
 /// Two copies of a list in one.
@@ -11025,6 +11136,8 @@ async function takeList(item: VaultList, merged: string, same: boolean) {
     const before = strictOf(saved.strict);
     saved.strict = JSON.parse(merged) as StrictEntry[];
     strictChanged(before);
+  } else if (item === "helpers") {
+    saved.helpers = JSON.parse(merged) as HelperEntry[];
   } else {
     saved.conversations = JSON.parse(merged) as ConversationEntry[];
     // One another device took off the list goes from this one too, with
@@ -13179,6 +13292,7 @@ async function signedInBy(
   if (device.pending) return signInWith(session, device.pending, vaultKey, items, how);
   await onlyOwn(session);
   if (!saved) return;
+  if (how.cameBack) saved.cameBack = { recovery: how.cameBack, identity: info(keysOf(saved).document).identity };
   saved.vaultKey = vaultKey;
   await signedInAgain(session.token, session.name);
 }
@@ -13207,6 +13321,8 @@ interface SignInWays {
   anyway?: boolean;
   /// The person gave the account's password here.
   byPassword?: true;
+  /// The recovery key that friends gave back for it.
+  cameBack?: string;
 }
 
 /// Goes on with the sign-in that was stopped, after reading the vault again.
@@ -13233,7 +13349,7 @@ async function signInWith(
   items: VaultItem[],
   how: SignInWays,
 ) {
-  const { inviteCode, seen, anyway, byPassword } = how;
+  const { inviteCode, seen, anyway, byPassword, cameBack } = how;
   const open = (item: string, ciphertext: string) => new TextDecoder().decode(vault_open(vaultKey, item, ciphertext));
   /// What `item` holds; null where the home left it out, or gave something
   /// that doesn't open.
@@ -13349,6 +13465,7 @@ async function signInWith(
     ...(seen ? { vaultSeen: { ...seen, lacks: lacksAll(seen) } } : {}),
     ...(listsFrom ? { listsFrom } : {}),
     ...(byPassword ? { keyStore: byPassword } : {}),
+    ...(cameBack ? { cameBack: { recovery: cameBack, identity: info(document).identity } } : {}),
     // The person was told just now.
     ...(anyway ? { olderLists: { at: Date.now(), back: false, done: true }, listsAnyway: true } : {}),
   };
@@ -13366,6 +13483,7 @@ async function signInWith(
   void syncVault("places");
   void syncVault("status");
   void syncVault("strict");
+  void syncVault("helpers");
   void syncVault("conversations");
 }
 
@@ -13410,7 +13528,7 @@ async function underItsName<T>(asTyped: string, signIn: (name: string) => Promis
 
 /// Signs in with the recovery key to the account whose name was typed, for
 /// someone who has no other way in, and sets `password` as one.
-async function signInRecovery(asTyped: string, recovery: string, password: string, inviteCode?: string) {
+async function signInRecovery(asTyped: string, recovery: string, password: string, inviteCode?: string, byFriends = false) {
   const problem = await passwordProblem(password, [asTyped]);
   if (problem) throw new Problem(problem);
   try {
@@ -13435,7 +13553,7 @@ async function signInRecovery(asTyped: string, recovery: string, password: strin
     await setPassword(session.token, vaultKey, password, (upload) => ({
       recovery: recovery_order(recovery, location.hostname, "password", upload, session.token),
     }));
-    await signedInBy(session, device, vaultKey, items, { inviteCode, byPassword: true });
+    await signedInBy(session, device, vaultKey, items, { inviteCode, byPassword: true, ...(byFriends ? { cameBack: recovery } : {}) });
     await typedRecovery();
   } catch (e) {
     if (!(e instanceof Problem && e.code === LISTS_OLDER)) void signOut(session.token);
@@ -13494,6 +13612,7 @@ const ITEM_NAMES: Record<string, string> = {
   places: "notification choices",
   status: "your status",
   strict: "stricter choices",
+  helpers: "the friends who can get you back in",
   profile: "your profile's key",
 };
 
@@ -14600,6 +14719,7 @@ async function handOver(port: MessagePort): Promise<boolean> {
     places: saved.places,
     status: saved.status,
     strict: saved.strict,
+    helpers: saved.helpers,
     conversations: saved.conversations,
     profileKey: saved.profileKey,
     profile: profiles.get(info(keys.document).address)?.profile ?? null,
@@ -14649,12 +14769,12 @@ async function takeHandover(port: MessagePort, from: string): Promise<{ address:
 /// The vault of an account made from what a device holds of it, whose seed
 /// is `deviceSeed` and which had `seen` a vault with the same key.
 function sealedLists(vaultKey: string, held: Omit<Handover, "profile"> & Pick<Saved, "cameFrom">, deviceSeed: string, seen?: VaultSeen) {
-  const { identitySeed, document, changedAt, list, friends, verified = [], blocked = [], places = [], status = [], strict = [], conversations, profileKey, members } = held;
+  const { identitySeed, document, changedAt, list, friends, verified = [], blocked = [], places = [], status = [], strict = [], helpers = [], conversations, profileKey, members } = held;
   return sealedVault(
     vaultKey,
     {
       identity: { identitySeed, document, ...(changedAt ? { changedAt } : {}), ...cameFrom(held) },
-      ...{ servers: list, friends, verified, blocked, places, status, strict, conversations },
+      ...{ servers: list, friends, verified, blocked, places, status, strict, helpers, conversations },
       ...(profileKey ? { profile: { key: profileKey } } : {}),
       ...(members ? { members } : {}),
     },
@@ -14753,6 +14873,7 @@ function accountMade(admission: Admission) {
   void syncVault("places");
   void syncVault("status");
   void syncVault("strict");
+  void syncVault("helpers");
   void syncVault("conversations");
 }
 
@@ -15806,6 +15927,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       push();
       return null;
     }
+    case "helpers":
+      return helpers.handle(request.ask);
     case "strict":
       chooseStrict(request.choices, request.on);
       return null;
@@ -16501,6 +16624,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       try {
         const last = await finishKeyChange(change, request.passkey);
         await typedRecovery(change.shown);
+        void helpers.read();
         return last;
       } finally {
         change.password?.registration.free();
@@ -16525,6 +16649,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return null;
     case "changeRecovery":
       await changeRecovery(request.recovery);
+      await helpers.read();
       return null;
     case "saveProfile":
       await saveProfile(request);

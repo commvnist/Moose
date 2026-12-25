@@ -126,6 +126,13 @@ pub enum RecoveryOrder<'a> {
     Password(&'a [u8]),
     /// The account with this identity key is deleted.
     Delete(&'a PublicKey),
+    /// The set of helpers with this digest
+    /// ([`crate::helpers::HelperSet::digest`]) takes the place of the
+    /// account's.
+    Helpers(&'a [u8; 32]),
+    /// Helpers are dropped at once, those of this digest
+    /// ([`crate::helpers::drop_digest`]).
+    DropHelpers(&'a [u8; 32]),
 }
 
 impl RecoveryOrder<'_> {
@@ -139,6 +146,8 @@ impl RecoveryOrder<'_> {
             Self::SignIn(challenge) => ("sign-in", *challenge),
             Self::Password(upload) => ("password", Sha256::digest(upload).into()),
             Self::Delete(identity) => ("delete", *identity.as_bytes()),
+            Self::Helpers(digest) => ("helpers", *digest),
+            Self::DropHelpers(digest) => ("drop-helpers", *digest),
         };
         let mut body = server.as_str().as_bytes().to_vec();
         body.push(0);
