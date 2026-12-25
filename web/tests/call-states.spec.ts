@@ -470,6 +470,45 @@ test("whoever left a call for someone let into its channel sees who it was, and 
   expect(await app.asked("sendAnyway")).toHaveLength(1);
 });
 
+test("a call that reaches the server but can't get through names the network, by hand and once every try is used up", async ({ page }) => {
+  const app = await open(page);
+  const { bar } = app;
+  const fails = (signalled: boolean) =>
+    app.lk(`(lk) => { lk.hold = new Promise((_, no) => (lk.go = no)); lk.signalled = ${signalled}; }` as never);
+  const goes = async () => {
+    await expect.poll(() => app.lk((lk) => lk.joins)).toBe(app.tokens);
+    await app.lk((lk) => { if (lk.signalled) lk.room.handlers.SignalConnected(); lk.go(new Error("no way through")); });
+  };
+  await app.call();
+  await fails(false);
+  await token(app);
+  await goes();
+  await expect(bar).toContainText("Check your connection");
+
+  await bar.getByRole("button", { name: "Try again" }).click();
+  await fails(true);
+  await token(app);
+  await goes();
+  await expect(bar).toContainText("Your network seems to block calls. Try another one, such as mobile data.");
+  await expect(bar).not.toContainText("Check your connection");
+
+  // Moved to such a network in the middle of a call.
+  await app.lk((lk) => { lk.hold = null; });
+  await bar.getByRole("button", { name: "Try again" }).click();
+  await token(app);
+  await keys(app, ["mine", ME]);
+  await expect(app.state).toHaveText("Calling…");
+  await app.lk((lk) => { lk.room.handlers.Disconnected(9); });
+  for (let i = 1; i <= 5; i++) {
+    await expect(app.state).toContainText(`try ${i}`);
+    await fails(true);
+    await page.clock.runFor(16_000);
+    await token(app);
+    await goes();
+  }
+  await expect(bar).toContainText("Your network seems to block calls.");
+});
+
 test("someone verified carries the mark in a call, by the key they have everywhere", async ({ page }) => {
   const known = "03".repeat(32);
   const names = { [ANA]: { name: "Ana", address: "ana@here.example", identity: known }, [ME]: { name: "Ben", address: "ben@here.example", identity: ME } };

@@ -140,6 +140,13 @@ function validFrom(token: string): number {
 const LOST = "The connection to the call server was lost.";
 const UNANSWERED = "The server didn't answer. Check your connection, then try again.";
 const UNREACHED = "The call server can't be reached. Check your connection, then try again.";
+/// The same address carries messages and the call server's first answer, so
+/// one that let those through and not the call is most likely the network.
+const BLOCKED = "Your network seems to block calls. Try another one, such as mobile data.";
+
+/// Why `state`'s call never connected. The owner's own test of the call
+/// server says elsewhere what to do.
+const unreached = ({ signalled, place }: CallState) => (signalled && !place.test ? BLOCKED : UNREACHED);
 
 type LiveKit = typeof import("livekit-client");
 
@@ -627,7 +634,7 @@ export class Calls {
     if (this.live !== live) return;
     const attempt = live.tries.next();
     if (attempt === null) {
-      await this.end({ how: "dropped", text: "We tried to reconnect, but couldn't." });
+      await this.end({ how: "dropped", text: live.rejoin && live.state.signalled ? BLOCKED : "We tried to reconnect, but couldn't." });
       return;
     }
     const { place, muted, deafened, mutedBeforeDeafen, calling, cameraStopped, sharingStopped } = live.state;
@@ -1096,14 +1103,14 @@ export class Calls {
         const established = live.state.status !== "connecting";
         if (established && rejoins(reason, DisconnectReason)) void this.dropped(live);
         else if (reason === DisconnectReason.PARTICIPANT_REMOVED) void this.end({ how: "removed", text: "You were taken out of it." });
-        else void this.end({ ...(established ? { how: "dropped", text: LOST } : { how: "failed", text: UNREACHED }) });
+        else void this.end({ ...(established ? { how: "dropped", text: LOST } : { how: "failed", text: unreached(live.state) }) });
       });
     try {
       await room.setE2EEEnabled(true);
       await room.connect(url, token);
     } catch (e) {
       console.error("the call couldn't connect", e);
-      if (this.live === live) await this.failed(live, UNREACHED);
+      if (this.live === live) await this.failed(live, unreached(live.state));
       return;
     }
     if (this.live !== live) {
