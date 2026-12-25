@@ -234,6 +234,8 @@ test("people of a private server sign up, link a device, share files and calls, 
   let bea = await beas.newPage();
   await bea.goto(invite);
   plain(bea);
+  // In the app it needs the way in as well, which this page has from its visitor.
+  await expect(bea.getByRole("link", { name: "Open this invite in the app" })).toHaveAttribute("href", invite.replace("https:", "moose:"));
   await bea.getByLabel("What should people call you?").fill("Bea");
   await bea.getByLabel("Choose a password").fill("correct horse battery");
   await bea.getByRole("button", { name: /^Join/ }).last().click();

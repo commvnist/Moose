@@ -84,6 +84,7 @@ import { UNOPENABLE, cutToSize, openFile, padFile, paddedSize, putSealed, sealFi
 import { FileSecrets, WrongLength, readSealed } from "./fileRead";
 import { cleaned, personName, thingName, visible } from "./clean";
 import { plain } from "./markdown";
+import { createPrivate, keepClosed } from "./privateChannel";
 import { recentOf, remove, type Hands } from "./removal";
 import type {
   AccountChange,
@@ -16129,9 +16130,17 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     }
     case "act": {
       const c = shown(on);
-      const { failures } = c.screen;
       if (cantTake(c)) return false;
       c.screen.notice = null;
+      try {
+        await keepClosed(handsOn(c), request.action);
+      } catch (error) {
+        c.screen.notice = (error as Error).message;
+        c.screen.failures += 1;
+        push();
+        return false;
+      }
+      const { failures } = c.screen;
       engineOf(c)!.act(JSON.stringify(request.action), Date.now());
       flush(c);
       push();
@@ -16220,6 +16229,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       // Known before the link is made: one without the door opens nothing.
       await isHidden(c.community?.host ?? c.host);
       c.screen.notice = null;
+      const hands = handsOn(c);
       let code: string | null = null;
       try {
         code = engineOf(c)!.create_invite(request.hours, request.maxUses, Date.now());
@@ -16229,6 +16239,9 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       flush(c);
       push();
       if (code === null) throw new Problem(c.screen.notice ?? "The invite couldn't be made.");
+      // Whoever gets it may open it at once.
+      const { refused, waiting } = await hands.settled();
+      if (refused || waiting) throw new Problem(refused ?? "The server hasn't answered, so there is no link yet. Try again once you're connected.");
       const root = c.screen.view?.community?.root;
       // At a hub the community moved to, the link names its space there.
       const at = c.community;
@@ -16243,8 +16256,20 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       }
       return linkFor(named);
     }
-    case "invites":
-      return invitesOf(shown(on, "reads"));
+    case "createPrivateChannel": {
+      const c = shown(on);
+      if (cantTake(c)) throw new Problem(c.screen.notice!);
+      c.screen.notice = null;
+      const left = await createPrivate(handsOn(c), request.channel);
+      push();
+      return left;
+    }
+    case "invites": {
+      const c = shown(on, "reads");
+      // The links it gives need the door, as a new one does.
+      await isHidden(c.community?.host ?? c.host);
+      return invitesOf(c);
+    }
     case "recentOf":
       return recentOf(handsOn(shown(on, "reads")), request.member, Math.floor(Date.now() / 1000));
     case "remove": {

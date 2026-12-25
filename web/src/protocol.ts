@@ -6,6 +6,7 @@
 import type { Change } from "./changes";
 import type { KeyStoreAnswer, KeyStoreCall, KeyStoreError, KeyStoreKind } from "./keyStore";
 import type { PlaceEntry } from "./levels";
+import type { NewChannel } from "./privateChannel";
 import type { Choice, MemberStatus, OwnStatus, Presence, StatusEntry } from "./status";
 import type { Strict, StrictChoice, StrictEntry } from "./strict";
 import type { BlockedEntry, ConversationEntry, FriendEntry, ListEntry, MemberEntry, SearchHit, SearchResult, VerifiedEntry } from "./store";
@@ -258,6 +259,10 @@ export type Request =
   | { op: "fetchReports" }
   | { op: "closeReport"; id: number }
   | { op: "createInvite"; hours: number; maxUses: number }
+  /// Makes a channel nobody but this member, the owner and administrators
+  /// ever saw (privateChannel.ts). Answers what is left to do by hand, or
+  /// null.
+  | { op: "createPrivateChannel"; channel: NewChannel }
   /// The shown community's invites, newest first: Invite[].
   | { op: "invites" }
   /// How many messages of `member` this account could delete, by age:
@@ -614,7 +619,8 @@ export type Action =
   | { kind: "deleteRole"; role: number }
   | { kind: "moveRole"; role: number; position: number }
   | { kind: "setMemberRoles"; member: string; roles: number[] }
-  | { kind: "setOverwrite"; channel: number; role?: number; member?: string; allow: number; deny: number }
+  /// Of a channel, or of a category for the channels that follow it.
+  | ({ kind: "setOverwrite" } & ({ channel: number } | { category: number }) & { role?: number; member?: string; allow: number; deny: number })
   | { kind: "kick"; member: string; reason?: string }
   | { kind: "ban"; member: string; reason?: string }
   | { kind: "unban"; member: string }
@@ -895,6 +901,7 @@ export interface Category {
   id: number;
   name: string;
   position: number;
+  overwrites: Overwrite[];
 }
 
 export interface Member {
