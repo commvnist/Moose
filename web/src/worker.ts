@@ -9215,6 +9215,7 @@ async function checkKeys() {
   if (!saved) return;
   findOtherPins();
   await keyChecks.claims(claimsOf([...new Set([...shownFriends(), ...otherPins].map((p) => p.address))]));
+  await keyChecks.again();
 }
 
 /// Stops an adding whose answer names another key than this account's friend
@@ -9227,7 +9228,8 @@ async function nobodyElse(who: Found, anyway: boolean) {
   // What was answered may be from before they changed their keys.
   const now = await answerOf(who.address, true);
   if (now.identity !== who.identity) throw new Problem(`${who.address} has just changed. Try again.`);
-  against = (await keyChecks.against(who.address, now.held, claimsOf([who.address]))) ?? against;
+  against = await keyChecks.against(who.address, now.held, claimsOf([who.address]));
+  if (!against) return;
   const { shows, sure } = against;
   const home = domainOf(who.address);
   const problem = new Problem(
