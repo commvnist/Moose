@@ -1,0 +1,269 @@
+// @ts-check
+// Which release the app installs by itself, and when, and that it is the
+// file that was signed. The first table is Android's too (ReleasesTest.java).
+
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { after, test } from "node:test";
+import { argsAgain, due, Installs, look, ownFile, replaceAppImage, toSay, withoutRoom } from "../src/install.js";
+import { keys } from "./website.js";
+
+const HOUR = 3600_000;
+const DAY = 24 * HOUR;
+const signing = keys();
+const folders = /** @type {string[]} */ ([]);
+after(() => {
+  signing.remove();
+  for (const dir of folders) rmSync(dir, { recursive: true, force: true });
+});
+const folder = () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "moose-install-"));
+  folders.push(dir);
+  return dir;
+};
+
+/** Looks at `days` one after another, each the versions offered then as
+ * "version" or "version:other files" or "version!" (urgent), the newest
+ * first, at `at`; "?" is no answer. Gives what is due after each.
+ * @param {[number, string][]} days
+ */
+async function looks(days, current = "1.0.0", failed = null) {
+  /** @type {import("../src/install.js").Waiting[]} */
+  let waiting = [];
+  const found = [];
+  for (const [at, offered] of days) {
+    const its = new Map(offered.split(" ").map((o) => [o.replace(/[:!?].*/, ""), o]));
+    const ask = async (/** @type {string} */ version) => {
+      const one = its.get(version);
+      if (!one) return /** @type {const} */ ("gone");
+      return one.endsWith("?") ? null : { sums: one.replace("!", ""), urgent: one.endsWith("!") };
+    };
+    waiting = await look(waiting, { now: at, current, newest: [...its.keys()][0], ask });
+    found.push(due(waiting, failed)?.version ?? "-");
+  }
+  return found.join(" ");
+}
+
+test("a release is due once it was seen, unchanged, for three days", async () => {
+  const T = 1_800_000_000_000;
+  /** @type {[string, [number, string][], string][]} */
+  const table = [
+    ["after three days", [[T, "1.1.0"], [T + DAY, "1.1.0"], [T + 2 * DAY, "1.1.0"], [T + 3 * DAY, "1.1.0"]], "- - - 1.1.0"],
+    ["one each day doesn't start the wait anew", [[T, "1.1.0"], [T + DAY, "1.2.0 1.1.0"], [T + 2 * DAY, "1.3.0 1.2.0 1.1.0"], [T + 3 * DAY, "1.4.0 1.3.0 1.2.0 1.1.0"], [T + 4 * DAY, "1.4.0 1.3.0 1.2.0 1.1.0"]], "- - - 1.1.0 1.2.0"],
+    ["taken back", [[T, "1.1.0"], [T + DAY, "1.1.0"], [T + 2 * DAY, "1.0.0"], [T + 3 * DAY, "1.1.0"], [T + 4 * DAY, "1.1.0"]], "- - - - -"],
+    ["other files under the same version", [[T, "1.1.0"], [T + DAY, "1.1.0"], [T + 2 * DAY, "1.1.0:x"], [T + 3 * DAY, "1.1.0:x"], [T + 5 * DAY, "1.1.0:x"]], "- - - - -"],
+    ["marked urgent", [[T, "1.1.0!"], [T + DAY, "1.1.0!"]], "- 1.1.0"],
+    ["no answer counts for nothing", [[T, "1.1.0"], [T + DAY, "1.1.0?"], [T + 2 * DAY, "1.1.0?"], [T + 3 * DAY, "1.1.0?"], [T + 4 * DAY, "1.1.0"]], "- - - - -"],
+    ["the clock put forward", [[T, "1.1.0"], [T + 900 * DAY, "1.1.0"], [T + 900 * DAY + HOUR, "1.1.0"]], "- - -"],
+    ["the clock put back", [[T, "1.1.0"], [T - 900 * DAY, "1.1.0"], [T - 899 * DAY, "1.1.0"], [T - 898 * DAY, "1.1.0"], [T - 897 * DAY, "1.1.0"]], "- - - - 1.1.0"],
+    ["first seen with the clock at 1970", [[0, "1.1.0"], [T, "1.1.0"], [T + HOUR, "1.1.0"]], "- - -"],
+    ["the same and older ones", [[T, "1.0.0 0.9.0"], [T + 9 * DAY, "1.0.0 0.9.0"], [T + 18 * DAY, "0.9.0"]], "- - -"],
+    ["two hours early on the last day", [[T, "1.1.0"], [T + DAY, "1.1.0"], [T + 2 * DAY, "1.1.0"], [T + 3 * DAY - 2 * HOUR, "1.1.0"]], "- - - 1.1.0"],
+  ];
+  for (const [what, days, expected] of table) assert.equal(await looks(days), expected, what);
+  const three = /** @type {[number, string][]} */ ([0, 1, 2, 3].map((d) => [T + d * DAY, "1.2.0 1.1.0"]));
+  assert.equal(await looks(three, "1.0.0", /** @type {any} */ ("1.2.0")), "- - - -", "nor the one that failed, nor one below it");
+});
+
+/// A release as its page holds it, with an installer of `body`.
+function offered(/** @type {string} */ version, body = `installer of ${version}`, more = "", key = "release") {
+  const hash = (/** @type {string} */ text) => createHash("sha256").update(text).digest("hex");
+  const about = `Moose v${version}\ncommit ${"a".repeat(40)}\ndate 2027-01-20\n${more}`;
+  const sums = `${hash(about)}  RELEASE\n${hash(body)}  app.exe\n`;
+  return /** @type {Record<string, string>} */ ({ RELEASE: about, "app.exe": body, SHA256SUMS: sums, "SHA256SUMS.sig": signing.sign(sums, key) });
+}
+
+/// The app's updates over releases that `page` holds, the newest its first.
+function app(/** @type {Record<string, Record<string, string>>} */ page, dir = folder(), current = "1.0.0") {
+  const at = { now: 1_800_000_000_000, status: 0 };
+  const installs = new Installs({
+    dir,
+    name: "app.exe",
+    current,
+    now: () => at.now,
+    signers: async () => signing.signers,
+    newest: async () => Object.keys(page)[0] ?? null,
+    get: async (version, file, take) => {
+      if (at.status) return at.status;
+      const text = page[version]?.[file];
+      if (text === undefined) return 404;
+      for (let i = 0; i < text.length; i += 7) take(Buffer.from(text.slice(i, i + 7)));
+      return 200;
+    },
+  });
+  return { installs, at, dir };
+}
+
+const files = (/** @type {string} */ dir) => readdirSync(dir).filter((f) => f !== "updates.json");
+
+test("with the person's yes it is fetched when due, and taken once", async () => {
+  const page = { "1.1.0": offered("1.1.0") };
+  const { installs, at, dir } = app(page);
+  await installs.open();
+  for (let day = 0; day < 4; day++, at.now += DAY) assert.equal(await installs.look(), false);
+  assert.deepEqual(files(dir), [], "without a yes nothing is fetched");
+  await installs.setAuto(true);
+  assert.equal(await installs.look(), true);
+  const taken = await installs.take(true);
+  assert.equal(readFileSync(/** @type {string} */ (taken), "utf8"), "installer of 1.1.0");
+
+  // The old version starts again: it failed, and isn't tried by itself again.
+  const again = app(page, dir);
+  assert.equal(await again.installs.open(), true);
+  again.at.now = at.now + DAY;
+  assert.equal(await again.installs.look(), false);
+  assert.equal(await again.installs.take(false), null);
+  // The person can ask for it, and the next one comes by itself.
+  assert.equal(await again.installs.look(true), true);
+
+  const after = app({ "1.1.0": offered("1.1.0") }, dir, "1.1.0");
+  assert.equal(await after.installs.open(), false);
+  assert.equal(after.installs.kept.ready, null);
+  assert.deepEqual(files(dir), [], "nothing is left once it runs");
+});
+
+test("asked for in the menu, the newest comes without the wait", async () => {
+  const { installs } = app({ "1.2.0": offered("1.2.0"), "1.1.0": offered("1.1.0") });
+  await installs.open();
+  assert.equal(await installs.look(true), true);
+  assert.equal(installs.kept.ready?.version, "1.2.0");
+});
+
+test("nothing but what was signed for that version is taken", async () => {
+  const good = offered("1.1.0");
+  /** @type {Record<string, Record<string, string>>} */
+  const bad = {
+    "another key": offered("1.1.0", undefined, "", "stranger"),
+    "no signature": { ...good, "SHA256SUMS.sig": "" },
+    "another file": { ...good, "app.exe": "installer of 1.1.1" },
+    "a file cut off": { ...good, "app.exe": "installer" },
+    "another RELEASE": { ...good, RELEASE: `${good.RELEASE}urgent yes\n` },
+    "another list": { ...good, SHA256SUMS: `${good.SHA256SUMS}\n` },
+    "an older release under a newer number": offered("0.9.0"),
+  };
+  for (const [what, files_] of Object.entries(bad)) {
+    const { installs, dir } = app({ "1.1.0": files_ });
+    await installs.open();
+    assert.equal(await installs.look(true).catch(() => false), false, what);
+    assert.equal(await installs.take(false), null, what);
+    assert.deepEqual(files(dir), [], what);
+  }
+});
+
+test("what is ready isn't put in place once taken back, changed here, or without an answer", async () => {
+  const page = /** @type {Record<string, Record<string, string>>} */ ({ "1.1.0": offered("1.1.0") });
+  const { installs, at, dir } = app(page);
+  await installs.open();
+  await installs.look(true);
+  at.status = 503;
+  assert.equal(await installs.take(false), null);
+  at.status = 0;
+  assert.ok(installs.kept.ready, "it waits for an answer");
+  writeFileSync(path.join(dir, files(dir)[0]), "something else");
+  assert.equal(await installs.take(false), null);
+  assert.equal(installs.kept.ready, null);
+  await installs.look(true);
+  delete page["1.1.0"];
+  assert.equal(await installs.take(false), null);
+  assert.equal(installs.kept.trying, null);
+});
+
+test("kept notes that can't be read are left out", async () => {
+  const dir = folder();
+  writeFileSync(path.join(dir, "updates.json"), JSON.stringify({ auto: "yes", waiting: [{ version: "9.9.9", sums: "x", waited: 1e12 }], ready: { version: "9.9.9", file: "../x" } }));
+  const { installs } = app({}, dir);
+  await installs.open();
+  assert.deepEqual(installs.kept, { auto: null, waiting: [], ready: null, trying: null, hidden: false, failed: null, asked: null, offered: null });
+});
+
+test("a folder that can't be written to never keeps the app from opening, and is emptied first", async () => {
+  const page = { "1.1.0": offered("1.1.0") };
+  const { installs, dir } = app(page);
+  await installs.open();
+  await installs.look(true);
+  assert.ok(await installs.take(false));
+  // Nothing can be written there any more, as on a full disk.
+  mkdirSync(path.join(dir, "updates.json.tmp"));
+  writeFileSync(path.join(dir, "updates.json.tmp", "x"), "");
+  const cleared = app(page, dir).installs;
+  assert.equal(await cleared.open(), true);
+  assert.deepEqual(files(dir), []);
+  // Still nothing: what was tried is known, and can't be kept.
+  const file = path.join(folder(), "file");
+  writeFileSync(file, "");
+  await cleared.look(true);
+  assert.ok(await cleared.take(false));
+  const full = app(page, dir).installs;
+  full.io.dir = path.join(file, "updates");
+  assert.equal(await full.open(), true);
+  assert.equal(full.kept.ready, null);
+  // Nor where the folder is no folder.
+  const none = app(page, path.join(file, "updates")).installs;
+  assert.equal(await none.open(), false);
+  await assert.rejects(none.look(true));
+  assert.equal(await none.take(false), null);
+});
+
+test("nothing is put in place once the app is looked at meanwhile", async () => {
+  const { installs, dir } = app({ "1.1.0": offered("1.1.0") });
+  await installs.open();
+  await installs.look(true);
+  assert.equal(await installs.take(true, 1000, () => false), null);
+  assert.equal(JSON.parse(readFileSync(path.join(dir, "updates.json"), "utf8")).trying, null);
+  assert.ok(await installs.take(true, 1000, () => true), "later it is");
+});
+
+test("each thing about a version is said once", async () => {
+  const { installs, at } = app({ "1.2.0": offered("1.2.0"), "1.1.0": offered("1.1.0") });
+  const now = { failed: null, asks: false };
+  await installs.open();
+  assert.equal(toSay(installs.kept, now), null);
+  await installs.look();
+  assert.deepEqual(toSay(installs.kept, now), { what: "choose", version: "1.2.0" });
+  await installs.answered("asked", "1.2.0");
+  assert.equal(toSay(installs.kept, now), null, "later is with the next version");
+  installs.kept.asked = "1.1.0";
+  assert.equal(toSay(installs.kept, now)?.what, "choose");
+  await installs.setAuto(false);
+  assert.deepEqual(toSay(installs.kept, now), { what: "tell", version: "1.2.0" });
+  await installs.setAuto(true);
+  for (let day = 0; day < 4; day++, at.now += DAY) await installs.look();
+  assert.equal(toSay(installs.kept, now), null, "it installs itself");
+  assert.deepEqual(toSay(installs.kept, { ...now, asks: true }), { what: "ready", version: "1.2.0" });
+  await installs.answered("offered", "1.2.0");
+  assert.equal(toSay(installs.kept, { ...now, asks: true }), null);
+  assert.deepEqual(toSay(installs.kept, { failed: "1.2.0", asks: true }), { what: "failed", version: "1.2.0" });
+});
+
+test("the room is looked at, and the app starts again as it was started", async () => {
+  const dir = folder();
+  assert.equal(await withoutRoom([dir], 1), null);
+  assert.equal(await withoutRoom([dir], 1e18), dir);
+  assert.equal(await withoutRoom([path.join(dir, "none")], 1e18), null);
+  assert.deepEqual(argsAgain(["/x/moose", "--no-sandbox", "--updated", "moose://a.example/invite#x", "--hidden"]), ["--no-sandbox", "--hidden", "--updated"]);
+});
+
+test("an AppImage is replaced whole, or stays", async () => {
+  const dir = folder();
+  const [from, to] = [path.join(dir, "new"), path.join(dir, "Moose.AppImage")];
+  writeFileSync(from, "new");
+  writeFileSync(to, "old", { mode: 0o755 });
+  await assert.rejects(replaceAppImage(path.join(dir, "none"), to));
+  assert.equal(readFileSync(to, "utf8"), "old");
+  await replaceAppImage(from, to);
+  assert.equal(readFileSync(to, "utf8"), "new");
+  assert.equal(statSync(to).mode & 0o777, 0o755);
+  assert.deepEqual(readdirSync(dir).sort(), ["Moose.AppImage", "new"]);
+});
+
+test("only the app people install for themselves updates itself", () => {
+  const image = { platform: "linux", arch: "x64", appImage: "/home/a/Moose.AppImage", appDir: "/tmp/.mount_a", resources: "/tmp/.mount_a/resources" };
+  assert.equal(ownFile(image), "moose-linux-x64.AppImage");
+  assert.equal(ownFile({ ...image, resources: "/opt/Moose/resources" }), null, "the .deb, started from another AppImage");
+  assert.equal(ownFile({ ...image, arch: "arm64" }), null);
+  assert.equal(ownFile({ platform: "win32", arch: "x64", resources: "C:\\x" }), "moose-windows-x64.exe");
+  assert.equal(ownFile({ platform: "darwin", arch: "x64", resources: "/x" }), null);
+});

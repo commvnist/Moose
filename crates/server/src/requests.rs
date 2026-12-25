@@ -516,9 +516,10 @@ fn is_file(path: &str) -> bool {
 }
 
 /// A conversation's stream to a member's home, which is open for as long as
-/// the member is here and has limits of its own (`relay::Streams`).
+/// the member is here and has limits of its own (`relay::Streams`), or a
+/// phone's line, likewise (`push_line::Lines`).
 fn is_stream(path: &str) -> bool {
-    path.starts_with("/v1/peer/spaces/") && path.ends_with("/listen")
+    path == "/v1/push/listen" || (path.starts_with("/v1/peer/spaces/") && path.ends_with("/listen"))
 }
 
 /// Whether `path` is answered at once whatever else is under way: whether

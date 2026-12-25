@@ -52,6 +52,12 @@ server sees is under [Security model](README.md#security-model).
   With the release key as well, that would be a version of their own, which has
   the whole machine. Turning the buttons off ends this
   ([self-hosting](docs/self-hosting.md#what-the-app-tells-you)).
+- **Updates of the apps.** They install themselves only if a person turns that
+  on, on Android and in the desktop app. Whoever has the release key could then
+  reach those devices (on Windows once the person agrees to that version), no sooner than three days after a release, or one if it
+  is called urgent ([record 0019](docs/adr/0019-updates-that-install-themselves.md)).
+  Before Android 13 the app can't check that key's signature; Android itself
+  checks there, as everywhere, that the app comes from the same maker.
 - **A removed device** still knows the account's keys until its owner uses
   "Change keys".
 - **A suspended account, or a device removed from an account that has had more

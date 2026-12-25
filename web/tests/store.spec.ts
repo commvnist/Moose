@@ -30,12 +30,14 @@ const test = base.extend<{ tab: () => Promise<Page> }>({
           passkey: new Uint8Array(32).fill(1),
           system: new Uint8Array(32).fill(2),
           account: new Uint8Array(32).fill(3),
+          finger: new Uint8Array(32).fill(4),
           "system-pin": await systemPinSecret(secret, new Uint8Array(32).fill(2)),
         };
         const cost = { salt: new Uint8Array(16), m: 1, t: 1, p: 1 };
         const ways: Record<string, object> = {
           pin: { kind: "pin", ...cost, digits: false },
           passkey: { kind: "passkey", credentialId: "c", salt: new Uint8Array(32) },
+          finger: { kind: "finger", sealed: new Uint8Array([4, 4]), salt: new Uint8Array(32) },
           system: { kind: "system" },
           account: { kind: "account", item: "device-key/00" },
           "system-pin": { kind: "system-pin", ...cost },
@@ -1552,6 +1554,74 @@ test("remote wipe takes the account's secret as its second proof", async ({ tab 
     return [...said, await opens("account", home), await opens("system-pin", home)];
   });
   expect(said).toEqual([[2], "opened", "opened", "This lock needs its home server.", "no share", "no share"]);
+});
+
+test("a finger opens beside the PIN, whatever becomes of the PIN, and goes with it", async ({ tab }) => {
+  const page = await tab();
+  const said = await page.evaluate(async () => {
+    const said: unknown[] = [];
+    const change = (proof: unknown, next: object) => store.relock(proof, next, false, null, null).then(() => "changed", (error: Error) => error.message);
+    const kinds = () => is.records("lock").then((all: any) => all.find(([name]: [string]) => name === "lock")[1].ways.map((w: any) => w.kind));
+    await store.save({ home: "here.example" }, []);
+    await is.lock();
+    said.push(await change(null, { ...store.asIs(), finger: is.way("finger") }));
+    said.push(await change(is.proof("pin"), { ...store.asIs(), finger: is.way("finger") }));
+    said.push(await is.opens("finger"), await is.opens("pin"), await is.opens("finger", is.secrets.passkey));
+    // As the page changes a PIN: it names no finger.
+    said.push(await change(is.proof("pin"), { pin: { ...is.way("pin"), secret: is.secrets.passkey }, passkey: null }));
+    said.push(await is.opens("finger"), await is.opens("pin"), await is.opens("pin", is.secrets.passkey));
+    said.push(await change(is.proof("finger"), { pin: "keep", passkey: is.way("passkey") }), await kinds());
+    // Never without a PIN, and never beside what asks for nothing.
+    said.push(await change(is.proof("finger"), { pin: null, passkey: "keep" }), await kinds());
+    said.push(await change(is.proof("passkey"), { passkey: "keep", finger: is.way("finger") }), await kinds());
+    return said;
+  });
+  expect(said).toEqual([
+    "Enter your current PIN or use your passkey.",
+    "changed",
+    "here.example",
+    "here.example",
+    "Your finger or face doesn't open this device.",
+    "changed",
+    "here.example",
+    "That password isn't right.",
+    "here.example",
+    "changed",
+    ["passkey", "finger", "pin"],
+    "changed",
+    ["passkey"],
+    "changed",
+    ["passkey"],
+  ]);
+});
+
+test("a finger has a proof of its own for remote wipe, and opens nothing once the home's share is gone", async ({ tab }) => {
+  const page = await tab();
+  const said = await page.evaluate(async () => {
+    const shares = new Map<string, { share: Uint8Array; auths: string[] }>();
+    const home = {
+      open: async (id: string, auth: Uint8Array) => {
+        const kept = shares.get(id);
+        if (!kept?.auths.includes(auth.join())) throw new Error("no share");
+        return { share: kept.share, failures: 0 };
+      },
+      put: async (id: string, share: Uint8Array, auths: Uint8Array[]) => void shares.set(id, { share, auths: auths.map((a) => a.join()) }),
+      remove: async (id: string) => void shares.delete(id),
+    };
+    await store.save({ home: "here.example" }, []);
+    await is.keep(["system-pin", "account"]);
+    await store.relock(is.proof("system-pin"), { ...store.asIs(), finger: is.way("finger") }, false, null, null);
+    await store.relock(is.proof("system-pin"), { "system-pin": "keep", account: "keep" }, false, home, home);
+    const opens = async (home: unknown) => {
+      const { Store } = await import("/src/store.ts" as string);
+      const fresh = await Store.open();
+      return fresh.unlock(is.proof("finger"), false, home).then(() => "opened", (error: Error) => error.message);
+    };
+    const said = [[...shares.values()].map((s) => s.auths.length), await opens(home), await opens(null)];
+    shares.clear();
+    return [...said, await opens(home)];
+  });
+  expect(said).toEqual([[3], "opened", "This lock needs its home server.", "no share"]);
 });
 
 test("a tab that opened before another set a lock writes nothing under the old key", async ({ tab }) => {

@@ -56,10 +56,15 @@ packages that count as Chromium does (`CHROMIUM` there). Any other, such as
 Huawei's, is let in whatever its age, and the app may then not start: its
 Chromium version is known only once it runs in the app.
 
-The app signs in with a password (OPAQUE: the server never learns it).
-Passkeys in an Android app need each server to publish a Digital Asset
-Links file naming the app and the server to accept the app's origin, so
-the packaged build (`VITE_MOOSE_PACKAGED=1`) doesn't offer them yet.
+The app signs in with a password (OPAQUE: the server never learns it), or from
+Android 14 on with a passkey that the person's passkey app keeps
+(`PasskeyBridge.java`, over Android's own calls). Such an app gives one only
+where the server names Moose in `/.well-known/assetlinks.json`, as servers do
+from 0.16 on: this app, and the certificate releases are signed with. So a debug
+build offers none, and neither does the app with a private server, whose file
+nobody can read without its link. A page can ask for its own server's passkeys
+only. Whether a passkey needs the finger or takes the phone's PIN is up to the
+passkey app.
 
 Room on the phone: the WebView deletes what its pages stored when the phone
 has less free than 2 GB, or a tenth of a smaller disk, unless little is stored
@@ -102,10 +107,14 @@ after 3 seconds; one that gives no sign for 5 seconds is ended with the app's
 process, so that it can't keep the microphone (`Leave.java`).
 
 Notifications: while the app runs, its page hands them to the phone
-(`moosePush`, `web/src/phonePush.ts`). With the app closed they come by
-[UnifiedPush](https://unifiedpush.org): an app the person installs for it, such
-as ntfy, holds the one connection, and the server pushes to the address that
-app gave. No Google service and no library is used, and nothing is asked for
+(`moosePush`, `web/src/phonePush.ts`). With the app closed they come over the
+app's own line to the server (`PushLine.java`, kept open by `LineService.java`;
+record 0018), or by [UnifiedPush](https://unifiedpush.org), as the person
+chooses: an app such as ntfy then holds the connection, and the server pushes
+to the address that app gave. The line looks how long its network lets a quiet
+connection live, between one and four minutes, and opens again by itself after
+a restart, an update or a change of network. Android asks for a notification
+while it is open; tapping it leads to where it can be hidden. No Google service and no library is used, and nothing is asked for
 until somebody turns notifications on. `PushBridge.java`
 registers and keeps what a push needs in the app's private files: its keys
 (RFC 8291, `WebPush.java`), and for each place a random token, its name, and
@@ -136,6 +145,11 @@ app's private storage, and excluded from backups and device transfers.
 Once the person locks the device (Settings › Privacy and security), its key
 is kept only wrapped under a PIN or passphrase (record 0007), the same
 code as the website's.
+
+With a PIN set, a finger or face can open the app too (`FingerBridge.java`). It
+opens a secret that is sealed under a key of the Android Keystore; the key wants
+a finger or face of Android's strong class for each use, never the phone's own
+PIN, and is void once a finger is added or removed. The page asks for the PIN then.
 
 The page can have the phone seal a secret of 32 bytes and open it again
 (`SystemKey.java`), under a key in the Android Keystore that never leaves it,
@@ -186,13 +200,23 @@ phone's old entry under Settings › Privacy and security.
 
 ### When a newer version is out
 
-The app says so once for each version, and offers to open the releases page in
-the browser. It downloads and installs nothing. Without a network it says
-nothing and asks again when you next open it.
+The app says so once for each version, and can install it: in the window
+**Updates**, which opens from that notice, from Settings, and by a long press on
+the app's icon. There you choose whether new versions install by themselves. It
+is off until you turn it on. Android asks once whether Moose may install
+apps; before Android 12 it asks for each update.
 
-To know, it asks `github.com` which release is the newest when you open it.
-Once it has the answer, and you have closed the notice if there was one, it
-doesn't ask again for a day. GitHub learns what it learns from the desktop app
+By itself a version is installed once this phone has seen it on the releases
+page, unchanged, for three days (one day if the release is marked urgent), on
+Wi-Fi, and while you aren't using Moose. **Install now** skips only the wait.
+The app takes only a file that is the release's by its signed list of hashes
+(checked from Android 13 on, `Releases.java`) and by the certificate above
+(`AppUpdate.java`); Android checks the certificate again. One that failed isn't
+tried again by itself, and the window says why, also when there is no room for it. Why it is done this way:
+[record 0019](../docs/adr/0019-updates-that-install-themselves.md).
+
+To know, it asks `github.com` once a day which release is the newest, also
+while the app is closed (`UpdateJob.java`). GitHub learns what it learns from the desktop app
 ([desktop/README.md](../desktop/README.md#when-a-newer-version-is-out)): your
 IP address, and that someone there uses Moose. Only a release asks: a debug
 build, or one signed with a key of your own, couldn't be updated by a release.

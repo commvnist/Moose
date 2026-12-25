@@ -6,6 +6,7 @@
 //! serves the gateway every device connects to.
 
 pub mod account;
+pub mod android;
 pub mod asks;
 pub mod budget;
 pub mod bus;
@@ -45,6 +46,7 @@ pub mod places;
 pub mod presence;
 pub mod profile;
 pub mod push;
+pub mod push_line;
 pub mod relay;
 pub mod replicas;
 pub mod reports;
@@ -328,6 +330,8 @@ pub struct App {
     pub doors: doors::Doors,
     /// Content-free pushes to this server's account's devices.
     pub push: push::Push,
+    /// Phones' own lines for them.
+    pub lines: push_line::Lines,
     /// Devices that may have vanished, and what they would have been woken
     /// for.
     pub missed: missed::Missed,
@@ -490,6 +494,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         network,
         doors: doors::Doors::default(),
         push,
+        lines: push_line::Lines::default(),
         missed: missed::Missed::default(),
         tokens,
         gathered: failover::Gathered::default(),
@@ -663,6 +668,7 @@ pub fn router(app: Arc<App>) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::disable())
                 .layer(axum::middleware::map_response(media::any_origin)),
         )
+        .route("/.well-known/assetlinks.json", get(android::links))
         .route(
             "/.well-known/moose/server",
             get(servers::card).layer(axum::middleware::map_response(account::any_origin)),
@@ -713,6 +719,8 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/v1/push/tokens", post(push::token))
         .route("/v1/push/wake", post(push::wake))
+        .route("/v1/push/listen", get(push_line::listen))
+        .route("/v1/push/heard", post(push_line::heard))
         // From LiveKit inside the deployment only; the proxy answers 404
         // for it from outside, and only LiveKit's signature admits it.
         .route("/v1/livekit/webhook", post(calls::webhook))
@@ -878,6 +886,9 @@ pub async fn serve(
             }
             if let Err(e) = push::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring unrenewed wakes failed; retrying in an hour");
+            }
+            if let Err(e) = push_line::expire(&expiring.pool).await {
+                tracing::warn!(error = %e, "forgetting pushes no phone fetched failed; retrying in an hour");
             }
             if let Err(e) = webhooks::expire(&expiring).await {
                 tracing::warn!(error = %e, "expiring webhook posts failed; retrying in an hour");

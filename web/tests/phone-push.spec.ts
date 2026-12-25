@@ -38,6 +38,9 @@ interface Phone {
   /// The app says there is news after each registration; `anew`: with another address each time.
   news: boolean;
   anew: boolean;
+  own: boolean;
+  others: boolean;
+  awake: boolean;
   /// Every call but `state`, with its values.
   calls: string[][];
 }
@@ -46,7 +49,7 @@ const works = { endpoint: ENDPOINT, p256dh: "p", auth: "a", by: "ntfy" };
 
 async function open(page: Page, notify: NotifyState, phone: Partial<Phone> = {}, path = "/", account = true) {
   await page.addInitScript((given) => {
-    const phone = { allowed: "ask", then: "yes", endpoint: null, calls: [], ...given } as unknown as Phone;
+    const phone = { allowed: "ask", then: "yes", endpoint: null, own: false, others: true, awake: true, calls: [], ...given } as unknown as Phone;
     const bridge = {
       onmessage: null as ((event: { data: string }) => void) | null,
       postMessage(text: string) {
@@ -54,9 +57,10 @@ async function open(page: Page, notify: NotifyState, phone: Partial<Phone> = {},
         const values = rest.map((v) => new TextDecoder().decode(Uint8Array.from(atob(v), (c) => c.charCodeAt(0))));
         if (call !== "state") phone.calls.push([call, ...values]);
         if (call === "allow") phone.allowed = phone.then;
+        if (call === "battery") phone.awake = true;
         if (call === "register" && phone.register.endpoint) phone.endpoint = phone.register.endpoint as string;
-        const state = { allowed: phone.allowed, by: phone.endpoint && "ntfy", endpoint: phone.endpoint, waits: !!phone.waits };
-        const answer = call === "state" || call === "allow" ? state : call === "register" ? phone.register : { ok: true };
+        const state = { allowed: phone.allowed, by: phone.endpoint && "ntfy", endpoint: phone.endpoint, waits: !!phone.waits, own: phone.own, others: phone.others, awake: phone.awake };
+        const answer = ["state", "allow", "battery"].includes(call) ? state : call === "register" ? phone.register : { ok: true };
         if (call === "register" && phone.anew) phone.endpoint = `https://push.example/${phone.calls.length}`;
         if (call === "register" && phone.news) setTimeout(() => dispatchEvent(new Event("moosepush")), 20);
         if (call === phone.silent) return;
@@ -141,7 +145,7 @@ test("the phone is asked for nothing until notifications are turned on, and then
   const made = await calls(page);
   expect(made.map(([call]) => call)).toContain("allow");
   // The person is there to choose an app.
-  expect(made).toContainEqual(["register", KEY, "1"]);
+  expect(made).toContainEqual(["register", KEY, "1", ""]);
   expect(made.filter(([call]) => call === "names").at(-1)).toEqual(["names", "id1", "Büro", "here.example", "0", ""]);
   expect((await asked(page, "pushSubscription")).at(-1)).toEqual({ op: "pushSubscription", subscription: { endpoint: ENDPOINT, p256dh: "p", auth: "a" }, by: "ntfy" });
   await page.screenshot({ path: "test-results/phone-push-on.png" });
@@ -167,7 +171,7 @@ test("without an app that delivers them the settings say which to install, and c
   expect(await calls(page)).toEqual([]);
   await change(page, { endpoint: `${ENDPOINT}2`, register: { ...works, endpoint: `${ENDPOINT}2` } });
   await expect.poll(async () => ((await asked(page, "pushSubscription")).at(-1) as unknown as { subscription: { endpoint: string } }).subscription.endpoint).toBe(`${ENDPOINT}2`);
-  expect(await calls(page)).toContainEqual(["register", KEY, "0"]);
+  expect(await calls(page)).toContainEqual(["register", KEY, "0", ""]);
 });
 
 test("refused in Android, the settings say so and lead to where it is allowed", async ({ page }) => {
@@ -217,7 +221,7 @@ test("turned on, the phone is asked once for an address, also while its answer t
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await expect(dialog.getByText("They reach this device with Moose closed too, through ntfy.")).toBeVisible();
   await page.waitForTimeout(1000);
-  expect((await calls(page)).filter(([call]) => call === "register")).toEqual([["register", KEY, "1"]]);
+  expect((await calls(page)).filter(([call]) => call === "register")).toEqual([["register", KEY, "1", ""]]);
 });
 
 test("another address that comes while the app is looked at goes to the home, and a server that is down is said", async ({ page }) => {
@@ -363,4 +367,109 @@ test("the first time, a server that is down promises nothing; a missing app has 
   await change(page, { register: { error: "none" }, waits: false });
   await expect(dialog.getByRole("link", { name: "Get ntfy" })).toBeVisible();
   await page.screenshot({ path: "test-results/phone-push-none.png" });
+});
+
+// The app's own line.
+
+const LINE = `moose-line:${"ab".repeat(32)}`;
+const own = { allowed: "yes" as const, own: true, others: false, awake: true, register: { ...works, endpoint: LINE, by: "Moose" } };
+
+test("the app's own line opens once the home has its address, and needs no other app", async ({ page }) => {
+  await open(page, off, own);
+  const dialog = await settings(page);
+  await dialog.getByRole("checkbox", { name: /Show notifications/ }).check();
+  await expect(dialog.getByText("They reach this device with Moose closed too. Pushes carry", { exact: false })).toBeVisible();
+  const made = await calls(page);
+  expect(made).toContainEqual(["register", KEY, "1", ""]);
+  expect(made).toContainEqual(["listens"]);
+  expect((await asked(page, "pushSubscription")).at(-1)).toMatchObject({ subscription: { endpoint: LINE } });
+  await expect(dialog.getByLabel("How they reach this phone")).toHaveCount(0);
+  await page.screenshot({ path: "test-results/phone-push-own.png" });
+});
+
+test("a line that is another account's is given up, and the phone gets a new one", async ({ page }) => {
+  await open(page, off, own);
+  await page.workers()[0].evaluate(() => void Object.assign(self, { takes: "again" }));
+  const dialog = await settings(page);
+  await dialog.getByRole("checkbox", { name: /Show notifications/ }).check();
+  await expect.poll(async () => (await calls(page)).filter(([call]) => call === "register" || call === "off").slice(-3)).toEqual([
+    ["register", KEY, "1", ""],
+    ["off"],
+    ["register", KEY, "1", "own"],
+  ]);
+  const ended = (await calls(page)).filter(([call]) => call === "off").length;
+  // Not without end.
+  await page.waitForTimeout(500);
+  expect((await calls(page)).filter(([call]) => call === "off")).toHaveLength(ended);
+});
+
+test("a server from before the app's own line gets another app's address, or says which to install", async ({ page }) => {
+  await open(page, off, own);
+  await page.workers()[0].evaluate(() => void Object.assign(self, { takes: "no" }));
+  const dialog = await settings(page);
+  await page.evaluate(() => {
+    const { phone, moosePush } = globalThis as unknown as { phone: Phone; moosePush: { postMessage(text: string): void } };
+    const post = moosePush.postMessage.bind(moosePush);
+    moosePush.postMessage = (text) => {
+      if (text.includes(` register `) && text.endsWith(btoa("other"))) phone.register = { error: "none" };
+      post(text);
+    };
+  });
+  await dialog.getByRole("checkbox", { name: /Show notifications/ }).check();
+  await expect(dialog.getByText("To be notified while Moose is closed, install the app ntfy", { exact: false })).toBeVisible();
+  const made = await calls(page);
+  expect(made).toContainEqual(["register", KEY, "1", "other"]);
+  expect(made.filter(([call]) => call === "listens")).toEqual([]);
+});
+
+test("another app on the phone can be chosen, and the own line again", async ({ page }) => {
+  await open(page, { ...off, on: true, push: { on: true } }, { ...own, others: true });
+  const dialog = await settings(page);
+  const way = dialog.getByLabel("How they reach this phone");
+  await expect(way).toHaveValue("own");
+  await change(page, { own: false, register: works });
+  await way.selectOption("other");
+  await expect.poll(() => calls(page)).toContainEqual(["register", KEY, "1", "other"]);
+  await expect(dialog.getByText("They reach this device with Moose closed too, through ntfy.")).toBeVisible();
+  await expect(way).toHaveValue("other");
+  await change(page, { register: own.register });
+  await way.selectOption("own");
+  await expect.poll(() => calls(page)).toContainEqual(["register", KEY, "1", "own"]);
+});
+
+test("Android's question about the battery waits until the app is opened again", async ({ page }) => {
+  await open(page, off, { ...own, awake: false });
+  const dialog = await settings(page);
+  await dialog.getByRole("checkbox", { name: /Show notifications/ }).check();
+  await expect(dialog.getByText("Messages may come late while your phone sleeps.")).toBeVisible();
+  await expect(page.getByRole("region", { name: "Messages may come late" })).toHaveCount(0);
+});
+
+test("asked at a later start, it is Android that asks", async ({ page }) => {
+  await open(page, { ...off, on: true, push: { on: true } }, { ...own, awake: false });
+  const notice = page.getByRole("region", { name: "Messages may come late" });
+  await expect(notice).toBeVisible();
+  await page.screenshot({ path: "test-results/phone-battery.png" });
+  await notice.getByRole("button", { name: "Stay connected" }).click();
+  await expect.poll(() => calls(page)).toContainEqual(["battery"]);
+  await expect(notice).toHaveCount(0);
+});
+
+test("pictures of the settings in the Android app", async ({ page }) => {
+  test.skip(!process.env.E2E_SHOTS, "only to look at");
+  for (const [name, phone] of Object.entries({ own: { own: true, awake: false }, ntfy: { endpoint: ENDPOINT } })) {
+    for (const width of [1280, 390]) {
+      const fresh = await page.context().newPage();
+      await open(fresh, { ...off, on: true, push: { on: true } } as NotifyState, { allowed: "yes", endpoint: ENDPOINT, ...phone });
+      await fresh.setViewportSize({ width, height: 844 });
+      await fresh.waitForTimeout(500);
+      await fresh.screenshot({ path: `${process.env.E2E_SHOTS}/phone-${name}-${width}-first.png` });
+      await fresh.setViewportSize({ width: 1280, height: 844 });
+      await settings(fresh);
+      await fresh.setViewportSize({ width, height: 844 });
+      await fresh.waitForTimeout(500);
+      await fresh.screenshot({ path: `${process.env.E2E_SHOTS}/phone-${name}-${width}.png` });
+      await fresh.close();
+    }
+  }
 });

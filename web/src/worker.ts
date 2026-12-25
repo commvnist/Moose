@@ -191,6 +191,7 @@ import {
   sameBytes,
   sha256,
   socialDefaults,
+  fingerSecret,
   systemPinSecret,
   upgrade,
   type ConversationEntry,
@@ -858,8 +859,20 @@ function lockBytes(text: string, what: string): Uint8Array<ArrayBuffer> {
   return new Uint8Array(bytes);
 }
 
+/// What the phone opened for a finger or face (base64): 32 bytes.
+function phoneBytes(text: string): Uint8Array<ArrayBuffer> {
+  const bytes = new Uint8Array(unb64(text));
+  if (bytes.length !== 32) throw new Problem("Your phone couldn't check your finger or face. Use your PIN or password.");
+  return bytes;
+}
+
 /// The secret `given` proves, for the lock of `store`.
-async function lockProof(store: Store, given: { pin: string } | { prf: string }): Promise<Proof> {
+async function lockProof(store: Store, given: { pin: string } | { prf: string } | { finger: string }): Promise<Proof> {
+  if ("finger" in given) {
+    const way = store.way("finger");
+    if (!way) throw new Problem("This device isn't locked that way.");
+    return { kind: "finger", secret: await fingerSecret(phoneBytes(given.finger), way.salt) };
+  }
   if ("prf" in given) return { kind: "passkey", secret: lockBytes(given.prf, "answer") };
   const way = store.typedWay();
   if (!way) throw new Problem("This device has no PIN or password. Use your passkey.");
@@ -982,6 +995,7 @@ function lockedWays(info: LockInfo): LockedWays {
     ...(info.remote ? { remote: location.host } : {}),
     ...(info.pin ? { pin: info.pin } : {}),
     ...(info.passkey ? { passkey: { credentialId: info.passkey.credentialId, salt: b64(info.passkey.salt) } } : {}),
+    ...(info.finger ? { finger: { sealed: b64(info.finger.sealed) } } : {}),
     ...(info.account ? { account: true } : {}),
     ...(info.kept ? { kept: true } : {}),
     ...(systemWhy ? { store: { kind: keeper, error: systemWhy } } : {}),
@@ -1684,6 +1698,26 @@ async function setLock(request: Extract<Request, { op: "lockSet" }>) {
   lockChannel.postMessage(firstLock && (pin || passkey) ? "locked" : "changed");
 }
 
+/// Has a finger or face the phone knows open this device too, beside its PIN
+/// or password, or no longer.
+async function setFinger({ current, finger }: Extract<Request, { op: "lockFinger" }>) {
+  const at = globalStore();
+  if (!at.asksProof() || !at.hasPin()) throw new Problem("Choose a PIN or a password first.");
+  const proof = await lockProof(at, current);
+  let way: NewWay | null = null;
+  if (finger) {
+    const salt = crypto.getRandomValues(new Uint8Array(32));
+    const sealed = new Uint8Array(unb64(finger.sealed));
+    if (sealed.length === 0 || sealed.length > 256) throw new Problem("Your phone's answer isn't usable.");
+    way = { secret: await fingerSecret(phoneBytes(finger.opened), salt), way: { kind: "finger", sealed, salt } };
+  }
+  await at
+    .relock(proof, { ...at.asIs(), finger: way }, history ?? KEEP_HISTORY, at.isRemote() ? homeLock() : null, homeLock())
+    .catch((error: unknown) => lockFailure(error, proof));
+  wakeAll();
+  lockChannel.postMessage("changed");
+}
+
 /// Once it is locked, what a move left unlocked needs no word any more.
 async function lockedHere() {
   if (!saved?.lockLeft || !store?.asksProof()) return;
@@ -1694,10 +1728,10 @@ async function lockedHere() {
 
 /// The proof for a change of a kept device's lock: what is asked for each
 /// time, or else the secrets this open device keeps itself.
-async function keptProof(current: { pin: string } | { byAccount: true } | undefined): Promise<Proof> {
+async function keptProof(current: { pin: string } | { finger: string } | { byAccount: true } | undefined): Promise<Proof> {
   const at = globalStore();
   if (at.asksProof()) {
-    if (current && "pin" in current) return lockProof(at, current);
+    if (current && !("byAccount" in current)) return lockProof(at, current);
     if (current && accountProof) return accountProof;
     throw new Problem("Enter your current PIN or password.");
   }
@@ -15258,6 +15292,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         pin: !!store?.hasPin(),
         digits: typed?.kind === "system-pin" || !!typed?.digits,
         passkey: passkey ? { credentialId: passkey.credentialId, salt: b64(passkey.salt) } : null,
+        ...(store?.way("finger") ? { finger: true } : {}),
         asks: !!store?.asksProof(),
         account: !!store?.way("account") && saved?.home === location.host && !movedTo(),
         idle: store?.idle() ?? null,
@@ -15286,6 +15321,9 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "lockSet":
       await keeping(() => setLock(request));
       await lockedHere();
+      return null;
+    case "lockFinger":
+      await keeping(() => setFinger(request));
       return null;
     case "lockCheck": {
       if (!store) throw new Problem("Make an account first.");
@@ -15892,7 +15930,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         else if (!r || r.status === 429 || r.status >= 500) {
           taken = "later";
           if (!notify.push?.on) notify.push = { on: false, problem: `Your server couldn't take this device's push address just now. ${request.by ? "It is tried again." : "Turn this off and on again later."}` };
-        } else {
+        } else if (r.status === 409) taken = "again";
+        else {
           taken = "no";
           notify.push = { on: false, problem: r.status === 403 ? lan : "Your server refused this device's push address." };
         }

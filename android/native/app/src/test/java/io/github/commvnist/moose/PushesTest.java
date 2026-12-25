@@ -38,7 +38,7 @@ public class PushesTest {
     }
 
     private void keep(Map<String, PushBook.Place> places) throws Exception {
-        book.keep(new PushBook.Entry(TOKEN, ORIGIN, "io.heckel.ntfy", "key", keys, null, places));
+        book.keep(new PushBook.Entry(TOKEN, ORIGIN, "io.heckel.ntfy", "key", keys, null, places, null));
     }
 
     private Pushes.Outcome sent(String action, String token, String sender, String endpoint, byte[] body, String reason) throws Exception {
@@ -197,7 +197,7 @@ public class PushesTest {
         book.forget(TOKEN);
         // It failed: something else is where the entry goes.
         Files.createDirectories(new File(at, "ef".repeat(32) + "/in").toPath());
-        PushBook.Entry entry = new PushBook.Entry("ef".repeat(32), ORIGIN, "io.heckel.ntfy", "key", keys, null, Map.of());
+        PushBook.Entry entry = new PushBook.Entry("ef".repeat(32), ORIGIN, "io.heckel.ntfy", "key", keys, null, Map.of(), null);
         assertThrows(IOException.class, () -> book.keep(entry));
         assertArrayEquals(new String[] { "ef".repeat(32) }, at.list());
     }
