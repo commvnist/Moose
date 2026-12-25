@@ -4,11 +4,13 @@
 //! and has everybody wait while the account's devices can stop it. It can
 //! open none of it, and the friends' apps don't rely on its waits.
 
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{self, ConnectInfo, Request};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
@@ -19,7 +21,7 @@ use moose_core::helpers::{self, HelperSet, PASSED_BYTES, Slot};
 use moose_proto::v1::ErrorCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 
 use crate::App;
 use crate::account::{
@@ -47,6 +49,11 @@ const UNANSWERED_OF_SITE: i64 = 5;
 const UNANSWERED_OF_WIDE: i64 = 10;
 /// Requests kept as ended.
 const ENDED_KEPT: i64 = 20;
+/// Requests that wait to be looked at (`Inbox`).
+const INBOX: usize = 1000;
+/// How long each has at least, so that the work one makes shows as little as
+/// can be in what everybody else waits for.
+const TURN: Duration = Duration::from_millis(10);
 
 fn bytes<const N: usize>(text: &str) -> Result<[u8; N], Failure> {
     decode_b64(text)?
@@ -81,7 +88,7 @@ pub struct SetPut {
 /// `PUT /v1/account/helpers`: this set takes the place of any other, by the
 /// recovery key's order. Requests under way end.
 pub async fn put(
-    State(app): State<Arc<App>>,
+    extract::State(app): extract::State<Arc<App>>,
     headers: HeaderMap,
     Json(body): Json<SetPut>,
 ) -> Result<StatusCode, Failure> {
@@ -109,13 +116,17 @@ pub async fn put(
     let order = RecoveryOrder::Helpers(&set.digest());
     check_order(&app, &mut tx, &name, order, &body.order, &session).await?;
     forget(&mut tx, &name).await?;
-    sqlx::query("INSERT INTO helper_sets (name, set_id, needed, boxes) VALUES ($1, $2, $3, $4)")
-        .bind(&name)
-        .bind(set.id.as_slice())
-        .bind(needed as i16)
-        .bind(&set.boxes)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "INSERT INTO helper_sets (name, set_id, needed, boxes, identity_key, recovery_key)
+         SELECT name, $2, $3, $4, identity_key, recovery_key
+         FROM home_accounts JOIN identities USING (identity_key) WHERE name = $1",
+    )
+    .bind(&name)
+    .bind(set.id.as_slice())
+    .bind(needed as i16)
+    .bind(&set.boxes)
+    .execute(&mut *tx)
+    .await?;
     for (at, slot) in set.slots.iter().enumerate() {
         sqlx::query(
             "INSERT INTO helper_slots (name, slot, token_hash, answer_hash, answer, share)
@@ -149,26 +160,50 @@ pub struct Helpers {
     /// When the soonest request that a friend said yes to is given the
     /// account, unless it is stopped.
     pub gives_at: Option<i64>,
+    /// Whose shares a device was given with which it can have the recovery
+    /// key there is.
+    pub given: Vec<GivenBy>,
+}
+
+#[derive(Deserialize, Serialize, Debug, PartialEq)]
+pub struct GivenBy {
+    /// The set of then, which may be gone.
+    pub set: String,
+    pub slots: Vec<i16>,
 }
 
 pub async fn get(
-    State(app): State<Arc<App>>,
+    extract::State(app): extract::State<Arc<App>>,
     headers: HeaderMap,
 ) -> Result<Json<Helpers>, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
     let mut tx = app.pool.begin().await?;
+    let set = settled(&mut tx, &name).await?;
     let gives_at: Option<i64> = sqlx::query_scalar(
-        "SELECT extract(epoch FROM min(first_yes) + make_interval(days => $2))::bigint
-         FROM helper_requests WHERE name = $1 AND NOT ended AND given_at IS NULL",
+        "SELECT extract(epoch FROM min(waits_from) + make_interval(days => $2))::bigint
+         FROM helper_requests WHERE name = $1 AND state = 'waiting'",
     )
     .bind(&name)
     .bind(WAIT_DAYS)
     .fetch_one(&mut *tx)
     .await?;
-    let Some(set) = settled(&mut tx, &name).await? else {
+    let given: Vec<(Vec<u8>, Vec<i16>)> =
+        sqlx::query_as("SELECT set_id, slots FROM helper_given WHERE name = $1 ORDER BY request")
+            .bind(&name)
+            .fetch_all(&mut *tx)
+            .await?;
+    let given = given
+        .into_iter()
+        .map(|(set, slots)| GivenBy {
+            set: B64.encode(set),
+            slots,
+        })
+        .collect();
+    let Some(set) = set else {
         tx.commit().await?;
         return Ok(Json(Helpers {
             gives_at,
+            given,
             ..Helpers::default()
         }));
     };
@@ -192,6 +227,7 @@ pub async fn get(
         slots,
         drops_at,
         gives_at,
+        given,
     }))
 }
 
@@ -211,7 +247,7 @@ pub struct Drop {
 /// in 7 days by a session alone, as whoever has one could be a thief who
 /// wants the person's way back gone.
 pub async fn drop(
-    State(app): State<Arc<App>>,
+    extract::State(app): extract::State<Arc<App>>,
     headers: HeaderMap,
     Json(body): Json<Drop>,
 ) -> Result<StatusCode, Failure> {
@@ -268,7 +304,10 @@ pub async fn drop(
 }
 
 /// `POST /v1/account/helpers/undo`: what a session had dropped stays.
-pub async fn undo(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<StatusCode, Failure> {
+pub async fn undo(
+    extract::State(app): extract::State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<StatusCode, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
     let mut tx = app.pool.begin().await?;
     lock_account(&mut tx, &name, &headers).await?;
@@ -286,7 +325,10 @@ pub async fn undo(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Sta
 /// `POST /v1/account/helpers/stop`: "Not me". A session is enough, as this
 /// gives nothing away. What was handed out before stays handed out, and the
 /// notice of it (`GIVEN`).
-pub async fn stop(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<StatusCode, Failure> {
+pub async fn stop(
+    extract::State(app): extract::State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<StatusCode, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
     let mut tx = app.pool.begin().await?;
     lock_account(&mut tx, &name, &headers).await?;
@@ -315,7 +357,7 @@ pub struct Ask {
 /// What came of a request. Until a friend said yes to it, it depends on the
 /// request's own words alone: `ended` where it says it was made too long ago,
 /// and else nothing. So it is the same for a name nobody has, an account
-/// without helpers and one with some (`said`).
+/// without helpers and one with some.
 #[derive(Deserialize, Serialize, Debug, Default, PartialEq)]
 pub struct Asked {
     /// Stopped, over, or somebody signed in: it can't go on.
@@ -348,9 +390,11 @@ pub struct Given {
 }
 
 /// `POST /v1/helpers/ask`: a new device asks for the account `name`, and asks
-/// again, with the same words, for what came of it.
+/// again, with the same words, for what came of it. Nothing is done here that
+/// depends on the name before a friend said yes to the request: it goes to
+/// the `Inbox`, whoever it is for.
 pub async fn ask(
-    State(app): State<Arc<App>>,
+    extract::State(app): extract::State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<Ask>,
@@ -360,63 +404,51 @@ pub async fn ask(
     let id = helpers::request_id(&bytes(&body.token)?);
     let key: [u8; 32] = bytes(&body.key)?;
     let proof: [u8; 32] = bytes(&body.proof)?;
-    // By what the request itself says alone, before the account is looked at.
     let now = now_seconds() as i64;
     if body.asked <= now - i64::from(REQUEST_DAYS) * 24 * 3600 {
         return Ok(Json(Asked::over()));
     }
-    // An earlier time only has a friend's app look back further.
-    let asked = body.asked.min(now);
-    let mut tx = app.pool.begin().await?;
-    let set = settled(&mut tx, &name).await?;
-    let mut given = false;
-    let answer = match said(&mut tx, &name, &id, set.as_ref()).await? {
-        Some(answer) => {
-            given = answer.given.is_some() && note_given(&mut tx, &name, &id).await?;
-            answer
-        }
-        // As for a name nobody has, whatever is kept here of the request.
-        None => {
-            if set.is_some() {
-                let ip = client_ip(app.config.behind_proxy, peer, &headers);
-                let site = network_hash(&app, &name, &format!("helpers {}", community::site(ip)));
-                let wide = network_hash(&app, &name, &format!("helpers {}", community::wide(ip)));
-                keep_request(&mut tx, &name, &id, [&key, &proof], [&site, &wide], asked).await?;
-            }
-            Asked::default()
-        }
-    };
-    tx.commit().await?;
-    if given {
-        tell_account(&app, &name, Kind::Friends, &[]).await;
+    // By its id alone, which is of the device's secret.
+    let told: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM helper_requests
+                        WHERE id = $1 AND name = $2 AND state <> 'asked')",
+    )
+    .bind(id.as_slice())
+    .bind(&name)
+    .fetch_one(&app.pool)
+    .await?;
+    if told {
+        let mut tx = app.pool.begin().await?;
+        let set = settled(&mut tx, &name).await?;
+        let answer = said(&mut tx, &name, &id, set.as_ref()).await?;
+        tx.commit().await?;
+        return Ok(Json(answer));
     }
-    Ok(Json(answer))
+    app.helper_inbox.put(Arrived {
+        name,
+        id,
+        key,
+        proof,
+        // An earlier time only has a friend's app look back further.
+        asked: body.asked.min(now),
+        ip: client_ip(app.config.behind_proxy, peer, &headers),
+    });
+    Ok(Json(Asked::default()))
 }
 
-/// What came of a request that a friend said yes to; none for every other,
-/// which is answered as if the account had no helpers, or there were none.
-/// Whether it was made too long ago isn't said here either: the row's time
-/// isn't the one that a request says.
+/// What came of a request that a friend said yes to.
 async fn said(
     tx: &mut PgConnection,
     name: &str,
     id: &[u8; 32],
     set: Option<&Set>,
-) -> Result<Option<Asked>, Failure> {
-    let held: Option<(bool, bool, i64)> = sqlx::query_as(
-        "SELECT ended, first_yes + make_interval(days => $3) <= now(),
-                extract(epoch FROM first_yes + make_interval(days => $3))::bigint
-         FROM helper_requests WHERE name = $1 AND id = $2 AND first_yes IS NOT NULL",
-    )
-    .bind(name)
-    .bind(id.as_slice())
-    .bind(WAIT_DAYS)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let (ready, ready_at, set) = match (held, set) {
-        (None, _) => return Ok(None),
-        (Some((false, ready, ready_at)), Some(set)) => (ready, ready_at, set),
-        (Some(_), _) => return Ok(Some(Asked::over())),
+) -> Result<Asked, Failure> {
+    let state = state_of(tx, name, id).await?;
+    let (given, set) = match (state, set) {
+        (Some(State::Waiting), Some(set)) => (false, set),
+        (Some(State::Given), Some(set)) => (true, set),
+        (Some(State::Ended), _) => return Ok(Asked::over()),
+        _ => return Ok(Asked::default()),
     };
     let answers: Vec<(i16, Option<Vec<u8>>)> = sqlx::query_as(
         "SELECT slot, passed FROM helper_answers WHERE name = $1 AND request = $2 ORDER BY slot",
@@ -430,7 +462,7 @@ async fn said(
         .into_iter()
         .filter_map(|(slot, passed)| Some((slot, B64.encode(passed?))))
         .collect();
-    let given = if ready && shares.len() >= set.needed as usize {
+    let given = if given && shares.len() >= set.needed as usize {
         let boxes: Vec<u8> = sqlx::query_scalar("SELECT boxes FROM helper_sets WHERE name = $1")
             .bind(name)
             .fetch_one(&mut *tx)
@@ -443,69 +475,127 @@ async fn said(
     } else {
         None
     };
-    Ok(Some(Asked {
+    Ok(Asked {
         ended: false,
         yes,
         needed: Some(set.needed),
-        ready_at: Some(ready_at),
+        ready_at: Some(ready(tx, name, id).await?.1),
         given,
-    }))
+    })
 }
 
-/// Notes that the shares of a request went out, from which its device can
-/// have the recovery key: no stop takes that back. Whether it was the first
-/// time.
-async fn note_given(tx: &mut PgConnection, name: &str, id: &[u8; 32]) -> Result<bool, Failure> {
-    let first = sqlx::query(
-        "UPDATE helper_requests SET given_at = now()
-         WHERE name = $1 AND id = $2 AND given_at IS NULL",
-    )
-    .bind(name)
-    .bind(id.as_slice())
-    .execute(&mut *tx)
-    .await?
-    .rows_affected()
-        > 0;
-    if first {
-        note(tx, name, GIVEN, &[]).await?;
-        settle_notice(tx, name).await?;
-    }
-    Ok(first)
-}
-
-/// Keeps a request until a friend looks for it, unless it is here already.
-async fn keep_request(
-    tx: &mut PgConnection,
-    name: &str,
-    id: &[u8; 32],
-    [key, proof]: [&[u8; 32]; 2],
-    [site, wide]: [&[u8]; 2],
+/// A request as it came, for a name that may be nobody's.
+struct Arrived {
+    name: String,
+    id: [u8; 32],
+    key: [u8; 32],
+    proof: [u8; 32],
     asked: i64,
-) -> Result<(), Failure> {
-    let here: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM helper_requests WHERE name = $1 AND id = $2)",
+    ip: IpAddr,
+}
+
+/// Requests that nobody looked at yet, for all names alike: `ask` answers
+/// without them, so its time tells nothing of an account. In memory, as a
+/// device asks again anyway.
+#[derive(Default)]
+pub struct Inbox {
+    arrived: Mutex<VecDeque<Arrived>>,
+    came: tokio::sync::Notify,
+    /// Put here, and dealt with.
+    counts: (AtomicU64, AtomicU64),
+}
+
+impl Inbox {
+    /// One too many goes.
+    fn put(&self, request: Arrived) {
+        let mut arrived = self.arrived.lock().unwrap_or_else(PoisonError::into_inner);
+        if arrived.len() < INBOX {
+            arrived.push_back(request);
+            self.counts.0.fetch_add(1, Ordering::Relaxed);
+            self.came.notify_one();
+        }
+    }
+
+    async fn next(&self) -> Arrived {
+        loop {
+            let came = self.came.notified();
+            let next = self
+                .arrived
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front();
+            if let Some(next) = next {
+                return next;
+            }
+            came.await;
+        }
+    }
+
+    /// Whether everything that came was looked at.
+    pub fn is_done(&self) -> bool {
+        self.counts.1.load(Ordering::Relaxed) >= self.counts.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Takes the requests of the `Inbox` one after the other, each in a turn of
+/// its own, so that a crowd of them has one connection to the database, and
+/// that for a part of the time.
+pub async fn take_requests(app: Arc<App>) {
+    loop {
+        let request = app.helper_inbox.next().await;
+        let turn = tokio::time::Instant::now() + TURN;
+        if let Err(e) = keep(&app, &request).await {
+            tracing::warn!(error = ?e, "keeping a request for an account failed; its device asks again");
+        }
+        app.helper_inbox.counts.1.fetch_add(1, Ordering::Relaxed);
+        tokio::time::sleep_until(turn).await;
+    }
+}
+
+/// Keeps a request until a friend looks for it, if the account has helpers
+/// and it wasn't made before they were the ones it is for.
+async fn keep(app: &App, request: &Arrived) -> Result<(), Failure> {
+    let Arrived { name, id, .. } = request;
+    let mut tx = app.pool.begin().await?;
+    // Somebody busy with one account doesn't keep the others waiting.
+    sqlx::query("SET LOCAL lock_timeout = '1s'")
+        .execute(&mut *tx)
+        .await?;
+    let set = settled(&mut tx, name).await?;
+    let takes: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM helper_sets
+                        WHERE name = $1 AND floor(extract(epoch FROM asks_from)) <= $3)
+            AND NOT EXISTS (SELECT 1 FROM helper_requests WHERE name = $1 AND id = $2)",
     )
     .bind(name)
     .bind(id.as_slice())
+    .bind(request.asked)
     .fetch_one(&mut *tx)
     .await?;
-    if here {
-        return Ok(());
+    if let Some(set) = set.filter(|_| takes) {
+        let site = format!("helpers {}", community::site(request.ip));
+        let wide = format!("helpers {}", community::wide(request.ip));
+        let (site, wide) = (
+            network_hash(app, name, &site),
+            network_hash(app, name, &wide),
+        );
+        make_room(&mut tx, name, &site, &wide).await?;
+        sqlx::query(
+            "INSERT INTO helper_requests (name, id, set_id, key, proof, site, wide, asked_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, to_timestamp($8))",
+        )
+        .bind(name)
+        .bind(id.as_slice())
+        .bind(set.id.as_slice())
+        .bind(request.key.as_slice())
+        .bind(request.proof.as_slice())
+        .bind(site)
+        .bind(wide)
+        .bind(request.asked as f64)
+        .execute(&mut *tx)
+        .await?;
     }
-    make_room(tx, name, site, wide).await?;
-    sqlx::query(
-        "INSERT INTO helper_requests (name, id, key, proof, site, wide, asked_at)
-         VALUES ($1, $2, $3, $4, $5, $6, to_timestamp($7))",
-    )
-    .bind(name)
-    .bind(id.as_slice())
-    .bind(key.as_slice())
-    .bind(proof.as_slice())
-    .bind(site)
-    .bind(wide)
-    .bind(asked as f64)
-    .execute(tx)
-    .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -525,7 +615,7 @@ async fn make_room(
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM helper_requests WHERE name = $1 AND id IN (
                  SELECT id FROM helper_requests
-                 WHERE name = $1 AND first_yes IS NULL AND NOT ended AND {network}
+                 WHERE name = $1 AND state = 'asked' AND {network}
                  ORDER BY put_at DESC, id OFFSET $3)"
         )))
         .bind(name)
@@ -577,7 +667,7 @@ type OpenRow = (Vec<u8>, Vec<u8>, Vec<u8>, i64);
 
 /// `POST /v1/helpers/look`
 pub async fn look(
-    State(app): State<Arc<App>>,
+    extract::State(app): extract::State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<Look>,
@@ -585,6 +675,11 @@ pub async fn look(
     limit(&app, peer, &headers)?;
     let name = check_name(&body.name)?;
     let token = hash(&bytes(&body.token)?);
+    // By the token alone, and nothing more for who is no helper: how long it
+    // takes tells nothing of the account.
+    if !is_slot(&app.pool, "token_hash", &name, &token).await? {
+        return Ok(Json(Looked::default()));
+    }
     let mut tx = app.pool.begin().await?;
     let set = settled(&mut tx, &name).await?;
     let slot: Option<(i16, Vec<u8>)> =
@@ -598,10 +693,10 @@ pub async fn look(
     };
     let requests: Vec<OpenRow> = sqlx::query_as(
         "SELECT id, key, proof, extract(epoch FROM asked_at)::bigint FROM helper_requests
-         WHERE name = $1 AND NOT ended AND asked_at > now() - make_interval(days => $2)",
+         WHERE name = $1 AND set_id = $2 AND state <> 'ended'",
     )
     .bind(&name)
-    .bind(REQUEST_DAYS)
+    .bind(set.id.as_slice())
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -621,6 +716,22 @@ pub async fn look(
                 .collect(),
         }),
     }))
+}
+
+/// Whether `name` has a helper whose `column` is `hash`, by an index on it.
+async fn is_slot(
+    pool: &PgPool,
+    column: &'static str,
+    name: &str,
+    hash: &[u8],
+) -> Result<bool, Failure> {
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM helper_slots WHERE {column} = $1 AND name = $2)"
+    )))
+    .bind(hash)
+    .bind(name)
+    .fetch_one(pool)
+    .await?)
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -646,50 +757,64 @@ struct Answering {
     name: String,
     slot: i16,
     request: [u8; 32],
+    state: State,
+    needed: i16,
 }
 
 /// Fails with the same words whether the name, the helper or the request
-/// isn't there.
-async fn answering(tx: &mut PgConnection, body: &Answer) -> Result<Answering, Failure> {
+/// isn't there, and as soon for the first two.
+async fn answering(
+    app: &App,
+    body: &Answer,
+) -> Result<(Transaction<'static, Postgres>, Answering), Failure> {
+    let over = || gone("This request is over.");
     let name = check_name(&body.name)?;
     let request: [u8; 32] = bytes(&body.request)?;
     let answer = hash(&bytes(&body.answer)?);
-    settled(tx, &name).await?;
-    let slot: Option<i16> = sqlx::query_scalar(
-        "SELECT s.slot FROM helper_slots s JOIN helper_requests r USING (name)
-         WHERE s.name = $1 AND s.answer_hash = $2 AND r.id = $3 AND NOT r.ended
-           AND r.asked_at > now() - make_interval(days => $4)",
+    if !is_slot(&app.pool, "answer_hash", &name, &answer).await? {
+        return Err(over());
+    }
+    let mut tx = app.pool.begin().await?;
+    let set = settled(&mut tx, &name).await?.ok_or_else(over)?;
+    let found: Option<(i16, String)> = sqlx::query_as(
+        "SELECT s.slot, r.state FROM helper_slots s JOIN helper_requests r USING (name)
+         WHERE s.name = $1 AND s.answer_hash = $2 AND r.id = $3 AND r.set_id = $4
+           AND r.state <> 'ended'",
     )
     .bind(&name)
     .bind(&answer)
     .bind(request.as_slice())
-    .bind(REQUEST_DAYS)
+    .bind(set.id.as_slice())
     .fetch_optional(&mut *tx)
     .await?;
-    let slot = slot.ok_or_else(|| gone("This request is over."))?;
-    Ok(Answering {
+    let (slot, state) = found.ok_or_else(over)?;
+    let of = Answering {
         name,
         slot,
         request,
-    })
+        state: State::read(&state)?,
+        needed: set.needed,
+    };
+    Ok((tx, of))
 }
 
 /// `POST /v1/helpers/yes`: the helper says that the request is the person's.
 /// It takes back what they said of another. From the first one on the
 /// account's devices are told, and wait.
 pub async fn yes(
-    State(app): State<Arc<App>>,
+    extract::State(app): extract::State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<Answer>,
 ) -> Result<Json<Answered>, Failure> {
     limit(&app, peer, &headers)?;
-    let mut tx = app.pool.begin().await?;
+    let (mut tx, of) = answering(&app, &body).await?;
     let Answering {
         name,
         slot,
         request,
-    } = answering(&mut tx, &body).await?;
+        ..
+    } = of;
     sqlx::query("DELETE FROM helper_answers WHERE name = $1 AND slot = $2 AND request <> $3")
         .bind(&name)
         .bind(slot)
@@ -707,21 +832,15 @@ pub async fn yes(
     .await?
     .rows_affected()
         > 0;
-    if new {
-        sqlx::query(
-            "UPDATE helper_requests SET first_yes = coalesce(first_yes, now())
-             WHERE name = $1 AND id = $2",
-        )
-        .bind(&name)
-        .bind(request.as_slice())
-        .execute(&mut *tx)
-        .await?;
-        note(&mut tx, &name, ASKED, &[]).await?;
+    // Once it was given, it's too late to say that it can be stopped.
+    let tells = new && of.state != State::Given;
+    if tells {
+        step(&mut tx, &name, &request, State::Waiting).await?;
     }
-    drop_unanswered(&mut tx, &name).await?;
+    tidy(&mut tx, &name).await?;
     let (_, ready_at) = ready(&mut tx, &name, &request).await?;
     tx.commit().await?;
-    if new {
+    if tells {
         tell_account(&app, &name, Kind::Friends, &[]).await;
     }
     Ok(Json(Answered { ready_at }))
@@ -729,21 +848,20 @@ pub async fn yes(
 
 /// `POST /v1/helpers/no`: the helper takes their yes back.
 pub async fn no(
-    State(app): State<Arc<App>>,
+    extract::State(app): extract::State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<Answer>,
 ) -> Result<StatusCode, Failure> {
     limit(&app, peer, &headers)?;
-    let mut tx = app.pool.begin().await?;
-    let of = answering(&mut tx, &body).await?;
+    let (mut tx, of) = answering(&app, &body).await?;
     sqlx::query("DELETE FROM helper_answers WHERE name = $1 AND slot = $2 AND request = $3")
         .bind(&of.name)
         .bind(of.slot)
         .bind(of.request.as_slice())
         .execute(&mut *tx)
         .await?;
-    drop_unanswered(&mut tx, &of.name).await?;
+    tidy(&mut tx, &of.name).await?;
     tx.commit().await?;
     tell_account(&app, &of.name, Kind::Friends, &[]).await;
     Ok(StatusCode::NO_CONTENT)
@@ -758,14 +876,13 @@ pub struct Share {
 /// `POST /v1/helpers/share`: the helper's own share, to pass it on, once they
 /// said yes and the account's devices had their time.
 pub async fn share(
-    State(app): State<Arc<App>>,
+    extract::State(app): extract::State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<Answer>,
 ) -> Result<Json<Share>, Failure> {
     limit(&app, peer, &headers)?;
-    let mut tx = app.pool.begin().await?;
-    let of = answering(&mut tx, &body).await?;
+    let (mut tx, of) = answering(&app, &body).await?;
     may_give(&mut tx, &of).await?;
     let share: Vec<u8> =
         sqlx::query_scalar("SELECT share FROM helper_slots WHERE name = $1 AND slot = $2")
@@ -780,16 +897,17 @@ pub async fn share(
 }
 
 /// `POST /v1/helpers/pass`: the helper's share, sealed to the request's key.
+/// With enough of them it is given, and the account's devices are told before
+/// the new device can have any.
 pub async fn pass(
-    State(app): State<Arc<App>>,
+    extract::State(app): extract::State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<Answer>,
 ) -> Result<StatusCode, Failure> {
     limit(&app, peer, &headers)?;
     let sealed: [u8; PASSED_BYTES] = bytes(body.sealed.as_deref().unwrap_or_default())?;
-    let mut tx = app.pool.begin().await?;
-    let of = answering(&mut tx, &body).await?;
+    let (mut tx, of) = answering(&app, &body).await?;
     may_give(&mut tx, &of).await?;
     sqlx::query("UPDATE helper_answers SET passed = $3 WHERE name = $1 AND slot = $2")
         .bind(&of.name)
@@ -797,7 +915,35 @@ pub async fn pass(
         .bind(sealed.as_slice())
         .execute(&mut *tx)
         .await?;
+    let slots: Vec<i16> = sqlx::query_scalar(
+        "SELECT slot FROM helper_answers
+         WHERE name = $1 AND request = $2 AND passed IS NOT NULL ORDER BY slot",
+    )
+    .bind(&of.name)
+    .bind(of.request.as_slice())
+    .fetch_all(&mut *tx)
+    .await?;
+    let given = of.state == State::Waiting && slots.len() >= of.needed as usize;
+    if given {
+        step(&mut tx, &of.name, &of.request, State::Given).await?;
+    }
+    if given || of.state == State::Given {
+        sqlx::query(
+            "INSERT INTO helper_given (name, request, set_id, slots)
+             SELECT name, id, set_id, $3 FROM helper_requests WHERE name = $1 AND id = $2
+             ON CONFLICT (name, request) DO UPDATE SET slots = ARRAY(
+                 SELECT DISTINCT unnest(helper_given.slots || EXCLUDED.slots) ORDER BY 1)",
+        )
+        .bind(&of.name)
+        .bind(of.request.as_slice())
+        .bind(&slots)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
+    if given {
+        tell_account(&app, &of.name, Kind::Friends, &[]).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -808,8 +954,8 @@ async fn ready(
     request: &[u8; 32],
 ) -> Result<(bool, i64), Failure> {
     Ok(sqlx::query_as(
-        "SELECT first_yes + make_interval(days => $3) <= now(),
-                extract(epoch FROM first_yes + make_interval(days => $3))::bigint
+        "SELECT waits_from + make_interval(days => $3) <= now(),
+                extract(epoch FROM waits_from + make_interval(days => $3))::bigint
          FROM helper_requests WHERE name = $1 AND id = $2",
     )
     .bind(name)
@@ -839,7 +985,206 @@ async fn may_give(tx: &mut PgConnection, of: &Answering) -> Result<(), Failure> 
     ))
 }
 
-// -- Shared steps ---------------------------------------------------------------
+// -- What becomes of a request ------------------------------------------------
+
+/// `helper_requests.state`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum State {
+    /// No friend says that it is the person. The account isn't told, nor its
+    /// device that it is kept.
+    Asked,
+    /// One does: the account's devices are told, and have 7 days to stop it.
+    Waiting,
+    /// Those are over and enough shares passed on: its device can have them.
+    Given,
+    /// Kept only for its device to be told.
+    Ended,
+}
+
+/// Every step there is. A request that ends before a friend said yes is
+/// deleted instead, as nothing may be said of it.
+const STEPS: [(State, State); 6] = [
+    // A friend says yes; the wait begins, and every device is told.
+    (State::Asked, State::Waiting),
+    // One more friend does: told again, and the wait stays as it is.
+    (State::Waiting, State::Waiting),
+    // Everybody took their yes back.
+    (State::Waiting, State::Asked),
+    // Enough shares passed on after the wait; every device is told.
+    (State::Waiting, State::Given),
+    // Stopped, a sign-in, other friends, other keys, or 30 days went by; and
+    // everybody took their yes back after it was given.
+    (State::Waiting, State::Ended),
+    (State::Given, State::Ended),
+];
+
+impl State {
+    fn word(self) -> &'static str {
+        match self {
+            State::Asked => "asked",
+            State::Waiting => "waiting",
+            State::Given => "given",
+            State::Ended => "ended",
+        }
+    }
+
+    fn read(word: &str) -> Result<State, ServerError> {
+        [State::Asked, State::Waiting, State::Given, State::Ended]
+            .into_iter()
+            .find(|state| state.word() == word)
+            .ok_or_else(|| ServerError::Corrupt(format!("a request that is {word}")))
+    }
+}
+
+async fn state_of(
+    tx: &mut PgConnection,
+    name: &str,
+    id: &[u8; 32],
+) -> Result<Option<State>, ServerError> {
+    let word: Option<String> =
+        sqlx::query_scalar("SELECT state FROM helper_requests WHERE name = $1 AND id = $2")
+            .bind(name)
+            .bind(id.as_slice())
+            .fetch_optional(tx)
+            .await?;
+    word.map(|word| State::read(&word)).transpose()
+}
+
+/// Takes a request from the state it is in to `to`, with what the account's
+/// devices are told of it: the only place that does either. The caller holds
+/// the set's row, and tells the devices to look once this is stored.
+async fn step(
+    tx: &mut PgConnection,
+    name: &str,
+    id: &[u8; 32],
+    to: State,
+) -> Result<(), ServerError> {
+    let from = state_of(tx, name, id).await?;
+    let refused = || ServerError::Corrupt(format!("a request can't go from {from:?} to {to:?}"));
+    if !from.is_some_and(|from| STEPS.contains(&(from, to))) {
+        return Err(refused());
+    }
+    let done = sqlx::query(
+        "UPDATE helper_requests r SET state = $3,
+             waits_from = CASE WHEN $3 <> 'asked' THEN coalesce(waits_from, now()) END,
+             put_at = CASE WHEN $3 = 'asked' THEN now() ELSE put_at END
+         WHERE name = $1 AND id = $2
+           -- Whoever calls this for another reason is mistaken.
+           AND ($3 = 'ended' OR set_id = (SELECT set_id FROM helper_sets WHERE name = r.name))
+           AND ($3 <> 'given' OR waits_from + make_interval(days => $4) <= now())",
+    )
+    .bind(name)
+    .bind(id.as_slice())
+    .bind(to.word())
+    .bind(WAIT_DAYS)
+    .execute(&mut *tx)
+    .await?;
+    if done.rows_affected() != 1 {
+        return Err(refused());
+    }
+    match to {
+        State::Waiting => note(tx, name, ASKED, &[]).await?,
+        State::Given => note(tx, name, GIVEN, &[]).await?,
+        State::Asked => {}
+        State::Ended => {
+            sqlx::query("DELETE FROM helper_answers WHERE name = $1 AND request = $2")
+                .bind(name)
+                .bind(id.as_slice())
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    // "Friends were asked" goes with the last request that can be stopped.
+    sqlx::query(
+        "DELETE FROM account_notices WHERE name = $1 AND kind = $2
+           AND NOT EXISTS (SELECT 1 FROM helper_requests WHERE name = $1 AND state = 'waiting')",
+    )
+    .bind(name)
+    .bind(ASKED)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+/// The requests of `name` that a friend said yes to and for which `sql` (of
+/// `r`) is so.
+async fn answered(
+    tx: &mut PgConnection,
+    name: &str,
+    sql: &'static str,
+) -> Result<Vec<([u8; 32], State)>, ServerError> {
+    let rows: Vec<(Vec<u8>, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT id, state FROM helper_requests r
+         WHERE name = $1 AND state IN ('waiting', 'given') AND {sql} ORDER BY id"
+    )))
+    .bind(name)
+    .fetch_all(tx)
+    .await?;
+    let read = |(id, state): (Vec<u8>, String)| {
+        let id = id
+            .try_into()
+            .map_err(|_| ServerError::Corrupt("a request's id of another length".into()))?;
+        Ok((id, State::read(&state)?))
+    };
+    rows.into_iter().map(read).collect()
+}
+
+/// Has the requests of `name` be what they are by now: over after 30 days,
+/// and as if there had been no yes once there is none any more. One that was
+/// given stays what the account's devices were told of, and ends.
+async fn tidy(tx: &mut PgConnection, name: &str) -> Result<(), ServerError> {
+    // `REQUEST_DAYS`
+    for (id, _) in answered(tx, name, "asked_at <= now() - interval '30 days'").await? {
+        step(tx, name, &id, State::Ended).await?;
+    }
+    let none = "NOT EXISTS (SELECT 1 FROM helper_answers WHERE name = r.name AND request = r.id)";
+    for (id, state) in answered(tx, name, none).await? {
+        let to = match state {
+            State::Given => State::Ended,
+            _ => State::Asked,
+        };
+        step(tx, name, &id, to).await?;
+    }
+    sqlx::query(
+        "DELETE FROM helper_requests WHERE name = $1 AND state = 'asked'
+           AND (put_at < now() - make_interval(hours => $2)
+                OR asked_at <= now() - make_interval(days => $3))",
+    )
+    .bind(name)
+    .bind(UNANSWERED_HOURS)
+    .bind(REQUEST_DAYS)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+/// Ends every request of `name`, whether a friend said yes to it or not:
+/// someone who can use the account stopped them, or signed in, or whom they
+/// are for changed. From now on only later ones count. The caller holds the
+/// account's row.
+pub(crate) async fn end_requests(tx: &mut PgConnection, name: &str) -> Result<(), ServerError> {
+    // The set's row first, as in `settled`, so that no two wait for each
+    // other's.
+    sqlx::query("UPDATE helper_sets SET asks_from = clock_timestamp() WHERE name = $1")
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+    for (id, _) in answered(tx, name, "true").await? {
+        step(tx, name, &id, State::Ended).await?;
+    }
+    sqlx::query(
+        "DELETE FROM helper_requests WHERE name = $1 AND (state = 'asked' OR id IN (
+             SELECT id FROM helper_requests WHERE name = $1 AND state = 'ended'
+             ORDER BY waits_from DESC, id OFFSET $2))",
+    )
+    .bind(name)
+    .bind(ENDED_KEPT)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+// -- The set, and what the account is told ---------------------------------------
 
 /// Kinds of `account::AccountNotice`: friends were asked to give the account
 /// to a new device, a device was given all it needs for it, and who can give
@@ -856,123 +1201,59 @@ struct Set {
 
 /// The set of `name`, locked, without what had its time. The account's row
 /// comes first, as in whatever ends a set with it.
-async fn settled(tx: &mut PgConnection, name: &str) -> Result<Option<Set>, Failure> {
+async fn settled(tx: &mut PgConnection, name: &str) -> Result<Option<Set>, ServerError> {
     sqlx::query("SELECT 1 FROM home_accounts WHERE name = $1 FOR KEY SHARE")
         .bind(name)
         .execute(&mut *tx)
         .await?;
-    let set: Option<(Vec<u8>, i16)> =
-        sqlx::query_as("SELECT set_id, needed FROM helper_sets WHERE name = $1 FOR UPDATE")
-            .bind(name)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let Some((id, needed)) = set else {
-        return Ok(None);
-    };
-    sqlx::query("DELETE FROM helper_slots WHERE name = $1 AND drops_at <= now()")
-        .bind(name)
-        .execute(&mut *tx)
-        .await?;
-    // Fewer than must agree are no way back.
-    let over = sqlx::query(
-        "DELETE FROM helper_sets s WHERE name = $1
-           AND (drops_at <= now()
-                OR (SELECT count(*) FROM helper_slots WHERE name = s.name) < s.needed)",
+    let set: Option<(Vec<u8>, i16, bool)> = sqlx::query_as(
+        "SELECT s.set_id, s.needed,
+                coalesce(s.drops_at <= now(), false)
+                    OR s.identity_key <> a.identity_key OR s.recovery_key <> i.recovery_key
+         FROM helper_sets s JOIN home_accounts a USING (name)
+              JOIN identities i ON i.identity_key = a.identity_key
+         WHERE s.name = $1 FOR UPDATE OF s",
     )
     .bind(name)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected()
-        > 0;
-    // Before those whose answers went with the set look like unanswered ones.
-    if over {
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((id, needed, mut over)) = set else {
+        return Ok(None);
+    };
+    let left: Vec<bool> = sqlx::query_scalar(
+        "SELECT coalesce(drops_at <= now(), false) FROM helper_slots WHERE name = $1",
+    )
+    .bind(name)
+    .fetch_all(&mut *tx)
+    .await?;
+    let stay = left.iter().filter(|gone| !**gone).count();
+    // Fewer than must agree are no way back.
+    over = over || stay < needed as usize;
+    if over || stay < left.len() {
         end_requests(tx, name).await?;
+        sqlx::query("DELETE FROM helper_slots WHERE name = $1 AND drops_at <= now()")
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
+    }
+    if over {
+        sqlx::query("DELETE FROM helper_sets WHERE name = $1")
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
         return Ok(None);
     }
-    drop_unanswered(tx, name).await?;
+    tidy(tx, name).await?;
     let id = id
         .try_into()
         .map_err(|_| ServerError::Corrupt("a helper set's id of another length".into()))?;
     Ok(Some(Set { id, needed }))
 }
 
-/// Requests without a yes any more are as if there had been none, and go
-/// after their time.
-async fn drop_unanswered(tx: &mut PgConnection, name: &str) -> Result<(), Failure> {
-    sqlx::query(
-        "UPDATE helper_requests r SET first_yes = NULL, put_at = now()
-         WHERE name = $1 AND first_yes IS NOT NULL AND NOT ended
-           AND NOT EXISTS (SELECT 1 FROM helper_answers
-                           WHERE name = r.name AND request = r.id)",
-    )
-    .bind(name)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "DELETE FROM helper_requests WHERE name = $1 AND first_yes IS NULL AND NOT ended
-           AND put_at < now() - make_interval(hours => $2)",
-    )
-    .bind(name)
-    .bind(UNANSWERED_HOURS)
-    .execute(&mut *tx)
-    .await?;
-    settle_notice(tx, name).await
-}
-
-/// "Friends were asked" goes with the last request it is about, and once
-/// that was given the account.
-async fn settle_notice(tx: &mut PgConnection, name: &str) -> Result<(), Failure> {
-    sqlx::query(
-        "DELETE FROM account_notices WHERE name = $1 AND kind = $2
-           AND NOT EXISTS (SELECT 1 FROM helper_requests
-                           WHERE name = $1 AND first_yes IS NOT NULL AND NOT ended
-                             AND given_at IS NULL)",
-    )
-    .bind(name)
-    .bind(ASKED)
-    .execute(&mut *tx)
-    .await?;
-    Ok(())
-}
-
-/// Ends the requests of `name` that a friend said yes to: someone who can
-/// use the account stopped them, or signed in. The caller holds the
-/// account's row.
-pub(crate) async fn end_requests(tx: &mut PgConnection, name: &str) -> Result<(), Failure> {
-    // As `settled` does, so that no two wait for each other's rows.
-    sqlx::query("SELECT 1 FROM helper_sets WHERE name = $1 FOR UPDATE")
-        .bind(name)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
-        "UPDATE helper_requests SET ended = true WHERE name = $1 AND first_yes IS NOT NULL",
-    )
-    .bind(name)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "DELETE FROM helper_answers a USING helper_requests r
-         WHERE a.name = $1 AND r.name = a.name AND r.id = a.request AND r.ended",
-    )
-    .bind(name)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "DELETE FROM helper_requests WHERE name = $1 AND ended AND id NOT IN (
-             SELECT id FROM helper_requests WHERE name = $1 AND ended
-             ORDER BY first_yes DESC, id LIMIT $2)",
-    )
-    .bind(name)
-    .bind(ENDED_KEPT)
-    .execute(&mut *tx)
-    .await?;
-    settle_notice(tx, name).await
-}
-
 /// Drops the set of `name`, as what it gives back or opens by is no longer
 /// the account's: its recovery key, identity key or address changed. The
 /// caller holds the account's row.
-pub(crate) async fn forget(tx: &mut PgConnection, name: &str) -> Result<(), Failure> {
+pub(crate) async fn forget(tx: &mut PgConnection, name: &str) -> Result<(), ServerError> {
     end_requests(tx, name).await?;
     sqlx::query("DELETE FROM helper_sets WHERE name = $1")
         .bind(name)
@@ -988,10 +1269,14 @@ pub(crate) async fn forget(tx: &mut PgConnection, name: &str) -> Result<(), Fail
 
 /// The recovery key that friends may have given to somebody is replaced: it
 /// opens nothing any more.
-pub(crate) async fn replaced(tx: &mut PgConnection, name: &str) -> Result<(), Failure> {
+pub(crate) async fn replaced(tx: &mut PgConnection, name: &str) -> Result<(), ServerError> {
     sqlx::query("DELETE FROM account_notices WHERE name = $1 AND kind = $2")
         .bind(name)
         .bind(GIVEN)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM helper_given WHERE name = $1")
+        .bind(name)
         .execute(tx)
         .await?;
     Ok(())
@@ -1004,7 +1289,7 @@ async fn note(
     name: &str,
     kind: &str,
     session: &[u8],
-) -> Result<(), Failure> {
+) -> Result<(), ServerError> {
     sqlx::query("DELETE FROM account_notices WHERE name = $1 AND kind = $2")
         .bind(name)
         .bind(kind)
@@ -1022,26 +1307,53 @@ async fn note(
     Ok(())
 }
 
-/// Requests over their time go; the server runs it hourly. What had its time
-/// otherwise goes when next asked for.
+/// What had its time goes, though nobody asks for it; the server runs it
+/// hourly.
 pub async fn expire(pool: &PgPool) -> Result<(), ServerError> {
-    sqlx::query("DELETE FROM helper_requests WHERE asked_at < now() - make_interval(days => $1)")
-        .bind(REQUEST_DAYS + 1)
-        .execute(pool)
-        .await?;
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM helper_requests
+         WHERE state <> 'ended' AND asked_at <= now() - make_interval(days => $1)
+         UNION SELECT name FROM helper_sets WHERE drops_at <= now()
+         UNION SELECT name FROM helper_slots WHERE drops_at <= now()",
+    )
+    .bind(REQUEST_DAYS)
+    .fetch_all(pool)
+    .await?;
+    for name in names {
+        let mut tx = pool.begin().await?;
+        match settled(&mut tx, &name).await {
+            Ok(_) => tx.commit().await?,
+            Err(e) => {
+                tracing::warn!(error = ?e, "expiring what an account's friends were asked for failed; retrying in an hour")
+            }
+        }
+    }
+    sqlx::query(
+        "DELETE FROM helper_requests
+         WHERE state = 'ended' AND asked_at < now() - make_interval(days => $1)",
+    )
+    .bind(REQUEST_DAYS + 1)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
-/// How long an answer takes at least. What is looked up for one name and not
-/// for another takes a few milliseconds, which would tell who has helpers.
-const STEP: Duration = Duration::from_millis(100);
+/// How long an answer takes at least. None waits for what is done for an
+/// account, but the `Inbox` being emptied keeps the server busier for one
+/// with helpers, by a fraction of a millisecond in what others wait for.
+pub(crate) const STEP: Duration = Duration::from_millis(100);
 
 /// Has each answer go out at the end of a `STEP`, whatever it took to make.
-pub async fn evened(request: Request, next: Next) -> Response {
+pub async fn evened(
+    extract::State(app): extract::State<Arc<App>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let step = app.config.helper_step;
     let began = tokio::time::Instant::now();
     let response = next.run(request).await;
-    let steps = began.elapsed().as_millis() / STEP.as_millis() + 1;
-    tokio::time::sleep_until(began + STEP * steps as u32).await;
+    let steps = began.elapsed().as_millis() / step.as_millis().max(1) + 1;
+    tokio::time::sleep_until(began + step * steps as u32).await;
     response
 }
 

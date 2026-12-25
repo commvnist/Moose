@@ -22,9 +22,15 @@ struct Case {
 const TIE: [u8; 32] = [8; 32];
 
 async fn case(count: usize) -> Case {
+    case_answering_after(count, 100).await
+}
+
+/// `ms`: how long each answer takes at least.
+async fn case_answering_after(count: usize, ms: u64) -> Case {
     let server = TestServer::start_configured(fresh_database().await, |c| {
         c.web_origin = Url::parse(ORIGIN).unwrap();
         c.behind_proxy = true;
+        c.helper_step = std::time::Duration::from_millis(ms);
     })
     .await;
     let mut http = Http::new(&server);
@@ -101,7 +107,16 @@ impl Case {
             "proof": B64.encode(helpers::proof(&TIE)),
             "asked": asked.into(),
         });
-        self.http.post("/v1/helpers/ask", body).await
+        let reply = self.http.post("/v1/helpers/ask", body).await;
+        self.looked_at().await;
+        reply
+    }
+
+    /// Waits until the home looked at every request that came.
+    async fn looked_at(&self) {
+        while !self.server.app.helper_inbox.is_done() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
     }
 
     /// Has enough friends say yes, waits, and has them pass on their shares.
@@ -184,9 +199,11 @@ impl Case {
     async fn later(&self, interval: &str) {
         for sql in [
             "UPDATE helper_requests SET asked_at = asked_at - $1::interval,
-                    put_at = put_at - $1::interval, first_yes = first_yes - $1::interval",
-            "UPDATE helper_sets SET drops_at = drops_at - $1::interval",
+                    put_at = put_at - $1::interval, waits_from = waits_from - $1::interval",
+            "UPDATE helper_sets SET drops_at = drops_at - $1::interval,
+                    asks_from = asks_from - $1::interval",
             "UPDATE helper_slots SET drops_at = drops_at - $1::interval",
+            "UPDATE account_notices SET at = at - $1::interval WHERE kind LIKE 'friends%'",
         ] {
             sqlx::query(sql)
                 .bind(interval)
@@ -368,6 +385,7 @@ async fn a_flood_of_requests_keeps_out_no_real_one() {
     let mut case = case(4).await;
     let real = B64.encode(case.request());
     let began = now() - 3600;
+    case.later("2 hours").await;
     let asks_from = async |case: &mut Case, address: String, token: [u8; 32], asked| {
         case.http.forwarded_for = Some(address);
         assert_eq!(case.asks_as("owner", token, asked).await.status, 200);
@@ -485,7 +503,7 @@ async fn whatever_is_asked_and_when_the_answer_is_the_same_without_a_yes() {
             let began = std::time::Instant::now();
             let reply = case.asks_as(name, [whose; 32], now - ago).await;
             assert_eq!(reply.status, 200);
-            // Nor does the time it takes tell.
+            // Nor does how busy the server is.
             assert!(began.elapsed().as_millis() >= 100, "{:?}", began.elapsed());
             answers.push(reply.body);
         }
@@ -508,10 +526,23 @@ async fn whatever_is_asked_and_when_the_answer_is_the_same_without_a_yes() {
 async fn once_the_shares_went_out_every_device_is_told_until_the_recovery_key_is_replaced() {
     let case = case(4).await;
     let phone = token_of(&password_login(&case.http, "owner", "pw").await);
-    case.has_all_passed_on().await;
     let given = "friends-given";
+    case.asks().await;
+    for slot in 0..3 {
+        assert_eq!(case.says(slot, "yes").await, 200);
+    }
+    case.later("7 days").await;
+    for slot in 0..2 {
+        assert_eq!(case.passes(slot).await, 204);
+    }
     assert!(!case.notices(&case.token).await.contains(&given.to_owned()));
+    assert_eq!(case.held().await["given"], json!([]));
+    // Before the new device can have any of it.
+    assert_eq!(case.passes(2).await, 204);
+    assert_eq!(case.notices(&case.token).await, [given]);
     assert_ne!(case.asks().await["given"], Value::Null);
+    let agreed = json!([{ "set": B64.encode(case.set.id), "slots": [0, 1, 2] }]);
+    assert_eq!(case.held().await["given"], agreed);
     // It is too late to be told that it can be stopped.
     assert_eq!(case.notices(&case.token).await, [given]);
     assert!(case.notices(&phone).await.contains(&given.to_owned()));
@@ -549,6 +580,10 @@ async fn once_the_shares_went_out_every_device_is_told_until_the_recovery_key_is
     let changed = rotate(&case.http, &case.token, &change).await.0;
     assert_eq!(changed.status, 204, "{:?}", changed.body);
     assert_eq!(case.notices(&case.token).await, [given]);
+    // However long nobody answers it, and who agreed is known still.
+    case.later("91 days").await;
+    assert_eq!(case.notices(&case.token).await, [given]);
+    assert_eq!(case.held().await["given"], agreed);
     let stored = signed_document(&case.http, "owner").await;
     let new = RecoveryKey::generate();
     let next =
@@ -558,6 +593,7 @@ async fn once_the_shares_went_out_every_device_is_told_until_the_recovery_key_is
     let put = put_identity(&case.http, &case.token, &next).await;
     assert_eq!(put.status, 204, "{:?}", put.body);
     assert_eq!(case.notices(&case.token).await, Vec::<String>::new());
+    assert_eq!(case.held().await["given"], json!([]));
 }
 
 #[tokio::test]
@@ -609,11 +645,13 @@ async fn only_the_recovery_key_sets_helpers_and_a_session_alone_drops_them_slowl
     case.later("2 days").await;
     assert_eq!(case.held().await["set"], B64.encode(case.set.id));
 
-    // One of four may go; with a second, all do, and the request with them.
+    // One of four may go, and the request with them; with a second, all do.
     case.asks().await;
     assert_eq!(case.says(0, "yes").await, 200);
     assert_eq!(case.drops(Some(3), Some(&other)).await, 403);
+    assert_eq!(case.asks().await["ended"], false);
     assert_eq!(case.drops(Some(3), Some(&case.owner.recovery)).await, 204);
+    assert_eq!(case.asks().await["ended"], true);
     assert_eq!(case.held().await["slots"].as_array().unwrap().len(), 3);
     assert_eq!(
         case.looks("owner", &case.friends[3]).await["found"],
@@ -623,7 +661,6 @@ async fn only_the_recovery_key_sets_helpers_and_a_session_alone_drops_them_slowl
     assert_eq!(case.held().await["slots"].as_array().unwrap().len(), 3);
     case.later("7 days").await;
     assert_eq!(case.held().await["set"], Value::Null);
-    assert_eq!(case.asks().await["ended"], true);
     assert_eq!(case.drops(None, None).await, 404);
 }
 
@@ -674,4 +711,406 @@ async fn a_change_of_keys_address_or_recovery_key_ends_the_set() {
         assert_eq!(put.status, 204, "{what}: {:?}", put.body);
         assert_eq!(case.held().await["set"].is_null(), ends, "{what}");
     }
+}
+
+impl Case {
+    /// Replaces the recovery key, which ends the set.
+    async fn replaces_the_recovery_key(&mut self) {
+        let owner = &self.owner;
+        let stored = signed_document(&self.http, "owner").await;
+        let new = RecoveryKey::generate();
+        let (own, old) = (&owner.identity, &owner.recovery);
+        let next = moose_core::identity::change_recovery(own, &stored, old, &new, now()).unwrap();
+        assert_eq!(prove(&self.http, &self.token, &owner.device).await, 204);
+        let put = put_identity(&self.http, &self.token, &next).await;
+        assert_eq!(put.status, 204, "{:?}", put.body);
+        self.owner.recovery = new;
+    }
+
+    async fn changes_the_keys(&mut self) {
+        let old = &self.owner;
+        let renewed = Person {
+            identity: SigningKey::generate(),
+            device: SigningKey::generate(),
+            recovery: RecoveryKey::parse(&old.recovery.to_display()).unwrap(),
+        };
+        let address = self.address.to_string();
+        let change = key_change(old, &renewed, &address, &old.recovery, Some("pw"));
+        let changed = rotate(&self.http, &self.token, &change).await.0;
+        assert_eq!(changed.status, 204, "{:?}", changed.body);
+        self.owner = renewed;
+    }
+
+    /// The same friends, in a new set.
+    async fn chooses_again(&mut self) {
+        let keys: Vec<PublicKey> = self.friends.iter().map(SigningKey::public).collect();
+        let owner = &self.owner;
+        self.set = HelperSet::make(&owner.identity, &self.address, &keys, &owner.recovery).unwrap();
+        assert_eq!(self.puts(&self.owner.recovery).await, 204);
+    }
+}
+
+/// One set's request, given or not, is nothing to the next, though the
+/// friends are the same.
+#[tokio::test]
+async fn a_request_is_nothing_to_friends_chosen_after_it() {
+    let mut case = case(4).await;
+    let began = now();
+    case.later("1 minute").await;
+    case.has_all_passed_on().await;
+    assert_ne!(case.asks().await["given"], Value::Null);
+    for slot in 0..3 {
+        assert_eq!(case.says(slot, "no").await, 204);
+    }
+    // Nor one that nobody had said yes to.
+    let first = case.asks.0;
+    case.asks.0 = [6; 32];
+    case.asks().await;
+    case.replaces_the_recovery_key().await;
+    case.later("2 minutes").await;
+    case.chooses_again().await;
+    for token in [first, [6; 32]] {
+        case.asks.0 = token;
+        case.asks_as("owner", token, began - 60).await;
+        assert!(case.open().await.is_empty());
+        assert_eq!(case.says(0, "yes").await, 404);
+    }
+    // One made now is one like any other.
+    assert_eq!(case.asks().await["ended"], false);
+    assert_eq!(case.says(0, "yes").await, 200);
+    assert_eq!(case.passes(0).await, 403);
+    assert_eq!(case.notices(&case.token).await, ["friends"]);
+    assert_ne!(case.held().await["gives_at"], Value::Null);
+}
+
+/// Whoever isn't a friend, and has no yes, is answered though all of the
+/// account is held by somebody: nothing about it is waited for.
+#[tokio::test]
+async fn no_stranger_is_answered_later_for_what_an_account_is_busy_with() {
+    let case = case(3).await;
+    case.asks().await;
+    let mut held = case.server.pool.begin().await.unwrap();
+    for sql in [
+        "SELECT 1 FROM home_accounts FOR UPDATE",
+        "SELECT 1 FROM helper_sets FOR UPDATE",
+        "SELECT 1 FROM helper_slots FOR UPDATE",
+        "SELECT 1 FROM helper_requests FOR UPDATE",
+    ] {
+        sqlx::query(sql).execute(&mut *held).await.unwrap();
+    }
+    let within = std::time::Duration::from_millis(900);
+    for token in [case.asks.0, [9; 32]] {
+        let body = json!({
+            "name": "owner", "token": B64.encode(token), "key": B64.encode(case.asks.2),
+            "proof": B64.encode(helpers::proof(&TIE)), "asked": now(),
+        });
+        let asked = case.http.post("/v1/helpers/ask", body);
+        let reply = tokio::time::timeout(within, asked).await.expect("ask");
+        assert_eq!(reply.status, 200);
+    }
+    let stranger = SigningKey::generate();
+    let looked = tokio::time::timeout(within, case.looks("owner", &stranger));
+    assert_eq!(looked.await.expect("look")["found"], Value::Null);
+    for what in ["yes", "no", "share", "pass"] {
+        let body = json!({
+            "name": "owner", "request": B64.encode(case.request()), "answer": B64.encode([3; 32]),
+            "sealed": B64.encode([0; helpers::PASSED_BYTES]),
+        });
+        let path = format!("/v1/helpers/{what}");
+        let said = tokio::time::timeout(within, case.http.post(&path, body)).await;
+        assert_eq!(said.expect(what).status, 404);
+    }
+    held.rollback().await.unwrap();
+}
+
+/// 55 at once, five times for each name in turn: what is done for an account
+/// with friends doesn't show in how long the others wait.
+#[tokio::test]
+async fn a_crowd_of_requests_is_answered_as_soon_for_any_name() {
+    // Without the step that would hide it.
+    let case = case_answering_after(5, 1).await;
+    let mut took: [Vec<f64>; 2] = [vec![], vec![]];
+    // The first two warm it up. Each name comes first as often.
+    for round in 0..2 + 4 * 5 {
+        let who = [0, 1, 1, 0][round % 4];
+        let name = ["owner", "nobody"][who];
+        let asks = (0..55u8).map(|n| {
+            let mut token = [round as u8; 32];
+            token[0] = n;
+            let body = json!({
+                "name": name,
+                "token": B64.encode(token),
+                "key": B64.encode(case.asks.2),
+                "proof": B64.encode(helpers::proof(&TIE)),
+                "asked": now(),
+            });
+            let request = case
+                .http
+                .client
+                .post(format!("{}/v1/helpers/ask", case.http.base))
+                .header("x-forwarded-for", format!("10.{round}.{n}.1"))
+                .json(&body);
+            async move {
+                let began = std::time::Instant::now();
+                assert_eq!(request.send().await.unwrap().status(), 200);
+                began.elapsed().as_secs_f64() * 1000.0
+            }
+        });
+        let all = futures_util::future::join_all(asks).await;
+        if round > 1 {
+            took[who].extend(all);
+        }
+        case.looked_at().await;
+    }
+    let [with, without] = took.map(|mut all| {
+        all.sort_by(f64::total_cmp);
+        [all[all.len() / 2], all[all.len() * 9 / 10]]
+    });
+    println!("median and 90 % in ms: with friends {with:.1?}, nobody {without:.1?}");
+    // Far less than it took to do the work before the answer.
+    assert!(with[0] < 2.0 * without[0] + 5.0, "{with:?} {without:?}");
+}
+
+/// Numbers that look random, the same each time.
+struct Dice(u64);
+
+impl Dice {
+    fn below(&mut self, most: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 20) % most
+    }
+}
+
+const DAY: f64 = 24.0 * 3600.0;
+
+/// What the walk below knows without the home's word for it, in seconds since
+/// it began.
+#[derive(Default)]
+struct Walk {
+    /// Let go by, beside what went by itself.
+    shifted: f64,
+    /// When everything asked before was last over.
+    over: f64,
+    /// Since when each request waits with every device told of it.
+    told: std::collections::HashMap<Vec<u8>, f64>,
+    states: std::collections::HashMap<Vec<u8>, String>,
+    /// How often each step was seen, so that the walk shows what it covers.
+    seen: std::collections::BTreeMap<(String, String), u32>,
+    /// How many devices had what gives them the account.
+    had: u32,
+}
+
+/// Everything that anybody can do, in any order: a new device never has the
+/// recovery key without 7 days in which each device was told that it asked,
+/// nor of friends or keys chosen after it asked.
+#[tokio::test]
+async fn in_no_order_of_steps_is_an_account_given_untold_or_to_an_older_request() {
+    let mut said = std::env::var("MOOSE_WALK").unwrap_or_default();
+    if said.is_empty() {
+        said = "2026 3000".into();
+    }
+    let mut said = said.split(' ').map(|n| n.parse::<u64>().unwrap());
+    let (seed, steps) = (said.next().unwrap(), said.next().unwrap());
+    let mut dice = Dice(seed);
+    let mut case = case_answering_after(4, 1).await;
+    let mut phone = token_of(&password_login(&case.http, "owner", "pw").await);
+    let mut walk = Walk::default();
+    let began = std::time::Instant::now();
+    // Each device's secret, and when it began to ask. The third one lies: it
+    // says each time that it only began.
+    let mut devices: Vec<([u8; 32], f64)> = vec![([1; 32], 0.0), ([2; 32], 0.0), ([3; 32], 0.0)];
+    let mut yes = [0usize; 4];
+    // Whom most friends take for the person, for a while.
+    let mut liked = 0;
+    for nth in 0..steps {
+        // From another place each time, so that nothing is refused for being
+        // too much.
+        let place = (nth / 250 + 1, nth % 250);
+        case.http.forwarded_for = Some(format!("10.{}.{}.1", place.0, place.1));
+        let by = [3, 60, 3600, 8 * 3600, 20 * 3600, 30 * 3600][dice.below(6) as usize];
+        case.later(&format!("{by} seconds")).await;
+        walk.shifted += by as f64;
+        let clock = walk.shifted + began.elapsed().as_secs_f64();
+        let gone: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM helper_sets WHERE drops_at <= now())
+                 OR EXISTS (SELECT 1 FROM helper_slots WHERE drops_at <= now())",
+        )
+        .fetch_one(&case.server.pool)
+        .await
+        .unwrap();
+        if gone {
+            walk.over = clock;
+        }
+
+        if nth % 100 == 0 {
+            liked = dice.below(3) as usize;
+        }
+        let which = match dice.below(5) {
+            0 => dice.below(3) as usize,
+            _ => liked,
+        };
+        let slot = dice.below(4) as usize;
+        case.asks.0 = devices[which].0;
+        let mut ends = false;
+        let what = dice.below(1000);
+        match what {
+            0..260 => {
+                let ago = if which == 2 {
+                    0.0
+                } else {
+                    clock - devices[which].1
+                };
+                let asked = now() as i64 - ago as i64;
+                let reply = case.asks_as("owner", devices[which].0, asked).await;
+                assert_eq!(reply.status, 200, "{:?}", reply.body);
+                let given = &reply.body["given"];
+                if !given.is_null() {
+                    walk.had += 1;
+                    assert_eq!(given["set"], B64.encode(case.set.id), "step {nth}");
+                    assert!(clock - walk.over >= 7.0 * DAY - 2.0, "step {nth}");
+                    for token in [&case.token, &phone] {
+                        let told = case.notices(token).await;
+                        assert!(told.contains(&"friends-given".into()), "step {nth}");
+                    }
+                }
+                if reply.body["ended"] == true {
+                    devices[which] = (moose_server::random_bytes(), clock);
+                }
+            }
+            260..268 => devices[which] = (moose_server::random_bytes(), clock),
+            268..600 => {
+                let status = case.says(slot, "yes").await;
+                assert!([200, 404].contains(&status), "step {nth}: {status}");
+                if status == 200 {
+                    yes[slot] = which;
+                }
+            }
+            600..620 => assert!(case.says(slot, "no").await < 500),
+            620..900 => {
+                case.asks.0 = devices[yes[slot]].0;
+                let status = case.passes(slot).await;
+                assert!([204, 403, 404].contains(&status), "step {nth}: {status}");
+            }
+            900..925 => {
+                let found = case.looks("owner", &case.friends[slot]).await["found"].clone();
+                for request in found["requests"].as_array().into_iter().flatten() {
+                    let ago = now() as f64 - request["asked"].as_f64().unwrap();
+                    assert!(clock - ago >= walk.over - 2.0, "step {nth}: {ago}");
+                }
+            }
+            925..929 => {
+                let stop = "/v1/account/helpers/stop";
+                assert_eq!(case.http.post_as(stop, &phone).await.status, 204);
+                ends = true;
+            }
+            929..934 => {
+                let all = dice.below(2) == 0;
+                let slot = (!all).then_some(slot as u8);
+                let status = case.drops(slot, None).await;
+                assert!([204, 404].contains(&status), "step {nth}: {status}");
+            }
+            934..937 => {
+                let recovery = &case.owner.recovery;
+                let before = case.held().await["slots"].clone();
+                let status = case.drops(Some(slot as u8), Some(recovery)).await;
+                assert!([204, 404].contains(&status), "step {nth}: {status}");
+                ends = case.held().await["slots"] != before;
+            }
+            937..957 => {
+                let undo = "/v1/account/helpers/undo";
+                assert_eq!(case.http.post_as(undo, &case.token).await.status, 204);
+            }
+            957..960 => {
+                case.replaces_the_recovery_key().await;
+                ends = true;
+            }
+            960..962 => {
+                case.changes_the_keys().await;
+                // It signed the phone out.
+                phone = token_of(&password_login(&case.http, "owner", "pw").await);
+                ends = true;
+            }
+            962..966 => {
+                let signed_in = match dice.below(2) {
+                    0 => password_login(&case.http, "owner", "pw").await,
+                    _ => recovery_login(&case.http, "owner", &case.owner.recovery).await,
+                };
+                assert_eq!(signed_in.status, 200, "{:?}", signed_in.body);
+                ends = true;
+            }
+            966..969 => {
+                case.chooses_again().await;
+                ends = true;
+            }
+            _ => moose_server::helpers::expire(&case.server.pool)
+                .await
+                .unwrap(),
+        }
+        // Without friends there is little to see.
+        if case.held().await["set"].is_null() && dice.below(4) == 0 {
+            case.chooses_again().await;
+            ends = true;
+        }
+        let clock = walk.shifted + began.elapsed().as_secs_f64();
+        if ends {
+            walk.over = clock;
+        }
+
+        let mut told = true;
+        for token in [&case.token, &phone] {
+            told &= case.notices(token).await.contains(&"friends".into());
+        }
+        let rows: Vec<(Vec<u8>, String)> = sqlx::query_as("SELECT id, state FROM helper_requests")
+            .fetch_all(&case.server.pool)
+            .await
+            .unwrap();
+        let mut states = std::collections::HashMap::new();
+        for (id, state) in rows {
+            let before = walk.states.remove(&id).unwrap_or_else(|| "none".into());
+            if before != state {
+                let step = (before.as_str(), state.as_str());
+                let allowed = [
+                    ("none", "asked"),
+                    ("asked", "waiting"),
+                    ("waiting", "asked"),
+                    ("waiting", "given"),
+                    ("waiting", "ended"),
+                    ("given", "ended"),
+                ];
+                assert!(allowed.contains(&step), "step {nth} ({what}): {step:?}");
+                *walk.seen.entry((before, state.clone())).or_default() += 1;
+            }
+            match state.as_str() {
+                "waiting" => {
+                    assert!(told, "step {nth} ({what}): waits untold");
+                    walk.told.entry(id.clone()).or_insert(clock);
+                }
+                "given" => {
+                    let since = walk.told.get(&id).copied();
+                    let waited = clock - since.expect("given without a wait");
+                    assert!(waited >= 7.0 * DAY - 2.0, "step {nth}: {waited} s");
+                }
+                _ => drop(walk.told.remove(&id)),
+            }
+            states.insert(id, state);
+        }
+        walk.told.retain(|id, _| states.contains_key(id));
+        walk.states = states;
+    }
+    println!(
+        "seed {seed}, {steps} steps: {:?}, {} answers gave the account",
+        walk.seen, walk.had
+    );
+    // It walked where it matters.
+    for (from, to) in [
+        ("waiting", "given"),
+        ("waiting", "asked"),
+        ("given", "ended"),
+    ] {
+        let seen = walk.seen.get(&(from.into(), to.into())).copied();
+        assert!(seen.unwrap_or_default() >= 5, "{from} to {to}: {seen:?}");
+    }
+    assert!(walk.had >= 5, "{}", walk.had);
 }

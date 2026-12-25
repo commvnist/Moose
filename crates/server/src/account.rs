@@ -1409,11 +1409,17 @@ async fn create_account(
             "DELETE FROM account_sessions WHERE name = $1",
             // Remote-wipe shares of devices the key change retired.
             "DELETE FROM device_locks WHERE name = $1",
-            // Of passwords the key change ended.
-            "DELETE FROM account_notices WHERE name = $1",
         ] {
             sqlx::query(delete).bind(name).execute(&mut *tx).await?;
         }
+        crate::helpers::forget(&mut tx, name).await?;
+        // Of passwords the key change ended; not of who may have the
+        // recovery key, which it kept.
+        sqlx::query("DELETE FROM account_notices WHERE name = $1 AND kind <> $2")
+            .bind(name)
+            .bind(crate::helpers::GIVEN)
+            .execute(&mut *tx)
+            .await?;
     }
     let inserted = if replacing.is_some() {
         1
@@ -2573,10 +2579,12 @@ async fn note_password_change(
     session: &[u8],
 ) -> Result<(), Failure> {
     sqlx::query(
-        "DELETE FROM account_notices WHERE name = $1 AND at < now() - make_interval(days => $2)",
+        "DELETE FROM account_notices
+         WHERE name = $1 AND at < now() - make_interval(days => $2) AND kind <> $3",
     )
     .bind(name)
     .bind(SESSION_MAX_DAYS)
+    .bind(crate::helpers::GIVEN)
     .execute(&mut *tx)
     .await?;
     let written = sqlx::query(
@@ -2668,7 +2676,8 @@ pub async fn notices(
              SELECT n.id, n.kind, n.device_key, extract(epoch FROM n.at)::bigint AS at,
                     row_number() OVER (PARTITION BY n.kind ORDER BY n.id DESC) AS nth
              FROM account_notices n JOIN account_sessions own ON own.token_hash = $2
-             WHERE n.name = $1 AND n.session <> $2 AND n.at > now() - make_interval(days => $3)
+             WHERE n.name = $1 AND n.session <> $2
+               AND (n.at > now() - make_interval(days => $3) OR n.kind = $5)
                AND n.answered_by IS NULL
                AND (n.kind <> 'sign-in' OR n.at > own.created_at OR EXISTS (
                    SELECT 1 FROM listed_devices l JOIN home_accounts a USING (identity_key)
@@ -2684,6 +2693,8 @@ pub async fn notices(
     .bind(bearer_hash(&headers)?)
     .bind(SESSION_MAX_DAYS)
     .bind(NOTICES_LISTED)
+    // Until the recovery key is replaced.
+    .bind(crate::helpers::GIVEN)
     .fetch_all(&app.pool)
     .await?;
     Ok(Json(AccountNotices {
