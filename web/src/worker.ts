@@ -8003,7 +8003,7 @@ async function startConversation(kind: "direct" | "group", friends: FriendEntry[
   const intent = startWith(kind, name, invites);
   saved.spaces[key] = { snapshot: null, intent: JSON.stringify(intent), invites };
   listConversation({ conversation: key, host: saved.home, space, kind, name });
-  if (instead) replaceConversation(instead, friends[0].name);
+  if (instead) replaceDirect(instead, friends[0]);
   if (kind === "direct") {
     // One left here before counts no longer: this one is newer than that.
     const homes = saved.friends.find((f) => f.identity === friends[0].identity)?.homes?.filter((h) => h !== serverName(saved!.home));
@@ -8031,8 +8031,9 @@ function joinConversation(from: FriendEntry, invite: Record<string, unknown>, se
   if (!host || !/^\d+$/.test(space)) return;
   const key = spaceKey(host, space);
   const kind = invite.kind === "group" ? "group" : "direct";
-  // An invite handled again, after a newer one: that one stands.
-  if (kind === "direct" && present(saved.conversations).some((e) => e.conversation === key && e.replaced)) return;
+  // An invite handled again, after a newer one: that one stands. And a group
+  // is never one with a friend alone, whoever says so.
+  if (kind === "direct" && saved.conversations.some((e) => e.conversation === key && (e.kind === "group" || (e.replaced && e.addedAt > (e.removedAt ?? 0))))) return;
   const stays = kind === "direct" && settleDirect(from.identity, key, sentAt);
   const intent = JSON.stringify({ join: { inviteCode: invite.inviteCode }, root: invite.root });
   const kept = saved.spaces[key];
@@ -8057,7 +8058,7 @@ function joinConversation(from: FriendEntry, invite: Record<string, unknown>, se
     saved.spaces[key] = { snapshot: null, intent, invites: [] };
     listConversation({ conversation: key, host, space, kind, name: listedName(invite.name), root: String(invite.root) });
   }
-  if (stays) replaceConversation(key, from.name);
+  if (stays) replaceDirect(key, from);
   else if (kind === "direct") setFriend(from.identity, { dm: key, invitedAt: sentAt });
   void persist();
   openSpace(key);
@@ -8085,8 +8086,17 @@ function settleDirect(identity: string, next: string, sentAt: number): boolean {
     inviteAgain(was, friend);
     return true;
   }
-  if (left || crossed || (at !== serverName(saved!.home) && at !== theirs)) replaceConversation(was, friend.name);
+  if (left || crossed || (at !== serverName(saved!.home) && at !== theirs)) replaceDirect(was, friend);
   return false;
+}
+
+/// Marks a direct conversation with `friend` as replaced. What an invite
+/// names is theirs to write: a group, or the conversation with somebody
+/// else, stays as it is.
+function replaceDirect(key: string, friend: FriendEntry) {
+  if (saved!.conversations.some((e) => e.conversation === key && e.kind === "group")) return;
+  if (present(saved!.friends).some((f) => f.identity !== friend.identity && f.dm === key)) return;
+  replaceConversation(key, friend.name);
 }
 
 /// Invites `friend` once more to conversation `key`, which this account
@@ -8456,7 +8466,7 @@ async function documentAt(address: string): Promise<Found> {
   if (response.status === 404) throw new Unknown(`No one has the address ${text}.`);
   if (!response.ok) {
     const said = await refusalOf(response, domain);
-    throw response.status === 429 || response.status >= 500 ? new Problem(said) : new Unknown(said);
+    throw response.status === 429 || response.status >= 500 ? new Problem(said, undefined, response.status) : new Unknown(said);
   }
   const found = JSON.parse(identity_of(new Uint8Array(await response.arrayBuffer()))) as Found;
   return { ...found, name: personName(found.name) };
@@ -9076,6 +9086,8 @@ async function livesAt(friend: FriendEntry, home: string): Promise<boolean> {
     // Unreachable, so not asked once for each friend, or it knows them no
     // longer.
     if (e instanceof Problem && e.code === "UNREACHABLE") unreachable.set(home, Date.now() + ASK_AGAIN_MS);
+    // Asked too often: it says so later.
+    if (e instanceof Problem && e.status === 429) throw e;
     return false;
   }
   if (found.identity !== friend.identity) return false;
@@ -10387,7 +10399,14 @@ async function flushOnce() {
       held.add(item.recipient);
       continue;
     }
+    const { address } = item;
     const outcome = await deliver(item, knows);
+    // They moved meanwhile, and nobody reads what went to their old home.
+    if (item.address !== address && outcome !== "dropped") {
+      item.nextAt = Date.now();
+      held.add(item.recipient);
+      continue;
+    }
     if (outcome === "retry" && now - item.firstAt < OUTBOX_KEPT_MS) {
       item.tries += 1;
       item.nextAt = Date.now() + retryAfter(item.tries);

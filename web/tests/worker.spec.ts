@@ -38,7 +38,7 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, askHostState, forgetKept, lostIn, uploadsFor };
+globalThis.inside = { homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, forgetKept, lostIn, uploadsFor };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -2792,6 +2792,51 @@ test("the door of a friend's home is never tried at the home they moved to", asy
   const asked = (await app.worker.evaluate(() => (globalThis as any).asked)) as string[];
   expect(asked).toContain(`GET ann.example/${SECOND}/enter`);
   expect(asked.filter((a) => a.includes("new.example"))).toEqual([]);
+});
+
+test("a friend's invites never mark a group, or a conversation with somebody else, as replaced", async ({ context }) => {
+  const conversation = (space: string, kind: string) => ({ conversation: `${HOME}/${space}`, host: HOME, space, kind, name: "one", addedAt: 1 });
+  for (const crossed of [false, true]) {
+    const app = await amongFriends(context, {
+      // Ann shares the group, and knows the number of the conversation with Bob.
+      friends: [friendOf(1, "Ann", crossed ? { dm: `${HOME}/21`, again: `${HOME}/21` } : {}), friendOf(2, "Bob", { dm: `${HOME}/8` })],
+      conversations: [conversation("7", "group"), conversation("8", "direct"), conversation("21", "direct")],
+    });
+    const after = await app.worker.evaluate(
+      ([ann, home]) => {
+        const { joinConversation, saved } = (globalThis as any).inside;
+        const invite = (space: string, sentAt: number) => {
+          const from = saved().friends.find((f: any) => f.identity === ann);
+          joinConversation(from, { host: home, space, root: "AA", inviteCode: "AA", kind: "direct", name: "" }, sentAt);
+        };
+        invite("20", 2000);
+        for (const at of [1000, 3000]) for (const space of ["7", "8", "20"]) invite(space, at);
+        const listed = saved().conversations.filter((e: any) => ["7", "8"].includes(e.space));
+        return { replaced: listed.filter((e: any) => e.replaced).map((e: any) => e.space), intent: saved().spaces[`${home}/7`].intent, dms: Object.fromEntries(saved().friends.map((f: any) => [f.name, f.dm])) };
+      },
+      [key(1), HOME] as const,
+    );
+    expect(after).toMatchObject({ replaced: [], intent: null });
+    expect(after.dms.Ann).not.toBe(`${HOME}/7`);
+    expect(after.dms.Bob).toBe(`${HOME}/8`);
+    await app.page.close();
+  }
+});
+
+test("what is on its way to the home a friend left as their new address is learnt goes to the new one too", async ({ context }) => {
+  const waits = { id: key(101), address: "ann@ann.example", recipient: key(1), kind: { type: "friendAccept", dmsAtHome: true }, firstAt: Date.now(), nextAt: 0, tries: 1 };
+  const app = await amongFriends(context, { friends: [friendOf(1, "Ann")], outbox: [waits] });
+  await app.worker.evaluate(async () => {
+    const g = globalThis as any;
+    const { fetch } = g;
+    g.fetch = (url: string, init: RequestInit) => {
+      if (String(url).includes("ann.example/v1/inbox/")) for (const item of g.inside.saved().outbox) item.address = "ann@new.example";
+      return fetch(url, init);
+    };
+  });
+  await tells(app);
+  await expect.poll(async () => (await posted(app)).map(([host]) => host)).toEqual(expect.arrayContaining(["ann.example", "new.example"]));
+  await expect.poll(() => app.worker.evaluate(() => (globalThis as any).inside.saved().outbox.length)).toBe(0);
 });
 
 test("a friend is told the door once, one whose home knows no doors not at all", async ({ context }) => {
