@@ -319,7 +319,10 @@ test("of an MP3, an AAC or a FLAC only the sound is left, whatever stands around
   const headed = cat(ape(0xa0), text(SECRET), ape(0x80));
   const lyrics = cat(text(`LYRICSBEGIN${SECRET}`), text(String(11 + SECRET.length).padStart(6, "0")), text("LYRICS200"));
   const foot = cat(id3, text("3DI\x04\0\x10"), id3.subarray(6, 10));
-  const known = { v1, headed, lyrics, foot, "all of them": cat(lyrics, headed, text(SECRET), ape(0x80), v1), "a wrong size": cat(ape(0xa0, 0), text(SECRET)) };
+  // Its title goes on as the name of another kind does.
+  const exit = cat(text("TAG"), field("EXIT", 30), text(SECRET), Buffer.alloc(75));
+  expect(exit.length).toBe(128);
+  const known = { v1, exit, headed, lyrics, foot, "all of them": cat(lyrics, headed, text(SECRET), ape(0x80), v1), "a wrong size": cat(ape(0xa0, 0), text(SECRET)) };
   // Those without a start of their own, those cut or changed, and of a kind nobody knows.
   const unknown = { headless: cat(text(SECRET), ape(0)), numbers: text(`${SECRET}-00015LYRICS200`), cut: v1.subarray(3), "a kind of its own": cat(Buffer.from([1, 2, 3]), text(`NEWNOTES${SECRET}`), Buffer.alloc(3000, SECRET)) };
 
@@ -346,7 +349,7 @@ test("of an MP3, an AAC or a FLAC only the sound is left, whatever stands around
         }
     // Files that were joined: what is sound and what isn't can't be told.
     for (const notes of [id3, v1, headed, text(SECRET)]) await expect(clean(cat(sound, notes, sound), type)).rejects.toBeInstanceOf(Uncleanable);
-    await expect(clean(cat(sound, one === mp3 ? three(aac) : three(mp3)), type)).rejects.toBeInstanceOf(Uncleanable);
+    for (const more of [one === mp3 ? three(aac) : three(mp3), cat(text("fLaC"), Buffer.from([0x80, 0, 0, 34]), Buffer.alloc(34, 1))]) await expect(clean(cat(sound, more), type)).rejects.toBeInstanceOf(Uncleanable);
   }
 
   const block = (kind: number, body: Buffer) => cat(Buffer.from([kind]), u32(body.length).subarray(1), body);
@@ -376,6 +379,9 @@ test("of an MP3, an AAC or a FLAC only the sound is left, whatever stands around
     // At another pitch, or going on with one channel.
     const other = [0, 1].map((n) => summed([0xff, 0xf8, 0xca, 0x18, n], Buffer.alloc(300, n + 1)));
     const mono = [3, 4].map((n) => summed([0xff, 0xf8, 0xc9, 0x08, n], Buffer.alloc(300, n + 1)));
+    // Made to look like a frame's start or end at every few bytes.
+    const heads = cat(...Array.from({ length: 110_000 }, (_, i) => summed([0xff, 0xf8, 0xca, 0x08, 0xf0 | (i >> 17), 0x80 | ((i >> 11) & 63), 0x80 | ((i >> 5) & 63), 0x80 | ((i << 1) & 63)], Buffer.alloc(0)).subarray(0, 9)));
+    for (const made of [heads, Buffer.alloc(330_000, Buffer.from([1, 0x80, 5]))]) await expect(clean(cat(whole, made), "audio/flac")).rejects.toBeInstanceOf(Uncleanable);
     for (const more of [whole, cat(v1, whole), cat(text(SECRET), flacFrame(3)), cat(text("fLaC"), block(0x80, info), ...other), cat(...other), cat(...mono)]) await expect(clean(cat(whole, more), "audio/flac")).rejects.toBeInstanceOf(Uncleanable);
   }
 });

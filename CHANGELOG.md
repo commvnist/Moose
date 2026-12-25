@@ -11,13 +11,14 @@ doesn't exist.
 ### Fixed
 
 - **"Remove hidden data" keeps only the sound of an MP3, AAC or FLAC,** and
-  takes out whatever stands after it, and the notes before it. It used to look for the
-  kinds of notes it knew, so a note of another kind, or one with stray bytes
-  after it, could stay in a file taken for clean. Where the sound isn't seen to
-  end, as before a note of a kind it doesn't know, up to about a tenth of a
-  second at the end goes with it. Refused are files with something unknown
-  before the sound or anything between it, as some joined ones have, and the
-  rare MP3 that doesn't say its bit rate.
+  takes out whatever stands after it, and the notes before it. It used to look
+  for the kinds of notes it knew, so a note of another kind, or one with stray
+  bytes after it, could stay in a file taken for clean. Where the sound isn't
+  seen to end, as before a note of a kind it doesn't know, its last piece goes
+  too: mostly less than a tenth of a second, in a FLAC at a low rate up to half
+  a second. Refused are files with something unknown before the sound or
+  anything within it, as some joined ones have, and the rare MP3 that doesn't
+  say its bit rate.
 
 ## [0.15.0] - 2026-12-25
 

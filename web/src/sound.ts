@@ -93,10 +93,11 @@ function endOfFrames(b: Uint8Array, from: number): number {
     return at <= b.length;
   };
   for (let at = b.indexOf(0xff, end); at >= 0; at = b.indexOf(0xff, at + 1)) need(!sounds(at));
+  needNoFlac(b, end);
   // One cut short may have taken its last bytes from the notes after it: it
   // stays only where it is seen to end, and none start within it.
   const whole = end === b.length || noted(b, end) || frameAt(b, end)?.alike === alike;
-  for (let at = last; whole && at < end; at++) if (noted(b, at)) end = last;
+  for (let at = last; whole && at < end; at++) if (noted(b, at) || (b[at] === 0x54 && ascii(b, at, 5) === "TAGEX")) end = last;
   if (!whole) end = last;
   need(end > from);
   return end;
@@ -108,7 +109,12 @@ function noted(b: Uint8Array, at: number): boolean {
   if (!name || ascii(b, at, name.length) !== name) return false;
   // The same letters stand at the end of such notes, which say which it is.
   if (name === "APETAGEX") return (b[at + 23] & 0x20) !== 0;
-  return ascii(b, at, 5) !== "TAGEX";
+  return ascii(b, at - 3, 8) !== "APETAGEX";
+}
+
+/// No FLAC starts after `at`, as where files were joined.
+function needNoFlac(b: Uint8Array, at: number) {
+  for (let i = b.indexOf(0x4c, at); i >= 0; i = b.indexOf(0x4c, i + 1)) need(b[i - 1] !== 0x66 || b[i + 1] !== 0x61 || b[i + 2] !== 0x43);
 }
 
 // -- FLAC ---------------------------------------------------------------------------
@@ -137,6 +143,10 @@ export function flac(b: Bytes): Bytes[] {
   }
   return [bytesOf("fLaC"), ...kept];
 }
+
+/// How often something may look like a frame's start or end by chance: half a
+/// gigabyte of noise does 8,000 times. More was made to take up the memory.
+const MOST_CHANCES = 100_000;
 
 interface FlacFrame {
   /// Its number, or that of its first sample where frames differ in length,
@@ -197,7 +207,7 @@ function endOfFlac(b: Uint8Array, from: number): number {
       const follows = flacFrameAt(b, to);
       if (follows && follows.number === frame.next && follows.alike === frame.alike) next = follows;
       // Empty bytes after an end leave the sum as it is.
-      else if (b[to - 1] !== 0 || before !== to - 1) ends.push(to);
+      else if (b[to - 1] !== 0 || before !== to - 1) need(ends.push(to) < MOST_CHANCES);
       before = to;
     }
     if (next) {
@@ -211,9 +221,10 @@ function endOfFlac(b: Uint8Array, from: number): number {
       const more = flacFrameAt(b, i);
       if (!more) continue;
       need(more.alike !== frame.alike && !awaited.has(`${more.alike} ${more.number}`));
+      need(awaited.size < MOST_CHANCES);
       awaited.add(`${more.alike} ${more.next}`);
     }
-    for (let i = b.indexOf(0x66, at + 1); i >= 0; i = b.indexOf(0x66, i + 1)) need(ascii(b, i, 4) !== "fLaC");
+    needNoFlac(b, at);
     const known = ends.filter((end) => {
       while (b[end] === 0) end++;
       return end === b.length || noted(b, end);
