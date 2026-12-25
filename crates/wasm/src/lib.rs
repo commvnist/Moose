@@ -294,12 +294,9 @@ pub fn link_seal_to_signed_in(
 /// key, and `text`.
 #[wasm_bindgen]
 pub fn link_open_as_signed_in(secret: &str, shown: &str, sealed: &str) -> Result<String, JsError> {
-    let (key, text) = moose_core::link::open_as_signed_in(
-        &key32(secret)?,
-        &key32(shown)?,
-        &unb64(sealed)?,
-    )
-    .map_err(err)?;
+    let (key, text) =
+        moose_core::link::open_as_signed_in(&key32(secret)?, &key32(shown)?, &unb64(sealed)?)
+            .map_err(err)?;
     let text = String::from_utf8(text).map_err(err)?;
     Ok(json!({ "key": b64(&key), "text": text }).to_string())
 }

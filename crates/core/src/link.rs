@@ -61,11 +61,7 @@ pub fn code(new_device: &[u8; 32], signed_in: &[u8; 32]) -> String {
 }
 
 /// Seals the new device's key and a message to the signed-in device's key.
-pub fn seal_to_signed_in(
-    signed_in: &[u8; 32],
-    new_device: &[u8; 32],
-    plaintext: &[u8],
-) -> Vec<u8> {
+pub fn seal_to_signed_in(signed_in: &[u8; 32], new_device: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
     let whole = [new_device.as_slice(), plaintext].concat();
     sealed_box::seal(TO_SIGNED_IN, signed_in, &whole)
 }
