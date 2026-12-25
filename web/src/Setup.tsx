@@ -18,6 +18,7 @@ import { CopyButton, useCopy } from "./ui/Copy";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, Told, say } from "./ui/Notice";
+import { nameInList } from "./unnamed";
 
 type Step = "lost" | "recovery" | "call" | "data" | "invite" | "admin";
 
@@ -348,7 +349,7 @@ function AppointAdmin({ screen, community, onClose }: { screen: Screen; communit
             </option>
             {people.map((m) => (
               <option key={m.id} value={m.id}>
-                {m.nickname || m.name} ({m.address})
+                {nameInList(m)} ({m.address})
               </option>
             ))}
           </select>

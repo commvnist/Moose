@@ -164,10 +164,13 @@ fn err(e: impl std::fmt::Display) -> JsError {
     JsError::new(&e.to_string())
 }
 
-/// What a member key is called until its profile arrives: "Member" and its
-/// key's first characters, from its address.
-fn member_name(address: &str) -> String {
-    format!("Member {}", address.get(2..8).unwrap_or_default())
+/// What a member key is called until its profile arrives; lists tell two of
+/// them apart by [`mark_of`].
+const UNNAMED: &str = "someone new";
+
+/// The first characters of a member key, from its address.
+fn mark_of(address: &str) -> &str {
+    address.get(2..8).unwrap_or_default()
 }
 
 fn trust_name(trust: Trust) -> &'static str {
@@ -1745,7 +1748,7 @@ impl Session {
                 None if named.member_key => (
                     id.clone(),
                     named.address.clone(),
-                    member_name(&named.address),
+                    UNNAMED.to_owned(),
                 ),
                 None => (id.clone(), named.address.clone(), named.name.clone()),
             };
@@ -2766,16 +2769,15 @@ impl Session {
                 .iter()
                 .map(|(id, m)| {
                     // A member key shows the identity its profile names;
-                    // until one arrives, "Member" and its key's first
-                    // characters.
+                    // until one arrives, it has no name.
                     let behind = self.engine.member_profile(id);
                     let own = m.identity.document();
                     let member_key = moose_core::member::is_member_address(&own.address);
                     let document = behind.unwrap_or(own);
-                    let name = if member_key && behind.is_none() {
-                        member_name(own.address.name())
-                    } else {
-                        document.display_name.clone()
+                    let unnamed = (member_key && behind.is_none()).then(|| own.address.name());
+                    let name = match unnamed {
+                        Some(_) => UNNAMED,
+                        None => &document.display_name,
                     };
                     let mut earlier = m.identity.key_history();
                     earlier.retain(|key| key != id);
@@ -2799,6 +2801,7 @@ impl Session {
                         "was": was.iter().map(hex).collect::<Vec<_>>(),
                         "memberKey": member_key,
                         "name": name,
+                        "unnamed": unnamed.map(mark_of),
                         "address": document.address.to_string(),
                         "nickname": m.nickname,
                         "owner": c.acts_as_owner(id),

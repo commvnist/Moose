@@ -101,7 +101,7 @@ export function mentionOptions(
 ): MentionOption[] {
   const options: MentionOption[] = members
     .filter((m) => m.id !== me)
-    .map((m) => ({ shown: `@${m.nickname || m.name}`, token: `<@${m.id}>`, detail: m.address }));
+    .map((m) => ({ shown: `@${m.nickname || m.name}`, token: `<@${m.id}>`, detail: (!m.nickname && m.unnamed) || m.address }));
   for (const r of roles) {
     if (!r.everyone && (r.mentionable || mayEveryone)) options.push({ shown: `@${r.name}`, token: `<@&${r.id}>`, detail: "Role" });
   }

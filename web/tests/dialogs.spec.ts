@@ -561,3 +561,45 @@ test("signing out says how many messages were never sent", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.screenshot({ path: `${dir}/130-sign-out-unsent-phone.png` });
 });
+
+const pictured = async (page: Page, name: string) => {
+  const dir = process.env.E2E_SHOTS;
+  if (!dir) return;
+  await page.waitForTimeout(500);
+  await page.screenshot({ path: `${dir}/${name}.png` });
+};
+
+test("people without a name yet are told apart in every list, and are someone new in a sentence", async ({ page }) => {
+  const newcomer = (n: string, unnamed: string): Member => ({
+    ...member,
+    ...{ id: n.repeat(32), identity: n.repeat(32), memberKey: true, name: "someone new", unnamed, address: `m_${unnamed}@here.example`, owner: false, unverified: true },
+  });
+  const [one, two] = [newcomer("02", "3pom62"), newcomer("03", "k2x9qa")];
+  const all = [member, one, two];
+  const view = screen.view!;
+  const closed: Channel = { ...channel(1, "general"), viewers: all.map((m) => m.id), overwrites: [] };
+  const seen = { view: { ...view, community: { ...view.community!, channels: [closed], members: all, verification: "approval" as const } } };
+  await open(page, seen, { invites: [], recentOf: { hour: 0, day: 0, week: 0 } });
+  const list = page.getByRole("complementary", { name: "Members" });
+  await expect(list.getByRole("button", { name: "New here, no name yet 3pom62" })).toBeVisible();
+  await expect(list.getByRole("button", { name: "New here, no name yet k2x9qa" })).toBeVisible();
+  // Beneath the name, which leaves no room beside it.
+  const cut = (el: Element) => el.scrollWidth > el.clientWidth;
+  for (const mark of ["3pom62", "k2x9qa"]) expect(await list.getByText(mark).evaluate(cut)).toBe(false);
+  expect(await list.locator(".member-name").nth(1).evaluate(cut)).toBe(false);
+  await pictured(page, "unnamed-list");
+  await page.getByRole("button", { name: /waiting|new member/i }).first().click();
+  const waiting = page.getByRole("dialog", { name: "New members" });
+  await expect(waiting.getByRole("button", { name: "Approve New here, no name yet (3pom62)" })).toBeVisible();
+  await expect(waiting.getByText("New here, no name yet k2x9qa")).toBeVisible();
+  await pictured(page, "unnamed-waiting");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await pictured(page, "unnamed-waiting-phone");
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await waiting.getByRole("button", { name: "Open profile of New here, no name yet (k2x9qa)" }).click();
+  await expect(page.getByRole("dialog", { name: "New here, no name yet (k2x9qa)" })).toBeVisible();
+  await pictured(page, "unnamed-card");
+  await page.getByRole("button", { name: "Remove…" }).click();
+  await expect(page.getByRole("dialog", { name: "Remove or ban someone new (k2x9qa)" })).toBeVisible();
+  await pictured(page, "unnamed-remove");
+});

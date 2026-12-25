@@ -210,7 +210,7 @@ test("two people from two servers see one number on each other's card and as fri
   test.setTimeout(240_000);
   await twoServers(browser, "num", 300, async (_a, b, ada, ben) => {
     // Nothing tells yet who stands behind the key Ben takes part under.
-    await cardOf(ada, /^Member /);
+    await cardOf(ada, /^New here, no name yet \w{6}/);
     const card = ada.getByRole("dialog").last();
     await expect(card.getByText("You can verify them once they have written here")).toBeVisible();
     await expect(card.getByRole("button", { name: "Verify…" })).toHaveCount(0);

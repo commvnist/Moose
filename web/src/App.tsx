@@ -137,6 +137,7 @@ import { finger, NoFinger } from "./finger";
 import { NotificationOffer, clearBrowser, noPushes, useNotifications, useOpenedFor } from "./notify";
 import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./protocol";
 import { known, lastActivity, pinned, refOf, repliesOf, replyCount, replyCounts, topLevel } from "./threads";
+import { nameExactly, NameInList } from "./unnamed";
 import type {
   Admission,
   Badge,
@@ -2802,7 +2803,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   );
   const remove =
     can(community.permissions, P.kickMembers) || can(community.permissions, P.banMembers)
-      ? (id: string) => setOpen({ dialog: "remove", id, name: label(everyone.get(id)) })
+      ? (id: string) => setOpen({ dialog: "remove", id, name: exactly(everyone.get(id)) })
       : undefined;
   const around: Around = {
     where: screen.host,
@@ -3120,7 +3121,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
               screen={screen}
               community={community}
               member={m}
-              onRemove={() => setOpen({ dialog: "remove", id: m.id, name: m.nickname || m.name, card: true })}
+              onRemove={() => setOpen({ dialog: "remove", id: m.id, name: nameExactly(m), card: true })}
               onClose={close}
               profile={<MemberProfile member={m} me={screen.view?.me} />}
               first={screen.home && <FriendSetting member={m} name={label(m)} home={screen.home} onClose={close} />}
@@ -3233,7 +3234,9 @@ function MemberName({ member, me }: { member: Member; me: string | undefined }) 
     <>
       <Avatar name={label(member)} of={member.address} mark={state} />
       <span className="member-text">
-        <span className="member-name">{label(member)}</span>
+        <span className="member-name">
+          <NameInList of={member} beneath />
+        </span>
         {(state === "away" || state === "dnd") && <span className="visually-hidden">, {STATE_NAMES[state]}</span>}
         {member.alike && <small className="member-status">{member.address}</small>}
         <StatusLine line={line} />
@@ -3272,6 +3275,8 @@ function listedToo(names: string[], conversation: boolean): string {
 function label(m: Member | undefined): string {
   return m ? m.nickname || m.name : "Someone";
 }
+
+const exactly = (m: Member | undefined) => (m ? nameExactly(m) : "Someone");
 
 /// Someone who was here, by what this device last knew.
 function former(id: string, p: Partial<Former> & { name: string }): Member {
@@ -5368,7 +5373,9 @@ function GroupDetails({
               <li key={m.id}>
                 <Avatar name={label(m)} of={m.address} />
                 <span>
-                  <strong>{label(m)}</strong>
+                  <strong>
+                    <NameInList of={m} />
+                  </strong>
                   <small className="muted">
                     {m.address}
                     {m.id === me?.id ? " · You" : ""}
