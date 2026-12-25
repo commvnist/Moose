@@ -3542,6 +3542,10 @@ test.describe.serial("a community from its setup link", () => {
       serverC = await startC();
       const moved = await served(ORIGIN);
       await ana.reload();
+      await ana.getByRole("button", { name: "Tell it…" }).click({ timeout: 60_000 });
+      const telling = ana.getByRole("dialog", { name: /^Tell .* that you moved$/ });
+      await telling.getByLabel("Your password").fill("correct horse battery");
+      await telling.getByRole("button", { name: "Tell it", exact: true }).click();
       await expect.poll(() => served(`http://127.0.0.1:${portC}`), { timeout: 30_000 }).toBe(moved);
       await context.close();
 

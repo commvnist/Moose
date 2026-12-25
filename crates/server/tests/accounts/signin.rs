@@ -775,7 +775,7 @@ async fn sign_ins_of_an_older_server_carry_over() {
         "DROP TABLE password_requests, server_alive, moves_allowed;
          ALTER TABLE account_notices DROP COLUMN asked;
          ALTER TABLE home_accounts DROP COLUMN device_removed_at;
-         ALTER TABLE account_sessions DROP COLUMN linked_by;
+         ALTER TABLE account_sessions DROP COLUMN linked_by, DROP COLUMN signed_in_at;
          ALTER TABLE push_subscriptions DROP CONSTRAINT push_subscriptions_session_fkey,
              ADD CONSTRAINT push_subscriptions_session_fkey
                  FOREIGN KEY (session) REFERENCES account_sessions (token_hash) ON DELETE CASCADE;
