@@ -43,7 +43,7 @@ export interface NoticeItem {
   /// Puts it off for so long (ms), by a button "Later": it then stands on the
   /// page only. `times` counts how often that was pressed before.
   later?: (times: number) => number;
-  /// Called as it is shown over the app.
+  /// Called once it is in sight over the app.
   onShown?: () => void;
 }
 
@@ -69,6 +69,7 @@ const ORDER = [
   "friends-wrote",
   "friends-helping",
   "key-doubt",
+  "lists-from",
   "forgets-unvisited",
   "battery",
   "recovery-key",

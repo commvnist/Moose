@@ -6078,7 +6078,8 @@ impl Engine {
             // Asked again on the next connection; a refused attestation is
             // made again at the next hourly one or on reconnecting.
             Pending::Attestations => self.attestations_failed(),
-            Pending::Attest(_) => self.attest_failed(),
+            // Made again in an hour.
+            Pending::Attest(_) => {}
             // Shown as offline until the next connection asks again.
             Pending::Presence => {}
             // Not this server's owner, or a server that doesn't tell.
@@ -6897,6 +6898,7 @@ impl Engine {
         }
         self.tell_restored();
         self.caught_up();
+        self.load_if_answered();
         self.fetched_for_catch_up();
     }
 

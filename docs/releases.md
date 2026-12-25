@@ -152,8 +152,7 @@ certutil -hashfile moose-windows-x64.exe SHA256
 ```
 
 The apps make these checks themselves before they install an update of their own
-([record 0019](adr/0019-updates-that-install-themselves.md)): the desktop app
-always, the Android app the signature from Android 13 on.
+([record 0019](adr/0019-updates-that-install-themselves.md)).
 
 Google plans to let phones that have its services install only apps whose
 developer registered with it. Moose isn't registered. Where a phone refuses the

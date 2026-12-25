@@ -34,7 +34,7 @@ const WORDS: Record<StrictChoice, { name: string; cost: string }> = {
     cost: "Only people you share a community or group with can ask. Others need another way to reach you.",
   },
   stripMusic: { name: "Remove hidden data from songs too", cost: "Songs arrive without title and cover." },
-  vanishing: { name: "Start new direct chats with disappearing messages", cost: "Old messages are gone for both of you." },
+  vanishing: { name: "Start new direct chats with disappearing messages", cost: "Messages go after 30 days, for both. Either of you can change it in the chat." },
 };
 
 export const useStrict = (choice: StrictChoice) =>

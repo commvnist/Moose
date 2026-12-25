@@ -7237,7 +7237,7 @@ async function joinsQuilting(browser: Browser, owner: Page, name: string, app?: 
   await page.getByLabel("What should people call you?").fill(name);
   await page.getByRole("button", { name: "Use a passkey instead" }).click();
   if (!app) {
-    await expect(page.getByText("In the apps, choose “Use a signed-in device” to sign in")).toBeVisible();
+    await expect(page.getByText("The desktop app can't use passkeys")).toBeVisible();
     await screen(page, "89-with-a-passkey");
   }
   await page.getByRole("button", { name: "Join Quilting" }).click();
@@ -10667,7 +10667,7 @@ test("new keys in a log delete nothing until a home has them from a signed-in de
     // The safe answer comes first, and the other says what it does.
     await expect(asked.getByRole("button")).toHaveText(["I didn't change them", "I changed them: delete everything on this device…"]);
     await asked.getByRole("button", { name: "I didn't change them" }).click();
-    await expect(asked.getByRole("status")).toContainText("Then someone else has your recovery key.");
+    await expect(asked.getByRole("alert")).toContainText("Then someone else has your recovery key.");
     await phones(phone, asked, "59-phone-did-you-change-keys");
     await asked.getByRole("button", { name: /^I changed them/ }).click();
     const sure = phone.getByRole("alertdialog", { name: "Delete your account from this device?" });
@@ -12329,7 +12329,7 @@ test("a PIN changed while its proof wasn't kept never gives the home the old PIN
     await settings.getByRole("button", { name: "Turn on remote wipe…" }).click();
     await settings.getByRole("button", { name: "Use your passkey instead" }).click();
     await settings.getByRole("button", { name: "Turn on remote wipe", exact: true }).click();
-    await expect(settings.getByRole("alert")).toHaveText("Unlock once with each of your PIN and passkey, then try again.", {
+    await expect(settings.getByRole("alert")).toHaveText("Unlock once in each of your ways, then try again.", {
       timeout: 30_000,
     });
     await context.close();
