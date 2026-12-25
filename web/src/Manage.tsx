@@ -26,6 +26,7 @@ import { MoveTo, useMove } from "./ui/MoveTo";
 import { SectionEnd, SettingsSurface, type Section } from "./ui/SettingsSurface";
 import { Notice, Told } from "./ui/Notice";
 import { originOf } from "./links";
+import { awayLately } from "./OwnerAway";
 import { useStateOf } from "./Status";
 import { STATE_NAMES } from "./status";
 import type {
@@ -591,6 +592,7 @@ function Overview({
   const others = community.members.filter((m) => !m.owner && !m.bot && !m.former);
   const moderators = others.filter((m) => moderates(community, m)).length;
   const owns = community.members.some((m) => m.owner && m.id === screen.view?.me);
+  const away = awayLately(community);
   return (
     <>
       {manages ? (
@@ -628,10 +630,11 @@ function Overview({
         </>
       )}
       {manages && screen.copies && <Copies client={client} place={screen.host} name={community.name} copies={screen.copies} waits={screen.moveWaits} />}
+      {away && <Setting name="Not seen lately" about={away} />}
       {owns && others.length > 0 && moderators < 3 && (
         <Setting
           name="While you're away"
-          about={`After a week without you, private channels pause until two moderators besides whoever writes have been here. Three are enough for everyone, and you have ${["none", "one", "two"][moderators]}. Moderators have a role that can remove or ban members, or manage roles.`}
+          about={`After a week without you, whoever writes in a private channel is asked first, until two moderators besides them have been here. Three are enough for everyone, and you have ${["none", "one", "two"][moderators]}. Moderators have a role that can remove or ban members, or manage roles.`}
         />
       )}
       <div className="apart">
@@ -1716,7 +1719,7 @@ export async function takeOver(client: Client, community: Community, owner: Memb
   const name = owner.nickname || owner.name;
   const yes = await ask({
     title: `Take over ${community.name} from ${name}?`,
-    about: `You can then do everything here, and ${name} can't any more. To leave, you first hand it over to someone else. If you're away for a week, private channels pause until two moderators have been here.`,
+    about: `You can then do everything here, and ${name} can't any more. To leave, you first hand it over to someone else. If you're away for a week, everyone is asked before they write in private channels, unless two moderators were here.`,
     act: "Take over",
   });
   if (yes) void act(client, { kind: "takeOver", member: owner.id });
@@ -1762,8 +1765,12 @@ export function MemberCard({
   const [held, setHeld] = useLocal(member.roles, screen.failures);
   const [verifying, setVerifying] = useState(false);
   const name = member.nickname || member.name;
-  const keyChange = screen.contacts.changed.find((c) => c.identity === member.id);
-  const verified = screen.contacts.verified.includes(member.id);
+  // What is compared is the key they have everywhere, not the one made for
+  // this community, which stands for them until their profile comes.
+  const { identity } = member;
+  const known = !member.memberKey || identity !== member.id;
+  const keyChange = screen.contacts.changed.find((c) => c.identity === identity);
+  const verified = screen.contacts.verified.includes(identity);
 
   function setRole(role: number, on: boolean) {
     const roles = on ? [...held, role] : held.filter((r) => r !== role);
@@ -1777,24 +1784,32 @@ export function MemberCard({
         {profile}
         <p className="muted">
           {member.address} · {STATE_NAMES[useStateOf(member, me)]}
-          <VerifiedBadge identity={member.id} contacts={screen.contacts} />
+          <VerifiedBadge identity={identity} contacts={screen.contacts} />
         </p>
         {keyChange && <KeyChangeNotice client={client} change={keyChange} />}
         {!self && first}
         {!self && (
           <Setting
             name="Encryption"
-            about={verified ? `You made sure it's really ${name} you're writing to.` : `Make sure it's really ${name} you're writing to.`}
-            mark={verified && <VerifiedBadge identity={member.id} contacts={screen.contacts} />}
+            about={
+              !known
+                ? "You can verify them once they have written here and this device has read it."
+                : verified
+                  ? `You made sure it's really ${name} you're writing to.`
+                  : `Make sure it's really ${name} you're writing to.`
+            }
+            mark={verified && <VerifiedBadge identity={identity} contacts={screen.contacts} />}
           >
-            <button type="button" onClick={() => setVerifying(true)}>
-              {verified ? "Check…" : "Verify…"}
-            </button>
+            {known && (
+              <button type="button" onClick={() => setVerifying(true)}>
+                {verified ? "Check…" : "Verify…"}
+              </button>
+            )}
           </Setting>
         )}
         {!self && between}
         {verifying && (
-          <VerifyDialog client={client} identity={member.id} name={name} contacts={screen.contacts} onClose={() => setVerifying(false)} />
+          <VerifyDialog client={client} identity={identity} name={name} contacts={screen.contacts} onClose={() => setVerifying(false)} />
         )}
         {timedOut && <Notice kind="warning" still>Timed out until {time(member.timeoutUntil)}</Notice>}
         {member.unverified && (

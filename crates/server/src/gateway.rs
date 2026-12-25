@@ -759,6 +759,7 @@ pub(crate) async fn opened_ready(
         door: door_for(app, community, member, &session.identity).await,
         statuses: true,
         hidden: crate::status::opened(app, community, &session.identity).await,
+        max_file: app.media.max_file(),
     }
 }
 
@@ -985,6 +986,7 @@ async fn run(
         door: door_for(&app, &app.community, member, &session.identity).await,
         statuses: true,
         hidden: crate::status::opened(&app, &app.community, &session.identity).await,
+        max_file: app.media.max_file(),
     };
     if through_door
         && member

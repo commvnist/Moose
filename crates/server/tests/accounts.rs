@@ -4542,6 +4542,21 @@ async fn a_home_reads_a_document_and_a_profile_elsewhere_for_its_accounts() {
     );
     assert_eq!(get("b.example/id/nobody", &token).await.0, 404);
     assert_eq!(get("b.example/profile/nobody", &token).await.0, 404);
+    // The statement that replaced a key there, or that there is none.
+    let (old, other) = (B64.encode([3u8; 32]), B64.encode([4u8; 32]));
+    sqlx::query("INSERT INTO identity_rotations (old_identity_key, statement) VALUES ($1, $2)")
+        .bind([3u8; 32].as_slice())
+        .bind([8u8; 90].as_slice())
+        .execute(&servers[1].pool)
+        .await
+        .unwrap();
+    let rotation = |key: &str| format!("b.example/rotation/{key}");
+    assert_eq!(get(&rotation(&old), &token).await, (200, vec![8; 90]));
+    assert_eq!(get(&rotation(&other), &token).await, (204, vec![]));
+    assert_eq!(get(&rotation(&old), "AAAA").await.0, 401);
+    for not_a_key in ["bob", "..%2F..%2Fserver", &old[1..], &format!("{old}A")] {
+        assert_eq!(get(&rotation(not_a_key), &token).await.0, 400);
+    }
     // Only for its own accounts, only what is published there, and never at
     // an address that isn't public.
     assert_eq!(get("b.example/id/bob", "AAAA").await.0, 401);

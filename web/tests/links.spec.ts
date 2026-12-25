@@ -1,7 +1,7 @@
 // Which of the app's keys names a server itself.
 
 import { test, expect } from "@playwright/test";
-import { hasDoor, hostNaming, joinLink, parseInvite, parseServer, parseServerLink, splitDoor, typedUrl } from "../src/links";
+import { friendLink, hasDoor, hostNaming, joinLink, parseFriendLink, parseInvite, parseServer, parseServerLink, splitDoor, typedUrl } from "../src/links";
 import { claimedName, withNames } from "../src/names";
 import type { View } from "../src/protocol";
 import { watchConsole } from "./console";
@@ -30,6 +30,30 @@ test("a link typed without its scheme is read as one, and a bare address as a se
 });
 test.afterAll(() => {
   delete global.location;
+});
+
+test("a friend link holds whom it is for and their whole key, and nothing else is one", () => {
+  global.location = { protocol: "https:" };
+  const key = "A".repeat(42) + "_";
+  const link = friendLink("chat.example:8443", "ada.b-c", key);
+  expect(link).toBe(`https://chat.example:8443/friend#ada.b-c.${key}`);
+  expect(parseFriendLink(link)).toEqual({ host: "chat.example:8443", name: "ada.b-c", key, door: null });
+  const door = "0123456789abcdef".repeat(2);
+  expect(parseFriendLink(`https://chat.example/${door}/friend#ada.${key}`)).toEqual({ host: "chat.example", name: "ada", key, door });
+  expect(parseFriendLink(typedUrl(`chat.example/friend#Ada.${key}`))?.name).toBe("ada");
+  for (const text of [
+    "ada@chat.example",
+    `https://chat.example/friend#ada.${key.slice(1)}`,
+    `https://chat.example/friend#ada.${key}A`,
+    `https://chat.example/friend#.${key}`,
+    `https://chat.example/friend#a%2Fb.${key}`,
+    `https://chat.example/invite#ada.${key}`,
+    `https://eve@chat.example/friend#ada.${key}`,
+    `javascript:alert(1)//friend#ada.${key}`,
+  ]) {
+    expect(parseFriendLink(typedUrl(text)), text).toBeNull();
+  }
+  global.location = { protocol: "http:" };
 });
 
 test("a community hosted at a server is never taken for the server itself", () => {

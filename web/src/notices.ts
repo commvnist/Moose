@@ -63,6 +63,7 @@ const ORDER = [
   "new-sign-in",
   // What to type to sign in, which a phone shows before the card.
   "renamed",
+  "key-doubt",
   "forgets-unvisited",
   "battery",
   "recovery-key",
@@ -72,9 +73,6 @@ const ORDER = [
   "no-password",
 ];
 
-/// Those that ask whether something done to the account was the person's.
-const OF_ACCOUNT = ["password-reset", "password-changed", "passkey-added", "passkey-removed", "new-sign-in"];
-export const ofAccount = (item: NoticeItem) => OF_ACCOUNT.includes(item.id);
 const place = ({ id }: NoticeItem) => (ORDER.indexOf(id.split(":")[0]) + 1 || ORDER.length + 1);
 
 /// Whether `item` waits for the card that asks to save the recovery key,

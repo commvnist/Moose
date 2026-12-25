@@ -28,7 +28,7 @@ import { mentionNames } from "../mentions";
 import type { Member, Role, Span, Webhook } from "../protocol";
 import type { Shown } from "../rich";
 import { Log, type LogHandle } from "./Log";
-import { joined, MAY, MessageRow, removalOf, type Going, type RowActions, type State } from "./MessageRow";
+import { joined, MAY, MessageRow, removalOf, type Going, type RowActions, type State, wasNotSent } from "./MessageRow";
 import { dayOf, groupedWith, rowKey } from "./rows";
 
 /// A row: a message, and how it stands where it is on its way.
@@ -287,10 +287,13 @@ export function Messages({
 
   // Under a finger its tools stand below a message, and a field is taller
   // than the text it edits: the row grows downwards, and is followed by as
-  // little as shows its end.
+  // little as shows its end. One right below that wasn't sent is shown to its
+  // end too, or its buttons go under the field from where a finger was going.
   const grown = editing ?? tapped?.key ?? null;
   useLayoutEffect(() => {
-    if (grown !== null && log.current?.row(grown)) log.current.reveal(grown, "end");
+    if (grown === null || !log.current?.row(grown)) return;
+    const below = entries[keys.indexOf(grown) + 1];
+    log.current.reveal(wasNotSent(below?.state) ? rowKey(below.shown.message) : grown, "end");
   }, [grown]);
 
   // A row that went with focus on it hands it to the one in its place.

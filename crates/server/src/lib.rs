@@ -669,6 +669,10 @@ pub fn router(app: Arc<App>) -> Router {
             get(elsewhere::profile),
         )
         .route(
+            "/v1/account/elsewhere/{domain}/rotation/{key}",
+            get(elsewhere::rotation),
+        )
+        .route(
             "/.well-known/moose/id/{name}",
             get(account::identity_document)
                 .layer(axum::middleware::map_response(account::any_origin)),

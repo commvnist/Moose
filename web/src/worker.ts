@@ -22,6 +22,7 @@ import init, {
   change_keys,
   document_info,
   hide_details,
+  compare_keys,
   identity_of,
   inbox_item,
   link_code,
@@ -163,7 +164,7 @@ import {
   REPORTED,
 } from "./protocol";
 import { Sent } from "./changes";
-import { cameraKind, lookInto, plainName, Uncleanable, withoutHidden } from "./hidden";
+import { cameraKind, isSong, lookInto, plainName, Uncleanable, withoutHidden } from "./hidden";
 import { roomFor } from "./pictures";
 import { isRow, Reading } from "./reading";
 import { deletionKey, disappeared, emptied } from "./deletions";
@@ -176,7 +177,8 @@ import { takesNaming } from "./threads";
 import { highest, indexOf, lacksAll, listingOf, lostFrom, olderIn, VaultSync, wholeVault, type Listing, type VaultDevice, type VaultItem, type VaultSeen } from "./vault";
 import { blockedKeys, blockedPeople, entriesOf, learnKeys } from "./blocked";
 import { channelPlace, FOR_GOOD, isMuted, levelIn, nextEnd, threadPlace, type PlaceEntry } from "./levels";
-import { communityKey, domainOf, hostNaming, originOf, parseCommunityKey, parseHost, serverName, splitDoor } from "./links";
+import { type FriendLink, communityKey, domainOf, friendLink, hostNaming, originOf, parseCommunityKey, parseFriendLink, parseHost, serverName, splitDoor, typedUrl } from "./links";
+import { type Claim, type Compared, type HeldKey, KeyChecks, type Pin } from "./keyChecks";
 import {
   AuthMissing,
   History,
@@ -322,6 +324,8 @@ class Problem extends Error {
 
   /// Of a request refused for its rate: the seconds to wait, where said.
   wait?: number;
+  /// With `KEYS_DIFFER`: the key it is said of, hex.
+  identity?: string;
 }
 
 /// Whose tries to move here are kept (moveTries.ts), by the identity's document.
@@ -479,7 +483,7 @@ function hears(identity: string): boolean {
 function doorFor(identity: string, address: string): string | null {
   const home = saved?.home;
   if (!home || movedTo() || domainOf(address) === serverName(home) || !hears(identity)) return null;
-  return unseen().some((n) => n.hold && (n.next === identity || n.old === identity)) ? null : doorOf(home);
+  return unseen().some((n) => holdsBack(n) && (n.next === identity || n.old === identity)) ? null : doorOf(home);
 }
 
 /// Whether strangers don't get in at this account's home, so that friends
@@ -1852,7 +1856,6 @@ function emptyScreen(host: string): Screen {
     joinWaits: null,
     joinsAgain: false,
     moveWaits: {},
-    banner: null,
     failures: 0,
     reports: null,
     closedReports: [],
@@ -2040,6 +2043,8 @@ interface Space extends Wakeful {
   leaving: boolean;
   /// This device saw to it that every member of the group may rename it.
   renamable: boolean;
+  /// Its timer was asked for in this session (`setTimerOnce`).
+  timing: boolean;
   /// A move of this conversation signed and not yet landed or refused.
   moving: ((refused: { message: string; again: boolean } | null) => void) | null;
   /// For a community's session hosted at another server than its key's
@@ -3655,7 +3660,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
 }
 
 function notice(
-  screen: Pick<Screen, "notice" | "banner" | "messages"> & { view: View | null },
+  screen: Pick<Screen, "notice" | "messages"> & { view: View | null },
   event: Extract<EngineEvent, { type: "notice" }>,
 ) {
   switch (event.notice) {
@@ -3672,12 +3677,7 @@ function notice(
       break;
     }
     case "trust":
-      screen.banner =
-        event.trust === "fine"
-          ? null
-          : event.trust === "warn"
-            ? "This server hasn't shown recent activity from the owner or two other moderators."
-            : "This server hasn't shown activity from the owner or two other moderators for a week, so sending is paused in private channels until they have been online.";
+      // The view says who wasn't seen (OwnerAway.tsx).
       break;
     case "equivocated": {
       const who = screen.view?.community?.members.find((x) => x.id === event.identity);
@@ -5087,6 +5087,7 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   if (saved?.profileKey) session.set_profile_key(saved.profileKey);
   if (c.member) session.set_member_profile(communityKeys(c.via ?? c.host).profile ?? "");
   if (viewing.place === c.host) session.set_open_channel(viewing.channel ?? undefined);
+  session.stop_while_away(strict("ownerAway"));
   statuses.begin(session);
   c.signedIn = false;
   spacesOffline(c);
@@ -5456,7 +5457,6 @@ function hostCommunity(
       earlier: [],
     spans: {},
       notice: null,
-      banner: null,
       failures: 0,
     },
     keptFor: null,
@@ -5474,6 +5474,7 @@ function hostCommunity(
     refused: false,
     leaving: false,
     renamable: false,
+    timing: false,
     moving: null,
     of: c.host,
     reading: null,
@@ -6276,6 +6277,13 @@ function strictChanged(before: Strict) {
     wakeAll();
   }
   if (now.password90 !== before.password90) void signInsHere.tend().catch(() => undefined);
+  if (now.ownerAway !== before.ownerAway) {
+    const never = (session: Session) => session.stop_while_away(now.ownerAway);
+    for (const c of allConns()) {
+      for (const { session } of [c, ...c.spaces.values()]) if (session) apart(c.host, session, never);
+      after(c);
+    }
+  }
   push();
 }
 
@@ -6801,6 +6809,7 @@ function deliverMessage(pending: PendingMessage, request: SendRequest, where: st
   if (!target) throw new Problem("Not connected yet.");
   // One tried before may have reached the server all the same.
   const again = request.sendId !== undefined;
+  request.disappearsAfter ??= saved?.spaces[where]?.timer;
   request.sendId ??= b64(crypto.getRandomValues(new Uint8Array(16)));
   const message = {
     kind: "text",
@@ -6856,7 +6865,9 @@ async function retrySend(key: string) {
     return push();
   }
   try {
-    const files = sent.files.map((u) => newUpload(u.where, u.channel, u.file, u.pixels));
+    // By the name it was to go by: the file of one that can't be cleaned has
+    // its own.
+    const files = sent.files.map((u) => ({ ...newUpload(u.where, u.channel, u.file, u.pixels), name: u.name }));
     await Promise.all(files.map((u) => putUpload(u)));
     // It arrived meanwhile, or was removed.
     if (outgoing.get(key) !== sent) return;
@@ -6885,6 +6896,8 @@ interface Upload {
   /// Whether the person wants its hidden data taken out.
   clean: boolean;
   hidden?: UploadChip["hidden"];
+  asIs?: boolean;
+  song?: boolean;
   /// Whether it was looked into for hidden data yet.
   known: boolean;
   /// A picture's or video's width and height.
@@ -6921,6 +6934,8 @@ function uploadsFor(where: string): UploadChip[] {
       sent: u.sent,
       total: u.total,
       ...(u.hidden ? { hidden: u.hidden } : {}),
+      ...(u.asIs ? { asIs: true } : {}),
+      ...(u.song ? { song: true } : {}),
       clean: u.clean,
       ready: u.blob !== null && u.put === null && u.sent >= u.total,
     }));
@@ -6983,6 +6998,11 @@ const sealedSize = (file: File) => attachment_sealed_len(paddedSize(file.size));
 /// answers its id at once.
 function attach(where: string, channel: number, file: File, pixels: Upload["pixels"], clean: boolean): string {
   if (!sessionOf(where)) throw new Problem("Not connected yet.");
+  // Said at once, before minutes go into looking through it.
+  const most = placeKnown(where)?.screen.view?.maxFile;
+  if (most && sealedSize(file) > attachment_sealed_len(paddedSize(most))) {
+    throw new Problem(`${file.name || "This file"} is too large. Files can be up to ${Math.floor(most / 1_000_000)} MB here.`);
+  }
   const u = newUpload(where, channel, file, pixels, clean);
   uploads.set(u.id, u);
   push();
@@ -6994,7 +7014,7 @@ function attach(where: string, channel: number, file: File, pixels: Upload["pixe
 /// data, where that changes what is sent.
 function cleanUpload(id: string, clean: boolean) {
   const was = uploads.get(id);
-  if (!was || was.clean === clean) return;
+  if (!was || was.clean === clean || was.asIs) return;
   // Nothing can be taken out of it: the same file goes.
   if (was.known && was.hidden !== "goes" && was.hidden !== "stuck") {
     was.clean = clean;
@@ -7010,6 +7030,14 @@ function cleanUpload(id: string, clean: boolean) {
   abandon(was);
   push();
   void upload(u);
+}
+
+/// Sends the file `id` in a composer as it is, whatever goes for the others.
+function uploadAsIs(id: string) {
+  cleanUpload(id, false);
+  const u = uploads.get(id);
+  if (u) u.asIs = true;
+  push();
 }
 
 /// Looks for hidden data in `u`, and takes it out where that is wanted.
@@ -7032,7 +7060,8 @@ async function prepare(u: Upload, gone: () => boolean): Promise<boolean> {
   push();
   let file: File;
   try {
-    file = await withoutHidden(u.chosen, found, u.name);
+    file = await withoutHidden(u.chosen, found, u.name, !strict("stripMusic"));
+    if (await isSong(file)) u.song = true;
   } catch (e) {
     if (!(e instanceof Uncleanable)) throw e;
     u.hidden = "stuck";
@@ -7266,7 +7295,6 @@ function openSpace(key: string) {
       earlier: [],
     spans: {},
       notice: null,
-      banner: null,
       failures: 0,
     },
     keptFor: null,
@@ -7284,6 +7312,7 @@ function openSpace(key: string) {
     refused: false,
     leaving: false,
     renamable: false,
+    timing: false,
     moving: null,
     of: null,
     reading: null,
@@ -7325,6 +7354,7 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
   if (saved?.profileKey) s.session.set_profile_key(saved.profileKey);
   if (keyed !== null) s.session.set_member_profile(communityKeys(keyed).profile ?? "");
   if (viewing.place === (s.of ?? s.key)) s.session.set_open_channel(viewing.channel ?? undefined);
+  s.session.stop_while_away(strict("ownerAway"));
   statuses.begin(s.session);
   s.restored = restored !== null;
   s.began = restored ? null : intent;
@@ -7478,6 +7508,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
             screen.notice = null;
           }
           s.renamable = false;
+          s.timing = false;
           s.opens = 0;
           s.races = 0;
         }
@@ -7617,6 +7648,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       s.inviting = [];
       s.doubt = null;
       s.renamable = false;
+      s.timing = false;
     } else {
       dropped = true;
     }
@@ -7683,6 +7715,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   // In a direct conversation, for how long messages stay, which only a
   // server that clears them by it needs.
   if (screen.view && (entry?.kind === "group" || (entry && screen.view.hubClears))) letMembersRename(s, screen.view);
+  if (kept.timer && screen.view) setTimerOnce(s, kept, screen.view);
   statuses.settle();
   push();
 }
@@ -7849,12 +7882,12 @@ function resumeSetup(s: Space, invites: SavedSpace["invites"]) {
   const entry = saved?.conversations.find((e) => e.conversation === s.key);
   if (!entry) return;
   s.inviting = invites.map((i) => i.code);
-  s.session?.resume_setup(JSON.stringify(startWith(entry.kind, entry.name, invites)));
+  s.session?.resume_setup(JSON.stringify(startWith(entry.kind, entry.name, invites, saved?.spaces[s.key]?.timer)));
 }
 
 /// The intent that founds a conversation and invites people to it.
-function startWith(kind: "direct" | "group", name: string, invites: SavedSpace["invites"]) {
-  return { start: { kind, name, invitees: invites.map((i) => ({ identity: i.identity, inviteCode: i.code })) } };
+function startWith(kind: "direct" | "group", name: string, invites: SavedSpace["invites"], timer = 0) {
+  return { start: { kind, name, ...(timer ? { timer } : {}), invitees: invites.map((i) => ({ identity: i.identity, inviteCode: i.code })) } };
 }
 
 /// An invite to a conversation for friend `f` alone.
@@ -7950,6 +7983,37 @@ function letMembersRename(s: Space, view: View) {
   } catch (e) {
     console.warn("moose: a group's members couldn't be let rename it:", e);
   }
+}
+
+/// How long messages of a new direct conversation stay where this account
+/// wants each to start with a timer: a month.
+const NEW_TIMER = 30 * 86_400;
+const timerForNew = (): Pick<SavedSpace, "timer"> => (strict("vanishing") ? { timer: NEW_TIMER } : {});
+
+/// Whether another device of the account opened `e` since that was chosen.
+const newSinceChosen = (e: ConversationEntry) =>
+  e.kind === "direct" && e.addedAt >= (saved?.strict?.find((c) => c.choice === "vanishing")?.addedAt ?? Infinity);
+
+/// Sets the timer a new direct conversation is to start with, where its
+/// founding here or the friend it was founded by didn't: once this account
+/// may. What is written before that carries it by itself (`deliverMessage`).
+function setTimerOnce(s: Space, kept: SavedSpace, view: View) {
+  if (view.community?.messageTimer || timerSet(s)) {
+    // Whoever changes it from here on means to, as does who turned it off.
+    delete kept.timer;
+    void persist();
+    return;
+  }
+  if (s.timing || readOnly(s) || !view.member || !view.hubClears || !view.community?.mayChangeTimer || !connOf(s)?.signedIn) return;
+  s.timing = true;
+  // The app's own: where another change came first, it is tried again.
+  const { acted } = s;
+  try {
+    actIn(s, { kind: "setMessageTimer", seconds: kept.timer! });
+  } catch (e) {
+    console.warn("moose: a new conversation's timer couldn't be set:", e);
+  }
+  s.acted = acted;
 }
 
 /// Keeps who is in conversation `s` with it, and whom its log's newest
@@ -8097,8 +8161,9 @@ async function startConversation(kind: "direct" | "group", friends: FriendEntry[
   });
   const key = spaceKey(saved.home, space);
   const invites = friends.map(inviteFor);
-  const intent = startWith(kind, name, invites);
-  saved.spaces[key] = { snapshot: null, intent: JSON.stringify(intent), invites };
+  const timer = kind === "direct" ? timerForNew() : {};
+  const intent = startWith(kind, name, invites, timer.timer);
+  saved.spaces[key] = { snapshot: null, intent: JSON.stringify(intent), invites, ...timer };
   listConversation({ conversation: key, host: saved.home, space, kind, name });
   if (instead) replaceDirect(instead, friends[0]);
   if (kind === "direct") {
@@ -8152,7 +8217,7 @@ function joinConversation(from: FriendEntry, invite: Record<string, unknown>, se
     }
   }
   if (!kept) {
-    saved.spaces[key] = { snapshot: null, intent, invites: [] };
+    saved.spaces[key] = { snapshot: null, intent, invites: [], ...(kind === "direct" ? timerForNew() : {}) };
     listConversation({ conversation: key, host, space, kind, name: listedName(invite.name), root: String(invite.root) });
   }
   if (stays) replaceDirect(key, from);
@@ -8385,6 +8450,12 @@ function homeScreen(): HomeScreen | null {
       name: a.name,
       waiting: waiting.has(identity),
     })),
+    keyDoubts: (saved.keyDoubts ?? [])
+      .filter((d) => d.shown && !d.done)
+      .map(({ address, name, held, seen, from }) => ({
+        ...{ address, name, from, held: hexOf(held.key), seen: hexOf(seen.key) },
+        friend: present(saved!.friends).find((f) => f.identity === held.key)?.identity ?? null,
+      })),
     conversations: conversations.map((e) => {
       const space = findSpace(e.conversation);
       return {
@@ -8534,11 +8605,12 @@ async function answerOfHome(response: Response): Promise<"away" | "answer" | "ol
 /// What `domain`'s server publishes of `name`: from it, where this device
 /// deals with it, else through the home. Null where that server is away.
 /// Throws where the one asked doesn't answer.
-async function published(domain: string, what: "id" | "profile", name: string): Promise<Response | null> {
+/// `fresh`: past every cache.
+async function published(domain: string, what: "id" | "profile" | "rotation", name: string, fresh = false): Promise<Response | null> {
   const path = `${what}/${encodeURIComponent(name)}`;
   const from = (host: string) =>
     fetch(`${host && originOf(host)}/.well-known/moose/${path}`, {
-      cache: what === "id" ? "default" : "no-store",
+      cache: what !== "id" ? "no-store" : fresh ? "reload" : "default",
       signal: AbortSignal.timeout(HOME_TIMEOUT_MS),
     });
   const known = domain === serverName(saved!.home) ? "" : knownHost(domain);
@@ -8551,9 +8623,15 @@ async function published(domain: string, what: "id" | "profile", name: string): 
     // needs to get in there.
     const door = anyDoorOf(domain);
     const response = await account("GET", `/v1/account/elsewhere/${domain}/${path}`, undefined, door ? { "moose-door-there": door } : {});
-    const said = await answerOfHome(response);
-    if (said !== "older") return said === "away" ? null : response;
-    homeAsksNobodyUntil = Date.now() + ASK_AGAIN_MS;
+    if (what === "rotation") {
+      // A home before 0.16 says 404 for the question, this one never.
+      if (response.status === 200 || response.status === 204) return response;
+      if (response.status !== 404) return null;
+    } else {
+      const said = await answerOfHome(response);
+      if (said !== "older") return said === "away" ? null : response;
+      homeAsksNobodyUntil = Date.now() + ASK_AGAIN_MS;
+    }
   } finally {
     const next = viaHomeNext.shift();
     if (next) next();
@@ -8565,7 +8643,7 @@ async function published(domain: string, what: "id" | "profile", name: string): 
 /// A home's answer to a lookup that names nobody, as against none.
 class Unknown extends Problem {}
 
-type Found = { identity: string; hex: string; address: string; name: string; version: number };
+type Found = { identity: string; hex: string; address: string; name: string; version: number; held: HeldKey };
 
 /// The identity an address names, read from its home server.
 async function lookUp(address: string): Promise<Found> {
@@ -8578,6 +8656,13 @@ async function lookUp(address: string): Promise<Found> {
 /// The identity document the server `address` names keeps under its name,
 /// which names another address once the person moved home.
 async function documentAt(address: string): Promise<Found> {
+  const found = await answerOf(address);
+  // Every answer is held against what this account knows already.
+  void keyChecks.look(address.trim().toLowerCase(), found.held, { kind: "home" });
+  return found;
+}
+
+async function answerOf(address: string, fresh = false): Promise<Found> {
   const text = address.trim().toLowerCase();
   const at = text.lastIndexOf("@");
   const domain = domainOf(text);
@@ -8590,7 +8675,7 @@ async function documentAt(address: string): Promise<Found> {
     );
   let response: Response | null;
   try {
-    response = await published(domain, "id", name);
+    response = await published(domain, "id", name, fresh);
   } catch (error) {
     // The home's own words, where it is the one that can't be asked.
     throw error instanceof Problem ? error : away();
@@ -8602,8 +8687,13 @@ async function documentAt(address: string): Promise<Found> {
     throw response.status === 429 || response.status >= 500 ? new Problem(said, undefined, response.status) : new Unknown(said);
   }
   const found = JSON.parse(identity_of(new Uint8Array(await response.arrayBuffer()))) as Found;
+  heldBy.set(found.identity, found.held);
   return { ...found, name: personName(found.name) };
 }
+
+/// What the answers read since the app started named with each key.
+const heldBy = new Map<string, HeldKey>();
+const knownHeld = (identity: string): Pick<FriendEntry, "held"> => (heldBy.has(identity) ? { held: heldBy.get(identity) } : {});
 
 /// Senders whose homes confirmed them, as `identity address`, and those
 /// whose homes didn't, with when to ask again.
@@ -8905,7 +8995,8 @@ function holdForKnownChanges() {
       saved.follows?.find((f) => f.old === v.identity)?.next ??
       saved.keyNotices.find((n) => n.old === v.identity)?.next;
     if (!next) continue;
-    const notice = saved.keyNotices.find((n) => n.next === next);
+    // One of a later change in a row stands for this one too.
+    const notice = saved.keyNotices.find((n) => n.next === next) ?? saved.keyNotices.find((n) => n.old === v.identity && !n.seen);
     if (!notice) {
       // Only a change this device heard and still follows: a mark alone
       // may be for a change another device acknowledged long ago.
@@ -8935,8 +9026,12 @@ function unseen(): Saved["keyNotices"] {
   return saved?.keyNotices.filter((n) => !n.seen) ?? [];
 }
 
+/// Whether nothing is sent to them until the person answered `n`: they were
+/// verified before, or the person chose so for every friend.
+const holdsBack = (n: Saved["keyNotices"][number]) => n.hold || strict("anyKeyChange");
+
 function shownChange(n: Saved["keyNotices"][number]): KeyChange {
-  return { identity: hexOf(n.next), old: hexOf(n.old), name: n.name, hold: n.hold };
+  return { identity: hexOf(n.next), old: hexOf(n.old), name: n.name, hold: holdsBack(n), verified: n.hold };
 }
 
 function contacts(): Contacts {
@@ -8997,9 +9092,183 @@ function follow(old: string, next: string, name: string | null) {
   void syncInbox();
 }
 
+/// Follows each member of `view` whose community moved them to a new key
+/// behind which another identity stands, change by change: a log says so only
+/// of the keys made for it, not of the identity a friend or a verified person
+/// is known by.
+function learnChanged(view: View) {
+  checkKeysSoon();
+  for (const m of view.community?.members ?? []) {
+    if (!saved || !m.was?.length) continue;
+    const keys = [...m.was, m.identity].map(b64OfHex);
+    let known = false;
+    for (let i = 1; i < keys.length; i++) {
+      const [old, next] = [keys[i - 1], keys[i]];
+      if (!old || !next) continue;
+      known ||= isVerified(old) || present(saved.friends).some((f) => f.identity === old) || unseen().some((n) => n.next === old);
+      if (!known || saved.follows?.some((f) => f.old === old && f.next === next) || saved.keyNotices.some((n) => n.next === next)) continue;
+      // A view is read while the screen is being sent.
+      queueMicrotask(() => follow(old, next, m.nickname || m.name));
+    }
+  }
+}
+
+// -- Keys that differ (keyChecks.ts, decision record 0016) ----------------------
+
+const keyChecks = new KeyChecks({
+  now: () => Date.now(),
+  compare: (held, seen, statements, none) =>
+    JSON.parse(compare_keys(JSON.stringify(held), JSON.stringify(seen), JSON.stringify(statements), JSON.stringify(none))) as Compared,
+  async statement(domain, key) {
+    const response = await published(domain, "rotation", key);
+    if (response && (response.status === 204 || response.status === 404)) return null;
+    if (!response?.ok) throw new Error(`${domain} doesn't say what replaced a key`);
+    return b64(new Uint8Array(await response.arrayBuffer()));
+  },
+  answer: (address) => answerOf(address, true),
+  pins: () => {
+    const friends = shownFriends().map(({ identity, address, name, held, homes }): Pin => ({ identity, address, name, homes, ...(held?.key === identity && { held }) }));
+    // A friend counts before anyone else.
+    return [...friends, ...otherPins.filter((p) => !friends.some((f) => f.address === p.address || f.identity === p.identity))];
+  },
+  learnt: (identity, held) => noteFriend(identity, { held }),
+  doubts: () => saved?.keyDoubts ?? [],
+  keep(doubts) {
+    if (!saved) return;
+    saved.keyDoubts = doubts;
+    void persist();
+    push();
+  },
+});
+
+/// What the members of every place open here who are in `who`, addresses or
+/// hex keys, say of themselves; those of the place `only`, where given.
+function claimsOf(who: string[], only?: string): Claim[] {
+  if (who.length === 0) return [];
+  const claims: Claim[] = [];
+  for (const { key, place } of sharedPlaces()) {
+    const community = place.screen.view?.community;
+    if (!community || !place.session || (only && key !== only)) continue;
+    const entry = present(saved!.conversations).find((e) => e.conversation === key);
+    const placeName = entry ? title(entry, findSpace(key)) : community.name;
+    const said = JSON.parse(place.session.claims(JSON.stringify(who))) as Omit<Claim, "place" | "root" | "placeName">[];
+    for (const c of said) {
+      if (c.held.key !== me?.identity) claims.push({ ...c, name: personName(c.name), place: key, root: community.root, placeName });
+    }
+  }
+  return claims;
+}
+
+/// Those this account goes by a key of who are no friends: the other person in
+/// each direct chat, and the one being verified.
+let otherPins: Pin[] = [];
+let verifying: Pin | null = null;
+
+function findOtherPins() {
+  const pinOf = ({ held, address, name }: Claim): Pin => ({ identity: held.key, address, name, held, notFriend: true });
+  otherPins = verifying ? [verifying] : [];
+  for (const { key, place } of sharedPlaces()) {
+    if (!present(saved!.conversations).some((e) => e.conversation === key && e.kind === "direct")) continue;
+    const them = place.screen.view!.community!.members.map((m) => m.id);
+    otherPins.push(...claimsOf(them, key).map(pinOf).filter((p) => !blocked().has(hexOf(p.identity))));
+  }
+}
+
+/// Holds whoever is about to be verified, known by `identity`, against what
+/// the places here show for their address.
+async function checkVerifying(identity: string) {
+  const hex = hexOf(identity);
+  let address = shownFriends().find((f) => f.identity === identity)?.address;
+  if (!address) {
+    const members = sharedPlaces().flatMap(({ place }) => place.screen.view!.community!.members);
+    address = members.find((m) => m.identity === hex)?.address;
+    const own = address && claimsOf([address]).find((c) => c.held.key === identity);
+    if (!address || !own) return;
+    verifying = { identity, address, name: own.name, held: own.held, notFriend: true };
+    findOtherPins();
+  }
+  await keyChecks.claims(claimsOf([address]));
+}
+
+/// The communities and conversations open here that this account is in now.
+function sharedPlaces(): { key: string; place: { screen: { view: View | null }; session: Session | null } }[] {
+  const own = allConns().map((c) => ({ key: c.host, place: { screen: c.screen, session: c.session } }));
+  const spaces = allSpaces().map((s) => ({ key: s.key, place: { screen: s.screen, session: s.session } }));
+  return [...own, ...spaces].filter(({ place }) => place.screen.view?.community && !place.screen.view.removed);
+}
+
+let checkingKeys: ReturnType<typeof setTimeout> | null = null;
+let keysCheckedAt = 0;
+/// Views change with every message, and people's keys hardly ever.
+const CHECK_KEYS_EVERY_MS = 10_000;
+
+/// Holds the keys people are known by against what the places open here show,
+/// soon.
+function checkKeysSoon() {
+  if (checkingKeys || !saved || movedTo()) return;
+  checkingKeys = setTimeout(
+    () => {
+      keysCheckedAt = Date.now();
+      checkKeys()
+        .catch((error: unknown) => console.warn("moose: the keys friends are known by weren't compared:", error))
+        .finally(() => (checkingKeys = null));
+    },
+    Math.max(500, keysCheckedAt + CHECK_KEYS_EVERY_MS - Date.now()),
+  );
+}
+
+async function checkKeys() {
+  if (!saved) return;
+  findOtherPins();
+  await keyChecks.claims(claimsOf([...new Set([...shownFriends(), ...otherPins].map((p) => p.address))]));
+}
+
+/// Stops an adding whose answer names another key than this account's friend
+/// or a member somewhere shows for that address, unless the person goes on
+/// `anyway`. Nothing is sent before.
+async function nobodyElse(who: Found, anyway: boolean) {
+  let against = await keyChecks.against(who.address, who.held, claimsOf([who.address]));
+  if (!against) return;
+  if (anyway) return keyChecks.goneOn(who, against);
+  // What was answered may be from before they changed their keys.
+  const now = await answerOf(who.address, true);
+  if (now.identity !== who.identity) throw new Problem(`${who.address} has just changed. Try again.`);
+  against = (await keyChecks.against(who.address, now.held, claimsOf([who.address]))) ?? against;
+  const { shows, sure } = against;
+  const home = domainOf(who.address);
+  const problem = new Problem(
+    `${home} gives another key for ${who.address} than ${shows}${sure ? "" : ", and doesn't say whether they changed it"}. Someone may be posing as ${who.name}. Ask them another way before you go on.`,
+    "KEYS_DIFFER",
+  );
+  problem.identity = who.hex;
+  throw problem;
+}
+
+/// The person a friend link names. It holds their key, so no other will do.
+async function friendAt({ host, name, key, door }: FriendLink): Promise<Found> {
+  const domain = serverName(host);
+  const address = `${name}@${domain}`;
+  if (door && domain !== serverName(saved!.home)) spare(domain, door, true);
+  let found = await answerOf(address, true);
+  // From before they moved: their own document says where to.
+  if (found.identity === key && found.address !== address) found = await answerOf(found.address, true);
+  if (found.identity !== key) {
+    throw new Problem(`This link doesn't match the key ${domainOf(found.address)} gives for ${found.address}. Ask for a new link another way, not through that server.`);
+  }
+  return found;
+}
+
 /// How long a key change heard of is checked with the friend's home.
 const FOLLOW_FOR_MS = 30 * 24 * 60 * 60 * 1000;
 let followTimer: ReturnType<typeof setTimeout> | null = null;
+
+/// The address a place open here shows for `identity`, if another than
+/// `address`.
+function shownAddress(identity: string, address: string): string | undefined {
+  const hex = hexOf(identity);
+  const members = sharedPlaces().flatMap(({ place }) => place.screen.view!.community!.members);
+  return members.find((m) => m.identity === hex && m.address !== address)?.address;
+}
 
 /// Moves each friend (or someone asked) whose home now names a key that
 /// logs moved them to: the friend entry, their direct conversation and
@@ -9041,9 +9310,16 @@ async function followKeyChanges() {
       if (!step) break;
       chain.push(step);
     }
+    const known = friend?.held?.key === friend?.identity ? friend?.held : undefined;
     let reached = -1;
+    let newHome: string | null = null;
     for (let i = chain.length - 1; i >= 0 && reached < 0; i--) {
       if (await verified((friend ?? ask)!.address, chain[i].next)) reached = i;
+      // They moved home too, and their old one knows nothing of the new key:
+      // the one they say they live at does. Whether it is theirs, only their
+      // recovery key tells, below.
+      const elsewhere = reached < 0 && known && shownAddress(chain[i].next, friend!.address);
+      if (elsewhere && (await verified(elsewhere, chain[i].next))) [reached, newHome] = [i, elsewhere];
     }
     if (reached < 0) {
       // A chain lapses as a whole, timed from its newest step.
@@ -9051,6 +9327,16 @@ async function followKeyChanges() {
       continue;
     }
     const next = chain[reached].next;
+    // Their community and their home say so, but not their recovery key: the
+    // person is asked, and the friend stays as they are.
+    const { held: theirs } = knownHeld(next);
+    if (friend && known) {
+      const homes = [...(friend.homes ?? []), ...(newHome ? [domainOf(newHome)!] : [])];
+      if (!theirs || !(await keyChecks.followable({ ...friend, held: known, homes }, theirs, newHome === null))) {
+        if (lapsed(chain[chain.length - 1])) for (const step of chain) done.add(step);
+        continue;
+      }
+    }
     try {
       await allow(next, friend !== undefined);
     } catch (error) {
@@ -9059,12 +9345,13 @@ async function followKeyChanges() {
     }
     if (friend) {
       // What was told was sealed to the old key.
-      const { identity: _i, addedAt: _a, removedAt: _r, toldDoor: _t, ...fields } = friend;
+      const { identity: _i, addedAt: _a, removedAt: _r, toldDoor: _t, held: _h, ...fields } = friend;
       saved.friends = JSON.parse(
         mark_entry(JSON.stringify(saved.friends), "identity", change.old, false, Date.now(), "{}"),
       ) as FriendEntry[];
-      setFriend(next, fields);
+      setFriend(next, { ...fields, ...knownHeld(next) });
       saved.dmsToStart = saved.dmsToStart.map((i) => (i === change.old ? next : i));
+      if (newHome) await friendMoved(next, newHome);
     }
     if (ask) {
       delete saved.asked[change.old];
@@ -9104,6 +9391,7 @@ async function befriend(
     ...{ address: who.address, name: who.name, addressVersion: confirmedVersion(who) },
     ...(toldDoor && { toldDoor }),
     ...knownDoor(who.address),
+    ...knownHeld(who.identity),
   });
   delete saved.asked[who.identity];
   await persist();
@@ -10429,7 +10717,7 @@ async function inboxOnce() {
             // answers too.
             if (await verified(who.address, who.identity)) {
               await allow(who.identity, true);
-              setFriend(who.identity, { address: who.address, name: who.name, addressVersion: confirmedVersion(who) });
+              setFriend(who.identity, { address: who.address, name: who.name, addressVersion: confirmedVersion(who), ...knownHeld(who.identity) });
               // A direct invite settles who hosts; after a group invite the
               // answer still decides it, so the ask is kept for it.
               if (opened.kind.kind !== "group") delete saved.asked[who.identity];
@@ -11167,7 +11455,7 @@ function openListed() {
   for (const e of present(saved.conversations)) {
     const key = spaceKey(e.host, e.space);
     if (saved.spaces[key] || parseHost(e.host) !== e.host) continue;
-    saved.spaces[key] = { snapshot: null, intent: JSON.stringify(e.root ? { root: e.root } : {}), invites: [] };
+    saved.spaces[key] = { snapshot: null, intent: JSON.stringify(e.root ? { root: e.root } : {}), invites: [], ...(newSinceChosen(e) ? timerForNew() : {}) };
     openSpace(key);
   }
 }
@@ -11245,6 +11533,7 @@ function withStatuses(view: View, session: Session): View {
 function viewOf(session: Session): View {
   const view = withStatuses(cleaned(readable(JSON.parse(session.view(Date.now())) as View, namesClosedIn.has(session))), session);
   learnBlocked(view);
+  learnChanged(view);
   return view;
 }
 
@@ -13751,7 +14040,10 @@ async function signInWith(
   const root = entries.find((e) => e.server === host)?.root;
   const profileKey = held<{ key: string }>("profile")?.key;
   const members = held<MemberEntry[]>("members");
-  const listsFrom = seen ? 0 : (indexOf(JSON.stringify(held("index")))?.at ?? 0);
+  // Another device, which has seen newer lists than these, says so itself
+  // (`lookAtStarts`): the person is asked only where there is none.
+  const alone = info(document).devices.length < 2;
+  const listsFrom = seen || !alone ? 0 : (indexOf(JSON.stringify(held("index")))?.at ?? 0);
   // An invite to a community hosted here that isn't its own.
   const hosted = inviteCode ? hostedJoin(host, inviteCode) : null;
   const state: Saved = {
@@ -16130,8 +16422,12 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "cleanUploads":
       for (const id of request.ids) cleanUpload(id, request.clean);
       return null;
+    case "uploadAsIs":
+      uploadAsIs(request.id);
+      return null;
     case "contactCheck": {
       const theirs = contactKey(request.identity);
+      checkVerifying(theirs).catch((error: unknown) => console.warn("moose: the key to verify wasn't compared:", error));
       return JSON.parse(contact_check(me!.identity, theirs)) as { number: string; qr: string };
     }
     case "checkContactCode": {
@@ -16142,6 +16438,26 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     }
     case "setVerified":
       setVerified(contactKey(request.identity), request.verified);
+      return null;
+    case "friendLink": {
+      const address = saved && info(keysOf(saved).document).address;
+      if (!address || !me) throw new Problem("Make an account first.");
+      return linkFor(friendLink(saved!.home, address.slice(0, address.lastIndexOf("@")), me.identity));
+    }
+    case "keyDoubtNumbers": {
+      const doubt = keyChecks.open(request.address);
+      if (!doubt || !me) return null;
+      const number = (held: HeldKey) => (JSON.parse(contact_check(me!.identity, held.key)) as { number: string }).number;
+      return { held: number(doubt.held), seen: number(doubt.seen) };
+    }
+    case "keyDoubtHome": {
+      // Which of the two their home gives now.
+      const doubt = keyChecks.open(request.address);
+      const now = doubt && (await answerOf(request.address, true).catch(() => null));
+      return !now ? "away" : now.identity === doubt.seen.key ? "seen" : now.identity === doubt.held.key ? "held" : "other";
+    }
+    case "keyDoubtDone":
+      keyChecks.done(request.address);
       return null;
     case "keyChangeSeen": {
       const identity = b64OfHex(request.identity);
@@ -16333,7 +16649,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "addFriend": {
       if (!saved || !me) throw new Problem("Make an account first.");
       homeNotice = null;
-      const who = await lookUp(request.address);
+      const link = parseFriendLink(typedUrl(request.address));
+      const who = link ? await friendAt(link) : await lookUp(request.address);
       if (who.identity === me.identity) throw new Problem("That's your own address.");
       if (request.identity && who.hex !== request.identity) {
         throw new Problem(`${who.address} belongs to someone else now, or they changed their keys. Ask them for their address and add it under Friends.`);
@@ -16343,7 +16660,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         throw new Problem(`${who.name} is already your friend.`);
       }
       const theirs = requests.find((r) => r.identity === who.identity);
-      if (theirs) return serve({ op: "answerRequest", id: theirs.id, accept: true });
+      if (theirs) return serve({ op: "answerRequest", id: theirs.id, accept: true, anyway: request.anyway });
+      await nobodyElse(who, request.anyway === true);
       await allow(who.identity, false);
       saved.asked[who.identity] = { address: who.address, name: who.name, at: Date.now() };
       enqueue(who.address, who.identity, { type: "friendRequest", dmsAtHome: saved.dmsAtHome });
@@ -16360,7 +16678,10 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         if (!(await verified(request_.address, request_.identity))) {
           throw new Problem(`${request_.address} doesn't confirm this request came from them, so it can't be accepted.`);
         }
-        const who = { ...request_, hex: (await lookUp(request_.address)).hex };
+        const found = await lookUp(request_.address);
+        if (found.identity !== request_.identity) throw new Problem(`${request_.address} has just changed. Try again.`);
+        await nobodyElse(found, request.anyway === true);
+        const who = { ...request_, hex: found.hex };
         await befriend(
           who,
           { hex: who.hex, dmsAtHome: theyHost },
@@ -16651,6 +16972,14 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const c = shown(on);
       engineOf(c)!.send_anyway(request.channel, request.entry, Date.now());
       flush(c);
+      push();
+      return null;
+    }
+    case "ownerAway": {
+      const target = sessionOf(request.conversation ?? on ?? active);
+      if (!target) throw new Problem("Not connected yet.");
+      target.session.answer_away(request.channel, request.since, request.send, Date.now());
+      target.flush();
       push();
       return null;
     }
@@ -17104,7 +17433,7 @@ onmessage = async (event: MessageEvent<Envelope>) => {
     reply = { ok: true, value: await serve(request, on) };
   } catch (error) {
     if (error instanceof Problem) {
-      reply = { ok: false, message: error.message, code: error.code };
+      reply = { ok: false, message: error.message, code: error.code, ...(error.identity && { identity: error.identity }) };
     } else {
       console.error("moose worker:", error);
       reply = { ok: false, message: plainly(error) };

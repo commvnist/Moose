@@ -1261,8 +1261,10 @@ test.describe.serial("a community from its setup link", () => {
     const late = log(erin).getByRole("article").filter({ hasText: "with the late picture" });
     await expect(late.getByRole("button", { name: "Open photo.png" })).toBeVisible({ timeout: 30_000 });
 
-    // Unticked, a picture goes byte for byte, under its own name.
+    // Unticked, a picture goes under its own name. One that can't be cleaned
+    // goes as it is byte for byte, and the one beside it without its place.
     const noted = Buffer.concat([png, Buffer.from("GPS 52.3702N")]);
+    const broken = Buffer.from("fLaC, and then nothing a sound is made of");
     const hidden = owner.getByRole("checkbox", { name: /^Remove hidden data/ });
     const add = (name: string, mimeType: string, buffer: Buffer) => owner.locator('form input[type="file"]').setInputFiles({ name, mimeType, buffer });
     await add("trip.png", "image/png", noted);
@@ -1270,18 +1272,28 @@ test.describe.serial("a community from its setup link", () => {
     await screen(owner, "3c-hidden-data");
     await hidden.uncheck();
     await expect(chips.getByText("trip.png")).toBeVisible();
+    await hidden.check();
+    await expect(chips.getByText("photo.png")).toBeVisible();
+    await add("half.flac", "audio/flac", broken);
+    await chips.getByRole("button", { name: "Send as it is" }).click();
+    await expect(chips.getByText("Goes as it is, with its hidden data")).toBeVisible();
+    await expect(hidden).toBeChecked();
     await box.fill("as it is");
     await box.press("Enter");
     await expect(chips).toHaveCount(0, { timeout: 30_000 });
     const trip = log(erin).getByRole("article").filter({ hasText: "as it is" });
-    await trip.getByRole("button", { name: "Open trip.png" }).click({ timeout: 30_000 });
+    const half = erin.waitForEvent("download");
+    await trip.getByRole("button", { name: /^Download/ }).click({ timeout: 30_000 });
+    expect((await half).suggestedFilename()).toBe("half.flac");
+    expect(readFileSync((await (await half).path())!).equals(broken)).toBe(true);
+    await trip.getByRole("button", { name: "Open photo.png" }).click();
     const kept = erin.waitForEvent("download");
     await erin.getByRole("dialog").getByRole("button", { name: "Download" }).click();
-    expect(readFileSync((await (await kept).path())!).equals(noted)).toBe(true);
+    expect(readFileSync((await (await kept).path())!).equals(png)).toBe(true);
     await erin.keyboard.press("Escape");
 
     // The next message's is ticked again. One that can't be cleaned holds the
-    // message until it is taken out or the box unticked.
+    // message until it is taken out or goes as it is.
     await add("half.png", "image/png", png.subarray(0, 40));
     await expect(chips.getByText("Hidden data can't be removed")).toBeVisible();
     await expect(hidden).toBeChecked();
@@ -3284,6 +3296,8 @@ test.describe.serial("a community from its setup link", () => {
     const erinBea = erin.getByRole("region", { name: "Your friends" }).getByRole("listitem").filter({ hasText: "bea@b.localhost" });
     await expect(erinBea).toHaveCount(1);
     await expect(erinBea).not.toContainText("verified");
+    // Nor is she asked which key is Bea's: Bea's recovery key signed for it.
+    await expect(erin.getByRole("region", { name: /^Two keys for / })).toHaveCount(0);
     await open(bea, /^Weekend plans/);
     await say(bea, "Weekend plans", "Sunday instead?");
     await open(erin, /^Weekend plans/);
@@ -4919,6 +4933,14 @@ test("a device keeps showing what it received after the server that hosted it is
   }
 });
 
+/// Which server the conversation on show is on, in its details, opened first.
+async function where(page: Page) {
+  const region = page.getByRole("dialog").getByRole("region", { name: "Conversation's server" });
+  if (!(await region.isVisible())) await page.getByRole("button", { name: /^(Conversation|Group) details$/ }).click();
+  return region;
+}
+const shut = (page: Page) => page.getByRole("dialog").getByRole("button", { name: "Close" }).click();
+
 test("a conversation moves to another member's home server, and both follow it there", async ({ browser }) => {
   test.setTimeout(240_000);
   // Alice's home hosts her conversation with Bob; Bob moves it to his.
@@ -4995,12 +5017,12 @@ test("a conversation moves to another member's home server, and both follow it t
     await bob.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Alice/ }).click({ timeout: 30_000 });
 
     // Bob moves it to his home; both apps follow it there.
-    const where = (page: Page) => page.getByRole("region", { name: "Conversation's server" });
-    await expect(where(bob)).toContainText(`This conversation is on ${x.domain}.`, { timeout: 30_000 });
-    await where(bob).getByRole("button", { name: "Move it…" }).click();
-    await where(bob).getByRole("button", { name: `Move this conversation to ${y.domain}` }).click();
-    await expect(where(bob)).toContainText(`This conversation is on ${y.domain}.`, { timeout: 60_000 });
-    await expect(where(alice)).toContainText(`This conversation is on ${y.domain}.`, { timeout: 60_000 });
+    await expect(await where(bob)).toContainText(`This conversation is on ${x.domain}.`, { timeout: 30_000 });
+    await (await where(bob)).getByRole("button", { name: "Move it…" }).click();
+    await (await where(bob)).getByRole("button", { name: `Move this conversation to ${y.domain}` }).click();
+    await expect(await where(bob)).toContainText(`This conversation is on ${y.domain}.`, { timeout: 60_000 });
+    await expect(await where(alice)).toContainText(`This conversation is on ${y.domain}.`, { timeout: 60_000 });
+    for (const page of [alice, bob]) await shut(page);
     await expect.poll(() => spaces(y), { timeout: 30_000 }).toBe("1");
 
     // The history stays, and the next messages go through Bob's home.
@@ -5016,7 +5038,8 @@ test("a conversation moves to another member's home server, and both follow it t
     await alice.reload();
     await toHome(alice);
     await alice.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Bob/ }).click({ timeout: 30_000 });
-    await expect(where(alice)).toContainText(`This conversation is on ${y.domain}.`, { timeout: 30_000 });
+    await expect(await where(alice)).toContainText(`This conversation is on ${y.domain}.`, { timeout: 30_000 });
+    await shut(alice);
     await expect(aliceLog.getByText("on my way")).toBeVisible({ timeout: 30_000 });
   } finally {
     for (const context of contexts) await context.close();
@@ -5085,8 +5108,7 @@ test("a member reads a conversation's history through their home while its serve
     await expect(bob.getByRole("log", { name: "Messages in Alice" }).getByText("meet at the harbour?")).toBeVisible({
       timeout: 30_000,
     });
-    const where = (page: Page) => page.getByRole("region", { name: "Conversation's server" });
-    await expect(where(bob)).toContainText("Your home server keeps a copy of its history", { timeout: 60_000 });
+    await expect(await where(bob)).toContainText("Your home server keeps a copy of its history", { timeout: 60_000 });
 
     // Bob's page is closed while Alice writes again; his home's copy
     // follows. Then Alice's server stops.
@@ -5121,9 +5143,9 @@ test("a member reads a conversation's history through their home while its serve
 
     // Bob turns the copies off: every member's app says its history is on
     // Alice's server alone, and his home deletes its copy.
-    await where(bob).getByRole("button", { name: "Stop keeping copies" }).click();
-    await expect(where(alice)).toContainText(`Its history depends on ${x.domain} alone`, { timeout: 30_000 });
-    await expect(where(bob)).toContainText(`Its history depends on ${x.domain} alone`, { timeout: 30_000 });
+    await (await where(bob)).getByRole("button", { name: "Stop keeping copies" }).click();
+    await expect(await where(alice)).toContainText(`Its history depends on ${x.domain} alone`, { timeout: 30_000 });
+    await expect(await where(bob)).toContainText(`Its history depends on ${x.domain} alone`, { timeout: 30_000 });
     await expect
       .poll(() => execFileSync("psql", [databaseUrl(y.db), "-tAc", "SELECT count(*) FROM spaces WHERE replica"]).toString().trim(), {
         timeout: 30_000,
@@ -5194,8 +5216,7 @@ test("a member's app reaches a conversation hosted elsewhere through their home,
     await openAlice();
     const bobLog = () => bob.getByRole("log", { name: "Messages in Alice" });
     await expect(bobLog().getByText("meet at the harbour?")).toBeVisible({ timeout: 30_000 });
-    const where = (page: Page) => page.getByRole("region", { name: "Conversation's server" });
-    await expect(where(bob)).toContainText("Your home server keeps a copy of its history", { timeout: 60_000 });
+    await expect(await where(bob)).toContainText("Your home server keeps a copy of its history", { timeout: 60_000 });
 
     // Opened again, Bob's app talks through his home, both ways: Alice's
     // server takes what his home relays, signed by his device.
@@ -5281,16 +5302,15 @@ test("a conversation keeps copies on its server's network once a member turns th
 
     // Alice turns copies on the network on; both apps say where they are
     // kept, and the log names Bob's home. Bob turns them off again.
-    const where = (page: Page) => page.getByRole("region", { name: "Conversation's server" });
-    await expect(where(alice)).toContainText(`${x.domain} is in a network with ${y.domain}`, { timeout: 60_000 });
-    await where(alice).getByRole("button", { name: `Keep copies on ${x.domain}'s network` }).click();
-    await expect(where(bob)).toContainText(`Copies are also kept on ${y.domain}.`, { timeout: 30_000 });
-    await expect(where(alice)).toContainText(`Copies are also kept on ${y.domain}.`);
+    await expect(await where(alice)).toContainText(`${x.domain} is in a network with ${y.domain}`, { timeout: 60_000 });
+    await (await where(alice)).getByRole("button", { name: `Keep copies on ${x.domain}'s network` }).click();
+    await expect(await where(bob)).toContainText(`Copies are also kept on ${y.domain}.`, { timeout: 30_000 });
+    await expect(await where(alice)).toContainText(`Copies are also kept on ${y.domain}.`);
     const named = () =>
       execFileSync("psql", [databaseUrl(x.db), "-tAc", "SELECT string_agg(domain, ',') FROM space_replicas"]).toString().trim();
     expect(named()).toBe(y.domain);
-    await where(bob).getByRole("button", { name: "Stop keeping copies on the network" }).click();
-    await expect(where(alice)).toContainText(`${x.domain} is in a network with ${y.domain}`, { timeout: 30_000 });
+    await (await where(bob)).getByRole("button", { name: "Stop keeping copies on the network" }).click();
+    await expect(await where(alice)).toContainText(`${x.domain} is in a network with ${y.domain}`, { timeout: 30_000 });
     expect(named()).toBe("");
   } finally {
     for (const context of contexts) await context.close();
@@ -5953,12 +5973,12 @@ test("a member whose home keeps no copy reads a conversation from its server's n
     await expect(bob.getByRole("log", { name: "Messages in Alice" }).getByText("Say hello!")).toBeVisible({ timeout: 60_000 });
 
     // Copies on members' homes off, on the network on.
-    const where = (page: Page) => page.getByRole("region", { name: "Conversation's server" });
-    await expect(where(alice)).toContainText(`${x.domain} is in a network with ${w.domain}, ${z.domain}`, { timeout: 60_000 });
-    await where(alice).getByRole("button", { name: "Stop keeping copies", exact: true }).click();
-    await expect(where(bob)).toContainText(`Its history depends on ${x.domain} alone`, { timeout: 30_000 });
-    await where(alice).getByRole("button", { name: `Keep copies on ${x.domain}'s network` }).click();
-    await expect(where(bob)).toContainText(`Copies are also kept on ${w.domain}, ${z.domain}.`, { timeout: 30_000 });
+    await expect(await where(alice)).toContainText(`${x.domain} is in a network with ${w.domain}, ${z.domain}`, { timeout: 60_000 });
+    await (await where(alice)).getByRole("button", { name: "Stop keeping copies", exact: true }).click();
+    await expect(await where(bob)).toContainText(`Its history depends on ${x.domain} alone`, { timeout: 30_000 });
+    await (await where(alice)).getByRole("button", { name: `Keep copies on ${x.domain}'s network` }).click();
+    await expect(await where(bob)).toContainText(`Copies are also kept on ${w.domain}, ${z.domain}.`, { timeout: 30_000 });
+    for (const page of [alice, bob]) await shut(page);
     // Bob's page is closed while Alice writes again, so only a copy holds
     // that for him, and only what his device kept of the log names z. It
     // saves in order: once a text he sends next, in Harbour club, is
@@ -6117,9 +6137,9 @@ test("a conversation moves by itself to the server its members have reached far 
     await alice.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Bob/ }).click({ timeout: 30_000 });
     await toHome(bob);
     await bob.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Alice/ }).click({ timeout: 30_000 });
-    const where = (page: Page) => page.getByRole("region", { name: "Conversation's server" });
-    await expect(where(bob)).toContainText(`This conversation is on ${x.domain}.`, { timeout: 30_000 });
+    await expect(await where(bob)).toContainText(`This conversation is on ${x.domain}.`, { timeout: 30_000 });
 
+    await shut(bob);
     // Each app measures the servers once the conversation has a message,
     // and shares what it found with the other as a control message.
     const measured = () =>
@@ -6149,8 +6169,9 @@ test("a conversation moves by itself to the server its members have reached far 
     for (const page of [alice, bob]) {
       await clockOf(page).evaluate(() => ((self as unknown as { __shift: number }).__shift = 0));
     }
-    await expect(where(bob)).toContainText(`This conversation is on ${y.domain}.`, { timeout: 90_000 });
-    await expect(where(alice)).toContainText(`This conversation is on ${y.domain}.`, { timeout: 60_000 });
+    await expect(await where(bob)).toContainText(`This conversation is on ${y.domain}.`, { timeout: 90_000 });
+    await expect(await where(alice)).toContainText(`This conversation is on ${y.domain}.`, { timeout: 60_000 });
+    for (const page of [alice, bob]) await shut(page);
     const moved = (s: typeof x) =>
       execFileSync("psql", [databaseUrl(s.db), "-tAc", "SELECT count(*) FROM spaces WHERE kind = 1 AND landed"]).toString().trim();
     await expect.poll(() => moved(y), { timeout: 30_000 }).toBe("1");
@@ -7369,11 +7390,11 @@ test("messages disappear where someone who may turns it on, all there see it, an
       await page.keyboard.press("Escape");
       await expect(dialog).toHaveCount(0);
     };
-    await choose(quinn, "Disappearing messages", "30 days");
+    await choose(quinn, "Conversation details", "30 days");
     for (const page of [quinn, rita]) await expect(line(page)).toHaveText("Messages disappear 30 days after they are sent.", { timeout: 30_000 });
-    await choose(rita, "Disappearing messages", "Off");
+    await choose(rita, "Conversation details", "Off");
     for (const page of [quinn, rita]) await expect(line(page)).toHaveCount(0, { timeout: 30_000 });
-    await quinn.getByRole("button", { name: "Disappearing messages", exact: true }).click();
+    await quinn.getByRole("button", { name: "Conversation details", exact: true }).click();
     await expect(quinn.getByRole("dialog").getByText(/^Rita last changed this today at /)).toBeVisible();
     await quinn.keyboard.press("Escape");
 
@@ -9934,16 +9955,8 @@ test("a device given an older copy of a saved list puts the newer one back, and 
     await expect
       .poll(async () => ((await keptAccount(phone)).blocked as { name: string }[]).map((b) => b.name).sort(), { timeout: 30_000 })
       .toEqual(["Mallory", "Trudy"]);
-    // It says how recent they are, until that is read.
-    const recent = phone.getByRole("region", { name: "Your saved lists" });
-    await expect(recent).toContainText("Your saved lists last changed today at ");
-    await screen(phone, "66-lists-from");
-    await phones(phone, recent, "66-phone-lists-from");
-    await recent.getByRole("button", { name: "OK" }).click();
-    await expect(recent).toHaveCount(0);
-    await phone.reload();
-    await expect(phone.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
-    await expect(recent).toHaveCount(0);
+    // Signed in as anybody is, it says how recent they are in Settings only.
+    await expect(phone.getByRole("region", { name: "Your saved lists" })).toHaveCount(0);
     await expect(page.getByRole("region", { name: "Your saved lists" })).toHaveCount(0);
     await expect(await devices(phone)).toHaveCount(2);
     await expect(phone.getByText(/^Your saved lists last changed today at /)).toBeVisible();

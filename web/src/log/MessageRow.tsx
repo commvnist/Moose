@@ -140,6 +140,8 @@ export type Failure = keyof typeof NOT_SENT;
 export const failureOf = (p: Pick<PendingMessage, "filesGone" | "unsure">): Failure =>
   p.unsure ? (p.filesGone ? "unsureLost" : "unsure") : p.filesGone ? "lost" : "failed";
 
+/// It failed, and has buttons to try again or to put it away.
+export const wasNotSent = (state: State | undefined) => !!state && state in NOT_SENT;
 const isLost = (state: State | undefined) => state === "lost" || state === "unsureLost";
 
 /// Names as one value, so that a row compares them at once.
