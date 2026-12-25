@@ -7217,7 +7217,7 @@ async function joinsQuilting(browser: Browser, owner: Page, name: string, app?: 
   await page.getByLabel("What should people call you?").fill(name);
   await page.getByRole("button", { name: "Use a passkey instead" }).click();
   if (!app) {
-    await expect(page.getByText("In the apps, choose “Use a signed-in device” to sign in")).toBeVisible();
+    await expect(page.getByText("The desktop app can't use passkeys")).toBeVisible();
     await screen(page, "89-with-a-passkey");
   }
   await page.getByRole("button", { name: "Join Quilting" }).click();
