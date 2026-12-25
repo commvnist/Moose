@@ -62,6 +62,7 @@ const ORDER = [
   "passkey-removed",
   "new-sign-in",
   "key-doubt",
+  "lists-from",
   "forgets-unvisited",
   "battery",
   "recovery-key",
