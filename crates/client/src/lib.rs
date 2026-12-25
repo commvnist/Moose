@@ -1858,6 +1858,7 @@ pub struct Engine {
     sent: VecDeque<SentText>,
     /// As this server's last Ready said.
     hub_clears: bool,
+    max_file: u64,
     door: String,
     openings: Box<Openings>,
     statuses: Box<Statuses>,
@@ -1995,6 +1996,7 @@ impl Engine {
             measured: placement::Measured::default(),
             sent: VecDeque::new(),
             hub_clears: false,
+            max_file: 0,
             door: String::new(),
             openings: Box::default(),
             statuses: Box::default(),
@@ -3908,6 +3910,12 @@ impl Engine {
     /// this device signed in.
     pub fn hub_clears(&self) -> bool {
         self.hub_clears
+    }
+
+    /// The largest file this server takes, in bytes before padding, as it said
+    /// when this device signed in; 0 where it hasn't said.
+    pub fn max_file(&self) -> u64 {
+        self.max_file
     }
 
     /// The secret path a private server's addresses start with, as it said
@@ -6401,6 +6409,7 @@ impl Engine {
     fn ready_on(&mut self, ready: pb::Ready) {
         self.signed_in = true;
         self.hub_clears = ready.message_timer;
+        self.max_file = ready.max_file;
         self.door = ready.door;
         self.server_clock.heard(ready.server_time, self.now);
         self.sealing_reached();

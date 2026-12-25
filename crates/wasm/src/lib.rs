@@ -2805,6 +2805,8 @@ impl Session {
             "reading": self.engine.is_reading(),
             // This server deletes messages by their timer.
             "hubClears": self.engine.hub_clears(),
+            // The largest file it takes, in bytes; 0: it hasn't said.
+            "maxFile": self.engine.max_file(),
             // Its clock: seconds ahead of this device's (null: not heard, or
             // this device's was set anew since), and the newest time two
             // other members signed.

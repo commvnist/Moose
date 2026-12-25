@@ -680,6 +680,30 @@ test("a file sent again goes by the name it went by first", async ({ context }) 
   expect(await one.worker.evaluate(() => (globalThis as any).carried)).toEqual([[["video.avi", 3]], [["video.avi", 3]]]);
 });
 
+test("a file larger than the server takes is refused before it is looked into", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await choosing(one);
+  const attach = (size: number) =>
+    one.worker.evaluate(
+      async ([room, size]) => {
+        const { serve } = (globalThis as any).inside;
+        const file = new File([new Uint8Array(size)], "film.mp4", { type: "video/mp4" });
+        let read = 0;
+        const { slice, arrayBuffer } = file;
+        file.slice = (...of) => (read++, slice.apply(file, of));
+        file.arrayBuffer = () => (read++, arrayBuffer.apply(file));
+        const how = await serve({ op: "attach", conversation: room, channel: 1, file }).then(() => "taken", (e: Error) => e.message);
+        await new Promise((done) => setTimeout(done, 300));
+        return [how, read > 0];
+      },
+      [ROOM, size] as const,
+    );
+  // One that hasn't said what it takes, as before 0.16.
+  expect(await attach(2_000_001)).toEqual(["taken", true]);
+  await says(one, HOME, { space: "7", maxFile: 2_000_000 });
+  expect(await attach(2_000_001)).toEqual(["film.mp4 is too large. Files can be up to 2 MB here.", false]);
+  expect(await attach(2_000_000)).toEqual(["taken", true]);
 });
 
 test("one's own message keeps its time once a clock that was behind is put right", async ({ context }) => {
@@ -2984,3 +3008,4 @@ test("the messages of this device that weren't sent are counted, wherever they w
   await write(app, "two", OTHER);
   expect(await ask(app, { op: "unsentCount" })).toBe(2);
 });
+

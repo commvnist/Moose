@@ -6936,6 +6936,11 @@ const sealedSize = (file: File) => attachment_sealed_len(paddedSize(file.size));
 /// answers its id at once.
 function attach(where: string, channel: number, file: File, pixels: Upload["pixels"], clean: boolean): string {
   if (!sessionOf(where)) throw new Problem("Not connected yet.");
+  // Said at once, before minutes go into looking through it.
+  const most = placeKnown(where)?.screen.view?.maxFile;
+  if (most && sealedSize(file) > attachment_sealed_len(paddedSize(most))) {
+    throw new Problem(`${file.name || "This file"} is too large. Files can be up to ${Math.floor(most / 1_000_000)} MB here.`);
+  }
   const u = newUpload(where, channel, file, pixels, clean);
   uploads.set(u.id, u);
   push();

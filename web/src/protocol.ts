@@ -958,6 +958,8 @@ export interface View {
   reading: boolean;
   /// Whether the server deletes messages that disappear.
   hubClears: boolean;
+  /// The largest file it takes, in bytes; none where it hasn't said.
+  maxFile?: number;
   /// How far its clock is ahead of this device's, in seconds; null while
   /// that isn't known.
   serverAhead: number | null;
