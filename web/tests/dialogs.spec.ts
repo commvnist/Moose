@@ -603,3 +603,23 @@ test("people without a name yet are told apart in every list, and are someone ne
   await expect(page.getByRole("dialog", { name: "Remove or ban someone new (k2x9qa)" })).toBeVisible();
   await pictured(page, "unnamed-remove");
 });
+
+test("the text of a message that wasn't sent can be copied, as it reads", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const failed = { key: "k1", channel: 1, text: `can <@${me}> read this?`, files: [], failed: true, at: 1_700_000_000 };
+  await open(page, {
+    loaded: { 1: [] },
+    messages: { 1: [] },
+    pending: [failed],
+    notice: "here.example may be keeping something from you, such as that someone was removed. What you write isn't sent until that's cleared up: ask someone here another way.",
+  });
+  const copy = page.getByRole("button", { name: "Copy", exact: true });
+  await pictured(page, "unsent-copy");
+  await copy.click();
+  await expect(page.getByRole("button", { name: "Copied" })).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("can @Ada read this?");
+  await page.setViewportSize({ width: 390, height: 844 });
+  const top = async (name: string) => (await page.getByRole("button", { name, exact: true }).boundingBox())!.y;
+  expect(await top("Try again"), "side by side").toBe(await top("Remove"));
+  await pictured(page, "unsent-copy-phone");
+});

@@ -31,6 +31,9 @@ export function mentionsShown(text: string, names: string[]): Map<string, string
   return new Map([...text.matchAll(TOKEN)].map((m, i) => [m[0], names[i] ?? m[0]]));
 }
 
+/// `text` as its reader sees it, to copy it as a whole.
+export const withMentions = (text: string, mentions: Map<string, string>) => text.replace(TOKEN, (token) => mentions.get(token) ?? token);
+
 /// Shows `text` with each mention token in it as its name (`mentionsShown`).
 export function MentionsIn({ text, mentions }: { text: string; mentions: Map<string, string> }) {
   if (mentions.size === 0) return <>{text}</>;

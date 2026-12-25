@@ -362,6 +362,14 @@
   width: fit-content;
 }
 
+/* Small ones: three go side by side on a phone as well. */
+@media (min-width: 20em) and (max-width: 37.5em) {
+  :is(.message, .post) .unsent + .actions:has(> :nth-child(3)) {
+    grid-auto-flow: column;
+    grid-template-columns: none;
+  }
+}
+
 @media (pointer: fine) {
   :is(.message, .post) .row-end button {
     min-height: var(--height-28);

@@ -166,9 +166,9 @@ export function SetupCard({ screen, onInvite, above }: { screen: Screen; onInvit
   const helped = people.some((m) => !m.owner && m.roles.some((r) => admins.has(r)));
   if (owns && people.length > 1 && !noAdmin.includes(screen.host) && (!helped || open === "admin")) left.push("admin");
   const step = left[0];
-  const all = new Set([...(left.length > 0 ? steps : []), ...left]).size;
   // It waits while something serious is said over the app.
   const urgent = useShownNotice()?.level === "act";
+  const all = new Set([...(left.length > 0 ? steps : []), ...left]).size;
   const known = steps.join();
   const now = left.join();
   useEffect(() => {

@@ -584,7 +584,7 @@ test("a server that hides a removal is found out by the next message, and nothin
     await expect(ada.getByRole("dialog")).toHaveCount(0, { timeout: 30_000 });
     await expect(cleo(ada)).toHaveCount(0, { timeout: 30_000 });
     await says(ada, "Cleo is out");
-    const hiding = ben.getByText("This server may be hiding changes, so sending is paused.");
+    const hiding = ben.getByText(`${new URL(a.origin).hostname} may be keeping something from you, such as that someone was removed.`);
     await expect(hiding).toBeVisible({ timeout: 60_000 });
     await expect(cleo(ben), "it did hide it").toBeVisible();
     await shot(ben, "3-hides-a-removal");
@@ -592,6 +592,10 @@ test("a server that hides a removal is found out by the next message, and nothin
     await box(ben).press("Enter");
     await ben.waitForTimeout(5_000);
     await expect(said(ada, "can Cleo read this?")).toHaveCount(0);
+    // It stays with Ben, who can take it elsewhere.
+    await expect(hiding).toBeVisible();
+    await expect(ben.getByRole("button", { name: "Copy", exact: true })).toBeVisible();
+    await shot(ben, "3-hides-a-removal-unsent");
   } finally {
     await world.end();
   }
@@ -622,12 +626,12 @@ test("a server that gives another key for a friend is found out", async ({ brows
     await ben.getByRole("dialog", { name: "This may be someone else" }).getByRole("button", { name: "Cancel" }).click();
     await expect(ben.getByRole("region", { name: /^Two keys for / })).toContainText("Your friend Ada is still the one you added, and nothing was changed.");
     await shot(ben, "3-swaps-a-key");
+    await ben.setViewportSize({ width: 390, height: 844 });
+    await shot(ben, "3-swaps-a-key-phone");
   } finally {
     await posing.stop();
     await world.end();
   }
-    await ben.setViewportSize({ width: 390, height: 844 });
-    await shot(ben, "3-swaps-a-key-phone");
 });
 
 test("a server that returns older saved lists is found out, and gets the newer ones back", async ({ browser }) => {

@@ -4901,7 +4901,7 @@ function Posts({
             <FileCard key={i} file={{ blob: "", ...file }} at={null} />
           ))}
           {p.failed ? (
-            <NotSent how={failureOf(p)} onRemove={() => actions.discard(p.key)} onRetry={() => actions.retry(p.key)} />
+            <NotSent how={failureOf(p)} text={p.text} onRemove={() => actions.discard(p.key)} onRetry={() => actions.retry(p.key)} />
           ) : unanswered && online && !held && p.ref ? (
             <Asking onRemove={() => actions.discard(p.key)} />
           ) : (

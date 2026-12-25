@@ -3576,13 +3576,13 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         }
         if (event.channel === null && joinRefused(c, kept, event.message)) return;
         if (event.channel === null && CLOCK_OFF.test(event.message) && kept?.intent && !screen.view?.member) joinSoon(c);
-        screen.notice = event.message;
+        screen.notice = HIDING.test(event.message) ? hidingWords(c.host) : event.message;
         screen.failures += 1;
         if (event.unsent) sendFailed(c.host, screen, event.unsent);
         changed = true;
         break;
       case "notice":
-        notice(screen, event);
+        notice(screen, event, c.host);
         if (event.notice === "invalidState") keepAgain(c.host, c, event.channel, event.id);
         changed = true;
         break;
@@ -3657,14 +3657,20 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
   push();
 }
 
+/// The server at `host` keeps changes back: what the engine says of it and of
+/// each text it then gives up, with the server's name and what to do.
+const HIDING = /^This server may be keeping something from you/;
+const hidingWords = (host: string) =>
+  `${serverName(host)} may be keeping something from you, such as that someone was removed. What you write isn't sent until that's cleared up: ask someone here another way.`;
+
 function notice(
   screen: Pick<Screen, "notice" | "messages"> & { view: View | null },
   event: Extract<EngineEvent, { type: "notice" }>,
+  host: string,
 ) {
   switch (event.notice) {
     case "hidingChanges":
-      screen.notice =
-        "This server may be hiding changes, so sending is paused. Reconnect later, or ask the server's owner.";
+      screen.notice = hidingWords(host);
       break;
     case "trackingSenders":
       screen.notice =
@@ -7591,7 +7597,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       case "failed":
       case "admissionRefused":
         if (event.type === "admissionRefused" && JOIN_AGAIN.test(event.message) && joinAgain(c, s)) break;
-        screen.notice = isGroup(s) ? groupWords(event.message, event.type === "admissionRefused") : event.message;
+        screen.notice = HIDING.test(event.message) ? hidingWords(c.host) : isGroup(s) ? groupWords(event.message, event.type === "admissionRefused") : event.message;
         screen.failures += 1;
         if (event.type === "admissionRefused") s.refused = true;
         if (event.type === "failed" && event.unsent) sendFailed(s.key, screen, event.unsent);
@@ -7602,7 +7608,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         changed = true;
         break;
       case "notice":
-        notice(screen, event);
+        notice(screen, event, c.host);
         if (event.notice === "invalidState") keepAgain(s.key, s, event.channel, event.id);
         changed = true;
         break;
