@@ -338,7 +338,7 @@ export function ForgotPassword({ passkey, onPasskey, onRecovery, onBack }: { pas
   return (
     <div className="stack sign-in">
       <p>
-        <strong>Are you still signed in anywhere?</strong> On that phone or computer, open Settings › Account › Password, and choose "Set a new
+        <strong>Are you still signed in anywhere?</strong> On that phone or computer, open Settings › Privacy and security › Password, and choose "Set a new
         one with this device". It can also sign this one in at once: choose "Use a signed-in device" here.
       </p>
       {passkey && (

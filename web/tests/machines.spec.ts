@@ -235,36 +235,38 @@ test("the desktop app says that its disk is nearly full, once until there is muc
   await expect(line).toBeVisible();
 });
 
-test("a sign-in that may not be the person's goes before a full disk, and what is put off lets that show", async ({ page }) => {
+test("a sign-in that may not be the person's is asked about beside a full disk, before weaker notices, and what is put off hides no other", async ({ page }) => {
   await page.addInitScript(() => {
     const freeSpace = async () => ({ bytes: 8e8 });
     (globalThis as unknown as { mooseDesktop: unknown }).mooseDesktop = { onMuteKey: () => () => {}, setMuteKey: async () => true, freeSpace };
   });
-  const disk = page.getByRole("region", { name: "This computer's disk" });
   const at = Math.floor(Date.now() / 1000);
-  const first = screen();
-  const home = first.home!;
+  const first = screen({ ...well, backupFailed: failed });
+  const home = { ...first.home!, listsFrom: Date.now() };
+  const region = (name: string) => page.getByRole("region", { name });
+  const only = async (name: string) => {
+    await expect(region(name)).toBeVisible();
+    for (const other of ["This computer's disk", "New sign-in", "Your new password", "Your saved lists", "Your server"]) {
+      if (other !== name) await expect(region(other)).toHaveCount(0);
+    }
+  };
   await open(page, { ...first, home: { ...home, newSignIns: { ids: [1], at, device: "Chrome on Linux" } } });
-  const signIn = page.getByRole("region", { name: "New sign-in" });
-  await expect(signIn).toContainText("Was this you?");
-  await expect(disk).toHaveCount(0);
-  // Also where the chat has a warning of its own.
-  await show(page, { warning: "Your server gave this device an older copy." });
-  await expect(signIn).toBeVisible();
-  await show(page, { warning: null, home });
-  await expect(disk).toBeVisible();
+  // Once it is full nothing can be sent or answered.
+  await only("This computer's disk");
+  await region("This computer's disk").getByRole("button", { name: "OK" }).click();
+  await only("New sign-in");
+  await expect(region("New sign-in")).toContainText("Was this you?");
   await show(page, { home: { ...home, passwordWaiting: { at, due: at + 3 * 86400, mine: true, device: null } } });
-  const waiting = page.getByRole("region", { name: "Your new password" });
-  await expect(waiting).toBeVisible();
-  await expect(disk).toHaveCount(0);
-  await waiting.getByRole("button", { name: "Later" }).click();
-  await expect(waiting).toHaveCount(0);
-  await expect(disk).toBeVisible();
+  await only("Your new password");
+  await region("Your new password").getByRole("button", { name: "Later" }).click();
+  await only("Your saved lists");
+  await show(page, { home: { ...home, listsFrom: null } });
+  await only("Your server");
 });
 
 test("a channel says whom it waits for, also once something is written there", async ({ page }) => {
-  const own = "Waiting for your other device to let this one in. If it isn't open, that takes a few seconds.";
-  const setting = "Setting up encryption for this conversation…";
+  const own = "Open Moose on your other device to see the messages here. You can already write.";
+  const setting = "Getting this chat ready…";
   await open(page, screen(undefined, { ready: [] }));
   await expect(page.getByText(setting)).toBeVisible();
   await show(page, { awaits: { 1: "ownDevice" } });
@@ -274,9 +276,9 @@ test("a channel says whom it waits for, also once something is written there", a
   await expect(page.getByText(own)).toHaveCount(1);
   await look(page, "120-waits-written");
   await show(page, { awaits: { 1: "others" } });
-  await expect(page.getByText("Waiting for the app of someone here to let this device in. That can take a minute.")).toBeVisible();
+  await expect(page.getByText("Someone's app is letting this device in. That can take a minute. You can already write.")).toBeVisible();
   await show(page, { awaits: {}, ready: [1] });
-  await expect(page.getByText(/^Waiting for (your|the)/)).toHaveCount(0);
+  await expect(page.getByText(/You can already write/)).toHaveCount(0);
 });
 
 test("a channel says who lists this device too, and what ends that", async ({ page }) => {
@@ -290,7 +292,7 @@ test("a channel says who lists this device too, and what ends that", async ({ pa
   await expect(page.getByText(kept)).toBeVisible();
   await look(page, "121-listed-too");
   await show(page, { awaits: { 1: { by: [] } }, waiting: [] });
-  await expect(page.getByText(/^Waiting for the app of someone here .* leave this community and join again\.$/)).toBeVisible();
+  await expect(page.getByText(/^Someone's app is letting .* leave this community and join again\.$/)).toBeVisible();
 });
 
 test("changes that weren't made are said one after the other, each until it was read", async ({ page }) => {
@@ -338,9 +340,9 @@ test("one thing at a time stands over a phone's messages", async ({ page }) => {
   await expect(card).toBeVisible();
   await expect(server).toHaveCount(0);
   await look("128-one-at-a-time-card");
-  // A banner in the chat goes before it too.
+  // A warning goes before it too.
   await show(page, { warning: "You're signed out." });
-  await expect(page.getByRole("main").getByText("You're signed out.")).toBeVisible();
+  await expect(page.getByRole("region", { name: "Warning" })).toBeVisible();
   await expect(card).toHaveCount(0);
   await show(page, { warning: null });
   await expect(card).toBeVisible();

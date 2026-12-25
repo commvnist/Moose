@@ -14,7 +14,7 @@ import { Notice } from "./ui/Notice";
 export const keyHere = (screen: Screen) => screen.recoveryState === "plain" || screen.recoveryState === "copy";
 
 /// Beside a field that takes the recovery key, where this device can show it.
-export const KEY_HERE = "This device still has it: “Save…” under Settings › Account shows it.";
+export const KEY_HERE = "This device still has it: “Save…” under Settings › Privacy and security shows it.";
 
 const HELPS = "Nobody can make you another. Keep your password or passkey safe, and stay signed in on a second device.";
 
@@ -84,8 +84,8 @@ export function RecoverySetting({
       </Setting>
       {stuck.length > 0 && (
         <p className="fine">
-          Changing your keys doesn't lock a lost device out of {new Intl.ListFormat("en").format(stuck)}, because your recovery
-          key was replaced by an older version of the app. To fix that, leave and join again with a new invite.
+          Changing your keys doesn't lock a lost device out of {new Intl.ListFormat("en").format(stuck)}, because
+          your new recovery key doesn't count there. To fix that, leave and join again with a new invite.
         </p>
       )}
     </>

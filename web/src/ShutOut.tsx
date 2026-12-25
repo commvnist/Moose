@@ -52,7 +52,7 @@ export function ShutOut({
       </Dialog>
     );
   }
-  const later = " If you find your recovery key, change your keys under Settings › Account.";
+  const later = " If you find your recovery key, change your keys under Settings › Privacy and security.";
   if (lost) {
     return (
       <Dialog title={`What ${lost} can still do`} onClose={onClose}>

@@ -18,6 +18,14 @@ const host = openedAt.pathname === "/join" ? parseHost(openedAt.searchParams.get
 /// That server's door, where the address had it.
 export const arrivedWith = host ? door : null;
 
+/// The door this browser last came to this server through, as the cookie
+/// says that the server left with it then (deploy/Caddyfile): the visitor's
+/// own way in, for an invite they pass on to their app. Null where that is
+/// from before the page could read it.
+export function cameThrough(): string | null {
+  return /(?:^|;\s*)__Host-way=([0-9a-f]{32})(?:;|$)/.exec(document.cookie)?.[1] ?? null;
+}
+
 // Asked before all else, so that the worker's first request goes through it.
 if (host && door) {
   void client.request({ op: "door", host, door }).then(() => {

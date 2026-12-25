@@ -175,7 +175,7 @@ test("after a move, a device that was locked is offered its lock again", async (
   }
   await page.setViewportSize({ width: 1280, height: 800 });
   await notice.getByRole("button", { name: "Lock this device…" }).click();
-  await expect(page.getByRole("dialog", { name: "Settings" }).getByRole("button", { name: "Devices" })).toHaveAttribute("aria-current", /.+/);
+  await expect(page.getByRole("dialog", { name: "Settings" }).getByRole("button", { name: "Privacy and security" })).toHaveAttribute("aria-current", /.+/);
 });
 
 test("what copies of a community bring about is said before they are kept, and nothing is asked for until then", async ({ page }) => {
@@ -184,7 +184,7 @@ test("what copies of a community bring about is said before they are kept, and n
   const asked = () => page.workers()[0].evaluate(() => (self as any).asked.filter((op: string) => op === "setCommunityCopies").length);
   await page.getByRole("button", { name: "Community settings" }).click();
   const its = page.getByRole("region", { name: "Copies on other servers" });
-  await expect(its).toContainText("If here.example can't be reached for 15 minutes, the community moves to one of them by itself, for at least a week");
+  await expect(its).toContainText("If here.example can't be reached for 15 minutes, the community moves to one of them.");
   for (const width of [390, 1280]) {
     await page.setViewportSize({ width, height: 800 });
     // On a phone the sections come first.
@@ -575,7 +575,7 @@ test("removing a device that was here first also removes what it signed in, only
   const signIns = [{ id: 3, device: "cc".repeat(32), claims: null, current: false, created: 0, used: 0, linkedBy: "bb".repeat(32) }];
   await open(page, { home: { ...screen.home!, devices } }, { signIns, removalErases: false });
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await page.getByRole("dialog", { name: "Settings" }).getByRole("button", { name: "Devices", exact: true }).click();
+  await page.getByRole("dialog", { name: "Settings" }).getByRole("button", { name: "Privacy and security", exact: true }).click();
   const removed = () =>
     page.workers()[0].evaluate(() => (self as unknown as { whole: { op: string; device: string }[] }).whole.filter((r) => r.op === "removeDevice").map((r) => r.device.slice(0, 2)));
   for (const tick of [false, true]) {

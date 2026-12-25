@@ -6,7 +6,6 @@ import { useEffect, useState, useSyncExternalStore, type FormEvent, type ReactNo
 import { WorkerError } from "./client";
 import { setAppearance, useAppearance, type TextSize, type Theme } from "./appearance";
 import { date, onDay, sentence, time, when } from "./dates";
-import { BlockedPeople } from "./Blocking";
 import { CopyIcon, ScanQrCodeIcon, TrashIcon } from "./icons";
 import { ShortcutsList } from "./Keyboard";
 import { askToKeep, atRisk, canAsk, firefox, forgetsUnvisited } from "./keep";
@@ -26,12 +25,13 @@ import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
 import { SuggestPassword } from "./SuggestPassword";
 import { phoneMove } from "./phoneMove";
-import { canPreview, setPreviewSetting, usePreviewSetting } from "./previews";
-import { NewRecoveryKey, ProfileSettings } from "./profiles";
+import { PrivacySettings, type Part } from "./Privacy";
+import { ProfileSettings } from "./profiles";
 import type { HomeScreen, KeyStoreState, LockState, Request, Screen, ServerTab, SignedIn, SystemState } from "./protocol";
 import { client, profiles } from "./session";
 import { inApp, inPhoneApp } from "./system";
 import { StatusRow } from "./Status";
+import { useStrict } from "./Stricter";
 import { play, setSoundSettings, useSoundSettings } from "./sounds";
 import { ask } from "./ui/ask";
 import { useListsHere } from "./ui/listsHere";
@@ -39,10 +39,10 @@ import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, say } from "./ui/Notice";
 import { canScan, Scanner } from "./ui/Scanner";
-import { CheckRecoveryKey, KEY_HERE, keyHere, RecoverySetting } from "./recovery";
+import { KEY_HERE, keyHere } from "./recovery";
 import { RemoveDevice } from "./RemoveDevice";
-import { SaveRecoveryKey, showLast } from "./Setup";
-import { ChangePassword, DeleteAccount, SignOut } from "./SignIn";
+import { showLast } from "./Setup";
+import { DeleteAccount, SignOut } from "./SignIn";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { SettingsSurface, type Section } from "./ui/SettingsSurface";
 import { Choice, VoiceSettingsSection } from "./VoiceSettings";
@@ -51,18 +51,23 @@ import { Choice, VoiceSettingsSection } from "./VoiceSettings";
 /// them again.
 export const LOCK_CHANGED = "moose-lock-changed";
 
-type Name = "profile" | "account" | "devices" | "appearance" | "notifications" | "voice" | "messages" | "blocked" | "emoji" | "shortcuts";
+type Name = "profile" | "account" | "privacy" | "appearance" | "notifications" | "voice" | "emoji" | "shortcuts";
+/// A section, or a part of the page Privacy and security.
+type Place = Name | Part;
+const PARTS: Record<Part, true> = { keys: true, device: true, devices: true, reach: true, others: true, stricter: true };
+const partOf = (place: Place | null) => (place !== null && place in PARTS ? (place as Part) : null);
 
 /// Where the settings are open: at a section, at none yet (null), or not.
-let openAt: Name | null | undefined;
+let openAt: Place | null | undefined;
 const listeners = new Set<() => void>();
 const put = (next: typeof openAt) => {
   openAt = next;
   for (const listener of listeners) listener();
 };
 
-/// Opens your settings, from wherever this is called, at `section` if named.
-export function openSettings(section: Name | null = null) {
+/// Opens your settings, from wherever this is called, at `section` or a part
+/// of the page Privacy and security if named.
+export function openSettings(section: Place | null = null) {
   put(section);
 }
 
@@ -94,19 +99,7 @@ export function OwnSettings({ screen }: { screen: Screen }) {
       )),
     },
     { id: "account", name: "Account", body: ofHome((h) => <AccountSettings home={h} screen={screen} />) },
-    {
-      id: "devices",
-      name: "Devices",
-      body: (
-        <>
-          {ofHome((h) => (
-            <Devices home={h} screen={screen} />
-          ))}
-          <DeviceLock />
-          <KeptByBrowser />
-        </>
-      ),
-    },
+    { id: "privacy", name: "Privacy and security", body: <PrivacySettings screen={screen} at={partOf(at)} /> },
     { id: "appearance", name: "Appearance", body: <Appearance /> },
     {
       id: "notifications",
@@ -119,13 +112,11 @@ export function OwnSettings({ screen }: { screen: Screen }) {
       ),
     },
     { id: "voice", name: "Voice and video", body: <VoiceSettingsSection /> },
-    ...(home || canPreview ? [{ id: "messages", name: "Messages", body: <Messages home={home} /> }] : []),
-    { id: "blocked", name: "Blocked", body: <BlockedPeople screen={screen} /> },
     { id: "emoji", name: "Emoji", body: <CustomEmojiSettings /> },
     // Not where there are no keys to press.
     ...(matchMedia("(any-pointer: fine)").matches ? [{ id: "shortcuts", name: "Shortcuts", body: <ShortcutsList /> }] : []),
   ];
-  return <SettingsSurface title="Settings" sections={sections} start={at} onClose={() => put(undefined)} />;
+  return <SettingsSurface title="Settings" sections={sections} start={partOf(at) ? "privacy" : at} onClose={() => put(undefined)} />;
 }
 
 /// Runs what a button asks for, one at a time, and keeps what went wrong.
@@ -149,7 +140,7 @@ export function useRun() {
 // -- Account --------------------------------------------------------------------
 
 function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen }) {
-  const [open, setOpen] = useState<"save" | "check" | "recovery" | "keys" | "move" | "password" | "passkeys" | "out" | "delete" | null>(null);
+  const [open, setOpen] = useState<"move" | "out" | "delete" | null>(null);
   const copying = useCopy(home.address, "address");
   const close = () => setOpen(null);
   return (
@@ -161,36 +152,6 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
         <CopyButton copying={copying} ariaLabel="Copy your address" icon={<CopyIcon size={16} />} />
       </Setting>
       {copying.failure}
-      <Setting
-        name="Password"
-        about={
-          home.noPassword
-            ? "You have none: you sign in with a passkey, which works only in a browser."
-            : "What you sign in with on a new device."
-        }
-      >
-        <button type="button" aria-label={home.noPassword ? "Set a password…" : "Change password…"} onClick={() => setOpen("password")}>
-          {home.noPassword ? "Set…" : "Change…"}
-        </button>
-      </Setting>
-      <Setting name="Passkeys" about="Sign in with your phone, computer or security key, in a browser.">
-        <button type="button" aria-label="Your passkeys…" onClick={() => setOpen("passkeys")}>
-          Manage…
-        </button>
-      </Setting>
-      <h4 className="dialog-section">Keys</h4>
-      <RecoverySetting
-        client={client}
-        screen={screen}
-        onSave={() => setOpen("save")}
-        onCheck={() => setOpen("check")}
-        onReplace={() => setOpen("recovery")}
-      />
-      <Setting name="Account keys" about="Change them if someone may have copied a device's files.">
-        <button type="button" aria-label="Change keys…" onClick={() => setOpen("keys")}>
-          Change…
-        </button>
-      </Setting>
       <h4 className="dialog-section">Home server</h4>
       <Setting name="Move home" about="Take your account to another server you're a member of.">
         <button type="button" aria-label="Move home…" onClick={() => setOpen("move")}>
@@ -209,12 +170,6 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
           Delete…
         </button>
       </Setting>
-      {open === "recovery" && <NewRecoveryKey client={client} state={screen.recoveryState} onMade={() => setOpen("save")} onClose={close} />}
-      {open === "save" && <SaveRecoveryKey screen={screen} onClose={close} />}
-      {open === "check" && <CheckRecoveryKey client={client} onClose={close} />}
-      {open === "keys" && <ChangeKeys onClose={close} />}
-      {open === "password" && <ChangePassword home={home} onClose={close} />}
-      {open === "passkeys" && <Passkeys home={home} onClose={close} />}
       {open === "delete" && <DeleteAccount home={home} keyHere={screen.recoveryState === "plain" || screen.recoveryState === "copy"} onClose={close} />}
       {open === "out" && <SignOut home={home} screen={screen} onClose={close} />}
       {open === "move" && <MoveHome home={home} servers={screen.servers} onClose={close} />}
@@ -308,13 +263,13 @@ function HandOver({
       <form className="stack" onSubmit={allow}>
         <p>
           Your account's key goes to {there}. The people who run it could then act as you: write in your name, and read what you can read. Only
-          changing your keys, in Settings › Account, takes that back.
+          changing your keys, in Settings › Privacy and security, takes that back.
           {loses && ` What this device doesn't have of your saved lists (${loses}) is then gone for good.`}
         </p>
         {let_ === null ? (
           <>
             {way.fields(busy)}
-            <p className="fine">Have none of them? Set a new password first, under Password. That takes three days.</p>
+            <p className="fine">Have none of them? Set a new password first, under Privacy and security. That takes three days.</p>
           </>
         ) : let_ ? (
           <p role="status">That was right. The last step opens a window of {there}.</p>
@@ -585,7 +540,7 @@ export function ChangeKeys({ onChanged, onClose }: { onChanged?: () => void; onC
 
 // -- Devices --------------------------------------------------------------------
 
-function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
+export function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
   const [leaving, setLeaving] = useState(false);
   const [linking, setLinking] = useState(false);
   const [removing, setRemoving] = useState<{ device: string; name: string; erases: boolean } | null>(null);
@@ -936,10 +891,11 @@ function NewPinFields(props: { name: string; pin: string; again: string; busy: b
 
 /// When a device that asks for something each time asks again.
 function LockAgain({ idle, onIdle }: { idle: number | null; onIdle: (idle: number | null) => void }) {
+  const away = useStrict("lockAway");
   return (
     <label>
       <span>Lock again after</span>
-      <select value={idle === null ? "close" : String(idle)} onChange={(e) => onIdle(e.target.value === "close" ? null : Number(e.target.value))}>
+      <select disabled={away} value={away ? "5" : idle === null ? "close" : String(idle)} onChange={(e) => onIdle(e.target.value === "close" ? null : Number(e.target.value))}>
         <option value="5">5 minutes without use</option>
         <option value="15">15 minutes without use</option>
         <option value="60">1 hour without use</option>
@@ -948,6 +904,7 @@ function LockAgain({ idle, onIdle }: { idle: number | null; onIdle: (idle: numbe
       <small className="muted">
         While locked, the app connects to nothing: calls don't ring and messages wait until you unlock. Never during a
         call.
+        {away && " “Lock Moose when I'm away from it” sets this."}
       </small>
     </label>
   );
@@ -955,7 +912,7 @@ function LockAgain({ idle, onIdle }: { idle: number | null; onIdle: (idle: numbe
 
 const REMOTE_ABOUT = "Once a device you've had as long as this one, or longer, removes it from your account, it can't be unlocked.";
 const REMOTE_ON =
-  "Your home server then keeps a share this device needs to unlock, so a copy of its files opens nothing once a device you've had as long, or longer, removes this one from your account, and after 10 wrong tries since the lock was set. This device can't unlock while your home server can't be reached.";
+  "If you lose this device, remove it on another one that you've had at least as long. It then can't be unlocked any more, and neither can a copy of its files. The same goes after 10 wrong tries. But this device can't be unlocked while your home server is down.";
 const REMOTE_OFF =
   "This device then unlocks without asking your home server. A copy of its files can be guessed at without limit, at the cost of the PIN's slow check.";
 
@@ -1038,7 +995,7 @@ function KeptDevice({ state, kind: told, onChanged }: { state: LockState; kind: 
                 ? REMOTE_OFF
                 : REMOTE_ON
               : state.asks
-                ? `Your ${own} is then all that opens this device, on version 0.9.2 too.`
+                ? `Your ${own} is then all that opens this device.`
                 : `The key then lies beside your data again, so ${COPY_OPENS_ALL}${state.pin ? " Your device password goes." : ""}`}
       </p>
       {state.asks && (
@@ -1135,7 +1092,7 @@ function KeptDevice({ state, kind: told, onChanged }: { state: LockState; kind: 
       {error && <Notice kind="error">{error}</Notice>}
       <Setting
         name={`Stop using ${storage}`}
-        about={`Needed before going back to version 0.9.2.${state.asks ? "" : ` Then ${COPY_OPENS_ALL}`}`}
+        about={state.asks ? `Your ${own} then opens this device alone.` : `Then ${COPY_OPENS_ALL}`}
       >
         <button type="button" aria-label={`Stop using it… (${storage})`} onClick={() => setMode("stop")}>
           Stop using it…
@@ -1213,7 +1170,7 @@ function KeyStoreOffer({ system, locked, onChanged }: { system: SystemState; loc
 
 /// Where the browser didn't say that it keeps what the app stores: what can
 /// happen, what helps, and asking it again.
-function KeptByBrowser() {
+export function KeptByBrowser() {
   const [kept, setKept] = useState(true);
   const [refused, setRefused] = useState(false);
   useEffect(() => void atRisk().then((risk) => setKept(!risk)), []);
@@ -1256,7 +1213,7 @@ function KeptByBrowser() {
 /// or turning off the lock: a PIN or password, a passkey, or both (the
 /// PIN then the fallback). Changing it asks for the current PIN or
 /// passkey, so an unlocked device left alone doesn't give its lock away.
-function DeviceLock() {
+export function DeviceLock() {
   const [state, setState] = useState<LockState | null>(null);
   const [offered, setOffered] = useState(false);
   const [mode, setMode] = useState<"pin" | "passkey" | "removePasskey" | "remote" | "off" | null>(null);
@@ -1353,9 +1310,8 @@ function DeviceLock() {
     <form onSubmit={(e) => void submit(e)} className="stack">
       {mode === "pin" && (
         <p className="muted">
-          Use a PIN of at least 6 digits, or a password of at least 12 characters. A password is much harder to guess for
-          someone who copies this device's files. It isn't your account password, and your server never sees it. If you
-          forget it, this device has to be erased and signed in again.
+          Use at least 6 digits, or a password of at least 12 characters, which is much harder to guess. It's for this
+          device only, not your account password. If you forget it, you erase this device and sign in again.
         </p>
       )}
       {mode === "remote" && (
@@ -1573,44 +1529,6 @@ function Sounds() {
         </button>
       </Setting>
       <p className="fine">Kept on this device.</p>
-    </>
-  );
-}
-
-// -- Messages -------------------------------------------------------------------
-
-function Messages({ home }: { home: HomeScreen | null }) {
-  const previews = usePreviewSetting();
-  const { busy, error, run } = useRun();
-  return (
-    <>
-      {canPreview && (
-        <label className="toggle">
-          <input type="checkbox" checked={previews} onChange={(e) => setPreviewSetting(e.target.checked)} />
-          <span>
-            <strong>Link previews</strong>
-            <small className="muted">
-              Off unless you turn it on. This device then fetches the links you write and sends a preview, encrypted, with your message. The sites see
-              this device's address; the people reading never fetch anything. Kept on this device.
-            </small>
-          </span>
-        </label>
-      )}
-      {home && (
-        <label className="toggle">
-          <input
-            type="checkbox"
-            checked={home.dmsAtHome}
-            disabled={busy}
-            onChange={(e) => void run(() => client.request({ op: "settings", dmsAtHome: e.target.checked }))}
-          />
-          <span>
-            <strong>Keep direct messages on my server</strong>
-            <small className="muted">New direct conversations go on your server instead of your friend's.</small>
-          </span>
-        </label>
-      )}
-      {error && <Notice kind="error">{error}</Notice>}
     </>
   );
 }

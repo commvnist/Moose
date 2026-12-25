@@ -79,7 +79,7 @@ export function useWayIn(noPassword: boolean) {
             .
           </p>
         ) : (
-          <p className="fine">Don't have it? Set a password first, under Settings › Account.</p>
+          <p className="fine">Don't have it? Set a password first, under Settings › Privacy and security.</p>
         )}
       </div>
     ),

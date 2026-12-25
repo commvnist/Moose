@@ -47,7 +47,7 @@ export function TimerLine({ place }: { place: Place }) {
           <HourglassIcon size={16} aria-hidden="true" />
           <span>
             {keepsThem(place)
-              ? `Messages disappear from up-to-date apps after ${timerText(seconds)}. This server runs an older version and keeps them.`
+              ? `Messages disappear from the apps after ${timerText(seconds)}, but this server keeps them until it is updated.`
               : `Messages disappear ${timerText(seconds)} after they are sent.`}
           </span>
         </p>
@@ -107,21 +107,19 @@ export function TimerChoice({
       <div className="stack fine" id={about}>
         {why && <p>{why}</p>}
         <p>
-          Messages sent from now on are deleted this long after they are sent, from the server and from everyone's devices. Messages
-          already here stay. A device that is off deletes them when Moose is next opened.
+          New messages are deleted this long after they are sent, everywhere. Messages already here stay. A device that is off
+          deletes them when Moose is next opened.
         </p>
         <p>
-          This can't stop anyone from keeping a message: with a screenshot, a saved file or a changed app. Backups, and servers and apps
-          older than 0.10, can keep them longer too.{community && " The server keeps a reported message until the report is closed."} While
-          it is on, and until the last message sent under it is gone, people with an app older than 0.10 can read here, but have to
-          update to write.
+          People can still keep a message with a screenshot or a saved file, and backups keep it longer too.
+          {community && " The server keeps a reported message until the report is closed."}
         </p>
       </div>
     </div>
   );
 }
 
-const OLD_SERVER = "This server needs Moose 0.10 or later for this.";
+const OLD_SERVER = "This server has to be updated first.";
 
 /// Why the person can't set it in a community, or null.
 export function noTimerHere(place: Place): string | null {
@@ -136,7 +134,7 @@ function noTimerIn(c: ConversationScreen): string | null {
   if (keepsThem(c)) return OLD_SERVER;
   if (community.mayChangeTimer) return null;
   if (c.kind === "group") return "Only the group's owner can change this.";
-  return `${c.name} has to open Moose 0.10 or later before either of you can change this.`;
+  return `${c.name} has to update Moose before either of you can change this.`;
 }
 
 /// How long messages stay in a conversation: chosen, then saved, as it holds

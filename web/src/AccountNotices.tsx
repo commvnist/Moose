@@ -39,7 +39,7 @@ export function PasswordChanged({ home }: { home: HomeScreen }) {
             </>
           )}
           Not you? Change your keys: that signs out every other device and ends that password. You need your recovery key. Without
-          it, remove every device you don't know under Settings › Devices.
+          it, remove every device you don't know under Settings › Privacy and security.
         </span>
       ),
       actions: [
@@ -76,52 +76,50 @@ const putOff = localSettings<{ at: number }>("moose.passwordLater", (saved) => {
 });
 const LATER_MS = 30 * 24 * 3600 * 1000;
 
-/// Whether to tell of `NoPassword`: in the apps, which can't use passkeys, so
-/// that the end of a sign-in there leaves only another signed-in device or
-/// the recovery key.
-export function useNoPassword(home: HomeScreen | null): boolean {
-  const { at } = putOff.use();
-  return inApp && home?.noPassword === true && Date.now() - at > LATER_MS;
-}
-
+/// Told in the apps, which can't use passkeys, so that the end of a sign-in
+/// there leaves only another signed-in device or the recovery key.
 export function NoPassword({ home }: { home: HomeScreen }) {
-  const [setting, setSetting] = useState(false);
-  return (
-    <div className="banner" role="region" aria-label="You have no password">
-      <p role="status">
-        <strong>Set a password to stay able to sign in here.</strong> You sign in with a passkey, which this app can't use.
-        Your sign-in here ends after 180 days without opening the app, or when another device removes this one.
-      </p>
-      <div className="row">
-        <button type="button" onClick={() => putOff.set({ at: Date.now() })}>
-          Not now
-        </button>
-        <button type="button" onClick={() => setSetting(true)}>
-          Set a password…
-        </button>
-      </div>
-      {setting && <ChangePassword home={home} onClose={() => setSetting(false)} />}
-    </div>
+  const { at } = putOff.use();
+  useNotice(
+    inApp &&
+      home.noPassword === true &&
+      Date.now() - at > LATER_MS && {
+        id: "no-password",
+        level: "ask",
+        name: "You have no password",
+        text: (
+          <>
+            <strong>Set a password to stay able to sign in here.</strong> You sign in with a passkey, which this app can't use.
+            Your sign-in here ends after 180 days without opening the app, or when another device removes this one.
+          </>
+        ),
+        actions: [
+          { label: "Not now", run: () => putOff.set({ at: Date.now() }) },
+          { label: "Set a password…", dialog: (close) => <ChangePassword home={home} onClose={close} /> },
+        ],
+      },
   );
+  return null;
 }
 
 /// After a move: the lock is each server's own page's.
-export function LockLeft() {
-  return (
-    <div className="banner" role="region" aria-label="This device isn't locked">
-      <p role="status">
-        <strong>This device isn't locked here yet.</strong> The lock you set before your account moved didn't come along.
-        Until you set it again, whoever holds this device can open {APP}.
-      </p>
-      <div className="row">
-        <button type="button" onClick={() => void client.request({ op: "lockLeftSeen" })}>
-          Not now
-        </button>
-        <button type="button" onClick={() => openSettings("devices")}>
-          Lock this device…
-        </button>
-      </div>
-    </div>
+export function useLockLeft(left: true | undefined) {
+  useNotice(
+    left && {
+      id: "lock-left",
+      level: "ask",
+      name: "This device isn't locked",
+      text: (
+        <>
+          <strong>This device isn't locked here yet.</strong> The lock you set before your account moved didn't come along.
+          Until you set it again, whoever holds this device can open {APP}.
+        </>
+      ),
+      actions: [
+        { label: "Not now", run: () => client.request({ op: "lockLeftSeen" }) },
+        { label: "Lock this device…", run: () => openSettings("device") },
+      ],
+    },
   );
 }
 
