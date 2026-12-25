@@ -8,6 +8,22 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Changed
+
+- **A community's server no longer writes down whose device asked for a
+  channel's keys, or whose answered.** When someone joins, or adds a
+  device, their app asks the others for the keys to older messages. The server
+  used to note both devices for as long as it kept those messages. It now notes
+  neither, and clears what it noted before when it next starts. The running
+  server can still tell. A copy of its database no longer says who answered,
+  but it still shows when people joined, so it often lets one guess who asked.
+  Backups made before this version keep the names until they are replaced, and
+  copies on other servers until those servers update.
+- **A copy of a community takes over from its old server a little less often.**
+  The old server no longer keeps whose app sent such a message. So if one
+  reached it while it was thought to be out of reach, it may refuse the
+  takeover, whoever sent the message.
+
 ### Fixed
 
 - **"Remove hidden data" no longer takes some films from the 1990s for clean.**

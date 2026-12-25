@@ -113,7 +113,9 @@ that can still be reached refuses a takeover within a week of the
 conversation's last move, unless most members signed or no other member
 reached it meanwhile (by sending it something, or by their home server
 keeping its copy up to date from it), and one by a member who sent it
-something after they reported it out of reach. Your server then gives way to
+something after they reported it out of reach. Where the old server doesn't
+store who sent something, as with the messages by which apps pass on keys, it
+counts as anybody's. Your server then gives way to
 the old server, as when the old server's side wins: it stops taking writes
 there, its members' apps move back to the old server and send their texts
 again, the newest 200 of each device and without files, and copies that took

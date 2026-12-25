@@ -5275,3 +5275,156 @@ async fn a_text_first_sent_before_there_were_tags_is_stored_once() {
     });
     assert_eq!(answered, [sealed_old as u64, sealed_old as u64, signed_old]);
 }
+
+/// A community with a channel whose group stands, at the epoch given, and
+/// two members signed in who read it.
+async fn two_readers() -> (TestServer, [(Person, Client); 2], u64, u64) {
+    let (server, owner, mut o) = founded().await;
+    o.submit_change(&owner.identity, invite(b"welcome")).await;
+    let alice = Person::new();
+    let (mut a, _) = Client::login(&server, &alice).await;
+    let joined = a.entry(&alice.identity, join(&alice, b"welcome")).await;
+    a.submit(joined).await.unwrap();
+    let create = Change::CreateChannel(pb::CreateChannel {
+        name: "general".into(),
+        ..Default::default()
+    });
+    let channel = o.submit_change(&owner.identity, create).await;
+    let epoch = start_group(&mut o, &owner, channel).await;
+    (server, [(owner, o), (alice, a)], channel, epoch)
+}
+
+async fn accepted(client: &mut Client, m: &pb::SendMessage) -> u64 {
+    match client.request(Request::SendMessage(m.clone())).await {
+        Ok(Reply::MessageAccepted(accepted)) => accepted.id,
+        other => panic!("not accepted: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn nothing_stored_or_passed_on_says_who_sent_a_community_s_control_messages() {
+    let (server, [(owner, mut o), (alice, mut a)], channel, epoch) = two_readers().await;
+    let control = |n: u8, send_id: Vec<u8>| pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![n; 32],
+        control: true,
+        send_id,
+        ..Default::default()
+    };
+    // As apps send them, with no send id; and with one, which both happen to
+    // use: each is stored, and each once however often it comes.
+    let asks = accepted(&mut o, &control(1, vec![])).await;
+    let hers = accepted(&mut a, &control(2, vec![7; 16])).await;
+    let owners = accepted(&mut o, &control(3, vec![7; 16])).await;
+    assert_ne!(hers, owners);
+    assert_eq!(accepted(&mut a, &control(4, vec![7; 16])).await, hers);
+    assert_eq!(accepted(&mut o, &control(5, vec![7; 16])).await, owners);
+    // Also one that 0.14 stored, with its device.
+    sqlx::query("UPDATE messages SET sender_device = $1, send_id = $2 WHERE id = $3")
+        .bind(alice.device.public().to_vec())
+        .bind(vec![7u8; 16])
+        .bind(hers as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(accepted(&mut a, &control(6, vec![7; 16])).await, hers);
+    assert_eq!(accepted(&mut o, &control(7, vec![7; 16])).await, owners);
+
+    a.claim_keyring(channel, asks).await.unwrap();
+    a.claim_keyring(channel, asks).await.unwrap();
+    let err = o.claim_keyring(channel, asks).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::AlreadyDone);
+
+    for id in [asks, owners] {
+        let told = a
+            .event_where(|e| match e {
+                pb::event::Event::Message(m) if m.id == id => Some(m),
+                _ => None,
+            })
+            .await;
+        assert!(told.sender_device.is_empty() && told.control);
+    }
+    let rows: Vec<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT id, sender_device FROM messages ORDER BY id")
+            .fetch_all(&server.pool)
+            .await
+            .unwrap();
+    let named = alice.device.public().to_vec();
+    assert_eq!(
+        rows,
+        [
+            (asks as i64, vec![]),
+            (hers as i64, named),
+            (owners as i64, vec![])
+        ]
+    );
+    let claims: Vec<Vec<u8>> = sqlx::query_scalar("SELECT device_key FROM keyring_answers")
+        .fetch_all(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(claims.len(), 1);
+    for key in [
+        owner.id(),
+        owner.device.public(),
+        alice.id(),
+        alice.device.public(),
+    ] {
+        assert!(!claims[0].windows(32).any(|w| w == key.as_bytes()));
+    }
+    // A text keeps its device, as slow mode asks for it.
+    let text = pb::SendMessage {
+        control: false,
+        ..control(8, vec![8; 16])
+    };
+    let text = accepted(&mut o, &text).await;
+    let device: Vec<u8> = sqlx::query_scalar("SELECT sender_device FROM messages WHERE id = $1")
+        .bind(text as i64)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(device, owner.device.public().to_vec());
+}
+
+#[tokio::test]
+async fn a_claim_is_forgotten_within_seconds_of_its_end() {
+    let (server, [(_, mut o), (_, mut a)], channel, epoch) = two_readers().await;
+    // What earlier versions wrote there is cleared from the table's file.
+    common::kept::until("the claims' table to be vacuumed", || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT vacuum_count FROM pg_stat_user_tables WHERE relname = 'keyring_answers'",
+        )
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+            > 0
+    })
+    .await;
+    let first = a.send_as(channel, epoch, vec![1; 32], true).await.unwrap();
+    let second = a.send_as(channel, epoch, vec![2; 32], true).await.unwrap();
+    // One of a device that 0.14 noted, about to end.
+    sqlx::query(
+        "INSERT INTO keyring_answers (space, message_id, device_key, claimed_at)
+         VALUES (0, $1, '\\x07', now() - interval '4 minutes 58 seconds')",
+    )
+    .bind(first as i64)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    o.claim_keyring(channel, second).await.unwrap();
+    let started = std::time::Instant::now();
+    loop {
+        let left: Vec<i64> = sqlx::query_scalar("SELECT message_id FROM keyring_answers")
+            .fetch_all(&server.pool)
+            .await
+            .unwrap();
+        if left == [second as i64] {
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "still there: {left:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}

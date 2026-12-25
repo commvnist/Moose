@@ -1756,6 +1756,53 @@ async fn founding_superseded_by(server: &TestServer) -> Option<pb::Superseded> {
     side.map(|s| pb::Superseded::decode(s.as_slice()).unwrap())
 }
 
+/// A hub from before 0.15 says who sent what carries keys in a community: a
+/// copy keeps that of none, and of every text.
+#[tokio::test]
+async fn a_copy_of_a_community_keeps_no_sender_of_its_control_messages() {
+    let (all, _cut) = community_network(&[A, B], &[]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let owner = Person::new();
+    let mut at_a = community_on_a(a, &owner).await;
+    let channel = at_a.head().await.sequence;
+    for (id, device, control) in [(101i64, 1u8, true), (102, 2, true), (103, 1, false)] {
+        sqlx::query(
+            "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time, control, send_id)
+             VALUES ($1, 0, $2, $3, 0, '\\x01', $4, $5, $6)",
+        )
+        .bind(id)
+        .bind(channel as i64)
+        .bind(vec![device; 32])
+        .bind(now() as i64)
+        .bind(control)
+        .bind(vec![if control { 7u8 } else { 8 }; 16])
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    }
+    keep_community_on(&mut at_a, &owner, &[B]).await;
+    let copy = until_copied(b, 0).await;
+    let kept: Vec<(i64, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, sender_device, send_id FROM messages WHERE space = $1 ORDER BY id",
+    )
+    .bind(copy as i64)
+    .fetch_all(&b.pool)
+    .await
+    .unwrap();
+    let control = |device: u8| {
+        let all = [b"moose.v1 control-send-id", &[7; 16][..], &[device; 32]].concat();
+        <sha2::Sha256 as sha2::Digest>::digest(all)[..16].to_vec()
+    };
+    assert_eq!(
+        kept,
+        [
+            (101, vec![], control(1)),
+            (102, vec![], control(2)),
+            (103, vec![1; 32], vec![8; 16])
+        ]
+    );
+}
+
 /// R2 for communities: a community whose server is cut off from the
 /// network servers keeping its copies fails over to one by an admin's
 /// move; the other copy follows it there, and once the link is back the

@@ -27,6 +27,7 @@ use moose_proto::v1::{self as pb, ErrorCode};
 use sha2::{Digest as _, Sha256};
 use sqlx::{PgPool, Row};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{MutexGuard, Semaphore, SemaphorePermit};
 
 use crate::Outgoing;
@@ -75,6 +76,8 @@ const TIMED_OUT_BYTES: f64 = 2.0 * 1024.0 * 1024.0;
 const LEAST_COUNTED: usize = 4096;
 /// How long a device's claim to answer a keyring request stands.
 pub const KEYRING_CLAIM_MINUTES: i32 = 5;
+/// How long the server waits at least between looks for claims that ended.
+const CLAIMS_FORGOTTEN_EVERY: Duration = Duration::from_secs(5);
 /// One-time key packages of one device that one identity may claim at
 /// once, refilled at this many an hour; and of one device by everyone
 /// (a client publishes 10). Past either, a claim gets the device's
@@ -118,6 +121,8 @@ pub struct Delivery {
     /// Told when a message its sender deleted may have left files to
     /// delete.
     pub deleted: tokio::sync::Notify,
+    /// Told when a device claimed a keyring request ([`forget_claims`]).
+    claimed: tokio::sync::Notify,
     pub clock: crate::expiry::Clock,
     /// Webhook posts some devices may not relay for a while.
     pub(crate) posts_kept_back: crate::webhooks::KeptBack,
@@ -322,14 +327,53 @@ pub(crate) async fn mark_deleted(
     Ok(())
 }
 
-/// Deletes claims of keyring requests that no longer stand: they say which
-/// devices were there to answer.
-pub async fn expire_claims(pool: &PgPool) -> Result<(), ServerError> {
+/// Deletes claims of keyring requests that no longer stand; how long the
+/// oldest of the others still does, if there are any.
+pub async fn expire_claims(pool: &PgPool) -> Result<Option<Duration>, ServerError> {
     sqlx::query("DELETE FROM keyring_answers WHERE claimed_at < now() - make_interval(mins => $1)")
         .bind(KEYRING_CLAIM_MINUTES)
         .execute(pool)
         .await?;
-    Ok(())
+    let left: Option<f64> = sqlx::query_scalar(
+        "SELECT extract(epoch FROM min(claimed_at) + make_interval(mins => $1) - now())::float8
+         FROM keyring_answers",
+    )
+    .bind(KEYRING_CLAIM_MINUTES)
+    .fetch_one(pool)
+    .await?;
+    Ok(left.map(|s| Duration::try_from_secs_f64(s).unwrap_or_default()))
+}
+
+/// Deletes claims within seconds of their end, until the server stops:
+/// those of before its start too. While there are none it looks once an
+/// hour, for those a process that is gone since took.
+pub(crate) async fn forget_claims(app: Arc<crate::App>) {
+    let mut vacuumed = false;
+    loop {
+        let wait = match expire_claims(&app.pool).await {
+            Ok(Some(left)) => left,
+            Ok(None) => {
+                // Versions before 0.15 wrote the device itself, which stays
+                // in the table's file until its rows are cleared from it.
+                if !vacuumed {
+                    vacuumed = true;
+                    let vacuum = sqlx::raw_sql("VACUUM keyring_answers").execute(&app.pool);
+                    if let Err(e) = vacuum.await {
+                        tracing::warn!(error = %e, "clearing who answered requests for keys from the table's file failed; the next start tries again");
+                    }
+                }
+                let hour = Duration::from_secs(3600);
+                let _ = tokio::time::timeout(hour, app.delivery.claimed.notified()).await;
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "forgetting who answered requests for keys failed; retrying in a minute");
+                Duration::from_secs(60)
+            }
+        };
+        // Those that end about together go together.
+        tokio::time::sleep(wait.max(CLAIMS_FORGOTTEN_EVERY)).await;
+    }
 }
 
 /// What the row of `m` holds as its send id, which a unique index keeps to
@@ -348,12 +392,35 @@ fn stored_send_id(sender_device: &[u8], m: &pb::SendMessage) -> Option<Vec<u8>> 
     }
 }
 
+/// What `m`, a community's control message from `sender_device`, is stored
+/// with as its send id ([`control_send_id`]); none for any other message.
+fn control_id(
+    community: &CommunityService,
+    sender_device: &[u8],
+    m: &pb::SendMessage,
+) -> Option<Vec<u8>> {
+    let named = m.control && !community.is_conversation() && !sender_device.is_empty();
+    (named && !m.send_id.is_empty()).then(|| control_send_id(&m.send_id, sender_device))
+}
+
 /// What a row with no sender device holds as its send id
 /// ([`stored_send_id`]).
 pub(crate) fn sealed_send_id(send_id: &[u8], delete_tag: &[u8]) -> Vec<u8> {
     let mut hash = Sha256::new_with_prefix(b"moose.v1 sealed-send-id");
     hash.update(send_id);
     hash.update(delete_tag);
+    hash.finalize()[..16].to_vec()
+}
+
+/// What the row of a community's control message holds as its send id, as it
+/// is stored without the device that sent it: a hash with that device, so
+/// that no other's message is taken for a try of it. Nothing else of the row
+/// tells the send id, 128 random bits, so the hash can't be tried for each
+/// member's devices.
+pub(crate) fn control_send_id(send_id: &[u8], device: &[u8]) -> Vec<u8> {
+    let mut hash = Sha256::new_with_prefix(b"moose.v1 control-send-id");
+    hash.update(send_id);
+    hash.update(device);
     hash.finalize()[..16].to_vec()
 }
 
@@ -730,6 +797,7 @@ impl Delivery {
             timed_out_bytes: Limiter::new(TIMED_OUT_BYTES / 3600.0, TIMED_OUT_BYTES),
             timed_out_refused: Episodes::default(),
             deleted: tokio::sync::Notify::new(),
+            claimed: tokio::sync::Notify::new(),
             clock,
             posts_kept_back: Default::default(),
         }
@@ -2120,14 +2188,16 @@ impl Delivery {
             .disappears_after
             .filter(|after| ordinary && *after > 0)
             .and_then(|after| crate::expiry::expires_at(now, after.max(least)));
-        // From here on a conversation's message is stored and passed on
-        // without its sender.
-        let stored_device =
-            if community.is_conversation() && !keeps_sender(slow, ordinary, &m.delete_tag) {
-                &[]
-            } else {
-                sender_device
-            };
+        // From here on a conversation's message, and a community's control
+        // message, is stored and passed on without its sender.
+        let nameless = if community.is_conversation() {
+            !keeps_sender(slow, ordinary, &m.delete_tag)
+        } else {
+            m.control
+        };
+        let stored_device = if nameless { &[] } else { sender_device };
+        let send_id =
+            control_id(community, sender_device, m).or_else(|| stored_send_id(stored_device, m));
         let id: Option<i64> = sqlx::query_scalar(
             "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins, delete_tag, deletes, expires_at)
              VALUES ($7, $1, $2, $3, $4, $5, $6, $8, $9, $10, $11, $12, $13)
@@ -2141,7 +2211,7 @@ impl Delivery {
         .bind(i(now))
         .bind(m.control)
         .bind(sp(community))
-        .bind(stored_send_id(stored_device, m))
+        .bind(send_id)
         .bind(i(m.thread))
         .bind(m.pins)
         .bind((!m.delete_tag.is_empty()).then_some(m.delete_tag.as_slice()))
@@ -2255,7 +2325,9 @@ impl Delivery {
     /// posted here has no tag, and an app that took it over from 0.6 sends
     /// it again with none, which finds that form and only that one: a
     /// tagless row says nothing of who sent it, so a text with a tag never
-    /// takes one for its own. The sender's own signed row comes first.
+    /// takes one for its own. The sender's own signed row comes first. A
+    /// community's control message is found by its device's own form
+    /// ([`control_send_id`]) too.
     async fn sent_before(
         &self,
         community: &CommunityService,
@@ -2268,14 +2340,15 @@ impl Delivery {
         let row = sqlx::query(
             "SELECT id, server_time, deleted_hash IS NOT NULL FROM messages
              WHERE space = $1 AND ((sender_device = $2 AND send_id = $3)
-                 OR (sender_device = '' AND send_id IN ($3, $4)))
-             ORDER BY CASE WHEN sender_device <> '' THEN 0 WHEN send_id = $4 THEN 1 ELSE 2 END
+                 OR (sender_device = '' AND send_id IN ($3, $4, $5)))
+             ORDER BY CASE WHEN sender_device <> '' THEN 0 WHEN send_id = $3 THEN 2 ELSE 1 END
              LIMIT 1",
         )
         .bind(sp(community))
         .bind(sender_device)
         .bind(m.send_id.as_slice())
         .bind(sealed)
+        .bind(control_id(community, sender_device, m))
         .fetch_optional(&self.pool)
         .await
         .map_err(ServerError::from)?;
@@ -2447,20 +2520,24 @@ impl Delivery {
         if in_channel.is_none() {
             return Err(not_found("such message").into());
         }
-        let device = session.device.as_bytes().as_slice();
         // A claim stands for 5 minutes, so a device that goes away after
-        // claiming doesn't leave the request unanswered.
+        // claiming doesn't leave the request unanswered. It holds a mark made
+        // with a key in Valkey's memory alone, so that no copy of the
+        // database says who answers; once that key is gone, a claim is
+        // nobody's until it ends.
+        let device = self.shares.uploaders.marks(&session.device).await;
         let claimed: Option<Vec<u8>> = sqlx::query_scalar(
             "INSERT INTO keyring_answers (space, message_id, device_key) VALUES ($4, $1, $2)
              ON CONFLICT (space, message_id) DO UPDATE SET device_key = EXCLUDED.device_key, claimed_at = now()
-             WHERE keyring_answers.device_key = EXCLUDED.device_key
+             WHERE keyring_answers.device_key = ANY($5)
                 OR keyring_answers.claimed_at < now() - make_interval(mins => $3)
              RETURNING device_key",
         )
         .bind(i(k.message_id))
-        .bind(device)
+        .bind(device.newest())
         .bind(KEYRING_CLAIM_MINUTES)
         .bind(sp(community))
+        .bind(&device.theirs)
         .fetch_optional(&self.pool)
         .await
         .map_err(ServerError::from)?;
@@ -2471,6 +2548,7 @@ impl Delivery {
             )
             .into());
         }
+        self.claimed.notify_one();
         Ok(())
     }
 
