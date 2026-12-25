@@ -5,6 +5,7 @@
 import { ascii, type Bytes, Damaged, viewOf } from "./bytes";
 import { matroska, mp4 } from "./film";
 import { gif, HEIF_BRAND, heif, JXL, jpeg, jxl, png, tiff, webp } from "./photo";
+import { isRecording } from "./song";
 import { ogg, flac, tagged, wav } from "./sound";
 
 /// The largest file cleaned here, in bytes.
@@ -19,7 +20,8 @@ export interface Cleaner {
   sort: "photo" | "video" | "recording";
   /// What its name can end in; the first where it ends in none of them.
   ends: string[];
-  clean: (b: Bytes) => Bytes[];
+  /// With `songs`, an MP3 or a FLAC keeps its title, artist, album, number and cover.
+  clean: (b: Bytes, songs: boolean) => Bytes[];
 }
 /// What is hidden in a file that stays there: who wrote it, or anything a
 /// camera notes.
@@ -86,15 +88,22 @@ function isDng(start: Uint8Array): boolean {
   return false;
 }
 
-/// `file` without its hidden data, called `name`.
-export async function withoutHidden(file: File, { clean }: Cleaner, name: string): Promise<File> {
+/// `file` without its hidden data, called `name`; with `songs`, a song keeps
+/// what it is known by, and something somebody recorded doesn't.
+export async function withoutHidden(file: File, { clean }: Cleaner, name: string, songs = false): Promise<File> {
   if (file.size > MOST) throw new Uncleanable();
   try {
-    return new File(clean(new Uint8Array(await file.arrayBuffer())), name, { type: file.type });
+    return new File(clean(new Uint8Array(await file.arrayBuffer()), songs && !isRecording(file.name)), name, { type: file.type });
   } catch (e) {
     if (e instanceof Damaged || e instanceof RangeError) throw new Uncleanable();
     throw e;
   }
+}
+
+/// Whether `file`, which was cleaned, kept what a song is known by.
+export async function isSong(file: File): Promise<boolean> {
+  const start = new Uint8Array(await file.slice(0, 5).arrayBuffer());
+  return ascii(start, 0, 3) === "ID3" || (ascii(start, 0, 4) === "fLaC" && (start[4] & 0x80) === 0);
 }
 
 /// What a camera's `file` that can't be cleaned is, for its name.
@@ -113,7 +122,7 @@ export function cameraKind(file: File): Pick<Cleaner, "sort" | "ends"> {
 /// the kinds of file that is mostly in, keeps its own.
 export function plainName(file: File, { sort, ends }: Pick<Cleaner, "sort" | "ends">, taken: string[]): string {
   const end = ends.includes(endOf(file.name)) ? endOf(file.name) : (ends[0] ?? "");
-  if (sort === "recording" && /^(mp3|flac)$/.test(end) && !/\d{4}|record|voice|memo/i.test(file.name)) return file.name;
+  if (sort === "recording" && /^(mp3|flac)$/.test(end) && !/\d{4}|record|voice|memo/i.test(file.name) && !isRecording(file.name)) return file.name;
   for (let n = 1; ; n++) {
     const name = `${sort}${n > 1 ? `-${n}` : ""}${end && `.${end}`}`;
     if (!taken.includes(name)) return name;

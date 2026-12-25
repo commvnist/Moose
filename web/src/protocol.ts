@@ -1224,6 +1224,8 @@ export interface UploadChip {
   clean: boolean;
   /// The person chose that this one goes as it is.
   asIs?: boolean;
+  /// A song that keeps its title, artist, album, number and cover.
+  song?: boolean;
 }
 
 export type Connection = "connecting" | "online" | "offline";

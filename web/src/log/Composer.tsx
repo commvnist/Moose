@@ -72,6 +72,7 @@ const thumbs = new Map<string, string>();
 function hiddenNote(f: UploadChip): string | null {
   if (f.hidden === "stuck") return "Hidden data can't be removed";
   if (f.asIs) return "Goes as it is, with its hidden data";
+  if (f.song) return "Keeps its title, artist and the like";
   if (f.hidden === "stays-author") return "May name its author";
   if (f.hidden === "stays-camera") return "Hidden data stays: it may say where it was made";
   return null;

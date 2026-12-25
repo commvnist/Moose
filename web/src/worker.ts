@@ -158,7 +158,7 @@ import {
   REPORTED,
 } from "./protocol";
 import { Sent } from "./changes";
-import { cameraKind, lookInto, plainName, Uncleanable, withoutHidden } from "./hidden";
+import { cameraKind, isSong, lookInto, plainName, Uncleanable, withoutHidden } from "./hidden";
 import { roomFor } from "./pictures";
 import { isRow, Reading } from "./reading";
 import { deletionKey, disappeared, emptied } from "./deletions";
@@ -6839,6 +6839,7 @@ interface Upload {
   clean: boolean;
   hidden?: UploadChip["hidden"];
   asIs?: boolean;
+  song?: boolean;
   /// Whether it was looked into for hidden data yet.
   known: boolean;
   /// A picture's or video's width and height.
@@ -6876,6 +6877,7 @@ function uploadsFor(where: string): UploadChip[] {
       total: u.total,
       ...(u.hidden ? { hidden: u.hidden } : {}),
       ...(u.asIs ? { asIs: true } : {}),
+      ...(u.song ? { song: true } : {}),
       clean: u.clean,
       ready: u.blob !== null && u.put === null && u.sent >= u.total,
     }));
@@ -7000,7 +7002,8 @@ async function prepare(u: Upload, gone: () => boolean): Promise<boolean> {
   push();
   let file: File;
   try {
-    file = await withoutHidden(u.chosen, found, u.name);
+    file = await withoutHidden(u.chosen, found, u.name, !strict("stripMusic"));
+    if (await isSong(file)) u.song = true;
   } catch (e) {
     if (!(e instanceof Uncleanable)) throw e;
     u.hidden = "stuck";

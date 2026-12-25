@@ -41,7 +41,8 @@ function cleanedOnce(text: string): string {
   return out.replace(/(\p{M}{4})\p{M}+/gu, "$1").replace(/ {2,}/g, " ").trim();
 }
 
-function cut(text: string, most: number): string {
+/// `text`, of at most so many letters.
+export function cut(text: string, most: number): string {
   const all = [...text];
   return all.length > most ? `${all.slice(0, most - 1).join("").trimEnd()}…` : text;
 }

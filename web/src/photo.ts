@@ -136,7 +136,7 @@ export function png(b: Bytes): Bytes[] {
   return kept;
 }
 
-function pngPart(kind: string, body: Uint8Array): Bytes {
+export function pngPart(kind: string, body: Uint8Array): Bytes {
   const part = new Uint8Array(12 + body.length);
   part.set(bytesOf(kind), 4);
   part.set(body, 8);
