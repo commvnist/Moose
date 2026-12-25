@@ -169,12 +169,19 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 
 **Your account**
 
-- **Nobody can let you back in.** If you forgot your password, have no
-  signed-in device and no recovery key, the account is lost. Nobody can make
-  another key for you, whoever runs your server included.
+- **Nobody can make you another recovery key,** whoever runs your server
+  included. If you forgot your password, have no signed-in device, no recovery
+  key and chose no friends who can get you back in, the account is lost.
 - **Save the recovery key soon,** outside the device. In the first 30 days
   after you signed up, someone who has your unlocked phone can read it there
   and take the account.
+- **Friends who can get you back in** can also take your account, if most of
+  them work together with whoever runs your server. So can whoever runs that
+  server alone, if most of these friends use its website or have a password
+  there that can be guessed. Choose nobody who runs it. You choose them under
+  Settings › Privacy and security, and only if you want to.
+- **A stolen phone that is still signed in** can stop your friends from
+  helping. It can remove them within 7 days if you're signed in nowhere else.
 - **A removed device still knows your account's keys** until you use "Change
   keys". Do that for a lost or stolen device.
 - **If your account's server is gone for good,** only a device that is still
@@ -390,8 +397,12 @@ getting over a power cut or a full disk.
   it: then it is only signed out.
 - **Who can read** is decided by a log of community changes that members
   sign, which the server and every app replay with the same code. A server
-  can't make itself or anyone else a reader, and apps detect a server that
-  hides changes from them. Members allowed to read history get it from
+  can't make itself or anyone else a reader. Apps find out that a server
+  hides changes from them as soon as a message or a device of somebody who
+  knows of the change reaches them. If it hides those too, a removed member
+  may still read what is written in groups and private channels: after a week
+  without anybody in charge you are asked before you send, and after each
+  further week again. Members allowed to read history get it from
   other members' devices, not from the server.
 - **Calls** go through LiveKit, which forwards frames it can't decrypt: each
   call has its own MLS group, and frame keys come from it.

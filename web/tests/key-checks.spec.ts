@@ -188,6 +188,67 @@ test("what a home says takes the place of what a member says, and never the othe
   expect(both.at.open()).toMatchObject([{ seen: { key: "X" }, from: { kind: "home" } }]);
 });
 
+test("an answer about what a member said doesn't cover the same key coming from the home", async () => {
+  const { at, checks } = device();
+  await checks.claims([claim("X")]);
+  checks.done("ada@a.example");
+  await checks.claims([claim("X")]);
+  expect(at.open()).toEqual([]);
+  at.answers.set("ada@a.example", held("X", "R-X"));
+  await checks.look("ada@a.example", held("X", "R-X"), { kind: "home" });
+  expect(at.open()).toMatchObject([{ seen: { key: "X" }, from: { kind: "home" } }]);
+  // Answered for the home too, it is over for both.
+  checks.done("ada@a.example");
+  await checks.look("ada@a.example", held("X", "R-X"), { kind: "home" });
+  await checks.claims([claim("X")]);
+  expect(at.open()).toEqual([]);
+});
+
+test("a home that keeps the statement back is told of after three days, with another key each time or with one lie", async () => {
+  const home = { kind: "home" } as const;
+  const { at, checks } = device();
+  at.down = true;
+  for (const key of ["X1", "X2", "X3", "X4"]) {
+    await checks.look("ada@a.example", held(key, `R-${key}`), home);
+    expect(at.open()).toEqual([]);
+    at.now += 20 * HOUR;
+  }
+  expect(at.kept).toHaveLength(1);
+  await checks.look("ada@a.example", held("X5", "R-X5"), home);
+  expect(at.open()).toMatchObject([{ seen: { key: "X5" }, from: home }]);
+
+  const once = device();
+  once.at.down = true;
+  await once.checks.look("ada@a.example", held("X", "R-X"), home);
+  await once.checks.again();
+  expect(once.at.open()).toEqual([]);
+  once.at.now += 3 * DAY;
+  // The truth now, and still no word about the key it gave.
+  await once.checks.look("ada@a.example", held("K"), home);
+  await once.checks.again();
+  expect(once.at.open()).toMatchObject([{ seen: { key: "X" }, from: home }]);
+
+  // Honest after all, or known by the new key meanwhile: nothing is told.
+  const honest = device();
+  honest.at.down = true;
+  await honest.checks.look("ada@a.example", held("K2"), home);
+  honest.at.now += 4 * DAY;
+  honest.at.down = false;
+  honest.at.statements.set("K", "K>K2:R");
+  await honest.checks.again();
+  expect(honest.at.kept).toEqual([]);
+
+  // What a member says doesn't stop the days counted for the home.
+  const both = device();
+  both.at.down = true;
+  await both.checks.look("ada@a.example", held("X", "R-X"), home);
+  both.at.now += 2 * DAY;
+  await both.checks.claims([claim("Y")]);
+  both.at.now += DAY;
+  await both.checks.again();
+  expect(both.at.open()).toMatchObject([{ seen: { key: "X" }, from: home }]);
+});
+
 test("a false claim matters only for someone known here, and one person known causes one notice", async () => {
   const { at, checks } = device([{ identity: "K", address: "ada@a.example", name: "Ada", held: held("K"), notFriend: true }]);
   await checks.claims([claim("X", { address: "nobody@a.example" })]);

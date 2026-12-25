@@ -169,33 +169,40 @@ test("under a finger a message's tools open below it, cover no words and move no
   await context.close();
 });
 
-test("on a phone a warning about the account counts as seen once Home's list no longer hides it", async ({ browser }) => {
+test("on a phone a warning about the account counts as seen once it is in sight, not behind a dialog or a graver notice", async ({ browser }) => {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
   const page = await context.newPage();
   await page.goto(`${origin}?n=10`);
   await page.waitForFunction(() => "fake" in window);
-  await tell(page, (fake) =>
-    fake.set({
-      warning: "Some drafts couldn't be opened.",
-      atHome: true,
-      home: {
-        ...{ friends: [], requests: [], asked: [], conversations: [], conversation: null, dmsAtHome: true, devices: [] },
-        ...{ address: "alex@example.com", displayName: "Alex Reyes", moved: null, notice: null, passwordChanged: null, newSignIns: null },
-        ...{ heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, signedOut: [] },
-      },
-    }),
-  );
-  const friends = page.getByRole("button", { name: "Friends" });
-  const line = page.getByText("Some drafts couldn't be opened.");
+  const home = {
+    ...{ friends: [], requests: [], asked: [], conversations: [], conversation: null, dmsAtHome: true, devices: [] },
+    ...{ address: "alex@example.com", displayName: "Alex Reyes", moved: null, notice: null, passwordChanged: null, newSignIns: null },
+    ...{ heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, signedOut: [] },
+  };
+  const set = (change: object) => page.evaluate((change) => (window as unknown as { fake: { set: (change: object) => void } }).fake.set(change), change);
   const warned = () => page.evaluate(() => (window as unknown as { fake: Fake }).fake.warned);
-  await expect(friends).toBeInViewport();
+  // Longer than the app takes to look again.
+  const unseen = async () => {
+    await page.waitForTimeout(1200);
+    expect(await warned()).toEqual([]);
+  };
+  const text = "Some drafts couldn't be opened.";
+  const line = page.locator(".banner", { hasText: text });
+
+  await set({ atHome: true, home: { ...home, heardKeys: true }, warning: text });
+  await expect(page.getByRole("region", { name: "Did you change your keys?" })).toBeInViewport();
+  await expect(line).toHaveCount(0);
+  await unseen();
+
+  await page.getByRole("button", { name: "See how" }).tap();
+  const settings = page.getByRole("dialog", { name: "Settings", exact: true });
+  await expect(settings).toBeVisible();
+  await set({ home });
   await expect(line).toBeAttached();
-  // Were it seen, the page would say so with one of the next frames.
-  await settled(page);
-  expect(await warned()).toEqual([]);
-  await friends.tap();
+  await unseen();
+  await settings.getByRole("button", { name: "Close" }).tap();
   await expect(line).toBeInViewport();
-  await expect.poll(warned).toEqual(["Some drafts couldn't be opened."]);
+  await expect.poll(warned).toEqual([text]);
   await context.close();
 });
 

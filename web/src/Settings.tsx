@@ -41,6 +41,7 @@ import { canScan, Scanner } from "./ui/Scanner";
 import { KEY_HERE } from "./recovery";
 import { showLast } from "./Setup";
 import { DeleteAccount, SignOut } from "./SignIn";
+import { ChooseHelpers } from "./HelpFromFriends";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { SettingsSurface, type Section } from "./ui/SettingsSurface";
 import { Choice, VoiceSettingsSection } from "./VoiceSettings";
@@ -362,6 +363,10 @@ export function ChangeKeys({ onClose }: { onClose: () => void }) {
   /// The server left out some of the account's lists: asked again, the
   /// change goes on without them.
   const [lost, setLost] = useState(false);
+  const screen = useSyncExternalStore(client.subscribeScreen, client.screen);
+  const [chosen] = useState(() => !!screen?.home?.helpers?.set || !!screen?.home?.helpers?.ended);
+  /// The new keys ended what the friends had, while the recovery key is here.
+  const [again, setAgain] = useState(false);
   useEffect(() => {
     Promise.all([client.request<{ password: boolean; names: string[]; keyHere: boolean }>({ op: "keyChangeNeeds" }), passkeysLikely()])
       .then(([account, passkey]) => setNeeds({ password: account.password || !passkey, passkey, names: account.names, keyHere: account.keyHere }))
@@ -393,7 +398,8 @@ export function ChangeKeys({ onClose }: { onClose: () => void }) {
         setStage("working");
       }
       const left = await client.request<string | null>({ op: "changeKeysFinish", passkey });
-      onClose();
+      if (chosen) setAgain(true);
+      else onClose();
       if (left) showLast({ key: left, after: "Your keys were changed" });
       say("Your keys were changed. Every other device was signed out and deletes what it kept.");
     } catch (e) {
@@ -412,6 +418,7 @@ export function ChangeKeys({ onClose }: { onClose: () => void }) {
   }
 
   const busy = stage !== "form";
+  if (again && screen?.home) return <ChooseHelpers screen={screen} home={screen.home} recovery={recovery} onClose={onClose} />;
   return (
     <Dialog title="Change keys" onClose={onClose}>
       <form onSubmit={submit} className="stack">
@@ -1090,7 +1097,6 @@ function KeyStoreOffer({ system, locked, onChanged }: { system: SystemState; loc
         ? `${upper(storage)} can't start yet: the app couldn't tell how much room this device has left. Update the app, or quit it and open it again.`
         : `${freeUp(system.short)} on this device to use ${storage}, then quit the app and open it again.`,
     signedOut: "Sign in to finish protecting what's stored here.",
-    recovery: "Save your recovery key first. It's the way back in if you lose your password or passkey.",
     password: `Enter your account password once, and ${keeper} keeps the key to what's stored here. ${COPY_OPENS_NOTHING.then}`,
     own: `Enter your device password once, and ${keeper} keeps the key to what's stored here. ${COPY_OPENS_NOTHING.then}`,
     noPassword: `Set a device password to use ${storage}. Your account has no password that could open this device otherwise.`,

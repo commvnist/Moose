@@ -57,7 +57,7 @@ export function OwnerAwayNotice({ client, conversation, channel, community }: { 
           `What you wrote here waits ${back}.`
         ) : (
           <>
-            <strong>{unseen(community)}</strong> If someone was removed since, they might still read this.
+            <strong>{unseen(community)}</strong> If someone was removed since, they might still read this and what you write here this week.
           </>
         )}
       </span>

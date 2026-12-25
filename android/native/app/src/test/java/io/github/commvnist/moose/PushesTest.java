@@ -113,6 +113,7 @@ public class PushesTest {
             }
             assertEquals(Pushes.What.ACCOUNT, push(payload("", "account")).what());
             assertEquals(Pushes.What.SIGN_IN, push(payload("", "sign-in")).what());
+            assertEquals(Pushes.What.FRIENDS, push(payload("", "friends")).what());
         }
         keep(Map.of("AAAAAAAAAAA", new PushBook.Place("Club", "club.example", false, NOW), "quiet", new PushBook.Place(null, "", false, NOW)));
         assertNotNull(push(payload("AAAAAAAAAAA", "message")));

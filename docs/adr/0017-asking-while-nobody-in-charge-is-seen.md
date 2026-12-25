@@ -27,10 +27,10 @@ A server can hide that a member was removed, and that member then goes on readin
 
 Chosen: option 1. Option 2 fails D1. Option 3 would send to someone removed without anybody having decided so.
 
-- After 7 days without the owner or two other moderators, what a person writes in such a channel or group waits, and the app asks once: "Send anyway" or "Send when they are back". The first holds for that channel until somebody in charge is seen; then the next absence asks anew. What waits goes by itself when they are seen.
+- After 7 days without the owner or two other moderators, what a person writes in such a channel or group waits, and the app asks once: "Send anyway" or "Send when they are back". The first holds for that channel until somebody in charge is seen, and for 7 days at most: then it is asked once again, so an owner on a long holiday costs one tap a week. What waits goes by itself when they are seen.
 - Where nobody but the person and the owner reads, there is nobody who could have been removed, and nothing is asked.
 - The owner is never asked: they are there. A moderator is, unless the owner or two others were seen, as their own presence doesn't tell whether the one other who was seen has been removed.
-- Not known yet isn't not seen: until the server has given the log and what it stored of who was seen, however long that takes, what is written there waits quietly and nobody is asked. A server that never answers so gets nothing sent.
+- Not known yet isn't not seen: until the server has given the log and what it stored of who was seen, however long that takes and also where it answers with an error, or after the device slept, what is written there waits quietly and nobody is asked. A server that never answers so gets nothing sent; after ten seconds the message says what it waits for, and can be removed.
 - The warning after 24 hours is in the details only.
 - "Never send while nobody in charge has been seen for a week, and warn after a day", under the stricter choices, keeps the pause of before.
 - A server caught hiding changes still stops sending, whatever was answered.
@@ -38,7 +38,7 @@ Chosen: option 1. Option 2 fails D1. Option 3 would send to someone removed with
 ### Consequences
 
 - Good: a group of any size goes on while its owner is away.
-- Bad: whoever sends anyway may write to someone removed for as long as the server hides it. The question says so.
+- Bad: whoever sends anyway may write to someone removed whose removal the server hides, for a week with each answer. The question says so.
 
 ### Confirmation
 

@@ -205,8 +205,11 @@ test.beforeAll(async () => {
   await box.fill("the club starts here");
   await box.press("Enter");
   await expect(page.locator(".message:not(.pending)", { hasText: "the club starts here" })).toBeVisible({ timeout: 60_000 });
-  await page.getByRole("region", { name: "Finish setting up" }).getByRole("button", { name: "Show key" }).click();
+  await page.getByRole("region", { name: "Recovery key", exact: true }).getByRole("button", { name: "Show key" }).click();
+  const key = (await page.locator("code.recovery-key").textContent())!;
   await page.getByRole("button", { name: "I've saved it" }).click();
+  await page.getByLabel("Last four characters").fill(key.replaceAll("-", "").slice(-4));
+  await page.getByRole("button", { name: "Done" }).click();
   const store = await page.evaluate(() => (globalThis as unknown as { mooseDesktop: { keyStore(): Promise<{ kind: string }> } }).mooseDesktop.keyStore());
   expect(store.kind).toBe("keyring");
   await page.getByRole("button", { name: "Invite people" }).click();

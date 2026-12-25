@@ -3,14 +3,12 @@ package io.github.commvnist.moose;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
-import android.os.Build;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import java.nio.charset.StandardCharsets;
-import java.security.NoSuchAlgorithmException;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
-/** That the phone itself checks what ssh-keygen signed, from Android 13 on. */
+/** That the phone itself checks what ssh-keygen signed, whatever its Android is. */
 @RunWith(AndroidJUnit4.class)
 public class ReleasesOnPhoneTest {
     /** A key made for this alone, and thrown away. */
@@ -26,12 +24,8 @@ public class ReleasesOnPhoneTest {
     @Test
     public void aSignatureOfSshKeygenIsChecked() {
         byte[] sums = ("0".repeat(64) + "  RELEASE\n").getBytes(StandardCharsets.UTF_8);
-        try {
-            assertTrue(Releases.signedBy(SIGNERS, sums, SIGNATURE));
-            sums[0] = '1';
-            assertFalse(Releases.signedBy(SIGNERS, sums, SIGNATURE));
-        } catch (NoSuchAlgorithmException e) {
-            assertTrue("not checked on Android " + Build.VERSION.SDK_INT, Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU);
-        }
+        assertTrue(Releases.signedBy(SIGNERS, sums, SIGNATURE));
+        sums[0] = '1';
+        assertFalse(Releases.signedBy(SIGNERS, sums, SIGNATURE));
     }
 }
