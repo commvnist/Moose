@@ -12773,6 +12773,7 @@ async function readNotices() {
     if (!response.ok) return;
     const told = (await response.json()) as { notices: AccountNotice[]; request?: PasswordRequest | null };
     accountNotices = told.notices.filter((n) => !n.asked);
+    tellAnswersKept();
     const waited = passwordRequest !== null;
     passwordRequest = told.request ?? null;
     // It counts now, or was cancelled.
@@ -12803,17 +12804,51 @@ function accountChange(state: Saved, kind: "password" | "sign-in" | "passkey-add
 /// account's others too where a sign-in came after this one; a home up to
 /// 0.15 takes it for this device alone.
 async function noticesSeen(ids: number[]) {
+  if (!saved) return;
+  const answered = accountNotices.filter((n) => ids.includes(n.id)).map(({ id, at }) => ({ id, at }));
+  saved.answered = [...(saved.answered ?? []).filter((a) => !ids.includes(a.id)), ...answered];
   for (const id of ids) answeredNotices.add(id);
+  // Before the question goes: the app may be closed the moment it has.
+  await persist().catch((error: unknown) => console.warn("moose: an answer wasn't kept:", error));
   push();
+  await tellAnswers(ids);
+}
+
+/// Tells the home what was answered here. Where it can't be reached or can't
+/// take it now, the answer stays, and goes at the next reading of the notices;
+/// refused for good, it is forgotten, and the question stands again.
+async function tellAnswers(ids: number[]) {
+  let response: Response;
   try {
     await proveSession();
     const signature = notice_answer(keysOf(saved!).deviceSeed, location.hostname, JSON.stringify(ids));
-    await refusal(await account("POST", "/v1/account/notices/seen", { ids, signature }));
+    response = await account("POST", "/v1/account/notices/seen", { ids, signature });
   } catch (error) {
-    for (const id of ids) answeredNotices.delete(id);
-    push();
-    throw error;
+    console.warn("moose: an answer waits for the home:", error);
+    return;
   }
+  if (!response.ok && (response.status >= 500 || [401, 408, 429].includes(response.status))) return;
+  if (!response.ok) for (const id of ids) answeredNotices.delete(id);
+  keepAnswers((saved?.answered ?? []).filter((a) => !ids.includes(a.id)));
+  push();
+  await refusal(response);
+}
+
+function keepAnswers(left: NonNullable<Saved["answered"]>) {
+  if (!saved?.answered || left.length === saved.answered.length) return;
+  if (left.length > 0) saved.answered = left;
+  else delete saved.answered;
+  void persist().catch((error: unknown) => console.warn("moose: an answer the home has is still kept:", error));
+}
+
+/// Tells the home the answers it doesn't have yet. Those to what it doesn't
+/// tell of any more are done with.
+function tellAnswersKept() {
+  const left = (saved?.answered ?? []).filter((a) => accountNotices.some((n) => n.id === a.id && n.at === a.at));
+  keepAnswers(left);
+  const ids = left.map((a) => a.id);
+  for (const id of ids) answeredNotices.add(id);
+  if (ids.length > 0) void tellAnswers(ids).catch((error: unknown) => console.warn("moose: the home refused an answer:", error));
 }
 
 /// Signs out what the notices `ids` tell of; false where nothing of it was

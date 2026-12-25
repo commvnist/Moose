@@ -522,7 +522,6 @@ test("a quiet month in a group across two servers brings no security notice but 
     const signIn = ada.getByRole("region", { name: "New sign-in" });
     await signIn.getByRole("button", { name: /^(Yes|It was me)$/ }).click();
     await expect(signIn).toHaveCount(0);
-    await ada.waitForTimeout(2_000);
 
     await world.goTo(4);
     await together(all);
@@ -557,6 +556,51 @@ test("a quiet month in a group across two servers brings no security notice but 
   const asked = (q: (typeof QUESTIONS)[number]) => others.filter((t) => t.who === q.who && t.day === q.day && t.at === q.at && q.text.test(t.text));
   expect(others.filter((t) => !QUESTIONS.some((q) => asked(q).includes(t)))).toEqual([]);
   for (const q of QUESTIONS) expect(asked(q), `${q.who}, day ${q.day}, ${q.at}: ${q.text}`).toHaveLength(1);
+});
+
+test("a sign-in answered for is not asked about again, though the app was closed before the server had the answer", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const world = new World(browser);
+  try {
+    const a = await world.server("ya", 344);
+    await a.start();
+    const ada = await a.founded("Book club", "Ada");
+    const phone = await a.person("Ada's phone", { phone: true });
+    await phone.goto(a.origin);
+    await phone.getByLabel("Your name here").fill("ada");
+    await phone.getByLabel("Password").fill(PASSWORD);
+    await phone.getByRole("button", { name: "Sign in", exact: true }).click();
+    const asked = ada.getByRole("region", { name: "New sign-in" });
+    await expect(asked).toBeVisible({ timeout: 60_000 });
+    const answers = () => a.sql("SELECT count(*) FROM account_notices WHERE kind = 'sign-in' AND answered_by IS NOT NULL");
+    const path = "**/v1/account/notices/seen";
+
+    // Refused for good, it stands again.
+    await ada.context().route(path, (route) => route.fulfill({ status: 400, contentType: "application/json", body: JSON.stringify({ code: "MALFORMED", message: "No." }) }));
+    await asked.getByRole("button", { name: "Yes" }).click();
+    await expect(ada.getByText("No.", { exact: true })).toBeVisible();
+    await expect(asked).toBeVisible();
+    await ada.context().unroute(path);
+
+    let left = 0;
+    await ada.context().route(path, () => void left++);
+    await asked.getByRole("button", { name: "Yes" }).click();
+    await expect(asked).toHaveCount(0);
+    await ada.goto("about:blank");
+    await ada.context().unroute(path);
+    expect(answers(), `kept from the server, ${left} times`).toBe("0");
+    world.watching = true;
+    await ada.goto(a.origin);
+    await expect(box(ada)).toBeVisible({ timeout: 60_000 });
+    await expect.poll(answers, { timeout: 30_000 }).toBe("1");
+    expect(world.told.filter((t) => !REMINDERS.test(t.text)).map((t) => t.text)).toEqual([]);
+    await ada.reload();
+    await expect(box(ada)).toBeVisible({ timeout: 60_000 });
+    await ada.waitForTimeout(3_000);
+    await expect(asked).toHaveCount(0);
+  } finally {
+    await world.end();
+  }
 });
 
 test("a server that hides a removal is found out by the next message, and nothing more is sent there", async ({ browser }) => {
