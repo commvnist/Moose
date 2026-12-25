@@ -8,6 +8,8 @@ doesn't exist.
 
 ## [Unreleased]
 
+## [0.15.2] - 2026-12-25
+
 ### Fixed
 
 - **The app opens where the browser's storage stalls.** Opening or reloading it
@@ -2817,6 +2819,7 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
+[0.15.2]: https://github.com/commvnist/Moose/releases/tag/v0.15.2
 [0.15.1]: https://github.com/commvnist/Moose/releases/tag/v0.15.1
 [0.15.0]: https://github.com/commvnist/Moose/releases/tag/v0.15.0
 [0.14.0]: https://github.com/commvnist/Moose/releases/tag/v0.14.0
