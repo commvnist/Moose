@@ -7344,9 +7344,9 @@ test("messages disappear where someone who may turns it on, all there see it, an
       await page.keyboard.press("Escape");
       await expect(dialog).toHaveCount(0);
     };
-    await choose(quinn, "Disappearing messages", "30 days");
+    await choose(quinn, "Conversation details", "30 days");
     for (const page of [quinn, rita]) await expect(line(page)).toHaveText("Messages disappear 30 days after they are sent.", { timeout: 30_000 });
-    await choose(rita, "Disappearing messages", "Off");
+    await choose(rita, "Conversation details", "Off");
     for (const page of [quinn, rita]) await expect(line(page)).toHaveCount(0, { timeout: 30_000 });
     await quinn.getByRole("button", { name: "Conversation details", exact: true }).click();
     await expect(quinn.getByRole("dialog").getByText(/^Rita last changed this today at /)).toBeVisible();
