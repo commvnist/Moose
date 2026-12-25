@@ -442,7 +442,9 @@ they don't start.
   when newer ones come out meanwhile. One marked urgent waits a day.
   `sudo moose set MOOSE_UPDATE_DAYS=7` has them wait longer, up to 30 days.
 - The time counts by your server's own clock, and only while the page with the
-  releases answers. If it can't be reached for 3 days, the app tells you.
+  releases answers. If it can't be reached for 3 days, the app tells you. It
+  also does when a newer version was out a week longer than one waits, and none
+  was installed.
 - While people are in a call it waits, for up to 2 hours, and otherwise until
   the next night, but for 3 nights at most (1 if it is urgent). Then it is
   installed at the end of the 2 hours, call or not. The server is away for some

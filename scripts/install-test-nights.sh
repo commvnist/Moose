@@ -22,6 +22,8 @@ name="${url##*/}" at="${url%/*}"
 echo "$url" >> "$PAGE/asked-for"
 [ ! -e "$PAGE/down" ] || { echo 'curl: (7) Failed to connect to github.com port 443' >&2; exit 7; }
 case "$at" in */latest/download) dir="$PAGE/$(cat "$PAGE/latest" 2>/dev/null || echo none)" ;; */download/v*) dir="$PAGE/${at##*/}" ;; *) dir="$PAGE/none" ;; esac
+# Named as the newest, and not there at its own address.
+case "$at" in */latest/download) ;; *) [ ! -e "$dir/hidden" ] || dir="$PAGE/none" ;; esac
 said=404
 [ ! -f "$dir/answers" ] || said="$(cat "$dir/answers")"
 [ "$said" = 404 ] && [ ! -f "$dir/answers" ] && [ -f "$dir/$name" ] && { cp "$dir/$name" "$to"; exit 0; }
@@ -200,20 +202,55 @@ anew
 put 1.1.0; look; tell
 in_days() { near $(((($(date -d "$(told offer-due)" +%s) - $(date +%s)) + 43200) / 86400)) "$1"; }
 check "with updates on, the owner is told when it is installed" "[ \"\$(told offer)\" = 1.1.0 ] && [ \"\$(told updates) \$(told update-days)\" = 'on 3' ] && in_days 3"
-for n in 1 2 3 4 5 6 7 8 9; do night; done; tell
-check "it isn't late before it could be installed for a week" "[ -z \"\$(told overdue)\" ]"
-night; tell
+behind_for() { sed -i "s/^behind: .*/behind: $(date -u -d "@$(($(date +%s) - $1))" +%FT%TZ)/" "$TOLD"; tell; } # behind_for <seconds>
+behind_for 863900
+check "it isn't late before it could be installed for a week" "[ -n \"\$(told behind)\" ] && [ -z \"\$(told overdue)\" ]"
+behind_for 864100
 check "but from then on" "[ \"\$(told overdue)\" = yes ]"
+touch "$PAGE/v1.1.0/hidden"
+for n in $(seq 12); do night; done
+check "a page that names a version each night and never has it is told of all the same" "[ \"\$(waited 1.1.0)\" = 0 ] && [ -z \"\$(told no-look)\" ] && is_tonight '' && [ \"\$(told overdue) \$(told newer)\" = 'yes yes' ]"
+put 1.2.0; look
+check "nor does the next version start that anew" "[ \"\$(told overdue)\" = yes ]"
+runs 1.1.0; tell behind ""
+check "but one that was installed does" "[ -n \"\$(told behind)\" ] && [ -z \"\$(told overdue)\" ]"
+runs 1.2.0; tell
+check "and with none newer there is nothing to tell" "[ -z \"\$(told behind)\$(told overdue)\" ]"
+runs 1.1.0; tell; behind_for -864100
+check "a time from a clock that was wrong counts as now" "[ \"\$(told behind)\" = \"\$(told written)\" ]"
+echo off > "$NIGHTLY_UPDATES"; behind_for 864100; echo on > "$NIGHTLY_UPDATES"; tell
+check "nor does the time count while updates are off" "[ -z \"\$(told overdue)\" ]"
+: > "$PAGE/down"; tell no-look 2999-01-01T00:00:00Z; look; rm "$PAGE/down"
+check "nor is it blind only from a time to come" "[ \"\$(told no-look | cut -c 1-4)\" -lt 2999 ]"
+look
+tell update-failed '2026-01-01T00:00:00Z 1.2.0'; tell
+check "one that failed isn't offered any more" "[ -z \"\$(told offer)\" ]"
+anew; put 1.1.0; look; tell
 for n in 1 2 3; do call_puts_off 3 || { echo "FAIL night $n"; exit 1; }; done
 check "calls put a version off for three nights and no more" "[ \"\$(told call-nights)\" = 3 ] && ! call_puts_off 3"
 printf 'MOOSE_IMAGE=moose\n' > "$DIR/.env"; look; tell
 check "a server its owner builds waits for none" "[ ! -e '$SEEN' ] && [ -z \"\$(told offer)\$(told no-look)\" ]"
 
 # The two files the server's program can write in.
+made() { rm -f "$WORK/made"; (begin() { :; }; untouched() { :; }; need_database() { :; }; drop_old_backups() { :; }; take_backup() { BACKUP=x; : > "$WORK/made"; }; asked_for > /dev/null); [ -e "$WORK/made" ]; }
+# It may run one of them, so that nobody can write to it.
+cp "$(command -v sleep)" "$ASKED/update"; cp "$ASKED/update" "$ASKED/backup"; chmod 700 "$ASKED/update" "$ASKED/backup"
+"$ASKED/update" 60 & one=$!
+"$ASKED/backup" 60 & two=$!
+sleep 0.2
+goes_on() { rm -f "$WORK/on"; ("$@" > /dev/null 2>&1; : > "$WORK/on"); [ -e "$WORK/on" ]; }
+check "a file that is being run can't be emptied" "! (: > '$ASKED/update') 2>/dev/null && [ -s '$ASKED/update' ]"
+check "and stops no night" "goes_on cut_asked && goes_on forget_asked update && goes_on update_at_night && goes_on not_installed && goes_on make_asked"
+mv "$ASKED_CRON" "$WORK/cron-off"; : > "$ASKED_CRON"
+check "nor with the buttons turned off" "goes_on update_at_night"
+mv "$WORK/cron-off" "$ASKED_CRON"
+rm -f "$DIR/.asked-backup"
+check "nor a backup that was asked for, which is made once" "made && ! made"
+kill "$one" "$two"; wait "$one" "$two" 2>/dev/null || :
+rm -f "$DIR/.asked-backup"
 head -c 3000000 /dev/zero > "$ASKED/backup"; head -c 3000000 /dev/zero > "$ASKED/update"
 cut_asked
 check "what was written into them is cut to a byte" "[ \"\$(stat -c %s '$ASKED/backup' '$ASKED/update' | tr '\n' ' ')\" = '1 1 ' ]"
-made() { rm -f "$WORK/made"; (begin() { :; }; untouched() { :; }; need_database() { :; }; drop_old_backups() { :; }; take_backup() { BACKUP=x; : > "$WORK/made"; }; asked_for > /dev/null); [ -e "$WORK/made" ]; }
 check "a backup is made when one was asked for" "made && [ ! -s '$ASKED/backup' ]"
 echo x > "$ASKED/backup"
 check "not again within 6 hours, but it stays asked for" "! made && [ -s '$ASKED/backup' ]"

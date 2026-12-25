@@ -77,6 +77,65 @@ async fn an_address_is_told_once_of_what_lasts_and_nothing_of_the_server() {
     past("told_at = now() - interval '8 days'").await.unwrap();
     look(&server).await;
     heard.try_recv().expect("it is told again after a week");
+    // A clock that was a year ahead is right again.
+    past("since = now() + interval '1 year', told_at = now() + interval '1 year'")
+        .await
+        .unwrap();
+    look(&server).await;
+    assert!(
+        heard.try_recv().is_err(),
+        "it began now, as far as is known"
+    );
+    past("since = since - interval '11 minutes'").await.unwrap();
+    look(&server).await;
+    heard.try_recv().expect("it is told once it lasts");
+}
+
+#[tokio::test]
+async fn an_address_is_told_when_new_versions_stay_away_though_they_should_install_themselves() {
+    let folder = media_dir();
+    std::fs::create_dir_all(&folder).unwrap();
+    let (at, mut heard) = address(200, String::new()).await;
+    let (server, _owner, _client) = founded_with(|c| {
+        c.host_state = Some(folder.join("state"));
+        c.push_any_endpoint = true;
+        c.notice_url = Some(at.parse().unwrap());
+    })
+    .await;
+    let mut told = async |more: &str| {
+        let noted = format!(
+            "format: 1\nwritten: 9999-01-01T00:00:00Z\nnewest: 0.11.1\nnewer: yes\nupdates: on\n{more}"
+        );
+        std::fs::write(folder.join("state"), noted).unwrap();
+        look(&server).await;
+        sqlx::query("UPDATE host_troubles SET since = since - interval '11 minutes'")
+            .execute(&server.pool)
+            .await
+            .unwrap();
+        look(&server).await;
+        heard.try_recv().ok()
+    };
+    let early = told("").await;
+    assert!(!early.is_some_and(|said| said.contains("new version")));
+    let said = told("overdue: yes\n").await.expect("the address is told");
+    assert!(said.contains("hasn't installed itself"), "{said}");
+}
+
+/// Why it didn't get there is said, and not where that is.
+#[tokio::test]
+async fn a_test_that_fails_says_why_without_the_address() {
+    let (server, _owner, _client) = founded_with(|c| {
+        c.push_any_endpoint = false;
+        c.notice_url = Some("https://localhost:9/secret-topic".parse().unwrap());
+    })
+    .await;
+    let why = moose_server::trouble::test(&server.app.config).await;
+    let why = why.unwrap().unwrap_err();
+    assert!(why.contains("it has no public address"), "{why}");
+    assert!(
+        !why.contains("localhost") && !why.contains("secret"),
+        "{why}"
+    );
 }
 
 #[tokio::test]

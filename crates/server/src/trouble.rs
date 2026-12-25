@@ -33,7 +33,7 @@ const DISK_FULL: u32 = 90;
 const DISK_WELL: u32 = 85;
 
 /// Each kind, and the sentence the address gets.
-const KINDS: [(&str, &str); 5] = [
+const KINDS: [(&str, &str); 6] = [
     (
         "backup",
         "Your Moose server has no fresh backup. To see why, type on the server: sudo moose doctor",
@@ -49,6 +49,10 @@ const KINDS: [(&str, &str); 5] = [
     (
         "blind",
         "Your Moose server hasn't been able to see which new versions are out for 3 days, so none is installed. To see why, type on the server: sudo moose update",
+    ),
+    (
+        "late",
+        "A new version has been out for more than a week and hasn't installed itself on your Moose server. To install it, type on the server: sudo moose update",
     ),
     (
         "calls",
@@ -72,6 +76,8 @@ fn kinds(state: &pb::HostState, before: &[String]) -> Vec<&'static str> {
         "disk" => state.disk_used_percent >= full,
         "update" => state.update_failed_at > 0 || state.update_stuck > 0,
         "blind" => state.blind_since != 0 && state.blind_since + BLIND_SECONDS <= state.now,
+        // Where versions install themselves, a newer one is named only then.
+        "late" => state.updates_at_night && !state.newer.is_empty(),
         _ => state.calls == "down",
     };
     let all = KINDS.iter().map(|(kind, _)| *kind);
@@ -109,6 +115,15 @@ pub async fn look(app: &App) -> Result<(), ServerError> {
         "INSERT INTO host_troubles (kind) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING",
     )
     .bind(&now)
+    .execute(&app.pool)
+    .await?;
+    // A time to come is of a clock that was wrong: nothing would be told until
+    // then.
+    sqlx::query(
+        "UPDATE host_troubles
+         SET since = least(since, now()), told_at = CASE WHEN told_at <= now() THEN told_at END
+         WHERE since > now() OR told_at > now()",
+    )
     .execute(&app.pool)
     .await?;
     let Some(address) = &app.config.notice_url else {
@@ -164,12 +179,29 @@ async fn send(
         .body(text)
         .send()
         .await
-        .map_err(|e| e.without_url().to_string())?;
+        .map_err(|e| why_not(&e.without_url(), to))?;
     let status = answer.status();
     if status.is_success() {
         Ok(())
     } else {
         Err(format!("it answered {status}"))
+    }
+}
+
+/// What is at the bottom of `e`, in its own words but without the address.
+fn why_not(e: &reqwest::Error, to: &reqwest::Url) -> String {
+    let mut cause: &dyn std::error::Error = e;
+    let mut said = vec![cause.to_string()];
+    while let Some(next) = cause.source() {
+        cause = next;
+        said.push(cause.to_string());
+    }
+    // Some say again what the one inside them says.
+    said.dedup();
+    let said = said.join(": ");
+    match to.host_str() {
+        Some(host) => said.replace(host, "the address"),
+        None => said,
     }
 }
 

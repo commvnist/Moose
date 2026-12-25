@@ -764,7 +764,7 @@ not_the_signed() { # not_the_signed <name>
 download() { # download <name> <to> <most bytes>
     local said code
     if [ -d "$FROM" ]; then
-        [ -e "$FROM/$1" ] || : > "$NEXT/.gone"
+        [ -e "$FROM/$1" ] || true > "$NEXT/.gone"
         cp "$FROM/$1" "$2" 2>/dev/null || fail "Couldn't copy $1 from $FROM. $SAFE"
     else
         code=0
@@ -772,7 +772,7 @@ download() { # download <name> <to> <most bytes>
         # 63: longer than the most bytes, which the signed one isn't.
         [ "$code" != 63 ] || not_the_signed "$1"
         # Not there, which is another thing than no answer: see `offered`.
-        case "$said" in *'returned error: 404'*) : > "$NEXT/.gone" ;; esac
+        case "$said" in *'returned error: 404'*) true > "$NEXT/.gone" ;; esac
         [ "$code" = 0 ] || fail "Couldn't download $1 from $FROM. $(printf '%s\n' "$said" | last_line) $SAFE"
     fi
 }
@@ -1015,7 +1015,7 @@ make_page() {
     [ ! -f "$DIR/page/index.html" ] || [ -s "$DIR/page/index.html" ] || return 0
     # Some second of two years.
     at=$((1672531200 + 0x$(printf 'page %s' "$(setting LIVEKIT_API_SECRET)" | sha256sum | cut -c 1-8) % 63072000))
-    { mkdir -p "$DIR/page" && chmod 755 "$DIR/page" && : > "$DIR/page/.new" && chmod 644 "$DIR/page/.new" \
+    { mkdir -p "$DIR/page" && chmod 755 "$DIR/page" && true > "$DIR/page/.new" && chmod 644 "$DIR/page/.new" \
         && touch -d "@$at" "$DIR/page/.new" && mv "$DIR/page/.new" "$DIR/page/index.html"; } 2>> "$LOG"
 }
 
@@ -1068,6 +1068,7 @@ tell_it() {
         line updates "$(updates_on && echo on || echo off)"
         line update-days "$(update_days)"
         say_offer
+        say_behind
         [ ! -f "$DIR/.held" ] || line held yes
         ! asks_on || line buttons on
         if is_nightly_on; then line nightly yes; line backup-at "$(nightly_at)"; else line nightly no; fi
@@ -1277,7 +1278,8 @@ switch() { # switch <domain> <whether HTTPS worked before: yes, here or no>
     [ ! -f "$NEXT/.newest" ] || rm -f "${DIR:?}/.held"
     # Noted before it is tried: if even that stops the machine, it isn't tried
     # again each night.
-    [ -n "$WHY" ] || [ -z "$TRYING" ] || tell update-failed "$(date -u +%FT%TZ) $TRYING"
+    # Told again, as what comes next goes by what is noted.
+    [ -n "$WHY" ] || [ -z "$TRYING" ] || { tell update-failed "$(date -u +%FT%TZ) $TRYING"; tell; }
     if [ -n "$WHY" ]; then :
     elif start_stack; then
         wait_https "$1" 120 || [ "$2" = no ] || WHY="https://$1 stopped answering: $(why_no_https)"
@@ -2361,7 +2363,7 @@ update() { # update [--newest] [--releases]
         [ "$was" = "$new" ] || [ -n "$SOURCE" ] || is_held || TRYING="$VERSION"
         apply_next "$domain" "The update to $new"
         AT_NIGHT="" TRYING=""
-        tell update-failed "" call-nights "" ${nightly:+updated "$(date -u +%FT%TZ) $was $VERSION"}
+        tell update-failed "" call-nights "" behind "" ${nightly:+updated "$(date -u +%FT%TZ) $was $VERSION"}
         done_text="Updated: $was → $new"
         [ "$was" != "$new" ] || done_text="Updated. The version is still $new; its files, settings or other parts changed."
     else
@@ -3015,7 +3017,11 @@ EOT
     if [ -z "$blind" ]; then
         LOOKED=1
         tell no-look ""
-    elif [ -z "$(told no-look)" ]; then tell no-look "$(date -u +%FT%TZ)"; fi
+    else
+        blind="$(told no-look)"
+        # A time to come is of a clock that was wrong.
+        if [ -z "$blind" ] || [ "$(seconds_of "$blind")" -gt "$(date +%s)" ]; then tell no-look "$(date -u +%FT%TZ)"; fi
+    fi
 }
 
 # The newest version that has waited long enough: newer than all that ran here
@@ -3051,8 +3057,21 @@ say_offer() { # called where `tell_it` has its `line`
     line offer "$1"
     updates_on || return 0
     line offer-due "$(date -u -d "@$(($(date +%s) + ($3 > 0 ? $3 : 0)))" +%FT%TZ)"
-    # For a week it could have been installed, and wasn't.
-    [ "$3" -gt -604800 ] || line overdue yes
+}
+
+# Where versions install themselves: since when there has been a newer one than
+# runs. Each may start its wait anew and again, or be put off, so what counts is
+# how long none was installed: a week longer than one waits is too long.
+say_behind() { # called where `tell_it` has its `line`, `still`, `now`, `runs` and `newest`
+    local behind ago
+    updates_on && runs_release && [ ! -f "$DIR/.held" ] && [ -n "$newest" ] && [ -n "$runs" ] && is_newer "$newest" "$runs" || return 0
+    behind="$(still behind)"
+    ago=0
+    [ -z "$behind" ] || ago=$(($(date +%s) - $(seconds_of "$behind")))
+    # A time to come is of a clock that was wrong.
+    if [ -z "$behind" ] || [ "$ago" -lt 0 ]; then behind="$now" ago=0; fi
+    line behind "$behind"
+    [ "$ago" -lt $((($(update_days) + 7) * 86400)) ] || line overdue yes
 }
 
 # Puts that version into next/, if it is still offered as it was when it began
@@ -3209,7 +3228,9 @@ ASKED_CRON=/etc/cron.d/moose-asked
 ASKED_BACKUPS=21600
 
 is_asked() { [ -s "$ASKED/$1" ] && asks_on; } # is_asked <backup | update>
-forget_asked() { [ ! -f "$ASKED/$1" ] || : > "$ASKED/$1"; } # forget_asked <backup | update>
+# The server's program can keep a file there from being written to, and that must
+# not end this script: `:` with a failed redirection would, even before `||`.
+forget_asked() { [ ! -f "$ASKED/$1" ] || (: > "$ASKED/$1") 2> /dev/null || :; } # forget_asked <backup | update>
 # The owner asked for an update, and there is none to install.
 not_installed() {
     ! is_asked update || tell asked-nothing "$(date -u +%FT%TZ)"

@@ -308,6 +308,12 @@ check "one that can't even be fetched is said, and isn't noted as one that faile
 docker exec moose-valkey-1 valkey-cli hset rooms a b >/dev/null
 night
 check "a third night in a call puts it off too" "runs 99.2.0 && [ \"\$(told call-nights)\" = 3 ]"
+# Whoever took over the server's program runs a file it can ask in, so that it can't be written to.
+in_use() {
+    in_asked "cat /bin/sleep > $1 && chmod 700 $1" && docker exec -d moose-moosed-1 "/var/lib/moose/asked/$1" 900 && sleep 1
+    if (: > "$WORK/stack/asked/$1") 2>/dev/null; then echo "FAIL $1 can be written to while it runs"; exit 1; fi
+}
+in_use update
 night
 check "then it is installed, call or not, and the server hears of it" "runs 99.3.0 && told updated | grep -q 'Z 99.2.0 99.3.0\$' && [ -z \"\$(told call-nights)\$(told update-stuck)\$(told offer)\" ]"
 docker exec moose-valkey-1 valkey-cli del rooms >/dev/null
@@ -332,6 +338,7 @@ night
 check "also if it is asked for" "runs 99.4.0 && [ ! -s '$WORK/stack/asked/update' ] && told asked-nothing | grep -q Z"
 sed -i '/^update-failed/d' "$WORK/stack/state/state"
 export MOOSE_RELEASE="$WORK/r5"; fails_here update; export MOOSE_RELEASE="$WORK/r1"
+check "one that failed isn't what comes next" "told update-failed | grep -q 'Z 99.5.0\$' && [ -z \"\$(told offer)\" ]"
 night
 check "nor is one that went back when its owner tried it" "runs 99.4.0 && ! grep -q 'didn.t work' '$WORK/out' && told update-failed | grep -q 'Z 99.5.0\$'"
 release "$WORK/r6" 99.6.0 "$WORK/key" "$WORK/key"
@@ -385,7 +392,11 @@ does_here backup-copy now
 whole_there() { (cd "$there/$1" && sha256sum -c --quiet SHA256SUMS && while read -r size f; do [ "$(stat -c %s "../files/$f")" = "$size" ] || exit 1; done < files.list); } # whole_there <backup>
 check "then all backups are there, with members' files once" "for b in \$(ls '$WORK/stack/backups'); do whole_there \"\$b\" || exit 1; done && [ \"\$(cat '$there/files/m1')\" = one ] && [ -z \"\$(find '$there' -name '*.part' -o -perm /077 ! -path '$there' ! -path '$there/files')\" ] && [ -n \"\$(told copied)\" ] && [ -z \"\$(told copy-failed)\" ]"
 in_files m2 two
+in_use update
 does_here backup --nightly
+docker restart moose-moosed-1 >/dev/null
+for i in $(seq 60); do ! curl -fsSk "https://$DOMAIN/healthz" >/dev/null 2>&1 || break; sleep 1; done
+: > "$WORK/stack/asked/update"
 check "each night the new one is added" "whole_there '$(basename "$(newest)")' && [ \"\$(cat '$there/files/m2')\" = two ] && doctor_says 'They were last copied to another machine on'"
 
 # Whoever takes over this server has the key.
