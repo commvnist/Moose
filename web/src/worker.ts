@@ -1356,10 +1356,12 @@ function keepable(): KeyStoreState | null {
   if (!saved?.token || !saved.vaultKey || saved.keyChange || keysUnsettled || accountLost) return "signedOut";
   if (saved.home !== location.host || movedTo()) return "moved";
   if (at.passkeyWay()) return "passkey";
-  if (saved.recovery) return "recovery";
   const own = at.way("pin");
   if (passwordKnown === false && !(own && !own.digits)) return "noPassword";
   if (!saved.keyStore) return passwordKnown === false ? "own" : "password";
+  // A recovery key kept nowhere else goes along only once this device saw the
+  // account's password open what the home has of it: the copy shows that.
+  if (saved.recovery && passwordKnown !== false && !passwordCopied()) return "password";
   return null;
 }
 
@@ -1376,7 +1378,9 @@ let keepFailed = false;
 /// under them. Anything that is missing leaves the device as it is.
 async function keepBySystem() {
   const at = globalStore();
-  if (at.isKept() || keepable()) return;
+  if (at.isKept()) return;
+  if (saved?.recovery && copiesOpen === null) await lookAtCopies();
+  if (keepable()) return;
   const here = await systemHere();
   if (typeof here === "string" || !KEY_STORES_OFFERED.includes(here.kind)) return;
   const room = await roomToSeal();
@@ -1577,6 +1581,7 @@ async function systemState(): Promise<SystemState | null> {
   if (typeof here === "string") return { kind: keeper, state: "failed" };
   const { kind } = here;
   if (passwordKnown === null && saved?.token) await vault.list().catch(() => null);
+  if (saved?.recovery && copiesOpen === null) await lookAtCopies().catch(copyFailed);
   const trial = await at.trial();
   const waitsFor = trial ? null : keepable();
   if (waitsFor && waitsFor !== "password" && waitsFor !== "own") return { kind, state: waitsFor };
@@ -1635,7 +1640,6 @@ async function provePasskey(given: { prfOutput: string; credentialId: string }):
 /// Starts to have the system's key store keep this device's key, for someone
 /// who asked for it.
 async function useSystem(given: { password: string } | { current: { pin: string } }) {
-  if (unsavedRecovery()) throw new Problem("Save your recovery key first.");
   if ((await needRoom()) === null) throw new Problem(ROOM_UNKNOWN);
   if ("password" in given) await provePassword(given.password);
   else {
@@ -14038,6 +14042,10 @@ function unsavedRecovery(): string | null {
 /// whether a sign-in the account has opens one (null: not known yet).
 let copies: RecoveryCopy[] = [];
 let copiesOpen: boolean | null = null;
+
+/// Whether a copy here is seen to open by the account's password.
+const passwordCopied = () => copiesOpen === true && copies.some((c) => c.by.startsWith("wrap/password"));
+
 /// The sign-in given last here.
 let signedWith: { key: SignInKey; at: number } | null = null;
 
@@ -14191,6 +14199,8 @@ async function tookSignIn(key: SignInKey, how: { key?: string; wrapped?: string 
       },
     );
     if (made && !how.wrapped) copiesOpen = true;
+    // That copy may be all the system's key store waited for.
+    if (made) void tendKey();
   } catch (error) {
     copyFailed(error);
   }
@@ -14885,12 +14895,9 @@ async function openAccount(step?: string): Promise<Opened> {
   await ready;
   saver.found(await store.loadQueued());
   saved = upgrade(raw, location.host);
-  // Never saved, and gone now: only the person has the system's key store take
-  // over then, by "Use it…".
   if (saved.recovery && !unsavedRecovery()) {
     const of = recovery_public(saved.recovery);
     const said = saved.recoverySaid?.of === of ? saved.recoverySaid.is : null;
-    if (said !== "held") delete saved.keyStore;
     if (said !== "held" && said !== "typed") saved.recoverySaid = { of, is: "gone" };
   }
   saved.recovery = unsavedRecovery();

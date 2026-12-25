@@ -12642,22 +12642,11 @@ test("in the apps the system's key store keeps a new device's key from its secon
     await send(page, "kept on this device");
     await expect(log(page).locator(".message:not(.pending)", { hasText: "kept on this device" })).toBeVisible({ timeout: 60_000 });
     const items = () => sql("SELECT count(*) FROM vault_items WHERE item LIKE 'device-key/%'");
+    const recovery = (await keptAccount(page)).recovery as string;
+    let devices: Locator;
 
-    // Not while the recovery key is only here, whatever the run.
-    let devices = await settingsOf(page, "Devices");
-    await expect(devices.getByText("Save your recovery key first.")).toBeVisible({ timeout: 30_000 });
-    await startAgain(page, store);
-    await quilting(page);
-    devices = await settingsOf(page, "Devices");
-    await expect(devices.getByText("Save your recovery key first.")).toBeVisible({ timeout: 30_000 });
-    expect(await lockOf(page)).toMatchObject({ ways: [], trial: false });
-    expect([store.sealed, items()]).toEqual([0, "0"]);
-    await closeSettings(page);
-    await page.getByRole("region", { name: "Finish setting up" }).getByRole("button", { name: "Show key" }).click();
-    await page.getByRole("button", { name: "I've saved it" }).click();
-
-    // What opens it is made and tried; a reload is the same run of the app,
-    // and moves nothing.
+    // What opens it is made and tried from the start, though nobody saved the
+    // recovery key; a reload is the same run of the app, and moves nothing.
     await expect.poll(async () => (await lockOf(page))?.trial, { timeout: 30_000 }).toBe(true);
     expect(items()).toBe("1");
     for (let i = 0; i < 2; i++) {
@@ -12749,6 +12738,8 @@ test("in the apps the system's key store keeps a new device's key from its secon
     await startAgain(page, store);
     await quilting(page);
     expect((await lockOf(page))?.ways).toEqual(["account", "system"]);
+    // The recovery key nobody saved came through it all.
+    expect(await keyBy(page, "correct horse battery")).toBe(recovery);
 
     // What opens it is put back where the vault lost it.
     const { item } = (await lockOf(page))!;
@@ -13238,22 +13229,33 @@ test("what opens another device stays in the vault until the person removed it o
   }
 });
 
-test("a device whose recovery key was never saved and is gone starts to use the system's key store only when asked to", async ({ browser }) => {
+test("a recovery key nobody saved goes to the system's key store only once this device saw the password open what the home keeps", async ({ browser }) => {
   test.setTimeout(240_000);
   const stores: StandInStore[] = [];
-  const home = await oneHome(browser, 91, "ke", async (context) => void stores.push(await withKeyStore(context)));
-  const { page } = home;
+  // The device stays with its first run, whose store answers only later.
+  const home = await oneHome(browser, 91, "ke", async (context) => {
+    const store = await withKeyStore(context);
+    if (stores.length === 0) store.fail = "later";
+    stores.push(store);
+  });
+  const { page, signIn } = home;
   try {
-    await changeKept(page, { set: { recoveryMadeAt: Date.now() - 31 * 86_400_000 } });
+    // Changed elsewhere, the password this device was given opens nothing.
+    const other = await signIn();
+    await changesPassword(other, "correct horse battery", "a horse from elsewhere");
+    stores[0].fail = null;
+    await startAgain(page, stores[0]);
     await quilting(page);
-    for (let i = 0; i < 2; i++) {
-      await startAgain(page, stores[0]);
-      await quilting(page);
-    }
     const devices = await settingsOf(page, "Devices");
     await expect(devices.getByText("Enter your account password once")).toBeVisible({ timeout: 30_000 });
-    expect(await lockOf(page)).toMatchObject({ ways: [], trial: false });
-    expect(stores[0].sealed).toBe(0);
+    expect((await lockOf(page))?.ways).toEqual([]);
+    await devices.getByRole("button", { name: /^Use it/ }).click();
+    await devices.getByLabel("Account password").fill("a horse from elsewhere");
+    await devices.getByRole("button", { name: "Use keyring storage" }).click();
+    await expect.poll(async () => (await lockOf(page))?.trial, { timeout: 30_000 }).toBe(true);
+    await startAgain(page, stores[0]);
+    await quilting(page);
+    await waysOf(page).toEqual(["account", "system"]);
   } finally {
     await home.end();
   }

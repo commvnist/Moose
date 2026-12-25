@@ -1874,14 +1874,13 @@ export interface SystemState {
 ///   none        there is none here
 ///   failed      it, or the account's server, didn't do its part this time
 ///   signedOut   not before the person signed in again
-///   recovery    not before they saved their recovery key
 ///   password    not before they entered their account's password here
 ///   own         not before they entered the device's own, as the account has none
 ///   noPassword  not before they set one, as neither has any
 ///   moved       not here: the account is another server's now
 ///   passkey     not while a passkey locks this device
 ///   room        not before the disk has more room
-export type KeyStoreState = "used" | "waits" | "none" | "failed" | "signedOut" | "recovery" | "password" | "own" | "noPassword" | "moved" | "passkey" | "room";
+export type KeyStoreState = "used" | "waits" | "none" | "failed" | "signedOut" | "password" | "own" | "noPassword" | "moved" | "passkey" | "room";
 
 export interface Envelope {
   id: number;

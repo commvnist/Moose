@@ -1121,7 +1121,6 @@ function KeyStoreOffer({ system, locked, onChanged }: { system: SystemState; loc
         ? `${upper(storage)} can't start yet: the app couldn't tell how much room this device has left. Update the app, or quit it and open it again.`
         : `${freeUp(system.short)} on this device to use ${storage}, then quit the app and open it again.`,
     signedOut: "Sign in to finish protecting what's stored here.",
-    recovery: "Save your recovery key first. It's the way back in if you lose your password or passkey.",
     password: `Enter your account password once, and ${keeper} keeps the key to what's stored here. ${COPY_OPENS_NOTHING.then}`,
     own: `Enter your device password once, and ${keeper} keeps the key to what's stored here. ${COPY_OPENS_NOTHING.then}`,
     noPassword: `Set a device password to use ${storage}. Your account has no password that could open this device otherwise.`,

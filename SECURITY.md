@@ -54,7 +54,8 @@ server sees is under [Security model](README.md#security-model).
   the password, slowed down by the server; whoever runs the server can guess
   without a limit.
 - **Keys on Windows, macOS and in browsers** lie beside what they open, unless
-  the person sets a lock. On Android and Linux the system can keep them. After
+  the person sets a lock. On Android and Linux the system keeps them by itself,
+  once the app has seen that the account's password opens them too. After
   a lock is set, traces of the old key can stay in the files for a while,
   except in the desktop app, which clears them where there is room.
 - **Hidden data in files,** such as who wrote a document, is sent along to
