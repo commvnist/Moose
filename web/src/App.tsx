@@ -120,6 +120,7 @@ import type { FileRef } from "./log/opened";
 import { foldBlocked, keepSame, pendingShown, rowKey } from "./log/rows";
 import { Viewer } from "./log/Viewer";
 import { MentionOptions } from "./log/writing";
+import { AddFirst, PasteLink } from "./HomeScreen";
 import { askToKeep, forgetHadAccount, forgetsUnvisited, hadAccount, noteAccount, notingFirst } from "./keep";
 import { arrivedWith, forgetDoor, openedAt } from "./arrive";
 import { behindDoor, domainOf, invitedTo, isServer, joinLink, originOf, parseHost, parseInvite, parseServer, parseServerLink, serverName, splitDoor, typedUrl } from "./links";
@@ -497,6 +498,7 @@ export function App() {
     <SignedOut>
       <Logo />
       <h1>Welcome to {APP}</h1>
+      <AddFirst />
       {signup === "open" ? (
         <>
           <p className="muted">Private chat and calls with your friends and communities.</p>
@@ -509,10 +511,11 @@ export function App() {
           Private chat and calls for your community. To join, open the invite link someone sent you.
         </p>
       )}
+      <PasteLink />
       <h2>Already have an account here?</h2>
       {forgetsUnvisited && (
         <p className="muted">
-          This browser deletes what {APP} stored after 7 days without a visit. If your account was here, sign in to use it again.
+          If your account was here, sign in to use it again: this browser may have deleted it.
         </p>
       )}
       <SignIn second={signup === "open"} onDone={() => setAccount(true)} />
@@ -1816,6 +1819,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
           )}
         </>
       )}
+      {!moving && !busy && <AddFirst link={!signingUp} />}
       <form onSubmit={submit} className="stack">
         {founding && (
           <label>

@@ -7921,14 +7921,85 @@ test("a page open while the browser deletes what it stored says so, and what is 
   }
 });
 
+const SAFARI = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+
+test("Safari's step comes before an account does, and outlives another card's “Later”", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const { page, end } = await oneHome(browser, 133, "sf");
+  const safari = await browser.newContext({ userAgent: SAFARI });
+  try {
+    // The invite says it first, with the link the app from the Dock needs.
+    const invite = await inviteFrom(page);
+    const joining = await safari.newPage();
+    await joining.goto(invite);
+    const first = joining.getByText("First add Moose to your Home Screen or Dock", { exact: false });
+    await expect(first).toBeVisible({ timeout: 30_000 });
+    await expect(joining.getByRole("button", { name: "Copy this link" })).toBeVisible();
+    const name = joining.getByLabel("What should people call you?");
+    expect((await first.boundingBox())!.y).toBeLessThan((await name.boundingBox())!.y);
+    await screen(joining, "94-safari-invite");
+    await phones(joining, first, "94-phone-safari-invite");
+    await joining.setViewportSize({ width: 1280, height: 720 });
+    // Whoever goes on here all the same is told until they put it off, and
+    // nothing else put off hides it.
+    await name.fill("Rey");
+    await joining.getByLabel("Choose a password").fill("a seventh horse battery");
+    await joining.getByRole("button", { name: /^Join/ }).click();
+    await expect(joining.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 60_000 });
+    const step = joining.getByRole("region", { name: "This device's data" });
+    await expect(step).toContainText("after 7 days without a visit");
+    await joining.evaluate(() => localStorage.setItem("moose.setup", JSON.stringify({ until: Date.now() + 6 * 86_400_000, last: 0, steps: ["recovery"] })));
+    await send(joining, "here from Safari");
+    await joining.reload();
+    await expect(step).toBeVisible({ timeout: 30_000 });
+    await expect(keyNotice(joining)).toHaveCount(0);
+    await screen(joining, "94-safari-step");
+    // Then the recovery key, which was next.
+    await step.getByRole("button", { name: "Later" }).click();
+    await expect(step).toHaveCount(0);
+    await expect(keyNotice(joining)).toBeVisible();
+  } finally {
+    await safari.close();
+    await end();
+  }
+});
+
+test("the app from a Home Screen takes the invite someone was sent", async ({ browser }) => {
+  test.setTimeout(120_000);
+  const { page, origin, end } = await oneHome(browser, 134, "hs");
+  const app = await browser.newContext();
+  // As in an app from the Home Screen: no address bar.
+  await app.addInitScript(() => {
+    const real = window.matchMedia.bind(window);
+    window.matchMedia = (query) => (query === "(display-mode: standalone)" ? ({ ...real(query), matches: true } as MediaQueryList) : real(query));
+  });
+  try {
+    const invite = await inviteFrom(page);
+    const own = await app.newPage();
+    await own.goto(origin);
+    const paste = own.getByLabel("Invite link");
+    await paste.fill("https://elsewhere.example/invite#abc", { timeout: 30_000 });
+    await own.getByRole("button", { name: "Continue" }).click();
+    await expect(own.getByRole("alert")).toContainText("That invite is for elsewhere.example.");
+    await paste.fill("javascript:alert(1)//invite#abc");
+    await own.getByRole("button", { name: "Continue" }).click();
+    await expect(own.getByRole("alert")).toContainText("That isn't an invite link.");
+    await screen(own, "95-home-screen-invite");
+    await paste.fill(invite);
+    await own.getByRole("button", { name: "Continue" }).click();
+    await expect(own.getByLabel("What should people call you?")).toBeVisible({ timeout: 30_000 });
+  } finally {
+    await app.close();
+    await end();
+  }
+});
+
 test("a browser that deletes what isn't visited says so, and whoever isn't asked is told once", async ({ browser }) => {
   test.setTimeout(180_000);
   const { page, origin, end } = await oneHome(browser, 105, "rh");
-  const safari = await browser.newContext({
-    userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
-  });
+  const safari = await browser.newContext({ userAgent: SAFARI });
   try {
-    const days = (p: Page) => p.getByText("after 7 days without a visit", { exact: false });
+    const days = (p: Page | Locator) => p.getByText("after 7 days without a visit", { exact: false });
     const other = await safari.newPage();
     await other.goto(origin);
     await expect(other.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
@@ -7938,8 +8009,7 @@ test("a browser that deletes what isn't visited says so, and whoever isn't asked
     await other.getByLabel("Password").fill("correct horse battery");
     await other.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(other.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
-    await settingsOf(other, "Devices");
-    await expect(days(other)).toContainText("add Moose to your Home Screen or Dock");
+    await expect(days((await settingsOf(other, "Devices")))).toContainText("add Moose to your Home Screen or Dock");
     await expect(other.getByRole("button", { name: "Ask the browser to keep this device's data" })).toHaveCount(0);
 
     // Nobody is told of 7 days elsewhere. Once the rest is done, a step says
