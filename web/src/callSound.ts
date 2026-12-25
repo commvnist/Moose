@@ -200,6 +200,9 @@ export function opened(packet: Uint8Array): Uint8Array {
 
 /// The step packets' size grows by, where the encoder makes a larger one.
 const STEP = 32;
+/// What a sealed one has from the first on, however small the encoder starts:
+/// as much as one takes at the bitrate they are for.
+const SEALED = 128;
 
 /// Pads each Opus packet that passes to the size of the largest so far, so
 /// that all are of one size within the first few, sealed or not. Pictures
@@ -213,8 +216,8 @@ export function evenPackets(track?: unknown): TransformStream<RTCEncodedAudioFra
         const packet = new Uint8Array(frame.data);
         const least = padded(packet, 0);
         if (least) {
-          size = Math.max(size, Math.ceil((least.length + SEAL.length) / STEP) * STEP);
           const { sealed: seal, strict } = form;
+          size = Math.max(size, seal ? SEALED : 0, Math.ceil((least.length + SEAL.length) / STEP) * STEP);
           const full = (packet[0]! & ~7) === FULL;
           if (full || stereo === null) stereo = packet[0]! & STEREO;
           const ms = frameCount(packet) * frameMs(packet[0]!);
