@@ -89,6 +89,9 @@ const KIND_REJOINED: u8 = 8;
 /// (status.rs): space (8 bytes), then identity (32 bytes) and whether they
 /// are connected and shown (1 byte), or nothing for all of the space's.
 const KIND_STATUS: u8 = 9;
+/// Something for a phone's own line (push_line.rs): its token's hash (32
+/// bytes), then the number of a newer line (16 bytes), or nothing.
+const KIND_LINE: u8 = 10;
 /// Before an identity, in the sets and the messages of the presence script:
 /// its account is in use, not only connected.
 const IN_USE: u8 = b'a';
@@ -332,6 +335,13 @@ impl Events {
     pub(crate) fn statuses_stored(&self, space: u64) {
         if let Some(shared) = &self.shared {
             shared.publish(KIND_STATUS, &status_notice(space, None));
+        }
+    }
+
+    /// Tells the other processes `news` for a phone's line.
+    pub(crate) fn line(&self, line: &crate::push_line::Line, news: crate::push_line::News) {
+        if let Some(shared) = &self.shared {
+            shared.publish(KIND_LINE, &news.encode(line));
         }
     }
 
@@ -1270,6 +1280,12 @@ async fn deliver(app: &App, bus: &Bus, publishers: &mut Publishers, payload: &[u
                 crate::status::heard(app, space, identity, here).await;
             }
             None => tracing::warn!("unreadable status notice from another process ignored"),
+        },
+        KIND_LINE => match crate::push_line::News::decode(received.body) {
+            Some((line, news)) => app.lines.hear(&line, news),
+            None => {
+                tracing::warn!("unreadable news of a phone's line from another process ignored")
+            }
         },
         KIND_LEAVE => {
             publishers.remove(&received.publisher);
