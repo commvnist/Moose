@@ -980,7 +980,8 @@ the places again as people sign in there. So does one that went back to 0.13,
 which can't read them.
 
 Of each sign-in the server keeps when it was made and on which day (UTC) it
-was last used, not at what time. While a friend request or invite waits in
+was last used, not at what time. One that wasn't used for 180 days is
+deleted. While a friend request or invite waits in
 someone's inbox, their server can see who sent it, as the item itself says so.
 It also keeps, readable, whose answers and invites each account takes: its
 friends, and for 44 days those it asked. Only by that can it refuse them from

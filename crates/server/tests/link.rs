@@ -73,12 +73,18 @@ impl Http {
     }
 }
 
-/// A home account `name` with a session; its bearer token.
-async fn session(server: &TestServer, name: &str) -> String {
+/// A home account `name` with a session that showed its device's key: its
+/// bearer token, and that key.
+async fn session(server: &TestServer, name: &str) -> (String, SigningKey) {
     let person = Person::new();
     Client::login(server, &person).await;
     make_home_account(server, &person, name).await;
-    session_naming(server, name, Some(person.device.public())).await
+    let token = session_naming(server, name, Some(person.device.public())).await;
+    sqlx::query("UPDATE account_sessions SET proved_device = device_key")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    (token, person.device)
 }
 
 /// Another session of account `name`, naming `device`; its bearer token.
@@ -319,15 +325,16 @@ async fn relays_are_limited_per_network() {
 async fn a_signed_in_device_gets_a_session_naming_the_device_it_links() {
     let server = TestServer::start_on(fresh_database().await).await;
     let http = Http::new(&server);
-    let token = session(&server, "bea").await;
+    let (token, device) = session(&server, "bea").await;
     let linked = Person::new().device.public();
-    let ask = |bearer: &str, key: String| {
-        http.client
-            .post(format!("{}/v1/account/sessions", http.base))
-            .bearer_auth(bearer)
-            .json(&json!({ "device_key": key }))
+    let ask = async |bearer: &str, new: &PublicKey| {
+        let body = link_ordered(&server, &device, new).await;
+        let asked = http
+            .client
+            .post(format!("{}/v1/account/sessions", http.base));
+        http.send(asked.bearer_auth(bearer).json(&body)).await
     };
-    let (status, body) = http.send(ask(&token, B64.encode(linked.as_bytes()))).await;
+    let (status, body) = ask(&token, &linked).await;
     assert_eq!(status, 200, "{body:?}");
     assert_eq!(body["name"], "bea");
     let new_token = B64.decode(body["token"].as_str().unwrap()).unwrap();
@@ -348,13 +355,13 @@ async fn a_signed_in_device_gets_a_session_naming_the_device_it_links() {
     assert_eq!((status, me["name"].as_str()), (200, Some("bea")));
 
     // Only a signed-in device asks, and for a real key.
-    assert_eq!(
-        http.send(ask(&B64.encode([1u8; 32]), B64.encode(linked.as_bytes())))
-            .await
-            .0,
-        401
-    );
-    assert_eq!(http.send(ask(&token, B64.encode([1u8; 31]))).await.0, 400);
+    assert_eq!(ask(&B64.encode([1u8; 32]), &linked).await.0, 401);
+    let short = http
+        .client
+        .post(format!("{}/v1/account/sessions", http.base))
+        .bearer_auth(&token)
+        .json(&json!({ "device_key": B64.encode([1u8; 31]) }));
+    assert_eq!(http.send(short).await.0, 400);
 
     // Only a session of a device the account lists asks: not one naming
     // no device, nor one naming a device the account doesn't list.
@@ -363,7 +370,7 @@ async fn a_signed_in_device_gets_a_session_naming_the_device_it_links() {
         session_naming(&server, "bea", None).await,
         session_naming(&server, "bea", Some(other)).await,
     ] {
-        let (status, body) = http.send(ask(&asking, B64.encode(other.as_bytes()))).await;
+        let (status, body) = ask(&asking, &other).await;
         assert_eq!(
             (status, body["code"].as_str()),
             (403, Some("NOT_PERMITTED"))

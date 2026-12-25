@@ -327,14 +327,34 @@ async fn whoever_can_use_the_account_is_told_of_a_request_and_ends_it() {
     assert!(case.open().await.is_empty());
     assert_eq!(case.notices(&case.token).await, Vec::<String>::new());
 
-    // And by a sign-in, with a request of its own each time.
+    // And by any way in, with a request of its own each time.
     let mut case = case;
-    for (nth, way) in ["password", "recovery key"].into_iter().enumerate() {
+    let ways = ["password", "recovery key", "new password"];
+    for (nth, way) in ways.into_iter().enumerate() {
         case.asks.0 = [40 + nth as u8; 32];
         assert_eq!(case.asks().await["ended"], false);
         assert_eq!(case.says(0, "yes").await, 200, "{way}");
+        // Not by calling off another way in.
+        sqlx::query(
+            "INSERT INTO password_requests (name, device_key, record, wrapped, due_at)
+             VALUES ('owner', $1, '', '', now() + interval '3 days')",
+        )
+        .bind(case.owner.device.public().to_vec())
+        .execute(&case.server.pool)
+        .await
+        .unwrap();
+        let path = "/v1/account/password/request";
+        assert_eq!(case.http.delete_as(path, &case.token).await.status, 204);
+        assert_eq!(case.asks().await["ended"], false, "{way}");
         let signed_in = match nth {
             0 => password_login(&case.http, "owner", "pw").await,
+            2 => {
+                let to = "another password";
+                let changed = password_change(&case.http, &case.token, "owner", "pw", to).await;
+                assert_eq!(changed.status, 204);
+                assert_eq!(case.asks().await["ended"], true, "{way}");
+                continue;
+            }
             _ => recovery_login(&case.http, "owner", &case.owner.recovery).await,
         };
         assert_eq!(signed_in.status, 200);
@@ -707,6 +727,7 @@ async fn a_change_of_keys_address_or_recovery_key_ends_the_set() {
             }
         };
         assert_eq!(prove(&case.http, &case.token, &owner.device).await, 204);
+        signin::move_let(&case.server, "owner", &owner.device, "elsewhere.example").await;
         let put = put_identity(&case.http, &case.token, &next).await;
         assert_eq!(put.status, 204, "{what}: {:?}", put.body);
         assert_eq!(case.held().await["set"].is_null(), ends, "{what}");

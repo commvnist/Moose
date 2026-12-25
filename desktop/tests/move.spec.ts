@@ -336,7 +336,7 @@ test("without the room nothing changes, and the settings name what is missing", 
     await shown(page);
     await page.getByRole("button", { name: "Settings", exact: true }).click();
     const settings = page.getByRole("dialog", { name: "Settings", exact: true });
-    await settings.getByRole("button", { name: "Devices", exact: true }).click();
+    await settings.getByRole("button", { name: "Privacy and security", exact: true }).click();
     const said = settings.getByText(/^Free up about [\d.]+ GB on this device to use/);
     await expect(said).toBeVisible();
     console.log(`  ${await said.innerText()}`);
@@ -457,7 +457,7 @@ test("a move cut short opens without the room it needs, and ends once there is r
     await once(erin.page, texts.at(-2)!);
     await page.getByRole("button", { name: "Settings", exact: true }).click();
     const settings = page.getByRole("dialog", { name: "Settings", exact: true });
-    await settings.getByRole("button", { name: "Devices", exact: true }).click();
+    await settings.getByRole("button", { name: "Privacy and security", exact: true }).click();
     const said = settings.getByText("Part of what's stored here still opens from a copy of the app's files.", { exact: false });
     await expect(said).toBeVisible({ timeout: 30_000 });
     console.log(`  ${await said.innerText()}`);

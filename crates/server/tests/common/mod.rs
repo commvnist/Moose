@@ -874,6 +874,35 @@ pub async fn make_home_account(server: &TestServer, person: &Person, name: &str)
         .unwrap();
 }
 
+/// What the device `device` asks with to have `new` linked: its key and the
+/// signed order for it, over a challenge the server gave out just now.
+pub async fn link_ordered(
+    server: &TestServer,
+    device: &SigningKey,
+    new: &PublicKey,
+) -> serde_json::Value {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    let (id, challenge): ([u8; 16], [u8; 32]) =
+        (moose_server::random_bytes(), moose_server::random_bytes());
+    sqlx::query(
+        "INSERT INTO ceremonies (id, kind, state, expires_at)
+         VALUES ($1, 'device', $2, now() + interval '5 minutes')",
+    )
+    .bind(id.as_slice())
+    .bind(challenge.as_slice())
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let home = moose_core::address::Host::parse(DOMAIN).unwrap();
+    let signature = moose_core::account::DeviceOrder::Link(new).sign(device, &home, &challenge);
+    serde_json::json!({
+        "device_key": B64.encode(new.as_bytes()),
+        "ceremony": B64.encode(id),
+        "signature": B64.encode(signature),
+    })
+}
+
 impl Client {
     /// Asks for an empty space of `kind`, on space 0.
     pub async fn create_space(&mut self, kind: pb::SpaceKind) -> Result<u64, pb::Error> {

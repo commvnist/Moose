@@ -16,8 +16,8 @@ const shots = process.env.E2E_SHOTS;
 
 const me = { device: "d1", label: "Laptop", issuedAt: 1_700_000_000, current: true };
 const other = { device: "d2", label: "Phone", issuedAt: 1_700_000_000, current: false };
-const here: SignedIn = { id: 1, device: "d1", claims: null, current: true, created: 1, used: 1 };
-const elsewhere: SignedIn = { id: 2, device: null, claims: null, current: false, created: 1, used: 1 };
+const here: SignedIn = { id: 1, device: "d1", claims: null, current: true, created: 1, used: 1, linkedBy: null };
+const elsewhere: SignedIn = { id: 2, device: null, claims: null, current: false, created: 1, used: 1, linkedBy: null };
 
 const home = (devices: object[], lacking: object | null) =>
   ({

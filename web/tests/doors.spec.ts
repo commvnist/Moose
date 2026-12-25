@@ -580,7 +580,10 @@ test("a server that isn't private shows no door, and someone from another server
   await moving.getByRole("button", { name: "Account", exact: true }).click();
   await moving.getByRole("button", { name: "Move home…" }).click();
   await eve.getByRole("button", { name: "Make this my home" }).click();
-  await eve.getByRole("alertdialog").getByRole("button", { name: "Hand over my account" }).click({ timeout: 15_000 });
+  const agreeing = eve.getByRole("dialog", { name: /^Make .* your home\?$/ });
+  await agreeing.getByLabel("Your password").fill("correct horse battery", { timeout: 15_000 });
+  await agreeing.getByRole("button", { name: "Next" }).click();
+  await agreeing.getByRole("button", { name: "Hand over my account" }).click({ timeout: 15_000 });
   await expect(eve).toHaveTitle(/^opened/, { timeout: 15_000 });
   expect(await eve.title()).toBe("opened at the click");
 
@@ -658,9 +661,12 @@ test("an account moves its home from a private server to another one, signs in a
     await page.getByRole("button", { name: "Move home…" }).click();
     const dialog = page.getByRole("dialog", { name: "Move home" });
     await dialog.getByRole("button", { name: "Make this my home" }).click();
+    const agreeing = page.getByRole("dialog", { name: /^Make .* your home\?$/ });
+    await agreeing.getByLabel("Your password").fill("correct horse battery");
+    await agreeing.getByRole("button", { name: "Next" }).click();
     const [moving] = await Promise.all([
       page.context().waitForEvent("page"),
-      page.getByRole("alertdialog").getByRole("button", { name: "Hand over my account" }).click(),
+      agreeing.getByRole("button", { name: "Hand over my account" }).click(),
     ]);
     await moving.getByRole("button", { name: "Move it here" }).click({ timeout: 30_000 });
     await moving.getByLabel("Choose a password").fill("correct horse battery staple", { timeout: 30_000 });

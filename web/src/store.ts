@@ -19,6 +19,7 @@ import { disappeared, emptied } from "./deletions";
 import { changes, dueAt, isDue, strays, sweep } from "./expiry";
 import { plain } from "./markdown";
 import type { QueuedText } from "./saver";
+import type { SignInKept } from "./signins";
 import type { StatusEntry } from "./status";
 import type { HelperEntry } from "./helpers";
 import type { StrictEntry } from "./strict";
@@ -275,6 +276,8 @@ export interface Saved {
   /// server's account API; null for accounts made before the list synced.
   vaultKey: string | null;
   token: string | null;
+  /// When that was given, and when the person last signed in here.
+  signIn?: SignInKept;
   /// The home server's own key (base64url), as read when this device was
   /// last signed in to the account there. Another one later: the server was
   /// set up anew. Absent until read, as in what apps up to 0.9.0 kept.
@@ -416,6 +419,10 @@ export interface Saved {
   /// When the lists this device signed in with last changed, until the person
   /// has read so.
   listsFrom?: number;
+  /// Notices of the account's that the person answered here, until the home
+  /// has the answer. `at`: the notice's own time, as a home started over from
+  /// a backup may give its number to another.
+  answered?: { id: number; at: number }[];
   /// This device asked for a PIN or a passkey at the home the account moved
   /// from, until the person locked it here or has read that it isn't.
   lockLeft?: true;

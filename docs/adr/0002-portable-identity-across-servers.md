@@ -53,7 +53,7 @@ Chosen: option 1, **portable identity key with a home server**, because it is th
 * Good, because joining a new server needs no sign-up and no password, which makes "add a server" one step.
 * Bad, because a client holds one connection per active server. Mitigation: a WebSocket only to servers with recent activity or an open view, and on Android one push registration per server, so each server wakes the device itself.
 * Bad, because the hosting server of a DM sees that two identities talk, when, and how much, and sees the guest's IP address unless they use a proxy. This is the metadata exposure the stack record already accepts, now visible to a server that is not the guest's own.
-* Bad, because an account whose passkeys, password and recovery key are all lost is unrecoverable by design; synced passkeys make this rare, and the app offers to save the recovery key.
+* Bad, because an account whose passkeys, password, recovery key and signed-in devices are all lost is unrecoverable by design (a device that is left can set a new password, record 0020); synced passkeys make this rare, and the app offers to save the recovery key.
 * Bad, because the identity document can be withheld by a hostile home server; friends keep working (their conversations carry the certificates already), but new contacts cannot find the user until they move home.
 * Reversing it: identity keys sit inside every MLS credential and every membership row, so replacing the model means re-issuing credentials and re-establishing every conversation; it should be treated as permanent.
 

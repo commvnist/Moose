@@ -2,8 +2,8 @@
 //! give a new device its account (`POST /v1/link`, then
 //! `PUT`/`GET /v1/link/{id}/{1,2,3}`). The relay reads nothing it
 //! carries: the first message is a public key, the others are sealed to
-//! keys it never sees, and the devices compare a code made from both
-//! public keys, so a relay that swaps keys is caught.
+//! keys it never sees, and the person compares a code made from both
+//! public keys, so a relay that swaps keys is caught (core `link`).
 
 use std::net::SocketAddr;
 use std::sync::Arc;

@@ -365,7 +365,7 @@ test.describe.serial("the desktop app", () => {
     await box.fill("");
     await owner.page.getByRole("button", { name: "Settings", exact: true }).click();
     const settings = owner.page.getByRole("dialog", { name: "Settings", exact: true });
-    await settings.getByRole("button", { name: "Messages", exact: true }).click();
+    await settings.getByRole("button", { name: "Privacy and security", exact: true }).click();
     await settings.getByRole("checkbox", { name: /^Link previews/ }).check();
     await settings.getByRole("button", { name: "Close" }).click();
     await box.fill("notes at https://93.184.215.14/notes");

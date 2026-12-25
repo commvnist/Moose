@@ -1082,8 +1082,8 @@ async fn push_service(delay: Duration) -> (String, tokio::sync::mpsc::UnboundedR
 async fn session(server: &TestServer, name: &str, device: Option<&Person>) -> String {
     let token: [u8; 32] = moose_server::random_bytes();
     sqlx::query(
-        "INSERT INTO account_sessions (token_hash, name, expires_at, device_key)
-         VALUES ($1, $2, now() + interval '30 days', $3)",
+        "INSERT INTO account_sessions (token_hash, name, expires_at, device_key, proved_device)
+         VALUES ($1, $2, now() + interval '30 days', $3, $3)",
     )
     .bind(Sha256::digest(token).as_slice())
     .bind(name)
@@ -1129,11 +1129,11 @@ async fn one_account_s_devices_never_hold_up_another_s_pushes() {
     let (slow, mut slow_asked) = push_service(Duration::from_secs(60)).await;
     let mut wakes = Vec::new();
     for _ in 0..64 {
-        let device = B64.encode(Person::new().device.public().to_vec());
+        let ordered = link_ordered(&server, &many.device, &Person::new().device.public()).await;
         let made: Value = http
             .post(url(&server, "/v1/account/sessions"))
             .bearer_auth(&first)
-            .json(&json!({ "device_key": device }))
+            .json(&ordered)
             .send()
             .await
             .unwrap()
@@ -2025,11 +2025,11 @@ async fn sign_ins_never_end_the_sessions_of_the_account_s_own_devices() {
         .unwrap();
     let http = reqwest::Client::new();
     let sign_in = async || -> String {
-        let device = B64.encode(Person::new().device.public().to_vec());
+        let ordered = link_ordered(&server, &alice.device, &Person::new().device.public()).await;
         let made: Value = http
             .post(url(&server, "/v1/account/sessions"))
             .bearer_auth(&own)
-            .json(&json!({ "device_key": device }))
+            .json(&ordered)
             .send()
             .await
             .unwrap()

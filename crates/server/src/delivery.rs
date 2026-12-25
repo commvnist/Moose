@@ -60,9 +60,9 @@ pub const MAX_COMMITS_PAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Commits are kept this long; a device offline longer is added again.
 const COMMIT_DAYS: i32 = 30;
 /// How long a deleted message's mark stands (`deleted_sends`). An app keeps
-/// a text it got no answer for, and sends it again whenever it next opens;
-/// no session outlives 90 days without signing in anew.
-const DELETED_SENDS_DAYS: i32 = 90;
+/// a text it got no answer for, and sends it again whenever it next opens; a
+/// device that stayed away longer signs in anew.
+const DELETED_SENDS_DAYS: i32 = crate::account::signin::RETURN_DAYS;
 /// How long a device holds the change a group needs (`ClaimCommit`).
 pub const COMMIT_LEASE_SECONDS: u64 = 60;
 /// Bytes a member may submit for storing (commits and messages) at once,

@@ -154,9 +154,9 @@ release in a folder.
 
 The app signs in with a password (OPAQUE: the server never learns it). It
 is built with `VITE_MOOSE_PACKAGED=1`, which keeps the web app from
-offering passkeys. Someone who has only a passkey links the app from a browser
-where they signed in with it, and is asked to set a password before that
-sign-in ends. On macOS, system passkeys need each server's domain
+offering passkeys. "Use your passkey in the browser" opens the server's page
+in the person's browser, which signs the app in with one once the code the app
+shows is typed there. On macOS, system passkeys need each server's domain
 named in the signed app (Apple's associated domains), which a self-hosted
 server can't be; on Linux Electron has no passkey support; on Windows,
 Windows Hello may work and is untested.

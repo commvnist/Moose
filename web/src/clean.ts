@@ -111,9 +111,11 @@ export function cleaned(view: View): View {
   for (const m of c.members) {
     m.name = personName(m.name);
     if (m.nickname) m.nickname = visible(m.nickname);
+    // Told apart by the mark of their key.
+    if (m.unnamed && !m.nickname) continue;
     for (const look of looks(m.nickname || m.name)) holders.set(look, (holders.get(look) ?? 0) + 1);
   }
-  for (const m of c.members) if (looks(m.nickname || m.name).some((look) => holders.get(look)! > 1)) m.alike = true;
+  for (const m of c.members) if ((m.nickname || !m.unnamed) && looks(m.nickname || m.name).some((look) => holders.get(look)! > 1)) m.alike = true;
   return view;
 }
 
