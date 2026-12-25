@@ -1158,6 +1158,10 @@ button.primary.danger {
   border-top: 1px solid var(--line);
 }
 
+.dialog :is(section, form) > .dialog-section:first-child {
+  margin-top: 0;
+}
+
 .dialog .stack > legend + * {
   margin-top: 0;
 }

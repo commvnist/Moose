@@ -126,9 +126,11 @@ async function look(page: Page, name: string, whole = false) {
       for (const el of [dialog, dialog.querySelector(".settings-surface")] as HTMLElement[])
         for (const at of ["height", "max-height"]) el.style.setProperty(at, height, "important");
     }, height);
-  if (whole) await tall("2300px");
+
   for (const width of [1280, 390]) {
-    await page.setViewportSize({ width, height: whole ? 2400 : 900 });
+    await page.setViewportSize({ width, height: !whole ? 900 : width === 390 ? 2900 : 2400 });
+    // On a phone the settings fill the screen by themselves.
+    if (whole) await tall(width === 390 ? "" : "2300px");
     for (const colorScheme of ["light", "dark"] as const) {
       await page.emulateMedia({ colorScheme });
       await page.waitForTimeout(400);
