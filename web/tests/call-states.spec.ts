@@ -54,10 +54,10 @@ const screen: Screen = {
 };
 
 /// Answers every request, and passes on what the test has the engine say.
-const worker = (screen: Screen) => `
+const worker = (screen: Screen, names: object) => `
   const test = new BroadcastChannel("worker");
   test.onmessage = ({ data }) => postMessage(data);
-  const answers = { init: { account: true }, lockState: { pin: null, passkey: null, idle: 0, remote: false }, callNames: {}, invites: [], recentOf: { hour: 0, day: 0, week: 0 } };
+  const answers = { init: { account: true }, lockState: { pin: null, passkey: null, idle: 0, remote: false }, callNames: ${JSON.stringify(names)}, invites: [], recentOf: { hour: 0, day: 0, week: 0 } };
   onmessage = ({ data: { id, request } }) => {
     test.postMessage(request);
     postMessage({ id, reply: { ok: true, value: answers[request.op] ?? null } });
@@ -104,7 +104,7 @@ const livekit = `
     enter(identity) { this.remoteParticipants.set(identity, new Person(identity, identity)); this.handlers.ParticipantConnected(); }
   }`;
 
-async function open(page: Page, shown = screen, where = PLACE) {
+async function open(page: Page, shown = screen, where = PLACE, names = {}) {
   await page.clock.install();
   await page.addInitScript(() => {
     const bus = new BroadcastChannel("worker");
@@ -112,7 +112,7 @@ async function open(page: Page, shown = screen, where = PLACE) {
     bus.onmessage = ({ data }) => requests.push(data);
     Object.assign(window, { requests, say: (message: unknown) => bus.postMessage(message) });
   });
-  await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) => route.fulfill({ contentType: "text/javascript", body: worker(shown) }));
+  await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) => route.fulfill({ contentType: "text/javascript", body: worker(shown, names) }));
   await page.route(/\/assets\/livekit-client[\w.-]+\.js$/, (route) => route.fulfill({ contentType: "text/javascript", body: livekit }));
   await page.goto("/");
   const bar = page.getByRole("region", { name: "Call", exact: true });
@@ -468,4 +468,20 @@ test("whoever left a call for someone let into its channel sees who it was, and 
   await keys(app, ["mine", ME]);
   await expect(app.state).toHaveText("Connected");
   expect(await app.asked("sendAnyway")).toHaveLength(1);
+});
+
+test("someone verified carries the mark in a call, by the key they have everywhere", async ({ page }) => {
+  const known = "03".repeat(32);
+  const names = { [ANA]: { name: "Ana", address: "ana@here.example", identity: known }, [ME]: { name: "Ben", address: "ben@here.example", identity: ME } };
+  const app = await open(page, { ...screen, contacts: { verified: [ANA], changed: [] } }, PLACE, names);
+  await talking(app);
+  const there = (name: string) => page.getByRole("list", { name: "In this call" }).getByRole("listitem").filter({ hasText: name });
+  const mark = there("Ana").getByTitle("Verified");
+  await expect(there("Ana")).toBeVisible();
+  await expect(mark, "the key they take part by isn't the one that was verified").toHaveCount(0);
+  await app.show({ contacts: { verified: [known], changed: [] } });
+  await expect(mark).toHaveCount(1);
+  await expect(there("Ben").getByTitle("Verified")).toHaveCount(0);
+  await app.show({ contacts: { verified: [], changed: [] } });
+  await expect(mark, "gone with a change of their key").toHaveCount(0);
 });

@@ -15103,7 +15103,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const c = conns.get(request.where);
       const s = c ? null : findSpace(request.where);
       const members = (c ?? s)?.screen.view?.community?.members ?? [];
-      return Object.fromEntries(members.map((m) => [m.id, { name: m.nickname || m.name, address: m.address }]));
+      return Object.fromEntries(members.map((m) => [m.id, { name: m.nickname || m.name, address: m.address, identity: m.identity }]));
     }
     case "init": {
       // A change of keys another tab makes starts groups anew, which this

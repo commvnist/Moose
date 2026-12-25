@@ -306,6 +306,15 @@
   white-space: nowrap;
 }
 
+.voice-people .verified {
+  margin-left: calc(-1 * var(--space-4));
+}
+
+.tile .verified {
+  margin-left: 0;
+  color: inherit;
+}
+
 .person-menu {
   min-width: 0;
   display: inline-flex;
