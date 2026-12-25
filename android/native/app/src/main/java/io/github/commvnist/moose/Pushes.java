@@ -28,6 +28,8 @@ final class Pushes {
     private static final Pattern KIND = Pattern.compile("\"k\"\\s*:\\s*\"([a-z-]{1,32})\"");
     /** Under this name the page keeps until when the account is at Do not disturb. */
     private static final String QUIET = "quiet";
+    /** And this, while notifications may say only that something came. */
+    private static final String PLAIN = "plain";
 
     /** An intent, as far as it matters. `sender` is null where Android doesn't name it. */
     record Sent(String action, String token, String sender, String endpoint, byte[] body, String reason) {}
@@ -95,8 +97,9 @@ final class Pushes {
         if ("sign-in".equals(kind)) return new Notice(What.SIGN_IN, entry.origin(), null);
         PushBook.Place quiet = entry.places().get(QUIET);
         String id = first(PLACE, text);
-        PushBook.Place place = id == null || id.equals(QUIET) ? null : entry.places().get(id);
+        PushBook.Place place = id == null || id.equals(QUIET) || id.equals(PLAIN) ? null : entry.places().get(id);
         if ((quiet != null && quiet.quiet(now)) || (place != null && place.quiet(now))) return null;
+        if (entry.places().containsKey(PLAIN)) return new Notice(What.MESSAGE, entry.origin(), place == null ? null : new PushBook.Place(null, place.place(), place.conversation(), place.until()));
         return new Notice("mention".equals(kind) ? What.MENTION : What.MESSAGE, entry.origin(), place);
     }
 

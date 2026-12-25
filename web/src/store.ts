@@ -19,6 +19,7 @@ import { changes, dueAt, isDue, strays, sweep } from "./expiry";
 import { plain } from "./markdown";
 import type { QueuedText } from "./saver";
 import type { StatusEntry } from "./status";
+import type { StrictEntry } from "./strict";
 import { editsMessage } from "./rich";
 import { matches, terms, words } from "./search";
 import type { VaultSeen } from "./vault";
@@ -280,6 +281,8 @@ export interface Saved {
   places: PlaceEntry[];
   /// The account's status, absent until one was chosen.
   status?: StatusEntry[];
+  /// What the person chose under "Make this stricter", absent until then.
+  strict?: StrictEntry[];
   /// The threads this account wrote in, as `threadPlace`, newest last.
   inThreads?: string[];
   /// Key changes of friends and verified people, shown until

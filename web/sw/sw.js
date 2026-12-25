@@ -262,9 +262,11 @@ async function showPush(event) {
     return;
   }
   const quiet = await placeOf("quiet");
-  const title = wake.k === "mention" ? "You were mentioned" : "New message";
+  // The person has notifications say only that something came.
+  const plain = await placeOf("plain");
+  const title = plain ? "Something new arrived" : wake.k === "mention" ? "You were mentioned" : "New message";
   // Locked, with message text off, the app keeps no name here.
-  const body = where?.name ? `In ${where.name}` : "Open Moose to read it.";
+  const body = where?.name && !plain ? `In ${where.name}` : "Open Moose to read it.";
   await self.registration.showNotification(title, {
     body,
     tag: where ? where.place : "moose",
@@ -279,7 +281,8 @@ async function showPush(event) {
 }
 
 /// The place a token id wakes, as the app named it, or null. Under "quiet":
-/// until when nothing may sound (0: until changed).
+/// until when nothing may sound (0: until changed). Under "plain", a row while
+/// notifications may name nothing.
 function placeOf(id) {
   return new Promise((resolve) => {
     const open = indexedDB.open("moose-push", 1);

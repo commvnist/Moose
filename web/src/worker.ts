@@ -226,6 +226,7 @@ import { legible } from "./legible";
 import { matches, terms, words } from "./search";
 import { Views } from "./views";
 import { isEmoji, oneLine, type MemberStatus, type Presence, type StatusEntry } from "./status";
+import { isStrict, STRICT_CHOICES, strictOf, type Strict, type StrictChoice, type StrictEntry } from "./strict";
 import { Statuses, type Place as StatusPlace } from "./statuses";
 import { end, Saver, type Keep } from "./saver";
 import { GIVEN, NOT_WHOLE, type Given, type GivenFiles } from "./given";
@@ -1823,6 +1824,7 @@ function emptyScreen(host: string): Screen {
     contacts: { verified: [], changed: [] },
     blocked: { keys: [], people: [] },
     places: {},
+    strict: strictOf([]),
     copies: null,
     moved: false,
   };
@@ -2536,6 +2538,7 @@ function pushNow() {
     notify: saved?.notify ? { ...saved.notify, refused: refusedNames() } : null,
     contacts: contacts(),
     places: placeChoices(),
+    strict: strictOf(saved?.strict),
     blocked: {
       keys: [...blocked()],
       people: blockedPeople(present(saved?.blocked ?? [])).map(({ identity, name, address, addedAt }) => ({
@@ -6195,6 +6198,37 @@ async function choosePlace(place: string, change: Pick<PlaceEntry, "level" | "un
   void syncVault("places");
 }
 
+/// Whether the person chose this under "Make this stricter" (strict.ts).
+const strict = (choice: StrictChoice) => isStrict(saved?.strict, choice);
+
+/// Makes `choices` of that, or takes them back.
+function chooseStrict(choices: StrictChoice[], on: boolean) {
+  if (!saved) throw new Problem("Make an account first.");
+  const before = strictOf(saved.strict);
+  let list = JSON.stringify(saved.strict ?? []);
+  for (const choice of choices) if (before[choice] !== on) list = mark_entry(list, "choice", choice, on, Date.now(), "{}");
+  saved.strict = JSON.parse(list) as StrictEntry[];
+  strictChanged(before);
+  void persist();
+  void syncVault("strict");
+}
+
+/// Does at once what a choice made or taken back since `before`, here or on
+/// another device, asks for. One that is only looked at when it matters needs
+/// nothing here.
+function strictChanged(before: Strict) {
+  const now = strictOf(saved?.strict);
+  if (STRICT_CHOICES.every((choice) => now[choice] === before[choice])) return;
+  if (now.hidePush !== before.hidePush) {
+    // The service worker and the Android app go by this row.
+    void changePushNames((names) => (now.hidePush ? names.put({ id: "plain" }) : names.delete("plain"))).catch((error: unknown) =>
+      console.error("moose: what push notifications show wasn't changed:", error),
+    );
+    wakeAll();
+  }
+  push();
+}
+
 /// Threads remembered as written in.
 const IN_THREADS = 500;
 
@@ -6264,6 +6298,10 @@ function notifyOf(place: string, k: Keeper, m: KeptMessage, conversation: boolea
     }
   }
   if (level === "mentions" && !mention && !answer) return;
+  if (strict("hidePush")) {
+    postMessage({ type: "notify", title: APP, body: "Something new arrived.", tag: place, place, conversation, message: m.id });
+    return;
+  }
   const community = view.community;
   const members = new Map((community?.members ?? []).map((x) => [x.id, x]));
   const who = members.get(m.sender) ?? formerOf(k, m.sender);
@@ -6385,9 +6423,9 @@ function wakeNameOf(place: string, k: Keeper, conversation: boolean): string {
 const pushId = (token: string) => b64(unb64(token).slice(0, 8));
 
 /// What a push with `token`'s id shows: the place's name, kept where the
-/// service worker reads it (it has no other way to know). Where the app is
-/// locked and message text is off, no name is kept, so a locked phone shows
-/// none.
+/// service worker reads it (it has no other way to know). Where the person
+/// hides what notifications say, or the app is locked and message text is
+/// off, no name is kept, so a locked phone shows none.
 async function nameToken(token: string, place: string, k: Keeper, conversation: boolean) {
   const name = (k.wakeName = wakeNameOf(place, k, conversation));
   const hidden = hidesNames();
@@ -6397,8 +6435,17 @@ async function nameToken(token: string, place: string, k: Keeper, conversation: 
   await changePushNames((names) => names.put({ id, name: hidden ? null : name, place, conversation, until })).catch(() => {});
 }
 
+/// Whether the account shares a community or a group with the person `hex`, as
+/// far as this device knows. A request of anyone else stays with the home,
+/// unseen, while strangers may not ask: it shows once they may, or once they
+/// are met.
+function isMet(hex: string): boolean {
+  const views = allConns().flatMap((c) => [c.screen.view, ...[...c.spaces.values()].map((s) => s.screen.view)]);
+  return views.some((v) => v?.member && v.community?.members.some((m) => !m.former && (m.identity === hex || m.id === hex)));
+}
+
 /// Whether no name may be kept for the service worker.
-const hidesNames = () => !!store?.isLockSet() && !saved?.notify?.text;
+const hidesNames = () => strict("hidePush") || (!!store?.isLockSet() && !saved?.notify?.text);
 
 /// Takes the names out of what is kept for the service worker, also of places
 /// that aren't connected now, which `nameToken` comes to only later.
@@ -8245,7 +8292,7 @@ function homeScreen(): HomeScreen | null {
       conversation: f.dm ?? null,
       waiting: waiting.has(f.identity),
     })),
-    requests: requests.filter((r) => !blocked().has(r.hex)),
+    requests: requests.filter((r) => !blocked().has(r.hex) && (!strict("noStrangers") || isMet(r.hex))),
     // An ask kept after a friend's group invite waits only for their
     // answer: they are listed as a friend, not as a request to cancel.
     asked: Object.entries(saved.asked)
@@ -10617,7 +10664,7 @@ async function syncOnce() {
   await syncVault("servers", listing);
 }
 
-type VaultList = "servers" | "friends" | "conversations" | "verified" | "blocked" | "places" | "members" | "status";
+type VaultList = "servers" | "friends" | "conversations" | "verified" | "blocked" | "places" | "members" | "status" | "strict";
 
 /// `items`, the account's vault as its home gave it just now.
 function noteVault(items: VaultItem[]): VaultItem[] {
@@ -10632,7 +10679,7 @@ function noteVault(items: VaultItem[]): VaultItem[] {
 /// In the order a reading takes them: the keys communities open with, then
 /// the conversations, as one another device took off the list is deleted
 /// here however soon this page closes again.
-const VAULT_LISTS: Exclude<VaultList, "servers">[] = ["members", "conversations", "friends", "verified", "blocked", "places", "status"];
+const VAULT_LISTS: Exclude<VaultList, "servers">[] = ["members", "conversations", "friends", "verified", "blocked", "places", "status", "strict"];
 
 const ENTRY_KEY: Record<Exclude<VaultList, "servers">, string> = {
   friends: "identity",
@@ -10642,6 +10689,7 @@ const ENTRY_KEY: Record<Exclude<VaultList, "servers">, string> = {
   members: "root",
   places: "place",
   status: "kind",
+  strict: "choice",
 };
 
 /// Two copies of a list in one.
@@ -10967,6 +11015,10 @@ async function takeList(item: VaultList, merged: string, same: boolean) {
   } else if (item === "status") {
     saved.status = JSON.parse(merged) as StatusEntry[];
     statuses.settle();
+  } else if (item === "strict") {
+    const before = strictOf(saved.strict);
+    saved.strict = JSON.parse(merged) as StrictEntry[];
+    strictChanged(before);
   } else {
     saved.conversations = JSON.parse(merged) as ConversationEntry[];
     // One another device took off the list goes from this one too, with
@@ -13307,6 +13359,7 @@ async function signInWith(
   void syncVault("blocked");
   void syncVault("places");
   void syncVault("status");
+  void syncVault("strict");
   void syncVault("conversations");
 }
 
@@ -13434,6 +13487,7 @@ const ITEM_NAMES: Record<string, string> = {
   conversations: "conversations",
   places: "notification choices",
   status: "your status",
+  strict: "stricter choices",
   profile: "your profile's key",
 };
 
@@ -14532,6 +14586,7 @@ async function handOver(port: MessagePort): Promise<boolean> {
     blocked: saved.blocked,
     places: saved.places,
     status: saved.status,
+    strict: saved.strict,
     conversations: saved.conversations,
     profileKey: saved.profileKey,
     profile: profiles.get(info(keys.document).address)?.profile ?? null,
@@ -14581,12 +14636,12 @@ async function takeHandover(port: MessagePort, from: string): Promise<{ address:
 /// The vault of an account made from what a device holds of it, whose seed
 /// is `deviceSeed` and which had `seen` a vault with the same key.
 function sealedLists(vaultKey: string, held: Omit<Handover, "profile"> & Pick<Saved, "cameFrom">, deviceSeed: string, seen?: VaultSeen) {
-  const { identitySeed, document, changedAt, list, friends, verified = [], blocked = [], places = [], status = [], conversations, profileKey, members } = held;
+  const { identitySeed, document, changedAt, list, friends, verified = [], blocked = [], places = [], status = [], strict = [], conversations, profileKey, members } = held;
   return sealedVault(
     vaultKey,
     {
       identity: { identitySeed, document, ...(changedAt ? { changedAt } : {}), ...cameFrom(held) },
-      ...{ servers: list, friends, verified, blocked, places, status, conversations },
+      ...{ servers: list, friends, verified, blocked, places, status, strict, conversations },
       ...(profileKey ? { profile: { key: profileKey } } : {}),
       ...(members ? { members } : {}),
     },
@@ -14684,6 +14739,7 @@ function accountMade(admission: Admission) {
   void syncVault("blocked");
   void syncVault("places");
   void syncVault("status");
+  void syncVault("strict");
   void syncVault("conversations");
 }
 
@@ -15736,6 +15792,9 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       push();
       return null;
     }
+    case "strict":
+      chooseStrict(request.choices, request.on);
+      return null;
     case "status": {
       if (!saved) throw new Problem("Make an account first.");
       statuses.choose(request.choice, request.until);
