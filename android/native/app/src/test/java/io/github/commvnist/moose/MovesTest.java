@@ -22,7 +22,10 @@ public class MovesTest {
     private final Map<Runnable, Long> waiting = new LinkedHashMap<>();
     private long now;
 
-    private final Moves moves = new Moves(new Moves.Phone() {
+    /** What the phone keeps. */
+    private String unclear;
+
+    private final Moves.Phone phone = new Moves.Phone() {
         @Override
         public void windows(boolean may) {
             did.add(may ? "windows" : "no windows");
@@ -57,7 +60,25 @@ public class MovesTest {
         public void forget(Runnable what) {
             waiting.remove(what);
         }
-    });
+
+        @Override
+        public String unclear() {
+            return unclear;
+        }
+
+        @Override
+        public void unclear(String origin) {
+            unclear = origin;
+        }
+    };
+    private Moves moves = new Moves(phone);
+
+    /** The process ends without a word, and the app starts again. */
+    private void killed() {
+        waiting.clear();
+        did.clear();
+        moves = new Moves(phone);
+    }
 
     private void after(long ms) {
         now += ms;
@@ -182,7 +203,7 @@ public class MovesTest {
     public void nothingEndsAnAccountThatIsBeingMade() {
         opened();
         assertTrue(moves.mayStop());
-        moves.making(true);
+        moves.making();
         assertFalse(moves.mayStop());
         // Not the loss of the page that asked, either; nobody is left to wait for.
         moves.left();
@@ -204,8 +225,8 @@ public class MovesTest {
     @Test
     public void anAccountThatCouldNotBeMadeMayBeTriedAgainOrStopped() {
         opened();
-        moves.making(true);
-        moves.making(false);
+        moves.making();
+        moves.failed();
         assertTrue(moves.mayStop());
         assertEquals(List.of(), did());
         moves.left();
@@ -213,11 +234,11 @@ public class MovesTest {
 
         // Without the page that holds the account, there is nothing to try again with.
         opened();
-        moves.making(true);
+        moves.making();
         moves.left();
-        moves.making(false);
+        moves.failed();
         assertEquals(List.of("close", "ended"), did());
-        moves.making(true);
+        moves.making();
         assertTrue(moves.mayStop());
     }
 
@@ -234,27 +255,18 @@ public class MovesTest {
     }
 
     @Test
-    public void aRefusalAfterALostAnswerEndsNothingThoughThePageThatAskedIsGone() {
+    public void aLostAnswerEndsNothingThoughThePageThatAskedIsGone() {
         opened();
-        moves.making(true);
+        moves.making();
         moves.lost();
         moves.left();
-        moves.making(true);
-        moves.making(false);
+        // Tried again and refused: the window's page knows of the first try, and says so.
+        moves.making();
+        moves.lost();
         assertEquals(List.of(), did());
         assertTrue(moves.mayStop() && moves.unsure());
         moves.stop();
         assertEquals(List.of("close", "ended"), did());
-    }
-
-    @Test
-    public void saidAgainTheMinuteGoesOn() {
-        opened();
-        moves.making(true);
-        after(Moves.MAKES_MS / 2);
-        moves.making(true);
-        after(Moves.MAKES_MS / 2);
-        assertTrue(moves.mayStop() && moves.unsure());
     }
 
     @Test
@@ -263,29 +275,105 @@ public class MovesTest {
         // As at first.
         moves.reloaded();
         assertFalse(moves.unsure());
-        moves.making(true);
+        moves.making();
         moves.reloaded();
         assertTrue(moves.mayStop() && moves.unsure());
         after(60_000);
         assertEquals(List.of(), did());
-        moves.stop();
-        did.clear();
 
-        opened();
-        moves.making(true);
+        moves.making();
         after(Moves.MAKES_MS);
         moves.reloaded();
+        assertTrue(moves.mayStop() && moves.unsure());
+        // It keeps the tries itself, and none is left.
+        moves.failed();
+        assertFalse(moves.unsure());
+    }
+
+    @Test
+    public void whatIsUnclearIsToldOfAfterTheWindowIsGoneUntilItWasRead() {
+        opened();
+        assertNull(moves.owed());
+        moves.making();
+        // Not while the window is there, whose page says it.
+        assertNull(moves.owed());
+        moves.lost();
+        assertNull(moves.owed());
+        moves.stop();
+        assertEquals("https://b.example", moves.owed());
+        moves.read();
+        assertNull(moves.owed());
+    }
+
+    @Test
+    public void aProcessThatEndedForgetsNothingUnclear() {
+        opened();
+        killed();
+        assertNull(moves.owed());
+
+        opened();
+        moves.making();
+        killed();
+        assertEquals("https://b.example", moves.owed());
+        killed();
+        assertEquals("https://b.example", moves.owed());
+        // Another window there, before its page said a word: nothing is promised.
+        opened();
         assertTrue(moves.unsure());
-        moves.reloaded();
-        moves.making(true);
-        moves.making(false);
-        assertTrue(moves.unsure());
+        assertFalse(moves.untouched());
+        moves.lost();
+        killed();
+        assertEquals("https://b.example", moves.owed());
+        moves.read();
+        killed();
+        assertNull(moves.owed());
+
+        // One that got its answer leaves nothing.
+        opened();
+        moves.making();
+        moves.failed();
+        killed();
+        assertNull(moves.owed());
+        opened();
+        moves.making();
+        moves.shows(NEW);
+        killed();
+        assertNull(moves.owed());
+    }
+
+    @Test
+    public void whatIsUnclearAtOneServerStaysSoWhateverAnotherSays() {
+        opened();
+        moves.making();
+        moves.lost();
+        moves.stop();
+        moves.ask(OLD, "https://c.example/move");
+        assertTrue(moves.opens(true));
+        assertFalse(moves.unsure());
+        moves.failed();
+        moves.stop();
+        assertEquals("https://b.example", moves.owed());
+    }
+
+    @Test
+    public void nothingIsSaidToBeUntouchedBeforeThePageSaidSo() {
+        opened();
+        assertFalse(moves.untouched());
+        moves.failed();
+        assertTrue(moves.untouched());
+        moves.making();
+        assertFalse(moves.untouched());
+        moves.lost();
+        assertFalse(moves.untouched());
+        moves.stop();
+        opened();
+        assertFalse(moves.untouched());
     }
 
     @Test
     public void whileNoAnswerComesThePersonIsNotHeldForLong() {
         opened();
-        moves.making(true);
+        moves.making();
         after(Moves.MAKES_MS - 1);
         assertFalse(moves.mayStop());
         after(1);
@@ -299,7 +387,7 @@ public class MovesTest {
 
         // Nor does the loss of the page that asked end the window then.
         opened();
-        moves.making(true);
+        moves.making();
         moves.left();
         after(Moves.MAKES_MS);
         assertEquals(List.of(), did());
@@ -309,7 +397,7 @@ public class MovesTest {
 
         // Also where it goes only after that.
         opened();
-        moves.making(true);
+        moves.making();
         after(Moves.MAKES_MS);
         moves.left();
         assertEquals(List.of(), did());
@@ -320,35 +408,18 @@ public class MovesTest {
 
         // A refusal that comes late is an answer.
         opened();
-        moves.making(true);
+        moves.making();
         after(Moves.MAKES_MS);
-        moves.making(false);
+        moves.failed();
         assertFalse(moves.unsure());
         moves.stop();
         did.clear();
 
         // An answer in time leaves nothing of it.
         opened();
-        moves.making(true);
-        moves.making(false);
+        moves.making();
+        moves.failed();
         after(Moves.MAKES_MS);
-        assertFalse(moves.unsure());
-    }
-
-    @Test
-    public void anAnswerThatNeverCameIsRememberedUntilTheWindowEnds() {
-        opened();
-        moves.making(true);
-        assertFalse(moves.unsure());
-        moves.lost();
-        assertTrue(moves.mayStop() && moves.unsure());
-        // Tried again, the server may refuse, as it has the account.
-        moves.making(true);
-        moves.making(false);
-        assertTrue(moves.unsure());
-        moves.stop();
-        assertFalse(moves.unsure());
-        opened();
         assertFalse(moves.unsure());
     }
 

@@ -33,6 +33,9 @@ final class Moves {
         void close();
         /** Opens `url` in the app's own view. `untold`: the old home, where it may not know of the move yet, else null. */
         void open(String url, String untold);
+        /** The server that may have made an account though no answer said so, and of which the person hasn't read, or null. Kept also when the app is ended. */
+        String unclear();
+        void unclear(String origin);
         void later(Runnable what, long ms);
         void forget(Runnable what);
     }
@@ -49,10 +52,8 @@ final class Moves {
     private String at;
     /** Whether the new home is being asked to make the account: ended now, it may have it while nobody here knows. */
     private boolean making;
-    /** Whether the new home may have made the account though no answer came. A later refusal takes nothing of that back. */
-    private boolean unsure;
-    /** The same while its answer only takes long: one that comes settles it. */
-    private boolean late;
+    /** Whether the window's page said how it stands: it keeps every try that got no answer (web/src/moveTries.ts), also of an earlier window. */
+    private boolean heard;
     /** Whether the page that asked is gone, so that nobody is left to tell the old home now. */
     private boolean alone;
     /** Whether the account is at the new home. */
@@ -121,39 +122,64 @@ final class Moves {
         return !making && !arrived;
     }
 
-    /** The window's page starts to make the account, or could not. */
-    void making(boolean now) {
-        // Said again, as with the name it is made under, it goes on from when it started.
-        if (at == null || arrived || (now && making)) return;
+    /** The window's page starts to make the account, and says how that went. Until it does, the account may be there. */
+    void making() {
+        if (at == null || arrived) return;
         phone.forget(slow);
-        late = false;
-        making = now;
-        if (making) phone.later(slow, MAKES_MS);
-        else if (alone && !unsure) stop();
+        heard = true;
+        making = true;
+        phone.unclear(to());
+        phone.later(slow, MAKES_MS);
+    }
+
+    /** The account isn't there for all the window's page knows: not by this try, nor by one before. */
+    void failed() {
+        if (at == null || arrived) return;
+        phone.forget(slow);
+        heard = true;
+        making = false;
+        if (to().equals(phone.unclear())) phone.unclear(null);
+        if (alone) stop();
+    }
+
+    /** No answer came, to this try or to one before. */
+    void lost() {
+        if (at == null || arrived) return;
+        phone.forget(slow);
+        heard = true;
+        making = false;
+        phone.unclear(to());
     }
 
     /** The window's page is loaded anew: it hears no answer any more to what it asked for. */
     void reloaded() {
-        if (making || late) lost();
+        phone.forget(slow);
+        making = false;
     }
 
     /** The answer takes long, and may still come: the window stays, and the person may stop. */
     private void slow() {
-        late = true;
         making = false;
     }
 
-    /** No answer came to that. */
-    void lost() {
-        if (at == null || arrived) return;
-        phone.forget(slow);
-        unsure = true;
-        late = false;
-        making = false;
-    }
-
+    /** Whether the server of the window may have made the account. */
     boolean unsure() {
-        return unsure || late;
+        return at != null && to().equals(phone.unclear());
+    }
+
+    /** Whether nothing has changed yet, for sure. */
+    boolean untouched() {
+        return heard && !making && !arrived && !unsure();
+    }
+
+    /** The server to tell the person of, which may have made the account in a window that is gone, or null. */
+    String owed() {
+        return at == null ? phone.unclear() : null;
+    }
+
+    /** They read it. */
+    void read() {
+        phone.unclear(null);
     }
 
     /** The page that asked is gone. What it started ends with it, but for an account that is being made or may have been: the window's page then says how that went. */
@@ -175,6 +201,7 @@ final class Moves {
         if (at == null || arrived || !Routes.isAppRoot(url) || !Routes.appOrigin(url).equals(to())) return;
         arrived = true;
         phone.arrived(to());
+        phone.unclear(null);
         phone.forget(slow);
         if (done || alone) finish();
         else phone.later(finish, TELLS_MS);
@@ -212,8 +239,7 @@ final class Moves {
         asked = null;
         at = null;
         making = false;
-        unsure = false;
-        late = false;
+        heard = false;
         alone = false;
         arrived = false;
         done = false;

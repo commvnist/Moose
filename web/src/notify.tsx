@@ -6,6 +6,7 @@
 
 import { useEffect, useReducer, useRef, useState, useSyncExternalStore } from "react";
 import { askToKeep, forgetHadAccount } from "./keep";
+import { forgetMoveTries } from "./moveTries";
 import { APP } from "./name";
 import { phonePush, type PhoneState, type PhoneSubscription } from "./phonePush";
 import type { Client, Notice } from "./client";
@@ -345,6 +346,7 @@ export async function clearBrowser() {
   try {
     forgetHadAccount();
     localStorage.clear();
+    await forgetMoveTries();
     await unsubscribe();
   } catch (error) {
     console.error("moose: not everything this browser kept was cleared:", error);

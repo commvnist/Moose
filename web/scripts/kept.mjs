@@ -51,6 +51,7 @@ const KEPT = {
   // In the browser: a new name opens an empty database, or forgets a choice.
   "web/src/store.ts": [`"moose"`, `"moose-history"`, `"moose-search"`, `"moose-push"`, `"moose-search-index"`, `DUE = "due"`, `NAMES = "names"`, `ANSWERS = "answers"`, `LINKED = "linked"`, `RECOVERY_COPY = "recovery-copy"`, `NOTED = "noted"`],
   "web/src/keep.ts": [`"moose.hadAccount"`],
+  "web/src/moveTries.ts": [`"moose-move-tries"`],
   "web/src/voice.ts": [`"moose.voice"`],
   "web/src/sounds.ts": [`"moose.sounds"`],
   "web/src/emoji.ts": [`"moose.emoji"`],

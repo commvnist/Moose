@@ -42,10 +42,10 @@ function over(to: MooseMove) {
 
 /// In that window: tells the app that the account is being made here from now
 /// on, as the app lets nobody end that halfway; or that it couldn't be; or
-/// that no answer came, so that it may have been. `name` is the one it is
-/// being made under, or may have been.
-export function sayMaking(how: "making" | "failed" | "unsure", name?: string) {
-  (globalThis as { mooseMoving?: { postMessage(message: string): void } }).mooseMoving?.postMessage(name ? `${how} ${name}` : how);
+/// that no answer came to this try or an earlier one, so that it may have
+/// been. The app goes by the last word.
+export function sayMaking(how: "making" | "failed" | "unsure") {
+  (globalThis as { mooseMoving?: { postMessage(message: string): void } }).mooseMoving?.postMessage(how);
 }
 
 /// Whether the window is open, for all this page knows.

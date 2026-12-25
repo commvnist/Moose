@@ -34,7 +34,6 @@ export class Client {
   /// The newest screen, for components that read it outside the tree.
   private last: Screen | null = null;
   private profileListeners = new Set<(profiles: Record<string, Profile>) => void>();
-  private makingListeners = new Set<(name: string) => void>();
   private noticeListeners = new Set<(notice: Notice) => void>();
   private emojiListeners = new Set<(used: string[]) => void>();
   private draftListeners = new Set<(drafts: Record<string, Draft>) => void>();
@@ -54,8 +53,6 @@ export class Client {
           void askKeyStore(call, bytes).then((answer) => this.request({ op: "systemAnswer", id, answer }));
         } else if (data.type === "removed") {
           for (const listener of this.removedListeners) listener(data.keysChanged);
-        } else if (data.type === "making") {
-          for (const listener of this.makingListeners) listener(data.name);
         } else if (data.type === "profiles") {
           for (const listener of this.profileListeners) listener(data.profiles);
         } else if (data.type === "emoji") {
@@ -149,11 +146,6 @@ export class Client {
   onRemoved(listener: (keysChanged: boolean) => void): () => void {
     this.removedListeners.add(listener);
     return () => this.removedListeners.delete(listener);
-  }
-
-  onMaking(listener: (name: string) => void): () => void {
-    this.makingListeners.add(listener);
-    return () => this.makingListeners.delete(listener);
   }
 
   onProfiles(listener: (profiles: Record<string, Profile>) => void): () => void {

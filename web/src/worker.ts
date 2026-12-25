@@ -232,6 +232,7 @@ import { GIVEN, NOT_WHOLE, type Given, type GivenFiles } from "./given";
 import { heardState } from "./host";
 import { MIN_PASSWORD, giveCommon, passwordProblem } from "./password";
 import { KEY_STORES_OFFERED, freeUp, keeperFailed, type KeyStoreAnswer, type KeyStoreCall, type KeyStoreError, type KeyStoreKind, likelyStore } from "./keyStore";
+import { dropTry, forgetMoveTries, moveTries, noteTry, type MoveTry } from "./moveTries";
 import { noAnswer, refusalOf } from "./refusal";
 import { ShutOut, afterFailing, anyDoorOf, asksFirst, doorOf, doubt, enter, fetch, isHidden, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./ways";
 
@@ -316,20 +317,23 @@ class Problem extends Error {
   wait?: number;
 }
 
-/// Runs `make`, by which the server makes the account `name`, which the page
-/// hears first. An error that leaves open whether it did, as no answer came or
-/// this device failed after a yes, says so: the account may be there. So may
-/// it where the server no longer knows the sign-up it is to finish: a browser
-/// sends a request again by itself whose answer was lost, and the first one
-/// used the sign-up up.
-async function maybeMade<T>(name: string, make: () => Promise<T>): Promise<T> {
-  postMessage({ type: "making", name } satisfies Push);
+/// Runs `make`, by which the server makes the account, for a move the one in
+/// `move`, which is kept until that is settled (moveTries.ts). An error that
+/// leaves open whether it did, as no answer came or this device failed after a
+/// yes, says so: the account may be there. So may it where the server no
+/// longer knows the sign-up it is to finish: a browser sends a request again
+/// by itself whose answer was lost, and the first one used the sign-up up.
+async function maybeMade<T>(move: Pick<MoveTry, "name" | "by"> | null, make: () => Promise<T>): Promise<T> {
+  const id = move && (await noteTry(move.name, move.by));
   try {
     return await make();
   } catch (error) {
     const usedUp = error instanceof Problem && error.status === 400 && error.code === "NOT_FOUND";
     if (usedUp) throw new Problem("The server's answer was lost, or this took too long. Try again.", "MAYBE_MADE");
-    if (error instanceof Problem && error.status !== undefined && error.status < 500) throw error;
+    if (error instanceof Problem && error.status !== undefined && error.status < 500) {
+      if (id) await dropTry(id);
+      throw error;
+    }
     throw new Problem(error instanceof Problem ? error.message : plainly(error), "MAYBE_MADE");
   }
 }
@@ -14589,6 +14593,8 @@ async function finishAccount(state: Saved, session: { token: string }) {
   }
   // No state saved before this one holds a text still to be sent.
   opened = true;
+  // Whoever moved here is in.
+  await forgetMoveTries();
 }
 
 /// The home's connection: its community, or, for an account in none
@@ -15227,7 +15233,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         item: await passkeyWrapItem(request.credentialId),
         ciphertext: wrap_for_passkey(made.vaultKey, request.prfOutput, request.credentialId),
       });
-      await maybeMade(c.name, async () => {
+      await maybeMade("move" in c.admission ? { name: c.name, by: "passkey" } : null, async () => {
         const signedIn = await api<{ token: string }>("/v1/account/passkey/register/finish", {
           ceremony: c.ceremony,
           credential: request.credential,
@@ -15266,7 +15272,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
           ciphertext: wrap_for_password(made.vaultKey, finished.exportKey),
         });
         made.state.keyStore = true;
-        await maybeMade(name, async () => {
+        await maybeMade("move" in admission ? { name, by: "password" } : null, async () => {
           const signedIn = await api<{ token: string }>("/v1/account/password/register/finish", {
             ceremony: started.ceremony,
             upload: finished.upload,
@@ -16153,6 +16159,12 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return await linkCode();
     case "linkFinish":
       return await linkFinish();
+    case "moveTries":
+      if (request.has && (await moveTries()).length === 0) await noteTry(request.has, "unknown");
+      return await moveTries();
+    case "forgetMoveTries":
+      await forgetMoveTries();
+      return null;
     case "linkKept":
       return await linkKept();
     case "linkUse":

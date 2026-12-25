@@ -103,6 +103,7 @@ import { ReportDialog, ReportsDialog } from "./Reports";
 import { WaitingDialog, waitingIn } from "./Waiting";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { P } from "./permissions";
+import type { MoveTry } from "./moveTries";
 import { moveIsOpen, sayMaking } from "./phoneMove";
 import { plain } from "./markdown";
 import { fold, type Shown } from "./rich";
@@ -557,6 +558,47 @@ function Lost({ onDone, onWithout }: { onDone: () => void; onWithout: () => void
   );
 }
 
+/// What this device keeps of tries to move an account here that got no clear
+/// answer (moveTries.ts), the last one first, or null until that is read, and
+/// what reads it again. Not `wanted`: none.
+/// `has`: the server just said that the account is here, asked for that name.
+function useMoveTries(wanted: boolean): [MoveTry[] | null, (has?: string) => Promise<MoveTry[]>] {
+  const [tries, setTries] = useState<MoveTry[] | null>(null);
+  async function look(has?: string) {
+    const now = wanted ? ((await client.request<MoveTry[] | null>({ op: "moveTries", has }).catch(() => null)) ?? []) : [];
+    setTries(now);
+    return now;
+  }
+  useEffect(() => void look(), [wanted]);
+  return [tries, look];
+}
+
+/// Whether the server said that the account is here, and all this device knows.
+const isUnknown = (tries: MoveTry[]) => tries.every((t) => t.by === "unknown");
+
+/// How to get in to the account that one of `tries` may have made here. A
+/// server that has the account refuses to start on another one. So the last
+/// try is the likeliest, and an earlier one made it only if its request was
+/// still on its way as the next one started.
+function signInAs(tries: MoveTry[]): string {
+  // It may be from an earlier move or an earlier home, with a name of its own.
+  if (isUnknown(tries)) {
+    const { name } = tries[0];
+    return `sign in at ${location.hostname}. If you had an account here before, use the name and password it had. If you tried this move before, its name is ${name}, or ${name} with a number after it.`;
+  }
+  const ways = new Map<string, MoveTry[]>();
+  for (const t of tries.filter((t) => t.by !== "unknown")) ways.set(`${t.by} ${t.name}`, [...(ways.get(`${t.by} ${t.name}`) ?? []), t]);
+  const [last, ...earlier] = [...ways.values()].map((same) => {
+    const by = same[0].by === "passkey" ? "the passkey you made" : same.length > 1 ? "one of the passwords you chose" : "the password you chose";
+    return `as ${same[0].name}, with ${by} when no answer came`;
+  });
+  return `sign in at ${location.hostname} ${last}.${earlier.length > 0 ? ` If that isn't accepted, sign in ${earlier.join(", or ")}.` : ""}`;
+}
+
+const SAY_MOVED = "If you're asked whether you moved your account, say that you did.";
+
+const wasReloaded = () => (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined)?.type === "reload";
+
 /// Signs this browser in to an account whose home is this server, by
 /// passkey or by name and password. From an invite page, `inviteCode`
 /// joins that invite's community once signed in. `second` when the screen
@@ -586,6 +628,24 @@ function SignIn({
   const [error, setError] = useState<string | null>(null);
   /// What the server left out, where that stopped the sign-in.
   const [missing, setMissing] = useState<string | null>(null);
+  // Signed in already, somebody has their account.
+  const [tries, lookAtTries] = useMoveTries(own === undefined);
+  const unclear = !!tries?.length && (
+    <Notice
+      kind="warning"
+      still
+      action={
+        <button type="button" onClick={() => void client.request({ op: "forgetMoveTries" }).then(() => lookAtTries())}>
+          Don't show again
+        </button>
+      }
+    >
+      {isUnknown(tries)
+        ? "The server said that you already have an account here. To use it, "
+        : "The account you were moving here may have been made, though no answer came. To find out, "}
+      {signInAs(tries)} If the server can't be reached, try again later. {SAY_MOVED}
+    </Notice>
+  );
   const stopped = (e: unknown) => {
     if (!(e instanceof WorkerError && e.code === "LISTS_OLDER")) return false;
     setMissing(e.message);
@@ -672,6 +732,7 @@ function SignIn({
   if (!password) {
     return (
       <div className="stack sign-in">
+        {unclear}
         <button className={second ? "wide" : "primary"} onClick={() => void withPasskey()} disabled={busy !== null}>
           {busy ?? "Sign in with your passkey"}
         </button>
@@ -690,6 +751,7 @@ function SignIn({
   }
   return (
     <form onSubmit={withPassword} className="stack sign-in">
+      {unclear}
       <label>
         <span>Your name here</span>
         <input
@@ -1533,14 +1595,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
   /// person chose instead, and the one the account got.
   const [given, setGiven] = useState(moving ? moving.address.split("@")[0] : "");
   const [chosen, setChosen] = useState<string | null>(null);
-  /// The name the server was last asked to make a moving account under:
-  /// another where `given` is taken there.
-  const [asked, setAsked] = useState<string | null>(null);
-  const askedNow = useRef("");
-  /// The tries of a move that got no clear answer, the last one first, by the
-  /// name and what signs in (null: a passkey). One of them may have made the
-  /// account.
-  const unanswered = useRef<{ name: string; password: string | null }[]>([]);
+  const [tries, lookAtTries] = useMoveTries(moving !== null);
   const [communityName, setCommunityName] = useState("");
   const [password, setPassword] = useState("");
   const [stage, setStage] = useState<Stage>({ step: "form" });
@@ -1592,15 +1647,6 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
     };
   }, [name, moving !== null]);
 
-  useEffect(() => {
-    if (!moving) return;
-    return client.onMaking((name) => {
-      askedNow.current = name;
-      setAsked(name);
-      sayMaking("making", name);
-    });
-  }, [moving !== null]);
-
   /// The account is made, under the name `got`.
   function made(got: string, password?: string) {
     if (password !== undefined && got !== (chosen ?? given)) offerToKeep(got, password);
@@ -1621,32 +1667,20 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
   }
 
   /// Where an account that moves here may have been made though no answer
-  /// said so, at this try (which signs in by `password`, or null: a passkey) or
-  /// an earlier one: what to do then.
-  function notMade(error: unknown, password: string | null): string | null {
+  /// said so, at this try or an earlier one: what to do then.
+  async function notMade(error: unknown): Promise<string | null> {
     if (!moving) return null;
-    const maybe = error instanceof WorkerError && error.code === "MAYBE_MADE";
-    if (maybe) {
-      const now = { name: askedNow.current, password };
-      unanswered.current = [now, ...unanswered.current.filter((t) => t.name !== now.name || t.password !== password)];
-    }
-    // A server that has the account refuses to start on another one. So the
-    // last try is the likeliest, and an earlier one made it only if its
-    // request was still on its way as the next one started.
-    const [last, ...earlier] = unanswered.current;
-    sayMaking(maybe ? "unsure" : "failed", last?.name);
-    setAsked(last?.name ?? null);
-    if (!last) return null;
-    const as = (t: typeof last) =>
-      `as ${t.name}, with the ${t.password === null ? "passkey you made" : t.password === password ? "password you chose" : "password you chose before, not the one you entered now"}`;
-    const then =
-      `close this window and sign in at ${location.hostname} ${as(last)}.` +
-      (earlier.length > 0 ? ` If that isn't accepted, sign in ${earlier.map((t) => `as ${t.name}, with the ${t.password === null ? "passkey" : "password"} of that earlier try`).join(", or ")}.` : "") +
-      " If you're asked whether you moved your account, say that you did.";
     const said = (error as Error).message;
-    return /already have an account here/.test(said)
-      ? `Your account was made here, though no answer came. Now ${then}`
-      : `${said} Your account may have been made here ${maybe ? "all the same" : "by an earlier try"}. Try again. If you then hear that it was, ${then}`;
+    const has = /already have an account here/.test(said);
+    const maybe = error instanceof WorkerError && error.code === "MAYBE_MADE";
+    const now = await lookAtTries(has ? given : undefined);
+    sayMaking(has || maybe || now.length > 0 ? "unsure" : "failed");
+    // Where this device can't keep any, only what the server said is left.
+    const next = now.length > 0 ? ` close this window and ${signInAs(now)} ${SAY_MOVED}` : ` close this window and sign in at ${location.hostname}. ${SAY_MOVED}`;
+    if (has) return `${isUnknown(now) ? "You already have an account here." : "Your account was made here, though no answer came."} Now${next}`;
+    if (!maybe && now.length === 0) return null;
+    if (!maybe && isUnknown(now)) return said;
+    return `${said} Your account may have been made here ${maybe ? "all the same" : "by an earlier try"}. Try again. If you then hear that it was,${next}`;
   }
 
   async function submit(event: FormEvent) {
@@ -1661,11 +1695,11 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
         return;
       }
       setStage({ step: "working" });
-      if (moving) sayMaking("making", asked ?? given);
+      if (moving) sayMaking("making");
       try {
         made(await client.request<string>({ op: "passwordRegister", displayName: name, admission, password, ...extra }), password);
       } catch (e) {
-        const said = notMade(e, password);
+        const said = await notMade(e);
         if (linkSpent(e)) return;
         setStage({ step: "password", reason: "" });
         setError(said ?? (e as Error).message);
@@ -1683,10 +1717,10 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
       setStage({ step: "passkey" });
       const passkey = await makePasskey(options);
       setStage({ step: "working" });
-      if (moving) sayMaking("making", asked ?? given);
+      if (moving) sayMaking("making");
       made(await client.request<string>({ op: "passkeyFinish", ...passkey }));
     } catch (e) {
-      const said = notMade(e, null);
+      const said = await notMade(e);
       if (linkSpent(e)) return;
       if (e instanceof NoPrf) {
         setUsePassword(true);
@@ -1810,7 +1844,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
         </label>
         )}
         {(given || chosen !== null) && (
-          <SignInName shown={asked ?? given} wanted={chosen} onChoose={moving ? undefined : setChosen} disabled={busy} />
+          <SignInName shown={tries?.find((t) => t.by !== "unknown")?.name ?? given} wanted={chosen} onChoose={moving ? undefined : setChosen} disabled={busy} />
         )}
         {passwordMode && (
           <label>
@@ -1834,6 +1868,14 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
         )}
         {error && (
           <Notice kind="error">{error}</Notice>
+        )}
+        {!error && !busy && !!tries?.length && (
+          <Notice kind="warning" still>
+            {isUnknown(tries)
+              ? "When you tried this before, the server said that you already have an account here. Try again, or close this window and "
+              : "When you tried this before, no answer came, so your account may have been made here already. Try again, or close this window and "}
+            {signInAs(tries)} {SAY_MOVED}
+          </Notice>
         )}
         <button className="primary" type="submit" disabled={!ready || busy}>
           {stage.step === "passkey"
@@ -1887,6 +1929,11 @@ function MoveHere({ onDone }: { onDone: () => void }) {
   const [error, setError] = useState<string | null>(null);
   // One route for the form, whose effects run once per route.
   const making = useMemo<Making | null>(() => account && { page: "moving", ...account }, [account]);
+  const [tries] = useMoveTries(true);
+  // The app hears how it stands from the first: it may know of an earlier try.
+  useEffect(() => {
+    if (tries) sayMaking(tries.length > 0 ? "unsure" : "failed");
+  }, [tries]);
   useEffect(() => {
     const opener = window.opener as Window | null;
     if (!opener) {
@@ -1904,6 +1951,25 @@ function MoveHere({ onDone }: { onDone: () => void }) {
     opener.postMessage({ type: "moose-move-ready" }, "*");
     return () => window.removeEventListener("message", listener);
   }, []);
+  // The account's page gives its keys once: loaded anew, this one gets none.
+  if (!offer && !account && wasReloaded()) {
+    return (
+      <Centered>
+        <Logo />
+        <h1>This move can't go on</h1>
+        {tries?.length ? (
+          <p>
+            {isUnknown(tries)
+              ? "When you tried this, the server said that you already have an account here. Close this window and "
+              : "No answer came when you tried this, so your account may have been made here. To find out, close this window and "}
+            {signInAs(tries)} If the server can't be reached, try again later. {SAY_MOVED}
+          </p>
+        ) : (
+          <p className="muted">This page was loaded again. Close this window, then start the move again.</p>
+        )}
+      </Centered>
+    );
+  }
   if (error) {
     return (
       <Centered>

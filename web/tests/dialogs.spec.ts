@@ -279,14 +279,18 @@ test("a page that offers an account to move here is named, and nothing is taken 
           self.asked.push([request.op, request.from]);
           if (request.op === "passwordRegister") return (() => {
             const [name, message, code] = [
-              ["ada", "No room here."],
+              [null, "No room here."],
               ["ada1111", "No answer.", "MAYBE_MADE"],
               ["ada2222", "No answer.", "MAYBE_MADE"],
               [null, "You already have an account here. Sign in to it instead."],
+              [null, "You already have an account here. Sign in to it instead."],
             ][self.asked.filter(([op]) => op === "passwordRegister").length - 1];
-            if (name) postMessage({ type: "making", name });
+            self.answersNow = () => answers;
+            if (name) answers.moveTries = [{ id: name, name, by: "password", at: Date.now() }, ...(answers.moveTries ?? [])];
             postMessage({ id, reply: { ok: false, message, code } });
           })();
+          // As the worker, which keeps that the server said so.
+          if (request.op === "moveTries" && request.has && !answers.moveTries.length) answers.moveTries = [{ id: "x", name: request.has, by: "unknown", at: Date.now() }];
           postMessage({ id, reply: { ok: true, value: answers[request.op] ?? null } });
         };`,
     }),
@@ -312,27 +316,80 @@ test("a page that offers an account to move here is named, and nothing is taken 
   expect(await taken()).toEqual([["moveTake", "http://old.example"]]);
   const appHeard = () => here.evaluate(() => (globalThis as unknown as { appHeard: string[] }).appHeard);
   await here.getByLabel("Choose a password").fill("correct horse battery staple");
-  expect(await appHeard()).toEqual([]);
+  // The app hears from the start that nothing is unclear.
+  await expect.poll(appHeard).toEqual(["failed"]);
   await here.getByRole("button", { name: "Move here" }).click();
   await expect(here.getByRole("alert")).toContainText("No room here.");
-  expect(await appHeard()).toEqual(["making ada", "making ada", "failed"]);
+  expect(await appHeard()).toEqual(["failed", "making", "failed"]);
   await expect(here.getByRole("alert")).not.toContainText("all the same");
   await here.getByRole("button", { name: "Move here" }).click();
   await expect(here.getByRole("alert")).toContainText("No answer. Your account may have been made here all the same.");
-  expect(await appHeard()).toEqual(["making ada", "making ada", "failed", "making ada", "making ada1111", "unsure ada1111"]);
+  expect(await appHeard()).toEqual(["failed", "making", "failed", "making", "unsure"]);
   // The name was taken: the one asked for shows, and is the one said.
   await expect(here.getByLabel("You'll sign in as")).toHaveValue("ada1111");
-  await expect(here.getByRole("alert")).toContainText("as ada1111, with the password you chose.");
+  await expect(here.getByRole("alert")).toContainText("as ada1111, with the password you chose when no answer came.");
   // Another password, and no answer again: either try may have made it.
   await here.getByLabel("Choose a password").fill("another horse battery staple");
   await here.getByRole("button", { name: "Move here" }).click();
-  await expect(here.getByRole("alert")).toContainText("as ada2222, with the password you chose. If that isn't accepted, sign in as ada1111, with the password of that earlier try.");
+  await expect(here.getByRole("alert")).toContainText("as ada2222, with the password you chose when no answer came. If that isn't accepted, sign in as ada1111, with the password you chose when no answer came.");
   await here.getByLabel("Choose a password").fill("a third horse battery staple");
   await here.getByRole("button", { name: "Move here" }).click();
   await expect(here.getByRole("alert")).toContainText("Your account was made here, though no answer came.");
-  await expect(here.getByRole("alert")).toContainText("as ada2222, with the password you chose before, not the one you entered now.");
-  // The app names the same one.
-  expect((await appHeard()).at(-1)).toBe("failed ada2222");
+  await expect(here.getByRole("alert")).toContainText("as ada2222, with the password you chose when no answer came.");
+  expect((await appHeard()).at(-1)).toBe("unsure");
+  // Told no more of them, the page can only say how it may be called.
+  await here.workers()[0].evaluate(() => ((self as any).answersNow().moveTries = []));
+  await here.getByRole("button", { name: "Move here" }).click();
+  await expect(here.getByRole("alert")).toContainText("You already have an account here. Now close this window and sign in at localhost. If you had an account here before, use the name and password it had. If you tried this move before, its name is ada, or ada with a number after it.");
+  expect((await appHeard()).at(-1)).toBe("unsure");
+});
+
+/// Keeps tries to move here on this device, as the worker does (moveTries.ts):
+/// each its name, what signs in, and how many days ago it was.
+const keepTries = (page: Page, tries: [string, "password" | "passkey" | "unknown", number][]) =>
+  page.evaluate(
+    (tries) =>
+      new Promise<void>((done, failed) => {
+        const opening = indexedDB.open("moose-move-tries", 1);
+        opening.onupgradeneeded = () => void opening.result.createObjectStore("tries", { keyPath: "id" });
+        opening.onerror = () => failed(opening.error);
+        opening.onsuccess = () => {
+          const tx = opening.result.transaction("tries", "readwrite");
+          for (const [name, by, days] of tries) tx.objectStore("tries").put({ id: crypto.randomUUID(), name, by, at: Date.now() - days * 86_400_000 });
+          tx.oncomplete = () => (opening.result.close(), done());
+        };
+      }),
+    tries,
+  );
+const triesKept = (page: Page) => page.evaluate(async () => (await indexedDB.databases()).some((d) => d.name === "moose-move-tries"));
+
+test("the sign-in page says that a move here may have made the account, until told not to or for 30 days", async ({ page }) => {
+  await page.goto("/");
+  const told = page.getByText("The account you were moving here may have been made", { exact: false });
+  const form = page.getByRole("heading", { name: "Already have an account here?" });
+  await expect(form).toBeVisible({ timeout: 30_000 });
+  await expect(told).toHaveCount(0);
+  // Looking makes nothing.
+  expect(await triesKept(page)).toBe(false);
+
+  await keepTries(page, [["ada1111", "password", 3], ["ada1111", "password", 2], ["ada2222", "passkey", 1], ["ada", "password", 31]]);
+  await page.reload();
+  await expect(told).toContainText("as ada2222, with the passkey you made when no answer came. If that isn't accepted, sign in as ada1111, with one of the passwords you chose when no answer came.");
+  await expect(told).toContainText("say that you did");
+  await expect(told).not.toContainText("as ada,");
+  await page.getByRole("button", { name: "Don't show again" }).click();
+  await expect(told).toHaveCount(0);
+  await expect.poll(() => triesKept(page)).toBe(false);
+  await page.reload();
+  await expect(form).toBeVisible({ timeout: 30_000 });
+  await expect(told).toHaveCount(0);
+
+  // Where the server said so, and nothing here says how that came.
+  await keepTries(page, [["ada", "unknown", 1]]);
+  await page.reload();
+  await expect(page.getByText("The server said that you already have an account here.", { exact: false })).toContainText(
+    "If you had an account here before, use the name and password it had. If you tried this move before, its name is ada, or ada with a number after it.",
+  );
 });
 
 test("a device signed out, removed or erased leaves no setting and no push subscription in its browser", async ({ page }) => {
@@ -343,12 +400,16 @@ test("a device signed out, removed or erased leaves no setting and no push subsc
     navigator.serviceWorker.getRegistration = async () =>
       ({ pushManager: { getSubscription: async () => subscription } }) as unknown as ServiceWorkerRegistration;
   });
-  const keep = () => page.evaluate(() => localStorage.setItem("moose.callVolumes", '{"ana":0.5}'));
+  const keep = async () => {
+    await page.evaluate(() => localStorage.setItem("moose.callVolumes", '{"ana":0.5}'));
+    await keepTries(page, [["ada", "password", 0]]);
+  };
   const gone = async (way: string) => {
     await expect.poll(() => ended, `${way}: the subscription`).toBe(1);
     // Read again where the page loads itself meanwhile.
     const kept = () => page.evaluate(() => localStorage.getItem("moose.callVolumes")).catch(() => "loading");
     await expect.poll(kept, `${way}: the settings`).toBeNull();
+    await expect.poll(() => triesKept(page).catch(() => true), `${way}: the tries to move here`).toBe(false);
     ended = 0;
   };
 

@@ -2,6 +2,8 @@ package io.github.commvnist.moose;
 
 import android.annotation.SuppressLint;
 import android.app.AlertDialog;
+import android.content.Context;
+import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.net.Uri;
@@ -34,6 +36,7 @@ import androidx.webkit.WebMessageCompat;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 import java.util.HashSet;
+import java.util.Objects;
 import java.util.Set;
 
 /**
@@ -50,7 +53,10 @@ import java.util.Set;
  *
  * The window's own page says as `mooseMoving` when it starts to make the
  * account ("making"), and when that failed ("failed") or no answer came to it
- * ("unsure"); and after that word the name it is made under, or may have been.
+ * ("unsure"), to this try or to one before. It says one of the last two as it
+ * opens, too: that server's page keeps such tries (web/src/moveTries.ts), and
+ * says there how to sign in. This app keeps the server, to say so itself where
+ * the window is gone, whatever ended it.
  */
 final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener {
     private static final String NAME = "mooseMove";
@@ -62,7 +68,10 @@ final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener 
     private static final String FAILED = "failed";
     private static final String UNSURE = "unsure";
 
+    private static final String UNCLEAR = "unclear-move";
+
     private final AppCompatActivity activity;
+    private final SharedPreferences kept;
     private final WebView view;
     private final AppWebViewClient client;
     private final Servers servers;
@@ -76,15 +85,12 @@ final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener 
     /** Whether the window took up the page it was opened for. */
     private boolean began;
     private AlertDialog question;
-    /** The name the account may have been made under. */
-    private String name = "";
-    /** What to say where the account may have been made as Android ended the activity with its window: the next one does. */
-    private static String unsure;
     /** What the person asked the app for while it only waited to open the new home. */
     private Runnable then;
 
     MoveWindow(AppCompatActivity activity, WebView view, AppWebViewClient client, Servers servers, HomeNetwork home) {
         this.activity = activity;
+        this.kept = activity.getSharedPreferences("moose", Context.MODE_PRIVATE);
         this.view = view;
         this.client = client;
         this.servers = servers;
@@ -111,11 +117,9 @@ final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener 
         if (from == page) {
             main.post(() -> {
                 if (from != page) return;
-                String[] words = said.split(" ", 2);
-                if (words.length > 1) name = words[1];
-                if (words[0].equals(MAKING)) moves.making(true);
-                else if (words[0].equals(FAILED)) moves.making(false);
-                else if (words[0].equals(UNSURE)) moves.lost();
+                if (said.equals(MAKING)) moves.making();
+                else if (said.equals(FAILED)) moves.failed();
+                else if (said.equals(UNSURE)) moves.lost();
             });
         } else if (said.startsWith(OPEN)) {
             asker = reply;
@@ -142,24 +146,25 @@ final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener 
 
     void destroyed() {
         asker = null;
-        if (moves.to() != null && !moves.arrived() && (moves.unsure() || !moves.mayStop())) unsure = unsureWhy();
+        endQuestion();
         moves.stop();
         main.removeCallbacksAndMessages(null);
     }
 
-    /** Says what the last activity could not. */
+    /** Says where an account may have been made in a window that ended before its person read of it: at each start, until they did. */
     void started() {
-        if (unsure == null) return;
-        new AlertDialog.Builder(activity)
+        String at = moves.owed();
+        if (at == null || (question != null && question.isShowing())) return;
+        question = new AlertDialog.Builder(activity)
                 .setTitle(R.string.move_unsure_title)
-                .setMessage(unsure)
-                .setPositiveButton(android.R.string.ok, null)
+                .setMessage(unsureWhy(at))
+                .setPositiveButton(android.R.string.ok, (dialog, which) -> moves.read())
+                .setOnCancelListener(dialog -> moves.read())
                 .show();
-        unsure = null;
     }
 
-    private String unsureWhy() {
-        return activity.getString(R.string.move_unsure_why, Uri.parse(moves.to()).getHost(), name);
+    private String unsureWhy(String at) {
+        return activity.getString(R.string.move_unsure_why, Uri.parse(at).getHost());
     }
 
     /** The app's own page opens a window: true where it gets one. */
@@ -175,7 +180,6 @@ final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener 
     private void show() {
         page = new WebView(activity);
         began = false;
-        name = "";
         // As the app's own view (MainActivity): it shows the same app.
         WebSettings settings = page.getSettings();
         settings.setJavaScriptEnabled(true);
@@ -189,7 +193,10 @@ final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener 
         page.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onCloseWindow(WebView closed) {
-                if (closed == page) main.post(moves::stop);
+                if (closed == page) main.post(() -> {
+                    moves.stop();
+                    started();
+                });
             }
         });
         client.prepare(page, moves.to());
@@ -254,13 +261,16 @@ final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener 
                     .show();
             return;
         }
+        boolean unsure = moves.unsure();
         question = new AlertDialog.Builder(activity)
                 .setTitle(R.string.move_stop_title)
-                .setMessage(moves.unsure() ? unsureWhy() : activity.getString(R.string.move_stop_why))
+                .setMessage(unsure ? unsureWhy(moves.to()) : moves.untouched() ? activity.getString(R.string.move_stop_why) : null)
                 .setPositiveButton(R.string.move_stop, (dialog, which) -> {
                     // The account may be on its way meanwhile.
                     if (!moves.mayStop()) return;
                     moves.stop();
+                    if (unsure) moves.read();
+                    else started();
                     next.run();
                 })
                 .setNegativeButton(R.string.move_go_on, null)
@@ -309,6 +319,17 @@ final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener 
     }
 
     // What Moves needs of Android.
+
+    @Override
+    public String unclear() {
+        return kept.getString(UNCLEAR, null);
+    }
+
+    @Override
+    public void unclear(String origin) {
+        // At once: the app may be ended right after.
+        if (!Objects.equals(origin, unclear())) kept.edit().putString(UNCLEAR, origin).commit();
+    }
 
     @Override
     public void windows(boolean may) {

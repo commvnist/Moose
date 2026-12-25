@@ -44,7 +44,7 @@
     <string name="move_stop_title">Stop the move?</string>
     <string name="move_stop_why">Until you choose \"Move here\", nothing has changed: your account stays where it is.</string>
     <string name="move_unsure_title">Did your account move?</string>
-    <string name="move_unsure_why">Your account may have been made at %1$s. To find out, open that server in Moose and sign in as %2$s with the password you chose. If the server can\'t be reached, try again later: until then it isn\'t certain. If you\'re asked whether you moved your account there, say that you did.</string>
+    <string name="move_unsure_why">Your account may already be at %1$s. To find out, open that server in Moose: its page says how to sign in. If you\'re asked whether you moved your account, say that you did.</string>
     <string name="move_making_title">Your account is moving</string>
     <string name="move_making_why">It is being made at %s now. If you stopped halfway, this phone could be left without it. If no answer comes within a minute, you can stop.</string>
     <string name="move_go_on">Go on</string>

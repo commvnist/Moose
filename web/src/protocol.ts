@@ -358,6 +358,11 @@ export type Request =
   /// On the new home's page: takes what comes on `port`, sent by a page of
   /// the origin `from`, and says which account it is.
   | { op: "moveTake"; port: MessagePort; from: string }
+  /// The tries to make a moving account here that got no clear answer
+  /// (`MoveTry[]`, moveTries.ts), and an end to telling of them. `has`: the
+  /// server just said that the account is here, asked for one of that name.
+  | { op: "moveTries"; has?: string }
+  | { op: "forgetMoveTries" }
   /** Links this browser from a signed-in device: `linkStart` answers the
    * link and its QR code (SVG), `linkCode` the code to type there once
    * that device opened the link, `linkFinish` the address of the account
@@ -1754,8 +1759,6 @@ export type Push =
   | { type: "removed"; keysChanged: boolean }
   /// Another tab locked this device: reload into the unlock screen.
   | { type: "reload" }
-  /// The server is now asked to make the account, under this name.
-  | { type: "making"; name: string }
   /// Asks the page to call the system's key store, and answer by
   /// `systemAnswer`.
   | { type: "system"; id: number; call: KeyStoreCall; bytes?: Uint8Array };

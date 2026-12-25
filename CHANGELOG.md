@@ -31,7 +31,8 @@ doesn't exist.
   reached it while it was thought to be out of reach, it may refuse the
   takeover, whoever sent the message.
 - **If the new server's last answer is lost, "Move home" now says that your
-  account may have been made there,** and which name to sign in with. Also on the
+  account may have been made there,** and which name to sign in with. So does
+  that server's sign-in page on the same device, for up to 30 days. Also on the
   website and in the desktop app.
 
 ### Fixed
