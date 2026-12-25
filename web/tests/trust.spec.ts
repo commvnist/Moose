@@ -778,6 +778,84 @@ test("a friend who moved home and then changed keys while the app was closed is 
   });
 });
 
+type Follow = { old: string; next: string; at: number };
+type Account = { friends: { identity: string; address: string }[]; follows?: Follow[] };
+
+/// The account `page`'s browser keeps, with `follows` put in it first where
+/// they are given.
+function accountOf(page: Page, follows?: Follow[]): Promise<Account> {
+  return page.evaluate(async (follows) => {
+    const done = <T,>(r: IDBRequest<T>) =>
+      new Promise<T>((resolve, reject) => {
+        r.onsuccess = () => resolve(r.result);
+        r.onerror = () => reject(r.error);
+      });
+    const db = await done(indexedDB.open("moose"));
+    const kv = (mode?: IDBTransactionMode) => db.transaction("kv", mode).objectStore("kv");
+    const key = (await done(kv().get("key"))) as CryptoKey;
+    const sealed = (await done(kv().get("account"))) as { iv: BufferSource; data: ArrayBuffer };
+    const account = JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv: sealed.iv }, key, sealed.data)));
+    if (follows) {
+      account.follows = follows;
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const data = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(JSON.stringify(account)));
+      await done(kv("readwrite").put({ iv, data }, "account"));
+    }
+    db.close();
+    return account as Account;
+  }, follows);
+}
+
+test("a key that a community and a home give a friend, but not their recovery key, never reaches the inbox, and is asked about for a month at most", async ({ browser }) => {
+  test.setTimeout(300_000);
+  const posing = new Server(browser, "kepposing", PORT + 382, "kepa");
+  try {
+    await posing.start();
+    await twoServers(browser, "kep", 380, async (a, b, ada, ben) => {
+      await adds(ben, `ada@${a.host}`);
+      await accepts(ada, "Ben");
+      await befriended(ben, "Ada");
+      // Another Ada, whose key a friend of theirs knows.
+      const other = await posing.founded("Book club", "Ada");
+      const zoe = await posing.joined(await inviteOf(other), "Book club", "Zoe");
+      await adds(zoe, `ada@${a.host}`);
+      await accepts(other, "Zoe");
+      await befriended(zoe, "Ada");
+      const next = (await accountOf(zoe)).friends[0].identity;
+      const lie = Buffer.from(await (await fetch(`http://127.0.0.1:${PORT + 382}/.well-known/moose/id/ada`)).arrayBuffer());
+
+      const friends = () => accountOf(ben).then((s) => s.friends.map((f) => f.identity));
+      const [old] = await friends();
+      expect(next).not.toBe(old);
+      await ben.context().route(asksFor("ada", a), (route) => route.fulfill({ status: 200, contentType: "application/x-protobuf", headers: { "access-control-allow-origin": "*" }, body: lie }));
+      const letIn: string[] = [];
+      await ben.context().route((url) => url.pathname.includes("/v1/inbox/contacts/"), (route) => {
+        if (route.request().method() === "PUT") letIn.push(route.request().url());
+        return route.continue();
+      });
+      const from = async (at: number) => {
+        await ben.goto(`${b.origin}/healthz`);
+        await accountOf(ben, [{ old, next, at }]);
+        await ben.goto(b.origin);
+      };
+      await from(Date.now());
+      await expect(twoKeys(ben)).toBeVisible({ timeout: 60_000 });
+      // Longer than it takes to follow one.
+      await ben.waitForTimeout(5_000);
+      expect(letIn).toEqual([]);
+      expect(await friends()).toEqual([old]);
+      expect((await accountOf(ben)).follows).toHaveLength(1);
+
+      await from(Date.now() - 31 * DAY);
+      await expect.poll(async () => (await accountOf(ben)).follows, { timeout: 60_000 }).toEqual([]);
+      expect(letIn).toEqual([]);
+      expect(await friends()).toEqual([old]);
+    });
+  } finally {
+    await posing.stop();
+  }
+});
+
 test("a friend's changed keys hold messages back only for whoever chose so for every friend", async ({ browser }) => {
   test.setTimeout(240_000);
   const server = new Server(browser, "strict", PORT + 350);
