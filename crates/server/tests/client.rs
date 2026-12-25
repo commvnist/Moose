@@ -3844,6 +3844,47 @@ async fn a_text_sent_before_a_pause_is_known_waits_once_it_is() {
 const TEN_MINUTES_MS: u64 = 10 * 60 * 1000;
 
 /// A server that takes its time to say whom it saw.
+/// The most the first message after opening may take where the server
+/// answers at once.
+const AT_ONCE: Duration = Duration::from_secs(2);
+
+/// The app reads whether its person appears offline from their account, which
+/// may take longer than writing something.
+#[tokio::test]
+async fn the_first_text_after_opening_goes_at_once_in_a_private_channel() {
+    let (server, owner, mut owner_peer, bob_peer, general) = with_bob().await;
+    make_private(&server, &owner, general, bob_peer.engine.identity()).await;
+    let mut bob_peer = reconnect(&server, bob_peer, 0, Double::default()).await;
+    bob_peer.engine.use_statuses();
+    let signed_in = |e: &Event| matches!(e, Event::SignedIn { .. });
+    bob_peer.until(signed_in).await;
+    let clock = bob_peer.clock();
+    bob_peer.engine.send_text(general, "good morning", clock);
+    let sent = tokio::time::timeout(AT_ONCE, bob_peer.text(general, "good morning"));
+    alongside(&mut owner_peer, sent)
+        .await
+        .expect("sent at once");
+}
+
+#[tokio::test]
+async fn the_first_text_after_opening_goes_at_once_in_a_group() {
+    let (server, _owner, mut owner_peer, _, mut bob_peer, space, chat) = group_conversation().await;
+    let group = bob_peer.in_space(space).snapshot();
+    let mut bob_peer = reconnect(&server, bob_peer, 0, Double::default()).await;
+    let signed_in = |e: &Event| matches!(e, Event::SignedIn { .. });
+    bob_peer.until(signed_in).await;
+    let mut group = Engine::restore(&group, DOMAIN).unwrap();
+    group.use_statuses();
+    group.open_space(bob_peer.clock());
+    let now = bob_peer.clock();
+    group.send_text(chat, "good morning", now);
+    bob_peer.spaces.push(group);
+    let sent = tokio::time::timeout(AT_ONCE, bob_peer.text_in(space, chat, "good morning"));
+    alongside(&mut owner_peer, sent)
+        .await
+        .expect("sent at once");
+}
+
 fn slow_to_say() -> Double {
     Double {
         hold_attestations: true,
