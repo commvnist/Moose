@@ -1158,6 +1158,10 @@ button.primary.danger {
   border-top: 1px solid var(--line);
 }
 
+.dialog :is(section, form) > .dialog-section:first-child {
+  margin-top: 0;
+}
+
 .dialog .stack > legend + * {
   margin-top: 0;
 }
@@ -2338,6 +2342,11 @@ button.link.start {
   display: inline-flex;
   vertical-align: -2px;
   margin-left: var(--space-4);
+  color: var(--accent-strong);
+}
+
+.verify button.chosen {
+  background: var(--chosen);
   color: var(--accent-strong);
 }
 

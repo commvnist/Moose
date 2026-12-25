@@ -15,6 +15,26 @@ export const KEY_HERE = "This device still has it: “Save…” under Settings 
 
 const HELPS = "Nobody can make you another. Keep your password or passkey safe, and stay signed in on a second device.";
 
+/// Whether this device can still show a recovery key that nobody saved.
+export const isUnsaved = ({ recoveryState }: Screen) => recoveryState === "plain" || recoveryState === "copy";
+
+export function ReplaceRecoveryKey({ unsaved = false, onReplace }: { unsaved?: boolean; onReplace: () => void }) {
+  return (
+    <Setting
+      name="New recovery key"
+      about={
+        unsaved
+          ? "Make a new one if someone else may have seen this key. This key then stops working."
+          : "Make a new one if someone else may have seen your key. You need the old one for this, which then stops working. If you lost it, nobody can give you a new one."
+      }
+    >
+      <button type="button" aria-label="Replace recovery key…" onClick={onReplace}>
+        Replace…
+      </button>
+    </Setting>
+  );
+}
+
 export function RecoverySetting({
   client,
   screen,
@@ -33,7 +53,7 @@ export function RecoverySetting({
   useEffect(() => void client.request({ op: "refreshRecovery" }).catch(() => {}), [client]);
   const stuck = screen.stuckIn;
   const state = screen.recoveryState;
-  const unsaved = state === "plain" || state === "copy";
+  const unsaved = isUnsaved(screen);
   const typed = screen.recoveryTyped;
   const left = {
     plain: `${typed ? "You typed it here, but haven't said that you saved it." : "Not saved yet. It's the only way back in if you lose your password or passkey."} This device keeps it until ${date(Math.floor(screen.recoveryUntil / 1000))}.`,
@@ -67,18 +87,7 @@ export function RecoverySetting({
           </button>
         )}
       </Setting>
-      <Setting
-        name="New recovery key"
-        about={
-          unsaved
-            ? "Make a new one if someone else may have seen this key. This key then stops working."
-            : "Make a new one if someone else may have seen your key. You need the old one for this, which then stops working. If you lost it, nobody can give you a new one."
-        }
-      >
-        <button type="button" aria-label="Replace recovery key…" onClick={onReplace}>
-          Replace…
-        </button>
-      </Setting>
+      {!unsaved && <ReplaceRecoveryKey onReplace={onReplace} />}
       {stuck.length > 0 && (
         <p className="fine">
           Changing your keys doesn't lock a lost device out of {new Intl.ListFormat("en").format(stuck)}, because

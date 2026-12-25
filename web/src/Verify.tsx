@@ -40,7 +40,7 @@ export function KeyChangeNotice({ client, change }: { client: Client; change: Ke
       {change.name}'s safety number changed. This happens when they change their keys, or when someone else is trying to
       pose as them.{" "}
       {change.hold
-        ? `You verified ${change.name} before, so sending is paused. Check the new number with them, or continue.`
+        ? `${change.verified ? `You verified ${change.name} before, so sending` : "Sending"} is paused. Check the new number with them, or continue.`
         : `Check it with them if it matters.`}
     </Notice>
   );

@@ -169,7 +169,7 @@
 		# the # in the link by itself, and never sends it.
 		@page {
 			method GET HEAD
-			path / /invite /claim /join /link /move
+			path / /invite /claim /join /link /move /friend
 		}
 		handle @page {
 			import way {args[0]}

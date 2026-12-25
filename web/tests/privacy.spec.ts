@@ -118,15 +118,57 @@ async function privacy(page: Page) {
 const askedFor = (page: Page, op: string) =>
   page.workers()[0].evaluate((op) => (self as unknown as { asked: { op: string }[] }).asked.filter((r) => r.op === op), op);
 
-/// The page in both widths, whole.
-async function look(page: Page, name: string) {
+/// The page in both widths, light and dark; `whole`: with all there is to scroll.
+async function look(page: Page, name: string, whole = false) {
   if (!shots) return;
+  const tall = (height: string) =>
+    page.getByRole("dialog", { name: "Settings", exact: true }).evaluate((dialog, height) => {
+      for (const el of [dialog, dialog.querySelector(".settings-surface")] as HTMLElement[])
+        for (const at of ["height", "max-height"]) el.style.setProperty(at, height, "important");
+    }, height);
+
   for (const width of [1280, 390]) {
-    await page.setViewportSize({ width, height: 900 });
-    await page.waitForTimeout(300);
-    await page.screenshot({ path: `${shots}/${name}-${width}.png` });
+    await page.setViewportSize({ width, height: !whole ? 900 : width === 390 ? 2900 : 2400 });
+    // On a phone the settings fill the screen by themselves.
+    if (whole) await tall(width === 390 ? "" : "2300px");
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme });
+      await page.waitForTimeout(400);
+      await page.screenshot({ path: `${shots}/${name}-${width}-${colorScheme}.png` });
+    }
   }
+  if (whole) await tall("");
+  await page.emulateMedia({ colorScheme: "light" });
   await page.setViewportSize({ width: 1280, height: 900 });
+}
+
+const everything = strictOf(STRICT_CHOICES.map((choice) => ({ choice, addedAt: 1 })));
+const locked = { ...lock, pin: true, digits: true, asks: true, idle: 5, remote: true };
+for (const [name, says, changed, answers] of [
+  ["new", "One thing to do", { recoveryState: "plain", recoveryUntil: 1_800_000_000_000, home: home([me], null) }, {}],
+  ["to-do", "One thing to do", { home: { ...home([me, other], null), heardKeys: true, lockLeft: true } as unknown as Screen["home"] }, {}],
+  ["everything", "You're protected", { strict: everything, blocked: { keys: [], people: [{ identity: "b", name: "Mallory", address: "mallory@else.example", since: 1_700_000_000 }] } }, { lockState: locked }],
+] as [string, string, Partial<Screen>, Record<string, unknown>][]) {
+  test(`the page stands whole at both widths: ${name}`, async ({ page }) => {
+    await open(page, changed, answers);
+    const its = await privacy(page);
+    await expect(its.getByRole("region", { name: "How you're protected" })).toContainText(says);
+    // Beside a key still to save, a new one is only among the advanced.
+    const fresh = its.getByRole("button", { name: "Replace recovery key…" });
+    await expect(fresh).toHaveCount(1);
+    const last = its.getByRole("button", { name: "Change keys…" });
+    expect(await fresh.evaluate((a, b) => !!(a.compareDocumentPosition(b!) & Node.DOCUMENT_POSITION_PRECEDING), await last.elementHandle())).toBe(name === "new");
+    await look(page, `164-${name}`, true);
+    await look(page, `165-${name}-top`);
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      expect(await its.evaluate((el) => el.scrollWidth - el.clientWidth), `${width}`).toBeLessThanOrEqual(0);
+    }
+    if (name !== "everything") return;
+    await its.getByRole("button", { name: "Make this stricter: choose…" }).click();
+    await expect(page.getByRole("dialog", { name: "Make this stricter" }).getByRole("checkbox", { checked: true })).toHaveCount(STRICT_CHOICES.length);
+    await look(page, "166-everything-stricter");
+  });
 }
 
 test("the page says that all is well once everything it goes by is", async ({ page }) => {
@@ -156,7 +198,7 @@ test("the most serious notice shows alone over the app, and all of them on the p
   await look(page, "161-one-notice");
   const line = (await privacy(page)).getByRole("region", { name: "How you're protected" });
   await expect(line).toContainText("One thing to do");
-  await expect(line).toContainText("Did you change your account's keys?");
+  await expect(line).toContainText("knows nothing of it. Nothing was deleted here. Did you change them?");
   await expect(line.getByRole("list", { name: "Other notices" })).toContainText("This device isn't locked here yet.");
   await look(page, "161-notices");
 });
@@ -167,19 +209,23 @@ test("a question about the account doesn't wait behind the disk, the server or a
   });
   const at = { ...home([me], null), noPassword: true } as unknown as NonNullable<Screen["home"]>;
   await open(page, { home: at });
+  // Both stand: the more urgent one over the app, the other on the page.
   await expect(page.getByRole("region", { name: "This computer's disk" })).toBeVisible();
+  await expect(page.locator(".shell > .banner")).toHaveCount(1);
+  const its = await privacy(page);
+  await expect(its.getByRole("region", { name: "How you're protected" })).toContainText("disk is almost full");
+  await expect(its.getByRole("region", { name: "How you're protected" })).toContainText("password");
   for (const change of ["newSignIns", "passwordChanged"]) {
     await page.unrouteAll();
     await open(page, { home: { ...at, [change]: { ids: [1], at: 1_700_000_000, device: "Phone" } } as unknown as Screen["home"] });
     await expect(page.locator(".shell > .banner")).toHaveCount(1);
     await expect(page.getByRole("region", { name: /^(New sign-in|Your password)/ })).toBeVisible();
-    await expect(page.getByRole("region", { name: "This computer's disk" })).toHaveCount(0);
   }
 });
 
 test("each stricter choice stands with its cost, and is made alone or with all others", async ({ page }) => {
   await open(page);
-  await (await privacy(page)).getByRole("button", { name: "Make this stricter…" }).click();
+  await (await privacy(page)).getByRole("button", { name: "Make this stricter: choose…" }).click();
   const dialog = page.getByRole("dialog", { name: "Make this stricter" });
   const boxes = dialog.getByRole("checkbox");
   await expect(boxes).toHaveCount(STRICT_CHOICES.length);

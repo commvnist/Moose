@@ -753,7 +753,7 @@ can show it to someone who helps.
 | Someone's right password is refused with "Slow down" | Others are guessing at it. The last 10 places they signed in from can still sign in; a new one can't until it stops, nor can a home connection whose IPv4 address changed | Sign in with a passkey, or go on with a device that is already signed in. |
 | `doctor` says another server changed its key | It was set up anew, or someone else answers under its name | [Ask its owner](other-servers.md#when-another-servers-key-changes) |
 | Someone can't send or get in after a restore | Their app is ahead of the server | [Putting a backup back](#putting-a-backup-back) |
-| You lost the owner's password and every signed-in device | There is no way back into that account yet, also not from the machine | The server runs on, but nobody can manage it as its owner. Now, while you can: sign in on a second device, and give someone you trust a role with Administrator. After a week without the owner, someone can write in a private channel only once two moderators other than themselves have been there. An administrator can make people moderators. If two of your devices made the role at the same moment, delete the one nobody has: Community settings, Roles. |
+| You lost the owner's password and every signed-in device | There is no way back into that account yet, also not from the machine | The server runs on, but nobody can manage it as its owner. Now, while you can: sign in on a second device, and give someone you trust a role with Administrator. After a week without the owner, and without two moderators, people are asked before what they write in a private channel is sent. An administrator can make people moderators. If two of your devices made the role at the same moment, delete the one nobody has: Community settings, Roles. |
 
 **Logs.** `sudo moose logs` shows the server's; add `calls`, `database` or
 `https` for the other parts, and `-f` to go on reading as it writes. Lines
@@ -1090,7 +1090,10 @@ Members turn notifications on in the app's Settings. With the app closed,
 your server wakes their devices with standard Web Push (RFC 8030, 8291 and
 8292): a browser's own push service (Google's for Chrome and Android's
 Chrome, Mozilla's for Firefox, Apple's for Safari) or a UnifiedPush
-distributor such as ntfy delivers it. With those there is nothing to set up,
+distributor such as ntfy delivers it. The Android app fetches it from your
+server itself, over a connection it keeps open
+([record 0018](adr/0018-the-android-app-s-own-line.md)), unless the
+person chooses such an app. With all of these there is nothing to set up,
 and no account with anyone: the server makes its own push key (VAPID) on first
 start and keeps it in the database.
 
@@ -1131,12 +1134,14 @@ after it does. A message from another server
 that comes just as yours restarts may wake nobody either; it is there once the
 app is opened.
 
-**On Android** the app needs another app that delivers pushes, such as ntfy;
-Moose's settings say what to do. If someone clears that app's data, pushes
-come again once they have opened Moose.
+**On Android** a proxy or load balancer in front of your server that ends
+quiet connections should allow at least five minutes: your server writes
+something on such a line every four, or oftener once the app finds that lines
+went dead. A push the app can't fetch waits for a day. Members who chose ntfy or the like get pushes again, after
+that app's data were cleared, once they have opened Moose.
 
-Pushes need outbound HTTPS from the server to the push services, which a
-default install has. The desktop app shows notifications only while it runs.
+Pushes to browsers and through ntfy need outbound HTTPS from the server to
+the push services, which a default install has. The desktop app shows notifications only while it runs.
 
 ### Calls on restricted networks
 

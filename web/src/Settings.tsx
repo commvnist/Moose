@@ -22,6 +22,8 @@ import { Cancelled, NoPrf, lockPasskeyPrf, lockSalt, makeLockPasskey, makePasske
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
 import { phoneMove } from "./phoneMove";
+import { phonePasskey } from "./phonePasskey";
+import { FingerprintLock } from "./phoneSettings";
 import { PrivacySettings, type Part } from "./Privacy";
 import { ProfileSettings } from "./profiles";
 import type { HomeScreen, KeyStoreState, LockState, Request, Screen, ServerTab, SignedIn, SystemState } from "./protocol";
@@ -857,7 +859,8 @@ const saveIdle = (idle: number | null) =>
 // What someone who copies the app's files can do: said only as far as it holds.
 const COPY_OPENS_ALL = "a copy of the app's files opens everything.";
 const COPY_OPENS_NOTHING = {
-  then: "A copy of the app's files can't be opened without it, once traces of the old key are gone from them.",
+  // What stays for a while is said once it's done.
+  then: "A copy of the app's files then can't be opened without it.",
   now: "A copy of the app's files can't be opened without it. For a while after the change, traces of the old key can stay in the files.",
 };
 
@@ -1015,6 +1018,7 @@ function KeptDevice({ state, kind: told, onChanged }: { state: LockState; kind: 
           <small className="muted">For a password or a PIN, before anything here can be read.</small>
         </span>
       </label>
+      <FingerprintLock client={client} state={state} onChanged={onChanged} />
       {state.asks && <LockAgain idle={state.idle} onIdle={(idle) => void run(() => saveIdle(idle).then(onChanged))} />}
       {state.asks && (state.remote || state.remoteOffered) && (
         <Setting name="Remote wipe" about={REMOTE_ABOUT}>
@@ -1135,7 +1139,7 @@ export function KeptByBrowser() {
           }
         >
           <button type="button" aria-label="Ask the browser to keep this device's data" onClick={() => void again()}>
-            Ask
+            Ask my browser
           </button>
         </Setting>
       )}
@@ -1166,7 +1170,8 @@ export function DeviceLock() {
   };
   useEffect(() => {
     void read();
-    void passkeysLikely().then(setOffered);
+    // On a phone, its fingerprint or face does that (FingerprintLock).
+    if (!phonePasskey) void passkeysLikely().then(setOffered);
   }, []);
   if (!state) return null;
   const heading = <h4 className="dialog-section">{inApp ? "This device's data" : "Lock this device"}</h4>;
@@ -1344,6 +1349,7 @@ export function DeviceLock() {
                 {state.pin ? "Change…" : "Add…"}
               </button>
             </Setting>
+            <FingerprintLock client={client} state={state} onChanged={read} />
             {state.passkey && state.pin && (
               <Setting name="Passkey" about="Opens the app, with your PIN or password as the other way in.">
                 <button type="button" aria-label="Remove the passkey…" onClick={() => setMode("removePasskey")}>
@@ -1375,8 +1381,15 @@ export function DeviceLock() {
           <>
             <p className="muted">
               Ask for a PIN, a password or a passkey each time the app opens. A copy of this device's files then can't
-              be opened without it, once traces of the old key are gone from them.
+              be opened without it.
             </p>
+            <details>
+              <summary>Right after you set it</summary>
+              <p className="muted">
+                Traces of the old key can stay in this device's files for a while. Until they're gone, someone who copies
+                the files may still open them.
+              </p>
+            </details>
             {offered && (
               <Setting name="Passkey" about="Your fingerprint, face or security key.">
                 <button type="button" aria-label="Lock with a passkey…" onClick={() => setMode("passkey")}>

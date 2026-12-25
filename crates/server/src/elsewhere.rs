@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_core::address::{self, Host};
 use moose_proto::v1::ErrorCode;
 
@@ -25,6 +27,9 @@ const TIMEOUT: Duration = Duration::from_secs(8);
 const DOOR: &str = "moose-door-there";
 /// An identity document and its signature.
 const DOCUMENT_BYTES: usize = moose_core::identity::MAX_DOCUMENT_BYTES + 1024;
+
+/// A rotation statement and its signature.
+const STATEMENT_BYTES: usize = 4096;
 
 /// What accounts here may have read elsewhere, kept in memory per process.
 pub struct Limits {
@@ -64,6 +69,23 @@ pub async fn profile(
     read(&app, &headers, &domain, "profile", &name, most).await
 }
 
+/// `GET /v1/account/elsewhere/{domain}/rotation/{key}` (session required):
+/// the statement by which `domain` says the identity key `key` was replaced,
+/// which the app checks; 204 where it has none.
+pub async fn rotation(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path((domain, key)): Path<(String, String)>,
+) -> Result<Response, Failure> {
+    // Only a key goes into the path, spelled in the one way there is.
+    let named = B64.decode(&key).is_ok_and(|k| k.len() == 32);
+    if !named {
+        return Err(Failure::bad_request("That isn't an identity key."));
+    }
+    let answer = read_path(&app, &headers, &domain, "rotation", &key, STATEMENT_BYTES).await?;
+    Ok(answer.unwrap_or_else(|| StatusCode::NO_CONTENT.into_response()))
+}
+
 async fn read(
     app: &App,
     headers: &HeaderMap,
@@ -72,14 +94,31 @@ async fn read(
     name: &str,
     most: usize,
 ) -> Result<Response, Failure> {
-    let account = signed_in(&app.pool, headers).await?;
-    let wrong = || Failure::bad_request("That isn't an address on another server.");
-    let domain = Host::parse(domain).map_err(|_| wrong())?;
-    if domain == app.config.domain {
-        return Err(wrong());
-    }
     // Only a name goes into the path.
-    let name = address::parse_name(name).map_err(|_| wrong())?;
+    let name = address::parse_name(name).map_err(|_| not_there())?;
+    let answer = read_path(app, headers, domain, what, &name, most).await?;
+    Ok(answer.unwrap_or_else(no_such_thing))
+}
+
+fn not_there() -> Failure {
+    Failure::bad_request("That isn't an address on another server.")
+}
+
+/// What `domain` publishes at `what/part`, for whoever is signed in; `None`
+/// where it says there is nothing.
+async fn read_path(
+    app: &App,
+    headers: &HeaderMap,
+    domain: &str,
+    what: &str,
+    part: &str,
+    most: usize,
+) -> Result<Option<Response>, Failure> {
+    let account = signed_in(&app.pool, headers).await?;
+    let domain = Host::parse(domain).map_err(|_| not_there())?;
+    if domain == app.config.domain {
+        return Err(not_there());
+    }
     app.elsewhere
         .by_account
         .take(&account, Instant::now())
@@ -96,7 +135,7 @@ async fn read(
             &format!("{domain} can't be reached right now."),
         )
     };
-    let path = format!("/.well-known/moose/{what}/{name}");
+    let path = format!("/.well-known/moose/{what}/{part}");
     let door = headers
         .get(DOOR)
         .and_then(|door| Door::parse(door.to_str().ok()?));
@@ -108,16 +147,18 @@ async fn read(
         // for, nor may the log.
         .map_err(|cause| away().because(&cause))?;
     match answer.map(|answer| (answer.status, answer.body)) {
-        Some((StatusCode::OK, body)) => Ok((
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, "application/octet-stream"),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            body,
-        )
-            .into_response()),
-        Some((StatusCode::NOT_FOUND, _)) => Ok(no_such_thing()),
+        Some((StatusCode::OK, body)) => Ok(Some(
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                body,
+            )
+                .into_response(),
+        )),
+        Some((StatusCode::NOT_FOUND, _)) => Ok(None),
         _ => Err(away()),
     }
 }

@@ -7,8 +7,10 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.regex.Pattern;
@@ -34,14 +36,28 @@ final class PushBook {
         }
     }
 
-    /** One server's page. `given`: the address its home was last given. */
-    record Entry(String token, String origin, String distributor, String vapid, WebPush keys, String given, Map<String, Place> places) {
+    /** One server's page. `given`: the address its home was last given; `door`: the cookie of a server that shows itself to nobody else. */
+    record Entry(String token, String origin, String distributor, String vapid, WebPush keys, String given, Map<String, Place> places, String door) {
         Entry gave(String endpoint) {
-            return new Entry(token, origin, distributor, vapid, keys, endpoint, places);
+            return new Entry(token, origin, distributor, vapid, keys, endpoint, places, door);
         }
 
         Entry named(Map<String, Place> now) {
-            return new Entry(token, origin, distributor, vapid, keys, given, now);
+            return new Entry(token, origin, distributor, vapid, keys, given, now, door);
+        }
+
+        Entry through(String now) {
+            return new Entry(token, origin, distributor, vapid, keys, given, places, now);
+        }
+
+        /** Where pushes come over the app's own line, as its home knows it. */
+        String line() {
+            return PushLine.SCHEME + token;
+        }
+
+        /** Whether the app itself listens for this one: its home took the line. */
+        boolean listens() {
+            return line().equals(given);
         }
     }
 
@@ -72,18 +88,31 @@ final class PushBook {
                     kept.getProperty("conversation." + i) != null, until == null ? null : Long.valueOf(until)));
         }
         WebPush keys = new WebPush(kept.getProperty("secret"), kept.getProperty("p256dh"), kept.getProperty("auth"));
-        return new Entry(token, kept.getProperty("origin"), kept.getProperty("distributor"), kept.getProperty("vapid", ""), keys, kept.getProperty("given"), places);
+        return new Entry(token, kept.getProperty("origin"), kept.getProperty("distributor"), kept.getProperty("vapid", ""), keys, kept.getProperty("given"), places, kept.getProperty("door"));
     }
 
     /** The entry of the page at `origin`, or null. */
     Entry of(String origin) {
+        for (Entry entry : all()) if (entry.origin().equals(origin)) return entry;
+        return null;
+    }
+
+    List<Entry> all() {
+        List<Entry> all = new ArrayList<>();
         String[] names = at.list();
-        if (names == null) return null;
+        if (names == null) return all;
         for (String name : names) {
             Entry entry = find(name);
-            if (entry != null && entry.origin().equals(origin)) return entry;
+            if (entry != null) all.add(entry);
         }
-        return null;
+        return all;
+    }
+
+    /** Those the app listens for itself: not where the server ended it, until the page registers anew. */
+    List<Entry> listening() {
+        List<Entry> all = all();
+        all.removeIf(entry -> !entry.listens() || heard(entry.token()).failed() != null);
+        return all;
     }
 
     void keep(Entry entry) throws IOException {
@@ -96,6 +125,7 @@ final class PushBook {
         put(kept, "p256dh", entry.keys().p256dh());
         put(kept, "auth", entry.keys().auth());
         put(kept, "given", entry.given());
+        put(kept, "door", entry.door());
         int i = 0;
         for (Map.Entry<String, Place> each : entry.places().entrySet()) {
             Place place = each.getValue();

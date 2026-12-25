@@ -42,7 +42,7 @@ Chosen option: **1, spaces**, because it delivers R3, R8 and R11 by running code
 
 ### Confirmation
 
-Server integration tests show two spaces' isolation (a reader of one space reads nothing of another), the member limit, an invite refused for another identity, a conversation invite that can't register a home account, and that only home accounts create spaces, and that the owner may leave, ownership passing to the earliest-joined remaining member, and that an emptied space is swept, and the clock rule (a direct conversation's note without a pause, a group's pause after 7 days without the owner's attestation). A two-server browser test shows a friend request, a direct conversation and a group conversation across homes.
+Server integration tests show two spaces' isolation (a reader of one space reads nothing of another), the member limit, an invite refused for another identity, a conversation invite that can't register a home account, and that only home accounts create spaces, and that the owner may leave, ownership passing to the earliest-joined remaining member, and that an emptied space is swept, and the clock rule (a direct conversation's note without a pause, a group's pause after 7 days without the owner's attestation, a question since 0.16: record 0017). A two-server browser test shows a friend request, a direct conversation and a group conversation across homes.
 
 ## More Information
 

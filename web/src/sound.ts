@@ -1,12 +1,14 @@
 // Recordings and music carry notes too: who, when, where, with what, pictures.
-// They are left out and the sound copied as it is.
+// They are left out and the sound copied as it is. A song keeps what it is
+// known by (song.ts), where that is wanted.
 
 import { ascii, type Bytes, bytesOf, need, says, viewOf } from "./bytes";
+import { blocksOf, id3Of, songInFlac, songInId3 } from "./song";
 
 // -- MP3 and AAC --------------------------------------------------------------------
 
 /// Sound with notes put before and after it. A FLAC may have them too.
-export function tagged(b: Bytes): Bytes[] {
+export function tagged(b: Bytes, songs = false): Bytes[] {
   const v = viewOf(b);
   let from = 0;
   const end = b.length;
@@ -21,8 +23,10 @@ export function tagged(b: Bytes): Bytes[] {
     else break;
     need(from < end);
   }
-  if (is(from, "fLaC")) return flac(b.subarray(from));
-  return frames(b, from);
+  if (is(from, "fLaC")) return flac(b.subarray(from), songs);
+  // Of the kinds of sound told by frames, an MP3 alone: layer 3.
+  const song = songs && (b[from + 1] & 6) === 2 ? songInId3(b) : null;
+  return [...(song ? id3Of(song) : []), ...frames(b, from)];
 }
 
 /// A frame, a piece of sound of some milliseconds: how long it is, and what
@@ -178,10 +182,11 @@ const FLAC_INFO = 34;
 /// zeros says that it isn't known.
 const FLAC_SUM = 18;
 
-export function flac(b: Bytes): Bytes[] {
+export function flac(b: Bytes, songs = false): Bytes[] {
   need(b.length > 8 + FLAC_INFO && (b[4] & 0x7f) === 0 && b[5] === 0 && b[6] === 0 && b[7] === FLAC_INFO);
   const info = b.slice(4, 8 + FLAC_INFO);
-  info[0] = 0x80;
+  const song = songs ? songInFlac(b) : null;
+  info[0] = song ? 0 : 0x80;
   info.fill(0, 4 + FLAC_SUM);
   let at = 4;
   for (let last = false; !last; ) {
@@ -191,7 +196,7 @@ export function flac(b: Bytes): Bytes[] {
     need(end < b.length);
     at = end;
   }
-  return [bytesOf("fLaC"), info, b.subarray(at, endOfFlac(b, at))];
+  return [bytesOf("fLaC"), info, ...(song ? blocksOf(song) : []), b.subarray(at, endOfFlac(b, at))];
 }
 
 /// How often something may look like a frame's start or end by chance: half a

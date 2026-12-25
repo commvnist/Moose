@@ -15,6 +15,8 @@ export class WorkerError extends Error {
   constructor(
     message: string,
     public code?: string,
+    /// With `KEYS_DIFFER`: the key it was said of, hex.
+    public identity?: string,
   ) {
     super(message);
   }
@@ -115,7 +117,7 @@ export class Client {
         else {
           // Whatever asked is gone from the screen with its community.
           if (reply.code === "MEANWHILE") say(reply.message);
-          reject(new WorkerError(reply.message, reply.code));
+          reject(new WorkerError(reply.message, reply.code, reply.identity));
         }
       });
       this.worker.postMessage({ id, request, on: this.last?.host } satisfies Envelope, transfer);

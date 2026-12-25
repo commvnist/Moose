@@ -6,12 +6,12 @@ import { useState } from "react";
 import { APP } from "./name";
 import { full, sentence, when } from "./dates";
 import { localSettings } from "./localSettings";
-import type { AccountChange, HomeScreen } from "./protocol";
+import { useNoPasskeys } from "./noPasskeys";
 import { useNotice } from "./notices";
+import type { AccountChange, HomeScreen } from "./protocol";
 import { client } from "./session";
 import { ChangeKeys, openSettings } from "./Settings";
 import { ChangePassword } from "./SignIn";
-import { inApp } from "./system";
 import { say } from "./ui/Notice";
 
 const seen = (ids: number[]) =>
@@ -51,20 +51,22 @@ export function PasswordChanged({ change }: { change: AccountChange }) {
 
 /// When the lists this device signed in with last changed, for someone to see
 /// whether that is all they did.
-export function ListsFrom({ at }: { at: number }) {
-  return (
-    <div className="banner" role="region" aria-label="Your saved lists">
-      <p role="status" title={full(at)}>
-        <strong>{sentence(`Your saved lists last changed ${when(at)}`)}</strong> If you added friends or servers, or blocked
-        someone, after that, your server gave this device an older copy: open Moose on a device you already use.
-      </p>
-      <div className="row">
-        <button type="button" onClick={() => void client.request({ op: "listsFromSeen" })}>
-          OK
-        </button>
-      </div>
-    </div>
+export function ListsFrom({ at }: { at: number | null }) {
+  useNotice(
+    !!at && {
+      id: "lists-from",
+      level: "ask",
+      name: "Your saved lists",
+      text: (
+        <span title={full(at)}>
+          <strong>{sentence(`Your saved lists last changed ${when(at)}`)}</strong> If you added friends or servers, or blocked
+          someone, after that, your server gave this device an older copy: open {APP} on a device you already use.
+        </span>
+      ),
+      actions: [{ label: "OK", run: () => client.request({ op: "listsFromSeen" }) }],
+    },
   );
+  return null;
 }
 
 /// When the person last put off setting a password, on this device (Unix ms).
@@ -74,12 +76,13 @@ const putOff = localSettings<{ at: number }>("moose.passwordLater", (saved) => {
 });
 const LATER_MS = 30 * 24 * 3600 * 1000;
 
-/// Told in the apps, which can't use passkeys, so that the end of a sign-in
+/// Told in the apps, where they can't use passkeys, so that the end of a sign-in
 /// there leaves only another signed-in device or the recovery key.
 export function NoPassword({ home }: { home: HomeScreen }) {
   const { at } = putOff.use();
+  const noPasskeys = useNoPasskeys();
   useNotice(
-    inApp &&
+    noPasskeys &&
       home.noPassword === true &&
       Date.now() - at > LATER_MS && {
         id: "no-password",

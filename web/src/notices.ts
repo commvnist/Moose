@@ -61,8 +61,14 @@ const ORDER = [
   "passkey-added",
   "passkey-removed",
   "new-sign-in",
+  "key-doubt",
   "forgets-unvisited",
+  "battery",
   "recovery-key",
+  "lock-left",
+  "low-room",
+  "server-trouble",
+  "no-password",
 ];
 
 const place = ({ id }: NoticeItem) => (ORDER.indexOf(id.split(":")[0]) + 1 || ORDER.length + 1);
