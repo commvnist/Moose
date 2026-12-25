@@ -413,6 +413,14 @@ function indexedWords(page: Page): Promise<string[]> {
 function log(page: Page) {
   return page.getByRole("log", { name: "Messages in general" });
 }
+/// Sees that `text`, said long ago, is in `log(page)`, which draws only what is
+/// near the screen: how much was said since doesn't matter.
+async function saidBefore(page: Page, text: string) {
+  await expect(async () => {
+    await log(page).evaluate((el) => (el.scrollTop = 0));
+    await expect(log(page).getByText(text)).toBeVisible({ timeout: 1_000 });
+  }).toPass({ timeout: 30_000 });
+}
 
 /// Does `what` to a message: its buttons are there while it is pointed at.
 async function act(message: Locator, what: string) {
@@ -2487,7 +2495,7 @@ test.describe.serial("a community from its setup link", () => {
     await gil.getByLabel("What should people call you?").fill("Gil");
     await gil.getByRole("button", { name: "Use a passkey instead" }).click();
     await gil.getByRole("button", { name: "Join Book club" }).click();
-    await expect(log(gil).getByText("the club starts here")).toBeVisible({ timeout: 30_000 });
+    await saidBefore(gil, "the club starts here");
     await send(gil, "Gil on the first device");
     await expect(log(owner).getByText("Gil on the first device")).toBeVisible({ timeout: 30_000 });
     const fresh = gil;
@@ -3478,7 +3486,7 @@ test.describe.serial("a community from its setup link", () => {
       await ana.getByRole("dialog", { name: "Add a server" }).getByRole("button", { name: "Continue" }).click();
       await ana.getByRole("dialog", { name: "Join Book club" }).getByRole("button", { name: "Join Book club" }).click();
       await expect(ana.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
-      await expect(log(ana).getByText("the club starts here")).toBeVisible({ timeout: 30_000 });
+      await saidBefore(ana, "the club starts here");
       await send(ana, "ana says hi");
       await expect(log(ana).getByText("ana says hi")).toBeVisible({ timeout: 30_000 });
       // Stored at Book club's server before the page reloads below: a text
