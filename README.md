@@ -185,7 +185,7 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
   there that can be guessed. Choose nobody who runs it. You choose them under
   Settings › Privacy and security, and only if you want to.
 - **A stolen phone that is still signed in** can stop your friends from
-  helping. It can remove them within 7 days if you're signed in nowhere else.
+  helping. It can remove them after 7 days if you're signed in nowhere else.
 - **A removed device still knows your account's keys** until you use "Change
   keys". Do that for a lost or stolen device.
 - **If your account's server is gone for good,** only a device that is still
