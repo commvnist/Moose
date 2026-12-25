@@ -7,6 +7,7 @@ import type { Change } from "./changes";
 import type { KeyStoreAnswer, KeyStoreCall, KeyStoreError, KeyStoreKind } from "./keyStore";
 import type { PlaceEntry } from "./levels";
 import type { Choice, MemberStatus, OwnStatus, Presence, StatusEntry } from "./status";
+import type { Strict, StrictChoice, StrictEntry } from "./strict";
 import type { BlockedEntry, ConversationEntry, FriendEntry, ListEntry, MemberEntry, SearchHit, SearchResult, VerifiedEntry } from "./store";
 
 /// How many people a group holds, as its log counts them.
@@ -36,6 +37,8 @@ export interface Handover {
   /// Absent from a page of a release before levels by place.
   places?: PlaceEntry[];
   status?: StatusEntry[];
+  /// Absent from a page of a release before stricter choices.
+  strict?: StrictEntry[];
   conversations: ConversationEntry[];
   /// The key the account's profile is sealed with, and the profile itself
   /// as last read, to seal again for the new address.
@@ -418,6 +421,9 @@ export type Request =
   | { op: "useListsHere"; items: string[] }
   /// Changes this device's notification settings.
   | { op: "notify"; on?: boolean; text?: boolean }
+  /// Makes or takes back choices of "Make this stricter", on all the
+  /// account's devices.
+  | { op: "strict"; choices: StrictChoice[]; on: boolean }
   /// Sets what `place` (levels.ts) notifies of, on all the account's
   /// devices: what is given changes. `until` as `PlaceEntry.until`.
   /// Chooses this account's state on all its devices, until then (Unix ms;
@@ -1375,6 +1381,8 @@ export interface Screen {
   home: HomeScreen | null;
   /// This account's own status.
   status: OwnStatus | null;
+  /// What the person chose under "Make this stricter".
+  strict: Strict;
   notify: NotifyState | null;
   /// Copies of the community shown on its server's network, offered to a
   /// member who may manage it where the app writes them and its server

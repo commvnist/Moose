@@ -3,10 +3,12 @@
 // Screen is named by the type checker here instead of timing a test out.
 
 import type { Screen } from "../../src/protocol";
+import { strictOf } from "../../src/strict";
 
 export function baseScreen(): Screen {
   return {
     host: "",
+    strict: strictOf([]),
     servers: [],
     connection: "online",
     view: null,
