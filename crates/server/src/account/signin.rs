@@ -985,10 +985,12 @@ async fn note(
     asked: bool,
 ) -> Result<(), ServerError> {
     sqlx::query(
-        "DELETE FROM account_notices WHERE name = $1 AND at < now() - make_interval(days => $2)",
+        "DELETE FROM account_notices
+         WHERE name = $1 AND at < now() - make_interval(days => $2) AND kind <> $3",
     )
     .bind(name)
     .bind(NOTICE_DAYS)
+    .bind(crate::helpers::GIVEN)
     .execute(&mut *conn)
     .await?;
     sqlx::query(

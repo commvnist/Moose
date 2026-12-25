@@ -15688,7 +15688,7 @@ test("most of the friends someone chose give their account back after 7 days, an
 
     // A home that says that the time is over gets nothing of the friends'
     // apps, which wait by themselves.
-    const homesTimeIsOver = () => sql("UPDATE helper_requests SET first_yes = first_yes - interval '8 days', asked_at = asked_at - interval '8 days' WHERE NOT ended");
+    const homesTimeIsOver = () => sql("UPDATE helper_requests SET waits_from = waits_from - interval '8 days', asked_at = asked_at - interval '8 days' WHERE state = 'waiting'");
     homesTimeIsOver();
     const passed = () => sql("SELECT count(*) FROM helper_answers WHERE passed IS NOT NULL");
     for (const page of [ben, ruth]) {
@@ -15729,16 +15729,27 @@ test("most of the friends someone chose give their account back after 7 days, an
     });
     await expect.poll(passed, { timeout: 120_000 }).toBe("3");
 
-    // From here on nothing is left to stop: the phone is told so, whatever is
-    // pressed there.
-    await expect(asked.getByRole("button", { name: "Stop it" })).toBeVisible({ timeout: 30_000 });
-    await fresh.reload();
+    // From here on nothing is left to stop: the phone is told so, before the
+    // new device looks.
     await expect(fresh.getByRole("button", { name: "Stop asking" })).toBeVisible({ timeout: 30_000 });
     await expect(fresh.getByRole("button", { name: "Sign in another way" })).toBeVisible();
     const known = mira.getByRole("region", { name: "Your recovery key may be known" });
     await expect(known.getByRole("button", { name: "Make a new key" })).toBeVisible({ timeout: 30_000 });
     await expect(asked).toHaveCount(0);
+    await expect(known.getByText("Ann, Ben, and Ruth said yes to a new device")).toBeVisible({ timeout: 30_000 });
     await screen(mira, "161-key-may-be-known");
+    // Whoever hasn't the key any more hears what is left to do.
+    await known.getByRole("button", { name: "Make a new key" }).click();
+    const makes = mira.getByRole("dialog", { name: "New recovery key" });
+    await screen(mira, "163-have-you-the-key");
+    await makes.getByRole("button", { name: "I don't have it" }).click();
+    const lostKey = mira.getByRole("dialog", { name: "Without your recovery key" });
+    await expect(lostKey.getByText("If it's gone, ask your friends yourself.")).toBeVisible();
+    await screen(mira, "164-without-the-key");
+    await phones(mira, lostKey, "164-without-the-key");
+    await lostKey.getByRole("button", { name: "OK" }).click();
+    await fresh.reload();
+    await expect(fresh.getByLabel("New password")).toBeVisible({ timeout: 30_000 });
     await mira.reload();
     await expect(known).toBeVisible({ timeout: 30_000 });
     await fresh.getByLabel("New password").fill("staple battery horse");
@@ -15796,13 +15807,19 @@ test("most of the friends someone chose give their account back after 7 days, an
     for (const page of three) {
       const dialog = await helps(page);
       await dialog.getByRole("button", { name: "We met" }).click();
-      // Mira's keys are new, and a friend's app asks her home for them only
-      // every 5 minutes.
+      // Mira's keys are new, which a friend's app hears of in the community,
+      // and follows as this opens or is asked. A chat that isn't here yet
+      // with the new keys is said to be unread.
+      const said = dialog.getByText("You said that it's Mira.");
+      const unsure = dialog.getByRole("button", { name: "Help all the same" });
       await expect(async () => {
-        await dialog.getByLabel("Code").fill(code);
-        await dialog.getByRole("button", { name: "It's Mira" }).click();
-        await expect(dialog).toContainText("You said that it's Mira.", { timeout: 5_000 });
-      }).toPass({ timeout: 330_000 });
+        if (await unsure.isVisible()) await unsure.click();
+        else if (!(await said.isVisible())) {
+          await dialog.getByLabel("Code").fill(code, { timeout: 5_000 });
+          await dialog.getByRole("button", { name: "It's Mira" }).click({ timeout: 5_000 });
+        }
+        await expect(said).toBeVisible({ timeout: 15_000 });
+      }).toPass({ timeout: 120_000 });
       await dialog.getByRole("button", { name: "Done" }).click();
     }
     homesTimeIsOver();

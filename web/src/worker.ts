@@ -11041,6 +11041,16 @@ const helpers = new Helpers({
     const c = saved?.home ? conns.get(saved.home) : undefined;
     return c?.signedIn && c.screen.view?.community ? ownsServer(c) : null;
   },
+  async follow(identity) {
+    const friend = present(saved?.friends ?? []).find((f) => f.identity === identity);
+    if (!friend || !saved?.follows?.some((change) => !change.followed)) return;
+    // Past the copy kept of an earlier answer.
+    const now = await answerOf(friend.address, true).catch(() => null);
+    if (!now || now.identity === identity) return;
+    unconfirmed.delete(`${now.identity} ${friend.address}`);
+    unreachable.delete(domainOf(friend.address) ?? "");
+    await syncInbox();
+  },
   settled: async () => (await syncVault("helpers")) && (vault.hasNewest("helpers") || null),
   async wroteSince(identity, since) {
     const chat = chatWith(identity);
