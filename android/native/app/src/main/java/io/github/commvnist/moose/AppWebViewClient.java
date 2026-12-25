@@ -207,6 +207,11 @@ final class AppWebViewClient extends BridgeWebViewClient {
         if (Routes.isAppRoot(url)) pushes.front(Routes.appOrigin(url));
     }
 
+    /** The app goes out of sight with the page of `origin`. */
+    void left(String origin) {
+        pushes.left(origin);
+    }
+
     /** Opens a web link in the person's browser instead. */
     static void openOutside(Context context, Uri url) {
         String scheme = url.getScheme();

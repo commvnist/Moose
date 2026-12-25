@@ -130,6 +130,8 @@ public class MainActivity extends BridgeActivity {
         super.onStop();
         // Out of sight it isn't needed: the page looks again when it is back.
         unregisterReceiver(pushNews);
+        String shown = Routes.appOrigin(bridge.getWebView().getUrl());
+        if (shown != null) client.left(shown);
         room.stopped();
     }
 

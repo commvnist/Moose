@@ -28,9 +28,9 @@ Record 0011 has the home send each wake as Web Push. On Android that needs a sec
 
 Chosen option: 1, with 2 kept as a choice in Settings. Whoever uses a distributor today keeps it.
 
-The home sends the same pushes as before, 64 bytes encrypted to the phone (record 0011), but holds them for the phone instead of posting them to a push service: `push_waiting` has at most the newest of each kind for a place, for a day. The phone opens `GET /v1/push/listen`, on which the server writes them as they come, and says with `POST /v1/push/heard` which it has. The token for this line opens nothing else and names no account. It ends with the sign-in it was made in.
+The home sends the same pushes as before, 64 bytes encrypted to the phone (record 0011), but holds them for the phone instead of posting them to a push service: `push_waiting` has at most the newest of each kind for a place, for a day. The phone opens `GET /v1/push/listen`, on which the server writes them as they come, and says with `POST /v1/push/heard` which it has. The token for this line opens nothing else and names no account. It ends with the sign-in it was made in, and belongs to one account: a line that has an account can't be given to another, so whoever gets hold of a token can't put themselves in the phone's place.
 
-On the phone a foreground service of the type `remoteMessaging` holds the line, in the process that has no WebView. Android asks for a notification while it runs, which people can hide. The server writes a sign of life every one to four minutes. The phone picks how often by what its network lets live.
+On the phone a foreground service of the type `remoteMessaging` holds the line, in the process that has no WebView. Android asks for a notification while it runs, which people can hide. The server writes a sign of life every one to four minutes. The phone picks how often by what its network lets live. A server that says more than notifications need is left alone for five minutes, then longer. Where no line has opened for three hours though there was a network, the phone says once that notifications have stopped: a private server whose link was changed, say, lets it in again only once the app is opened.
 
 ### Consequences
 

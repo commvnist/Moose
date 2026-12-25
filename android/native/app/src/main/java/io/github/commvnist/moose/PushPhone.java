@@ -178,7 +178,7 @@ final class PushPhone implements PushBridge.Phone {
 
     @Override
     public void lines() {
-        LineService.start(activity.getApplicationContext());
+        LineService.changed(activity.getApplicationContext());
     }
 
     @Override

@@ -151,13 +151,31 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
         WORK.execute(() -> {
             try {
                 book.front(origin);
-                PushBook.Entry entry = book.of(origin);
-                String door = phone.door(origin);
-                if (entry != null && isOwn(entry) && door != null && !door.equals(entry.door())) book.keep(entry.through(door));
+                throughDoor(origin);
             } catch (IOException e) {
                 // At worst a push shows for the page the person looks at.
             }
         });
+    }
+
+    /** The app goes out of sight: from now on the line needs the door the page of `origin` has by now. */
+    void left(String origin) {
+        WORK.execute(() -> {
+            try {
+                if (throughDoor(origin)) phone.lines();
+            } catch (IOException e) {
+                // The next time, then: the line says so if it stays shut.
+            }
+        });
+    }
+
+    /** Keeps the door of a private server for the line, which may be another since: whether it is. */
+    private boolean throughDoor(String origin) throws IOException {
+        PushBook.Entry entry = book.of(origin);
+        String door = phone.door(origin);
+        if (entry == null || !isOwn(entry) || door == null || door.equals(entry.door())) return false;
+        book.keep(entry.through(door));
+        return true;
     }
 
     @Override
@@ -228,6 +246,7 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
             case "listens 0" -> {
                 PushBook.Entry entry = book.of(origin);
                 if (entry != null && isOwn(entry) && !entry.listens()) book.keep(entry.gave(entry.line()));
+                throughDoor(origin);
                 phone.lines();
                 done.accept(ok);
             }

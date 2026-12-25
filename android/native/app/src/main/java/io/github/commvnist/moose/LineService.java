@@ -52,16 +52,23 @@ public final class LineService extends Service {
     private ConnectivityManager.NetworkCallback watch;
     /** The one the lines were last opened over. */
     private Network network;
+    /** Whether Android was shown the notification it wants of a service that was started this way: ended before, it ends the process. */
+    private boolean shown;
+    private int lastStart;
+
+    /** Has the lines be as the book says now, once that changed. */
+    static void changed(Context context) {
+        if (wanted(context)) start(context);
+        // Only the service itself knows when it may end.
+        else context.sendBroadcast(new Intent(context, Look.class));
+    }
 
     /**
-     * Has the lines be as the book says now. Where Android doesn't let it
-     * start, as the app has long been out of sight, the person is told.
+     * Opens the lines there are to be. Where Android doesn't let it start, as
+     * the app has long been out of sight, the person is told.
      */
     static void start(Context context) {
-        if (!wanted(context)) {
-            context.stopService(new Intent(context, LineService.class));
-            return;
-        }
+        if (!wanted(context)) return;
         try {
             context.startForegroundService(new Intent(context, LineService.class));
         } catch (IllegalStateException | SecurityException e) {
@@ -72,7 +79,8 @@ public final class LineService extends Service {
     }
 
     private static boolean wanted(Context context) {
-        return !PushReceiver.book(context).listening().isEmpty();
+        // What nobody would see is not worth a line.
+        return context.getSystemService(NotificationManager.class).areNotificationsEnabled() && !PushReceiver.book(context).listening().isEmpty();
     }
 
     private static void sayStopped(Context context) {
@@ -106,27 +114,35 @@ public final class LineService extends Service {
         } catch (IllegalStateException | SecurityException e) {
             Log.w("Moose", "the line for notifications isn't kept open: " + e.getClass().getSimpleName());
             sayStopped(this);
-            stopSelf();
+            stopSelf(startId);
             return START_NOT_STICKY;
         }
-        follow();
-        if (lines.isEmpty()) {
-            stopSelf();
-            return START_NOT_STICKY;
-        }
+        shown = true;
+        lastStart = startId;
+        if (!settle()) return START_NOT_STICKY;
         lookLater();
         return START_STICKY;
+    }
+
+    /** Whether it goes on, with its lines as they are to be now. */
+    private boolean settle() {
+        follow();
+        if (!lines.isEmpty()) return true;
+        // Not where it was started once more meanwhile: that start is still to be answered.
+        if (shown) stopSelf(lastStart);
+        return false;
     }
 
     /** Opens and ends lines, as the book has them now. */
     private void follow() {
         Map<String, PushBook.Entry> wanted = new HashMap<>();
-        for (PushBook.Entry entry : book.listening()) wanted.put(entry.token(), entry);
+        if (wanted(this)) for (PushBook.Entry entry : book.listening()) wanted.put(entry.token(), entry);
         lines.entrySet().removeIf(each -> {
             boolean over = !wanted.containsKey(each.getKey()) || !each.getValue().thread().isAlive();
             if (over) each.getValue().line().stop();
             return over;
         });
+        lines.values().forEach(each -> each.line().look());
         for (PushBook.Entry entry : wanted.values()) {
             if (lines.containsKey(entry.token())) continue;
             PushLine line = new PushLine(entry.origin(), entry.token(), new Phone(entry.token()));
@@ -213,7 +229,7 @@ public final class LineService extends Service {
         public void ended() {
             hear(new Pushes.Sent(Pushes.UNREGISTERED, token, getPackageName(), null, null, null));
             getMainExecutor().execute(() -> {
-                if (runs == LineService.this) start(LineService.this);
+                if (runs == LineService.this) settle();
             });
         }
 
@@ -232,8 +248,21 @@ public final class LineService extends Service {
         }
 
         @Override
-        public HttpURLConnection open(URL url) throws IOException {
-            return (HttpURLConnection) url.openConnection();
+        public HttpURLConnection open(URL url, int readMs) throws IOException {
+            HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+            connection.setReadTimeout(readMs);
+            return connection;
+        }
+
+        @Override
+        public boolean network() {
+            return getSystemService(ConnectivityManager.class).getActiveNetwork() != null;
+        }
+
+        @Override
+        public void silent() {
+            PushBook.Entry entry = book.find(token);
+            if (entry != null) new Notices(LineService.this).show(new Pushes.Notice(Pushes.What.STOPPED, entry.origin(), null));
         }
     }
 
@@ -246,8 +275,7 @@ public final class LineService extends Service {
                 start(context);
                 return;
             }
-            service.lines.values().forEach(each -> each.line().look());
-            service.lookLater();
+            if (service.settle()) service.lookLater();
         }
     }
 

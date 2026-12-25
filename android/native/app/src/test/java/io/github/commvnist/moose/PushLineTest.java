@@ -20,6 +20,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.After;
 import org.junit.Before;
@@ -51,6 +52,9 @@ public class PushLineTest {
         final AtomicBoolean ended = new AtomicBoolean();
         volatile boolean busy;
         volatile String door;
+        volatile int patience = Integer.MAX_VALUE;
+        volatile boolean network = true;
+        final AtomicInteger silent = new AtomicInteger();
 
         @Override
         public long now() {
@@ -83,8 +87,20 @@ public class PushLineTest {
         }
 
         @Override
-        public HttpURLConnection open(URL url) throws IOException {
-            return (HttpURLConnection) url.openConnection();
+        public HttpURLConnection open(URL url, int readMs) throws IOException {
+            HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+            connection.setReadTimeout(Math.min(readMs, patience));
+            return connection;
+        }
+
+        @Override
+        public boolean network() {
+            return network;
+        }
+
+        @Override
+        public void silent() {
+            silent.incrementAndGet();
         }
     }
 
@@ -182,9 +198,10 @@ public class PushLineTest {
         Asked again = soon();
         again.say(STREAM);
         again.say(push("one", "a") + push("two", "b"));
-        next().end(DONE);
+        Asked both = next();
+        assertTrue(both.text(), both.text().endsWith("{\"ids\":[\"one\",\"two\"]}"));
+        both.end(DONE);
         gets("b");
-        next().end(DONE);
         assertNull(phone.pushes.poll(200, TimeUnit.MILLISECONDS));
     }
 
@@ -279,5 +296,92 @@ public class PushLineTest {
         assertTrue("waited " + waited + " ms", waited > 2_300 && waited < 4_500);
         assertNull(asked.poll(3_500, TimeUnit.MILLISECONDS));
         next();
+    }
+
+    @Test
+    public void silentInTheMiddleItAsksToBeToldMoreOften() throws Exception {
+        phone.patience = 300;
+        next().say(STREAM);
+        for (int every : new int[] { 120, 60, 60 }) {
+            Asked open = soon();
+            assertTrue(open.text(), open.text().contains("?every=" + every + " "));
+            open.say(STREAM);
+            Thread.sleep(400);
+        }
+    }
+
+    @Test
+    public void whatCameTogetherIsNamedTogether() throws Exception {
+        Asked open = next();
+        StringBuilder all = new StringBuilder(STREAM);
+        for (int i = 0; i < 150; i++) all.append(push("p" + i, "a"));
+        open.say(all.toString());
+        int named = 0;
+        for (int posts = 0; named < 150; posts++) {
+            assertTrue(posts + " posts", posts < 20);
+            Asked said = next();
+            int here = said.text().split("\"p", -1).length - 1;
+            assertTrue(here + " at once", here > 0 && here <= 100);
+            named += here;
+            said.end(DONE);
+        }
+        assertEquals(150, phone.pushes.size());
+    }
+
+    @Test
+    public void aServerThatSaysTooMuchIsLeftAlone() throws Exception {
+        long rest = 5 * 60_000;
+        for (int i = 0; i < 2; i++) {
+            Asked open = i == 0 ? next() : asked.poll(5, TimeUnit.SECONDS);
+            open.end(STREAM + "\n".repeat(2_000));
+            for (int look = 0; look < 30; look++) {
+                Thread.sleep(10);
+                line.look();
+            }
+            line.anew();
+            assertNull("opened again", asked.poll(300, TimeUnit.MILLISECONDS));
+            assertFalse(phone.busy);
+            // Longer each time.
+            phone.ahead.addAndGet(rest - 10_000);
+            line.look();
+            assertNull("opened too soon", asked.poll(300, TimeUnit.MILLISECONDS));
+            phone.ahead.addAndGet(11_000);
+            line.look();
+            rest *= 2;
+        }
+        // It may say what notifications need again.
+        Asked open = next();
+        open.say(STREAM + push("one", "a"));
+        gets("a");
+        next().end(DONE);
+    }
+
+    @Test
+    public void aDoorThatStaysShutIsSaidOnce() throws Exception {
+        String gone = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n";
+        for (int i = 0; i < 8; i++) soon().end(gone);
+        assertEquals(0, phone.silent.get());
+        phone.ahead.addAndGet(4 * 3600_000);
+        for (int i = 0; i < 8; i++) soon().end(gone);
+        assertEquals(1, phone.silent.get());
+        // Opened, and shut again: told once more after as long.
+        soon().end(STREAM);
+        for (int i = 0; i < 8; i++) soon().end(gone);
+        assertEquals(1, phone.silent.get());
+        phone.ahead.addAndGet(4 * 3600_000);
+        for (int i = 0; i < 2; i++) soon().end(gone);
+        soon();
+        assertEquals(2, phone.silent.get());
+    }
+
+    @Test
+    public void withoutANetworkNothingIsSaid() throws Exception {
+        phone.network = false;
+        String gone = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n";
+        for (int i = 0; i < 8; i++) soon().end(gone);
+        phone.ahead.addAndGet(4 * 3600_000);
+        for (int i = 0; i < 4; i++) soon().end(gone);
+        soon();
+        assertEquals(0, phone.silent.get());
     }
 }

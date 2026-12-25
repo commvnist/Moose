@@ -5,13 +5,16 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Deque;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -24,6 +27,9 @@ import java.util.regex.Pattern;
  * Its token does nothing but this. Whoever stole it could take the line from
  * the phone again and again, so one that is taken away three times within an
  * hour is given up, and the page gets another with the account's sign-in.
+ *
+ * Each thing the server says wakes the phone for a moment. One that says more
+ * than notifications need is left alone for a while, longer each time.
  */
 final class PushLine implements Runnable {
     static final String SCHEME = "moose-line:";
@@ -41,6 +47,17 @@ final class PushLine implements Runnable {
     private static final int LONGEST_LINE = 1_000;
     private static final int LONGEST_ANSWER = 4_096;
     private static final int KNOWN_MOST = 200;
+    /** Pushes named at once as heard: the most the server takes. */
+    private static final int HEARD_MOST = 100;
+    /** What the server may say: 30 pushes a minute, of three lines each, and 500 that waited. */
+    private static final double LINES_PER_MS = 90 / 60_000.0;
+    private static final double LINES_MOST = 1_500;
+    /** How long a server that says more is left alone at first, and at most. */
+    private static final long REST_MS = 5 * 60_000;
+    private static final int REST_DOUBLED_MOST = 4;
+    /** Once no line opened for so long, and in so many tries with a network, the person is told. */
+    private static final long SILENT_MS = 3 * HOUR_MS;
+    private static final int SILENT_TRIES = 5;
     /** What the server's own refusals say. */
     private static final Pattern NOT_KNOWN = Pattern.compile("\"code\"\\s*:\\s*\"NOT_AUTHENTICATED\"");
     private static final Pattern LIMITED = Pattern.compile("\"code\"\\s*:\\s*\"RATE_LIMITED\"");
@@ -60,10 +77,15 @@ final class PushLine implements Runnable {
         void ended();
         /** The door of a server that shows itself to nobody else, or null. */
         String door();
-        HttpURLConnection open(URL url) throws IOException;
+        /** A connection that waits `readMs` at most for more to read. */
+        HttpURLConnection open(URL url, int readMs) throws IOException;
+        /** Whether the phone is in any network. */
+        boolean network();
+        /** No line has opened for hours, and perhaps none will until the app is opened. */
+        void silent();
     }
 
-    private enum End { AGAIN, TAKEN, GONE }
+    private enum End { AGAIN, TAKEN, GONE, TOO_MUCH }
 
     private final String origin;
     private final String token;
@@ -71,6 +93,11 @@ final class PushLine implements Runnable {
     private final Set<String> known = new LinkedHashSet<>();
     private final Deque<Long> taken = new ArrayDeque<>();
     private int every = EVERY;
+    private double mayLines = LINES_MOST;
+    private long lastLine;
+    /** Since when, and how often, no line opened though there was a network. */
+    private long failing;
+    private int failed;
 
     // Below: shared with the threads that look at it, under the lock of this.
     private HttpURLConnection open;
@@ -129,6 +156,8 @@ final class PushLine implements Runnable {
     @Override
     public void run() {
         long wait = FIRST_WAIT_MS;
+        int rests = 0;
+        lastLine = phone.now();
         while (true) {
             synchronized (this) {
                 if (stopped) return;
@@ -144,6 +173,12 @@ final class PushLine implements Runnable {
                 phone.ended();
                 return;
             }
+            tellIfSilent();
+            if (end == End.TOO_MUCH) {
+                rest(REST_MS << Math.min(rests++, REST_DOUBLED_MOST));
+                continue;
+            }
+            if (phone.now() - began > HOUR_MS) rests = 0;
             if (phone.now() - began > STOOD_MS) wait = FIRST_WAIT_MS;
             if (await((long) (wait * (0.5 + phone.chance() / 2)))) wait = FIRST_WAIT_MS;
             else wait = Math.min(LONGEST_WAIT_MS, wait * 2);
@@ -155,6 +190,24 @@ final class PushLine implements Runnable {
         taken.add(now);
         while (now - taken.peek() > HOUR_MS) taken.remove();
         return taken.size() >= TAKEN_MOST;
+    }
+
+    /** Says once that none opens: an old door, say, that the server forgot, which only the page can renew. */
+    private void tellIfSilent() {
+        if (failed == SILENT_TRIES && phone.now() - failing > SILENT_MS) {
+            failed++;
+            phone.silent();
+        }
+    }
+
+    /** Waits, whatever else happens but the end. */
+    private synchronized void rest(long ms) {
+        long until = phone.now() + ms;
+        try {
+            while (!stopped && phone.now() < until) wait(Math.max(1, until - phone.now()));
+        } catch (InterruptedException e) {
+            stopped = true;
+        }
     }
 
     /** Whether something said not to wait any longer. */
@@ -172,9 +225,9 @@ final class PushLine implements Runnable {
     private End listen() {
         phone.busy(true);
         HttpURLConnection connection = null;
+        boolean opened = false;
         try {
-            connection = connect("/v1/push/listen?every=" + every);
-            connection.setReadTimeout((int) silent());
+            connection = connect("/v1/push/listen?every=" + every, (int) silent());
             synchronized (this) {
                 if (stopped || poked) return End.AGAIN;
                 open = connection;
@@ -192,7 +245,14 @@ final class PushLine implements Runnable {
                 listens = true;
                 heard = phone.now();
             }
+            opened = true;
             return read(connection.getInputStream());
+        } catch (SocketTimeoutException e) {
+            // It went silent, as look() finds it where the phone slept.
+            synchronized (this) {
+                if (opened) every = Math.max(EVERY_LEAST, every / 2);
+            }
+            return End.AGAIN;
         } catch (IOException | RuntimeException e) {
             // Any of the platform's own: a line that can't be read is over.
             return End.AGAIN;
@@ -201,17 +261,18 @@ final class PushLine implements Runnable {
                 open = null;
                 listens = false;
             }
+            if (opened) failed = 0;
+            else if (phone.network() && failed < SILENT_TRIES && failed++ == 0) failing = phone.now();
             if (connection != null) connection.disconnect();
             phone.busy(false);
         }
     }
 
-    private HttpURLConnection connect(String path) throws IOException {
-        HttpURLConnection connection = phone.open(new URL(origin + path));
+    private HttpURLConnection connect(String path, int readMs) throws IOException {
+        HttpURLConnection connection = phone.open(new URL(origin + path), readMs);
         connection.setInstanceFollowRedirects(false);
         connection.setUseCaches(false);
         connection.setConnectTimeout(TIMEOUT_MS);
-        connection.setReadTimeout(TIMEOUT_MS);
         connection.setRequestProperty("Authorization", "Bearer " + token);
         // Packed, small pieces could be held back until there are more.
         connection.setRequestProperty("Accept-Encoding", "identity");
@@ -237,11 +298,17 @@ final class PushLine implements Runnable {
 
     private End read(InputStream in) throws IOException {
         String id = null, data = null, event = null;
+        List<String> got = new ArrayList<>();
         while (true) {
+            // Together those that came together.
+            if (got.size() == HEARD_MOST || (!got.isEmpty() && in.available() == 0)) heard(got);
             phone.busy(false);
             String line = line(in);
             phone.busy(true);
-            if (line == null) return End.AGAIN;
+            if (line == null || !mayLine()) {
+                heard(got);
+                return line == null ? End.AGAIN : End.TOO_MUCH;
+            }
             synchronized (this) {
                 heard = phone.now();
             }
@@ -253,7 +320,7 @@ final class PushLine implements Runnable {
                 event = line.substring(7);
             } else if (line.isEmpty()) {
                 if ("replaced".equals(event)) return End.TAKEN;
-                if (id != null && data != null && ID.matcher(id).matches()) take(id, data);
+                if (id != null && data != null && ID.matcher(id).matches() && take(id, data)) got.add(id);
                 id = data = event = null;
             }
         }
@@ -271,7 +338,15 @@ final class PushLine implements Runnable {
         }
     }
 
-    private void take(String id, String data) {
+    private boolean mayLine() {
+        long now = phone.now();
+        mayLines = Math.min(LINES_MOST, mayLines + (now - lastLine) * LINES_PER_MS) - 1;
+        lastLine = now;
+        return mayLines >= 0;
+    }
+
+    /** Whether this was a push, also one that came before. */
+    private boolean take(String id, String data) {
         if (known.add(id)) {
             if (known.size() > KNOWN_MOST) {
                 Iterator<String> oldest = known.iterator();
@@ -282,25 +357,32 @@ final class PushLine implements Runnable {
             try {
                 body = Base64.getUrlDecoder().decode(data);
             } catch (IllegalArgumentException e) {
-                return;
+                return false;
             }
             phone.push(body);
         }
+        return true;
+    }
+
+    /** Tells the server which pushes the phone has. */
+    private void heard(List<String> ids) {
+        if (ids.isEmpty()) return;
         // Where this fails it comes again with the next line, and is known then.
         HttpURLConnection connection = null;
         try {
-            connection = connect("/v1/push/heard");
+            connection = connect("/v1/push/heard", TIMEOUT_MS);
             connection.setRequestMethod("POST");
             connection.setDoOutput(true);
             connection.setRequestProperty("Content-Type", "application/json");
             try (OutputStream out = connection.getOutputStream()) {
-                out.write(("{\"ids\":[\"" + id + "\"]}").getBytes(StandardCharsets.UTF_8));
+                out.write(("{\"ids\":[\"" + String.join("\",\"", ids) + "\"]}").getBytes(StandardCharsets.UTF_8));
             }
             connection.getResponseCode();
         } catch (IOException | RuntimeException e) {
             // As above.
         } finally {
             if (connection != null) connection.disconnect();
+            ids.clear();
         }
     }
 }
