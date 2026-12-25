@@ -91,6 +91,27 @@
             </intent-filter>
         </service>
 
+        <!-- The app's own line to each server that brings its notifications,
+             and what opens it again (LineService.java). -->
+        <service
+            android:name=".LineService"
+            android:exported="false"
+            android:foregroundServiceType="remoteMessaging"
+            android:process=":room" />
+        <receiver
+            android:name=".LineService$Look"
+            android:exported="false"
+            android:process=":room" />
+        <receiver
+            android:name=".LineService$Boot"
+            android:exported="false"
+            android:process=":room">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
         <!-- Runs only during a call, so that it goes on out of sight. -->
         <service
             android:name=".CallService"
@@ -113,7 +134,11 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Its own line would else be cut while the phone sleeps: Android asks. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- A server in the person's own network, from Android 17 on: asked only there. -->
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />

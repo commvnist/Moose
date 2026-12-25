@@ -29,8 +29,8 @@ and Caddy (for HTTPS).
   your own device, from an encrypted index the server never sees.
 - **Notifications.** Unread and mention badges, and notifications for
   direct messages, groups and mentions. They also come with the app closed:
-  on the website through the browser, in the Android app through an app such
-  as ntfy. The desktop app shows them only while it runs. The push that wakes
+  on the website through the browser, in the Android app over its own
+  connection to your server. The desktop app shows them only while it runs. The push that wakes
   a device carries no message.
 - **Deleting.** Your own messages go from the server and, as they connect,
   from everyone's devices; what someone kept elsewhere stays theirs.
@@ -191,9 +191,10 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 
 **Being reached**
 
-- **The Android app needs an app that delivers pushes,** such as ntfy, to
-  notify you while it is closed. Without one it notifies you only while it is
-  open. If the phone loses its network, messages from a conversation on another
+- **The Android app stays connected to notify you while it is closed.** Android
+  shows a notification for that, which you can hide, and some phones end such
+  connections to save power: Moose asks to be left alone there. You can have
+  an app such as ntfy deliver them instead. If the phone loses its network, messages from a conversation on another
   server may not notify you for up to two minutes. A notification stays there
   until you open Moose, also if you read the message on another device.
 - **"Appear offline" hides your status, not what you do.** Who sees you write,

@@ -1025,7 +1025,10 @@ Members turn notifications on in the app's Settings. With the app closed,
 your server wakes their devices with standard Web Push (RFC 8030, 8291 and
 8292): a browser's own push service (Google's for Chrome and Android's
 Chrome, Mozilla's for Firefox, Apple's for Safari) or a UnifiedPush
-distributor such as ntfy delivers it. With those there is nothing to set up,
+distributor such as ntfy delivers it. The Android app fetches it from your
+server itself, over a connection it keeps open
+([record 0018](adr/0018-the-android-app-s-own-line.md)), unless the
+person chooses such an app. With all of these there is nothing to set up,
 and no account with anyone: the server makes its own push key (VAPID) on first
 start and keeps it in the database.
 
@@ -1066,12 +1069,14 @@ after it does. A message from another server
 that comes just as yours restarts may wake nobody either; it is there once the
 app is opened.
 
-**On Android** the app needs another app that delivers pushes, such as ntfy;
-Moose's settings say what to do. If someone clears that app's data, pushes
-come again once they have opened Moose.
+**On Android** a proxy or load balancer in front of your server that ends
+quiet connections should allow at least five minutes: your server writes
+something on such a line every four, or oftener once the app finds that lines
+went dead. A push the app can't fetch waits for a day. Members who chose ntfy or the like get pushes again, after
+that app's data were cleared, once they have opened Moose.
 
-Pushes need outbound HTTPS from the server to the push services, which a
-default install has. The desktop app shows notifications only while it runs.
+Pushes to browsers and through ntfy need outbound HTTPS from the server to
+the push services, which a default install has. The desktop app shows notifications only while it runs.
 
 ### Calls on restricted networks
 

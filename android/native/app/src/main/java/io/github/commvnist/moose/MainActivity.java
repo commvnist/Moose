@@ -109,6 +109,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onStart() {
         super.onStart();
+        LineService.start(this);
         updates.check();
         move.started();
         room.started();

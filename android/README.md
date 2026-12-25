@@ -102,10 +102,14 @@ after 3 seconds; one that gives no sign for 5 seconds is ended with the app's
 process, so that it can't keep the microphone (`Leave.java`).
 
 Notifications: while the app runs, its page hands them to the phone
-(`moosePush`, `web/src/phonePush.ts`). With the app closed they come by
-[UnifiedPush](https://unifiedpush.org): an app the person installs for it, such
-as ntfy, holds the one connection, and the server pushes to the address that
-app gave. No Google service and no library is used, and nothing is asked for
+(`moosePush`, `web/src/phonePush.ts`). With the app closed they come over the
+app's own line to the server (`PushLine.java`, kept open by `LineService.java`;
+record 0018), or by [UnifiedPush](https://unifiedpush.org), as the person
+chooses: an app such as ntfy then holds the connection, and the server pushes
+to the address that app gave. The line looks how long its network lets a quiet
+connection live, between one and four minutes, and opens again by itself after
+a restart, an update or a change of network. Android asks for a notification
+while it is open; tapping it leads to where it can be hidden. No Google service and no library is used, and nothing is asked for
 until somebody turns notifications on. `PushBridge.java`
 registers and keeps what a push needs in the app's private files: its keys
 (RFC 8291, `WebPush.java`), and for each place a random token, its name, and

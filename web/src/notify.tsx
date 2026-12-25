@@ -8,7 +8,8 @@ import { useEffect, useReducer, useRef, useState, useSyncExternalStore } from "r
 import { askToKeep, forgetHadAccount } from "./keep";
 import { forgetMoveTries } from "./moveTries";
 import { APP } from "./name";
-import { phonePush, type PhoneState, type PhoneSubscription } from "./phonePush";
+import { useNotice } from "./notices";
+import { LINE, phonePush, type PhoneState, type PhoneSubscription, type PushWay } from "./phonePush";
 import type { Client, Notice } from "./client";
 import type { NotifyState, PushTaken, Screen, ServerTab, WakeLevel } from "./protocol";
 import { inPhoneApp } from "./system";
@@ -78,6 +79,16 @@ async function askPerson(): Promise<NotificationPermission> {
   phoneSaid(await phonePush.allow());
   return permission();
 }
+
+/// Whether they were turned on since the app was opened: Android's question
+/// about the battery then waits until it is opened again.
+let turnedOn = false;
+const DAY_MS = 24 * 60 * 60_000;
+
+/// Whether the app's own line may be cut while the phone sleeps.
+const late = (state: PhoneState | null) => !!state?.own && !state.awake;
+
+const stayAwake = async () => phoneSaid(await phonePush!.battery());
 
 /// Opens the place a notification names.
 function open(client: Client, place: string, conversation: boolean) {
@@ -192,6 +203,21 @@ export function useNotifications(client: Client, notify: NotifyState | null | un
   }, [client]);
   // Undefined while the account isn't known, or is locked.
   const on = notify?.on;
+  const phoneNow = useSyncExternalStore(onPhone, () => phoneState);
+  useNotice(
+    on &&
+      notify?.push?.on &&
+      !turnedOn &&
+      phoneNow?.allowed === "yes" &&
+      late(phoneNow) && {
+        id: "battery",
+        level: "ask",
+        name: "Messages may come late",
+        text: `Android cuts ${APP} off while your phone sleeps, so messages may come late. Let it stay connected?`,
+        actions: [{ label: "Stay connected", run: stayAwake }],
+        later: (times) => (times === 0 ? 7 : 90) * DAY_MS,
+      },
+  );
   const comes = useRef(false);
   comes.current = notify?.push?.on === true;
   useEffect(() => {
@@ -292,7 +318,8 @@ const HOME_BUSY = `Your server couldn't take this device's push address just now
 /// The same in the Android app.
 /// `choosing`: the person is there to be asked which app delivers them.
 /// `comes`: pushes came so far, which a home out of reach now doesn't end.
-async function subscribeOnPhone(client: Client, choosing: boolean, comes: boolean) {
+/// `way`: how they are to come, where the person chose that now.
+async function subscribeOnPhone(client: Client, choosing: boolean, comes: boolean, way: PushWay = "") {
   given = null;
   homeBusy = false;
   quietUntil = Date.now() + RETRY_MS;
@@ -308,7 +335,7 @@ async function subscribeOnPhone(client: Client, choosing: boolean, comes: boolea
       if (!comes) await fail(HOME_BUSY);
       return;
     }
-    const got = await phonePush!.register(key, choosing).catch((): PhoneSubscription => ({ error: "failed" }));
+    const got = await phonePush!.register(key, choosing, way).catch((): PhoneSubscription => ({ error: "failed" }));
     if (now !== ended) return;
     // The address stays, and it says when it is back.
     if (got.error === "wait" && comes) return;
@@ -317,7 +344,11 @@ async function subscribeOnPhone(client: Client, choosing: boolean, comes: boolea
     const took = await client.request<PushTaken>({ op: "pushSubscription", subscription: { endpoint, p256dh, auth }, by });
     if (now !== ended) return;
     homeBusy = took === "later";
+    // A server from before 0.16.0 sends only to other apps.
+    if (took === "no" && way === "" && endpoint.startsWith(LINE)) return await subscribeOnPhone(client, choosing, comes, "other");
     if (took !== "yes") return;
+    await phonePush!.taken(endpoint);
+    if (now !== ended) return;
     given = { client, endpoint };
     quietUntil = Date.now() + soon;
     soon = Math.min(soon * 2, SOON_MOST_MS);
@@ -374,6 +405,45 @@ export async function unsubscribe() {
   await (await registration?.pushManager.getSubscription())?.unsubscribe();
 }
 
+/// How notifications reach this phone, and a choice where there is one: over
+/// the app's own connection, or through another app. Null outside the Android
+/// app and while they are off.
+export function NotifyWay({ client }: { client: Client }) {
+  const on = useSyncExternalStore(client.subscribeScreen, client.screen)?.notify?.on;
+  const state = useSyncExternalStore(onPhone, () => phoneState);
+  const [busy, setBusy] = useState(false);
+  if (!on || state?.allowed !== "yes") return null;
+  async function choose(way: PushWay) {
+    setBusy(true);
+    const turning = subscribeOnPhone(client, true, false, way);
+    registering = turning.catch(() => {});
+    await turning.catch(() => {});
+    phoneSaid(await phonePush!.state());
+    setBusy(false);
+  }
+  return (
+    <>
+      {(state.others || !state.own) && (
+        <label className="setting">
+          <span>How they reach this phone</span>
+          <select value={state.own ? "own" : "other"} disabled={busy} onChange={(e) => void choose(e.target.value as PushWay)}>
+            <option value="own">{APP}'s own connection</option>
+            <option value="other">Another app, like ntfy</option>
+          </select>
+        </label>
+      )}
+      {late(state) && (
+        <p className="fine">
+          Messages may come late while your phone sleeps.{" "}
+          <button type="button" className="link" onClick={() => void stayAwake()}>
+            Let {APP} stay connected
+          </button>
+        </p>
+      )}
+    </>
+  );
+}
+
 /// The Notifications part of Settings.
 export function NotificationSettings({ client }: { client: Client }) {
   const screen = useSyncExternalStore(client.subscribeScreen, client.screen);
@@ -401,6 +471,7 @@ export function NotificationSettings({ client }: { client: Client }) {
       void askToKeep(false);
       const now = ended;
       const turned = async () => {
+        turnedOn = true;
         await client.request({ op: "notify", on: true });
         if (now === ended) await (phonePush ? subscribeOnPhone(client, true, false) : subscribe(client));
       };
@@ -473,10 +544,11 @@ export function NotificationSettings({ client }: { client: Client }) {
       )}
       {notify?.on && !blocked && notify.push?.on && !phoneState?.waits && (!phonePush || given) && (
         <p className="fine">
-          They reach this device with {APP} closed too{phoneState?.by ? `, through ${phoneState.by}` : ""}. Pushes carry no message text: it is read here once
+          They reach this device with {APP} closed too{phoneState?.by && !phoneState.own ? `, through ${phoneState.by}` : ""}. Pushes carry no message text: it is read here once
           opened.
         </p>
       )}
+      {!blocked && <NotifyWay client={client} />}
       {notify?.on && notify.push?.on && notify.refused.length > 0 && (
         <p className="fine">No pushes come from {notify.refused.join(", ")}: the server refused this device's push setting.</p>
       )}

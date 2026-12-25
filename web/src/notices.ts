@@ -55,6 +55,7 @@ const ORDER = [
   "password-changed",
   "new-sign-in",
   "forgets-unvisited",
+  "battery",
   "recovery-key",
 ];
 

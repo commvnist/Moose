@@ -3,6 +3,7 @@
 // link's secret goes nowhere others read.
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { createECDH } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -849,6 +850,61 @@ test("with the app closed, a push from a private server shows, and a click on it
   await expect.poll(async () => (await named(last)).map((n) => n.name), { timeout: 30_000 }).not.toContain("Day birds");
   expect((await named(last)).map((n) => n.name)).toContain("Night owls");
   expect(told).toEqual([]);
+});
+
+test("the Android app's own line brings its pushes at once through Caddy, also of a private server", async ({ browser }) => {
+  test.setTimeout(180_000);
+  hidden = await anew(hidden);
+  const setup = await hidden.run({ door: FIRST, private: true });
+  const context = await browserOf(browser);
+  const phone = createECDH("prime256v1");
+  const line = "ab".repeat(32);
+  await context.addInitScript(
+    (made) => {
+      const bridge = {
+        onmessage: null as ((event: { data: string }) => void) | null,
+        postMessage(text: string) {
+          const [id, call] = text.split(" ");
+          const state = { allowed: "yes", by: "Moose", endpoint: made.endpoint, waits: false, own: true, others: false, awake: true };
+          setTimeout(() => bridge.onmessage?.({ data: JSON.stringify({ id, ...(call === "register" ? { ...made, by: "Moose" } : state) }) }));
+        },
+      };
+      Object.assign(globalThis, { moosePush: bridge });
+    },
+    { endpoint: `moose-line:${line}`, p256dh: phone.generateKeys().toString("base64url"), auth: "A".repeat(22) },
+  );
+  const page = await context.newPage();
+  await found(page, setup, "Night owls", "Ada");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const settings = page.getByRole("dialog", { name: "Settings", exact: true });
+  await settings.getByRole("button", { name: "Notifications", exact: true }).click();
+  await settings.getByRole("checkbox", { name: /Show notifications/ }).check();
+  await expect(settings.getByText("They reach this device with Moose closed too", { exact: false })).toBeVisible({ timeout: 15_000 });
+
+  // As PushLine.java asks: with the door, and nothing packed.
+  const ask = (door: string) => {
+    const args = ["-skN", "-i", "--max-time", "60", "--resolve", "hidden.localhost:443:127.0.0.1", "-H", "Accept-Encoding: identity", "-H", `Authorization: Bearer ${line}`];
+    const running = spawn("curl", [...args, ...(door ? ["-H", `Cookie: __Host-way=${door}`] : []), `${hidden.origin}/v1/push/listen?every=60`]);
+    const got = { text: "", at: 0 };
+    running.stdout.on("data", (part) => Object.assign(got, { text: got.text + part, at: Date.now() }));
+    return { got, stop: () => running.kill() };
+  };
+  const stranger = ask("");
+  await expect.poll(() => stranger.got.text).toContain(" 404");
+  const listening = ask(FIRST);
+  await expect.poll(() => listening.got.text).toContain("text/event-stream");
+  expect(listening.got.text).not.toMatch(/content-encoding/i);
+
+  // A new sign-in is said to every device at once.
+  const other = await (await browserOf(browser)).newPage();
+  await other.goto(`${hidden.origin}/${FIRST}/`);
+  await other.getByLabel("Your name here").fill("ada");
+  await other.getByLabel("Password").fill("correct horse battery");
+  const from = Date.now();
+  await other.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect.poll(() => listening.got.text, { timeout: 30_000 }).toMatch(/^id: \S+\ndata: \S+\n\n/m);
+  expect(listening.got.at - from).toBeLessThan(15_000);
+  listening.stop();
 });
 
 test("a friend whose app is 0.9.2 and someone on a private server write each other", async ({ browser }) => {
