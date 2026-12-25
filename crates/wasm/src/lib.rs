@@ -697,8 +697,10 @@ pub fn session_proof(device_seed: &str, host: &str, token: &str) -> Result<Strin
 /// device `subject` deletes what it kept. `password`: the OPAQUE upload
 /// `subject` becomes the account's password. `delete`: the account of the
 /// identity key `subject` is deleted. `sign-in`: `subject` is the server's
-/// challenge, and `token` the account's name as it is written. All else but
-/// the order, the key and the host is unpadded base64url.
+/// challenge, and `token` the account's name as it is written. `move`: the
+/// account may move to the server `subject`, a host. `add-passkey` and
+/// `remove-passkey`: of the credential id `subject`. All else but the order,
+/// the key and the host is unpadded base64url.
 #[wasm_bindgen]
 pub fn recovery_order(
     recovery: &str,
@@ -710,6 +712,11 @@ pub fn recovery_order(
     use moose_core::account::RecoveryOrder;
     let recovery = RecoveryKey::parse(recovery).map_err(err)?.signing_key();
     let host = Host::parse(host).map_err(err)?;
+    if order == "move" {
+        let to = Host::parse(subject).map_err(err)?;
+        let signed = RecoveryOrder::Move(&to).sign(&recovery, &host, &unb64(token)?);
+        return Ok(b64(&signed));
+    }
     let subject = unb64(subject)?;
     let key = || PublicKey::from_bytes(&subject).map_err(err);
     let signed = |order: RecoveryOrder, token: &[u8]| b64(&order.sign(&recovery, &host, token));
@@ -717,12 +724,54 @@ pub fn recovery_order(
         "erase" => signed(RecoveryOrder::Erase(&key()?), &unb64(token)?),
         "delete" => signed(RecoveryOrder::Delete(&key()?), &unb64(token)?),
         "password" => signed(RecoveryOrder::Password(&subject), &unb64(token)?),
+        "add-passkey" => signed(RecoveryOrder::AddPasskey(&subject), &unb64(token)?),
+        "remove-passkey" => signed(RecoveryOrder::RemovePasskey(&subject), &unb64(token)?),
         "sign-in" => {
             let challenge = subject.as_slice().try_into().map_err(err)?;
             signed(RecoveryOrder::SignIn(&challenge), token.as_bytes())
         }
         _ => return Err(JsError::new("no such order")),
     })
+}
+
+/// The order `order` signed by the device of `device_seed` for its account's
+/// home at `host`, in answer to that one's `challenge`
+/// (`moose_core::account::DeviceOrder`). `subject`: the new device's key for
+/// `link`, the credential id for `add-passkey` and `remove-passkey`, the
+/// OPAQUE upload for `password`, whose `wrapped` is the vault key under it;
+/// else empty. All but the order and the host is unpadded base64url.
+#[wasm_bindgen]
+pub fn device_order(
+    device_seed: &str,
+    host: &str,
+    order: &str,
+    subject: &str,
+    wrapped: &str,
+    challenge: &str,
+) -> Result<String, JsError> {
+    use moose_core::account::DeviceOrder;
+    let host = Host::parse(host).map_err(err)?;
+    let device = signing_key(device_seed)?;
+    let (subject, wrapped) = (unb64(subject)?, unb64(wrapped)?);
+    let challenge = unb64(challenge)?.as_slice().try_into().map_err(err)?;
+    let new;
+    let order = match order {
+        "renew" => DeviceOrder::Renew,
+        "waiting" => DeviceOrder::Waiting,
+        "cancel" => DeviceOrder::Cancel,
+        "link" => {
+            new = PublicKey::from_bytes(&subject).map_err(err)?;
+            DeviceOrder::Link(&new)
+        }
+        "password" => DeviceOrder::Password {
+            upload: &subject,
+            wrapped: &wrapped,
+        },
+        "add-passkey" => DeviceOrder::AddPasskey(&subject),
+        "remove-passkey" => DeviceOrder::RemovePasskey(&subject),
+        _ => return Err(JsError::new("no such order")),
+    };
+    Ok(b64(&order.sign(&device, &host, &challenge)))
 }
 
 /// The member part of a move proof ([`move_proof`]) by an identity that

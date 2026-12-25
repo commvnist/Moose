@@ -126,6 +126,12 @@ pub enum RecoveryOrder<'a> {
     Password(&'a [u8]),
     /// The account with this identity key is deleted.
     Delete(&'a PublicKey),
+    /// The account may move to this server.
+    Move(&'a Host),
+    /// The passkey with this credential id becomes a way in...
+    AddPasskey(&'a [u8]),
+    /// ...or is one no more.
+    RemovePasskey(&'a [u8]),
 }
 
 impl RecoveryOrder<'_> {
@@ -139,6 +145,9 @@ impl RecoveryOrder<'_> {
             Self::SignIn(challenge) => ("sign-in", *challenge),
             Self::Password(upload) => ("password", Sha256::digest(upload).into()),
             Self::Delete(identity) => ("delete", *identity.as_bytes()),
+            Self::Move(to) => ("move", Sha256::digest(to.as_str()).into()),
+            Self::AddPasskey(id) => ("add-passkey", Sha256::digest(id).into()),
+            Self::RemovePasskey(id) => ("remove-passkey", Sha256::digest(id).into()),
         };
         let mut body = server.as_str().as_bytes().to_vec();
         body.push(0);
@@ -170,6 +179,77 @@ impl RecoveryOrder<'_> {
             signature: signature.to_vec(),
         };
         recovery.verify(Purpose::RecoveryOrder, &signed).map(|_| ())
+    }
+}
+
+/// What a device of an account asks of its home by a fresh signature: what
+/// a sign-in alone, which someone may have copied, can't have done.
+#[derive(Clone, Copy, Debug)]
+pub enum DeviceOrder<'a> {
+    /// A new token for the device's own sign-in.
+    Renew,
+    /// A sign-in for the new device with this key.
+    Link(&'a PublicKey),
+    /// The password of this OPAQUE registration upload takes the place of
+    /// the account's after the wait, with the vault key wrapped under it.
+    Password { upload: &'a [u8], wrapped: &'a [u8] },
+    /// Whether such a password waits.
+    Waiting,
+    /// It is dropped.
+    Cancel,
+    /// The passkey with this credential id becomes a way in...
+    AddPasskey(&'a [u8]),
+    /// ...or is one no more.
+    RemovePasskey(&'a [u8]),
+}
+
+impl DeviceOrder<'_> {
+    /// The order of `device` at `server` in answer to `challenge`, which the
+    /// server takes once: no other server, device, order or subject can use
+    /// it. The host and the order's name hold no NUL and the rest is of
+    /// fixed length.
+    fn body(self, server: &Host, device: &PublicKey, challenge: &[u8; 32]) -> Vec<u8> {
+        let (name, subject) = match self {
+            Self::Renew => ("renew", [0; 32]),
+            Self::Link(new) => ("link", *new.as_bytes()),
+            Self::Password { upload, wrapped } => {
+                let both = [Sha256::digest(upload), Sha256::digest(wrapped)].concat();
+                ("password", Sha256::digest(both).into())
+            }
+            Self::Waiting => ("waiting", [0; 32]),
+            Self::Cancel => ("cancel", [0; 32]),
+            Self::AddPasskey(id) => ("add-passkey", Sha256::digest(id).into()),
+            Self::RemovePasskey(id) => ("remove-passkey", Sha256::digest(id).into()),
+        };
+        let mut body = server.as_str().as_bytes().to_vec();
+        body.push(0);
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        body.extend_from_slice(device.as_bytes());
+        body.extend_from_slice(&subject);
+        body.extend_from_slice(challenge);
+        body
+    }
+
+    /// The 64-byte signature of `device`.
+    pub fn sign(self, device: &SigningKey, server: &Host, challenge: &[u8; 32]) -> Vec<u8> {
+        let body = self.body(server, &device.public(), challenge);
+        device.sign(Purpose::DeviceOrder, body).signature
+    }
+
+    /// Checks that `device` signed this in answer to `challenge`.
+    pub fn verify(
+        self,
+        device: &PublicKey,
+        signature: &[u8],
+        server: &Host,
+        challenge: &[u8; 32],
+    ) -> Result<(), KeyError> {
+        let signed = Signed {
+            body: self.body(server, device, challenge),
+            signature: signature.to_vec(),
+        };
+        device.verify(Purpose::DeviceOrder, &signed).map(|_| ())
     }
 }
 
@@ -370,6 +450,55 @@ mod tests {
         // A name cannot run into the host: "a" at "b.example\0c" isn't
         // "a\0..." at another host, since neither part may hold a NUL.
         assert!(Host::parse("chat.example\0ana").is_err());
+    }
+
+    #[test]
+    fn a_device_order_stands_for_nothing_else() {
+        let device = SigningKey::generate();
+        let public = device.public();
+        let server = Host::parse("chat.example").unwrap();
+        let other = SigningKey::generate().public();
+        let challenge = [7; 32];
+        let all = [
+            DeviceOrder::Renew,
+            DeviceOrder::Link(&other),
+            DeviceOrder::Link(&public),
+            DeviceOrder::Password {
+                upload: b"ab",
+                wrapped: b"c",
+            },
+            DeviceOrder::Password {
+                upload: b"a",
+                wrapped: b"bc",
+            },
+            DeviceOrder::Waiting,
+            DeviceOrder::Cancel,
+            DeviceOrder::AddPasskey(b"id"),
+            DeviceOrder::RemovePasskey(b"id"),
+        ];
+        for (i, order) in all.iter().enumerate() {
+            let signature = order.sign(&device, &server, &challenge);
+            for (j, asked) in all.iter().enumerate() {
+                let taken = asked.verify(&public, &signature, &server, &challenge);
+                assert_eq!(taken.is_ok(), i == j, "{order:?} as {asked:?}");
+            }
+            let elsewhere = Host::parse("other.example").unwrap();
+            assert!(
+                order
+                    .verify(&public, &signature, &elsewhere, &challenge)
+                    .is_err()
+            );
+            assert!(
+                order
+                    .verify(&other, &signature, &server, &challenge)
+                    .is_err()
+            );
+            assert!(
+                order
+                    .verify(&public, &signature, &server, &[8; 32])
+                    .is_err()
+            );
+        }
     }
 
     #[test]

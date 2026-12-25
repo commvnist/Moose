@@ -6,6 +6,7 @@
 //! serves the gateway every device connects to.
 
 pub mod account;
+use account::signin;
 pub mod budget;
 pub mod bus;
 pub mod calls;
@@ -563,6 +564,27 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/account/session", put(account::session_put))
         .route("/v1/account/session/proof", put(account::session_prove))
         .route("/v1/account/move", put(account::move_put))
+        .route("/v1/account/move/allow", post(signin::move_allow))
+        .route("/v1/account/challenge", post(signin::challenge))
+        .route("/v1/account/session/renew", post(signin::renew))
+        .route(
+            "/v1/account/password/request",
+            post(signin::password_request).delete(signin::password_request_cancel),
+        )
+        .route(
+            "/v1/account/password/waiting",
+            post(signin::password_waiting),
+        )
+        .route("/v1/account/passkeys", get(signin::passkeys))
+        .route(
+            "/v1/account/passkeys/start",
+            post(signin::passkey_add_start),
+        )
+        .route(
+            "/v1/account/passkeys/finish",
+            post(signin::passkey_add_finish),
+        )
+        .route("/v1/account/passkeys/remove", post(signin::passkey_remove))
         .route("/v1/account/devices", get(account::devices))
         .route("/v1/account/remove-device", post(account::remove_device))
         .route("/v1/account/rotate/start", post(account::rotate_start))
@@ -853,6 +875,9 @@ pub async fn serve(
             if let Err(e) = expiring.community.expire().await {
                 tracing::warn!(error = %e, "expiring network prefixes failed; retrying in an hour");
             }
+            if let Err(e) = signin::passwords_due(&expiring, None).await {
+                tracing::warn!(error = ?e, "putting the new passwords that waited in place failed; retrying in an hour");
+            }
             if let Err(e) = account::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring account sessions failed; retrying in an hour");
             }
@@ -946,6 +971,9 @@ pub async fn serve(
         loop {
             tokio::time::sleep(expiry::NOTED_EVERY).await;
             expiry::note(&looking).await;
+            if let Err(e) = signin::alive(&looking.pool).await {
+                tracing::warn!(error = %e, "noting that the server runs failed; retrying in a minute");
+            }
         }
     });
     // The files of messages people delete go at once, not within the hour.
