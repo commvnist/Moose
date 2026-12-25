@@ -83,10 +83,6 @@ check "what isn't a call there reaches caddy" "[ \"\$(says_443 printf 'GET / HTT
 check "what begins as a call does isn't answered by caddy" "[ -z \"\$(says_443 stun | tr -d '\\0')\" ]"
 check "caddy believes whom a connection is from inside its own network alone" "[ \"\$(to_caddy moose-valkey-1 caddy)\" = 'HTTP/1.0 400' ] && [ -z \"\$(to_caddy moose-caddy-1 127.0.0.1)\" ]"
 check "a word that is neither yes nor no is refused" "! MOOSE_DIR='$WORK/stack' sh '$WORK/stack/install.sh' set MOOSE_CALLS_ON_443=maybe > '$WORK/out443' 2>&1 && grep -q 'neither yes nor no' '$WORK/out443'"
-for word in no yes; do MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" set MOOSE_CALLS_ON_443=$word > "$WORK/out443$word" 2>&1 || { cat "$WORK/out443$word"; exit 1; }
-    [ "$word" = yes ] || check "with it off caddy has port 443 itself" "grep -qx 'MOOSE_CALLS_ON_443=' '$WORK/stack/.env' && [ -z \"\$(docker ps -aq --filter name=moose-front)\" ] && docker port moose-caddy-1 443/tcp | grep -q '0.0.0.0:443' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
-done
-check "and on again it is shared" "[ \"\$(docker port moose-caddy-1 443/tcp)\" = 127.0.0.1:14443 ] && docker port moose-front-1 8443/tcp | grep -q '0.0.0.0:443' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 check "livekit keys and address are set" "grep -Eq '^LIVEKIT_API_SECRET=[0-9a-f]{64}\$' '$WORK/stack/.env' && grep -qx 'MOOSE_PUBLIC_IP=127.0.0.1' '$WORK/stack/.env'"
 check "the server is told where calls are" "(cd '$WORK/stack' && docker compose exec -T moosed env) | grep -qx 'MOOSE_LIVEKIT_URL=wss://$DOMAIN/livekit'"
 check "a media cap is set from the disk" "grep -Eq '^MOOSE_MEDIA_MAX_GB=[1-9][0-9]*\$' '$WORK/stack/.env'"
@@ -107,6 +103,13 @@ check "a browser gets a waiting page while the server is away, and an app the ba
 check "caddy logs what it couldn't hand on, and why" "grep '\"method\":\"POST\"' '$WORK/caddy.log' | grep -q 'no upstreams available\|dial tcp' && grep '\"method\":\"GET\"' '$WORK/caddy.log' | grep -q 'lookup livekit\|dial tcp'"
 check "caddy logs its certificate" "grep -q 'certificate obtained successfully' '$WORK/caddy.log'"
 check "caddy's log names no address, secret or token" "! grep -Eq 'secret-|remote_|client_ip|User-Agent|\"uri\"' '$WORK/caddy.log'"
+
+# Off and on again, once what the first Caddy wrote down is read: each makes a
+# new one.
+for word in no yes; do MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" set MOOSE_CALLS_ON_443=$word > "$WORK/out443$word" 2>&1 || { cat "$WORK/out443$word"; exit 1; }
+    [ "$word" = yes ] || check "with it off caddy has port 443 itself" "grep -qx 'MOOSE_CALLS_ON_443=' '$WORK/stack/.env' && [ -z \"\$(docker ps -aq --filter name=moose-front)\" ] && docker port moose-caddy-1 443/tcp | grep -q '0.0.0.0:443' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
+done
+check "and on again it is shared" "[ \"\$(docker port moose-caddy-1 443/tcp)\" = 127.0.0.1:14443 ] && docker port moose-front-1 8443/tcp | grep -q '0.0.0.0:443' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 
 # Running it again shows a fresh link while the server isn't set up, and
 # downloads nothing it already has (the test image exists only here).
