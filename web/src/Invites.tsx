@@ -2,9 +2,9 @@
 // each, who came by it and how to cancel it. The links of others aren't
 // known here: the log holds only what tells a right code from a wrong one.
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Client } from "./client";
-import { full, time } from "./dates";
+import { dayOf, full, time } from "./dates";
 import { act, can, type Community } from "./Manage";
 import { splitDoor } from "./links";
 import { P } from "./permissions";
@@ -138,9 +138,32 @@ const USES: [string, number][] = [
   ["100 uses", 100],
 ];
 
-/// `standing` is the link the community was founded with, which doesn't
-/// lapse; anyone may also make a link that lapses or allows a set number
-/// of joins.
+/// How long the link offered first works, in hours.
+const OFFERED_HOURS = 7 * 24;
+/// One made here is offered again while nearly all of that is left, so that
+/// opening the dialog twice in a day doesn't make two.
+const STILL_NEW_SECONDS = 6 * 24 * 3600;
+
+/// A link of one's own that ends after 7 days: one made here lately, or a
+/// new one.
+async function offered(client: Client, view: Screen["view"]): Promise<{ link: string; until: number }> {
+  const now = Math.floor(Date.now() / 1000);
+  const invites = await client.request<Invite[]>({ op: "invites" });
+  // One from before the names' key changed wouldn't show newcomers the names.
+  const names = view?.community?.namesKey ?? "";
+  const has = invites.find(
+    (i) =>
+      i.link?.includes(names) && i.maker === view?.me && i.state === "open" && !i.revealing && !i.invitee && !i.maxUses &&
+      i.expiresAt > now + STILL_NEW_SECONDS && i.expiresAt <= now + OFFERED_HOURS * 3600,
+  );
+  if (has) return { link: has.link!, until: has.expiresAt };
+  const link = await client.request<string>({ op: "createInvite", hours: OFFERED_HOURS, maxUses: 0 });
+  return { link, until: now + OFFERED_HOURS * 3600 };
+}
+
+/// Offers a link that ends after 7 days at once. Under Options, a link with
+/// another end or a set number of joins, and `standing`, the link the
+/// community was founded with, which doesn't lapse.
 export function InviteDialog({
   client,
   screen,
@@ -152,7 +175,10 @@ export function InviteDialog({
   standing: string | null;
   onClose: () => void;
 }) {
-  const [hours, setHours] = useState(7 * 24);
+  const [first, setFirst] = useState<{ link: string; until: number } | null>(null);
+  const [firstError, setFirstError] = useState<string | null>(null);
+  const [options, setOptions] = useState(false);
+  const [hours, setHours] = useState(OFFERED_HOURS);
   const [uses, setUses] = useState(0);
   // The link, and the failures counted when it was made: a later failure
   // may be the server refusing it, so the link is no longer offered.
@@ -163,6 +189,16 @@ export function InviteDialog({
   // Not offered once it no longer works, as when it was cancelled.
   const works = useInvites(client, screen)?.find((i) => i.link === founding)?.state ?? "open";
   const standing = works === "open" ? founding : null;
+  const asked = useRef(false);
+  function offer() {
+    asked.current = true;
+    setFirst(null);
+    setFirstError(null);
+    void offered(client, screen.view).then(setFirst, (e: Error) => setFirstError(e.message));
+  }
+  useEffect(() => {
+    if (!asked.current) offer();
+  }, []);
   async function make() {
     setBusy(true);
     setError(null);
@@ -178,47 +214,64 @@ export function InviteDialog({
   return (
     <Dialog title="Invite people" onClose={onClose}>
       <div className="stack">
-        {standing && (
+        {first ? (
           <>
-            <p className="muted">Send this link to people you want in the community. It doesn't expire.</p>
-            <CopyLink link={standing} label="Community invite link" main={!shown} />
+            <p className="muted">Send this link to people you want in the community. It works until {dayOf(first.until)}.</p>
+            <CopyLink link={first.link} label="Community invite link" main={!shown} />
           </>
+        ) : firstError ? (
+          <>
+            {firstError !== screen.notice && <Notice kind="error">{firstError}</Notice>}
+            <button type="button" onClick={offer}>
+              Try again
+            </button>
+          </>
+        ) : (
+          <p className="muted">Making a link…</p>
         )}
-        {standing && <h3 className="dialog-section">Make a link that expires</h3>}
-        <div className="field-pair">
-          <label>
-            <span>Expires after</span>
-            <select value={hours} onChange={(e) => setHours(Number(e.target.value))}>
-              {EXPIRY.map(([text, h]) => (
-                <option key={h} value={h}>
-                  {text}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            <span>Can be used</span>
-            <select value={uses} onChange={(e) => setUses(Number(e.target.value))}>
-              {USES.map(([text, n]) => (
-                <option key={n} value={n}>
-                  {text}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
-        {error && (
-          <Notice kind="error">{error}</Notice>
+        <button type="button" className="link start" aria-expanded={options} onClick={() => setOptions(!options)}>
+          Options
+        </button>
+        {options && standing && (
+          <section className="stack">
+            <h3 className="dialog-section">A link that doesn't expire</h3>
+            <p className="muted">
+              Anyone who gets hold of it can join, until you cancel it in the community settings, under Invites.
+            </p>
+            <CopyLink link={standing} label="Link that doesn't expire" />
+          </section>
+        )}
+        {options && (
+          <section className="stack">
+            <h3 className="dialog-section">A link of your choice</h3>
+            <div className="field-pair">
+              <label>
+                <span>Expires after</span>
+                <select value={hours} onChange={(e) => setHours(Number(e.target.value))}>
+                  {EXPIRY.map(([text, h]) => (
+                    <option key={h} value={h}>
+                      {text}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                <span>Can be used</span>
+                <select value={uses} onChange={(e) => setUses(Number(e.target.value))}>
+                  {USES.map(([text, n]) => (
+                    <option key={n} value={n}>
+                      {text}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            {error && error !== screen.notice && <Notice kind="error">{error}</Notice>}
+            {shown && <CopyLink link={shown} label="Invite link" main />}
+            <FormEnd action="Create link" busy={busy && "Making a link…"} quiet onAction={() => void make()} />
+          </section>
         )}
         <Told fresh notice={screen.notice} failures={screen.failures} />
-        {shown && <CopyLink link={shown} label="Invite link" main />}
-        <FormEnd
-          action="Create link"
-          busy={busy && "Making a link…"}
-          quiet={!!(standing || shown)}
-          onAction={() => void make()}
-          onCancel={standing || shown ? undefined : onClose}
-        />
       </div>
     </Dialog>
   );

@@ -6,7 +6,9 @@
 import type { Change } from "./changes";
 import type { KeyStoreAnswer, KeyStoreCall, KeyStoreError, KeyStoreKind } from "./keyStore";
 import type { PlaceEntry } from "./levels";
+import type { NewChannel } from "./privateChannel";
 import type { Choice, MemberStatus, OwnStatus, Presence, StatusEntry } from "./status";
+import type { Strict, StrictChoice, StrictEntry } from "./strict";
 import type { BlockedEntry, ConversationEntry, FriendEntry, ListEntry, MemberEntry, SearchHit, SearchResult, VerifiedEntry } from "./store";
 
 /// How many people a group holds, as its log counts them.
@@ -36,6 +38,8 @@ export interface Handover {
   /// Absent from a page of a release before levels by place.
   places?: PlaceEntry[];
   status?: StatusEntry[];
+  /// Absent from a page of a release before stricter choices.
+  strict?: StrictEntry[];
   conversations: ConversationEntry[];
   /// The key the account's profile is sealed with, and the profile itself
   /// as last read, to seal again for the new address.
@@ -255,6 +259,10 @@ export type Request =
   | { op: "fetchReports" }
   | { op: "closeReport"; id: number }
   | { op: "createInvite"; hours: number; maxUses: number }
+  /// Makes a channel nobody but this member, the owner and administrators
+  /// ever saw (privateChannel.ts). Answers what is left to do by hand, or
+  /// null.
+  | { op: "createPrivateChannel"; channel: NewChannel }
   /// The shown community's invites, newest first: Invite[].
   | { op: "invites" }
   /// How many messages of `member` this account could delete, by age:
@@ -418,6 +426,9 @@ export type Request =
   | { op: "useListsHere"; items: string[] }
   /// Changes this device's notification settings.
   | { op: "notify"; on?: boolean; text?: boolean }
+  /// Makes or takes back choices of "Make this stricter", on all the
+  /// account's devices.
+  | { op: "strict"; choices: StrictChoice[]; on: boolean }
   /// Sets what `place` (levels.ts) notifies of, on all the account's
   /// devices: what is given changes. `until` as `PlaceEntry.until`.
   /// Chooses this account's state on all its devices, until then (Unix ms;
@@ -608,7 +619,8 @@ export type Action =
   | { kind: "deleteRole"; role: number }
   | { kind: "moveRole"; role: number; position: number }
   | { kind: "setMemberRoles"; member: string; roles: number[] }
-  | { kind: "setOverwrite"; channel: number; role?: number; member?: string; allow: number; deny: number }
+  /// Of a channel, or of a category for the channels that follow it.
+  | ({ kind: "setOverwrite" } & ({ channel: number } | { category: number }) & { role?: number; member?: string; allow: number; deny: number })
   | { kind: "kick"; member: string; reason?: string }
   | { kind: "ban"; member: string; reason?: string }
   | { kind: "unban"; member: string }
@@ -889,6 +901,7 @@ export interface Category {
   id: number;
   name: string;
   position: number;
+  overwrites: Overwrite[];
 }
 
 export interface Member {
@@ -1372,6 +1385,8 @@ export interface Screen {
   home: HomeScreen | null;
   /// This account's own status.
   status: OwnStatus | null;
+  /// What the person chose under "Make this stricter".
+  strict: Strict;
   notify: NotifyState | null;
   /// Copies of the community shown on its server's network, offered to a
   /// member who may manage it where the app writes them and its server

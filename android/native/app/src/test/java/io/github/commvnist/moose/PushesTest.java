@@ -119,6 +119,17 @@ public class PushesTest {
     }
 
     @Test
+    public void whereNothingMayBeNamedAMentionLooksLikeAnyMessage() throws Exception {
+        keep(Map.of("AAAAAAAAAAA", new PushBook.Place("Club", "club.example", false, null), "plain", new PushBook.Place(null, "", false, null)));
+        for (String kind : new String[] { "message", "mention", "all" }) {
+            Pushes.Notice notice = push(payload("AAAAAAAAAAA", kind));
+            assertEquals(Pushes.What.MESSAGE, notice.what());
+            assertEquals(new PushBook.Place(null, "club.example", false, null), notice.place());
+        }
+        assertEquals(Pushes.What.SIGN_IN, push(payload("", "sign-in")).what());
+    }
+
+    @Test
     public void anAddressIsKeptAndOnlyAnotherOneIsSaid() throws Exception {
         assertNull(sent(Pushes.NEW_ENDPOINT, TOKEN, null, AT, null, null).notice());
         assertEquals(AT, book.heard(TOKEN).endpoint());

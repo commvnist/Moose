@@ -198,7 +198,9 @@ server's link gets further. It is off unless you turn it on.
 The link looks like `https://chat.example.org/`, with 32 letters and digits
 and a `/` after it. It signs nobody in, and lets nobody make an account who
 couldn't before: it only shows that the server is there. Invites and the
-setup link have it in them.
+setup link have it in them. The browser of someone who came by it keeps it in
+a cookie, which the server's own page can read: so an invite opened in a
+browser can be passed on to the visitor's app.
 
 **Who gets in.** People who are signed in stay signed in, if their app has
 been open since the server was updated to a version with private mode: each
@@ -731,7 +733,7 @@ cd /opt/moose && sudo docker compose up -d --force-recreate
 | A phone shows as offline though its owner only left the app | Android 15 and newer cut an app off a few seconds after it is left | Nothing: messages still notify them |
 | A closed phone stays silent though "Do not disturb" was ended on another device | The server their account is on is older than 0.10 | Open Moose on the phone once, or have that server updated |
 | What Moose stored on the device was deleted | The disk was full and the browser or Android made room, or somebody cleared it | Sign in again with the password, passkey or recovery key. Messages come back from the person's other devices or the people they talk with, as far as those still have them. Without another device, the recovery key is the only way back if the password is forgotten |
-| An invite to a private server opens in the browser, but their account is elsewhere | The page can't pass the server's link on | Copy the invite and paste it in their own app, under "Add a server" |
+| An invite to a private server opens in the browser, but their account is elsewhere, and the page says that it needs the whole link | They came by an invite before the server's last update, or typed its address | Open the invite once more from where it was sent. Or copy it and paste it in their own app, under "Add a server" |
 | A community they left is still in their list | The app was closed before the server had answered | Leave it again |
 | An empty place in a thread | A reply names a message that this device never had | Nothing |
 

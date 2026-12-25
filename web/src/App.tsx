@@ -42,6 +42,7 @@ import { FormEnd } from "./ui/FormEnd";
 import { useListsHere } from "./ui/listsHere";
 import { MoveTo, useMove } from "./ui/MoveTo";
 import { Notice, Told, say } from "./ui/Notice";
+import { NoticeBar, NoticeDialogs } from "./NoticeBar";
 import {
   Cancelled,
   NoPrf,
@@ -119,8 +120,9 @@ import { foldBlocked, keepSame, pendingShown, rowKey } from "./log/rows";
 import { Viewer } from "./log/Viewer";
 import { MentionOptions } from "./log/writing";
 import { askToKeep, forgetHadAccount, forgetsUnvisited, hadAccount, noteAccount, notingFirst } from "./keep";
-import { arrivedWith, forgetDoor, openedAt } from "./arrive";
-import { behindDoor, domainOf, invitedTo, isServer, joinLink, originOf, parseHost, parseInvite, parseServer, parseServerLink, serverName, splitDoor, typedUrl } from "./links";
+import { forgetDoor, openedAt } from "./arrive";
+import { JoinInApp, OfferApp, doorTo } from "./InApp";
+import { domainOf, invitedTo, isServer, joinLink, originOf, parseHost, parseInvite, parseServer, parseServerLink, serverName, typedUrl } from "./links";
 import { SearchDialog } from "./SearchDialog";
 import { mentionOptions } from "./mentions";
 import { KEEPER, KEYRING_AWAY, likelyStore, upper } from "./keyStore";
@@ -515,28 +517,6 @@ export function App() {
       )}
       <SignIn second={signup === "open"} onDone={() => setAccount(true)} />
     </SignedOut>
-  );
-}
-
-/// For someone signed in only in one of the apps, where a link they tap
-/// doesn't lead: the invite, to paste there.
-function JoinInApp({ host, code }: { host: string; code: string }) {
-  const invite = `${originOf(host)}/invite#${code}`;
-  // A private server's invite is of no use without its door.
-  const [whole, setWhole] = useState(false);
-  useEffect(() => {
-    client.request<{ needsDoor: boolean }>({ op: "linkTo", host, path: "/" }).then(({ needsDoor }) => setWhole(!needsDoor || !!arrivedWith), () => undefined);
-  }, [host]);
-  const copying = useCopy(arrivedWith ? behindDoor(invite, arrivedWith) : invite, "link");
-  if (!whole) return null;
-  return (
-    <div className="stack">
-      <p className="fine">
-        Signed in only in the {APP} app? Copy the invite, then paste it there, under "Add a server" (the plus).
-      </p>
-      <CopyButton copying={copying} label="Copy the invite" />
-      {copying.failure}
-    </div>
   );
 }
 
@@ -1913,6 +1893,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
         Your account lives on <strong>{location.hostname}</strong>. Messages are end-to-end encrypted.
       </p>
       {route.page === "invite" && !busy && <ElsewhereAccount code={route.code} onSignedIn={onDone} />}
+      {route.page === "invite" && !busy && !inApp && <OfferApp host={location.host} code={route.code} />}
     </Page>
   );
 }
@@ -2082,12 +2063,13 @@ function ElsewhereAccount({ code, onSignedIn }: { code: string; onSignedIn: () =
     }
     void client.request<{ link: string; needsDoor: boolean }>({ op: "linkTo", host: location.host, path: "/" }).then(
       ({ link, needsDoor }) => {
+        const door = doorTo(location.host, link, needsDoor);
         // The server took its door out of the address before this page had it.
-        if (needsDoor && !arrivedWith) {
+        if (needsDoor && !door) {
           setError(`${serverName(location.host)} is private, so your own app needs the whole invite link. Copy it from where it was sent to you, then paste it in your app, under "Add a server".`);
           return;
         }
-        location.assign(joinLink(domain, location.host, code, arrivedWith ?? splitDoor(link).door));
+        location.assign(joinLink(domain, location.host, code, door));
       },
       (e: Error) => setError(e.message),
     );
@@ -2251,7 +2233,7 @@ function Shell({
             (screen.home?.lockLeft && <LockLeft />) ||
             (lowRoom !== null && <LowRoom free={lowRoom} />) ||
             (trouble && <ServerTrouble state={screen.home!.hostState!} trouble={trouble} />) ||
-            (noPassword && <NoPassword home={screen.home!} />)))
+            (noPassword && <NoPassword home={screen.home!} />) || <NoticeBar />))
       )}
       <ServerRail screen={screen} onAdd={() => setAdding(true)} />
       {screen.atHome && screen.home ? (
@@ -2274,6 +2256,7 @@ function Shell({
       {linkingFrom && <LinkDevice link={linkingFrom} onClose={() => setLinkingFrom(null)} />}
       {screen.home && <Ringing conversations={screen.home.conversations} />}
       <Keyboard client={client} screen={screen} />
+      <NoticeDialogs />
     </div>
   );
 }
@@ -4770,7 +4753,7 @@ function Conversation({
         </Dialog>
       )}
       {heldBack === "approval" && !channel.canSend && (
-        <p className="slowmode muted">You can read now. You can write once a moderator approves you. They can see that you're waiting.</p>
+        <p className="slowmode muted">You can read now, and write once a moderator approves you. They can see that you're waiting.</p>
       )}
       {maySend && channel.slowmode > 0 && (
         <p className="slowmode muted" role="status">
