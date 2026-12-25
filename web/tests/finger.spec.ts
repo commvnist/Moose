@@ -108,7 +108,7 @@ async function devices(page: Page) {
   await opened(page);
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Settings" });
-  await dialog.getByRole("navigation", { name: "Settings" }).getByRole("button", { name: /device/i }).first().click();
+  await dialog.getByRole("navigation", { name: "Settings" }).getByRole("button", { name: "Privacy and security" }).click();
   return dialog;
 }
 

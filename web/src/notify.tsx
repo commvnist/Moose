@@ -6,6 +6,7 @@
 
 import { useEffect, useReducer, useRef, useState, useSyncExternalStore } from "react";
 import { askToKeep, forgetHadAccount } from "./keep";
+import { localSettings } from "./localSettings";
 import { forgetMoveTries } from "./moveTries";
 import { APP } from "./name";
 import { useNotice } from "./notices";
@@ -444,6 +445,67 @@ export function NotifyWay({ client }: { client: Client }) {
   );
 }
 
+/// Asks the person, then turns notifications on for this device. What they
+/// answered.
+async function turnOn(client: Client): Promise<NotificationPermission> {
+  const said = await askPerson();
+  if (said !== "granted") return said;
+  // Some browsers keep the data of a site that may notify.
+  void askToKeep(false);
+  const now = ended;
+  const turned = async () => {
+    turnedOn = true;
+    await client.request({ op: "notify", on: true });
+    if (now === ended) await (phonePush ? subscribeOnPhone(client, true, false) : subscribe(client));
+  };
+  const turning = turned();
+  registering = turning.catch(() => {});
+  await turning;
+  if (phonePush) phoneSaid(await phonePush.state());
+  return said;
+}
+
+/// Whether the offer below was answered, or the setting used without it.
+const offer = localSettings("moose-notify-offer", (saved) => ({ over: (saved as { over?: unknown } | null)?.over === true }));
+
+/// Offers notifications once, when there is a first conversation to hear
+/// from. Only a press turns them on, and any answer ends the offer.
+export function NotificationOffer({ client, screen }: { client: Client; screen: Screen }) {
+  const { over } = offer.use();
+  useSyncExternalStore(onPhone, () => phoneState);
+  const talks = (screen.home?.conversations.length ?? 0) > 0 || screen.servers.some((s) => s.member);
+  const may = supported && permission() !== "denied";
+  useNotice(
+    !over &&
+      talks &&
+      may &&
+      screen.notify?.on === false && {
+        id: "notifications",
+        level: "tip",
+        name: "Notifications",
+        text: `Get notified when someone writes to you? ${WHO_LEARNS}`,
+        actions: [
+          {
+            label: "Turn on",
+            run: async () => {
+              // First, as the browser's own question needs the press.
+              const turning = turnOn(client);
+              offer.set({ over: true });
+              await turning;
+            },
+          },
+          { label: "No thanks", run: () => offer.set({ over: true }) },
+        ],
+      },
+  );
+  return null;
+}
+
+/// What it costs, where a company passes the pushes on.
+const WHO_LEARNS = phonePush
+  ? `They come over ${APP}'s own connection to your server.`
+  : "The company behind your browser then sees when this device is woken, but not what was written or by whom.";
+
 /// The Notifications part of Settings.
 export function NotificationSettings({ client }: { client: Client }) {
   const screen = useSyncExternalStore(client.subscribeScreen, client.screen);
@@ -458,27 +520,13 @@ export function NotificationSettings({ client }: { client: Client }) {
   useEffect(() => setWanted(null), [notify?.on]);
   async function turn(on: boolean) {
     setWanted(on);
+    offer.set({ over: true });
     if (on) {
       if (!supported) return;
-      const said = await askPerson();
+      const said = await turnOn(client);
       setAsked(true);
-      if (said !== "granted") {
-        // Shown as blocked, or left off when the question was dismissed.
-        setWanted(null);
-        return;
-      }
-      // Some browsers keep the data of a site that may notify.
-      void askToKeep(false);
-      const now = ended;
-      const turned = async () => {
-        turnedOn = true;
-        await client.request({ op: "notify", on: true });
-        if (now === ended) await (phonePush ? subscribeOnPhone(client, true, false) : subscribe(client));
-      };
-      const turning = turned();
-      registering = turning.catch(() => {});
-      await turning;
-      if (phonePush) phoneSaid(await phonePush.state());
+      // Shown as blocked, or left off when the question was dismissed.
+      if (said !== "granted") setWanted(null);
     } else {
       await unsubscribe().catch(() => {});
       await client.request({ op: "notify", on: false });

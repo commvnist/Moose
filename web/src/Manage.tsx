@@ -712,7 +712,7 @@ function Copies({
   const [asked, setBusy] = useState(false);
   const busy = asked || (move !== null && move.failed === null);
   const [error, setError] = useState<string | null>(null);
-  const moves = `If ${host} can't be reached for 15 minutes, the community moves to one of them by itself, for at least a week, as soon as someone who manages it has had the app open for 15 minutes. Its webhooks and bots stop working then, for good.`;
+  const moves = `If ${host} can't be reached for 15 minutes, the community moves to one of them. Someone who manages it has to have the app open that long. It stays there for a week or more, and its webhooks and bots stop for good.`;
   const states = useCopyStates(client, copies.named);
   const run = (
     request:
@@ -1695,16 +1695,13 @@ function HandOverDialog({
             Only you can see {names}. Give {name} access first, or they can't read what was written there.
           </p>
         )}
-        <p className="muted">
-          Members whose app is older than version 0.9 can't follow the community from then on until they update it.
-        </p>
         {holds ? (
           <p className="muted">This device still has your recovery key, which signs the offer, so you don't need to enter it.</p>
         ) : (
           <label>
             <span>Your recovery key</span>
             <input value={recovery} onChange={(e) => setRecovery(e.target.value)} autoComplete="off" spellCheck={false} disabled={busy} />
-            <small className="muted">{screen.recoveryState === "copy" && "“Save…” under Settings › Account shows it. "}It signs the offer, so that nobody who only got into your account can give the community away.</small>
+            <small className="muted">{screen.recoveryState === "copy" && "“Save…” under Settings › Privacy and security shows it. "}It signs the offer, so that nobody who only got into your account can give the community away.</small>
           </label>
         )}
         {error && <Notice kind="error">{error}</Notice>}
@@ -1719,7 +1716,7 @@ export async function takeOver(client: Client, community: Community, owner: Memb
   const name = owner.nickname || owner.name;
   const yes = await ask({
     title: `Take over ${community.name} from ${name}?`,
-    about: `You become its owner in place of ${name}, and can do everything here. You can leave only after handing it over to someone else. While you're away for a week, sending in private channels pauses unless two moderators were here. Members whose app is older than version 0.9 can't follow the community from then on until they update it.`,
+    about: `You can then do everything here, and ${name} can't any more. To leave, you first hand it over to someone else. If you're away for a week, private channels pause until two moderators have been here.`,
     act: "Take over",
   });
   if (yes) void act(client, { kind: "takeOver", member: owner.id });

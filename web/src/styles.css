@@ -2912,3 +2912,53 @@ kbd {
     line-height: var(--line-sm);
   }
 }
+
+/* The first line of the Privacy and security page: what to do, if anything. */
+.standing {
+  display: grid;
+  gap: var(--space-8);
+  padding: var(--space-16);
+  border-radius: var(--corner-8);
+  background: var(--warning-soft);
+}
+
+.standing.ok {
+  background: var(--success-soft);
+}
+
+.standing :is(p, ul) {
+  margin: 0;
+}
+
+.standing ul {
+  display: grid;
+  gap: var(--space-12);
+  padding: 0;
+  list-style: none;
+}
+
+.standing-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.standing.ok .standing-line {
+  color: var(--success);
+}
+
+.standing-item {
+  display: grid;
+  gap: var(--space-8);
+  justify-items: start;
+}
+
+/* In place of a name that is still to come. */
+.name-away {
+  position: relative;
+  display: inline-block;
+  width: 6em;
+  height: 0.75em;
+  border-radius: var(--corner-6);
+  background: var(--line);
+}

@@ -58,7 +58,7 @@ See record 0007. Drivers: a copy opens nothing; one code path; guessing impracti
 ```
 page (App.tsx)                         worker (worker.ts)                 home server
   unlock screen ── pin / prf output ──▶ Store.unlock ── open {id, auth} ──▶ device_locks
-  Settings › This device ── lockSet ──▶ Store.relock                         (share, auth hash,
+  Settings › Privacy ────── lockSet ──▶ Store.relock                         (share, auth hash,
   WebAuthn (passkey prompt)                                                   failures, device)
 ```
 

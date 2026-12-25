@@ -692,6 +692,19 @@ pub fn session_proof(device_seed: &str, host: &str, token: &str) -> Result<Strin
     )))
 }
 
+/// The device's answer to the account notices `ids` (JSON) for all of the
+/// account's devices, for `POST /v1/account/notices/seen` of the home whose
+/// domain is `host`: the signature, unpadded base64url.
+#[wasm_bindgen]
+pub fn notice_answer(device_seed: &str, host: &str, ids: &str) -> Result<String, JsError> {
+    let host = Host::parse(host).map_err(err)?;
+    let ids: Vec<i64> = serde_json::from_str(ids).map_err(err)?;
+    let device = signing_key(device_seed)?;
+    Ok(b64(&moose_core::account::sign_notice_answer(
+        &device, &host, &ids,
+    )))
+}
+
 /// The order `order` signed by the recovery key `recovery` (as shown or
 /// typed), for the session of `token` at `host` to send. `erase`: the
 /// device `subject` deletes what it kept. `password`: the OPAQUE upload
