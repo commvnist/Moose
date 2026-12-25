@@ -6889,7 +6889,8 @@ test("a device whose sign-in ended refuses a move its old home wasn't told of, a
     await dialogGone(page);
     await page.reload();
     await expect(page.getByRole("region", { name: "Did you move your account?" })).toContainText(`Did you move your account to ${here}?`, { timeout: 60_000 });
-    await expect(page.getByRole("region", { name: "Your account moved" })).toContainText(`Your account moved to ${there}.`);
+    // One at a time stands over the app; the other waits in Settings.
+    await expect((await settingsOf(page, "Privacy and security")).getByRole("region", { name: "How you're protected" })).toContainText(`Your account moved to ${there}.`);
   } finally {
     await end();
   }
@@ -7944,7 +7945,7 @@ test("a browser that deletes what isn't visited says so, and whoever isn't asked
     await other.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(other.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
     await settingsOf(other, "Devices");
-    await expect(days(other)).toContainText("add Moose to your Home Screen or Dock");
+    await expect(days(other).filter({ hasText: "deletes everything Moose stored here" })).toContainText("add Moose to your Home Screen or Dock");
     await expect(other.getByRole("button", { name: "Ask the browser to keep this device's data" })).toHaveCount(0);
 
     // Nobody is told of 7 days elsewhere. Once the rest is done, a step says
@@ -8192,7 +8193,7 @@ test("without the recovery key, a stranger is signed out and the person hears wh
 const signInOf = async (page: Page) => (await keptAccount(page)) as { token: string; signIn?: { token: string; at: number; renewed: number } };
 /// Makes everything the home of `sql` knows of sign-ins `days` older.
 const older = (sql: (query: string) => string, days: number) =>
-  sql(`UPDATE account_sessions SET created_at = created_at - interval '${days} days', used_at = used_at - interval '${days} days', expires_at = expires_at - interval '${days} days'`);
+  sql(`UPDATE account_sessions SET created_at = created_at - interval '${days} days', signed_in_at = signed_in_at - interval '${days} days', used_at = used_at - interval '${days} days', expires_at = expires_at - interval '${days} days'`);
 
 test("a device that is used stays signed in past its token, in every tab, and one that was removed doesn't", async ({ browser }) => {
   test.setTimeout(240_000);
@@ -8221,9 +8222,25 @@ test("a device that is used stays signed in past its token, in every tab, and on
     expect((await signInOf(laptop)).token).toBe(second);
     expect(await answers(second)).toBe(200);
     await expect(laptop.getByRole("region", { name: "You're signed out" })).toHaveCount(0);
-    // A week on, a new one takes its place before it ends.
+    // A week on, at a server gone back to 0.15.2, which renews none: it goes
+    // on with the one it has, and doesn't ask over and over.
     await other.close();
+    let asked = 0;
+    await laptop.context().route("**/v1/account/challenge", (route) => {
+      asked += 1;
+      return route.fulfill({ status: 404, body: "" });
+    });
     await changeKept(laptop, { set: { signIn: { token: second, at: Date.now(), renewed: Date.now() - 8 * 24 * 3600 * 1000 } } });
+    await laptop.reload();
+    await expect.poll(() => asked, { timeout: 30_000 }).toBeGreaterThan(0);
+    await send(laptop, "still here");
+    await expect(log(laptop).locator(".message:not(.pending)", { hasText: "still here" })).toBeVisible({ timeout: 60_000 });
+    await laptop.waitForTimeout(5_000);
+    expect(asked).toBeLessThan(4);
+    expect((await signInOf(laptop)).token).toBe(second);
+    await expect(laptop.getByRole("region", { name: "You're signed out" })).toHaveCount(0);
+    // On 0.16 again, a new one takes its place before it ends.
+    await laptop.context().unroute("**/v1/account/challenge");
     await laptop.reload();
     await expect.poll(async () => (await signInOf(laptop)).token, { timeout: 30_000 }).not.toBe(second);
     await expect.poll(() => answers(second)).toBe(401);

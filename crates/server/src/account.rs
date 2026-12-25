@@ -1614,7 +1614,7 @@ async fn new_session(
                  SELECT token_hash FROM account_sessions WHERE name = $1
                  ORDER BY token_hash = $3 DESC, coalesce(device_key = ANY($4), false) DESC,
                           coalesce(proved_device = device_key, false) DESC,
-                          date_trunc('day', expires_at, 'UTC') DESC, created_at OFFSET $2)
+                          date_trunc('day', expires_at, 'UTC') DESC, signed_in_at OFFSET $2)
              RETURNING device_key",
         )
         .bind(name)
@@ -2658,7 +2658,7 @@ pub async fn notices(
              FROM account_notices n JOIN account_sessions own ON own.token_hash = $2
              WHERE n.name = $1 AND n.session <> $2 AND n.at > now() - make_interval(days => $3)
                AND n.answered_by IS NULL
-               AND (n.kind <> 'sign-in' OR n.at > own.created_at OR EXISTS (
+               AND (n.kind <> 'sign-in' OR n.at > own.signed_in_at OR EXISTS (
                    SELECT 1 FROM listed_devices l JOIN home_accounts a USING (identity_key)
                    WHERE a.name = n.name AND l.device_key = own.proved_device
                      AND l.listed_at < n.at))
@@ -3093,7 +3093,7 @@ async fn settle_own_sign_in(
              FROM account_sessions s
              WHERE s.token_hash = $2 AND n.name = $1 AND n.kind = 'sign-in'
                AND (n.session = $2 AND n.device_key IS NULL
-                    OR n.device_key = s.made_under AND n.at = s.created_at AND NOT EXISTS (
+                    OR n.device_key = s.made_under AND n.at = s.signed_in_at AND NOT EXISTS (
                         SELECT 1 FROM listed_devices l
                         WHERE l.identity_key = $4 AND l.device_key = n.device_key))
              RETURNING n.id)
@@ -3528,11 +3528,11 @@ pub async fn sessions(
     type Row = (i64, Option<Vec<u8>>, bool, bool, i64, i64, Option<Vec<u8>>);
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT id, device_key, coalesce(proved_device = device_key, false), token_hash = $2,
-                extract(epoch FROM created_at)::bigint,
+                extract(epoch FROM signed_in_at)::bigint,
                 extract(epoch FROM CASE
                     WHEN token_hash = $2 THEN now()
-                    WHEN used_at = created_at THEN created_at
-                    ELSE GREATEST(created_at, date_trunc('day', used_at, 'UTC') + CASE
+                    WHEN used_at = signed_in_at THEN signed_in_at
+                    ELSE GREATEST(signed_in_at, date_trunc('day', used_at, 'UTC') + CASE
                         WHEN now() - date_trunc('day', used_at, 'UTC') < interval '12 hours'
                         THEN interval '0' ELSE interval '12 hours' END)
                 END)::bigint AS used, linked_by

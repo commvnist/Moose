@@ -161,7 +161,8 @@ pub async fn renew(
         // By the day, as `signed_in` keeps its use.
         sqlx::query(
             "UPDATE account_sessions
-             SET token_hash = $2, used_at = GREATEST(created_at, date_trunc('day', now(), 'UTC')),
+             SET token_hash = $2, used_at = GREATEST(signed_in_at, date_trunc('day', now(), 'UTC')),
+                 created_at = GREATEST(signed_in_at, date_trunc('day', now(), 'UTC')),
                  expires_at = date_trunc('day', now(), 'UTC') + make_interval(days => $3)
              WHERE id = $1",
         )

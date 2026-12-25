@@ -3,6 +3,12 @@
 -- 180 days after it was last used. Those from before end when they did.
 UPDATE account_sessions SET expires_at = LEAST(expires_at, created_at + interval '90 days');
 
+-- When the person signed in. `created_at` is moved on with each new token: a
+-- version up to 0.15.2, gone back to, ends a sign-in 90 days after that,
+-- which is then never before its own `expires_at`.
+ALTER TABLE account_sessions ADD COLUMN signed_in_at TIMESTAMPTZ NOT NULL DEFAULT now();
+UPDATE account_sessions SET signed_in_at = created_at;
+
 -- They follow the row to its new token.
 ALTER TABLE push_subscriptions DROP CONSTRAINT push_subscriptions_session_fkey;
 ALTER TABLE push_subscriptions ADD CONSTRAINT push_subscriptions_session_fkey

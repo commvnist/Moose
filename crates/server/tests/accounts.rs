@@ -1066,7 +1066,7 @@ async fn a_session_s_use_is_kept_by_the_day() {
     // earlier today.
     for (days, written) in [(1, true), (-1, true), (0, false)] {
         sqlx::query(
-            "UPDATE account_sessions SET created_at = now() - interval '9 days',
+            "UPDATE account_sessions SET signed_in_at = now() - interval '9 days',
                  used_at = date_trunc('day', now(), 'UTC') - make_interval(days => $1)",
         )
         .bind(days)

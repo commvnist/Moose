@@ -80,3 +80,37 @@ test("a renewal that ends after another account signed in here says whose token 
     signIns.close();
   }
 });
+
+test("a home without renewal, as one gone back to 0.15.2, is asked once each time and ends nothing; with it again, renewal goes on", async () => {
+  let kept: SignInKept = { token: "first", at: Date.now() - 100 * DAY, renewed: Date.now() - 8 * DAY };
+  let status = 404;
+  const asked: string[] = [];
+  const signIns = new SignIns({
+    now: () => ({ token: kept.token, kept, device: "device" }),
+    stored: async () => kept.token,
+    take: async (_, next) => void (kept = next),
+    sign: () => "signed",
+    post: async (path) => {
+      asked.push(path);
+      if (status !== 200) return new Response(null, { status });
+      return Response.json(path.endsWith("challenge") ? { ceremony: "c", challenge: "c" } : { token: "second" });
+    },
+    strict: () => false,
+  });
+  try {
+    for (status of [404, 405]) {
+      asked.length = 0;
+      await signIns.tend();
+      expect(asked).toEqual(["/v1/account/challenge"]);
+      expect(await signIns.renew("first")).toBeNull();
+      expect(asked.length).toBe(2);
+      expect(kept.token).toBe("first");
+      expect(signIns.over("first")).toBe(false);
+    }
+    status = 200;
+    await signIns.tend();
+    expect(kept.token).toBe("second");
+  } finally {
+    signIns.close();
+  }
+});

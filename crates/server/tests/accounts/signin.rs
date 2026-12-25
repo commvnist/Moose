@@ -872,6 +872,38 @@ async fn the_server_puts_a_password_in_place_and_ends_sign_ins_by_itself() {
     assert_eq!(password_login(&http, "owner", "new").await.status, 200);
 }
 
+/// Gone back to, 0.15.2 ends no sign-in renewed here before its time, and
+/// it is renewed again once the server is on this version again.
+#[tokio::test]
+async fn a_renewed_sign_in_holds_on_the_version_before() {
+    let a = Settled::new().await;
+    a.sql(
+        "UPDATE account_sessions SET signed_in_at = signed_in_at - interval '100 days',
+             created_at = created_at - interval '100 days'",
+    )
+    .await;
+    assert_eq!(renew(&a.http, &a.phone_key).await.status, 200);
+    // As its `signed_in` looks a token up and moves its end on.
+    let (holds, kept, since): (bool, bool, bool) = sqlx::query_as(
+        "SELECT created_at > now() - interval '90 days' AND expires_at > now(),
+                LEAST(date_trunc('day', now(), 'UTC') + interval '30 days',
+                      created_at + interval '90 days') >= expires_at,
+                signed_in_at < now() - interval '99 days'
+         FROM account_sessions WHERE device_key = $1",
+    )
+    .bind(a.phone_key.public().to_vec())
+    .fetch_one(&a.server.pool)
+    .await
+    .unwrap();
+    assert_eq!((holds, kept, since), (true, true, true));
+    a.sql(
+        "UPDATE account_sessions SET expires_at = LEAST(date_trunc('day', now(), 'UTC')
+             + interval '30 days', created_at + interval '90 days')",
+    )
+    .await;
+    assert_eq!(renew(&a.http, &a.phone_key).await.status, 200);
+}
+
 /// A device that comes back after months hears what was done meanwhile.
 #[tokio::test]
 async fn what_was_done_is_told_as_long_as_a_device_may_come_back() {
