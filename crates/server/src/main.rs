@@ -56,7 +56,7 @@ async fn main() -> std::process::ExitCode {
             println!("moosed {}", env!("CARGO_PKG_VERSION"));
             return std::process::ExitCode::SUCCESS;
         }
-        Some("front") => return front(std::env::args().nth(2).as_deref()).await,
+        Some("front") => return front(std::env::args().skip(2).collect()).await,
         _ => {}
     }
     let config = match Config::from_env() {
@@ -120,13 +120,20 @@ async fn serve(config: Config) -> std::process::ExitCode {
     }
 }
 
-async fn front(what: Option<&str>) -> std::process::ExitCode {
-    let done = match what {
-        None => moose_server::front::run(stop_signal()).await,
-        Some("check") if moose_server::front::runs().await => Ok(()),
-        Some("check") => return std::process::ExitCode::FAILURE,
-        Some(other) => {
-            eprintln!("moosed: unknown command \"front {other}\"\n\n{USAGE}");
+async fn front(args: Vec<String>) -> std::process::ExitCode {
+    use moose_server::front;
+    let args: Vec<&'static str> = args.into_iter().map(|a| &*a.leak()).collect();
+    let done = match (&args[..], args.first().map(|p| p.parse())) {
+        ([], _) => front::run(stop_signal()).await,
+        (["check"], _) if front::runs().await => Ok(()),
+        (["check"], _) => return std::process::ExitCode::FAILURE,
+        // The browser tests', which have no container to give each its name.
+        ([_, web, calls], Some(Ok(port))) => front::run_at(port, web, calls, stop_signal()).await,
+        _ => {
+            eprintln!(
+                "moosed: unknown command \"front {}\"\n\n{USAGE}",
+                args.join(" ")
+            );
             return std::process::ExitCode::from(2);
         }
     };

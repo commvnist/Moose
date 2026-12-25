@@ -17,7 +17,7 @@ use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, copy};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::timeout;
 
@@ -37,6 +37,10 @@ const REACHED_WITHIN: Duration = Duration::from_secs(5);
 /// are still there, and again as often, as Caddy does by itself.
 const ASK_EVERY: Duration = Duration::from_secs(15);
 const ASK_TIMES: u32 = 9;
+/// Once a server has closed a connection and all it sent is passed on, how
+/// long whoever made it may keep their own side open. The server counts it as
+/// gone by then, so its limits wouldn't hold for more of them.
+const LINGER: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 /// How many connections may wait to be taken.
 const WAITING: u32 = 4096;
 /// How long to wait where taking one failed, as when no more files may be
@@ -96,16 +100,23 @@ fn proxy_line(from: SocketAddr, to: SocketAddr) -> String {
 
 /// Runs until `stop`. Connections under way end with it.
 pub async fn run(stop: impl Future<Output = ()>) -> io::Result<()> {
+    run_at(PORT, WEB, CALLS, stop).await
+}
+
+/// As `run`, at a port and with servers of a test's own.
+pub async fn run_at(
+    port: u16,
+    web: &'static str,
+    calls: &'static str,
+    stop: impl Future<Output = ()>,
+) -> io::Result<()> {
     crate::open_files::raise_limit();
-    let listener = listen(SocketAddr::from((Ipv6Addr::UNSPECIFIED, PORT)))
+    let listener = listen(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)))
         // A container without IPv6.
-        .or_else(|_| listen(SocketAddr::from((Ipv4Addr::UNSPECIFIED, PORT))))?;
-    tracing::info!(
-        port = PORT,
-        "sharing the web's port between pages and calls"
-    );
+        .or_else(|_| listen(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))))?;
+    tracing::info!(port, "sharing the web's port between pages and calls");
     tokio::select! {
-        () = take(listener, WEB, CALLS) => {}
+        () = take(listener, web, calls) => {}
         () = stop => {}
     }
     Ok(())
@@ -180,8 +191,33 @@ async fn hand_on(mut from: TcpStream, peer: SocketAddr, web: &str, calls: &str) 
         to.write_all(line.as_bytes()).await?;
     }
     to.write_all(&first[..read]).await?;
-    tokio::io::copy_bidirectional(&mut from, &mut to).await?;
-    Ok(())
+    pass_on(&mut from, &mut to).await
+}
+
+/// Passes on what each side says until both have ended, or `to`, the server's
+/// side, has and the other lingers.
+async fn pass_on(from: &mut TcpStream, to: &mut TcpStream) -> io::Result<()> {
+    let (mut from_read, mut from_write) = from.split();
+    let (mut to_read, mut to_write) = to.split();
+    let there = async {
+        copy(&mut from_read, &mut to_write).await?;
+        to_write.shutdown().await
+    };
+    let back = async {
+        copy(&mut to_read, &mut from_write).await?;
+        from_write.shutdown().await
+    };
+    tokio::pin!(there, back);
+    tokio::select! {
+        done = &mut there => {
+            done?;
+            back.await
+        }
+        done = &mut back => {
+            done?;
+            timeout(LINGER, there).await.unwrap_or(Ok(()))
+        }
+    }
 }
 
 /// Has the system find out when whoever is at the other end is gone without
@@ -329,6 +365,76 @@ mod tests {
                 expected.extend(&sent);
                 assert!(answer == expected, "{name}, {} bytes", sent.len());
             }
+        }
+    }
+
+    /// `front` before a server that takes one request, sends `size` bytes and
+    /// closes, or, with `stays`, keeps the connection.
+    async fn sends(size: usize, stays: bool) -> SocketAddr {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web = server.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = server.accept().await {
+                tokio::spawn(async move {
+                    let mut said = [0; 1024];
+                    // The line about whom it is from, and the request.
+                    let mut read = 0;
+                    while !said[..read].ends_with(b"please") {
+                        read += stream.read(&mut said[read..]).await.unwrap();
+                    }
+                    stream.write_all(&vec![7; size]).await.unwrap();
+                    if stays {
+                        std::future::pending::<()>().await;
+                    }
+                });
+            }
+        });
+        let listener = listen("127.0.0.1:0".parse().unwrap()).unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(take(listener, web.leak(), "127.0.0.1:1"));
+        at
+    }
+
+    async fn asks(front: SocketAddr) -> TcpStream {
+        let mut stream = TcpStream::connect(front).await.unwrap();
+        stream.write_all(b"please").await.unwrap();
+        stream
+    }
+
+    #[tokio::test]
+    async fn a_connection_its_server_closed_ends_for_whoever_lingers() {
+        let mut stream = asks(sends(5, false).await).await;
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.unwrap();
+        assert_eq!(answer, [7; 5]);
+        tokio::time::sleep(LINGER + Duration::from_secs(1)).await;
+        let _ = stream.write_all(b"more").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(stream.write_all(b"more").await.is_err(), "still open");
+    }
+
+    #[tokio::test]
+    async fn a_connection_still_in_use_stays_however_long() {
+        // Slowly, with the server gone early.
+        let size = 4_000_000;
+        let mut stream = asks(sends(size, false).await).await;
+        let mut part = vec![0; size / 16];
+        for i in 0..16 {
+            stream
+                .read_exact(&mut part)
+                .await
+                .unwrap_or_else(|e| panic!("part {i}: {e}"));
+            tokio::time::sleep(LINGER / 4).await;
+        }
+        assert_eq!(stream.read(&mut part).await.unwrap(), 0);
+
+        // Silent on both sides, as an app that waits for messages.
+        let mut stream = asks(sends(5, true).await).await;
+        stream.read_exact(&mut part[..5]).await.unwrap();
+        tokio::time::sleep(LINGER * 3).await;
+        for _ in 0..3 {
+            stream.write_all(b"more").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 
