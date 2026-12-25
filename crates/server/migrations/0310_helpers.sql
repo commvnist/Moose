@@ -6,6 +6,12 @@ CREATE TABLE helper_sets (
     set_id BYTEA NOT NULL CHECK (length(set_id) = 16),
     needed SMALLINT NOT NULL,
     boxes BYTEA NOT NULL,
+    -- The account's keys that it was made with: with others it opens nothing.
+    identity_key BYTEA NOT NULL,
+    recovery_key BYTEA NOT NULL,
+    -- Requests made before this are over: from when it was chosen, somebody
+    -- last signed in, stopped them or took a friend out.
+    asks_from TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     drops_at TIMESTAMPTZ
 );
 
@@ -22,14 +28,20 @@ CREATE TABLE helper_slots (
     drops_at TIMESTAMPTZ,
     PRIMARY KEY (name, slot)
 );
+-- Helpers are found by what they alone have, before the account is looked at.
+CREATE INDEX helper_slots_token ON helper_slots (token_hash);
+CREATE INDEX helper_slots_answer ON helper_slots (answer_hash);
 
 -- New devices that ask for an account. `id` is made of a secret that the
--- device alone has. `first_yes`: when a friend first said that it is the
--- person, from which the account's devices have 7 days to stop it.
--- `given_at`: when the shares were first handed to the device.
+-- device alone has. `state` changes in `helpers::step` alone, which has the
+-- steps there are; a request belongs to one set. `waits_from`: when a friend
+-- first said that it is the person, from which the account's devices have 7
+-- days to stop it.
 CREATE TABLE helper_requests (
     name TEXT NOT NULL REFERENCES home_accounts ON DELETE CASCADE ON UPDATE CASCADE,
     id BYTEA NOT NULL CHECK (length(id) = 32),
+    set_id BYTEA NOT NULL,
+    state TEXT NOT NULL DEFAULT 'asked' CHECK (state IN ('asked', 'waiting', 'given', 'ended')),
     key BYTEA NOT NULL CHECK (length(key) = 32),
     -- Shows a friend who was told the code that the key is the device's.
     proof BYTEA NOT NULL CHECK (length(proof) = 32),
@@ -38,11 +50,13 @@ CREATE TABLE helper_requests (
     wide BYTEA NOT NULL,
     asked_at TIMESTAMPTZ NOT NULL,
     put_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    first_yes TIMESTAMPTZ,
-    given_at TIMESTAMPTZ,
-    ended BOOLEAN NOT NULL DEFAULT false,
-    PRIMARY KEY (name, id)
+    waits_from TIMESTAMPTZ,
+    PRIMARY KEY (name, id),
+    CHECK ((state = 'asked') = (waits_from IS NULL))
 );
+-- What a device is told of. One nobody said yes to isn't in it, as if it had
+-- never been kept.
+CREATE INDEX helper_requests_told ON helper_requests (id) WHERE state <> 'asked';
 
 CREATE TABLE helper_answers (
     name TEXT NOT NULL,
@@ -55,4 +69,14 @@ CREATE TABLE helper_answers (
     PRIMARY KEY (name, slot),
     FOREIGN KEY (name, slot) REFERENCES helper_slots ON DELETE CASCADE ON UPDATE CASCADE,
     FOREIGN KEY (name, request) REFERENCES helper_requests ON DELETE CASCADE ON UPDATE CASCADE
+);
+
+-- Whose shares a device was given, for the account's own devices, until the
+-- recovery key is replaced: the slots of that set, which may be gone.
+CREATE TABLE helper_given (
+    name TEXT NOT NULL REFERENCES home_accounts ON DELETE CASCADE ON UPDATE CASCADE,
+    request BYTEA NOT NULL,
+    set_id BYTEA NOT NULL,
+    slots SMALLINT[] NOT NULL,
+    PRIMARY KEY (name, request)
 );

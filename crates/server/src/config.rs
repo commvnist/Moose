@@ -19,6 +19,10 @@ pub struct Config {
     /// How long a connection may send nothing before it is closed. Not read
     /// from the environment: clients are built around 120 seconds.
     pub idle_timeout: std::time::Duration,
+    /// How long an answer to a device or friend that isn't signed in takes at
+    /// least (`helpers::evened`). Not read from the environment: a test that
+    /// asks thousands of times shortens it.
+    pub helper_step: std::time::Duration,
     /// How long a device may take to answer a ping before what it was sent
     /// counts as missed, and to come back after its connection ended
     /// (missed.rs). Not read from the environment.
@@ -348,6 +352,7 @@ impl Config {
             listen,
             behind_proxy,
             idle_timeout: std::time::Duration::from_secs(120),
+            helper_step: crate::helpers::STEP,
             answer_within: std::time::Duration::from_secs(15),
             large_reply_timeout: std::time::Duration::from_secs(30),
             slowest_link_bytes_per_second: 131_072,

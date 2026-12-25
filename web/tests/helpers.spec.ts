@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { Helpers, HELP_WAIT_MS, type ChosenEntry, type HelperEntry, type HelpersHost, type HelperTrouble, type HelpingEntry } from "../src/helpers";
 import type { FriendEntry } from "../src/store";
-import { helper_answer, helper_pass, helper_set, initSync, new_recovery_key, public_key_of } from "../src/wasm/moose_wasm.js";
+import { helper_answer, helper_pass, helper_set, helper_token, initSync, new_recovery_key, public_key_of } from "../src/wasm/moose_wasm.js";
 
 const NAMES = ["Ann", "Ben", "Cho", "Dan"];
 const friend = (name: string): FriendEntry => ({ identity: name.toLowerCase(), address: `${name.toLowerCase()}@x.example`, name, addedAt: 1 });
@@ -41,7 +41,7 @@ function account(list: HelperEntry[], held: object, given: Given = {}, more: Par
       const entry = { ...before, ...fields, id, ...(on ? { addedAt: (before?.addedAt ?? 0) + 10 } : { removedAt: (before?.addedAt ?? 0) + 1 }) } as HelperEntry;
       list = [...list.filter((e) => e !== before), entry];
     },
-    account: async () => Response.json({ set: null, needed: 0, slots: [], drops_at: null, gives_at: null, ...held }),
+    account: async () => Response.json({ set: null, needed: 0, slots: [], drops_at: null, gives_at: null, given: [], ...held }),
     refusal: async () => {},
     async post(_, path) {
       posted.push(path);
@@ -52,6 +52,7 @@ function account(list: HelperEntry[], held: object, given: Given = {}, more: Par
     order: () => "",
     unsaved: () => null,
     friends: () => NAMES.filter((n) => !given.gone?.includes(n)).map(friend),
+    follow: async () => {},
     trouble: (f) => given.trouble?.[f.name] ?? null,
     ownServer: () => (given.owns === undefined ? false : given.owns),
     async settled() {
@@ -146,6 +147,7 @@ const yes = (ago: number, more: Partial<HelpingEntry> = {}): HelpingEntry => ({
   toldAt: Date.now() - ago,
   wroteAt: 0,
   sureAt: 0,
+  sureOf: [],
   ...more,
 });
 const OVER = HELP_WAIT_MS + 60_000;
@@ -166,7 +168,7 @@ test("a share is asked for only 7 days after this account's own yes, and not onc
   await expect.poll(() => wrote.helpers.screen().helping[0].doubt).toBe("wrote");
   await wrote.helpers.tend();
   expect(wrote.posted).toEqual([]);
-  await wrote.helpers.handle({ do: "sure", friend: "ann" });
+  await wrote.helpers.handle({ do: "sure", friend: "ann", of: wrote.helpers.screen().helping[0].doubt! });
   expect(wrote.posted).toEqual(["/v1/helpers/share"]);
 });
 
@@ -199,7 +201,7 @@ test("where the chat can't be read, the person who helps is asked first", async 
     await helpers.tend();
     expect(helpers.screen().helping[0].doubt).toBe("unread");
     expect(posted).toEqual([]);
-    await helpers.handle({ do: "sure", friend: "ann" });
+    await helpers.handle({ do: "sure", friend: "ann", of: helpers.screen().helping[0].doubt! });
     expect(posted).toEqual(["/v1/helpers/share"]);
     // "Go on" was said of what was known then.
     given.chat = true;
@@ -260,11 +262,67 @@ test("where this device's lists lack something, the person who helps is asked, n
     await helpers.tend();
     expect(helpers.screen().helping[0].doubt).toBe("lists");
     expect(posted).toEqual([]);
-    await helpers.handle({ do: "sure", friend: "ann" });
+    await helpers.handle({ do: "sure", friend: "ann", of: helpers.screen().helping[0].doubt! });
     expect(posted).toEqual(["/v1/helpers/share"]);
   } finally {
     Date.now = now;
   }
+});
+
+test("each doubt is asked about by itself: going on with one says nothing of the next", async () => {
+  const now = Date.now;
+  try {
+    for (const first of ["lists", "untold"] as const) {
+      Date.now = now;
+      const given: Given = { chat: null, ...(first === "lists" ? { settled: null } : { writes: false }) };
+      const { helpers, posted } = account([yes(OVER, first === "untold" ? { toldAt: 0 } : {})], {}, given);
+      const doubt = () => helpers.screen().helping[0].doubt;
+      const later = async (ms: number) => {
+        Date.now = () => now() + ms;
+        await helpers.tend();
+      };
+      await later(0);
+      await later(61_000);
+      expect(doubt()).toBe(first);
+      await helpers.handle({ do: "sure", friend: "ann", of: first });
+      // The chat can't be read either, and may say that it isn't Ann.
+      expect(posted).toEqual([]);
+      await later(122_000);
+      expect(doubt()).toBe("unread");
+      expect(posted).toEqual([]);
+      await helpers.handle({ do: "sure", friend: "ann", of: "unread" });
+      expect(posted).toEqual(["/v1/helpers/share"]);
+      // Read after all.
+      given.chat = true;
+      await later(123_000);
+      expect(doubt()).toBe("wrote");
+      expect(posted).toHaveLength(1);
+    }
+  } finally {
+    Date.now = now;
+  }
+});
+
+test("who said yes to a device that was given the account is named until it is answered", async () => {
+  const held = { set: "S", needed: 3, slots: slots(4), given: [{ set: "S", slots: [0, 2, 3] }] };
+  const { helpers, entries } = account([set(NAMES)], held);
+  await helpers.read();
+  expect(helpers.screen().handedBy).toEqual(["Ann", "Cho", "Dan"]);
+  // The home forgets it with the recovery key. It's still said of those who
+  // can be chosen.
+  Object.assign(held, { set: null, slots: [], given: [] });
+  await helpers.read();
+  expect(helpers.screen().candidates.filter((c) => c.gave).map((c) => c.name)).toEqual(["Ann", "Cho", "Dan"]);
+  await helpers.handle({ do: "gaveSeen" });
+  expect(helpers.screen()).toMatchObject({ handedBy: [] });
+  // Answered, it isn't said again of the same.
+  const again = account(entries(), { given: [{ set: "S", slots: [0, 2, 3] }] });
+  await again.helpers.read();
+  expect(again.helpers.screen().handedBy).toEqual([]);
+  // Not on the device that was given it.
+  const own = account([set(NAMES)], { given: [{ set: "S", slots: [0] }] }, {}, { finishing: () => true });
+  await own.helpers.read();
+  expect(own.helpers.screen().handedBy).toEqual([]);
 });
 
 const DAY = 86_400_000;
@@ -294,6 +352,34 @@ interface Made {
   code: string;
   asked: number;
 }
+
+test("a friend whose keys changed since is followed at once, not minutes later", async () => {
+  const { address, identity, seeds, made } = mira();
+  const kept: Made[] = [];
+  await account([], {}, {}, { post: async () => Response.json({}), saveRequest: async (r) => void kept.push(r as Made) }).helpers.handle({ do: "ask", name: "mira" });
+  const { token, key, proof, code } = kept[0];
+  const id = createHash("sha256").update("moose.v1 helper-request").update(Buffer.from(token, "base64url")).digest("base64url");
+  const old = public_key_of(seedOf(8));
+  let known = old;
+  let follows = 0;
+  const looked: string[] = [];
+  const mine = helper_token(seeds[1], identity, address);
+  const { helpers, entries } = account([], {}, {}, {
+    me: () => ({ seed: seeds[1], identity: public_key_of(seeds[1]), address: "ben@home.example" }),
+    friends: () => [{ identity: known, address, name: "Mira", addedAt: 1 }],
+    follow: async () => void (follows++, (known = identity)),
+    async post(_, path, body) {
+      if (!path.endsWith("/look")) return Response.json({});
+      const { token } = body as { token: string };
+      looked.push(token);
+      const requests = [{ id, key, proof, asked: Math.floor(Date.now() / 1000) }];
+      return Response.json({ found: token === mine ? { set: made.set, slot: 1, answer: made.slots[1].answer, requests } : null });
+    },
+  });
+  await helpers.handle({ do: "yes", friend: old, code, knows: null });
+  expect([follows, looked.length]).toEqual([1, 2]);
+  expect(entries().map((e) => e.id)).toEqual([`for:${identity}`]);
+});
 
 test("one bad share, or a recovery key replaced since, leaves room for another friend, over a reload too", async () => {
   const { address, recovery, identity, seeds, made } = mira();

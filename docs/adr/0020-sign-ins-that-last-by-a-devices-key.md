@@ -29,7 +29,7 @@ A sign-in ended after 90 days, however much the device was used, and the person 
 Option 1. Options 2 and 3 only move the thing worth copying. Option 4 changes every request and every app at once, and gains little over a token that ends at the next renewal.
 
 - **The sign-in's row is the right to come back.** It lasts 180 days after the last use. Everything that removes a device deletes it, so nothing else has to be asked whether a device may renew.
-- **What a sign-in alone can't do:** link a device, ask for a new password, move the account, or change its passkeys. The first two need the device's signature; the last two also need a way into the account: the password, a passkey or the recovery key.
+- **What a sign-in alone can't do:** link a device, ask for a new password, sign its device out for good, move the account, or change its passkeys. The first three need the device's signature; the last two also need a way into the account: the password, a passkey or the recovery key.
 - **A new password without the old one** counts after three days. Every device is told, and any of them, or any way in, stops it. A device under 30 days on the account can't ask, nor can any for 30 days after one was removed. A thief so can't add a device to ask with, nor remove those that would object.
 - **Moving without a way in** isn't offered: the person sets a new password first, by the same three days.
 - **Passkeys in the apps:** the app hands over to the browser, where the server's own page uses the passkey and signs the app in, as linking a device does. A passkey is bound to that page's domain (record 0001, item 9).
@@ -39,7 +39,7 @@ Option 1. Options 2 and 3 only move the thing worth copying. Option 4 changes ev
 - Good: a device in use stays signed in. Whoever wants to be asked for the password every 90 days can choose that.
 - Good: a copied token is dead at the device's next renewal, after a week or so of use, and after 30 days in any case.
 - Bad: a device that was copied whole, with its key, stays signed in until it is removed.
-- Bad: a thief who keeps a person's only device unlocked for three days sets a password, unless the person signs in anywhere meanwhile.
+- Bad: a thief who holds a person's only device unlocked for a few minutes can ask for a password that counts after three days, and give the device back. The device says so from the first hour until it is cancelled, and is told as every other when it counts. Somebody who doesn't look at it in those three days loses the account.
 - Bad: any device signed in can hold a new password off for ever, and so can one that was removed: it still knows the account's identity key, so it can bring documents that start the 30 days again, or list a new device that objects to the next request. Only new keys end that, and they need the recovery key. Taking no notice of such documents would let a thief first leave out the devices that would object.
 - Bad: a move made with an app up to 0.15.2 stops halfway at a newer server: the new home has the account, the old one doesn't pass it on. The updated app says so and finishes it with a way in.
 - Bad: an app up to 0.15.2 can't link a device at a newer server, and signs in again every 30 days until it is updated.

@@ -138,21 +138,25 @@ export function BlockedPeople({ screen }: { screen: Screen }) {
       {people.length === 0 ? (
         <p className="muted">You haven't blocked anyone. You can from someone's card, their message or their friend request.</p>
       ) : (
-        <ul className="people" aria-label="People you blocked">
-          {people.map((p) => (
-            <li key={p.identity}>
-              <Avatar name={p.name} of={p.address} />
-              <span className="who">
-                <strong>{p.name}</strong>
-                {p.address && <small className="muted address">{p.address}</small>}
-                <small className="muted">Blocked {date(p.since)}</small>
-              </span>
-              <button type="button" aria-label={`Unblock ${p.name}`} onClick={() => unblock(p)}>
-                Unblock
-              </button>
-            </li>
-          ))}
-        </ul>
+        // Beside more than a few, the rest of the page would be lost.
+        <details open={people.length <= 3 || undefined}>
+          <summary>{people.length === 1 ? "1 person you blocked" : `${people.length} people you blocked`}</summary>
+          <ul className="people" aria-label="People you blocked">
+            {people.map((p) => (
+              <li key={p.identity}>
+                <Avatar name={p.name} of={p.address} />
+                <span className="who">
+                  <strong>{p.name}</strong>
+                  {p.address && <small className="muted address">{p.address}</small>}
+                  <small className="muted">Blocked {date(p.since)}</small>
+                </span>
+                <button type="button" aria-label={`Unblock ${p.name}`} onClick={() => unblock(p)}>
+                  Unblock
+                </button>
+              </li>
+            ))}
+          </ul>
+        </details>
       )}
       <details>
         <summary>What blocking does</summary>

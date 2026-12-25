@@ -21,7 +21,7 @@ const HELPS = "Nobody can make you another. Keep your password or passkey safe, 
 /// Whether this device can still show a recovery key that nobody saved.
 export const isUnsaved = ({ recoveryState }: Screen) => recoveryState === "plain" || recoveryState === "copy";
 
-export function ReplaceRecoveryKey({ unsaved = false, onReplace }: { unsaved?: boolean; onReplace: () => void }) {
+export function ReplaceRecoveryKey({ unsaved, onReplace }: { unsaved: boolean; onReplace: () => void }) {
   return (
     <Setting
       name="New recovery key"
@@ -43,13 +43,11 @@ export function RecoverySetting({
   screen,
   onSave,
   onCheck,
-  onReplace,
 }: {
   client: Client;
   screen: Screen;
   onSave: () => void;
   onCheck: () => void;
-  onReplace: () => void;
 }) {
   // Another device may have changed either since: offline, it shows what
   // was last known.
@@ -74,7 +72,7 @@ export function RecoverySetting({
           left && !(state === "unknown" && screen.vaultLocked === "signedOut")
             ? left
             : screen.vaultLocked === "yes"
-              ? "Locks out a lost device that someone else may be using, and opens what your server keeps for you."
+              ? "Saved. It gets you back in, locks out a lost device, and opens what your server keeps for you."
               : screen.vaultLocked === "signedOut"
                 ? "Sign in again on this device, so your recovery key can open what your server keeps for you."
                 : "Locks out a lost device that someone else may be using. Connect to your server to see whether it also opens what is kept there."
@@ -90,7 +88,6 @@ export function RecoverySetting({
           </button>
         )}
       </Setting>
-      {!unsaved && <ReplaceRecoveryKey onReplace={onReplace} />}
       {stuck.length > 0 && (
         <p className="fine">
           Changing your keys doesn't lock a lost device out of {new Intl.ListFormat("en").format(stuck)}, because

@@ -274,6 +274,8 @@ pub struct App {
     /// network: 4 a minute, 60 at once. A new device that waits asks once a
     /// minute.
     pub helper_limits: ClientLimiter,
+    /// Requests for accounts, before anything is looked up for them.
+    pub helper_inbox: helpers::Inbox,
     /// Probes per client network: 2 a second, 60 at once (an app times 5
     /// per server it weighs for a call).
     pub probe_limits: Limiter<String>,
@@ -472,6 +474,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         ticket_limits: ClientLimiter::new(30.0 / 60.0, 30.0),
         device_lock_limits: ClientLimiter::new(60.0 / 3600.0, 60.0),
         helper_limits: ClientLimiter::new(4.0 / 60.0, 60.0),
+        helper_inbox: helpers::Inbox::default(),
         probe_limits: Limiter::new(2.0, 60.0),
         missing_files: Limiter::new(2.0, 60.0),
         peer_ip_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
@@ -653,7 +656,10 @@ pub fn router(app: Arc<App>) -> Router {
                     "/v1/helpers/pass",
                     post(helpers::pass).options(account::invite_preflight),
                 )
-                .layer(axum::middleware::from_fn(helpers::evened))
+                .layer(axum::middleware::from_fn_with_state(
+                    app.clone(),
+                    helpers::evened,
+                ))
                 .layer(axum::middleware::map_response(account::any_origin)),
         )
         .route("/v1/account/device-lock", put(device_lock::put))
@@ -1099,6 +1105,7 @@ pub async fn serve(
     let troubled = tokio::spawn(trouble::watch(app.clone()));
     let reading = tokio::spawn(servers::read_keys(app.clone()));
     let greeting = tokio::spawn(doors::follow(app.clone()));
+    let asked = tokio::spawn(helpers::take_requests(app.clone()));
     // Streams never finish by themselves: they end as the server stops,
     // so its graceful shutdown doesn't wait on them.
     let stopping = app.clone();
@@ -1135,6 +1142,7 @@ pub async fn serve(
     troubled.abort();
     reading.abort();
     greeting.abort();
+    asked.abort();
     pushing.abort();
     waking.abort();
     missing.abort();

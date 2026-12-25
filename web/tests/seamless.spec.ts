@@ -345,7 +345,6 @@ async function shot(page: Page, name: string) {
 }
 
 test("an invited friend is at their first message after 2 fields and 4 taps, with nothing in between", async ({ browser }) => {
-  test.fixme(true, "until the lane rec is in");
   test.setTimeout(120_000);
   const world = new World(browser);
   try {
@@ -523,7 +522,6 @@ test("a quiet month in a group across two servers brings no security notice but 
     const signIn = ada.getByRole("region", { name: "New sign-in" });
     await signIn.getByRole("button", { name: /^(Yes|It was me)$/ }).click();
     await expect(signIn).toHaveCount(0);
-    await ada.waitForTimeout(2_000);
 
     await world.goTo(4);
     await together(all);
@@ -560,6 +558,51 @@ test("a quiet month in a group across two servers brings no security notice but 
   for (const q of QUESTIONS) expect(asked(q), `${q.who}, day ${q.day}, ${q.at}: ${q.text}`).toHaveLength(1);
 });
 
+test("a sign-in answered for is not asked about again, though the app was closed before the server had the answer", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const world = new World(browser);
+  try {
+    const a = await world.server("ya", 344);
+    await a.start();
+    const ada = await a.founded("Book club", "Ada");
+    const phone = await a.person("Ada's phone", { phone: true });
+    await phone.goto(a.origin);
+    await phone.getByLabel("Your name here").fill("ada");
+    await phone.getByLabel("Password").fill(PASSWORD);
+    await phone.getByRole("button", { name: "Sign in", exact: true }).click();
+    const asked = ada.getByRole("region", { name: "New sign-in" });
+    await expect(asked).toBeVisible({ timeout: 60_000 });
+    const answers = () => a.sql("SELECT count(*) FROM account_notices WHERE kind = 'sign-in' AND answered_by IS NOT NULL");
+    const path = "**/v1/account/notices/seen";
+
+    // Refused for good, it stands again.
+    await ada.context().route(path, (route) => route.fulfill({ status: 400, contentType: "application/json", body: JSON.stringify({ code: "MALFORMED", message: "No." }) }));
+    await asked.getByRole("button", { name: "Yes" }).click();
+    await expect(ada.getByText("No.", { exact: true })).toBeVisible();
+    await expect(asked).toBeVisible();
+    await ada.context().unroute(path);
+
+    let left = 0;
+    await ada.context().route(path, () => void left++);
+    await asked.getByRole("button", { name: "Yes" }).click();
+    await expect(asked).toHaveCount(0);
+    await ada.goto("about:blank");
+    await ada.context().unroute(path);
+    expect(answers(), `kept from the server, ${left} times`).toBe("0");
+    world.watching = true;
+    await ada.goto(a.origin);
+    await expect(box(ada)).toBeVisible({ timeout: 60_000 });
+    await expect.poll(answers, { timeout: 30_000 }).toBe("1");
+    expect(world.told.filter((t) => !REMINDERS.test(t.text)).map((t) => t.text)).toEqual([]);
+    await ada.reload();
+    await expect(box(ada)).toBeVisible({ timeout: 60_000 });
+    await ada.waitForTimeout(3_000);
+    await expect(asked).toHaveCount(0);
+  } finally {
+    await world.end();
+  }
+});
+
 test("a server that hides a removal is found out by the next message, and nothing more is sent there", async ({ browser }) => {
   test.setTimeout(180_000);
   const world = new World(browser);
@@ -584,7 +627,7 @@ test("a server that hides a removal is found out by the next message, and nothin
     await expect(ada.getByRole("dialog")).toHaveCount(0, { timeout: 30_000 });
     await expect(cleo(ada)).toHaveCount(0, { timeout: 30_000 });
     await says(ada, "Cleo is out");
-    const hiding = ben.getByText("This server may be hiding changes, so sending is paused.");
+    const hiding = ben.getByText(`${new URL(a.origin).hostname} may be keeping something from you, such as that someone was removed.`);
     await expect(hiding).toBeVisible({ timeout: 60_000 });
     await expect(cleo(ben), "it did hide it").toBeVisible();
     await shot(ben, "3-hides-a-removal");
@@ -592,6 +635,10 @@ test("a server that hides a removal is found out by the next message, and nothin
     await box(ben).press("Enter");
     await ben.waitForTimeout(5_000);
     await expect(said(ada, "can Cleo read this?")).toHaveCount(0);
+    // It stays with Ben, who can take it elsewhere.
+    await expect(hiding).toBeVisible();
+    await expect(ben.getByRole("button", { name: "Copy", exact: true })).toBeVisible();
+    await shot(ben, "3-hides-a-removal-unsent");
   } finally {
     await world.end();
   }
@@ -620,8 +667,10 @@ test("a server that gives another key for a friend is found out", async ({ brows
     await ben.getByLabel("Add a friend by their address").fill(`ada@${a.host}`);
     await ben.getByRole("button", { name: "Send request" }).click();
     await ben.getByRole("dialog", { name: "This may be someone else" }).getByRole("button", { name: "Cancel" }).click();
-    await expect(ben.getByRole("region", { name: /^Two keys for / })).toContainText("than the one you know your friend Ada by.");
+    await expect(ben.getByRole("region", { name: /^Two keys for / })).toContainText("Your friend Ada is still the one you added, and nothing was changed.");
     await shot(ben, "3-swaps-a-key");
+    await ben.setViewportSize({ width: 390, height: 844 });
+    await shot(ben, "3-swaps-a-key-phone");
   } finally {
     await posing.stop();
     await world.end();

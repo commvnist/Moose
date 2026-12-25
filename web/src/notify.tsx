@@ -433,7 +433,7 @@ export function NotifyWay({ client }: { client: Client }) {
     <>
       {(state.others || !state.own) && (
         <label className="setting">
-          <span>How they reach this phone</span>
+          <span>How notifications reach this phone</span>
           <select value={state.own ? "own" : "other"} disabled={busy} onChange={(e) => void choose(e.target.value as PushWay)}>
             <option value="own">{APP}'s own connection</option>
             <option value="other">Another app, like ntfy</option>

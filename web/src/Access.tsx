@@ -7,6 +7,7 @@ import { P, PERMISSIONS, rank, roleBelow } from "./permissions";
 import { ask } from "./ui/ask";
 import { Told } from "./ui/Notice";
 import type { Channel, Overwrite, Screen } from "./protocol";
+import { nameInList } from "./unnamed";
 
 type Answer = "allow" | "inherit" | "deny";
 type Subject = { role: number } | { member: string };
@@ -39,7 +40,7 @@ export function Access({ client, screen, community, channel }: { client: Client;
   function nameOf(s: Subject): string {
     if ("role" in s) return roleName(community.roles.find((r) => r.id === s.role));
     const m = community.members.find((x) => x.id === s.member);
-    return m ? m.nickname || m.name : "A former member";
+    return m ? nameInList(m) : "A former member";
   }
 
   /// Sets all of `s`'s answers here; none of them leaves it unlisted.
@@ -201,7 +202,7 @@ export function Access({ client, screen, community, channel }: { client: Client;
               <optgroup label="Members">
                 {members.map((m) => (
                   <option key={m.id} value={`m${m.id}`}>
-                    {m.nickname || m.name}
+                    {nameInList(m)}
                     {!m.memberKey && m.address ? ` (${m.address})` : ""}
                   </option>
                 ))}

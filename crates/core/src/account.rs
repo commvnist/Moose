@@ -247,6 +247,8 @@ pub enum DeviceOrder<'a> {
     AddPasskey(&'a [u8]),
     /// ...or is one no more.
     RemovePasskey(&'a [u8]),
+    /// The device leaves the account.
+    SignOut,
 }
 
 impl DeviceOrder<'_> {
@@ -266,6 +268,7 @@ impl DeviceOrder<'_> {
             Self::Cancel => ("cancel", [0; 32]),
             Self::AddPasskey(id) => ("add-passkey", Sha256::digest(id).into()),
             Self::RemovePasskey(id) => ("remove-passkey", Sha256::digest(id).into()),
+            Self::SignOut => ("sign-out", [0; 32]),
         };
         let mut body = server.as_str().as_bytes().to_vec();
         body.push(0);

@@ -569,6 +569,68 @@ test("signing out says how many messages were never sent", async ({ page }) => {
   await page.screenshot({ path: `${dir}/130-sign-out-unsent-phone.png` });
 });
 
+const pictured = async (page: Page, name: string) => {
+  const dir = process.env.E2E_SHOTS;
+  if (!dir) return;
+  await page.waitForTimeout(500);
+  await page.screenshot({ path: `${dir}/${name}.png` });
+};
+
+test("people without a name yet are told apart in every list, and are someone new in a sentence", async ({ page }) => {
+  const newcomer = (n: string, unnamed: string): Member => ({
+    ...member,
+    ...{ id: n.repeat(32), identity: n.repeat(32), memberKey: true, name: "someone new", unnamed, address: `m_${unnamed}@here.example`, owner: false, unverified: true },
+  });
+  const [one, two] = [newcomer("02", "3pom62"), newcomer("03", "k2x9qa")];
+  const all = [member, one, two];
+  const view = screen.view!;
+  const closed: Channel = { ...channel(1, "general"), viewers: all.map((m) => m.id), overwrites: [] };
+  const seen = { view: { ...view, community: { ...view.community!, channels: [closed], members: all, verification: "approval" as const } } };
+  await open(page, seen, { invites: [], recentOf: { hour: 0, day: 0, week: 0 } });
+  const list = page.getByRole("complementary", { name: "Members" });
+  await expect(list.getByRole("button", { name: "New here, no name yet 3pom62" })).toBeVisible();
+  await expect(list.getByRole("button", { name: "New here, no name yet k2x9qa" })).toBeVisible();
+  // Beneath the name, which leaves no room beside it.
+  const cut = (el: Element) => el.scrollWidth > el.clientWidth;
+  for (const mark of ["3pom62", "k2x9qa"]) expect(await list.getByText(mark).evaluate(cut)).toBe(false);
+  expect(await list.locator(".member-name").nth(1).evaluate(cut)).toBe(false);
+  await pictured(page, "unnamed-list");
+  await page.getByRole("button", { name: /waiting|new member/i }).first().click();
+  const waiting = page.getByRole("dialog", { name: "New members" });
+  await expect(waiting.getByRole("button", { name: "Approve New here, no name yet (3pom62)" })).toBeVisible();
+  await expect(waiting.getByText("New here, no name yet k2x9qa")).toBeVisible();
+  await pictured(page, "unnamed-waiting");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await pictured(page, "unnamed-waiting-phone");
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await waiting.getByRole("button", { name: "Open profile of New here, no name yet (k2x9qa)" }).click();
+  await expect(page.getByRole("dialog", { name: "New here, no name yet (k2x9qa)" })).toBeVisible();
+  await pictured(page, "unnamed-card");
+  await page.getByRole("button", { name: "Remove…" }).click();
+  await expect(page.getByRole("dialog", { name: "Remove or ban someone new (k2x9qa)" })).toBeVisible();
+  await pictured(page, "unnamed-remove");
+});
+
+test("the text of a message that wasn't sent can be copied, as it reads", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const failed = { key: "k1", channel: 1, text: `can <@${me}> read this?`, files: [], failed: true, at: 1_700_000_000 };
+  await open(page, {
+    loaded: { 1: [] },
+    messages: { 1: [] },
+    pending: [failed],
+    notice: "here.example may be keeping something from you, such as that someone was removed. What you write isn't sent until that's cleared up: ask someone here another way.",
+  });
+  const copy = page.getByRole("button", { name: "Copy", exact: true });
+  await pictured(page, "unsent-copy");
+  await copy.click();
+  await expect(page.getByRole("button", { name: "Copied" })).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("can @Ada read this?");
+  await page.setViewportSize({ width: 390, height: 844 });
+  const top = async (name: string) => (await page.getByRole("button", { name, exact: true }).boundingBox())!.y;
+  expect(await top("Try again"), "side by side").toBe(await top("Remove"));
+  await pictured(page, "unsent-copy-phone");
+});
+
 test("removing a device that was here first also removes what it signed in, only where that is ticked", async ({ page }) => {
   const device = (n: string, label: string, current: boolean) => ({ device: n.repeat(32), label, issuedAt: 0, current });
   const devices = [device("aa", "Phone", true), device("bb", "Old laptop", false), device("cc", "Tablet", false)] as unknown as NonNullable<Screen["home"]>["devices"];

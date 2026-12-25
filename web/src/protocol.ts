@@ -584,7 +584,14 @@ export type Request =
   /// `recovery`: the recovery key as typed, in place of `current`. Answers
   /// the recovery key where nobody saved it and this device couldn't keep a
   /// copy for `next`: string | null.
-  | { op: "changePassword"; current: string; next: string; recovery?: string }
+  /// `passkey`: one just used, as `passkeyAsk` asked, in place of either.
+  | {
+      op: "changePassword";
+      current: string;
+      next: string;
+      recovery?: string;
+      passkey?: { ceremony: string; credential: unknown; prfOutput: string | null; credentialId: string };
+    }
   /// Joins the community shown again, as `Screen.joinsAgain` says.
   | { op: "joinAgain" }
   /// This device's answer to password changes and sign-ins: they were the
@@ -987,6 +994,9 @@ export interface Member {
   name: string;
   address: string;
   nickname: string;
+  /// Their profile hasn't come, so `name` says only "someone new": the first
+  /// characters of their key (unnamed.tsx).
+  unnamed?: string | null;
   /// Another member's name looks like this one's, so both show their address.
   alike?: boolean;
   owner: boolean;

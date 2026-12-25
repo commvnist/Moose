@@ -158,7 +158,6 @@ function GettingBackIn({ home, screen, onOpen, onDistrust }: { home: HomeScreen;
         screen={screen}
         onSave={() => onOpen("save")}
         onCheck={() => onOpen("check")}
-        onReplace={() => onOpen("recovery")}
       />
       <HelpersSetting screen={screen} home={home} onDistrust={onDistrust} />
     </>
@@ -271,8 +270,7 @@ export function PrivacySettings({ screen, at }: { screen: Screen; at: Part | nul
           Change…
         </button>
       </Setting>
-      {/* Beside "Save it" it would only confuse: whoever saved the key finds it there. */}
-      {home && isUnsaved(screen) && <ReplaceRecoveryKey unsaved onReplace={() => setOpen("recovery")} />}
+      {home && <ReplaceRecoveryKey unsaved={isUnsaved(screen)} onReplace={() => setOpen("recovery")} />}
       {open === "stricter" && <StricterDialog screen={screen} onClose={close} />}
       {open === "recovery" && <NewRecoveryKey client={client} state={screen.recoveryState} onMade={() => setOpen("save")} onClose={close} />}
       {open === "save" && <SaveRecoveryKey screen={screen} onClose={afterKey} />}

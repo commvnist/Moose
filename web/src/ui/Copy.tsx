@@ -33,15 +33,17 @@ export function CopyButton({
   icon,
   className,
   ariaLabel,
+  tabIndex,
 }: {
   copying: Copying;
   label?: string;
   icon?: ReactNode;
   className?: string;
   ariaLabel?: string;
+  tabIndex?: number;
 }) {
   return (
-    <button type="button" className={className} aria-label={ariaLabel} onClick={() => void copying.copy()}>
+    <button type="button" className={className} aria-label={ariaLabel} tabIndex={tabIndex} onClick={() => void copying.copy()}>
       {icon}
       {copying.copied ? "Copied" : label}
     </button>

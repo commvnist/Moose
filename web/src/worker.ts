@@ -246,7 +246,7 @@ import { KEY_STORES_OFFERED, freeUp, keeperFailed, type KeyStoreAnswer, type Key
 import { dropTry, forgetMoveTries, moveTries, noteTry, type MoveTry } from "./moveTries";
 import { P } from "./permissions";
 import { noAnswer, refusalOf } from "./refusal";
-import { SignIns } from "./signins";
+import { SignIns, type Ordered } from "./signins";
 import { ShutOut, afterFailing, anyDoorOf, asksFirst, doorOf, doubt, enter, fetch, isHidden, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./ways";
 
 /// How long this device keeps a recovery key nobody has saved yet. After
@@ -3587,13 +3587,13 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         }
         if (event.channel === null && joinRefused(c, kept, event.message)) return;
         if (event.channel === null && CLOCK_OFF.test(event.message) && kept?.intent && !screen.view?.member) joinSoon(c);
-        screen.notice = event.message;
+        screen.notice = HIDING.test(event.message) ? hidingWords(c.host) : event.message;
         screen.failures += 1;
         if (event.unsent) sendFailed(c.host, screen, event.unsent);
         changed = true;
         break;
       case "notice":
-        notice(screen, event);
+        notice(screen, event, c.host);
         if (event.notice === "invalidState") keepAgain(c.host, c, event.channel, event.id);
         changed = true;
         break;
@@ -3668,14 +3668,20 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
   push();
 }
 
+/// The server at `host` keeps changes back: what the engine says of it and of
+/// each text it then gives up, with the server's name and what to do.
+const HIDING = /^This server may be keeping something from you/;
+const hidingWords = (host: string) =>
+  `${serverName(host)} may be keeping something from you, such as that someone was removed. What you write isn't sent until that's cleared up: ask someone here another way.`;
+
 function notice(
   screen: Pick<Screen, "notice" | "messages"> & { view: View | null },
   event: Extract<EngineEvent, { type: "notice" }>,
+  host: string,
 ) {
   switch (event.notice) {
     case "hidingChanges":
-      screen.notice =
-        "This server may be hiding changes, so sending is paused. Reconnect later, or ask the server's owner.";
+      screen.notice = hidingWords(host);
       break;
     case "trackingSenders":
       screen.notice =
@@ -7643,7 +7649,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       case "failed":
       case "admissionRefused":
         if (event.type === "admissionRefused" && JOIN_AGAIN.test(event.message) && joinAgain(c, s)) break;
-        screen.notice = isGroup(s) ? groupWords(event.message, event.type === "admissionRefused") : event.message;
+        screen.notice = HIDING.test(event.message) ? hidingWords(c.host) : isGroup(s) ? groupWords(event.message, event.type === "admissionRefused") : event.message;
         screen.failures += 1;
         if (event.type === "admissionRefused") s.refused = true;
         if (event.type === "failed" && event.unsent) sendFailed(s.key, screen, event.unsent);
@@ -7654,7 +7660,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         changed = true;
         break;
       case "notice":
-        notice(screen, event);
+        notice(screen, event, c.host);
         if (event.notice === "invalidState") keepAgain(s.key, s, event.channel, event.id);
         changed = true;
         break;
@@ -11035,6 +11041,16 @@ const helpers = new Helpers({
     const c = saved?.home ? conns.get(saved.home) : undefined;
     return c?.signedIn && c.screen.view?.community ? ownsServer(c) : null;
   },
+  async follow(identity) {
+    const friend = present(saved?.friends ?? []).find((f) => f.identity === identity);
+    if (!friend || !saved?.follows?.some((change) => !change.followed)) return;
+    // Past the copy kept of an earlier answer.
+    const now = await answerOf(friend.address, true).catch(() => null);
+    if (!now || now.identity === identity) return;
+    unconfirmed.delete(`${now.identity} ${friend.address}`);
+    unreachable.delete(domainOf(friend.address) ?? "");
+    await syncInbox();
+  },
   settled: async () => (await syncVault("helpers")) && (vault.hasNewest("helpers") || null),
   async wroteSince(identity, since) {
     const chat = chatWith(identity);
@@ -12557,17 +12573,19 @@ async function signOutHere(anyway: boolean) {
   const { token } = saved;
   const own = public_key_of(keysOf(saved).deviceSeed);
   signingOut = true;
+  let ordered: Ordered | null = null;
   try {
     if (!token) throw new Problem("This device's sign-in has lapsed.");
     // The home then knows that this device left by itself.
     await proveSession();
+    ordered = await signInsHere.order("sign-out").catch(() => null);
     await withoutDevices(token, (d) => d === own);
   } catch (error) {
     if (!anyway) {
       signingOut = false;
       const why = error instanceof Problem ? error.message : "Your home server can't be reached.";
       throw new Problem(
-        `${why} Signed out now, this device stays on your account's list until you remove it under Devices on another one.`,
+        `${why} Signed out now, this device stays on your account's list until another one removes it in Settings › Privacy and security.`,
         "STILL_LISTED",
       );
     }
@@ -12575,7 +12593,7 @@ async function signOutHere(anyway: boolean) {
   }
   if (token) {
     await authed(token, "DELETE", "/v1/push/subscription").catch(() => null);
-    await signOut(token);
+    await signOut(token, ordered);
   }
   await removed();
 }
@@ -12585,7 +12603,12 @@ async function signOutHere(anyway: boolean) {
 /// order stands in for a password that was forgotten. Answers the recovery
 /// key where nobody saved it and the last copy here ended with this, as none
 /// could be kept for the new password.
-async function changePassword(current: string, next: string, recovery?: string): Promise<string | null> {
+async function changePassword(
+  current: string,
+  next: string,
+  recovery?: string,
+  passkey?: { ceremony: string; credential: unknown; prfOutput: string | null; credentialId: string },
+): Promise<string | null> {
   if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device to change your password.");
   const { token, vaultKey } = saved;
   const problem = await passwordProblem(next, ownNames(saved));
@@ -12598,6 +12621,13 @@ async function changePassword(current: string, next: string, recovery?: string):
     const kept = shown && copies.length > 0 ? typed : undefined;
     await setPassword(token, vaultKey, next, (upload) => ({ recovery: recovery_order(typed, location.hostname, "password", upload, token) }), kept);
     await typedRecovery(shown);
+    return lastSight(kept);
+  }
+  if (passkey) {
+    const { ceremony, credential, prfOutput, credentialId } = passkey;
+    await changeCopies((was) => was).catch(copyFailed);
+    const kept = (prfOutput === null ? [] : copies).map((c) => openCopy(c, { prfOutput: prfOutput!, credentialId })).find((key) => key !== null);
+    await setPassword(token, vaultKey, next, () => ({ passkey: { ceremony, credential } }), kept);
     return lastSight(kept);
   }
   const login = new PasswordLogin(current);
@@ -12817,6 +12847,7 @@ async function readNotices() {
     if (!response.ok) return;
     const told = (await response.json()) as { notices: AccountNotice[]; request?: PasswordRequest | null };
     accountNotices = told.notices.filter((n) => !n.asked);
+    tellAnswersKept();
     const waited = passwordRequest !== null;
     passwordRequest = told.request ?? null;
     // It counts now, or was cancelled.
@@ -12847,17 +12878,51 @@ function accountChange(state: Saved, kind: "password" | "sign-in" | "passkey-add
 /// account's others too where a sign-in came after this one; a home up to
 /// 0.15 takes it for this device alone.
 async function noticesSeen(ids: number[]) {
+  if (!saved) return;
+  const answered = accountNotices.filter((n) => ids.includes(n.id)).map(({ id, at }) => ({ id, at }));
+  saved.answered = [...(saved.answered ?? []).filter((a) => !ids.includes(a.id)), ...answered];
   for (const id of ids) answeredNotices.add(id);
+  // Before the question goes: the app may be closed the moment it has.
+  await persist().catch((error: unknown) => console.warn("moose: an answer wasn't kept:", error));
   push();
+  await tellAnswers(ids);
+}
+
+/// Tells the home what was answered here. Where it can't be reached or can't
+/// take it now, the answer stays, and goes at the next reading of the notices;
+/// refused for good, it is forgotten, and the question stands again.
+async function tellAnswers(ids: number[]) {
+  let response: Response;
   try {
     await proveSession();
     const signature = notice_answer(keysOf(saved!).deviceSeed, location.hostname, JSON.stringify(ids));
-    await refusal(await account("POST", "/v1/account/notices/seen", { ids, signature }));
+    response = await account("POST", "/v1/account/notices/seen", { ids, signature });
   } catch (error) {
-    for (const id of ids) answeredNotices.delete(id);
-    push();
-    throw error;
+    console.warn("moose: an answer waits for the home:", error);
+    return;
   }
+  if (!response.ok && (response.status >= 500 || [401, 408, 429].includes(response.status))) return;
+  if (!response.ok) for (const id of ids) answeredNotices.delete(id);
+  keepAnswers((saved?.answered ?? []).filter((a) => !ids.includes(a.id)));
+  push();
+  await refusal(response);
+}
+
+function keepAnswers(left: NonNullable<Saved["answered"]>) {
+  if (!saved?.answered || left.length === saved.answered.length) return;
+  if (left.length > 0) saved.answered = left;
+  else delete saved.answered;
+  void persist().catch((error: unknown) => console.warn("moose: an answer the home has is still kept:", error));
+}
+
+/// Tells the home the answers it doesn't have yet. Those to what it doesn't
+/// tell of any more are done with.
+function tellAnswersKept() {
+  const left = (saved?.answered ?? []).filter((a) => accountNotices.some((n) => n.id === a.id && n.at === a.at));
+  keepAnswers(left);
+  const ids = left.map((a) => a.id);
+  for (const id of ids) answeredNotices.add(id);
+  if (ids.length > 0) void tellAnswers(ids).catch((error: unknown) => console.warn("moose: the home refused an answer:", error));
 }
 
 /// Signs out what the notices `ids` tell of; false where nothing of it was
@@ -13620,6 +13685,10 @@ async function authed(token: string, method: string, path: string, body?: unknow
   if (said?.code && said.code !== "NOT_AUTHENTICATED") return response;
   const next = await signInsHere.renew(own);
   if (!next) {
+    if (signInsHere.unsure(own)) {
+      renewLater(own);
+      throw new Problem(NOT_REACHED);
+    }
     if (signInsHere.over(own) && Date.now() - waitingAsked > ASK_WAITING_MS) {
       waitingAsked = Date.now();
       void askWaiting();
@@ -13631,6 +13700,18 @@ async function authed(token: string, method: string, path: string, body?: unknow
   if (path === PROOF_PATH) return new Response(null, { status: 204 });
   return sentAs(next, method, path, body, headers);
 }
+
+/// Has the sign-in with `own` renewed in a while, where the home gave no
+/// answer: what waits for it may ask for nothing more by itself.
+function renewLater(own: string) {
+  renewSoon ??= setTimeout(() => {
+    renewSoon = null;
+    if (saved?.token === own) void authed(own, "GET", "/v1/account/me").then(readNotices, () => undefined);
+  }, RENEW_AGAIN_MS);
+}
+
+let renewSoon: ReturnType<typeof setTimeout> | null = null;
+const RENEW_AGAIN_MS = 30 * 1000;
 
 /// When a signed-out device last asked whether a new password waits, and how
 /// often it does: each of its requests is refused.
@@ -13683,9 +13764,11 @@ async function sentAs(token: string, method: string, path: string, body: unknown
       ...(raw ? {} : limitOf(path)),
     });
   } catch (error) {
-    throw new Problem(error instanceof ShutOut ? error.message : "Can't reach your server. Check your connection and try again.");
+    throw new Problem(error instanceof ShutOut ? error.message : NOT_REACHED);
   }
 }
+
+const NOT_REACHED = "Can't reach your server. Check your connection and try again.";
 
 /// Stores `document`, the account's next identity document, at its home.
 /// When another device stored a version first (409), `again` makes the
@@ -13707,9 +13790,9 @@ async function storeDocument(token: string, document: string, again: (current: s
 }
 
 /// Ends a session that unlocked nothing, so the home keeps no session for
-/// a device it never lists.
-function signOut(token: string): Promise<void> {
-  return authed(token, "POST", "/v1/account/sign-out").then(
+/// a device it never lists; or this device's own, by what it `ordered`.
+function signOut(token: string, ordered?: Ordered | null): Promise<void> {
+  return authed(token, "POST", "/v1/account/sign-out", ordered ?? undefined).then(
     (r) => {
       // Refused: it had ended already, as a removed device's does.
       if (!r.ok && r.status !== 401) console.warn(`signing out an unused session answered ${r.status}; it lapses after 30 days`);
@@ -13805,9 +13888,10 @@ async function linkStart(): Promise<{ link: string; qr: string }> {
 /// before: until then the link alone tells of this one's key.
 async function linkCode(): Promise<{ code: string }> {
   const link = linking;
-  if (link?.role !== "new") throw new Problem("Start linking again.");
+  // Under one key only one code is ever shown.
+  if (link?.role !== "new" || link.signedIn) throw new Problem("Start linking again.");
   const signedIn = await relayGet(link, 1);
-  if (!/^[A-Za-z0-9_-]{43}$/.test(signedIn)) throw new Problem(LINK_GONE);
+  if (link.signedIn || !/^[A-Za-z0-9_-]{43}$/.test(signedIn)) throw new Problem(LINK_GONE);
   link.signedIn = signedIn;
   // The home makes such a session only for a device it doesn't list, so one
   // that kept its account asks under a key made for this, and names its own
@@ -16891,7 +16975,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       if (request.identity && who.hex !== request.identity) {
         throw new Problem(`${who.address} belongs to someone else now, or they changed their keys. Ask them for their address and add it under Friends.`);
       }
-      if (blocked().has(who.hex)) throw new Problem(`You blocked ${who.name}. Unblock them first, in Settings under Blocked.`);
+      if (blocked().has(who.hex)) throw new Problem(`You blocked ${who.name}. Unblock them first, in Settings › Privacy and security.`);
       if (present(saved.friends).some((f) => f.identity === who.identity)) {
         throw new Problem(`${who.name} is already your friend.`);
       }
@@ -17083,7 +17167,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       joinNow(shown(on));
       return null;
     case "changePassword":
-      return await changePassword(request.current, request.next, request.recovery);
+      return await changePassword(request.current, request.next, request.recovery, request.passkey);
     case "askPassword":
       return await askPassword(request.next, request.current);
     case "cancelPassword":

@@ -85,8 +85,10 @@ its dictionaries can download from Google.
 ### Saved data
 
 The app keeps its saved account as the website does: encrypted under a
-key kept in the app's own profile folder. Until the person locks the
-device (Settings › Lock this device), that key is one the app generated
+key kept in the app's own profile folder. On Linux the desktop's keyring
+keeps that key, once the app has seen that the account's password opens the
+data too ([below](#the-systems-key-store)). Elsewhere, until the person locks
+the device (Settings › Privacy and security), it is one the app generated
 as non-extractable, which stops page scripts from taking it but not
 someone who copies that folder. Once locked, the key is kept only
 wrapped under a PIN or passphrase (record 0007), the same code as the

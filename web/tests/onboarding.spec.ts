@@ -7640,7 +7640,7 @@ test("the browser is asked to keep what the app stores once an account is here, 
       }, firefox);
     const asked = (p: Page) => p.evaluate(() => Number(sessionStorage.getItem("asked")));
     const risk = (p: Page) => p.getByText("your browser may delete everything Moose stored here", { exact: false });
-    const ask = (p: Page) => p.getByRole("button", { name: "Ask the browser to keep this device's data" });
+    const ask = (p: Page) => p.getByRole("button", { name: "Ask my browser to keep this device's data" });
     for (const firefox of [false, true]) {
       const { context, page: other } = await person(browser);
       others.push(context);
@@ -8127,7 +8127,7 @@ test("a browser that deletes what isn't visited says so, and whoever isn't asked
     await other.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(other.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
     await expect(days((await settingsOf(other, "Devices"))).last()).toContainText("add Moose to your Home Screen or Dock");
-    await expect(other.getByRole("button", { name: "Ask the browser to keep this device's data" })).toHaveCount(0);
+    await expect(other.getByRole("button", { name: "Ask my browser to keep this device's data" })).toHaveCount(0);
 
     // Nobody is told of 7 days elsewhere. Once the rest is done, a step says
     // where to look, and never again.
@@ -8390,6 +8390,21 @@ test("a device that is used stays signed in past its token, in every tab, and on
     // Out of use for four months, its token is long over.
     older(sql, 120);
     expect(await answers(first)).toBe(401);
+    // While its server is too busy to say, it isn't signed out, and asks again.
+    const renewal = "**/v1/account/session/renew";
+    let busy = 0;
+    await laptop.context().route(renewal, (route) => {
+      busy += 1;
+      return route.fulfill({ status: 503, body: "" });
+    });
+    await laptop.reload();
+    await expect(laptop.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    await expect.poll(() => busy, { timeout: 30_000 }).toBeGreaterThan(0);
+    await laptop.waitForTimeout(5_000);
+    await expect(laptop.getByRole("region", { name: "You're signed out" })).toHaveCount(0);
+    expect((await signInOf(laptop)).token).toBe(first);
+    await laptop.context().unroute(renewal);
+    await expect.poll(async () => (await signInOf(laptop)).token, { timeout: 90_000 }).not.toBe(first);
     await laptop.reload();
     await expect(laptop.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
     await expect.poll(async () => (await signInOf(laptop)).token, { timeout: 30_000 }).not.toBe(first);
@@ -10429,6 +10444,7 @@ test("a device whose sign-in ended comes back through one still signed in, as th
     await phone.getByRole("button", { name: "Set a password…" }).click();
     const setting = phone.getByRole("dialog", { name: "Set a password" });
     await expect(setting.getByLabel("Current password")).toHaveCount(0);
+    await setting.getByRole("button", { name: "Use your recovery key" }).click();
     await setting.getByLabel("Recovery key").fill("not my recovery key");
     await setting.getByLabel("New password").fill("lantern harbour quiet 9");
     await setting.getByRole("button", { name: "Set password" }).click();
@@ -10444,6 +10460,15 @@ test("a device whose sign-in ended comes back through one still signed in, as th
     await third.page.getByLabel("Password").fill("lantern harbour quiet 9");
     await third.page.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(third.page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    // Where the passkey is, it sets one at once.
+    await settingsOf(ruth.page, "Privacy and security");
+    await ruth.page.getByRole("button", { name: "Change password…" }).click();
+    const byPasskey = ruth.page.getByRole("dialog", { name: "Change password" });
+    await byPasskey.getByRole("button", { name: "Use your passkey" }).click();
+    await byPasskey.getByLabel("New password").fill("meadow candle river 4");
+    await byPasskey.getByRole("button", { name: "Change", exact: true }).click();
+    await expect(byPasskey).toHaveCount(0, { timeout: 30_000 });
+    await closeSettings(ruth.page);
     // The passkey goes on working, and neither device was signed out.
     await says(ruth.page, "still here");
     await arrived(phone, "still here");
@@ -15551,6 +15576,7 @@ test("most of the friends someone chose give their account back after 7 days, an
     await screen(mira, "150-choose-friends");
     await phones(mira, choosing, "150-choose-friends");
     await choose(null);
+    await account.locator("summary", { hasText: "Ruth" }).click({ timeout: 30_000 });
     await expect(account.getByRole("list", { name: "Friends who can get you back in" }).getByRole("listitem")).toHaveCount(4, { timeout: 30_000 });
     await screen(mira, "151-friends-chosen");
 
@@ -15704,7 +15730,7 @@ test("most of the friends someone chose give their account back after 7 days, an
 
     // A home that says that the time is over gets nothing of the friends'
     // apps, which wait by themselves.
-    const homesTimeIsOver = () => sql("UPDATE helper_requests SET first_yes = first_yes - interval '8 days', asked_at = asked_at - interval '8 days' WHERE NOT ended");
+    const homesTimeIsOver = () => sql("UPDATE helper_requests SET waits_from = waits_from - interval '8 days', asked_at = asked_at - interval '8 days' WHERE state = 'waiting'");
     homesTimeIsOver();
     const passed = () => sql("SELECT count(*) FROM helper_answers WHERE passed IS NOT NULL");
     for (const page of [ben, ruth]) {
@@ -15745,16 +15771,27 @@ test("most of the friends someone chose give their account back after 7 days, an
     });
     await expect.poll(passed, { timeout: 120_000 }).toBe("3");
 
-    // From here on nothing is left to stop: the phone is told so, whatever is
-    // pressed there.
-    await expect(asked.getByRole("button", { name: "Stop it" })).toBeVisible({ timeout: 30_000 });
-    await fresh.reload();
+    // From here on nothing is left to stop: the phone is told so, before the
+    // new device looks.
     await expect(fresh.getByRole("button", { name: "Stop asking" })).toBeVisible({ timeout: 30_000 });
     await expect(fresh.getByRole("button", { name: "Sign in another way" })).toBeVisible();
     const known = mira.getByRole("region", { name: "Your recovery key may be known" });
     await expect(known.getByRole("button", { name: "Make a new key" })).toBeVisible({ timeout: 30_000 });
     await expect(asked).toHaveCount(0);
+    await expect(known.getByText("Ann, Ben, and Ruth said yes to a new device")).toBeVisible({ timeout: 30_000 });
     await screen(mira, "161-key-may-be-known");
+    // Whoever hasn't the key any more hears what is left to do.
+    await known.getByRole("button", { name: "Make a new key" }).click();
+    const makes = mira.getByRole("dialog", { name: "New recovery key" });
+    await screen(mira, "163-have-you-the-key");
+    await makes.getByRole("button", { name: "I don't have it" }).click();
+    const lostKey = mira.getByRole("dialog", { name: "Without your recovery key" });
+    await expect(lostKey.getByText("If it's gone, ask your friends yourself.")).toBeVisible();
+    await screen(mira, "164-without-the-key");
+    await phones(mira, lostKey, "164-without-the-key");
+    await lostKey.getByRole("button", { name: "OK" }).click();
+    await fresh.reload();
+    await expect(fresh.getByLabel("New password")).toBeVisible({ timeout: 30_000 });
     await mira.reload();
     await expect(known).toBeVisible({ timeout: 30_000 });
     await fresh.getByLabel("New password").fill("staple battery horse");
@@ -15812,13 +15849,19 @@ test("most of the friends someone chose give their account back after 7 days, an
     for (const page of three) {
       const dialog = await helps(page);
       await dialog.getByRole("button", { name: "We met" }).click();
-      // Mira's keys are new, and a friend's app asks her home for them only
-      // every 5 minutes.
+      // Mira's keys are new, which a friend's app hears of in the community,
+      // and follows as this opens or is asked. A chat that isn't here yet
+      // with the new keys is said to be unread.
+      const said = dialog.getByText("You said that it's Mira.");
+      const unsure = dialog.getByRole("button", { name: "Help all the same" });
       await expect(async () => {
-        await dialog.getByLabel("Code").fill(code);
-        await dialog.getByRole("button", { name: "It's Mira" }).click();
-        await expect(dialog).toContainText("You said that it's Mira.", { timeout: 5_000 });
-      }).toPass({ timeout: 330_000 });
+        if (await unsure.isVisible()) await unsure.click();
+        else if (!(await said.isVisible())) {
+          await dialog.getByLabel("Code").fill(code, { timeout: 5_000 });
+          await dialog.getByRole("button", { name: "It's Mira" }).click({ timeout: 5_000 });
+        }
+        await expect(said).toBeVisible({ timeout: 15_000 });
+      }).toPass({ timeout: 120_000 });
       await dialog.getByRole("button", { name: "Done" }).click();
     }
     homesTimeIsOver();
