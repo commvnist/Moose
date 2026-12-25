@@ -93,5 +93,4 @@ message TicketPresentation {
 message RedeemTicket {
   Signed presentation = 1;      // a TicketPresentation
   Signed identity_document = 2; // the device's own, listing it
-  bool sealed = 3;              // as in JoinVoice
 }

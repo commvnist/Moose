@@ -569,7 +569,6 @@ async fn join_call(client: &mut Client, channel: u64, via: &str) -> Reply {
         .request(Request::JoinVoice(pb::JoinVoice {
             channel,
             via: via.into(),
-            sealed: true,
         }))
         .await
         .unwrap()
@@ -596,7 +595,6 @@ async fn redeem(
     let body = pb::RedeemTicket {
         presentation: Some(presentation),
         identity_document: Some(document),
-        sealed: true,
     }
     .encode_to_vec();
     let response = reqwest::Client::new()

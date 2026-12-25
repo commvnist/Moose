@@ -32,7 +32,6 @@ pub fn requests() -> Seeds {
             nonce: vec![5; 16],
         })),
         identity_document: Some(unsigned(&me.document(1))),
-        sealed: true,
     };
     let auth = pb::Auth {
         identity_document: Some(unsigned(&me.document(1))),

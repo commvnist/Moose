@@ -4,7 +4,7 @@
 
 import "livekit-client/e2ee-worker";
 import { decryptAlways } from "./callFrames";
-import { evenMessage, evenTransformer, hush, take } from "./callSound";
+import { evenMessage, evenTransformer, hush } from "./callSound";
 
 type Transformer = { options: unknown; readable: ReadableStream; writable: WritableStream };
 
@@ -15,7 +15,7 @@ declare const self: DedicatedWorkerGlobalScope & {
 const handle = self.onmessage;
 if (!handle) throw new Error("livekit-client's e2ee worker didn't install its message handler");
 self.onmessage = (event: MessageEvent) => {
-  if (hush(event.data) || take(event.data)) return;
+  if (hush(event.data)) return;
   decryptAlways(event.data);
   evenMessage(event.data);
   handle.call(self, event);

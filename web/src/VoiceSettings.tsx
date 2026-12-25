@@ -37,7 +37,6 @@ const MODES: { value: VoiceMode; name: string; about: string }[] = [
 ];
 
 const QUALITIES: { value: AudioQuality; name: string; detail: string }[] = [
-  { value: "low", name: "Less data", detail: "24 kbps" },
   { value: "high", name: "Standard", detail: "96 kbps" },
   { value: "max", name: "High", detail: "128 kbps" },
 ];
@@ -224,7 +223,7 @@ export function VoiceSettingsSection() {
       )}
       <Choice
         label="Sound quality"
-        about="How your microphone is sent. Each hour takes a listener about 19 MB with Less data, 60 MB with Standard, 75 MB with High. Less data starts once everyone in the call has an up-to-date app."
+        about="What your microphone is sent at. Higher keeps more of music and voices; it uses more data."
         name="audio-quality"
         value={voice.quality}
         options={QUALITIES}

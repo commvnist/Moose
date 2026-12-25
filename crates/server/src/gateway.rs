@@ -2039,7 +2039,7 @@ async fn handle(
         Request::JoinVoice(j) => {
             match app
                 .calls
-                .join(app, community, session, &j, now_seconds())
+                .join(app, community, session, j.channel, &j.via, now_seconds())
                 .await
             {
                 Ok(crate::calls::Admission::Token(token)) => to.reply(id, Reply::VoiceToken(token)),

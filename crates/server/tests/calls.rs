@@ -252,7 +252,6 @@ async fn join_voice(client: &mut Client, channel: u64) -> Result<pb::VoiceToken,
         .request(Request::JoinVoice(pb::JoinVoice {
             channel,
             via: String::new(),
-            sealed: true,
         }))
         .await
         .map(|r| match r {
@@ -325,33 +324,6 @@ async fn a_call_token_admits_its_holder_publishing_only_what_the_channel_allows(
             device: bob.device.public().to_vec(),
         }]
     );
-}
-
-/// What `token`, a LiveKit token, says of its holder's app.
-fn told_of_app(token: &str) -> Value {
-    let body = token.split('.').nth(1).unwrap();
-    let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(body).unwrap()).unwrap();
-    claims["attributes"].clone()
-}
-
-#[tokio::test]
-async fn a_call_token_says_whether_its_holders_app_opens_sealed_sound() {
-    let (server, owner, mut owner_client, _livekit) = with_livekit().await;
-    let lounge = create_voice(&mut owner_client, &owner, "Lounge").await;
-    let (_bob, mut bob_client) = bob_joins(&server, &owner, &mut owner_client).await;
-    let current = join_voice(&mut bob_client, lounge).await.unwrap();
-    assert_eq!(told_of_app(&current.token), json!({ "sealed": "1" }));
-    // An app from before says nothing of it.
-    let Ok(Reply::VoiceToken(before)) = bob_client
-        .request(Request::JoinVoice(pb::JoinVoice {
-            channel: lounge,
-            ..Default::default()
-        }))
-        .await
-    else {
-        panic!("no token");
-    };
-    assert_eq!(told_of_app(&before.token), json!({}));
 }
 
 #[tokio::test]
@@ -1035,7 +1007,6 @@ async fn join_via(client: &mut Client, channel: u64, via: &str) -> Result<Reply,
         .request(Request::JoinVoice(pb::JoinVoice {
             channel,
             via: via.into(),
-            sealed: true,
         }))
         .await
 }
@@ -1075,7 +1046,6 @@ async fn redeem_through(
     let body = pb::RedeemTicket {
         presentation: Some(presentation),
         identity_document: Some(document),
-        sealed: true,
     }
     .encode_to_vec();
     let response = reqwest::Client::new()
@@ -1188,7 +1158,6 @@ async fn a_call_held_elsewhere_admits_its_ticket_to_a_room_there_named_by_the_hu
         token: token["token"].as_str().unwrap().into(),
         room: room.clone(),
     };
-    assert_eq!(told_of_app(&token.token), json!({ "sealed": "1" }));
     let _socket = connect(&token).await;
     // What the hub's log lets Bob publish travels with the ticket.
     f.via_livekit

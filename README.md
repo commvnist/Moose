@@ -54,7 +54,7 @@ and Caddy (for HTTPS).
   voice activity or push to talk; a mute key, which works with the desktop
   app in the background; your own volume for each person, up to 200%, or
   mute them for you alone; your choice of microphone, speaker and camera,
-  with a microphone test; voice sent at 96 or 128 kbps, or at 24 to save data; screens shared
+  with a microphone test; voice sent at 96 or 128 kbps; screens shared
   at up to 1080p and 60 frames a second, or at their own size. Each person
   shows when they're muted and how good their connection is, and a call
   that drops reconnects by itself.
@@ -402,12 +402,9 @@ getting over a power cut or a full disk.
   the network can tell from your voice's packets when you speak, how loudly
   or what: your app sends as many of one size in silence as in speech, and
   with push to talk also while the key isn't held. That takes about 60 MB
-  an hour for each person you hear, and the same for what you send; 19 MB
-  for whoever chose "Less data", once everyone in the call has 0.16.
-  Both can tell who chose "Less data", as their packets are smaller, and
-  when someone with an older app joins, since that person's choice then
-  waits. They can tell whether you are muted, and when your camera or screen
-  is on; the size of a picture follows how much moves in it.
+  an hour for each person you hear, and the same for what you send.
+  They can tell whether you are muted, and when your camera or screen is
+  on; the size of a picture follows how much moves in it.
 - **Who wrote a message.** In a community's channels the app sends
   messages without telling the server who wrote them, and so with files
   and messages that mention someone. The server does learn which members

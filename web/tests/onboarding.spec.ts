@@ -2807,42 +2807,6 @@ test.describe.serial("a community from its setup link", () => {
       expect(sent.told).toBe(0);
     }
 
-    // Erin saves data: half the packets, each a fraction of the size and all
-    // of them alike, and Ada hears her as before.
-    const sound = () =>
-      erin.evaluate(async () => {
-        const read = async () => {
-          for (const c of (globalThis as { __peers?: RTCPeerConnection[] }).__peers ?? []) {
-            if (c.connectionState !== "connected") continue;
-            for (const s of (await c.getStats()).values()) if (s.type === "outbound-rtp" && s.kind === "audio") return s as { packetsSent: number; bytesSent: number };
-          }
-          return { packetsSent: 0, bytesSent: 0 };
-        };
-        const before = await read();
-        await new Promise((done) => setTimeout(done, 1_000));
-        const now = await read();
-        const packets = now.packetsSent - before.packetsSent;
-        return { packets, size: (now.bytesSent - before.bytesSent) / packets };
-      });
-    const saves = async (name: string) => {
-      await (await settingsOf(erin, "Voice and video")).getByRole("radio", { name }).check();
-      await closeSettings(erin);
-    };
-    await saves("Less data");
-    await expect.poll(async () => (await sound()).size, { timeout: 30_000 }).toBeLessThan(200);
-    const sizes = new Set<number>();
-    for (let i = 0; i < 4; i++) {
-      const { packets, size } = await sound();
-      expect(packets).toBeGreaterThan(20);
-      expect(packets).toBeLessThan(30);
-      sizes.add(size);
-    }
-    expect([...sizes]).toHaveLength(1);
-    await expect(inLounge(owner).locator("li.speaking", { hasText: "Erin" })).toBeVisible({ timeout: 30_000 });
-    await saves("Standard");
-    await expect.poll(async () => (await sound()).size, { timeout: 30_000 }).toBeGreaterThan(400);
-    await expect(inLounge(owner).locator("li.speaking", { hasText: "Erin" })).toBeVisible({ timeout: 30_000 });
-
     // Ada turns Erin down for herself alone: Erin's voice goes silent on
     // Ada's device and comes back, and Erin's own device is untouched.
     const audibleFor = (page: Page) => () =>
