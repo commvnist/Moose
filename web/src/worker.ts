@@ -1804,6 +1804,7 @@ function emptyScreen(host: string): Screen {
     recoveryUntil: 0,
     recoveryState: "unknown",
     recoveryCopied: null,
+    wrote: true,
     vaultLocked: "unknown",
     renamed: null,
     stuckIn: [],
@@ -2521,6 +2522,7 @@ function pushNow() {
     recovery: unsavedRecovery(),
     recoveryState: recoveryState(),
     recoveryTyped: recoverySays() === "typed",
+    wrote: saved?.wrote !== false,
     recoveryLost: copyEndUntold(),
     recoveryCopied: copies.length === 0 || copiesOpen === false ? null : copies.at(-1)!.by.startsWith("wrap/password") ? "password" : "passkey",
     recoveryUntil: saved ? saved.recoveryMadeAt + RECOVERY_KEPT_MS : 0,
@@ -13763,6 +13765,7 @@ function newAccount(
     token: null,
     recovery: identity.recovery,
     recoveryMadeAt: Date.now(),
+    wrote: false,
     ...socialDefaults(),
   };
   return { identity, vaultKey, items, state };
@@ -15523,6 +15526,10 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         target.screen.notice = null;
         outgoing.set(request.key, { request, where, files });
         deliverMessage(pending, request, where, files);
+        if (saved?.wrote === false) {
+          delete saved.wrote;
+          void persist().catch((error: unknown) => console.warn("moose: that a message was written wasn't kept:", error));
+        }
       } catch (e) {
         // Not taken: the page says so of the row it drew, and it is there
         // after a restart too.

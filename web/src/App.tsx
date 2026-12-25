@@ -43,6 +43,7 @@ import { useListsHere } from "./ui/listsHere";
 import { MoveTo, useMove } from "./ui/MoveTo";
 import { Notice, Told, say } from "./ui/Notice";
 import { NoticeBar, NoticeDialogs } from "./NoticeBar";
+import { RecoveryNotices } from "./RecoveryNotices";
 import {
   Cancelled,
   NoPrf,
@@ -2241,6 +2242,7 @@ function Shell({
   return (
     <div className="shell">
       <LastSight screen={screen} />
+      <RecoveryNotices screen={screen} />
       {screen.home?.passwordChanged ? (
         <PasswordChanged change={screen.home.passwordChanged} />
       ) : (
@@ -2731,7 +2733,6 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
       {screen.renamed && <RenamedBanner {...screen.renamed} />}
       <MoveNotices home={screen.home} />
       <AccountBanner screen={screen} />
-      <SetupCard screen={screen} above />
     </>
   );
   const remove =

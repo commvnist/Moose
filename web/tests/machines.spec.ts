@@ -288,7 +288,7 @@ test("changes that weren't made are said one after the other, each until it was 
 test("one thing at a time stands over a phone's messages", async ({ page }) => {
   const lost = "The connection dropped before the new channel was saved, so it wasn't made. Check how things are now, then try again.";
   const banner = page.getByRole("region", { name: "A change that wasn't made" });
-  const card = page.getByRole("main").getByRole("region", { name: "Finish setting up" });
+  const card = page.getByRole("region", { name: "Recovery key", exact: true });
   const server = page.getByRole("region", { name: "Your server" });
   const look = async (name: string) => {
     const dir = process.env.E2E_SHOTS;

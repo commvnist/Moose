@@ -56,6 +56,7 @@ const ORDER = [
   "new-sign-in",
   "forgets-unvisited",
   "recovery-key",
+  "recovery-key-gone",
 ];
 
 /// What was put off, and which tips were read, on this device.

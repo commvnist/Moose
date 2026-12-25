@@ -1314,6 +1314,8 @@ export interface Screen {
   /// The person typed it here while this device could show it, so it may come
   /// from here.
   recoveryTyped?: boolean;
+  /// The person wrote a message since their account was made here.
+  wrote: boolean;
   /// The last copy of it here came to its end, and nobody was told yet.
   recoveryLost?: boolean;
   /// What opens the copy that is left once the key goes, where there is one.

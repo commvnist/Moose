@@ -274,6 +274,9 @@ export interface Saved {
   /// The recovery key, until the user saves it or it is 30 days old.
   recovery: string | null;
   recoveryMadeAt: number;
+  /// False until the person writes their first message; absent since, and in
+  /// what apps up to 0.15 kept.
+  wrote?: false;
   friends: FriendEntry[];
   verified: VerifiedEntry[];
   blocked: BlockedEntry[];
