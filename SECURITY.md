@@ -60,6 +60,20 @@ server sees is under [Security model](README.md#security-model).
   ([record 0019](docs/adr/0019-updates-that-install-themselves.md)). An Android
   phone takes no such app: Android and Moose both want the key of the app's
   certificate as well, which is another one.
+- **A hidden removal.** A server that hides from somebody that a member was
+  removed, and hides everybody who knows of it too, lets that member go on
+  reading what they write in groups and private channels. After 7 days without
+  the owner or two moderators the app asks before it sends. Whoever sends
+  anyway does so for a week, then it asks again; "Never send while nobody in
+  charge has been seen for a week" stops it there
+  ([record 0017](docs/adr/0017-asking-while-nobody-in-charge-is-seen.md)).
+- **A home server that gives a false key for someone** is found out by the
+  apps of those who share a community or conversation with that person, knew
+  them as a friend before or have their friend link. It isn't found out where
+  it lies to one person about somebody they share no place with, or lied to
+  everyone from the start and the person is known by lookups there alone.
+  Compare safety numbers, or use a friend link
+  ([record 0016](docs/adr/0016-finding-swapped-keys.md)).
 - **A removed device** still knows the account's keys until its owner uses
   "Change keys".
 - **Someone with your unlocked device,** if it was on your account for 30

@@ -1750,6 +1750,16 @@ impl Session {
         Ok(self.engine.forget_queued(&id))
     }
 
+    /// The person removes the text of `send_id` (16 bytes), which waits in
+    /// a channel whose [`Session::view`] says `awaitsServer`: answers as
+    /// [`Session::forget_queued`].
+    pub fn take_back(&mut self, send_id: &[u8]) -> Result<Option<Vec<u8>>, JsError> {
+        let id = send_id
+            .try_into()
+            .map_err(|_| JsError::new("a send id is 16 bytes"))?;
+        Ok(self.changing().take_back(&id))
+    }
+
     /// Gives a session restored as a member the `{"found": ...}` or
     /// `{"start": ...}` intent that founded its community or conversation,
     /// while its setup isn't yet seen done: once caught up, it adds the
@@ -2770,6 +2780,9 @@ impl Session {
                             "waits": a.waits,
                             "holds": a.holds,
                         })),
+                        // Something they wrote has waited there for a while
+                        // for the server to say who in charge was seen.
+                        "awaitsServer": self.engine.awaits_server(*id),
                         // Who opened it against the rules: what is written
                         // there waits for the person (`send_anyway` with
                         // `entry`, which stands for whom it is open to), or
