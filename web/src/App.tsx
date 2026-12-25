@@ -127,7 +127,7 @@ import { mentionOptions } from "./mentions";
 import { KEEPER, KEYRING_AWAY, likelyStore, upper } from "./keyStore";
 import { inApp, useKeyStoreSlow } from "./system";
 import { forgetOldNames, useTypedName } from "./typedName";
-import { clearBrowser, noPushes, useNotifications, useOpenedFor } from "./notify";
+import { NotificationOffer, clearBrowser, noPushes, useNotifications, useOpenedFor } from "./notify";
 import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./protocol";
 import { known, lastActivity, pinned, refOf, repliesOf, replyCount, replyCounts, topLevel } from "./threads";
 import type {
@@ -2241,19 +2241,13 @@ function Shell({
   return (
     <div className="shell">
       <LastSight screen={screen} />
-      {screen.home?.passwordChanged ? (
-        <PasswordChanged change={screen.home.passwordChanged} />
-      ) : (
-        (screen.home?.newSignIns && <NewSignIns change={screen.home.newSignIns} />) ||
-        (lost && <ChangeLost client={client} text={lost} conversation={conversation?.key} />) ||
-        // One at a time over the chat: a warning there goes first.
-        (!screen.warning &&
-          ((!!screen.home?.listsFrom && <ListsFrom at={screen.home.listsFrom / 1000} />) ||
-            (screen.home?.lockLeft && <LockLeft />) ||
-            (lowRoom !== null && <LowRoom free={lowRoom} />) ||
-            (trouble && <ServerTrouble state={screen.home!.hostState!} trouble={trouble} />) ||
-            (noPassword && <NoPassword home={screen.home!} />) || <NoticeBar />))
-      )}
+      <OverApp screen={screen} />
+      <MoveNotices home={screen.home} />
+      <AccountWarning screen={screen} />
+      <MachineNotices host={screen.home?.hostState} />
+      <StrictLock screen={screen} />
+      <NotificationOffer client={client} screen={screen} />
+      {screen.home && <NoPassword home={screen.home} />}
       <ServerRail screen={screen} onAdd={() => setAdding(true)} />
       {screen.atHome && screen.home ? (
         <Home home={screen.home} screen={screen} />
