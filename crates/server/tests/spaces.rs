@@ -817,6 +817,10 @@ async fn senders_stored_before_are_forgotten_at_the_next_start() {
         (6, space, chat, &his, false, Some(6), false, false),
         (7, space, slow, &his, false, Some(7), true, false),
         (8, 0, chat, &his, false, Some(8), true, false),
+        // What carries keys in the community, two of them with one send id.
+        (9, 0, chat, &his, true, Some(9), false, false),
+        (10, 0, chat, &hers, true, Some(9), false, false),
+        (11, 0, slow, &his, true, None, false, false),
     ];
     let start = async |round: u8| {
         let server = TestServer::start_on(db.clone()).await;
@@ -827,6 +831,10 @@ async fn senders_stored_before_are_forgotten_at_the_next_start() {
                 .unwrap();
         let sealed = |id: u8, tag: &[u8]| {
             let all = [b"moose.v1 sealed-send-id", &[id; 16][..], tag].concat();
+            Some(<sha2::Sha256 as sha2::Digest>::digest(all)[..16].to_vec())
+        };
+        let control = |id: u8, device: &[u8]| {
+            let all = [b"moose.v1 control-send-id", &[id; 16][..], device].concat();
             Some(<sha2::Sha256 as sha2::Digest>::digest(all)[..16].to_vec())
         };
         let s = space as i64;
@@ -842,6 +850,9 @@ async fn senders_stored_before_are_forgotten_at_the_next_start() {
                 (6, s, his.clone(), Some(vec![6; 16])),
                 (7, s, his.clone(), Some(vec![7; 16])),
                 (8, 0, his.clone(), Some(vec![8; 16])),
+                (9, 0, none(), control(9, &his)),
+                (10, 0, none(), control(9, &hers)),
+                (11, 0, none(), None),
             ],
             "round {round}"
         );
@@ -896,12 +907,15 @@ async fn senders_stored_before_are_forgotten_at_the_next_start() {
     let mut server = start(1).await;
     stop(&mut server);
     // 0.9.2, run again for a while, names them again.
-    sqlx::query("UPDATE messages SET sender_device = $1, send_id = $2 WHERE id = 3")
-        .bind(&his)
-        .bind(vec![3u8; 16])
-        .execute(&db)
-        .await
-        .unwrap();
+    for id in [3u8, 9] {
+        sqlx::query("UPDATE messages SET sender_device = $1, send_id = $2 WHERE id = $3")
+            .bind(&his)
+            .bind(vec![id; 16])
+            .bind(i64::from(id))
+            .execute(&db)
+            .await
+            .unwrap();
+    }
     start(2).await;
 }
 

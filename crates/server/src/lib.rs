@@ -895,9 +895,6 @@ pub async fn serve(
             if let Err(e) = expiring.spaces.sweep().await {
                 tracing::warn!(error = %e, "deleting emptied conversations failed; retrying in an hour");
             }
-            if let Err(e) = delivery::expire_claims(&expiring.pool).await {
-                tracing::warn!(error = %e, "forgetting who answered requests for keys failed; retrying in an hour");
-            }
             for space in expiring.spaces.all().await {
                 if let Err(e) = expiring.delivery.expire(&space).await {
                     tracing::warn!(error = %e, space = space.space(), "expiring a conversation's messages failed; retrying in an hour");
@@ -921,7 +918,7 @@ pub async fn serve(
                     Ok(done) => senders.found(done),
                     Err(e) => {
                         senders.found(false);
-                        tracing::warn!(error = %e, "forgetting who sent what in conversations failed; retrying in an hour");
+                        tracing::warn!(error = %e, "forgetting who sent what failed; retrying in an hour");
                     }
                 }
             }
@@ -996,6 +993,7 @@ pub async fn serve(
     let pushing = tokio::spawn(push::run(app.clone()));
     let waking = tokio::spawn(push::run_wakes(app.clone()));
     let missing = tokio::spawn(missed::run(app.clone()));
+    let claims = tokio::spawn(delivery::forget_claims(app.clone()));
     // The load card, measured a second after start, then each minute.
     let measuring = app.clone();
     let load = tokio::spawn(async move {
@@ -1047,6 +1045,7 @@ pub async fn serve(
     pushing.abort();
     waking.abort();
     missing.abort();
+    claims.abort();
     files.abort();
     for task in bus.into_iter().chain(calls) {
         task.abort();

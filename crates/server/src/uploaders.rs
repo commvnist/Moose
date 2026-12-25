@@ -8,6 +8,9 @@
 //! id is 128 random bits that only its uploader was told, and that reach
 //! others only sealed, once it is sent and nobody can send it again. So no
 //! message waits for a key, and nobody has to do anything.
+//!
+//! Claims of keyring requests are marked so too, with the device's key
+//! ([`crate::delivery::Delivery::claim_keyring_request`]).
 
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;

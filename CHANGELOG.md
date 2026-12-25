@@ -8,6 +8,17 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Changed
+
+- **A copy of a community server's database no longer says whose device asked
+  for a channel's keys, or whose answered.** When someone joins, or adds a
+  device, their app asks the others for the keys to older messages. The server
+  used to note both devices for as long as it kept those messages. It now notes
+  neither, and clears what it noted before when it next starts. The running
+  server can still tell: these messages arrive signed in, and whoever just
+  joined is the one who asks. Backups made before this version keep the names
+  until they are replaced.
+
 ## [0.14.0] - 2026-12-24
 
 To update a server from 0.9.0 or later, run `sudo moose update`. Files and

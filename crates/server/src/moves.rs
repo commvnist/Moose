@@ -2886,9 +2886,12 @@ async fn store_messages(
             envelope = &[];
         }
         // A hub from before 0.10 names the senders of a conversation's
+        // messages, and one from before 0.15 those of a community's control
         // messages: they aren't kept here either.
-        let nameless = copied.state.is_conversation()
-            && !m.sender_device.is_empty()
+        let named = !m.sender_device.is_empty();
+        let unkept_control = named && m.control && !copied.state.is_conversation();
+        let nameless = named
+            && copied.state.is_conversation()
             && !crate::delivery::keeps_sender(
                 copied
                     .state
@@ -2900,6 +2903,9 @@ async fn store_messages(
             );
         let (sender_device, send_id) = if nameless {
             let id = crate::delivery::sealed_send_id(&m.send_id, &m.delete_tag);
+            (&[][..], id)
+        } else if unkept_control {
+            let id = crate::delivery::control_send_id(&m.send_id, &m.sender_device);
             (&[][..], id)
         } else {
             (m.sender_device.as_slice(), m.send_id.clone())

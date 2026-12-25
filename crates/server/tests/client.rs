@@ -1182,6 +1182,24 @@ async fn history_reaches_a_later_member_through_a_member_who_got_it_by_keyring()
     let got = alongside(&mut bob_peer, carol_peer.text(general, "before anyone")).await;
     assert!(got.history);
     assert_eq!(got.sender, owner.id());
+
+    // Nothing the server stored says who asked or who answered.
+    let (asked, named): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE sender_device <> '') FROM messages WHERE control",
+    )
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    assert!(asked >= 4, "two requests and their answers: {asked}");
+    assert_eq!(named, 0);
+    let claims: Vec<Vec<u8>> = sqlx::query_scalar("SELECT device_key FROM keyring_answers")
+        .fetch_all(&server.pool)
+        .await
+        .unwrap();
+    assert!(!claims.is_empty());
+    for who in [&owner, &bob, &carol] {
+        assert!(!claims.contains(&who.device.public().to_vec()));
+    }
 }
 
 #[tokio::test]

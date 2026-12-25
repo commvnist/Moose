@@ -1,5 +1,6 @@
-//! Clears who sent what in direct and group conversations where an earlier
-//! version stored it. This one stores it only where something still needs it
+//! Clears who sent what in direct and group conversations, and who sent the
+//! control messages of communities, where an earlier version stored it. This
+//! one stores it only where something still needs it
 //! ([`crate::delivery::keeps_sender`]).
 
 use std::time::{Duration, Instant};
@@ -12,13 +13,85 @@ use crate::error::ServerError;
 /// The rows changed in one transaction, so that nobody waits for long.
 const BATCH: i64 = 5_000;
 
-/// A conversation's (`$1`) messages with a sender that nothing needs, as
-/// [`crate::delivery::keeps_sender`] has it; `$2`: its channels in slow mode.
+/// The messages of space `$1` with a sender that nothing needs. A
+/// conversation's: as [`crate::delivery::keeps_sender`] has it; `$2`: its
+/// channels in slow mode. A community's: its control messages, in every
+/// channel, so `$2` is empty.
 macro_rules! named {
-    () => {
+    (conversation) => {
         "space = $1 AND sender_device > '' AND channel <> ALL($2)
          AND (control OR pins OR deletes IS NOT NULL OR delete_tag IS NOT NULL)"
     };
+    (community) => {
+        "space = $1 AND sender_device > '' AND channel <> ALL($2) AND control"
+    };
+}
+
+/// What each of those holds as its send id once it names no sender, before
+/// it is cut to 16 bytes: [`crate::delivery::sealed_send_id`], or
+/// [`crate::delivery::control_send_id`].
+macro_rules! key {
+    (conversation) => {
+        "sha256('moose.v1 sealed-send-id'::bytea || send_id || coalesce(delete_tag, ''))"
+    };
+    (community) => {
+        "sha256('moose.v1 control-send-id'::bytea || send_id || sender_device)"
+    };
+}
+
+macro_rules! any_named {
+    ($kind:ident) => {
+        concat!(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE ",
+            named!($kind),
+            ")"
+        )
+    };
+}
+
+macro_rules! forget {
+    ($kind:ident) => {
+        concat!(
+            "WITH named AS MATERIALIZED (
+                 SELECT id, substring(",
+            key!($kind),
+            " FOR 16) AS key
+                 FROM messages WHERE ",
+            named!($kind),
+            " AND id > $4 ORDER BY id LIMIT $3 FOR NO KEY UPDATE SKIP LOCKED),
+             keyed AS (
+                 SELECT id, key, key IS NOT NULL
+                        AND (row_number() OVER (PARTITION BY key ORDER BY id) > 1
+                             OR EXISTS (SELECT 1 FROM messages h
+                                        WHERE h.space = $1 AND h.sender_device = '' AND h.send_id = key))
+                        AS clashes
+                 FROM named),
+             cleared AS (
+                 UPDATE messages m SET sender_device = '', send_id = CASE WHEN NOT clashes THEN key END
+                 FROM keyed k WHERE m.space = $1 AND m.id = k.id
+                 RETURNING m.id, clashes)
+             SELECT count(*), count(*) FILTER (WHERE clashes), max(id) FROM cleared"
+        )
+    };
+}
+
+/// Which of a space's messages lose their sender.
+#[derive(Clone, Copy)]
+enum Kind<'a> {
+    /// `slow`: its channels in slow mode.
+    Conversation {
+        slow: &'a [i64],
+    },
+    Community,
+}
+
+impl<'a> Kind<'a> {
+    fn slow(self) -> &'a [i64] {
+        match self {
+            Kind::Conversation { slow } => slow,
+            Kind::Community => &[],
+        }
+    }
 }
 
 /// The files of conversations that say who uploaded them, once sent.
@@ -59,13 +132,21 @@ impl Looks {
 pub async fn forget(app: &App) -> Result<bool, ServerError> {
     let pool = &app.pool;
     let mut done = true;
+    // This server's own, and the copies kept here of others'.
+    let communities: Vec<i64> =
+        sqlx::query_scalar("SELECT 0::bigint UNION SELECT id FROM spaces WHERE kind = 0")
+            .fetch_all(pool)
+            .await?;
+    for space in communities {
+        done &= forget_in(pool, space, Kind::Community).await?;
+    }
     let conversations: Vec<i64> =
         sqlx::query_scalar("SELECT id FROM spaces WHERE kind <> 0 ORDER BY id")
             .fetch_all(pool)
             .await?;
     for space in conversations {
         // Most have none, and needn't be loaded to know their channels.
-        if !any_named(pool, space, &[]).await? {
+        if !any_named(pool, space, Kind::Conversation { slow: &[] }).await? {
             continue;
         }
         let slow = match app.spaces.get(space as u64).await {
@@ -78,20 +159,7 @@ pub async fn forget(app: &App) -> Result<bool, ServerError> {
                 continue;
             }
         };
-        // By id, so that no batch reads again what those before it cleared.
-        // PostgreSQL's idea of the table is brought up to date after the
-        // 1st, 2nd, 4th, 8th batch and so on: while it takes empty senders
-        // for rare, it looks a message sent again up by reading them all.
-        let (mut after, mut batches) = (0, 0u32);
-        while let Some(last) = forget_messages(pool, space, &slow, after).await? {
-            after = last;
-            batches += 1;
-            if batches.is_power_of_two() {
-                sqlx::raw_sql("ANALYZE messages").execute(pool).await?;
-            }
-        }
-        // Some may have been in use, and been passed over.
-        done &= !any_named(pool, space, &slow).await?;
+        done &= forget_in(pool, space, Kind::Conversation { slow: &slow }).await?;
     }
     while forget_uploaders(pool).await? {}
     let files: bool = sqlx::query_scalar(concat!(
@@ -114,61 +182,66 @@ pub async fn forget(app: &App) -> Result<bool, ServerError> {
             .execute(pool)
             .await?;
         if done {
-            tracing::info!("messages in conversations no longer say who sent them");
+            tracing::info!(
+                "messages in conversations, and those that carry keys in communities, no longer say who sent them"
+            );
         }
     }
     Ok(done)
 }
 
-async fn any_named(pool: &PgPool, space: i64, slow: &[i64]) -> Result<bool, ServerError> {
-    Ok(sqlx::query_scalar(concat!(
-        "SELECT EXISTS (SELECT 1 FROM messages WHERE ",
-        named!(),
-        ")"
-    ))
-    .bind(space)
-    .bind(slow)
-    .fetch_one(pool)
-    .await?)
+/// Clears those of `space`, unless some are in use now: whether none is left.
+async fn forget_in(pool: &PgPool, space: i64, kind: Kind<'_>) -> Result<bool, ServerError> {
+    // By id, so that no batch reads again what those before it cleared.
+    // PostgreSQL's idea of the table is brought up to date after the
+    // 1st, 2nd, 4th, 8th batch and so on: while it takes empty senders
+    // for rare, it looks a message sent again up by reading them all.
+    let (mut after, mut batches) = (0, 0u32);
+    while let Some(last) = forget_messages(pool, space, kind, after).await? {
+        after = last;
+        batches += 1;
+        if batches.is_power_of_two() {
+            sqlx::raw_sql("ANALYZE messages").execute(pool).await?;
+        }
+    }
+    // Some may have been in use, and been passed over.
+    Ok(!any_named(pool, space, kind).await?)
+}
+
+async fn any_named(pool: &PgPool, space: i64, kind: Kind<'_>) -> Result<bool, ServerError> {
+    let query = match kind {
+        Kind::Conversation { .. } => any_named!(conversation),
+        Kind::Community => any_named!(community),
+    };
+    Ok(sqlx::query_scalar(query)
+        .bind(space)
+        .bind(kind.slow())
+        .fetch_one(pool)
+        .await?)
 }
 
 /// Clears a batch of `space`'s messages after id `after`; the last one's
-/// id, if there may be more. Their send ids become those of messages stored with no sender
-/// ([`crate::delivery::sealed_send_id`]), so that one sent again is still
-/// known. Where two come to one, the second goes without.
+/// id, if there may be more. Their send ids become those of messages stored
+/// with no sender (`key!`), so that one sent again is still known. Where two
+/// come to one, the second goes without.
 async fn forget_messages(
     pool: &PgPool,
     space: i64,
-    slow: &[i64],
+    kind: Kind<'_>,
     after: i64,
 ) -> Result<Option<i64>, ServerError> {
     let mut tx = pool.begin().await?;
-    let (cleared, clashed, last): (i64, i64, Option<i64>) = sqlx::query_as(concat!(
-        "WITH named AS MATERIALIZED (
-             SELECT id, substring(sha256('moose.v1 sealed-send-id'::bytea || send_id
-                                         || coalesce(delete_tag, '')) FOR 16) AS key
-             FROM messages WHERE ",
-        named!(),
-        " AND id > $4 ORDER BY id LIMIT $3 FOR NO KEY UPDATE SKIP LOCKED),
-         keyed AS (
-             SELECT id, key, key IS NOT NULL
-                    AND (row_number() OVER (PARTITION BY key ORDER BY id) > 1
-                         OR EXISTS (SELECT 1 FROM messages h
-                                    WHERE h.space = $1 AND h.sender_device = '' AND h.send_id = key))
-                    AS clashes
-             FROM named),
-         cleared AS (
-             UPDATE messages m SET sender_device = '', send_id = CASE WHEN NOT clashes THEN key END
-             FROM keyed k WHERE m.space = $1 AND m.id = k.id
-             RETURNING m.id, clashes)
-         SELECT count(*), count(*) FILTER (WHERE clashes), max(id) FROM cleared"
-    ))
-    .bind(space)
-    .bind(slow)
-    .bind(BATCH)
-    .bind(after)
-    .fetch_one(&mut *tx)
-    .await?;
+    let query = match kind {
+        Kind::Conversation { .. } => forget!(conversation),
+        Kind::Community => forget!(community),
+    };
+    let (cleared, clashed, last): (i64, i64, Option<i64>) = sqlx::query_as(query)
+        .bind(space)
+        .bind(kind.slow())
+        .bind(BATCH)
+        .bind(after)
+        .fetch_one(&mut *tx)
+        .await?;
     if cleared > 0 {
         note_vacuum_due(&mut tx).await?;
     }
