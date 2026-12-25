@@ -1,0 +1,317 @@
+// @ts-check
+// Updates that install themselves (docs/adr/0019-updates-that-install-themselves.md).
+// A release is taken only from the project's releases page, signed with a
+// key the app carries, newer than what runs, and once this computer has
+// seen it there, unchanged, for three days: time in which a release that
+// shouldn't have been can be taken back. The Android app's native side has
+// a Java twin (android/native/.../Releases.java; change both).
+
+import { createHash } from "node:crypto";
+import { closeSync, createReadStream, existsSync, fsyncSync, openSync, writeSync } from "node:fs";
+import { chmod, copyFile, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { isNewer } from "./update.js";
+import { listOf, signedBy, withinLimit } from "./webcheck.js";
+
+const DAY_MS = 24 * 3600_000;
+/// Taken off the wait, so that a look a little early on the last day doesn't
+/// cost another.
+const EARLY_MS = 2 * 3600_000;
+/// More than come out in the time one waits.
+const KEPT = 20;
+/// Far more than an installer has (about 110 MB), and room to grow.
+const LARGEST = 400_000_000;
+
+/** A release that waits: the SHA-256 of its list of files, and how long it was seen there, last at `at`.
+ * @typedef {{ version: string, sums: string, urgent: boolean, waited: number, at: number }} Waiting */
+/** A file that is here and checked, ready to be put in place.
+ * @typedef {{ version: string, sums: string, file: string, hash: string }} Ready */
+/** What is kept from one look to the next. `auto` is null until the person has chosen; `trying` is written before a version is put in place, `hidden` whether the app was in the tray then.
+ * @typedef {{ auto: boolean | null, waiting: Waiting[], ready: Ready | null, trying: string | null, hidden: boolean, failed: string | null }} Kept */
+/** What the releases page says of one version: its list, "gone", or null for no answer that counts.
+ * @typedef {{ sums: string, urgent: boolean } | "gone" | null} Said */
+
+/** @returns {Kept} */
+export const nothingKept = () => ({ auto: null, waiting: [], ready: null, trying: null, hidden: false, failed: null });
+
+/** The versions that wait after a look at `now`. Every one is asked for: one
+ * taken back goes, one whose files changed waits from the start, and one
+ * without an answer gets no time for it. Between two looks at most a day
+ * counts, so no clock set forward makes a release due at once.
+ * @param {Waiting[]} waiting
+ * @param {{ now: number, current: string, newest: string, ask: (version: string) => Promise<Said> }} at
+ */
+export async function look(waiting, { now, current, newest, ask }) {
+  /** @type {Waiting[]} */
+  const kept = [];
+  for (const one of waiting) {
+    if (!isNewer(one.version, current)) continue;
+    const said = await ask(one.version);
+    if (said === "gone") continue;
+    if (!said) kept.push(one);
+    else if (said.sums !== one.sums) kept.push({ version: one.version, ...said, waited: 0, at: now });
+    else kept.push({ ...one, waited: one.waited + Math.min(Math.max(now - one.at, 0), DAY_MS), at: now });
+  }
+  if (isNewer(newest, current) && !kept.some((one) => one.version === newest)) {
+    const said = await ask(newest);
+    if (said && said !== "gone") kept.push({ version: newest, ...said, waited: 0, at: now });
+  }
+  return kept.sort((a, b) => (isNewer(a.version, b.version) ? -1 : 1)).slice(0, KEPT);
+}
+
+/** The newest version that has waited long enough and is newer than the last
+ * that failed; with `now`, the newest whether or not it has waited.
+ * @param {Waiting[]} waiting
+ * @param {string | null} failed
+ */
+export function due(waiting, failed, now = false) {
+  const its = waiting.filter(({ version, urgent, waited }) => now || (waited >= (urgent ? 1 : 3) * DAY_MS - EARLY_MS && (!failed || isNewer(version, failed))));
+  return its.reduce((/** @type {Waiting | null} */ best, one) => (best && isNewer(best.version, one.version) ? best : one), null);
+}
+
+/** The file of a release that updates this app, or null where the app only
+ * tells of new versions: from a .deb (root's), on macOS (unsigned there),
+ * and on other processors than releases are built for.
+ * @param {{ platform: string, arch: string, appImage?: string, appDir?: string, resources: string }} here
+ */
+export function ownFile({ platform, arch, appImage, appDir, resources }) {
+  if (arch !== "x64") return null;
+  if (platform === "win32") return "moose-windows-x64.exe";
+  // Both are set by the AppImage's own start; another program's may have been handed on.
+  if (platform === "linux" && appImage && appDir && resources.startsWith(`${appDir}${path.sep}`)) return "moose-linux-x64.AppImage";
+  return null;
+}
+
+/** The app's own updates, kept in `dir`. `get` fetches a file of a release,
+ * giving its parts to `take`, and answers the status.
+ */
+export class Installs {
+  /** @type {Kept} */
+  kept = nothingKept();
+  #busy = false;
+
+  /** @param {{
+   *   dir: string, name: string, current: string,
+   *   signers: () => Promise<string>,
+   *   newest: () => Promise<string | null>,
+   *   get: (version: string, file: string, take: (part: Uint8Array) => void) => Promise<number>,
+   *   now?: () => number,
+   * }} io */
+  constructor(io) {
+    this.io = { now: Date.now, ...io };
+    this.#state = path.join(io.dir, "updates.json");
+  }
+  #state;
+
+  /** Reads what was kept, and works out how the last try went: true where a
+   * version was to be put in place and isn't what runs. */
+  async open() {
+    try {
+      this.kept = readKept(JSON.parse(await readFile(this.#state, "utf8")));
+    } catch (error) {
+      if (/** @type {NodeJS.ErrnoException} */ (error).code !== "ENOENT") console.error(`couldn't read what is known of updates: ${error}`);
+    }
+    const { trying, ready } = this.kept;
+    const failed = trying !== null && isNewer(trying, this.io.current);
+    if (trying !== null) {
+      this.kept.trying = null;
+      if (failed) this.kept.failed = trying;
+    }
+    if (ready && (failed || !isNewer(ready.version, this.io.current))) this.kept.ready = null;
+    if (trying !== null || ready !== this.kept.ready) await this.#save();
+    await this.#clear();
+    return failed;
+  }
+
+  async #save() {
+    await mkdir(this.io.dir, { recursive: true });
+    await writeFile(`${this.#state}.tmp`, JSON.stringify(this.kept));
+    await rename(`${this.#state}.tmp`, this.#state);
+  }
+
+  /** Removes every file but the one that is ready. */
+  async #clear() {
+    const keep = this.kept.ready?.file;
+    for (const name of await readdir(this.io.dir).catch(() => [])) {
+      if (name !== "updates.json" && name !== keep) await rm(path.join(this.io.dir, name), { force: true, recursive: true }).catch(() => {});
+    }
+  }
+
+  async setAuto(/** @type {boolean} */ on) {
+    this.kept.auto = on;
+    await this.#save();
+  }
+
+  /** What the page says of `version`. Only a list signed for a release, and
+   * a RELEASE in it that names this very version, counts.
+   * @returns {Promise<Said>}
+   */
+  async #ask(/** @type {string} */ version) {
+    const signed = await this.#signed(version);
+    if (!signed || signed === "gone") return signed;
+    return { sums: signed.sums, urgent: signed.urgent };
+  }
+
+  async #signed(/** @type {string} */ version) {
+    const file = async (/** @type {string} */ name) => {
+      /** @type {Uint8Array[]} */
+      const parts = [];
+      const status = await this.io.get(version, name, withinLimit((part) => parts.push(part)));
+      return { status, bytes: Buffer.concat(parts) };
+    };
+    try {
+      const [sums, signature, about] = [await file("SHA256SUMS"), await file("SHA256SUMS.sig"), await file("RELEASE")];
+      if ([sums, signature, about].some(({ status }) => status === 404 || status === 410)) return "gone";
+      if ([sums, signature, about].some(({ status }) => status !== 200)) return null;
+      // Files that aren't signed as they should be are no release at all.
+      if (!signedBy(await this.io.signers(), sums.bytes, signature.bytes.toString("utf8"))) return "gone";
+      const listed = listOf(sums.bytes.toString("utf8"));
+      const lines = about.bytes.toString("utf8").split("\n");
+      if (listed?.get("RELEASE") !== sha256(about.bytes) || lines[0] !== `Moose v${version}`) return "gone";
+      return { sums: sha256(sums.bytes), urgent: lines.includes("urgent yes"), hash: listed.get(this.io.name) ?? null };
+    } catch (error) {
+      console.error(`couldn't look at version ${version}: ${error}`);
+      return null;
+    }
+  }
+
+  /** Looks for newer releases, and with the person's yes fetches the one that
+   * is due; `now` fetches the newest at once, for the menu. Whether one is
+   * ready. Throws where the releases page can't be asked.
+   */
+  async look(now = false) {
+    if (this.#busy) return this.kept.ready !== null;
+    this.#busy = true;
+    try {
+      const newest = await this.io.newest();
+      if (!newest) throw new Error("the releases page names no version");
+      const { current } = this.io;
+      const waiting = await look(this.kept.waiting, { now: this.io.now(), current, newest, ask: (version) => this.#ask(version) });
+      this.kept.waiting = waiting;
+      const { ready } = this.kept;
+      // Taken back or changed since it was fetched.
+      if (ready && !waiting.some((one) => one.version === ready.version && one.sums === ready.sums)) this.kept.ready = null;
+      await this.#save();
+      const next = now || this.kept.auto ? due(waiting, this.kept.failed, now) : null;
+      if (next && next.version !== this.kept.ready?.version) await this.#fetch(next);
+      await this.#clear();
+      return this.kept.ready !== null;
+    } finally {
+      this.#busy = false;
+    }
+  }
+
+  async #fetch(/** @type {Waiting} */ { version, sums }) {
+    const signed = await this.#signed(version);
+    if (!signed || signed === "gone" || signed.sums !== sums || !signed.hash) throw new Error(`version ${version} isn't there to be fetched`);
+    const file = `${version}-${this.io.name}`;
+    const to = path.join(this.io.dir, file);
+    const hash = createHash("sha256");
+    let size = 0;
+    const into = openSync(to, "w", 0o700);
+    try {
+      const status = await this.io.get(version, this.io.name, (part) => {
+        size += part.length;
+        if (size > LARGEST) throw new Error("too large");
+        hash.update(part);
+        writeSync(into, part);
+      });
+      if (status !== 200) throw new Error(`answered ${status}`);
+      if (hash.digest("hex") !== signed.hash) throw new Error("isn't the file that was signed");
+      fsyncSync(into);
+    } catch (error) {
+      closeSync(into);
+      await rm(to, { force: true });
+      throw new Error(`couldn't fetch version ${version}: ${error}`);
+    }
+    closeSync(into);
+    this.kept.ready = { version, sums, file, hash: signed.hash };
+    await this.#save();
+  }
+
+  /** The file to put in place now, or null. It must still be offered as it
+   * was, and be the file that was fetched. It is marked as tried first, so
+   * that one that fails isn't tried at each start.
+   * @param {boolean} hidden whether the app is in the tray, to come back there
+   * @param {number} within how long to wait for the page's answer
+   */
+  async take(hidden, within = 60_000) {
+    const { ready } = this.kept;
+    if (!ready || this.#busy) return null;
+    this.#busy = true;
+    try {
+      const said = await Promise.race([this.#ask(ready.version), new Promise((late) => setTimeout(late, within, null).unref())]);
+      if (!said) return null;
+      const at = path.join(this.io.dir, ready.file);
+      if (said === "gone" || said.sums !== ready.sums || (await sha256Of(at)) !== ready.hash) {
+        this.kept.ready = null;
+        await this.#save();
+        await this.#clear();
+        return null;
+      }
+      this.kept.trying = ready.version;
+      this.kept.hidden = hidden;
+      await this.#save();
+      return at;
+    } finally {
+      this.#busy = false;
+    }
+  }
+
+  /** The version taken couldn't be put in place. */
+  async failed() {
+    this.kept.failed = this.kept.trying;
+    this.kept.trying = null;
+    this.kept.ready = null;
+    await this.#save();
+  }
+}
+
+/** Puts the AppImage at `from` in the place of the one at `to`, whole or not at all. */
+export async function replaceAppImage(/** @type {string} */ from, /** @type {string} */ to) {
+  const beside = `${to}.new`;
+  try {
+    const { mode } = await stat(to);
+    await copyFile(from, beside);
+    await chmod(beside, mode | 0o100);
+    const file = await open(beside, "r+");
+    await file.sync().finally(() => file.close());
+    await rename(beside, to);
+  } catch (error) {
+    await rm(beside, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+/** The start of the app right after an update, back in the tray if it was there. */
+export const UPDATED_ARG = "--updated";
+
+const sha256 = (/** @type {Uint8Array} */ bytes) => createHash("sha256").update(bytes).digest("hex");
+
+/** @returns {Promise<string | null>} */
+async function sha256Of(/** @type {string} */ file) {
+  if (!existsSync(file)) return null;
+  const hash = createHash("sha256");
+  for await (const part of createReadStream(file)) hash.update(part);
+  return hash.digest("hex");
+}
+
+/** What was kept, with anything that can't be read left out. @returns {Kept} */
+function readKept(/** @type {any} */ said) {
+  const version = (/** @type {unknown} */ v) => typeof v === "string" && isNewer(v, "0.0.0");
+  const hash = (/** @type {unknown} */ v) => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
+  const count = (/** @type {unknown} */ v) => Number.isSafeInteger(v) && Number(v) >= 0;
+  const waiting = (Array.isArray(said?.waiting) ? said.waiting : []).filter(
+    (/** @type {any} */ one) => version(one?.version) && hash(one.sums) && typeof one.urgent === "boolean" && count(one.waited) && count(one.at),
+  );
+  const { ready } = said ?? {};
+  const whole = version(ready?.version) && hash(ready.sums) && hash(ready.hash) && typeof ready.file === "string" && path.basename(ready.file) === ready.file;
+  return {
+    auto: typeof said?.auto === "boolean" ? said.auto : null,
+    waiting,
+    ready: whole ? ready : null,
+    trying: version(said?.trying) ? said.trying : null,
+    hidden: said?.hidden === true,
+    failed: version(said?.failed) ? said.failed : null,
+  };
+}

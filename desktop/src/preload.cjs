@@ -30,6 +30,8 @@ contextBridge.exposeInMainWorld("mooseDesktop", {
   openKey: (blob) => ipcRenderer.invoke("moose:open-key", blob),
   /** The room on the disk that holds this data (space.js). */
   freeSpace: () => ipcRenderer.invoke("moose:free-space"),
+  /** Whether the app may end and open again by itself, for an update (install.js). @param {boolean} can */
+  restartable: (can) => void ipcRenderer.invoke("moose:restartable", can === true),
   servers: {
     signedIn: () => void ipcRenderer.invoke("moose:signed-in"),
     /** @param {string} server filled in on the setup page */

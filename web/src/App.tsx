@@ -93,6 +93,7 @@ import { stateOf, STATE_NAMES, type MemberStatus } from "./status";
 import { channelPlace } from "./levels";
 import { MutedMark, PlaceBell, PlaceMenu, isQuiet, placeRow, type Target } from "./PlaceMenu";
 import { FriendSetting } from "./Befriend";
+import { useRestartable } from "./restart";
 import { ChangeKeys, LOCK_CHANGED, LinkDevice, OwnSettings, openSettings, useRun } from "./Settings";
 import { time } from "./dates";
 import { InviteDialog } from "./Invites";
@@ -2271,6 +2272,8 @@ function Shell({
   useMuteKey(calls, inCall);
   useTalkKey(calls, inCall);
   useIdleLock();
+  const parts = [screen, screen.home?.conversation];
+  useRestartable(inCall || parts.some((at) => !!at && at.pending.length + at.uploads.length > 0));
   useEffect(() => {
     // The invite's code or the link is held here now; keep it out of the
     // address bar.
