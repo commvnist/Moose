@@ -108,9 +108,14 @@ pub fn sealed(data: &[u8]) {
             ),
             LINK => {
                 let to = public(&KEY);
-                let up = boxed(b"moose link v1: to the signed-in device", &to, bytes);
-                try_both("link up", up, &|s| link::open_as_signed_in(&KEY, s).is_ok());
-                let down = boxed(b"moose link v1: to the new device", &to, bytes);
+                // The new device's key comes first, and its link showed it.
+                let new = [9; 32];
+                let whole = [new.as_slice(), bytes].concat();
+                let up = boxed(b"moose link v2: to the signed-in device", &to, &whole);
+                try_both("link up", up, &|s| {
+                    link::open_as_signed_in(&KEY, &link::shown(&new), s).is_ok()
+                });
+                let down = boxed(b"moose link v2: to the new device", &to, bytes);
                 try_both("link down", down, &|s| {
                     link::open_as_new_device(&KEY, s).is_ok()
                 });
