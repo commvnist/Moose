@@ -1703,7 +1703,7 @@ export interface HomeScreen {
   /// that server's community, where the server says.
   hostState?: HostState;
   /// The account has no password: only its passkeys sign in to it, which the
-  /// apps can't use.
+  /// desktop app can't use, nor every Android phone.
   noPassword?: true;
   /// Devices off the account that nobody told to delete what they kept.
   signedOut: { device: string; label: string }[];

@@ -56,10 +56,15 @@ packages that count as Chromium does (`CHROMIUM` there). Any other, such as
 Huawei's, is let in whatever its age, and the app may then not start: its
 Chromium version is known only once it runs in the app.
 
-The app signs in with a password (OPAQUE: the server never learns it).
-Passkeys in an Android app need each server to publish a Digital Asset
-Links file naming the app and the server to accept the app's origin, so
-the packaged build (`VITE_MOOSE_PACKAGED=1`) doesn't offer them yet.
+The app signs in with a password (OPAQUE: the server never learns it), or from
+Android 14 on with a passkey that the person's passkey app keeps
+(`PasskeyBridge.java`, over Android's own calls). Such an app gives one only
+where the server names Moose in `/.well-known/assetlinks.json`, as servers do
+from 0.16 on: this app, and the certificate releases are signed with. So a debug
+build offers none, and neither does the app with a private server, whose file
+nobody can read without its link. A page can ask for its own server's passkeys
+only. Whether a passkey needs the finger or takes the phone's PIN is up to the
+passkey app.
 
 Room on the phone: the WebView deletes what its pages stored when the phone
 has less free than 2 GB, or a tenth of a smaller disk, unless little is stored

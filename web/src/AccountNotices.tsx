@@ -6,11 +6,11 @@ import { useState } from "react";
 import { APP } from "./name";
 import { full, sentence, when } from "./dates";
 import { localSettings } from "./localSettings";
+import { useNoPasskeys } from "./noPasskeys";
 import type { AccountChange, HomeScreen } from "./protocol";
 import { client } from "./session";
 import { ChangeKeys, openSettings } from "./Settings";
 import { ChangePassword } from "./SignIn";
-import { inApp } from "./system";
 import { say } from "./ui/Notice";
 
 const seen = (ids: number[]) =>
@@ -73,12 +73,13 @@ const putOff = localSettings<{ at: number }>("moose.passwordLater", (saved) => {
 });
 const LATER_MS = 30 * 24 * 3600 * 1000;
 
-/// Whether to tell of `NoPassword`: in the apps, which can't use passkeys, so
+/// Whether to tell of `NoPassword`: in the apps, where they can't use passkeys, so
 /// that the end of a sign-in there leaves only another signed-in device or
 /// the recovery key.
 export function useNoPassword(home: HomeScreen | null): boolean {
   const { at } = putOff.use();
-  return inApp && home?.noPassword === true && Date.now() - at > LATER_MS;
+  const noPasskeys = useNoPasskeys();
+  return noPasskeys && home?.noPassword === true && Date.now() - at > LATER_MS;
 }
 
 export function NoPassword({ home }: { home: HomeScreen }) {

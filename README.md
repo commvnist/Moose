@@ -235,7 +235,9 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 **Not there yet**
 
 - **iPhones** have no app; use the website there.
-- **Passkeys** work only on the website. The apps ask for a password.
+- **Passkeys** don't work in the desktop app, in the Android app before Android
+  14, nor there with a [private server](docs/self-hosting.md). Those ask for a
+  password.
 - **macOS** has no ready app; build it from source.
 - **Servers with an ARM processor,** such as a Raspberry Pi, aren't supported.
 

@@ -161,7 +161,7 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
         name="Password"
         about={
           home.noPassword
-            ? "You have none: you sign in with a passkey, which the desktop and Android apps can't use."
+            ? "You have none: you sign in with a passkey, which the desktop app and older Android phones can't use."
             : "What you sign in with on a new device."
         }
       >

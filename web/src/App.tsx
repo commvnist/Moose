@@ -724,9 +724,9 @@ function SignIn({
       <button type="button" className="link" onClick={() => setLinkingHere(true)}>
         Use a signed-in device
       </button>
-      {inApp && (
+      {inApp && !passkeyOffered && (
         <p className="fine">
-          A passkey works only in a browser. If you have no password, sign in with your passkey at {location.host} in a
+          This app can't use a passkey here. If you have no password, sign in with your passkey at {location.host} in a
           browser, then choose "Use a signed-in device" here. A private server opens there only by its own link.
         </p>
       )}
@@ -1909,7 +1909,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
           </button>
         )}
       </form>
-      {!passwordMode && <p className="fine">In the apps, choose “Use a signed-in device” to sign in: they can't use passkeys.</p>}
+      {!passwordMode && <p className="fine">The desktop app can't use passkeys: choose “Use a signed-in device” there.</p>}
       <p className="fine">
         Your account lives on <strong>{location.hostname}</strong>. Messages are end-to-end encrypted.
       </p>

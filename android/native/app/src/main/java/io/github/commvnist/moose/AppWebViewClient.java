@@ -67,6 +67,7 @@ final class AppWebViewClient extends BridgeWebViewClient {
     private final Set<String> opened = new HashSet<>();
     private final KeyBridge keys;
     private final PushBridge pushes;
+    private final PasskeyBridge passkeys;
 
     AppWebViewClient(Bridge bridge, Context context, Servers servers, PushBridge.Phone notices) {
         super(bridge);
@@ -80,6 +81,8 @@ final class AppWebViewClient extends BridgeWebViewClient {
         keys.listen(bridge.getWebView());
         pushes = new PushBridge(PushReceiver.book(context), notices, appOrigins);
         pushes.listen(bridge.getWebView());
+        passkeys = new PasskeyBridge(bridge.getActivity(), appOrigins);
+        passkeys.listen(bridge.getWebView());
     }
 
     private MoveWindow move;
@@ -114,6 +117,7 @@ final class AppWebViewClient extends BridgeWebViewClient {
             appOrigins.add(origin);
             keys.listen(view);
             pushes.listen(view);
+            passkeys.listen(view);
             move.listen(appOrigins);
         }
         view.loadUrl(url);
