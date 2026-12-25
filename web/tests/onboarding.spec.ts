@@ -8309,7 +8309,6 @@ test("a forgotten password is replaced from a signed-in device after three days,
   try {
     const phone = await signIn();
     await expect.poll(() => sql("SELECT count(*) FROM account_sessions WHERE proved_device IS NOT NULL"), { timeout: 30_000 }).toBe("2");
-    await phone.getByRole("region", { name: "Your saved lists" }).getByRole("button", { name: "OK" }).click();
     const ask = async (password: string) => {
       const account = await settingsOf(laptop, "Privacy and security");
       await account.getByRole("button", { name: "Change password…" }).click();
@@ -8394,7 +8393,6 @@ test("a passkey is added and removed in Settings with a way into the account", a
   const { page: laptop, signIn, sql, end } = await oneHome(browser, 227, "wg");
   try {
     const phone = await signIn();
-    await phone.getByRole("region", { name: "Your saved lists" }).getByRole("button", { name: "OK" }).click();
     await (await settingsOf(laptop, "Privacy and security")).getByRole("button", { name: "Manage your passkeys…" }).click();
     const passkeys = laptop.getByRole("dialog", { name: "Passkeys" });
     await expect(passkeys.getByText("You have none.")).toBeVisible({ timeout: 30_000 });
@@ -10914,7 +10912,7 @@ test("new keys in a log delete nothing until a home has them from a signed-in de
     // The safe answer comes first, and the other says what it does.
     await expect(asked.getByRole("button")).toHaveText(["I didn't change them", "I changed them: delete everything on this device…"]);
     await asked.getByRole("button", { name: "I didn't change them" }).click();
-    await expect(asked.getByRole("status")).toContainText("Then someone else has your recovery key.");
+    await expect(asked.getByRole("alert")).toContainText("Then someone else has your recovery key.");
     await phones(phone, asked, "59-phone-did-you-change-keys");
     await asked.getByRole("button", { name: /^I changed them/ }).click();
     const sure = phone.getByRole("alertdialog", { name: "Delete your account from this device?" });
@@ -14635,7 +14633,7 @@ test("only the owner of a server's community is told how its machine is doing", 
     await arrived(made.page, "hello");
     await made.page.waitForTimeout(3_000);
     await expect(line(made.page)).toHaveCount(0);
-    await line(owner).getByRole("button", { name: "OK" }).click();
+    await line(owner).getByRole("button", { name: "OK", exact: true }).click();
     await owner.reload();
     await arrived(owner, "hello");
     await expect(line(owner)).toHaveCount(0);

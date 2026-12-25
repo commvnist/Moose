@@ -64,6 +64,7 @@ const ORDER = [
   // What to type to sign in, which a phone shows before the card.
   "renamed",
   "key-doubt",
+  "lists-from",
   "forgets-unvisited",
   "battery",
   "recovery-key",
