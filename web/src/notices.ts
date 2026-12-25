@@ -61,6 +61,8 @@ const ORDER = [
   "passkey-added",
   "passkey-removed",
   "new-sign-in",
+  // What to type to sign in, which a phone shows before the card.
+  "renamed",
   "forgets-unvisited",
   "battery",
   "recovery-key",

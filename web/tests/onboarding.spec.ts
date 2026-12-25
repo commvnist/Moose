@@ -8216,8 +8216,8 @@ test("a device that is used stays signed in past its token, in every tab, and on
     const second = (await signInOf(laptop)).token;
     expect(await answers(second)).toBe(200);
     // The tab beside it goes on with that one, and asks for no other.
-    await settingsOf(other, "Account");
-    await other.getByRole("button", { name: "Your passkeys…" }).click();
+    await settingsOf(other, "Privacy and security");
+    await other.getByRole("button", { name: "Manage your passkeys…" }).click();
     await expect(other.getByText("You have none.")).toBeVisible({ timeout: 30_000 });
     expect((await signInOf(laptop)).token).toBe(second);
     expect(await answers(second)).toBe(200);
@@ -8370,7 +8370,7 @@ test("a passkey is added and removed in Settings with a way into the account", a
   try {
     const phone = await signIn();
     await phone.getByRole("region", { name: "Your saved lists" }).getByRole("button", { name: "OK" }).click();
-    await (await settingsOf(laptop, "Privacy and security")).getByRole("button", { name: "Your passkeys…" }).click();
+    await (await settingsOf(laptop, "Privacy and security")).getByRole("button", { name: "Manage your passkeys…" }).click();
     const passkeys = laptop.getByRole("dialog", { name: "Passkeys" });
     await expect(passkeys.getByText("You have none.")).toBeVisible({ timeout: 30_000 });
     await passkeys.getByRole("button", { name: "Add a passkey…" }).click();
@@ -8721,7 +8721,7 @@ test("someone who forgot their password gets on with the recovery key, a new rol
     await dialog.getByLabel("New password").fill("a horse quite new to it");
     await dialog.getByRole("button", { name: "Change", exact: true }).click();
     await expect(dialog.getByRole("alert")).toHaveText("That isn't your current password.", { timeout: 30_000 });
-    await expect(dialog).toContainText("You can still add a device from this one, under Devices.");
+    await expect(dialog).toContainText("Forgot it? Set a new one with this device, which takes three days, or use your recovery key.");
     await phones(page, dialog, "80-phone-forgot-password");
     await screen(page, "80-forgot-password");
     await dialog.getByRole("button", { name: "Use your recovery key" }).click();
@@ -10161,7 +10161,7 @@ test("a device whose sign-in ended comes back through one still signed in, as th
     await coming.getByRole("button", { name: "OK" }).click({ timeout: 30_000 });
     expect(sql("SELECT count(*) FROM password_requests")).toBe("1");
     const { recovery } = (await keptAccount(ruth.page)) as { recovery: string };
-    const account = await settingsOf(phone, "Recovery");
+    const account = phone.getByRole("dialog", { name: "Settings", exact: true }).getByRole("region", { name: "Privacy and security", exact: true });
     await expect(account).toContainText("You have none: you sign in with a passkey");
     await phone.getByRole("button", { name: "Set a password…" }).click();
     const setting = phone.getByRole("dialog", { name: "Set a password" });
@@ -10705,7 +10705,7 @@ test("a move of home says first which saved lists it would lose", async ({ brows
     await screen(page, "74-move-loses-lists");
     await phones(page, dialog, "74-phone-move-loses-lists");
     await dialog.getByRole("button", { name: "Make this my home" }).click();
-    await expect(page.getByRole("alertdialog")).toContainText("What this device doesn't have of your saved lists (blocked people) is then gone for good.");
+    await expect(page.getByRole("dialog", { name: /^Make .* your home\?$/ })).toContainText("What this device doesn't have of your saved lists (blocked people) is then gone for good.");
   } finally {
     await end();
   }
@@ -11351,6 +11351,12 @@ test("a device that followed a move with an earlier app asks, and takes the acco
     const asked = laptop.getByRole("region", { name: "Did you move your account?" });
     await asked.getByRole("button", { name: "I moved it" }).click({ timeout: 60_000 });
     await expect(laptop.getByRole("region", { name: "Your account moved" })).toContainText(/quinn\d{4}@qj\.localhost/, { timeout: 30_000 });
+    // Its old home takes that only from someone with a way in.
+    await laptop.getByRole("button", { name: "Tell it…" }).click();
+    const tells = laptop.getByRole("dialog", { name: /^Tell .* that you moved$/ });
+    await tells.getByLabel("Your password").fill("correct horse battery");
+    await tells.getByRole("button", { name: "Tell it", exact: true }).click();
+    await expect(tells).toHaveCount(0, { timeout: 30_000 });
     const stored = () => execFileSync("psql", [db, "-tAc", "SELECT address FROM identities ORDER BY address LIMIT 1"]).toString().trim();
     await expect.poll(stored, { timeout: 30_000 }).toMatch(/^quinn\d{4}@qj\.localhost$/);
 

@@ -635,7 +635,7 @@ export function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) 
           <h3>Other sign-ins</h3>
           <p className="muted">
             These haven't shown that they are one of the devices above. An app that wasn't updated yet doesn't. If you
-            don't know one, change your keys under Account: ending it here only signs it out.
+            don't know one, change your keys below: ending it here only signs it out.
           </p>
           <ul className="people" aria-label="Other sign-ins">
             {others.map((s) => (

@@ -71,7 +71,7 @@ export function SignOut({ home, screen, onClose }: { home: HomeScreen; screen: S
         {noPasskeys && home.noPassword && (
           <Notice kind="warning" still>
             You have no password, and this app can't use your passkey. To come back here without another signed-in device, set a
-            password first, under Account.
+            password first, under Privacy and security.
           </Notice>
         )}
         {(screen.recoveryState === "plain" || screen.recoveryState === "copy") && (
@@ -219,7 +219,7 @@ export function ChangePassword({ home, onChanged, onClose }: { home: HomeScreen;
         <SuggestPassword password={next} names={needs?.names ?? []} disabled={busy} onSuggest={setNext} />
         <p className="fine">
           {others(home) > 0 && "Your other devices stay signed in, and each is told of the change. "}
-          {!first && "If someone may have used your old password, change your keys too, under Account."}
+          {!first && "If someone may have used your old password, change your keys too, under Privacy and security."}
         </p>
         {error && <Notice kind="error">{error}</Notice>}
         <FormEnd

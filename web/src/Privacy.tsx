@@ -146,8 +146,8 @@ function GettingBackIn({ home, screen, onOpen }: { home: HomeScreen; screen: Scr
           {home.noPassword ? "Set…" : "Change…"}
         </button>
       </Setting>
-      <Setting name="Passkeys" about="Sign in with your phone, computer or security key, in a browser.">
-        <button type="button" aria-label="Your passkeys…" onClick={() => onOpen("passkeys")}>
+      <Setting name="Passkeys" about="Sign in with your phone, computer or security key.">
+        <button type="button" aria-label="Manage your passkeys…" onClick={() => onOpen("passkeys")}>
           Manage…
         </button>
       </Setting>
