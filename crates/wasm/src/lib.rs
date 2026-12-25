@@ -147,6 +147,10 @@ fn intent_of(intent: &str) -> Result<ParsedIntent, JsError> {
         Intent::Start {
             kind: inbox::space_kind(s["kind"].as_str().unwrap_or_default())?,
             name: s["name"].as_str().unwrap_or_default().to_owned(),
+            timer: s["timer"]
+                .as_u64()
+                .and_then(|t| u32::try_from(t).ok())
+                .unwrap_or(0),
             invitees,
         }
     } else {

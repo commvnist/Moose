@@ -38,7 +38,7 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, forgetKept, lostIn, uploadsFor };
+globalThis.inside = { homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, forgetKept, lostIn, uploadsFor, openListed };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -3036,3 +3036,73 @@ test("the messages of this device that weren't sent are counted, wherever they w
   expect(await ask(app, { op: "unsentCount" })).toBe(2);
 });
 
+test("where every new direct conversation is to start with a timer, one a friend started gets it once, and what is written before has it", async ({ context }) => {
+  for (const strict of [[], [{ choice: "vanishing", addedAt: 2, removedAt: 1 }]]) {
+    const app = await amongFriends(context, { friends: [friendOf(1, "Ann")], strict });
+    const kept = await app.worker.evaluate(
+      ([ann, home]) => {
+        const { joinConversation, saved } = (globalThis as any).inside;
+        const from = saved().friends.find((f: any) => f.identity === ann);
+        for (const [space, kind] of [["20", "direct"], ["21", "group"]]) joinConversation(from, { host: home, space, root: "AA", inviteCode: "AA", kind, name: "" }, 2000);
+        return ["20", "21"].map((space) => saved().spaces[`${home}/${space}`].timer);
+      },
+      [key(1), HOME] as const,
+    );
+    expect(kept).toEqual([strict.length ? 30 * 86_400 : undefined, undefined]);
+    // What else a home says of an account isn't asked here.
+    await app.worker.evaluate(() => void ((globalThis as any).fetch = () => Promise.reject(new TypeError("offline"))));
+    await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+    const place = `${HOME}/20`;
+    await expect.poll(() => app.worker.evaluate((at) => !!(globalThis as any).inside.sessionOf(at), place)).toBe(true);
+    await app.worker.evaluate((at) => {
+      const g = globalThis as any;
+      g.acts = [];
+      g.inside.sessionOf(at).session.act = (action: string) => void g.acts.push(JSON.parse(action));
+    }, place);
+    const acts = () => app.worker.evaluate(() => (globalThis as any).acts);
+    const lasts = () => app.worker.evaluate((at) => (globalThis as any).inside.sessionOf(at).session.texts.map((t: any) => t.disappearsAfter), place);
+    // Its friend's app hasn't let this account set it yet.
+    await says(app, HOME, { space: "20", hubClears: true, community: { mayChangeTimer: false }, events: [{ type: "signedIn", member: true }] });
+    await write(app, "early", place);
+    expect(await acts()).toEqual([]);
+    expect(await lasts()).toEqual([strict.length ? 30 * 86_400 : undefined]);
+    await says(app, HOME, { space: "20", community: { mayChangeTimer: true } });
+    await says(app, HOME, { space: "20", events: [{ type: "changed" }] });
+    const set = { kind: "setMessageTimer", seconds: 30 * 86_400 };
+    expect(await acts()).toEqual(strict.length ? [set] : []);
+    // Set, and turned off by either of them since: it stays so.
+    await says(app, HOME, { space: "20", community: { messageTimer: 30 * 86_400 } });
+    await says(app, HOME, { space: "20", community: { messageTimer: 0 } });
+    await write(app, "late", place);
+    expect(await acts()).toEqual(strict.length ? [set] : []);
+    expect((await lasts()).at(-1)).toBe(undefined);
+    await app.page.close();
+  }
+});
+
+test("another device of the account gives a conversation begun since that was chosen the same timer, and none one whose timer was turned off", async ({ context }) => {
+  const app = await amongFriends(context, { friends: [friendOf(1, "Ann")], strict: [{ choice: "vanishing", addedAt: 5 }] });
+  const kept = await app.worker.evaluate((home) => {
+    const g = globalThis as any;
+    const { openListed, saved } = g.inside;
+    const listed = (space: string, kind: string, addedAt: number) => ({ conversation: `${home}/${space}`, host: home, space, kind, name: "Ann", addedAt });
+    saved().conversations = [listed("30", "direct", 9), listed("31", "direct", 4), listed("32", "group", 9)];
+    openListed();
+    g.fetch = () => Promise.reject(new TypeError("offline"));
+    return ["30", "31", "32"].map((space) => saved().spaces[`${home}/${space}`].timer);
+  }, HOME);
+  expect(kept).toEqual([30 * 86_400, undefined, undefined]);
+  const place = `${HOME}/30`;
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  await app.worker.evaluate((at) => {
+    const g = globalThis as any;
+    const { session } = g.inside.sessionOf(at);
+    g.acts = [];
+    session.act = (action: string) => void g.acts.push(action);
+    session.log = [{ parts: ["turned off disappearing messages"], author: "bea", time: 1 }];
+  }, place);
+  await says(app, HOME, { space: "30", hubClears: true, community: { mayChangeTimer: true }, events: [{ type: "signedIn", member: true }] });
+  await says(app, HOME, { space: "30", events: [{ type: "changed" }] });
+  await write(app, "stays", place);
+  expect(await app.worker.evaluate((at) => [(globalThis as any).acts, (globalThis as any).inside.sessionOf(at).session.texts.map((t: any) => t.disappearsAfter ?? 0)], place)).toEqual([[], [0]]);
+});

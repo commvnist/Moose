@@ -5766,6 +5766,7 @@ async fn group_conversation_with(bob: &Person) -> (TestServer, Person, Peer, u64
     let start = Intent::Start {
         kind: pb::SpaceKind::Group,
         name: "chat".into(),
+        timer: 0,
         invitees: vec![(bob.id(), b"for-bob".to_vec())],
     };
     owner_peer.open(&owner, space, start);
@@ -5783,6 +5784,44 @@ async fn group_conversation_with(bob: &Person) -> (TestServer, Person, Peer, u64
     let ready = Event::ChannelReady { channel: chat };
     alongside(&mut owner_peer, bob_peer.until_in(space, |e| *e == ready)).await;
     (server, owner, owner_peer, general, bob_peer, space, chat)
+}
+
+/// One founded with a timer has it before there is a channel to write in.
+#[tokio::test]
+async fn a_direct_conversation_can_start_with_a_timer() {
+    let (server, owner, mut peer, _general) = set_up().await;
+    make_home_account(&server, &owner, "owner").await;
+    assert_eq!(peer.engine.max_file(), 100_000_000);
+    let now = peer.clock();
+    peer.engine.create_space(pb::SpaceKind::Direct, now);
+    let Event::SpaceCreated { space } = peer
+        .until(|e| matches!(e, Event::SpaceCreated { .. }))
+        .await
+    else {
+        unreachable!()
+    };
+    let start = Intent::Start {
+        kind: pb::SpaceKind::Direct,
+        name: "chat".into(),
+        timer: 30 * 86_400,
+        invitees: vec![(Person::new().id(), b"for-bob".to_vec())],
+    };
+    peer.open(&owner, space, start.clone());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(c) = peer.in_space(space).community()
+            && !c.channels.is_empty()
+        {
+            assert_eq!(c.message_timer, 30 * 86_400);
+            break;
+        }
+        peer.flush().await;
+        peer.step(deadline).await;
+    }
+    peer.until_in(space, |e| matches!(e, Event::ChannelReady { .. }))
+        .await;
+    assert!(peer.in_space(space).is_set_up(&start));
+    assert_eq!(peer.in_space(space).max_file(), 100_000_000);
 }
 
 #[tokio::test]
@@ -5975,6 +6014,7 @@ async fn a_conversation_reopened_right_after_its_founding_still_invites_its_peop
     let start = Intent::Start {
         kind: pb::SpaceKind::Group,
         name: "chat".into(),
+        timer: 0,
         invitees: vec![(bob.id(), b"for-bob".to_vec())],
     };
     owner_peer.open(&owner, space, start.clone());
@@ -8323,6 +8363,7 @@ async fn conversation_across_homes() -> (Vec<TestServer>, Person, Peer, Person, 
     let start = Intent::Start {
         kind: pb::SpaceKind::Direct,
         name: "chat".into(),
+        timer: 0,
         invitees: vec![(bob.id(), b"for-bob".to_vec())],
     };
     alice_a.open_at(HOME_A, &alice, "alice@a.example", space, start);

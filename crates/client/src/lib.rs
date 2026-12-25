@@ -326,9 +326,11 @@ pub enum Intent {
     /// Found a conversation in a space this identity made (see
     /// [`Engine::create_space`]): one text channel named `name`, and an
     /// invite for each `(identity, code)` that only that identity may use.
+    /// Messages stay for `timer` seconds from the first one on (0: for good).
     Start {
         kind: pb::SpaceKind,
         name: String,
+        timer: u32,
         invitees: Vec<(PublicKey, Vec<u8>)>,
     },
 }
@@ -7183,8 +7185,8 @@ impl Engine {
 
     /// What `intent` adds after its founding that the log lacks: for
     /// [`Intent::Found`], "#general", the "General" voice channel and the
-    /// invite; for [`Intent::Start`], the text channel and an invite for
-    /// each invitee. Each is judged on its own (a text channel of any name
+    /// invite; for [`Intent::Start`], how long messages stay, the text channel
+    /// and an invite for each invitee. Each is judged on its own (a text channel of any name
     /// counts, and an invite by its code, revoked or not), so a setup a
     /// restart cut off part way gets only what is missing. Empty for any
     /// other intent, or before the log is known.
@@ -7209,6 +7211,16 @@ impl Engine {
             _ => return missing,
         };
         if lacks(ChannelKind::Text) {
+            // Before there is a channel, so that nothing is written without it.
+            if let Intent::Start { timer, .. } = intent
+                && *timer != 0
+                && c.message_timer == 0
+            {
+                missing.push(Change::SetCommunity(pb::SetCommunity {
+                    message_timer_seconds: Some(*timer),
+                    ..Default::default()
+                }));
+            }
             missing.push(Change::CreateChannel(pb::CreateChannel {
                 kind: pb::ChannelKind::Text.into(),
                 name: text.into(),
