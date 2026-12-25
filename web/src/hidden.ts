@@ -9,7 +9,7 @@ import { isRecording } from "./song";
 import { ogg, flac, tagged, wav } from "./sound";
 
 /// The largest file cleaned here, in bytes.
-const MOST = 512 * 1024 * 1024;
+export const MOST = 512 * 1024 * 1024;
 /// What tells the kind of a file is within its first bytes.
 const START = 1024;
 
@@ -21,7 +21,7 @@ export interface Cleaner {
   /// What its name can end in; the first where it ends in none of them.
   ends: string[];
   /// With `songs`, an MP3 or a FLAC keeps its title, artist, album, number and cover.
-  clean: (b: Bytes, songs: boolean) => Bytes[];
+  clean: (b: Bytes, songs: boolean) => Bytes[] | Promise<Bytes[]>;
 }
 /// What is hidden in a file that stays there: who wrote it, or anything a
 /// camera notes.
@@ -93,7 +93,7 @@ function isDng(start: Uint8Array): boolean {
 export async function withoutHidden(file: File, { clean }: Cleaner, name: string, songs = false): Promise<File> {
   if (file.size > MOST) throw new Uncleanable();
   try {
-    return new File(clean(new Uint8Array(await file.arrayBuffer()), songs && !isRecording(file.name)), name, { type: file.type });
+    return new File(await clean(new Uint8Array(await file.arrayBuffer()), songs && !isRecording(file.name)), name, { type: file.type });
   } catch (e) {
     if (e instanceof Damaged || e instanceof RangeError) throw new Uncleanable();
     throw e;
@@ -118,11 +118,10 @@ export function cameraKind(file: File): Pick<Cleaner, "sort" | "ends"> {
 }
 
 /// A name that says only what `file` is, unlike all `taken`. Cameras and apps
-/// put the time into names, or the street a voice memo was made in; music, by
-/// the kinds of file that is mostly in, keeps its own.
+/// put the time into names, or the street a voice memo was made in, and people
+/// whom they recorded. Only a song (`isSong`) goes by its own.
 export function plainName(file: File, { sort, ends }: Pick<Cleaner, "sort" | "ends">, taken: string[]): string {
   const end = ends.includes(endOf(file.name)) ? endOf(file.name) : (ends[0] ?? "");
-  if (sort === "recording" && /^(mp3|flac)$/.test(end) && !/\d{4}|record|voice|memo/i.test(file.name) && !isRecording(file.name)) return file.name;
   for (let n = 1; ; n++) {
     const name = `${sort}${n > 1 ? `-${n}` : ""}${end && `.${end}`}`;
     if (!taken.includes(name)) return name;
