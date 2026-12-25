@@ -47,7 +47,7 @@ set -eu
 
 # The version this script is released with: from there it can always get what
 # it needs by itself.
-OWN_VERSION=0.14.0
+OWN_VERSION=0.15.0
 DIR="${MOOSE_DIR:-/opt/moose}"
 SOURCE="${MOOSE_SOURCE:-}"
 IMAGE="${MOOSE_IMAGE:-}"

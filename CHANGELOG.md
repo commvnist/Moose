@@ -8,6 +8,8 @@ doesn't exist.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-25
+
 To update a server from 0.9.0 or later, run `sudo moose update`. To move an
 account in the Android app, update the app and both servers.
 
@@ -2770,6 +2772,7 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
+[0.15.0]: https://github.com/commvnist/Moose/releases/tag/v0.15.0
 [0.14.0]: https://github.com/commvnist/Moose/releases/tag/v0.14.0
 [0.13.0]: https://github.com/commvnist/Moose/releases/tag/v0.13.0
 [0.12.0]: https://github.com/commvnist/Moose/releases/tag/v0.12.0
