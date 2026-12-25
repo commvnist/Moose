@@ -21,7 +21,7 @@ export interface Cleaner {
   /// What its name can end in; the first where it ends in none of them.
   ends: string[];
   /// With `songs`, an MP3 or a FLAC keeps its title, artist, album, number and cover.
-  clean: (b: Bytes, songs: boolean) => Bytes[];
+  clean: (b: Bytes, songs: boolean) => Bytes[] | Promise<Bytes[]>;
 }
 /// What is hidden in a file that stays there: who wrote it, or anything a
 /// camera notes.
@@ -93,7 +93,7 @@ function isDng(start: Uint8Array): boolean {
 export async function withoutHidden(file: File, { clean }: Cleaner, name: string, songs = false): Promise<File> {
   if (file.size > MOST) throw new Uncleanable();
   try {
-    return new File(clean(new Uint8Array(await file.arrayBuffer()), songs && !isRecording(file.name)), name, { type: file.type });
+    return new File(await clean(new Uint8Array(await file.arrayBuffer()), songs && !isRecording(file.name)), name, { type: file.type });
   } catch (e) {
     if (e instanceof Damaged || e instanceof RangeError) throw new Uncleanable();
     throw e;
