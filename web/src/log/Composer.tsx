@@ -71,6 +71,7 @@ const thumbs = new Map<string, string>();
 /// What to know of `f`'s hidden data before it is sent.
 function hiddenNote(f: UploadChip): string | null {
   if (f.hidden === "stuck") return "Hidden data can't be removed";
+  if (f.asIs) return "Goes as it is, with its hidden data";
   if (f.hidden === "stays-author") return "May name its author";
   if (f.hidden === "stays-camera") return "Hidden data stays: it may say where it was made";
   return null;
@@ -134,8 +135,9 @@ export function Composer({
   /// Sent once its files finish uploading.
   const [waiting, setWaiting] = useState(false);
   /// Whether hidden data is taken out of this message's files: for each
-  /// message anew, unless the person says otherwise.
-  const [clean, setClean] = useState(() => files.every((f) => f.clean));
+  /// message anew, unless the person says otherwise. One that goes as it is
+  /// decides nothing for the others.
+  const [clean, setClean] = useState(() => files.every((f) => f.clean || f.asIs));
   /// Files chosen and not yet among `files`, each by a name of its own
   /// until the worker gives its id: a message sent meanwhile waits for them.
   const [adding, setAdding] = useState<string[]>([]);
@@ -146,7 +148,7 @@ export function Composer({
   const mentions = useMentions(draft, setDraft, options);
   const previewsFor = useLinkPreviews(maySend ? draft : "");
   // One not yet as the person last chose isn't ready either.
-  const uploading = adding.length > 0 || files.some((f) => !f.ready || f.clean !== clean);
+  const uploading = adding.length > 0 || files.some((f) => !f.ready || (!f.asIs && f.clean !== clean));
 
   const stuck = clean ? files.find((f) => f.hidden === "stuck") : undefined;
   const chosen = files.length + adding.length;
@@ -196,7 +198,7 @@ export function Composer({
     }
     if (stuck) {
       setWaiting(false);
-      setProblem(`Hidden data can't be removed from ${stuck.name}. Take it out of the message, or untick "Remove hidden data" to send it as it is.`);
+      setProblem(`Hidden data can't be removed from ${stuck.name}. Send it as it is, or remove it from the message.`);
       return;
     }
     if (uploading) {
@@ -298,6 +300,13 @@ export function Composer({
     });
   }
 
+  function takeOut(f: UploadChip) {
+    setProblem(null);
+    void client.request({ op: "unattach", id: f.id });
+    forgetThumb(f.id);
+    box.current?.focus();
+  }
+
   function insert(text: string) {
     const at = box.current?.selectionStart ?? draft.length;
     const end = box.current?.selectionEnd ?? draft.length;
@@ -373,25 +382,33 @@ export function Composer({
                   {hiddenNote(f) && <small className="muted">{hiddenNote(f)}</small>}
                 </span>
                 {!f.ready && f.hidden !== "stuck" && <progress value={f.sent} max={f.total} aria-label={`Uploading ${f.name}`} />}
-                <button
-                  type="button"
-                  className="icon-button small"
-                  aria-label={`Remove ${f.name}`}
-                  title="Remove"
-                  onClick={() => {
-                    void client.request({ op: "unattach", id: f.id });
-                    forgetThumb(f.id);
-                    box.current?.focus();
-                  }}
-                >
-                  <CloseIcon size={16} />
-                </button>
+                {clean && f.hidden === "stuck" ? (
+                  <span className="upload-ways">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProblem(null);
+                        void client.request({ op: "uploadAsIs", id: f.id });
+                        box.current?.focus();
+                      }}
+                    >
+                      Send as it is
+                    </button>
+                    <button type="button" aria-label={`Remove ${f.name}`} onClick={() => takeOut(f)}>
+                      Remove
+                    </button>
+                  </span>
+                ) : (
+                  <button type="button" className="icon-button small" aria-label={`Remove ${f.name}`} title="Remove" onClick={() => takeOut(f)}>
+                    <CloseIcon size={16} />
+                  </button>
+                )}
               </li>
             );
           })}
         </ul>
       )}
-      {files.some((f) => f.hidden === "goes" || f.hidden === "stuck" || f.hidden === "stays-camera") && (
+      {files.some((f) => !f.asIs && (f.hidden === "goes" || f.hidden === "stuck" || f.hidden === "stays-camera")) && (
         <label className="upload-clean">
           <input
             type="checkbox"

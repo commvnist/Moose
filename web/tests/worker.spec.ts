@@ -665,6 +665,33 @@ async function choosing(one: Tab) {
   }, ROOM);
 }
 
+test("a photo that can't be cleaned goes as it is, and the one beside it without its place", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await choosing(one);
+  const went = await one.worker.evaluate(async (room) => {
+    const g = globalThis as any;
+    const { serve } = g.inside;
+    const secret = [...new TextEncoder().encode("GPS 52.3702N")];
+    const start = [0xff, 0xd8, 0xff, 0xfe, 0, 2 + secret.length, ...secret];
+    const bad = await g.attach(start, "bad.jpg", "image/jpeg");
+    const good = await g.attach([...start, 0xff, 0xda, 0, 3, 1, 9, 9, 9, 0xff, 0xd9], "p.jpg", "image/jpeg");
+    const before = g.chips();
+    await serve({ op: "uploadAsIs", id: bad });
+    // What is chosen for all of them doesn't touch it.
+    for (const clean of [false, true]) await serve({ op: "cleanUploads", ids: [bad, good], clean });
+    await new Promise((done) => setTimeout(done, 300));
+    const after = g.chips();
+    await serve({ op: "send", conversation: room, key: "k1", channel: 1, text: "", files: [bad, good] });
+    return { before, after, carried: g.carried };
+  }, ROOM);
+  expect(went).toEqual({
+    before: [["bad.jpg", "stuck", true, false, false], ["photo.jpg", "goes", true, false, true]],
+    after: [["bad.jpg", "goes", false, true, true], ["photo.jpg", "goes", true, false, true]],
+    carried: [[["bad.jpg", 18], ["photo.jpg", 12]]],
+  });
+});
+
 test("a file sent again goes by the name it went by first", async ({ context }) => {
   await device(context);
   const one = await tab(context);

@@ -1241,8 +1241,10 @@ test.describe.serial("a community from its setup link", () => {
     const late = log(erin).getByRole("article").filter({ hasText: "with the late picture" });
     await expect(late.getByRole("button", { name: "Open photo.png" })).toBeVisible({ timeout: 30_000 });
 
-    // Unticked, a picture goes byte for byte, under its own name.
+    // Unticked, a picture goes under its own name. One that can't be cleaned
+    // goes as it is byte for byte, and the one beside it without its place.
     const noted = Buffer.concat([png, Buffer.from("GPS 52.3702N")]);
+    const broken = Buffer.from("fLaC, and then nothing a sound is made of");
     const hidden = owner.getByRole("checkbox", { name: /^Remove hidden data/ });
     const add = (name: string, mimeType: string, buffer: Buffer) => owner.locator('form input[type="file"]').setInputFiles({ name, mimeType, buffer });
     await add("trip.png", "image/png", noted);
@@ -1250,18 +1252,28 @@ test.describe.serial("a community from its setup link", () => {
     await screen(owner, "3c-hidden-data");
     await hidden.uncheck();
     await expect(chips.getByText("trip.png")).toBeVisible();
+    await hidden.check();
+    await expect(chips.getByText("photo.png")).toBeVisible();
+    await add("half.flac", "audio/flac", broken);
+    await chips.getByRole("button", { name: "Send as it is" }).click();
+    await expect(chips.getByText("Goes as it is, with its hidden data")).toBeVisible();
+    await expect(hidden).toBeChecked();
     await box.fill("as it is");
     await box.press("Enter");
     await expect(chips).toHaveCount(0, { timeout: 30_000 });
     const trip = log(erin).getByRole("article").filter({ hasText: "as it is" });
-    await trip.getByRole("button", { name: "Open trip.png" }).click({ timeout: 30_000 });
+    const half = erin.waitForEvent("download");
+    await trip.getByRole("button", { name: /^Download/ }).click({ timeout: 30_000 });
+    expect((await half).suggestedFilename()).toBe("half.flac");
+    expect(readFileSync((await (await half).path())!).equals(broken)).toBe(true);
+    await trip.getByRole("button", { name: "Open photo.png" }).click();
     const kept = erin.waitForEvent("download");
     await erin.getByRole("dialog").getByRole("button", { name: "Download" }).click();
-    expect(readFileSync((await (await kept).path())!).equals(noted)).toBe(true);
+    expect(readFileSync((await (await kept).path())!).equals(png)).toBe(true);
     await erin.keyboard.press("Escape");
 
     // The next message's is ticked again. One that can't be cleaned holds the
-    // message until it is taken out or the box unticked.
+    // message until it is taken out or goes as it is.
     await add("half.png", "image/png", png.subarray(0, 40));
     await expect(chips.getByText("Hidden data can't be removed")).toBeVisible();
     await expect(hidden).toBeChecked();

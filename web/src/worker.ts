@@ -6838,6 +6838,7 @@ interface Upload {
   /// Whether the person wants its hidden data taken out.
   clean: boolean;
   hidden?: UploadChip["hidden"];
+  asIs?: boolean;
   /// Whether it was looked into for hidden data yet.
   known: boolean;
   /// A picture's or video's width and height.
@@ -6874,6 +6875,7 @@ function uploadsFor(where: string): UploadChip[] {
       sent: u.sent,
       total: u.total,
       ...(u.hidden ? { hidden: u.hidden } : {}),
+      ...(u.asIs ? { asIs: true } : {}),
       clean: u.clean,
       ready: u.blob !== null && u.put === null && u.sent >= u.total,
     }));
@@ -6952,7 +6954,7 @@ function attach(where: string, channel: number, file: File, pixels: Upload["pixe
 /// data, where that changes what is sent.
 function cleanUpload(id: string, clean: boolean) {
   const was = uploads.get(id);
-  if (!was || was.clean === clean) return;
+  if (!was || was.clean === clean || was.asIs) return;
   // Nothing can be taken out of it: the same file goes.
   if (was.known && was.hidden !== "goes" && was.hidden !== "stuck") {
     was.clean = clean;
@@ -6968,6 +6970,14 @@ function cleanUpload(id: string, clean: boolean) {
   abandon(was);
   push();
   void upload(u);
+}
+
+/// Sends the file `id` in a composer as it is, whatever goes for the others.
+function uploadAsIs(id: string) {
+  cleanUpload(id, false);
+  const u = uploads.get(id);
+  if (u) u.asIs = true;
+  push();
 }
 
 /// Looks for hidden data in `u`, and takes it out where that is wanted.
@@ -15671,6 +15681,9 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return attach(writtenAt(request), request.channel, request.file, request.size, request.clean ?? true);
     case "cleanUploads":
       for (const id of request.ids) cleanUpload(id, request.clean);
+      return null;
+    case "uploadAsIs":
+      uploadAsIs(request.id);
       return null;
     case "contactCheck": {
       const theirs = contactKey(request.identity);
