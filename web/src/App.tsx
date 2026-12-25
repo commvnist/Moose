@@ -3658,7 +3658,7 @@ function MoveNotices({ home }: { home: HomeScreen | null }) {
       name: "Did you move your account?",
       text: (
         <>
-          <strong>Did you move your account to {to}?</strong> Your server has no word of it from you.{" "}
+          <strong>Did you move your account to {to}?</strong> Your server knows nothing of it.{" "}
           {moved?.unsure ? "Until you answer, this device sends nothing there." : "Nothing has changed on this device."} If it
           wasn't you, someone else has your account's keys.
         </>
@@ -3677,7 +3677,7 @@ function MoveNotices({ home }: { home: HomeScreen | null }) {
       text: (
         <>
           <strong>Did you remove this device from your account{heard.address && ` and move the account to ${heard.address}`}?</strong>{" "}
-          Your server has no word of it from you. Nothing was deleted here. If it wasn't you, someone else has your account's
+          Your server knows nothing of it. Nothing was deleted here. If it wasn't you, someone else has your account's
           keys.
         </>
       ),
@@ -3696,10 +3696,14 @@ function MoveNotices({ home }: { home: HomeScreen | null }) {
       name: "Did you change your keys?",
       text: (
         <>
-          <strong>Did you change your account's keys?</strong>{" "}
-          {notMyKeys
-            ? "Then someone else has your recovery key. Keep this device as it is: make a new recovery key, then change your keys."
-            : `Something signed with your recovery key says so, but your server, ${here}, has no word of it from you. Nothing was deleted here.`}
+          {notMyKeys ? (
+            "Then someone else has your recovery key. Keep this device as it is: make a new recovery key, then change your keys."
+          ) : (
+            <>
+              Something signed with your recovery key says your account's keys were changed, but your server, {here}, knows
+              nothing of it. Nothing was deleted here. <strong>Did you change them?</strong>
+            </>
+          )}
         </>
       ),
       actions: [

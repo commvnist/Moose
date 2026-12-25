@@ -14,7 +14,7 @@ import { AppUpdates } from "./phoneSettings";
 import { canPreview, setPreviewSetting, usePreviewSetting } from "./previews";
 import { checksOf, headline, type Check, type Fix } from "./protection";
 import type { HomeScreen, Screen, SignedIn, SystemState } from "./protocol";
-import { CheckRecoveryKey, RecoverySetting } from "./recovery";
+import { CheckRecoveryKey, isUnsaved, RecoverySetting, ReplaceRecoveryKey } from "./recovery";
 import { client } from "./session";
 import { ChangeKeys, DeviceLock, Devices, KeptByBrowser, LinkDevice, LOCK_CHANGED, useRun } from "./Settings";
 import { SaveRecoveryKey } from "./Setup";
@@ -240,8 +240,8 @@ export function PrivacySettings({ screen, at }: { screen: Screen; at: Part | nul
       <WhatOthersLearn home={home} />
       {heading("stricter", "Advanced")}
       <Setting name="Make this stricter" about="For people at higher risk. A list of choices, each with what it costs.">
-        <button type="button" onClick={() => setOpen("stricter")}>
-          Make this stricter…
+        <button type="button" aria-label="Make this stricter: choose…" onClick={() => setOpen("stricter")}>
+          Choose…
         </button>
       </Setting>
       <Setting name="Account keys" about="Change them if someone may have copied a device's files. Every other device is signed out.">
@@ -249,6 +249,8 @@ export function PrivacySettings({ screen, at }: { screen: Screen; at: Part | nul
           Change…
         </button>
       </Setting>
+      {/* Beside "Save it" it would only confuse: whoever saved the key finds it there. */}
+      {home && isUnsaved(screen) && <ReplaceRecoveryKey unsaved onReplace={() => setOpen("recovery")} />}
       {open === "stricter" && <StricterDialog screen={screen} onClose={close} />}
       {open === "recovery" && <NewRecoveryKey client={client} state={screen.recoveryState} onMade={() => setOpen("save")} onClose={close} />}
       {open === "save" && <SaveRecoveryKey screen={screen} onClose={close} />}

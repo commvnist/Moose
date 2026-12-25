@@ -75,7 +75,7 @@ and Caddy (for HTTPS).
   recovery key itself, and move your account to another server you belong
   to.
 - **One page for privacy and security.** Its first line says that you're
-  protected, or names the one thing to do. "Make this stricter…" there lists
+  protected, or names the one thing to do. "Make this stricter" there lists
   what people at higher risk can hold tighter, each choice with its cost.
 - **Device lock.** Lock what a device keeps with a PIN or a passkey, and on
   Android open it with your fingerprint or face.

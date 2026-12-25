@@ -153,6 +153,11 @@ for (const [name, says, changed, answers] of [
     await open(page, changed, answers);
     const its = await privacy(page);
     await expect(its.getByRole("region", { name: "How you're protected" })).toContainText(says);
+    // Beside a key still to save, a new one is only among the advanced.
+    const fresh = its.getByRole("button", { name: "Replace recovery key…" });
+    await expect(fresh).toHaveCount(1);
+    const last = its.getByRole("button", { name: "Change keys…" });
+    expect(await fresh.evaluate((a, b) => !!(a.compareDocumentPosition(b!) & Node.DOCUMENT_POSITION_PRECEDING), await last.elementHandle())).toBe(name === "new");
     await look(page, `164-${name}`, true);
     await look(page, `165-${name}-top`);
     for (const width of [1280, 390]) {
@@ -160,7 +165,7 @@ for (const [name, says, changed, answers] of [
       expect(await its.evaluate((el) => el.scrollWidth - el.clientWidth), `${width}`).toBeLessThanOrEqual(0);
     }
     if (name !== "everything") return;
-    await its.getByRole("button", { name: "Make this stricter…" }).click();
+    await its.getByRole("button", { name: "Make this stricter: choose…" }).click();
     await expect(page.getByRole("dialog", { name: "Make this stricter" }).getByRole("checkbox", { checked: true })).toHaveCount(STRICT_CHOICES.length);
     await look(page, "166-everything-stricter");
   });
@@ -193,7 +198,7 @@ test("the most serious notice shows alone over the app, and all of them on the p
   await look(page, "161-one-notice");
   const line = (await privacy(page)).getByRole("region", { name: "How you're protected" });
   await expect(line).toContainText("One thing to do");
-  await expect(line).toContainText("Did you change your account's keys?");
+  await expect(line).toContainText("knows nothing of it. Nothing was deleted here. Did you change them?");
   await expect(line.getByRole("list", { name: "Other notices" })).toContainText("This device isn't locked here yet.");
   await look(page, "161-notices");
 });
@@ -220,7 +225,7 @@ test("a question about the account doesn't wait behind the disk, the server or a
 
 test("each stricter choice stands with its cost, and is made alone or with all others", async ({ page }) => {
   await open(page);
-  await (await privacy(page)).getByRole("button", { name: "Make this stricter…" }).click();
+  await (await privacy(page)).getByRole("button", { name: "Make this stricter: choose…" }).click();
   const dialog = page.getByRole("dialog", { name: "Make this stricter" });
   const boxes = dialog.getByRole("checkbox");
   await expect(boxes).toHaveCount(STRICT_CHOICES.length);
