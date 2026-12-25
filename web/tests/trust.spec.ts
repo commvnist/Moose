@@ -498,12 +498,15 @@ test("a message says that the server doesn't answer, can be removed, and counts 
     const field = (page: Page) => page.getByRole("textbox", { name: "Message Two" });
     await field(ada).fill("welcome");
     await field(ada).press("Enter");
-    await goHome(ben);
-    await ben.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Two/ }).click({ timeout: 60_000 });
-    await expect(said(ben, "welcome").first()).toBeVisible({ timeout: 60_000 });
+    const opens = async () => {
+      await goHome(ben);
+      await ben.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Two/ }).click({ timeout: 60_000 });
+      await expect(said(ben, "welcome").first()).toBeVisible({ timeout: 60_000 });
+    };
+    await opens();
 
     await unanswered(ben);
-    await expect(field(ben)).toBeVisible({ timeout: 60_000 });
+    await opens();
     for (const text of ["never mind", "this one"]) {
       await field(ben).fill(text);
       await field(ben).press("Enter");
@@ -527,6 +530,8 @@ test("a message says that the server doesn't answer, can be removed, and counts 
     await ben.reload();
     await expect(said(ada, "this one").first()).toBeVisible({ timeout: 60_000 });
     await expect(said(ada, "never mind")).toHaveCount(0);
+    await opens();
+    await expect(said(ben, "this one")).toBeVisible();
     await expect(row("never mind")).toHaveCount(0);
   } finally {
     await server.stop();
