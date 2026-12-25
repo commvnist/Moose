@@ -57,6 +57,10 @@ const WRONG_BURST: f64 = 50.0;
 const HEARD_AT_ONCE: usize = 100;
 /// A phone that takes nothing for so long is gone.
 const TAKES_WITHIN: Duration = Duration::from_secs(30);
+/// Pushes read at once for a line, and how many it was sent before those the
+/// phone has are forgotten here.
+const READ_AT_ONCE: usize = 100;
+const SENT_KEPT: usize = 1_000;
 /// Pushes on their way to a phone that reads slowly.
 const QUEUE: usize = 16;
 
@@ -315,8 +319,14 @@ async fn run(
     while open {
         match fresh(&app, &line, &mut sent).await {
             Ok(Some(events)) => {
-                for event in events {
-                    open = open && send(&tx, &event).await;
+                let more = events.len() == READ_AT_ONCE;
+                // Together, so that the phone wakes once for them and says so once.
+                let events = events.concat();
+                if !events.is_empty() {
+                    open = send(&tx, &events).await;
+                }
+                if open && more {
+                    continue;
                 }
             }
             Ok(None) => break,
@@ -347,8 +357,8 @@ async fn send(tx: &mpsc::Sender<Bytes>, text: &str) -> bool {
     )
 }
 
-/// What waits for `line` and wasn't sent on it yet; None once its
-/// subscription is gone.
+/// What waits for `line` and wasn't sent on it yet, the oldest and no more
+/// than are read at once; None once its subscription is gone.
 async fn fresh(
     app: &App,
     line: &Line,
@@ -357,30 +367,39 @@ async fn fresh(
     let Some((session, p256dh, auth, quiet)) = subscribed(&app.pool, line).await? else {
         return Ok(None);
     };
+    if sent.len() > SENT_KEPT {
+        *sent = sqlx::query_scalar("SELECT id FROM push_waiting WHERE session = $1 AND id = ANY($2)")
+            .bind(&session)
+            .bind(sent.iter().collect::<Vec<_>>())
+            .fetch_all(&app.pool)
+            .await?
+            .into_iter()
+            .collect();
+    }
+    let kinds: Vec<&str> = Kind::EVERY
+        .into_iter()
+        .filter(|kind| !quiet || kind.of_safety())
+        .map(Kind::name)
+        .collect();
     let waiting: Vec<(Vec<u8>, Vec<u8>, String)> = sqlx::query_as(
         "SELECT id, place, kind FROM push_waiting
-         WHERE session = $1 AND at > now() - interval '1 day' ORDER BY at, id",
+         WHERE session = $1 AND at > now() - interval '1 day'
+           AND id <> ALL($2) AND kind = ANY($3) ORDER BY at, id LIMIT $4",
     )
     .bind(&session)
+    .bind(sent.iter().collect::<Vec<_>>())
+    .bind(kinds)
+    .bind(READ_AT_ONCE as i64)
     .fetch_all(&app.pool)
     .await?;
-    sent.retain(|id| waiting.iter().any(|(each, ..)| each == id));
     let mut events = Vec::new();
     for (id, place, kind) in waiting {
-        let Some(kind) = Kind::named(&kind) else {
-            continue;
-        };
-        if sent.contains(&id) || (quiet && !kind.of_safety()) {
-            continue;
-        }
         let place = (!place.is_empty()).then_some(place.as_slice());
-        if let Some(body) = crate::push::sealed(&p256dh, &auth, kind, place) {
-            events.push(format!(
-                "id: {}\ndata: {}\n\n",
-                B64.encode(&id),
-                B64.encode(body)
-            ));
-        }
+        let body =
+            Kind::named(&kind).and_then(|kind| crate::push::sealed(&p256dh, &auth, kind, place));
+        events.push(body.map_or_else(String::new, |body| {
+            format!("id: {}\ndata: {}\n\n", B64.encode(&id), B64.encode(body))
+        }));
         sent.insert(id);
     }
     Ok(Some(events))

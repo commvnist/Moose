@@ -1413,8 +1413,9 @@ export interface PlaceChoice {
 }
 
 /// Whether the home took this device's push address; `later`: it couldn't
-/// just now, and may still have an earlier one.
-export type PushTaken = "yes" | "no" | "later";
+/// just now, and may still have an earlier one; `again`: it is another
+/// account's, so the phone needs a new one.
+export type PushTaken = "yes" | "no" | "later" | "again";
 
 /// This device's notification settings.
 export interface NotifyState {

@@ -15886,7 +15886,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         else if (!r || r.status === 429 || r.status >= 500) {
           taken = "later";
           if (!notify.push?.on) notify.push = { on: false, problem: `Your server couldn't take this device's push address just now. ${request.by ? "It is tried again." : "Turn this off and on again later."}` };
-        } else {
+        } else if (r.status === 409) taken = "again";
+        else {
           taken = "no";
           notify.push = { on: false, problem: r.status === 403 ? lan : "Your server refused this device's push address." };
         }

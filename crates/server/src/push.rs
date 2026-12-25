@@ -130,12 +130,17 @@ impl Kind {
         matches!(self, Kind::Account | Kind::SignIn)
     }
 
+    pub(crate) const EVERY: [Kind; 5] = [
+        Kind::Message,
+        Kind::Mention,
+        Kind::All,
+        Kind::Account,
+        Kind::SignIn,
+    ];
+
     /// The kind `name` names.
     pub(crate) fn named(name: &str) -> Option<Self> {
-        use Kind::{Account, All, Mention, Message, SignIn};
-        [Message, Mention, All, Account, SignIn]
-            .into_iter()
-            .find(|kind| kind.name() == name)
+        Self::EVERY.into_iter().find(|kind| kind.name() == name)
     }
 
     pub(crate) fn name(self) -> &'static str {
@@ -680,7 +685,24 @@ async fn store(
     p256dh: &[u8],
     auth: &[u8],
 ) -> Result<(), Failure> {
-    let before = endpoint_of(app, session).await?;
+    let mut tx = app.pool.begin().await?;
+    let before: Option<String> =
+        sqlx::query_scalar("SELECT endpoint FROM push_subscriptions WHERE session = $1")
+            .bind(session)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if push_line::of_stored(endpoint).is_some() {
+        // The phone's earlier sign-in, to the same account or over.
+        sqlx::query(
+            "DELETE FROM push_subscriptions p USING account_sessions old, account_sessions new
+             WHERE p.endpoint = $1 AND p.session <> $2 AND old.token_hash = p.session
+               AND new.token_hash = $2 AND (old.name = new.name OR old.expires_at <= now())",
+        )
+        .bind(endpoint)
+        .bind(session)
+        .execute(&mut *tx)
+        .await?;
+    }
     sqlx::query(
         "INSERT INTO push_subscriptions (session, endpoint, p256dh, auth, updated_at)
          VALUES ($1, $2, $3, $4, now())
@@ -690,8 +712,18 @@ async fn store(
     .bind(endpoint)
     .bind(p256dh)
     .bind(auth)
-    .execute(&app.pool)
-    .await?;
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| match e.as_database_error() {
+        // Someone else's line. That it is one, its token told them already.
+        Some(why) if why.is_unique_violation() => Failure::new(
+            StatusCode::CONFLICT,
+            ErrorCode::AlreadyDone,
+            "That line belongs to another account. Turn notifications off and on again.",
+        ),
+        _ => e.into(),
+    })?;
+    tx.commit().await?;
     look_again(app, before);
     Ok(())
 }

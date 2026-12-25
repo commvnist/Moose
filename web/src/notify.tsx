@@ -319,8 +319,9 @@ const HOME_BUSY = `Your server couldn't take this device's push address just now
 /// The same in the Android app.
 /// `choosing`: the person is there to be asked which app delivers them.
 /// `comes`: pushes came so far, which a home out of reach now doesn't end.
-/// `way`: how they are to come, where the person chose that now.
-async function subscribeOnPhone(client: Client, choosing: boolean, comes: boolean, way: PushWay = "") {
+/// `way`: how they are to come, where the person chose that now. `anew`: it
+/// begins again with a new address.
+async function subscribeOnPhone(client: Client, choosing: boolean, comes: boolean, way: PushWay = "", anew = false) {
   given = null;
   homeBusy = false;
   quietUntil = Date.now() + RETRY_MS;
@@ -347,6 +348,12 @@ async function subscribeOnPhone(client: Client, choosing: boolean, comes: boolea
     homeBusy = took === "later";
     // A server from before 0.16.0 sends only to other apps.
     if (took === "no" && way === "" && endpoint.startsWith(LINE)) return await subscribeOnPhone(client, choosing, comes, "other");
+    // Someone else's account has this phone's line: with another token it is its own again.
+    if (took === "again" && !anew) {
+      await phonePush!.off();
+      if (now === ended) await subscribeOnPhone(client, choosing, comes, "own", true);
+      return;
+    }
     if (took !== "yes") return;
     await phonePush!.taken(endpoint);
     if (now !== ended) return;

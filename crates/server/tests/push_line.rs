@@ -396,3 +396,54 @@ async fn a_push_taken_in_by_one_process_reaches_a_line_at_another() {
     let _new = there.listen().await;
     line.ends().await;
 }
+
+#[tokio::test]
+async fn a_line_belongs_to_one_account() {
+    let server = server().await;
+    let phone = Phone::new(&server, "ada").await;
+    let mut line = phone.listen().await;
+    let token = phone.wake_token().await;
+    // Someone who got hold of the line's token, with an account here.
+    let mut other = Phone::new(&server, "eve").await;
+    let stolen = format!("moose-line:{}", phone.line);
+    assert_eq!(other.subscribe(&stolen).await, 409);
+    phone.wake(&token, "message").await;
+    line.soon().await;
+    // Refused, theirs is as it was.
+    other.listen().await;
+    // The phone signs in again: the line goes along, and nothing is left of before.
+    let again = Phone::again(&server, "ada").await;
+    let mine = std::mem::replace(&mut other, again);
+    assert_eq!(other.subscribe(&stolen).await, 204);
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM push_subscriptions p JOIN account_sessions s ON s.token_hash = p.session WHERE s.name = 'ada'")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 1);
+    // Once it is given up, whoever comes first has it; the phone is told, and makes another.
+    let ends = other.call(Method::DELETE, "/v1/push/subscription", None);
+    assert_eq!(ends.await.0, 204);
+    assert_eq!(mine.subscribe(&stolen).await, 204);
+    assert_eq!(phone.subscribe(&stolen).await, 409);
+}
+
+#[tokio::test]
+async fn many_that_waited_all_come_and_once() {
+    let server = server().await;
+    let phone = Phone::new(&server, "ada").await;
+    let session = Sha256::digest(B64.decode(&phone.token).unwrap());
+    sqlx::query(
+        "INSERT INTO push_waiting (session, place, kind, id, at)
+         SELECT $1, decode(md5(n::text), 'hex'), 'message', decode(md5('id' || n), 'hex'), now() FROM generate_series(1, 250) n",
+    )
+    .bind(session.as_slice())
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let mut line = phone.listen().await;
+    let mut ids = std::collections::HashSet::new();
+    for _ in 0..250 {
+        assert!(ids.insert(line.soon().await.0));
+    }
+    line.nothing().await;
+}

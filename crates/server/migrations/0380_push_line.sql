@@ -11,5 +11,7 @@ CREATE TABLE push_waiting (
     PRIMARY KEY (session, place, kind)
 );
 CREATE INDEX push_waiting_at ON push_waiting (at);
--- Such a subscription's endpoint names the SHA-256 of the line's token.
-CREATE INDEX push_subscriptions_line ON push_subscriptions (endpoint) WHERE endpoint LIKE 'moose-line:%';
+-- Such a subscription's endpoint names the SHA-256 of the line's token. Only
+-- one can have it: else whoever got hold of a token could put a second one,
+-- with keys of their own, in the place of the phone's.
+CREATE UNIQUE INDEX push_subscriptions_line ON push_subscriptions (endpoint) WHERE endpoint LIKE 'moose-line:%';

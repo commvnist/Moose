@@ -387,6 +387,22 @@ test("the app's own line opens once the home has its address, and needs no other
   await page.screenshot({ path: "test-results/phone-push-own.png" });
 });
 
+test("a line that is another account's is given up, and the phone gets a new one", async ({ page }) => {
+  await open(page, off, own);
+  await page.workers()[0].evaluate(() => void Object.assign(self, { takes: "again" }));
+  const dialog = await settings(page);
+  await dialog.getByRole("checkbox", { name: /Show notifications/ }).check();
+  await expect.poll(async () => (await calls(page)).filter(([call]) => call === "register" || call === "off").slice(-3)).toEqual([
+    ["register", KEY, "1", ""],
+    ["off"],
+    ["register", KEY, "1", "own"],
+  ]);
+  const ended = (await calls(page)).filter(([call]) => call === "off").length;
+  // Not without end.
+  await page.waitForTimeout(500);
+  expect((await calls(page)).filter(([call]) => call === "off")).toHaveLength(ended);
+});
+
 test("a server from before the app's own line gets another app's address, or says which to install", async ({ page }) => {
   await open(page, off, own);
   await page.workers()[0].evaluate(() => void Object.assign(self, { takes: "no" }));
