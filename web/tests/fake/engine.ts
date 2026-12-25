@@ -134,6 +134,7 @@ class Engine {
     this.idles.push(idle);
   }
   use_statuses() {}
+  stop_while_away() {}
   /// What it was told of its person's status, in order, with where from.
   wishes: { wish: Record<string, any>; from: string }[] = [];
   set_status(wish: string, from: string) {
