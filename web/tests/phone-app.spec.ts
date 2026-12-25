@@ -105,6 +105,37 @@ test("the app says how a passkey still leads in, and the website offers an invit
   await expect(closed.getByRole("button", { name: "Copy the invite" })).toHaveCount(0);
 });
 
+for (const [agent, files] of [
+  ["Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/140.0.0.0", ["moose-windows-x64.exe"]],
+  ["Mozilla/5.0 (Linux; Android 15; Pixel 8) Chrome/140.0.0.0 Mobile", ["moose-android.apk"]],
+  ["Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0.0.0", ["moose-linux-amd64.deb", "moose-linux-x64.AppImage"]],
+  ["Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148 Safari/604.1", []],
+] as const) {
+  test(`the invite page offers the app for its visitor's system, and asks nobody else before a press: ${agent.slice(13, 30)}`, async ({ browser, baseURL }) => {
+    const context = await browser.newContext({ userAgent: agent, baseURL });
+    const page = await context.newPage();
+    const elsewhere: string[] = [];
+    context.on("request", (r) => new URL(r.url()).origin !== new URL(baseURL!).origin && elsewhere.push(r.url()));
+    await open(page, "/invite#abc.root", false, false, { linkTo: { link: `${baseURL}/`, needsDoor: false } });
+    await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible();
+    const app = page.getByRole("region", { name: "The Moose app" });
+    const get = app.getByRole("link", { name: /^Get the app/ });
+    await expect(get).toHaveCount(files.length);
+    if (files.length > 0) {
+      expect(await get.evaluateAll((all) => all.map((a) => (a as HTMLAnchorElement).href))).toEqual(
+        files.map((f) => `https://github.com/commvnist/Moose/releases/latest/download/${f}`),
+      );
+      await expect(app.getByRole("link", { name: "Open this invite in the app" })).toHaveAttribute("href", `moose://${new URL(baseURL!).host}/invite#abc.root`);
+      for (const width of [1280, 390]) {
+        await page.setViewportSize({ width, height: 900 });
+        await page.screenshot({ path: `test-results/offer-app-${files[0]}-${width}.png`, fullPage: true });
+      }
+    } else await expect(app).toHaveCount(0);
+    expect(elsewhere).toEqual([]);
+    await context.close();
+  });
+}
+
 test("an invite that doesn't work still lets someone with an account sign in", async ({ page }) => {
   await open(page, "/invite#abc", false, true, { preview: { fails: "This invite has expired." } });
   await expect(page.getByRole("heading", { name: "Already have an account at" })).toBeVisible();

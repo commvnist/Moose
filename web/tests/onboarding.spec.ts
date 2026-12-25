@@ -12,6 +12,7 @@ import AxeBuilder from "@axe-core/playwright";
 import { test, expect, type Browser, type BrowserContext, type Locator, type Page, type Route } from "@playwright/test";
 import { Encryption_Type, SignalResponse, type ParticipantInfo } from "@livekit/protocol";
 import { DOMAIN_B, LIVEKIT_API_PORT, LIVEKIT_PORT, PEERS, PORT, PORT_B, originsOf } from "../playwright.config";
+import { P } from "../src/permissions";
 import { watchConsole } from "./console";
 
 watchConsole();
@@ -1503,6 +1504,7 @@ test.describe.serial("a community from its setup link", () => {
 
     // An invite that lapses after a day and admits one person.
     await owner.getByRole("button", { name: "Invite people" }).click();
+    await owner.getByRole("button", { name: "Options" }).click();
     await owner.getByLabel("Expires after").selectOption({ label: "1 day" });
     await owner.getByLabel("Can be used").selectOption({ label: "1 use" });
     await owner.getByRole("button", { name: "Create link" }).click();
@@ -5352,6 +5354,7 @@ test("a community moves to a server keeping its copy, its members follow it, and
     };
     const newInvite = async (page: Page, at: string) => {
       await page.getByRole("button", { name: "Invite people" }).click();
+      await page.getByRole("button", { name: "Options" }).click();
       await page.getByRole("button", { name: "Create link" }).click();
       const link = page.getByLabel("Invite link", { exact: true });
       await expect(link).toHaveValue(new RegExp(`^${at}/invite#`), { timeout: 30_000 });
@@ -5563,6 +5566,7 @@ test("a member reads a community from its network's copy while its server is sto
     await expect(copies(alice)).toContainText(`Asked to keep its history: ${y.domain}`, { timeout: 30_000 });
     await alice.keyboard.press("Escape");
     await alice.getByRole("button", { name: "Invite people" }).click();
+    await alice.getByRole("button", { name: "Options" }).click();
     await alice.getByRole("button", { name: "Create link" }).click();
     const link = alice.getByLabel("Invite link", { exact: true });
     await expect(link).toHaveValue(new RegExp(`^${origin(x)}/invite#`), { timeout: 30_000 });
@@ -5766,6 +5770,7 @@ test("an admin's app fails a community over to its network's copy while its serv
     await expect(copies(alice)).toContainText(`Asked to keep its history: ${y.domain}`, { timeout: 30_000 });
     await alice.keyboard.press("Escape");
     await alice.getByRole("button", { name: "Invite people" }).click();
+    await alice.getByRole("button", { name: "Options" }).click();
     await alice.getByRole("button", { name: "Create link" }).click();
     const link = alice.getByLabel("Invite link", { exact: true });
     await expect(link).toHaveValue(new RegExp(`^${origin(x)}/invite#`), { timeout: 30_000 });
@@ -10581,11 +10586,25 @@ for (const [from, port, name] of [
     const { page, change, says, end } = await homeToChangeKeys(browser, port, name, NAMES_LEFT_OUT);
     try {
       await page.getByRole("button", { name: "Invite people" }).click();
-      if (from === "a link this device made") await page.getByRole("button", { name: "Create link" }).click();
-      const link = page.getByLabel(from === "a link this device made" ? "Invite link" : "Community invite link", { exact: true });
+      if (from === "a link this device made") {
+        await page.getByRole("button", { name: "Options" }).click();
+        await page.getByRole("button", { name: "Create link" }).click();
+      } else await page.getByRole("button", { name: "Options" }).click();
+      const link = page.getByLabel(from === "a link this device made" ? "Invite link" : "Link that doesn't expire", { exact: true });
       await expect(link).toHaveValue(/#[\w-]+\.[\w-]{43}\.[\w-]{43}$/, { timeout: 30_000 });
       const invite = await link.inputValue();
+      await expect(page.getByLabel("Community invite link")).toHaveValue(/invite#/);
       await page.getByRole("dialog").getByRole("button", { name: "Close" }).click();
+      if (from !== "a link this device made") {
+        // The other link made here would open them too, so it goes first.
+        await page.getByRole("button", { name: "Community settings" }).click();
+        await page.getByRole("button", { name: "Invites", exact: true }).click();
+        const other = page.locator("ul.links > li").filter({ hasNotText: "doesn't expire" });
+        await other.getByRole("button", { name: /^Cancel link/ }).click();
+        await agree(page);
+        await expect(other).toHaveCount(0, { timeout: 30_000 });
+        await page.getByRole("dialog").getByRole("button", { name: "Close" }).click();
+      }
       await expect(await change(page, "battery staple horse")).toHaveCount(0, { timeout: 60_000 });
       await closeSettings(page);
       if (from !== "a link this device made") {
@@ -14422,6 +14441,130 @@ function letIn(sql: (query: string) => string, seed: string, channel: bigint) {
   const entry = messageOf([1, body], [2, sign(null, Buffer.concat([Buffer.from("moose.v1 community-entry\0"), body]), key)]);
   sql(`INSERT INTO governance_log (space, sequence, hash, entry) VALUES (0, ${sequence}, '\\x${createHash("sha256").update(body).digest("hex")}', '\\x${entry.toString("hex")}')`);
 }
+
+test("the first invite ends after 7 days, and a channel made private is never seen or read by others", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const { page, sql, end } = await oneHome(browser, 150, "pc");
+  const contexts: BrowserContext[] = [];
+  try {
+    // The link offered at once ends; the one that doesn't is an option.
+    await page.getByRole("button", { name: "Invite people" }).click();
+    const dialog = page.getByRole("dialog", { name: "Invite people" });
+    const first = await dialog.getByLabel("Community invite link").inputValue();
+    await expect(dialog.getByLabel("Link that doesn't expire")).toHaveCount(0);
+    await screen(page, "110-invite");
+    await dialog.getByRole("button", { name: "Options" }).click();
+    expect(await dialog.getByLabel("Link that doesn't expire").inputValue()).not.toBe(first);
+    await screen(page, "111-invite-options");
+    await page.setViewportSize({ width: 390, height: 800 });
+    await screen(page, "111-invite-options-phone");
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await dialog.getByRole("button", { name: "Close" }).click();
+    // Opened again the same day, it offers the same one.
+    const entries = sql("SELECT count(*) FROM governance_log");
+    await page.getByRole("button", { name: "Invite people" }).click();
+    expect(await dialog.getByLabel("Community invite link").inputValue()).toBe(first);
+    await dialog.getByRole("button", { name: "Close" }).click();
+    expect(sql("SELECT count(*) FROM governance_log")).toBe(entries);
+    await page.getByRole("button", { name: "Community settings" }).click();
+    await page.getByRole("button", { name: "Invites", exact: true }).click();
+    const links = page.getByRole("dialog", { name: "Community settings" }).locator("ul.links > li");
+    await expect(links).toHaveCount(2);
+    await expect(links.filter({ hasText: "doesn't expire" })).toHaveCount(1);
+    await page.getByRole("button", { name: "Close" }).click();
+
+    const eve = await joinsQuilting(browser, page, "Eve");
+    contexts.push(eve.context);
+    const channels = (p: Page) => p.getByRole("navigation", { name: "Channels" });
+    await eve.page.evaluate(() => {
+      const seen: string[] = [];
+      Object.assign(globalThis, { seen });
+      new MutationObserver(() => /hush|New private/.test(document.body.textContent!) && seen.push(document.body.textContent!)).observe(document.body, { subtree: true, childList: true, characterData: true });
+    });
+    await page.getByRole("button", { name: "Create category" }).click();
+    await page.getByLabel("Category name").fill("Projects");
+    await page.getByRole("button", { name: "Create category" }).last().click();
+    await page.getByRole("button", { name: "Create channel in Projects" }).click();
+    await page.getByLabel("Channel name").fill("hush");
+    await page.getByRole("checkbox", { name: /^Private/ }).check();
+    await screen(page, "112-create-private");
+    await page.setViewportSize({ width: 390, height: 800 });
+    await screen(page, "112-create-private-phone");
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.getByRole("button", { name: "Create channel" }).last().click();
+    const projects = channels(page).locator("section", { has: page.getByRole("heading", { name: "Projects" }) });
+    await projects.getByRole("button", { name: "hush", exact: true }).click({ timeout: 30_000 });
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(channels(page).getByRole("heading", { name: /New private channel/ })).toHaveCount(0);
+    const field = page.getByRole("textbox", { name: "Message #hush" });
+    await field.fill("between us");
+    await field.press("Enter");
+    await expect(page.getByRole("log").locator(".message:not(.pending)", { hasText: "between us" })).toBeVisible({ timeout: 30_000 });
+    // What comes after it has come to Eve, and the channel never did.
+    await page.getByRole("button", { name: "Create channel", exact: true }).click();
+    await page.getByLabel("Channel name").fill("later");
+    await page.getByRole("button", { name: "Create channel" }).last().click();
+    await expect(channels(eve.page).getByRole("button", { name: "later", exact: true })).toBeVisible({ timeout: 30_000 });
+    // One whose making stopped once it was there, moved by hand after that.
+    const engine = page.workers().find((w) => ENGINE_WORKER.test(w.url()))!;
+    const entry = (action: object, n: number) =>
+      engine.evaluate((data) => void self.dispatchEvent(new MessageEvent("message", { data })), { id: 900_000 + n, request: { op: "act", action } });
+    const count = () => Number(sql("SELECT max(sequence) FROM governance_log WHERE space = 0"));
+    const made = async (action: object) => {
+      const before = count();
+      await entry(action, before);
+      await expect.poll(count, { timeout: 30_000 }).toBe(before + 1);
+      return before + 1;
+    };
+    const room = await made({ kind: "createCategory", name: "New private channel 0000" });
+    await made({ kind: "setOverwrite", category: room, role: 0, allow: 0, deny: Number(P.viewChannel) });
+    await made({ kind: "createChannel", name: "hushed", voice: false, category: room });
+    const moves = async (to: string) => {
+      await page.getByRole("button", { name: "Edit #hushed" }).click();
+      const settings = page.getByRole("dialog");
+      await settings.getByLabel("Category").selectOption({ label: to });
+      const before = count();
+      await settings.getByRole("button", { name: "Save" }).click();
+      await expect.poll(count, { timeout: 30_000 }).toBeGreaterThan(before);
+      await page.waitForTimeout(2_000);
+      await settings.getByRole("button", { name: "Close" }).click();
+    };
+    // Out of the category it was closed through, once it is closed by itself.
+    await moves("None");
+    await moves("Projects");
+    await page.getByRole("button", { name: "Create channel", exact: true }).click();
+    await page.getByLabel("Channel name").fill("last");
+    await page.getByRole("button", { name: "Create channel" }).last().click();
+    await expect(channels(eve.page).getByRole("button", { name: "last", exact: true })).toBeVisible({ timeout: 30_000 });
+    // Of the category made by hand here, empty to her, she may see the name for a moment.
+    expect((await eve.page.evaluate(() => (globalThis as unknown as { seen: string[] }).seen)).filter((text) => /hush/.test(text))).toEqual([]);
+
+    await expect(page.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /Eve/ })).toHaveCount(0);
+    await channels(page).getByRole("button", { name: "general", exact: true }).click();
+
+    // Someone who manages channels and roles, and is no administrator, sees the one they make.
+    await page.getByRole("button", { name: "Community settings" }).click();
+    await page.getByRole("button", { name: "Roles", exact: true }).click();
+    await page.getByRole("button", { name: "New role…" }).click();
+    await page.getByLabel("New role name").fill("Keepers");
+    await page.getByRole("button", { name: "Create", exact: true }).click();
+    await page.getByRole("button", { name: "Keepers" }).click();
+    for (const name of ["Manage roles", "Manage channels"]) await page.getByRole("checkbox", { name }).check();
+    await page.getByRole("button", { name: "Close" }).click();
+    await page.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /Eve/ }).click();
+    await page.getByRole("checkbox", { name: "Keepers" }).check();
+    await page.getByRole("button", { name: "Close" }).click();
+    await eve.page.getByRole("button", { name: "Create channel", exact: true }).click({ timeout: 30_000 });
+    await eve.page.getByLabel("Channel name").fill("nook");
+    await eve.page.getByRole("checkbox", { name: /^Private/ }).check();
+    await eve.page.getByRole("button", { name: "Create channel" }).last().click();
+    for (const p of [eve.page, page]) await expect(channels(p).getByRole("button", { name: "nook", exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(eve.page.getByRole("dialog")).toHaveCount(0);
+  } finally {
+    for (const context of contexts) await context.close();
+    await end();
+  }
+});
 
 test("in channels a server let someone open, words wait and a call is left, until the person goes on or takes them out", async ({ browser }) => {
   test.setTimeout(240_000);

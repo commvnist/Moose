@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use moose_core::community::{Community, Subject, decode_entry, invite_named};
 use moose_core::identity::RecoveryKey;
 use moose_core::keys::PublicKey;
-use moose_core::permissions::Permissions;
+use moose_core::permissions::{Overwrite, Permissions};
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, Signed, community_entry::Change};
 use serde_json::{Value, json};
@@ -172,7 +172,7 @@ pub fn offer(c: &Community, action: &Value) -> Result<Change, JsError> {
 /// hoist?, mentionable?}`, `{kind: "deleteRole", role}`,
 /// `{kind: "moveRole", role, position}` (1 is just above @everyone),
 /// `{kind: "setMemberRoles", member, roles}`, `{kind: "setOverwrite",
-/// channel, role? | member?, allow, deny}`, `{kind: "unban", member}`,
+/// channel | category, role? | member?, allow, deny}`, `{kind: "unban", member}`,
 /// `{kind: "kick" | "ban", member, reason?}`, `{kind: "timeout", member,
 /// until, reason?}`, `{kind: "revokeInvite", invite}` (its id, as
 /// [`invites`] gives it), `{kind: "setNickname", member, nickname}`,
@@ -272,9 +272,10 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
                 .collect::<Result<_, _>>()?,
         }),
         "setOverwrite" => Change::SetOverwrite(pb::SetOverwrite {
-            target: Some(pb::set_overwrite::Target::Channel(number(
-                action, "channel",
-            )?)),
+            target: Some(match action["category"].as_u64() {
+                Some(category) => pb::set_overwrite::Target::Category(category),
+                None => pb::set_overwrite::Target::Channel(number(action, "channel")?),
+            }),
             subject: Some(match action["role"].as_u64() {
                 Some(role) => pb::set_overwrite::Subject::Role(role),
                 None => pb::set_overwrite::Subject::Member(member(action)?),
@@ -548,14 +549,10 @@ pub fn roles(c: &Community) -> Vec<Value> {
         .collect()
 }
 
-/// The overwrites that apply in a channel (its category's while it is
-/// synced with it): `[{role?, member?, allow, deny}]`.
-pub fn overwrites(c: &Community, channel: u64) -> Vec<Value> {
-    let Some(ch) = c.channels.get(&channel) else {
-        return vec![];
-    };
-    c.overwrites_of(ch)
-        .iter()
+/// The overwrites of a channel or a category: `[{role?, member?, allow,
+/// deny}]`.
+pub fn overwrites(of: &BTreeMap<Subject, Overwrite>) -> Vec<Value> {
+    of.iter()
         .map(|(subject, o)| {
             let mut v = json!({"allow": o.allow.0, "deny": o.deny.0});
             match subject {

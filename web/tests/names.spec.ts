@@ -139,7 +139,7 @@ test("an ordinary edit of a channel whose name can't be read neither writes a na
 });
 
 test("an ordinary edit of a category or role whose name can't be read opens with none and writes none", async ({ page }) => {
-  await open(page, { channels: [channel(1, "plans")], categories: [{ id: 7, name: CLOSED, position: 0 }, { id: 8, name: "Books", position: 1 }] });
+  await open(page, { channels: [channel(1, "plans")], categories: [{ id: 7, name: CLOSED, position: 0, overwrites: [] }, { id: 8, name: "Books", position: 1, overwrites: [] }] });
   await page.getByRole("button", { name: `Edit category ${CLOSED}` }).click();
   const dialog = page.getByRole("dialog", { name: `Edit ${CLOSED}` });
   await expect(dialog.getByLabel("Category name")).toHaveValue("");
