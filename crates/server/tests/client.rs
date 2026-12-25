@@ -3906,9 +3906,41 @@ async fn after_everybody_was_away_nobody_is_asked_while_a_slow_server_owes_who_w
     bob_peer.engine.tick(bob_peer.clock());
     waits(&mut owner_peer, &mut bob_peer, "back again").await;
     assert_eq!(bob_peer.engine.owner_away(general), None);
+    // The person sees what it waits for.
+    assert!(bob_peer.engine.awaits_server(general));
     bob_peer.release_held().await;
     alongside(&mut owner_peer, bob_peer.text(general, "back again")).await;
     assert_eq!(bob_peer.engine.owner_away(general), None);
+    assert!(!bob_peer.engine.awaits_server(general));
+}
+
+#[tokio::test]
+async fn a_text_a_slow_server_holds_up_says_so_after_a_while_and_can_be_taken_back() {
+    let (server, owner, mut owner_peer, bob_peer, general) = with_bob().await;
+    make_private(&server, &owner, general, bob_peer.engine.identity()).await;
+    let mut bob_peer = reconnect(&server, bob_peer, 0, slow_to_say()).await;
+    alongside(&mut owner_peer, bob_peer.until_held()).await;
+    let send = |peer: &mut Peer, text: &str| {
+        let clock = peer.clock();
+        peer.engine.send_text(general, text, clock);
+        let queued = peer.engine.queued();
+        queued.iter().find(|u| u.text.text == text).unwrap().send_id
+    };
+    let taken = send(&mut bob_peer, "never mind");
+    send(&mut bob_peer, "this one");
+    assert!(!bob_peer.engine.awaits_server(general));
+    bob_peer.clock_ahead_ms += 11_000;
+    bob_peer.engine.tick(bob_peer.clock());
+    assert!(bob_peer.engine.awaits_server(general));
+    assert!(bob_peer.engine.take_back(&taken).is_some());
+    assert!(bob_peer.engine.take_back(&taken).is_none());
+    bob_peer.release_held().await;
+    alongside(&mut owner_peer, bob_peer.text(general, "this one")).await;
+    let run = owner_peer.run_for(Duration::from_secs(2));
+    alongside(&mut bob_peer, run).await;
+    let came = |e: &Event| matches!(e, Event::Message(m) if m.text == "never mind");
+    assert!(!owner_peer.events.iter().any(came));
+    assert!(!bob_peer.engine.awaits_server(general));
 }
 
 #[tokio::test]

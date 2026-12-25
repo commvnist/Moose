@@ -465,6 +465,74 @@ test("a group goes on while its owner is away for nine days, once each person sa
   }
 });
 
+/// Opens the app on `page` again, whose question about who in charge was seen
+/// never reaches the server.
+async function unanswered(page: Page) {
+  await page.context().route(ENGINE, async (route) => {
+    const response = await route.fetch({ url: route.request().url().replace(/\/\/[a-z0-9]+\.localhost:/, "//127.0.0.1:") });
+    const headers = { ...response.headers() };
+    for (const h of ["content-encoding", "content-length"]) delete headers[h];
+    // GetAttestations: field 25, empty, the last of its frame.
+    const lost = `(()=>{const send=WebSocket.prototype.send;WebSocket.prototype.send=function(d){const b=d instanceof Uint8Array?d.slice(-3):[];if(b[0]===202&&b[1]===1&&b[2]===0)return;return send.call(this,d)};})();`;
+    await route.fulfill({ status: response.status(), headers, body: lost + (await response.text()) });
+  });
+  await page.reload();
+}
+
+test("a message says that the server doesn't answer, can be removed, and counts at signing out", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const server = new Server(browser, "mute", PORT + 390);
+  try {
+    await server.start();
+    const ada = await server.founded("Book club", "Ada");
+    const ben = await server.joined(await inviteOf(ada), "Book club", "Ben");
+    await adds(ada, `ben@${server.host}`);
+    await accepts(ben, "Ada");
+    await befriended(ada, "Ben");
+    await ada.getByRole("button", { name: "Start a group" }).click();
+    const start = ada.getByRole("dialog", { name: "Start a group" });
+    await start.getByLabel("Group name").fill("Two");
+    await start.getByLabel("Ben").check();
+    await start.getByRole("button", { name: "Start group" }).click();
+    await expect(start).toHaveCount(0, { timeout: 30_000 });
+    const field = (page: Page) => page.getByRole("textbox", { name: "Message Two" });
+    await field(ada).fill("welcome");
+    await field(ada).press("Enter");
+    await goHome(ben);
+    await ben.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Two/ }).click({ timeout: 60_000 });
+    await expect(said(ben, "welcome").first()).toBeVisible({ timeout: 60_000 });
+
+    await unanswered(ben);
+    await expect(field(ben)).toBeVisible({ timeout: 60_000 });
+    for (const text of ["never mind", "this one"]) {
+      await field(ben).fill(text);
+      await field(ben).press("Enter");
+    }
+    const row = (text: string) => ben.locator(".message", { hasText: text });
+    for (const text of ["never mind", "this one"]) await expect(row(text).getByText("Not sent yet: waiting for the server to answer")).toBeVisible({ timeout: 30_000 });
+    await shot(ben, "3-no-answer");
+    await ben.setViewportSize({ width: 390, height: 844 });
+    await shot(ben, "3-no-answer-phone");
+    await ben.setViewportSize({ width: 1280, height: 800 });
+    await row("never mind").getByRole("button", { name: "Remove" }).click();
+    await expect(row("never mind")).toHaveCount(0);
+
+    await ben.getByRole("button", { name: "Settings", exact: true }).click();
+    await ben.getByRole("navigation", { name: "Settings" }).getByRole("button", { name: "Account" }).click();
+    await ben.getByRole("button", { name: "Sign out of this device…" }).first().click();
+    await expect(ben.getByRole("dialog", { name: "Sign out of this device?" }).getByText("1 message you wrote hasn't been sent, and is deleted too.")).toBeVisible();
+
+    // Answered again, it goes by itself, and what was removed doesn't.
+    await ben.context().unroute(ENGINE);
+    await ben.reload();
+    await expect(said(ada, "this one").first()).toBeVisible({ timeout: 60_000 });
+    await expect(said(ada, "never mind")).toHaveCount(0);
+    await expect(row("never mind")).toHaveCount(0);
+  } finally {
+    await server.stop();
+  }
+});
+
 test("nothing is said of an owner away for a day, of the server of a chat across servers, or of saved lists after a sign-in", async ({ browser }) => {
   test.setTimeout(300_000);
   await twoServers(browser, "calm", 330, async (a, b, ada, ben) => {

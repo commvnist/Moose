@@ -21,7 +21,7 @@ use moose_core::gossip::{
 use moose_core::keys::PublicKey;
 use moose_proto::v1::{self as pb, Signed, client_frame::Request};
 
-use crate::{Engine, Event, Notice, Outgoing, Pending};
+use crate::{Engine, Event, Notice, Outgoing, Pending, Queued};
 
 /// How often this member attests while online (ms).
 const ATTEST_EVERY_MS: u64 = 60 * 60 * 1000;
@@ -34,6 +34,9 @@ const HIDDEN_EVERY_SECONDS: u64 = 20 * 60 * 60;
 /// private channels goes on waiting, and the person isn't asked: nobody
 /// knows yet whom the server saw.
 const LOAD_WAIT_MS: u64 = 60_000;
+/// How long a text of this person's may wait for those answers before the
+/// app says so (ms).
+const ASKING_SHOWS_MS: u64 = 10_000;
 
 /// What is written in a channel waits, as nobody in charge was seen for a
 /// week.
@@ -129,13 +132,19 @@ pub(crate) struct Attestations {
     /// reconnect doesn't flash a warning that the stored attestations, or a
     /// returning moderator's own, would clear.
     loaded: bool,
+    /// When this connection began (ms).
+    since_ms: Option<u64>,
+    /// The app was told to look at [`Engine::awaits_server`].
+    told_slow: bool,
     /// The trust last shown.
     shown: Option<Trust>,
 }
 
 impl Attestations {
     /// What a new connection starts from: attestations already heard stay.
-    pub(crate) fn reconnected(&mut self) {
+    pub(crate) fn reconnected(&mut self, now_ms: u64) {
+        self.since_ms = Some(now_ms);
+        self.told_slow = false;
         self.attested_ms = None;
         self.fetched = false;
         self.due_ms = None;
@@ -265,6 +274,55 @@ impl Engine {
         self.update_trust();
         // Texts held until then go, or wait for the person, now.
         self.sync_queued();
+        if self.attestations.told_slow {
+            self.events.push(Event::CommunityChanged);
+        }
+    }
+
+    /// Has the app look at [`Engine::awaits_server`] once that has taken
+    /// long enough to be shown.
+    pub(crate) fn asking_tick(&mut self) {
+        if !self.attestations.told_slow && self.asks_long() {
+            self.attestations.told_slow = true;
+            self.events.push(Event::CommunityChanged);
+        }
+    }
+
+    fn asks_long(&self) -> bool {
+        let a = &self.attestations;
+        !a.answered
+            && a.since_ms
+                .is_some_and(|since| self.now_ms >= since + ASKING_SHOWS_MS)
+    }
+
+    /// Whether something this person wrote in `channel` waits, and has for a
+    /// while, for the server to say who was seen: nothing else tells them
+    /// why it isn't sent.
+    pub fn awaits_server(&self, channel: Id) -> bool {
+        self.asks_long() && self.own_texts(channel).any(|t| self.awaits(channel, t))
+    }
+
+    fn awaits(&self, channel: Id, text: &Queued) -> bool {
+        self.awaiting_trust(channel) && !self.says_nothing(channel, text)
+    }
+
+    /// Drops the text of `send_id` where [`Engine::awaits_server`] has it
+    /// wait, as the person took it back: answers as
+    /// [`Engine::forget_queued`].
+    pub fn take_back(&mut self, send_id: &[u8; 16]) -> Option<Vec<u8>> {
+        let waits = self.channels.keys().any(|&channel| {
+            self.own_texts(channel)
+                .any(|t| t.send_id == *send_id && self.awaits(channel, t))
+        });
+        waits.then(|| self.forget_queued(send_id)).flatten()
+    }
+
+    fn own_texts(&self, channel: Id) -> impl Iterator<Item = &Queued> {
+        let queued = self.channels.get(&channel).into_iter();
+        queued.flat_map(|ch| &ch.outbox).filter_map(|o| match o {
+            Outgoing::Text(t) if t.relay.is_none() && t.deletes.is_empty() => Some(t),
+            _ => None,
+        })
     }
 
     /// An attestation from the server, stored or just made.
@@ -498,6 +556,11 @@ impl Engine {
             .attestations
             .due_ms
             .filter(|_| !self.attestations.loaded);
+        let asking = self
+            .attestations
+            .since_ms
+            .map(|since| since + ASKING_SHOWS_MS)
+            .filter(|_| !self.attestations.answered && !self.attestations.told_slow);
         let counts = |a: &Attested| {
             let from = a.created_at.saturating_sub(ATTESTED_AHEAD_SECONDS);
             from.saturating_mul(1000)
@@ -508,6 +571,7 @@ impl Engine {
             .chain(attest)
             .chain(self.statuses_undecided_until())
             .chain(load)
+            .chain(asking)
             .chain(early)
             .min()
     }

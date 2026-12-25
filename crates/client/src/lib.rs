@@ -3738,7 +3738,7 @@ impl Engine {
         self.names_key_looked = false;
         // Heads are heard again from the next messages.
         self.gossip = Gossip::default();
-        self.attestations.reconnected();
+        self.attestations.reconnected(self.now_ms);
         self.statuses.disconnected();
         self.calls_disconnected();
         self.restoring.disconnected();
@@ -5029,6 +5029,7 @@ impl Engine {
         self.missing_keys_tick();
         self.ask_for_names();
         self.attest_if_due();
+        self.asking_tick();
         self.calls_tick();
         if self.names_retry_at.is_some_and(|at| self.now_ms >= at) {
             self.names_retry_at = None;

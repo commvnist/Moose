@@ -118,7 +118,7 @@ import { answered } from "./drafts";
 import { Composer, type ComposerHandle, type Written } from "./log/Composer";
 import { deliver, forget, ownOf, useOwn, type Own } from "./log/own";
 import { FileCard } from "./log/Files";
-import { failureOf, NotSent, type RowActions } from "./log/MessageRow";
+import { Asking, failureOf, NotSent, type RowActions } from "./log/MessageRow";
 import { LoneMessage, Messages, webhookName, type Common, type Entry, type MessagesHandle } from "./log/Messages";
 import type { FileRef } from "./log/opened";
 import { foldBlocked, keepSame, pendingShown, rowKey } from "./log/rows";
@@ -4139,6 +4139,7 @@ function Conversation({
   const inThread = !!root;
   // Written, and not going out until a notice below is answered.
   const waitsHere = !!channel.opened || !!channel.ownerAway;
+  const unanswered = !!channel.awaitsServer;
   const entries = useMemo<Entry[]>(() => {
     const quoted = (id: number | undefined) => (id === undefined ? undefined : messages.find((m) => m.message.id === id));
     return [
@@ -4151,10 +4152,10 @@ function Conversation({
       ),
       ...pending.map((p) => ({
         shown: pendingShown(p, me ?? "", quoted(p.replyTo)),
-        state: p.failed ? failureOf(p) : waitsHere ? ("held" as const) : online ? ("sending" as const) : ("waiting" as const),
+        state: p.failed ? failureOf(p) : waitsHere ? ("held" as const) : !online ? ("waiting" as const) : unanswered && p.ref ? ("asking" as const) : ("sending" as const),
       })),
     ];
-  }, [messages, pending, me, online, hidden, inThread, gap, waitsHere]);
+  }, [messages, pending, me, online, hidden, inThread, gap, waitsHere, unanswered]);
 
   const hand = (o: Own) => {
     deliver(client, o).catch((e: unknown) => say(e instanceof Error ? e.message : String(e)));
@@ -4657,6 +4658,7 @@ function Conversation({
             pending={pending}
             online={online}
             held={waitsHere}
+            unanswered={unanswered}
             actions={actions}
             all={all}
             members={members}
@@ -4855,6 +4857,7 @@ function Posts({
   pending,
   online,
   held,
+  unanswered,
   actions,
   all,
   members,
@@ -4868,6 +4871,7 @@ function Posts({
   pending: PendingMessage[];
   online: boolean;
   held: boolean;
+  unanswered: boolean;
   actions: RowActions;
   all: ChatMessage[];
   members: Map<string, Member>;
@@ -4893,6 +4897,8 @@ function Posts({
           ))}
           {p.failed ? (
             <NotSent how={failureOf(p)} onRemove={() => actions.discard(p.key)} onRetry={() => actions.retry(p.key)} />
+          ) : unanswered && online && !held && p.ref ? (
+            <Asking onRemove={() => actions.discard(p.key)} />
           ) : (
             <small className="muted">{held ? "Waiting: read the notice below" : online ? "Sending…" : "Waiting for a connection"}</small>
           )}

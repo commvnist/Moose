@@ -856,6 +856,9 @@ export interface Channel {
   /// (`Community.trust`, OwnerAway.tsx): for the person's answer, or, once
   /// they chose so (`waits`), for one of those. `holds`: something waits now.
   ownerAway?: { waits: boolean; holds: boolean } | null;
+  /// Something written there has waited for a while for the server to say who
+  /// in charge was seen, and may never go: it can be removed.
+  awaitsServer?: boolean;
   /// The overwrites that apply here: the category's while synced.
   overwrites: Overwrite[];
   synced: boolean;
