@@ -31,7 +31,7 @@ export function WaitingDialog({
         <p className="muted">
           {waiting.length === 0
             ? "Nobody is waiting. New members show here until a moderator approves them."
-            : "They can read, and can write and speak once you approve them."}
+            : "They can already read every channel that isn't private. They can write and speak once you approve them."}
         </p>
         <Told fresh notice={screen.notice} failures={screen.failures} />
         {waiting.length > 0 && (

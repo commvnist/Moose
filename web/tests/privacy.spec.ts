@@ -1,0 +1,252 @@
+// The Privacy and security page: what its first line says for every state of
+// what it depends on, and the page itself on the built app, with a stand-in
+// for its worker.
+
+import { expect, test, type Page } from "@playwright/test";
+import type { NoticeItem } from "../src/notices";
+import { checksOf, headline, type Facts } from "../src/protection";
+import type { KeyStoreState, Screen, SignedIn } from "../src/protocol";
+import { STRICT_CHOICES, strictOf } from "../src/strict";
+import { watchConsole } from "./console";
+import { baseScreen } from "./fake/screen";
+
+watchConsole();
+
+const shots = process.env.E2E_SHOTS;
+
+const me = { device: "d1", label: "Laptop", issuedAt: 1_700_000_000, current: true };
+const other = { device: "d2", label: "Phone", issuedAt: 1_700_000_000, current: false };
+const here: SignedIn = { id: 1, device: "d1", claims: null, current: true, created: 1, used: 1 };
+const elsewhere: SignedIn = { id: 2, device: null, claims: null, current: false, created: 1, used: 1 };
+
+const home = (devices: object[], lacking: object | null) =>
+  ({
+    friends: [], requests: [], asked: [], conversations: [], conversation: null, dmsAtHome: false, devices,
+    address: "ada@here.example", displayName: "Ada", moved: null, notice: null,
+    passwordChanged: null, newSignIns: null, heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking, signedOut: [],
+  }) as unknown as NonNullable<Screen["home"]>;
+
+const server = (connection: string) =>
+  ({ host: "here.example", name: "Book club", connection, unread: false, mentions: 0, home: true, member: false, out: "never", confirmed: true, heard: true }) as unknown as Screen["servers"][number];
+
+const STORES: (KeyStoreState | "unknown" | null)[] = [
+  null, "unknown", "used", "waits", "none", "failed", "signedOut", "password", "own", "noPassword", "moved", "passkey", "room",
+];
+const notice = (level: NoticeItem["level"]): NoticeItem => ({ id: level, level, name: level, text: level, actions: [] });
+
+test("every combination of states gives the right line, unknowns included", () => {
+  let seen = 0;
+  let well = 0;
+  // One `expect` for each of so many would take minutes.
+  const wrong: string[] = [];
+  for (const vaultLocked of ["yes", "unknown", "signedOut"] as const)
+  for (const recoveryState of ["held", "plain", "copy", "shut", "gone", "unknown"] as Screen["recoveryState"][])
+    for (const devices of [[me], [me, other]])
+      for (const signIns of [null, [here], [here, elsewhere]])
+        for (const connection of ["online", "offline"])
+          for (const store of STORES)
+            for (const forgets of [false, true])
+            for (const asks of [undefined, false, true])
+              for (const lacking of [null, { items: ["friends"], names: "friends" }])
+                for (const reached of [true, false])
+                  for (const standing of [[], [notice("tip")], [notice("act")], [notice("ask"), notice("tip")]]) {
+                    const facts = {
+                      screen: { recoveryState, vaultLocked, home: reached ? home(devices, lacking) : null, servers: [server(connection)] },
+                      signIns,
+                      system: store === null ? null : store === "unknown" ? undefined : { kind: null, state: store },
+                      asks,
+                      forgets,
+                    } as Facts;
+                    const line = headline(standing, checksOf(facts));
+                    const first = standing.find((n) => n.level !== "tip");
+                    const unknown =
+                      !reached || recoveryState === "unknown" || (recoveryState === "held" && vaultLocked === "unknown") || !signIns || connection !== "online" || store === "unknown" || store === "failed" || (store === "none" && asks === undefined);
+                    const todo =
+                      reached &&
+                      (["plain", "copy"].includes(recoveryState) ||
+                        (recoveryState === "held" && vaultLocked === "signedOut") ||
+                        (["shut", "gone"].includes(recoveryState) && devices.length < 2) ||
+                        (connection === "online" && !!signIns && signIns.length > 1) ||
+                        ["waits", "signedOut", "password", "own", "noPassword", "room"].includes(store ?? "") ||
+                        (store === "none" && asks === false) ||
+                        forgets ||
+                        lacking !== null);
+                    const expected = first ? "notice" : todo ? "todo" : unknown ? "unknown" : "protected";
+                    const right =
+                      line.is === expected && (line.is !== "notice" || line.notice === first) && (!("check" in line) || line.check.text !== "");
+                    if (!right) wrong.push(JSON.stringify({ facts, standing, line, expected }));
+                    seen++;
+                    if (line.is === "protected") well++;
+                  }
+  expect(wrong.slice(0, 3)).toEqual([]);
+  expect(seen).toBe(3 * 6 * 2 * 3 * 2 * 13 * 2 * 3 * 2 * 2 * 4);
+  expect(well).toBeGreaterThan(0);
+  expect(headline([], []).is).toBe("unknown");
+});
+
+// -- The page ------------------------------------------------------------------
+
+const lock = { pin: false, digits: false, passkey: null, asks: false, account: false, idle: null, remote: false, remoteOffered: true };
+
+async function open(page: Page, changed: Partial<Screen> = {}, answers: Record<string, unknown> = {}) {
+  const screen = {
+    ...baseScreen(), host: "here.example", atHome: true, vaultLocked: "yes", servers: [server("online")], home: home([me, other], null), ...changed,
+  };
+  await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) =>
+    route.fulfill({
+      contentType: "text/javascript",
+      body: `const answers = { init: { account: true }, lockState: ${JSON.stringify(lock)}, signIns: ${JSON.stringify([here])}, ...${JSON.stringify(answers)} };
+        self.asked = [];
+        onmessage = ({ data: { id, request } }) => {
+          self.asked.push(request);
+          postMessage({ id, reply: { ok: true, value: answers[request.op] ?? null } });
+          if (request.op === "init") postMessage({ type: "screen", change: { set: ${JSON.stringify(screen)} } });
+        };`,
+    }),
+  );
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: "Settings", exact: true }).or(page.getByRole("button", { name: /^Your status and settings/ })).first()).toBeVisible();
+}
+
+async function privacy(page: Page) {
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
+  await dialog.getByRole("button", { name: "Privacy and security", exact: true }).click();
+  return dialog.getByRole("region", { name: "Privacy and security", exact: true });
+}
+
+const askedFor = (page: Page, op: string) =>
+  page.workers()[0].evaluate((op) => (self as unknown as { asked: { op: string }[] }).asked.filter((r) => r.op === op), op);
+
+/// The page in both widths, whole.
+async function look(page: Page, name: string) {
+  if (!shots) return;
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.waitForTimeout(300);
+    await page.screenshot({ path: `${shots}/${name}-${width}.png` });
+  }
+  await page.setViewportSize({ width: 1280, height: 900 });
+}
+
+test("the page says that all is well once everything it goes by is", async ({ page }) => {
+  await open(page);
+  const its = await privacy(page);
+  const line = its.getByRole("region", { name: "How you're protected" });
+  await expect(line).toContainText("You're protected");
+  for (const name of ["Getting back in", "Where you're signed in", "Who can reach you", "What others learn", "Advanced"]) {
+    await expect(its.getByRole("heading", { name, exact: true })).toHaveCount(1);
+  }
+  await look(page, "160-protected");
+});
+
+test("the page names what couldn't be checked, and doesn't say that all is well", async ({ page }) => {
+  await open(page, {}, { signIns: null });
+  const line = (await privacy(page)).getByRole("region", { name: "How you're protected" });
+  await expect(line).toContainText("Not everything could be checked");
+  await expect(line).not.toContainText("You're protected");
+  await look(page, "160-unknown");
+});
+
+test("the most serious notice shows alone over the app, and all of them on the page", async ({ page }) => {
+  const heard = { ...home([me, other], null), heardKeys: true, lockLeft: true } as unknown as Screen["home"];
+  await open(page, { home: heard });
+  await expect(page.getByRole("region", { name: "Did you change your keys?" })).toHaveCount(1);
+  await expect(page.getByRole("region", { name: "This device isn't locked" })).toHaveCount(0);
+  await look(page, "161-one-notice");
+  const line = (await privacy(page)).getByRole("region", { name: "How you're protected" });
+  await expect(line).toContainText("One thing to do");
+  await expect(line).toContainText("Did you change your account's keys?");
+  await expect(line.getByRole("list", { name: "Other notices" })).toContainText("This device isn't locked here yet.");
+  await look(page, "161-notices");
+});
+
+test("a question about the account doesn't wait behind the disk, the server or a missing password", async ({ page }) => {
+  await page.addInitScript(() => {
+    (globalThis as unknown as { mooseDesktop: unknown }).mooseDesktop = { onMuteKey: () => () => {}, setMuteKey: async () => true, freeSpace: async () => ({ bytes: 1e8 }) };
+  });
+  const at = { ...home([me], null), noPassword: true } as unknown as NonNullable<Screen["home"]>;
+  await open(page, { home: at });
+  await expect(page.getByRole("region", { name: "This computer's disk" })).toBeVisible();
+  for (const change of ["newSignIns", "passwordChanged"]) {
+    await page.unrouteAll();
+    await open(page, { home: { ...at, [change]: { ids: [1], at: 1_700_000_000, device: "Phone" } } as unknown as Screen["home"] });
+    await expect(page.locator(".shell > .banner")).toHaveCount(1);
+    await expect(page.getByRole("region", { name: /^(New sign-in|Your password)/ })).toBeVisible();
+    await expect(page.getByRole("region", { name: "This computer's disk" })).toHaveCount(0);
+  }
+});
+
+test("each stricter choice stands with its cost, and is made alone or with all others", async ({ page }) => {
+  await open(page);
+  await (await privacy(page)).getByRole("button", { name: "Make this stricter…" }).click();
+  const dialog = page.getByRole("dialog", { name: "Make this stricter" });
+  const boxes = dialog.getByRole("checkbox");
+  await expect(boxes).toHaveCount(STRICT_CHOICES.length);
+  for (const label of await dialog.locator("label.toggle").all()) await expect(label.locator("small")).not.toBeEmpty();
+  await look(page, "162-stricter");
+  await dialog.getByRole("checkbox", { name: "No friend requests from strangers" }).click();
+  await expect.poll(() => askedFor(page, "strict")).toEqual([{ op: "strict", choices: ["noStrangers"], on: true }]);
+  await dialog.getByRole("button", { name: "Turn all on" }).click();
+  await expect.poll(async () => (await askedFor(page, "strict")).at(-1)).toEqual({ op: "strict", choices: [...STRICT_CHOICES], on: true });
+});
+
+test("a choice about the lock asks for a PIN on a device without one", async ({ page }) => {
+  const strict = strictOf([{ choice: "lockAway", addedAt: 1 }]);
+  await open(page, { strict });
+  await expect(page.getByRole("region", { name: "Finish making this device stricter" })).toContainText("needs a PIN or password");
+  await page.unrouteAll();
+  await open(page, { strict }, { lockState: { ...lock, pin: true, digits: true, asks: true } });
+  await (await privacy(page)).getByRole("combobox", { name: "Lock again after" }).waitFor();
+  await expect(page.getByRole("combobox", { name: "Lock again after" })).toBeDisabled();
+  await expect(page.getByText("Finish making this device stricter")).toHaveCount(0);
+});
+
+// -- Notifications ---------------------------------------------------------------
+
+const talk = { ...home([me], null), conversations: [{ key: "k", kind: "direct", name: "Bea", host: "here.example", other: null, unread: false, count: 0, muted: false, call: null, replaced: false, mentions: 0, heard: true }] } as unknown as Screen["home"];
+const off = { on: false, text: true, levels: {}, push: null, refused: [] };
+
+/// `says`: what the browser's own question is answered with.
+async function browserAsks(page: Page, says: NotificationPermission) {
+  await page.addInitScript((says) => {
+    const at = globalThis as unknown as { questions: number; Notification: unknown };
+    at.questions = 0;
+    at.Notification = class {
+      static permission = "default";
+      static async requestPermission() {
+        at.questions++;
+        return (this.permission = says);
+      }
+    };
+  }, says);
+}
+
+test("notifications are offered once, with the first conversation, and refusing ends it", async ({ page }) => {
+  await browserAsks(page, "granted");
+  const offer = page.getByRole("region", { name: "Notifications" });
+  await open(page, { notify: off });
+  await expect(page.getByRole("button", { name: "Settings", exact: true })).toBeVisible();
+  await expect(offer).toHaveCount(0);
+  await page.unrouteAll();
+  await open(page, { notify: off, home: talk });
+  await expect(offer).toContainText("Get notified when someone writes to you?");
+  await look(page, "163-notify-offer");
+  expect(await page.evaluate(() => (globalThis as unknown as { questions: number }).questions)).toBe(0);
+  await offer.getByRole("button", { name: "No thanks" }).click();
+  await expect(offer).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Settings", exact: true })).toBeVisible();
+  await page.waitForTimeout(500);
+  await expect(offer).toHaveCount(0);
+  expect(await askedFor(page, "notify")).toEqual([]);
+});
+
+test("only a press on the offer turns notifications on", async ({ page }) => {
+  await browserAsks(page, "granted");
+  await open(page, { notify: off, home: talk });
+  expect(await askedFor(page, "notify")).toEqual([]);
+  await page.getByRole("region", { name: "Notifications" }).getByRole("button", { name: "Turn on" }).click();
+  await expect.poll(() => askedFor(page, "notify")).toEqual([{ op: "notify", on: true }]);
+  await expect(page.getByRole("region", { name: "Notifications" })).toHaveCount(0);
+});

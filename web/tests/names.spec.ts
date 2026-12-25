@@ -91,7 +91,7 @@ const GIVE = "Give new names…";
 
 test("everything is named anew beside others only from the dialog that says so", async ({ page }) => {
   await open(page, { mayNameAnew: true });
-  await expect(page.getByText("or you can name everything anew.")).toBeVisible();
+  await expect(page.getByText("If nobody has them any more, name everything anew.")).toBeVisible();
   await look(page, "92-names-anew", true);
   await page.getByRole("button", { name: GIVE }).click();
   const dialog = page.getByRole("dialog", { name: "Give new names" });
@@ -139,7 +139,7 @@ test("an ordinary edit of a channel whose name can't be read neither writes a na
 });
 
 test("an ordinary edit of a category or role whose name can't be read opens with none and writes none", async ({ page }) => {
-  await open(page, { channels: [channel(1, "plans")], categories: [{ id: 7, name: CLOSED, position: 0 }, { id: 8, name: "Books", position: 1 }] });
+  await open(page, { channels: [channel(1, "plans")], categories: [{ id: 7, name: CLOSED, position: 0, overwrites: [] }, { id: 8, name: "Books", position: 1, overwrites: [] }] });
   await page.getByRole("button", { name: `Edit category ${CLOSED}` }).click();
   const dialog = page.getByRole("dialog", { name: `Edit ${CLOSED}` });
   await expect(dialog.getByLabel("Category name")).toHaveValue("");
@@ -158,7 +158,7 @@ test("an ordinary edit of a category or role whose name can't be read opens with
 
 test("who manages roles alone is offered new names for those alone", async ({ page }) => {
   await open(page, { mayNameAnew: true, permissions: permissionsOf("manageServer", "manageRoles") });
-  await expect(page.getByText("or you can name the roles anew.")).toBeVisible();
+  await expect(page.getByText("If nobody has them any more, name the roles anew.")).toBeVisible();
   await page.getByRole("button", { name: GIVE }).click();
   await expect(page.getByRole("dialog", { name: "Give new names" }).getByRole("textbox")).toHaveCount(1);
   await expect(page.getByLabel("Role", { exact: true })).toBeVisible();
@@ -167,7 +167,7 @@ test("who manages roles alone is offered new names for those alone", async ({ pa
 test("who may not name the channels isn't told that they can", async ({ page }) => {
   for (const permissions of [permissionsOf("manageServer"), 0]) {
     await open(page, { mayNameAnew: permissions !== 0, permissions });
-    await expect(page.getByText("A message from another member brings them back.")).toBeVisible();
+    await expect(page.getByText("The names here come with the next message someone else writes.")).toBeVisible();
     await expect(page.getByRole("button", { name: GIVE })).toHaveCount(0);
   }
 });
@@ -175,7 +175,7 @@ test("who may not name the channels isn't told that they can", async ({ page }) 
 test("a member who manages nothing starts the names anew once nobody came for long, and everyone sees who did", async ({ page }) => {
   const START = "Start names anew…";
   await open(page, { permissions: 0, nameAnewAt: Date.now() + 2 * 86_400_000 });
-  await expect(page.getByText(/If nobody who can read them comes, you can start them anew on /)).toBeVisible();
+  await expect(page.getByText(/If nobody comes who has them, you can start new ones on /)).toBeVisible();
   await expect(page.getByRole("button", { name: START })).toHaveCount(0);
   await look(page, "121-names-wait", true);
   await open(page, { permissions: 0, nameAnewAt: Date.now() + 9_000 });

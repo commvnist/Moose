@@ -169,7 +169,7 @@ export function SetupCard({ screen, onInvite }: { screen: Screen; onInvite?: () 
     if (step === "invite") onInvite?.();
     else if (step === "data") {
       dataSeen();
-      openSettings("devices");
+      openSettings("device");
     } else setOpen(step);
   };
   return (

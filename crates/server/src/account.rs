@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use hmac::{Hmac, Mac};
-use moose_core::account::{RecoveryOrder, Suite, verify_session_proof};
+use moose_core::account::{RecoveryOrder, Suite, verify_notice_answer, verify_session_proof};
 use moose_core::address;
 use moose_core::community::{Hash, invite_code_hash};
 use moose_core::identity::{self, IdentityError, KnownIdentity};
@@ -2552,6 +2552,11 @@ pub struct AccountNotices {
 #[derive(Serialize, Deserialize, Debug)]
 pub struct NoticesSeen {
     pub ids: Vec<i64>,
+    /// The device's signature over `ids`
+    /// (`moose_core::account::sign_notice_answer`), unpadded base64url:
+    /// answers for the account's other devices too. Apps up to 0.15 send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 /// Tells every other session of `name`, now and at later sign-ins, that
@@ -2660,6 +2665,7 @@ pub async fn notices(
                     row_number() OVER (PARTITION BY n.kind ORDER BY n.id DESC) AS nth
              FROM account_notices n JOIN account_sessions own ON own.token_hash = $2
              WHERE n.name = $1 AND n.session <> $2 AND n.at > now() - make_interval(days => $3)
+               AND n.answered_by IS NULL
                AND (n.kind <> 'sign-in' OR n.at > own.created_at OR EXISTS (
                    SELECT 1 FROM listed_devices l JOIN home_accounts a USING (identity_key)
                    WHERE a.name = n.name AND l.device_key = own.proved_device
@@ -2691,7 +2697,8 @@ pub async fn notices(
 
 /// `POST /v1/account/notices/seen`: this session answered `ids`, for good
 /// where it showed the key of its device; the account's others are still
-/// told.
+/// told. But a sign-in is answered for all of them by one that was on the
+/// account before it and signs its answer.
 pub async fn notices_seen(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -2713,7 +2720,55 @@ pub async fn notices_seen(
     .bind(&body.ids)
     .execute(&app.pool)
     .await?;
+    if let Some(signature) = &body.signature
+        && let Some(identity) =
+            answer_for_all(&app, &name, &headers, &body.ids, &decode_b64(signature)?).await?
+    {
+        account_changed(&app, identity);
+    }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Has the sign-ins among `ids` answered for every device of `name`, as the
+/// asking session's device signed: only those of devices listed after it, or
+/// not at all, as whoever signed in could otherwise answer for the person. One that isn't on
+/// the account any more answers nothing. Gives the account's key where that
+/// changed what the others are told.
+async fn answer_for_all(
+    app: &App,
+    name: &str,
+    headers: &HeaderMap,
+    ids: &[i64],
+    signature: &[u8],
+) -> Result<Option<PublicKey>, Failure> {
+    let mut tx = app.pool.begin().await?;
+    lock_account(&mut tx, name, headers).await?;
+    let Some(device) = proved_device(&mut tx, name, headers).await? else {
+        return Ok(None);
+    };
+    let key = PublicKey::from_bytes(&device).map_err(|_| Failure::malformed())?;
+    verify_notice_answer(&key, signature, &app.config.domain, ids)
+        .map_err(|_| Failure::malformed())?;
+    let Some(document) = account_document(&mut tx, name).await? else {
+        return Ok(None);
+    };
+    let answered = sqlx::query(
+        "UPDATE account_notices n SET answered_by = $2 FROM listed_devices l
+         WHERE n.name = $1 AND n.kind = 'sign-in' AND n.id = ANY($3) AND n.answered_by IS NULL
+           AND l.identity_key = $4 AND l.device_key = $2
+           AND l.listed_at < LEAST(n.at, (
+               SELECT t.listed_at FROM listed_devices t
+               WHERE t.identity_key = $4 AND t.device_key = n.device_key))",
+    )
+    .bind(name)
+    .bind(&device)
+    .bind(ids)
+    .bind(document.identity_key.as_bytes().as_slice())
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok((answered > 0).then_some(document.identity_key))
 }
 
 // -- Signed-in account -----------------------------------------------------

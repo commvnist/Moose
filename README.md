@@ -74,6 +74,9 @@ and Caddy (for HTTPS).
   device, change your account's keys with your recovery key, replace the
   recovery key itself, and move your account to another server you belong
   to.
+- **One page for privacy and security.** Its first line says that you're
+  protected, or names the one thing to do. "Make this stricter…" there lists
+  what people at higher risk can hold tighter, each choice with its cost.
 - **Device lock.** Lock what a device keeps with a PIN or a passkey.
   With remote wipe on, the device also needs your home server to unlock,
   so removing it from your account, or 10 wrong tries, leaves its data
@@ -121,7 +124,8 @@ is wrong, and every setting.
 - **Web.** Every server serves the web app at its own address, such as
   `https://chat.example.org`.
   - As the server's owner, open the link the install printed, then name
-    your community and yourself. Use **Invite people** to make invite links.
+    your community and yourself. **Invite people** gives you a link that
+    works for 7 days; **Options** has others, also one that doesn't expire.
   - As a new user, open an invite link, type what people should call you,
     and choose a password (or **Use a passkey instead**). That server
     becomes your home. On a server whose owner turned on open sign-up,
@@ -131,6 +135,8 @@ is wrong, and every setting.
     recovery key.
   - Already have an account on another server? On the invite page, enter
     your address (`you@your.server`); you join from your own server's app.
+  - Rather use the desktop or Android app? The invite page offers the one for
+    your system, from this project's releases, and opens the invite in it.
   - Add a friend by their address under **Home**; join more servers with
     **Add a server**.
 - **Desktop.** On first start, type your server's name (`chat.example`) to
@@ -146,8 +152,9 @@ is wrong, and every setting.
 
 The desktop and Android apps sign in with a password; passkeys are web
 only for now. With only a passkey, sign in with it in a browser and link the
-app from there, or set a password under Settings › Account. Releases from 0.9 on have both, except for macOS; their READMEs
-say how to install them, and how to build them from source.
+app from there, or set a password under Settings › Privacy and security.
+Each release has both, except for macOS; their READMEs say how to install
+them, and how to build them from source.
 
 ## What Moose can't do
 
@@ -166,7 +173,7 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
   them work together with whoever runs your server. So can whoever runs that
   server alone, if most of these friends use its website or have a password
   there that can be guessed. Choose nobody who runs it. You choose them under
-  Settings › Account, and only if you want to.
+  Settings › Privacy and security, and only if you want to.
 - **A stolen phone that is still signed in** can stop your friends from
   helping. It can remove them within 7 days if you're signed in nowhere else.
 - **A removed device still knows your account's keys** until you use "Change
@@ -220,13 +227,10 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
   device's disk is nearly full. Safari does so after 7 days without a visit,
   unless Moose is on the Home Screen or in the Dock. A page can't see how much
   room the device has. The desktop app warns you, and the Android app stops in
-  time. Settings › Devices says what helps.
+  time. Settings › Privacy and security says what helps.
 - **After you lock a device,** traces of the old key can stay in the browser's
   files for a while. That is so in the Android app too; the desktop app clears
   them after its next two starts.
-- **An invite to a server in private mode** can't be passed on to your own app
-  if your account is on another server: copy the link and paste it there,
-  under "Add a server".
 
 **Servers**
 
@@ -407,8 +411,7 @@ getting over a power cut or a full disk.
   with push to talk also while the key isn't held. That takes about 60 MB
   an hour for each person you hear, and the same for what you send.
   They can tell whether you are muted, and when your camera or screen is
-  on; the size of a picture follows how much moves in it. The others in the
-  call must have 0.14 or later for theirs to be sent so.
+  on; the size of a picture follows how much moves in it.
 - **Who wrote a message.** In a community's channels the app sends
   messages without telling the server who wrote them, and so with files
   and messages that mention someone. The server does learn which members
@@ -416,8 +419,8 @@ getting over a power cut or a full disk.
   its files are, roughly. It is told the sender in a channel with slow
   mode, of a pin, of a webhook's message that an app passes on, when an app
   asks for a channel's keys or a part of the member list's log or passes them
-  on (which it keeps no record of since 0.15), and where it runs a version
-  before 0.14 or gives the app no way to send without. By the time and the
+  on (which it keeps no record of), and where it gives the app no way to
+  send without. By the time and the
   network address, whoever runs a server can often tell the sender of the
   others too.
 
@@ -425,9 +428,8 @@ getting over a power cut or a full disk.
   message as it arrives, and uses that to check that they may. It doesn't
   keep it: the stored message, the copies other servers hold and new
   backups don't say who wrote it. Someone who controls the server while
-  you write can still see it, and so can a server running a version
-  before 0.10. A channel in slow mode is the exception, and so is a
-  message from an app older than 0.7: there the sender is kept with it.
+  you write can still see it. A channel in slow mode is the exception:
+  there the sender is kept with the message.
   So that nobody fills the server's space for files alone, it remembers, in
   memory only, how many megabytes of files each person sent in the last 30
   to 60 days.

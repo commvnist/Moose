@@ -92,7 +92,7 @@ export function HelpersSetting({ screen, home, onDistrust }: { screen: Screen; h
             : "For when you lose your password, your devices and your recovery key. Most of the friends you choose must agree."
         }
       >
-        <button type="button" aria-label="Choose friends who can get you back in…" onClick={() => setOpen("choose")}>
+        <button type="button" aria-label={set ? "Choose again who can get you back in…" : "Choose friends who can get you back in…"} onClick={() => setOpen("choose")}>
           {set ? "Choose again…" : "Choose…"}
         </button>
       </Setting>
@@ -619,7 +619,7 @@ export function HelperNotices({ screen, home }: { screen: Screen; home: HomeScre
   const remove = {
     label: "Remove them",
     dialog: (close: () => void) => (
-      <DropHelper screen={screen} name={null} slot={null} onDistrust={() => openSettings("account")} onClose={close} />
+      <DropHelper screen={screen} name={null} slot={null} onDistrust={() => openSettings("keys")} onClose={close} />
     ),
   };
   const again = { label: "Choose again", dialog: (close: () => void) => <ChooseHelpers screen={screen} home={home} onClose={close} /> };

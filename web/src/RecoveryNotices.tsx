@@ -37,7 +37,7 @@ export function RecoveryNotices({ screen }: { screen: Screen }) {
         {
           label: "Open settings",
           run: () => {
-            openSettings("account");
+            openSettings("keys");
             return client.request({ op: "copyEndSeen" });
           },
         },
@@ -50,7 +50,7 @@ export function RecoveryNotices({ screen }: { screen: Screen }) {
       level: "ask",
       name: "This device's data",
       text: `This browser deletes what is here, your messages too, after 7 days without a visit. To keep it, add ${APP} to your Home Screen or Dock and sign in there.`,
-      actions: [{ label: "See how", run: () => openSettings("devices") }],
+      actions: [{ label: "See how", run: () => openSettings("device") }],
       later: laterFor,
     },
   );

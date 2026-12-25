@@ -193,6 +193,25 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   text-align: left;
 }
 
+/* The apps, below an invite's form: a link to a line. */
+.offer-app {
+  display: grid;
+  justify-items: center;
+  gap: var(--space-8);
+  margin-top: var(--space-24);
+  padding-top: var(--space-16);
+  border-top: 1px solid var(--line);
+}
+
+.offer-app > .to-app {
+  padding: var(--space-4);
+}
+
+.to-app {
+  color: var(--accent);
+  text-underline-offset: 3px;
+}
+
 /* One grid for every part of the sidebar: what leads a row is centred
    --edge from the left, and what ends one, a button or a count, --edge
    from the right. A button there is --slot wide. */
@@ -2895,4 +2914,54 @@ kbd {
     font-size: var(--text-sm);
     line-height: var(--line-sm);
   }
+}
+
+/* The first line of the Privacy and security page: what to do, if anything. */
+.standing {
+  display: grid;
+  gap: var(--space-8);
+  padding: var(--space-16);
+  border-radius: var(--corner-8);
+  background: var(--warning-soft);
+}
+
+.standing.ok {
+  background: var(--success-soft);
+}
+
+.standing :is(p, ul) {
+  margin: 0;
+}
+
+.standing ul {
+  display: grid;
+  gap: var(--space-12);
+  padding: 0;
+  list-style: none;
+}
+
+.standing-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.standing.ok .standing-line {
+  color: var(--success);
+}
+
+.standing-item {
+  display: grid;
+  gap: var(--space-8);
+  justify-items: start;
+}
+
+/* In place of a name that is still to come. */
+.name-away {
+  position: relative;
+  display: inline-block;
+  width: 6em;
+  height: 0.75em;
+  border-radius: var(--corner-6);
+  background: var(--line);
 }
