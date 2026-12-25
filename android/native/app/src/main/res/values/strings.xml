@@ -31,6 +31,9 @@
     <string name="notice_not_you">Not you? Open Moose now.</string>
     <string name="notice_stopped">Notifications have stopped</string>
     <string name="notice_stopped_why">Open Moose to start them again.</string>
+    <string name="finger_title">Unlock Moose</string>
+    <string name="finger_first">Turn on unlocking with your finger or face</string>
+    <string name="finger_pin">Use PIN or password</string>
     <string name="line_channel">Waiting for messages</string>
     <string name="line_title">Moose is waiting for messages</string>
     <string name="line_hide">Android shows this while Moose stays connected to your server. To hide it, tap here and turn it off: messages still come.</string>

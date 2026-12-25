@@ -63,6 +63,8 @@ export type Request =
   /// PRF output (base64url) for the lock's salt.
   | { op: "unlock"; pin: string }
   | { op: "unlock"; prf: string }
+  /// By a finger or face: the bytes the phone opened for it (base64).
+  | { op: "unlock"; finger: string }
   /// Asks the system's key store again; answers as `init` does.
   | { op: "unlockAgain" }
   /// Goes on to the other ways while the system's key store hasn't answered;
@@ -85,12 +87,16 @@ export type Request =
   /// off. `current` proves a way set now, when one is.
   | {
       op: "lockSet";
-      current?: { pin: string } | { prf: string };
+      current?: { pin: string } | { prf: string } | { finger: string };
       pin: { pin: string } | "keep" | null;
       passkey: LockPasskey | "keep" | null;
       /// Remote wipe on or off; left out, as it is.
       remote?: boolean;
     }
+  /// Has a finger or face the phone knows open this device too, or no
+  /// longer: 32 bytes it gives back only then, and what it made of them
+  /// (base64).
+  | { op: "lockFinger"; current: { pin: string }; finger: { opened: string; sealed: string } | null }
   /// How the system's key store and this device stand. The system may ask the
   /// person for a password first.
   | { op: "systemState" }
@@ -106,7 +112,7 @@ export type Request =
   /// was opened with.
   | {
       op: "systemSet";
-      current?: { pin: string } | { byAccount: true };
+      current?: { pin: string } | { finger: string } | { byAccount: true };
       pin: { pin: string } | "keep" | null;
       asks: boolean;
       /// Remote wipe on or off; left out, as it is.
@@ -1821,6 +1827,8 @@ export interface LockedWays {
   remote?: string;
   pin?: { digits: boolean };
   passkey?: { credentialId: string; salt: string };
+  /// A finger or face the phone knows, by what it sealed (base64url).
+  finger?: { sealed: string };
   /// Signing in to the account does.
   account?: true;
   /// The system's key store had a part in opening it, and gave nothing.
@@ -1846,6 +1854,8 @@ export interface LockState {
   /// That is a PIN, of digits only.
   digits: boolean;
   passkey: { credentialId: string; salt: string } | null;
+  /// A finger or face opens it too.
+  finger?: true;
   /// Something is asked for each time the app opens.
   asks: boolean;
   /// Signing in to the account opens this device too.

@@ -127,6 +127,7 @@ import { mentionOptions } from "./mentions";
 import { KEEPER, KEYRING_AWAY, likelyStore, upper } from "./keyStore";
 import { inApp, useKeyStoreSlow } from "./system";
 import { forgetOldNames, useTypedName } from "./typedName";
+import { finger, NoFinger } from "./finger";
 import { clearBrowser, noPushes, useNotifications, useOpenedFor } from "./notify";
 import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./protocol";
 import { known, lastActivity, pinned, refOf, repliesOf, replyCount, replyCounts, topLevel } from "./threads";
@@ -1204,7 +1205,7 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
     account: boolean;
     tries: number;
     total: number;
-    proof: { pin: string } | { prf: string };
+    proof: { pin: string } | { prf: string } | { finger: string };
   } | null>(null);
   const passkey = locked.passkey;
   // With a passkey, the PIN is the fallback, shown on request.
@@ -1237,18 +1238,24 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
         setTrying(false);
       });
   };
-  const open = (request: { op: "unlock"; pin: string } | { op: "unlock"; prf: string }) =>
+  // Until the phone says that it never opens again: then it goes from the
+  // lock too, with the PIN that opens it.
+  const [sealed, setSealed] = useState(finger && locked.finger?.sealed);
+  const open = (request: { op: "unlock"; pin: string } | { op: "unlock"; prf: string } | { op: "unlock"; finger: string }) =>
     client
       .request<Opened & { wrongTries: number; totalTries: number }>(request)
-      .then((r) => {
+      .then(async (r) => {
         if (r.kept) seedSteps(r.kept);
+        if (finger && locked.finger && !sealed && "pin" in request) {
+          await client.request({ op: "lockFinger", current: request, finger: null }).catch((e: unknown) => console.warn("moose: a finger stays in the lock:", e));
+        }
         if (r.wrongTries === 0 && r.totalTries < WARN_TRIES) return onOpen(r.account);
         setBusy(false);
         setWarned({
           account: r.account,
           tries: r.wrongTries,
           total: r.totalTries,
-          proof: "pin" in request ? { pin: request.pin } : { prf: request.prf },
+          proof: "pin" in request ? { pin: request.pin } : "finger" in request ? { finger: request.finger } : { prf: request.prf },
         });
       })
       .catch((err: Error) => {
@@ -1281,6 +1288,33 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
       },
     );
   };
+  const unlockWithFinger = () => {
+    if (!finger || !sealed) return;
+    setBusy(true);
+    setError(null);
+    finger.open(sealed).then(
+      (opened) => open({ op: "unlock", finger: opened }),
+      (err: Error) => {
+        // Dismissed, the PIN below is what is left.
+        if (!(err instanceof NoFinger && err.cancelled)) setError(err.message);
+        if (err instanceof NoFinger && err.changed) setSealed(null);
+        setBusy(false);
+      },
+    );
+  };
+  // Asked for by itself, once, as soon as the person sees this.
+  const fingerAsked = useRef(false);
+  useEffect(() => {
+    if (!sealed) return;
+    const look = () => {
+      if (fingerAsked.current || document.visibilityState !== "visible") return;
+      fingerAsked.current = true;
+      unlockWithFinger();
+    };
+    look();
+    document.addEventListener("visibilitychange", look);
+    return () => document.removeEventListener("visibilitychange", look);
+  }, []);
   if (warned) {
     const near = warned.total >= WARN_TRIES;
     const reset = () => {
@@ -1288,7 +1322,7 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
       setError(null);
       client
         .request(
-          locked.kept && "pin" in warned.proof
+          locked.kept && !("prf" in warned.proof)
             ? { op: "systemSet", current: warned.proof, pin: "keep", asks: true }
             : {
                 op: "lockSet",
@@ -1346,6 +1380,11 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
         <p className="muted">Remote wipe is on: unlocking asks your home server, {locked.remote}.</p>
       )}
       <div className="stack sign-in">
+        {sealed && (
+          <button type="button" className="primary" onClick={unlockWithFinger} disabled={busy}>
+            Unlock with your finger or face
+          </button>
+        )}
         {passkey && (
           <button type="button" className="primary" onClick={unlockWithPasskey} disabled={busy}>
             {busy && !withPin ? "Unlocking…" : "Unlock with your passkey"}
@@ -1378,11 +1417,11 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
                 value={pin}
                 onChange={(e) => setPin(e.target.value)}
                 autoComplete="off"
-                autoFocus
+                autoFocus={!sealed}
                 disabled={busy}
               />
             </label>
-            <button className="primary" type="submit" disabled={busy || !pin}>
+            <button className={sealed ? undefined : "primary"} type="submit" disabled={busy || !pin}>
               {busy ? "Unlocking…" : "Unlock"}
             </button>
           </form>

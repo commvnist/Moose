@@ -74,7 +74,8 @@ and Caddy (for HTTPS).
   device, change your account's keys with your recovery key, replace the
   recovery key itself, and move your account to another server you belong
   to.
-- **Device lock.** Lock what a device keeps with a PIN or a passkey.
+- **Device lock.** Lock what a device keeps with a PIN or a passkey, and on
+  Android open it with your fingerprint or face.
   With remote wipe on, the device also needs your home server to unlock,
   so removing it from your account, or 10 wrong tries, leaves its data
   unopenable.

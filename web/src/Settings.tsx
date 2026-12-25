@@ -23,6 +23,8 @@ import { Cancelled, NoPrf, lockPasskeyPrf, lockSalt, makeLockPasskey, makePasske
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
 import { phoneMove } from "./phoneMove";
+import { phonePasskey } from "./phonePasskey";
+import { FingerprintLock } from "./phoneSettings";
 import { canPreview, setPreviewSetting, usePreviewSetting } from "./previews";
 import { NewRecoveryKey, ProfileSettings } from "./profiles";
 import type { HomeScreen, KeyStoreState, LockState, Request, Screen, ServerTab, SignedIn, SystemState } from "./protocol";
@@ -1050,6 +1052,7 @@ function KeptDevice({ state, kind: told, onChanged }: { state: LockState; kind: 
           <small className="muted">For a password or a PIN, before anything here can be read.</small>
         </span>
       </label>
+      <FingerprintLock client={client} state={state} onChanged={onChanged} />
       {state.asks && <LockAgain idle={state.idle} onIdle={(idle) => void run(() => saveIdle(idle).then(onChanged))} />}
       {state.asks && (state.remote || state.remoteOffered) && (
         <Setting name="Remote wipe" about={REMOTE_ABOUT}>
@@ -1201,7 +1204,8 @@ function DeviceLock() {
   };
   useEffect(() => {
     void read();
-    void passkeysLikely().then(setOffered);
+    // On a phone, its fingerprint or face does that (FingerprintLock).
+    if (!phonePasskey) void passkeysLikely().then(setOffered);
   }, []);
   if (!state) return null;
   const heading = <h4 className="dialog-section">{inApp ? "This device's data" : "Lock this device"}</h4>;
@@ -1380,6 +1384,7 @@ function DeviceLock() {
                 {state.pin ? "Change…" : "Add…"}
               </button>
             </Setting>
+            <FingerprintLock client={client} state={state} onChanged={read} />
             {state.passkey && state.pin && (
               <Setting name="Passkey" about="Opens the app, with your PIN or password as the other way in.">
                 <button type="button" aria-label="Remove the passkey…" onClick={() => setMode("removePasskey")}>

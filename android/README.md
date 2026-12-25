@@ -146,6 +146,11 @@ Once the person locks the device (Settings › Lock this device), its key
 is kept only wrapped under a PIN or passphrase (record 0007), the same
 code as the website's.
 
+With a PIN set, a finger or face can open the app too (`FingerBridge.java`). It
+opens a secret that is sealed under a key of the Android Keystore; the key wants
+a finger or face of Android's strong class for each use, never the phone's own
+PIN, and is void once a finger is added or removed. The page asks for the PIN then.
+
 The page can have the phone seal a secret of 32 bytes and open it again
 (`SystemKey.java`), under a key in the Android Keystore that never leaves it,
 in the phone's security chip where there is one. What was sealed opens only on

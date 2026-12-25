@@ -56,7 +56,7 @@ public class MainActivity extends BridgeActivity {
         servers = new Servers(this);
         updates = new Updates(this);
         Questions questions = new Questions(this);
-        client = new AppWebViewClient(bridge, this, servers, new PushPhone(this, questions));
+        client = new AppWebViewClient(bridge, this, servers, new PushPhone(this, questions), new FingerPhone(this));
         bridge.setWebViewClient(client);
         call = new InCall(this, bridge.getWebView(), questions, () -> room.left(), () -> room.restart());
         home = new HomeNetwork(this, bridge.getWebView(), questions);
