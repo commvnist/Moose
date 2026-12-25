@@ -8,8 +8,6 @@ doesn't exist.
 
 ## [Unreleased]
 
-## [Unreleased]
-
 ### Fixed
 
 - **"Remove hidden data" keeps only the sound of an MP3, AAC or FLAC,** and
