@@ -42,12 +42,13 @@ import { ChangePassword, DeleteAccount, SignOut } from "./SignIn";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { SettingsSurface, type Section } from "./ui/SettingsSurface";
 import { Choice, VoiceSettingsSection } from "./VoiceSettings";
+import { YourServer } from "./YourServer";
 
 /// Told when this device's lock settings change, so the idle lock reads
 /// them again.
 export const LOCK_CHANGED = "moose-lock-changed";
 
-type Name = "profile" | "account" | "devices" | "appearance" | "notifications" | "voice" | "messages" | "blocked" | "emoji" | "shortcuts";
+type Name = "profile" | "account" | "devices" | "appearance" | "notifications" | "voice" | "messages" | "blocked" | "emoji" | "shortcuts" | "server";
 
 /// Where the settings are open: at a section, at none yet (null), or not.
 let openAt: Name | null | undefined;
@@ -118,6 +119,7 @@ export function OwnSettings({ screen }: { screen: Screen }) {
     ...(home || canPreview ? [{ id: "messages", name: "Messages", body: <Messages home={home} /> }] : []),
     { id: "blocked", name: "Blocked", body: <BlockedPeople screen={screen} /> },
     { id: "emoji", name: "Emoji", body: <CustomEmojiSettings /> },
+    ...(home?.hostState ? [{ id: "server", name: "Your server", body: <YourServer state={home.hostState} /> }] : []),
     // Not where there are no keys to press.
     ...(matchMedia("(any-pointer: fine)").matches ? [{ id: "shortcuts", name: "Shortcuts", body: <ShortcutsList /> }] : []),
   ];

@@ -42,6 +42,7 @@ import { FormEnd } from "./ui/FormEnd";
 import { useListsHere } from "./ui/listsHere";
 import { MoveTo, useMove } from "./ui/MoveTo";
 import { Notice, Told, say } from "./ui/Notice";
+import { NeedsOwner } from "./NeedsOwner";
 import { NoticeBar, NoticeDialogs } from "./NoticeBar";
 import {
   Cancelled,
@@ -2271,6 +2272,7 @@ function Shell({
       )}
       {adding && <AddServer waits={screen.joinWaits} onClose={() => setAdding(false)} />}
       <OwnSettings screen={screen} />
+      <NeedsOwner home={screen.home} />
       <PlaceMenu screen={screen} />
       {linkingFrom && <LinkDevice link={linkingFrom} onClose={() => setLinkingFrom(null)} />}
       {screen.home && <Ringing conversations={screen.home.conversations} />}

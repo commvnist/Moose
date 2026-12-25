@@ -249,6 +249,10 @@ export type Request =
   /// `text`, the first of `changesLost` of the community shown or of
   /// conversation `key`, was read.
   | { op: "changeLostRead"; text: string; key?: string }
+  /// Asks anew how the machine of the account's own server is doing
+  /// (`HomeScreen.hostState`), or with `wish` has it back up now or install
+  /// the next version tonight. Fails with why it won't.
+  | { op: "hostState"; wish?: "backup" | "update" }
   /// Starts the names of the community shown, or of group `key`, anew
   /// (`nameAnewAt`).
   | { op: "nameAnew"; key?: string }
@@ -1469,6 +1473,35 @@ export interface HostState {
   gap: { from: number; until: number } | null;
   /// Percent of the fuller disk.
   diskUsed: number;
+  /// When backups were last copied to another machine; whether they are on
+  /// another's disk anyway.
+  copied: number;
+  away: boolean;
+  /// Backed up each night, and encrypted; null where the machine doesn't say.
+  nightly: boolean | null;
+  encrypted: boolean | null;
+  /// "03:30", by the machine's clock, and how many weeks one of each is kept.
+  backupAt: string;
+  backupWeeks: number;
+  calls: "ok" | "down" | "off" | "";
+  /// It stays on its version since a rollback.
+  held: boolean;
+  /// An address of the owner's is told of trouble.
+  notice: boolean;
+  /// Since when it couldn't be told which versions are out.
+  blindSince: number;
+  /// The version that comes next, when it installs itself, how many days one
+  /// waits, and how many nights calls put it off.
+  offer: string;
+  offerDue: number;
+  updateDays: number;
+  callNights: number;
+  /// The machine does what the app asks (`hostState` with a wish), what was
+  /// asked and isn't done yet, and when there was nothing to install.
+  hears: boolean;
+  backupAsked: boolean;
+  updateAsked: boolean;
+  askedNothing: number;
 }
 
 /// How a server named to keep a copy of a community says its copy is;
@@ -1702,6 +1735,9 @@ export interface HomeScreen {
   /// How the machine of the account's own server is doing, for the owner of
   /// that server's community, where the server says.
   hostState?: HostState;
+  /// For another administrator there: something has been wrong with it for a
+  /// week, and only its owner, called so, can mend it.
+  needsOwner?: { owner: string };
   /// The account has no password: only its passkeys sign in to it, which the
   /// apps can't use.
   noPassword?: true;
