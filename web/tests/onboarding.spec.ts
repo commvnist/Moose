@@ -2837,7 +2837,7 @@ test.describe.serial("a community from its setup link", () => {
         return { packets, size: (now.bytesSent - before.bytesSent) / packets };
       });
     const saves = async (name: string) => {
-      await (await settingsOf(erin, "Voice and video")).getByRole("radio", { name }).check();
+      await (await settingsOf(erin, "Voice and video")).getByRole("radiogroup", { name: "Sound quality" }).locator("label", { hasText: name }).click();
       await closeSettings(erin);
     };
     await saves("Less data");
