@@ -10466,6 +10466,7 @@ test("a device whose sign-in ended comes back through one still signed in, as th
     const byPasskey = ruth.page.getByRole("dialog", { name: "Change password" });
     await byPasskey.getByRole("button", { name: "Use your passkey" }).click();
     await byPasskey.getByLabel("New password").fill("meadow candle river 4");
+    await phones(ruth.page, byPasskey, "99-phone-set-by-passkey");
     await byPasskey.getByRole("button", { name: "Change", exact: true }).click();
     await expect(byPasskey).toHaveCount(0, { timeout: 30_000 });
     await closeSettings(ruth.page);
