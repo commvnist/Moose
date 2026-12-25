@@ -159,7 +159,7 @@ import {
   REPORTED,
 } from "./protocol";
 import { Sent } from "./changes";
-import { cameraKind, lookInto, plainName, Uncleanable, withoutHidden } from "./hidden";
+import { cameraKind, isSong, lookInto, plainName, Uncleanable, withoutHidden } from "./hidden";
 import { roomFor } from "./pictures";
 import { isRow, Reading } from "./reading";
 import { deletionKey, disappeared, emptied } from "./deletions";
@@ -2038,6 +2038,8 @@ interface Space extends Wakeful {
   leaving: boolean;
   /// This device saw to it that every member of the group may rename it.
   renamable: boolean;
+  /// Its timer was asked for in this session (`setTimerOnce`).
+  timing: boolean;
   /// A move of this conversation signed and not yet landed or refused.
   moving: ((refused: { message: string; again: boolean } | null) => void) | null;
   /// For a community's session hosted at another server than its key's
@@ -5472,6 +5474,7 @@ function hostCommunity(
     refused: false,
     leaving: false,
     renamable: false,
+    timing: false,
     moving: null,
     of: c.host,
     reading: null,
@@ -6798,6 +6801,7 @@ function deliverMessage(pending: PendingMessage, request: SendRequest, where: st
   if (!target) throw new Problem("Not connected yet.");
   // One tried before may have reached the server all the same.
   const again = request.sendId !== undefined;
+  request.disappearsAfter ??= saved?.spaces[where]?.timer;
   request.sendId ??= b64(crypto.getRandomValues(new Uint8Array(16)));
   const message = {
     kind: "text",
@@ -6853,7 +6857,9 @@ async function retrySend(key: string) {
     return push();
   }
   try {
-    const files = sent.files.map((u) => newUpload(u.where, u.channel, u.file, u.pixels));
+    // By the name it was to go by: the file of one that can't be cleaned has
+    // its own.
+    const files = sent.files.map((u) => ({ ...newUpload(u.where, u.channel, u.file, u.pixels), name: u.name }));
     await Promise.all(files.map((u) => putUpload(u)));
     // It arrived meanwhile, or was removed.
     if (outgoing.get(key) !== sent) return;
@@ -6882,6 +6888,8 @@ interface Upload {
   /// Whether the person wants its hidden data taken out.
   clean: boolean;
   hidden?: UploadChip["hidden"];
+  asIs?: boolean;
+  song?: boolean;
   /// Whether it was looked into for hidden data yet.
   known: boolean;
   /// A picture's or video's width and height.
@@ -6918,6 +6926,8 @@ function uploadsFor(where: string): UploadChip[] {
       sent: u.sent,
       total: u.total,
       ...(u.hidden ? { hidden: u.hidden } : {}),
+      ...(u.asIs ? { asIs: true } : {}),
+      ...(u.song ? { song: true } : {}),
       clean: u.clean,
       ready: u.blob !== null && u.put === null && u.sent >= u.total,
     }));
@@ -6980,6 +6990,11 @@ const sealedSize = (file: File) => attachment_sealed_len(paddedSize(file.size));
 /// answers its id at once.
 function attach(where: string, channel: number, file: File, pixels: Upload["pixels"], clean: boolean): string {
   if (!sessionOf(where)) throw new Problem("Not connected yet.");
+  // Said at once, before minutes go into looking through it.
+  const most = placeKnown(where)?.screen.view?.maxFile;
+  if (most && sealedSize(file) > attachment_sealed_len(paddedSize(most))) {
+    throw new Problem(`${file.name || "This file"} is too large. Files can be up to ${Math.floor(most / 1_000_000)} MB here.`);
+  }
   const u = newUpload(where, channel, file, pixels, clean);
   uploads.set(u.id, u);
   push();
@@ -6991,7 +7006,7 @@ function attach(where: string, channel: number, file: File, pixels: Upload["pixe
 /// data, where that changes what is sent.
 function cleanUpload(id: string, clean: boolean) {
   const was = uploads.get(id);
-  if (!was || was.clean === clean) return;
+  if (!was || was.clean === clean || was.asIs) return;
   // Nothing can be taken out of it: the same file goes.
   if (was.known && was.hidden !== "goes" && was.hidden !== "stuck") {
     was.clean = clean;
@@ -7007,6 +7022,14 @@ function cleanUpload(id: string, clean: boolean) {
   abandon(was);
   push();
   void upload(u);
+}
+
+/// Sends the file `id` in a composer as it is, whatever goes for the others.
+function uploadAsIs(id: string) {
+  cleanUpload(id, false);
+  const u = uploads.get(id);
+  if (u) u.asIs = true;
+  push();
 }
 
 /// Looks for hidden data in `u`, and takes it out where that is wanted.
@@ -7029,7 +7052,8 @@ async function prepare(u: Upload, gone: () => boolean): Promise<boolean> {
   push();
   let file: File;
   try {
-    file = await withoutHidden(u.chosen, found, u.name);
+    file = await withoutHidden(u.chosen, found, u.name, !strict("stripMusic"));
+    if (await isSong(file)) u.song = true;
   } catch (e) {
     if (!(e instanceof Uncleanable)) throw e;
     u.hidden = "stuck";
@@ -7281,6 +7305,7 @@ function openSpace(key: string) {
     refused: false,
     leaving: false,
     renamable: false,
+    timing: false,
     moving: null,
     of: null,
     reading: null,
@@ -7475,6 +7500,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
             screen.notice = null;
           }
           s.renamable = false;
+          s.timing = false;
           s.opens = 0;
           s.races = 0;
         }
@@ -7614,6 +7640,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       s.inviting = [];
       s.doubt = null;
       s.renamable = false;
+      s.timing = false;
     } else {
       dropped = true;
     }
@@ -7680,6 +7707,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   // In a direct conversation, for how long messages stay, which only a
   // server that clears them by it needs.
   if (screen.view && (entry?.kind === "group" || (entry && screen.view.hubClears))) letMembersRename(s, screen.view);
+  if (kept.timer && screen.view) setTimerOnce(s, kept, screen.view);
   statuses.settle();
   push();
 }
@@ -7846,12 +7874,12 @@ function resumeSetup(s: Space, invites: SavedSpace["invites"]) {
   const entry = saved?.conversations.find((e) => e.conversation === s.key);
   if (!entry) return;
   s.inviting = invites.map((i) => i.code);
-  s.session?.resume_setup(JSON.stringify(startWith(entry.kind, entry.name, invites)));
+  s.session?.resume_setup(JSON.stringify(startWith(entry.kind, entry.name, invites, saved?.spaces[s.key]?.timer)));
 }
 
 /// The intent that founds a conversation and invites people to it.
-function startWith(kind: "direct" | "group", name: string, invites: SavedSpace["invites"]) {
-  return { start: { kind, name, invitees: invites.map((i) => ({ identity: i.identity, inviteCode: i.code })) } };
+function startWith(kind: "direct" | "group", name: string, invites: SavedSpace["invites"], timer = 0) {
+  return { start: { kind, name, ...(timer ? { timer } : {}), invitees: invites.map((i) => ({ identity: i.identity, inviteCode: i.code })) } };
 }
 
 /// An invite to a conversation for friend `f` alone.
@@ -7947,6 +7975,37 @@ function letMembersRename(s: Space, view: View) {
   } catch (e) {
     console.warn("moose: a group's members couldn't be let rename it:", e);
   }
+}
+
+/// How long messages of a new direct conversation stay where this account
+/// wants each to start with a timer: a month.
+const NEW_TIMER = 30 * 86_400;
+const timerForNew = (): Pick<SavedSpace, "timer"> => (strict("vanishing") ? { timer: NEW_TIMER } : {});
+
+/// Whether another device of the account opened `e` since that was chosen.
+const newSinceChosen = (e: ConversationEntry) =>
+  e.kind === "direct" && e.addedAt >= (saved?.strict?.find((c) => c.choice === "vanishing")?.addedAt ?? Infinity);
+
+/// Sets the timer a new direct conversation is to start with, where its
+/// founding here or the friend it was founded by didn't: once this account
+/// may. What is written before that carries it by itself (`deliverMessage`).
+function setTimerOnce(s: Space, kept: SavedSpace, view: View) {
+  if (view.community?.messageTimer || timerSet(s)) {
+    // Whoever changes it from here on means to, as does who turned it off.
+    delete kept.timer;
+    void persist();
+    return;
+  }
+  if (s.timing || readOnly(s) || !view.member || !view.hubClears || !view.community?.mayChangeTimer || !connOf(s)?.signedIn) return;
+  s.timing = true;
+  // The app's own: where another change came first, it is tried again.
+  const { acted } = s;
+  try {
+    actIn(s, { kind: "setMessageTimer", seconds: kept.timer! });
+  } catch (e) {
+    console.warn("moose: a new conversation's timer couldn't be set:", e);
+  }
+  s.acted = acted;
 }
 
 /// Keeps who is in conversation `s` with it, and whom its log's newest
@@ -8094,8 +8153,9 @@ async function startConversation(kind: "direct" | "group", friends: FriendEntry[
   });
   const key = spaceKey(saved.home, space);
   const invites = friends.map(inviteFor);
-  const intent = startWith(kind, name, invites);
-  saved.spaces[key] = { snapshot: null, intent: JSON.stringify(intent), invites };
+  const timer = kind === "direct" ? timerForNew() : {};
+  const intent = startWith(kind, name, invites, timer.timer);
+  saved.spaces[key] = { snapshot: null, intent: JSON.stringify(intent), invites, ...timer };
   listConversation({ conversation: key, host: saved.home, space, kind, name });
   if (instead) replaceDirect(instead, friends[0]);
   if (kind === "direct") {
@@ -8149,7 +8209,7 @@ function joinConversation(from: FriendEntry, invite: Record<string, unknown>, se
     }
   }
   if (!kept) {
-    saved.spaces[key] = { snapshot: null, intent, invites: [] };
+    saved.spaces[key] = { snapshot: null, intent, invites: [], ...(kind === "direct" ? timerForNew() : {}) };
     listConversation({ conversation: key, host, space, kind, name: listedName(invite.name), root: String(invite.root) });
   }
   if (stays) replaceDirect(key, from);
@@ -11161,7 +11221,7 @@ function openListed() {
   for (const e of present(saved.conversations)) {
     const key = spaceKey(e.host, e.space);
     if (saved.spaces[key] || parseHost(e.host) !== e.host) continue;
-    saved.spaces[key] = { snapshot: null, intent: JSON.stringify(e.root ? { root: e.root } : {}), invites: [] };
+    saved.spaces[key] = { snapshot: null, intent: JSON.stringify(e.root ? { root: e.root } : {}), invites: [], ...(newSinceChosen(e) ? timerForNew() : {}) };
     openSpace(key);
   }
 }
@@ -15752,6 +15812,9 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return attach(writtenAt(request), request.channel, request.file, request.size, request.clean ?? true);
     case "cleanUploads":
       for (const id of request.ids) cleanUpload(id, request.clean);
+      return null;
+    case "uploadAsIs":
+      uploadAsIs(request.id);
       return null;
     case "contactCheck": {
       const theirs = contactKey(request.identity);

@@ -193,6 +193,9 @@ message Ready {
   bool statuses = 23;
   // As it holds it for this member: others are told they are offline.
   bool hidden = 24;
+  // The largest file it takes, in bytes before padding, so that an app needn't
+  // work on a larger one first. 0: a server before this field.
+  uint64 max_file = 25;
 }
 
 // The side of a split of a conversation's log that won against this

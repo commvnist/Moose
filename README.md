@@ -60,7 +60,10 @@ and Caddy (for HTTPS).
   that drops reconnects by itself.
 - **Files.** Attach files of up to 100 MB (the server's owner can change the
   limit); images show in the message. For photos, videos and recordings a box,
-  ticked unless you untick it, removes hidden data such as the place and time.
+  ticked unless you untick it, removes hidden data such as the place and time;
+  a file it can't be removed from can go as it is without unticking the box for
+  the others. Songs (MP3, FLAC) keep their title, artist, album, track number
+  and cover.
 - **Sign-up in one step.** A new user opens an invite link, types a display
   name and chooses a password, or a passkey instead where the browser
   supports one. A server's owner can also let anyone sign up without an
@@ -188,7 +191,10 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
   removes it from photos (JPEG, PNG, WebP, GIF, HEIC, AVIF, TIFF, JPEG XL),
   videos (MP4, MOV, WebM, MKV) and sound (MP3, M4A, AAC, WAV, FLAC, and Ogg
   with Opus, Vorbis or Theora), but not from files inside a ZIP file, nor what
-  can be seen or heard in them.
+  can be seen or heard in them. An MP3 or FLAC that has both a title and an
+  artist in its tag (ID3 or Vorbis comments), and doesn't look like a recording
+  somebody made, keeps those, its album, track number and cover (JPEG or PNG of
+  up to 10 MB); "Remove hidden data from songs too" takes them as well.
 - **Some older messages may not open** where Read Message History is off:
   those written while your device was away, if meanwhile people joined or a
   channel's access was changed, or if the app was closed before it had used

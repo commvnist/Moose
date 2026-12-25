@@ -326,9 +326,11 @@ pub enum Intent {
     /// Found a conversation in a space this identity made (see
     /// [`Engine::create_space`]): one text channel named `name`, and an
     /// invite for each `(identity, code)` that only that identity may use.
+    /// Messages stay for `timer` seconds from the first one on (0: for good).
     Start {
         kind: pb::SpaceKind,
         name: String,
+        timer: u32,
         invitees: Vec<(PublicKey, Vec<u8>)>,
     },
 }
@@ -1860,6 +1862,7 @@ pub struct Engine {
     sent: VecDeque<SentText>,
     /// As this server's last Ready said.
     hub_clears: bool,
+    max_file: u64,
     door: String,
     openings: Box<Openings>,
     statuses: Box<Statuses>,
@@ -1997,6 +2000,7 @@ impl Engine {
             measured: placement::Measured::default(),
             sent: VecDeque::new(),
             hub_clears: false,
+            max_file: 0,
             door: String::new(),
             openings: Box::default(),
             statuses: Box::default(),
@@ -3926,6 +3930,12 @@ impl Engine {
     /// this device signed in.
     pub fn hub_clears(&self) -> bool {
         self.hub_clears
+    }
+
+    /// The largest file this server takes, in bytes before padding, as it said
+    /// when this device signed in; 0 where it hasn't said.
+    pub fn max_file(&self) -> u64 {
+        self.max_file
     }
 
     /// The secret path a private server's addresses start with, as it said
@@ -6420,6 +6430,7 @@ impl Engine {
     fn ready_on(&mut self, ready: pb::Ready) {
         self.signed_in = true;
         self.hub_clears = ready.message_timer;
+        self.max_file = ready.max_file;
         self.door = ready.door;
         self.server_clock.heard(ready.server_time, self.now);
         self.sealing_reached();
@@ -7193,8 +7204,8 @@ impl Engine {
 
     /// What `intent` adds after its founding that the log lacks: for
     /// [`Intent::Found`], "#general", the "General" voice channel and the
-    /// invite; for [`Intent::Start`], the text channel and an invite for
-    /// each invitee. Each is judged on its own (a text channel of any name
+    /// invite; for [`Intent::Start`], how long messages stay, the text channel
+    /// and an invite for each invitee. Each is judged on its own (a text channel of any name
     /// counts, and an invite by its code, revoked or not), so a setup a
     /// restart cut off part way gets only what is missing. Empty for any
     /// other intent, or before the log is known.
@@ -7219,6 +7230,16 @@ impl Engine {
             _ => return missing,
         };
         if lacks(ChannelKind::Text) {
+            // Before there is a channel, so that nothing is written without it.
+            if let Intent::Start { timer, .. } = intent
+                && *timer != 0
+                && c.message_timer == 0
+            {
+                missing.push(Change::SetCommunity(pb::SetCommunity {
+                    message_timer_seconds: Some(*timer),
+                    ..Default::default()
+                }));
+            }
             missing.push(Change::CreateChannel(pb::CreateChannel {
                 kind: pb::ChannelKind::Text.into(),
                 name: text.into(),

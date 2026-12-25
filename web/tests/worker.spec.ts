@@ -38,7 +38,7 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor };
+globalThis.inside = { homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor, openListed };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -633,6 +633,104 @@ test("a photo goes without its hidden data unless that is unticked, and one that
   expect(went.unticked).toEqual([["bad.jpg", "goes", false, true], ["p.jpg", "goes", false, true]]);
   expect(went.after).toEqual([["bad.jpg", 18], ["p.jpg", 28]]);
   expect(went.notice).toBe(null);
+});
+
+/// Files chosen in `ROOM`, and what the engine is told of those sent.
+async function choosing(one: Tab) {
+  await one.worker.evaluate((room) => {
+    const g = globalThis as any;
+    const { inside } = g;
+    g.XMLHttpRequest = class {
+      upload = {};
+      status = 204;
+      open() {}
+      setRequestHeader() {}
+      send(this: any) {
+        setTimeout(() => this.onload());
+      }
+    };
+    g.carried = [];
+    const { session } = inside.sessionOf(room);
+    const send = session.send_content;
+    session.send_content = (channel: number, json: string) => {
+      g.carried.push(JSON.parse(json).attachments.map((a: any) => [a.name, a.size]));
+      return send(channel, json);
+    };
+    g.attach = async (bytes: number[], name: string, type: string) => {
+      const id = await inside.serve({ op: "attach", conversation: room, channel: 1, file: new File([new Uint8Array(bytes)], name, { type }) });
+      await new Promise((done) => setTimeout(done, 300));
+      return id;
+    };
+    g.chips = () => inside.uploadsFor(room).map((u: any) => [u.name, u.hidden, u.clean, u.asIs ?? false, u.ready]);
+  }, ROOM);
+}
+
+test("a photo that can't be cleaned goes as it is, and the one beside it without its place", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await choosing(one);
+  const went = await one.worker.evaluate(async (room) => {
+    const g = globalThis as any;
+    const { serve } = g.inside;
+    const secret = [...new TextEncoder().encode("GPS 52.3702N")];
+    const start = [0xff, 0xd8, 0xff, 0xfe, 0, 2 + secret.length, ...secret];
+    const bad = await g.attach(start, "bad.jpg", "image/jpeg");
+    const good = await g.attach([...start, 0xff, 0xda, 0, 3, 1, 9, 9, 9, 0xff, 0xd9], "p.jpg", "image/jpeg");
+    const before = g.chips();
+    await serve({ op: "uploadAsIs", id: bad });
+    // What is chosen for all of them doesn't touch it.
+    for (const clean of [false, true]) await serve({ op: "cleanUploads", ids: [bad, good], clean });
+    await new Promise((done) => setTimeout(done, 300));
+    const after = g.chips();
+    await serve({ op: "send", conversation: room, key: "k1", channel: 1, text: "", files: [bad, good] });
+    return { before, after, carried: g.carried };
+  }, ROOM);
+  expect(went).toEqual({
+    before: [["bad.jpg", "stuck", true, false, false], ["photo.jpg", "goes", true, false, true]],
+    after: [["bad.jpg", "goes", false, true, true], ["photo.jpg", "goes", true, false, true]],
+    carried: [[["bad.jpg", 18], ["photo.jpg", 12]]],
+  });
+});
+
+test("a file sent again goes by the name it went by first", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await choosing(one);
+  await one.worker.evaluate(async (room) => {
+    const g = globalThis as any;
+    const id = await g.attach([1, 2, 3], "2026-12-25 Main St.avi", "video/x-msvideo");
+    await g.inside.serve({ op: "send", conversation: room, key: "k1", channel: 1, text: "with it", files: [id] });
+  }, ROOM);
+  await says(one, HOME, { space: "7", refuse: "with it" });
+  await expect.poll(() => rows(one)).toEqual([["with it", "not sent"]]);
+  await ask(one, { op: "sendAgain", key: "k1" });
+  expect(await one.worker.evaluate(() => (globalThis as any).carried)).toEqual([[["video.avi", 3]], [["video.avi", 3]]]);
+});
+
+test("a file larger than the server takes is refused before it is looked into", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await choosing(one);
+  const attach = (size: number) =>
+    one.worker.evaluate(
+      async ([room, size]) => {
+        const { serve } = (globalThis as any).inside;
+        const file = new File([new Uint8Array(size)], "film.mp4", { type: "video/mp4" });
+        let read = 0;
+        const { slice, arrayBuffer } = file;
+        file.slice = (...of) => (read++, slice.apply(file, of));
+        file.arrayBuffer = () => (read++, arrayBuffer.apply(file));
+        const how = await serve({ op: "attach", conversation: room, channel: 1, file }).then(() => "taken", (e: Error) => e.message);
+        await new Promise((done) => setTimeout(done, 300));
+        return [how, read > 0];
+      },
+      [ROOM, size] as const,
+    );
+  // One that hasn't said what it takes, as before 0.16.
+  expect(await attach(2_000_001)).toEqual(["taken", true]);
+  await says(one, HOME, { space: "7", maxFile: 2_000_000 });
+  expect(await attach(2_000_001)).toEqual(["film.mp4 is too large. Files can be up to 2 MB here.", false]);
+  expect(await attach(2_000_000)).toEqual(["taken", true]);
 });
 
 test("one's own message keeps its time once a clock that was behind is put right", async ({ context }) => {
@@ -2963,4 +3061,75 @@ test("the messages of this device that weren't sent are counted, wherever they w
   await write(app, "one");
   await write(app, "two", OTHER);
   expect(await ask(app, { op: "unsentCount" })).toBe(2);
+});
+
+test("where every new direct conversation is to start with a timer, one a friend started gets it once, and what is written before has it", async ({ context }) => {
+  for (const strict of [[], [{ choice: "vanishing", addedAt: 2, removedAt: 1 }]]) {
+    const app = await amongFriends(context, { friends: [friendOf(1, "Ann")], strict });
+    const kept = await app.worker.evaluate(
+      ([ann, home]) => {
+        const { joinConversation, saved } = (globalThis as any).inside;
+        const from = saved().friends.find((f: any) => f.identity === ann);
+        for (const [space, kind] of [["20", "direct"], ["21", "group"]]) joinConversation(from, { host: home, space, root: "AA", inviteCode: "AA", kind, name: "" }, 2000);
+        return ["20", "21"].map((space) => saved().spaces[`${home}/${space}`].timer);
+      },
+      [key(1), HOME] as const,
+    );
+    expect(kept).toEqual([strict.length ? 30 * 86_400 : undefined, undefined]);
+    // What else a home says of an account isn't asked here.
+    await app.worker.evaluate(() => void ((globalThis as any).fetch = () => Promise.reject(new TypeError("offline"))));
+    await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+    const place = `${HOME}/20`;
+    await expect.poll(() => app.worker.evaluate((at) => !!(globalThis as any).inside.sessionOf(at), place)).toBe(true);
+    await app.worker.evaluate((at) => {
+      const g = globalThis as any;
+      g.acts = [];
+      g.inside.sessionOf(at).session.act = (action: string) => void g.acts.push(JSON.parse(action));
+    }, place);
+    const acts = () => app.worker.evaluate(() => (globalThis as any).acts);
+    const lasts = () => app.worker.evaluate((at) => (globalThis as any).inside.sessionOf(at).session.texts.map((t: any) => t.disappearsAfter), place);
+    // Its friend's app hasn't let this account set it yet.
+    await says(app, HOME, { space: "20", hubClears: true, community: { mayChangeTimer: false }, events: [{ type: "signedIn", member: true }] });
+    await write(app, "early", place);
+    expect(await acts()).toEqual([]);
+    expect(await lasts()).toEqual([strict.length ? 30 * 86_400 : undefined]);
+    await says(app, HOME, { space: "20", community: { mayChangeTimer: true } });
+    await says(app, HOME, { space: "20", events: [{ type: "changed" }] });
+    const set = { kind: "setMessageTimer", seconds: 30 * 86_400 };
+    expect(await acts()).toEqual(strict.length ? [set] : []);
+    // Set, and turned off by either of them since: it stays so.
+    await says(app, HOME, { space: "20", community: { messageTimer: 30 * 86_400 } });
+    await says(app, HOME, { space: "20", community: { messageTimer: 0 } });
+    await write(app, "late", place);
+    expect(await acts()).toEqual(strict.length ? [set] : []);
+    expect((await lasts()).at(-1)).toBe(undefined);
+    await app.page.close();
+  }
+});
+
+test("another device of the account gives a conversation begun since that was chosen the same timer, and none one whose timer was turned off", async ({ context }) => {
+  const app = await amongFriends(context, { friends: [friendOf(1, "Ann")], strict: [{ choice: "vanishing", addedAt: 5 }] });
+  const kept = await app.worker.evaluate((home) => {
+    const g = globalThis as any;
+    const { openListed, saved } = g.inside;
+    const listed = (space: string, kind: string, addedAt: number) => ({ conversation: `${home}/${space}`, host: home, space, kind, name: "Ann", addedAt });
+    saved().conversations = [listed("30", "direct", 9), listed("31", "direct", 4), listed("32", "group", 9)];
+    openListed();
+    g.fetch = () => Promise.reject(new TypeError("offline"));
+    return ["30", "31", "32"].map((space) => saved().spaces[`${home}/${space}`].timer);
+  }, HOME);
+  expect(kept).toEqual([30 * 86_400, undefined, undefined]);
+  const place = `${HOME}/30`;
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  await app.worker.evaluate((at) => {
+    const g = globalThis as any;
+    const { session } = g.inside.sessionOf(at);
+    g.acts = [];
+    session.act = (action: string) => void g.acts.push(action);
+    session.log = [{ parts: ["turned off disappearing messages"], author: "bea", time: 1 }];
+  }, place);
+  await says(app, HOME, { space: "30", hubClears: true, community: { mayChangeTimer: true }, events: [{ type: "signedIn", member: true }] });
+  await says(app, HOME, { space: "30", events: [{ type: "changed" }] });
+  await write(app, "stays", place);
+  expect(await app.worker.evaluate((at) => [(globalThis as any).acts, (globalThis as any).inside.sessionOf(at).session.texts.map((t: any) => t.disappearsAfter ?? 0)], place)).toEqual([[], [0]]);
 });

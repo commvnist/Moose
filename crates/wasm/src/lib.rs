@@ -147,6 +147,10 @@ fn intent_of(intent: &str) -> Result<ParsedIntent, JsError> {
         Intent::Start {
             kind: inbox::space_kind(s["kind"].as_str().unwrap_or_default())?,
             name: s["name"].as_str().unwrap_or_default().to_owned(),
+            timer: s["timer"]
+                .as_u64()
+                .and_then(|t| u32::try_from(t).ok())
+                .unwrap_or(0),
             invitees,
         }
     } else {
@@ -2829,6 +2833,8 @@ impl Session {
             "reading": self.engine.is_reading(),
             // This server deletes messages by their timer.
             "hubClears": self.engine.hub_clears(),
+            // The largest file it takes, in bytes; 0: it hasn't said.
+            "maxFile": self.engine.max_file(),
             // Its clock: seconds ahead of this device's (null: not heard, or
             // this device's was set anew since), and the newest time two
             // other members signed.

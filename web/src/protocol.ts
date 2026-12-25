@@ -233,6 +233,8 @@ export type Request =
   /// Uploads the files `ids` in the composer again, with or without their
   /// hidden data.
   | { op: "cleanUploads"; ids: string[]; clean: boolean }
+  /// Sends one file as it is, whatever is wanted for the others.
+  | { op: "uploadAsIs"; id: string }
   /// Stores drafts as they now are, by key (drafts.ts); null erases one.
   | { op: "keepDrafts"; drafts: Record<string, Draft | null> }
   /// The emoji last used here, the newest first, to keep with the account.
@@ -968,6 +970,8 @@ export interface View {
   reading: boolean;
   /// Whether the server deletes messages that disappear.
   hubClears: boolean;
+  /// The largest file it takes, in bytes; none where it hasn't said.
+  maxFile?: number;
   /// How far its clock is ahead of this device's, in seconds; null while
   /// that isn't known.
   serverAhead: number | null;
@@ -1228,6 +1232,10 @@ export interface UploadChip {
   /// what stays in it. Absent where nothing is known.
   hidden?: "goes" | "stuck" | "stays-author" | "stays-camera";
   clean: boolean;
+  /// The person chose that this one goes as it is.
+  asIs?: boolean;
+  /// A song that keeps its title, artist, album, number and cover.
+  song?: boolean;
 }
 
 export type Connection = "connecting" | "online" | "offline";
