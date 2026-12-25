@@ -19,7 +19,8 @@ doesn't exist.
   They could pass for its last piece. The last piece of an MP3 or AAC, mostly
   less than a tenth of a second, is now always silent, and an Ogg's last page
   goes when it isn't whole. A WAV shorter than it says is refused, unless it
-  was recorded with its length unknown: then the notes after it go.
+  was recorded with its length unknown: then the notes after it go, or it is
+  refused where their end can't be told.
 - A WebM keeps no words after what says how its Opus sound is played.
 - Cleaned instead of refused: Ogg files joined one after another, Opus sound
   for all directions, and WAV files that don't say how much they tell of

@@ -72,7 +72,8 @@ function frameAt(b: Uint8Array, at: number): Frame | null {
 /// them is no sound, whatever it is, and goes; more sound after that would go
 /// with it, so then the file can't be cleaned. A frame that was cut short may
 /// have taken its last bytes from notes after it, which can't be told from
-/// sound, so the last one is made silent.
+/// sound, so the last one is made silent. So is one before room or with notes
+/// in it, where a file that was cut may have been joined to another.
 function frames(b: Bytes, from: number): Bytes[] {
   const alike = frameAt(b, from)?.alike;
   let end = from;
@@ -84,6 +85,12 @@ function frames(b: Bytes, from: number): Bytes[] {
     end = at += frame.size;
     // Empty bytes between frames say nothing.
     while (b[at] === 0) at++;
+    if (at === end && !notesIn(b, last, end)) continue;
+    const next = frameAt(b, at);
+    if (!next || next.alike !== alike || at + next.size > b.length) continue;
+    // An AAC's silence is shorter than what it takes the place of.
+    need((b[last + 1] & 0xf6) !== 0xf0);
+    b.set(silent(b.slice(last, end)), last);
   }
   // Whether three frames follow each other from `at` on, or fewer to the end.
   const sounds = (at: number) => {
@@ -98,6 +105,21 @@ function frames(b: Bytes, from: number): Bytes[] {
   needNoFlac(b, end);
   need(last > from);
   return [b.subarray(from, last), silent(b.slice(last, last + frameAt(b, last)!.size))];
+}
+
+/// Whether a frame from `at` to `end` holds notes whose start is known by
+/// more than chance.
+function notesIn(b: Uint8Array, at: number, end: number): boolean {
+  if (b[end - 128] === 0x54 && end - at >= 128 && ascii(b, end - 128, 3) === "TAG") return true;
+  for (let i = at + 4; i < end; i++) if ((b[i] === 0x49 || b[i] === 0x41) && notesStart(b, i)) return true;
+  return false;
+}
+
+/// Whether an ID3v2 or an APE tag starts or ends at `at`.
+function notesStart(b: Uint8Array, at: number): boolean {
+  if (b[at] === 0x41) return ascii(b, at, 8) === "APETAGEX";
+  if (b[at + 1] !== 0x44 || b[at + 2] !== 0x33 || at + 10 > b.length) return false;
+  return b[at + 3] >= 2 && b[at + 3] <= 4 && b[at + 4] === 0 && (b[at + 5] & 15) === 0 && ((b[at + 6] | b[at + 7] | b[at + 8] | b[at + 9]) & 0x80) === 0;
 }
 
 /// Silence for an AAC's frame of one and of two channels (ISO 14496-3,
@@ -297,8 +319,13 @@ const EXTENSIBLE = 0xfffe;
 /// From this length on, a WAV means that it doesn't know it.
 const UNKNOWN = 0x7ff00000;
 
+/// Chunks that hold notes.
+const WAV_NOTES = ["LIST", "bext", "iXML", "_PMX", "cart", "id3 ", "ID3 "];
+const WAV_FIRST = WAV_NOTES.map((name) => name.charCodeAt(0));
+
 /// Where samples of unknown length end that start at `from`: before the
-/// chunks after them, if the file ends in such, and before an ID3v1.
+/// chunks after them, if the file ends in such, and before an ID3v1. With
+/// notes left before that, where they start or end can't be told.
 function endOfSamples(b: Uint8Array, from: number): number {
   const v = viewOf(b);
   let end = b.length;
@@ -307,6 +334,13 @@ function endOfSamples(b: Uint8Array, from: number): number {
   for (let at = end - 8; at >= from; at--) {
     const over = end - at - 8 - v.getUint32(at + 4, true);
     if ((over === 0 || over === 1) && named(at)) end = at;
+  }
+  for (let at = from; at < end; at++) {
+    const letter = b[at];
+    if (letter === 0x49 || letter === 0x41) need(!notesStart(b, at));
+    // Of a length notes have: four letters alone come by chance.
+    if (WAV_FIRST.includes(letter) && at + 8 <= end && v.getUint32(at + 4, true) < 1 << 20) need(!WAV_NOTES.includes(ascii(b, at, 4)));
+    if (letter === 0x54 && at + 192 > end && at + 128 <= end) need(ascii(b, at, 3) !== "TAG");
   }
   return end;
 }
@@ -421,6 +455,8 @@ export function ogg(b: Bytes): Bytes[] {
     }
     at = end;
   }
+  // Or cut within what a page says of itself.
+  if (ascii(b, at, 4) === "OggS") cut = 1;
   need(streams.size > 0 && [...streams.values()].every((s) => s.packet > 1));
   // What follows the last page is no sound, unless more pages come.
   for (let next = b.indexOf(0x4f, at + cut); next >= 0; next = b.indexOf(0x4f, next + 1)) need(b[next + 1] !== 0x67 || b[next + 2] !== 0x67 || b[next + 3] !== 0x53);
