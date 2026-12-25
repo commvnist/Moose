@@ -533,12 +533,17 @@ test("a picture or a film that names the same place over and over is refused, or
   const said = cat(u16(1), Buffer.from([255]), Buffer.alloc(255, 1));
   const named = box("iprp", box("ipco", full("auxC", 0, text("urn:".padEnd(300, "x")))), full("ipma", 0, u32(40_000), Buffer.alloc(said.length * 40_000, said)));
   const names = cat(heic, full("meta", 0, ...empty, full("iref", 0), named), box("mdat", Buffer.alloc(8)));
-  // Pages that start one entry after the other, each with thousands.
-  const pages = 20_000;
-  const tiff = Buffer.alloc(8 + 12 * (pages + 65_000) + 6);
-  tiff.write("II*\0\x08", "latin1");
-  for (let at = 8; at + 14 <= tiff.length; at += 12) tiff.writeUInt16LE(65_000, at);
-  for (let k = 0; k < pages - 1; k++) tiff.writeUInt32LE(8 + 12 * (k + 1), 8 + 12 * k + 2 + 65_000 * 12);
+  // Pages that start one entry after the other and share thousands, one of which says that each is a
+  // small copy. The place of the next stands where a tag would: only those are used that are none.
+  const tiff = Buffer.alloc(8 + 12 * (20_000 + 65_000) + 6);
+  const starts = Array.from({ length: 19_950 }, (_, k) => 8 + 12 * (k + 50)).filter((at) => (at & 0xffff) > 540 && (at & 0xffff) !== 34675);
+  tiff.write("II*\0", "latin1");
+  tiff.writeUInt32LE(starts[0], 4);
+  cat(u16(254).reverse(), u16(4).reverse(), le32(1), le32(1)).copy(tiff, 10 + 12 * 40_000);
+  starts.forEach((at, k) => {
+    tiff.writeUInt16LE(65_000, at);
+    tiff.writeUInt32LE(starts[k + 1] ?? 0, at + 2 + 65_000 * 12);
+  });
   // A film's sound, all of it at one place; and more places than are kept in mind.
   const track = (kind: string, bytes: number, chunks: number, at: number) => {
     const entry = box("twos", Buffer.alloc(6), u16(1), Buffer.alloc(8), u16(2), u16(16), Buffer.alloc(4), u32(48_000 << 16 >>> 0));
@@ -550,8 +555,17 @@ test("a picture or a film that names the same place over and over is refused, or
   const places = film(1000, ...Array.from({ length: 6 }, () => track("soun", 4, 1_000_000, 24)));
   // Alone and few, such a track is cleaned.
   expect((await clean(film(1000, track("soun", 4, 1, 24)), "video/mp4")).length).toBeGreaterThan(1000);
-  const began = performance.now();
-  for (const [bytes, type] of [[metas, "image/heic"], [tiff, "image/tiff"], [same, "video/mp4"], [places, "video/mp4"]] as const) await expect(clean(bytes, type), type).rejects.toBeInstanceOf(Uncleanable);
+  let began = performance.now();
+  await expect(clean(tiff, "image/tiff")).rejects.toBeInstanceOf(Uncleanable);
+  expect(performance.now() - began).toBeLessThan(1_500);
+  // Small pages that share a table of colours aren't taken for such.
+  const shared = 8 + 40 * (2 + 5 * 12 + 4);
+  const entry = (tag: number, kind: number, count: number, value: number) => cat(u16(tag).reverse(), u16(kind).reverse(), le32(count), le32(value));
+  const page = (k: number) => cat(u16(5).reverse(), entry(256, 4, 1, 1), entry(257, 4, 1, 1), entry(273, 4, 1, shared), entry(279, 4, 1, 1), entry(320, 3, 768, shared), le32(k < 39 ? 8 + (k + 1) * 66 : 0));
+  const small = cat(text("II*\0"), le32(8), ...Array.from({ length: 40 }, (_, k) => page(k)), Buffer.alloc(1536, 1));
+  expect((await clean(small, "image/tiff")).length).toBeGreaterThan(40 * 1536);
+  began = performance.now();
+  for (const [bytes, type] of [[metas, "image/heic"], [same, "video/mp4"], [places, "video/mp4"]] as const) await expect(clean(bytes, type), type).rejects.toBeInstanceOf(Uncleanable);
   await clean(names, "image/heic").catch((e) => expect(e).toBeInstanceOf(Uncleanable));
   expect(performance.now() - began).toBeLessThan(10_000);
 });

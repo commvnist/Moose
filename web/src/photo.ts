@@ -468,12 +468,14 @@ export function tiff(b: Bytes): Bytes[] {
   const short = (at: number) => v.getUint16(at, little);
   const long = (at: number) => v.getUint32(at, little);
   need(short(2) === 42);
+  // Pages can share a table of colours, which each gets a copy of.
+  const most = 2 * b.length + (64 << 20);
   const out: Bytes[] = [b.slice(0, 8)];
   let size = 8;
   const put = (bytes: Bytes) => {
     const at = size;
     // Pages can name the same bytes, over and over.
-    need(out.length < MOST_NUMBERS && size <= 2 * b.length);
+    need(out.length < MOST_NUMBERS && size <= most);
     out.push(bytes);
     size += bytes.length;
     if (size & 1) out.push(new Uint8Array(1)), size++;
@@ -500,7 +502,7 @@ export function tiff(b: Bytes): Bytes[] {
       const length = (TIFF_SIZES[kind] ?? 0) * n;
       const from = length <= 4 ? e + 8 : long(e + 8);
       copied += length;
-      need(length > 0 && from + length <= b.length && copied <= 2 * b.length);
+      need(length > 0 && from + length <= b.length && copied <= most);
       tags.set(tag, { kind, count: n, value: b.slice(from, from + length) });
     }
     at = long(last);
