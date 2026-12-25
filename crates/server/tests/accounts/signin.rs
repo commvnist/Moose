@@ -4,6 +4,7 @@
 use super::*;
 use moose_core::account::{DeviceOrder, RecoveryOrder};
 use moose_core::address::Host;
+use std::time::Duration;
 
 fn here() -> Host {
     Host::parse(DOMAIN).unwrap()
@@ -473,7 +474,6 @@ async fn a_new_password_from_a_signed_in_device_counts_after_three_days() {
         let _ = password_login(http, "owner", "no").await;
         a.waits().await
     };
-    a.sql("INSERT INTO server_alive VALUES (1, now())").await;
     a.sql("UPDATE password_requests SET due_at = now() + interval '1 hour'")
         .await;
     assert!(due().await);
@@ -483,20 +483,6 @@ async fn a_new_password_from_a_signed_in_device_counts_after_three_days() {
     a.sql("UPDATE server_alive SET at = now() - interval '1 day'")
         .await;
     assert!(due().await);
-    // Started anew now and then, it waits no longer.
-    a.sql("UPDATE password_requests SET due_at = now() + interval '1 hour'")
-        .await;
-    for _ in 0..3 {
-        a.sql("UPDATE server_alive SET at = now() - interval '1 minute'")
-            .await;
-        moose_server::account::signin::alive(&a.server.pool)
-            .await
-            .unwrap();
-    }
-    assert!(
-        a.read::<bool>("SELECT due_at < now() + interval '61 minutes' FROM password_requests")
-            .await
-    );
     let stranger = token_of(&password_login(http, "owner", "pw").await);
     assert!(!a.waits().await, "a sign-in drops it");
     assert_eq!(a.me(&stranger).await, 200);
@@ -755,18 +741,23 @@ async fn passkeys_are_added_and_removed_by_a_device_with_a_way_in() {
         let path = "/v1/account/passkeys/remove";
         http.post_json_as(path, &a.laptop, body).await.status
     };
-    let recovery = || {
+    let recovery = |key: &RecoveryKey| {
         let token = B64.decode(&a.laptop).unwrap();
         let order = RecoveryOrder::RemovePasskey(&passkey.credential_id);
-        let key = a.owner.recovery.signing_key();
+        let key = key.signing_key();
         json!({ "recovery": B64.encode(order.sign(&key, &here(), &token)) })
     };
     assert_eq!(remove(password_shown(http, "owner", "no").await).await, 401);
     a.sql("UPDATE home_accounts SET opaque_record = NULL").await;
-    assert_eq!(remove(recovery()).await, 409, "the last way in stays");
+    assert_eq!(
+        remove(recovery(&a.owner.recovery)).await,
+        409,
+        "the last way in stays"
+    );
     a.sql("UPDATE home_accounts SET opaque_record = '\\x00'")
         .await;
-    assert_eq!(remove(recovery()).await, 204);
+    assert_ne!(remove(recovery(&RecoveryKey::generate())).await, 204);
+    assert_eq!(remove(recovery(&a.owner.recovery)).await, 204);
     let wraps = "SELECT count(*) FROM vault_items WHERE item LIKE 'wrap/passkey/%'";
     assert_eq!(a.read::<i64>(wraps).await, 0);
     let gone = http.get_as("/v1/account/passkeys", &a.laptop).await.body;
@@ -827,4 +818,125 @@ async fn sign_ins_of_an_older_server_carry_over() {
     assert_eq!(a.read::<i64>(followed).await, 1);
     let lost = "SELECT count(*) FROM account_notices_seen WHERE session NOT IN (SELECT token_hash FROM account_sessions)";
     assert_eq!(a.read::<i64>(lost).await, 0);
+}
+
+/// Notes that the server runs each `every` for `running`, as `serve` does.
+async fn runs_for(server: &TestServer, every: Duration, running: Duration) {
+    let noting = moose_server::account::signin::keep_alive(&server.pool, every);
+    let _ = tokio::time::timeout(running, noting).await;
+}
+
+#[tokio::test]
+async fn only_the_time_the_server_did_not_run_is_added_to_a_wait() {
+    let a = Settled::new().await;
+    assert_eq!(a.asks().await.status, 200);
+    let left =
+        "SELECT extract(epoch FROM due_at - asked_at)::float8 - 3 * 86400 FROM password_requests";
+    let every = Duration::from_millis(400);
+    runs_for(&a.server, every, every).await;
+    let before = a.read::<f64>(left).await;
+    runs_for(&a.server, every, every * 10).await;
+    assert_eq!(a.read::<f64>(left).await, before, "it ran all the time");
+    tokio::time::sleep(every * 8).await;
+    runs_for(&a.server, every, every).await;
+    let added = a.read::<f64>(left).await - before;
+    assert!((3.0..8.0).contains(&added), "{added} seconds of about 3.5");
+}
+
+/// The hourly upkeep, which runs at start too.
+#[tokio::test]
+async fn the_server_puts_a_password_in_place_and_ends_sign_ins_by_itself() {
+    let a = Settled::new().await;
+    assert_eq!(a.asks().await.status, 200);
+    a.sql("UPDATE password_requests SET due_at = now() - interval '1 second'")
+        .await;
+    a.sql("UPDATE account_sessions SET expires_at = now() - interval '1 day', used_at = now() - interval '181 days'
+           WHERE id = (SELECT min(id) FROM account_sessions)")
+        .await;
+    a.sql("UPDATE account_sessions SET expires_at = now() - interval '1 day', used_at = now() - interval '179 days'
+           WHERE id = (SELECT max(id) FROM account_sessions)")
+        .await;
+    let server = a.server.restart().await;
+    let http = Http::new(&server);
+    let waits: i64 = sqlx::query_scalar("SELECT count(*) FROM password_requests")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(waits, 0);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM account_sessions")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 1);
+    assert_eq!(renew(&http, &a.phone_key).await.status, 200);
+    assert_eq!(password_login(&http, "owner", "new").await.status, 200);
+}
+
+/// A device that comes back after months hears what was done meanwhile.
+#[tokio::test]
+async fn what_was_done_is_told_as_long_as_a_device_may_come_back() {
+    let a = Settled::new().await;
+    let changed = password_change(&a.http, &a.laptop, "owner", "pw", "new").await;
+    assert_eq!(changed.status, 204, "{:?}", changed.body);
+    a.sql("UPDATE account_notices SET at = now() - interval '170 days'")
+        .await;
+    let changed = password_change(&a.http, &a.laptop, "owner", "new", "newer").await;
+    assert_eq!(changed.status, 204, "{:?}", changed.body);
+    assert_eq!(notices(&a.http, &a.phone, "password").await.len(), 2);
+}
+
+/// The only sign-in a listed device has may never have shown its key.
+#[tokio::test]
+async fn ending_a_listed_device_s_unproved_sign_in_is_a_removal() {
+    let a = Settled::new().await;
+    a.sql("UPDATE account_sessions SET proved_device = NULL WHERE id = (SELECT min(id) FROM account_sessions)")
+        .await;
+    let id: i64 = a.read("SELECT min(id) FROM account_sessions").await;
+    let path = format!("/v1/account/sessions/{id}");
+    assert_eq!(a.asks().await.status, 200);
+    assert_eq!(a.http.delete_as(&path, &a.phone).await.status, 409);
+    a.sql("DELETE FROM password_requests").await;
+    assert_eq!(a.http.delete_as(&path, &a.phone).await.status, 204);
+    let noted = "SELECT device_removed_at IS NOT NULL FROM home_accounts";
+    assert!(a.read::<bool>(noted).await);
+}
+
+/// Each may push out the oldest of too many, which it writes to the account.
+#[tokio::test]
+async fn sign_ins_at_once_do_not_hold_each_other_up() {
+    let a = Settled::new().await;
+    a.sql(
+        "INSERT INTO account_sessions (token_hash, name, expires_at, device_key, proved_device)
+         SELECT token_hash || int4send(n), name, now() + interval '1 day', device_key, proved_device
+         FROM account_sessions, generate_series(1, 30) n",
+    )
+    .await;
+    let sign_ins = (0..8).map(|_| password_login(&a.http, "owner", "pw"));
+    for made in futures_util::future::join_all(sign_ins).await {
+        assert_eq!(made.status, 200, "{:?}", made.body);
+    }
+}
+
+/// Whoever holds the identity key alone can list a device, which then has no
+/// say over what was asked for before.
+#[tokio::test]
+async fn a_device_listed_only_since_does_not_object() {
+    let a = Settled::new().await;
+    assert_eq!(a.asks().await.status, 200);
+    let fresh = SigningKey::generate();
+    let listing = a.listing(3, &[&a.phone_key, &fresh]);
+    let (_, ready) = Client::login_with(&a.server, &a.owner, listing).await;
+    ready.unwrap();
+    let objects = async |device: &SigningKey| {
+        let order = ordered(&a.http, device, DeviceOrder::Cancel).await;
+        let body = with(json!({ "device_key": key(device), "cancel": true }), order);
+        a.http
+            .post("/v1/account/password/waiting", body)
+            .await
+            .status
+    };
+    assert_eq!(objects(&fresh).await, 401);
+    assert!(a.waits().await);
+    assert_eq!(objects(&a.owner.device).await, 200);
+    assert!(!a.waits().await);
 }

@@ -58,8 +58,12 @@ use signin::{note_removal, way_in_shown};
 /// ends however often it is used. The device's signature gets it a new one
 /// (`signin::renew`).
 const SESSION_DAYS: i32 = 30;
-/// What was done to an account is told for so long.
-const NOTICE_DAYS: i32 = 90;
+/// What was done to an account is told for so long: as long as a device may
+/// stay away and come back.
+const NOTICE_DAYS: i32 = signin::RETURN_DAYS;
+/// A device so long on the account is its person's: its own sign-in is no
+/// news to the others.
+const KNOWN_DAYS: i32 = 90;
 const CEREMONY_MINUTES: i32 = 5;
 const MAX_ITEM_BYTES: usize = 256 * 1024;
 const MAX_ITEMS: i64 = 1000;
@@ -83,9 +87,9 @@ const WRONG_PASSWORDS_PER_SITE: f64 = 20.0;
 /// what a person uses, while guesses past `WRONG_PASSWORDS_PER_NAME` stay
 /// within these many sites' shares.
 const PLACES_KEPT: i64 = 10;
-/// How long one is remembered after its last sign-in: a little longer than a
-/// session can last, so signing in again where one ended finds it.
-const PLACE_DAYS: i32 = NOTICE_DAYS + 10;
+/// How long one is remembered after its last sign-in or renewal there: longer
+/// than the 90 days after which a device may be made to sign in again.
+const PLACE_DAYS: i32 = 100;
 
 pub struct Accounts {
     webauthn: Webauthn,
@@ -1567,9 +1571,10 @@ async fn new_session(
     name: &str,
     device: Option<PublicKey>,
 ) -> Result<String, Failure> {
-    // Locked, so a suspension commits wholly before or after this session.
+    // Locked, so a suspension commits wholly before or after this session;
+    // as every sign-in locks it, since one may write to the account below.
     let suspended: bool = sqlx::query_scalar(
-        "SELECT suspended_at IS NOT NULL FROM home_accounts WHERE name = $1 FOR SHARE",
+        "SELECT suspended_at IS NOT NULL FROM home_accounts WHERE name = $1 FOR NO KEY UPDATE",
     )
     .bind(name)
     .fetch_one(&mut *conn)
@@ -1606,7 +1611,7 @@ async fn new_session(
                  ORDER BY token_hash = $3 DESC, coalesce(device_key = ANY($4), false) DESC,
                           coalesce(proved_device = device_key, false) DESC,
                           date_trunc('day', expires_at, 'UTC') DESC, created_at OFFSET $2)
-             RETURNING CASE WHEN proved_device = device_key THEN device_key END",
+             RETURNING device_key",
         )
         .bind(name)
         .bind(MAX_SESSIONS)
@@ -1946,7 +1951,7 @@ pub async fn passkey_login_finish(
     // Still the account's: the account is locked first, as a key change
     // locks it, so the change commits wholly before or after this session
     // and the two never deadlock.
-    sqlx::query("SELECT 1 FROM home_accounts WHERE name = $1 FOR SHARE")
+    sqlx::query("SELECT 1 FROM home_accounts WHERE name = $1 FOR NO KEY UPDATE")
         .bind(&name)
         .execute(&mut *tx)
         .await?;
@@ -2221,11 +2226,12 @@ async fn password_finish(
     // dummy exchange for an unknown name cannot finish, but check anyway);
     // locked, so a key change commits wholly before or after this session.
     let mut tx = app.pool.begin().await?;
-    let record: Option<Option<Vec<u8>>> =
-        sqlx::query_scalar("SELECT opaque_record FROM home_accounts WHERE name = $1 FOR SHARE")
-            .bind(name)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let record: Option<Option<Vec<u8>>> = sqlx::query_scalar(
+        "SELECT opaque_record FROM home_accounts WHERE name = $1 FOR NO KEY UPDATE",
+    )
+    .bind(name)
+    .fetch_optional(&mut *tx)
+    .await?;
     match record {
         Some(Some(r)) if Sha256::digest(&r).as_slice() == record_hash => {}
         _ => return Err(Failure::sign_in_failed()),
@@ -2419,7 +2425,7 @@ pub async fn recovery_login_finish(
     let mut tx = app.pool.begin().await?;
     // Locked, so a key change commits wholly before or after this session.
     let here: Option<i32> =
-        sqlx::query_scalar("SELECT 1 FROM home_accounts WHERE name = $1 FOR SHARE")
+        sqlx::query_scalar("SELECT 1 FROM home_accounts WHERE name = $1 FOR NO KEY UPDATE")
             .bind(&name)
             .fetch_optional(&mut *tx)
             .await?;
@@ -2540,7 +2546,7 @@ pub struct NoticesSeen {
 /// Tells every other session of `name`, now and at later sign-ins, that
 /// `session` changed the password, though that session may have ended since
 /// it asked. Fails, and the change with it, where no notice was written.
-/// Kept as long as a session that was open then can last.
+/// Kept as long as a device that was signed in then may come back.
 async fn note_password_change(
     tx: &mut sqlx::PgConnection,
     name: &str,
@@ -3055,7 +3061,7 @@ async fn settle_own_sign_in(
     .bind(session)
     .bind(device.to_vec())
     .bind(document.identity_key.as_bytes().as_slice())
-    .bind(NOTICE_DAYS)
+    .bind(KNOWN_DAYS)
     .execute(&mut *conn)
     .await?
     .rows_affected();
@@ -3543,13 +3549,15 @@ pub async fn session_end(
         "DELETE FROM account_sessions WHERE name = $2 AND (id = $1 OR proved_device = (
              SELECT proved_device FROM account_sessions
              WHERE id = $1 AND name = $2 AND proved_device = device_key))
-         RETURNING token_hash = $3, CASE WHEN proved_device = device_key THEN device_key END",
+         RETURNING token_hash = $3, device_key",
     )
     .bind(id)
     .bind(&name)
     .bind(bearer_hash(&headers)?)
     .fetch_all(&mut *tx)
     .await?;
+    // Of a listed device also where it never showed its key: it may be the
+    // only sign-in that one has.
     let listed = listed_devices(&mut tx, &name).await?;
     let off = ended.iter().filter_map(|(_, device)| device.clone());
     let off: Vec<_> = off.filter(|d| listed.contains(d)).collect();

@@ -40,7 +40,8 @@ Option 1. Options 2 and 3 only move the thing worth copying. Option 4 changes ev
 - Good: a copied token is dead at the device's next renewal, after a week or so of use, and after 30 days in any case.
 - Bad: a device that was copied whole, with its key, stays signed in until it is removed.
 - Bad: a thief who keeps a person's only device unlocked for three days sets a password, unless the person signs in anywhere meanwhile.
-- Bad: any device signed in can hold a new password off for ever. Someone with a way in removes that device.
+- Bad: any device signed in can hold a new password off for ever, and so can one that was removed: it still knows the account's identity key, so it can bring documents that start the 30 days again, or list a new device that objects to the next request. Only new keys end that, and they need the recovery key. Taking no notice of such documents would let a thief first leave out the devices that would object.
+- Bad: a move made with an app up to 0.15.2 stops halfway at a newer server: the new home has the account, the old one doesn't pass it on. The updated app says so and finishes it with a way in.
 - Bad: an app up to 0.15.2 can't link a device at a newer server, and signs in again every 30 days until it is updated.
 
 ### Confirmation

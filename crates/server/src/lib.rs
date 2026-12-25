@@ -971,10 +971,11 @@ pub async fn serve(
         loop {
             tokio::time::sleep(expiry::NOTED_EVERY).await;
             expiry::note(&looking).await;
-            if let Err(e) = signin::alive(&looking.pool).await {
-                tracing::warn!(error = %e, "noting that the server runs failed; retrying in a minute");
-            }
         }
+    });
+    let running = app.clone();
+    let runs = tokio::spawn(async move {
+        signin::keep_alive(&running.pool, signin::ALIVE_EVERY).await;
     });
     // The files of messages people delete go at once, not within the hour.
     // Where another process took the deletion, its own loop does this.
@@ -1059,6 +1060,7 @@ pub async fn serve(
     expiry.abort();
     disappear.abort();
     looked.abort();
+    runs.abort();
     ended.abort();
     emptied.abort();
     copies.abort();

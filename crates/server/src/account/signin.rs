@@ -3,18 +3,24 @@
 //! password, and a way in (the password, a passkey or the recovery key)
 //! stands behind a move and a change of passkeys.
 
+use std::time::Duration;
+
 use moose_core::account::DeviceOrder;
 use moose_core::address::Host;
 
 use super::*;
 
 /// A device that showed its key comes back for so long after its last use.
-pub(super) const RETURN_DAYS: i32 = 180;
+pub(crate) const RETURN_DAYS: i32 = 180;
 /// A password asked for by a signed-in device waits so long...
 const WAIT_DAYS: i32 = 3;
 /// ...and is asked for only by one so long on the account, and so long after
 /// a device was last taken off it.
 const SETTLED_DAYS: i32 = 30;
+/// How often the server notes that it runs (`keep_alive`). It didn't, once
+/// this long times `MISSED` went by since.
+pub const ALIVE_EVERY: Duration = Duration::from_secs(60);
+const MISSED: u32 = 3;
 /// Far more than anyone's devices and password managers.
 const MAX_PASSKEYS: i64 = 20;
 
@@ -503,7 +509,7 @@ pub async fn password_request(
     }
     if removed {
         return Err(not_yet(
-            "A device was taken off your account in the last 30 days. To keep a thief from setting a password, you can't set one this way until 30 days after that. Your recovery key works now.",
+            "A device was taken off your account in the last 30 days. To keep a thief from setting a password, you can't set one this way until 30 days after that. Your recovery key works now. If you removed none lately, one you removed earlier may still know your account's keys: only new keys end that, and they need your recovery key.",
         ));
     }
     let (at, due): (i64, i64) = sqlx::query_as(
@@ -558,7 +564,8 @@ pub struct WaitingPassword {
 
 /// `POST /v1/account/password/waiting`, without a sign-in: a device on the
 /// account whose own ended long ago hears of a password that waits, and can
-/// drop it.
+/// drop it. Not one listed only since: nobody links a device meanwhile, but
+/// whoever holds the identity key can list one.
 pub async fn password_waiting(
     State(app): State<Arc<App>>,
     Json(body): Json<WaitingAsk>,
@@ -588,6 +595,20 @@ pub async fn password_waiting(
             continue;
         };
         if !on_account(&mut tx, &document, &device.to_vec()).await? {
+            continue;
+        }
+        let before: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS (
+                 SELECT 1 FROM password_requests r, listed_devices l
+                 WHERE r.name = $1 AND l.identity_key = $2 AND l.device_key = $3
+                   AND l.listed_at >= r.asked_at)",
+        )
+        .bind(&name)
+        .bind(document.identity_key.as_bytes().as_slice())
+        .bind(device.to_vec())
+        .fetch_one(&mut *tx)
+        .await?;
+        if !before {
             continue;
         }
         let request = request_of(&mut tx, &name).await?;
@@ -790,7 +811,8 @@ pub(crate) async fn document_brought(
 
 /// Notes that this server runs. Where it didn't for a while, a password that
 /// waits waits so much longer: nobody could object meanwhile.
-pub async fn alive(pool: &PgPool) -> Result<(), ServerError> {
+/// It is noted each `every`.
+async fn alive(pool: &PgPool, every: Duration) -> Result<(), ServerError> {
     let mut tx = pool.begin().await?;
     // Locked, so that of two at once only one counts the time.
     sqlx::query("SELECT 1 FROM server_alive WHERE id = 1 FOR UPDATE")
@@ -798,8 +820,9 @@ pub async fn alive(pool: &PgPool) -> Result<(), ServerError> {
         .await?;
     sqlx::query(
         "UPDATE password_requests SET due_at = due_at + (now() - GREATEST(at, asked_at))
-         FROM server_alive WHERE now() - at > interval '2 minutes' AND asked_at < now()",
+         FROM server_alive WHERE now() - at > make_interval(secs => $1) AND asked_at < now()",
     )
+    .bind((every * MISSED).as_secs_f64())
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -810,6 +833,16 @@ pub async fn alive(pool: &PgPool) -> Result<(), ServerError> {
     .await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// Notes each `every` that this server runs, from now on.
+pub async fn keep_alive(pool: &PgPool, every: Duration) {
+    loop {
+        if let Err(e) = alive(pool, every).await {
+            tracing::warn!(error = %e, "noting that the server runs failed; trying again soon");
+        }
+        tokio::time::sleep(every).await;
+    }
 }
 
 /// Puts the passwords in place whose wait is over; the server runs it hourly,
@@ -824,13 +857,16 @@ pub(crate) async fn passwords_due(app: &App, only: Option<&str>) -> Result<(), F
     if any.is_empty() {
         return Ok(());
     }
-    alive(&app.pool).await?;
+    alive(&app.pool, ALIVE_EVERY).await?;
     let names: Vec<String> = sqlx::query_scalar(due)
         .bind(only)
         .fetch_all(&app.pool)
         .await?;
     for name in names {
-        password_due(app, &name).await?;
+        // One that fails keeps nobody else waiting.
+        if let Err(e) = password_due(app, &name).await {
+            tracing::warn!(error = ?e, "putting a new password that waited in place failed; retrying in an hour");
+        }
     }
     Ok(())
 }
