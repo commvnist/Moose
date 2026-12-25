@@ -22,6 +22,7 @@ import { mayPlay } from "./callMedia";
 import { OFFLINE_LIMIT_MS, REJOIN_DELAYS_MS, RejoinTries, rejoins, waitToRejoin } from "./callReconnect";
 import { isSilenced, onPersonVolumes, personVolume, Playback } from "./callVolume";
 import { askNoOthers } from "./callAddresses";
+import { alsoByWeb, webPort } from "./callWeb";
 import { allOpen, Saving, SAVING_AFTER_MS } from "./callSaving";
 import { type Hush, sendEvenly } from "./callSound";
 import { CallStore, type CallEnd, type CallPlace, type CallState, type CallStats, type Quality } from "./callState";
@@ -158,6 +159,8 @@ type LiveKit = typeof import("livekit-client");
 let livekit: Promise<LiveKit> | null = null;
 /// How the microphone is sent in the call under way.
 let saving: Saving | null = null;
+/// The web's port, by which it goes where nothing else gets through.
+let byWeb: number | null = null;
 
 function loadLiveKit(): Promise<LiveKit> {
   livekit ??= import("livekit-client").then(
@@ -165,6 +168,7 @@ function loadLiveKit(): Promise<LiveKit> {
       // Below this it writes the call server's whole address to the console.
       lk.setLogLevel("warn");
       sendEvenly(() => saving?.ptime ?? null);
+      alsoByWeb(() => byWeb);
       askNoOthers();
       return lk;
     },
@@ -1079,6 +1083,8 @@ export class Calls {
     const { camera, speaker } = voiceSettings();
     const worker = new Worker(new URL("./callWorker.ts", import.meta.url), { type: "module" });
     live.worker = worker;
+    // The owner's test is to find the call server's own ports shut.
+    byWeb = live.state.place.test ? null : webPort(url);
     live.saving = saving = new Saving((form) => worker.postMessage(form));
     const room = new Room({
       audioCaptureDefaults: microphoneOptions(),
