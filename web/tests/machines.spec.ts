@@ -140,6 +140,7 @@ test("the page of a server says how each thing stands, with its command, and not
   expect(said({ offer: "0.11.1", offerDue: at("2026-12-25T12:00:00Z"), callNights: 2 }).version).toMatch(/^It runs 0\.11\.0\. 0\.11\.1 installs itself at night, around .*25.*\. Calls put it off for 2 nights\.$/);
   expect(said({ blindSince: well.now - 86_400 }).version).toBe("It runs 0.11.0.");
   expect(wrong({ blindSince: well.now - 3 * 86_400 })).toEqual(["version"]);
+  expect(wrong({ updatesAtNight: true, newer: "0.11.1" })).toEqual(["version"]);
   expect(kinds({ ...well, blindSince: well.now - 3 * 86_400 })).toEqual(["blind"]);
   expect(said({ askedNothing: well.now - 60 }).version).toContain("was no longer offered, so nothing was installed.");
   expect(said({ held: true })).not.toHaveProperty("updates");

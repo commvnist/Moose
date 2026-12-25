@@ -52,6 +52,7 @@ export function hostLines(h: HostState): HostLine[] {
     if (h.held) line("version", "Version", `${runs} It stays there since it was taken back.`, "update --newest", "Goes on to the newest");
     else if (h.updateFailed) line("version", "Version", `${runs} ${h.updateFailed.version} didn't start here on ${dayOf(h.updateFailed.at)}.`, "update", "Tries again and says why", true);
     else if (h.blindSince && h.now - h.blindSince >= 3 * DAY) line("version", "Version", `${runs} Since ${dayOf(h.blindSince)} it couldn't be told which versions are out.`, "update", "Tries, and says why not", true);
+    else if (h.updatesAtNight && h.newer) line("version", "Version", `${runs} ${h.newer} should have installed itself by now, and hasn't.`, "update", "Installs it and says why not", true);
     else if (h.askedNothing && !h.offer && h.now - h.askedNothing < 7 * DAY) line("version", "Version", `${runs} The version you asked for on ${dayOf(h.askedNothing)} was no longer offered, so nothing was installed.`, "update", "Installs the newest there is");
     else if (h.offer) {
       const calls = h.callNights ? ` Calls put it off for ${count(h.callNights, "night")}.` : "";
