@@ -59,7 +59,8 @@ Chromium version is known only once it runs in the app.
 The app signs in with a password (OPAQUE: the server never learns it).
 Passkeys in an Android app need each server to publish a Digital Asset
 Links file naming the app and the server to accept the app's origin, so
-the packaged build (`VITE_MOOSE_PACKAGED=1`) doesn't offer them yet.
+the packaged build (`VITE_MOOSE_PACKAGED=1`) doesn't offer them yet. "Use
+your passkey in the browser" signs the app in with one there.
 
 Room on the phone: the WebView deletes what its pages stored when the phone
 has less free than 2 GB, or a tenth of a smaller disk, unless little is stored

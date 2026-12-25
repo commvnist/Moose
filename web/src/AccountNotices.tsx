@@ -2,50 +2,53 @@
 // in until that device answers: whoever learned the password could have
 // done it.
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { APP } from "./name";
 import { full, sentence, when } from "./dates";
 import { localSettings } from "./localSettings";
-import type { AccountChange, HomeScreen } from "./protocol";
+import type { HomeScreen } from "./protocol";
+import { useNotice } from "./notices";
 import { client } from "./session";
-import { ChangeKeys, openSettings } from "./Settings";
+import { ChangeKeys, openSettings, useRun } from "./Settings";
+import { ShutOut } from "./ShutOut";
 import { ChangePassword } from "./SignIn";
 import { inApp } from "./system";
-import { say } from "./ui/Notice";
+import { Dialog } from "./ui/Dialog";
+import { FormEnd } from "./ui/FormEnd";
+import { Notice, say } from "./ui/Notice";
 
 const seen = (ids: number[]) =>
   client.request({ op: "noticesSeen", ids }).catch((e: unknown) => say(e instanceof Error ? e.message : String(e)));
 
 /// Over the whole app, so a phone shows it whichever page is open.
-export function PasswordChanged({ change }: { change: AccountChange }) {
-  const [changing, setChanging] = useState(false);
-  const done = change.device ? "" : change.device === null ? " by a device that isn't on your list" : " by a device with no name";
-  const often = change.ids.length > 1 ? ` ${change.ids.length} times, the last` : "";
-  return (
-    <div className="banner" role="region" aria-label="Your password was changed">
-      <p role="status" title={full(change.at)}>
-        <strong>
-          {sentence(`Your password was changed${often} ${when(change.at)}${done}`)}
-        </strong>{" "}
-        {change.device && (
-          <>
-            The device that did it calls itself "<bdi>{change.device}</bdi>".{" "}
-          </>
-        )}
-        Not you? Change your keys: that signs out every other device and ends that password. You need your recovery key.
-        Without it, remove every device you don't know under Settings › Devices.
-      </p>
-      <div className="row">
-        <button type="button" onClick={() => void seen(change.ids)}>
-          It was me
-        </button>
-        <button type="button" onClick={() => setChanging(true)}>
-          Change keys…
-        </button>
-      </div>
-      {changing && <ChangeKeys onClose={() => setChanging(false)} />}
-    </div>
+export function PasswordChanged({ home }: { home: HomeScreen }) {
+  const change = home.passwordChanged;
+  const done = change?.device ? "" : change?.device === null ? " by a device that isn't on your list" : " by a device with no name";
+  const often = change && change.ids.length > 1 ? ` ${change.ids.length} times, the last` : "";
+  useNotice(
+    change && {
+      id: "password-changed",
+      level: "act",
+      name: "Your password was changed",
+      text: (
+        <span title={full(change.at)}>
+          <strong>{sentence(`Your password was changed${often} ${when(change.at)}${done}`)}</strong>{" "}
+          {change.device && (
+            <>
+              The device that did it calls itself "<bdi>{change.device}</bdi>".{" "}
+            </>
+          )}
+          Not you? Change your keys: that signs out every other device and ends that password. You need your recovery key. Without
+          it, remove every device you don't know under Settings › Devices.
+        </span>
+      ),
+      actions: [
+        { label: "It was me", run: () => seen(change.ids) },
+        { label: "Change keys…", dialog: (close) => <ChangeKeys onClose={close} /> },
+      ],
+    },
   );
+  return null;
 }
 
 /// When the lists this device signed in with last changed, for someone to see
@@ -87,7 +90,7 @@ export function NoPassword({ home }: { home: HomeScreen }) {
     <div className="banner" role="region" aria-label="You have no password">
       <p role="status">
         <strong>Set a password to stay able to sign in here.</strong> You sign in with a passkey, which this app can't use.
-        Your sign-in here ends after 90 days at most, or after 30 days without opening the app.
+        Your sign-in here ends after 180 days without opening the app, or when another device removes this one.
       </p>
       <div className="row">
         <button type="button" onClick={() => putOff.set({ at: Date.now() })}>
@@ -122,38 +125,139 @@ export function LockLeft() {
   );
 }
 
-/// A sign-in from elsewhere, or a device linked by another one.
-export function NewSignIns({ change }: { change: AccountChange }) {
-  const [changing, setChanging] = useState(false);
-  const { ids, at, device } = change;
-  const what =
-    ids.length > 1
-      ? `Your account was signed in to ${ids.length} times on other devices, the last ${when(at)}`
-      : `Your account was signed in to on another device ${when(at)}`;
+/// A sign-in from elsewhere, or a device linked by another one: the question
+/// stands until it is answered.
+export function NewSignIns({ home, keyHere }: { home: HomeScreen; keyHere: boolean }) {
+  const change = home.newSignIns;
+  const often = change && change.ids.length > 1 ? ` ${change.ids.length} times, the last` : "";
+  useNotice(
+    change && {
+      id: "new-sign-in",
+      level: "ask",
+      name: "New sign-in",
+      text: (
+        <span title={full(change.at)}>
+          <strong>{sentence(`Your account was signed in to on another device${often} ${when(change.at)}`)}</strong>{" "}
+          {change.device && (
+            <>
+              It calls itself "<bdi>{change.device}</bdi>".{" "}
+            </>
+          )}
+          Was this you?
+        </span>
+      ),
+      actions: [
+        { label: "Yes", run: () => seen(change.ids) },
+        { label: "No", dialog: (close) => <NotMe ids={change.ids} home={home} keyHere={keyHere} onClose={close} /> },
+      ],
+    },
+  );
+  return null;
+}
+
+/// A new password that somebody asked for without the old one: it waits so
+/// that any device can object.
+export function PasswordWaiting({ home }: { home: HomeScreen }) {
+  const waiting = home.passwordWaiting;
+  const due = waiting && full(waiting.due);
+  const cancel = () =>
+    client.request({ op: "cancelPassword" }).then(
+      () => say(waiting?.mine ? "Your password stays as it was." : "The new password was cancelled. Your old one stays."),
+      (e: Error) => say(e.message),
+    );
+  useNotice(
+    waiting &&
+      (waiting.mine
+        ? {
+            id: "password-reset",
+            level: "ask",
+            name: "Your new password",
+            text: (
+              <>
+                <strong>Your new password counts from {due} on.</strong> Until then your old one still works, and any of your devices can
+                cancel this.
+              </>
+            ),
+            actions: [{ label: "Cancel it", run: cancel }],
+            later: () => 24 * 3600 * 1000,
+          }
+        : {
+            id: "password-reset",
+            level: "act",
+            name: "Someone asked for a new password",
+            text: (
+              <>
+                <strong>
+                  {waiting.device ? (
+                    <>
+                      "<bdi>{waiting.device}</bdi>"
+                    </>
+                  ) : (
+                    "A device"
+                  )}{" "}
+                  asked for a new password for your account.
+                </strong>{" "}
+                It counts from {due} on. If that wasn't you, cancel it and remove that device.
+              </>
+            ),
+            actions: [
+              { label: "Cancel it", run: cancel },
+              { label: "Remove a device…", run: () => openSettings("devices") },
+            ],
+            later: () => 12 * 3600 * 1000,
+          }),
+  );
+  return null;
+}
+
+/// A passkey another device added or removed.
+export function PasskeysChanged({ home }: { home: HomeScreen }) {
+  const added = home.passkeyAdded;
+  const change = added ?? home.passkeyRemoved;
+  useNotice(
+    change && {
+      id: added ? "passkey-added" : "passkey-removed",
+      level: "ask",
+      name: added ? "New passkey" : "Passkey removed",
+      text: (
+        <span title={full(change.at)}>
+          <strong>{sentence(`A passkey was ${added ? "added to" : "removed from"} your account ${when(change.at)}`)}</strong>{" "}
+          {change.device && (
+            <>
+              By the device that calls itself "<bdi>{change.device}</bdi>".{" "}
+            </>
+          )}
+          Was this you?
+        </span>
+      ),
+      actions: [
+        { label: "Yes", run: () => seen(change.ids) },
+        // New keys end every passkey, and sign out every other device.
+        { label: "No", dialog: (close) => <ChangeKeys onChanged={() => void seen(change.ids)} onClose={close} /> },
+      ],
+    },
+  );
+  return null;
+}
+
+/// Signs out what the notices `ids` tell of, then says what is left to do.
+/// Closed before that, the question stands as before.
+function NotMe({ ids, home, keyHere, onClose }: { ids: number[]; home: HomeScreen; keyHere: boolean; onClose: () => void }) {
+  const [out, setOut] = useState(false);
+  const { busy, error, run } = useRun();
+  const signOut = () =>
+    run(async () => {
+      await client.request({ op: "notMine", ids });
+      setOut(true);
+    });
+  useEffect(() => void signOut(), []);
+  if (out) return <ShutOut home={home} keyHere={keyHere} onDone={() => void seen(ids)} onClose={onClose} />;
   return (
-    <div className="banner" role="region" aria-label="New sign-in">
-      <p role="status" title={full(at)}>
-        <strong>{sentence(what)}</strong>{" "}
-        {device && (
-          <>
-            It calls itself "<bdi>{device}</bdi>".{" "}
-          </>
-        )}
-        Not you? Change your keys: that signs out every other device and ends the password they used. You need your
-        recovery key. Without it, remove every device you don't know under Settings › Devices, then change your password.
-      </p>
-      <div className="row">
-        <button type="button" onClick={() => void seen(ids)}>
-          It was me
-        </button>
-        <button type="button" onClick={() => openSettings("devices")}>
-          Devices…
-        </button>
-        <button type="button" onClick={() => setChanging(true)}>
-          Change keys…
-        </button>
+    <Dialog title="Signing it out" onClose={onClose}>
+      <div className="stack">
+        {error ? <Notice kind="error">{error}</Notice> : <p>One moment…</p>}
+        <FormEnd action="Try again" busy={busy && "Signing it out…"} onAction={() => void signOut()} />
       </div>
-      {changing && <ChangeKeys onClose={() => setChanging(false)} />}
-    </div>
+    </Dialog>
   );
 }

@@ -7,7 +7,10 @@ import { noteAccount, notingFirst } from "./keep";
 import { clearBrowser } from "./notify";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
-import type { Deleted, HomeScreen, Screen } from "./protocol";
+import { SuggestPassword } from "./SuggestPassword";
+import { full } from "./dates";
+import { lockPasskeyPrf } from "./passkey";
+import type { Deleted, HomeScreen, LockState, Screen } from "./protocol";
 import { client } from "./session";
 import { KEY_HERE } from "./recovery";
 import { SaveRecoveryKey, showLast } from "./Setup";
@@ -99,12 +102,13 @@ export function SignOut({ home, screen, onClose }: { home: HomeScreen; screen: S
   );
 }
 
-export function ChangePassword({ home, onClose }: { home: HomeScreen; onClose: () => void }) {
+export function ChangePassword({ home, onChanged, onClose }: { home: HomeScreen; onChanged?: () => void; onClose: () => void }) {
   const [needs, setNeeds] = useState<{ password: boolean; names: string[]; keyHere: boolean } | null>(null);
   const [current, setCurrent] = useState("");
   /// The recovery key as typed, in place of a password that was forgotten or
   /// that the account doesn't have.
   const [recovery, setRecovery] = useState<string | null>(null);
+  const [asking, setAsking] = useState(false);
   const first = needs?.password === false;
   const [next, setNext] = useState("");
   const [busy, setBusy] = useState(false);
@@ -128,6 +132,7 @@ export function ChangePassword({ home, onClose }: { home: HomeScreen; onClose: (
       const problem = recovery === null && next === current ? "That's the password you have now." : await passwordProblem(next, needs?.names ?? []);
       if (problem) throw new Error(problem);
       const left = await client.request<string | null>({ op: "changePassword", current, next, ...(recovery === null ? {} : { recovery }) });
+      onChanged?.();
       onClose();
       if (left) showLast({ key: left, after: "Your new password works" });
       say(first ? "You can sign in with your password now." : "Your password was changed.");
@@ -136,6 +141,7 @@ export function ChangePassword({ home, onClose }: { home: HomeScreen; onClose: (
       setBusy(false);
     }
   }
+  if (asking) return <AskPassword names={needs?.names ?? []} onDone={onChanged} onClose={onClose} />;
   return (
     <Dialog title={first ? "Set a password" : "Change password"} onClose={onClose}>
       <form className="stack" onSubmit={(e) => void submit(e)}>
@@ -161,7 +167,11 @@ export function ChangePassword({ home, onClose }: { home: HomeScreen; onClose: (
               />
             </label>
             <p className="fine">
-              Forgot it? You can still add a device from this one, under Devices. To set a new password,{" "}
+              Forgot it?{" "}
+              <button type="button" className="link" disabled={busy} onClick={() => setAsking(true)}>
+                Set a new one with this device
+              </button>
+              , which takes three days, or{" "}
               <button
                 type="button"
                 className="link"
@@ -196,6 +206,7 @@ export function ChangePassword({ home, onClose }: { home: HomeScreen; onClose: (
           />
           <PasswordHint id="next-password-hint" password={next} names={needs?.names ?? []} />
         </label>
+        <SuggestPassword password={next} names={needs?.names ?? []} disabled={busy} onSuggest={setNext} />
         <p className="fine">
           {others(home) > 0 && "Your other devices stay signed in, and each is told of the change. "}
           {!first && "If someone may have used your old password, change your keys too, under Account."}
@@ -209,6 +220,133 @@ export function ChangePassword({ home, onClose }: { home: HomeScreen; onClose: (
         />
       </form>
     </Dialog>
+  );
+}
+
+/// Sets a new password without the old one or the recovery key, by a device
+/// that has long been on the account: it counts after three days, so that the
+/// other devices can object. This device's lock is asked for, as somebody may
+/// have found it open.
+function AskPassword({ names, onDone, onClose }: { names: string[]; onDone?: () => void; onClose: () => void }) {
+  const [next, setNext] = useState("");
+  const [lock, setLock] = useState<LockState | null>(null);
+  const [pin, setPin] = useState("");
+  const [due, setDue] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    client.request<LockState>({ op: "lockState" }).then(setLock, (e: Error) => setError(e.message));
+  }, []);
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setError(null);
+    setBusy(true);
+    try {
+      const problem = await passwordProblem(next, names);
+      if (problem) throw new Error(problem);
+      const current = lock?.pin ? { pin } : lock?.passkey ? { prf: await lockPasskeyPrf(lock.passkey.credentialId, lock.passkey.salt) } : undefined;
+      const asked = await client.request<{ due: number }>({ op: "askPassword", next, current });
+      onDone?.();
+      setDue(asked.due);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+    setBusy(false);
+  }
+  if (due !== null) {
+    return (
+      <Dialog title="Your new password is on its way" onClose={onClose}>
+        <div className="stack">
+          <p role="status">It counts from {full(due)} on. Keep this device signed in until then.</p>
+          <p>
+            Your other devices are told now, and any of them can cancel it. If it is cancelled and you didn't do that, a device you removed may
+            still know your account's keys. Only "Change keys" ends that, with your recovery key.
+          </p>
+          <FormEnd action="OK" onAction={onClose} />
+        </div>
+      </Dialog>
+    );
+  }
+  return (
+    <Dialog title="Set a new password" onClose={onClose}>
+      <form className="stack" onSubmit={(e) => void submit(e)}>
+        <p>
+          It counts after three days. Every device of yours is told and can cancel it, and so does signing in with the old password. That
+          keeps a thief with one of your devices out.
+        </p>
+        <p className="fine">This doesn't bring back a lost recovery key.</p>
+        {lock?.pin && (
+          <label>
+            <span>This device's PIN or password</span>
+            <input type="password" value={pin} onChange={(e) => setPin(e.target.value)} autoComplete="off" disabled={busy} autoFocus data-autofocus />
+          </label>
+        )}
+        <label>
+          <span>New password</span>
+          <input
+            type="password"
+            value={next}
+            onChange={(e) => setNext(e.target.value)}
+            placeholder="At least 12 characters"
+            autoComplete="new-password"
+            aria-describedby="asked-password-hint"
+            disabled={busy}
+          />
+          <PasswordHint id="asked-password-hint" password={next} names={names} />
+        </label>
+        <SuggestPassword password={next} names={names} disabled={busy} onSuggest={setNext} />
+        {error && <Notice kind="error">{error}</Notice>}
+        <FormEnd action="Set it in three days" busy={busy && "Asking…"} disabled={!lock || !next || (lock.pin && !pin)} onCancel={onClose} />
+      </form>
+    </Dialog>
+  );
+}
+
+/// What someone can still do who can't sign in with a password, the easiest
+/// first, down to starting again.
+export function ForgotPassword({ passkey, onPasskey, onRecovery, onBack }: { passkey: boolean; onPasskey: () => void; onRecovery: () => void; onBack: () => void }) {
+  const [none, setNone] = useState(false);
+  if (none) {
+    return (
+      <div className="stack sign-in">
+        <p>
+          Then nobody can open that account again, not even whoever runs this server: only you had its keys. Your messages stay with the
+          people you wrote to.
+        </p>
+        <p>
+          Start again with a new account: open an invite link to a community here, or ask its owner for one. Then tell your friends your new
+          address, so they can remove the old one.
+        </p>
+        <button type="button" className="primary" onClick={() => location.assign("/")}>
+          OK
+        </button>
+        <button type="button" className="link" onClick={() => setNone(false)}>
+          Back
+        </button>
+      </div>
+    );
+  }
+  return (
+    <div className="stack sign-in">
+      <p>
+        <strong>Are you still signed in anywhere?</strong> On that phone or computer, open Settings › Account › Password, and choose "Set a new
+        one with this device". It can also sign this one in at once: choose "Use a signed-in device" here.
+      </p>
+      {passkey && (
+        <button type="button" className="wide" onClick={onPasskey}>
+          Use your passkey
+        </button>
+      )}
+      <button type="button" className="wide" onClick={onRecovery}>
+        Use your recovery key
+      </button>
+      <button type="button" className="wide" onClick={() => setNone(true)}>
+        I have none of these
+      </button>
+      <button type="button" className="link" onClick={onBack}>
+        Back
+      </button>
+    </div>
   );
 }
 
@@ -324,6 +462,7 @@ export function SignInRecovery({
         />
         <PasswordHint id="recovered-password-hint" password={password} names={[name]} />
       </label>
+      <SuggestPassword password={password} names={[name]} disabled={busy} onSuggest={setPassword} />
       {error && <Notice kind="error">{error}</Notice>}
       <button className="primary" type="submit" disabled={busy || !ready}>
         {busy ? "Signing in…" : "Sign in"}

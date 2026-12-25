@@ -45,6 +45,10 @@ server sees is under [Security model](README.md#security-model).
   that key could then reach such servers without anyone typing a command.
 - **A removed device** still knows the account's keys until its owner uses
   "Change keys".
+- **Someone with your unlocked device,** if it was on your account for 30
+  days, can ask for a new password. It counts after three days, unless you
+  sign in or cancel it on another device. Remove a lost device at once, or
+  sign in anywhere with your password.
 - **A suspended account, or a device removed from an account that has had more
   than 100 removed,** could with a changed app still send for up to two hours.
   Removing the person from the community ends that at once.

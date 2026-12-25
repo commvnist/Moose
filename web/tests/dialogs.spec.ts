@@ -251,19 +251,22 @@ test("the account goes to another server only once the person agrees to what its
   await context.route("http://there.example/**", (route) =>
     route.fulfill({ contentType: "text/html", body: `<script>opener.postMessage({ type: "moose-move-ready" }, "*")</script>` }),
   );
-  await open(page, { servers: [...screen.servers, there] }, { linkTo: { link: "http://there.example/move", needsDoor: false } });
+  await open(page, { servers: [...screen.servers, there] }, { mayMove: true, canTellHome: true, moveAllow: true, linkTo: { link: "http://there.example/move", needsDoor: false } });
   const handedOver = () => page.workers()[0].evaluate(() => (self as any).asked.filter((op: string) => op === "moveHandover").length);
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await page.getByRole("navigation", { name: "Settings" }).getByRole("button", { name: "Account" }).click();
   await page.getByRole("button", { name: "Move home…" }).click();
   const choose = page.getByRole("dialog", { name: "Move home" }).getByRole("button", { name: "Make this my home" }).last();
-  const question = page.getByRole("alertdialog", { name: "Make there.example your home?" });
+  const question = page.getByRole("dialog", { name: "Make there.example your home?" });
   await choose.click();
   await expect(question).toContainText("The people who run it could then act as you");
   await question.getByRole("button", { name: "Cancel" }).click();
   await expect(question).toHaveCount(0);
   expect([context.pages().length, await handedOver()]).toEqual([1, 0]);
   await choose.click();
+  await expect(question.getByRole("button", { name: "Hand over my account" })).toHaveCount(0);
+  await question.getByLabel("Your password").fill("correct horse battery");
+  await question.getByRole("button", { name: "Next" }).click();
   await question.getByRole("button", { name: "Hand over my account" }).click();
   await expect.poll(handedOver).toBe(1);
   expect(context.pages().map((p) => new URL(p.url()).origin)).toContain("http://there.example");
@@ -356,13 +359,16 @@ test("a locked device locks again under the Android app's window for a move, onc
     Object.assign(globalThis, { mooseMove });
   });
   await page.clock.install();
-  await open(page, { servers: [...screen.servers, there] }, { linkTo: { link: "http://there.example/move", needsDoor: false }, lockState: { ...lock, asks: true, idle: 5 } });
+  await open(page, { servers: [...screen.servers, there] }, { mayMove: true, canTellHome: true, moveAllow: true, linkTo: { link: "http://there.example/move", needsDoor: false }, lockState: { ...lock, asks: true, idle: 5 } });
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await page.getByRole("navigation", { name: "Settings" }).getByRole("button", { name: "Account" }).click();
   await page.getByRole("button", { name: "Move home…" }).click();
   await page.getByRole("dialog", { name: "Move home" }).getByRole("button", { name: "Make this my home" }).last().click();
   const opened = context.waitForEvent("page");
-  await page.getByRole("alertdialog", { name: "Make there.example your home?" }).getByRole("button", { name: "Hand over my account" }).click();
+  const question = page.getByRole("dialog", { name: "Make there.example your home?" });
+  await question.getByLabel("Your password").fill("correct horse battery");
+  await question.getByRole("button", { name: "Next" }).click();
+  await question.getByRole("button", { name: "Hand over my account" }).click();
   await page.clock.runFor(100);
   await opened;
   const dialog = page.getByRole("dialog", { name: "Move home" });

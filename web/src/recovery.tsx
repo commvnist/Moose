@@ -10,6 +10,9 @@ import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice } from "./ui/Notice";
 
+/// Whether this device can show the recovery key.
+export const keyHere = (screen: Screen) => screen.recoveryState === "plain" || screen.recoveryState === "copy";
+
 /// Beside a field that takes the recovery key, where this device can show it.
 export const KEY_HERE = "This device still has it: “Save…” under Settings › Account shows it.";
 

@@ -53,6 +53,8 @@ const ORDER = [
   "moved",
   "password-reset",
   "password-changed",
+  "passkey-added",
+  "passkey-removed",
   "new-sign-in",
   "forgets-unvisited",
   "recovery-key",

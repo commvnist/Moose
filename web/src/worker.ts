@@ -38,6 +38,7 @@ import init, {
   merge_fork,
   move_proof,
   session_proof,
+  device_order,
   recovery_order,
   device_starts,
   moved_document,
@@ -130,6 +131,8 @@ import type {
   KeyStoreState,
   SystemState,
   SignedIn,
+  OwnPasskeys,
+  WayIn,
   Deleted,
   PendingMessage,
   Profile,
@@ -235,6 +238,7 @@ import { MIN_PASSWORD, giveCommon, passwordProblem } from "./password";
 import { KEY_STORES_OFFERED, freeUp, keeperFailed, type KeyStoreAnswer, type KeyStoreCall, type KeyStoreError, type KeyStoreKind, likelyStore } from "./keyStore";
 import { dropTry, forgetMoveTries, moveTries, noteTry, type MoveTry } from "./moveTries";
 import { noAnswer, refusalOf } from "./refusal";
+import { SignIns } from "./signins";
 import { ShutOut, afterFailing, anyDoorOf, asksFirst, doorOf, doubt, enter, fetch, isHidden, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./ways";
 
 /// How long this device keeps a recovery key nobody has saved yet. After
@@ -6226,6 +6230,7 @@ function strictChanged(before: Strict) {
     );
     wakeAll();
   }
+  if (now.password90 !== before.password90) void signInsHere.tend().catch(() => undefined);
   push();
 }
 
@@ -8323,6 +8328,9 @@ function homeScreen(): HomeScreen | null {
     moved: movedScreen(),
     passwordChanged: accountChange(saved, "password"),
     newSignIns: accountChange(saved, "sign-in"),
+    passkeyAdded: accountChange(saved, "passkey-added"),
+    passkeyRemoved: accountChange(saved, "passkey-removed"),
+    passwordWaiting: waitingScreen(saved),
     heardMove: heardScreen(),
     listsChangedAt,
     listsFrom: saved.listsFrom ?? null,
@@ -10648,10 +10656,10 @@ async function syncOnce() {
     if (!listed.ok) throw new Error(`listing the vault answered ${listed.status}`);
     return noteVault(((await listed.json()) as { items: VaultItem[] }).items);
   });
-  if (saved?.token !== token) return;
+  if (!saved?.token || saved.token !== signInsHere.current(token)) return;
   if (!listing) {
-    // The session lapsed after 30 days unused (only signing in renews it),
-    // or a key change on another device ended it.
+    // This device was taken off the account, or wasn't used for 180 days, or
+    // a key change on another device ended its sign-in.
     void lookForKeyChange();
     await warnSignedOut();
     return;
@@ -11598,9 +11606,12 @@ function proveSession(): Promise<boolean> {
   const sent = async () => {
     try {
       const signature = session_proof(deviceSeed, location.hostname, token);
-      const said = await authed(token, "PUT", "/v1/account/session/proof", { signature });
+      const said = await authed(token, "PUT", PROOF_PATH, { signature });
       // Now it hears of sign-ins from before its own, too.
-      if (said.ok) void readNotices();
+      if (said.ok) {
+        void readNotices();
+        void signInsHere.tend().catch(() => undefined);
+      }
       if (said.ok || said.status === 404 || said.status === 405) return true;
       console.warn(`moose: the home didn't take this device's proof: ${said.status}`);
     } catch (error) {
@@ -11681,6 +11692,26 @@ async function sayRemoved(token: string, device: string, typed?: string): Promis
 /// From a home up to 0.8.1.
 const ORDER_UNKNOWN =
   "Your server is too old to have it erased with your recovery key. Ask its owner to update it, or change your keys: that shuts the device out for good.";
+
+/// The person removes `device`, another one of theirs. With `recovery`, the
+/// recovery key as typed, one that was here before also deletes what it kept.
+async function takeOff(device: string, recovery?: string) {
+  if (!saved) return;
+  const keys = keysOf(saved);
+  if (device === public_key_of(keys.deviceSeed)) throw new Problem("This is the device you're using.");
+  if (!saved.token) throw new Problem("Sign in again on this device to change your devices.");
+  const remove = (current: string) => (info(current).revoked.includes(device) ? null : without_device(keys.identitySeed, current, device));
+  // First, so the device deletes what it kept whatever becomes of the
+  // rest, or if the account leaves it out already. One only signed out
+  // is listed so once it is off the account.
+  const erases = await sayRemoved(saved.token, device, recovery);
+  const current = (await homeDocument(homeName(saved))) ?? keys.document;
+  const first = remove(current);
+  // Another device may change the account meanwhile: remove it from that.
+  await adopt(first === null ? current : await storeDocument(saved.token, first, remove));
+  void lockToRecovery();
+  if (recovery?.trim() && !erases) throw new Problem(`It was signed out. ${ORDER_UNKNOWN}`);
+}
 
 /// Whether this device's sign-in at its home holds: false only once the
 /// home says that it has ended. Learns the account's name there on the way,
@@ -12161,6 +12192,52 @@ interface AccountNotice {
   kind: string;
   device_key: string | null;
   at: number;
+  /// A new password that only waits yet, written for apps up to 0.15.2.
+  asked?: boolean;
+}
+
+/// A new password that a device asked for without the old one (Unix seconds).
+interface PasswordRequest {
+  at: number;
+  due: number;
+  device_key: string;
+}
+let passwordRequest: PasswordRequest | null = null;
+
+/// Asks the home whether a new password waits, as a device on the account
+/// whose own sign-in is over; with `cancel` it is dropped.
+async function askWaiting(cancel = false) {
+  if (!saved || movedTo()) return;
+  try {
+    const ordered = await signInsHere.order(cancel ? "cancel" : "waiting");
+    if (!ordered || !saved) return;
+    const device_key = public_key_of(keysOf(saved).deviceSeed);
+    const response = await unsigned("/v1/account/password/waiting", { device_key, cancel, ...ordered });
+    // It isn't on the account any more.
+    if (response.status === 401 && !cancel) return;
+    await refusal(response);
+    passwordRequest = ((await response.json()) as { request: PasswordRequest | null }).request;
+    push();
+  } catch (error) {
+    if (cancel) throw error;
+    console.warn("moose: whether a new password waits isn't known:", error);
+  }
+}
+
+/// Drops the new password that waits.
+async function cancelPassword() {
+  const response = saved?.token ? await account("DELETE", "/v1/account/password/request") : null;
+  if (!response || response.status === 401) return askWaiting(true);
+  await refusal(response);
+  passwordRequest = null;
+  push();
+}
+
+function waitingScreen(state: Saved): HomeScreen["passwordWaiting"] {
+  if (!passwordRequest) return null;
+  const { at, due, device_key } = passwordRequest;
+  const by = devices(state).find((d) => d.device === device_key);
+  return { at, due, mine: by?.current === true, device: by ? claimedName(by.label) : null };
 }
 
 /// What other devices did to the account that this one hasn't answered,
@@ -12176,7 +12253,9 @@ async function readNotices() {
   try {
     const response = await account("GET", "/v1/account/notices");
     if (!response.ok) return;
-    accountNotices = ((await response.json()) as { notices: AccountNotice[] }).notices;
+    const told = (await response.json()) as { notices: AccountNotice[]; request?: PasswordRequest | null };
+    accountNotices = told.notices.filter((n) => !n.asked);
+    passwordRequest = told.request ?? null;
     // The first of that second, should there be more: the others are told.
     const own = accountNotices.filter((n) => n.kind === "sign-in" && !n.device_key && n.at === ownSignIn).at(-1);
     if (own) {
@@ -12189,10 +12268,12 @@ async function readNotices() {
   }
 }
 
-function accountChange(state: Saved, kind: "password" | "sign-in"): AccountChange | null {
-  const changes = accountNotices.filter((n) => n.kind === kind && !answeredNotices.has(n.id));
+function accountChange(state: Saved, kind: "password" | "sign-in" | "passkey-added" | "passkey-removed"): AccountChange | null {
+  let changes = accountNotices.filter((n) => n.kind === kind && !answeredNotices.has(n.id));
   if (changes.length === 0) return null;
   const [last] = changes;
+  // Asked of one device at a time: the answer signs it out, or doesn't.
+  if (kind === "sign-in") changes = changes.filter((n) => n.device_key === last.device_key);
   const by = devices(state).find((d) => d.device === last.device_key);
   return { ids: changes.map((n) => n.id), at: last.at, device: by ? claimedName(by.label) : null };
 }
@@ -12209,24 +12290,168 @@ async function noticesSeen(ids: number[]) {
   }
 }
 
+/// Signs out what the notices `ids` tell of. A sign-in only names a device,
+/// whose key is public: one that never showed that key is ended alone, so
+/// that a stranger who named the person's own device doesn't have it removed.
+async function notMine(ids: number[]) {
+  const told = accountNotices.filter((n) => ids.includes(n.id));
+  const sessions = (await homeSessions()) ?? [];
+  const removing = new Set<string>();
+  for (const n of told) {
+    // Both were written in one step, at one time.
+    const made = sessions.filter((s) => s.created === n.at && s.device_key === n.device_key && !s.current);
+    for (const s of made.filter((s) => !s.proved)) await refusal(await account("DELETE", `/v1/account/sessions/${s.id}`));
+    const before = sessions.some((s) => s.proved && s.device_key === n.device_key && s.created < n.at);
+    if (n.device_key && (made.length > 0 ? made.some((s) => s.proved) : !before)) removing.add(n.device_key);
+  }
+  for (const d of saved ? devices(saved) : []) if (removing.has(d.device) && !d.current) await takeOff(d.device);
+}
+
+/// The account's sign-ins as its home lists them, the last used first; null
+/// from one up to 0.8.1, which only takes a POST there.
+async function homeSessions() {
+  await proveSession();
+  const response = await account("GET", "/v1/account/sessions");
+  if (response.status === 404 || response.status === 405) return null;
+  await refusal(response);
+  const { sessions } = (await response.json()) as {
+    sessions: { id: number; device_key: string | null; proved: boolean; current: boolean; created: number; used: number; linked_by?: string | null }[];
+  };
+  return sessions;
+}
+
 /// Where the account is signed in, the last used first. A device that isn't
 /// on the account's list isn't told apart from none.
 async function signIns(): Promise<SignedIn[] | null> {
   if (!saved?.token || movedTo()) return null;
-  await proveSession();
-  const response = await account("GET", "/v1/account/sessions");
-  // A home up to 0.8.1 only takes a POST there.
-  if (response.status === 404 || response.status === 405) return null;
-  await refusal(response);
-  const { sessions } = (await response.json()) as {
-    sessions: { id: number; device_key: string | null; proved: boolean; current: boolean; created: number; used: number }[];
-  };
+  const sessions = await homeSessions();
+  if (!sessions) return null;
   const listed = saved ? devices(saved) : [];
-  return sessions.map(({ id, device_key, proved, current, created, used }) => {
+  return sessions.map(({ id, device_key, proved, current, created, used, linked_by }) => {
     const device = listed.find((d) => d.device === device_key);
     const shown = device && (proved || current) ? device.device : null;
-    return { id, device: shown, claims: device && !shown ? claimedName(device.label) : null, current, created, used };
+    return { id, device: shown, claims: device && !shown ? claimedName(device.label) : null, current, created, used, linkedBy: linked_by ?? null };
   });
+}
+
+// -- A way in ------------------------------------------------------------------
+
+/// The home of an app newer than it.
+const tooOld = (response: Response, what: string) => {
+  if (response.status === 404 || response.status === 405) throw new Problem(`Your home server can't ${what} yet. Whoever runs it needs to update it.`);
+};
+
+/// What shows the home that the person has a way into their account, for
+/// `order` about `subject` alone (`moose_core::account::RecoveryOrder`).
+async function wayShown(way: WayIn, order: "move" | "add-passkey" | "remove-passkey", subject: string) {
+  if (!saved?.token) throw new Problem("Sign in again on this device first.");
+  if ("passkey" in way) return { passkey: { ceremony: way.ceremony, credential: way.passkey.credential } };
+  if ("recovery" in way) {
+    if (!isRecoveryKey(way.recovery.trim())) throw new Problem("That isn't your recovery key.");
+    return { recovery: recovery_order(way.recovery.trim(), location.hostname, order, subject, saved.token) };
+  }
+  const login = new PasswordLogin(way.password);
+  try {
+    const started = await api<{ ceremony: string; response: string }>("/v1/account/password/login/start", {
+      name: homeName(saved),
+      request: login.request,
+    });
+    try {
+      const { finalization } = JSON.parse(login.finish(way.password, started.response)) as { finalization: string };
+      return { password: { ceremony: started.ceremony, finalization } };
+    } catch {
+      throw new Problem("That isn't your account password.");
+    }
+  } finally {
+    login.free();
+  }
+}
+
+/// Has the home let this device name `host` as the account's next one.
+/// Answers false where the home can't be reached: the account then leaves
+/// without its word.
+async function moveAllow(host: string, way: WayIn): Promise<boolean> {
+  if (!saved?.token) return false;
+  if (!(await fetch("/.well-known/moose/server", { cache: "no-store", signal: AbortSignal.timeout(HOME_TIMEOUT_MS) }).catch(() => null))) return false;
+  await proveSession();
+  const to = new URL(originOf(host)).hostname;
+  const response = await stillHome("POST", "/v1/account/move/allow", { to, proof: await wayShown(way, "move", to) });
+  // A home up to 0.15.2 asks for nothing.
+  if (response.status !== 404 && response.status !== 405) await refusal(response);
+  if (movedTo()) await tellHome();
+  return true;
+}
+
+/// As `account`, also once the account moved from here.
+async function stillHome(method: string, path: string, body?: unknown): Promise<Response> {
+  if (!saved?.token) throw new Problem("Sign in again on this device first.");
+  return authed(saved.token, method, path, body);
+}
+
+/// Asks the home for the password `next` without the old one: it counts in
+/// three days, unless somebody objects. `current` opens this device's lock,
+/// where it has one, so that an unlocked device left alone isn't enough.
+async function askPassword(next: string, current?: { pin: string } | { prf: string }): Promise<{ due: number }> {
+  if (!saved?.token || !saved.vaultKey || movedTo()) throw new Problem("Sign in again on this device first.");
+  if (store?.asksProof()) {
+    if (!current) throw new Problem("Enter this device's PIN or password, or use its passkey.");
+    const proof = await lockProof(store, current);
+    await store.check(proof, homeLock()).catch((error: unknown) => lockFailure(error, proof));
+  }
+  const problem = await passwordProblem(next, ownNames(saved));
+  if (problem) throw new Problem(problem);
+  await proveSession();
+  const registration = new PasswordRegistration(next);
+  try {
+    const response = await account("POST", "/v1/account/password/change/start", { request: registration.request });
+    await refusal(response);
+    const started = (await response.json()) as { ceremony: string; response: string };
+    const { upload, exportKey } = JSON.parse(registration.finish(next, started.response)) as { upload: string; exportKey: string };
+    const wrapped = wrap_for_password(saved.vaultKey, exportKey);
+    const ordered = await signInsHere.order("password", upload, wrapped);
+    if (!ordered) throw new Problem("Your home server can't do this yet. Whoever runs it needs to update it.");
+    const asked = await account("POST", "/v1/account/password/request", { change: started.ceremony, upload, wrapped, ...ordered });
+    await refusal(asked);
+    passwordRequest = (await asked.json()) as PasswordRequest;
+    // An unsaved recovery key kept here opens with that one too, once it counts.
+    await tookSignIn({ exportKey }, { wrapped });
+    push();
+    return { due: passwordRequest.due };
+  } finally {
+    registration.free();
+  }
+}
+
+async function ownPasskeys(): Promise<OwnPasskeys | null> {
+  const response = await account("GET", "/v1/account/passkeys");
+  if (response.status === 404 || response.status === 405) return null;
+  await refusal(response);
+  return (await response.json()) as OwnPasskeys;
+}
+
+async function addPasskeyStart(): Promise<{ ceremony: string; options: unknown }> {
+  if (!saved) throw new Problem("Sign in again on this device first.");
+  const { displayName, address } = info(keysOf(saved).document);
+  const response = await account("POST", "/v1/account/passkeys/start", { display_name: displayName || address });
+  tooOld(response, "add passkeys");
+  await refusal(response);
+  return (await response.json()) as { ceremony: string; options: unknown };
+}
+
+async function addPasskeyFinish(adding: string, passkey: { credential: unknown; prfOutput: string; credentialId: string }, way: WayIn) {
+  if (!saved?.vaultKey) throw new Problem("Sign in again on this device first.");
+  const wrapped = wrap_for_passkey(saved.vaultKey, passkey.prfOutput, passkey.credentialId);
+  await proveSession();
+  const proof = await wayShown(way, "add-passkey", passkey.credentialId);
+  const ordered = await signInsHere.order("add-passkey", passkey.credentialId);
+  await refusal(await account("POST", "/v1/account/passkeys/finish", { adding, credential: passkey.credential, wrapped, proof, ...ordered }));
+}
+
+async function removePasskey(id: string, way: WayIn) {
+  await proveSession();
+  const proof = await wayShown(way, "remove-passkey", id);
+  const ordered = await signInsHere.order("remove-passkey", id);
+  await refusal(await account("POST", "/v1/account/passkeys/remove", { id, proof, ...ordered }));
 }
 
 // -- Changing keys ------------------------------------------------------------
@@ -12787,7 +13012,64 @@ async function dropPendingUnlessFor(name: string) {
 
 /// A request to this account's home with `token`; a network failure is
 /// a Problem the person can act on.
+///
+/// Where this device's own sign-in has ended, it is renewed first.
 async function authed(token: string, method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<Response> {
+  const own = signInsHere.current(token);
+  const response = await sentAs(own, method, path, body, headers);
+  if (response.status !== 401 || own !== saved?.token) return response;
+  const said = (await response.clone().json().catch(() => null)) as { code?: string } | null;
+  // Any other says that a proof was wrong.
+  if (said?.code && said.code !== "NOT_AUTHENTICATED") return response;
+  const next = await signInsHere.renew(own);
+  if (!next) {
+    if (signInsHere.over(own) && Date.now() - waitingAsked > ASK_WAITING_MS) {
+      waitingAsked = Date.now();
+      void askWaiting();
+    }
+    return response;
+  }
+  void syncList();
+  // The renewal showed this device's key.
+  if (path === PROOF_PATH) return new Response(null, { status: 204 });
+  return sentAs(next, method, path, body, headers);
+}
+
+/// When a signed-out device last asked whether a new password waits, and how
+/// often it does: each of its requests is refused.
+let waitingAsked = 0;
+const ASK_WAITING_MS = 10 * 60 * 1000;
+
+const PROOF_PATH = "/v1/account/session/proof";
+
+/// This device's sign-in, renewed while it is used (signins.ts).
+const signInsHere = new SignIns({
+  now: () => saved && { token: saved.token, kept: saved.signIn, device: public_key_of(keysOf(saved).deviceSeed) },
+  async stored() {
+    const kept = (await store?.load().catch(() => null)) as Saved | null | undefined;
+    return kept && saved && kept.home === saved.home && keysOf(kept).deviceSeed === keysOf(saved).deviceSeed ? kept.token : null;
+  },
+  async take(kept) {
+    if (!saved) return;
+    saved.token = kept.token;
+    saved.signIn = kept;
+    await persist();
+  },
+  sign: (order, subject, wrapped, challenge) => device_order(keysOf(saved!).deviceSeed, location.hostname, order, subject, wrapped, challenge),
+  post: unsigned,
+  strict: () => strict("password90"),
+});
+
+/// A request to this account's home without its sign-in.
+function unsigned(path: string, body: unknown): Promise<Response> {
+  return fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), ...limitOf(path) });
+}
+
+/// How often the sign-in's age is looked at while the app runs.
+const TEND_MS = 6 * 3600 * 1000;
+signInsHere.watch(TEND_MS);
+
+async function sentAs(token: string, method: string, path: string, body: unknown, headers: Record<string, string>): Promise<Response> {
   try {
     // Bytes go as they are; anything else as JSON.
     const raw = body instanceof Uint8Array;
@@ -12832,9 +13114,9 @@ function signOut(token: string): Promise<void> {
   return authed(token, "POST", "/v1/account/sign-out").then(
     (r) => {
       // Refused: it had ended already, as a removed device's does.
-      if (!r.ok && r.status !== 401) console.warn(`signing out an unused session answered ${r.status}; it lapses after 30 days unused`);
+      if (!r.ok && r.status !== 401) console.warn(`signing out an unused session answered ${r.status}; it lapses after 30 days`);
     },
-    (e: unknown) => console.warn("signing out an unused session failed; it lapses after 30 days unused", e),
+    (e: unknown) => console.warn("signing out an unused session failed; it lapses after 30 days", e),
   );
 }
 
@@ -13084,6 +13366,79 @@ async function linkAccept(text: string): Promise<{ address: string }> {
   return { address: `${homeName(saved)}@${location.host}` };
 }
 
+/// As a browser that is signed in to nothing: takes the link of an app, which
+/// can't use passkeys, to sign it in with one here.
+async function linkOpen(text: string) {
+  const parsed = parseLink(text);
+  if (!parsed || parsed.host !== location.host) throw new Problem(LINK_GONE);
+  if (linking) linking.ended = true;
+  const key = JSON.parse(link_key()) as { secret: string; public: string };
+  const link: Linking = { role: "signedIn", id: parsed.id, newDevice: parsed.key, secret: key.secret, public: key.public, tries: 0, ended: false };
+  linking = link;
+  await relayPut(link, 1, key.public);
+}
+
+/// As that browser: signs the app in to the account of the passkey used,
+/// once the code typed from the app's screen matches. The sign-in names the
+/// app's device, and nothing of it stays here.
+async function linkByPasskey(code: string, ceremony: string, passkey: { credential: unknown; prfOutput: string | null; credentialId: string }) {
+  const link = linking;
+  if (link?.role !== "signedIn") throw new Problem(LINK_GONE, "LINK_ENDED");
+  codeMatches(link, code);
+  const deviceKey = await deviceLinked(link);
+  const session = await api<{ token: string; name: string }>("/v1/account/passkey/login/finish", {
+    ceremony,
+    credential: passkey.credential,
+    device_key: deviceKey,
+  });
+  const name = await passkeyWrapItem(passkey.credentialId);
+  let vaultKey: string;
+  try {
+    const wrapped = (await vaultItems(session.token)).find((i) => i.item === name);
+    vaultKey = unwrap_for_passkey(wrapped!.ciphertext, passkey.prfOutput!, passkey.credentialId);
+  } catch {
+    void signOut(session.token);
+    throw new Problem("This browser can't unlock your account with this passkey. Try one that can, such as Chrome.");
+  }
+  await sendLinked(link, { token: session.token, name: session.name, vaultKey });
+}
+
+/// Refuses `code` unless it is the one the new device shows.
+function codeMatches(link: Extract<Linking, { role: "signedIn" }>, code: string) {
+  if (code.trim() === link_code(link.newDevice, link.public)) return;
+  link.tries += 1;
+  if (link.tries >= LINK_TRIES) {
+    link.ended = true;
+    linking = null;
+    throw new Problem("That code doesn't match either. Nothing was sent; start again on the new device.", "LINK_ENDED");
+  }
+  throw new Problem("That code doesn't match the one on your other device. Check it and type it again.");
+}
+
+/// The key of the device that shows the link.
+async function deviceLinked(link: Extract<Linking, { role: "signedIn" }>): Promise<string> {
+  const sealed = await relayGet(link, 2);
+  try {
+    return (JSON.parse(link_open_as_signed_in(link.secret, sealed)) as { deviceKey: string }).deviceKey;
+  } catch {
+    throw new Problem(LINK_GONE);
+  }
+}
+
+/// Sends the new device its account, sealed to its one-time key.
+async function sendLinked(link: Extract<Linking, { role: "signedIn" }>, account: LinkedAccount) {
+  try {
+    await relayPut(link, 3, link_seal_to_new_device(link.newDevice, JSON.stringify(account)));
+  } catch (e) {
+    // The relay surely kept nothing: end the session no one received. On
+    // any other failure it may have, so the session stays for the new
+    // device.
+    if (e instanceof Problem && e.code === LINK_GONE_CODE) void signOut(account.token);
+    throw e;
+  }
+  linking = null;
+}
+
 /// As the signed-in device: checks the code typed from the new device's
 /// screen and, when it matches, sends the new device this account: a
 /// session naming it and the vault key, sealed to its one-time key.
@@ -13091,43 +13446,17 @@ async function linkConfirm(code: string) {
   const link = linking;
   if (link?.role !== "signedIn") throw new Problem("Open the new device's link again.");
   if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device to link another.");
-  if (code.trim() !== link_code(link.newDevice, link.public)) {
-    link.tries += 1;
-    if (link.tries >= LINK_TRIES) {
-      link.ended = true;
-      linking = null;
-      throw new Problem("That code doesn't match either. Nothing was sent; start again on the new device.", "LINK_ENDED");
-    }
-    throw new Problem("That code doesn't match the one on your other device. Check it and type it again.");
-  }
-  const sealed = await relayGet(link, 2);
-  let deviceKey: string;
-  try {
-    deviceKey = (JSON.parse(link_open_as_signed_in(link.secret, sealed)) as { deviceKey: string }).deviceKey;
-  } catch {
-    throw new Problem(LINK_GONE);
-  }
+  codeMatches(link, code);
+  const deviceKey = await deviceLinked(link);
   const seen = await vaultSeen();
-  const minted = await authed(saved.token, "POST", "/v1/account/sessions", { device_key: deviceKey });
+  await proveSession();
+  // A home up to 0.15.2 asks for no signature.
+  const ordered = await signInsHere.order("link", deviceKey);
+  if (!saved?.token) throw new Problem("Sign in again on this device to link another.");
+  const minted = await authed(saved.token, "POST", "/v1/account/sessions", { device_key: deviceKey, ...ordered });
   await refusal(minted);
   const session = (await minted.json()) as { token: string; name: string };
-  try {
-    await relayPut(
-      link,
-      3,
-      link_seal_to_new_device(
-        link.newDevice,
-        JSON.stringify({ token: session.token, name: session.name, vaultKey: saved.vaultKey, vaultSeen: seen }),
-      ),
-    );
-  } catch (e) {
-    // The relay surely kept nothing: end the session no one received. On
-    // any other failure it may have, so the session stays for the new
-    // device.
-    if (e instanceof Problem && e.code === LINK_GONE_CODE) void signOut(session.token);
-    throw e;
-  }
-  linking = null;
+  await sendLinked(link, { token: session.token, name: session.name, vaultKey: saved.vaultKey!, vaultSeen: seen });
 }
 
 /// The device a sign-in is for: the one that kept its account here, or else
@@ -14970,6 +15299,7 @@ async function openAccount(step?: string): Promise<Opened> {
 /// Begins what the app does for the account at its home, once open.
 function atWork() {
   if (!saved) return;
+  void signInsHere.tend().catch((error: unknown) => console.warn("moose: this device's sign-in wasn't looked at:", error));
   // The server list at once, as it says when it can't be saved.
   void syncList();
   void readVault();
@@ -16060,6 +16390,31 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return null;
     case "changePassword":
       return await changePassword(request.current, request.next, request.recovery);
+    case "askPassword":
+      return await askPassword(request.next, request.current);
+    case "cancelPassword":
+      await cancelPassword();
+      return null;
+    case "passkeyAsk":
+      return await api("/v1/account/passkey/login/start", {});
+    case "moveAllow":
+      return await moveAllow(request.host, request.way);
+    case "passkeys":
+      return await ownPasskeys();
+    case "addPasskeyStart":
+      return await addPasskeyStart();
+    case "addPasskeyFinish":
+      await addPasskeyFinish(request.adding, request.passkey, request.way);
+      return null;
+    case "removePasskey":
+      await removePasskey(request.id, request.way);
+      return null;
+    case "linkByPasskey":
+      await linkByPasskey(request.code, request.ceremony, request.passkey);
+      return null;
+    case "linkOpen":
+      await linkOpen(request.link);
+      return null;
     case "copyEndSeen":
       copyEnds(true);
       push();
@@ -16068,6 +16423,9 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "noticesSeen":
       await noticesSeen(request.ids);
       return null;
+    case "notMine":
+      await notMine(request.ids);
+      return null;
     case "signIns":
       return signIns();
     case "endSignIn":
@@ -16075,25 +16433,9 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       await proveSession();
       await refusal(await account("DELETE", `/v1/account/sessions/${request.id}`));
       return null;
-    case "removeDevice": {
-      if (!saved) return null;
-      const keys = keysOf(saved);
-      if (request.device === public_key_of(keys.deviceSeed)) throw new Problem("This is the device you're using.");
-      if (!saved.token) throw new Problem("Sign in again on this device to change your devices.");
-      const remove = (current: string) =>
-        info(current).revoked.includes(request.device) ? null : without_device(keys.identitySeed, current, request.device);
-      // First, so the device deletes what it kept whatever becomes of the
-      // rest, or if the account leaves it out already. One only signed out
-      // is listed so once it is off the account.
-      const erases = await sayRemoved(saved.token, request.device, request.recovery);
-      const current = (await homeDocument(homeName(saved))) ?? keys.document;
-      const first = remove(current);
-      // Another device may change the account meanwhile: remove it from that.
-      await adopt(first === null ? current : await storeDocument(saved.token, first, remove));
-      void lockToRecovery();
-      if (request.recovery?.trim() && !erases) throw new Problem(`It was signed out. ${ORDER_UNKNOWN}`);
+    case "removeDevice":
+      await takeOff(request.device, request.recovery);
       return null;
-    }
     case "eraseOther":
       if (!saved?.token) throw new Problem("Sign in again on this device to change your devices.");
       if (!(await sayRemoved(saved.token, request.device, request.recovery))) {

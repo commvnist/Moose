@@ -1,0 +1,84 @@
+// Asks for a way into the account, where a signed-in device alone isn't
+// enough: its password, a passkey, or the recovery key.
+
+import { useEffect, useState } from "react";
+import { Cancelled, passkeysLikely, usePasskey } from "./passkey";
+import type { WayIn } from "./protocol";
+import { client } from "./session";
+import { inApp } from "./system";
+
+type Kind = "password" | "passkey" | "recovery";
+
+export function useWayIn(noPassword: boolean) {
+  const [passkeys, setPasskeys] = useState(false);
+  const [chosen, setKind] = useState<Kind | null>(null);
+  const [typed, setTyped] = useState("");
+  useEffect(() => {
+    void passkeysLikely().then((likely) => setPasskeys(likely && !inApp));
+  }, []);
+  const kind = chosen ?? (!noPassword ? "password" : passkeys ? "passkey" : "recovery");
+  const others: [Kind, string][] = [
+    ...(noPassword ? [] : [["password", "your password"] as [Kind, string]]),
+    ...(passkeys ? [["passkey", "your passkey"] as [Kind, string]] : []),
+    ["recovery", "your recovery key"],
+  ];
+  return {
+    ready: kind === "passkey" || !!typed.trim(),
+    /// Asks the browser for the passkey, where that is the one.
+    async show(): Promise<WayIn> {
+      if (kind === "password") return { password: typed };
+      if (kind === "recovery") return { recovery: typed };
+      const { ceremony, options } = await client.request<{ ceremony: string; options: Parameters<typeof usePasskey>[0] }>({ op: "passkeyAsk" });
+      try {
+        return { passkey: await usePasskey(options), ceremony };
+      } catch (e) {
+        if (e instanceof Cancelled) throw new Error("The passkey prompt was closed. Try again.");
+        throw e;
+      }
+    },
+    fields: (busy: boolean) => (
+      <div className="stack">
+        {kind === "passkey" ? (
+          <p>You're asked for your passkey next.</p>
+        ) : (
+          <label>
+            <span>{kind === "password" ? "Your password" : "Recovery key"}</span>
+            <input
+              key={kind}
+              type={kind === "password" ? "password" : "text"}
+              value={typed}
+              onChange={(e) => setTyped(e.target.value)}
+              autoComplete={kind === "password" ? "current-password" : "off"}
+              spellCheck={false}
+              disabled={busy}
+              autoFocus
+              data-autofocus
+            />
+          </label>
+        )}
+        <p className="fine">
+          Or use{" "}
+          {others
+            .filter(([k]) => k !== kind)
+            .map(([k, name], i) => (
+              <span key={k}>
+                {i > 0 && " or "}
+                <button
+                  type="button"
+                  className="link"
+                  disabled={busy}
+                  onClick={() => {
+                    setTyped("");
+                    setKind(k);
+                  }}
+                >
+                  {name}
+                </button>
+              </span>
+            ))}
+          .
+        </p>
+      </div>
+    ),
+  };
+}

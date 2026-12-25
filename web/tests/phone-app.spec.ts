@@ -175,7 +175,7 @@ async function moving(page: Page, app: boolean) {
     });
   const there = { ...screen.servers[0], host: "there.example", name: "Chess club", home: false };
   const link = `http://there.example/${"0123456789abcdef".repeat(2)}/move`;
-  const answers = { mayMove: true, canTellHome: true, linkTo: { link, needsDoor: false }, moveHandover: true, moveTold: true };
+  const answers = { mayMove: true, canTellHome: true, moveAllow: true, linkTo: { link, needsDoor: false }, moveHandover: true, moveTold: true };
   await open(page, "/", true, true, answers, {}, { servers: [...screen.servers, there], notify: { on: true, text: true, levels: {}, push: null, refused: [] } });
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await page.getByRole("dialog", { name: "Settings" }).getByRole("button", { name: "Account" }).click();
@@ -193,7 +193,10 @@ test("the Android app opens its one window for a move only once it is told where
   const dialog = await moving(page, true);
   const agree = async () => {
     await dialog.getByRole("button", { name: "Make this my home" }).last().click();
-    await page.getByRole("alertdialog").getByRole("button", { name: "Hand over my account" }).click();
+    const agreeing = page.getByRole("dialog", { name: /^Make .* your home\?$/ });
+    await agreeing.getByLabel("Your password").fill("correct horse battery");
+    await agreeing.getByRole("button", { name: "Next" }).click();
+    await agreeing.getByRole("button", { name: "Hand over my account" }).click();
   };
   const url = `http://there.example/move#!${"0123456789abcdef".repeat(2)}`;
   await agree();

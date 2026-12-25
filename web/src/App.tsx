@@ -9,7 +9,7 @@ import {
   type RefObject,
 } from "react";
 import { flushSync } from "react-dom";
-import { ListsFrom, LockLeft, NewSignIns, NoPassword, PasswordChanged, useNoPassword } from "./AccountNotices";
+import { ListsFrom, LockLeft, NewSignIns, NoPassword, PasskeysChanged, PasswordChanged, PasswordWaiting, useNoPassword } from "./AccountNotices";
 import { appServers } from "./appServers";
 import { BlockButton, BlockSetting, BlockedBanner, useBlocked } from "./Blocking";
 import { CallBar } from "./calls/CallBar";
@@ -28,6 +28,7 @@ import { GroupNameUnread, NamedAnew, NamesUnread } from "./NamesAnew";
 import { CallAround, OpenedNotice, type Around } from "./Opened";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
+import { SuggestPassword } from "./SuggestPassword";
 import { watchUse } from "./activity";
 import { showUnreadOnIcon, unreadCount } from "./appBadge";
 import { WorkerError } from "./client";
@@ -97,7 +98,9 @@ import { ChangeKeys, LOCK_CHANGED, LinkDevice, OwnSettings, openSettings, useRun
 import { time } from "./dates";
 import { InviteDialog } from "./Invites";
 import { LastSight, SetupCard } from "./Setup";
-import { ListsMissing, SignInRecovery } from "./SignIn";
+import { keyHere } from "./recovery";
+import { useWayIn } from "./WayIn";
+import { ForgotPassword, ListsMissing, SignInRecovery } from "./SignIn";
 import { RemoveDialog, deleting, listed } from "./Moderate";
 import { ConversationTimer, DISAPPEARED, TimerDialog, TimerLine, TimerMark } from "./Disappearing";
 import { ReportDialog, ReportsDialog } from "./Reports";
@@ -257,6 +260,8 @@ export function App() {
   // whether the person went on to the app with it all the same.
   const [before, setBefore] = useState<boolean | null>(null);
   const [oldKept, setOldKept] = useState(false);
+  /// The link opened here is an app's, to be signed in with a passkey.
+  const [forApp, setForApp] = useState(!inApp && openedAt.searchParams.get("by") === "passkey");
   const keyStoreSlow = useKeyStoreSlow();
   useNotifications(client, screen?.notify);
   useOpenedFor(client, screen);
@@ -439,6 +444,15 @@ export function App() {
       />
     );
   }
+  if (here.page === "link" && forApp) {
+    return (
+      <SignedOut>
+        <Logo />
+        <h1>Sign in the app with your passkey</h1>
+        <PasskeyFor link={here.link} onBack={() => setForApp(false)} />
+      </SignedOut>
+    );
+  }
   if (here.page === "link") {
     return (
       <SignedOut>
@@ -452,6 +466,11 @@ export function App() {
           If your account is on another server, this link can't add to it: on the new device, open Moose at that server's
           address, and choose "Use a signed-in device" there.
         </p>
+        {!inApp && (
+          <button type="button" className="primary" onClick={() => setForApp(true)}>
+            Sign in the app with your passkey
+          </button>
+        )}
         <button
           className="link"
           onClick={() => {
@@ -619,12 +638,13 @@ function SignIn({
   second?: boolean;
   own?: string;
 }) {
-  const [linkingHere, setLinkingHere] = useState(false);
+  const [linkingHere, setLinkingHere] = useState<"device" | "passkey" | null>(null);
   // The password form first, as accounts are made with a password first;
   // a passkey where this browser likely has one.
   const [password, setPassword] = useState(true);
   const [passkeyOffered, setPasskeyOffered] = useState(false);
   const [recovering, setRecovering] = useState(false);
+  const [forgot, setForgot] = useState(false);
   const [name, setName] = useTypedName(own === undefined ? "sign-in" : null, own);
   const [secret, setSecret] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
@@ -660,7 +680,7 @@ function SignIn({
     // A linked account whose sign-in didn't finish is offered again.
     client
       .request<{ address: string } | null>({ op: "linkKept" })
-      .then((kept) => kept && setLinkingHere(true))
+      .then((kept) => kept && setLinkingHere("device"))
       .catch((e: Error) => console.warn("couldn't read a kept linked account", e));
   }, []);
 
@@ -708,27 +728,59 @@ function SignIn({
     };
     return <ListsMissing about={missing} onDone={onDone} onBack={back} />;
   }
-  if (linkingHere) return <LinkHere inviteCode={inviteCode} onDone={onDone} onBack={() => setLinkingHere(false)} onStopped={stopped} />;
+  if (linkingHere) {
+    return (
+      <LinkHere
+        byPasskey={linkingHere === "passkey"}
+        inviteCode={inviteCode}
+        onDone={onDone}
+        onBack={() => setLinkingHere(null)}
+        onStopped={stopped}
+      />
+    );
+  }
   if (recovering) {
     return (
-      <SignInRecovery name={name} fixed={!!own} inviteCode={inviteCode} onDone={onDone} onBack={() => setRecovering(false)} onStopped={stopped} />
+      <SignInRecovery
+        name={name}
+        fixed={!!own}
+        inviteCode={inviteCode}
+        onDone={onDone}
+        onBack={() => {
+          setRecovering(false);
+          setForgot(false);
+        }}
+        onStopped={stopped}
+      />
+    );
+  }
+  if (forgot) {
+    return (
+      <ForgotPassword
+        passkey={passkeyOffered}
+        onPasskey={() => {
+          setForgot(false);
+          setPassword(false);
+        }}
+        onRecovery={() => setRecovering(true)}
+        onBack={() => setForgot(false)}
+      />
     );
   }
   const lostAll = busy === null && (
-    <button type="button" className="link" onClick={() => setRecovering(true)}>
-      Forgot your password? Use your recovery key
+    <button type="button" className="link" onClick={() => setForgot(true)}>
+      Forgot your password?
     </button>
   );
   const fromDevice = busy === null && (
     <>
-      <button type="button" className="link" onClick={() => setLinkingHere(true)}>
+      <button type="button" className="link" onClick={() => setLinkingHere("device")}>
         Use a signed-in device
       </button>
       {inApp && (
-        <p className="fine">
-          A passkey works only in a browser. If you have no password, sign in with your passkey at {location.host} in a
-          browser, then choose "Use a signed-in device" here. A private server opens there only by its own link.
-        </p>
+        <button type="button" className="link" onClick={() => setLinkingHere("passkey")}>
+          Use your passkey in the browser
+        </button>
       )}
     </>
   );
@@ -796,12 +848,17 @@ function SignIn({
 /// Signs this browser in from a device that is: shows a link and its QR
 /// code to open there, then the code to type there, then the account that
 /// device sent, to confirm before signing in.
+///
+/// `byPasskey`, in the apps: that device is the browser beside it, which
+/// signs this one in with the passkey the app can't use (`PasskeyFor`).
 function LinkHere({
+  byPasskey,
   inviteCode,
   onDone,
   onBack,
   onStopped,
 }: {
+  byPasskey?: boolean;
   inviteCode?: string;
   onDone: () => void;
   onBack: () => void;
@@ -870,7 +927,7 @@ function LinkHere({
       {account ? (
         <>
           <p>
-            Your other device sent the account <strong>{account}</strong>. Sign in to it here?
+            {byPasskey ? "Your browser" : "Your other device"} sent the account <strong>{account}</strong>. Sign in to it here?
           </p>
           <p className="muted">
             Only if it is yours: someone who saw this device's link could send an account of theirs.
@@ -894,12 +951,22 @@ function LinkHere({
         </>
       ) : code ? (
         <>
-          <p>Type this code on your other device:</p>
+          <p>{byPasskey ? "Type this code in your browser:" : "Type this code on your other device:"}</p>
           <p className="link-code" aria-label={`Code ${code.split("").join(" ")}`}>
             {code}
           </p>
           <p className="muted" role="status">
             Waiting for your other device…
+          </p>
+        </>
+      ) : shown && byPasskey ? (
+        <>
+          <p>Your browser opens {location.host}. Come back here for the code it asks for, then use your passkey there.</p>
+          <button type="button" className="primary" onClick={() => window.open(shown.link.replace("/link#", "/link?by=passkey#"), "_blank")}>
+            Open the browser
+          </button>
+          <p className="muted" role="status">
+            Waiting for your browser…
           </p>
         </>
       ) : shown ? (
@@ -932,6 +999,71 @@ function LinkHere({
         </button>
       )}
     </div>
+  );
+}
+
+/// In a browser signed in to nothing, opened with the link of an app that
+/// can't use passkeys: signs that app in with one.
+function PasskeyFor({ link, onBack }: { link: string; onBack: () => void }) {
+  const [code, setCode] = useState("");
+  const [ready, setReady] = useState(false);
+  const [ended, setEnded] = useState(false);
+  const [done, setDone] = useState(false);
+  const { busy, error, run } = useRun();
+  useEffect(() => {
+    // On the next turn, as for `LinkDevice`.
+    const opening = setTimeout(
+      () =>
+        void run(async () => {
+          await client.request({ op: "linkOpen", link });
+          setReady(true);
+        }),
+      0,
+    );
+    return () => clearTimeout(opening);
+  }, []);
+  const signIn = (event: FormEvent) => {
+    event.preventDefault();
+    void run(async () => {
+      try {
+        const { ceremony, options } = await client.request<{ ceremony: string; options: Parameters<typeof usePasskey>[0] }>({ op: "passkeyAsk" });
+        const passkey = await usePasskey(options);
+        await client.request({ op: "linkByPasskey", code, ceremony, passkey });
+        forgetLink();
+        setDone(true);
+      } catch (e) {
+        if (e instanceof WorkerError && e.code === "LINK_ENDED") setEnded(true);
+        if (e instanceof Cancelled) throw new Error("The passkey prompt was closed. Try again.");
+        throw e;
+      }
+    });
+  };
+  if (done) return <p role="status">Now press Sign in in the app. You can close this page.</p>;
+  return (
+    <form className="stack sign-in" onSubmit={signIn}>
+      <p>
+        This signs the Moose app that opened this page in to your account. <strong>Go on only if you just chose this in the app yourself:</strong>{" "}
+        whoever shows you a code to type here gets into your account.
+      </p>
+      <label>
+        <span>The code the app shows</span>
+        <input
+          value={code}
+          onChange={(e) => setCode(e.target.value)}
+          inputMode="numeric"
+          autoComplete="off"
+          disabled={!ready || busy || ended}
+          autoFocus
+        />
+      </label>
+      {error && <Notice kind="error">{error}</Notice>}
+      <button type="submit" className="primary" disabled={!ready || busy || ended || !code.trim()}>
+        {ready && busy ? "Signing it in…" : "Use your passkey"}
+      </button>
+      <button type="button" className="link" onClick={onBack} disabled={ready && busy}>
+        Back
+      </button>
+    </form>
   );
 }
 
@@ -1847,24 +1979,27 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
           <SignInName shown={tries?.find((t) => t.by !== "unknown")?.name ?? given} wanted={chosen} onChoose={moving ? undefined : setChosen} disabled={busy} />
         )}
         {passwordMode && (
-          <label>
-            <span>Choose a password</span>
-            <input
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="At least 12 characters"
-              autoComplete="new-password"
-              aria-describedby="new-password-hint"
-              disabled={busy}
-            />
-            <PasswordHint id="new-password-hint" password={password} names={[name, chosen ?? ""]} />
-            <small className="muted">
-              {stage.step === "password" && stage.reason ? `${stage.reason} ` : ""}
-              It unlocks your account on other devices; nobody else can see it, not even the server.
-              {passkeyOffered && " A passkey is stronger still, and there's nothing to remember."}
-            </small>
-          </label>
+          <>
+            <label>
+              <span>Choose a password</span>
+              <input
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="At least 12 characters"
+                autoComplete="new-password"
+                aria-describedby="new-password-hint"
+                disabled={busy}
+              />
+              <PasswordHint id="new-password-hint" password={password} names={[name, chosen ?? ""]} />
+              <small className="muted">
+                {stage.step === "password" && stage.reason ? `${stage.reason} ` : ""}
+                It unlocks your account on other devices; nobody else can see it, not even the server.
+                {passkeyOffered && " A passkey is stronger still, and there's nothing to remember."}
+              </small>
+            </label>
+            <SuggestPassword password={password} names={[name, chosen ?? ""]} disabled={busy} onSuggest={setPassword} />
+          </>
         )}
         {error && (
           <Notice kind="error">{error}</Notice>
@@ -1909,7 +2044,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
           </button>
         )}
       </form>
-      {!passwordMode && <p className="fine">In the apps, choose “Use a signed-in device” to sign in: they can't use passkeys.</p>}
+      {!passwordMode && <p className="fine">In the apps, choose “Use your passkey in the browser” to sign in.</p>}
       <p className="fine">
         Your account lives on <strong>{location.hostname}</strong>. Messages are end-to-end encrypted.
       </p>
@@ -2241,10 +2376,8 @@ function Shell({
   return (
     <div className="shell">
       <LastSight screen={screen} />
-      {screen.home?.passwordChanged ? (
-        <PasswordChanged change={screen.home.passwordChanged} />
-      ) : (
-        (screen.home?.newSignIns && <NewSignIns change={screen.home.newSignIns} />) ||
+      {/* Seen also where this device is signed out: any device can object. */}
+      {(screen.home?.passwordWaiting && !screen.home.passwordWaiting.mine && <NoticeBar />) ||
         (lost && <ChangeLost client={client} text={lost} conversation={conversation?.key} />) ||
         // One at a time over the chat: a warning there goes first.
         (!screen.warning &&
@@ -2252,8 +2385,7 @@ function Shell({
             (screen.home?.lockLeft && <LockLeft />) ||
             (lowRoom !== null && <LowRoom free={lowRoom} />) ||
             (trouble && <ServerTrouble state={screen.home!.hostState!} trouble={trouble} />) ||
-            (noPassword && <NoPassword home={screen.home!} />) || <NoticeBar />))
-      )}
+            (noPassword && <NoPassword home={screen.home!} />) || <NoticeBar />))}
       <ServerRail screen={screen} onAdd={() => setAdding(true)} />
       {screen.atHome && screen.home ? (
         <Home home={screen.home} screen={screen} />
@@ -2275,6 +2407,14 @@ function Shell({
       {linkingFrom && <LinkDevice link={linkingFrom} onClose={() => setLinkingFrom(null)} />}
       {screen.home && <Ringing conversations={screen.home.conversations} />}
       <Keyboard client={client} screen={screen} />
+      {screen.home && (
+        <>
+          <PasswordChanged home={screen.home} />
+          <PasswordWaiting home={screen.home} />
+          <PasskeysChanged home={screen.home} />
+          <NewSignIns home={screen.home} keyHere={keyHere(screen)} />
+        </>
+      )}
       <NoticeDialogs />
     </div>
   );
@@ -3561,7 +3701,8 @@ function ConnectionBanner({ connection, shutOut }: { connection: Screen["connect
 }
 
 /// Whoever didn't move it can take it back.
-function MovedBanner({ moved, onRefuse }: { moved: NonNullable<HomeScreen["moved"]>; onRefuse: () => void }) {
+function MovedBanner({ home, moved, onRefuse }: { home: HomeScreen; moved: NonNullable<HomeScreen["moved"]>; onRefuse: () => void }) {
+  const [telling, setTelling] = useState(false);
   const here = serverName(location.host);
   const [closed, setClosed] = useState(false);
   async function goThere() {
@@ -3578,7 +3719,7 @@ function MovedBanner({ moved, onRefuse }: { moved: NonNullable<HomeScreen["moved
         Your account moved to {moved.address}. Sign in there to go on with it: here it only shows what this device has,
         and sends nothing to {here}.
         {moved.untold &&
-          " That server doesn't know, and this device can't tell it. It still gives people your old address, so tell them the new one."}
+          " That server doesn't know yet, and still gives people your old address."}
       </p>
       {closed && (
         <p role="alert">
@@ -3588,9 +3729,38 @@ function MovedBanner({ moved, onRefuse }: { moved: NonNullable<HomeScreen["moved
       )}
       <div className="row">
         <button onClick={() => void goThere()}>Sign in there</button>
+        {moved.untold && <button onClick={() => setTelling(true)}>Tell it…</button>}
         <button onClick={onRefuse}>I didn't move it</button>
       </div>
+      {telling && <TellHome home={home} moved={moved} onClose={() => setTelling(false)} />}
     </div>
+  );
+}
+
+/// Has the home the account left take word of the move, which it does only
+/// from someone with a way into the account.
+function TellHome({ home, moved, onClose }: { home: HomeScreen; moved: NonNullable<HomeScreen["moved"]>; onClose: () => void }) {
+  const here = serverName(location.host);
+  const way = useWayIn(home.noPassword === true);
+  const { busy, error, run } = useRun();
+  const tell = (event: FormEvent) => {
+    event.preventDefault();
+    void run(async () => {
+      if (!(await client.request<boolean>({ op: "moveAllow", host: moved.host, way: await way.show() }))) {
+        throw new Error(`${here} doesn't answer. Try again later.`);
+      }
+      onClose();
+    });
+  };
+  return (
+    <Dialog title={`Tell ${here} that you moved`} onClose={onClose}>
+      <form className="stack" onSubmit={tell}>
+        <p>It then sends people to {moved.address}, and your other devices follow. It asks for your sign-in there to know that it's you.</p>
+        {way.fields(busy)}
+        {error && <Notice kind="error">{error}</Notice>}
+        <FormEnd action="Tell it" busy={busy && "Telling it…"} disabled={!way.ready} onCancel={onClose} />
+      </form>
+    </Dialog>
   );
 }
 
@@ -3681,7 +3851,7 @@ function MoveNotices({ home }: { home: HomeScreen | null }) {
   const { moved, heardMove: heard } = home ?? {};
   return (
     <>
-      {moved && !moved.unsure && <MovedBanner moved={moved} onRefuse={refuse} />}
+      {home && moved && !moved.unsure && <MovedBanner home={home} moved={moved} onRefuse={refuse} />}
       {moved?.unsure && <HeardMoveBanner address={moved.address} followed onRefuse={refuse} />}
       {heard?.removed && <HeardRemovalBanner address={heard.address} onRefuse={refuse} />}
       {heard && !heard.removed && heard.address && <HeardMoveBanner address={heard.address} onRefuse={refuse} />}
@@ -3888,6 +4058,7 @@ function SignUpAgain({ address, onClose, onRenamed }: { address: string; onClose
           />
           <PasswordHint id="again-password-hint" password={password} names={[name(address)]} />
         </label>
+        <SuggestPassword password={password} names={[name(address)]} disabled={busy} onSuggest={setPassword} />
         {error && <Notice kind="error">{error}</Notice>}
         <FormEnd action="Make account" busy={busy && "Making it…"} disabled={!password} onCancel={onClose} />
       </form>
