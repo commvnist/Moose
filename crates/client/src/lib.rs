@@ -264,8 +264,7 @@ const LOST_PART_BYTES: usize = 12 * 1024;
 
 /// A text or change sent while reading a replica ([`Engine::read_at`]).
 const READING: &str = "This conversation's server can't be reached, so its history is read from a copy and nothing can be sent. Try again once it is back.";
-const BOT_NOT_IN: &str =
-    "That bot isn't connected yet, so it wouldn't get this. Try again once its program is running.";
+const BOT_NOT_IN: &str = "That bot can't read this channel yet. Try again in a moment. If it still can't, its program may not be running.";
 const REMOVED: &str = "You're no longer a member of this community.";
 /// Why an edit or reaction isn't sent once its message is due.
 const DISAPPEARED: &str = "That message has disappeared.";
@@ -4315,8 +4314,8 @@ impl Engine {
         if args.len() > moose_core::bot_commands::MAX_ARGS {
             return self.fail(Some(channel), "That command is too long to send.");
         }
-        // Its program comes in once it has connected, and never reads what
-        // was written before.
+        // It comes in once its program has connected and a member's device
+        // let it in, and never reads what was written before.
         let slot = self.slot_of(channel).and_then(|slot| self.slots.get(&slot));
         let group = slot.and_then(|s| s.group.as_ref());
         if group.is_some_and(|g| g.members().iter().all(|(who, _)| who != bot)) {

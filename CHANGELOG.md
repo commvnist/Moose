@@ -50,9 +50,12 @@ account in the Android app, update the app and both servers.
   after it stayed in the file. The app now says it can't clean such a film.
 - **"Remove hidden data" takes out the notes at the end of any FLAC,** also where
   they aren't the very last thing in the file. MP3 and AAC files with empty room
-  after such notes are cleaned too, where the app used to say it couldn't.
-- A command for a bot whose program hasn't connected yet is refused, and the app
-  says so. It used to show as sent, but the bot never got it.
+  after such notes are cleaned too. Until now the app mostly said it couldn't
+  clean them, but it took some for clean, and some files that were joined from
+  several, with the title and the artist still in them.
+- A command for a bot that can't read the channel yet, as while its program has
+  never connected, is refused, and the app says so. It used to show as sent, but
+  the bot never got it.
 - A device that signs in by a device that is still signed in is always named in
   the notice your other devices show, also when the server stopped just then.
 

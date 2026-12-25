@@ -10119,7 +10119,7 @@ async fn a_command_for_a_bot_that_never_connected_is_refused_and_not_sent() {
         .engine
         .send_command(general, &to, "weather", "paris", owner_peer.clock());
     owner_peer
-        .until(|e| matches!(e, Event::Failed { channel: Some(c), message, .. } if *c == general && message.contains("isn't connected yet")))
+        .until(|e| matches!(e, Event::Failed { channel: Some(c), message, .. } if *c == general && message.contains("can't read this channel yet")))
         .await;
     owner_peer.run_for(Duration::from_millis(300)).await;
     assert_eq!(stored_messages(&server, general).await, before);
