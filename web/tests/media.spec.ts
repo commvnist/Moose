@@ -212,7 +212,8 @@ test("what a car's camera hides after sound that isn't compressed goes, or the f
   expect((await clean(driven(picture, 1, ""), "video/mp4")).includes(Buffer.alloc(400, 5))).toBe(true);
   await expect(clean(driven(picture, 1, `freeGPS ${SECRET}`), "video/mp4")).rejects.toBeInstanceOf(Uncleanable);
   // Compressed as in the 1990s it takes less than it says, whatever follows.
-  for (const kind of ["ima4", "MAC3", "MAC6"]) await expect(clean(driven(picture, 1, "", kind), "video/mp4"), kind).rejects.toBeInstanceOf(Uncleanable);
+  for (const kind of ["ima4", "MAC3", "MAC6"])
+    for (const one of [1, 2, 34]) await expect(clean(driven(picture, one, "", kind), "video/mp4"), `${kind} ${one}`).rejects.toBeInstanceOf(Uncleanable);
 });
 
 test("a browser's own recordings are cleaned and play the same", async ({ page }) => {

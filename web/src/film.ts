@@ -129,6 +129,10 @@ function trackOf(b: Uint8Array, box: Box): Track {
 /// Bytes for one sample of sound that isn't compressed; 0 is as it says itself.
 const PLAIN: Record<string, number> = { "raw ": 0, "NONE": 0, twos: 0, sowt: 0, lpcm: 0, ulaw: 1, alaw: 1, in24: 3, in32: 4, fl32: 4, fl64: 8 };
 
+/// Compressed sound of old that may say any size for all its samples and mean
+/// another: without the true one, where it ends can't be told.
+const PACKED = ["ima4", "MAC3", "MAC6"];
+
 function sizeOfEach(b: Uint8Array, kind: string, table: Box[], given: number): Track["one"] {
   const described = table.find((t) => t.kind === "stsd");
   if (given === 0 || kind !== "soun" || !described) return { bytes: given, sure: true };
@@ -140,6 +144,7 @@ function sizeOfEach(b: Uint8Array, kind: string, table: Box[], given: number): T
     const [samples, bytes] = [v.getUint32(entry.from + 28), v.getUint32(entry.from + 36)];
     if (samples > 0 && bytes > 0) return { bytes: bytes / samples, sure: bytes === samples };
   }
+  need(!PACKED.includes(entry.kind));
   const plain = PLAIN[entry.kind];
   // Compressed, it can take less than the 1 said, and what stands after it
   // would pass for sound.
