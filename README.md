@@ -231,8 +231,11 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 - **"Away" goes by your use of Moose alone** on the website, and in the desktop
   app under Linux with Wayland. Elsewhere the desktop app goes by the whole
   computer.
-- **Calls don't work in networks that let out only web pages** (port 443), as
-  in some hotels and offices. Messages do.
+- **Some networks still block calls.** Where only web pages get out (port 443),
+  as in some hotels and offices, calls work if the server
+  [lets them use that port](docs/self-hosting.md#calls-on-restricted-networks),
+  which new servers do. They don't where everything goes through a web proxy,
+  or where the network looks into port 443. Messages do.
 - **Push to talk** works only while Moose is the window in front.
 
 **The website**

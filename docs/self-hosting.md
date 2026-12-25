@@ -1165,8 +1165,14 @@ With it on, a small part of the server called `front` holds port 443. It looks
 at the first bytes of a connection, which show whether it is a call or a web
 page, and passes it on unread to the call server or to Caddy. It holds no key
 or certificate, and leads nowhere else. Caddy then has port 14443 instead, for
-this machine alone. If you have changed Caddy's ports in a Compose file of your
-own, leave this off.
+this machine alone. A program on the server itself could reach Caddy there, or
+at its container, and claim to come from another address; that address counts
+for limits on how often something may be tried. If you have changed Caddy's
+ports in a Compose file of your own, leave this off.
+
+`front` takes 12,000 connections at once and closes more as they come. An open
+app uses one or two. It lets go of a connection that takes in nothing of what
+is sent to it for 5 minutes.
 
 Each update replaces `front`, so with this on, port 443 refuses connections
 for about half a second then, and calls that go through it connect again. Apps
