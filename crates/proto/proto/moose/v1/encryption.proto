@@ -83,7 +83,20 @@ message Content {
     Reaction reaction = 7;
     Edit edit = 8;
     PinList pins = 20;
+    // Only in a direct conversation. Apps before 0.16 pass it over.
+    KeyDiffers key_differs = 112;
   }
+}
+
+// Sent as a control message to a friend: somebody who is a member of a
+// community both are in is known to the sender's app by another identity key
+// than they show there, and nothing the person signed leads from one to the
+// other. The receiver's app looks for itself; it changes nothing by this.
+message KeyDiffers {
+  bytes community_root = 1; // the founding entry's hash
+  bytes member = 2;         // the key they are a member there by
+  bytes identity = 3;       // the identity key the sender's app knows
+  bytes recovery = 4;       // the recovery (signing) key named with it
 }
 
 // A channel's whole pin list, newest pin first, at most 50 entries. Sent

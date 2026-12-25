@@ -8830,6 +8830,42 @@ async fn placement_weighs_the_hub_not_the_home_while_relayed() {
     assert_eq!(engine.hub_contenders(&candidates, now), candidates);
 }
 
+/// Someone's app tells a friend of a key that differs, in their direct
+/// conversation: also one who was away then, and nowhere else.
+#[tokio::test]
+async fn a_friend_hears_of_a_key_that_differs_and_only_in_a_direct_conversation() {
+    let (all, _alice, mut alice_a, bob, mut bob_a, space, chat) = conversation_across_homes().await;
+    let told = |n: u8| moose_client::KeyDiffers {
+        community_root: [n; 32],
+        member: SigningKey::generate().public(),
+        identity: SigningKey::generate().public(),
+        recovery: SigningKey::generate().public(),
+    };
+    let hears = |told| move |e: &Event| matches!(e, Event::KeyDiffers(t) if **t == told);
+    let now = alice_a.clock();
+    let first = told(1);
+    assert!(alice_a.in_space(space).tell_key_differs(&first, now));
+    alongside(&mut alice_a, bob_a.until_in(space, hears(first))).await;
+
+    // Away meanwhile, he reads it with the messages he missed.
+    let away = bob_a.take_space(space);
+    let second = told(2);
+    assert!(alice_a.in_space(space).tell_key_differs(&second, now));
+    alice_a.in_space(space).send_text(chat, "after it", now);
+    alice_a.text_in(space, chat, "after it").await;
+    let state = away.snapshot();
+    let mut bob_a = Peer::at(&all[0], HOME_A, &bob, "bob@b.example").await;
+    let mut back = Engine::restore(&state, HOME_A).unwrap();
+    back.open_space(bob_a.clock());
+    bob_a.spaces.push(back);
+    alongside(&mut alice_a, bob_a.until_in(space, hears(second))).await;
+
+    // A community's or a group's members aren't told.
+    let (_server, _owner, mut owner_peer, _general) = set_up().await;
+    let now = owner_peer.clock();
+    assert!(!owner_peer.engine.tell_key_differs(&first, now));
+}
+
 // -- Placing a conversation by its members' round trips -------------------------
 
 /// The round trips `engine` keeps, its own and other devices' alike.

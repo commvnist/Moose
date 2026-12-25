@@ -6,7 +6,7 @@
 //! they cross as decimal strings.
 
 use moose_core::address::Host;
-use moose_core::identity::verify_document;
+use moose_core::identity::{Held, verify_document};
 use moose_core::inbox::{ID_BYTES, Kind, open_item, sign_item_with_door};
 use moose_core::keys::{PublicKey, SigningKey};
 use moose_proto::Message as _;
@@ -15,6 +15,7 @@ use moose_proto::v1::Signed;
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
 
+use crate::held::held_json;
 use crate::{b64, err, hex, key32, unb64};
 
 /// `kind` as the app writes it: `{type: "friendRequest" | "friendAccept",
@@ -190,7 +191,8 @@ pub fn load_card(card: &[u8], server_card: &[u8]) -> Result<String, JsError> {
 }
 
 /// An identity document as a home server's `/.well-known/moose/id/{name}`
-/// serves it, checked, as JSON `{identity, hex, address, name}`.
+/// serves it, checked, as JSON `{identity, hex, address, name, version,
+/// held}`, `held` as [`crate::held`] compares it.
 #[wasm_bindgen]
 pub fn identity_of(document: &[u8]) -> Result<String, JsError> {
     let signed = Signed::decode(document).map_err(err)?;
@@ -201,6 +203,7 @@ pub fn identity_of(document: &[u8]) -> Result<String, JsError> {
         "address": document.address.to_string(),
         "name": document.display_name,
         "version": document.version,
+        "held": held_json(&Held::from(&document)),
     })
     .to_string())
 }

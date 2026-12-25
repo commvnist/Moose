@@ -46,6 +46,7 @@ extern "C" {
 }
 
 mod audit;
+mod held;
 mod inbox;
 mod manage;
 mod servers;
@@ -165,7 +166,6 @@ fn member_name(address: &str) -> String {
     format!("Member {}", address.get(2..8).unwrap_or_default())
 }
 
-fn hex(key: &PublicKey) -> String {
 fn trust_name(trust: Trust) -> &'static str {
     match trust {
         Trust::Fine => "fine",
@@ -174,6 +174,7 @@ fn trust_name(trust: Trust) -> &'static str {
     }
 }
 
+fn hex(key: &PublicKey) -> String {
     key.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -2093,7 +2094,6 @@ impl Session {
         self.engine.send_anyway(channel, entry, now_ms as u64);
     }
 
-    /// This app shows and sets statuses. Call it before connecting.
     /// The person's answer where [`Session::view`] showed the channel's
     /// `ownerAway`, with `since` of its `trust`: to send anyway, or to wait.
     pub fn answer_away(&mut self, channel: f64, since: f64, send: bool, now_ms: f64) {
@@ -2107,6 +2107,7 @@ impl Session {
         self.changing().stop_while_away(never);
     }
 
+    /// This app shows and sets statuses. Call it before connecting.
     pub fn use_statuses(&mut self) {
         self.engine.use_statuses();
     }
@@ -2667,7 +2668,6 @@ impl Session {
                         "canShareScreen": p.contains(Permissions::SHARE_SCREEN),
                         "slowmode": ch.slowmode_seconds,
                         "slowWait": self.engine.slowmode_wait(*id),
-                        // Who opened it against the rules: what is written
                         // What is written there waits, as nobody in charge
                         // was seen for a week (`trust`): for the person's
                         // answer (`answer_away`), or, once they chose so
@@ -2677,6 +2677,7 @@ impl Session {
                             "waits": a.waits,
                             "holds": a.holds,
                         })),
+                        // Who opened it against the rules: what is written
                         // there waits for the person (`send_anyway` with
                         // `entry`, which stands for whom it is open to), or
                         // for someone who manages it to take out whom it let
@@ -2802,7 +2803,6 @@ impl Session {
                     .engine
                     .named_anew()
                     .map(|(by, at)| json!({"by": hex(&by), "at": at})),
-                "channels": channels,
                 // Whether the owner or two others in charge were seen lately
                 // ("fine", "warn" after a day, "paused" after a week), when
                 // that was, Unix seconds, how many could stand in for the
@@ -2814,6 +2814,7 @@ impl Session {
                     "moderators": c.moderators,
                     "strict": c.strict,
                 })),
+                "channels": channels,
                 "categories": categories,
                 "members": members,
                 "roles": manage::roles(c),
@@ -3409,6 +3410,16 @@ fn event_json(event: &Event) -> Value {
         Event::CallLeft { channel, message } => {
             json!({"type": "callLeft", "channel": channel, "message": message})
         }
+        Event::KeyDiffers(told) => json!({
+            "type": "keyDiffers",
+            "root": b64(&told.community_root),
+            "member": hex(&told.member),
+            "held": {
+                "key": b64(told.identity.as_bytes()),
+                "recovery": b64(told.recovery.as_bytes()),
+                "changes": [],
+            },
+        }),
         Event::Notice(Notice::Trust(trust)) => {
             json!({"type": "notice", "notice": "trust", "trust": trust_name(*trust)})
         }

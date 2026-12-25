@@ -12,6 +12,7 @@
 
 mod call;
 mod catch_up;
+mod key_differs;
 mod leaving;
 mod lost;
 pub mod mentions;
@@ -31,6 +32,7 @@ mod unanswered;
 
 pub use call::{ADD_WAIT_MS, COMMIT_WAIT_MS, FrameKey, LEFT_GRACE_MS, UPDATE_EVERY_MS};
 pub use catch_up::MAX_MEMBER_ENTRIES;
+pub use key_differs::KeyDiffers;
 pub use moose_core::status::Status;
 pub use sealed::Signing;
 use sealed::{DeletionPlan, Pay, TextPlan};
@@ -345,6 +347,9 @@ pub enum Event {
         by: Option<PublicKey>,
         id: u64,
     },
+    /// In a direct conversation, the other person's app knows somebody by
+    /// another key than they show in a community.
+    KeyDiffers(Box<KeyDiffers>),
     /// Signed in; `member` is false until a join or founding lands.
     SignedIn { member: bool },
     /// This identity's home inbox changed (an item arrived or another
@@ -1848,12 +1853,12 @@ pub struct Engine {
     /// The requests for keys this device answered lately, by who asked.
     answered: Answered,
     attestations: Attestations,
+    away: AwayAnswers,
     /// The round trips the member devices shared, to place the hub by.
     measured: placement::Measured,
     /// This device's texts hubs took lately, newest last, at most
     /// `SENT_KEPT`: sent again if a split drops them.
     sent: VecDeque<SentText>,
-    away: AwayAnswers,
     /// As this server's last Ready said.
     hub_clears: bool,
     door: String,
@@ -1990,12 +1995,12 @@ impl Engine {
             restoring: Restoring::default(),
             answered: Answered::default(),
             attestations: Attestations::default(),
+            away: AwayAnswers::default(),
             measured: placement::Measured::default(),
             sent: VecDeque::new(),
             hub_clears: false,
             door: String::new(),
             openings: Box::default(),
-            away: AwayAnswers::default(),
             statuses: Box::default(),
             server_clock: ServerClock::default(),
             opened_recent: VecDeque::new(),
@@ -2886,12 +2891,12 @@ impl Engine {
             ..Default::default()
         };
         self.openings.save(&mut state);
+        self.away.save(&mut state);
         state.encode_to_vec()
     }
 
     /// The oldest log sequence a commit or welcome this device may yet
     /// judge can name: the head of each group it holds (a commit never winds
-        self.away.save(&mut state);
     /// a group back), or 0 if it reads a channel it holds no group for (a
     /// welcome there may name any head since it was listed) or holds no
     /// group at all.
@@ -2931,12 +2936,12 @@ impl Engine {
     pub fn restore(state: &[u8], server_name: &str) -> Result<Self, ClientError> {
         let state = pb::ClientState::decode(state).map_err(|_| ClientError::Malformed)?;
         let openings = Openings::restored(&state);
+        let away = AwayAnswers::restored(&state);
         let seed = |bytes: &[u8]| -> Result<SigningKey, ClientError> {
             let seed: [u8; 32] = bytes.try_into().map_err(|_| ClientError::Malformed)?;
             Ok(SigningKey::from_seed(&seed))
         };
         let keys = Keys {
-        let away = AwayAnswers::restored(&state);
             identity: seed(&state.identity_seed)?,
             device: seed(&state.device_seed)?,
             document: state.document.ok_or(ClientError::Malformed)?,
@@ -2985,12 +2990,12 @@ impl Engine {
             .import_store(state.store.into_iter().map(|e| (e.key, e.value)).collect());
         engine.statuses.introduced = state.introduced;
         *engine.openings = openings;
+        engine.away = away;
         engine.openings.replay();
         for entry in &state.log {
             let _ = engine.take_entry(entry);
         }
         let me = engine.identity();
-        engine.away = away;
         (engine.openings).replayed(engine.community.as_ref(), &me);
         engine.fetching_entries = false;
         engine.statuses_were_seen(&state.statuses_seen);
@@ -4234,14 +4239,14 @@ impl Engine {
         if !gone.is_empty() {
             self.queued.append(&mut gone);
             self.keep(Keep::Queued);
+            if self.waits_for_owner(channel) {
+                self.events.push(Event::CommunityChanged);
+            }
         }
     }
 
     /// The server stores `edit` as message `id`: a deletion of the message
     /// it edits that waits here takes it back too. `sealed`: the server
-            if self.waits_for_owner(channel) {
-                self.events.push(Event::CommunityChanged);
-            }
     /// wasn't told who sent it, so nor may that deletion say so unasked.
     /// `said`: it is stored with its words, which stand should the deletion
     /// not go through.
@@ -4375,15 +4380,15 @@ impl Engine {
             .or_default()
             .outbox
             .push_back(Outgoing::Text(text));
+        if self.waits_for_owner(channel) {
+            // The person is asked, now that something waits.
+            self.events.push(Event::CommunityChanged);
+        }
         self.send_waiting(channel);
         self.pump();
     }
 
     /// Has the app keep `text` as it now waits in `channel`, in the place of
-        if self.waits_for_owner(channel) {
-            // The person is asked, now that something waits.
-            self.events.push(Event::CommunityChanged);
-        }
     /// what it was to keep of it before.
     fn keep_queued(&mut self, channel: Id, text: pb::QueuedText) {
         let same = |q: &&mut pb::QueuedSince| {
@@ -4732,12 +4737,12 @@ impl Engine {
                 .get(&post.webhook)
                 .is_some_and(|w| w.channel == post.channel)
                 && self.opening(post.channel).is_none()
+                && !self.waits_for_owner(post.channel)
                 && community.may_relay(&me, post.webhook, self.now);
             let ch = self.channels.entry(post.channel).or_default();
             let queued = ch.outbox.iter().any(
                 |o| matches!(o, Outgoing::Text(t) if t.relay.is_some_and(|(_, id)| id == post.id)),
             );
-                && !self.waits_for_owner(post.channel)
             if ours && !queued {
                 ch.outbox.push_back(Outgoing::Text(Queued {
                     lasting: Lasting::text(community.message_timer),
@@ -9628,6 +9633,7 @@ impl Engine {
             Some(pb::content::Kind::Measurements(m)) => {
                 self.measured.take(opened.device, &m, server_time, self.now);
             }
+            Some(pb::content::Kind::KeyDiffers(m)) => self.heard_key_differs(opened.identity, &m),
             _ => self.keyring_content(channel, id, &opened, newest, true),
         }
     }
@@ -9919,6 +9925,7 @@ impl Engine {
         // Heads the texts gossiped, checked once the page is shown.
         let mut heads = Vec::new();
         let mut carried_keys = Vec::new();
+        let mut key_differs = Vec::new();
         let mut profiles = Vec::new();
         for m in messages {
             if ch.seen.contains(&m.id) {
@@ -9966,6 +9973,9 @@ impl Engine {
                         }
                         Some(pb::content::Kind::Measurements(r)) => {
                             self.measured.take(o.device, r, m.server_time, self.now);
+                        }
+                        Some(pb::content::Kind::KeyDiffers(m)) => {
+                            key_differs.push((o.identity, m.clone()));
                         }
                         _ => {}
                     }
@@ -10050,6 +10060,9 @@ impl Engine {
                 shown += 1;
                 self.events.push(Event::Message(Box::new(message)));
             }
+        }
+        for (sender, told) in key_differs {
+            self.heard_key_differs(sender, &told);
         }
         for keys in carried_keys {
             self.offer_carried_names_keys(channel, &keys);
