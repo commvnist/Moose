@@ -8,6 +8,8 @@ doesn't exist.
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-25
+
 ### Fixed
 
 - **"Remove hidden data" keeps only the sound of an MP3, AAC or FLAC,** and
@@ -2795,6 +2797,7 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
+[0.15.1]: https://github.com/commvnist/Moose/releases/tag/v0.15.1
 [0.15.0]: https://github.com/commvnist/Moose/releases/tag/v0.15.0
 [0.14.0]: https://github.com/commvnist/Moose/releases/tag/v0.14.0
 [0.13.0]: https://github.com/commvnist/Moose/releases/tag/v0.13.0
