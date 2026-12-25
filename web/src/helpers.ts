@@ -4,7 +4,7 @@
 // them; what this app must not rely on the home for, it does itself: the
 // wait before a share is passed on, the word to the person, and the code.
 
-import { helper_answer, helper_drop_digest, helper_give_back, helper_is_code, helper_pass, helper_request, helper_set, helper_token } from "./wasm/moose_wasm.js";
+import { helper_answer, helper_drop_digest, helper_give_back, helper_pass, helper_request, helper_set, helper_tie, helper_token } from "./wasm/moose_wasm.js";
 import type { FriendEntry } from "./store";
 
 const DAY_MS = 24 * 3600 * 1000;
@@ -12,6 +12,10 @@ const DAY_MS = 24 * 3600 * 1000;
 export const HELP_WAIT_MS = 7 * DAY_MS;
 /// A request can be answered for 30 days.
 const HELP_KEPT_MS = 31 * DAY_MS;
+/// How soon a chat that couldn't be read is tried again, and how long before
+/// the friend is asked instead.
+const READ_AGAIN_MS = 10_000;
+const READ_WITHIN_MS = 60_000;
 
 export const enough = (friends: number) => Math.floor(friends / 2) + 1;
 
@@ -36,16 +40,28 @@ export interface HelpingEntry extends Entry {
   slot: number;
   request: string;
   key: string;
+  /// What their code ties the request to.
+  tie: string;
   /// The key every answer takes.
   answer: string;
   /// When this account said yes (Unix ms).
   yesAt: number;
+  /// Their home has the yes.
+  confirmed: boolean;
+  /// The key of the message that tells them, and when it was sent; 0: not yet.
+  note: string;
+  toldAt: number;
   /// When a device of theirs wrote though they say they have none; 0: none.
   wroteAt: number;
-  /// The person said to go on all the same.
-  sure: boolean;
+  /// When this account's person said to go on all the same; 0: they didn't.
+  sureAt: number;
 }
 export type HelperEntry = ChosenEntry | HelpingEntry;
+
+/// Why the person who helps is asked before anything is passed on: the friend
+/// wrote meanwhile, or they couldn't be told, or whether they wrote couldn't
+/// be read.
+export type HelpDoubt = "wrote" | "untold" | "unread";
 
 /// Why a friend can't be chosen, or can no longer be counted on.
 export type HelperTrouble = "unverified" | "changed" | "runs" | "gone";
@@ -61,7 +77,7 @@ export interface HelpersScreen {
   /// Friends were chosen, and what they had opens nothing any more.
   ended: boolean;
   /// Two are enough only for who alone has access to the server, which this
-  /// account's person no longer owns.
+  /// account's person no longer owns, as far as is known here.
   lapsed: boolean;
   /// When a new device is given the account, unless that is stopped (Unix ms).
   givesAt: number | null;
@@ -72,8 +88,8 @@ export interface HelpersScreen {
   /// Whether two of three may be chosen.
   ownServer: boolean;
   candidates: { identity: string; name: string; address: string; trouble: HelperTrouble | null }[];
-  /// Whom this account helps: from when, and whether they wrote meanwhile.
-  helping: { identity: string; name: string; givesAt: number; wrote: boolean }[];
+  /// Whom this account helps, and from when.
+  helping: { identity: string; name: string; givesAt: number; doubt: HelpDoubt | null }[];
   /// The account came back, and its old keys aren't replaced yet.
   finishing: boolean;
 }
@@ -121,6 +137,8 @@ interface Request {
   secret: string;
   key: string;
   code: string;
+  tie: string;
+  proof: string;
   asked: number;
   given?: Given;
   ended?: true;
@@ -141,7 +159,7 @@ interface Found {
   set: string;
   slot: number;
   answer: string;
-  requests: { id: string; key: string; asked: number }[];
+  requests: { id: string; key: string; proof: string; asked: number }[];
 }
 /// `GET /v1/account/helpers`
 interface Held {
@@ -169,17 +187,23 @@ export interface HelpersHost {
   unsaved(): string | null;
   friends(): FriendEntry[];
   trouble(friend: FriendEntry): HelperTrouble | null;
-  ownServer(): boolean;
-  /// Whether the friend wrote to this account after `since` (Unix ms).
-  wroteSince(friend: FriendEntry, since: number): Promise<boolean>;
-  /// Writes `text` to the friend; false where the two have no conversation.
-  write(friend: FriendEntry, text: string): Promise<boolean>;
+  /// Null: not known until the server's community is here.
+  ownServer(): boolean | null;
+  /// Whether this device has what the account's others last said of `list`.
+  settled(): Promise<boolean>;
+  /// Whether the friend wrote to this account after `since` (Unix ms); null
+  /// where that can't be read now.
+  wroteSince(friend: string, since: number): Promise<boolean | null>;
+  /// Writes `text` to the friend, once for each `key`. Answers whether their
+  /// server took it.
+  write(friend: string, text: string, key: string): Promise<boolean>;
   /// The unanswered notices of that kind.
   notices(kind: "friends" | "friends-changed"): number[];
   loadRequest(): Promise<unknown>;
   saveRequest(request: unknown): Promise<void>;
   nameHere(typed: string): string;
-  signIn(name: string, recovery: string, password: string): Promise<void>;
+  /// Fails where the account isn't the one of `identity`.
+  signIn(name: string, recovery: string, password: string, identity: string): Promise<void>;
   /// Replaces the recovery key, then the account's keys. Answers the new
   /// recovery key where this device can't keep it.
   replaceKeys(password: string): Promise<string | null>;
@@ -190,6 +214,11 @@ export interface HelpersHost {
 
 const standing = (e: Entry) => e.addedAt > (e.removedAt ?? 0);
 const FOR = "for:";
+/// From when an entry's share may be passed on: the friend has the whole wait
+/// from being told, unless this account's person, asked once it was over,
+/// said to go on.
+const givesAt = (e: HelpingEntry) => (isSure(e) ? e.yesAt : Math.max(e.yesAt, e.toldAt)) + HELP_WAIT_MS;
+const isSure = (e: HelpingEntry) => e.sureAt >= e.yesAt + HELP_WAIT_MS;
 const ms = (seconds: number | null) => (seconds === null ? null : seconds * 1000);
 
 export class Helpers {
@@ -200,6 +229,9 @@ export class Helpers {
   private tending = false;
   /// The last step of an account that came back is under way.
   private replacing = false;
+  /// Since when the chat with someone this account helps can't be read, by
+  /// the entry's id.
+  private unread = new Map<string, number>();
 
   constructor(host: HelpersHost) {
     this.host = host;
@@ -223,6 +255,7 @@ export class Helpers {
   /// Another account, or none, is on this device now.
   reset() {
     this.held = null;
+    this.unread.clear();
   }
 
   screen(): HelpersScreen {
@@ -249,17 +282,17 @@ export class Helpers {
         : null,
       // Not before the home said so.
       ended: !!held && !live && !!last,
-      lapsed: live && (chosen ? enough(chosen.friends.length) : held.needed) === 2 && !ownServer,
+      lapsed: live && (chosen ? enough(chosen.friends.length) : held.needed) === 2 && ownServer === false,
       givesAt: ms(held?.gives_at ?? null),
       changed: host.notices("friends-changed"),
       asked: held?.gives_at === null ? host.notices("friends") : [],
-      ownServer,
+      ownServer: ownServer === true,
       candidates: friends.map((f) => ({ identity: f.identity, name: f.name, address: f.address, trouble: host.trouble(f) })),
       helping: this.helping().map((e) => ({
         identity: e.id.slice(FOR.length),
         name: e.name,
-        givesAt: e.yesAt + HELP_WAIT_MS,
-        wrote: !!e.wroteAt && !e.sure,
+        givesAt: givesAt(e),
+        doubt: this.doubt(e),
       })),
       finishing: host.finishing() && !this.replacing,
     };
@@ -296,7 +329,7 @@ export class Helpers {
         return this.host.mark("set", false, {});
       case "look": {
         const { open } = await this.find(request.friend, request.code);
-        return { wrote: await this.host.wroteSince(this.friend(request.friend), open.asked * 1000) };
+        return { wrote: !!(await this.host.wroteSince(request.friend, open.asked * 1000)) };
       }
       case "yes":
         return this.yes(request.friend, request.code);
@@ -304,7 +337,7 @@ export class Helpers {
         return this.no(request.friend);
       case "sure": {
         const entry = this.entryFor(request.friend);
-        if (entry) await this.host.mark(entry.id, true, { ...entry, sure: true });
+        if (entry) await this.host.mark(entry.id, true, { ...entry, sureAt: Date.now() });
         return this.tend();
       }
       case "ask":
@@ -340,6 +373,7 @@ export class Helpers {
     const friends = identities.map((identity) => this.friend(identity));
     if (friends.some((f) => host.trouble(f))) throw host.problem("Choose only friends you verified, and nobody who runs your server.");
     if (friends.length < 3 || friends.length > 5) throw host.problem("Choose 3 to 5 friends.");
+    if (host.ownServer() === null) throw host.problem("Who runs your server isn't known yet. Wait until its community has opened, then try again.");
     if (friends.length === 3 && !(alone && host.ownServer())) throw host.problem("Choose at least 4 friends.");
     const recovery = typed.trim() || host.unsaved();
     if (!recovery) throw host.problem("Enter your recovery key.");
@@ -383,8 +417,12 @@ export class Helpers {
 
   // -- Someone who helps a friend ------------------------------------------------
 
+  private entry(id: string) {
+    return this.helping().find((e) => e.id === id);
+  }
+
   private entryFor(friend: string) {
-    return this.helping().find((e) => e.id === FOR + friend);
+    return this.entry(FOR + friend);
   }
 
   private async post(address: string, what: string, body: object): Promise<Response> {
@@ -403,14 +441,15 @@ export class Helpers {
     await host.refusal(response);
     const { found } = (await response.json()) as { found: Found | null };
     if (!found) throw host.problem(`${name} didn't choose you for this, or it was taken back since.`);
-    const open = found.requests.find((r) => helper_is_code(typed, address, r.id, r.key));
-    if (!open) throw host.problem("No device asks with that code. Have it read to you again. If it still doesn't fit, someone may be in between: stop here.");
-    return { me, address, name, found, open };
+    let tie: string | undefined;
+    const open = found.requests.find((r) => (tie = helper_tie(typed, address, r.id, r.key, r.proof)));
+    if (!open || !tie) throw host.problem("No device asks with that code. Have it read to you again. If it still doesn't fit, someone may be in between: stop here.");
+    return { me, address, name, found, open, tie };
   }
 
   private async yes(identity: string, typed: string) {
     const { host } = this;
-    const { me, address, name, found, open } = await this.find(identity, typed);
+    const { me, address, name, found, open, tie } = await this.find(identity, typed);
     let answer: string;
     try {
       answer = helper_answer(me.seed, address, found.set, found.slot, found.answer);
@@ -418,19 +457,42 @@ export class Helpers {
       throw host.problem(`What ${name}'s server gave doesn't open. Tell ${name} that.`);
     }
     // Before the home hears of it, so the wait begins with what is kept.
-    const entry = { address, name, set: found.set, slot: found.slot, request: open.id, key: open.key, answer, yesAt: Date.now(), wroteAt: 0, sure: false };
-    await host.mark(FOR + identity, true, entry);
-    const response = await this.post(address, "yes", { request: open.id, answer });
-    if (!response.ok) {
-      await host.mark(FOR + identity, false, {});
-      await host.refusal(response);
-    }
-    const told = await host.write(
-      this.friend(identity),
-      "Someone who says they're you asked me for help to get your account back. If that isn't you, call me.",
-    );
+    const id = FOR + identity;
+    const entry = { address, name, set: found.set, slot: found.slot, request: open.id, key: open.key, tie, answer };
+    await host.mark(id, true, { ...entry, yesAt: Date.now(), confirmed: false, note: crypto.randomUUID(), toldAt: 0, wroteAt: 0, sureAt: 0 });
+    await this.confirm(id, true);
+    await this.tell(id);
     host.push();
-    return { givesAt: entry.yesAt + HELP_WAIT_MS, told };
+    const kept = this.entry(id);
+    return { givesAt: kept ? givesAt(kept) : null, told: !!kept?.toldAt };
+  }
+
+  /// Has the friend's home hear of a yes it may not have. Only its clear
+  /// refusal takes the yes back: an answer lost on the way may have been one
+  /// that everybody else goes by.
+  private async confirm(id: string, asked = false) {
+    const entry = this.entry(id);
+    if (!entry || entry.confirmed) return;
+    const { address, request, answer } = entry;
+    const response = await this.post(address, "yes", { request, answer }).catch(() => null);
+    if (response?.ok) return this.note(id, { confirmed: true });
+    if (!response || response.status >= 500 || response.status === 408 || response.status === 429) return;
+    await this.host.mark(id, false, {});
+    if (asked) await this.host.refusal(response);
+  }
+
+  /// Tells the friend, who may have a device after all, in the chat of the two.
+  private async tell(id: string) {
+    const entry = this.entry(id);
+    if (!entry || entry.toldAt) return;
+    const text = "Someone who says they're you asked me for help to get your account back. If that isn't you, call me.";
+    if (await this.host.write(id.slice(FOR.length), text, entry.note)) await this.note(id, { toldAt: Date.now() });
+  }
+
+  /// Changes the entry as it is by now, unless it ended meanwhile.
+  private async note(id: string, fields: Partial<HelpingEntry>) {
+    const entry = this.entry(id);
+    if (entry) await this.host.mark(id, true, { ...entry, ...fields });
   }
 
   private async no(identity: string) {
@@ -446,8 +508,18 @@ export class Helpers {
   /// `sender` (an identity key) wrote: who has a device isn't locked out.
   wrote(sender: string, at: number) {
     const entry = this.entryFor(sender);
-    if (!entry || entry.wroteAt || at < entry.yesAt) return;
-    void this.host.mark(entry.id, true, { ...entry, wroteAt: at }).then(() => this.host.push());
+    const when = Math.min(at, Date.now());
+    if (!entry || when <= Math.max(entry.wroteAt, entry.sureAt) || when < entry.yesAt) return;
+    void this.note(entry.id, { wroteAt: when }).then(() => this.host.push());
+  }
+
+  /// What the person has to say first, of an entry; null: nothing.
+  private doubt(e: HelpingEntry): HelpDoubt | null {
+    if (e.wroteAt > e.sureAt) return "wrote";
+    if (isSure(e) || Date.now() < e.yesAt + HELP_WAIT_MS) return null;
+    if (!e.toldAt) return "untold";
+    const since = this.unread.get(e.id);
+    return since !== undefined && Date.now() - since >= READ_WITHIN_MS ? "unread" : null;
   }
 
   /// Passes on what this account has for those it said yes to, once it is
@@ -456,10 +528,9 @@ export class Helpers {
     if (this.tending || !this.host.me()) return;
     this.tending = true;
     try {
-      for (const entry of this.helping()) {
-        const age = Date.now() - entry.yesAt;
-        if (age > HELP_KEPT_MS) await this.host.mark(entry.id, false, {});
-        else if (age >= HELP_WAIT_MS && (!entry.wroteAt || entry.sure)) await this.pass(entry).catch((e: unknown) => console.warn("moose: a share wasn't passed on:", e));
+      for (const { id, yesAt } of this.helping()) {
+        if (Date.now() - yesAt > HELP_KEPT_MS) await this.host.mark(id, false, {});
+        else await this.goOn(id).catch((e: unknown) => console.warn("moose: a share wasn't passed on:", e));
       }
     } finally {
       this.tending = false;
@@ -467,20 +538,44 @@ export class Helpers {
     }
   }
 
-  private async pass(entry: HelpingEntry) {
+  private async goOn(id: string) {
+    await this.confirm(id);
+    await this.tell(id);
+    const due = () => {
+      const entry = this.entry(id);
+      return entry && Date.now() >= givesAt(entry) && !(entry.wroteAt > entry.sureAt) && (entry.toldAt || isSure(entry)) ? entry : null;
+    };
+    const first = due();
+    if (!first) return;
+    // Taken back on another device, or answered by the friend, while this one
+    // was away: both are read before anything is passed on.
+    if (!(await this.host.settled())) return;
+    const wrote = await this.host.wroteSince(id.slice(FOR.length), Math.max(first.yesAt, first.sureAt));
+    if (wrote) return this.note(id, { wroteAt: Math.max(Date.now(), first.sureAt + 1) });
+    if (wrote === null && !isSure(first)) {
+      if (!this.unread.has(id)) this.unread.set(id, Date.now());
+      setTimeout(() => void this.tend(), READ_AGAIN_MS);
+      return;
+    }
+    this.unread.delete(id);
+    const entry = due();
+    if (entry) await this.pass(entry, due);
+  }
+
+  private async pass(entry: HelpingEntry, due: () => HelpingEntry | null) {
     const me = this.host.me();
     if (!me) return;
-    const { request, answer } = entry;
+    const { id, request, answer, tie, key } = entry;
     const given = await this.post(entry.address, "share", { request, answer });
     // Stopped, or over.
-    if (given.status === 404) return this.host.mark(entry.id, false, {});
+    if (given.status === 404) return this.host.mark(id, false, {});
     if (!given.ok) return;
     const { share } = (await given.json()) as { share: string };
-    const sealed = helper_pass(me.seed, entry.address, entry.set, entry.slot, share, request, entry.key);
-    // Taken back while this waited.
-    if (!this.entryFor(entry.id.slice(FOR.length))) return;
+    const sealed = helper_pass(me.seed, id.slice(FOR.length), entry.address, entry.set, entry.slot, share, tie, key);
+    // Taken back, or a message came, while this waited.
+    if (due()?.request !== request) return;
     const passed = await this.post(entry.address, "pass", { request, answer, sealed });
-    if (passed.ok || passed.status === 404) await this.host.mark(entry.id, false, {});
+    if (passed.ok || passed.status === 404) await this.host.mark(id, false, {});
   }
 
   // -- A device that asks ---------------------------------------------------------
@@ -493,7 +588,7 @@ export class Helpers {
   private async ask(typed: string): Promise<Asking> {
     const name = this.host.nameHere(typed);
     const address = `${name}@${location.hostname}`;
-    const made = JSON.parse(helper_request(address)) as Pick<Request, "token" | "secret" | "key" | "code">;
+    const made = JSON.parse(helper_request(address)) as Pick<Request, "token" | "secret" | "key" | "code" | "tie" | "proof">;
     const request: Request = { name, address, ...made, asked: Math.floor(Date.now() / 1000) };
     await this.host.saveRequest(request);
     this.request = request;
@@ -506,10 +601,10 @@ export class Helpers {
     if (this.request === undefined) this.request = ((await this.host.loadRequest()) as Request | null) ?? null;
     const { request } = this;
     if (!request) return null;
-    const { address, code, name, token, key, asked } = request;
+    const { address, code, name, token, key, proof, asked } = request;
     let said: Asked = { ended: !!request.ended, yes: 0, needed: null, ready_at: null, given: null };
     if (!request.given && !request.ended) {
-      const response = await this.host.post(null, "/v1/helpers/ask", { name, token, key, asked });
+      const response = await this.host.post(null, "/v1/helpers/ask", { name, token, key, proof, asked });
       if (response.status === 404 || response.status === 405) throw this.host.problem("This server can't do this yet. Whoever runs it needs to update it.");
       await this.host.refusal(response);
       said = (await response.json()) as Asked;
@@ -526,14 +621,14 @@ export class Helpers {
   private async take(password: string): Promise<{ done: boolean; left: string | null }> {
     const { request, host } = this;
     if (!request?.given) throw host.problem("Your friends haven't given enough yet.");
-    const { token, secret, address, name, given } = request;
-    let recovery: string;
+    const { tie, secret, address, name, given } = request;
+    let back: { recovery: string; identity: string };
     try {
-      recovery = helper_give_back(token, secret, address, given.set, JSON.stringify(given.shares), given.boxes);
+      back = JSON.parse(helper_give_back(tie, secret, address, given.set, JSON.stringify(given.shares), given.boxes)) as typeof back;
     } catch {
       throw host.problem("What your friends passed on doesn't open your account. Ask them again.");
     }
-    await host.signIn(name, recovery, password);
+    await host.signIn(name, back.recovery, password, back.identity);
     await this.forget();
     try {
       return { done: true, left: await this.replaceKeys(password) };

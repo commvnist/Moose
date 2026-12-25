@@ -30,6 +30,8 @@ CREATE TABLE helper_requests (
     name TEXT NOT NULL REFERENCES home_accounts ON DELETE CASCADE ON UPDATE CASCADE,
     id BYTEA NOT NULL CHECK (length(id) = 32),
     key BYTEA NOT NULL CHECK (length(key) = 32),
+    -- Shows a friend who was told the code that the key is the device's.
+    proof BYTEA NOT NULL CHECK (length(proof) = 32),
     -- The networks it came from, hashed with a secret of this server.
     site BYTEA NOT NULL,
     wide BYTEA NOT NULL,
@@ -44,7 +46,8 @@ CREATE TABLE helper_answers (
     name TEXT NOT NULL,
     slot SMALLINT NOT NULL,
     request BYTEA NOT NULL,
-    -- The friend's share, sealed to the request's key.
+    -- The friend's share and whose account it is, sealed to the request's
+    -- key.
     passed BYTEA,
     -- One yes at a time.
     PRIMARY KEY (name, slot),

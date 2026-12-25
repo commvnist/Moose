@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_core::account::RecoveryOrder;
-use moose_core::helpers::{self, HelperSet, SEALED_BYTES, Slot};
+use moose_core::helpers::{self, HelperSet, PASSED_BYTES, Slot};
 use moose_proto::v1::ErrorCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -26,7 +26,7 @@ use crate::account::{
 };
 use crate::community;
 use crate::error::ServerError;
-use crate::gateway::client_ip;
+use crate::gateway::{client_ip, now_seconds};
 use crate::json::Json;
 use crate::push::Kind;
 
@@ -302,6 +302,8 @@ pub struct Ask {
     pub token: String,
     /// The device's one-time key, to which the shares are sealed.
     pub key: String,
+    /// `helpers::proof`, for the friends.
+    pub proof: String,
     /// When it first asked (Unix seconds): the home may have had to forget
     /// the request since.
     pub asked: i64,
@@ -343,6 +345,19 @@ pub async fn ask(
     let name = check_name(&body.name)?;
     let id = helpers::request_id(&bytes(&body.token)?);
     let key: [u8; 32] = bytes(&body.key)?;
+    let proof: [u8; 32] = bytes(&body.proof)?;
+    let over = Asked {
+        ended: true,
+        ..Asked::default()
+    };
+    // Before the account is looked at, so that the answer doesn't say
+    // whether it has helpers.
+    let now = now_seconds() as i64;
+    if body.asked <= now - i64::from(REQUEST_DAYS) * 24 * 3600 {
+        return Ok(Json(over));
+    }
+    // An earlier time only has a friend's app look back further.
+    let asked = body.asked.min(now);
     let mut tx = app.pool.begin().await?;
     let set = settled(&mut tx, &name).await?;
     let held: Option<(bool, bool, Option<i64>)> = sqlx::query_as(
@@ -357,10 +372,6 @@ pub async fn ask(
     .bind(WAIT_DAYS)
     .fetch_optional(&mut *tx)
     .await?;
-    let over = Asked {
-        ended: true,
-        ..Asked::default()
-    };
     let (ready, ready_at) = match (held, &set) {
         (Some((true, ..)), _) => return Ok(Json(over)),
         (Some((_, ready, ready_at)), Some(_)) => (ready, ready_at),
@@ -369,25 +380,19 @@ pub async fn ask(
             let site = network_hash(&app, &name, &format!("helpers {}", community::site(ip)));
             let wide = network_hash(&app, &name, &format!("helpers {}", community::wide(ip)));
             make_room(&mut tx, &name, &site, &wide).await?;
-            // An earlier time only has a friend's app look back further.
-            let asked: Option<bool> = sqlx::query_scalar(
-                "INSERT INTO helper_requests (name, id, key, site, wide, asked_at)
-                 SELECT $1, $2, $3, $4, $5, LEAST(to_timestamp($6), now())
-                 WHERE to_timestamp($6) > now() - make_interval(days => $7)
-                 RETURNING true",
+            sqlx::query(
+                "INSERT INTO helper_requests (name, id, key, proof, site, wide, asked_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, to_timestamp($7))",
             )
             .bind(&name)
             .bind(id.as_slice())
             .bind(key.as_slice())
+            .bind(proof.as_slice())
             .bind(&site)
             .bind(&wide)
-            .bind(body.asked as f64)
-            .bind(REQUEST_DAYS)
-            .fetch_optional(&mut *tx)
+            .bind(asked as f64)
+            .execute(&mut *tx)
             .await?;
-            if asked.is_none() {
-                return Ok(Json(over));
-            }
             tx.commit().await?;
             return Ok(Json(Asked::default()));
         }
@@ -487,9 +492,13 @@ pub struct Found {
 pub struct Open {
     pub id: String,
     pub key: String,
+    pub proof: String,
     /// When it was made, by what its device says (Unix seconds).
     pub asked: i64,
 }
+
+/// Its id, key and proof, and when it was made.
+type OpenRow = (Vec<u8>, Vec<u8>, Vec<u8>, i64);
 
 /// `POST /v1/helpers/look`
 pub async fn look(
@@ -512,8 +521,8 @@ pub async fn look(
     let (Some(set), Some((slot, answer))) = (set, slot) else {
         return Ok(Json(Looked::default()));
     };
-    let requests: Vec<(Vec<u8>, Vec<u8>, i64)> = sqlx::query_as(
-        "SELECT id, key, extract(epoch FROM asked_at)::bigint FROM helper_requests
+    let requests: Vec<OpenRow> = sqlx::query_as(
+        "SELECT id, key, proof, extract(epoch FROM asked_at)::bigint FROM helper_requests
          WHERE name = $1 AND NOT ended AND asked_at > now() - make_interval(days => $2)",
     )
     .bind(&name)
@@ -528,9 +537,10 @@ pub async fn look(
             answer: B64.encode(answer),
             requests: requests
                 .into_iter()
-                .map(|(id, key, asked)| Open {
+                .map(|(id, key, proof, asked)| Open {
                     id: B64.encode(id),
                     key: B64.encode(key),
+                    proof: B64.encode(proof),
                     asked,
                 })
                 .collect(),
@@ -702,7 +712,7 @@ pub async fn pass(
     Json(body): Json<Answer>,
 ) -> Result<StatusCode, Failure> {
     limit(&app, peer, &headers)?;
-    let sealed: [u8; SEALED_BYTES] = bytes(body.sealed.as_deref().unwrap_or_default())?;
+    let sealed: [u8; PASSED_BYTES] = bytes(body.sealed.as_deref().unwrap_or_default())?;
     let mut tx = app.pool.begin().await?;
     let of = answering(&mut tx, &body).await?;
     may_give(&mut tx, &of).await?;

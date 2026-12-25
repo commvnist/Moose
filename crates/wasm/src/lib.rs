@@ -1914,6 +1914,11 @@ impl Session {
         self.engine.load_thread(channel as Id, root as u64);
     }
 
+    /// Whether `channel`'s newest messages were read on this connection.
+    pub fn has_newest(&self, channel: f64) -> bool {
+        self.engine.has_newest(channel as Id)
+    }
+
     /// Fetches messages of `channel` by id: `ids` is a JSON array of
     /// numbers, at most 50 used.
     pub fn load_messages(&mut self, channel: f64, ids: &str) -> Result<(), JsError> {

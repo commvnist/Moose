@@ -18,6 +18,9 @@ struct Case {
     asks: ([u8; 32], [u8; 32], [u8; 32]),
 }
 
+/// What the code ties the request to.
+const TIE: [u8; 32] = [8; 32];
+
 async fn case(count: usize) -> Case {
     let server = TestServer::start_configured(fresh_database().await, |c| {
         c.web_origin = Url::parse(ORIGIN).unwrap();
@@ -90,12 +93,13 @@ impl Case {
         helpers::request_id(&self.asks.0)
     }
 
-    async fn asks_as(&self, name: &str, token: [u8; 32], asked: u64) -> HttpReply {
+    async fn asks_as(&self, name: &str, token: [u8; 32], asked: impl Into<Value>) -> HttpReply {
         let body = json!({
             "name": name,
             "token": B64.encode(token),
             "key": B64.encode(self.asks.2),
-            "asked": asked,
+            "proof": B64.encode(helpers::proof(&TIE)),
+            "asked": asked.into(),
         });
         self.http.post("/v1/helpers/ask", body).await
     }
@@ -151,11 +155,12 @@ impl Case {
         let share = B64.decode(shared.body["share"].as_str().unwrap()).unwrap();
         let sealed = helpers::pass_on(
             &self.friends[slot],
+            &self.owner.id(),
             &self.address,
             &self.set.id,
             slot as u8,
             &share,
-            &self.request(),
+            &TIE,
             &self.asks.2,
         )
         .unwrap();
@@ -213,6 +218,8 @@ async fn enough_friends_give_the_recovery_key_back_after_seven_days_and_no_soone
     let found = case.looks("owner", &case.friends[2]).await["found"].clone();
     assert_eq!(found["slot"], 2);
     assert_eq!(found["requests"][0]["key"], B64.encode(case.asks.2));
+    let proof = B64.encode(helpers::proof(&TIE));
+    assert_eq!(found["requests"][0]["proof"], proof);
 
     for slot in 0..2 {
         assert_eq!(case.says(slot, "yes").await, 200);
@@ -245,9 +252,10 @@ async fn enough_friends_give_the_recovery_key_back_after_seven_days_and_no_soone
         })
         .collect();
     let boxes = B64.decode(given["boxes"].as_str().unwrap()).unwrap();
-    let (id, request) = (&case.set.id, case.request());
-    let back = helpers::give_back(&case.asks.1, &case.address, id, &request, &shares, &boxes);
-    let back = back.unwrap();
+    let id = &case.set.id;
+    let back = helpers::give_back(&case.asks.1, &case.address, id, &TIE, &shares, &boxes);
+    let (back, identity) = back.unwrap();
+    assert_eq!(identity, case.owner.id());
     assert_eq!(back.to_display(), case.owner.recovery.to_display());
 
     // It signs in, which ends the request.
@@ -324,7 +332,7 @@ async fn an_answer_takes_the_helpers_own_key_which_no_device_of_the_account_has(
             "name": "owner",
             "request": B64.encode(case.request()),
             "answer": B64.encode(token.as_ref()),
-            "sealed": B64.encode([0; helpers::SEALED_BYTES]),
+            "sealed": B64.encode([0; helpers::PASSED_BYTES]),
         });
         let refused = case.http.post(&format!("/v1/helpers/{what}"), body).await;
         assert_eq!(refused.status, 404, "{what}");
@@ -399,6 +407,37 @@ async fn a_flood_of_requests_keeps_out_no_real_one() {
     let old = now() - 31 * 24 * 3600;
     let refused = case.asks_as("owner", [77; 32], old).await;
     assert_eq!(refused.body["ended"], true);
+}
+
+#[tokio::test]
+async fn no_time_a_request_can_say_tells_who_has_helpers() {
+    let case = case(3).await;
+    let without = self::case(3).await;
+    let recovery = &without.owner.recovery;
+    assert_eq!(without.drops(None, Some(recovery)).await, 204);
+    let day = 24 * 3600;
+    let now = now() as i64;
+    for (nth, (asked, ended)) in [
+        (i64::MIN, true),
+        (-1, true),
+        (0, true),
+        (now - 31 * day, true),
+        (now - 29 * day, false),
+        (now + 400 * day, false),
+        (i64::MAX, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (case, name) in [(&case, "owner"), (&without, "owner"), (&case, "nobody")] {
+            let reply = case.asks_as(name, [60 + nth as u8; 32], asked).await;
+            assert_eq!(reply.status, 200, "{name} {asked}: {:?}", reply.body);
+            let expected = json!({
+                "ended": ended, "yes": 0, "needed": null, "ready_at": null, "given": null
+            });
+            assert_eq!(reply.body, expected, "{name} {asked}");
+        }
+    }
 }
 
 #[tokio::test]

@@ -73,25 +73,43 @@ pub fn helper_token(seed: &str, owner: &str, address: &str) -> Result<String, Js
     Ok(b64(token.as_ref()))
 }
 
-/// A new request: JSON `{token, secret, key, code}`, the code for people.
+/// A new request: JSON `{token, secret, key, code, tie, proof}`, the code for
+/// people alone, and the tie for this device.
 #[wasm_bindgen]
 pub fn helper_request(address: &str) -> Result<String, JsError> {
     let address = Address::parse(address).map_err(err)?;
     let token = random_bytes::<32>();
     let (secret, key) = helpers::request_key();
-    let code = helpers::code(&address, &helpers::request_id(&token), &key);
-    let made =
-        json!({ "token": b64(&token), "secret": b64(&secret), "key": b64(&key), "code": code });
+    let code = helpers::new_code();
+    let tie = helpers::tie(&code, &address, &helpers::request_id(&token), &key)
+        .ok_or_else(|| JsError::new("a new code isn't one"))?;
+    let made = json!({
+        "token": b64(&token),
+        "secret": b64(&secret),
+        "key": b64(&key),
+        "code": code,
+        "tie": b64(tie.as_ref()),
+        "proof": b64(&helpers::proof(&tie)),
+    });
     Ok(made.to_string())
 }
 
-/// Whether `typed` is the code of the request `id` with `key` for the
-/// account at `address`.
+/// The tie of the request `id` with `key` and `proof` for the account at
+/// `address`, where `typed` is its code; nothing where it isn't.
 #[wasm_bindgen]
-pub fn helper_is_code(typed: &str, address: &str, id: &str, key: &str) -> Result<bool, JsError> {
+pub fn helper_tie(
+    typed: &str,
+    address: &str,
+    id: &str,
+    key: &str,
+    proof: &str,
+) -> Result<Option<String>, JsError> {
     let address = Address::parse(address).map_err(err)?;
-    let code = helpers::code(&address, &key32(id)?, &key32(key)?);
-    Ok(helpers::is_code(typed, &code))
+    let proof = key32(proof)?;
+    let tie = helpers::tie(typed, &address, &key32(id)?, &key32(key)?);
+    Ok(tie
+        .filter(|tie| helpers::proof(tie) == proof)
+        .map(|tie| b64(tie.as_ref())))
 }
 
 /// The key every answer takes, from what the home keeps `sealed` for the
@@ -110,31 +128,36 @@ pub fn helper_answer(
     Ok(b64(key.map_err(err)?.as_ref()))
 }
 
-/// The friend's share, kept `sealed` at the home, sealed to the `key` of the
-/// request `id`.
+/// The friend's share, kept `sealed` at the home, and the identity key of
+/// the account's `owner` as they know it, sealed to the `key` of the request
+/// with the `tie`.
 #[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
 pub fn helper_pass(
     seed: &str,
+    owner: &str,
     address: &str,
     set: &str,
     slot: u8,
     sealed: &str,
-    id: &str,
+    tie: &str,
     key: &str,
 ) -> Result<String, JsError> {
+    let owner = PublicKey::from_bytes(&unb64(owner)?).map_err(err)?;
     let address = Address::parse(address).map_err(err)?;
     let (own, set, sealed) = (signing_key(seed)?, set_id(set)?, unb64(sealed)?);
-    let (id, key) = (key32(id)?, key32(key)?);
-    let passed = helpers::pass_on(&own, &address, &set, slot, &sealed, &id, &key);
+    let (tie, key) = (key32(tie)?, key32(key)?);
+    let passed = helpers::pass_on(&own, &owner, &address, &set, slot, &sealed, &tie, &key);
     Ok(b64(&passed.map_err(err)?))
 }
 
-/// The recovery key, as shown to people, from the `shares` (JSON, `[slot,
-/// sealed]` each) passed on to the request of `token`, whose `secret` this
-/// is.
+/// JSON `{recovery, identity}`: the recovery key, as shown to people, and the
+/// identity key of the account it is of, from the `shares` (JSON, `[slot,
+/// sealed]` each) passed on to the request with the `tie`, whose `secret`
+/// this is.
 #[wasm_bindgen]
 pub fn helper_give_back(
-    token: &str,
+    tie: &str,
     secret: &str,
     address: &str,
     set: &str,
@@ -147,8 +170,10 @@ pub fn helper_give_back(
         .into_iter()
         .map(|(slot, sealed)| Ok((slot, unb64(&sealed)?)))
         .collect::<Result<Vec<_>, JsError>>()?;
-    let id = helpers::request_id(&key32(token)?);
+    let tie = key32(tie)?;
     let (secret, set, boxes) = (key32(secret)?, set_id(set)?, unb64(boxes)?);
-    let back = helpers::give_back(&secret, &address, &set, &id, &shares, &boxes);
-    Ok(back.map_err(err)?.to_display())
+    let back = helpers::give_back(&secret, &address, &set, &tie, &shares, &boxes);
+    let (recovery, identity) = back.map_err(err)?;
+    let back = json!({ "recovery": recovery.to_display(), "identity": b64(identity.as_bytes()) });
+    Ok(back.to_string())
 }

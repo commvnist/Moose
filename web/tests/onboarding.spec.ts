@@ -7134,9 +7134,9 @@ async function oneHome(browser: Browser, port: number, name: string, prepare = a
   const contexts: BrowserContext[] = [];
   freshDatabase(s.db);
   let server = await startServer(s.db, s.domain, s.port, env);
-  const restart = async (meanwhile: () => void) => {
+  const restart = async (meanwhile: () => void | Promise<void>) => {
     await stop(server);
-    meanwhile();
+    await meanwhile();
     server = await startServer(s.db, s.domain, s.port, env);
   };
   const end = async () => {
@@ -10034,13 +10034,15 @@ test("a vault from an app that knew no counters gets them at the first start, an
 
 /// Quinn's home, and another server, at `rooks`, with the community Rook club:
 /// `joined` takes a page of Quinn's into it, and `shown` finds it in the rail.
-/// With `old`, that server is of another version, with its web app.
-async function homeAndRooks(browser: Browser, port: number, name: string, old?: { program: string; app: string }) {
-  const home = await oneHome(browser, port, name);
+/// With `old`, that server is of another version, with its web app; with
+/// `peers`, the two reach each other.
+async function homeAndRooks(browser: Browser, port: number, name: string, old?: { program: string; app: string }, peers = false) {
   const s = { port: PORT + port + 1, domain: `${name}b.localhost`, db: `${DB}_${name}b` };
+  const env: Record<string, string> = peers ? { MOOSE_PEER_ORIGINS: originsOf([{ domain: `${name}.localhost`, port: PORT + port }, s]) } : {};
+  const home = await oneHome(browser, port, name, undefined, env);
   const origin = `http://${s.domain}:${s.port}`;
   freshDatabase(s.db);
-  const server = await startServer(s.db, s.domain, s.port, old ? { MOOSE_WEB_DIR: old.app } : {}, old?.program);
+  const server = await startServer(s.db, s.domain, s.port, old ? { MOOSE_WEB_DIR: old.app } : env, old?.program);
   const contexts: BrowserContext[] = [];
   const end = async () => {
     for (const context of contexts) await context.close();
@@ -13126,11 +13128,11 @@ test("on Windows the system's key store isn't offered, whatever it answers, and 
     const page = await context.newPage();
     const store = await withKeyStore(context);
     store.kind = "windows";
-    await page.goto(origin);
-    await page.getByLabel("Your name here").fill("quinn");
     // The first device's, which isn't on Windows.
     const items = () => sql("SELECT count(*) FROM vault_items WHERE item LIKE 'device-key/%'");
     await expect.poll(items, { timeout: 30_000 }).toBe("1");
+    await page.goto(origin);
+    await page.getByLabel("Your name here").fill("quinn");
     await page.getByLabel("Password").fill("correct horse battery");
     await screen(page, "89-windows-sign-in");
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
@@ -13319,9 +13321,9 @@ test("an account without a password never leaves a device to the system's key st
   try {
     const store = stores[0];
     sql("DELETE FROM vault_items WHERE item = 'wrap/password'");
+    store.fail = null;
     await savesKey(page);
     await expect(page.getByRole("dialog", { name: "Save your recovery key" })).toHaveCount(0, { timeout: 30_000 });
-    store.fail = null;
     for (let i = 0; i < 2; i++) {
       await startAgain(page, store);
       await quilting(page);
@@ -14810,6 +14812,9 @@ async function verifiedFriends(page: Page, address: string, others: Record<strin
   await goesTo(page, /^Home/);
   await chatsOn(page).getByRole("button", { name: /^Friends/ }).click();
   for (const [name, other] of Object.entries(others)) {
+    // The invite it was asked for before.
+    await other.keyboard.press("Escape");
+    await expect(other.getByRole("dialog")).toHaveCount(0);
     await goesTo(other, /^Home/);
     await other.getByLabel("Add a friend by their address").fill(address);
     await other.getByRole("button", { name: "Send request" }).click();
@@ -14827,8 +14832,8 @@ async function verifiedFriends(page: Page, address: string, others: Record<strin
 
 test("most of the friends someone chose give their account back after 7 days, and nobody else can take it so", async ({ browser }) => {
   test.setTimeout(600_000);
-  const home = await homeAndRooks(browser, 150, "fr");
-  const { page: quinn, origin, ruth, sql } = home;
+  const home = await homeAndRooks(browser, 150, "fr", undefined, true);
+  const { page: quinn, origin, ruth, sql, restart } = home;
   const domain = new URL(origin).hostname;
   const contexts: BrowserContext[] = [];
   const origins = [origin, `http://${home.rooks}`];
@@ -14889,10 +14894,10 @@ test("most of the friends someone chose give their account back after 7 days, an
     const { context, page: fresh } = await person(browser);
     contexts.push(context);
     await fresh.goto(origin);
-    const asks = async () => {
-      await fresh.getByLabel("Your name here").fill("mira");
-      await fresh.getByRole("button", { name: "Ask your friends" }).click();
-      const code = (await fresh.getByLabel("Your code").textContent({ timeout: 30_000 }))!.trim();
+    const asks = async (page = fresh) => {
+      await page.getByLabel("Your name here").fill("mira");
+      await page.getByRole("button", { name: "Ask your friends" }).click();
+      const code = (await page.getByLabel("Your code").textContent({ timeout: 30_000 }))!.trim();
       expect(code).toMatch(/^([0-9A-Z]{4}-){3}[0-9A-Z]{4}$/);
       return code;
     };
@@ -14943,66 +14948,112 @@ test("most of the friends someone chose give their account back after 7 days, an
     await again.getByRole("button", { name: "We met" }).click();
     await saysYes(ann, again);
 
-    // A home that puts another device's key in the place of this one's.
+    // Whoever has the phone writes to Ben, whose app hears nothing of what
+    // Mira's home makes of his yes: it stands, and Mira is told.
+    const writes = async (to: string, text: string) => {
+      await goesTo(mira, /^Home/);
+      await chatsOn(mira).getByRole("button", { name: new RegExp(`^${to}`) }).click();
+      await mira.getByRole("textbox", { name: `Message ${to}` }).fill(text);
+      await mira.getByRole("textbox", { name: `Message ${to}` }).press("Enter");
+      await expect(log(mira).getByText(text)).toBeVisible({ timeout: 30_000 });
+    };
+    const isTold = async (by: string) => {
+      await goesTo(mira, /^Home/);
+      await chatsOn(mira).getByRole("button", { name: new RegExp(`^${by}`) }).click();
+      await expect(log(mira).getByText("Someone who says they're you asked me for help").first()).toBeVisible({ timeout: 60_000 });
+    };
+    const yesesOf = () => sql("SELECT count(*) FROM helper_answers");
+    await writes("Ben", "please help me");
+    await goesTo(ben, /^Home/);
+    await chatsOn(ben).getByRole("button", { name: /^Mira/ }).click();
+    await expect(log(ben).getByText("please help me")).toBeVisible({ timeout: 60_000 });
+    const bens = await helps(ben);
+    await bens.getByRole("button", { name: "We met" }).click();
+    await bens.getByLabel("Code").fill(code);
+    await bens.getByRole("button", { name: "It's Mira" }).click();
+    await expect(bens.getByText("Someone who can write to you isn't locked out")).toBeVisible({ timeout: 30_000 });
+    await screen(ben, "155-wrote-to-you");
+    const reached = (route: Route) => route.request().url().replace(/\/\/[a-z]+\.localhost(:\d+)?/, `//127.0.0.1:${new URL(origin).port}`);
+    const lost = async (route: Route) => {
+      await route.fetch({ url: reached(route) });
+      await route.abort();
+    };
+    await ben.context().route("**/v1/helpers/yes", lost);
+    await bens.getByRole("button", { name: "Help all the same" }).click();
+    await expect(bens.getByText("You said that it's Mira.")).toBeVisible({ timeout: 60_000 });
+    expect(yesesOf()).toBe("2");
+    await isTold("Ben");
+    await ben.context().unroute("**/v1/helpers/yes", lost);
+
+    // A home that puts another device's key in the place of this one's; and a
+    // yes that doesn't reach it at first.
     const swapped = async (route: Route) => {
-      const answer = await route.fetch();
+      const answer = await route.fetch({ url: reached(route) });
       const said = (await answer.json()) as { found: { requests: { key: string }[] } };
       for (const r of said.found.requests) r.key = Buffer.alloc(32, 7).toString("base64url");
       return route.fulfill({ response: answer, json: said });
     };
-    const bens = await helps(ben);
-    await bens.getByRole("button", { name: "We met" }).click();
-    await ben.context().route("**/v1/helpers/look", swapped);
-    await bens.getByLabel("Code").fill(code);
-    await bens.getByRole("button", { name: "It's Mira" }).click();
-    await expect(bens.getByText("No device asks with that code.")).toBeVisible({ timeout: 30_000 });
-    await ben.context().unroute("**/v1/helpers/look", swapped);
-    await saysYes(ben, bens);
-
-    // Whoever has the phone writes to Ruth, who is on another server.
-    await chatsOn(mira).getByRole("button", { name: /^Ruth/ }).click();
-    await mira.getByRole("textbox", { name: "Message Ruth" }).fill("please help me");
-    await mira.getByRole("textbox", { name: "Message Ruth" }).press("Enter");
-    await goesTo(ruth, /^Home/);
-    await chatsOn(ruth).getByRole("button", { name: /^Mira/ }).click();
-    await expect(log(ruth).getByText("please help me")).toBeVisible({ timeout: 60_000 });
     const ruths = await helps(ruth);
     await ruths.getByRole("button", { name: "We met" }).click();
+    await ruth.context().route("**/v1/helpers/look", swapped);
     await ruths.getByLabel("Code").fill(code);
     await ruths.getByRole("button", { name: "It's Mira" }).click();
-    await expect(ruths.getByText("Someone who can write to you isn't locked out")).toBeVisible({ timeout: 30_000 });
-    await screen(ruth, "155-wrote-to-you");
-    await ruths.getByRole("button", { name: "Help all the same" }).click();
-    await expect(ruths.getByText("You said that it's Mira.")).toBeVisible({ timeout: 30_000 });
+    await expect(ruths.getByText("No device asks with that code.")).toBeVisible({ timeout: 30_000 });
+    await ruth.context().unroute("**/v1/helpers/look", swapped);
+    const cut = (route: Route) => route.abort();
+    await ruth.context().route("**/v1/helpers/yes", cut);
+    await saysYes(ruth, ruths);
+    expect(yesesOf()).toBe("2");
+    await isTold("Ruth");
+    await ruth.context().unroute("**/v1/helpers/yes", cut);
+    await ruth.reload();
+    await expect.poll(yesesOf, { timeout: 60_000 }).toBe("3");
     await fresh.reload();
     await expect(fresh.getByText("3 of the 3 you need said yes.")).toBeVisible({ timeout: 30_000 });
     await screen(fresh, "156-friends-said-yes");
 
     // A home that says that the time is over gets nothing of the friends'
     // apps, which wait by themselves.
-    sql("UPDATE helper_requests SET first_yes = first_yes - interval '8 days', asked_at = asked_at - interval '8 days' WHERE NOT ended");
+    const homesTimeIsOver = () => sql("UPDATE helper_requests SET first_yes = first_yes - interval '8 days', asked_at = asked_at - interval '8 days' WHERE NOT ended");
+    homesTimeIsOver();
     const passed = () => sql("SELECT count(*) FROM helper_answers WHERE passed IS NOT NULL");
-    for (const page of [ann, ben, ruth]) {
+    for (const page of [ben, ruth]) {
       await page.reload();
       await goesTo(page, /^Home/);
     }
-    await ann.waitForTimeout(3_000);
+    // Ann's app is closed for the week, in which Mira's phone writes to her.
+    await ann.goto("about:blank");
+    await writes("Ann", "that isn't me");
     expect(passed()).toBe("0");
     const later = async (page: Page) => {
-      type Entry = { id: string; addedAt: number; yesAt: number };
+      type Entry = { id: string; addedAt: number; yesAt: number; toldAt: number };
+      if (page.url() === "about:blank") await page.goto(origin);
       const list = (await keptAccount(page)).helpers as Entry[];
-      const set = list.map((e) => (e.yesAt ? { ...e, addedAt: e.addedAt + 1, yesAt: e.yesAt - 8 * 86_400_000 } : e));
+      const week = 8 * 86_400_000;
+      const set = list.map((e) => (e.yesAt ? { ...e, addedAt: e.addedAt + 1, yesAt: e.yesAt - week, toldAt: e.toldAt - week } : e));
       await changeKept(page, { set: { helpers: set } });
     };
+    const doubts = (page: Page) => page.getByRole("region", { name: "Helping Mira" });
     await later(ann);
+    await expect(doubts(ann).getByText("Mira's account wrote to you")).toBeVisible({ timeout: 60_000 });
+    await screen(ann, "158-they-wrote");
+    expect(passed()).toBe("0");
+    await doubts(ann).getByRole("button", { name: "Go on" }).click();
     await expect.poll(passed, { timeout: 60_000 }).toBe("1");
     await later(ben);
+    await doubts(ben).getByRole("button", { name: "Go on" }).click({ timeout: 60_000 });
     await expect.poll(passed, { timeout: 60_000 }).toBe("2");
     // Two of three aren't enough.
     await fresh.reload();
     await expect(fresh.getByText("3 of the 3 you need said yes.")).toBeVisible({ timeout: 30_000 });
-    await later(ruth);
-    await expect.poll(passed, { timeout: 60_000 }).toBe("3");
+    // The server of Ruth's chat with Mira is down: nobody knows what is there.
+    await restart(async () => {
+      await later(ruth);
+      await expect(doubts(ruth).getByText("the app can't read your chat with Mira")).toBeVisible({ timeout: 120_000 });
+      await screen(ruth, "159-chat-not-read");
+      expect(passed()).toBe("2");
+    });
+    await expect.poll(passed, { timeout: 120_000 }).toBe("3");
 
     await fresh.reload();
     await fresh.getByLabel("New password").fill("staple battery horse");
@@ -15045,6 +15096,46 @@ test("most of the friends someone chose give their account back after 7 days, an
     await expect(anew).toBeVisible({ timeout: 60_000 });
     expect(sql("SELECT count(*) FROM helper_sets")).toBe("0");
     await chooses(null);
+
+    // Once more, with the new device stopped after it replaced the recovery
+    // key and before the account has new keys.
+    const { context: lasts, page: last } = await person(browser);
+    contexts.push(lasts);
+    await last.goto(origin);
+    await last.getByRole("button", { name: "Lost everything? Ask your friends" }).click({ timeout: 30_000 });
+    code = await asks(last);
+    const three = [ann, ben, cho];
+    for (const page of three) {
+      const dialog = await helps(page);
+      await dialog.getByRole("button", { name: "We met" }).click();
+      await saysYes(page, dialog);
+    }
+    homesTimeIsOver();
+    for (const page of three) await later(page);
+    for (const page of [ann, ben]) await doubts(page).getByRole("button", { name: "Go on" }).click({ timeout: 60_000 });
+    await expect.poll(passed, { timeout: 60_000 }).toBe("3");
+    const before = () => sql("SELECT encode(document, 'hex') FROM identities WHERE address LIKE 'mira@%' ORDER BY version DESC LIMIT 1");
+    const held = before();
+    await last.reload();
+    await last.context().route("**/v1/account/rotate/**", cut);
+    await last.getByLabel("New password").fill("battery staple horse");
+    await last.getByRole("button", { name: "Get my account back" }).click();
+    const unfinished = last.getByRole("region", { name: "Finish getting back in" });
+    await expect(unfinished).toBeVisible({ timeout: 90_000 });
+    // Replaced already: what the friends gave back opens nothing more.
+    expect(before()).not.toBe(held);
+    await last.reload();
+    await last.context().unroute("**/v1/account/rotate/**", cut);
+    await expect(unfinished).toBeVisible({ timeout: 60_000 });
+    await screen(last, "160-finish");
+    await unfinished.getByRole("button", { name: "Finish" }).click();
+    const finishing = last.getByRole("dialog", { name: "Finish getting back in" });
+    await finishing.getByLabel("Password").fill("horse battery staple");
+    await finishing.getByRole("button", { name: "Finish" }).click();
+    await expect(last.getByRole("dialog", { name: "Save your recovery key" })).toBeVisible({ timeout: 90_000 });
+    await savesKey(last);
+    await expect(unfinished).toHaveCount(0);
+    expect(sql("SELECT count(*) FROM account_sessions WHERE name = 'mira'")).toBe("1");
   } finally {
     for (const context of contexts) await context.close();
     await home.end();

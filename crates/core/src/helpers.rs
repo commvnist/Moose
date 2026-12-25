@@ -7,6 +7,8 @@
 //! under a key made of that majority's shares, the boxes. The account's home
 //! keeps both, and can open neither.
 
+use std::collections::BTreeMap;
+
 use hkdf::Hkdf;
 use rand_core::OsRng;
 use sha2::{Digest, Sha256};
@@ -24,6 +26,7 @@ const ANSWER: &[u8] = b"moose.v1 helper-answer";
 const BOX: &[u8] = b"moose.v1 helper-box";
 const PASS: &[u8] = b"moose.v1 helper-pass";
 const CODE: &[u8] = b"moose.v1 helper-code";
+const PROOF: &[u8] = b"moose.v1 helper-proof";
 const SET: &[u8] = b"moose.v1 helper-set";
 const DROP: &[u8] = b"moose.v1 helper-drop";
 const REQUEST: &[u8] = b"moose.v1 helper-request";
@@ -31,11 +34,14 @@ const REQUEST: &[u8] = b"moose.v1 helper-request";
 pub const SET_ID_BYTES: usize = 16;
 /// Bytes of one box: a nonce, the recovery key's seed and a tag.
 pub const BOX_BYTES: usize = 24 + 32 + 16;
-/// Bytes of a share or an answer key sealed to its helper, and of a share
-/// passed on: an ephemeral key, a nonce, 32 bytes and a tag.
+/// Bytes of a share or an answer key sealed to its helper: an ephemeral key,
+/// a nonce, 32 bytes and a tag.
 pub const SEALED_BYTES: usize = 32 + 24 + 32 + 16;
+/// Bytes of a share passed on, with the identity key of its account.
+pub const PASSED_BYTES: usize = SEALED_BYTES + 32;
 /// Characters of a request's code, 5 bits each.
 const CODE_CHARS: usize = 16;
+const CODE_BYTES: usize = 10;
 /// As a recovery key's: no letter that reads as a digit.
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -195,17 +201,12 @@ pub fn request_id(token: &[u8; 32]) -> [u8; 32] {
         .into()
 }
 
-/// The code of a request for the account at `address`, in groups of 4. A
-/// home that shows a helper another key would have to find one with the same
-/// 80 bits.
-pub fn code(address: &Address, request: &[u8; 32], key: &[u8; 32]) -> String {
-    let digest = Sha256::new()
-        .chain_update(CODE)
-        .chain_update(request)
-        .chain_update(key)
-        .chain_update(address.to_string())
-        .finalize();
-    let bits = digest[..10]
+/// A new code for a request, in groups of 4. Its person tells it to the
+/// helpers by voice; the home never has it, so what is tied to it shows that
+/// it came from the device or a helper.
+pub fn new_code() -> String {
+    let bytes: [u8; CODE_BYTES] = random_bytes();
+    let bits = bytes
         .iter()
         .fold(0u128, |bits, byte| bits << 8 | u128::from(*byte));
     let mut code = String::new();
@@ -219,20 +220,38 @@ pub fn code(address: &Address, request: &[u8; 32], key: &[u8; 32]) -> String {
     code
 }
 
-/// Whether `typed` is `code`: case, spaces and dashes don't matter, and I, L
-/// and O are read as 1, 1 and 0.
-pub fn is_code(typed: &str, code: &str) -> bool {
-    let read = |text: &str| -> String {
-        text.chars()
-            .filter(|c| !matches!(c, '-' | ' '))
-            .map(|c| match c.to_ascii_uppercase() {
-                'I' | 'L' => '1',
-                'O' => '0',
-                c => c,
-            })
-            .collect()
-    };
-    read(typed) == read(code)
+/// What the code `typed` ties to the `request` with this `key` for the
+/// account at `address`; None for what is no code. Case, spaces and dashes
+/// don't matter, and I, L and O are read as 1, 1 and 0.
+pub fn tie(
+    typed: &str,
+    address: &Address,
+    request: &[u8; 32],
+    key: &[u8; 32],
+) -> Option<Zeroizing<[u8; 32]>> {
+    let mut code = Zeroizing::new(Vec::with_capacity(CODE_CHARS));
+    for c in typed.chars().filter(|c| !matches!(c, '-' | ' ')) {
+        let c = match c.to_ascii_uppercase() {
+            'I' | 'L' => '1',
+            'O' => '0',
+            c => c,
+        };
+        code.push(ALPHABET.iter().position(|a| char::from(*a) == c)? as u8);
+    }
+    if code.len() != CODE_CHARS {
+        return None;
+    }
+    let mut info = CODE.to_vec();
+    info.extend_from_slice(request);
+    info.extend_from_slice(key);
+    info.extend_from_slice(address.to_string().as_bytes());
+    Some(expand(&code, &info))
+}
+
+/// What a request shows the helpers beside its key: who has the code sees
+/// that the home put no other key in its place.
+pub fn proof(tie: &[u8; 32]) -> [u8; 32] {
+    *expand(tie, PROOF)
 }
 
 /// The answer key that `sealed` holds for the helper with the key `own`, in
@@ -252,14 +271,17 @@ pub fn open_answer(
 }
 
 /// Seals the helper's share, as the home keeps it in `sealed`, to the `key`
-/// of the `request` they said yes to.
+/// of the `request` they said yes to, with the identity key of the `owner`
+/// as they know it. Only who has the code can make or open it (`tie`).
+#[allow(clippy::too_many_arguments)]
 pub fn pass_on(
     own: &SigningKey,
+    owner: &PublicKey,
     address: &Address,
     id: &SetId,
     slot: u8,
     sealed: &[u8],
-    request: &[u8; 32],
+    tie: &[u8; 32],
     key: &[u8; 32],
 ) -> Result<Vec<u8>, HelperError> {
     let share = opened(
@@ -267,46 +289,64 @@ pub fn pass_on(
         &own.agreement_secret(),
         sealed,
     )?;
-    let label = passing(address, id, slot, request);
-    Ok(sealed_box::seal(&label, key, share.as_ref()))
+    let mut plain = Zeroizing::new([0u8; 64]);
+    plain[..32].copy_from_slice(share.as_ref());
+    plain[32..].copy_from_slice(owner.as_bytes());
+    let label = passing(address, id, slot, tie);
+    Ok(sealed_box::seal(&label, key, plain.as_ref()))
 }
 
-/// The recovery key, from the shares `passed` on to the `request` of which
-/// this device has the `secret`, by slot. One that was changed or isn't the
+/// The recovery key and the identity key of its account, from the shares
+/// `passed` on to the request of which this device has the `secret` and the
+/// `tie`, by slot. Those of a majority must name the same account: the home
+/// alone could have made up another. One that was changed or isn't the
 /// helper's is no matter where a majority of the others is there.
 pub fn give_back(
     secret: &[u8; 32],
     address: &Address,
     id: &SetId,
-    request: &[u8; 32],
+    tie: &[u8; 32],
     passed: &[(u8, Vec<u8>)],
     boxes: &[u8],
-) -> Result<RecoveryKey, HelperError> {
+) -> Result<(RecoveryKey, PublicKey), HelperError> {
     let secret = x25519_dalek::StaticSecret::from(*secret);
-    let shares: std::collections::BTreeMap<u8, Zeroizing<[u8; 32]>> = passed
-        .iter()
-        .filter_map(|(slot, sealed)| {
-            let label = passing(address, id, *slot, request);
-            Some((*slot, opened(&label, &secret, sealed).ok()?))
-        })
-        .collect();
+    let mut accounts: BTreeMap<[u8; 32], BTreeMap<u8, Zeroizing<[u8; 32]>>> = BTreeMap::new();
+    for (slot, sealed) in passed {
+        let label = passing(address, id, *slot, tie);
+        let Ok(plain) = sealed_box::open(&label, &secret, sealed) else {
+            continue;
+        };
+        let Some((share, owner)) = plain.split_first_chunk::<32>() else {
+            continue;
+        };
+        let Ok(owner) = <[u8; 32]>::try_from(owner) else {
+            continue;
+        };
+        let shares = accounts.entry(owner).or_default();
+        shares.insert(*slot, Zeroizing::new(*share));
+    }
     let majorities = (3..=5)
         .filter_map(majorities)
         .find(|m| m.len() * BOX_BYTES == boxes.len())
         .ok_or(HelperError::Unopened)?;
-    for (slots, sealed) in majorities.iter().zip(boxes.chunks(BOX_BYTES)) {
-        let Some(shares) = slots
-            .iter()
-            .map(|slot| Some((*slot, &**shares.get(slot)?)))
-            .collect::<Option<Vec<_>>>()
-        else {
+    for (owner, shares) in &accounts {
+        let Ok(owner) = PublicKey::from_bytes(owner) else {
             continue;
         };
-        let (key, about) = box_key(address, id, shares.into_iter());
-        if let Ok(seed) = open(&key, &about, sealed)
-            && let Ok(seed) = seed.as_slice().try_into()
-        {
-            return Ok(RecoveryKey::from_seed(seed));
+        for (slots, sealed) in majorities.iter().zip(boxes.chunks(BOX_BYTES)) {
+            let Some(shares) = slots
+                .iter()
+                .map(|slot| Some((*slot, &**shares.get(slot)?)))
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            let (key, about) = box_key(address, id, shares.into_iter());
+            if let Ok(seed) = open(&key, &about, sealed)
+                && let Ok(seed) = seed.as_slice().try_into()
+            {
+                return Ok((RecoveryKey::from_seed(seed), owner));
+            }
         }
     }
     Err(HelperError::Unopened)
@@ -354,9 +394,9 @@ fn bound(label: &[u8], address: &Address, id: &SetId, slot: u8) -> Vec<u8> {
     bound
 }
 
-fn passing(address: &Address, id: &SetId, slot: u8, request: &[u8; 32]) -> Vec<u8> {
+fn passing(address: &Address, id: &SetId, slot: u8, tie: &[u8; 32]) -> Vec<u8> {
     let mut label = bound(PASS, address, id, slot);
-    label.extend_from_slice(request);
+    label.extend_from_slice(tie);
     label
 }
 
@@ -423,10 +463,21 @@ mod tests {
     }
 
     impl Case {
-        fn passes(&self, slot: u8, request: &[u8; 32], key: &[u8; 32]) -> Vec<u8> {
+        fn passes(&self, slot: u8, tie: &[u8; 32], key: &[u8; 32]) -> Vec<u8> {
+            self.passes_of(&self.owner.public(), slot, tie, key)
+        }
+
+        fn passes_of(
+            &self,
+            owner: &PublicKey,
+            slot: u8,
+            tie: &[u8; 32],
+            key: &[u8; 32],
+        ) -> Vec<u8> {
             let i = usize::from(slot);
             let (own, sealed) = (&self.helpers[i], &self.set.slots[i].share);
-            pass_on(own, &self.address, &self.set.id, slot, sealed, request, key).unwrap()
+            let id = &self.set.id;
+            pass_on(own, owner, &self.address, id, slot, sealed, tie, key).unwrap()
         }
     }
 
@@ -436,22 +487,23 @@ mod tests {
             let case = case(count);
             assert!(case.set.is_whole());
             let (secret, key) = request_key();
-            let request = request_id(&[7; 32]);
+            let tie = [7; 32];
             for chosen in 0u8..1 << count {
                 let passed: Vec<_> = (0..count as u8)
                     .filter(|s| chosen >> s & 1 == 1)
-                    .map(|s| (s, case.passes(s, &request, &key)))
+                    .map(|s| (s, case.passes(s, &tie, &key)))
                     .collect();
                 let back = give_back(
                     &secret,
                     &case.address,
                     &case.set.id,
-                    &request,
+                    &tie,
                     &passed,
                     &case.set.boxes,
                 );
                 if passed.len() > count / 2 {
-                    let back = back.unwrap();
+                    let (back, owner) = back.unwrap();
+                    assert_eq!(owner, case.owner.public());
                     assert_eq!(back.to_display(), case.recovery.to_display());
                 } else {
                     assert_eq!(back.err(), Some(HelperError::Unopened), "{chosen:b}");
@@ -475,28 +527,20 @@ mod tests {
     fn a_false_share_among_enough_true_ones_is_no_matter() {
         let case = case(5);
         let (secret, key) = request_key();
-        let request = request_id(&[7; 32]);
-        let mut passed: Vec<_> = (0..4)
-            .map(|s| (s, case.passes(s, &request, &key)))
-            .collect();
+        let tie = [7; 32];
+        let mut passed: Vec<_> = (0..4).map(|s| (s, case.passes(s, &tie, &key))).collect();
         // One of no form, and one sealed as it should be with another share in it.
         passed[0].1 = vec![1; SEALED_BYTES];
-        let label = passing(&case.address, &case.set.id, 0, &request);
+        let label = passing(&case.address, &case.set.id, 0, &tie);
         for false_one in [
             passed[0].1.clone(),
             sealed_box::seal(&label, &key, &[9; 32]),
+            sealed_box::seal(&label, &key, &[9; 64]),
         ] {
             passed[0].1 = false_one;
             let set = &case.set;
-            let back = give_back(
-                &secret,
-                &case.address,
-                &set.id,
-                &request,
-                &passed,
-                &set.boxes,
-            );
-            assert_eq!(back.unwrap().to_display(), case.recovery.to_display());
+            let back = give_back(&secret, &case.address, &set.id, &tie, &passed, &set.boxes);
+            assert_eq!(back.unwrap().0.to_display(), case.recovery.to_display());
         }
     }
 
@@ -504,11 +548,21 @@ mod tests {
     fn what_is_sealed_opens_for_its_helper_account_set_slot_and_request_alone() {
         let case = case(3);
         let (secret, key) = request_key();
-        let request = request_id(&[7; 32]);
+        let tie = [7; 32];
         let (own, id, share) = (&case.helpers[0], &case.set.id, &case.set.slots[0].share);
         let elsewhere = Address::parse("ada@other.example").unwrap();
         let pass = |own, address, id, slot, sealed| {
-            pass_on(own, address, id, slot, sealed, &request, &key).is_ok()
+            pass_on(
+                own,
+                &case.owner.public(),
+                address,
+                id,
+                slot,
+                sealed,
+                &tie,
+                &key,
+            )
+            .is_ok()
         };
         assert!(pass(own, &case.address, id, 0, share));
         assert!(!pass(&case.helpers[1], &case.address, id, 0, share));
@@ -522,23 +576,16 @@ mod tests {
         assert_eq!(hash(answer.as_ref()), case.set.slots[0].answer_hash);
         assert!(open_answer(own, &case.address, id, 0, share).is_err());
 
-        let passed: Vec<_> = (0..2)
-            .map(|s| (s, case.passes(s, &request, &key)))
-            .collect();
-        let back = |secret: &[u8; 32], address, request: &[u8; 32], passed: &[_]| {
-            give_back(secret, address, id, request, passed, &case.set.boxes).is_ok()
+        let passed: Vec<_> = (0..2).map(|s| (s, case.passes(s, &tie, &key))).collect();
+        let back = |secret: &[u8; 32], address, tie: &[u8; 32], passed: &[_]| {
+            give_back(secret, address, id, tie, passed, &case.set.boxes).is_ok()
         };
-        assert!(back(&secret, &case.address, &request, &passed));
-        assert!(!back(&request_key().0, &case.address, &request, &passed));
-        assert!(!back(&secret, &elsewhere, &request, &passed));
-        assert!(!back(
-            &secret,
-            &case.address,
-            &request_id(&[8; 32]),
-            &passed
-        ));
+        assert!(back(&secret, &case.address, &tie, &passed));
+        assert!(!back(&request_key().0, &case.address, &tie, &passed));
+        assert!(!back(&secret, &elsewhere, &tie, &passed));
+        assert!(!back(&secret, &case.address, &[8; 32], &passed));
         let swapped = [(1, passed[0].1.clone()), (0, passed[1].1.clone())];
-        assert!(!back(&secret, &case.address, &request, &swapped));
+        assert!(!back(&secret, &case.address, &tie, &swapped));
     }
 
     #[test]
@@ -564,25 +611,82 @@ mod tests {
     }
 
     #[test]
-    fn a_code_stands_for_one_account_request_and_key_and_forgives_how_it_is_typed() {
+    fn a_home_without_the_code_makes_up_no_account() {
+        // The home seals a set of its own making to the request's key, and
+        // says that friends passed it on.
+        let (real, false_one) = (case(3), case(3));
+        let (secret, key) = request_key();
+        let tie = [7; 32];
+        let set = &false_one.set;
+        let back = |passed: &[_]| {
+            give_back(&secret, &real.address, &set.id, &tie, passed, &set.boxes).ok()
+        };
+        let made_up = |tie: &[u8; 32]| -> Vec<_> {
+            (0..3)
+                .map(|s| (s, false_one.passes(s, tie, &key)))
+                .collect()
+        };
+        assert!(back(&made_up(&[0; 32])).is_none());
+        // Real friends pass on what it handed them as their share, and each
+        // names the account they know.
+        let named: Vec<_> = (0..3)
+            .map(|s| {
+                let owner = real.owner.public();
+                (s, false_one.passes_of(&owner, s, &tie, &key))
+            })
+            .collect();
+        assert_eq!(back(&named).unwrap().1, real.owner.public());
+        // No majority where they don't name the same one.
+        let mut split = made_up(&tie);
+        split[0] = named[0].clone();
+        split.pop();
+        assert!(back(&split).is_none());
+    }
+
+    #[test]
+    fn a_code_ties_one_account_request_and_key_and_forgives_how_it_is_typed() {
         let address = Address::parse("ada@home.example").unwrap();
-        // The first 10 bytes of SHA-256("moose.v1 helper-code" || [1; 32] ||
-        // [2; 32] || "ada@home.example"), worked out apart from this code
-        // (Python hashlib and base32).
-        let shown = code(&address, &[1; 32], &[2; 32]);
-        assert_eq!(shown, "DXW7-K277-AZ18-BW3N");
-        assert!(is_code(&shown.to_lowercase().replace('-', " "), &shown));
-        assert!(is_code(&shown.replace('1', "l").replace('0', "o"), &shown));
-        assert!(!is_code(&shown[1..], &shown));
-        assert!(!is_code("", &shown));
+        let code = new_code();
+        assert_eq!(code.len(), 19);
+        assert_ne!(code, new_code());
+        // HKDF-SHA256 of the 16 values of these letters, without salt, with
+        // "moose.v1 helper-code" || [1; 32] || [2; 32] || "ada@home.example",
+        // and of that with "moose.v1 helper-proof", worked out apart from
+        // this code (Python hmac).
+        let shown = "DXW7-K277-AZ18-BW3N";
+        let of = |typed: &str| tie(typed, &address, &[1; 32], &[2; 32]);
+        let tied = of(shown).unwrap();
+        assert_eq!(
+            hex(tied.as_ref()),
+            "493ab2079ece89f92c311d509dd1c7e569cd8d84eda81f0602617aec61eb6cd1"
+        );
+        assert_eq!(
+            hex(&proof(&tied)),
+            "85eea18ed6351fec3fec5c8aa6ff944fc41f4be3c8adc907bce2c4a6981284e4"
+        );
+        assert_eq!(of(&shown.to_lowercase().replace('-', " ")).unwrap(), tied);
+        assert_eq!(of(&shown.replace('1', "l")).unwrap(), tied);
+        for none in [
+            "",
+            &shown[1..],
+            "DXW7-K277-AZ18-BW3NA",
+            "DXW7-K277-AZ18-BW3U",
+        ] {
+            assert!(of(none).is_none(), "{none}");
+        }
+        assert_ne!(of("DXW7-K277-AZ18-BW3P").unwrap(), tied);
         let elsewhere = Address::parse("ada@other.example").unwrap();
         for other in [
-            code(&elsewhere, &[1; 32], &[2; 32]),
-            code(&address, &[3; 32], &[2; 32]),
-            code(&address, &[1; 32], &[3; 32]),
+            tie(shown, &elsewhere, &[1; 32], &[2; 32]),
+            tie(shown, &address, &[3; 32], &[2; 32]),
+            tie(shown, &address, &[1; 32], &[3; 32]),
         ] {
-            assert!(!is_code(&other, &shown));
+            assert_ne!(other.unwrap(), tied);
         }
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
     #[test]

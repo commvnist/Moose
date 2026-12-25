@@ -3,7 +3,7 @@
 
 import { useEffect, useState, useSyncExternalStore, type FormEvent } from "react";
 import { date } from "./dates";
-import type { Asking, HelpersRequest, HelpersScreen } from "./helpers";
+import type { Asking, HelpDoubt, HelpersRequest, HelpersScreen } from "./helpers";
 import { Setting } from "./Manage";
 import { useNotice } from "./notices";
 import { PasswordHint } from "./PasswordHint";
@@ -318,9 +318,9 @@ export function HelpThem({ friend, home, onClose }: { friend: Friend; home: Home
         <div className="stack">
           <p role="status">
             You said that it's {name}. Nothing happens before {day(helping?.givesAt ?? Date.now() + 7 * DAY_MS)}. After that, open the app
-            once, and it does the rest.
+            once, and it does the rest. If something is unclear by then, it asks you first.
           </p>
-          {!told && <p>You have no chat with {name} here, so tell them some other way that somebody asked.</p>}
+          {!told && <p>The app couldn't write to {name} yet, so tell them some other way that somebody asked.</p>}
           <p className="muted">If you have any doubt until then, take it back.</p>
           {error && <Notice kind="error">{error}</Notice>}
           <FormEnd
@@ -598,6 +598,12 @@ function FinishBack({ home, onClose }: { home: HomeScreen; onClose: () => void }
 
 // -- What the app says by itself ------------------------------------------------------
 
+const DOUBTS: Record<HelpDoubt, (name: string) => string> = {
+  wrote: (name) => `${name}'s account wrote to you, though you're helping someone who says that ${name} is locked out. Call ${name} before you go on.`,
+  untold: (name) => `You're helping ${name} get back in, but the app couldn't write to ${name} about it. Call ${name} before you go on.`,
+  unread: (name) => `You're helping ${name} get back in, but the app can't read your chat with ${name}, who may have said that it isn't them. Call ${name} before you go on.`,
+};
+
 const seen = (ids: number[]) => client.request({ op: "noticesSeen", ids });
 
 /// Once, in the app.
@@ -610,6 +616,12 @@ export function HelperNotices({ screen, home }: { screen: Screen; home: HomeScre
     },
     () => next,
   );
+  const remove = {
+    label: "Remove them",
+    dialog: (close: () => void) => (
+      <DropHelper screen={screen} name={null} slot={null} onDistrust={() => openSettings("account")} onClose={close} />
+    ),
+  };
   const again = { label: "Choose again", dialog: (close: () => void) => <ChooseHelpers screen={screen} home={home} onClose={close} /> };
   useNotice(
     givesAt !== null && {
@@ -679,7 +691,8 @@ export function HelperNotices({ screen, home }: { screen: Screen; home: HomeScre
       level: "act",
       name: "Who can get you back in",
       text: "You no longer own your server's community, so two friends are too few to guard your account. Choose at least 4.",
-      actions: [again],
+      actions: [again, remove],
+      later: laterFor,
     },
   );
   const left = set ? able(set) : 0;
@@ -695,17 +708,17 @@ export function HelperNotices({ screen, home }: { screen: Screen; home: HomeScre
           left < set.needed + 1
             ? `${left} of the ${set.friends.length} friends who can get you back in can still help.`
             : `${new Intl.ListFormat("en").format(runs)} can get you back in and now runs your server too. That still counts until you choose again.`,
-        actions: [again],
+        actions: [again, remove],
         later: laterFor,
       },
   );
-  const wrote = helping.find((h) => h.wrote);
+  const wrote = helping.find((h) => h.doubt);
   useNotice(
     wrote && {
       id: `friends-wrote:${wrote.identity}`,
       level: "ask",
       name: `Helping ${wrote.name}`,
-      text: `${wrote.name}'s account wrote to you, though you're helping someone who says that ${wrote.name} is locked out. Call ${wrote.name} before you go on.`,
+      text: DOUBTS[wrote.doubt!](wrote.name),
       actions: [
         { label: "Stop helping", run: () => tell({ do: "no", friend: wrote.identity }) },
         { label: "Go on", run: () => tell({ do: "sure", friend: wrote.identity }) },
