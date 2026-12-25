@@ -356,14 +356,13 @@ impl Engine {
     }
 
     /// Whether a text for `channel` waits to be sealed until the stored
-    /// attestations load: only in channels @everyone can't view, where a
-    /// pause could apply.
+    /// attestations load: only where a pause could apply.
     pub(crate) fn awaiting_trust(&self, channel: Id) -> bool {
         !self.attestations.loaded
             && self
                 .community
                 .as_ref()
-                .is_some_and(|c| !c.everyone_may_view(channel))
+                .is_some_and(|c| gossip::may_pause(c, channel))
     }
 
     /// Texts held for the stored attestations go (or fail) now.

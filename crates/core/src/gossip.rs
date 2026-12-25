@@ -386,13 +386,16 @@ pub fn trust(kind: SpaceKind, now: u64, last_seen: Option<u64>, joined_at: u64) 
     }
 }
 
-/// Whether sending in `channel` may pause at this trust: only where a hidden
-/// kick would leak something, in community channels @everyone cannot view
-/// and in group conversations, whose channels are closed to everyone not
-/// invited.
+/// Whether sending in `channel` pauses at this trust.
 pub fn sending_paused(community: &Community, channel: Id, trust: Trust) -> bool {
-    trust == Trust::Paused
-        && (community.kind == SpaceKind::Group || !community.everyone_may_view(channel))
+    trust == Trust::Paused && may_pause(community, channel)
+}
+
+/// Whether sending in `channel` ever pauses: only where a hidden kick would
+/// leak something, in community channels @everyone cannot view and in group
+/// conversations, whose channels are closed to everyone not invited.
+pub fn may_pause(community: &Community, channel: Id) -> bool {
+    community.kind == SpaceKind::Group || !community.everyone_may_view(channel)
 }
 
 /// Whether anyone reads `channel` whose removal a server could be hiding

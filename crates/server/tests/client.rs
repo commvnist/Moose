@@ -3796,7 +3796,7 @@ async fn a_text_sent_before_the_stored_attestations_load_waits_for_them() {
 }
 
 #[tokio::test]
-async fn a_text_sent_before_a_pause_is_known_is_refused_once_it_is() {
+async fn a_text_sent_before_a_pause_is_known_waits_once_it_is() {
     let (server, owner, mut owner_peer, bob_peer, general) = with_bob().await;
     make_private(&server, &owner, general, bob_peer.engine.identity()).await;
     // A week on with no moderator heard from, Bob's app restarts and
@@ -3806,22 +3806,46 @@ async fn a_text_sent_before_a_pause_is_known_is_refused_once_it_is() {
         ignore_attestations: true,
         ..Double::default()
     };
-    let mut bob_peer = reconnect(&server, bob_peer, 8 * 24 * HOUR_MS, double).await;
+    let mut bob_peer = reconnect(&server, bob_peer, WEEK_AND_A_DAY_MS, double).await;
+    bob_peer.engine.stop_while_away(true);
     bob_peer
         .engine
         .send_text(general, "anyone?", bob_peer.clock());
-    alongside(
-        &mut owner_peer,
-        bob_peer.until(|e| matches!(e, Event::Failed { channel: Some(c), .. } if *c == general)),
-    )
-    .await;
+    let paused = |e: &Event| *e == Event::Notice(Notice::Trust(Trust::Paused));
+    alongside(&mut owner_peer, bob_peer.until(paused)).await;
     alongside(&mut bob_peer, owner_peer.run_for(Duration::from_secs(2))).await;
+    assert!(bob_peer.engine.owner_away(general).unwrap().holds);
     assert!(
         !owner_peer
             .events
             .iter()
             .any(|e| matches!(e, Event::Message(m) if m.text == "anyone?"))
     );
+}
+
+#[tokio::test]
+async fn a_text_sent_in_a_group_before_a_pause_is_known_waits_too() {
+    let (server, _owner, mut owner_peer, _, mut bob_peer, space, chat) = group_conversation().await;
+    let group = bob_peer.in_space(space).snapshot();
+    let double = Double {
+        ignore_attestations: true,
+        ..Double::default()
+    };
+    let mut bob_peer = reconnect(&server, bob_peer, WEEK_AND_A_DAY_MS, double).await;
+    let signed_in = |e: &Event| matches!(e, Event::SignedIn { .. });
+    bob_peer.until(signed_in).await;
+    let mut group = Engine::restore(&group, DOMAIN).unwrap();
+    group.stop_while_away(true);
+    group.open_space(bob_peer.clock());
+    let now = bob_peer.clock();
+    group.send_text(chat, "anyone?", now);
+    bob_peer.spaces.push(group);
+    let paused = |e: &Event| *e == Event::Notice(Notice::Trust(Trust::Paused));
+    alongside(&mut owner_peer, bob_peer.until_in(space, paused)).await;
+    alongside(&mut bob_peer, owner_peer.run_for(Duration::from_secs(2))).await;
+    let came = |(_, e): &(u64, Event)| matches!(e, Event::Message(m) if m.text == "anyone?");
+    assert!(!owner_peer.space_events.iter().any(came));
+    assert!(bob_peer.in_space(space).owner_away(chat).unwrap().holds);
 }
 
 /// The epoch of `channel`'s group on the server.
