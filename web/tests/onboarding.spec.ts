@@ -14455,6 +14455,9 @@ test("the first invite ends after 7 days, and a channel made private is never se
     await dialog.getByRole("button", { name: "Options" }).click();
     expect(await dialog.getByLabel("Link that doesn't expire").inputValue()).not.toBe(first);
     await screen(page, "111-invite-options");
+    await page.setViewportSize({ width: 390, height: 800 });
+    await screen(page, "111-invite-options-phone");
+    await page.setViewportSize({ width: 1280, height: 720 });
     await dialog.getByRole("button", { name: "Close" }).click();
     // Opened again the same day, it offers the same one.
     const entries = sql("SELECT count(*) FROM governance_log");
@@ -14484,6 +14487,9 @@ test("the first invite ends after 7 days, and a channel made private is never se
     await page.getByLabel("Channel name").fill("hush");
     await page.getByRole("checkbox", { name: /^Private/ }).check();
     await screen(page, "112-create-private");
+    await page.setViewportSize({ width: 390, height: 800 });
+    await screen(page, "112-create-private-phone");
+    await page.setViewportSize({ width: 1280, height: 720 });
     await page.getByRole("button", { name: "Create channel" }).last().click();
     const projects = channels(page).locator("section", { has: page.getByRole("heading", { name: "Projects" }) });
     await projects.getByRole("button", { name: "hush", exact: true }).click({ timeout: 30_000 });
