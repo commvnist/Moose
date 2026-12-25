@@ -955,7 +955,8 @@ test("a call goes through the web's port where a network lets out nothing else",
     await expect.poll(ways, { timeout: 20_000 }).toEqual([`tcp ${SHARED.port}`]);
   } finally {
     await browser.close();
-    server.kill();
+    // Asked nicely, it goes on for a while, in the way of the next run's.
+    server.kill("SIGKILL");
     await shared.stop();
   }
 });
