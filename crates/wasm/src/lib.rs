@@ -2740,18 +2740,22 @@ impl Session {
                     earlier.retain(|key| key != id);
                     // Their log moved the key they had to this one; both
                     // name who they are only in the profiles.
-                    let was = behind.and_then(|now| {
-                        let before = earlier.iter().rev();
-                        before
-                            .filter_map(|key| self.engine.member_profile(key))
-                            .map(|before| before.identity_key)
-                            .find(|before| *before != now.identity_key)
-                    });
+                    let mut was: Vec<PublicKey> = Vec::new();
+                    if let Some(now) = behind {
+                        let before = earlier
+                            .iter()
+                            .filter_map(|key| self.engine.member_profile(key));
+                        for key in before.map(|before| before.identity_key) {
+                            if key != now.identity_key && !was.contains(&key) {
+                                was.push(key);
+                            }
+                        }
+                    }
                     json!({
                         "id": hex(id),
                         "earlier": earlier.iter().map(hex).collect::<Vec<_>>(),
                         "identity": hex(&document.identity_key),
-                        "was": was.as_ref().map(hex),
+                        "was": was.iter().map(hex).collect::<Vec<_>>(),
                         "memberKey": member_key,
                         "name": name,
                         "address": document.address.to_string(),

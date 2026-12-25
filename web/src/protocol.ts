@@ -924,9 +924,9 @@ export interface Member {
   /// The identity behind it, hex: `id` itself unless `memberKey`, where it
   /// is the identity the member's profile names, once one was received.
   identity: string;
-  /// The identity that stood behind the last of `earlier` whose profile
-  /// came, hex, where it was another one: they changed their keys.
-  was?: string | null;
+  /// The other identities that stood behind `earlier`, hex, oldest first, as
+  /// far as their profiles came: they changed their keys.
+  was?: string[];
   /// Takes part under a member key (decision record 0006).
   memberKey: boolean;
   /// The name and address of `identity`.

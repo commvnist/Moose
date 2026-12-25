@@ -8851,7 +8851,8 @@ function holdForKnownChanges() {
       saved.follows?.find((f) => f.old === v.identity)?.next ??
       saved.keyNotices.find((n) => n.old === v.identity)?.next;
     if (!next) continue;
-    const notice = saved.keyNotices.find((n) => n.next === next);
+    // One of a later change in a row stands for this one too.
+    const notice = saved.keyNotices.find((n) => n.next === next) ?? saved.keyNotices.find((n) => n.old === v.identity && !n.seen);
     if (!notice) {
       // Only a change this device heard and still follows: a mark alone
       // may be for a change another device acknowledged long ago.
@@ -8948,17 +8949,23 @@ function follow(old: string, next: string, name: string | null) {
 }
 
 /// Follows each member of `view` whose community moved them to a new key
-/// behind which another identity stands: a log says so only of the keys made
-/// for it, not of the identity a friend or a verified person is known by.
+/// behind which another identity stands, change by change: a log says so only
+/// of the keys made for it, not of the identity a friend or a verified person
+/// is known by.
 function learnChanged(view: View) {
   checkKeysSoon();
   for (const m of view.community?.members ?? []) {
-    const [old, next] = [m.was && b64OfHex(m.was), b64OfHex(m.identity)];
-    if (!saved || !old || !next || saved.follows?.some((f) => f.old === old && f.next === next)) continue;
-    if (!isVerified(old) && !present(saved.friends).some((f) => f.identity === old)) continue;
-    if (saved.keyNotices.some((n) => n.next === next)) continue;
-    // A view is read while the screen is being sent.
-    queueMicrotask(() => follow(old, next, m.nickname || m.name));
+    if (!saved || !m.was?.length) continue;
+    const keys = [...m.was, m.identity].map(b64OfHex);
+    let known = false;
+    for (let i = 1; i < keys.length; i++) {
+      const [old, next] = [keys[i - 1], keys[i]];
+      if (!old || !next) continue;
+      known ||= isVerified(old) || present(saved.friends).some((f) => f.identity === old) || unseen().some((n) => n.next === old);
+      if (!known || saved.follows?.some((f) => f.old === old && f.next === next) || saved.keyNotices.some((n) => n.next === next)) continue;
+      // A view is read while the screen is being sent.
+      queueMicrotask(() => follow(old, next, m.nickname || m.name));
+    }
   }
 }
 
