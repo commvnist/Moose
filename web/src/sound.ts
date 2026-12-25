@@ -10,7 +10,7 @@ export function tagged(b: Bytes): Bytes[] {
   const v = viewOf(b);
   let from = 0;
   const end = b.length;
-  const is = (at: number, what: string) => at >= from && ascii(b, at, what.length) === what;
+  const is = (at: number, what: string) => ascii(b, at, what.length) === what;
   for (;;) {
     if (is(from, "ID3") && from + 10 <= end) {
       const size = (b[from + 6] << 21) | (b[from + 7] << 14) | (b[from + 8] << 7) | b[from + 9];
@@ -21,72 +21,89 @@ export function tagged(b: Bytes): Bytes[] {
     else break;
     need(from < end);
   }
-  const sound = b.subarray(from, beforeNotes(b, from));
-  if (ascii(sound, 0, 4) === "fLaC") return flac(sound);
-  need(sound[0] === 0xff && (sound[1] & 0xe0) === 0xe0 && !notedWithin(sound));
-  return [sound];
+  if (is(from, "fLaC")) return flac(b.subarray(from));
+  return [b.subarray(from, endOfFrames(b, from))];
 }
 
-/// Where the sound ends that starts at `from`: before the notes put after it.
-function beforeNotes(b: Uint8Array, from: number): number {
-  let end = b.length;
-  const is = (at: number, what: string) => at >= from && ascii(b, at, what.length) === what;
-  for (;;) {
-    end = beforeRoom(b, from, end);
-    if (is(end - 128, "TAG") && !is(end - 131, "APETAGEX")) end -= is(end - 355, "TAG+") ? 355 : 128;
-    else if (is(end - 32, "APETAGEX")) {
-      const size = viewOf(b).getUint32(end - 20, true);
-      const headed = (b[end - 9] & 0x80) !== 0;
-      need(size >= 32 && (b[end - 9] & 0x20) === 0); // of the 32 bytes that say it, too, which stand at the end
-      end -= size + (headed ? 32 : 0);
-      need(!headed || is(end, "APETAGEX"));
-    } else if (is(end - 10, "3DI")) end -= 20 + ((b[end - 4] << 21) | (b[end - 3] << 14) | (b[end - 2] << 7) | b[end - 1]);
-    else if (is(end - 9, "LYRICS200")) {
-      const size = ascii(b, end - 15, 6);
-      need(/^\d{6}$/.test(size));
-      end -= Number(size) + 15;
-    } else if (is(end - 9, "LYRICSEND")) {
-      const at = ascii(b, Math.max(from, end - 5100), Math.min(5100, end - from)).lastIndexOf("LYRICSBEGIN");
-      need(at >= 0);
-      end = Math.max(from, end - 5100) + at;
-    } else return end;
-    need(end > from);
-  }
+/// A frame, a piece of sound of some milliseconds: how long it is, and what
+/// all of one recording have alike.
+interface Frame {
+  size: number;
+  alike: number;
 }
 
-/// Where the notes before `end` end, if only empty room some apps leave stands
-/// after them; else `end`. They can end in up to 125 empty bytes of their own.
-/// A name in them can hold the letters they are known by ("VINTAGE"): where
-/// more than one end fits, nobody can say which it is.
-function beforeRoom(b: Uint8Array, from: number, end: number): number {
-  let filled = end;
-  while (filled > from && b[filled - 1] === 0) filled--;
-  const is = (at: number, what: string) => at >= from && ascii(b, at, what.length) === what;
-  const fits: number[] = [];
-  for (let to = Math.min(end, filled + 125); to >= filled; to--) {
-    if (is(to - 128, "TAG") && !is(to - 131, "APETAGEX")) fits.push(to);
-    if (is(to - 32, "APETAGEX") || is(to - 10, "3DI") || is(to - 9, "LYRICS200") || is(to - 9, "LYRICSEND")) fits.push(to);
+/// Thousands of bits a second, by what a frame's head says.
+const RATES = {
+  first: [
+    [32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],
+    [32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
+    [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
+  ],
+  later: [
+    [32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
+    [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+    [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+  ],
+};
+
+/// The frame of an MP3 (ISO 11172-3, 13818-3) or an AAC (ADTS, 13818-7) that
+/// starts at `at`. One that doesn't say its rate has no length to go by.
+function frameAt(b: Uint8Array, at: number): Frame | null {
+  if (at + 7 > b.length || b[at] !== 0xff || (b[at + 1] & 0xe0) !== 0xe0) return null;
+  const [, one, two, three] = b.subarray(at, at + 4);
+  if ((one & 0xf6) === 0xf0) {
+    const size = ((three & 3) << 11) | (b[at + 4] << 3) | (b[at + 5] >> 5);
+    return size > 7 ? { size, alike: ((one & 0xf8) << 8) | (two & 0xfc) } : null;
   }
-  need(fits.length < 2);
-  return fits[0] ?? end;
+  const version = (one >> 3) & 3;
+  const layer = 4 - ((one >> 1) & 3);
+  const rate = two >> 4;
+  const pitch = (two >> 2) & 3;
+  if (version === 1 || layer === 4 || rate === 0 || rate === 15 || pitch === 3) return null;
+  const bits = 1000 * RATES[version === 3 ? "first" : "later"][layer - 1][rate - 1];
+  const hertz = [44_100, 48_000, 32_000][pitch] >> [2, 0, 1, 0][version];
+  const padded = (two >> 1) & 1;
+  const size = layer === 1 ? 4 * (Math.floor((12 * bits) / hertz) + padded) : Math.floor(((layer === 3 && version !== 3 ? 72 : 144) * bits) / hertz) + padded;
+  return { size, alike: ((one & 0xfe) << 8) | (two & 0x0c) };
 }
 
-/// Whether notes stand in the middle, as where files were joined.
-function notedWithin(b: Uint8Array): boolean {
-  const is = (at: number, what: string) => ascii(b, at, what.length) === what;
-  for (let at = 0; at + 10 <= b.length; at++) {
-    // "I", "A", "L", "f" and "T"; looked at closer only where one stands.
-    const first = b[at];
-    if (first === 0x49 && is(at, "ID3") && b[at + 3] < 5 && b[at + 3] > 1 && b.subarray(at + 6, at + 10).every((n) => n < 128)) return true;
-    if (first === 0x41 && is(at, "APETAGEX")) return true;
-    if (first === 0x4c && is(at, "LYRICSBEGIN")) return true;
-    // Another FLAC, with notes of its own: what it is played by comes first.
-    if (first === 0x66 && is(at, "fLaC") && (b[at + 4] & 0x7f) === 0 && b[at + 5] === 0 && b[at + 6] === 0 && b[at + 7] === 34) return true;
-    // Words alone, for as long as such notes are, before the numbers of the
-    // track and of the kind of music.
-    if (first === 0x54 && is(at, "TAG") && at + 128 <= b.length && b.subarray(at + 3, at + 126).every((n) => n === 0 || n >= 32 || (n >= 9 && n <= 13))) return true;
+/// Where the last whole frame ends of those that start at `from`, one right
+/// after the other. All after it is no sound, whatever it is, and goes; more
+/// sound after that would go with it, so then the file can't be cleaned.
+function endOfFrames(b: Uint8Array, from: number): number {
+  const alike = frameAt(b, from)?.alike;
+  let end = from;
+  let last = from;
+  for (let at = from; ; ) {
+    const frame = frameAt(b, at);
+    if (!frame || frame.alike !== alike || at + frame.size > b.length) break;
+    last = at;
+    end = at += frame.size;
+    // Empty bytes between frames say nothing.
+    while (b[at] === 0) at++;
   }
-  return false;
+  // Whether three frames follow each other from `at` on, or fewer to the end.
+  const sounds = (at: number) => {
+    for (let n = 0; n < 3; n++) {
+      const frame = frameAt(b, at);
+      if (!frame) return n > 0 && at === b.length;
+      at += frame.size;
+    }
+    return at <= b.length;
+  };
+  for (let at = b.indexOf(0xff, end); at >= 0; at = b.indexOf(0xff, at + 1)) need(!sounds(at));
+  // One cut short may have taken its last bytes from what follows.
+  if (!endsWell(b, end) && frameAt(b, end)?.alike !== alike) end = last;
+  need(end > from);
+  return end;
+}
+
+/// Whether what follows the sound at `end` is known to start there: nothing,
+/// or notes known by their first letters, with or without empty room before.
+function endsWell(b: Uint8Array, end: number): boolean {
+  let at = end;
+  while (b[at] === 0) at++;
+  return at === b.length || ["TAG", "APETAGEX", "ID3", "LYRICSBEGIN"].some((name) => ascii(b, at, name.length) === name);
 }
 
 // -- FLAC ---------------------------------------------------------------------------
@@ -108,15 +125,99 @@ export function flac(b: Bytes): Bytes[] {
     }
     at = end;
     if (last) {
-      need(kept.length > 0 && (kept[0][0] & 0x7f) === 0 && b[at] === 0xff);
+      need(kept.length > 0 && (kept[0][0] & 0x7f) === 0);
       kept.at(-1)![0] |= 0x80;
-      const sound = b.subarray(at, beforeNotes(b, at));
-      need(!notedWithin(sound));
-      kept.push(sound);
+      kept.push(b.subarray(at, endOfFlac(b, at)));
     }
   }
   return [bytesOf("fLaC"), ...kept];
 }
+
+interface FlacFrame {
+  /// Its number, or that of its first sample where frames differ in length,
+  /// and the one the next has.
+  number: number;
+  next: number;
+  /// What all of one recording have alike.
+  alike: number;
+}
+
+/// The frame of a FLAC that starts at `at` (RFC 9639, section 9.1), whose head
+/// ends in a sum of it. It doesn't say how long it is.
+function flacFrameAt(b: Uint8Array, at: number): FlacFrame | null {
+  if (b[at] !== 0xff || (b[at + 1] & 0xfe) !== 0xf8 || at + 6 > b.length) return null;
+  const block = b[at + 2] >> 4;
+  const pitch = b[at + 2] & 15;
+  if (block === 0 || pitch === 15 || b[at + 3] >> 4 > 10 || (b[at + 3] & 1) !== 0) return null;
+  // Written as UTF-8 writes a letter, in up to seven bytes.
+  const wide = Math.clz32(~(b[at + 4] << 24));
+  if (wide === 1 || wide > 7) return null;
+  let number = wide === 0 ? b[at + 4] : b[at + 4] & (0x7f >> wide);
+  let to = at + 5;
+  for (; to < at + 4 + wide; to++) {
+    if ((b[to] & 0xc0) !== 0x80) return null;
+    number = number * 64 + (b[to] & 0x3f);
+  }
+  let samples = block === 1 ? 192 : block < 6 ? 144 << block : 1 << block;
+  if (block === 6) samples = b[to++] + 1;
+  else if (block === 7) samples = ((b[to++] << 8) | b[to++]) + 1;
+  if (pitch === 12) to++;
+  else if (pitch > 12) to += 2;
+  if (to >= b.length) return null;
+  let sum = 0;
+  for (let i = at; i <= to; i++) sum = SUMS_8[sum ^ b[i]];
+  if (sum !== 0) return null;
+  const varies = b[at + 1] & 1;
+  // Two channels can be written in four ways, chosen for each frame.
+  const channels = b[at + 3] >> 4 > 7 ? 1 : b[at + 3] >> 4;
+  return { number, next: number + (varies ? samples : 1), alike: (varies << 16) | (pitch << 12) | (channels << 4) | (b[at + 3] & 14) };
+}
+
+/// As `endOfFrames`. A frame ends in a sum of all of it, so that the sum with
+/// it is 0 there, and by chance in one place of 65,536: the next frame right
+/// after it tells which it is, and for the last one what follows it does.
+function endOfFlac(b: Uint8Array, from: number): number {
+  let frame = flacFrameAt(b, from);
+  need(!!frame);
+  for (let at = from; ; ) {
+    const ends: number[] = [];
+    let next: FlacFrame | null = null;
+    let sum = 0;
+    let to = at;
+    let before = 0;
+    while (to < b.length && !next) {
+      sum = ((sum << 8) & 0xffff) ^ SUMS_16[(sum >> 8) ^ b[to++]];
+      if (sum !== 0) continue;
+      const follows = flacFrameAt(b, to);
+      if (follows && follows.number === frame.next && follows.alike === frame.alike) next = follows;
+      // Empty bytes after an end leave the sum as it is.
+      else if (b[to - 1] !== 0 || before !== to - 1) ends.push(to);
+      before = to;
+    }
+    if (next) {
+      [frame, at] = [next, to];
+      continue;
+    }
+    for (let i = b.indexOf(0xff, at + 1); i >= 0; i = b.indexOf(0xff, i + 1)) need(flacFrameAt(b, i)?.alike !== frame.alike);
+    if (ends.at(-1) === b.length) return b.length;
+    // None where it was cut short: it goes.
+    const known = ends.length > 1 ? ends.filter((end) => endsWell(b, end)) : ends;
+    need(known.length < 2 && known.length === Math.min(ends.length, 1));
+    const end = known[0] ?? at;
+    need(end > from);
+    return end;
+  }
+}
+
+/// Of each byte, for a sum of `bits` bits by `by`.
+const sumsOf = (bits: number, by: number) =>
+  Uint16Array.from({ length: 256 }, (_, n) => {
+    let sum = n << (bits - 8);
+    for (let i = 0; i < 8; i++) sum = (sum << 1) ^ (sum & (1 << (bits - 1)) ? by : 0);
+    return sum & ((1 << bits) - 1);
+  });
+const SUMS_8 = sumsOf(8, 0x07);
+const SUMS_16 = sumsOf(16, 0x8005);
 
 /// Blocks from `at` to `end` that say more than how it is played become room.
 export function emptyFlac(b: Uint8Array, at: number, end: number) {

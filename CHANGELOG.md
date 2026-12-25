@@ -8,6 +8,17 @@ doesn't exist.
 
 ## [Unreleased]
 
+## [Unreleased]
+
+### Fixed
+
+- **"Remove hidden data" keeps only the sound of an MP3, AAC or FLAC,** and
+  takes out whatever else stands before or after it. It used to look for the
+  kinds of notes it knew, so a note of another kind, or one with stray bytes
+  after it, could stay in a file taken for clean. Where what follows the sound
+  is of no known kind, the last few hundredths of a second can go with it. A
+  file with something between its sound, as some joined files have, is refused.
+
 ## [0.15.0] - 2026-12-25
 
 To update a server from 0.9.0 or later, run `sudo moose update`. To move an
