@@ -46,6 +46,7 @@ extern "C" {
 }
 
 mod audit;
+mod held;
 mod inbox;
 mod manage;
 mod servers;
@@ -167,6 +168,14 @@ fn err(e: impl std::fmt::Display) -> JsError {
 /// key's first characters, from its address.
 fn member_name(address: &str) -> String {
     format!("Member {}", address.get(2..8).unwrap_or_default())
+}
+
+fn trust_name(trust: Trust) -> &'static str {
+    match trust {
+        Trust::Fine => "fine",
+        Trust::Warn => "warn",
+        Trust::Paused => "paused",
+    }
 }
 
 fn hex(key: &PublicKey) -> String {
@@ -2102,6 +2111,19 @@ impl Session {
         self.engine.send_anyway(channel, entry, now_ms as u64);
     }
 
+    /// The person's answer where [`Session::view`] showed the channel's
+    /// `ownerAway`, with `since` of its `trust`: to send anyway, or to wait.
+    pub fn answer_away(&mut self, channel: f64, since: f64, send: bool, now_ms: f64) {
+        self.changing()
+            .answer_away(channel as Id, since as u64, send, now_ms as u64);
+    }
+
+    /// Whether nothing goes out, and nobody is asked, while nobody in charge
+    /// was seen for a week. Not kept across a restore.
+    pub fn stop_while_away(&mut self, never: bool) {
+        self.changing().stop_while_away(never);
+    }
+
     /// This app shows and sets statuses. Call it before connecting.
     pub fn use_statuses(&mut self) {
         self.engine.use_statuses();
@@ -2674,6 +2696,15 @@ impl Session {
                         "canShareScreen": p.contains(Permissions::SHARE_SCREEN),
                         "slowmode": ch.slowmode_seconds,
                         "slowWait": self.engine.slowmode_wait(*id),
+                        // What is written there waits, as nobody in charge
+                        // was seen for a week (`trust`): for the person's
+                        // answer (`answer_away`), or, once they chose so
+                        // (`waits`) or where that is `strict`, for one of
+                        // those. `holds`: something they wrote waits now.
+                        "ownerAway": self.engine.owner_away(*id).map(|a| json!({
+                            "waits": a.waits,
+                            "holds": a.holds,
+                        })),
                         // Who opened it against the rules: what is written
                         // there waits for the person (`send_anyway` with
                         // `entry`, which stands for whom it is open to), or
@@ -2735,10 +2766,24 @@ impl Session {
                     };
                     let mut earlier = m.identity.key_history();
                     earlier.retain(|key| key != id);
+                    // Their log moved the keys they had to this one; all
+                    // name who they are only in the profiles.
+                    let mut was: Vec<PublicKey> = Vec::new();
+                    if let Some(now) = behind {
+                        let before = earlier
+                            .iter()
+                            .filter_map(|key| self.engine.member_profile(key));
+                        for key in before.map(|before| before.identity_key) {
+                            if key != now.identity_key && !was.contains(&key) {
+                                was.push(key);
+                            }
+                        }
+                    }
                     json!({
                         "id": hex(id),
                         "earlier": earlier.iter().map(hex).collect::<Vec<_>>(),
                         "identity": hex(&document.identity_key),
+                        "was": was.iter().map(hex).collect::<Vec<_>>(),
                         "memberKey": member_key,
                         "name": name,
                         "address": document.address.to_string(),
@@ -2790,6 +2835,17 @@ impl Session {
                     .engine
                     .named_anew()
                     .map(|(by, at)| json!({"by": hex(&by), "at": at})),
+                // Whether the owner or two others in charge were seen lately
+                // ("fine", "warn" after a day, "paused" after a week), when
+                // that was, Unix seconds, how many could stand in for the
+                // owner, and whether the person chose to be strict about it
+                // (`stop_while_away`); null: not known yet.
+                "trust": self.engine.in_charge().map(|c| json!({
+                    "level": trust_name(c.trust),
+                    "since": c.since,
+                    "moderators": c.moderators,
+                    "strict": c.strict,
+                })),
                 "channels": channels,
                 "categories": categories,
                 "members": members,
@@ -3411,12 +3467,7 @@ fn event_json(event: &Event) -> Value {
             json!({"type": "callLeft", "channel": channel, "message": message})
         }
         Event::Notice(Notice::Trust(trust)) => {
-            let trust = match trust {
-                Trust::Fine => "fine",
-                Trust::Warn => "warn",
-                Trust::Paused => "paused",
-            };
-            json!({"type": "notice", "notice": "trust", "trust": trust})
+            json!({"type": "notice", "notice": "trust", "trust": trust_name(*trust)})
         }
     }
 }

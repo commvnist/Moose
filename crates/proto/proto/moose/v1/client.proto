@@ -103,6 +103,16 @@ message ClientState {
   // Where this device's own entries landed while changes waited (their
   // sequences).
   repeated uint64 changes_landed = 80;
+  // What the person chose where sending waits for the owner or two
+  // moderators.
+  repeated AwayAnswer away_answers = 320;
+}
+
+// Holds until the owner or two moderators are seen later than `since`.
+message AwayAnswer {
+  uint64 channel = 1;
+  uint64 since = 2; // Unix seconds: when they had last been seen
+  bool send = 3;    // send anyway; unset: wait for them
 }
 
 message UnansweredChange {

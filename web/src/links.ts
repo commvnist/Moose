@@ -98,6 +98,31 @@ export function parseInvite(text: string): { host: string; code: string; door: s
   return { host: link.host, code, door: link.door };
 }
 
+/// Whom a friend link names: the account `name` at `host`, by the identity
+/// key it had when the link was made, and that server's door, where it has one.
+export interface FriendLink {
+  host: string;
+  name: string;
+  key: string;
+  door: string | null;
+}
+
+/// A link to add somebody by. It holds their key, so a server that answered
+/// with a key of its own is found out by whoever got the link another way. In
+/// the fragment, it is in no request.
+export function friendLink(host: string, name: string, key: string): string {
+  return `${originOf(host)}/friend#${name}.${key}`;
+}
+
+/// What the friend link `text` holds, or null when it is none.
+export function parseFriendLink(text: string): FriendLink | null {
+  const link = parseLink(text);
+  // A name may have dots of its own.
+  const [, name, key] = /^#([a-z0-9._-]+)\.([\w-]{43})$/i.exec(link?.url.hash ?? "") ?? [];
+  if (!link || link.url.pathname !== "/friend" || !name) return null;
+  return { host: link.host, name: name.toLowerCase(), key, door: link.door };
+}
+
 /// The server and door of a private server's own link
 /// (`https://name/<door>/`), or null when `text` is none.
 export function parseServerLink(text: string): { host: string; door: string } | null {

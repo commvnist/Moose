@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 import { BlockedPeople } from "./Blocking";
 import { ShieldCheckIcon } from "./icons";
 import { atRisk, forgetsUnvisited } from "./keep";
+import { YourFriendLink } from "./KeyDoubts";
 import { Setting } from "./Manage";
 import { NoticeAnswers } from "./NoticeBar";
 import { useStandingNotices } from "./notices";
@@ -234,6 +235,7 @@ export function PrivacySettings({ screen, at }: { screen: Screen; at: Part | nul
       {heading("devices", "Where you're signed in")}
       {home ? <Devices home={home} screen={screen} /> : waits}
       {heading("reach", "Who can reach you")}
+      <YourFriendLink />
       <StrictToggle choice="noStrangers" />
       <BlockedPeople screen={screen} />
       {heading("others", "What others learn")}

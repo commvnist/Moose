@@ -38,6 +38,7 @@ public class RoutesTest {
     @Test
     public void anAppPageMovesToLinksNotToOtherSites() {
         assertTrue(Routes.mayNavigate(HOME, "https://chat.example/"));
+        assertTrue(Routes.mayNavigate(HOME, "https://home.example/friend#ada.key"));
         assertTrue(Routes.mayNavigate(HOME, "https://home.example/join?server=chat.example#code"));
         assertTrue(Routes.mayNavigate(HOME, "https://b.example/invite#code"));
         assertFalse(Routes.mayNavigate(HOME, "https://news.example/"));

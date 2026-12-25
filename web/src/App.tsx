@@ -25,6 +25,7 @@ import { APP } from "./name";
 import { isLoading, isUnread, lacksNames } from "./names";
 import { GroupNameUnread, NamedAnew, NameHere, NamesUnread } from "./NamesAnew";
 import { CallAround, OpenedNotice, type Around } from "./Opened";
+import { awayLately, OwnerAwayNotice } from "./OwnerAway";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
 import { watchUse } from "./activity";
@@ -75,7 +76,7 @@ import {
   FolderPlusIcon,
   ForumIcon,
   HashIcon,
-  HourglassIcon,
+  EllipsisIcon,
   HomeIcon,
   LockIcon,
   PinIcon,
@@ -105,6 +106,7 @@ import { RemoveDialog, deleting, listed } from "./Moderate";
 import { ConversationTimer, DISAPPEARED, TimerDialog, TimerLine, TimerMark } from "./Disappearing";
 import { ReportDialog, ReportsDialog } from "./Reports";
 import { WaitingDialog, waitingIn } from "./Waiting";
+import { FriendLinkHere, KeyDoubtNotices, YourFriendLink, openedLink, useBefriend } from "./KeyDoubts";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { P } from "./permissions";
 import type { MoveTry } from "./moveTries";
@@ -123,9 +125,9 @@ import { foldBlocked, keepSame, pendingShown, rowKey } from "./log/rows";
 import { Viewer } from "./log/Viewer";
 import { MentionOptions } from "./log/writing";
 import { askToKeep, forgetHadAccount, forgetsUnvisited, hadAccount, noteAccount, notingFirst } from "./keep";
-import { forgetDoor, openedAt } from "./arrive";
+import { arrivedWith, forgetDoor, openedAt } from "./arrive";
+import { behindDoor, domainOf, invitedTo, isServer, joinLink, originOf, parseFriendLink, parseHost, parseInvite, parseServer, parseServerLink, serverName, typedUrl } from "./links";
 import { JoinInApp, OfferApp, doorTo } from "./InApp";
-import { domainOf, invitedTo, isServer, joinLink, originOf, parseHost, parseInvite, parseServer, parseServerLink, serverName, typedUrl } from "./links";
 import { SearchDialog } from "./SearchDialog";
 import { mentionOptions } from "./mentions";
 import { KEEPER, KEYRING_AWAY, likelyStore, upper } from "./keyStore";
@@ -212,6 +214,8 @@ type Route =
   | { page: "join"; host: string; code: string }
   | { page: "link"; link: string }
   | { page: "move" }
+  /// A friend link of somebody at home here.
+  | { page: "friend"; link: string; address: string }
   | { page: "home" };
 
 function route(): Route {
@@ -223,6 +227,12 @@ function route(): Route {
   if (pathname === "/join" && fragment && host) return { page: "join", host, code: fragment };
   if (pathname === "/link" && fragment) return { page: "link", link: href };
   if (pathname === "/move") return { page: "move" };
+  const friend = pathname === "/friend" ? parseFriendLink(href) : null;
+  if (friend) {
+    const link = arrivedWith ? behindDoor(href, arrivedWith) : href;
+    openedLink.text = link;
+    return { page: "friend", link, address: `${friend.name}@${serverName(friend.host)}` };
+  }
   return { page: "home" };
 }
 
@@ -417,6 +427,17 @@ export function App() {
       );
     }
   }
+  // One who signs in here goes on with the link; others take it with them.
+  if (here.page === "friend" && !account) {
+    return (
+      <SignedOut>
+        <Logo />
+        <FriendLinkHere link={here.link} address={here.address} />
+        <h2>Is your account on {location.hostname}?</h2>
+        <SignIn onDone={() => setAccount(true)} />
+      </SignedOut>
+    );
+  }
   const linked = arrived && (here.page === "claim" || here.page === "invite");
   if (linked && before === null) {
     return (
@@ -445,6 +466,7 @@ export function App() {
         join={here.page === "join" ? here : here.page === "invite" && arrived ? { host: location.host, code: here.code } : null}
         hosted={here.page === "invite"}
         link={here.page === "link" ? here.link : null}
+        befriends={here.page === "friend"}
       />
     );
   }
@@ -2236,6 +2258,7 @@ function Shell({
   join,
   hosted,
   link,
+  befriends,
 }: {
   screen: Screen;
   join: { host: string; code: string } | null;
@@ -2243,6 +2266,8 @@ function Shell({
   /// that community, or not yet known not to be, opens as its app.
   hosted: boolean;
   link: string | null;
+  /// Opened with a friend link, which Friends takes.
+  befriends: boolean;
 }) {
   const [joining, setJoining] = useState(join);
   // Join was pressed: the dialog stays until the join is answered.
@@ -2274,12 +2299,15 @@ function Shell({
     // The invite's code or the link is held here now; keep it out of the
     // address bar.
     // A setup link that someone signed in opened has nothing left to do.
-    if (join || link || location.pathname === "/claim") forgetLink();
-  }, [join, link]);
+    if (join || link || befriends || location.pathname === "/claim") forgetLink();
+    if (befriends && openedLink.text) void client.request({ op: "home", conversation: null });
+  }, [join, link, befriends]);
   return (
     <div className="shell">
       <LastSight screen={screen} />
       <OverApp screen={screen} />
+      <ListsFrom at={screen.home?.listsFrom ? screen.home.listsFrom / 1000 : null} />
+      <KeyDoubtNotices home={screen.home} />
       <MoveNotices home={screen.home} />
       <AccountWarning screen={screen} />
       <MachineNotices host={screen.home?.hostState} />
@@ -2321,7 +2349,6 @@ function OverApp({ screen }: { screen: Screen }) {
   if (urgent) return <NoticeBar />;
   if (home?.passwordChanged) return <PasswordChanged change={home.passwordChanged} />;
   if (home?.newSignIns) return <NewSignIns change={home.newSignIns} />;
-  if (!screen.warning && home?.listsFrom) return <ListsFrom at={home.listsFrom / 1000} />;
   return <NoticeBar />;
 }
 
@@ -3179,7 +3206,7 @@ function MemberList({
                     onClick={() => onPick(m.id)}
                   >
                     <MemberName member={m} me={me} />
-                    <VerifiedBadge identity={m.id} contacts={contacts} />
+                    <VerifiedBadge identity={m.identity} contacts={contacts} />
                     {blocked.has(m.id) && <span className="badge">blocked</span>}
                     {m.owner && (
                       <span className="badge" title="Owner">
@@ -3434,6 +3461,30 @@ function GoneBanner({
   );
 }
 
+/// `MoveConversation` for `conversation`, where there is something to choose:
+/// in its details, or, `over` its messages, only while it moves or once that
+/// failed.
+function ConversationServer({ conversation: open, waits, over = false }: { conversation: NonNullable<HomeScreen["conversation"]>; waits: Record<string, string>; over?: boolean }) {
+  const moving = useMove(open.key);
+  const named = open.view?.community?.replicaServers ?? [];
+  if (open.gone || open.view?.removed || open.joining || (over && !moving)) return null;
+  if (open.moveTo.length + open.homes.length + open.network.length + named.length === 0) return null;
+  return (
+    <MoveConversation
+      over={over}
+      conversation={open.key}
+      name={open.name}
+      host={open.host}
+      moveTo={open.moveTo}
+      copies={open.homes.length > 0 ? (open.view?.community?.replicasOnHomes ?? null) : null}
+      keptAtHome={open.keptAtHome}
+      network={open.network}
+      named={named}
+      waits={waits}
+    />
+  );
+}
+
 /// Which server a conversation is on, and moving it to the home of one of
 /// its members, where everyone's app follows it; whether its members'
 /// homes keep copies of it (`copies`, null where none could; `keptAtHome`
@@ -3441,6 +3492,7 @@ function GoneBanner({
 /// (`network`) besides, those named (`named`) keeping them: any member
 /// turns either on or off for all. `waits` says why a move waits.
 function MoveConversation({
+  over,
   conversation,
   name,
   host,
@@ -3451,6 +3503,8 @@ function MoveConversation({
   named,
   waits,
 }: {
+  /// Over the messages, not in the details.
+  over: boolean;
   conversation: string;
   name: string;
   host: string;
@@ -3496,7 +3550,7 @@ function MoveConversation({
     />
   );
   return (
-    <div className="banner" role="region" aria-label="Conversation's server">
+    <div className={over ? "banner" : "stack apart"} role="region" aria-label="Conversation's server">
       <p>This conversation is on {host}.</p>
       {copies === true && (
         <div className="row">
@@ -3946,7 +4000,7 @@ function Conversation({
   channel: Channel;
   /// The community's webhooks, whose posts show under their names.
   webhooks?: Webhook[];
-  screen: Pick<Screen, "view" | "messages" | "pending" | "uploads" | "ready" | "waiting" | "awaits" | "lacking" | "spans" | "banner" | "notice" | "connection">;
+  screen: Pick<Screen, "view" | "messages" | "pending" | "uploads" | "ready" | "waiting" | "awaits" | "lacking" | "spans" | "notice" | "connection">;
   /// The server's host, or the conversation's key: where its files live.
   where: string;
   members: Map<string, Member>;
@@ -4083,22 +4137,24 @@ function Conversation({
   );
   const gap = span?.gap;
   const inThread = !!root;
+  // Written, and not going out until a notice below is answered.
+  const waitsHere = !!channel.opened || !!channel.ownerAway;
   const entries = useMemo<Entry[]>(() => {
     const quoted = (id: number | undefined) => (id === undefined ? undefined : messages.find((m) => m.message.id === id));
     return [
       // A thread's root stands apart from the replies, as what a gap leaves
       // out does from what is below it.
       ...foldBlocked(
-        messages.map((shown) => ({ shown, ...(shown.message.saving ? { saving: channel.opened ? ("held" as const) : online ? ("sending" as const) : ("waiting" as const) } : {}) })),
+        messages.map((shown) => ({ shown, ...(shown.message.saving ? { saving: waitsHere ? ("held" as const) : online ? ("sending" as const) : ("waiting" as const) } : {}) })),
         hidden,
         (above, below, at) => (inThread && at === 1) || (!!gap && above.id <= gap.after && below.id >= gap.before),
       ),
       ...pending.map((p) => ({
         shown: pendingShown(p, me ?? "", quoted(p.replyTo)),
-        state: p.failed ? failureOf(p) : channel.opened ? ("held" as const) : online ? ("sending" as const) : ("waiting" as const),
+        state: p.failed ? failureOf(p) : waitsHere ? ("held" as const) : online ? ("sending" as const) : ("waiting" as const),
       })),
     ];
-  }, [messages, pending, me, online, hidden, inThread, gap, channel.opened]);
+  }, [messages, pending, me, online, hidden, inThread, gap, waitsHere]);
 
   const hand = (o: Own) => {
     deliver(client, o).catch((e: unknown) => say(e instanceof Error ? e.message : String(e)));
@@ -4569,8 +4625,8 @@ function Conversation({
           </button>
         )}
         {onTimer && (
-          <button className="icon-button" onClick={onTimer} aria-label="Disappearing messages" title="Disappearing messages">
-            <HourglassIcon size={20} />
+          <button className="icon-button" onClick={onTimer} aria-label="Conversation details" title="Conversation details">
+            <EllipsisIcon size={20} />
           </button>
         )}
         {bell && <PlaceBell target={bell} />}
@@ -4600,7 +4656,7 @@ function Conversation({
             messages={messages}
             pending={pending}
             online={online}
-            held={!!channel.opened}
+            held={waitsHere}
             actions={actions}
             all={all}
             members={members}
@@ -4664,10 +4720,10 @@ function Conversation({
           onClose={() => setVerifying(false)}
         />
       )}
-      {screen.banner && (
-        <Notice kind="warning">{screen.banner}</Notice>
-      )}
       <OpenedNotice client={client} channel={channel} me={me} nameOf={(id) => label(members.get(id))} onAccess={onAccess} onRemove={onRemove} />
+      {!channel.opened && !readOnly && (
+        <OwnerAwayNotice client={client} conversation={conversation} channel={channel} community={screen.view?.community ?? null} />
+      )}
       <Told notice={screen.notice} />
       {messages.length + pending.length > 0 && (ready ? screen.lacking.includes(channel.id) : channel.id in screen.awaits) && (
         <p className="timer-line muted" role="status">
@@ -4918,7 +4974,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
   const [grouping, setGrouping] = useState(false);
   const open = home.conversation;
   useTitle(open?.name ?? "Home", unreadCount(screen));
-  const [pane, setPane] = useState<Pane>(open ? "main" : "list");
+  const [pane, setPane] = useState<Pane>(open || openedLink.text ? "main" : "list");
   const paneApp = usePaneFocus(pane);
   // A conversation opened from elsewhere (joining a call that rings) shows.
   const openKey = open?.key;
@@ -4946,27 +5002,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
           {open.reading} is back.
         </div>
       )}
-      {open &&
-        !open.gone &&
-        !open.view?.removed &&
-        !open.joining &&
-        (open.moveTo.length > 0 ||
-          open.homes.length > 0 ||
-          open.network.length > 0 ||
-          (open.view?.community?.replicaServers.length ?? 0) > 0) && (
-          <MoveConversation
-            key={open.key}
-            conversation={open.key}
-            name={open.name}
-            host={open.host}
-            moveTo={open.moveTo}
-            copies={open.homes.length > 0 ? (open.view?.community?.replicasOnHomes ?? null) : null}
-            keptAtHome={open.keptAtHome}
-            network={open.network}
-            named={open.view?.community?.replicaServers ?? []}
-            waits={screen.moveWaits}
-          />
-        )}
+      {open && <ConversationServer key={open.key} conversation={open} waits={screen.moveWaits} over />}
     </>
   );
   return (
@@ -5065,6 +5101,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
             contacts={screen.contacts}
             friends={home.friends}
             banners={banners}
+            moveWaits={screen.moveWaits}
           />
         ) : (
           <Friends home={home} banners={banners} onBack={() => setPane("list")} contacts={screen.contacts} />
@@ -5088,9 +5125,12 @@ function ConversationPane({
   contacts,
   friends,
   banners,
+  moveWaits,
 }: {
   conversation: NonNullable<HomeScreen["conversation"]>;
   banners: React.ReactNode;
+  /// Why moves under way wait, by the server each goes to.
+  moveWaits: Record<string, string>;
   call: ConversationCall | null;
   unread: number;
   onBack: () => void;
@@ -5187,17 +5227,35 @@ function ConversationPane({
         onClose={() => setSearching(false)}
       />
     )}
-    {details && conversation.kind === "direct" && <TimerDialog key={conversation.key} client={client} conversation={conversation} onClose={() => setDetails(false)} />}
+    {details && conversation.kind === "direct" && (
+      <TimerDialog key={conversation.key} client={client} conversation={conversation} onClose={() => setDetails(false)}>
+        <ConversationServer conversation={conversation} waits={moveWaits} />
+        <Away community={community} />
+      </TimerDialog>
+    )}
     {details && conversation.kind === "group" && (
       <GroupDetails
         key={conversation.key}
         group={conversation}
         community={community}
         friends={friends}
+        waits={moveWaits}
         onClose={() => setDetails(false)}
       />
     )}
     </>
+  );
+}
+
+/// Whether nobody in charge was seen lately, in the details of a group or chat.
+function Away({ community }: { community: Community }) {
+  const says = awayLately(community);
+  return (
+    says && (
+      <div className="stack apart">
+        <Setting name="Not seen lately" about={says} />
+      </div>
+    )
   );
 }
 
@@ -5207,11 +5265,14 @@ function GroupDetails({
   group,
   community,
   friends,
+  waits,
   onClose,
 }: {
   group: NonNullable<HomeScreen["conversation"]>;
   community: Community;
   friends: HomeScreen["friends"];
+  /// Why moves under way wait, by the server each goes to.
+  waits: Record<string, string>;
   onClose: () => void;
 }) {
   // What was typed and not yet saved; the field follows the name otherwise.
@@ -5375,6 +5436,8 @@ function GroupDetails({
             <ConversationTimer client={client} conversation={group} />
           </div>
         )}
+        <ConversationServer conversation={group} waits={waits} />
+        <Away community={community} />
         {!fixed && (
           <div className="stack apart">
             <Setting name="Leave group" about="It comes off your list, and the messages your devices kept are deleted.">
@@ -5500,9 +5563,10 @@ function Friends({
   contacts: Contacts;
 }) {
   const [verifying, setVerifying] = useState<{ identity: string; name: string } | null>(null);
-  const [address, setAddress] = useState("");
+  const [address, setAddress] = useState(openedLink.text ?? "");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const { befriend, asking } = useBefriend();
 
   async function run(action: () => Promise<unknown>) {
     setError(null);
@@ -5529,13 +5593,14 @@ function Friends({
           onSubmit={(e: FormEvent) => {
             e.preventDefault();
             void run(async () => {
-              await client.request({ op: "addFriend", address });
+              if (!(await befriend({ op: "addFriend", address }))) return;
+              openedLink.text = null;
               setAddress("");
             });
           }}
         >
           <label>
-            Add a friend by their address
+            Add a friend by their address or friend link
             <input
               value={address}
               onChange={(e) => setAddress(e.target.value)}
@@ -5551,6 +5616,8 @@ function Friends({
         {(error ?? home.notice) && (
           <Notice kind="error">{error ?? home.notice}</Notice>
         )}
+        <YourFriendLink />
+        {asking}
         {home.requests.length > 0 && (
           <section aria-label="Friend requests">
             <h3>Friend requests</h3>
@@ -5572,7 +5639,7 @@ function Friends({
                     </button>
                     <button
                       disabled={busy}
-                      onClick={() => void run(() => client.request({ op: "answerRequest", id: r.id, accept: true }))}
+                      onClick={() => void run(() => befriend({ op: "answerRequest", id: r.id, accept: true }))}
                     >
                       Accept
                     </button>

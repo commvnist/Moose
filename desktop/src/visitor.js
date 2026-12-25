@@ -8,7 +8,7 @@
 
 /// The addresses the app answers with its page (App.tsx `route()`). A server
 /// could change it at one of them alone.
-export const PAGES = ["/", "/invite", "/claim", "/join", "/link", "/move"];
+export const PAGES = ["/", "/invite", "/claim", "/join", "/link", "/move", "/friend"];
 
 /// The brands Chrome of a version names, one of them made up so that sites
 /// don't rely on the list (Chromium's user_agent_utils.cc).

@@ -108,6 +108,9 @@ struct Double {
     backdate_s: u64,
     /// Requests for the stored attestations are never answered.
     ignore_attestations: bool,
+    /// Those and the device's own attestations are held back until
+    /// [`Peer::release_held`].
+    hold_attestations: bool,
     /// Attestations the device makes are answered as kept without reaching
     /// the server, as by one whose clock moved on with the device's.
     keep_attestations: bool,
@@ -622,6 +625,12 @@ impl Peer {
                     }
                 }
                 Some(Request::GetAttestations(_)) if self.double.ignore_attestations => continue,
+                Some(Request::GetAttestations(_) | Request::Attest(_))
+                    if self.double.hold_attestations =>
+                {
+                    self.double.held.push(frame);
+                    continue;
+                }
                 Some(Request::Attest(_)) if self.double.keep_attestations => {
                     let kept = pb::ServerFrame {
                         frame: Some(Frame::Response(pb::Response {
@@ -747,6 +756,7 @@ impl Peer {
     /// Sends the requests the double held back, and holds no more.
     async fn release_held(&mut self) {
         self.double.hold_entries = false;
+        self.double.hold_attestations = false;
         self.double.hold_commits = false;
         self.double.hold_claims = false;
         self.double.hold_segments = false;
@@ -3399,56 +3409,144 @@ async fn a_moderators_later_attestation_keeps_a_member_trusted() {
     .await;
 }
 
-#[tokio::test]
-async fn after_a_week_without_a_moderator_sending_pauses_in_private_channels() {
-    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
-    // #general becomes private to the owner and Bob.
-    let (mut admin, _) = Client::login(&server, &owner).await;
+/// Closes `channel` to all but the owner and `who`.
+async fn closed_to_all_but(admin: &mut Client, owner: &Person, channel: u64, who: &[&Person]) {
+    use pb::set_overwrite::{Subject, Target};
     let view = moose_core::permissions::Permissions::VIEW_CHANNEL.0;
-    for (subject, allow, deny) in [
-        (
-            pb::set_overwrite::Subject::Role(moose_core::community::EVERYONE),
-            0,
-            view,
-        ),
-        (
-            pb::set_overwrite::Subject::Member(bob_peer.engine.identity().to_vec()),
-            view,
-            0,
-        ),
-    ] {
+    let everyone = Subject::Role(moose_core::community::EVERYONE);
+    let named = who.iter().map(|p| Subject::Member(p.id().to_vec()));
+    let subjects = [(everyone, 0, view)].into_iter();
+    for (subject, allow, deny) in subjects.chain(named.map(|s| (s, view, 0))) {
         let change = Change::SetOverwrite(pb::SetOverwrite {
-            target: Some(pb::set_overwrite::Target::Channel(general)),
+            target: Some(Target::Channel(channel)),
             subject: Some(subject),
             allow,
             deny,
         });
-        let entry = admin.entry(&owner.identity, change).await;
-        admin.submit(entry).await.unwrap();
+        submitted(admin, owner, change).await;
     }
+}
+
+const WEEK_AND_A_DAY_MS: u64 = 8 * 24 * HOUR_MS;
+
+/// Ann and Bob in #general, closed to all but them and the owner, who was
+/// last seen eight days before Bob's clock.
+async fn left_for_a_week() -> (TestServer, Person, Peer, Peer, Peer, u64) {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let (ann, bob) = (Person::new(), Person::new());
+    let mut ann_peer = Peer::of(&server, &ann, joining()).await;
+    alongside(&mut owner_peer, ann_peer.ready(general)).await;
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    let (mut admin, _) = Client::login(&server, &owner).await;
+    closed_to_all_but(&mut admin, &owner, general, &[&ann, &bob]).await;
     owner_peer.send(general, "just us").await;
     alongside(&mut owner_peer, bob_peer.text(general, "just us")).await;
-
-    bob_peer.clock_ahead_ms = 8 * 24 * HOUR_MS;
+    alongside(&mut owner_peer, ann_peer.text(general, "just us")).await;
+    bob_peer.clock_ahead_ms = WEEK_AND_A_DAY_MS;
     bob_peer.engine.tick(bob_peer.clock());
-    alongside(
-        &mut owner_peer,
-        bob_peer.until(|e| *e == Event::Notice(Notice::Trust(Trust::Paused))),
-    )
-    .await;
-    bob_peer
-        .engine
-        .send_text(general, "still there?", bob_peer.clock());
-    alongside(
-        &mut owner_peer,
-        bob_peer.until(|e| matches!(e, Event::Failed { channel: Some(c), .. } if *c == general)),
-    )
-    .await;
+    let paused = |e: &Event| *e == Event::Notice(Notice::Trust(Trust::Paused));
+    alongside(&mut owner_peer, bob_peer.until(paused)).await;
+    (server, owner, owner_peer, ann_peer, bob_peer, general)
+}
+
+/// Runs both a second: `body` doesn't come.
+async fn waits(owner_peer: &mut Peer, peer: &mut Peer, body: &str) {
+    alongside(owner_peer, peer.run_for(Duration::from_secs(1))).await;
+    let sent = |e: &Event| matches!(e, Event::Message(m) if m.text == body);
+    let gone = |e: &Event| matches!(e, Event::Failed { .. });
+    assert!(!peer.events.iter().any(|e| sent(e) || gone(e)), "{body}");
+}
+
+#[tokio::test]
+async fn after_a_week_without_a_moderator_the_person_is_asked_once_in_private_channels() {
+    let (server, _owner, mut owner_peer, _ann_peer, mut bob_peer, general) =
+        left_for_a_week().await;
+    let away = bob_peer.engine.owner_away(general).unwrap();
+    assert!(away.asks && !away.waits && !away.holds, "{away:?}");
+    let clock = bob_peer.clock();
+    bob_peer.engine.send_text(general, "still there?", clock);
+    waits(&mut owner_peer, &mut bob_peer, "still there?").await;
+    let away = bob_peer.engine.owner_away(general).unwrap();
+    assert!(away.holds);
+
+    // An answer to a question asked before somebody was seen counts not.
+    let engine = &mut bob_peer.engine;
+    engine.answer_away(general, away.since - 1, true, clock);
+    assert!(engine.owner_away(general).is_some());
+    engine.answer_away(general, away.since, true, clock);
+    assert_eq!(engine.owner_away(general), None);
+    alongside(&mut owner_peer, bob_peer.text(general, "still there?")).await;
+    // Nor is anything asked for the next, also once the app was closed.
+    let state = bob_peer.engine.snapshot();
+    let mut restored = Engine::restore(&state, DOMAIN).unwrap();
+    restored.tick(bob_peer.clock());
+    bob_peer.socket.close(None).await.unwrap();
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
+        .await
+        .unwrap();
+    *bob_peer.engine = restored;
+    bob_peer.socket = socket;
+    bob_peer.events.clear();
+    let clock = bob_peer.clock();
+    bob_peer.engine.send_text(general, "anyone?", clock);
+    alongside(&mut owner_peer, bob_peer.text(general, "anyone?")).await;
+}
+
+#[tokio::test]
+async fn what_waits_for_the_owner_goes_by_itself_once_they_were_there() {
+    let (server, owner, mut owner_peer, _ann_peer, mut bob_peer, general) = left_for_a_week().await;
+    let clock = bob_peer.clock();
+    bob_peer.engine.send_text(general, "for later", clock);
+    let away = bob_peer.engine.owner_away(general).unwrap();
+    (bob_peer.engine).answer_away(general, away.since, false, clock);
+    let away = bob_peer.engine.owner_away(general).unwrap();
+    assert!(away.waits && away.holds, "{away:?}");
+    waits(&mut owner_peer, &mut bob_peer, "for later").await;
+    let there = attested_later(&server, &owner, &bob_peer, WEEK_AND_A_DAY_MS).await;
+    bob_peer.engine.receive(&there, bob_peer.clock()).unwrap();
+    alongside(&mut owner_peer, bob_peer.text(general, "for later")).await;
+    assert_eq!(bob_peer.engine.owner_away(general), None);
+}
+
+#[tokio::test]
+async fn nobody_is_asked_where_only_they_and_the_owner_read() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    let bob = bob_peer.engine.identity();
+    let (mut admin, _) = Client::login(&server, &owner).await;
+    closed_to_all_but(&mut admin, &owner, general, &[]).await;
+    let change = Change::SetOverwrite(pb::SetOverwrite {
+        target: Some(pb::set_overwrite::Target::Channel(general)),
+        subject: Some(pb::set_overwrite::Subject::Member(bob.to_vec())),
+        allow: moose_core::permissions::Permissions::VIEW_CHANNEL.0,
+        deny: 0,
+    });
+    submitted(&mut admin, &owner, change).await;
+    owner_peer.send(general, "just us").await;
+    alongside(&mut owner_peer, bob_peer.text(general, "just us")).await;
+    bob_peer.clock_ahead_ms = WEEK_AND_A_DAY_MS;
+    bob_peer.engine.tick(bob_peer.clock());
+    let paused = |e: &Event| *e == Event::Notice(Notice::Trust(Trust::Paused));
+    alongside(&mut owner_peer, bob_peer.until(paused)).await;
+    let clock = bob_peer.clock();
+    bob_peer.engine.send_text(general, "still there?", clock);
+    alongside(&mut owner_peer, bob_peer.text(general, "still there?")).await;
+
+    // Who chose never to send meanwhile is asked nothing, and sends nothing.
+    bob_peer.engine.stop_while_away(true);
+    bob_peer.engine.send_text(general, "never", clock);
+    waits(&mut owner_peer, &mut bob_peer, "never").await;
+    let away = bob_peer.engine.owner_away(general).unwrap();
+    assert!(!away.asks);
+    (bob_peer.engine).answer_away(general, away.since, true, clock);
+    waits(&mut owner_peer, &mut bob_peer, "never").await;
+    bob_peer.engine.stop_while_away(false);
+    alongside(&mut owner_peer, bob_peer.text(general, "never")).await;
 }
 
 /// The owner lost their account, and one administrator is left: with nobody
-/// else in charge private channels pause for them after a week, and go on
-/// once two more they made moderators were there.
+/// else in charge what they write in private channels waits after a week,
+/// and goes once two more they made moderators were there.
 #[tokio::test]
 async fn an_administrator_left_alone_makes_two_moderators_and_private_channels_go_on() {
     use moose_core::permissions::Permissions;
@@ -3462,19 +3560,12 @@ async fn an_administrator_left_alone_makes_two_moderators_and_private_channels_g
     }
     let (mut admin, _) = Client::login(&server, &owner).await;
     given_role(&mut admin, &owner, &ann, Permissions::ADMINISTRATOR.0).await;
-    let private = Change::SetOverwrite(pb::SetOverwrite {
-        target: Some(pb::set_overwrite::Target::Channel(general)),
-        subject: Some(pb::set_overwrite::Subject::Role(
-            moose_core::community::EVERYONE,
-        )),
-        allow: 0,
-        deny: Permissions::VIEW_CHANNEL.0,
-    });
-    let head = submitted(&mut admin, &owner, private).await;
+    closed_to_all_but(&mut admin, &owner, general, &[&bob]).await;
+    let head = admin.head().await.sequence;
     alongside(&mut owner_peer, ann_peer.at_head(head)).await;
     drop(owner_peer);
 
-    let week = 8 * 24 * HOUR_MS;
+    let week = WEEK_AND_A_DAY_MS;
     ann_peer.clock_ahead_ms = week;
     ann_peer.engine.tick(ann_peer.clock());
     ann_peer
@@ -3496,11 +3587,11 @@ async fn an_administrator_left_alone_makes_two_moderators_and_private_channels_g
             ann_peer
                 .engine
                 .send_text(general, "still there?", ann_peer.clock());
-            ann_peer
-                .until(|e| matches!(e, Event::Failed { channel: Some(c), .. } if *c == general))
-                .await;
+            ann_peer.run_for(Duration::from_secs(1)).await;
+            assert!(ann_peer.engine.owner_away(general).unwrap().holds);
         }
     }
+    ann_peer.text(general, "still there?").await;
 }
 
 #[tokio::test]
@@ -3582,6 +3673,11 @@ async fn a_server_that_never_gives_the_stored_attestations_still_gets_the_warnin
         },
     )
     .await;
+    let signed_in = |e: &Event| matches!(e, Event::SignedIn { .. });
+    alongside(&mut owner_peer, bob_peer.until(signed_in)).await;
+    alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(2))).await;
+    bob_peer.clock_ahead_ms += TEN_MINUTES_MS;
+    bob_peer.engine.tick(bob_peer.clock());
     alongside(
         &mut owner_peer,
         bob_peer.until(|e| *e == Event::Notice(Notice::Trust(Trust::Warn))),
@@ -3715,32 +3811,111 @@ async fn a_text_sent_before_the_stored_attestations_load_waits_for_them() {
 }
 
 #[tokio::test]
-async fn a_text_sent_before_a_pause_is_known_is_refused_once_it_is() {
+async fn a_text_sent_before_a_pause_is_known_waits_once_it_is() {
     let (server, owner, mut owner_peer, bob_peer, general) = with_bob().await;
     make_private(&server, &owner, general, bob_peer.engine.identity()).await;
     // A week on with no moderator heard from, Bob's app restarts and
-    // sends at once. The stored attestations never come, so the channel
-    // is ready long before the pause is known.
-    let double = Double {
-        ignore_attestations: true,
-        ..Double::default()
-    };
-    let mut bob_peer = reconnect(&server, bob_peer, 8 * 24 * HOUR_MS, double).await;
+    // sends at once. The stored attestations take ten minutes, so the
+    // channel is ready long before the pause is known.
+    let mut bob_peer = reconnect(&server, bob_peer, WEEK_AND_A_DAY_MS, slow_to_say()).await;
+    bob_peer.engine.stop_while_away(true);
     bob_peer
         .engine
         .send_text(general, "anyone?", bob_peer.clock());
-    alongside(
-        &mut owner_peer,
-        bob_peer.until(|e| matches!(e, Event::Failed { channel: Some(c), .. } if *c == general)),
-    )
-    .await;
-    alongside(&mut bob_peer, owner_peer.run_for(Duration::from_secs(2))).await;
+    alongside(&mut owner_peer, bob_peer.until_held()).await;
+    bob_peer.clock_ahead_ms += TEN_MINUTES_MS;
+    bob_peer.engine.tick(bob_peer.clock());
+    let paused = |e: &Event| *e == Event::Notice(Notice::Trust(Trust::Paused));
+    alongside(&mut owner_peer, bob_peer.until(paused)).await;
+    waits(&mut owner_peer, &mut bob_peer, "anyone?").await;
+    // Not known yet isn't not seen: nobody is asked before it is known.
+    assert_eq!(bob_peer.engine.owner_away(general), None);
+    bob_peer.release_held().await;
+    waits(&mut owner_peer, &mut bob_peer, "anyone?").await;
+    assert!(bob_peer.engine.owner_away(general).unwrap().holds);
     assert!(
         !owner_peer
             .events
             .iter()
             .any(|e| matches!(e, Event::Message(m) if m.text == "anyone?"))
     );
+}
+
+const TEN_MINUTES_MS: u64 = 10 * 60 * 1000;
+
+/// A server that takes its time to say whom it saw.
+fn slow_to_say() -> Double {
+    Double {
+        hold_attestations: true,
+        ..Double::default()
+    }
+}
+
+#[tokio::test]
+async fn after_everybody_was_away_nobody_is_asked_while_a_slow_server_owes_who_was_seen() {
+    let (server, owner, mut owner_peer, bob_peer, general) = with_bob().await;
+    make_private(&server, &owner, general, bob_peer.engine.identity()).await;
+    // The owner is back before Bob, whose server is slow to say so.
+    attested_later(&server, &owner, &owner_peer, WEEK_AND_A_DAY_MS).await;
+    let mut bob_peer = reconnect(&server, bob_peer, WEEK_AND_A_DAY_MS, slow_to_say()).await;
+    alongside(&mut owner_peer, bob_peer.until_held()).await;
+    let clock = bob_peer.clock();
+    bob_peer.engine.send_text(general, "back again", clock);
+    bob_peer.clock_ahead_ms += TEN_MINUTES_MS;
+    bob_peer.engine.tick(bob_peer.clock());
+    waits(&mut owner_peer, &mut bob_peer, "back again").await;
+    assert_eq!(bob_peer.engine.owner_away(general), None);
+    bob_peer.release_held().await;
+    alongside(&mut owner_peer, bob_peer.text(general, "back again")).await;
+    assert_eq!(bob_peer.engine.owner_away(general), None);
+}
+
+#[tokio::test]
+async fn the_owner_back_after_a_week_is_asked_nothing_and_sends_at_once() {
+    let (server, owner, owner_peer, mut bob_peer, general) = with_bob().await;
+    make_private(&server, &owner, general, bob_peer.engine.identity()).await;
+    let mut owner_peer = reconnect(&server, owner_peer, WEEK_AND_A_DAY_MS, slow_to_say()).await;
+    alongside(&mut bob_peer, owner_peer.until_held()).await;
+    let clock = owner_peer.clock();
+    owner_peer.engine.send_text(general, "I'm back", clock);
+    assert_eq!(owner_peer.engine.owner_away(general), None);
+    alongside(&mut bob_peer, owner_peer.text(general, "I'm back")).await;
+    owner_peer.clock_ahead_ms += TEN_MINUTES_MS;
+    owner_peer.engine.tick(owner_peer.clock());
+    let clock = owner_peer.clock();
+    owner_peer.engine.send_text(general, "still here", clock);
+    assert_eq!(owner_peer.engine.owner_away(general), None);
+    alongside(&mut bob_peer, owner_peer.text(general, "still here")).await;
+    let warned = |e: &Event| matches!(e, Event::Notice(Notice::Trust(_)));
+    assert!(!owner_peer.events.iter().any(warned));
+}
+
+#[tokio::test]
+async fn a_text_sent_in_a_group_before_a_pause_is_known_waits_too() {
+    let (server, _owner, mut owner_peer, _, mut bob_peer, space, chat) = group_conversation().await;
+    let group = bob_peer.in_space(space).snapshot();
+    let mut bob_peer = reconnect(&server, bob_peer, WEEK_AND_A_DAY_MS, slow_to_say()).await;
+    let signed_in = |e: &Event| matches!(e, Event::SignedIn { .. });
+    bob_peer.until(signed_in).await;
+    let mut group = Engine::restore(&group, DOMAIN).unwrap();
+    group.stop_while_away(true);
+    group.open_space(bob_peer.clock());
+    let now = bob_peer.clock();
+    group.send_text(chat, "anyone?", now);
+    bob_peer.spaces.push(group);
+    let run = bob_peer.run_for(Duration::from_secs(3));
+    alongside(&mut owner_peer, run).await;
+    bob_peer.clock_ahead_ms += TEN_MINUTES_MS;
+    let now = bob_peer.clock();
+    bob_peer.in_space(space).tick(now);
+    let paused = |e: &Event| *e == Event::Notice(Notice::Trust(Trust::Paused));
+    alongside(&mut owner_peer, bob_peer.until_in(space, paused)).await;
+    assert_eq!(bob_peer.in_space(space).owner_away(chat), None);
+    bob_peer.release_held().await;
+    alongside(&mut bob_peer, owner_peer.run_for(Duration::from_secs(2))).await;
+    let came = |(_, e): &(u64, Event)| matches!(e, Event::Message(m) if m.text == "anyone?");
+    assert!(!owner_peer.space_events.iter().any(came));
+    assert!(bob_peer.in_space(space).owner_away(chat).unwrap().holds);
 }
 
 /// The epoch of `channel`'s group on the server.

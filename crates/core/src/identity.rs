@@ -2,6 +2,8 @@
 //! recovery key, and the rules a client follows to track another user's
 //! identity over time (pinning, rotation, disputes).
 
+mod held;
+
 use std::collections::BTreeSet;
 
 use hkdf::Hkdf;
@@ -15,6 +17,8 @@ use zeroize::Zeroizing;
 
 use crate::address::Address;
 use crate::keys::{KeyError, PublicKey, Purpose, SigningKey};
+
+pub use held::{Compared, Held, compare};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum IdentityError {
