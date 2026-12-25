@@ -473,7 +473,7 @@ function hears(identity: string): boolean {
 function doorFor(identity: string, address: string): string | null {
   const home = saved?.home;
   if (!home || movedTo() || domainOf(address) === serverName(home) || !hears(identity)) return null;
-  return unseen().some((n) => n.hold && (n.next === identity || n.old === identity)) ? null : doorOf(home);
+  return unseen().some((n) => holdsBack(n) && (n.next === identity || n.old === identity)) ? null : doorOf(home);
 }
 
 /// Whether strangers don't get in at this account's home, so that friends
@@ -8851,7 +8851,7 @@ function unseen(): Saved["keyNotices"] {
 }
 
 function shownChange(n: Saved["keyNotices"][number]): KeyChange {
-  return { identity: hexOf(n.next), old: hexOf(n.old), name: n.name, hold: n.hold };
+  return { identity: hexOf(n.next), old: hexOf(n.old), name: n.name, hold: holdsBack(n), verified: n.hold };
 }
 
 function contacts(): Contacts {
@@ -8881,6 +8881,10 @@ function keyChangeIn(key: string): KeyChange | null {
 /// The other person's identity key, base64url, for a contact check.
 function contactKey(hex: string): string {
   const identity = b64OfHex(hex);
+/// Whether nothing is sent to them until the person answered `n`: they were
+/// verified before, or the person chose so for every friend.
+const holdsBack = (n: Saved["keyNotices"][number]) => n.hold || strict("anyKeyChange");
+
   if (!identity || !me) throw new Problem("That person can't be checked.");
   if (identity === me.identity) throw new Problem("That's you.");
   return identity;

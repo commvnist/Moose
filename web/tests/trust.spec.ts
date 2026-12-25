@@ -404,3 +404,52 @@ test("nothing is said of an owner away for a day, of the server of a chat across
   });
 });
 
+test("a friend's changed keys hold messages back only for whoever chose so for every friend", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const server = new Server(browser, "strict", PORT + 350);
+  try {
+    await server.start();
+    const ada = await server.founded("Book club", "Ada");
+    const invite = await inviteOf(ada);
+    const [ben, cleo] = await Promise.all(["Ben", "Cleo"].map((name) => server.joined(invite, "Book club", name)));
+    for (const name of ["ben", "cleo"]) await adds(ada, `${name}@${server.host}`);
+    for (const page of [ben, cleo]) {
+      await accepts(page, "Ada");
+      await befriended(page, "Ada");
+      await page.getByRole("region", { name: "Your friends" }).getByRole("button", { name: "Message" }).click();
+      await expect(page.getByRole("textbox", { name: "Message Ada" })).toBeEnabled();
+    }
+    await chooses(ben, "anyKeyChange");
+
+    // She makes a passkey with her new keys.
+    const cdp = await ada.context().newCDPSession(ada);
+    await cdp.send("WebAuthn.enable");
+    await cdp.send("WebAuthn.addVirtualAuthenticator", {
+      options: { protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true, hasPrf: true },
+    });
+    await ada.getByRole("region", { name: "Finish setting up" }).getByRole("button", { name: "Show key" }).click();
+    const key = ada.getByRole("dialog", { name: "Save your recovery key" });
+    const recovery = (await key.locator("code.recovery-key").textContent())!.trim();
+    await key.getByRole("button", { name: "Close" }).click();
+    await ada.getByRole("button", { name: "Settings", exact: true }).or(ada.getByRole("button", { name: /^Your status and settings/ })).first().click();
+    const settings = ada.getByRole("dialog", { name: "Settings", exact: true });
+    await settings.getByRole("button", { name: "Account", exact: true }).click();
+    await settings.getByRole("button", { name: "Change keys…" }).click();
+    const dialog = ada.getByRole("dialog", { name: "Change keys" });
+    await dialog.getByLabel("New password").fill("staple horse battery");
+    await dialog.getByLabel("Recovery key").fill(recovery);
+    await dialog.getByRole("button", { name: "Change keys" }).click();
+    await expect(dialog).toHaveCount(0, { timeout: 60_000 });
+
+    const changed = (page: Page) => page.getByRole("status").filter({ hasText: "Ada's safety number changed" });
+    await expect(changed(ben)).toBeVisible({ timeout: 60_000 });
+    await expect(ben.getByRole("textbox", { name: "Message Ada" })).toBeDisabled();
+    await shot(ben, "strict-key-change");
+    await expect(changed(cleo)).toBeVisible({ timeout: 60_000 });
+    await expect(cleo.getByRole("textbox", { name: "Message Ada" })).toBeEnabled();
+    await changed(ben).getByRole("button", { name: "Continue" }).click();
+    await expect(ben.getByRole("textbox", { name: "Message Ada" })).toBeEnabled();
+  } finally {
+    await server.stop();
+  }
+});

@@ -1452,9 +1452,11 @@ export interface KeyChange {
   identity: string;
   old: string;
   name: string;
-  /// They had been verified: nothing is sent in their direct
-  /// conversation until this is acknowledged.
+  /// Nothing is sent in their direct conversation until this is
+  /// acknowledged: they had been `verified`, or the person chose so for every
+  /// friend.
   hold: boolean;
+  verified: boolean;
 }
 
 /// What a server's machine says of itself. Times in Unix seconds, 0 or ""
