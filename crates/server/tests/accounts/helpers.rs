@@ -104,6 +104,18 @@ impl Case {
         self.http.post("/v1/helpers/ask", body).await
     }
 
+    /// Has enough friends say yes, waits, and has them pass on their shares.
+    async fn has_all_passed_on(&self) {
+        self.asks().await;
+        for slot in 0..3 {
+            assert_eq!(self.says(slot, "yes").await, 200);
+        }
+        self.later("7 days").await;
+        for slot in 0..3 {
+            assert_eq!(self.passes(slot).await, 204);
+        }
+    }
+
     async fn asks(&self) -> Value {
         let reply = self.asks_as("owner", self.asks.0, now()).await;
         assert_eq!(reply.status, 200, "{:?}", reply.body);
@@ -438,6 +450,114 @@ async fn no_time_a_request_can_say_tells_who_has_helpers() {
             assert_eq!(reply.body, expected, "{name} {asked}");
         }
     }
+}
+
+/// The same steps with a name nobody has, an account without helpers and one
+/// with some: no order of requests and times has them answered otherwise.
+#[tokio::test]
+async fn whatever_is_asked_and_when_the_answer_is_the_same_without_a_yes() {
+    let case = case(3).await;
+    let without = self::case(3).await;
+    let recovery = &without.owner.recovery;
+    assert_eq!(without.drops(None, Some(recovery)).await, 204);
+    let day = 24 * 3600;
+    let now = now() as i64;
+    // What goes by first, whose token, and how long ago it says it was made.
+    let steps = [
+        ("0 days", 1, 30 * day - 60),
+        ("2 minutes", 1, 30 * day - 60),
+        ("0 days", 1, 30 * day + 60),
+        ("0 days", 1, 0),
+        ("0 days", 2, 0),
+        ("3 days", 2, 3 * day),
+        ("0 days", 2, 0),
+        ("40 days", 2, 0),
+        ("0 days", 2, 43 * day),
+        ("0 days", 2, -5 * day),
+        ("0 days", 1, 29 * day),
+    ];
+    for (nth, (goes_by, whose, ago)) in steps.into_iter().enumerate() {
+        for case in [&case, &without] {
+            case.later(goes_by).await;
+        }
+        let mut answers = Vec::new();
+        for (case, name) in [(&case, "owner"), (&without, "owner"), (&case, "nobody")] {
+            let began = std::time::Instant::now();
+            let reply = case.asks_as(name, [whose; 32], now - ago).await;
+            assert_eq!(reply.status, 200);
+            // Nor does the time it takes tell.
+            assert!(began.elapsed().as_millis() >= 100, "{:?}", began.elapsed());
+            answers.push(reply.body);
+        }
+        let expected = json!({
+            "ended": ago >= 30 * day, "yes": 0, "needed": null, "ready_at": null, "given": null
+        });
+        assert_eq!(answers, vec![expected; 3], "step {nth}");
+    }
+    // Nor does a yes that was taken back.
+    case.asks().await;
+    assert_eq!(case.says(0, "yes").await, 200);
+    assert_eq!(case.says(0, "no").await, 204);
+    assert_eq!(
+        case.asks().await,
+        case.asks_as("nobody", [6; 32], now).await.body
+    );
+}
+
+#[tokio::test]
+async fn once_the_shares_went_out_every_device_is_told_until_the_recovery_key_is_replaced() {
+    let case = case(4).await;
+    let phone = token_of(&password_login(&case.http, "owner", "pw").await);
+    case.has_all_passed_on().await;
+    let given = "friends-given";
+    assert!(!case.notices(&case.token).await.contains(&given.to_owned()));
+    assert_ne!(case.asks().await["given"], Value::Null);
+    // It is too late to be told that it can be stopped.
+    assert_eq!(case.notices(&case.token).await, [given]);
+    assert!(case.notices(&phone).await.contains(&given.to_owned()));
+    assert_eq!(case.held().await["gives_at"], Value::Null);
+
+    // "Stop it" of a device that didn't know yet hides nothing.
+    let stopped = case.http.post_as("/v1/account/helpers/stop", &phone).await;
+    assert_eq!(stopped.status, 204);
+    assert_eq!(case.asks().await["ended"], true);
+    assert_eq!(case.notices(&case.token).await, [given]);
+    // One device's answer is for that one alone.
+    let listed = case.http.get_as("/v1/account/notices", &phone).await.body;
+    let ids: Vec<i64> = listed["notices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"].as_i64().unwrap())
+        .collect();
+    let seen = json!({ "ids": ids });
+    case.http
+        .post_json_as("/v1/account/notices/seen", &phone, seen)
+        .await;
+    assert_eq!(case.notices(&phone).await, Vec::<String>::new());
+    assert_eq!(case.notices(&case.token).await, [given]);
+
+    // New keys keep the recovery key; a new recovery key ends it.
+    let renewed = Person {
+        identity: SigningKey::generate(),
+        device: SigningKey::generate(),
+        recovery: RecoveryKey::parse(&case.owner.recovery.to_display()).unwrap(),
+    };
+    let address = case.address.to_string();
+    let recovery = &case.owner.recovery;
+    let change = key_change(&case.owner, &renewed, &address, recovery, Some("new"));
+    let changed = rotate(&case.http, &case.token, &change).await.0;
+    assert_eq!(changed.status, 204, "{:?}", changed.body);
+    assert_eq!(case.notices(&case.token).await, [given]);
+    let stored = signed_document(&case.http, "owner").await;
+    let new = RecoveryKey::generate();
+    let next =
+        moose_core::identity::change_recovery(&renewed.identity, &stored, recovery, &new, now())
+            .unwrap();
+    assert_eq!(prove(&case.http, &case.token, &renewed.device).await, 204);
+    let put = put_identity(&case.http, &case.token, &next).await;
+    assert_eq!(put.status, 204, "{:?}", put.body);
+    assert_eq!(case.notices(&case.token).await, Vec::<String>::new());
 }
 
 #[tokio::test]

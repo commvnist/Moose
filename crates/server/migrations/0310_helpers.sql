@@ -26,6 +26,7 @@ CREATE TABLE helper_slots (
 -- New devices that ask for an account. `id` is made of a secret that the
 -- device alone has. `first_yes`: when a friend first said that it is the
 -- person, from which the account's devices have 7 days to stop it.
+-- `given_at`: when the shares were first handed to the device.
 CREATE TABLE helper_requests (
     name TEXT NOT NULL REFERENCES home_accounts ON DELETE CASCADE ON UPDATE CASCADE,
     id BYTEA NOT NULL CHECK (length(id) = 32),
@@ -38,6 +39,7 @@ CREATE TABLE helper_requests (
     asked_at TIMESTAMPTZ NOT NULL,
     put_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     first_yes TIMESTAMPTZ,
+    given_at TIMESTAMPTZ,
     ended BOOLEAN NOT NULL DEFAULT false,
     PRIMARY KEY (name, id)
 );

@@ -6,10 +6,12 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::Next;
+use axum::response::Response;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_core::account::RecoveryOrder;
@@ -157,7 +159,7 @@ pub async fn get(
     let mut tx = app.pool.begin().await?;
     let gives_at: Option<i64> = sqlx::query_scalar(
         "SELECT extract(epoch FROM min(first_yes) + make_interval(days => $2))::bigint
-         FROM helper_requests WHERE name = $1 AND NOT ended",
+         FROM helper_requests WHERE name = $1 AND NOT ended AND given_at IS NULL",
     )
     .bind(&name)
     .bind(WAIT_DAYS)
@@ -282,7 +284,8 @@ pub async fn undo(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Sta
 }
 
 /// `POST /v1/account/helpers/stop`: "Not me". A session is enough, as this
-/// gives nothing away.
+/// gives nothing away. What was handed out before stays handed out, and the
+/// notice of it (`GIVEN`).
 pub async fn stop(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<StatusCode, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
     let mut tx = app.pool.begin().await?;
@@ -309,8 +312,10 @@ pub struct Ask {
     pub asked: i64,
 }
 
-/// What came of a request. The same for a name nobody has, an account
-/// without helpers and one whose helpers said nothing yet.
+/// What came of a request. Until a friend said yes to it, it depends on the
+/// request's own words alone: `ended` where it says it was made too long ago,
+/// and else nothing. So it is the same for a name nobody has, an account
+/// without helpers and one with some (`said`).
 #[derive(Deserialize, Serialize, Debug, Default, PartialEq)]
 pub struct Asked {
     /// Stopped, over, or somebody signed in: it can't go on.
@@ -323,6 +328,15 @@ pub struct Asked {
     pub ready_at: Option<i64>,
     /// Once enough shares were passed on.
     pub given: Option<Given>,
+}
+
+impl Asked {
+    fn over() -> Self {
+        Asked {
+            ended: true,
+            ..Asked::default()
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize, Debug, PartialEq)]
@@ -346,74 +360,79 @@ pub async fn ask(
     let id = helpers::request_id(&bytes(&body.token)?);
     let key: [u8; 32] = bytes(&body.key)?;
     let proof: [u8; 32] = bytes(&body.proof)?;
-    let over = Asked {
-        ended: true,
-        ..Asked::default()
-    };
-    // Before the account is looked at, so that the answer doesn't say
-    // whether it has helpers.
+    // By what the request itself says alone, before the account is looked at.
     let now = now_seconds() as i64;
     if body.asked <= now - i64::from(REQUEST_DAYS) * 24 * 3600 {
-        return Ok(Json(over));
+        return Ok(Json(Asked::over()));
     }
     // An earlier time only has a friend's app look back further.
     let asked = body.asked.min(now);
     let mut tx = app.pool.begin().await?;
     let set = settled(&mut tx, &name).await?;
-    let held: Option<(bool, bool, Option<i64>)> = sqlx::query_as(
-        "SELECT ended OR asked_at < now() - make_interval(days => $3),
-                coalesce(first_yes + make_interval(days => $4) <= now(), false),
-                extract(epoch FROM first_yes + make_interval(days => $4))::bigint
-         FROM helper_requests WHERE name = $1 AND id = $2",
+    let mut given = false;
+    let answer = match said(&mut tx, &name, &id, set.as_ref()).await? {
+        Some(answer) => {
+            given = answer.given.is_some() && note_given(&mut tx, &name, &id).await?;
+            answer
+        }
+        // As for a name nobody has, whatever is kept here of the request.
+        None => {
+            if set.is_some() {
+                let ip = client_ip(app.config.behind_proxy, peer, &headers);
+                let site = network_hash(&app, &name, &format!("helpers {}", community::site(ip)));
+                let wide = network_hash(&app, &name, &format!("helpers {}", community::wide(ip)));
+                keep_request(&mut tx, &name, &id, [&key, &proof], [&site, &wide], asked).await?;
+            }
+            Asked::default()
+        }
+    };
+    tx.commit().await?;
+    if given {
+        tell_account(&app, &name, Kind::Friends, &[]).await;
+    }
+    Ok(Json(answer))
+}
+
+/// What came of a request that a friend said yes to; none for every other,
+/// which is answered as if the account had no helpers, or there were none.
+/// Whether it was made too long ago isn't said here either: the row's time
+/// isn't the one that a request says.
+async fn said(
+    tx: &mut PgConnection,
+    name: &str,
+    id: &[u8; 32],
+    set: Option<&Set>,
+) -> Result<Option<Asked>, Failure> {
+    let held: Option<(bool, bool, i64)> = sqlx::query_as(
+        "SELECT ended, first_yes + make_interval(days => $3) <= now(),
+                extract(epoch FROM first_yes + make_interval(days => $3))::bigint
+         FROM helper_requests WHERE name = $1 AND id = $2 AND first_yes IS NOT NULL",
     )
-    .bind(&name)
+    .bind(name)
     .bind(id.as_slice())
-    .bind(REQUEST_DAYS)
     .bind(WAIT_DAYS)
     .fetch_optional(&mut *tx)
     .await?;
-    let (ready, ready_at) = match (held, &set) {
-        (Some((true, ..)), _) => return Ok(Json(over)),
-        (Some((_, ready, ready_at)), Some(_)) => (ready, ready_at),
-        (None, Some(_)) => {
-            let ip = client_ip(app.config.behind_proxy, peer, &headers);
-            let site = network_hash(&app, &name, &format!("helpers {}", community::site(ip)));
-            let wide = network_hash(&app, &name, &format!("helpers {}", community::wide(ip)));
-            make_room(&mut tx, &name, &site, &wide).await?;
-            sqlx::query(
-                "INSERT INTO helper_requests (name, id, key, proof, site, wide, asked_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, to_timestamp($7))",
-            )
-            .bind(&name)
-            .bind(id.as_slice())
-            .bind(key.as_slice())
-            .bind(proof.as_slice())
-            .bind(&site)
-            .bind(&wide)
-            .bind(asked as f64)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            return Ok(Json(Asked::default()));
-        }
-        (_, None) => return Ok(Json(Asked::default())),
+    let (ready, ready_at, set) = match (held, set) {
+        (None, _) => return Ok(None),
+        (Some((false, ready, ready_at)), Some(set)) => (ready, ready_at, set),
+        (Some(_), _) => return Ok(Some(Asked::over())),
     };
-    let set = set.expect("matched above");
-    let shares: Vec<(i16, Option<Vec<u8>>)> = sqlx::query_as(
+    let answers: Vec<(i16, Option<Vec<u8>>)> = sqlx::query_as(
         "SELECT slot, passed FROM helper_answers WHERE name = $1 AND request = $2 ORDER BY slot",
     )
-    .bind(&name)
+    .bind(name)
     .bind(id.as_slice())
     .fetch_all(&mut *tx)
     .await?;
-    let yes = shares.len() as i64;
-    let shares: Vec<(i16, String)> = shares
+    let yes = answers.len() as i64;
+    let shares: Vec<(i16, String)> = answers
         .into_iter()
         .filter_map(|(slot, passed)| Some((slot, B64.encode(passed?))))
         .collect();
     let given = if ready && shares.len() >= set.needed as usize {
         let boxes: Vec<u8> = sqlx::query_scalar("SELECT boxes FROM helper_sets WHERE name = $1")
-            .bind(&name)
+            .bind(name)
             .fetch_one(&mut *tx)
             .await?;
         Some(Given {
@@ -424,14 +443,70 @@ pub async fn ask(
     } else {
         None
     };
-    tx.commit().await?;
-    Ok(Json(Asked {
+    Ok(Some(Asked {
         ended: false,
         yes,
-        needed: (yes > 0).then_some(set.needed),
-        ready_at,
+        needed: Some(set.needed),
+        ready_at: Some(ready_at),
         given,
     }))
+}
+
+/// Notes that the shares of a request went out, from which its device can
+/// have the recovery key: no stop takes that back. Whether it was the first
+/// time.
+async fn note_given(tx: &mut PgConnection, name: &str, id: &[u8; 32]) -> Result<bool, Failure> {
+    let first = sqlx::query(
+        "UPDATE helper_requests SET given_at = now()
+         WHERE name = $1 AND id = $2 AND given_at IS NULL",
+    )
+    .bind(name)
+    .bind(id.as_slice())
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+    if first {
+        note(tx, name, GIVEN, &[]).await?;
+        settle_notice(tx, name).await?;
+    }
+    Ok(first)
+}
+
+/// Keeps a request until a friend looks for it, unless it is here already.
+async fn keep_request(
+    tx: &mut PgConnection,
+    name: &str,
+    id: &[u8; 32],
+    [key, proof]: [&[u8; 32]; 2],
+    [site, wide]: [&[u8]; 2],
+    asked: i64,
+) -> Result<(), Failure> {
+    let here: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM helper_requests WHERE name = $1 AND id = $2)",
+    )
+    .bind(name)
+    .bind(id.as_slice())
+    .fetch_one(&mut *tx)
+    .await?;
+    if here {
+        return Ok(());
+    }
+    make_room(tx, name, site, wide).await?;
+    sqlx::query(
+        "INSERT INTO helper_requests (name, id, key, proof, site, wide, asked_at)
+         VALUES ($1, $2, $3, $4, $5, $6, to_timestamp($7))",
+    )
+    .bind(name)
+    .bind(id.as_slice())
+    .bind(key.as_slice())
+    .bind(proof.as_slice())
+    .bind(site)
+    .bind(wide)
+    .bind(asked as f64)
+    .execute(tx)
+    .await?;
+    Ok(())
 }
 
 /// Has room for one more request nobody answered: the oldest of its site, of
@@ -767,8 +842,11 @@ async fn may_give(tx: &mut PgConnection, of: &Answering) -> Result<(), Failure> 
 // -- Shared steps ---------------------------------------------------------------
 
 /// Kinds of `account::AccountNotice`: friends were asked to give the account
-/// to a new device, and who can was changed.
+/// to a new device, a device was given all it needs for it, and who can give
+/// it was changed. The second stands on each device until it answers, or
+/// the recovery key is replaced.
 const ASKED: &str = "friends";
+pub(crate) const GIVEN: &str = "friends-given";
 const CHANGED: &str = "friends-changed";
 
 struct Set {
@@ -841,12 +919,14 @@ async fn drop_unanswered(tx: &mut PgConnection, name: &str) -> Result<(), Failur
     settle_notice(tx, name).await
 }
 
-/// "Friends were asked" goes with the last request it is about.
+/// "Friends were asked" goes with the last request it is about, and once
+/// that was given the account.
 async fn settle_notice(tx: &mut PgConnection, name: &str) -> Result<(), Failure> {
     sqlx::query(
         "DELETE FROM account_notices WHERE name = $1 AND kind = $2
            AND NOT EXISTS (SELECT 1 FROM helper_requests
-                           WHERE name = $1 AND first_yes IS NOT NULL AND NOT ended)",
+                           WHERE name = $1 AND first_yes IS NOT NULL AND NOT ended
+                             AND given_at IS NULL)",
     )
     .bind(name)
     .bind(ASKED)
@@ -906,6 +986,17 @@ pub(crate) async fn forget(tx: &mut PgConnection, name: &str) -> Result<(), Fail
     Ok(())
 }
 
+/// The recovery key that friends may have given to somebody is replaced: it
+/// opens nothing any more.
+pub(crate) async fn replaced(tx: &mut PgConnection, name: &str) -> Result<(), Failure> {
+    sqlx::query("DELETE FROM account_notices WHERE name = $1 AND kind = $2")
+        .bind(name)
+        .bind(GIVEN)
+        .execute(tx)
+        .await?;
+    Ok(())
+}
+
 /// Tells the account's sessions but `session`, once however often it
 /// happens before they answer.
 async fn note(
@@ -939,6 +1030,19 @@ pub async fn expire(pool: &PgPool) -> Result<(), ServerError> {
         .execute(pool)
         .await?;
     Ok(())
+}
+
+/// How long an answer takes at least. What is looked up for one name and not
+/// for another takes a few milliseconds, which would tell who has helpers.
+const STEP: Duration = Duration::from_millis(100);
+
+/// Has each answer go out at the end of a `STEP`, whatever it took to make.
+pub async fn evened(request: Request, next: Next) -> Response {
+    let began = tokio::time::Instant::now();
+    let response = next.run(request).await;
+    let steps = began.elapsed().as_millis() / STEP.as_millis() + 1;
+    tokio::time::sleep_until(began + STEP * steps as u32).await;
+    response
 }
 
 fn limit(app: &App, peer: SocketAddr, headers: &HeaderMap) -> Result<(), Failure> {

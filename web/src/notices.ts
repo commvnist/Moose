@@ -51,6 +51,7 @@ export interface NoticeItem {
 const ORDER = [
   "storage",
   // Someone else may be taking the account, and there is only so long.
+  "friends-given",
   "friends-asked",
   "password-reset",
   "friends-finish",
@@ -66,6 +67,7 @@ const ORDER = [
   "new-sign-in",
   // Someone's account may be given away for want of an answer.
   "friends-wrote",
+  "friends-helping",
   "key-doubt",
   "forgets-unvisited",
   "battery",

@@ -630,6 +630,7 @@ pub fn router(app: Arc<App>) -> Router {
                     "/v1/helpers/pass",
                     post(helpers::pass).options(account::invite_preflight),
                 )
+                .layer(axum::middleware::from_fn(helpers::evened))
                 .layer(axum::middleware::map_response(account::any_origin)),
         )
         .route("/v1/account/device-lock", put(device_lock::put))

@@ -3996,6 +3996,9 @@ pub async fn identity_put(
     if document.recovery != current.recovery || document.address != current.address {
         crate::helpers::forget(&mut tx, &name).await?;
     }
+    if document.recovery != current.recovery {
+        crate::helpers::replaced(&mut tx, &name).await?;
+    }
     for listing in [&current, &document] {
         crate::identity::note_listed(&mut tx, listing).await?;
     }
@@ -4337,9 +4340,11 @@ pub async fn rotate_finish(
     .execute(&mut *tx)
     .await?;
     crate::helpers::forget(&mut tx, &name).await?;
-    // New keys answer whatever was done with the old ones.
-    sqlx::query("DELETE FROM account_notices WHERE name = $1")
+    // New keys answer whatever was done with the old ones, but not who has
+    // the recovery key, which stays.
+    sqlx::query("DELETE FROM account_notices WHERE name = $1 AND kind <> $2")
         .bind(&name)
+        .bind(crate::helpers::GIVEN)
         .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM passkeys WHERE name = $1")

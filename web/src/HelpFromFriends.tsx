@@ -6,12 +6,15 @@ import { date } from "./dates";
 import type { Asking, HelpDoubt, HelpersRequest, HelpersScreen } from "./helpers";
 import { Setting } from "./Manage";
 import { useNotice } from "./notices";
+import { KeepsAsking } from "./HomeScreen";
 import { PasswordHint } from "./PasswordHint";
 import type { Friend, HomeScreen, Screen } from "./protocol";
 import { laterFor } from "./savedKey";
 import { client } from "./session";
-import { openSettings } from "./Settings";
+import { NewRecoveryKey } from "./profiles";
+import { ChangeKeys, openSettings } from "./Settings";
 import { SaveRecoveryKey } from "./Setup";
+import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, say } from "./ui/Notice";
@@ -59,6 +62,7 @@ const NONE: HelpersScreen = {
   givesAt: null,
   changed: [],
   asked: [],
+  handed: [],
   ownServer: false,
   candidates: [],
   helping: [],
@@ -299,9 +303,14 @@ export function HelpSetting({ hex, home }: { hex: string; home: HomeScreen }) {
 }
 
 export function HelpThem({ friend, home, onClose }: { friend: Friend; home: HomeScreen; onClose: () => void }) {
-  const { name, identity } = friend;
+  // Their keys may change while this is open.
+  const now = (is: (f: Friend) => boolean) => home.friends.find(is);
+  const { name, identity } = now((f) => f.identity === friend.identity) ?? now((f) => f.address === friend.address) ?? friend;
   const helping = helpersOf(home).helping.find((h) => h.identity === identity);
   const [step, setStep] = useState<"how" | "wrote" | "code" | "unsure" | "done">("how");
+  /// What the chat with them says of it: whether they wrote (null: it can't
+  /// be read), and when it was looked at.
+  const [chat, setChat] = useState<{ wrote: boolean | null; at: number }>({ wrote: false, at: 0 });
   const [code, setCode] = useState("");
   const [told, setTold] = useState(true);
   /// Their earlier request ended, and they asked again.
@@ -309,8 +318,8 @@ export function HelpThem({ friend, home, onClose }: { friend: Friend; home: Home
   const { busy, error, run } = useTry();
   const title = `Help ${name} get back in`;
 
-  const yes = async () => {
-    const answer = await tell<{ told: boolean }>({ do: "yes", friend: identity, code });
+  const yes = async (knows: number | null) => {
+    const answer = await tell<{ told: boolean }>({ do: "yes", friend: identity, code, knows });
     setTold(answer.told);
     setStep("done");
   };
@@ -322,6 +331,12 @@ export function HelpThem({ friend, home, onClose }: { friend: Friend; home: Home
             You said that it's {name}. Nothing happens before {day(helping?.givesAt ?? Date.now() + 7 * DAY_MS)}. After that, open the app
             once, and it does the rest. If something is unclear by then, it asks you first.
           </p>
+          {helping && helping.givesAt >= helping.endsAt && (
+            <Notice kind="warning">
+              That is too late: their code ends on {day(helping.endsAt)}. Ask {name} to press “Stop asking”, start again and read you the new
+              code.
+            </Notice>
+          )}
           {!told && <p>The app couldn't write to {name} yet, so tell them some other way that somebody asked.</p>}
           <p className="muted">If you have any doubt until then, take it back.</p>
           {step !== "done" && (
@@ -384,11 +399,12 @@ export function HelpThem({ friend, home, onClose }: { friend: Friend; home: Home
       <Dialog title={title} onClose={onClose} start="dialog">
         <div className="stack">
           <Notice kind="warning">
-            {name}'s account wrote to you after this began. Someone who can write to you isn't locked out, so somebody may be posing as{" "}
-            {name}.
+            {chat.wrote
+              ? `${name}'s account wrote to you after this began. Someone who can write to you isn't locked out, so somebody may be posing as ${name}.`
+              : `The app can't read your chat with ${name} now. ${name} may have written there that it isn't them. Help only if you're sure.`}
           </Notice>
           {error && <Notice kind="error">{error}</Notice>}
-          <FormEnd action="Help all the same" danger busy={busy && "Helping…"} cancel="Don't help" onCancel={onClose} onAction={() => void run(yes)} />
+          <FormEnd action="Help all the same" danger busy={busy && "Helping…"} cancel="Don't help" onCancel={onClose} onAction={() => void run(() => yes(chat.wrote ? chat.at : null))} />
         </div>
       </Dialog>
     );
@@ -400,13 +416,14 @@ export function HelpThem({ friend, home, onClose }: { friend: Friend; home: Home
         onSubmit={(e) => {
           e.preventDefault();
           void run(async () => {
-            const { wrote } = await tell<{ wrote: boolean }>({ do: "look", friend: identity, code });
-            if (wrote) setStep("unsure");
-            else await yes();
+            const said = await tell<typeof chat>({ do: "look", friend: identity, code });
+            setChat(said);
+            if (said.wrote === false) await yes(null);
+            else setStep("unsure");
           });
         }}
       >
-        <p>{name}'s new device shows a code. Have {name} read it to you, and type it here.</p>
+        <p>{name}'s new device shows a code. Have {name} open that page and read it to you, and type it here.</p>
         <label>
           <span>Code</span>
           <input
@@ -443,6 +460,27 @@ export function AskFriends({ name: given, fixed, onDone, onBack, onStopped }: { 
     return () => clearInterval(timer);
   }, []);
   const stop = () => run(async () => void (await tell({ do: "forget" }), setAsking(null)));
+  /// The ways out, on every page of this.
+  const leave = (
+    <button type="button" className="link" onClick={onBack} disabled={busy}>
+      Sign in another way
+    </button>
+  );
+  const stopAsking = (
+    <button
+      type="button"
+      className="link"
+      disabled={busy}
+      onClick={() =>
+        void (async () => {
+          const about = "The code is worth nothing then, and your friends have to say yes again to a new one.";
+          if (await ask({ title: "Stop asking your friends?", about, act: "Stop asking", keep: "Go on" })) await stop();
+        })()
+      }
+    >
+      Stop asking
+    </button>
+  );
 
   if (!asking) {
     return (
@@ -454,6 +492,7 @@ export function AskFriends({ name: given, fixed, onDone, onBack, onStopped }: { 
         }}
       >
         <p>If you chose friends for this before, they can give you your account back. It takes at least 7 days.</p>
+        <KeepsAsking />
         <label>
           <span>Your name here</span>
           <input
@@ -469,9 +508,7 @@ export function AskFriends({ name: given, fixed, onDone, onBack, onStopped }: { 
         <button className="primary" type="submit" disabled={busy || !name.trim()}>
           Ask your friends
         </button>
-        <button type="button" className="link" onClick={onBack} disabled={busy}>
-          Sign in another way
-        </button>
+        {leave}
       </form>
     );
   }
@@ -485,6 +522,7 @@ export function AskFriends({ name: given, fixed, onDone, onBack, onStopped }: { 
         <button type="button" className="primary" disabled={busy} onClick={() => void stop()}>
           Start again
         </button>
+        {leave}
       </div>
     );
   }
@@ -493,8 +531,8 @@ export function AskFriends({ name: given, fixed, onDone, onBack, onStopped }: { 
       e.preventDefault();
       await run(async () => {
         try {
-          await takeBack(password);
-          onDone();
+          if (await takeBack(password)) return onDone();
+          setAsking(await tell<Asking | null>({ do: "asking" }));
         } catch (problem) {
           if (!onStopped(problem)) throw problem;
         }
@@ -520,11 +558,19 @@ export function AskFriends({ name: given, fixed, onDone, onBack, onStopped }: { 
         <button className="primary" type="submit" disabled={busy || !password}>
           {busy ? "Getting your account back…" : "Get my account back"}
         </button>
+        {leave}
+        {stopAsking}
       </form>
     );
   }
   return (
     <div className="stack sign-in">
+      {asking.failed && (
+        <Notice kind="warning" still>
+          What your friends passed on doesn't open your account. Ask one more of them, or start again: press “Stop asking” and read all of
+          them the new code.
+        </Notice>
+      )}
       <p>
         Call or meet the friends you chose for {asking.address}, and read them this code. Don't write it to them: they won't help for a
         message.
@@ -537,14 +583,12 @@ export function AskFriends({ name: given, fixed, onDone, onBack, onStopped }: { 
           ? "Nobody has said yes yet."
           : `${asking.yes} of the ${asking.needed} you need said yes.${asking.readyAt ? ` You get your account on ${day(asking.readyAt)} at the soonest.` : ""}`}
       </p>
-      <p className="muted">They open your profile and choose “Help them get back in”. Come back here on this device: the code stays the same.</p>
+      <p className="muted">They open your profile and choose “Help them get back in”. Have this page open while you call. You can close it in between: the code stays
+        the same.</p>
+      <KeepsAsking asked />
       {error && <Notice kind="error">{error}</Notice>}
-      <button type="button" className="link" onClick={onBack} disabled={busy}>
-        Sign in another way
-      </button>
-      <button type="button" className="link" onClick={() => void stop()} disabled={busy}>
-        Stop asking
-      </button>
+      {leave}
+      {stopAsking}
     </div>
   );
 }
@@ -560,9 +604,19 @@ function goOn(step: typeof next) {
   for (const look of watching) look();
 }
 
-async function takeBack(password: string) {
-  const { done } = await tell<{ done: boolean }>({ do: "take", password });
+/// Answers whether the account is here; what is left of it goes on in the app.
+async function takeBack(password: string): Promise<boolean> {
+  const { done, failed } = await tell<{ done: boolean; failed?: true }>({ do: "take", password });
   if (done) goOn("key");
+  return !failed;
+}
+
+/// Somebody may have the recovery key: a new one, then new keys.
+function NewKeys({ screen, onClose }: { screen: Screen; onClose: () => void }) {
+  const [step, setStep] = useState<"make" | "save" | "keys">("make");
+  if (step === "make") return <NewRecoveryKey client={client} state={screen.recoveryState} onMade={() => setStep("save")} onClose={onClose} />;
+  if (step === "save") return <SaveRecoveryKey screen={screen} onClose={() => setStep("keys")} />;
+  return <ChangeKeys onClose={onClose} />;
 }
 
 function FinishBack({ home, onClose }: { home: HomeScreen; onClose: () => void }) {
@@ -609,13 +663,14 @@ const DOUBTS: Record<HelpDoubt, (name: string) => string> = {
   wrote: (name) => `${name}'s account wrote to you, though you're helping someone who says that ${name} is locked out. Call ${name} before you go on.`,
   untold: (name) => `You're helping ${name} get back in, but the app couldn't write to ${name} about it. Call ${name} before you go on.`,
   unread: (name) => `You're helping ${name} get back in, but the app can't read your chat with ${name}, who may have said that it isn't them. Call ${name} before you go on.`,
+  lists: (name) => `You're helping ${name} get back in, but some of your lists are lost: you may have taken it back on another device. Call ${name} before you go on.`,
 };
 
 const seen = (ids: number[]) => client.request({ op: "noticesSeen", ids });
 
 /// Once, in the app.
 export function HelperNotices({ screen, home }: { screen: Screen; home: HomeScreen }) {
-  const { set, ended, lapsed, givesAt, changed, asked, helping, finishing } = helpersOf(home);
+  const { set, ended, lapsed, givesAt, changed, asked, handed, helping, finishing } = helpersOf(home);
   const step = useSyncExternalStore(
     (look) => {
       watching.add(look);
@@ -631,6 +686,18 @@ export function HelperNotices({ screen, home }: { screen: Screen; home: HomeScre
   };
   const again = { label: "Choose again", dialog: (close: () => void) => <ChooseHelpers screen={screen} home={home} onClose={close} /> };
   useNotice(
+    handed.length > 0 && {
+      id: "friends-given",
+      level: "act",
+      name: "Your recovery key may be known",
+      text: "Whoever asked your friends for your account may have your recovery key now. Not you? Make a new one, then change your keys.",
+      actions: [
+        { label: "Make a new key", dialog: (close) => <NewKeys screen={screen} onClose={close} /> },
+        { label: "It was me", run: () => seen(handed) },
+      ],
+    },
+  );
+  useNotice(
     givesAt !== null && {
       id: "friends-asked",
       level: "act",
@@ -642,11 +709,12 @@ export function HelperNotices({ screen, home }: { screen: Screen; home: HomeScre
   );
   useNotice(
     givesAt === null &&
+      handed.length === 0 &&
       asked.length > 0 && {
         id: "friends-were-asked",
         level: "ask",
         name: "Your account was asked for",
-        text: "Friends of yours were asked to give your account to a new device. That is over: it got nothing. If it wasn't you, tell your friends.",
+        text: "Friends of yours were asked to give your account to a new device. That is over. If it wasn't you, tell your friends.",
         actions: [{ label: "OK", run: () => seen(asked) }],
       },
   );
@@ -713,7 +781,7 @@ export function HelperNotices({ screen, home }: { screen: Screen; home: HomeScre
         name: "Who can get you back in",
         text:
           left < set.needed + 1
-            ? `${left} of the ${set.friends.length} friends who can get you back in can still help.`
+            ? `${left} of the ${set.friends.length} friends who can get you back in can still help.${left < set.needed ? ` That's too few: ${set.needed} must agree. Choose again.` : ""}`
             : `${new Intl.ListFormat("en").format(runs)} can get you back in and now runs your server too. That still counts until you choose again.`,
         actions: [again, remove],
         later: laterFor,
@@ -734,5 +802,23 @@ export function HelperNotices({ screen, home }: { screen: Screen; home: HomeScre
   );
   if (step === "key" && screen.recoveryState !== "held") return <SaveRecoveryKey screen={screen} onClose={() => goOn("choose")} />;
   if (step && ended) return <ChooseHelpers screen={screen} home={home} onClose={() => goOn(null)} />;
+  return (
+    <>
+      {helping.map((h) => !h.doubt && <Helping key={h.identity} {...h} />)}
+    </>
+  );
+}
+
+/// Stands until this account's part is handed out: on the page, if not over
+/// the app.
+function Helping({ identity, name, givesAt }: HelpersScreen["helping"][number]) {
+  useNotice({
+    id: `friends-helping:${identity}`,
+    level: "ask",
+    name: `Helping ${name}`,
+    text: `You're helping ${name} get back in. Any doubt? Take it back before ${day(givesAt)}.`,
+    actions: [{ label: "Take it back", run: () => tell({ do: "no", friend: identity }) }],
+    later: () => 3 * DAY_MS,
+  });
   return null;
 }

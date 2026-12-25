@@ -232,7 +232,6 @@ import { matches, terms, words } from "./search";
 import { Views } from "./views";
 import { isEmoji, oneLine, type MemberStatus, type Presence, type StatusEntry } from "./status";
 import { Helpers, type HelperEntry } from "./helpers";
-import { P } from "./permissions";
 import { isStrict, STRICT_CHOICES, strictOf, type Strict, type StrictChoice, type StrictEntry } from "./strict";
 import { Statuses, type Place as StatusPlace } from "./statuses";
 import { end, Saver, type Keep } from "./saver";
@@ -10978,7 +10977,7 @@ const helpers = new Helpers({
     const c = saved?.home ? conns.get(saved.home) : undefined;
     return c?.signedIn && c.screen.view?.community ? ownsServer(c) : null;
   },
-  settled: async () => (await syncVault("helpers")) && vault.hasNewest("helpers"),
+  settled: async () => (await syncVault("helpers")) && (vault.hasNewest("helpers") || null),
   async wroteSince(identity, since) {
     const chat = chatWith(identity);
     if (!chat) return null;
@@ -11015,6 +11014,7 @@ const helpers = new Helpers({
   },
   nameHere: (typed) => namesHere(typed)[0] ?? "",
   signIn: (name, recovery, password, identity) => signInRecovery(name, recovery, password, undefined, identity),
+  isOtherKey: (error) => error instanceof Problem && error.code === NO_MATCH,
   replaceKeys: replaceAfterFriends,
   finishing: () => !!saved?.cameBack && saved.cameBack.identity === info(keysOf(saved).document).identity,
   push,
@@ -15030,6 +15030,8 @@ async function changeRecovery(typed: string) {
   }
   delete saved.recoveryChange;
   takeRecovery(sent);
+  // It answers that somebody may have the last one.
+  void readNotices();
   await adopt(stored);
   await persist();
   if (signedWith && Date.now() - signedWith.at < GIVEN_MS) await tookSignIn(signedWith.key);

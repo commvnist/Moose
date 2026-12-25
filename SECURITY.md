@@ -75,7 +75,10 @@ server sees is under [Security model](README.md#security-model).
   friend who was told the code can give the returning person a false account;
   comparing safety numbers with another friend shows it. A stolen device that
   is still signed in can stop such a request, and remove the friends after 7 days if
-  the person is signed in nowhere else. The reasons are in
+  the person is signed in nowhere else. A request can be stopped for 7 days at
+  least. Once the friends' parts are handed out it can't: whoever asked may have
+  the recovery key, and every device says so until that key is replaced, which
+  takes the old one. The reasons are in
   [record 0014](docs/adr/0014-getting-back-in-through-friends.md).
 - **Keys on Windows, macOS and in browsers** lie beside what they open, unless
   the person sets a lock. On Android and Linux the system keeps them by itself,

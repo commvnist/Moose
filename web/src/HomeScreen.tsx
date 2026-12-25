@@ -33,6 +33,20 @@ export function AddFirst({ link }: { link?: boolean }) {
   );
 }
 
+/// Before friends are asked for an account, which takes over 7 days: what asks
+/// for it is kept on this device alone.
+export function KeepsAsking({ asked }: { asked?: boolean }) {
+  if (!forgetsUnvisited) return null;
+  return asked ? (
+    <p>Open this page every few days until then, or this browser deletes your request.</p>
+  ) : (
+    <p>
+      Ask from {APP} on your Home Screen or Dock. In this browser, your request is deleted after 7 days without a visit: if you ask
+      here, open this page every few days.
+    </p>
+  );
+}
+
 const startsAlone = !inApp && matchMedia("(display-mode: standalone)").matches;
 
 /// On the first page of the app from a Home Screen, which has no address bar:

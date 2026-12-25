@@ -7968,6 +7968,13 @@ test("Safari's step comes before an account does, and outlives another card's â€
     await screen(joining, "94-safari-invite");
     await phones(joining, first, "94-phone-safari-invite");
     await joining.setViewportSize({ width: 1280, height: 720 });
+    // So does asking friends, which takes longer than that.
+    const asking = await safari.newPage();
+    await asking.goto(new URL(invite).origin);
+    await asking.getByRole("button", { name: "Lost everything? Ask your friends" }).click({ timeout: 30_000 });
+    await expect(asking.getByText("your request is deleted after 7 days without a visit")).toBeVisible();
+    await screen(asking, "94-safari-ask-friends");
+    await asking.close();
     // Whoever goes on here all the same is told until they put it off, and
     // nothing else put off hides it.
     await name.fill("Rey");
@@ -15118,6 +15125,18 @@ test("most of the friends someone chose give their account back after 7 days, an
     await again.getByRole("button", { name: "Mira has a new code" }).click();
     await again.getByRole("button", { name: "We met" }).click();
     await saysYes(ann, again);
+    // It stands with Ann until it is handed out, and can be taken back.
+    const stands = ann.getByRole("region", { name: "Helping Mira" });
+    await expect(stands.getByText("You're helping Mira get back in.")).toBeVisible({ timeout: 30_000 });
+    await screen(ann, "162-helping");
+    await stands.getByRole("button", { name: "Take it back" }).click();
+    await expect(stands).toHaveCount(0, { timeout: 30_000 });
+    expect(sql("SELECT count(*) FROM helper_answers")).toBe("0");
+    const once = await helps(ann);
+    await once.getByRole("button", { name: "We met" }).click();
+    await saysYes(ann, once);
+    // Each yes is told of once.
+    await expect(mira.getByRole("log").getByText("Someone who says they're you asked me for help")).toHaveCount(3, { timeout: 30_000 });
 
     // Whoever has the phone writes to Ben, whose app hears nothing of what
     // Mira's home makes of his yes: it stands, and Mira is told.
@@ -15197,11 +15216,11 @@ test("most of the friends someone chose give their account back after 7 days, an
     await writes("Ann", "that isn't me");
     expect(passed()).toBe("0");
     const later = async (page: Page) => {
-      type Entry = { id: string; addedAt: number; yesAt: number; toldAt: number };
+      type Entry = { id: string; addedAt: number; yesAt: number; since: number; toldAt: number };
       if (page.url() === "about:blank") await page.goto(origin);
       const list = (await keptAccount(page)).helpers as Entry[];
       const week = 8 * 86_400_000;
-      const set = list.map((e) => (e.yesAt ? { ...e, addedAt: e.addedAt + 1, yesAt: e.yesAt - week, toldAt: e.toldAt - week } : e));
+      const set = list.map((e) => (e.yesAt ? { ...e, addedAt: e.addedAt + 1, yesAt: e.yesAt - week, since: e.since - week, toldAt: e.toldAt - week } : e));
       await changeKept(page, { set: { helpers: set } });
     };
     const doubts = (page: Page) => page.getByRole("region", { name: "Helping Mira" });
@@ -15226,7 +15245,18 @@ test("most of the friends someone chose give their account back after 7 days, an
     });
     await expect.poll(passed, { timeout: 120_000 }).toBe("3");
 
+    // From here on nothing is left to stop: the phone is told so, whatever is
+    // pressed there.
+    await expect(asked.getByRole("button", { name: "Stop it" })).toBeVisible({ timeout: 30_000 });
     await fresh.reload();
+    await expect(fresh.getByRole("button", { name: "Stop asking" })).toBeVisible({ timeout: 30_000 });
+    await expect(fresh.getByRole("button", { name: "Sign in another way" })).toBeVisible();
+    const known = mira.getByRole("region", { name: "Your recovery key may be known" });
+    await expect(known.getByRole("button", { name: "Make a new key" })).toBeVisible({ timeout: 30_000 });
+    await expect(asked).toHaveCount(0);
+    await screen(mira, "161-key-may-be-known");
+    await mira.reload();
+    await expect(known).toBeVisible({ timeout: 30_000 });
     await fresh.getByLabel("New password").fill("staple battery horse");
     await screen(fresh, "157-account-given-back");
     await fresh.getByRole("button", { name: "Get my account back" }).click();
