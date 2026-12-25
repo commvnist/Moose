@@ -141,7 +141,7 @@ minute() { # what the machine does each minute
 before="$(newest)"
 sleep 1
 minute
-check "asked for a backup, the machine makes one" "[ '$before' != \"\$(newest)\" ] && [ ! -s '$WORK/stack/asked/backup' ] && [ -e '$WORK/stack/backups/'*Z/.auto-update ]"
+check "asked for a backup, the machine makes one" "[ '$before' != \"\$(newest)\" ] && [ ! -s '$WORK/stack/asked/backup' ] && [ -e \"\$(newest)/.auto-update\" ]"
 before="$(newest)"
 in_asked 'i=0; while [ $i -lt 200 ]; do echo "\$(reboot) ; rm -rf / $i" >> backup; echo x >> update; i=$((i+1)); done; head -c 10000000 /dev/zero >> update'
 minute; minute
