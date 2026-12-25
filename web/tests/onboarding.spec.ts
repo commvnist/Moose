@@ -7461,38 +7461,6 @@ test("messages disappear where someone who may turns it on, all there see it, an
   }
 });
 
-// E2E_OLD_APP: the web app of 0.9.2, built.
-test("someone whose app knows no timers reads on where messages disappear, and what they write there is kept as not sent", async ({ browser }) => {
-  test.skip(!process.env.E2E_OLD_APP, "needs the web app of 0.9.2");
-  test.setTimeout(240_000);
-  const { page: quinn, end } = await oneHome(browser, 75, "ot");
-  const contexts: BrowserContext[] = [];
-  try {
-    const made = await joinsQuilting(browser, quinn, "Pete", process.env.E2E_OLD_APP);
-    contexts.push(made.context);
-    const pete = made.page;
-    await send(pete, "written before");
-    await expect(log(quinn).getByText("written before")).toBeVisible({ timeout: 30_000 });
-    await setCommunityTimer(quinn, "1 day");
-    await send(quinn, "read by all");
-    await expect(log(pete).getByText("read by all")).toBeVisible({ timeout: 30_000 });
-    await send(pete, "not taken");
-    await expect(pete.getByText("Not sent", { exact: false }).first()).toBeVisible({ timeout: 30_000 });
-    await expect(pete.getByText("Update Moose to write here", { exact: false }).first()).toBeVisible();
-    await expect(log(pete).getByText("not taken")).toBeVisible();
-    await expect(log(quinn).getByText("not taken")).toHaveCount(0);
-    // It goes on, also after a new start.
-    await pete.reload();
-    await expect(log(pete).getByText("read by all")).toBeVisible({ timeout: 30_000 });
-    await expect(log(pete).getByText("not taken")).toBeVisible({ timeout: 30_000 });
-    await send(quinn, "and this");
-    await expect(log(pete).getByText("and this")).toBeVisible({ timeout: 30_000 });
-  } finally {
-    for (const context of contexts) await context.close();
-    await end();
-  }
-});
-
 /// Someone with a copy of the account's keys leaves the phone out of the
 /// home's document, without revoking it, and puts a move that lists the
 /// phone again where the laptop hears of it; the person refuses the move on
@@ -9940,7 +9908,7 @@ test("a recovery key saved in one tab is gone from the others", async ({ browser
 });
 
 test("an account goes back to the app before and forward again with its recovery key's copy, and one signed out there leaves none for the next person", async ({ browser }) => {
-  test.skip(!process.env.E2E_OLD_APP, "needs an older web app");
+  test.skip(!process.env.E2E_OLD_APP, "needs the web app of 0.15.2");
   test.setTimeout(240_000);
   const { page, origin, end } = await oneHome(browser, 114, "bk");
   const { context } = { context: page.context() };
@@ -10509,15 +10477,14 @@ test("a vault from an app that knew no counters gets them at the first start, an
 
 /// Quinn's home, and another server, at `rooks`, with the community Rook club:
 /// `joined` takes a page of Quinn's into it, and `shown` finds it in the rail.
-/// With `old`, that server is of another version, with its web app; with
-/// `peers`, the two reach each other.
-async function homeAndRooks(browser: Browser, port: number, name: string, old?: { program: string; app: string }, peers = false) {
+/// With `peers`, the two reach each other.
+async function homeAndRooks(browser: Browser, port: number, name: string, peers = false) {
   const s = { port: PORT + port + 1, domain: `${name}b.localhost`, db: `${DB}_${name}b` };
   const env: Record<string, string> = peers ? { MOOSE_PEER_ORIGINS: originsOf([{ domain: `${name}.localhost`, port: PORT + port }, s]) } : {};
   const home = await oneHome(browser, port, name, undefined, env);
   const origin = `http://${s.domain}:${s.port}`;
   freshDatabase(s.db);
-  const server = await startServer(s.db, s.domain, s.port, old ? { MOOSE_WEB_DIR: old.app } : env, old?.program);
+  const server = await startServer(s.db, s.domain, s.port, env);
   const contexts: BrowserContext[] = [];
   const end = async () => {
     for (const context of contexts) await context.close();
@@ -10527,7 +10494,7 @@ async function homeAndRooks(browser: Browser, port: number, name: string, old?: 
   try {
     const { context, page } = await person(browser);
     contexts.push(context);
-    await page.goto(setupLink(s.db, s.domain, origin, old?.program));
+    await page.goto(setupLink(s.db, s.domain, origin));
     await page.getByLabel("Community name").fill("Rook club");
     await page.getByLabel("What should people call you?").fill("Ruth");
     await page.getByLabel("Choose a password").fill("correct horse battery");
@@ -14903,98 +14870,57 @@ test("someone blocked sees no status in a shared community and offline in their 
   }
 });
 
-// -- Beside 0.9.2 -------------------------------------------------------------------
+// -- Beside 0.15.2 (rollback.spec.ts has the rest) ---------------------------------
 
-// MOOSE_OLD_SERVER: the server of 0.9.2.
-test("at a server of 0.9.2 people write as before, and the panel says that a status isn't shown there", async ({ browser }) => {
-  test.skip(!process.env.MOOSE_OLD_SERVER || !process.env.E2E_OLD_APP, "needs the server and the web app of 0.9.2");
+// E2E_OLD_APP: the web app of 0.15.2, built. MOOSE_OLD_SERVER: its server.
+test("a server of 0.15.2 is updated with a device closed, which reads all that was said before, during and after", async ({ browser }) => {
+  test.skip(!process.env.MOOSE_OLD_SERVER || !process.env.E2E_OLD_APP, "needs the server and the web app of 0.15.2");
   test.setTimeout(240_000);
-  const { page, ruth, joined, end } = await homeAndRooks(browser, 136, "so", { program: process.env.MOOSE_OLD_SERVER!, app: process.env.E2E_OLD_APP! });
+  const s = { port: PORT + 143, domain: "uc.localhost", db: `${DB}_uc` };
+  const origin = `http://${s.domain}:${s.port}`;
+  freshDatabase(s.db);
+  let server = await startServer(s.db, s.domain, s.port, { MOOSE_WEB_DIR: process.env.E2E_OLD_APP! }, process.env.MOOSE_OLD_SERVER!);
+  const contexts: BrowserContext[] = [];
   try {
-    await ruth.getByRole("button", { name: "Close" }).click();
-    await joined(page);
-    await send(page, "hello from a new app");
-    await expect(log(ruth).getByText("hello from a new app")).toBeVisible({ timeout: 60_000 });
-    await send(ruth, "hello from an old one");
-    await expect(log(page).getByText("hello from an old one")).toBeVisible({ timeout: 30_000 });
-    await choosesStatus(page, /^Do not disturb/);
-    await inStatusPanel(page, async (panel) => {
-      await expect(panel.getByText("Not shown in Rook club: its server needs an update.")).toBeVisible({ timeout: 30_000 });
-      await panel.getByRole("radio", { name: /^Appear offline/ }).check();
-      await expect(panel.getByText(/^sob\.localhost.* still shows you as online: it needs an update\.$/)).toBeVisible({ timeout: 30_000 });
-    });
-    await page.reload();
-    await goesTo(page, /^Rook club/);
-    await send(page, "still writing");
-    await expect(log(ruth).getByText("still writing")).toBeVisible({ timeout: 60_000 });
-    await expect(log(page).locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
-    await ownMark(page, "offline");
+    const { context, page } = await person(browser);
+    contexts.push(context);
+    await page.goto(setupLink(s.db, s.domain, origin, process.env.MOOSE_OLD_SERVER!));
+    await page.getByLabel("Community name").fill("Quilting");
+    await page.getByLabel("What should people call you?").fill("Quinn");
+    await page.getByLabel("Choose a password").fill("correct horse battery");
+    await page.getByRole("button", { name: "Create community" }).click();
+    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    const ruth = await joinsQuilting(browser, page, "Ruth", process.env.E2E_OLD_APP);
+    contexts.push(ruth.context);
+    await says(ruth.page, "first of all");
+    await says(page, "from before the update");
+    await page.goto("about:blank");
+    await says(ruth.page, "just before");
+
+    await stop(server);
+    server = await startServer(s.db, s.domain, s.port);
+    await ruth.context.unrouteAll();
+    await ruth.page.reload();
+    await goesTo(ruth.page, /^Quilting/);
+    await says(ruth.page, "during");
+    await ruth.page.goto("about:blank");
+    await page.goto(origin);
+    await goesTo(page, /^Quilting/);
+    for (const text of ["first of all", "from before the update", "just before", "during"]) await arrived(page, text);
+    await says(page, "from after the update");
+    await ruth.page.goto(origin);
+    await goesTo(ruth.page, /^Quilting/);
+    await arrived(ruth.page, "from after the update");
+    await says(ruth.page, "at last");
+    await arrived(page, "at last");
   } finally {
-    await end();
+    for (const context of contexts) await context.close();
+    await stop(server);
   }
 });
 
-for (const open of [true, false]) {
-  test(`a server of 0.9.2 is updated with a device ${open ? "open" : "closed"}, which reads all that was said before, during and after`, async ({ browser }) => {
-    test.skip(!process.env.MOOSE_OLD_SERVER || !process.env.E2E_OLD_APP, "needs the server and the web app of 0.9.2");
-    test.setTimeout(240_000);
-    const name = open ? "uo" : "uc";
-    const s = { port: PORT + (open ? 142 : 143), domain: `${name}.localhost`, db: `${DB}_${name}` };
-    const origin = `http://${s.domain}:${s.port}`;
-    const migrations = () => Number(execFileSync("psql", [databaseUrl(s.db), "-tAc", "SELECT count(*) FROM _sqlx_migrations"]));
-    freshDatabase(s.db);
-    let server = await startServer(s.db, s.domain, s.port, { MOOSE_WEB_DIR: process.env.E2E_OLD_APP! }, process.env.MOOSE_OLD_SERVER!);
-    const contexts: BrowserContext[] = [];
-    try {
-      const { context, page } = await person(browser);
-      contexts.push(context);
-      await page.goto(setupLink(s.db, s.domain, origin, process.env.MOOSE_OLD_SERVER!));
-      await page.getByLabel("Community name").fill("Quilting");
-      await page.getByLabel("What should people call you?").fill("Quinn");
-      await page.getByLabel("Choose a password").fill("correct horse battery");
-      await page.getByRole("button", { name: "Create community" }).click();
-      await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
-      const ruth = await joinsQuilting(browser, page, "Ruth", process.env.E2E_OLD_APP);
-      contexts.push(ruth.context);
-      await says(ruth.page, "first of all");
-      await says(page, "from before the update");
-      if (!open) await page.goto("about:blank");
-      await says(ruth.page, "just before");
-
-      const before = migrations();
-      await stop(server);
-      server = await startServer(s.db, s.domain, s.port);
-      expect(migrations()).toBeGreaterThan(before);
-      await ruth.context.unrouteAll();
-      await ruth.page.reload();
-      await goesTo(ruth.page, /^Quilting/);
-      await says(ruth.page, "during");
-      if (open) {
-        for (const text of ["just before", "during"]) await arrived(page, text);
-        await page.reload();
-      } else {
-        await ruth.page.goto("about:blank");
-        await page.goto(origin);
-      }
-      await goesTo(page, /^Quilting/);
-      for (const text of ["first of all", "from before the update", "just before", "during"]) await arrived(page, text);
-      await says(page, "from after the update");
-      if (!open) {
-        await ruth.page.goto(origin);
-        await goesTo(ruth.page, /^Quilting/);
-      }
-      await arrived(ruth.page, "from after the update");
-      await says(ruth.page, "at last");
-      await arrived(page, "at last");
-    } finally {
-      for (const context of contexts) await context.close();
-      await stop(server);
-    }
-  });
-}
-
-test("the web app of 0.9.2 opens an account whose saved lists this version wrote, and neither loses anything of the other's", async ({ browser }) => {
-  test.skip(!process.env.E2E_OLD_APP, "needs the web app of 0.9.2");
+test("the web app of 0.15.2 opens an account whose saved lists this version wrote, and neither loses anything of the other's", async ({ browser }) => {
+  test.skip(!process.env.E2E_OLD_APP, "needs the web app of 0.15.2");
   test.setTimeout(300_000);
   let app: string | null = null;
   const { page, origin, sql, signIn, end } = await oneHome(browser, 138, "ov", async (context) => {
@@ -15030,7 +14956,7 @@ test("the web app of 0.9.2 opens an account whose saved lists this version wrote
 
     app = process.env.E2E_OLD_APP!;
     const old = await signIn();
-    expect(await old.locator(".me-open").count()).toBe(0);
+    await ownMark(old, "dnd");
     await expect(log(old).getByText("from before")).toBeVisible({ timeout: 60_000 });
     await expect(memberAt(old, at("pete")).getByText("blocked")).toBeVisible({ timeout: 30_000 });
     await blocks(old, "rosa");
@@ -15452,7 +15378,7 @@ async function verifiedFriends(page: Page, address: string, others: Record<strin
 
 test("most of the friends someone chose give their account back after 7 days, and nobody else can take it so", async ({ browser }) => {
   test.setTimeout(900_000);
-  const home = await homeAndRooks(browser, 150, "fr", undefined, true);
+  const home = await homeAndRooks(browser, 150, "fr", true);
   const { page: quinn, origin, ruth, sql, restart } = home;
   const domain = new URL(origin).hostname;
   const contexts: BrowserContext[] = [];
