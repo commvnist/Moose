@@ -236,8 +236,8 @@ test("the desktop app says that its disk is nearly full, once until there is muc
 });
 
 test("a channel says whom it waits for, also once something is written there", async ({ page }) => {
-  const own = "Waiting for your other device to let this one in. If it isn't open, that takes a few seconds.";
-  const setting = "Setting up encryption for this conversation…";
+  const own = "Open Moose on your other device to see the messages here. You can already write.";
+  const setting = "Getting this chat ready…";
   await open(page, screen(undefined, { ready: [] }));
   await expect(page.getByText(setting)).toBeVisible();
   await show(page, { awaits: { 1: "ownDevice" } });
@@ -247,9 +247,9 @@ test("a channel says whom it waits for, also once something is written there", a
   await expect(page.getByText(own)).toHaveCount(1);
   await look(page, "120-waits-written");
   await show(page, { awaits: { 1: "others" } });
-  await expect(page.getByText("Waiting for the app of someone here to let this device in. That can take a minute.")).toBeVisible();
+  await expect(page.getByText("Someone's app is letting this device in. That can take a minute. You can already write.")).toBeVisible();
   await show(page, { awaits: {}, ready: [1] });
-  await expect(page.getByText(/^Waiting for (your|the)/)).toHaveCount(0);
+  await expect(page.getByText(/You can already write/)).toHaveCount(0);
 });
 
 test("a channel says who lists this device too, and what ends that", async ({ page }) => {
@@ -263,7 +263,7 @@ test("a channel says who lists this device too, and what ends that", async ({ pa
   await expect(page.getByText(kept)).toBeVisible();
   await look(page, "121-listed-too");
   await show(page, { awaits: { 1: { by: [] } }, waiting: [] });
-  await expect(page.getByText(/^Waiting for the app of someone here .* leave this community and join again\.$/)).toBeVisible();
+  await expect(page.getByText(/^Someone's app is letting .* leave this community and join again\.$/)).toBeVisible();
 });
 
 test("changes that weren't made are said one after the other, each until it was read", async ({ page }) => {
@@ -311,9 +311,9 @@ test("one thing at a time stands over a phone's messages", async ({ page }) => {
   await expect(card).toBeVisible();
   await expect(server).toHaveCount(0);
   await look("128-one-at-a-time-card");
-  // A banner in the chat goes before it too.
+  // A warning goes before it too.
   await show(page, { warning: "You're signed out." });
-  await expect(page.getByRole("main").getByText("You're signed out.")).toBeVisible();
+  await expect(page.getByRole("region", { name: "Warning" })).toBeVisible();
   await expect(card).toHaveCount(0);
   await show(page, { warning: null });
   await expect(card).toBeVisible();

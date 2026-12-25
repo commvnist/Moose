@@ -311,9 +311,9 @@ export function NewRecoveryKey({
           current key for this. The new one shows next for you to save.
         </p>
         <p>
-          The old key always opens copies made before now. Changing your keys makes what is in them useless for signing
-          in as you: do that next, under Settings › Account, if someone else may have it. In communities on other
-          servers the old key keeps some power even then, until you leave and join again.
+          The old key still opens copies made before now. If someone else may have it, change your keys next, under Settings ›
+          Privacy and security: what's in those copies can't sign in as you after that. In communities on other servers,
+          leave and join again too.
         </p>
         <p className="muted">
           Servers that haven't updated to this version yet won't let this account sign in after the change, until they
@@ -336,7 +336,7 @@ export function NewRecoveryKey({
               Without it, no one can change the recovery key, not even you: that keeps a stolen device from locking
               you out.
               {state !== "copy" &&
-                " If you lost it, look under Settings › Account on your other devices: one may still have it. If not, your password or passkey is your only way in, and only a new account has a recovery key again."}
+                " If you lost it, look under Settings › Privacy and security on your other devices: one may still have it. If not, your password or passkey is your only way in, and only a new account has a recovery key again."}
             </small>
           </label>
         )}

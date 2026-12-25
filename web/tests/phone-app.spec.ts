@@ -452,7 +452,7 @@ async function scans(page: Page, reader: "works" | "breaks" | "hangs" | "always 
   }, qr_svg(LINK));
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   const settings = page.getByRole("dialog", { name: "Settings" });
-  await settings.getByRole("button", { name: "Devices" }).click();
+  await settings.getByRole("button", { name: "Privacy and security" }).click();
   await settings.getByRole("button", { name: /Link a device/ }).click();
   const dialog = page.getByRole("dialog", { name: "Link a device" });
   const scan = dialog.getByRole("button", { name: "Scan the code" });
