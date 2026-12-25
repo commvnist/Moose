@@ -11,7 +11,7 @@
 //! than hidden, so the person is asked. [`Engine::stop_while_away`] never
 //! sends instead.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use moose_core::community::{Attested, Community, Id, sign_attestation, verify_attestation};
 use moose_core::gossip::{
@@ -34,6 +34,14 @@ const HIDDEN_EVERY_SECONDS: u64 = 20 * 60 * 60;
 /// private channels goes on waiting, and the person isn't asked: nobody
 /// knows yet whom the server saw.
 const LOAD_WAIT_MS: u64 = 60_000;
+/// How long after the server failed to give the stored attestations it is
+/// asked again (ms), doubled each time up to the most.
+const AGAIN_MS: u64 = 1_000;
+const AGAIN_MOST_MS: u64 = 60_000;
+/// A device whose clock moved on this far between two looks may have slept
+/// (ms): its connection may be dead without its knowing, and somebody seen
+/// meanwhile.
+const SLEPT_MS: u64 = 60_000;
 /// How long a text of this person's may wait for those answers before the
 /// app says so (ms).
 const ASKING_SHOWS_MS: u64 = 10_000;
@@ -74,6 +82,19 @@ pub struct InCharge {
 struct Answer {
     since: u64,
     send: bool,
+    /// When they did (Unix seconds).
+    at: u64,
+}
+
+impl Answer {
+    /// Whether it still lets texts go: for a week, so that a removal the
+    /// server hides is asked about again.
+    fn sends(&self, since: u64, now: u64) -> bool {
+        self.send
+            && since <= self.since
+            && self.at <= now.saturating_add(ATTESTED_AHEAD_SECONDS)
+            && now < self.at.saturating_add(PAUSE_AFTER_SECONDS)
+    }
 }
 
 /// The person's choices about sending while nobody in charge is seen.
@@ -88,8 +109,8 @@ impl AwayAnswers {
     pub(crate) fn restored(state: &pb::ClientState) -> Self {
         let answers = state.away_answers.iter();
         let answers = answers.map(|a| {
-            let (since, send) = (a.since, a.send);
-            (a.channel, Answer { since, send })
+            let (since, send, at) = (a.since, a.send, a.at);
+            (a.channel, Answer { since, send, at })
         });
         Self {
             by_channel: answers.collect(),
@@ -103,6 +124,7 @@ impl AwayAnswers {
             channel,
             since: a.since,
             send: a.send,
+            at: a.at,
         });
         state.away_answers = answers.collect();
     }
@@ -122,8 +144,15 @@ pub(crate) struct Attestations {
     /// when the answer is due (ms).
     fetched: bool,
     due_ms: Option<u64>,
-    /// The stored attestations' answer came (or failed).
+    /// The stored attestations' answer came.
     stored_done: bool,
+    /// How often the server failed to give them or the entries they name,
+    /// and when it is asked again (ms).
+    failures: u32,
+    again_ms: Option<u64>,
+    /// Where the person was being asked as they were asked for anew: that
+    /// goes on meanwhile.
+    asking: BTreeSet<Id>,
     /// That, and the log was read to its end: only from then is it known
     /// who was seen, and what is written in private channels goes, or waits
     /// for the person.
@@ -132,7 +161,7 @@ pub(crate) struct Attestations {
     /// reconnect doesn't flash a warning that the stored attestations, or a
     /// returning moderator's own, would clear.
     loaded: bool,
-    /// When this connection began (ms).
+    /// When this connection signed in, or they were last asked for anew (ms).
     since_ms: Option<u64>,
     /// The app was told to look at [`Engine::awaits_server`].
     told_slow: bool,
@@ -142,13 +171,16 @@ pub(crate) struct Attestations {
 
 impl Attestations {
     /// What a new connection starts from: attestations already heard stay.
-    pub(crate) fn reconnected(&mut self, now_ms: u64) {
-        self.since_ms = Some(now_ms);
+    pub(crate) fn reconnected(&mut self) {
+        self.since_ms = None;
         self.told_slow = false;
         self.attested_ms = None;
         self.fetched = false;
         self.due_ms = None;
         self.stored_done = false;
+        self.failures = 0;
+        self.again_ms = None;
+        self.asking.clear();
         self.answered = false;
         self.loaded = false;
     }
@@ -196,10 +228,13 @@ impl Engine {
         if !self.attestations.fetched {
             self.attestations.fetched = true;
             self.attestations.due_ms = Some(self.now_ms + LOAD_WAIT_MS);
-            self.request(
-                Pending::Attestations,
-                Request::GetAttestations(pb::GetAttestations {}),
-            );
+            self.ask_who_was_seen();
+        } else if self
+            .attestations
+            .again_ms
+            .is_some_and(|at| self.now_ms >= at)
+        {
+            self.ask_who_was_seen();
         }
         if !self.attestations.loaded
             && self
@@ -241,6 +276,41 @@ impl Engine {
         self.update_trust();
     }
 
+    fn ask_who_was_seen(&mut self) {
+        self.attestations.again_ms = None;
+        self.request(
+            Pending::Attestations,
+            Request::GetAttestations(pb::GetAttestations {}),
+        );
+    }
+
+    /// The clock moved on by `passed` ms since the last look. After a sleep
+    /// nobody is taken for unseen before the server has answered anew.
+    pub(crate) fn time_passed(&mut self, passed: u64) {
+        if passed < SLEPT_MS || !self.signed_in || !self.attestations.answered {
+            return;
+        }
+        let Some(trust) = self.trust().filter(|t| *t != Trust::Fine) else {
+            return;
+        };
+        let changed = self.attestations.shown.unwrap_or(Trust::Fine) != trust;
+        if !changed && trust != Trust::Paused {
+            return;
+        }
+        let held = self.channels.keys().copied();
+        let asking = held.filter(|&channel| !changed && self.holds_own(channel));
+        let asking = asking.collect();
+        let a = &mut self.attestations;
+        a.asking = asking;
+        (a.answered, a.stored_done) = (false, false);
+        (a.since_ms, a.told_slow) = (Some(self.now_ms), false);
+        if changed {
+            a.loaded = false;
+            a.due_ms = Some(self.now_ms + LOAD_WAIT_MS);
+        }
+        self.ask_who_was_seen();
+    }
+
     /// Whether nobody in charge said lately what the log holds, so that
     /// this member, who is, says it though they appear offline.
     fn needed_though_hidden(&self) -> bool {
@@ -270,6 +340,8 @@ impl Engine {
             return;
         }
         self.attestations.answered = true;
+        self.attestations.asking.clear();
+        self.attestations.again_ms = None;
         self.attestations.loaded = true;
         self.update_trust();
         // Texts held until then go, or wait for the person, now.
@@ -277,6 +349,11 @@ impl Engine {
         if self.attestations.told_slow {
             self.events.push(Event::CommunityChanged);
         }
+    }
+
+    /// Signed in.
+    pub(crate) fn asking_begins(&mut self) {
+        self.attestations.since_ms = Some(self.now_ms);
     }
 
     /// Has the app look at [`Engine::awaits_server`] once that has taken
@@ -340,11 +417,17 @@ impl Engine {
         self.update_trust();
     }
 
-    /// The server couldn't give the stored attestations: trust is judged
-    /// from those heard so far.
+    /// The server couldn't give the stored attestations, or the entries they
+    /// name: who was seen isn't known, and it is asked again.
     pub(crate) fn attestations_failed(&mut self) {
-        self.attestations.stored_done = true;
-        self.load_if_answered();
+        let a = &mut self.attestations;
+        if a.answered || !a.fetched {
+            return;
+        }
+        let wait = AGAIN_MS.saturating_mul(1 << a.failures.min(16));
+        a.failures += 1;
+        a.stored_done = false;
+        a.again_ms = Some(self.now_ms + wait.min(AGAIN_MOST_MS));
     }
 
     /// The stored attestations: judged together, once all are in.
@@ -440,7 +523,7 @@ impl Engine {
     /// somebody in charge. Not before the stored attestations have loaded: a
     /// text queued meanwhile is checked when it is sealed.
     pub(crate) fn waits_for_owner(&self, channel: Id) -> bool {
-        if !self.attestations.answered {
+        if !self.attestations.answered && !self.attestations.asking.contains(&channel) {
             return false;
         }
         let (Some(trust), Some(c)) = (self.trust(), &self.community) else {
@@ -450,7 +533,7 @@ impl Engine {
             return false;
         }
         let since = self.in_charge_seen();
-        let sends = |a: &Answer| a.send && since.is_some_and(|since| since <= a.since);
+        let sends = |a: &Answer| since.is_some_and(|since| a.sends(since, self.now));
         self.away.never
             || (gossip::others_read(c, channel, &self.identity(), self.now)
                 && !self.away.by_channel.get(&channel).is_some_and(sends))
@@ -484,14 +567,17 @@ impl Engine {
 
     /// The person's answer in `channel`, where [`Engine::owner_away`] asked
     /// with this `since`: to send what waits there, and what they write next,
-    /// or to have it wait. It stands until somebody in charge is seen.
+    /// or to have it wait. It stands until somebody in charge is seen; to
+    /// send, for a week at most.
     pub fn answer_away(&mut self, channel: Id, since: u64, send: bool, now_ms: u64) {
-        self.set_time(now_ms);
+        // As it was asked: time alone may have it looked into anew.
         let asked = self.owner_away(channel);
+        self.set_time(now_ms);
         if asked.is_none_or(|a| a.since != since || !a.asks) {
             return;
         }
-        self.away.by_channel.insert(channel, Answer { since, send });
+        let at = self.now;
+        (self.away.by_channel).insert(channel, Answer { since, send, at });
         self.keep(crate::Keep::State);
         self.events.push(Event::CommunityChanged);
         self.sync_channel(channel);
@@ -572,6 +658,7 @@ impl Engine {
             .chain(self.statuses_undecided_until())
             .chain(load)
             .chain(asking)
+            .chain(self.attestations.again_ms)
             .chain(early)
             .min()
     }

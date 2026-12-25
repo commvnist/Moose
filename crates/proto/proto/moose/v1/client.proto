@@ -108,11 +108,13 @@ message ClientState {
   repeated AwayAnswer away_answers = 320;
 }
 
-// Holds until the owner or two moderators are seen later than `since`.
+// Holds until the owner or two moderators are seen later than `since`; to
+// send anyway, for 7 days at most.
 message AwayAnswer {
   uint64 channel = 1;
   uint64 since = 2; // Unix seconds: when they had last been seen
   bool send = 3;    // send anyway; unset: wait for them
+  uint64 at = 4;    // Unix seconds: when the person answered
 }
 
 message UnansweredChange {

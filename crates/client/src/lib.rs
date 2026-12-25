@@ -3738,7 +3738,7 @@ impl Engine {
         self.names_key_looked = false;
         // Heads are heard again from the next messages.
         self.gossip = Gossip::default();
-        self.attestations.reconnected(self.now_ms);
+        self.attestations.reconnected();
         self.statuses.disconnected();
         self.calls_disconnected();
         self.restoring.disconnected();
@@ -5059,8 +5059,10 @@ impl Engine {
     }
 
     fn set_time(&mut self, now_ms: u64) {
+        let before = self.now_ms;
         self.now_ms = self.now_ms.max(now_ms);
         self.now = self.now_ms / 1000;
+        self.time_passed(self.now_ms - before);
     }
 
     /// Takes one frame from the server; `now_ms` is Unix milliseconds.
@@ -5860,7 +5862,7 @@ impl Engine {
                 self.fail(None, e.message);
                 self.entries_failed_for_catch_up();
                 self.giving_look_failed();
-                self.load_if_answered();
+                self.attestations_failed();
             }
             Pending::CreateSpace => self.events.push(Event::SpaceRefused { message: e.message }),
             Pending::MoveSpace { .. } => self.events.push(Event::MoveRefused {
@@ -6317,6 +6319,7 @@ impl Engine {
     // -- Signing in and the log ---------------------------------------------
 
     fn ready(&mut self, mut ready: pb::Ready) {
+        self.asking_begins();
         self.statuses_ready(std::mem::take(&mut ready.statuses), ready.hidden);
         if self.only_signs_in {
             self.signed_in = true;
