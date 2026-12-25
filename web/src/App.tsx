@@ -6,10 +6,9 @@ import {
   useRef,
   useState,
   type FormEvent,
-  type RefObject,
 } from "react";
 import { flushSync } from "react-dom";
-import { ListsFrom, LockLeft, NewSignIns, NoPassword, PasswordChanged, useNoPassword } from "./AccountNotices";
+import { ListsFrom, NewSignIns, NoPassword, PasswordChanged, useLockLeft } from "./AccountNotices";
 import { appServers } from "./appServers";
 import { BlockButton, BlockSetting, BlockedBanner, useBlocked } from "./Blocking";
 import { CallBar } from "./calls/CallBar";
@@ -23,8 +22,8 @@ import { stepAtStart, useBack } from "./ui/back";
 import { goToMessage, Keyboard, lastChannel, useChannelKeys, useWantedChannel } from "./Keyboard";
 import { useTitle } from "./title";
 import { APP } from "./name";
-import { isLoading, lacksNames } from "./names";
-import { GroupNameUnread, NamedAnew, NamesUnread } from "./NamesAnew";
+import { isLoading, isUnread, lacksNames } from "./names";
+import { GroupNameUnread, NamedAnew, NameHere, NamesUnread } from "./NamesAnew";
 import { CallAround, OpenedNotice, type Around } from "./Opened";
 import { awayLately, OwnerAwayNotice } from "./OwnerAway";
 import { passwordProblem } from "./password";
@@ -44,6 +43,8 @@ import { useListsHere } from "./ui/listsHere";
 import { MoveTo, useMove } from "./ui/MoveTo";
 import { Notice, Told, say } from "./ui/Notice";
 import { NoticeBar, NoticeDialogs } from "./NoticeBar";
+import { StrictLock, useStrict } from "./Stricter";
+import { useNotice, useShownNotice } from "./notices";
 import {
   Cancelled,
   NoPrf,
@@ -52,7 +53,7 @@ import {
   passkeysLikely,
   usePasskey,
 } from "./passkey";
-import { ChangeLost, LowRoom, ServerTrouble, useLowRoom, useServerTrouble } from "./MachineNotices";
+import { MachineNotices, useChangeLost } from "./MachineNotices";
 import {
   CategorySettings,
   ChannelSettings,
@@ -123,13 +124,14 @@ import { Viewer } from "./log/Viewer";
 import { MentionOptions } from "./log/writing";
 import { askToKeep, forgetHadAccount, forgetsUnvisited, hadAccount, noteAccount, notingFirst } from "./keep";
 import { arrivedWith, forgetDoor, openedAt } from "./arrive";
-import { behindDoor, domainOf, invitedTo, isServer, joinLink, originOf, parseFriendLink, parseHost, parseInvite, parseServer, parseServerLink, serverName, splitDoor, typedUrl } from "./links";
+import { behindDoor, domainOf, invitedTo, isServer, joinLink, originOf, parseFriendLink, parseHost, parseInvite, parseServer, parseServerLink, serverName, typedUrl } from "./links";
+import { JoinInApp, OfferApp, doorTo } from "./InApp";
 import { SearchDialog } from "./SearchDialog";
 import { mentionOptions } from "./mentions";
 import { KEEPER, KEYRING_AWAY, likelyStore, upper } from "./keyStore";
 import { inApp, useKeyStoreSlow } from "./system";
 import { forgetOldNames, useTypedName } from "./typedName";
-import { clearBrowser, noPushes, useNotifications, useOpenedFor } from "./notify";
+import { NotificationOffer, clearBrowser, noPushes, useNotifications, useOpenedFor } from "./notify";
 import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./protocol";
 import { known, lastActivity, pinned, refOf, repliesOf, replyCount, replyCounts, topLevel } from "./threads";
 import type {
@@ -166,10 +168,14 @@ watchUse(client, () => calls.snapshot().call !== null);
 const INPUTS = ["pointerdown", "keydown", "wheel", "touchstart"];
 
 /// Locks a locked device again after its chosen time without input, by
-/// reloading into the unlock screen; never during a call, and the time counts
+/// reloading into the unlock screen, and after `AWAY_MINUTES` at most where the
+/// person chose that for all devices; never during a call, and the time counts
 /// from its end. What is done in the Android app's window for a move, which
 /// lies over this page, counts as input here.
+const AWAY_MINUTES = 5;
+
 function useIdleLock() {
+  const away = useStrict("lockAway");
   const inCall = useRef(false);
   inCall.current = useInCall();
   useEffect(() => {
@@ -177,7 +183,7 @@ function useIdleLock() {
     let last = Date.now();
     const read = () =>
       client.request<LockState>({ op: "lockState" }).then(
-        (s) => (idle = s.asks ? s.idle : null),
+        (s) => (idle = !s.asks ? null : away ? Math.min(s.idle ?? AWAY_MINUTES, AWAY_MINUTES) : s.idle),
         () => (idle = null),
       );
     void read();
@@ -196,7 +202,7 @@ function useIdleLock() {
       document.removeEventListener("visibilitychange", check);
       clearInterval(timer);
     };
-  }, []);
+  }, [away]);
 }
 
 type Route =
@@ -468,7 +474,7 @@ export function App() {
         <h1>Open this on your signed-in device</h1>
         <p className="muted">
           This link adds a new device to an account at {location.host}. Open it on a phone or computer that is already
-          signed in here, or paste it there under Settings › Devices › Link a device.
+          signed in here, or paste it there under Settings › Privacy and security › Link a device.
         </p>
         <p className="muted">
           If your account is on another server, this link can't add to it: on the new device, open Moose at that server's
@@ -538,28 +544,6 @@ export function App() {
       )}
       <SignIn second={signup === "open"} onDone={() => setAccount(true)} />
     </SignedOut>
-  );
-}
-
-/// For someone signed in only in one of the apps, where a link they tap
-/// doesn't lead: the invite, to paste there.
-function JoinInApp({ host, code }: { host: string; code: string }) {
-  const invite = `${originOf(host)}/invite#${code}`;
-  // A private server's invite is of no use without its door.
-  const [whole, setWhole] = useState(false);
-  useEffect(() => {
-    client.request<{ needsDoor: boolean }>({ op: "linkTo", host, path: "/" }).then(({ needsDoor }) => setWhole(!needsDoor || !!arrivedWith), () => undefined);
-  }, [host]);
-  const copying = useCopy(arrivedWith ? behindDoor(invite, arrivedWith) : invite, "link");
-  if (!whole) return null;
-  return (
-    <div className="stack">
-      <p className="fine">
-        Signed in only in the {APP} app? Copy the invite, then paste it there, under "Add a server" (the plus).
-      </p>
-      <CopyButton copying={copying} label="Copy the invite" />
-      {copying.failure}
-    </div>
   );
 }
 
@@ -927,7 +911,7 @@ function LinkHere({
       ) : shown ? (
         <>
           <p>
-            On a device where you're signed in, open Settings › Devices › Link a device. Paste this link there, or scan the
+            On a device where you're signed in, open Settings › Privacy and security › Link a device. Paste this link there, or scan the
             code if it's the Android app. Where you're signed in in a browser, you can also just open the link, or scan it with
             the phone's camera.
           </p>
@@ -1936,6 +1920,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
         Your account lives on <strong>{location.hostname}</strong>. Messages are end-to-end encrypted.
       </p>
       {route.page === "invite" && !busy && <ElsewhereAccount code={route.code} onSignedIn={onDone} />}
+      {route.page === "invite" && !busy && !inApp && <OfferApp host={location.host} code={route.code} />}
     </Page>
   );
 }
@@ -2098,19 +2083,20 @@ function ElsewhereAccount({ code, onSignedIn }: { code: string; onSignedIn: () =
       if (!found) {
         setSilent(domain);
         setError(
-          `No Moose server answers at ${domain}. A Moose address looks like an e-mail address, but it isn't one: it's the name you sign in with, then your server's address. Settings › Account shows yours. If ${domain} is your server and it is private, go on.`,
+          `No Moose server answers at ${domain}. Your e-mail address doesn't work here. Your Moose address is your name, then your server: Settings › Account shows it. If ${domain} is your private server, go on.`,
         );
         return;
       }
     }
     void client.request<{ link: string; needsDoor: boolean }>({ op: "linkTo", host: location.host, path: "/" }).then(
       ({ link, needsDoor }) => {
+        const door = doorTo(location.host, link, needsDoor);
         // The server took its door out of the address before this page had it.
-        if (needsDoor && !arrivedWith) {
+        if (needsDoor && !door) {
           setError(`${serverName(location.host)} is private, so your own app needs the whole invite link. Copy it from where it was sent to you, then paste it in your app, under "Add a server".`);
           return;
         }
-        location.assign(joinLink(domain, location.host, code, arrivedWith ?? splitDoor(link).door));
+        location.assign(joinLink(domain, location.host, code, door));
       },
       (e: Error) => setError(e.message),
     );
@@ -2248,11 +2234,10 @@ function Shell({
   }, [invited?.confirmed, taken]);
   useUnreadSound(screen);
   useCallSounds();
-  const lowRoom = useLowRoom();
-  const trouble = useServerTrouble(screen.home?.hostState);
-  const noPassword = useNoPassword(screen.home);
+  useRenamed(screen.renamed);
+  useLockLeft(screen.home?.lockLeft);
   const conversation = screen.atHome ? (screen.home?.conversation ?? null) : null;
-  const lost = (screen.atHome ? conversation : screen)?.changesLost?.[0];
+  useChangeLost(client, (screen.atHome ? conversation : screen)?.changesLost?.[0], conversation?.key);
   const inCall = useInCall();
   useMuteKey(calls, inCall);
   useTalkKey(calls, inCall);
@@ -2267,20 +2252,15 @@ function Shell({
   return (
     <div className="shell">
       <LastSight screen={screen} />
-      <KeyDoubtNotices home={screen.home} />
+      <OverApp screen={screen} />
       <ListsFrom at={screen.home?.listsFrom ? screen.home.listsFrom / 1000 : null} />
-      {screen.home?.passwordChanged ? (
-        <PasswordChanged change={screen.home.passwordChanged} />
-      ) : (
-        (screen.home?.newSignIns && <NewSignIns change={screen.home.newSignIns} />) ||
-        (lost && <ChangeLost client={client} text={lost} conversation={conversation?.key} />) ||
-        // One at a time over the chat: a warning there goes first.
-        (!screen.warning &&
-          ((screen.home?.lockLeft && <LockLeft />) ||
-            (lowRoom !== null && <LowRoom free={lowRoom} />) ||
-            (trouble && <ServerTrouble state={screen.home!.hostState!} trouble={trouble} />) ||
-            (noPassword && <NoPassword home={screen.home!} />) || <NoticeBar />))
-      )}
+      <KeyDoubtNotices home={screen.home} />
+      <MoveNotices home={screen.home} />
+      <AccountWarning screen={screen} />
+      <MachineNotices host={screen.home?.hostState} />
+      <StrictLock screen={screen} />
+      <NotificationOffer client={client} screen={screen} />
+      {screen.home && <NoPassword home={screen.home} />}
       <ServerRail screen={screen} onAdd={() => setAdding(true)} />
       {screen.atHome && screen.home ? (
         <Home home={screen.home} screen={screen} />
@@ -2305,6 +2285,17 @@ function Shell({
       <NoticeDialogs />
     </div>
   );
+}
+
+/// The one notice over the app. It listens to the queue, so nothing in it may
+/// put a notice there itself: each would show the next, without end.
+function OverApp({ screen }: { screen: Screen }) {
+  const urgent = useShownNotice()?.level === "act";
+  const { home } = screen;
+  if (urgent) return <NoticeBar />;
+  if (home?.passwordChanged) return <PasswordChanged change={home.passwordChanged} />;
+  if (home?.newSignIns) return <NewSignIns change={home.newSignIns} />;
+  return <NoticeBar />;
 }
 
 function initials(name: string): string {
@@ -2593,16 +2584,13 @@ function OutOfCommunity({
     banned: "You were banned from this community. No invite link works until someone who manages it lifts the ban.",
     out: "You're out of this community. To come back, ask someone in it for an invite link.",
     waiting:
-      "This device doesn't have your key for this community. Open Moose on a device where you're in it, and it opens here too. If none of your devices has it any more, ask someone in the community for a new invite link: it brings you back.",
+      "Open Moose on a device where you're in this community, and it opens here too. If you have no such device any more, ask someone there for a new invite link.",
     never: "To join it, ask someone in it for an invite link.",
   };
   const title = tab.out === "waiting" ? `${serverName(screen.host)} is waiting for its key` : tab.out === "never" ? `You're not in ${serverName(screen.host)}'s community` : `You're no longer in ${name ?? `${serverName(screen.host)}'s community`}`;
   return (
     <Centered>
       <Logo />
-      {/* Keys or a move this device heard of may be why. */}
-      <MoveNotices home={screen.home} />
-      <AccountBanner screen={screen} />
       <h1>{title}</h1>
       <p className="muted">{about[tab.out!]}</p>
       <Told notice={screen.notice} />
@@ -2755,9 +2743,6 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
     <>
       {/* Each server its own: a lost connection is one that server had. */}
       {!screen.storageFails && <ConnectionBanner key={screen.host} connection={screen.connection} shutOut={screen.shutOut} />}
-      {screen.renamed && <RenamedBanner {...screen.renamed} />}
-      <MoveNotices home={screen.home} />
-      <AccountBanner screen={screen} />
       <SetupCard screen={screen} above />
     </>
   );
@@ -2876,7 +2861,9 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
             <section key={g.id ?? "loose"}>
               {g.name && g.id !== null && (
                 <h3 className="category">
-                  <span>{g.name}</span>
+                  <span>
+                    <NameHere name={g.name} />
+                  </span>
                   {manageChannels && (
                     <span className="row-actions">
                       <button
@@ -2912,7 +2899,9 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
                         <span className="sigil" aria-hidden="true">
                           {c.forum ? <ForumIcon size={16} /> : <HashIcon size={16} />}
                         </span>
-                        <span className="channel-name">{c.name}</span>
+                        <span className="channel-name">
+                          <NameHere name={c.name} />
+                        </span>
                         {c.forum && <span className="visually-hidden"> (forum)</span>}
                         {c.id !== channel?.id && screen.badges[c.id] && (
                           <>
@@ -3213,12 +3202,15 @@ function addressOf(home: HomeScreen, c: ConversationTab): string {
   return friend?.address ?? c.key;
 }
 
+/// Where messages wait for a key that this device lacks.
+const EARLIER = "Some messages can't be opened here yet. They show once another device that has them is online.";
+
 /// Why a channel waits whose device the members `names` list as theirs too,
 /// and what ends that. With none left, apps of 0.10.0 let the device in only
 /// once its member has joined again.
 function listedToo(names: string[], conversation: boolean): string {
   if (!names.length)
-    return `Waiting for the app of someone here to let this device in. If that takes more than a few minutes, ${conversation ? "leave this conversation and ask to be added again" : "leave this community and join again"}.`;
+    return `Someone's app is letting this device in. If that takes more than a few minutes, ${conversation ? "leave this conversation and ask to be added again" : "leave this community and join again"}.`;
   const them = names.join(" and ");
   return `This device is also on the device list of ${them}, so the apps of others here may not let it in. That ends once ${conversation ? `${them} is out of this conversation` : `whoever manages this community removes ${them}`}.`;
 }
@@ -3329,21 +3321,6 @@ function FriendName({
       {waiting && <small className="muted">{waiting}</small>}
     </span>
   );
-}
-
-/// Tells the app once `warning` is on screen in `line`: on a phone the list
-/// may hide it, and some are said only once.
-function useSeen(line: RefObject<HTMLElement | null>, warning: string | null) {
-  useEffect(() => {
-    if (!warning || !line.current) return;
-    const seen = new IntersectionObserver((entries) => {
-      if (!entries.some((e) => e.isIntersecting)) return;
-      seen.disconnect();
-      void client.request({ op: "warningSeen", warning });
-    });
-    seen.observe(line.current);
-    return () => seen.disconnect();
-  }, [line, warning]);
 }
 
 /// A conversation whose server has been out of reach for a week, or that
@@ -3614,135 +3591,124 @@ function ConnectionBanner({ connection, shutOut }: { connection: Screen["connect
   );
 }
 
-/// Whoever didn't move it can take it back.
-function MovedBanner({ moved, onRefuse }: { moved: NonNullable<HomeScreen["moved"]>; onRefuse: () => void }) {
-  const here = serverName(location.host);
-  const [closed, setClosed] = useState(false);
-  async function goThere() {
-    const { link, needsDoor } = await client.request<{ link: string; needsDoor: boolean }>({ op: "linkTo", host: moved.host, path: "/" });
-    // In the apps the person goes there from the first page, where the link of
-    // a private server can be pasted too.
-    if (needsDoor && !(appServers && closed)) setClosed(true);
-    else if (appServers) appServers.show(needsDoor ? "" : link);
-    else location.assign(link);
-  }
-  return (
-    <div className="banner" role="region" aria-label="Your account moved">
-      <p>
-        Your account moved to {moved.address}. Sign in there to go on with it: here it only shows what this device has,
-        and sends nothing to {here}.
-        {moved.untold &&
-          " That server doesn't know, and this device can't tell it. It still gives people your old address, so tell them the new one."}
-      </p>
-      {closed && (
-        <p role="alert">
-          {serverName(moved.host)} is private, and this device doesn't have its link. A device signed in there shows it in
-          Settings, under Devices. {appServers ? "Copy that link, press the button again, and paste it on the next page." : "Open that link here."}
-        </p>
-      )}
-      <div className="row">
-        <button onClick={() => void goThere()}>Sign in there</button>
-        <button onClick={onRefuse}>I didn't move it</button>
-      </div>
-    </div>
-  );
-}
+const signInThere = async (host: string, closed: () => void, again: boolean) => {
+  const { link, needsDoor } = await client.request<{ link: string; needsDoor: boolean }>({ op: "linkTo", host, path: "/" });
+  // In the apps the person goes there from the first page, where the link of
+  // a private server can be pasted too.
+  if (needsDoor && !(appServers && again)) closed();
+  else if (appServers) appServers.show(needsDoor ? "" : link);
+  else location.assign(link);
+};
 
-/// A move no signed-in device told this device's home of, so whoever holds
-/// a copy of the account's key could have made it up. `followed`: an app up
-/// to 0.6.2 took it all the same.
-function HeardMoveBanner({ address, followed, onRefuse }: { address: string; followed?: boolean; onRefuse: () => void }) {
-  return (
-    <div className="banner" role="region" aria-label="Did you move your account?">
-      <p>
-        <strong>Did you move your account to {address}?</strong> Your server has no word of it from you.{" "}
-        {followed ? "Until you answer, this device sends nothing there." : "Nothing has changed on this device."} If it
-        wasn't you, someone else has your account's keys.
-      </p>
-      <div className="row">
-        <button onClick={() => client.request({ op: "followMove" })}>I moved it</button>
-        <button onClick={onRefuse}>I didn't move it</button>
-      </div>
-    </div>
-  );
-}
-
-/// A removal of this device that its home has no word of.
-function HeardRemovalBanner({ address, onRefuse }: { address: string | null; onRefuse: () => void }) {
-  async function erase() {
-    const yes = await ask({
-      title: "Delete your account from this device?",
-      about: "This device is signed out, and everything it kept is deleted.",
-      act: "Delete",
-    });
-    if (yes) await client.request({ op: "followMove" });
-  }
-  return (
-    <div className="banner" role="region" aria-label="Did you remove this device?">
-      <p>
-        <strong>Did you remove this device from your account{address && ` and move the account to ${address}`}?</strong>{" "}
-        Your server has no word of it from you. Nothing was deleted here. If it wasn't you, someone else has your
-        account's keys.
-      </p>
-      <div className="row">
-        <button onClick={() => void erase()}>I removed it</button>
-        <button onClick={onRefuse}>I didn't remove it</button>
-      </div>
-    </div>
-  );
-}
-
-/// New keys that a log holds, signed with the recovery key, and that no
-/// home has from a signed-in device.
-function HeardKeysBanner() {
-  const [notMe, setNotMe] = useState(false);
-  async function erase() {
-    const yes = await ask({
-      title: "Delete your account from this device?",
-      about: "This device is signed out, and everything it kept is deleted.",
-      act: "Delete",
-    });
-    if (yes) await client.request({ op: "followKeys" });
-  }
-  return (
-    <div className="banner" role="region" aria-label="Did you change your keys?">
-      <p>
-        <strong>Did you change your account's keys?</strong> Something signed with your recovery key says so, but your
-        server, {serverName(location.host)}, has no word of it from you. Nothing was deleted here.
-      </p>
-      {notMe && (
-        <p role="status">
-          Then someone else has your recovery key. Keep this device as it is: make a new recovery key, then change your
-          keys.
-        </p>
-      )}
-      <div className="row">
-        <button onClick={() => setNotMe(true)}>I didn't change them</button>
-        <button className="danger" onClick={() => void erase()}>
-          I changed them: delete everything on this device…
-        </button>
-      </div>
-    </div>
-  );
+/// Asks, then does `op`, which takes the account from this device.
+async function eraseHere(op: "followMove" | "followKeys") {
+  const yes = await ask({
+    title: "Delete your account from this device?",
+    about: "This device is signed out, and everything it kept is deleted.",
+    act: "Delete",
+  });
+  if (yes) await client.request({ op });
 }
 
 /// What this device knows of a change to the account that its person may
 /// not have made, and the way back, which stays open once there is nothing
-/// left to say.
+/// left to say. Whoever didn't move it can take it back.
 function MoveNotices({ home }: { home: HomeScreen | null }) {
   const [refusing, setRefusing] = useState(false);
+  /// The private server moved to, whose link this device lacks.
+  const [closed, setClosed] = useState<string | null>(null);
+  const [notMyKeys, setNotMyKeys] = useState(false);
   const refuse = () => setRefusing(true);
   const { moved, heardMove: heard } = home ?? {};
-  return (
-    <>
-      {moved && !moved.unsure && <MovedBanner moved={moved} onRefuse={refuse} />}
-      {moved?.unsure && <HeardMoveBanner address={moved.address} followed onRefuse={refuse} />}
-      {heard?.removed && <HeardRemovalBanner address={heard.address} onRefuse={refuse} />}
-      {heard && !heard.removed && heard.address && <HeardMoveBanner address={heard.address} onRefuse={refuse} />}
-      {home?.heardKeys && <HeardKeysBanner />}
-      {refusing && <RefuseMove onClose={() => setRefusing(false)} />}
-    </>
+  const here = serverName(location.host);
+  useNotice(
+    moved &&
+      !moved.unsure && {
+        id: "moved",
+        level: "act",
+        name: "Your account moved",
+        text: (
+          <>
+            Your account moved to {moved.address}. Sign in there to go on with it: here it only shows what this device has,
+            and sends nothing to {here}.
+            {moved.untold && " That server doesn't know, and still gives people your old address, so tell them the new one."}
+            {closed === moved.host && (
+              <>
+                {" "}
+                {serverName(moved.host)} is private, and this device doesn't have its link. A device signed in there shows it
+                in Settings. {appServers ? "Copy that link, press the button again, and paste it on the next page." : "Open that link here."}
+              </>
+            )}
+          </>
+        ),
+        actions: [
+          { label: "Sign in there", run: () => signInThere(moved.host, () => setClosed(moved.host), closed === moved.host) },
+          { label: "I didn't move it", run: refuse },
+        ],
+      },
   );
+  // No signed-in device told this device's home of such a move, so whoever
+  // holds a copy of the account's key could have made it up. `unsure`: an app
+  // up to 0.6.2 took it all the same.
+  const to = moved?.unsure ? moved.address : heard && !heard.removed ? heard.address : null;
+  useNotice(
+    !!to && {
+      id: "keys-heard:move",
+      level: "act",
+      name: "Did you move your account?",
+      text: (
+        <>
+          <strong>Did you move your account to {to}?</strong> Your server has no word of it from you.{" "}
+          {moved?.unsure ? "Until you answer, this device sends nothing there." : "Nothing has changed on this device."} If it
+          wasn't you, someone else has your account's keys.
+        </>
+      ),
+      actions: [
+        { label: "I moved it", run: () => client.request({ op: "followMove" }) },
+        { label: "I didn't move it", run: refuse },
+      ],
+    },
+  );
+  useNotice(
+    heard?.removed && {
+      id: "keys-heard:removal",
+      level: "act",
+      name: "Did you remove this device?",
+      text: (
+        <>
+          <strong>Did you remove this device from your account{heard.address && ` and move the account to ${heard.address}`}?</strong>{" "}
+          Your server has no word of it from you. Nothing was deleted here. If it wasn't you, someone else has your account's
+          keys.
+        </>
+      ),
+      actions: [
+        { label: "I removed it", run: () => eraseHere("followMove") },
+        { label: "I didn't remove it", run: refuse },
+      ],
+    },
+  );
+  // New keys that a log holds, signed with the recovery key, and that no home
+  // has from a signed-in device.
+  useNotice(
+    home?.heardKeys && {
+      id: "keys-heard",
+      level: "act",
+      name: "Did you change your keys?",
+      text: (
+        <>
+          <strong>Did you change your account's keys?</strong>{" "}
+          {notMyKeys
+            ? "Then someone else has your recovery key. Keep this device as it is: make a new recovery key, then change your keys."
+            : `Something signed with your recovery key says so, but your server, ${here}, has no word of it from you. Nothing was deleted here.`}
+        </>
+      ),
+      actions: [
+        ...(notMyKeys ? [] : [{ label: "I didn't change them", run: () => setNotMyKeys(true) }]),
+        { label: "I changed them: delete everything on this device…", run: () => eraseHere("followKeys") },
+      ],
+    },
+  );
+  return refusing && <RefuseMove onClose={() => setRefusing(false)} />;
 }
 
 /// Takes the account back from a move its person didn't make, then offers
@@ -3767,9 +3733,8 @@ function RefuseMove({ onClose }: { onClose: () => void }) {
       <Dialog key="kept" title="Your account stays" onClose={onClose}>
         <div className="stack">
           <p role="status">
-            People find you at the address you had, and every device signed in to your account is on it. One that isn't
-            keeps its messages, and asks. Now change your keys: until you do, whoever has a copy of them can do this again
-            and act as you.
+            Your old address is yours again. Now change your keys: until you do, whoever has a copy of them can do this again
+            and act as you. A device that isn't signed in keeps its messages, and asks.
           </p>
           <FormEnd action="Change keys…" onAction={() => setStage("keys")} cancel="Later" onCancel={onClose} />
         </div>
@@ -3797,23 +3762,25 @@ function RefuseMove({ onClose }: { onClose: () => void }) {
 
 /// Where the account's name was taken, after a move or as it was made: the
 /// name it has instead, which the person types to sign in.
-function RenamedBanner({ from, address, moved }: { from: string; address: string; moved: boolean }) {
-  return (
-    <div className="banner" role="region" aria-label={moved ? "Your new name" : "The name you sign in with"}>
-      {moved ? (
-        <p>
-          Your address is now <strong>{address}</strong>. Someone here already has the name “{from}”: perhaps you, with an
-          account from before. Sign in with the new name from now on.
-        </p>
+function useRenamed(renamed: Screen["renamed"]) {
+  useNotice(
+    renamed && {
+      id: "renamed",
+      level: "tip",
+      name: renamed.moved ? "Your new name" : "The name you sign in with",
+      text: renamed.moved ? (
+        <>
+          Your address is now <strong>{renamed.address}</strong>. Someone here already has the name “{renamed.from}”: perhaps
+          you, with an account from before. Sign in with the new name from now on.
+        </>
       ) : (
-        <p>
-          You sign in here as <strong>{address.split("@")[0]}</strong>, because someone already has the name “{from}”.
-        </p>
-      )}
-      <div className="row">
-        <button onClick={() => client.request({ op: "renamedRead" })}>Got it</button>
-      </div>
-    </div>
+        <>
+          You sign in here as <strong>{renamed.address.split("@")[0]}</strong>, because someone already has the name “
+          {renamed.from}”.
+        </>
+      ),
+      actions: [{ label: "Got it", run: () => client.request({ op: "renamedRead" }) }],
+    },
   );
 }
 
@@ -3821,49 +3788,30 @@ function RenamedBanner({ from, address, moved }: { from: string; address: string
 /// screen. On a device that keeps an account its home
 /// doesn't know it is signed in to, or doesn't have any more, with the way
 /// out.
-function AccountBanner({ screen }: { screen: Screen }) {
+function AccountWarning({ screen }: { screen: Screen }) {
   const [open, setOpen] = useState<"again" | "anew" | "renamed" | "fresh" | null>(null);
   const close = () => setOpen(null);
   const address = screen.home?.address;
   const signIn = address ? screen.signIn : null;
-  const line = useRef<HTMLParagraphElement>(null);
-  useSeen(line, screen.warning);
+  const { warning } = screen;
+  const lacking = screen.home?.lacking;
+  useNotice(
+    !!warning && {
+      id: screen.storageFails ? "storage" : signIn ? "signed-out" : "warning",
+      level: "act",
+      name: signIn ? "You're signed out" : "Warning",
+      text: warning,
+      actions: [
+        ...(screen.warningEnds ? [{ label: "OK", run: () => client.request({ op: "warningDone" }) }] : []),
+        ...(screen.warningEnds && lacking ? [{ label: "Use what this device has…", run: () => useListsHere(lacking) }] : []),
+        ...(signIn ? [{ label: signIn === "anew" ? "Make it again…" : "Sign in again…", run: () => setOpen(signIn) }] : []),
+        ...(signIn && screen.startedOver ? [{ label: "Start fresh…", run: () => setOpen("fresh") }] : []),
+      ],
+      onShown: () => void client.request({ op: "warningSeen", warning }),
+    },
+  );
   return (
     <>
-      {screen.warning && (
-        <div className="banner" role="region" aria-label={signIn ? "You're signed out" : "Warning"}>
-          <p role="status" ref={line}>
-            {screen.warning}
-          </p>
-          {screen.warningEnds && (
-            <div className="row">
-              <button type="button" onClick={() => void client.request({ op: "warningDone" })}>
-                OK
-              </button>
-              {screen.home?.lacking && (
-                <button
-                  type="button"
-                  onClick={() => void useListsHere(screen.home!.lacking!).catch((e: unknown) => say(e instanceof Error ? e.message : String(e)))}
-                >
-                  Use what this device has…
-                </button>
-              )}
-            </div>
-          )}
-          {signIn && (
-            <div className="row">
-              <button type="button" onClick={() => setOpen(signIn)}>
-                {signIn === "anew" ? "Make it again…" : "Sign in again…"}
-              </button>
-              {screen.startedOver && (
-                <button type="button" onClick={() => setOpen("fresh")}>
-                  Start fresh…
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-      )}
       {open === "fresh" && (
         <Dialog title="Start fresh?" onClose={close}>
           <StartFresh screen={screen} next={null} onKeep={close} keep="Cancel" />
@@ -4173,12 +4121,12 @@ function Conversation({
   const settingUp = typeof awaits === "object"
     ? listedToo(awaits.by.map((id) => label(members.get(id))), conversation !== undefined)
     : screen.waiting.includes(channel.id)
-    ? "Waiting for someone else here to come online. Their app lets this device in, and then you can read and write."
+    ? "Messages show here once someone else in this chat is online. You can already write."
     : awaits === "ownDevice"
-      ? "Waiting for your other device to let this one in. If it isn't open, that takes a few seconds."
+      ? "Open Moose on your other device to see the messages here. You can already write."
       : awaits === "others"
-        ? "Waiting for the app of someone here to let this device in. That can take a minute."
-        : "Setting up encryption for this conversation…";
+        ? "Someone's app is letting this device in. That can take a minute. You can already write."
+        : "Getting this chat ready…";
   /// What an empty channel says: nothing of its start before its name came
   /// or while it has messages that this device can't open yet.
   const nothingHere = (start: string) =>
@@ -4187,7 +4135,7 @@ function Conversation({
       : !title && isLoading(channel.name)
         ? "Loading…"
         : screen.lacking.includes(channel.id)
-          ? "Earlier messages show here once another device that has them is open."
+          ? EARLIER
           : start;
   const [verifying, setVerifying] = useState(false);
   // The bots that read this channel, and the commands they list.
@@ -4526,7 +4474,7 @@ function Conversation({
     };
   }, [mayAttach]);
 
-  const here = title ?? `#${channel.name}`;
+  const here = title ?? (isUnread(channel.name) ? "this channel" : `#${channel.name}`);
   const pinCommon = { ...common, maySend: false, canDelete: false, takesBack: false, threads: threaded && !readOnly, people: false, pins: false, pinned: undefined, blocked: undefined };
 
   return (
@@ -4565,7 +4513,9 @@ function Conversation({
                     {channel.forum ? <ForumIcon size={20} /> : <HashIcon size={20} />}
                   </span>
                 )}
-                <span className="channel-name">{title ?? channel.name}</span>
+                <span className="channel-name">
+                  <NameHere name={title ?? channel.name} />
+                </span>
                 {peer && <VerifiedBadge identity={peer.identity} contacts={peer.contacts} />}
               </h1>
               {peer && <PeerStatus member={peer.member} known={peer.known} />}
@@ -4717,9 +4667,9 @@ function Conversation({
         <OwnerAwayNotice client={client} conversation={conversation} channel={channel} community={screen.view?.community ?? null} />
       )}
       <Told notice={screen.notice} />
-      {!ready && channel.id in screen.awaits && messages.length + pending.length > 0 && (
+      {messages.length + pending.length > 0 && (ready ? screen.lacking.includes(channel.id) : channel.id in screen.awaits) && (
         <p className="timer-line muted" role="status">
-          {settingUp}
+          {ready ? EARLIER : settingUp}
         </p>
       )}
       <TimerLine place={screen} />
@@ -4828,7 +4778,7 @@ function Conversation({
         </Dialog>
       )}
       {heldBack === "approval" && !channel.canSend && (
-        <p className="slowmode muted">You can read now. You can write once a moderator approves you. They can see that you're waiting.</p>
+        <p className="slowmode muted">You can read now, and write once a moderator approves you. They can see that you're waiting.</p>
       )}
       {maySend && channel.slowmode > 0 && (
         <p className="slowmode muted" role="status">
@@ -4983,9 +4933,6 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
     <>
       {/* Without its messages yet, its page says so itself. */}
       {open?.view?.community && !screen.storageFails && <ConnectionBanner key={open.key} connection={open.connection} />}
-      {screen.renamed && <RenamedBanner {...screen.renamed} />}
-      <MoveNotices home={screen.home} />
-      <AccountBanner screen={screen} />
       {open && (open.gone || outOf(open)) && (
         <GoneBanner conversation={open.key} kind={open.kind} gone={open.gone} replaced={open.replaced} out={outOf(open)} />
       )}

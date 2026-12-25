@@ -50,6 +50,17 @@ function unreadHere(c: Community): Unread[] {
   ];
 }
 
+/// `name` as it stands in a list or heading: a grey bar while it is still to
+/// come, with the word for it to screen readers.
+export function NameHere({ name }: { name: string }) {
+  if (!isUnread(name)) return name;
+  return (
+    <span className="name-away" title={name}>
+      <span className="visually-hidden">{name}</span>
+    </span>
+  );
+}
+
 /// Over the list of channels, where a name there can't be read and nothing
 /// on this device brings its key.
 export function NamesUnread({ client, screen, community }: { client: Client; screen: Screen; community: Community }) {
@@ -64,12 +75,12 @@ export function NamesUnread({ client, screen, community }: { client: Client; scr
   const some = community.namesKey !== null ? "Some names here" : "The names here";
   const starts = !may && due;
   const what = starts
-    ? "The names here can't be read on this device, and nobody came who can read them. You can start them anew."
+    ? "Nobody came who has the names of these channels. You can start new ones."
     : !may
-      ? `${some} can't be read on this device yet. A message from another member brings them back.${from === null ? "" : ` ${sentence(`If nobody who can read them comes, you can start them anew ${when(from / 1000)}`)}`}`
+      ? `${some} come with the next message someone else writes. You can already write.${from === null ? "" : ` ${sentence(`If nobody comes who has them, you can start new ones ${when(from / 1000)}`)}`}`
       : community.namesLost
-        ? `${some} can't be read any more: their key is gone. An older invite link to this community may still bring them back. Otherwise, give them new names.`
-        : `${some} can't be read on this device. A message from someone who can read them brings them back, or you can name ${!all ? "the roles" : community.namesKey ? "them" : "everything"} anew.`;
+        ? `${some} are lost. An older invite link to this community may still bring them back. Otherwise, give them new names.`
+        : `${some} come with the next message someone else writes. You can already write. If nobody has them any more, name ${!all ? "the roles" : community.namesKey ? "them" : "everything"} anew.`;
   return (
     <div className="names-closed">
       <p className="muted">{what}</p>

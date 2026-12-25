@@ -5,7 +5,7 @@ import type { View } from "./protocol";
 export const SEALED_PLACEHOLDERS = ["…", "⋯"];
 const LOADING = "Loading…";
 /// The same once nothing on this device brings the key.
-export const CLOSED = "Name not readable";
+export const CLOSED = "Name not here yet";
 
 /// `view` with a word in place of each name this device can't open yet,
 /// and nothing in place of a topic or nickname. Its key comes with the first

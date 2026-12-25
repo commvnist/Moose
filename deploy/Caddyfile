@@ -162,11 +162,13 @@
 }
 
 # The cookie is for the door that was used: with a newer one, whoever has a
-# link that was replaced would get the link that replaced it.
+# link that was replaced would get the link that replaced it. The page may
+# read it (no HttpOnly): who came by an invite takes it to their app from
+# there, and the invite is of no use without the door.
 (way) {
 	import headers
 	header Cache-Control no-store
-	header Set-Cookie "__Host-way={args[0]}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=34560000"
+	header Set-Cookie "__Host-way={args[0]}; Path=/; Secure; SameSite=Lax; Max-Age=34560000"
 }
 
 (gate_false) {

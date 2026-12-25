@@ -5839,6 +5839,94 @@ async fn a_sign_in_is_told_to_the_others_and_ended_by_a_proved_device() {
     assert_eq!(notices(&http, &phones, "password").await.len(), 1);
 }
 
+/// One answer is enough for all of a person's devices, but not one of
+/// whoever signed in, nor of whoever has a device's sign-in without its key.
+#[tokio::test]
+async fn a_new_sign_in_is_answered_for_all_by_a_device_listed_before_it_alone() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let made = password_register(&http, "owner", "pw", &owner, claim(&server)).await;
+    let laptop = token_of(&made);
+    assert_eq!(prove(&http, &laptop, &owner.device).await, 204);
+    let (phone, tablet) = (SigningKey::generate(), SigningKey::generate());
+    let address = format!("owner@{DOMAIN}");
+    let list = async |version: u64, devices: &[PublicKey]| {
+        let listing = document_listing(&owner, &address, version, devices, &owner.recovery);
+        assert_eq!(put_identity(&http, &laptop, &listing).await.status, 204);
+    };
+    let sign_in = async |device: &SigningKey| {
+        let named = Some(B64.encode(device.public().to_vec()));
+        let token = token_of(&password_login_naming(&http, "owner", "pw", named).await);
+        assert_eq!(prove(&http, &token, device).await, 204);
+        token
+    };
+    list(2, &[phone.public()]).await;
+    let phones = sign_in(&phone).await;
+    let of_phone = notices(&http, &laptop, "sign-in").await;
+    list(3, &[phone.public(), tablet.public()]).await;
+    let tablets = sign_in(&tablet).await;
+
+    let told = async |token: &str| notices(&http, token, "sign-in").await;
+    let ids = |told: &[Value]| {
+        told.iter()
+            .map(|n| n["id"].as_i64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let answer = async |token: &str, by: &SigningKey, ids: &[i64], signed: &[i64]| {
+        let server = moose_core::address::Host::parse(DOMAIN).unwrap();
+        let signature = moose_core::account::sign_notice_answer(by, &server, signed);
+        let body = json!({ "ids": ids, "signature": B64.encode(signature) });
+        http.post_json_as("/v1/account/notices/seen", token, body)
+            .await
+            .status
+    };
+    let of_tablet = told(&phones).await;
+    assert_eq!((of_phone.len(), of_tablet.len()), (1, 1));
+    let both = ids(&told(&laptop).await);
+    assert_eq!(both.len(), 2);
+
+    // Neither the tablet itself, nor the phone for its own sign-in, answers
+    // for the laptop.
+    assert_eq!(answer(&tablets, &tablet, &both, &both).await, 204);
+    assert_eq!(
+        answer(&phones, &phone, &ids(&of_phone), &ids(&of_phone)).await,
+        204
+    );
+    assert_eq!(told(&laptop).await.len(), 2);
+    // Nor who has the phone's token and not its key, or an old signature.
+    assert_eq!(
+        answer(&phones, &tablet, &ids(&of_tablet), &ids(&of_tablet)).await,
+        400
+    );
+    assert_eq!(
+        answer(&phones, &phone, &ids(&of_tablet), &ids(&of_phone)).await,
+        400
+    );
+    // Without a signature, as an app up to 0.15 answers, for the phone alone.
+    let body = json!({ "ids": ids(&of_tablet) });
+    let reply = http
+        .post_json_as("/v1/account/notices/seen", &phones, body)
+        .await;
+    assert_eq!(reply.status, 204);
+    assert!(told(&phones).await.is_empty());
+    assert_eq!(told(&laptop).await.len(), 2);
+
+    // The phone was there before the tablet.
+    assert_eq!(answer(&phones, &phone, &both, &both).await, 204);
+    assert_eq!(ids(&told(&laptop).await), ids(&of_phone));
+    assert_eq!(answer(&laptop, &owner.device, &both, &both).await, 204);
+    assert!(told(&laptop).await.is_empty());
+
+    // A changed password is still told to each.
+    let changed = password_change(&http, &tablets, "owner", "pw", "new").await;
+    assert_eq!(changed.status, 204, "{:?}", changed.body);
+    let change = ids(&notices(&http, &laptop, "password").await);
+    assert_eq!(answer(&laptop, &owner.device, &change, &change).await, 204);
+    assert!(notices(&http, &laptop, "password").await.is_empty());
+    assert_eq!(notices(&http, &phones, "password").await.len(), 1);
+}
+
 /// A sign-in cut short leaves a session of the person's own device that
 /// never showed its key, which would look like a stranger's from then on.
 #[tokio::test]

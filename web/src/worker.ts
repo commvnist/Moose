@@ -38,6 +38,7 @@ import init, {
   fork_winner,
   merge_fork,
   move_proof,
+  notice_answer,
   session_proof,
   recovery_order,
   device_starts,
@@ -84,6 +85,7 @@ import { UNOPENABLE, cutToSize, openFile, padFile, paddedSize, putSealed, sealFi
 import { FileSecrets, WrongLength, readSealed } from "./fileRead";
 import { cleaned, personName, thingName, visible } from "./clean";
 import { plain } from "./markdown";
+import { createPrivate, keepClosed } from "./privateChannel";
 import { recentOf, remove, type Hands } from "./removal";
 import type {
   AccountChange,
@@ -1266,7 +1268,7 @@ async function unlockByAccount(asTyped: string, password: string): Promise<Opene
 /// Said once the password was right: whose device this is can't be told
 /// before it opens.
 const OPENS_NOTHING =
-  "Your password is right, but your server has nothing in that account that opens this device. Either this device belongs to another account, or your server was put back to an older copy: ask its owner about that before you erase anything.";
+  "Your password is right, but it doesn't open this device. Perhaps the device belongs to another account of yours. Or your server was put back to an older copy: ask whoever runs it before you erase anything.";
 
 /// The secret of this device's vault item `item`, among the `items` of the
 /// account whose password gave `exportKey`.
@@ -10800,15 +10802,15 @@ let accountClosed = false;
 /// The home gave this device an older copy of the account's lists, or left
 /// one out. The first where the newer ones are back there.
 const OLDER_BACK =
-  "Your server gave this device an older copy of your saved lists, such as friends and blocked people. The newer ones were put back. This is normal if the server was just restored from a backup. If it wasn't, ask whoever runs it.";
+  "Your server had an old copy of your lists of friends and blocked people. This device put the new one back. That's normal after the server was restored from a backup. If it wasn't, ask whoever runs it.";
 const OLDER_THERE =
-  "Your server gave this device an older copy of your saved lists, such as friends and blocked people, and the newest ones may not be back there yet. Open Moose on your other devices, which may have them. If you see this again, ask whoever runs your server.";
+  "Your server has an old copy of your lists of friends and blocked people. Open Moose on your other devices: they may have the new one. If you see this again, ask whoever runs your server.";
 const OLDER_KEPT =
-  "Your server lost the newest copy of your saved lists, such as friends and blocked people. No other device is on your account, so what this one has counts now: check that no one you blocked is missing. If you see this again, ask whoever runs your server.";
+  "Your server lost the new copy of your lists of friends and blocked people. Check that no one you blocked is missing here: this device's lists count now. If you see this again, ask whoever runs your server.";
 
 /// The same as another device, which calls itself `name`, signed in.
 const olderElsewhere = (name: string) =>
-  `Your server gave ${claimedName(name) ? `your device "${claimedName(name)}"` : "another device of yours"} an older copy of your saved lists, such as friends and blocked people, when you signed in there. Open Moose on both and check that no one you blocked is missing. This is normal if the server was just restored from a backup. If it wasn't, ask whoever runs it.`;
+  `Your server gave ${claimedName(name) ? `your device "${claimedName(name)}"` : "another device of yours"} an old copy of your lists of friends and blocked people. Open Moose on both, and check that no one you blocked is missing. That's normal after the server was restored from a backup. If it wasn't, ask whoever runs it.`;
 
 function olderWarning(): string | null {
   const told = saved?.olderLists;
@@ -12426,11 +12428,16 @@ function accountChange(state: Saved, kind: "password" | "sign-in"): AccountChang
   return { ids: changes.map((n) => n.id), at: last.at, device: by ? claimedName(by.label) : null };
 }
 
+/// The person answered `ids` here. Signed by this device, that counts for the
+/// account's others too where a sign-in came after this one; a home up to
+/// 0.15 takes it for this device alone.
 async function noticesSeen(ids: number[]) {
   for (const id of ids) answeredNotices.add(id);
   push();
   try {
-    await refusal(await account("POST", "/v1/account/notices/seen", { ids }));
+    await proveSession();
+    const signature = notice_answer(keysOf(saved!).deviceSeed, location.hostname, JSON.stringify(ids));
+    await refusal(await account("POST", "/v1/account/notices/seen", { ids, signature }));
   } catch (error) {
     for (const id of ids) answeredNotices.delete(id);
     push();
@@ -13744,7 +13751,7 @@ function listsMissing(older: string[]): string {
   const what = devices
     ? "Your server didn't give your account's list of devices, or gave an older one, so this device can't tell whether your saved lists are all there."
     : `Your server didn't give all of your account's saved lists: ${itemNames(items)}.`;
-  return `${what} Open Moose on a device you already use, then try again. If you go on, ${said}. If no device has them any more, you can settle that afterwards under Settings › Devices.`;
+  return `${what} Open Moose on a device you already use, then try again. If you go on, ${said}. If no device has them any more, you can settle that afterwards under Settings › Privacy and security.`;
 }
 
 /// `lost` of the vault's items would be gone with a change of keys.
@@ -16381,9 +16388,17 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     }
     case "act": {
       const c = shown(on);
-      const { failures } = c.screen;
       if (cantTake(c)) return false;
       c.screen.notice = null;
+      try {
+        await keepClosed(handsOn(c), request.action);
+      } catch (error) {
+        c.screen.notice = (error as Error).message;
+        c.screen.failures += 1;
+        push();
+        return false;
+      }
+      const { failures } = c.screen;
       engineOf(c)!.act(JSON.stringify(request.action), Date.now());
       flush(c);
       push();
@@ -16438,7 +16453,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       if (!recovery) throw new Problem("Enter your recovery key.");
       const m = memberOf(c.host);
       if (m && isStuck(m)) {
-        throw new Problem("Your recovery key was replaced by an older version of the app, so it can't hand over this community.");
+        throw new Problem("Your recovery key doesn't count in this community, so it can't hand it over.");
       }
       if (cantTake(c)) return false;
       const action = { kind: "offerCommunity", member: request.member, recovery, sealedRecovery: m?.sealedRecovery };
@@ -16480,6 +16495,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       // Known before the link is made: one without the door opens nothing.
       await isHidden(c.community?.host ?? c.host);
       c.screen.notice = null;
+      const hands = handsOn(c);
       let code: string | null = null;
       try {
         code = engineOf(c)!.create_invite(request.hours, request.maxUses, Date.now());
@@ -16489,6 +16505,9 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       flush(c);
       push();
       if (code === null) throw new Problem(c.screen.notice ?? "The invite couldn't be made.");
+      // Whoever gets it may open it at once.
+      const { refused, waiting } = await hands.settled();
+      if (refused || waiting) throw new Problem(refused ?? "The server hasn't answered, so there is no link yet. Try again once you're connected.");
       const root = c.screen.view?.community?.root;
       // At a hub the community moved to, the link names its space there.
       const at = c.community;
@@ -16503,8 +16522,20 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       }
       return linkFor(named);
     }
-    case "invites":
-      return invitesOf(shown(on, "reads"));
+    case "createPrivateChannel": {
+      const c = shown(on);
+      if (cantTake(c)) throw new Problem(c.screen.notice!);
+      c.screen.notice = null;
+      const left = await createPrivate(handsOn(c), request.channel);
+      push();
+      return left;
+    }
+    case "invites": {
+      const c = shown(on, "reads");
+      // The links it gives need the door, as a new one does.
+      await isHidden(c.community?.host ?? c.host);
+      return invitesOf(c);
+    }
     case "recentOf":
       return recentOf(handsOn(shown(on, "reads")), request.member, Math.floor(Date.now() / 1000));
     case "remove": {

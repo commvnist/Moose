@@ -75,7 +75,7 @@ test("the line above the message box says how long messages stay, and where the 
   await shows(page, { timer: WEEK });
   await expect(line(page)).toHaveText("Messages disappear 7 days after they are sent.");
   await shows(page, { timer: 86_400, clears: false });
-  await expect(line(page)).toHaveText("Messages disappear from up-to-date apps after 1 day. This server runs an older version and keeps them.");
+  await expect(line(page)).toHaveText("Messages disappear from the apps after 1 day, but this server keeps them until it is updated.");
   await shows(page, {});
   await expect(line(page)).toHaveCount(0);
 });
@@ -103,9 +103,9 @@ test("what will go is marked with when, and what went leaves its place for repli
 
 for (const [who, set, kind, more, said] of [
   ["a member who doesn't manage the community", {}, undefined, {}, "Only people who may manage this community can change this."],
-  ["whoever manages it, on an older server", { may: true, manages: true, clears: false }, undefined, {}, "This server needs Moose 0.10 or later for this."],
+  ["whoever manages it, on an older server", { may: true, manages: true, clears: false }, undefined, {}, "This server has to be updated first."],
   ["a group's member", {}, "group", {}, "Only the group's owner can change this."],
-  ["one of two, before the other's app allows it", {}, "direct", {}, "Ana has to open Moose 0.10 or later before either of you can change this."],
+  ["one of two, before the other's app allows it", {}, "direct", {}, "Ana has to update Moose before either of you can change this."],
   ["one of two, with the server away", { may: true }, "direct", { gone: true }, "This can't be changed right now."],
 ] as [string, Set, "direct" | "group" | undefined, Partial<ConversationScreen>, string][]) {
   test(`how long messages stay can't be changed by ${who}, who is told why`, async ({ page }) => {
@@ -131,7 +131,7 @@ test("a choice counts once it is saved, and a length of another app is shown as 
   await expect(choice.locator("option:checked")).toHaveText("1 day");
   await save.click();
   await expect(choice.locator("option:checked")).toHaveText("2 days");
-  await expect(dialog.getByText("This can't stop anyone from keeping a message", { exact: false })).toBeVisible();
+  await expect(dialog.getByText("People can still keep a message with a screenshot", { exact: false })).toBeVisible();
 });
 
 test("on a phone, a direct conversation's header has room for the name, the person's status and every button", async ({ page }) => {

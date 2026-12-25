@@ -573,15 +573,15 @@ async function recoveryOf(page: Page): Promise<string> {
   return recovery;
 }
 
-const account = async (page: Page) => {
+const settingsAt = async (page: Page, part: string) => {
   await page.getByRole("button", { name: "Settings", exact: true }).or(page.getByRole("button", { name: /^Your status and settings/ })).first().click();
   const settings = page.getByRole("dialog", { name: "Settings", exact: true });
-  await settings.getByRole("button", { name: "Account", exact: true }).click();
+  await settings.getByRole("button", { name: part, exact: true }).click();
   return settings;
 };
 
 async function changesKeys(page: Page, recovery: string, password: string) {
-  const settings = await account(page);
+  const settings = await settingsAt(page, "Privacy and security");
   await settings.getByRole("button", { name: "Change keys…" }).click();
   const dialog = page.getByRole("dialog", { name: "Change keys" });
   await dialog.getByLabel("New password").fill(password);
@@ -671,7 +671,7 @@ test("a friend who moved home and then changed keys while the app was closed is 
     const recovery = await recoveryOf(ada);
     await ben.goto("about:blank");
 
-    await (await account(ada)).getByRole("button", { name: "Move home…" }).click();
+    await (await settingsAt(ada, "Account")).getByRole("button", { name: "Move home…" }).click();
     const moving = await moveHome(ada.getByRole("dialog", { name: "Move home" }));
     await moving.getByLabel("Choose a password").fill("correct horse battery staple");
     await moving.getByRole("button", { name: "Move here" }).click();

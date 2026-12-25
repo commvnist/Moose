@@ -193,11 +193,42 @@ export function CreateChannel({
   const [kind, setKind] = useState<"text" | "forum" | "voice">("text");
   const voice = kind === "voice";
   const [inside, setInside] = useState<number | null>(category);
+  const [closed, setClosed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  /// The private channel is there, and what is left to do by hand.
+  const [left, setLeft] = useState<string | null>(null);
   const clean = channelName(name, voice);
   async function submit(e: FormEvent) {
     e.preventDefault();
-    if (!clean) return;
-    if (await act(client, { kind: "createChannel", name: clean, voice, forum: kind === "forum", category: inside ?? undefined })) onClose();
+    if (!clean || busy) return;
+    if (!closed) {
+      if (await act(client, { kind: "createChannel", name: clean, voice, forum: kind === "forum", category: inside ?? undefined })) onClose();
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const left = await client.request<string | null>({
+        op: "createPrivateChannel",
+        channel: { name: clean, voice, forum: kind === "forum", category: inside },
+      });
+      if (left) setLeft(left);
+      else onClose();
+    } catch (e) {
+      setError((e as Error).message);
+      setBusy(false);
+    }
+  }
+  if (left) {
+    return (
+      <Dialog title="Create channel" onClose={onClose}>
+        <div className="stack">
+          <Notice kind="warning">{left}</Notice>
+          <FormEnd action="Done" onAction={onClose} />
+        </div>
+      </Dialog>
+    );
   }
   return (
     <Dialog title="Create channel" onClose={onClose}>
@@ -218,8 +249,19 @@ export function CreateChannel({
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder={voice ? "Lounge" : "new-channel"} maxLength={100} autoFocus data-autofocus />
         </label>
         {community.categories.length > 0 && <CategorySelect categories={community.categories} value={inside} onChange={setInside} />}
-        <Told fresh notice={screen.notice} failures={screen.failures} />
-        <FormEnd action="Create channel" disabled={!clean} onCancel={onClose} />
+        {can(community.permissions, P.manageRoles) && (
+          <label className="toggle">
+            <input type="checkbox" checked={closed} onChange={(e) => setClosed(e.target.checked)} disabled={busy} />
+            <span>
+              <strong>Private</strong>
+              <small className="muted">
+                Only you, the owner and administrators see it, until you add others in its settings, under Permissions.
+              </small>
+            </span>
+          </label>
+        )}
+        {error ? <Notice kind="error">{error}</Notice> : !busy && <Told fresh notice={screen.notice} failures={screen.failures} />}
+        <FormEnd action="Create channel" busy={busy && "Creating…"} disabled={!clean} onCancel={onClose} />
       </form>
     </Dialog>
   );
@@ -673,7 +715,7 @@ function Copies({
   const [asked, setBusy] = useState(false);
   const busy = asked || (move !== null && move.failed === null);
   const [error, setError] = useState<string | null>(null);
-  const moves = `If ${host} can't be reached for 15 minutes, the community moves to one of them by itself, for at least a week, as soon as someone who manages it has had the app open for 15 minutes. Its webhooks and bots stop working then, for good.`;
+  const moves = `If ${host} can't be reached for 15 minutes, the community moves to one of them. Someone who manages it has to have the app open that long. It stays there for a week or more, and its webhooks and bots stop for good.`;
   const states = useCopyStates(client, copies.named);
   const run = (
     request:
@@ -770,7 +812,7 @@ function Copies({
 const LEVELS: [Verification, string, string][] = [
   ["none", "None", "New members can send and speak at once."],
   ["wait", "Wait 10 minutes", "New members can read at once, and send or speak 10 minutes after joining."],
-  ["approval", "Approval", "New members can read, and send or speak once a moderator approves them. Everyone here now is approved."],
+  ["approval", "Approval", "Newcomers can read every channel that isn't private right away. They can write and speak once a moderator approves them. Everyone here now is approved."],
 ];
 
 /// Verification for new members and the automod rules.
@@ -1656,16 +1698,13 @@ function HandOverDialog({
             Only you can see {names}. Give {name} access first, or they can't read what was written there.
           </p>
         )}
-        <p className="muted">
-          Members whose app is older than version 0.9 can't follow the community from then on until they update it.
-        </p>
         {holds ? (
           <p className="muted">This device still has your recovery key, which signs the offer, so you don't need to enter it.</p>
         ) : (
           <label>
             <span>Your recovery key</span>
             <input value={recovery} onChange={(e) => setRecovery(e.target.value)} autoComplete="off" spellCheck={false} disabled={busy} />
-            <small className="muted">{screen.recoveryState === "copy" && "“Save…” under Settings › Account shows it. "}It signs the offer, so that nobody who only got into your account can give the community away.</small>
+            <small className="muted">{screen.recoveryState === "copy" && "“Save…” under Settings › Privacy and security shows it. "}It signs the offer, so that nobody who only got into your account can give the community away.</small>
           </label>
         )}
         {error && <Notice kind="error">{error}</Notice>}
@@ -1680,7 +1719,7 @@ export async function takeOver(client: Client, community: Community, owner: Memb
   const name = owner.nickname || owner.name;
   const yes = await ask({
     title: `Take over ${community.name} from ${name}?`,
-    about: `You become its owner in place of ${name}, and can do everything here. You can leave only after handing it over to someone else. While you're away for a week, everyone is asked before they write in private channels, unless two moderators were here. Members whose app is older than version 0.9 can't follow the community from then on until they update it.`,
+    about: `You can then do everything here, and ${name} can't any more. To leave, you first hand it over to someone else. If you're away for a week, everyone is asked before they write in private channels, unless two moderators were here.`,
     act: "Take over",
   });
   if (yes) void act(client, { kind: "takeOver", member: owner.id });
@@ -1776,7 +1815,7 @@ export function MemberCard({
         {member.unverified && (
           <Notice kind="warning" still>
             {community.verification === "approval"
-              ? "New member: can read, and can send or speak once approved."
+              ? "New member: can already read the channels that aren't private, and can write and speak once approved."
               : `New member: can send or speak from ${time(member.joinedAt + 600)}.`}
           </Notice>
         )}

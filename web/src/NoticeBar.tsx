@@ -1,8 +1,8 @@
 // The one notice shown over the app, and how a notice looks and is answered,
 // there and on the Privacy and security page.
 
-import { useState, type ReactNode } from "react";
-import { notices, useShownNotice, type NoticeAction, type NoticeItem } from "./notices";
+import { useEffect, useState, type ReactNode } from "react";
+import { afterCard, notices, useShownNotice, type NoticeAction, type NoticeItem } from "./notices";
 import { say } from "./ui/Notice";
 
 /// The buttons of `item`, and the dialog one of them opened. `over`: over the
@@ -14,7 +14,7 @@ export function NoticeAnswers({ item, over }: { item: NoticeItem; over?: boolean
       .then(action.run)
       .catch((e: unknown) => say(e instanceof Error ? e.message : String(e)));
   };
-  const hides = over && (item.level === "tip" || item.later);
+  const hides = over && (item.later || (item.level === "tip" && item.actions.length === 0));
   if (item.actions.length === 0 && !hides) return null;
   return (
     <div className="row">
@@ -44,9 +44,12 @@ export function NoticeDialogs() {
 
 export function NoticeBar() {
   const item = useShownNotice();
+  const text = typeof item?.text === "string" ? item.text : null;
+  // Said anew where its words changed.
+  useEffect(() => item?.onShown?.(), [item?.id, text]);
   if (!item) return null;
   return (
-    <div className={item.level === "act" ? "banner" : "banner waits"} role="region" aria-label={item.name}>
+    <div className={afterCard(item) ? "banner waits" : "banner"} role="region" aria-label={item.name}>
       <p role={item.level === "act" ? "alert" : "status"}>{item.text}</p>
       <NoticeAnswers key={item.id} item={item} over />
     </div>

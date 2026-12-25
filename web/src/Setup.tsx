@@ -116,7 +116,7 @@ function GoesFirst() {
 }
 
 /// "Later" puts the card off for a week on this device. The recovery key
-/// stays at hand under Settings › Account meanwhile.
+/// stays at hand under Settings › Privacy and security meanwhile.
 ///
 /// An owner is asked again even once only the copy that their password opens
 /// is left: nobody can bring a community's owner back.
@@ -207,7 +207,7 @@ export function SetupCard({ screen, onInvite, above }: { screen: Screen; onInvit
     if (step === "invite") onInvite?.();
     else if (step === "lost") {
       lostSeen();
-      openSettings("account");
+      openSettings("keys");
     } else if (step === "data") {
       dataSeen();
       openSettings("devices");

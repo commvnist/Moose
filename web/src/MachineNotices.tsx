@@ -5,9 +5,10 @@
 import { useEffect, useState } from "react";
 import type { Client } from "./client";
 import { desktop } from "./desktop";
-import { putAway, stillAway, toTell, type Trouble } from "./host";
+import { putAway, stillAway, toTell } from "./host";
 import { localSettings } from "./localSettings";
 import { sizeText } from "./log/opened";
+import { useNotice } from "./notices";
 import type { HostState } from "./protocol";
 
 const list = (saved: unknown) => (Array.isArray(saved) ? saved.filter((id) => typeof id === "string") : []);
@@ -21,40 +22,48 @@ const settings = localSettings("moose.machine", (saved) => {
   };
 });
 
-/// What to tell the owner of `state`'s server, if anything.
-export function useServerTrouble(state: HostState | undefined): Trouble | null {
+/// What this computer or, for its owner, the server is short of.
+export function MachineNotices({ host }: { host: HostState | undefined }) {
   const { away } = settings.use();
   useEffect(() => {
-    const still = state && stillAway(state, away);
+    const still = host && stillAway(host, away);
     if (still && still !== away) settings.set({ away: still });
-  }, [state, away]);
-  return state ? toTell(state, away) : null;
-}
-
-export function ServerTrouble({ state, trouble }: { state: HostState; trouble: Trouble }) {
-  return (
-    <div className="banner waits" role="region" aria-label="Your server">
-      <p role="status">{trouble.text.split("`").map((part, i) => (i % 2 ? <code key={i}>{part}</code> : part))}</p>
-      <div className="row">
-        <button type="button" onClick={() => settings.set({ away: putAway(state, settings.get().away, trouble) })}>
-          OK
-        </button>
-      </div>
-    </div>
+  }, [host, away]);
+  const trouble = host ? toTell(host, away) : null;
+  const free = useLowRoom();
+  useNotice(
+    host &&
+      trouble && {
+        id: "server-trouble",
+        level: "ask",
+        name: "Your server",
+        text: trouble.text.split("`").map((part, i) => (i % 2 ? <code key={i}>{part}</code> : part)),
+        actions: [{ label: "OK", run: () => settings.set({ away: putAway(host, settings.get().away, trouble) }) }],
+      },
   );
+  useNotice(
+    free !== null && {
+      id: "low-room",
+      // Nothing has stopped yet: a question about the account goes first.
+      level: "ask",
+      name: "This computer's disk",
+      text: `This computer's disk is almost full: ${sizeText(free)} left. Once it's full, Moose can't send or receive anything here. Free up some space.`,
+      actions: [{ label: "OK", run: () => settings.set({ room: free / 2 }) }],
+    },
+  );
+  return null;
 }
 
 /// What wasn't made of the changes in the place shown, one at a time.
-export function ChangeLost({ client, text, conversation }: { client: Client; text: string; conversation?: string }) {
-  return (
-    <div className="banner" role="region" aria-label="A change that wasn't made">
-      <p role="alert">{text}</p>
-      <div className="row">
-        <button type="button" onClick={() => void client.request({ op: "changeLostRead", text, key: conversation })}>
-          OK
-        </button>
-      </div>
-    </div>
+export function useChangeLost(client: Client, text: string | undefined, conversation?: string) {
+  useNotice(
+    !!text && {
+      id: "change-lost",
+      level: "act",
+      name: "A change that wasn't made",
+      text,
+      actions: [{ label: "OK", run: () => client.request({ op: "changeLostRead", text, key: conversation }) }],
+    },
   );
 }
 
@@ -66,7 +75,7 @@ const LOOK_MS = 10 * 60_000;
 
 /// The room left on the disk of this computer, where that is little; only
 /// the desktop app knows it.
-export function useLowRoom(): number | null {
+function useLowRoom(): number | null {
   const [free, setFree] = useState<number | null>(null);
   const { room } = settings.use();
   useEffect(() => {
@@ -82,20 +91,4 @@ export function useLowRoom(): number | null {
     return () => clearInterval(timer);
   }, []);
   return free !== null && free < (room ?? LOW_BYTES) ? free : null;
-}
-
-export function LowRoom({ free }: { free: number }) {
-  return (
-    <div className="banner waits" role="region" aria-label="This computer's disk">
-      <p role="status">
-        This computer's disk is almost full: {sizeText(free)} left. Once it's full, Moose can't send or receive anything here. Free up
-        some space.
-      </p>
-      <div className="row">
-        <button type="button" onClick={() => settings.set({ room: free / 2 })}>
-          OK
-        </button>
-      </div>
-    </div>
-  );
 }
