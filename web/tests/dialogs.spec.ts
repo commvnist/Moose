@@ -570,7 +570,7 @@ test("signing out says how many messages were never sent", async ({ page }) => {
 });
 
 test("removing a device that was here first also removes what it signed in, only where that is ticked", async ({ page }) => {
-  const device = (n: string, label: string, current: boolean) => ({ device: n.repeat(32), label, addedAt: 0, current });
+  const device = (n: string, label: string, current: boolean) => ({ device: n.repeat(32), label, issuedAt: 0, current });
   const devices = [device("aa", "Phone", true), device("bb", "Old laptop", false), device("cc", "Tablet", false)] as unknown as NonNullable<Screen["home"]>["devices"];
   const signIns = [{ id: 3, device: "cc".repeat(32), claims: null, current: false, created: 0, used: 0, linkedBy: "bb".repeat(32) }];
   await open(page, { home: { ...screen.home!, devices } }, { signIns, removalErases: false });

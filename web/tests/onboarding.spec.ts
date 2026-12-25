@@ -2643,7 +2643,7 @@ test.describe.serial("a community from its setup link", () => {
     const shown = fresh.locator(".link-code");
     await expect(shown).toHaveText(/^\d{6}$/, { timeout: 30_000 });
     const firstCode = (await shown.textContent())!;
-    const wrong = (n: number) => String((Number(firstCode) + n) % 10_000).padStart(4, "0");
+    const wrong = (n: number) => String((Number(firstCode) + n) % 1_000_000).padStart(6, "0");
     for (const n of [1, 2]) {
       await dialog.getByLabel("Code shown on the new device").fill(wrong(n));
       await dialog.getByRole("button", { name: "Link device" }).click();

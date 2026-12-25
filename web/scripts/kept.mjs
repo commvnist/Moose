@@ -24,7 +24,7 @@ const PROTOCOL = [
     .split(",")
     .map((use) => `moose.v1 ${use}`),
   // Linking a device (crates/core/src/link.rs).
-  ...["to the signed-in device", "to the new device", "code"].map((use) => `moose link v1: ${use}`),
+  ...["to the signed-in device", "to the new device", "code", "key"].map((use) => `moose link v2: ${use}`),
 ];
 
 /// What is stored, or read by another server or version, by the file that
@@ -102,7 +102,7 @@ const walk = (dir) => {
     } else if (SOURCES.test(entry.name)) {
       // Whole strings only, of any name: a renamed one is then a stranger
       // here, as well as missing.
-      for (const [, text] of readFileSync(at(path), "utf8").matchAll(/["`]([a-z]+(?:\.v1| link v1:) [^"`\n]+)["`]/gi)) {
+      for (const [, text] of readFileSync(at(path), "utf8").matchAll(/["`]([a-z]+(?:\.v1| link v2:) [^"`\n]+)["`]/gi)) {
         if (!found.has(text)) found.set(text, path);
       }
     }

@@ -235,7 +235,7 @@ test("the desktop app says that its disk is nearly full, once until there is muc
   await expect(line).toBeVisible();
 });
 
-test("a sign-in that may not be the person's is asked about beside a full disk, before weaker notices, and what is put off hides no other", async ({ page }) => {
+test("a sign-in that may not be the person's is asked about before a disk nearly full and other notices, and what is put off hides no other", async ({ page }) => {
   await page.addInitScript(() => {
     const freeSpace = async () => ({ bytes: 8e8 });
     (globalThis as unknown as { mooseDesktop: unknown }).mooseDesktop = { onMuteKey: () => () => {}, setMuteKey: async () => true, freeSpace };
@@ -251,9 +251,6 @@ test("a sign-in that may not be the person's is asked about beside a full disk, 
     }
   };
   await open(page, { ...first, home: { ...home, newSignIns: { ids: [1], at, device: "Chrome on Linux" } } });
-  // Once it is full nothing can be sent or answered.
-  await only("This computer's disk");
-  await region("This computer's disk").getByRole("button", { name: "OK" }).click();
   await only("New sign-in");
   await expect(region("New sign-in")).toContainText("Was this you?");
   await show(page, { home: { ...home, passwordWaiting: { at, due: at + 3 * 86400, mine: true, device: null } } });
@@ -261,6 +258,8 @@ test("a sign-in that may not be the person's is asked about beside a full disk, 
   await region("Your new password").getByRole("button", { name: "Later" }).click();
   await only("Your saved lists");
   await show(page, { home: { ...home, listsFrom: null } });
+  await only("This computer's disk");
+  await region("This computer's disk").getByRole("button", { name: "OK" }).click();
   await only("Your server");
 });
 

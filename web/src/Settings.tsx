@@ -18,7 +18,6 @@ import { CustomEmojiSettings } from "./MessageParts";
 import { APP } from "./name";
 import { claimedName } from "./names";
 import { NotificationSettings, unsubscribe } from "./notify";
-import { Passkeys } from "./Passkeys";
 import { useWayIn } from "./WayIn";
 import { Cancelled, NoPrf, lockPasskeyPrf, lockSalt, makeLockPasskey, makePasskey, passkeysLikely } from "./passkey";
 import { passwordProblem } from "./password";
@@ -855,7 +854,7 @@ export function LinkDevice({ link, onClose }: { link?: string; onClose: () => vo
             <span>Code shown on the new device</span>
             <input
               value={code}
-              onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 4))}
+              onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
               inputMode="numeric"
               autoComplete="one-time-code"
               disabled={busy}
@@ -865,7 +864,7 @@ export function LinkDevice({ link, onClose }: { link?: string; onClose: () => vo
           {error && (
             <Notice kind="error">{error}</Notice>
           )}
-          <FormEnd action="Link device" busy={busy && "Linking…"} disabled={code.length !== 4} onCancel={onClose} />
+          <FormEnd action="Link device" busy={busy && "Linking…"} disabled={code.length !== 6} onCancel={onClose} />
         </form>
       )}
     </Dialog>
