@@ -21,11 +21,12 @@ export function AddFirst({ link }: { link?: boolean }) {
       <p>
         First add {APP} to your Home Screen or Dock: press Share, then “Add to Home Screen” or “Add to Dock”, and go on
         there. In this browser, your messages are deleted after 7 days without a visit.
+        {link && ` Copy this link first: ${APP} asks for it there.`}
       </p>
       {link && (
-        <p>
-          <CopyButton copying={copying} label="Copy this link" /> {APP} asks for it there.
-        </p>
+        <div>
+          <CopyButton copying={copying} label="Copy this link" />
+        </div>
       )}
       {copying.failure}
     </div>
