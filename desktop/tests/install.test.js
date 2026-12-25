@@ -117,7 +117,7 @@ test("with the person's yes it is fetched when due, and taken once", async () =>
   assert.equal(await again.installs.look(), false);
   assert.equal(await again.installs.take(false), null);
   // The person can ask for it, and the next one comes by itself.
-  assert.equal(await again.installs.look(true), true);
+  assert.equal(await again.installs.look("1.1.0"), true);
 
   const after = app({ "1.1.0": offered("1.1.0") }, dir, "1.1.0");
   assert.equal(await after.installs.open(), false);
@@ -125,11 +125,23 @@ test("with the person's yes it is fetched when due, and taken once", async () =>
   assert.deepEqual(files(dir), [], "nothing is left once it runs");
 });
 
-test("asked for in the menu, the newest comes without the wait", async () => {
-  const { installs } = app({ "1.2.0": offered("1.2.0"), "1.1.0": offered("1.1.0") });
+test("asked for in the menu, that version comes without the wait", async () => {
+  const page = { "1.2.0": offered("1.2.0"), "1.1.0": offered("1.1.0") };
+  const { installs } = app(page);
   await installs.open();
-  assert.equal(await installs.look(true), true);
+  assert.equal(await installs.look("1.2.0"), true);
   assert.equal(installs.kept.ready?.version, "1.2.0");
+  // The one that was named, also where a newer one came since; and none for one taken back.
+  const other = app({ "1.1.0": page["1.1.0"] });
+  await other.installs.open();
+  await other.installs.look();
+  const since = app(page, other.dir);
+  await since.installs.open();
+  await since.installs.look("1.1.0");
+  assert.equal(since.installs.kept.ready?.version, "1.1.0");
+  const gone = app({ "1.2.0": page["1.2.0"] }, other.dir);
+  await gone.installs.open();
+  assert.equal(await gone.installs.look("1.1.0"), false);
 });
 
 test("nothing but what was signed for that version is taken", async () => {
@@ -147,7 +159,7 @@ test("nothing but what was signed for that version is taken", async () => {
   for (const [what, files_] of Object.entries(bad)) {
     const { installs, dir } = app({ "1.1.0": files_ });
     await installs.open();
-    assert.equal(await installs.look(true).catch(() => false), false, what);
+    assert.equal(await installs.look("1.1.0").catch(() => false), false, what);
     assert.equal(await installs.take(false), null, what);
     assert.deepEqual(files(dir), [], what);
   }
@@ -157,7 +169,7 @@ test("what is ready isn't put in place once taken back, changed here, or without
   const page = /** @type {Record<string, Record<string, string>>} */ ({ "1.1.0": offered("1.1.0") });
   const { installs, at, dir } = app(page);
   await installs.open();
-  await installs.look(true);
+  await installs.look("1.1.0");
   at.status = 503;
   assert.equal(await installs.take(false), null);
   at.status = 0;
@@ -165,7 +177,7 @@ test("what is ready isn't put in place once taken back, changed here, or without
   writeFileSync(path.join(dir, files(dir)[0]), "something else");
   assert.equal(await installs.take(false), null);
   assert.equal(installs.kept.ready, null);
-  await installs.look(true);
+  await installs.look("1.1.0");
   delete page["1.1.0"];
   assert.equal(await installs.take(false), null);
   assert.equal(installs.kept.trying, null);
@@ -183,7 +195,7 @@ test("a folder that can't be written to never keeps the app from opening, and is
   const page = { "1.1.0": offered("1.1.0") };
   const { installs, dir } = app(page);
   await installs.open();
-  await installs.look(true);
+  await installs.look("1.1.0");
   assert.ok(await installs.take(false));
   // Nothing can be written there any more, as on a full disk.
   mkdirSync(path.join(dir, "updates.json.tmp"));
@@ -194,7 +206,7 @@ test("a folder that can't be written to never keeps the app from opening, and is
   // Still nothing: what was tried is known, and can't be kept.
   const file = path.join(folder(), "file");
   writeFileSync(file, "");
-  await cleared.look(true);
+  await cleared.look("1.1.0");
   assert.ok(await cleared.take(false));
   const full = app(page, dir).installs;
   full.io.dir = path.join(file, "updates");
@@ -203,14 +215,14 @@ test("a folder that can't be written to never keeps the app from opening, and is
   // Nor where the folder is no folder.
   const none = app(page, path.join(file, "updates")).installs;
   assert.equal(await none.open(), false);
-  await assert.rejects(none.look(true));
+  await assert.rejects(none.look("1.1.0"));
   assert.equal(await none.take(false), null);
 });
 
 test("nothing is put in place once the app is looked at meanwhile", async () => {
   const { installs, dir } = app({ "1.1.0": offered("1.1.0") });
   await installs.open();
-  await installs.look(true);
+  await installs.look("1.1.0");
   assert.equal(await installs.take(true, 1000, () => false), null);
   assert.equal(JSON.parse(readFileSync(path.join(dir, "updates.json"), "utf8")).trying, null);
   assert.ok(await installs.take(true, 1000, () => true), "later it is");
