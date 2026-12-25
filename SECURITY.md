@@ -65,7 +65,7 @@ server sees is under [Security model](README.md#security-model).
   files and other videos are sent as they are, with a note to the sender; ZIP files and all others without
   one. An MP3 or FLAC with both a title and an artist keeps these, its album,
   track number and cover, written into a tag made anew, unless its sender chose
-  "Strip music files too": the first of each, up to its line's end and 150
+  "Remove hidden data from songs too": the first of each, up to its line's end and 150
   letters, the cover a JPEG or PNG without its own notes and colour profile, and
   an album named by a day not at all. The cover isn't drawn to see that it is a
   picture: words somebody hid where its colours belong stay. A song whose name or

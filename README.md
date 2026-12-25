@@ -191,7 +191,7 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
   can be seen or heard in them. An MP3 or FLAC that has both a title and an
   artist in its tag (ID3 or Vorbis comments), and doesn't look like a recording
   somebody made, keeps those, its album, track number and cover (JPEG or PNG of
-  up to 10 MB); "Strip music files too" takes them as well.
+  up to 10 MB); "Remove hidden data from songs too" takes them as well.
 - **Some older messages may not open** where Read Message History is off:
   those written while your device was away, if meanwhile people joined or a
   channel's access was changed, or if the app was closed before it had used
