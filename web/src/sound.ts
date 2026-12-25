@@ -50,9 +50,10 @@ const RATES = {
 /// starts at `at`. One that doesn't say its rate has no length to go by.
 function frameAt(b: Uint8Array, at: number): Frame | null {
   if (at + 7 > b.length || b[at] !== 0xff || (b[at + 1] & 0xe0) !== 0xe0) return null;
-  const [, one, two, three] = b.subarray(at, at + 4);
+  const one = b[at + 1];
+  const two = b[at + 2];
   if ((one & 0xf6) === 0xf0) {
-    const size = ((three & 3) << 11) | (b[at + 4] << 3) | (b[at + 5] >> 5);
+    const size = ((b[at + 3] & 3) << 11) | (b[at + 4] << 3) | (b[at + 5] >> 5);
     return size > 7 ? { size, alike: ((one & 0xf8) << 8) | (two & 0xfc) } : null;
   }
   const version = (one >> 3) & 3;
@@ -92,18 +93,22 @@ function endOfFrames(b: Uint8Array, from: number): number {
     return at <= b.length;
   };
   for (let at = b.indexOf(0xff, end); at >= 0; at = b.indexOf(0xff, at + 1)) need(!sounds(at));
-  // One cut short may have taken its last bytes from what follows.
-  if (!endsWell(b, end) && frameAt(b, end)?.alike !== alike) end = last;
+  // One cut short may have taken its last bytes from the notes after it: it
+  // stays only where it is seen to end, and none start within it.
+  const whole = end === b.length || noted(b, end) || frameAt(b, end)?.alike === alike;
+  for (let at = last; whole && at < end; at++) if (noted(b, at)) end = last;
+  if (!whole) end = last;
   need(end > from);
   return end;
 }
 
-/// Whether what follows the sound at `end` is known to start there: nothing,
-/// or notes known by their first letters, with or without empty room before.
-function endsWell(b: Uint8Array, end: number): boolean {
-  let at = end;
-  while (b[at] === 0) at++;
-  return at === b.length || ["TAG", "APETAGEX", "ID3", "LYRICSBEGIN"].some((name) => ascii(b, at, name.length) === name);
+/// Whether notes that are known by their first letters start at `at`.
+function noted(b: Uint8Array, at: number): boolean {
+  const name = { 0x54: "TAG", 0x41: "APETAGEX", 0x49: "ID3", 0x4c: "LYRICSBEGIN" }[b[at]];
+  if (!name || ascii(b, at, name.length) !== name) return false;
+  // The same letters stand at the end of such notes, which say which it is.
+  if (name === "APETAGEX") return (b[at + 23] & 0x20) !== 0;
+  return ascii(b, at, 5) !== "TAGEX";
 }
 
 // -- FLAC ---------------------------------------------------------------------------
@@ -175,7 +180,8 @@ function flacFrameAt(b: Uint8Array, at: number): FlacFrame | null {
 
 /// As `endOfFrames`. A frame ends in a sum of all of it, so that the sum with
 /// it is 0 there, and by chance in one place of 65,536: the next frame right
-/// after it tells which it is, and for the last one what follows it does.
+/// after it tells which it is, and for the last one the end of the file or
+/// known notes do. Where nothing does, the last one goes too.
 function endOfFlac(b: Uint8Array, from: number): number {
   let frame = flacFrameAt(b, from);
   need(!!frame);
@@ -198,12 +204,23 @@ function endOfFlac(b: Uint8Array, from: number): number {
       [frame, at] = [next, to];
       continue;
     }
-    for (let i = b.indexOf(0xff, at + 1); i >= 0; i = b.indexOf(0xff, i + 1)) need(flacFrameAt(b, i)?.alike !== frame.alike);
-    if (ends.at(-1) === b.length) return b.length;
-    // None where it was cut short: it goes.
-    const known = ends.length > 1 ? ends.filter((end) => endsWell(b, end)) : ends;
-    need(known.length < 2 && known.length === Math.min(ends.length, 1));
-    const end = known[0] ?? at;
+    // More sound: a frame like these, two in a row of another kind, or a
+    // file of its own.
+    const awaited = new Set<string>();
+    for (let i = b.indexOf(0xff, at + 1); i >= 0; i = b.indexOf(0xff, i + 1)) {
+      const more = flacFrameAt(b, i);
+      if (!more) continue;
+      need(more.alike !== frame.alike && !awaited.has(`${more.alike} ${more.number}`));
+      awaited.add(`${more.alike} ${more.next}`);
+    }
+    for (let i = b.indexOf(0x66, at + 1); i >= 0; i = b.indexOf(0x66, i + 1)) need(ascii(b, i, 4) !== "fLaC");
+    const known = ends.filter((end) => {
+      while (b[end] === 0) end++;
+      return end === b.length || noted(b, end);
+    });
+    need(known.length < 2);
+    // Its sum may end in an empty byte, which can't be told from room.
+    const end = known.length === 0 ? at : known[0] + (b[known[0]] === 0 ? 1 : 0);
     need(end > from);
     return end;
   }
