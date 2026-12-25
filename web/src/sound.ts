@@ -33,11 +33,13 @@ function beforeNotes(b: Uint8Array, from: number): number {
   const is = (at: number, what: string) => at >= from && ascii(b, at, what.length) === what;
   for (;;) {
     end = beforeRoom(b, from, end);
-    if (is(end - 128, "TAG")) end -= is(end - 355, "TAG+") ? 355 : 128;
+    if (is(end - 128, "TAG") && !is(end - 131, "APETAGEX")) end -= is(end - 355, "TAG+") ? 355 : 128;
     else if (is(end - 32, "APETAGEX")) {
       const size = viewOf(b).getUint32(end - 20, true);
-      need(size >= 32); // of the 32 bytes that say it, too
-      end -= size + (b[end - 9] & 0x80 ? 32 : 0);
+      const headed = (b[end - 9] & 0x80) !== 0;
+      need(size >= 32 && (b[end - 9] & 0x20) === 0); // of the 32 bytes that say it, too, which stand at the end
+      end -= size + (headed ? 32 : 0);
+      need(!headed || is(end, "APETAGEX"));
     } else if (is(end - 10, "3DI")) end -= 20 + ((b[end - 4] << 21) | (b[end - 3] << 14) | (b[end - 2] << 7) | b[end - 1]);
     else if (is(end - 9, "LYRICS200")) {
       const size = ascii(b, end - 15, 6);

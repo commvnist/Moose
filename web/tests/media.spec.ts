@@ -323,6 +323,14 @@ test("sound loses its notes and sounds the same", async ({ page }) => {
   const fifth = words(SECRET, "someone", "", cat(text("2001"), text("a\tb\n"), Buffer.alloc(24), Buffer.from([0, 5, 17])));
   expect(fifth.length).toBe(128);
   expect((await clean(cat(frames, fifth), "audio/mpeg")).equals(frames)).toBe(true);
+  // The same letters stand in the name of such notes, here where the others start.
+  for (const [first, next] of [[cat(text(SECRET), ape(0)), 99 - 32], [Buffer.alloc(0), 99 - 32]] as const) {
+    const second = cat(Buffer.alloc(next, SECRET), text("APETAGEX"), le32(2000), le32(32 + next), le32(1), Buffer.alloc(12));
+    const headed = cat(ape(0xa0), Buffer.alloc(next, SECRET), second.subarray(next, next + 20), Buffer.from([0, 0, 0, 0x80]), Buffer.alloc(8));
+    for (const room of [0, 40]) for (const notes of [second, headed]) expect((await clean(cat(frames, first, notes, Buffer.alloc(room)), "audio/mpeg")).equals(frames), `${first.length}, ${notes.length}, ${room}`).toBe(true);
+  }
+  // Notes that say wrongly whether they have a start would take sound with them.
+  for (const [start, end] of [[0xa0, 0xa0], [0, 0x80]]) await expect(clean(cat(frames, start ? ape(start) : frames, text(SECRET), ape(end)), "audio/mpeg")).rejects.toBeInstanceOf(Uncleanable);
   // Lengths that would have it look at the same place for ever.
   for (const notes of [cat(text(SECRET), text("APETAGEX"), Buffer.alloc(24)), text(`${SECRET}-00015LYRICS200`)]) await expect(clean(cat(frames, notes), "audio/mpeg")).rejects.toBeInstanceOf(Uncleanable);
   // Empty bytes that belong to the sound stay.

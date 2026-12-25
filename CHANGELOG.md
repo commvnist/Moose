@@ -48,7 +48,7 @@ account in the Android app, update the app and both servers.
   A QuickTime film with sound compressed as was usual then (IMA 4:1, MACE)
   can say its sound is longer than it is, and what a camera or a program wrote
   after it stayed in the file. The app now says it can't clean such a film.
-- **"Remove hidden data" takes out the notes at the end of any FLAC,** also where
+- **"Remove hidden data" takes out the notes at the end of a FLAC,** also where
   they aren't the very last thing in the file. MP3 and AAC files with empty room
   after such notes are cleaned too. Until now the app mostly said it couldn't
   clean them, but it took some for clean, and some files that were joined from
