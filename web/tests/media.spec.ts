@@ -585,7 +585,7 @@ test("a film or a sound damaged anywhere is refused or cleaned, and it ends", as
   }
 });
 
-test("a name says only the kind of file; music keeps its own", () => {
+test("a name says only the kind of file", () => {
   const how = (sort: Cleaner["sort"], ...ends: string[]): Cleaner => ({ sort, ends, clean: () => [] });
   const named = (name: string, by: Cleaner, ...taken: string[]) => plainName(new File([], name), by, taken);
   expect(named("PXL_20261224_170811.JPG", how("photo", "jpg", "jpeg"))).toBe("photo.jpg");
@@ -593,8 +593,7 @@ test("a name says only the kind of file; music keeps its own", () => {
   expect(named("GX010042.exe", how("video", "mp4", "mov"))).toBe("video.mp4");
   expect(named("Voice Memo.m4a", how("recording", "m4a"))).toBe("recording.m4a");
   expect(named("Main Street 12.m4a", how("recording", "m4a"))).toBe("recording.m4a");
-  expect(named("Adagio in G.mp3", how("recording", "mp3"))).toBe("Adagio in G.mp3");
-  for (const name of ["25-12-26 Main St.mp3", "5-3-26.mp3", "Aufnahme 3.mp3"]) expect(named(name, how("recording", "mp3"))).toBe("recording.mp3");
+  for (const name of ["Adagio in G.mp3", "Interview Jane Doe, Kyiv.mp3", "25-12-26 Main St.mp3", "5-3-26.mp3", "Aufnahme 3.mp3"]) expect(named(name, how("recording", "mp3"))).toBe("recording.mp3");
   // Those that can't be cleaned lose their name at least.
   const camera = (name: string, type = "", ...taken: string[]) => plainName(new File([], name, { type }), cameraKind(new File([], name, { type })), taken);
   expect(camera("DSC_20261224.NEF")).toBe("photo.nef");
