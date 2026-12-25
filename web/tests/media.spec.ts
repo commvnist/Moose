@@ -511,6 +511,20 @@ test("a large sound made of what looks like notes takes no minutes", async () =>
   expect(performance.now() - began).toBeLessThan(20_000);
 });
 
+test("a picture or a film made of millions of pieces is refused before they fill the memory", async () => {
+  const many = (head: Uint8Array, piece: Uint8Array) => cat(head, Buffer.alloc(piece.length * 600_000, piece));
+  const riff = many(cat(text("RIFF"), le32(8 * 600_000 + 4), text("WEBP")), cat(text("ANMF"), le32(0)));
+  const made: [Buffer, string][] = [
+    [many(box("ftyp", text("isom\0\0\0\0")), box("mdat")), "video/mp4"],
+    [many(box("ftyp", text("heic\0\0\0\0")), box("free")), "image/heic"],
+    [many(Buffer.from([0xff, 0xd8]), Buffer.from([0xff, 0xdb, 0, 2])), "image/jpeg"],
+    [many(text("GIF89a\x01\0\x01\0\0\0\0"), Buffer.from([0x21, 0xf9, 0])), "image/gif"],
+    [many(text("\x89PNG\r\n\x1a\n"), cat(u32(0), text("IDAT"), u32(0))), "image/png"],
+    [riff, "image/webp"],
+  ];
+  for (const [bytes, type] of made) await expect(clean(bytes, type), type).rejects.toBeInstanceOf(Uncleanable);
+});
+
 test("a film or a sound damaged anywhere is refused or cleaned, and it ends", async ({ page }) => {
   const kinds: [Buffer, string][] = [[film(await frame(page)), "video/mp4"], [await recorded(page, "video/webm"), "video/webm"], [wave(), "audio/wav"]];
   // Nothing in it is whole.

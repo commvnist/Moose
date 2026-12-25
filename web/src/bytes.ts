@@ -3,7 +3,17 @@
 
 export type Bytes = Uint8Array<ArrayBuffer>;
 
-export const ascii = (b: Uint8Array, at: number, length: number) => String.fromCharCode(...b.subarray(at, at + length));
+/// Asked for each of millions of pieces, so it makes no list of its own.
+export function ascii(b: Uint8Array, at: number, length: number): string {
+  let text = "";
+  for (let i = Math.max(at, 0); i < Math.min(at + length, b.length); i++) text += String.fromCharCode(b[i]);
+  return text;
+}
+/// Whether `letters` stand at `at`. Asked of every byte, so it makes no text.
+export function says(b: Uint8Array, at: number, letters: string): boolean {
+  for (let i = 0; i < letters.length; i++) if (b[at + i] !== letters.charCodeAt(i)) return false;
+  return true;
+}
 export const bytesOf = (text: string) => Uint8Array.from(text, (c) => c.charCodeAt(0));
 export const viewOf = (b: Uint8Array) => new DataView(b.buffer, b.byteOffset, b.byteLength);
 
@@ -21,9 +31,24 @@ export interface Box {
   end: number;
 }
 
+/// How many pieces a file may have side by side: a film recorded for hours, or
+/// a large picture in small parts, has some ten thousands. Kept in lists, the
+/// millions a file made for it can have fill the memory.
+export const MOST_PIECES = 500_000;
+/// How many of what is counted in numbers alone: the places of a film's sound.
+export const MOST_NUMBERS = 2_000_000;
+
+/// Adds `parts` to those of a file that stay.
+export function keep(kept: Bytes[], ...parts: Bytes[]) {
+  need(kept.length < MOST_PIECES);
+  kept.push(...parts);
+}
+
 export function* boxes(b: Uint8Array, from: number, end: number): Generator<Box> {
   const v = viewOf(b);
+  let count = 0;
   for (let at = from; at < end; ) {
+    need(++count <= MOST_PIECES);
     need(at + 8 <= end);
     let size = v.getUint32(at);
     let head = 8;
@@ -38,12 +63,16 @@ export function* boxes(b: Uint8Array, from: number, end: number): Generator<Box>
   }
 }
 
-/// What lies in `room` and isn't `drawn` goes: notes an app no longer names.
+/// What lies in `room`, in the file's order, and isn't `drawn` goes: notes an
+/// app no longer names.
 export function overwriteBetween(b: Uint8Array, room: Box[], drawn: [number, number][]) {
   drawn.sort(([a], [b]) => a - b);
+  let first = 0;
   for (const { from, end } of room) {
     let at = from;
-    for (const [start, stop] of drawn) {
+    while (first < drawn.length && drawn[first][1] <= from) first++;
+    for (let i = first; i < drawn.length; i++) {
+      const [start, stop] = drawn[i];
       if (start > at) b.fill(0, at, Math.min(start, end));
       at = Math.max(at, stop);
       if (at >= end) break;

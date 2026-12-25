@@ -1,7 +1,7 @@
 // Recordings and music carry notes too: who, when, where, with what, pictures.
 // They are left out and the sound copied as it is.
 
-import { ascii, type Bytes, bytesOf, need, viewOf } from "./bytes";
+import { ascii, type Bytes, bytesOf, need, says, viewOf } from "./bytes";
 
 // -- MP3 and AAC --------------------------------------------------------------------
 
@@ -10,7 +10,7 @@ export function tagged(b: Bytes): Bytes[] {
   const v = viewOf(b);
   let from = 0;
   const end = b.length;
-  const is = (at: number, what: string) => ascii(b, at, what.length) === what;
+  const is = (at: number, what: string) => says(b, at, what);
   for (;;) {
     if (is(from, "ID3") && from + 10 <= end) {
       const size = (b[from + 6] << 21) | (b[from + 7] << 14) | (b[from + 8] << 7) | b[from + 9];
@@ -112,12 +112,6 @@ function frames(b: Bytes, from: number): Bytes[] {
   return [b.subarray(from, last), silent(b.slice(last, last + frameAt(b, last)!.size))];
 }
 
-/// Whether `letters` stand at `at`. Asked of every byte, so it makes no text.
-function says(b: Uint8Array, at: number, letters: string): boolean {
-  for (let i = 0; i < letters.length; i++) if (b[at + i] !== letters.charCodeAt(i)) return false;
-  return true;
-}
-
 /// Whether a frame from `at` to `end` holds notes whose start is known by
 /// more than chance.
 function notesIn(b: Uint8Array, at: number, end: number): boolean {
@@ -163,10 +157,10 @@ function silent(frame: Bytes): Bytes {
 /// Whether notes that are known by their first letters start at `at`.
 function noted(b: Uint8Array, at: number): boolean {
   const name = { 0x54: "TAG", 0x41: "APETAGEX", 0x49: "ID3", 0x4c: "LYRICSBEGIN" }[b[at]];
-  if (!name || ascii(b, at, name.length) !== name) return false;
+  if (!name || !says(b, at, name)) return false;
   // The same letters stand at the end of such notes, which say which it is.
   if (name === "APETAGEX") return (b[at + 23] & 0x20) !== 0;
-  return ascii(b, at - 3, 8) !== "APETAGEX";
+  return !says(b, at - 3, "APETAGEX");
 }
 
 /// No FLAC starts after `at`, as where files were joined.
@@ -339,12 +333,17 @@ const WAV_NOTES = ["LIST", "bext", "iXML", "_PMX", "cart", "id3 ", "ID3 "];
 function endOfSamples(b: Uint8Array, from: number): number {
   const v = viewOf(b);
   let end = b.length;
-  if (end - from >= 128 && ascii(b, end - 128, 3) === "TAG") end -= 128;
+  if (end - from >= 128 && says(b, end - 128, "TAG")) end -= 128;
   const letter = (at: number) => b[at] >= 0x20 && b[at] < 0x7f;
+  // As all names in use are made: less often there by chance.
+  const plain = (at: number) => b[at] === 0x20 || b[at] === 0x5f || /[A-Za-z0-9]/.test(String.fromCharCode(b[at]));
   const named = (at: number) => letter(at) && letter(at + 1) && letter(at + 2) && letter(at + 3);
   for (let at = end - 8; at >= from; at--) {
     const over = end - at - 8 - v.getUint32(at + 4, true);
     if ((over === 0 || over === 1) && named(at)) end = at;
+    // One with a few stray bytes after it: a name, and where it ends, are too
+    // much for chance.
+    else if (over > 1 && over <= 16) need(!(plain(at) && plain(at + 1) && plain(at + 2) && plain(at + 3)));
   }
   const first = new Uint8Array(256);
   for (const name of [...WAV_NOTES, "APE", "TAG"]) first[name.charCodeAt(0)] = 1;
@@ -427,20 +426,20 @@ export function ogg(b: Bytes): Bytes[] {
   let at = 0;
   let begun = 0;
   let cut = 0;
-  while (at + 27 <= b.length && ascii(b, at, 4) === "OggS") {
+  while (at + 27 <= b.length && says(b, at, "OggS")) {
     const count = b[at + 26];
     const from = at + 27 + count;
     const lengths = b.subarray(at + 27, from);
     const end = from + lengths.reduce((sum, n) => sum + n, 0);
     // A recording that was cut may have notes for the end of its last page,
     // whose sum is wrong then: it goes, as players leave it out.
-    if (end > b.length || (ascii(b, end, 4) !== "OggS" && !summedRight(b.subarray(at, end)))) {
+    if (end > b.length || (!says(b, end, "OggS") && !summedRight(b.subarray(at, end)))) {
       cut = 1;
       break;
     }
     const serial = v.getUint32(at + 14, true);
     if (b[at + 5] & 2) {
-      const kind = OGG.find((k) => ascii(b, from, k.starts.length) === k.starts);
+      const kind = OGG.find((k) => says(b, from, k.starts));
       // Joined files can use one number, one after the other.
       need(!!kind && (streams.get(serial)?.packet ?? 2) > 1 && begun++ < MOST_STREAMS && end - from === kind.size(b, from));
       streams.set(serial, { notes: kind.notes, packet: 0, emptied: 0 });
@@ -454,7 +453,7 @@ export function ogg(b: Bytes): Bytes[] {
         // Written as it comes: the start of the notes, then nothing.
         const done = stream.emptied;
         stream.emptied += lengths[i];
-        if (done === 0) need(ascii(b, piece, 7) === stream.notes.slice(0, 7) && lengths[i] >= stream.notes.length);
+        if (done === 0) need(says(b, piece, stream.notes.slice(0, 7)) && lengths[i] >= stream.notes.length);
         b.fill(0, piece, next);
         if (done === 0) b.set(bytesOf(stream.notes), piece);
         changed = true;
@@ -469,7 +468,7 @@ export function ogg(b: Bytes): Bytes[] {
     at = end;
   }
   // Or cut within what a page says of itself.
-  if (ascii(b, at, 4) === "OggS") cut = 1;
+  if (says(b, at, "OggS")) cut = 1;
   need(streams.size > 0 && [...streams.values()].every((s) => s.packet > 1));
   // What follows the last page is no sound, unless more pages come.
   for (let next = b.indexOf(0x4f, at + cut); next >= 0; next = b.indexOf(0x4f, next + 1)) need(b[next + 1] !== 0x67 || b[next + 2] !== 0x67 || b[next + 3] !== 0x53);
@@ -500,9 +499,9 @@ function summedRight(page: Uint8Array): boolean {
 /// What a WebM gives a track's coder to start with can hold the notes an Ogg
 /// or a FLAC has: they are emptied.
 export function emptyNotesOf(b: Uint8Array, from: number, end: number) {
-  if (ascii(b, from, 4) === "fLaC") return emptyFlac(b, from + 4, end);
+  if (says(b, from, "fLaC")) return emptyFlac(b, from + 4, end);
   const opus = OGG[0];
-  if (ascii(b, from, opus.starts.length) === opus.starts) {
+  if (says(b, from, opus.starts)) {
     const said = from + opus.size(b, from);
     need(said <= end);
     b.fill(0, said, end);
@@ -517,10 +516,10 @@ export function emptyNotesOf(b: Uint8Array, from: number, end: number) {
     while (b[at++] === 255 && at < end);
     return length;
   });
-  const kind = OGG.find((k) => ascii(b, at, k.starts.length) === k.starts);
+  const kind = OGG.find((k) => says(b, at, k.starts));
   if (!kind) return;
   const notes = at + first;
-  need(first === kind.size(b, at) && notes + second <= end && second >= kind.notes.length && ascii(b, notes, 7) === kind.notes.slice(0, 7));
+  need(first === kind.size(b, at) && notes + second <= end && second >= kind.notes.length && says(b, notes, kind.notes.slice(0, 7)));
   b.fill(0, notes, notes + second);
   b.set(bytesOf(kind.notes), notes);
 }

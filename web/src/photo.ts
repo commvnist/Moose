@@ -5,7 +5,7 @@
 // isn't known here goes too; only of the properties of a HEIC or AVIF is it
 // listed what goes.
 
-import { ascii, boxes, type Box, type Bytes, bytesOf, clearTimes, Damaged, need, overwriteBetween, viewOf } from "./bytes";
+import { ascii, type Box, boxes, type Bytes, bytesOf, clearTimes, Damaged, keep, MOST_NUMBERS, MOST_PIECES, need, overwriteBetween, viewOf } from "./bytes";
 
 // -- Which way up -------------------------------------------------------------------
 
@@ -70,8 +70,8 @@ export function jpeg(b: Bytes): Bytes[] {
       const jfif = b.slice(at, at + 18);
       jfif.set([0, 16], 2);
       jfif.set([0, 0], 16);
-      kept.push(jfif);
-    } else if (keeps(marker, body)) kept.push(b.subarray(at, end));
+      keep(kept, jfif);
+    } else if (keeps(marker, body)) keep(kept, b.subarray(at, end));
     at = end;
     if (marker !== 0xda) continue;
     scanned = true;
@@ -88,7 +88,7 @@ export function jpeg(b: Bytes): Bytes[] {
       }
       break;
     }
-    kept.push(b.subarray(from, at));
+    keep(kept, b.subarray(from, at));
   }
   need(scanned);
   const exif = onlyTurned(way);
@@ -120,13 +120,13 @@ export function png(b: Bytes): Bytes[] {
     if (end > b.length) {
       // Cut short in the middle of the picture: shown as far as it goes.
       need(kind === "IDAT");
-      kept.push(b.subarray(at));
+      keep(kept, b.subarray(at));
       break;
     }
-    if (PNG_KEPT.has(kind)) kept.push(b.subarray(at, end));
+    if (PNG_KEPT.has(kind)) keep(kept, b.subarray(at, end));
     else if (kind === "eXIf") {
       const way = turned(b.subarray(at + 8, end - 4));
-      if (way !== 1) kept.push(pngPart("eXIf", onlyTurned(way)));
+      if (way !== 1) keep(kept, pngPart("eXIf", onlyTurned(way)));
     }
     drawn ||= kind === "IDAT";
     at = end;
@@ -183,7 +183,7 @@ export function gif(b: Bytes): Bytes[] {
       // How a frame is shown, or a part named above.
       if (label !== 0xf9 && !(label === 0xff && GIF_KEPT.includes(ascii(b, from + 3, 11)))) continue;
     }
-    kept.push(b.subarray(from, at));
+    keep(kept, b.subarray(from, at));
   }
   need(drawn);
   return [...kept, new Uint8Array([0x3b])];
@@ -208,13 +208,13 @@ export function webp(b: Bytes): Bytes[] {
     const end = at + 8 + size + (size & 1);
     // Some writers leave out the last byte that makes the length even.
     need(at + 8 + size <= b.length);
-    const part = b.slice(at, Math.min(end, b.length));
+    const part = b.subarray(at, Math.min(end, b.length));
     if (kind === "VP8X") {
       need(size >= 10);
       features = part;
       part[8] &= ~(WEBP_EXIF | WEBP_XMP);
     }
-    if (WEBP_KEPT.includes(kind)) kept.push(part, new Uint8Array(end - at - part.length));
+    if (WEBP_KEPT.includes(kind)) keep(kept, part, ...(part.length < end - at ? [new Uint8Array(1)] : []));
     else if (kind === "EXIF") {
       const body = part.subarray(8, 8 + size);
       way = turned(ascii(body, 0, 6) === EXIF ? body.subarray(6) : body);
@@ -226,7 +226,7 @@ export function webp(b: Bytes): Bytes[] {
   if (way !== 1 && features) {
     features[8] |= WEBP_EXIF;
     const exif = onlyTurned(way);
-    kept.push(bytesOf("EXIF"), new Uint8Array([exif.length, 0, 0, 0]), exif);
+    keep(kept, bytesOf("EXIF"), new Uint8Array([exif.length, 0, 0, 0]), exif);
   }
   const head = b.slice(0, 12);
   viewOf(head).setUint32(4, 4 + kept.reduce((sum, p) => sum + p.length, 0), true);
@@ -336,12 +336,16 @@ function overwriteItems(b: Uint8Array, meta: Box): [number, number][] {
   };
   const [offsets, lengths, bases, indexes] = sizes;
   const count = number(version < 2 ? 2 : 4);
+  // Parts can be said to lie anywhere, any number of times.
+  let [placedPieces, emptied] = [0, 0];
   for (let i = 0; i < count; i++) {
     const id = number(version < 2 ? 2 : 4);
     const method = version > 0 ? number(2) & 15 : 0;
     const elsewhere = number(2);
     const base = number(bases);
     const pieces = number(2);
+    placedPieces += pieces;
+    need(placedPieces <= MOST_PIECES);
     for (let p = 0; p < pieces; p++) {
       number(indexes);
       const offset = base + number(offsets);
@@ -359,7 +363,8 @@ function overwriteItems(b: Uint8Array, meta: Box): [number, number][] {
         continue;
       }
       // No length: all there is, which can't be told here.
-      need(length > 0);
+      emptied += length;
+      need(length > 0 && emptied <= b.length);
       b.fill(exifs.has(id) ? 0 : 0x20, from, from + length);
       // Four bytes, then Exif data that says nothing.
       if (exifs.has(id) && p === 0 && length >= 18) b.set([0x4d, 0x4d, 0, 42, 0, 0, 0, 8], from + 4);
@@ -380,21 +385,36 @@ function previews(b: Uint8Array, parts: Box[]): Set<number> {
   const wide = b[refs.from] > 0;
   const id = (at: number) => (wide ? v.getUint32(at) : v.getUint16(at));
   const step = wide ? 4 : 2;
+  let named = 0;
   const all = [...boxes(b, refs.from + 4, refs.end)].map((ref) => {
     const count = v.getUint16(ref.from + step);
-    need(ref.from + step + 2 + count * step <= ref.end);
+    named += count;
+    need(ref.from + step + 2 + count * step <= ref.end && named <= MOST_NUMBERS);
     return { ref, from: id(ref.from), to: Array.from({ length: count }, (_, i) => id(ref.from + step + 2 + i * step)) };
   });
   const says = auxiliary(b, parts);
   for (const { ref, from } of all) if (ref.kind === "thmb" || (ref.kind === "auxl" && !NEEDED.test(says.get(from) ?? ""))) left.add(from);
   if (main) left.delete(b[main.from] === 0 ? v.getUint16(main.from + 4) : v.getUint32(main.from + 4));
   // The tiles a picture left out is made of, where no other is.
-  for (let before = -1; before !== left.size; ) {
-    before = left.size;
-    const made = all.filter((r) => r.ref.kind === "dimg");
-    for (const { from, to } of made)
-      if (left.has(from)) for (const tile of to) if (made.every((r) => left.has(r.from) || !r.to.includes(tile))) left.add(tile);
+  const made = new Map<number, number[]>();
+  /// How many made pictures that stay need each tile.
+  const needs = new Map<number, number>();
+  for (const { ref, from, to } of all) {
+    if (ref.kind !== "dimg") continue;
+    const tiles = made.get(from) ?? [];
+    made.set(from, tiles);
+    for (const tile of to) {
+      tiles.push(tile);
+      needs.set(tile, (needs.get(tile) ?? 0) + 1);
+    }
   }
+  // A set goes on with what is added to it meanwhile.
+  for (const from of left)
+    for (const tile of made.get(from) ?? []) {
+      const more = needs.get(tile)! - 1;
+      needs.set(tile, more);
+      if (more === 0) left.add(tile);
+    }
   for (const { ref, from } of all) if (left.has(from)) b.set(bytesOf("free"), ref.at + 4);
   return left;
 }
@@ -421,6 +441,7 @@ function auxiliary(b: Uint8Array, parts: Box[]): Map<number, string> {
       need(at + count * (long ? 2 : 1) <= of.end);
       for (let n = 0; n < count; n++, at += long ? 2 : 1) {
         const prop = known[(long ? v.getUint16(at) & 0x7fff : b[at] & 0x7f) - 1];
+        need(says.size <= MOST_PIECES);
         if (prop?.kind === "auxC") says.set(id, ascii(b, prop.from + 4, Math.min(200, prop.end - prop.from - 4)).split("\0")[0]);
       }
     }
@@ -448,6 +469,8 @@ export function tiff(b: Bytes): Bytes[] {
   let size = 8;
   const put = (bytes: Bytes) => {
     const at = size;
+    // Pages can name the same bytes, over and over.
+    need(out.length < MOST_NUMBERS && size <= 2 * b.length);
     out.push(bytes);
     size += bytes.length;
     if (size & 1) out.push(new Uint8Array(1)), size++;
@@ -456,9 +479,10 @@ export function tiff(b: Bytes): Bytes[] {
   /// Where the place of the next page is written.
   let next = { in: out[0], at: 4 };
   let pages = 0;
+  let copied = 0;
   const seen = new Set<number>();
   for (let at = long(4); at !== 0; ) {
-    need(!seen.has(at) && at + 2 <= b.length);
+    need(!seen.has(at) && at + 2 <= b.length && seen.size < MOST_PIECES);
     seen.add(at);
     const count = short(at);
     const last = at + 2 + count * 12;
@@ -469,14 +493,15 @@ export function tiff(b: Bytes): Bytes[] {
       if (!TIFF_KEPT.has(tag)) continue;
       const length = (TIFF_SIZES[kind] ?? 0) * n;
       const from = length <= 4 ? e + 8 : long(e + 8);
-      need(length > 0 && from + length <= b.length);
+      copied += length;
+      need(length > 0 && from + length <= b.length && copied <= 2 * b.length);
       tags.set(tag, { kind, count: n, value: b.slice(from, from + length) });
     }
     at = long(last);
     const numbers = (tag: number) => {
       const t = tags.get(tag);
       if (!t) return null;
-      need(t.kind === 3 || t.kind === 4);
+      need((t.kind === 3 || t.kind === 4) && t.count <= MOST_NUMBERS);
       const of = viewOf(t.value);
       return Array.from({ length: t.count }, (_, i) => (t.kind === 3 ? of.getUint16(i * 2, little) : of.getUint32(i * 4, little)));
     };

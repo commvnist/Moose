@@ -3,7 +3,7 @@
 // written over where it stands, so nothing the film is played from moves or
 // is compressed anew.
 
-import { ascii, boxes, type Box, type Bytes, bytesOf, clearTimes, Damaged, need, overwriteBetween, viewOf } from "./bytes";
+import { ascii, type Box, boxes, type Bytes, bytesOf, clearTimes, Damaged, MOST_NUMBERS, need, overwriteBetween, viewOf } from "./bytes";
 import { emptyFlac, emptyNotesOf } from "./sound";
 
 // -- MP4 and MOV, also with sound alone ---------------------------------------------
@@ -53,19 +53,21 @@ export function mp4(b: Bytes): Bytes[] {
     const chunks = tracks.map((t) => chunksOf(kept, t));
     const starts = [...new Set(chunks.flatMap((c) => c.map(([from]) => from)))].sort((x, y) => x - y);
     const played: [number, number][] = [];
+    const rooms = tops.filter((t) => t.kind === "mdat");
     tracks.forEach((track, i) => {
       if (!track.played) return;
+      need(track.one.sure || rooms.length * chunks[i].length <= 100 * MOST_NUMBERS);
       for (const [from, to] of chunks[i]) {
         need(to <= kept.length);
         played.push([from, to]);
         if (track.one.sure) continue;
         // Up to what follows there may be more of it, or what no table names,
         // such as a car camera's places: which of them can't be told.
-        const room = tops.find((t) => t.kind === "mdat" && t.from <= from && from < t.end);
+        const room = rooms.find((t) => t.from <= from && from < t.end);
         need(!!room && kept.subarray(to, Math.min(after(starts, from) ?? room.end, room.end)).every((n) => n === 0));
       }
     });
-    overwriteBetween(kept, tops.filter((t) => t.kind === "mdat"), played);
+    overwriteBetween(kept, rooms, played);
   }
   for (const track of tracks) {
     if (track.played) cleanTrack(kept, track.box, left);
@@ -163,7 +165,7 @@ function chunksOf(b: Uint8Array, { table, one }: Track): [number, number][] {
   need(!!runs && !!placed && (!!sizes || !!small));
   const count = v.getUint32(placed.from + 4);
   const step = places ? 4 : 8;
-  need(placed.from + 8 + count * step <= placed.end);
+  need(placed.from + 8 + count * step <= placed.end && count <= MOST_NUMBERS);
   const samples = v.getUint32((sizes ?? small)!.from + 8);
   const bits = small ? b[small.from + 7] : 32;
   const from = (sizes ?? small)!.from + 12;
