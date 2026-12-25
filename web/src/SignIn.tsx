@@ -11,10 +11,11 @@ import { PasswordHint } from "./PasswordHint";
 import { SuggestPassword } from "./SuggestPassword";
 import { full } from "./dates";
 import { lockPasskeyPrf } from "./passkey";
-import type { Deleted, HomeScreen, LockState, Screen } from "./protocol";
+import type { Deleted, HomeScreen, LockState, OwnPasskeys, Screen } from "./protocol";
 import { client } from "./session";
 import { KEY_HERE } from "./recovery";
 import { SaveRecoveryKey, showLast } from "./Setup";
+import { askPasskey, usePasskeysHere } from "./WayIn";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, say } from "./ui/Notice";
@@ -111,6 +112,10 @@ export function ChangePassword({ home, onChanged, onClose }: { home: HomeScreen;
   const [recovery, setRecovery] = useState<string | null>(null);
   const [asking, setAsking] = useState(false);
   const first = needs?.password === false;
+  const [hasPasskey, setHasPasskey] = useState(false);
+  const passkeys = usePasskeysHere() && hasPasskey;
+  const [chosen, setByPasskey] = useState<boolean | null>(null);
+  const byPasskey = passkeys && (chosen ?? (first && !recovery));
   const [next, setNext] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -124,15 +129,26 @@ export function ChangePassword({ home, onChanged, onClose }: { home: HomeScreen;
         },
         (e: Error) => setError(e.message),
       );
+    // Out of reach, or a home that takes none here: the other ways stay.
+    client.request<OwnPasskeys | null>({ op: "passkeys" }).then(
+      (own) => setHasPasskey(!!own?.passkeys.length),
+      () => undefined,
+    );
   }, []);
   async function submit(event: FormEvent) {
     event.preventDefault();
     setError(null);
     setBusy(true);
     try {
-      const problem = recovery === null && next === current ? "That's the password you have now." : await passwordProblem(next, needs?.names ?? []);
+      const problem = !byPasskey && recovery === null && next === current ? "That's the password you have now." : await passwordProblem(next, needs?.names ?? []);
       if (problem) throw new Error(problem);
-      const left = await client.request<string | null>({ op: "changePassword", current, next, ...(recovery === null ? {} : { recovery }) });
+      let shown: object = recovery === null ? {} : { recovery };
+      if (byPasskey) {
+        const { passkey, ceremony } = await askPasskey();
+        const { credential, prfOutput, credentialId } = passkey;
+        shown = { passkey: { ceremony, credential, prfOutput, credentialId } };
+      }
+      const left = await client.request<string | null>({ op: "changePassword", current: byPasskey ? "" : current, next, ...shown });
       onChanged?.();
       onClose();
       if (left) showLast({ key: left, after: "Your new password works" });
@@ -154,7 +170,28 @@ export function ChangePassword({ home, onChanged, onClose }: { home: HomeScreen;
         )}
         {/* So a password manager knows whose password it replaces. */}
         <input type="text" autoComplete="username" value={home.address} readOnly hidden />
-        {recovery === null ? (
+        {byPasskey ? (
+          <p>
+            You're asked for your passkey next. Can't use it?{" "}
+            <button
+              type="button"
+              className="link"
+              disabled={busy}
+              onClick={() => {
+                setError(null);
+                setRecovery("");
+                setByPasskey(false);
+              }}
+            >
+              Use your recovery key
+            </button>
+            , or{" "}
+            <button type="button" className="link" disabled={busy} onClick={() => setAsking(true)}>
+              set a password with this device
+            </button>
+            , which takes three days.
+          </p>
+        ) : recovery === null ? (
           <div className="stack">
             <label>
               <span>Current password</span>
@@ -169,8 +206,24 @@ export function ChangePassword({ home, onChanged, onClose }: { home: HomeScreen;
             </label>
             <p className="fine">
               Forgot it?{" "}
+              {passkeys && (
+                <>
+                  <button
+                    type="button"
+                    className="link"
+                    disabled={busy}
+                    onClick={() => {
+                      setError(null);
+                      setByPasskey(true);
+                    }}
+                  >
+                    Use your passkey
+                  </button>
+                  ,{" "}
+                </>
+              )}
               <button type="button" className="link" disabled={busy} onClick={() => setAsking(true)}>
-                Set a new one with this device
+                {passkeys ? "set" : "Set"} a new one with this device
               </button>
               , which takes three days, or{" "}
               <button
@@ -194,7 +247,7 @@ export function ChangePassword({ home, onChanged, onClose }: { home: HomeScreen;
             {first && needs.keyHere && <small className="muted">{KEY_HERE}</small>}
           </label>
         )}
-        {first && (
+        {first && !byPasskey && (
           <p className="fine">
             Don't have it?{" "}
             <button type="button" className="link" disabled={busy} onClick={() => setAsking(true)}>
@@ -225,7 +278,7 @@ export function ChangePassword({ home, onChanged, onClose }: { home: HomeScreen;
         <FormEnd
           action={first ? "Set password" : "Change"}
           busy={busy && (first ? "Setting it…" : "Changing…")}
-          disabled={!needs || !(recovery === null ? current : recovery.trim()) || !next}
+          disabled={!needs || !(byPasskey || (recovery === null ? current : recovery.trim())) || !next}
           onCancel={onClose}
         />
       </form>

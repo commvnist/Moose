@@ -76,7 +76,7 @@ and Caddy (for HTTPS).
   password, or link one by QR code from a signed-in device. Remove a lost
   device, change your account's keys with your recovery key, replace the
   recovery key itself, and move your account to another server you belong
-  to.
+  to. Friends you chose can get you back in if you lose everything.
 - **One page for privacy and security.** Its first line says that you're
   protected, or names the one thing to do. "Make this stricter" there lists
   what people at higher risk can hold tighter, each choice with its cost.
@@ -135,8 +135,8 @@ is wrong, and every setting.
     becomes your home. On a server whose owner turned on open sign-up,
     **Create an account** on its front page does the same with no invite.
   - **Settings** (the gear beside your name, or your picture at the top on a
-    phone) edits your profile, lists your devices and makes a new
-    recovery key.
+    phone) edits your profile. **Privacy and security** there shows where
+    you're signed in and how you get back in.
   - Already have an account on another server? On the invite page, enter
     your address (`you@your.server`); you join from your own server's app.
   - Rather use the desktop or Android app? The invite page offers the one for
@@ -156,8 +156,8 @@ is wrong, and every setting.
 
 The desktop app signs in with a password, or with your passkey through the
 browser: choose "Use your passkey in the browser" there. The Android app takes
-passkeys from Android 14 on, and through the browser before that. Both apps can
-get their own updates, if you let them
+passkeys from Android 14 on, and through the browser before that. On Android, on
+Windows and as an AppImage the app can get its own updates, if you let it
 ([record 0019](docs/adr/0019-updates-that-install-themselves.md)). Each release
 has both, except for macOS; their READMEs say how to install them, and how to
 build them from source.
@@ -172,8 +172,9 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 - **Nobody can make you another recovery key,** whoever runs your server
   included. If you forgot your password, have no signed-in device, no recovery
   key and chose no friends who can get you back in, the account is lost. A
-  device that is still signed in can set a new password, which counts after
-  three days; a lost recovery key it can't bring back.
+  device that is still signed in, and has been on your account for 30 days,
+  can set a new password, which counts after three days. It can't for 30 days
+  after a device was removed, and a lost recovery key it can't bring back.
 - **A sign-in lasts while you use it.** A device you don't open for 180 days
   is signed out. One that was removed is signed out at once.
 - **Save the recovery key soon,** outside the device. In the first 30 days
@@ -204,8 +205,8 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
   with Opus, Vorbis or Theora), but not from files inside a ZIP file, nor what
   can be seen or heard in them. An MP3 or FLAC that has both a title and an
   artist in its tag (ID3 or Vorbis comments), and doesn't look like a recording
-  somebody made, keeps those, its album, track number and cover (JPEG or PNG of
-  up to 10 MB); "Remove hidden data from songs too" takes them as well.
+  somebody made, keeps those, its album, track number, cover (JPEG or PNG of up
+  to 10 MB) and file name; "Remove hidden data from songs too" takes them as well.
 - **Some older messages may not open** where Read Message History is off:
   those written while your device was away, if meanwhile people joined or a
   channel's access was changed, or if the app was closed before it had used
@@ -260,8 +261,8 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 
 - **iPhones** have no app; use the website there.
 - **Passkeys** don't work in the desktop app, in the Android app before Android
-  14, nor there with a [private server](docs/self-hosting.md). Those open the
-  browser for them.
+  14, nor there with a [private server](docs/self-hosting.md#private-mode).
+  Those open the browser for them.
 - **macOS** has no ready app; build it from source.
 - **Servers with an ARM processor,** such as a Raspberry Pi, aren't supported.
 
@@ -416,7 +417,8 @@ getting over a power cut or a full disk.
 - **App code.** A browser runs the code its server serves, so you trust
   your home server's web app. The desktop and Android apps carry their own
   copy of the app and never load code from a server. They ask GitHub, not
-  your server, whether a newer version is out, and tell you; see
+  your server, whether a newer version is out, and install one only if it is
+  signed and you let them; see
   [desktop/README.md](desktop/README.md#when-a-newer-version-is-out).
 - **What servers see.** A server sees membership, timing, the rough sizes of
   messages and files, and the IP addresses of the devices that connect to it. It also

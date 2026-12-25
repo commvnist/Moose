@@ -64,25 +64,31 @@ server sees is under [Security model](README.md#security-model).
   removed, and hides everybody who knows of it too, lets that member go on
   reading what they write in groups and private channels. After 7 days without
   the owner or two moderators the app asks before it sends. Whoever sends
-  anyway does so for a week, then it asks again; "Never send while nobody in
-  charge has been seen for a week" stops it there
+  anyway does so for a week, then it asks again; "Don't send while nobody in
+  charge is around" stops it there
   ([record 0017](docs/adr/0017-asking-while-nobody-in-charge-is-seen.md)).
 - **A home server that gives a false key for someone** is found out by the
   apps of those who share a community or conversation with that person, knew
   them as a friend before or have their friend link. It isn't found out where
   it lies to one person about somebody they share no place with, or lied to
   everyone from the start and the person is known by lookups there alone.
+  The app can also warn though all is honest, where a friend changed their
+  keys, moved, and their old server is gone for good.
   Compare safety numbers, or use a friend link
   ([record 0016](docs/adr/0016-finding-swapped-keys.md)).
 - **A removed device** still knows the account's keys until its owner uses
   "Change keys".
 - **Someone with your unlocked device,** if it was on your account for 30
   days, can ask for a new password. It counts after three days, unless you
-  sign in or cancel it on another device. Remove a lost device at once, or
-  sign in anywhere with your password.
+  sign in anywhere or cancel it, on that device or another. Each of them says
+  so. Remove a lost device at once, or sign in anywhere with your password.
 - **A suspended account, or a device removed from an account that has had more
   than 100 removed,** could with a changed app still send for up to two hours.
   Removing the person from the community ends that at once.
+- **"Was this you?"** is answered for all your devices by any one that was on
+  the account before that sign-in, also by one in a thief's hands.
+- **"No friend requests from strangers"** only hides them. Such a request still
+  reaches your home server, and may wake your devices.
 - **An unsaved recovery key** can be read on the unlocked device that made it
   for 30 days. After that only the password or passkey opens the copy there.
   Someone with the files of that device, if it isn't locked, can then guess at
@@ -96,8 +102,8 @@ server sees is under [Security model](README.md#security-model).
   comparing safety numbers with another friend shows it. A stolen device that
   is still signed in can stop such a request, and remove the friends after 7 days if
   the person is signed in nowhere else. A request can be stopped for 7 days at
-  least. Once the friends' parts are handed out it can't: whoever asked may have
-  the recovery key, and every device says so until that key is replaced, which
+  least. Once enough friends passed on their parts, whoever asked may have the
+  recovery key, and every device says so until that key is replaced, which
   takes the old one. The reasons are in
   [record 0014](docs/adr/0014-getting-back-in-through-friends.md).
 - **Keys on Windows, macOS and in browsers** lie beside what they open, unless
@@ -118,6 +124,12 @@ server sees is under [Security model](README.md#security-model).
   an album named by a day not at all. The cover isn't drawn to see that it is a
   picture: words somebody hid where its colours belong stay. A song whose name or
   tags read like a recorder's keeps nothing, which is a guess by its words. A
+  song also goes by its own file name, and every other cleaned file by a name that
+  says only what it is. A colour profile in a JPEG, PNG or WebP is written anew
+  with only the numbers its colours are worked out from, or goes where it can't be
+  read; those numbers, where somebody measured a monitor of their own, can still
+  tell that two pictures were made on the same one. The profile of a HEIC, AVIF,
+  TIFF, GIF or JPEG XL stays whole, with the name of what it was made for. A
   sender can also let one file that can't be cleaned go as it is, under its own
   name; the others are still cleaned. What a coder writes into the picture or the sound itself, such as its own
   name, stays, as does the mark of an MP4's kind, which some makers have their

@@ -9,6 +9,7 @@ import { atRisk, forgetsUnvisited } from "./keep";
 import { saveFile } from "./log/opened";
 import { act, roleName, type Community } from "./Manage";
 import { APP } from "./name";
+import { useShownNotice } from "./notices";
 import { Cancelled, openWithPasskey } from "./passkey";
 import { P } from "./permissions";
 import type { Action, Role, Screen } from "./protocol";
@@ -20,6 +21,7 @@ import { CopyButton, useCopy } from "./ui/Copy";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, Told, say } from "./ui/Notice";
+import { nameInList } from "./unnamed";
 
 type Step = "call" | "data" | "invite" | "admin";
 
@@ -132,6 +134,8 @@ export function SetupCard({ screen, onInvite }: { screen: Screen; onInvite?: () 
   const helped = people.some((m) => !m.owner && m.roles.some((r) => admins.has(r)));
   if (owns && people.length > 1 && !noAdmin.includes(screen.host) && (!helped || open === "admin")) left.push("admin");
   const step = left[0];
+  // It waits while something serious is said over the app.
+  const urgent = useShownNotice()?.level === "act";
   const all = new Set([...(left.length > 0 ? steps : []), ...left]).size;
   const known = steps.join();
   const now = left.join();
@@ -144,7 +148,7 @@ export function SetupCard({ screen, onInvite }: { screen: Screen; onInvite?: () 
     setKept(next);
   }, [now, known]);
   // Counted on every page, offered on the community's own.
-  if (!step || (step === "invite" && !onInvite) || (until > Date.now() && !open)) return null;
+  if (!step || (step === "invite" && !onInvite) || ((until > Date.now() || urgent) && !open)) return null;
   const later = () => {
     const next = { until: Date.now() + LATER_MS, steps };
     keep(next);
@@ -299,7 +303,7 @@ function AppointAdmin({ screen, community, onClose }: { screen: Screen; communit
             </option>
             {people.map((m) => (
               <option key={m.id} value={m.id}>
-                {m.nickname || m.name} ({m.address})
+                {nameInList(m)} ({m.address})
               </option>
             ))}
           </select>

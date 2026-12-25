@@ -143,8 +143,9 @@ and never otherwise (`HomeNetwork.java`).
 
 Saved data: the account is kept as the website keeps it, encrypted in the
 app's private storage, and excluded from backups and device transfers.
-Once the person locks the device (Settings › Privacy and security), its key
-is kept only wrapped under a PIN or passphrase (record 0007), the same
+The Android Keystore keeps its key, once the app has seen that the account's
+password opens the data too (below). Once the person locks the device
+(Settings › Privacy and security), it is kept only wrapped under a PIN or passphrase (record 0007), the same
 code as the website's.
 
 With a PIN set, a finger or face can open the app too (`FingerBridge.java`). It

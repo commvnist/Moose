@@ -266,7 +266,7 @@ const REMOVED: &str = "You're no longer a member of this community.";
 /// Why an edit or reaction isn't sent once its message is due.
 const DISAPPEARED: &str = "That message has disappeared.";
 /// Why nothing is sent once the server refuses changes other members hold.
-const HIDING: &str = "This server may be hiding changes, so sending is paused. Reconnect later, or ask the server's owner.";
+const HIDING: &str = "This server may be keeping something from you, so what you write isn't sent.";
 
 /// This device's keys and the identity document that lists it.
 pub struct Keys {
@@ -595,7 +595,7 @@ pub enum MoveStage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
     /// The server refused a change other members hold and supplies none in
-    /// its place: "This server may be hiding changes." Nothing more is sent
+    /// its place: "This server may be keeping something from you." Nothing more is sent
     /// on this connection.
     HidingChanges,
     /// Another member's message named a different token key than the

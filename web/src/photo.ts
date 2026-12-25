@@ -5,6 +5,7 @@
 // isn't known here goes too; only of the properties of a HEIC or AVIF is it
 // listed what goes.
 
+import { onlyColours, packed, unpacked } from "./profile";
 import { ascii, type Box, boxes, type Bytes, bytesOf, clearTimes, Damaged, keep, MOST_NUMBERS, MOST_PIECES, need, overwriteBetween, viewOf } from "./bytes";
 
 // -- Which way up -------------------------------------------------------------------
@@ -40,6 +41,11 @@ export function jpeg(b: Bytes): Bytes[] {
   let way = 1;
   let at = 2;
   let scanned = false;
+  /// Its colour profile, in pieces that say which of how many they are, and
+  /// where it goes among those kept.
+  const profile: Bytes[] = [];
+  let pieces = 0;
+  let place = 0;
   while (at < b.length) {
     if (b[at] !== 0xff) {
       // Bytes that belong to nothing, as some apps leave: passed over.
@@ -71,6 +77,9 @@ export function jpeg(b: Bytes): Bytes[] {
       jfif.set([0, 16], 2);
       jfif.set([0, 0], 16);
       keep(kept, jfif);
+    } else if (marker === 0xe2 && ascii(body, 0, 12) === "ICC_PROFILE\0") {
+      if (pieces++ === 0) place = kept.length;
+      if (body.length > 14 && body[12] > 0) profile[body[12] - 1] ??= body.subarray(14);
     } else if (keeps(marker, body)) keep(kept, b.subarray(at, end));
     at = end;
     if (marker !== 0xda) continue;
@@ -91,28 +100,54 @@ export function jpeg(b: Bytes): Bytes[] {
     keep(kept, b.subarray(from, at));
   }
   need(scanned);
+  if (pieces > 0) kept.splice(place, 0, ...profileParts(profile, pieces));
   const exif = onlyTurned(way);
   const said = way === 1 ? [] : [new Uint8Array([0xff, 0xe1, 0, 8 + exif.length]), bytesOf(EXIF), exif];
   return [new Uint8Array([0xff, 0xd8]), ...said, ...kept, new Uint8Array([0xff, 0xd9])];
 }
 
+/// A JPEG's colour profile written anew, from its `count` pieces; none where
+/// some are missing.
+function profileParts(pieces: Bytes[], count: number): Bytes[] {
+  if (pieces.length !== count || pieces.includes(undefined as unknown as Bytes)) return [];
+  const whole = new Uint8Array(pieces.reduce((sum, p) => sum + p.length, 0));
+  let at = 0;
+  for (const p of pieces) {
+    whole.set(p, at);
+    at += p.length;
+  }
+  const colours = onlyColours(whole);
+  if (!colours) return [];
+  const most = 65_519;
+  const of = Math.ceil(colours.length / most);
+  return Array.from({ length: of }, (_, i) => {
+    const body = colours.subarray(i * most, (i + 1) * most);
+    const part = new Uint8Array(18 + body.length);
+    part.set([0xff, 0xe2, (16 + body.length) >> 8, (16 + body.length) & 255]);
+    part.set(bytesOf("ICC_PROFILE\0"), 4);
+    part.set([i + 1, of], 16);
+    part.set(body, 18);
+    return part;
+  });
+}
+
 /// What the picture is drawn from: tables and frames, and of the parts apps
-/// add its colours (ICC, Adobe).
+/// add how its colours are written (Adobe).
 function keeps(marker: number, body: Uint8Array): boolean {
   if (marker < 0xe0) return true;
-  if (marker === 0xe2) return ascii(body, 0, 12) === "ICC_PROFILE\0";
   return marker === 0xee && ascii(body, 0, 5) === "Adobe";
 }
 
 // -- PNG ----------------------------------------------------------------------------
 
-const PNG_KEPT = new Set("IHDR PLTE IDAT IEND tRNS cHRM gAMA iCCP sBIT sRGB cICP mDCV cLLI bKGD hIST pHYs sPLT acTL fcTL fdAT".split(" "));
+const PNG_KEPT = new Set("IHDR PLTE IDAT IEND tRNS cHRM gAMA sBIT sRGB cICP mDCV cLLI bKGD hIST pHYs sPLT acTL fcTL fdAT".split(" "));
 
-export function png(b: Bytes): Bytes[] {
+export async function png(b: Bytes): Promise<Bytes[]> {
   const v = viewOf(b);
   const kept: Bytes[] = [b.subarray(0, 8)];
   let at = 8;
   let drawn = false;
+  let coloured = false;
   while (at < b.length) {
     need(at + 8 <= b.length);
     const kind = ascii(b, at + 4, 4);
@@ -124,7 +159,21 @@ export function png(b: Bytes): Bytes[] {
       break;
     }
     if (PNG_KEPT.has(kind)) keep(kept, b.subarray(at, end));
-    else if (kind === "eXIf") {
+    else if (kind === "iCCP" && !coloured) {
+      coloured = true;
+      // After its name and how it is packed.
+      const body = b.subarray(at + 8, end - 4);
+      const named = body.indexOf(0);
+      const whole = named > 0 && body[named + 1] === 0 ? await unpacked(body.subarray(named + 2)) : null;
+      const colours = whole && onlyColours(whole);
+      if (colours) {
+        const small = await packed(colours);
+        const part = new Uint8Array(5 + small.length);
+        part.set(bytesOf("icc"));
+        part.set(small, 5);
+        keep(kept, pngPart("iCCP", part));
+      }
+    } else if (kind === "eXIf") {
       const way = turned(b.subarray(at + 8, end - 4));
       if (way !== 1) keep(kept, pngPart("eXIf", onlyTurned(way)));
     }
@@ -191,9 +240,10 @@ export function gif(b: Bytes): Bytes[] {
 
 // -- WebP ---------------------------------------------------------------------------
 
-const WEBP_KEPT = ["VP8X", "VP8 ", "VP8L", "ALPH", "ANIM", "ANMF", "ICCP"];
+const WEBP_KEPT = ["VP8X", "VP8 ", "VP8L", "ALPH", "ANIM", "ANMF"];
 const WEBP_EXIF = 0x08;
 const WEBP_XMP = 0x04;
+const WEBP_ICC = 0x20;
 
 export function webp(b: Bytes): Bytes[] {
   const v = viewOf(b);
@@ -201,6 +251,7 @@ export function webp(b: Bytes): Bytes[] {
   let features: Bytes | null = null;
   let way = 1;
   let drawn = false;
+  let coloured = false;
   const last = Math.min(b.length, 8 + v.getUint32(4, true));
   for (let at = 12; at + 8 <= last; ) {
     const kind = ascii(b, at, 4);
@@ -215,7 +266,16 @@ export function webp(b: Bytes): Bytes[] {
       part[8] &= ~(WEBP_EXIF | WEBP_XMP);
     }
     if (WEBP_KEPT.includes(kind)) keep(kept, part, ...(part.length < end - at ? [new Uint8Array(1)] : []));
-    else if (kind === "EXIF") {
+    else if (kind === "ICCP" && !coloured) {
+      const colours = onlyColours(part.slice(8, 8 + size));
+      if (colours) {
+        coloured = true;
+        const head = new Uint8Array(8);
+        head.set(bytesOf("ICCP"));
+        viewOf(head).setUint32(4, colours.length, true);
+        keep(kept, head, colours);
+      }
+    } else if (kind === "EXIF") {
       const body = part.subarray(8, 8 + size);
       way = turned(ascii(body, 0, 6) === EXIF ? body.subarray(6) : body);
     }
@@ -223,6 +283,7 @@ export function webp(b: Bytes): Bytes[] {
     at = end;
   }
   need(drawn);
+  if (features && !coloured) features[8] &= ~WEBP_ICC;
   if (way !== 1 && features) {
     features[8] |= WEBP_EXIF;
     const exif = onlyTurned(way);

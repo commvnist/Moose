@@ -2635,6 +2635,10 @@ img.avatar {
   white-space: nowrap;
 }
 
+.member-status.mark {
+  display: block;
+}
+
 /* Dimmed with the name already. */
 .member.offline .member-status {
   color: inherit;

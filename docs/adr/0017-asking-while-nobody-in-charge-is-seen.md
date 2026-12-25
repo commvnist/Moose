@@ -32,7 +32,7 @@ Chosen: option 1. Option 2 fails D1. Option 3 would send to someone removed with
 - The owner is never asked: they are there. A moderator is, unless the owner or two others were seen, as their own presence doesn't tell whether the one other who was seen has been removed.
 - Not known yet isn't not seen: until the server has given the log and what it stored of who was seen, however long that takes and also where it answers with an error, or after the device slept, what is written there waits quietly and nobody is asked. A server that never answers so gets nothing sent; after ten seconds the message says what it waits for, and can be removed.
 - The warning after 24 hours is in the details only.
-- "Never send while nobody in charge has been seen for a week, and warn after a day", under the stricter choices, keeps the pause of before.
+- "Don't send while nobody in charge is around", under the stricter choices, keeps the pause of before.
 - A server caught hiding changes still stops sending, whatever was answered.
 
 ### Consequences

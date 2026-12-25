@@ -8,6 +8,7 @@ import { P, PERMISSIONS } from "./permissions";
 import { Notice } from "./ui/Notice";
 import { can, memberWith, type Community } from "./Manage";
 import type { AuditKind, AuditLine, AuditPage, AuditPart, Screen } from "./protocol";
+import { nameInList, NameInList } from "./unnamed";
 
 const PAGE = 50;
 
@@ -66,7 +67,7 @@ export function Audit({ client, screen, community }: { client: Client; screen: S
     const m = memberWith(community, id);
     return (
       <strong dir="auto" title={m?.address}>
-        {m ? m.nickname || m.name : (name ?? `someone (${id.slice(0, 8)})`)}
+        {m ? <NameInList of={m} /> : (name ?? `someone (${id.slice(0, 8)})`)}
       </strong>
     );
   };
@@ -119,7 +120,7 @@ export function Audit({ client, screen, community }: { client: Client; screen: S
             }}
           >
             <option value="">Everyone</option>
-            {[...community.members.map((m) => ({ id: m.id, name: m.nickname || m.name })), ...community.bans.map((b) => ({ id: b.id, name: `${b.name ?? "Someone"} (banned)` }))]
+            {[...community.members.map((m) => ({ id: m.id, name: nameInList(m) })), ...community.bans.map((b) => ({ id: b.id, name: `${b.name ?? "Someone"} (banned)` }))]
               .sort((a, b) => a.name.localeCompare(b.name))
               .map((m) => (
                 <option key={m.id} value={m.id}>

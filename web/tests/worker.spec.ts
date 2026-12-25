@@ -717,8 +717,7 @@ test("a file larger than the server takes is refused before it is looked into", 
         const { serve } = (globalThis as any).inside;
         const file = new File([new Uint8Array(size)], "film.mp4", { type: "video/mp4" });
         let read = 0;
-        const { slice, arrayBuffer } = file;
-        file.slice = (...of) => (read++, slice.apply(file, of));
+        const { arrayBuffer } = file;
         file.arrayBuffer = () => (read++, arrayBuffer.apply(file));
         const how = await serve({ op: "attach", conversation: room, channel: 1, file }).then(() => "taken", (e: Error) => e.message);
         await new Promise((done) => setTimeout(done, 300));
@@ -727,10 +726,91 @@ test("a file larger than the server takes is refused before it is looked into", 
       [ROOM, size] as const,
     );
   // One that hasn't said what it takes, as before 0.16.
-  expect(await attach(2_000_001)).toEqual(["taken", true]);
+  expect((await attach(2_000_001))[0]).toBe("taken");
   await says(one, HOME, { space: "7", maxFile: 2_000_000 });
   expect(await attach(2_000_001)).toEqual(["film.mp4 is too large. Files can be up to 2 MB here.", false]);
-  expect(await attach(2_000_000)).toEqual(["taken", true]);
+  expect((await attach(2_000_000))[0]).toBe("taken");
+});
+
+test("files too large are named together, and one that is small enough without its hidden data goes", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await choosing(one);
+  await says(one, HOME, { space: "7", maxFile: 100_000 });
+  const went = await one.worker.evaluate(async (room) => {
+    const g = globalThis as any;
+    const { serve, sessionOf } = g.inside;
+    const note = [0xff, 0xfe, 0xff, 0xff, ...new Array(65_533).fill(65)];
+    const jpeg = (notes: number, drawn: number) => [0xff, 0xd8, ...new Array(notes).fill(note).flat(), 0xff, 0xda, 0, 3, 1, ...new Array(drawn).fill(9), 0xff, 0xd9];
+    const attach = (bytes: number[], name: string, batch: string, clean = true) =>
+      serve({ op: "attach", conversation: room, channel: 1, file: new File([new Uint8Array(bytes)], name, { type: name.endsWith("jpg") ? "image/jpeg" : "" }), clean, batch }).then(() => "taken", (e: Error) => e.message);
+    const zeros = new Array(200_000).fill(0);
+    const refused = [];
+    for (const name of ["a.bin", "b.bin", "c.bin"]) refused.push(await attach(zeros, name, "1"));
+    refused.push(await attach(zeros, "d.bin", "2"), await attach(jpeg(3, 50), "e.jpg", "3", false));
+    const taken = [await attach(jpeg(3, 50), "small.jpg", "4"), await attach(jpeg(3, 150_000), "f.jpg", "5"), await attach(jpeg(3, 150_000), "g.jpg", "5")];
+    await new Promise((done) => setTimeout(done, 800));
+    return { refused, taken, chips: g.chips(), notice: sessionOf(room).screen.notice };
+  }, ROOM);
+  const most = "Files can be up to 0 MB here.";
+  expect(went).toEqual({
+    refused: [`a.bin is too large. ${most}`, `a.bin and b.bin are too large. ${most}`, `a.bin, b.bin and c.bin are too large. ${most}`, `d.bin is too large. ${most}`, `e.jpg is too large. ${most}`],
+    taken: ["taken", "taken", "taken"],
+    chips: [["photo.jpg", "goes", true, false, true]],
+    notice: `f.jpg and g.jpg are too large. ${most}`,
+  });
+});
+
+test("only a song keeps the name of its file", async ({ context }) => {
+  await device(context, false, {});
+  const one = await tab(context);
+  await choosing(one);
+  const names = await one.worker.evaluate(async () => {
+    const g = globalThis as any;
+    const note = (name: string, said: string) => [...new TextEncoder().encode(name), 0, 0, 0, said.length + 1, 0, 0, 0, ...new TextEncoder().encode(said)];
+    const notes = [...note("TIT2", "Adagio"), ...note("TPE1", "Anna")];
+    const frame = [0xff, 0xfb, 0x90, 0, ...new Array(413).fill(7)];
+    const sound = [...frame, ...frame, ...frame];
+    const song = [0x49, 0x44, 0x33, 3, 0, 0, 0, 0, 0, notes.length, ...notes, ...sound];
+    await g.attach(sound, "Interview Jane Doe, Kyiv, Main Street 12.mp3", "audio/mpeg");
+    await g.attach(song, "07 Adagio.mp3", "audio/mpeg");
+    g.inside.saved().strict = [{ choice: "stripMusic", addedAt: 1 }];
+    await g.attach(song, "08 Adagio.mp3", "audio/mpeg");
+    return g.chips().map((c: any) => c[0]);
+  });
+  expect(names).toEqual(["recording.mp3", "07 Adagio.mp3", "recording-2.mp3"]);
+});
+
+test("a timer that waits is dropped once that isn't chosen any more, and a note of a call has it while it waits", async ({ context }) => {
+  const app = await amongFriends(context, { friends: [friendOf(1, "Ann")], strict: [{ choice: "vanishing", addedAt: 2 }] });
+  const place = `${HOME}/20`;
+  await app.worker.evaluate(
+    ([ann, home]) => {
+      const g = globalThis as any;
+      const { joinConversation, saved } = g.inside;
+      const from = saved().friends.find((f: any) => f.identity === ann);
+      joinConversation(from, { host: home, space: "20", root: "AA", inviteCode: "AA", kind: "direct", name: "" }, 2000);
+      g.fetch = () => Promise.reject(new TypeError("offline"));
+    },
+    [key(1), HOME] as const,
+  );
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  await expect.poll(() => app.worker.evaluate((at) => !!(globalThis as any).inside.sessionOf(at), place)).toBe(true);
+  await says(app, HOME, { space: "20", hubClears: true, community: { mayChangeTimer: false }, events: [{ type: "signedIn", member: true }] });
+  const after = await app.worker.evaluate(async (at) => {
+    const g = globalThis as any;
+    const { serve, saved, sessionOf } = g.inside;
+    g.acts = [];
+    sessionOf(at).session.act = (action: string) => void g.acts.push(action);
+    await serve({ op: "callNote", where: at, channel: 1, note: "missed" });
+    saved().strict = [{ choice: "vanishing", addedAt: 2, removedAt: 3 }];
+    await serve({ op: "send", key: "k", conversation: at, channel: 1, text: "stays" });
+    return sessionOf(at).session.texts.map((t: any) => [t.text, t.disappearsAfter ?? 0]);
+  }, place);
+  expect(after).toEqual([["Missed call", 30 * 86_400], ["stays", 0]]);
+  await says(app, HOME, { space: "20", community: { mayChangeTimer: true } });
+  await says(app, HOME, { space: "20", events: [{ type: "changed" }] });
+  expect(await app.worker.evaluate((at) => [(globalThis as any).acts, (globalThis as any).inside.saved().spaces[at].timer ?? 0], place)).toEqual([[], 0]);
 });
 
 test("one's own message keeps its time once a clock that was behind is put right", async ({ context }) => {

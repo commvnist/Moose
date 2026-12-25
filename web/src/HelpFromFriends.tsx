@@ -63,6 +63,7 @@ const NONE: HelpersScreen = {
   changed: [],
   asked: [],
   handed: [],
+  handedBy: [],
   ownServer: false,
   candidates: [],
   helping: [],
@@ -101,36 +102,38 @@ export function HelpersSetting({ screen, home, onDistrust }: { screen: Screen; h
         </button>
       </Setting>
       {set && (
-        <ul className="people" aria-label="Friends who can get you back in">
-          {set.friends.map((f, slot) => (
-            <li key={f.identity || slot}>
-              <span className="who">
-                <strong>{f.name}</strong>
-                {f.trouble && f.trouble !== "unverified" && (
-                  <small className="muted">
-                    {TROUBLE[f.trouble]}
-                    {f.trouble === "runs" && ", and still counts until you choose again"}
-                  </small>
-                )}
-                {(f.dropsAt ?? set.dropsAt) !== null && <small className="muted">Goes on {day((f.dropsAt ?? set.dropsAt)!)}</small>}
-              </span>
-              <button type="button" aria-label={`Remove ${f.name} from those who can get you back in…`} onClick={() => setOpen(slot)}>
-                Remove…
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
-      {set && (
-        <div className="row">
+        // Seldom needed, but for a friend of whom there is something to say.
+        <details open={leaving || set.friends.some((f) => f.trouble && f.trouble !== "unverified") || undefined}>
+          <summary>{new Intl.ListFormat("en").format(set.friends.map((f) => f.name))}</summary>
+          <ul className="people" aria-label="Friends who can get you back in">
+            {set.friends.map((f, slot) => (
+              <li key={f.identity || slot}>
+                <span className="who">
+                  <strong>{f.name}</strong>
+                  {f.trouble && f.trouble !== "unverified" && (
+                    <small className="muted">
+                      {TROUBLE[f.trouble]}
+                      {f.trouble === "runs" && ", and still counts until you choose again"}
+                    </small>
+                  )}
+                  {(f.dropsAt ?? set.dropsAt) !== null && <small className="muted">Goes on {day((f.dropsAt ?? set.dropsAt)!)}</small>}
+                </span>
+                <button type="button" aria-label={`Remove ${f.name} from those who can get you back in…`} onClick={() => setOpen(slot)}>
+                  Remove…
+                </button>
+              </li>
+            ))}
+          </ul>
           <button type="button" onClick={() => setOpen("all")}>
             Remove all…
           </button>
-          {leaving && (
-            <button type="button" disabled={busy} onClick={() => void run(() => tell({ do: "undo" }))}>
-              Keep them
-            </button>
-          )}
+        </details>
+      )}
+      {leaving && (
+        <div className="row">
+          <button type="button" disabled={busy} onClick={() => void run(() => tell({ do: "undo" }))}>
+            Keep them
+          </button>
         </div>
       )}
       {error && <Notice kind="error">{error}</Notice>}
@@ -208,6 +211,7 @@ export function ChooseHelpers({ screen, home, recovery: given = "", onClose }: {
                   {f.name}
                   <small className="muted">
                     {" "}
+                    {f.gave && "Said yes when a new device asked for your account. "}
                     {f.trouble === "changed" ? "Changed their keys: verify them again" : f.trouble ? TROUBLE[f.trouble] : hostOf(f.address) === host ? `Also on ${host}` : f.address}
                   </small>
                 </span>
@@ -317,6 +321,8 @@ export function HelpThem({ friend, home, onClose }: { friend: Friend; home: Home
   const [anew, setAnew] = useState(false);
   const { busy, error, run } = useTry();
   const title = `Help ${name} get back in`;
+  // Once: their keys may be new since this device last asked.
+  useEffect(() => void tell({ do: "open", friend: friend.identity }).catch((e: unknown) => console.warn("moose: a friend's keys weren't looked at:", e)), []);
 
   const yes = async (knows: number | null) => {
     const answer = await tell<{ told: boolean }>({ do: "yes", friend: identity, code, knows });
@@ -612,8 +618,46 @@ async function takeBack(password: string): Promise<boolean> {
 }
 
 /// Somebody may have the recovery key: a new one, then new keys.
-function NewKeys({ screen, onClose }: { screen: Screen; onClose: () => void }) {
-  const [step, setStep] = useState<"make" | "save" | "keys">("make");
+function NewKeys({ screen, canAsk, onClose }: { screen: Screen; canAsk: boolean; onClose: () => void }) {
+  // Many who chose friends did so because they keep no recovery key.
+  const [step, setStep] = useState<"have" | "lost" | "make" | "save" | "keys">(screen.recoveryState === "held" ? "have" : "make");
+  if (step === "have") {
+    return (
+      <Dialog title="New recovery key" onClose={onClose} start="dialog">
+        <div className="stack">
+          <p>You need the recovery key you have now to make a new one. Do you have it?</p>
+          <button type="button" className="wide" onClick={() => setStep("make")}>
+            I have it
+          </button>
+          <button type="button" className="wide" onClick={() => setStep("lost")}>
+            I don't have it
+          </button>
+        </div>
+      </Dialog>
+    );
+  }
+  if (step === "lost") {
+    return (
+      <Dialog title="Without your recovery key" onClose={onClose} start="dialog">
+        <div className="stack">
+          <p>Nobody can replace it without the one you have now, not even you. Until then, whoever has it can sign in as you.</p>
+          <p>
+            Look for it first: among your papers and files, and on your other devices under Settings › Privacy and security.
+          </p>
+          {canAsk ? (
+            <p>
+              If it's gone, ask your friends yourself. On a device where you aren't signed in, choose “Lost everything? Ask your friends” and
+              call them. After 7 days you get your account back there, and the app makes a new recovery key and new keys at once.
+            </p>
+          ) : (
+            <p>If it's gone, make a new account, and tell your friends and communities that this one may not be yours alone.</p>
+          )}
+          <p className="muted">Meanwhile, look under Settings › Devices and remove every device you don't know.</p>
+          <FormEnd action="OK" onAction={onClose} />
+        </div>
+      </Dialog>
+    );
+  }
   if (step === "make") return <NewRecoveryKey client={client} state={screen.recoveryState} onMade={() => setStep("save")} onClose={onClose} />;
   if (step === "save") return <SaveRecoveryKey screen={screen} onClose={() => setStep("keys")} />;
   return <ChangeKeys onClose={onClose} />;
@@ -670,7 +714,7 @@ const seen = (ids: number[]) => client.request({ op: "noticesSeen", ids });
 
 /// Once, in the app.
 export function HelperNotices({ screen, home }: { screen: Screen; home: HomeScreen }) {
-  const { set, ended, lapsed, givesAt, changed, asked, handed, helping, finishing } = helpersOf(home);
+  const { set, ended, lapsed, givesAt, changed, asked, handed, handedBy, helping, finishing } = helpersOf(home);
   const step = useSyncExternalStore(
     (look) => {
       watching.add(look);
@@ -690,10 +734,10 @@ export function HelperNotices({ screen, home }: { screen: Screen; home: HomeScre
       id: "friends-given",
       level: "act",
       name: "Your recovery key may be known",
-      text: "Whoever asked your friends for your account may have your recovery key now. Not you? Make a new one, then change your keys.",
+      text: `${handedBy.length > 0 ? `${new Intl.ListFormat("en").format(handedBy)} said yes to a new device that asked for your account. It` : "A new device asked your friends for your account, and"} may have your recovery key now. Not you? Make a new one, then change your keys.`,
       actions: [
-        { label: "Make a new key", dialog: (close) => <NewKeys screen={screen} onClose={close} /> },
-        { label: "It was me", run: () => seen(handed) },
+        { label: "Make a new key", dialog: (close) => <NewKeys screen={screen} canAsk={!!set} onClose={close} /> },
+        { label: "It was me", run: () => tell({ do: "gaveSeen" }).then(() => seen(handed)) },
       ],
     },
   );
@@ -796,7 +840,7 @@ export function HelperNotices({ screen, home }: { screen: Screen; home: HomeScre
       text: DOUBTS[wrote.doubt!](wrote.name),
       actions: [
         { label: "Stop helping", run: () => tell({ do: "no", friend: wrote.identity }) },
-        { label: "Go on", run: () => tell({ do: "sure", friend: wrote.identity }) },
+        { label: "Go on", run: () => tell({ do: "sure", friend: wrote.identity, of: wrote.doubt! }) },
       ],
     },
   );

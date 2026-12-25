@@ -47,7 +47,8 @@ const check = (id: string, state: Check["state"], text = "", fix?: Fix): Check =
 export function checksOf({ screen, signIns, system, asks, forgets }: Facts): Check[] {
   const { home, recoveryState, vaultLocked } = screen;
   if (!home) return [check("account", "unknown", "Your home server hasn't been reached yet, so nothing could be checked.")];
-  const alone = home.devices.length < 2;
+  // A second device, or enough friends chosen for it, is a way back in.
+  const alone = home.devices.length < 2 && !(home.helpers?.set && !home.helpers.lapsed);
   const recovery: Check =
     recoveryState === "held"
       ? check("recovery", "ok")

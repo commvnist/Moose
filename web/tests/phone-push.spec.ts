@@ -383,7 +383,7 @@ test("the app's own line opens once the home has its address, and needs no other
   expect(made).toContainEqual(["register", KEY, "1", ""]);
   expect(made).toContainEqual(["listens"]);
   expect((await asked(page, "pushSubscription")).at(-1)).toMatchObject({ subscription: { endpoint: LINE } });
-  await expect(dialog.getByLabel("How they reach this phone")).toHaveCount(0);
+  await expect(dialog.getByLabel("How notifications reach this phone")).toHaveCount(0);
   await page.screenshot({ path: "test-results/phone-push-own.png" });
 });
 
@@ -425,7 +425,7 @@ test("a server from before the app's own line gets another app's address, or say
 test("another app on the phone can be chosen, and the own line again", async ({ page }) => {
   await open(page, { ...off, on: true, push: { on: true } }, { ...own, others: true });
   const dialog = await settings(page);
-  const way = dialog.getByLabel("How they reach this phone");
+  const way = dialog.getByLabel("How notifications reach this phone");
   await expect(way).toHaveValue("own");
   await change(page, { own: false, register: works });
   await way.selectOption("other");

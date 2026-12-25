@@ -419,6 +419,10 @@ export interface Saved {
   /// When the lists this device signed in with last changed, until the person
   /// has read so.
   listsFrom?: number;
+  /// Notices of the account's that the person answered here, until the home
+  /// has the answer. `at`: the notice's own time, as a home started over from
+  /// a backup may give its number to another.
+  answered?: { id: number; at: number }[];
   /// This device asked for a PIN or a passkey at the home the account moved
   /// from, until the person locked it here or has read that it isn't.
   lockLeft?: true;

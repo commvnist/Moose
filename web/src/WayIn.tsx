@@ -8,15 +8,32 @@ import { client } from "./session";
 import { phonePasskey } from "./phonePasskey";
 import { inApp } from "./system";
 
+/// Whether the account's passkey can be used here.
+export function usePasskeysHere(): boolean {
+  const [here, setHere] = useState(false);
+  useEffect(() => {
+    void passkeysLikely().then((likely) => setHere(likely && (!inApp || !!phonePasskey)));
+  }, []);
+  return here;
+}
+
+/// Asks the browser for a passkey of the account, over a challenge of its home's.
+export async function askPasskey() {
+  const { ceremony, options } = await client.request<{ ceremony: string; options: Parameters<typeof usePasskey>[0] }>({ op: "passkeyAsk" });
+  try {
+    return { passkey: await usePasskey(options), ceremony };
+  } catch (e) {
+    if (e instanceof Cancelled) throw new Error("The passkey prompt was closed. Try again.");
+    throw e;
+  }
+}
+
 type Kind = "password" | "passkey" | "recovery";
 
 export function useWayIn(noPassword: boolean) {
-  const [passkeys, setPasskeys] = useState(false);
+  const passkeys = usePasskeysHere();
   const [chosen, setKind] = useState<Kind | null>(null);
   const [typed, setTyped] = useState("");
-  useEffect(() => {
-    void passkeysLikely().then((likely) => setPasskeys(likely && (!inApp || !!phonePasskey)));
-  }, []);
   const kind = chosen ?? (!noPassword ? "password" : passkeys ? "passkey" : "recovery");
   const ways: [Kind, string][] = [
     ...(noPassword ? [] : [["password", "your password"] as [Kind, string]]),
@@ -30,13 +47,7 @@ export function useWayIn(noPassword: boolean) {
     async show(): Promise<WayIn> {
       if (kind === "password") return { password: typed };
       if (kind === "recovery") return { recovery: typed };
-      const { ceremony, options } = await client.request<{ ceremony: string; options: Parameters<typeof usePasskey>[0] }>({ op: "passkeyAsk" });
-      try {
-        return { passkey: await usePasskey(options), ceremony };
-      } catch (e) {
-        if (e instanceof Cancelled) throw new Error("The passkey prompt was closed. Try again.");
-        throw e;
-      }
+      return askPasskey();
     },
     fields: (busy: boolean) => (
       <div className="stack">

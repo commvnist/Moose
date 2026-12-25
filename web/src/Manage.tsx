@@ -44,6 +44,7 @@ import type {
   View,
   Webhook,
 } from "./protocol";
+import { nameInList } from "./unnamed";
 
 export type Community = NonNullable<View["community"]>;
 
@@ -1779,7 +1780,7 @@ export function MemberCard({
   }
 
   return (
-    <Dialog title={name} mark={member.owner && <span className="badge">owner</span>} onClose={onClose} start="dialog">
+    <Dialog title={nameInList(member)} mark={member.owner && <span className="badge">owner</span>} onClose={onClose} start="dialog">
       <div className="stack">
         {profile}
         <p className="muted">

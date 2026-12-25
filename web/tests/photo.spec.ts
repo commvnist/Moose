@@ -2,6 +2,7 @@
 // kind, with hidden data put in, cleaned, and drawn again by a browser.
 
 import { test, expect, type Page } from "@playwright/test";
+import { deflateSync, inflateSync } from "node:zlib";
 import { lookInto, Uncleanable, withoutHidden } from "../src/hidden";
 import { watchConsole } from "./console";
 
@@ -67,7 +68,7 @@ async function cleans(page: Page, dirty: Buffer, type: string): Promise<Buffer> 
 
 const segment = (marker: number, body: Buffer) => cat(Buffer.from([0xff, marker]), u16(body.length + 2), body);
 
-test("a JPEG keeps its picture, its colours and which way up it is, and nothing else", async ({ page }) => {
+test("a JPEG keeps its picture and which way up it is, and nothing else", async ({ page }) => {
   const plain = await drawn(page, "image/jpeg");
   for (const way of [1, 6]) {
     const icc = segment(0xe2, text("ICC_PROFILE\0\x01\x01not colours"));
@@ -87,7 +88,8 @@ test("a JPEG keeps its picture, its colours and which way up it is, and nothing 
       text(`....ftypmp42${SECRET}`),
     );
     const left = await cleans(page, dirty, "image/jpeg");
-    expect(left.includes(icc)).toBe(true);
+    // Colours nobody can read go too.
+    expect(left.includes("ICC_PROFILE")).toBe(false);
     expect((await seen(page, left, "image/jpeg")).split(" ")[0]).toBe(way === 6 ? "24x40" : "40x24");
   }
 });
@@ -330,4 +332,181 @@ test("a JPEG XL keeps its picture alone", async () => {
   const dirty = cat(head, box("Exif", u32(0), text(SECRET)), box("xml ", text(SECRET)), picture, box("brob", text(`Exif${SECRET}`)));
   expect(await clean(dirty, "a.jxl", "image/jxl")).toEqual(cat(head, picture));
   expect(await clean(text("\xff\x0apicture"), "b.jxl", "image/jxl")).toEqual(text("\xff\x0apicture"));
+});
+
+// -- Colour profiles ------------------------------------------------------------------
+
+const s15 = (n: number) => u32(Math.round(n * 65536) >>> 0);
+const xyz = (...n: number[]) => cat(text("XYZ "), u32(0), ...n.map(s15));
+const words = (said: string) => cat(text("desc"), u32(0), u32(said.length + 1), text(`${said}\0`), Buffer.alloc(78));
+/// A monitor's profile: its red is what others show as green, so that any use
+/// of it is seen; and its name, serial number, owner and settings.
+function monitor(tags: [string, Buffer][] = [], version = 2, between = "XYZ ") {
+  const all: [string, Buffer][] = [
+    ["desc", words(`Monitor ${SECRET}`)],
+    ["cprt", text(`text\0\0\0\0${SECRET}\0`)],
+    ["dmnd", words(SECRET)],
+    ["dmdd", words(`serial ${SECRET}`)],
+    ["mmod", text(`mmod\0\0\0\0${SECRET}`)],
+    ["vcgt", text(`vcgt\0\0\0\0${SECRET}`)],
+    ["prVt", text(SECRET)],
+    ["rXYZ", cat(xyz(0.3851, 0.7169, 0.0971), text(SECRET))],
+    ["gXYZ", xyz(0.436, 0.2225, 0.0139)],
+    ["bXYZ", xyz(0.1431, 0.0606, 0.7141)],
+    ["wtpt", xyz(0.9642, 1, 0.8249)],
+    ...["rTRC", "gTRC", "bTRC"].map((t): [string, Buffer] => [t, cat(text("curv"), u32(0), u32(1), u16(0x0180), text(`..${SECRET}`))]),
+    ...tags,
+  ];
+  let at = 132 + 12 * all.length;
+  const list = all.map(([tag, body]) => {
+    const entry = cat(text(tag), u32(at), u32(body.length));
+    at += body.length;
+    return entry;
+  });
+  const head = cat(u32(at), text("GPS!"), Buffer.from([version, 0x20, 0x47, 0x50]), text(`mntrRGB ${between}`), Buffer.from([7, 234, 0, 12, 0, 25, 0, 10, 0, 12, 0, 1]), text("acspGPS!"), text("GPS!".repeat(5)), u32(0), s15(0.9642), s15(1), s15(0.8249), text("GPS!".repeat(12)));
+  expect(head.length).toBe(128);
+  return cat(head, u32(all.length), ...list, ...all.map(([, body]) => body));
+}
+/// A profile's parts, by name.
+const tagsOf = (icc: Buffer) => Array.from({ length: icc.readUInt32BE(128) }, (_, i) => icc.toString("latin1", 132 + 12 * i, 136 + 12 * i));
+
+/// A picture of soft colours, as `type`, without the profile the browser
+/// writes into some.
+async function soft(page: Page, type: string) {
+  const b = Buffer.from(
+    await page.evaluate(async (type) => {
+      const canvas = new OffscreenCanvas(40, 24);
+      const c = canvas.getContext("2d")!;
+      const across = c.createLinearGradient(0, 0, 40, 24);
+      ["#a03050", "#40b070", "#3050c0", "#c0c0a0"].forEach((colour, i) => across.addColorStop(i / 3, colour));
+      c.fillStyle = across;
+      c.fillRect(0, 0, 40, 24);
+      return [...new Uint8Array(await (await canvas.convertToBlob({ type, quality: 0.9 })).arrayBuffer())];
+    }, type),
+  );
+  const at = b.indexOf(type === "image/jpeg" ? "ICC_PROFILE\0" : "iCCP");
+  if (at < 0) return b;
+  const [from, end] = type === "image/jpeg" ? [at - 4, at - 2 + b.readUInt16BE(at - 2)] : [at - 4, at + 8 + b.readUInt32BE(at - 4)];
+  return cat(b.subarray(0, from), b.subarray(end));
+}
+
+const riff = (body: Buffer) => cat(text("RIFF"), le32(body.length + 4), text("WEBP"), body);
+const chunkOf = (kind: string, body: Buffer) => cat(text(kind), le32(body.length), body, Buffer.alloc(body.length & 1));
+/// `plain` with `icc`, and what it has of one.
+const COLOURED: Record<string, { put: (plain: Buffer, icc: Buffer) => Buffer; get: (of: Buffer) => Buffer | null }> = {
+  "image/jpeg": {
+    // In two pieces, the second first.
+    put: (plain, icc) => {
+      const piece = (n: number, body: Buffer) => segment(0xe2, cat(text("ICC_PROFILE\0"), Buffer.from([n, 2]), body));
+      return cat(plain.subarray(0, 2), piece(2, icc.subarray(300)), piece(1, icc.subarray(0, 300)), plain.subarray(2));
+    },
+    get: (of) => {
+      const at = of.indexOf("ICC_PROFILE\0");
+      return at < 0 ? null : of.subarray(at + 14, at - 2 + of.readUInt16BE(at - 2));
+    },
+  },
+  "image/png": {
+    put: (plain, icc) => cat(plain.subarray(0, 33), pngPart("iCCP", cat(text(`${SECRET}\0\0`), deflateSync(icc))), plain.subarray(33)),
+    get: (of) => {
+      const at = of.indexOf("iCCP");
+      return at < 0 ? null : inflateSync(of.subarray(of.indexOf(0, at + 4) + 2, at + 4 + of.readUInt32BE(at - 4)));
+    },
+  },
+  "image/webp": {
+    put: (plain, icc) => {
+      let at = 12;
+      while (!["VP8 ", "VP8L"].includes(plain.toString("latin1", at, at + 4))) at += 8 + ((plain.readUInt32LE(at + 4) + 1) & ~1);
+      const picture = plain.subarray(at, at + 8 + ((plain.readUInt32LE(at + 4) + 1) & ~1));
+      return riff(cat(chunkOf("VP8X", Buffer.from([0x20, 0, 0, 0, 39, 0, 0, 23, 0, 0])), chunkOf("ICCP", icc), picture));
+    },
+    get: (of) => {
+      const at = of.indexOf("ICCP");
+      expect((of[20] & 0x20) !== 0).toBe(at > 0);
+      return at < 0 ? null : of.subarray(at + 8, at + 8 + of.readUInt32LE(at + 4));
+    },
+  },
+};
+
+test("a colour profile keeps the numbers its picture is drawn by, and nobody's monitor, name or day", async ({ page }) => {
+  for (const [type, { put, get }] of Object.entries(COLOURED)) {
+    const plain = await soft(page, type);
+    for (const version of [2, 4]) {
+      const dirty = put(plain, monitor([], version));
+      expect(await seen(page, dirty, type), "it is used").not.toBe(await seen(page, plain, type));
+      const left = await clean(dirty, "a photo", type);
+      expect(await seen(page, left, type), `${type} ${version}`).toBe(await seen(page, dirty, type));
+      const icc = Buffer.from(get(left)!);
+      expect(icc.includes("GPS")).toBe(false);
+      expect(left.includes("GPS")).toBe(false);
+      expect(icc.readUInt32BE(0)).toBe(icc.length);
+      expect(tagsOf(icc).sort()).toEqual(["desc", "cprt", "rXYZ", "gXYZ", "bXYZ", "wtpt", "rTRC", "gTRC", "bTRC"].sort());
+      // Its maker, model, day and sum are empty.
+      for (const [from, to] of [[4, 8], [10, 12], [24, 36], [40, 64], [80, 128]]) expect(icc.subarray(from, to).every((n) => n === 0)).toBe(true);
+      expect(await clean(left, "a photo", type)).toEqual(left);
+    }
+    // Curves by a formula, and by a table of many.
+    const para = cat(text("para"), u32(0), u16(3), u16(0x4750), ...[2.4, 0.9479, 0.0521, 0.0774, 0.0405].map(s15));
+    const table = cat(text("curv"), u32(0), u32(1024), ...Array.from({ length: 1024 }, (_, i) => u16(Math.round(65535 * (i / 1023) ** 1.8))));
+    for (const curve of [para, table]) {
+      const icc = monitor();
+      const with3 = monitor(["rTRC", "gTRC", "bTRC"].map((t): [string, Buffer] => [t.toLowerCase(), curve]));
+      // The first three are renamed, the last three take their place.
+      for (const t of ["rTRC", "gTRC", "bTRC"]) with3.write("none", with3.indexOf(t), "latin1");
+      for (const t of ["rTRC", "gTRC", "bTRC"]) with3.write(t, with3.indexOf(t.toLowerCase()), "latin1");
+      const dirty = put(plain, with3);
+      expect(await seen(page, dirty, type)).not.toBe(await seen(page, put(plain, icc), type));
+      const left = await clean(dirty, "a photo", type);
+      expect(await seen(page, left, type)).toBe(await seen(page, dirty, type));
+      expect(left.includes("GPS")).toBe(false);
+    }
+    // Tables of colours, older and newer, with words between their parts.
+    const corners = Array.from({ length: 8 }, (_, i) => [i & 4 ? 0xb000 : 0x3000, i & 2 ? 0xa000 : 0x5000, i & 1 ? 0xa800 : 0x6000].map(u16)).flat();
+    const line = cat(text("curv"), text("GPS!"), u32(0));
+    const old = cat(text("mft2GPS!"), Buffer.from([3, 3, 2, 71]), ...[1, 0, 0, 0, 1, 0, 0, 0, 1].map(s15), u16(2), u16(2), ...[0, 1, 2].flatMap(() => [u16(0), u16(65535)]), ...corners, ...[0, 1, 2].flatMap(() => [u16(0), u16(65535)]), text(SECRET));
+    const gap = text(SECRET.padEnd(Math.ceil(SECRET.length / 4) * 4));
+    const parts = [cat(line, line, line), cat(...[0.5, 0, 0, 0, 1, 0, 0, 0, 1, 0.2, 0, 0].map(s15)), cat(line, line, line), cat(Buffer.from([2, 2, 2]), text("GPS!GPS!GPS!G"), Buffer.from([2]), text("GPS"), ...corners), cat(line, line, line)];
+    let at = 32;
+    const places = parts.map((p) => {
+      const from = at + gap.length;
+      at = from + p.length;
+      return from;
+    });
+    const fresh = cat(text("mAB GPS!"), Buffer.from([3, 3, 71, 80]), ...places.map(u32), ...parts.flatMap((p) => [gap, p]), gap);
+    for (const [version, table] of [[2, old], [4, fresh]] as const) {
+      const dirty = put(plain, monitor([["A2B0", table], ["B2A0", old]], version, "Lab "));
+      const shown = await seen(page, dirty, type);
+      expect(shown, "it is used").not.toBe(await seen(page, plain, type));
+      const left = await clean(dirty, "a photo", type);
+      expect(await seen(page, left, type), `${type} table ${version}`).toBe(shown);
+      expect(tagsOf(Buffer.from(get(left)!))).toContain("A2B0");
+      expect(get(left)!.includes("GPS")).toBe(false);
+      expect(left.includes("GPS")).toBe(false);
+    }
+  }
+});
+
+test("a colour profile that can't be read goes, and damage at any byte lets no word through", async ({ page }) => {
+  for (const [type, { put, get }] of Object.entries(COLOURED)) {
+    const plain = await soft(page, type);
+    const good = monitor();
+    for (const icc of [text(SECRET.repeat(30)), good.subarray(0, 700), cat(good.subarray(0, 128), u32(0xffffffff), good.subarray(132)), cat(good.subarray(0, 36), text("GPS!"), good.subarray(40)), cat(good.subarray(0, 16), text("GPS!"), good.subarray(20))]) {
+      const left = await clean(put(plain, icc), "a photo", type);
+      expect(get(left)).toBe(null);
+      expect(left.includes("GPS")).toBe(false);
+      await seen(page, left, type);
+    }
+    for (let at = 0; at < 132 + 12 * 14; at++)
+      for (const by of [1, 0x80, 0xff]) {
+        const icc = Buffer.from(good);
+        icc[at] ^= by;
+        const left = await clean(put(plain, icc), "a photo", type);
+        expect((get(left) ?? left).includes("GPS"), `${type} ${at} ${by}`).toBe(false);
+      }
+  }
+  // Packed to fill the memory.
+  const bomb = cat(text("a\0\0"), deflateSync(Buffer.alloc(300 << 20)));
+  const plain = await drawn(page, "image/png");
+  const began = Date.now();
+  expect(await clean(cat(plain.subarray(0, 33), pngPart("iCCP", bomb), plain.subarray(33)), "a photo", "image/png")).toEqual(plain);
+  expect(Date.now() - began).toBeLessThan(2_000);
 });

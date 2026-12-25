@@ -17,7 +17,7 @@ import {
 } from "../icons";
 import { bare, clock, full, time } from "../dates";
 import { onlyEmoji } from "../markdown";
-import { mentionsShown } from "../mentions";
+import { mentionsShown, withMentions } from "../mentions";
 import { DeleteButton } from "../Deleting";
 import { TimerMark } from "../Disappearing";
 import { EmojiPicker } from "../EmojiPicker";
@@ -25,6 +25,7 @@ import { emojiMap, Markdown, Previews, Reactions, RepliedTo } from "../MessagePa
 import type { ChatMessage, CustomEmoji, LinkPreview, PendingMessage } from "../protocol";
 import type { Shown } from "../rich";
 import { Avatar } from "../ui/Avatar";
+import { CopyButton, useCopy } from "../ui/Copy";
 import { EditBox } from "./EditBox";
 import { Attached, FileCard } from "./Files";
 import type { FileRef } from "./opened";
@@ -316,7 +317,7 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
           </button>
         )}
         {failure && (
-          <NotSent how={failure} tabIndex={-1} onRemove={() => actions.discard(k)} onRetry={() => actions.retry(k)} />
+          <NotSent how={failure} text={withMentions(shown.text, mentions)} tabIndex={-1} onRemove={() => actions.discard(k)} onRetry={() => actions.retry(k)} />
         )}
         {state === "asking" && <Asking tabIndex={-1} onRemove={() => actions.discard(k)} />}
       </div>
@@ -352,27 +353,35 @@ export function Asking({ tabIndex, onRemove }: { tabIndex?: number; onRemove: ()
 /// What ends a message that wasn't sent.
 export function NotSent({
   how,
+  text,
   tabIndex,
   onRemove,
   onRetry,
 }: {
   how: Failure;
+  /// To copy, and say another way where this one stays shut.
+  text: string;
   tabIndex?: number;
   onRemove: () => void;
   onRetry: () => void;
 }) {
+  const copying = useCopy(text, "message");
   return (
-    <div className="row-end">
-      <span className="unsent">{NOT_SENT[how]}</span>
-      <div className="actions">
-        <button type="button" tabIndex={tabIndex} onClick={onRemove}>
-          Remove
-        </button>
-        <button type="button" tabIndex={tabIndex} onClick={onRetry}>
-          {isLost(how) ? "Write again" : "Try again"}
-        </button>
+    <>
+      <div className="row-end">
+        <span className="unsent">{NOT_SENT[how]}</span>
+        <div className="actions">
+          {text && <CopyButton copying={copying} tabIndex={tabIndex} />}
+          <button type="button" tabIndex={tabIndex} onClick={onRemove}>
+            Remove
+          </button>
+          <button type="button" tabIndex={tabIndex} onClick={onRetry}>
+            {isLost(how) ? "Write again" : "Try again"}
+          </button>
+        </div>
       </div>
-    </div>
+      {copying.failure}
+    </>
   );
 }
 

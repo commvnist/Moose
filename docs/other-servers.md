@@ -267,8 +267,8 @@ sudo moose set MOOSE_NETWORK
 A server is in the network while the keeping server lists it and its own
 settings name the invite; servers notice a change within the hour. Members
 of a conversation hosted on a server in a network then see "Keep copies on
-chat.example.org's network" (naming that server) under the conversation's
-server: any member turns it on, which names the network's servers in the
+chat.example.org's network" (naming that server) under "Conversation
+details": any member turns it on, which names the network's servers in the
 conversation's signed log, and each of them copies it within a minute and
 keeps it up to date, as a member's home does (the same bounds, at most 500
 for each server hosting them). While the hosting server can't be reached,

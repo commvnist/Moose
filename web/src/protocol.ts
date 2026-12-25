@@ -232,8 +232,9 @@ export type Request =
   /// Seals and uploads `file` for the channel, without its hidden data unless
   /// `clean` is false; answers the upload's id at
   /// once, its progress showing in `uploads`.
+  /// `batch`: those chosen at once, so that what is too large is named together.
   /// `size`: a picture's or video's, in pixels, where the page could tell.
-  | { op: "attach"; channel: number; community?: string; conversation?: string; file: File; size?: { width: number; height: number }; clean?: boolean }
+  | { op: "attach"; channel: number; community?: string; conversation?: string; file: File; size?: { width: number; height: number }; clean?: boolean; batch?: string }
   /// Uploads the files `ids` in the composer again, with or without their
   /// hidden data.
   | { op: "cleanUploads"; ids: string[]; clean: boolean }
@@ -583,7 +584,14 @@ export type Request =
   /// `recovery`: the recovery key as typed, in place of `current`. Answers
   /// the recovery key where nobody saved it and this device couldn't keep a
   /// copy for `next`: string | null.
-  | { op: "changePassword"; current: string; next: string; recovery?: string }
+  /// `passkey`: one just used, as `passkeyAsk` asked, in place of either.
+  | {
+      op: "changePassword";
+      current: string;
+      next: string;
+      recovery?: string;
+      passkey?: { ceremony: string; credential: unknown; prfOutput: string | null; credentialId: string };
+    }
   /// Joins the community shown again, as `Screen.joinsAgain` says.
   | { op: "joinAgain" }
   /// This device's answer to password changes and sign-ins: they were the
@@ -986,6 +994,9 @@ export interface Member {
   name: string;
   address: string;
   nickname: string;
+  /// Their profile hasn't come, so `name` says only "someone new": the first
+  /// characters of their key (unnamed.tsx).
+  unnamed?: string | null;
   /// Another member's name looks like this one's, so both show their address.
   alike?: boolean;
   owner: boolean;

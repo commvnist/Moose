@@ -28,6 +28,10 @@ test("members whose names look the same are marked, and only they", () => {
   const view = { community: { name: "c", channels: [], categories: [], roles: [], webhooks: [], bans: [], members: [member("Ana"), member("Zed", "Аna"), member("Ben")] } };
   const { members } = cleaned(view as unknown as View).community!;
   expect(members.map((m) => !!m.alike)).toEqual([true, true, false]);
+  // Those without a name yet show a mark of their key instead.
+  const unnamed = (mark: string, nickname = "") => ({ ...member("someone new", nickname), unnamed: mark });
+  view.community.members = [unnamed("3pom62"), unnamed("k2x9qa"), unnamed("aaaaaa", "Ben"), member("Ben")];
+  expect(cleaned(view as unknown as View).community!.members.map((m) => !!m.alike)).toEqual([false, false, true, true]);
 });
 
 test("a link shows the site it opens", () => {

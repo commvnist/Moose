@@ -28,15 +28,14 @@ function sources({ address, name, from, friend }: ShownDoubt): { held: string; s
   }
 }
 
+/// That nothing was changed comes first, then what was seen and what to do.
 function wordsFor({ address, name, from, friend }: ShownDoubt): string {
-  const known = friend ? `your friend ${name}` : `the ${name} you know`;
-  const may = `Someone may be posing as ${name}.`;
-  switch (from.kind) {
-    case "home":
-      return `${homeOf(address)} gives another key for ${address} than the one you know ${friend ? known : name} by. ${may}`;
-    case "place":
-      return `Someone called ${from.name} in ${from.placeName} says they are ${address}, but has another key than ${known}. ${may}`;
-  }
+  const same = friend ? `Your friend ${name} is still the one you added` : `The ${name} you know is still the same`;
+  const other =
+    from.kind === "home"
+      ? `${homeOf(address)} now gives another key for ${address}`
+      : `someone called ${from.name} in ${from.placeName} says they are ${address}, with another key`;
+  return `${same}, and nothing was changed. But ${other}: someone may be posing as ${name}. To find out, press Verify and compare numbers with ${name} on a call.`;
 }
 
 /// Puts a notice for each such person into the queue.

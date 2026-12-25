@@ -164,7 +164,7 @@ import {
   REPORTED,
 } from "./protocol";
 import { Sent } from "./changes";
-import { cameraKind, isSong, lookInto, plainName, Uncleanable, withoutHidden } from "./hidden";
+import { cameraKind, isSong, lookInto, MOST as MOST_CLEANED, plainName, Uncleanable, withoutHidden } from "./hidden";
 import { roomFor } from "./pictures";
 import { isRow, Reading } from "./reading";
 import { deletionKey, disappeared, emptied } from "./deletions";
@@ -246,7 +246,7 @@ import { KEY_STORES_OFFERED, freeUp, keeperFailed, type KeyStoreAnswer, type Key
 import { dropTry, forgetMoveTries, moveTries, noteTry, type MoveTry } from "./moveTries";
 import { P } from "./permissions";
 import { noAnswer, refusalOf } from "./refusal";
-import { SignIns } from "./signins";
+import { SignIns, type Ordered } from "./signins";
 import { ShutOut, afterFailing, anyDoorOf, asksFirst, doorOf, doubt, enter, fetch, isHidden, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./ways";
 
 /// How long this device keeps a recovery key nobody has saved yet. After
@@ -3587,13 +3587,13 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         }
         if (event.channel === null && joinRefused(c, kept, event.message)) return;
         if (event.channel === null && CLOCK_OFF.test(event.message) && kept?.intent && !screen.view?.member) joinSoon(c);
-        screen.notice = event.message;
+        screen.notice = HIDING.test(event.message) ? hidingWords(c.host) : event.message;
         screen.failures += 1;
         if (event.unsent) sendFailed(c.host, screen, event.unsent);
         changed = true;
         break;
       case "notice":
-        notice(screen, event);
+        notice(screen, event, c.host);
         if (event.notice === "invalidState") keepAgain(c.host, c, event.channel, event.id);
         changed = true;
         break;
@@ -3668,14 +3668,20 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
   push();
 }
 
+/// The server at `host` keeps changes back: what the engine says of it and of
+/// each text it then gives up, with the server's name and what to do.
+const HIDING = /^This server may be keeping something from you/;
+const hidingWords = (host: string) =>
+  `${serverName(host)} may be keeping something from you, such as that someone was removed. What you write isn't sent until that's cleared up: ask someone here another way.`;
+
 function notice(
   screen: Pick<Screen, "notice" | "messages"> & { view: View | null },
   event: Extract<EngineEvent, { type: "notice" }>,
+  host: string,
 ) {
   switch (event.notice) {
     case "hidingChanges":
-      screen.notice =
-        "This server may be hiding changes, so sending is paused. Reconnect later, or ask the server's owner.";
+      screen.notice = hidingWords(host);
       break;
     case "trackingSenders":
       screen.notice =
@@ -6824,7 +6830,7 @@ function deliverMessage(pending: PendingMessage, request: SendRequest, where: st
   if (!target) throw new Problem("Not connected yet.");
   // One tried before may have reached the server all the same.
   const again = request.sendId !== undefined;
-  request.disappearsAfter ??= saved?.spaces[where]?.timer;
+  request.disappearsAfter ??= timerToSet(saved?.spaces[where]);
   request.sendId ??= b64(crypto.getRandomValues(new Uint8Array(16)));
   const message = {
     kind: "text",
@@ -6913,6 +6919,8 @@ interface Upload {
   hidden?: UploadChip["hidden"];
   asIs?: boolean;
   song?: boolean;
+  /// Those chosen, or cleaned, at once with it.
+  batch: string;
   /// Whether it was looked into for hidden data yet.
   known: boolean;
   /// A picture's or video's width and height.
@@ -6985,7 +6993,7 @@ function uploadAnswered(
   answer?.(event.type === "uploadReady" ? { blob: event.blob, token: event.token } : { message: event.message });
 }
 
-function newUpload(where: string, channel: number, file: File, pixels?: Upload["pixels"], clean = false): Upload {
+function newUpload(where: string, channel: number, file: File, pixels?: Upload["pixels"], clean = false, batch: string = crypto.randomUUID()): Upload {
   const keys = JSON.parse(attachment_keys()) as { key: string; secret: string; readHash: string };
   return {
     id: crypto.randomUUID(),
@@ -6997,6 +7005,7 @@ function newUpload(where: string, channel: number, file: File, pixels?: Upload["
     file,
     chosen: file,
     clean,
+    batch,
     known: false,
     ...(pixels ? { pixels } : {}),
     ...keys,
@@ -7009,16 +7018,39 @@ function newUpload(where: string, channel: number, file: File, pixels?: Upload["
 
 const sealedSize = (file: File) => attachment_sealed_len(paddedSize(file.size));
 
+/// Whether `u` is over what its server takes, where that has said it.
+function tooLarge(u: Upload): boolean {
+  const most = placeKnown(u.where)?.screen.view?.maxFile;
+  return !!most && sealedSize(u.file) > attachment_sealed_len(paddedSize(most));
+}
+
+async function mayShrink(file: File): Promise<boolean> {
+  const found = file.size > MOST_CLEANED ? null : await lookInto(file);
+  return found !== null && typeof found !== "string";
+}
+
+class TooLarge extends Problem {}
+/// Those too large of the batch last refused one of, by upload.
+let large = { batch: "", names: new Map<string, string>() };
+
+/// Why `u` isn't taken, which names those refused with it too.
+function refused(u: Upload): TooLarge {
+  if (large.batch !== u.batch) large = { batch: u.batch, names: new Map() };
+  large.names.set(u.id, u.chosen.name || "A file");
+  const names = [...large.names.values()];
+  const last = names.pop();
+  const all = names.length ? `${names.join(", ")} and ${last} are` : `${last} is`;
+  return new TooLarge(`${all} too large. Files can be up to ${Math.floor(placeKnown(u.where)!.screen.view!.maxFile! / 1_000_000)} MB here.`);
+}
+
 /// Starts sealing and uploading `file`, without its hidden data where `clean`;
 /// answers its id at once.
-function attach(where: string, channel: number, file: File, pixels: Upload["pixels"], clean: boolean): string {
+async function attach(where: string, channel: number, file: File, pixels: Upload["pixels"], clean: boolean, batch?: string): Promise<string> {
   if (!sessionOf(where)) throw new Problem("Not connected yet.");
-  // Said at once, before minutes go into looking through it.
-  const most = placeKnown(where)?.screen.view?.maxFile;
-  if (most && sealedSize(file) > attachment_sealed_len(paddedSize(most))) {
-    throw new Problem(`${file.name || "This file"} is too large. Files can be up to ${Math.floor(most / 1_000_000)} MB here.`);
-  }
-  const u = newUpload(where, channel, file, pixels, clean);
+  const u = newUpload(where, channel, file, pixels, clean, batch);
+  // Said at once, before minutes go into reading all of it: not of one that
+  // may be small enough once its hidden data is out.
+  if (tooLarge(u) && (!clean || !(await mayShrink(file)))) throw refused(u);
   uploads.set(u.id, u);
   push();
   void upload(u);
@@ -7027,7 +7059,7 @@ function attach(where: string, channel: number, file: File, pixels: Upload["pixe
 
 /// Uploads the file `id` in a composer again, now with or without its hidden
 /// data, where that changes what is sent.
-function cleanUpload(id: string, clean: boolean) {
+function cleanUpload(id: string, clean: boolean, batch?: string) {
   const was = uploads.get(id);
   if (!was || was.clean === clean || was.asIs) return;
   // Nothing can be taken out of it: the same file goes.
@@ -7040,7 +7072,7 @@ function cleanUpload(id: string, clean: boolean) {
     return push();
   }
   // Its place in the message stays.
-  const u = { ...newUpload(was.where, was.channel, was.chosen, was.pixels, clean), id, ...(was.hidden ? { hidden: "goes" as const } : {}) };
+  const u = { ...newUpload(was.where, was.channel, was.chosen, was.pixels, clean, batch), id, ...(was.hidden ? { hidden: "goes" as const } : {}) };
   uploads.set(id, u);
   abandon(was);
   push();
@@ -7076,7 +7108,10 @@ async function prepare(u: Upload, gone: () => boolean): Promise<boolean> {
   let file: File;
   try {
     file = await withoutHidden(u.chosen, found, u.name, !strict("stripMusic"));
-    if (await isSong(file)) u.song = true;
+    if (await isSong(file)) {
+      u.song = true;
+      u.name = u.chosen.name;
+    }
   } catch (e) {
     if (!(e instanceof Uncleanable)) throw e;
     u.hidden = "stuck";
@@ -7124,7 +7159,10 @@ async function upload(u: Upload) {
   const gone = () => uploads.get(u.id) !== u;
   try {
     // First, as the server makes room for the size that is sent.
-    if ((await prepare(u, gone)) && !gone()) await putUpload(u, gone);
+    if ((await prepare(u, gone)) && !gone()) {
+      if (tooLarge(u)) throw refused(u);
+      await putUpload(u, gone);
+    }
     push();
   } catch (e) {
     u.put = null;
@@ -7133,7 +7171,7 @@ async function upload(u: Upload) {
     uploads.delete(u.id);
     if (u.blob) removeBlob(u);
     const target = sessionOf(u.where);
-    if (target) target.screen.notice = `${u.name}: ${e instanceof Error ? e.message : String(e)}`;
+    if (target) target.screen.notice = e instanceof TooLarge ? e.message : `${u.name}: ${e instanceof Error ? e.message : String(e)}`;
     push();
   }
 }
@@ -7357,6 +7395,8 @@ function restore(place: string, snapshot: string, host: string, document = keysO
 
 function startSpace(c: Conn, s: Space, restored: Session | null, intent: string | null) {
   end(s);
+  const waits = saved?.spaces[s.key];
+  if (waits?.timer && !timerToSet(waits)) intent = waits.intent;
   const keyed = keyedOf(s);
   if (restored) {
     s.session = restored;
@@ -7609,7 +7649,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       case "failed":
       case "admissionRefused":
         if (event.type === "admissionRefused" && JOIN_AGAIN.test(event.message) && joinAgain(c, s)) break;
-        screen.notice = isGroup(s) ? groupWords(event.message, event.type === "admissionRefused") : event.message;
+        screen.notice = HIDING.test(event.message) ? hidingWords(c.host) : isGroup(s) ? groupWords(event.message, event.type === "admissionRefused") : event.message;
         screen.failures += 1;
         if (event.type === "admissionRefused") s.refused = true;
         if (event.type === "failed" && event.unsent) sendFailed(s.key, screen, event.unsent);
@@ -7620,7 +7660,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         changed = true;
         break;
       case "notice":
-        notice(screen, event);
+        notice(screen, event, c.host);
         if (event.notice === "invalidState") keepAgain(s.key, s, event.channel, event.id);
         changed = true;
         break;
@@ -7730,7 +7770,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   // In a direct conversation, for how long messages stay, which only a
   // server that clears them by it needs.
   if (screen.view && (entry?.kind === "group" || (entry && screen.view.hubClears))) letMembersRename(s, screen.view);
-  if (kept.timer && screen.view) setTimerOnce(s, kept, screen.view);
+  if (timerToSet(kept) && screen.view) setTimerOnce(s, kept, screen.view);
   statuses.settle();
   push();
 }
@@ -7897,7 +7937,7 @@ function resumeSetup(s: Space, invites: SavedSpace["invites"]) {
   const entry = saved?.conversations.find((e) => e.conversation === s.key);
   if (!entry) return;
   s.inviting = invites.map((i) => i.code);
-  s.session?.resume_setup(JSON.stringify(startWith(entry.kind, entry.name, invites, saved?.spaces[s.key]?.timer)));
+  s.session?.resume_setup(JSON.stringify(startWith(entry.kind, entry.name, invites, timerToSet(saved?.spaces[s.key]))));
 }
 
 /// The intent that founds a conversation and invites people to it.
@@ -8004,6 +8044,22 @@ function letMembersRename(s: Space, view: View) {
 /// wants each to start with a timer: a month.
 const NEW_TIMER = 30 * 86_400;
 const timerForNew = (): Pick<SavedSpace, "timer"> => (strict("vanishing") ? { timer: NEW_TIMER } : {});
+
+/// The timer that waits to be set in the conversation `kept`; dropped once
+/// that isn't chosen any more.
+function timerToSet(kept: SavedSpace | undefined): number | undefined {
+  if (kept?.timer && !strict("vanishing")) {
+    delete kept.timer;
+    // Not founded yet, it would be with it.
+    const intent = kept.intent && JSON.parse(kept.intent);
+    if (intent?.start?.timer) {
+      delete intent.start.timer;
+      kept.intent = JSON.stringify(intent);
+    }
+    void persist();
+  }
+  return kept?.timer;
+}
 
 /// Whether another device of the account opened `e` since that was chosen.
 const newSinceChosen = (e: ConversationEntry) =>
@@ -10985,6 +11041,16 @@ const helpers = new Helpers({
     const c = saved?.home ? conns.get(saved.home) : undefined;
     return c?.signedIn && c.screen.view?.community ? ownsServer(c) : null;
   },
+  async follow(identity) {
+    const friend = present(saved?.friends ?? []).find((f) => f.identity === identity);
+    if (!friend || !saved?.follows?.some((change) => !change.followed)) return;
+    // Past the copy kept of an earlier answer.
+    const now = await answerOf(friend.address, true).catch(() => null);
+    if (!now || now.identity === identity) return;
+    unconfirmed.delete(`${now.identity} ${friend.address}`);
+    unreachable.delete(domainOf(friend.address) ?? "");
+    await syncInbox();
+  },
   settled: async () => (await syncVault("helpers")) && (vault.hasNewest("helpers") || null),
   async wroteSince(identity, since) {
     const chat = chatWith(identity);
@@ -12507,17 +12573,19 @@ async function signOutHere(anyway: boolean) {
   const { token } = saved;
   const own = public_key_of(keysOf(saved).deviceSeed);
   signingOut = true;
+  let ordered: Ordered | null = null;
   try {
     if (!token) throw new Problem("This device's sign-in has lapsed.");
     // The home then knows that this device left by itself.
     await proveSession();
+    ordered = await signInsHere.order("sign-out").catch(() => null);
     await withoutDevices(token, (d) => d === own);
   } catch (error) {
     if (!anyway) {
       signingOut = false;
       const why = error instanceof Problem ? error.message : "Your home server can't be reached.";
       throw new Problem(
-        `${why} Signed out now, this device stays on your account's list until you remove it under Devices on another one.`,
+        `${why} Signed out now, this device stays on your account's list until another one removes it in Settings › Privacy and security.`,
         "STILL_LISTED",
       );
     }
@@ -12525,7 +12593,7 @@ async function signOutHere(anyway: boolean) {
   }
   if (token) {
     await authed(token, "DELETE", "/v1/push/subscription").catch(() => null);
-    await signOut(token);
+    await signOut(token, ordered);
   }
   await removed();
 }
@@ -12535,7 +12603,12 @@ async function signOutHere(anyway: boolean) {
 /// order stands in for a password that was forgotten. Answers the recovery
 /// key where nobody saved it and the last copy here ended with this, as none
 /// could be kept for the new password.
-async function changePassword(current: string, next: string, recovery?: string): Promise<string | null> {
+async function changePassword(
+  current: string,
+  next: string,
+  recovery?: string,
+  passkey?: { ceremony: string; credential: unknown; prfOutput: string | null; credentialId: string },
+): Promise<string | null> {
   if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device to change your password.");
   const { token, vaultKey } = saved;
   const problem = await passwordProblem(next, ownNames(saved));
@@ -12548,6 +12621,13 @@ async function changePassword(current: string, next: string, recovery?: string):
     const kept = shown && copies.length > 0 ? typed : undefined;
     await setPassword(token, vaultKey, next, (upload) => ({ recovery: recovery_order(typed, location.hostname, "password", upload, token) }), kept);
     await typedRecovery(shown);
+    return lastSight(kept);
+  }
+  if (passkey) {
+    const { ceremony, credential, prfOutput, credentialId } = passkey;
+    await changeCopies((was) => was).catch(copyFailed);
+    const kept = (prfOutput === null ? [] : copies).map((c) => openCopy(c, { prfOutput: prfOutput!, credentialId })).find((key) => key !== null);
+    await setPassword(token, vaultKey, next, () => ({ passkey: { ceremony, credential } }), kept);
     return lastSight(kept);
   }
   const login = new PasswordLogin(current);
@@ -12767,6 +12847,7 @@ async function readNotices() {
     if (!response.ok) return;
     const told = (await response.json()) as { notices: AccountNotice[]; request?: PasswordRequest | null };
     accountNotices = told.notices.filter((n) => !n.asked);
+    tellAnswersKept();
     const waited = passwordRequest !== null;
     passwordRequest = told.request ?? null;
     // It counts now, or was cancelled.
@@ -12797,17 +12878,51 @@ function accountChange(state: Saved, kind: "password" | "sign-in" | "passkey-add
 /// account's others too where a sign-in came after this one; a home up to
 /// 0.15 takes it for this device alone.
 async function noticesSeen(ids: number[]) {
+  if (!saved) return;
+  const answered = accountNotices.filter((n) => ids.includes(n.id)).map(({ id, at }) => ({ id, at }));
+  saved.answered = [...(saved.answered ?? []).filter((a) => !ids.includes(a.id)), ...answered];
   for (const id of ids) answeredNotices.add(id);
+  // Before the question goes: the app may be closed the moment it has.
+  await persist().catch((error: unknown) => console.warn("moose: an answer wasn't kept:", error));
   push();
+  await tellAnswers(ids);
+}
+
+/// Tells the home what was answered here. Where it can't be reached or can't
+/// take it now, the answer stays, and goes at the next reading of the notices;
+/// refused for good, it is forgotten, and the question stands again.
+async function tellAnswers(ids: number[]) {
+  let response: Response;
   try {
     await proveSession();
     const signature = notice_answer(keysOf(saved!).deviceSeed, location.hostname, JSON.stringify(ids));
-    await refusal(await account("POST", "/v1/account/notices/seen", { ids, signature }));
+    response = await account("POST", "/v1/account/notices/seen", { ids, signature });
   } catch (error) {
-    for (const id of ids) answeredNotices.delete(id);
-    push();
-    throw error;
+    console.warn("moose: an answer waits for the home:", error);
+    return;
   }
+  if (!response.ok && (response.status >= 500 || [401, 408, 429].includes(response.status))) return;
+  if (!response.ok) for (const id of ids) answeredNotices.delete(id);
+  keepAnswers((saved?.answered ?? []).filter((a) => !ids.includes(a.id)));
+  push();
+  await refusal(response);
+}
+
+function keepAnswers(left: NonNullable<Saved["answered"]>) {
+  if (!saved?.answered || left.length === saved.answered.length) return;
+  if (left.length > 0) saved.answered = left;
+  else delete saved.answered;
+  void persist().catch((error: unknown) => console.warn("moose: an answer the home has is still kept:", error));
+}
+
+/// Tells the home the answers it doesn't have yet. Those to what it doesn't
+/// tell of any more are done with.
+function tellAnswersKept() {
+  const left = (saved?.answered ?? []).filter((a) => accountNotices.some((n) => n.id === a.id && n.at === a.at));
+  keepAnswers(left);
+  const ids = left.map((a) => a.id);
+  for (const id of ids) answeredNotices.add(id);
+  if (ids.length > 0) void tellAnswers(ids).catch((error: unknown) => console.warn("moose: the home refused an answer:", error));
 }
 
 /// Signs out what the notices `ids` tell of; false where nothing of it was
@@ -13570,6 +13685,10 @@ async function authed(token: string, method: string, path: string, body?: unknow
   if (said?.code && said.code !== "NOT_AUTHENTICATED") return response;
   const next = await signInsHere.renew(own);
   if (!next) {
+    if (signInsHere.unsure(own)) {
+      renewLater(own);
+      throw new Problem(NOT_REACHED);
+    }
     if (signInsHere.over(own) && Date.now() - waitingAsked > ASK_WAITING_MS) {
       waitingAsked = Date.now();
       void askWaiting();
@@ -13581,6 +13700,18 @@ async function authed(token: string, method: string, path: string, body?: unknow
   if (path === PROOF_PATH) return new Response(null, { status: 204 });
   return sentAs(next, method, path, body, headers);
 }
+
+/// Has the sign-in with `own` renewed in a while, where the home gave no
+/// answer: what waits for it may ask for nothing more by itself.
+function renewLater(own: string) {
+  renewSoon ??= setTimeout(() => {
+    renewSoon = null;
+    if (saved?.token === own) void authed(own, "GET", "/v1/account/me").then(readNotices, () => undefined);
+  }, RENEW_AGAIN_MS);
+}
+
+let renewSoon: ReturnType<typeof setTimeout> | null = null;
+const RENEW_AGAIN_MS = 30 * 1000;
 
 /// When a signed-out device last asked whether a new password waits, and how
 /// often it does: each of its requests is refused.
@@ -13636,9 +13767,11 @@ async function sentAs(token: string, method: string, path: string, body: unknown
     const page = response.ok && (response.headers.get("content-type") ?? "").startsWith("text/html");
     return page ? new Response(null, { status: 404 }) : response;
   } catch (error) {
-    throw new Problem(error instanceof ShutOut ? error.message : "Can't reach your server. Check your connection and try again.");
+    throw new Problem(error instanceof ShutOut ? error.message : NOT_REACHED);
   }
 }
+
+const NOT_REACHED = "Can't reach your server. Check your connection and try again.";
 
 /// Stores `document`, the account's next identity document, at its home.
 /// When another device stored a version first (409), `again` makes the
@@ -13660,9 +13793,9 @@ async function storeDocument(token: string, document: string, again: (current: s
 }
 
 /// Ends a session that unlocked nothing, so the home keeps no session for
-/// a device it never lists.
-function signOut(token: string): Promise<void> {
-  return authed(token, "POST", "/v1/account/sign-out").then(
+/// a device it never lists; or this device's own, by what it `ordered`.
+function signOut(token: string, ordered?: Ordered | null): Promise<void> {
+  return authed(token, "POST", "/v1/account/sign-out", ordered ?? undefined).then(
     (r) => {
       // Refused: it had ended already, as a removed device's does.
       if (!r.ok && r.status !== 401) console.warn(`signing out an unused session answered ${r.status}; it lapses after 30 days`);
@@ -13758,9 +13891,10 @@ async function linkStart(): Promise<{ link: string; qr: string }> {
 /// before: until then the link alone tells of this one's key.
 async function linkCode(): Promise<{ code: string }> {
   const link = linking;
-  if (link?.role !== "new") throw new Problem("Start linking again.");
+  // Under one key only one code is ever shown.
+  if (link?.role !== "new" || link.signedIn) throw new Problem("Start linking again.");
   const signedIn = await relayGet(link, 1);
-  if (!/^[A-Za-z0-9_-]{43}$/.test(signedIn)) throw new Problem(LINK_GONE);
+  if (link.signedIn || !/^[A-Za-z0-9_-]{43}$/.test(signedIn)) throw new Problem(LINK_GONE);
   link.signedIn = signedIn;
   // The home makes such a session only for a device it doesn't list, so one
   // that kept its account asks under a key made for this, and names its own
@@ -16073,7 +16207,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       // connection is back could end another.
       if (request.note === "declined" && c.screen.connection !== "online") return null;
       const text = NOTE_WORDS[request.note][0];
-      s.session.send_content(request.channel, JSON.stringify({ kind: "text", text, attachments: [], emoji: [], previews: [], call: request.note }), Date.now());
+      s.session.send_content(request.channel, JSON.stringify({ kind: "text", text, attachments: [], emoji: [], previews: [], call: request.note, disappearsAfter: timerToSet(saved?.spaces[s.key]) }), Date.now());
       afterSpace(c, s);
       push();
       return null;
@@ -16603,10 +16737,12 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       await keepDrafts(request.drafts);
       return null;
     case "attach":
-      return attach(writtenAt(request), request.channel, request.file, request.size, request.clean ?? true);
-    case "cleanUploads":
-      for (const id of request.ids) cleanUpload(id, request.clean);
+      return attach(writtenAt(request), request.channel, request.file, request.size, request.clean ?? true, request.batch);
+    case "cleanUploads": {
+      const batch = crypto.randomUUID();
+      for (const id of request.ids) cleanUpload(id, request.clean, batch);
       return null;
+    }
     case "uploadAsIs":
       uploadAsIs(request.id);
       return null;
@@ -16842,7 +16978,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       if (request.identity && who.hex !== request.identity) {
         throw new Problem(`${who.address} belongs to someone else now, or they changed their keys. Ask them for their address and add it under Friends.`);
       }
-      if (blocked().has(who.hex)) throw new Problem(`You blocked ${who.name}. Unblock them first, in Settings under Blocked.`);
+      if (blocked().has(who.hex)) throw new Problem(`You blocked ${who.name}. Unblock them first, in Settings › Privacy and security.`);
       if (present(saved.friends).some((f) => f.identity === who.identity)) {
         throw new Problem(`${who.name} is already your friend.`);
       }
@@ -17034,7 +17170,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       joinNow(shown(on));
       return null;
     case "changePassword":
-      return await changePassword(request.current, request.next, request.recovery);
+      return await changePassword(request.current, request.next, request.recovery, request.passkey);
     case "askPassword":
       return await askPassword(request.next, request.current);
     case "cancelPassword":
