@@ -1,0 +1,207 @@
+//! What is wrong with the server for longer: noted with when it began, so
+//! that an address of the owner's is told of it (`MOOSE_NOTICE_URL`), and its
+//! administrators after a week that the owner is needed. The app tells the
+//! owner itself (host.rs).
+//!
+//! Only who runs the machine names that address, and nobody reads it back.
+//! It is told in a sentence for each kind of trouble that says nothing of the
+//! server, its members or messages, as whoever runs the service there reads
+//! it. The request goes to a public address only, like a push, so it can't be
+//! aimed at this server's own network by a name that leads there.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use moose_proto::v1 as pb;
+
+use crate::App;
+use crate::config::Config;
+use crate::error::ServerError;
+
+const EVERY: Duration = Duration::from_secs(60);
+/// What is over sooner isn't told: the call server starts anew, say.
+const CONFIRM_SECONDS: i32 = 600;
+/// While it lasts, it is told again after this long, and administrators are
+/// told that the owner is needed.
+const WEEK_SECONDS: i32 = 7 * 86_400;
+/// When one that didn't get there is tried again.
+const AGAIN_SECONDS: i32 = 3600;
+/// So long which versions are out can't be told before it is trouble.
+const BLIND_SECONDS: u64 = 3 * 86_400;
+/// A disk this full is trouble, until it is below the second.
+const DISK_FULL: u32 = 90;
+const DISK_WELL: u32 = 85;
+
+/// Each kind, and the sentence the address gets.
+const KINDS: [(&str, &str); 5] = [
+    (
+        "backup",
+        "Your Moose server has no fresh backup. To see why, type on the server: sudo moose doctor",
+    ),
+    (
+        "disk",
+        "Your Moose server's disk is nearly full. Once it is, nobody can send. To see what helps, type on the server: sudo moose doctor",
+    ),
+    (
+        "update",
+        "A new version didn't start on your Moose server, so the one before runs on. To try again and see why, type on the server: sudo moose update",
+    ),
+    (
+        "blind",
+        "Your Moose server hasn't been able to see which new versions are out for 3 days, so none is installed. To see why, type on the server: sudo moose update",
+    ),
+    (
+        "calls",
+        "Calls don't work on your Moose server; messages do. To see why, type on the server: sudo moose doctor",
+    ),
+];
+const TEST: &str =
+    "This is a test from your Moose server. When something is wrong with it, you hear of it here.";
+
+/// The kinds of trouble in `state`. `before`: those there were.
+fn kinds(state: &pb::HostState, before: &[String]) -> Vec<&'static str> {
+    let full = if before.iter().any(|k| k == "disk") {
+        DISK_WELL
+    } else {
+        DISK_FULL
+    };
+    // Who turned the nightly backup off has none on purpose.
+    let missing = state.stale && state.nightly != Some(false);
+    let there = |kind: &str| match kind {
+        "backup" => state.backup_failed.is_some() || missing,
+        "disk" => state.disk_used_percent >= full,
+        "update" => state.update_failed_at > 0 || state.update_stuck > 0,
+        "blind" => state.blind_since != 0 && state.blind_since + BLIND_SECONDS <= state.now,
+        _ => state.calls == "down",
+    };
+    let all = KINDS.iter().map(|(kind, _)| *kind);
+    all.filter(|kind| there(kind)).collect()
+}
+
+/// Looks each minute until the server stops, first once it is known whether
+/// calls work.
+pub(crate) async fn watch(app: Arc<App>) {
+    tokio::time::sleep(2 * EVERY).await;
+    let mut tick = tokio::time::interval(EVERY);
+    let failing = crate::health::Outage::default();
+    loop {
+        tick.tick().await;
+        let looked = look(&app).await;
+        if failing.now(looked.is_err())
+            && let Err(e) = looked
+        {
+            tracing::warn!(error = %e, "noting what is wrong with the server failed; retrying each minute");
+        }
+    }
+}
+
+/// Notes what is wrong now, and tells the owner's address of what is due.
+pub async fn look(app: &App) -> Result<(), ServerError> {
+    let before: Vec<String> = sqlx::query_scalar("SELECT kind FROM host_troubles")
+        .fetch_all(&app.pool)
+        .await?;
+    let now = kinds(&crate::host::machine(app).await, &before);
+    sqlx::query("DELETE FROM host_troubles WHERE NOT kind = ANY($1)")
+        .bind(&now)
+        .execute(&app.pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO host_troubles (kind) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING",
+    )
+    .bind(&now)
+    .execute(&app.pool)
+    .await?;
+    let Some(address) = &app.config.notice_url else {
+        return Ok(());
+    };
+    // Several processes look, and one tells.
+    let to_tell: Vec<String> = sqlx::query_scalar(
+        "UPDATE host_troubles SET told_at = now()
+         WHERE since <= now() - make_interval(secs => $1)
+           AND (told_at IS NULL OR told_at <= now() - make_interval(secs => $2))
+         RETURNING kind",
+    )
+    .bind(f64::from(CONFIRM_SECONDS))
+    .bind(f64::from(WEEK_SECONDS))
+    .fetch_all(&app.pool)
+    .await?;
+    if to_tell.is_empty() {
+        return Ok(());
+    }
+    let sender = crate::push::outward(app.config.push_any_endpoint);
+    for (kind, text) in KINDS
+        .iter()
+        .filter(|(kind, _)| to_tell.iter().any(|t| t == kind))
+    {
+        let Err(why) = send(&sender, address, text).await else {
+            continue;
+        };
+        tracing::warn!(
+            kind,
+            why,
+            "the owner's address (MOOSE_NOTICE_URL) wasn't told; trying again in an hour"
+        );
+        sqlx::query(
+            "UPDATE host_troubles SET told_at = now() - make_interval(secs => $2) WHERE kind = $1",
+        )
+        .bind(kind)
+        .bind(f64::from(WEEK_SECONDS - AGAIN_SECONDS))
+        .execute(&app.pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Sends `text`, and says why it didn't get there without naming the address.
+async fn send(
+    sender: &reqwest::Client,
+    to: &reqwest::Url,
+    text: &'static str,
+) -> Result<(), String> {
+    let answer = sender
+        .post(to.clone())
+        .header("Content-Type", "text/plain; charset=utf-8")
+        .body(text)
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    let status = answer.status();
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(format!("it answered {status}"))
+    }
+}
+
+/// Sends the owner's address a test. None if there is no address.
+pub async fn test(config: &Config) -> Option<Result<(), String>> {
+    let address = config.notice_url.as_ref()?;
+    Some(
+        send(
+            &crate::push::outward(config.push_any_endpoint),
+            address,
+            TEST,
+        )
+        .await,
+    )
+}
+
+/// What administrators are told: only that the owner is needed, once
+/// something was wrong for a week.
+pub(crate) async fn needs_owner(app: &App) -> pb::HostState {
+    let needs = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM host_troubles
+                        WHERE since <= now() - make_interval(secs => $1))",
+    )
+    .bind(f64::from(WEEK_SECONDS))
+    .fetch_one(&app.pool)
+    .await;
+    pb::HostState {
+        now: crate::gateway::now_seconds(),
+        needs_owner: needs.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "whether the owner is needed couldn't be read");
+            false
+        }),
+        ..Default::default()
+    }
+}
