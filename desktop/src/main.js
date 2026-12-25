@@ -767,8 +767,13 @@ ipcMain.handle("moose:system-idle", (event) => (pageOrigin(event.senderFrame, ev
 /// for the page it was said by.
 /** @type {Electron.WebContents | null} */
 let restartable = null;
-ipcMain.handle("moose:restartable", (event, /** @type {unknown} */ can) => {
-  if (pageOrigin(event.senderFrame, event.sender.mainFrame, appOrigins) !== null) restartable = can === true ? event.sender : null;
+/// The page in a call, or with something on its way: no question comes over it.
+/** @type {Electron.WebContents | null} */
+let busy = null;
+ipcMain.handle("moose:restartable", (event, /** @type {unknown} */ can, /** @type {unknown} */ isBusy) => {
+  if (pageOrigin(event.senderFrame, event.sender.mainFrame, appOrigins) === null) return;
+  restartable = can === true ? event.sender : null;
+  busy = isBusy === true ? event.sender : null;
 });
 
 /// The updates that install themselves (selfUpdate.js), where they can.
@@ -907,9 +912,9 @@ if (!app.requestSingleInstanceLock()) {
       show: false,
       webPreferences: PAGE,
     });
-    win.on("show", () => tellUpdate());
+    win.on("show", () => (updates ? updates.tell() : tellUpdate()));
     win.webContents.on("did-start-navigation", ({ isMainFrame, isSameDocument }) => {
-      if (isMainFrame && !isSameDocument) restartable = null;
+      if (isMainFrame && !isSameDocument) restartable = busy = null;
     });
     const stayHidden = hidden;
     hidden = false;
@@ -1090,14 +1095,20 @@ if (!app.requestSingleInstanceLock()) {
         updates = selfUpdate(own, {
           window: () => (win?.isVisible() ? win : null),
           restartable: () => !!win && restartable === win.webContents,
+          // A page from before 0.16 doesn't say; a call is mostly heard.
+          busy: () => !!win && (busy === win.webContents || win.webContents.isCurrentlyAudible()),
           changed: menu,
+          tell: (version) => {
+            newer = version;
+            tellUpdate();
+          },
           download: () => openOutside(RELEASES),
           quit: () => {
             quitting = true;
             app.quit();
           },
         });
-        const { hidden: wasHidden, leaving } = await updates.start(!pending, hidden);
+        const { hidden: wasHidden, leaving } = await updates.start(() => !pending, hidden);
         if (leaving) return;
         if (process.argv.includes(UPDATED_ARG)) hidden = TRAY && wasHidden;
       }

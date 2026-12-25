@@ -154,7 +154,7 @@ is wrong, and every setting.
 The desktop app signs in with a password only. With only a passkey, sign in
 with it in a browser and link the app from there, or set a password under
 Settings › Privacy and security. The Android app takes passkeys from Android 14
-on. Both apps can install their own updates, if you let them
+on. Both apps can get their own updates, if you let them
 ([record 0019](docs/adr/0019-updates-that-install-themselves.md)). Each release
 has both, except for macOS; their READMEs say how to install them, and how to
 build them from source.

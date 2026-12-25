@@ -275,8 +275,9 @@ fills up. The Android app goes by that rule (`Room.java`, and
    each, open the app, sign in and send a message. No check does this: they run
    the desktop app on Linux only, and build the Android app without opening it.
 5. From 0.16 on, apps and servers install this by themselves, three days after
-   they first see it. To stop a release, delete it and its files from the page
+   they first see it; on Windows the app downloads it then and asks. To stop a release, delete it and its files from the page
    within that time: a newer one alone doesn't stop it.
+   Files somebody kept can still be offered again: publish a newer version soon.
    Publish every file in that folder on the tag's GitHub release, with the
    changelog's section as its notes, and mark it as the latest release.
    Never publish other files under a version that was published: make a new

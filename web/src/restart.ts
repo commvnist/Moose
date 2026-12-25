@@ -14,16 +14,16 @@ export function useRestartable(busy: boolean) {
     let left = false;
     const say = () =>
       void client.request<LockState>({ op: "lockState" }).then(
-        ({ asks }) => left || desktop!.restartable!(!busy && !asks),
-        () => left || desktop!.restartable!(false),
+        ({ asks }) => left || desktop!.restartable!(!busy && !asks, busy),
+        () => left || desktop!.restartable!(false, busy),
       );
-    desktop.restartable(false);
+    desktop.restartable(false, busy);
     say();
     addEventListener(LOCK_CHANGED, say);
     return () => {
       left = true;
       removeEventListener(LOCK_CHANGED, say);
-      desktop!.restartable!(false);
+      desktop!.restartable!(false, busy);
     };
   }, [busy]);
 }

@@ -4,11 +4,11 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
-import { due, Installs, look, ownFile, replaceAppImage } from "../src/install.js";
+import { argsAgain, due, Installs, look, ownFile, replaceAppImage, toSay, withoutRoom } from "../src/install.js";
 import { keys } from "./website.js";
 
 const HOUR = 3600_000;
@@ -176,7 +176,74 @@ test("kept notes that can't be read are left out", async () => {
   writeFileSync(path.join(dir, "updates.json"), JSON.stringify({ auto: "yes", waiting: [{ version: "9.9.9", sums: "x", waited: 1e12 }], ready: { version: "9.9.9", file: "../x" } }));
   const { installs } = app({}, dir);
   await installs.open();
-  assert.deepEqual(installs.kept, { auto: null, waiting: [], ready: null, trying: null, hidden: false, failed: null });
+  assert.deepEqual(installs.kept, { auto: null, waiting: [], ready: null, trying: null, hidden: false, failed: null, asked: null, offered: null });
+});
+
+test("a folder that can't be written to never keeps the app from opening, and is emptied first", async () => {
+  const page = { "1.1.0": offered("1.1.0") };
+  const { installs, dir } = app(page);
+  await installs.open();
+  await installs.look(true);
+  assert.ok(await installs.take(false));
+  // Nothing can be written there any more, as on a full disk.
+  mkdirSync(path.join(dir, "updates.json.tmp"));
+  writeFileSync(path.join(dir, "updates.json.tmp", "x"), "");
+  const cleared = app(page, dir).installs;
+  assert.equal(await cleared.open(), true);
+  assert.deepEqual(files(dir), []);
+  // Still nothing: what was tried is known, and can't be kept.
+  const file = path.join(folder(), "file");
+  writeFileSync(file, "");
+  await cleared.look(true);
+  assert.ok(await cleared.take(false));
+  const full = app(page, dir).installs;
+  full.io.dir = path.join(file, "updates");
+  assert.equal(await full.open(), true);
+  assert.equal(full.kept.ready, null);
+  // Nor where the folder is no folder.
+  const none = app(page, path.join(file, "updates")).installs;
+  assert.equal(await none.open(), false);
+  await assert.rejects(none.look(true));
+  assert.equal(await none.take(false), null);
+});
+
+test("nothing is put in place once the app is looked at meanwhile", async () => {
+  const { installs, dir } = app({ "1.1.0": offered("1.1.0") });
+  await installs.open();
+  await installs.look(true);
+  assert.equal(await installs.take(true, 1000, () => false), null);
+  assert.equal(JSON.parse(readFileSync(path.join(dir, "updates.json"), "utf8")).trying, null);
+  assert.ok(await installs.take(true, 1000, () => true), "later it is");
+});
+
+test("each thing about a version is said once", async () => {
+  const { installs, at } = app({ "1.2.0": offered("1.2.0"), "1.1.0": offered("1.1.0") });
+  const now = { failed: null, asks: false };
+  await installs.open();
+  assert.equal(toSay(installs.kept, now), null);
+  await installs.look();
+  assert.deepEqual(toSay(installs.kept, now), { what: "choose", version: "1.2.0" });
+  await installs.answered("asked", "1.2.0");
+  assert.equal(toSay(installs.kept, now), null, "later is with the next version");
+  installs.kept.asked = "1.1.0";
+  assert.equal(toSay(installs.kept, now)?.what, "choose");
+  await installs.setAuto(false);
+  assert.deepEqual(toSay(installs.kept, now), { what: "tell", version: "1.2.0" });
+  await installs.setAuto(true);
+  for (let day = 0; day < 4; day++, at.now += DAY) await installs.look();
+  assert.equal(toSay(installs.kept, now), null, "it installs itself");
+  assert.deepEqual(toSay(installs.kept, { ...now, asks: true }), { what: "ready", version: "1.2.0" });
+  await installs.answered("offered", "1.2.0");
+  assert.equal(toSay(installs.kept, { ...now, asks: true }), null);
+  assert.deepEqual(toSay(installs.kept, { failed: "1.2.0", asks: true }), { what: "failed", version: "1.2.0" });
+});
+
+test("the room is looked at, and the app starts again as it was started", async () => {
+  const dir = folder();
+  assert.equal(await withoutRoom([dir], 1), null);
+  assert.equal(await withoutRoom([dir], 1e18), dir);
+  assert.equal(await withoutRoom([path.join(dir, "none")], 1e18), null);
+  assert.deepEqual(argsAgain(["/x/moose", "--no-sandbox", "--updated", "moose://a.example/invite#x", "--hidden"]), ["--no-sandbox", "--hidden", "--updated"]);
 });
 
 test("an AppImage is replaced whole, or stays", async () => {

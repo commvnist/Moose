@@ -180,17 +180,28 @@ says how to check that a file is the release's.
 
 ### When a newer version is out
 
-On Windows, and as an AppImage, the app asks once whether updates should
-install by themselves. The File menu and the tray's menu have the choice too,
-and an entry that installs the newest version at once. By itself the app takes
-a version once this computer has seen it on the releases page, unchanged, for
-three days (one day if the release is marked urgent). It installs it as it
-starts, before the window opens, or after ten minutes in the tray, unless there
-is a call, something still being sent, or a PIN to type after it. It takes only
-files that `SHA256SUMS` lists, signed by a key the app carries
-(`src/install.js`), and asks again right before whether the version is still
-offered. One that failed isn't tried again by itself. Why it is done this way:
+On Windows, and as an AppImage, the app asks once whether it should get
+updates by itself. The File menu and the tray's menu have the choice too, and
+an entry that installs the newest version at once. By itself the app takes a
+version once this computer has seen it on the releases page, unchanged, for
+three days (one day if the release is marked urgent).
+
+- **An AppImage** replaces itself as it starts, before the window opens, or
+  after ten minutes with no window open, unless there is a call, something still
+  being sent, or a PIN to type after it.
+- **On Windows** the app downloads the version and asks once whether to install
+  it now or at the next start. The installer shows a window of its own while it
+  works.
+
+It never asks during a call. It takes only files that `SHA256SUMS` lists, signed
+by a key the app carries (`src/install.js`), and asks again right before whether
+the version is still offered. Without room on the disk it says so and changes
+nothing. One that failed isn't tried again by itself, and the version you have
+goes on working. Why it is done this way:
 [record 0019](../docs/adr/0019-updates-that-install-themselves.md).
+
+If you chose to be told only, the app says once for each version, over the
+window, that it is out.
 
 The .deb and the macOS app install nothing: they say once for each version,
 over the window, that it is out, and offer to open the releases page in the

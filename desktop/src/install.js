@@ -8,7 +8,7 @@
 
 import { createHash } from "node:crypto";
 import { closeSync, createReadStream, existsSync, fsyncSync, openSync, writeSync } from "node:fs";
-import { chmod, copyFile, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, open, readdir, readFile, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { isNewer } from "./update.js";
 import { listOf, signedBy, withinLimit } from "./webcheck.js";
@@ -26,13 +26,13 @@ const LARGEST = 400_000_000;
  * @typedef {{ version: string, sums: string, urgent: boolean, waited: number, at: number }} Waiting */
 /** A file that is here and checked, ready to be put in place.
  * @typedef {{ version: string, sums: string, file: string, hash: string }} Ready */
-/** What is kept from one look to the next. `auto` is null until the person has chosen; `trying` is written before a version is put in place, `hidden` whether the app was in the tray then.
- * @typedef {{ auto: boolean | null, waiting: Waiting[], ready: Ready | null, trying: string | null, hidden: boolean, failed: string | null }} Kept */
+/** What is kept from one look to the next. `auto` is null until the person has chosen; `trying` is written before a version is put in place, `hidden` whether the app was in the tray then. `asked`: the version with which the person was last asked for `auto`; `offered`: the one they were last asked when to install.
+ * @typedef {{ auto: boolean | null, waiting: Waiting[], ready: Ready | null, trying: string | null, hidden: boolean, failed: string | null, asked: string | null, offered: string | null }} Kept */
 /** What the releases page says of one version: its list, "gone", or null for no answer that counts.
  * @typedef {{ sums: string, urgent: boolean } | "gone" | null} Said */
 
 /** @returns {Kept} */
-export const nothingKept = () => ({ auto: null, waiting: [], ready: null, trying: null, hidden: false, failed: null });
+export const nothingKept = () => ({ auto: null, waiting: [], ready: null, trying: null, hidden: false, failed: null, asked: null, offered: null });
 
 /** The versions that wait after a look at `now`. Every one is asked for: one
  * taken back goes, one whose files changed waits from the start, and one
@@ -69,6 +69,36 @@ export function due(waiting, failed, now = false) {
   return its.reduce((/** @type {Waiting | null} */ best, one) => (best && isNewer(best.version, one.version) ? best : one), null);
 }
 
+/** What the person is to be told or asked about updates, or null. `failed`:
+ * the version that couldn't be installed. `asks`: each one is installed only
+ * once they said when.
+ * @param {Kept} kept
+ * @param {{ failed: string | null, asks: boolean }} now
+ * @returns {{ what: "failed" | "choose" | "tell" | "ready", version: string } | null}
+ */
+export function toSay({ auto, waiting, ready, asked, offered }, { failed, asks }) {
+  if (failed) return { what: "failed", version: failed };
+  const newest = waiting[0]?.version;
+  if (auto === null) return newest && newest !== asked ? { what: "choose", version: newest } : null;
+  if (!auto) return newest ? { what: "tell", version: newest } : null;
+  return asks && ready && ready.version !== offered ? { what: "ready", version: ready.version } : null;
+}
+
+/** The first of `folders` whose drive hasn't `bytes` free, or null. One that can't be asked counts as having them. */
+export async function withoutRoom(/** @type {string[]} */ folders, /** @type {number} */ bytes) {
+  for (const folder of folders) {
+    const room = await statfs(folder).then(
+      ({ bavail, bsize }) => bavail * bsize,
+      () => Infinity,
+    );
+    if (room < bytes) return folder;
+  }
+  return null;
+}
+
+/** The arguments the app starts again with: its switches (--no-sandbox, say), without a link it was opened with. */
+export const argsAgain = (/** @type {string[]} */ argv) => [...argv.slice(1).filter((one) => one.startsWith("--") && one !== UPDATED_ARG), UPDATED_ARG];
+
 /** The file of a release that updates this app, or null where the app only
  * tells of new versions: from a .deb (root's), on macOS (unsigned there),
  * and on other processors than releases are built for.
@@ -104,7 +134,8 @@ export class Installs {
   #state;
 
   /** Reads what was kept, and works out how the last try went: true where a
-   * version was to be put in place and isn't what runs. */
+   * version was to be put in place and isn't what runs. Never throws: with
+   * a full disk, or a folder it can't write to, the app opens all the same. */
   async open() {
     try {
       this.kept = readKept(JSON.parse(await readFile(this.#state, "utf8")));
@@ -118,8 +149,9 @@ export class Installs {
       if (failed) this.kept.failed = trying;
     }
     if (ready && (failed || !isNewer(ready.version, this.io.current))) this.kept.ready = null;
-    if (trying !== null || ready !== this.kept.ready) await this.#save();
+    // First, as that is what makes room on a full disk.
     await this.#clear();
+    if (trying !== null || ready !== this.kept.ready) await this.#save().catch((error) => console.error(`couldn't keep what is known of updates: ${error}`));
     return failed;
   }
 
@@ -139,6 +171,12 @@ export class Installs {
 
   async setAuto(/** @type {boolean} */ on) {
     this.kept.auto = on;
+    await this.#save();
+  }
+
+  /** The person was asked with `version`: `asked` for the choice, `offered` when to install it. */
+  async answered(/** @type {"asked" | "offered"} */ what, /** @type {string | null} */ version) {
+    this.kept[what] = version;
     await this.#save();
   }
 
@@ -234,8 +272,9 @@ export class Installs {
    * that one that fails isn't tried at each start.
    * @param {boolean} hidden whether the app is in the tray, to come back there
    * @param {number} within how long to wait for the page's answer
+   * @param {() => boolean} still whether it may still be done after that
    */
-  async take(hidden, within = 60_000) {
+  async take(hidden, within = 60_000, still = () => true) {
     const { ready } = this.kept;
     if (!ready || this.#busy) return null;
     this.#busy = true;
@@ -249,6 +288,7 @@ export class Installs {
         await this.#clear();
         return null;
       }
+      if (!still()) return null;
       this.kept.trying = ready.version;
       this.kept.hidden = hidden;
       await this.#save();
@@ -313,5 +353,7 @@ function readKept(/** @type {any} */ said) {
     trying: version(said?.trying) ? said.trying : null,
     hidden: said?.hidden === true,
     failed: version(said?.failed) ? said.failed : null,
+    asked: version(said?.asked) ? said.asked : null,
+    offered: version(said?.offered) ? said.offered : null,
   };
 }

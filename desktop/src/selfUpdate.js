@@ -1,24 +1,39 @@
 // @ts-check
-// When an update installs itself (install.js says which): as the app starts,
-// before it has a window; while it is in the tray and nobody would notice;
-// or as the person asks for it in the menu. Never as the computer shuts
-// down, which would cut it off half-way. The question and the choice are
-// the app's own, so that no page can answer them.
+// When an update installs itself (install.js says which). An AppImage does
+// it as the app starts, before it has a window; while it is in the tray and
+// nobody would notice; or as the person asks for it in the menu. On Windows
+// the installer runs where the person sees it, once they said when. Never as
+// the computer shuts down, which would cut it off half-way. The questions
+// and the choice are the app's own, so that no page can answer them.
 
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { app, dialog, powerMonitor } from "electron";
-import { replaceAppImage, UPDATED_ARG } from "./install.js";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { app, BrowserWindow, dialog, powerMonitor } from "electron";
+import { argsAgain, replaceAppImage, toSay, UPDATED_ARG, withoutRoom } from "./install.js";
 import { APP } from "./name.js";
 
 const DAY_MS = 24 * 3600_000;
 const HIDDEN_MS = 10 * 60_000;
 /// How long the app's start waits for the word that a version is still offered.
 const START_MS = 5_000;
+const WINDOWS = process.platform === "win32";
+/// Whether the Windows installer may run unseen, as an AppImage is replaced:
+/// not before that was seen to work on Windows (docs/adr/0019).
+const SILENT_ON_WINDOWS = false;
+const ASKS = WINDOWS && !SILENT_ON_WINDOWS;
+/// Room for the installer to unpack itself and for the app beside the old
+/// one; for an AppImage, for the new one beside the old one.
+const ROOM_GB = WINDOWS ? 1 : 0.5;
+
+/// The account may be moving in a window of its own.
+const seen = () => BrowserWindow.getAllWindows().some((one) => one.isVisible());
 
 /**
+ * `window`: the app's, while the person has it open; `busy`: whether it is in a call or sends something; `tell`: says once that a version is out.
  * @param {import("./install.js").Installs} installs
- * @param {{ window: () => import("electron").BrowserWindow | null, restartable: () => boolean, changed: () => void, download: () => void, quit: () => void }} on
+ * @param {{ window: () => BrowserWindow | null, busy: () => boolean, restartable: () => boolean, changed: () => void, tell: (version: string) => void, download: () => void, quit: () => void }} on
  */
 export function selfUpdate(installs, on) {
   let askedAt = 0;
@@ -28,28 +43,36 @@ export function selfUpdate(installs, on) {
   /// The version that couldn't be installed, until the person was told.
   /** @type {string | null} */
   let failed = null;
+  /// The folder without room for the update, until the person was told.
+  /** @type {string | null} */
+  let full = null;
   let unseenSince = Date.now();
 
   /// Puts the version that is ready in place and ends the app, which opens
-  /// again as the new one. False where nothing was done.
-  async function apply(/** @type {boolean} */ hidden, within = 30_000) {
-    if (leaving) return false;
+  /// again as the new one. False where it isn't offered as it was, or not
+  /// `still` to be done; true also where the person is told why not.
+  async function apply(/** @type {boolean} */ hidden, within = 30_000, still = () => true) {
+    if (leaving) return true;
     leaving = true;
     try {
-      const file = await installs.take(hidden, within);
-      if (!file) return (leaving = false);
-      if (process.platform === "win32") {
+      const own = process.env.APPIMAGE ?? "";
+      full = await withoutRoom(WINDOWS ? [tmpdir(), path.dirname(process.execPath)] : [path.dirname(own)], ROOM_GB * 1e9);
+      const file = full ? null : await installs.take(hidden, within, still);
+      if (!file) {
+        leaving = false;
+        if (full) tell();
+        return full !== null;
+      }
+      if (WINDOWS) {
         // The app's own installer: it waits for the app's end, installs for this person alone, and opens it again.
-        const running = spawn(file, [UPDATED_ARG, "/S", "--force-run"], { detached: true, stdio: "ignore" });
+        const running = spawn(file, [UPDATED_ARG, ...(SILENT_ON_WINDOWS ? ["/S"] : []), "--force-run"], { detached: true, stdio: "ignore" });
         await once(running, "spawn");
         running.unref();
       } else {
-        const own = /** @type {string} */ (process.env.APPIMAGE);
         await replaceAppImage(file, own);
-        app.relaunch({ execPath: own, args: [UPDATED_ARG] });
+        app.relaunch({ execPath: own, args: argsAgain(process.argv) });
       }
       on.quit();
-      return true;
     } catch (error) {
       console.error(`couldn't install the update: ${error}`);
       failed = installs.kept.trying;
@@ -57,55 +80,80 @@ export function selfUpdate(installs, on) {
       on.changed();
       leaving = false;
       tell();
-      return false;
     }
+    return true;
   }
 
-  /// Over the window, and only while the person has it open: that a version
-  /// couldn't be installed, or whether they want updates to install themselves.
+  /// Over the window, only while the person has it open, and never in a call.
   function tell() {
     const over = on.window();
-    if (!over || asking || leaving) return;
-    if (failed) {
-      const version = failed;
-      asking = true;
-      void dialog
-        .showMessageBox(over, {
-          type: "warning",
-          buttons: ["Open the Download Page", "Dismiss"],
-          defaultId: 1,
-          cancelId: 1,
-          noLink: true,
-          message: `${APP} ${version} couldn't be installed`,
-          detail: `You still have ${app.getVersion()}, which works as before. You can get the new version from the download page.`,
-        })
-        .then(({ response }) => {
-          failed = null;
-          if (response === 0) on.download();
-        })
-        .finally(() => (asking = false));
-    } else if (installs.kept.auto === null && installs.kept.waiting.length) {
-      asking = true;
-      void dialog
-        .showMessageBox(over, {
-          type: "question",
-          buttons: ["Install Them", "Only Tell Me"],
-          // It can come while the person types, so Enter changes nothing for good: the menu has the choice too.
-          defaultId: 1,
-          cancelId: 2,
-          noLink: true,
-          message: "Install updates by themselves?",
-          detail: `${APP} ${installs.kept.waiting[0].version} is available. ${APP} can install new versions while you aren't using it, once they have been out for three days. You can change this in the File menu.`,
-        })
-        .then(({ response }) => (response === 2 ? undefined : choose(response === 0)))
-        .finally(() => (asking = false));
+    if (!over || asking || leaving || on.busy()) return;
+    if (full) {
+      const where = full;
+      full = null;
+      return ask(over, {
+        type: "warning",
+        buttons: ["OK"],
+        message: `Not enough room to update ${APP}`,
+        detail: `The new version needs ${ROOM_GB === 1 ? "1 GB" : "500 MB"} free where this folder is: ${where}. Nothing was changed.`,
+      }, () => answered("offered", null));
     }
+    const say = toSay(installs.kept, { failed, asks: ASKS });
+    if (!say) return;
+    const { what, version } = say;
+    if (what === "tell") return on.tell(version);
+    if (what === "failed") {
+      return ask(over, {
+        type: "warning",
+        buttons: ["Open the Download Page", "Dismiss"],
+        message: `${APP} ${version} couldn't be installed`,
+        detail: `You still have ${app.getVersion()}, which works as before. You can get the new version from the download page.`,
+      }, (answer) => {
+        failed = null;
+        if (answer === 0) on.download();
+      });
+    }
+    if (what === "ready") {
+      return ask(over, {
+        type: "question",
+        buttons: ["Install Now", "At the Next Start"],
+        message: `${APP} ${version} is ready`,
+        detail: `${APP} closes, installs it and opens again. This takes about a minute.`,
+      }, async (answer) => {
+        await answered("offered", version);
+        if (answer === 0) await restart();
+      });
+    }
+    ask(over, {
+      type: "question",
+      buttons: [ASKS ? "Download Them" : "Install Them", "Only Tell Me", "Later"],
+      message: ASKS ? "Download updates by themselves?" : "Install updates by themselves?",
+      detail: `${APP} ${version} is available. ${ASKS ? `${APP} can download new versions once they have been out for three days, and ask you when to install them.` : `${APP} can install new versions while you aren't using it, once they have been out for three days.`} You can change this in the File menu.`,
+    }, async (answer) => {
+      await answered("asked", version);
+      if (answer !== 2) await choose(answer === 0);
+    });
   }
+
+  /// It can come while the person types, so Enter and Escape are the last button, which does the least.
+  function ask(/** @type {BrowserWindow} */ over, /** @type {import("electron").MessageBoxOptions & { buttons: string[] }} */ options, /** @type {(answer: number) => unknown} */ then) {
+    asking = true;
+    const last = options.buttons.length - 1;
+    void dialog
+      .showMessageBox(over, { ...options, defaultId: last, cancelId: last, noLink: true })
+      .finally(() => (asking = false))
+      .then(({ response }) => then(response))
+      .catch((error) => console.error(`couldn't go on with updates: ${error}`));
+  }
+
+  const answered = (/** @type {"asked" | "offered"} */ what, /** @type {string | null} */ version) =>
+    installs.answered(what, version).catch((error) => console.error(`couldn't keep an answer about updates: ${error}`));
 
   async function choose(/** @type {boolean} */ auto) {
     await installs.setAuto(auto).catch((error) => console.error(`couldn't keep the choice about updates: ${error}`));
     on.changed();
     if (auto) await look();
+    tell();
   }
 
   async function look(now = false) {
@@ -123,7 +171,7 @@ export function selfUpdate(installs, on) {
 
   /// Where it is no longer offered as it was, the newest one that is.
   async function restart() {
-    if (!(await apply(false)) && !failed) await now();
+    if (!(await apply(false))) await now();
   }
 
   async function now() {
@@ -133,7 +181,6 @@ export function selfUpdate(installs, on) {
     fetching = false;
     on.changed();
     if (looked && installs.kept.ready && (await apply(false))) return;
-    if (failed) return;
     const over = on.window();
     const options = { type: /** @type {const} */ ("info"), message: `${APP} couldn't get the new version`, detail: "Check your connection and try again later." };
     void (over ? dialog.showMessageBox(over, options) : dialog.showMessageBox(options));
@@ -141,20 +188,31 @@ export function selfUpdate(installs, on) {
 
   return {
     /** Before the first window: how the last update went, and the one that is
-     * ready, if `may`. */
-    async start(/** @type {boolean} */ may, /** @type {boolean} */ hidden) {
-      const { version } = await installs.open().then((wrong) => ({ version: wrong ? installs.kept.failed : null }));
-      failed = version;
-      const before = installs.kept.hidden;
-      if (may && installs.kept.auto && installs.kept.ready && (await apply(hidden, START_MS))) return { hidden: before, leaving: true };
+     * ready, while `may`. Whatever goes wrong with updates, the app opens. */
+    async start(/** @type {() => boolean} */ may, /** @type {boolean} */ hidden) {
+      let before = false;
+      try {
+        if (await installs.open()) failed = installs.kept.failed;
+        before = installs.kept.hidden;
+        const { auto, ready, offered } = installs.kept;
+        // On Windows, the one the person left for now, and they are there.
+        const agreed = auto && ready && (!ASKS || (ready.version === offered && !hidden));
+        if (agreed && may()) await apply(hidden, START_MS, may);
+      } catch (error) {
+        console.error(`couldn't look after updates: ${error}`);
+      }
+      if (leaving) return { hidden: before, leaving };
       setInterval(() => {
-        const seen = on.window() !== null;
-        if (seen) unseenSince = Date.now();
+        if (seen()) unseenSince = Date.now();
         // The computer in use is no matter; asleep, it would be cut off.
-        else if (installs.kept.auto && installs.kept.ready && Date.now() - unseenSince >= HIDDEN_MS && on.restartable()) void apply(true);
+        else if (!ASKS && installs.kept.auto && installs.kept.ready && Date.now() - unseenSince >= HIDDEN_MS && on.restartable()) {
+          // If it can't be now, not again before as long.
+          unseenSince = Date.now();
+          void apply(true, undefined, () => !seen() && on.restartable());
+        }
       }, 60_000);
       powerMonitor.on("resume", () => (unseenSince = Date.now()));
-      return { hidden: before, leaving: false };
+      return { hidden: before, leaving };
     },
     async check() {
       if (!leaving && Date.now() - askedAt >= DAY_MS) await look();
@@ -167,13 +225,13 @@ export function selfUpdate(installs, on) {
       const label = fetching
         ? { label: "Getting the New Version…", enabled: false }
         : ready
-          ? { label: `Restart to Update to ${ready.version}`, click: () => void restart() }
+          ? { label: WINDOWS ? `Install Version ${ready.version} Now` : `Restart to Update to ${ready.version}`, click: () => void restart() }
           : waiting.length
             ? { label: `Install Version ${waiting[0].version} Now`, click: () => void now() }
             : null;
       return [
         ...(label ? [label] : []),
-        { label: "Install Updates by Themselves", type: /** @type {const} */ ("checkbox"), checked: auto === true, click: (item) => void choose(item.checked) },
+        { label: ASKS ? "Download Updates by Themselves" : "Install Updates by Themselves", type: /** @type {const} */ ("checkbox"), checked: auto === true, click: (item) => void choose(item.checked) },
       ];
     },
   };
