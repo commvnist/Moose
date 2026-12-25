@@ -510,14 +510,15 @@ export class Helpers {
 
   /// Has the friend's home hear of a yes it may not have. Only its clear
   /// refusal takes the yes back: an answer lost on the way may have been one
-  /// that everybody else goes by.
+  /// that everybody else goes by, and a home put back to a version without all
+  /// this (405) comes forward again.
   private async confirm(id: string, asked = false) {
     const entry = this.entry(id);
     if (!entry || entry.confirmed) return;
     const { address, request, answer } = entry;
     const response = await this.post(address, "yes", { request, answer }).catch(() => null);
     if (response?.ok) return this.note(id, { confirmed: true });
-    if (!response || response.status >= 500 || response.status === 408 || response.status === 429) return;
+    if (!response || response.status >= 500 || [405, 408, 429].includes(response.status)) return;
     await this.host.mark(id, false, {});
     if (asked) await this.host.refusal(response);
   }
