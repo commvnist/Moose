@@ -9,6 +9,7 @@
 //! `moosed status` says how the server stands (`moose doctor` asks);
 //! `moosed front` shares port 443 between the web server and the call server
 //! (`MOOSE_CALLS_ON_443`), and `moosed front check` exits 0 while it runs;
+//! `moosed notice` sends the owner's own address a test (`moose notice` asks);
 //! `moosed healthcheck` exits 0 when the running server answers its
 //! health check (for container health checks); `moosed help` lists these.
 
@@ -29,6 +30,7 @@ commands:
                   servers wouldn't get in if only the server's door led here
   front           take connections for the web server and calls on one port;
                   with check, exit 0 while that runs
+  notice          send a test to the address in MOOSE_NOTICE_URL
   healthcheck     exit 0 when the server on this machine answers its health check
   help            show this
   version         print the version
@@ -80,6 +82,7 @@ async fn main() -> std::process::ExitCode {
         }
         Some("private-check") => private_check(&config).await,
         Some("accounts") => accounts(&config).await,
+        Some("notice") => notice(&config).await,
         Some("healthcheck") => healthcheck(&config).await,
         Some(other) => {
             eprintln!("moosed: unknown command {other:?}\n\n{USAGE}");
@@ -190,6 +193,21 @@ async fn private_check(config: &Config) -> std::process::ExitCode {
         Err(e) => {
             eprintln!("moosed: who would be shut out couldn't be told: {e}");
             std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// Sends a test to the owner's address for what goes wrong.
+async fn notice(config: &Config) -> std::process::ExitCode {
+    match moose_server::trouble::test(config).await {
+        Some(Ok(())) => std::process::ExitCode::SUCCESS,
+        Some(Err(why)) => {
+            eprintln!("moosed: the notice didn't get there: {why}");
+            std::process::ExitCode::FAILURE
+        }
+        None => {
+            eprintln!("moosed: no address is set");
+            std::process::ExitCode::from(3)
         }
     }
 }

@@ -105,6 +105,10 @@ class Engine {
   set_open_channel(channel?: number) {
     this.open = channel ?? null;
   }
+  hostWishes: boolean[] = [];
+  ask_host(update: boolean) {
+    this.hostWishes.push(update);
+  }
   hostAsked = 0;
   fetch_host_state() {
     this.hostAsked += 1;
@@ -243,7 +247,7 @@ function session(space: string): Session {
   const engine = new Engine(space);
   return new Proxy(engine, {
     get(_, name) {
-      if (name === "texts" || name === "idles" || name === "asked" || name === "roomAsked" || name === "open" || name === "hostAsked") return engine[name];
+      if (name === "texts" || name === "idles" || name === "asked" || name === "roomAsked" || name === "open" || name === "hostAsked" || name === "hostWishes") return engine[name];
       const call = (engine as unknown as Record<PropertyKey, unknown>)[name];
       return (...args: unknown[]) => {
         if (engine.broken) throw new Error("recursive use of an object detected");

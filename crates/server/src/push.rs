@@ -298,20 +298,7 @@ impl Push {
             .as_bytes()
             .try_into()
             .expect("an uncompressed P-256 point is 65 bytes");
-        let builder = reqwest::Client::builder()
-            .timeout(SEND_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            // A proxy would choose the address itself.
-            .no_proxy();
-        let client = if config.push_any_endpoint {
-            builder.build()
-        } else {
-            builder
-                .https_only(true)
-                .dns_resolver(Arc::new(crate::servers::PublicOnly))
-                .build()
-        }
-        .expect("an HTTP client");
+        let client = outward(config.push_any_endpoint);
         let (queue, jobs) = mpsc::channel(crate::turns::WAITING);
         let (outbound, outbound_jobs) = mpsc::channel(crate::turns::WAITING);
         Ok(Self {
@@ -577,16 +564,17 @@ pub struct Subscription {
     pub auth: String,
 }
 
-/// `s` as it is stored, its endpoint, key and secret, if pushes may go there:
-/// over HTTPS to a host given by name, unless `any_endpoint`.
-pub(crate) fn checked(
-    s: &Subscription,
-    any_endpoint: bool,
-) -> Option<(reqwest::Url, Vec<u8>, Vec<u8>)> {
-    if s.endpoint.len() > MAX_ENDPOINT {
+/// `said` as an address this server may send to: over HTTPS to a host given by
+/// name, for a client that resolves names by [`crate::servers::PublicOnly`].
+pub(crate) fn https_by_name(said: &str) -> Option<reqwest::Url> {
+    address(said, false)
+}
+
+fn address(said: &str, any_endpoint: bool) -> Option<reqwest::Url> {
+    if said.len() > MAX_ENDPOINT {
         return None;
     }
-    let url = reqwest::Url::parse(&s.endpoint).ok()?;
+    let url = reqwest::Url::parse(said).ok()?;
     let scheme_ok = url.scheme() == "https" || (any_endpoint && url.scheme() == "http");
     // A host given as an IP address is connected to without the resolver
     // that keeps pushes to public addresses: only names are taken.
@@ -596,14 +584,40 @@ pub(crate) fn checked(
             .parse::<std::net::IpAddr>()
             .is_err()
     });
-    if !scheme_ok
-        || url.host_str().is_none()
-        || !(named || any_endpoint)
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return None;
+    let right = scheme_ok
+        && url.host_str().is_some()
+        && (named || any_endpoint)
+        && url.username().is_empty()
+        && url.password().is_none();
+    right.then_some(url)
+}
+
+/// What sends to such addresses: to public ones only, without following
+/// where an answer points, unless `any_endpoint` (tests).
+pub(crate) fn outward(any_endpoint: bool) -> reqwest::Client {
+    let builder = reqwest::Client::builder()
+        .timeout(SEND_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        // A proxy would choose the address itself.
+        .no_proxy();
+    if any_endpoint {
+        builder.build()
+    } else {
+        builder
+            .https_only(true)
+            .dns_resolver(Arc::new(crate::servers::PublicOnly))
+            .build()
     }
+    .expect("an HTTP client")
+}
+
+/// `s` as it is stored, its endpoint, key and secret, if pushes may go there:
+/// over HTTPS to a host given by name, unless `any_endpoint`.
+pub(crate) fn checked(
+    s: &Subscription,
+    any_endpoint: bool,
+) -> Option<(reqwest::Url, Vec<u8>, Vec<u8>)> {
+    let url = address(&s.endpoint, any_endpoint)?;
     let p256dh = B64.decode(&s.p256dh).ok()?;
     let auth = B64.decode(&s.auth).ok()?;
     let whole =

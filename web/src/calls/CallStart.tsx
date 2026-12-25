@@ -5,6 +5,7 @@ import { createContext, memo, useContext } from "react";
 import type { CallPlace } from "../callState";
 import { PhoneIcon, PhoneMissedIcon, PhoneOffIcon, SpeakerIcon } from "../icons";
 import type { CallNote, Channel, ConversationCall, Member } from "../protocol";
+import { NameHere } from "../NamesAnew";
 import { Avatar } from "../ui/Avatar";
 import { CallPeople } from "./CallPerson";
 import { calls, useCall, useCount, useHere, useRings, useWayOn } from "./live";
@@ -70,7 +71,9 @@ export function VoiceChannel({ channel, host, members }: { channel: Channel; hos
         <span className="sigil" aria-hidden="true">
           <SpeakerIcon size={16} />
         </span>
-        <span className="channel-name">{channel.name}</span>
+        <span className="channel-name">
+          <NameHere name={channel.name} />
+        </span>
       </button>
       {here ? (
         <Here name={channel.name} />

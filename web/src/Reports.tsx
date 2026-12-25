@@ -56,9 +56,8 @@ export function ReportDialog({ message, name, onClose }: { message: ChatMessage;
           <p>{message.text || "(files only)"}</p>
         </blockquote>
         <p className="muted">
-          Moderators will see this message and your reason, but not who reported it. This server's operator can see that you
-          filed a report, but not which one. A moderator who wrote the message doesn't get the report, unless the one
-          reporting uses an older version of the app.
+          Moderators will see this message and your reason, but not who reported it. If a moderator wrote it, they don't get
+          the report. Whoever runs this server sees that you reported something, but not what.
         </p>
         <fieldset className="choice stack">
           <legend>Reason</legend>

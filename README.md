@@ -74,6 +74,9 @@ and Caddy (for HTTPS).
   device, change your account's keys with your recovery key, replace the
   recovery key itself, and move your account to another server you belong
   to.
+- **One page for privacy and security.** Its first line says that you're
+  protected, or names the one thing to do. "Make this stricter…" there lists
+  what people at higher risk can hold tighter, each choice with its cost.
 - **Device lock.** Lock what a device keeps with a PIN or a passkey.
   With remote wipe on, the device also needs your home server to unlock,
   so removing it from your account, or 10 wrong tries, leaves its data
@@ -149,8 +152,9 @@ is wrong, and every setting.
 
 The desktop and Android apps sign in with a password; passkeys are web
 only for now. With only a passkey, sign in with it in a browser and link the
-app from there, or set a password under Settings › Account. Releases from 0.9 on have both, except for macOS; their READMEs
-say how to install them, and how to build them from source.
+app from there, or set a password under Settings › Privacy and security.
+Each release has both, except for macOS; their READMEs say how to install
+them, and how to build them from source.
 
 ## What Moose can't do
 
@@ -216,7 +220,7 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
   device's disk is nearly full. Safari does so after 7 days without a visit,
   unless Moose is on the Home Screen or in the Dock. A page can't see how much
   room the device has. The desktop app warns you, and the Android app stops in
-  time. Settings › Devices says what helps.
+  time. Settings › Privacy and security says what helps.
 - **After you lock a device,** traces of the old key can stay in the browser's
   files for a while. That is so in the Android app too; the desktop app clears
   them after its next two starts.
@@ -403,8 +407,7 @@ getting over a power cut or a full disk.
   Both can tell who chose "Less data", as their packets are smaller, and
   when someone with an older app joins, since that person's choice then
   waits. They can tell whether you are muted, and when your camera or screen
-  is on; the size of a picture follows how much moves in it. The others in
-  the call must have 0.14 or later for theirs to be sent so.
+  is on; the size of a picture follows how much moves in it.
 - **Who wrote a message.** In a community's channels the app sends
   messages without telling the server who wrote them, and so with files
   and messages that mention someone. The server does learn which members
@@ -412,8 +415,8 @@ getting over a power cut or a full disk.
   its files are, roughly. It is told the sender in a channel with slow
   mode, of a pin, of a webhook's message that an app passes on, when an app
   asks for a channel's keys or a part of the member list's log or passes them
-  on (which it keeps no record of since 0.15), and where it runs a version
-  before 0.14 or gives the app no way to send without. By the time and the
+  on (which it keeps no record of), and where it gives the app no way to
+  send without. By the time and the
   network address, whoever runs a server can often tell the sender of the
   others too.
 
@@ -421,9 +424,8 @@ getting over a power cut or a full disk.
   message as it arrives, and uses that to check that they may. It doesn't
   keep it: the stored message, the copies other servers hold and new
   backups don't say who wrote it. Someone who controls the server while
-  you write can still see it, and so can a server running a version
-  before 0.10. A channel in slow mode is the exception, and so is a
-  message from an app older than 0.7: there the sender is kept with it.
+  you write can still see it. A channel in slow mode is the exception:
+  there the sender is kept with the message.
   So that nobody fills the server's space for files alone, it remembers, in
   memory only, how many megabytes of files each person sent in the last 30
   to 60 days.

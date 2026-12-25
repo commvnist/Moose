@@ -13,7 +13,7 @@ export interface Trouble {
   text: string;
 }
 
-const BACKUP = new Map(Object.entries({
+export const BACKUP = new Map(Object.entries({
   "disk-full": "its disk is full",
   "key-damaged": "the key that locks its backups is damaged",
   database: "its database didn't answer",
@@ -21,7 +21,7 @@ const BACKUP = new Map(Object.entries({
   docker: "Docker didn't answer",
   busy: "something else was at work on it for an hour",
 }));
-const COPY = new Map(Object.entries({
+export const COPY = new Map(Object.entries({
   unreachable: "it couldn't be reached",
   refused: "it didn't let your server in",
   "disk-full": "its disk is full",
@@ -35,6 +35,7 @@ const DOMAIN = /^[a-z0-9-]{1,63}(\.[a-z0-9-]{1,63}){0,9}(:\d{1,5})?$/;
 const SPACE = /^\d{1,20}$/;
 /// The last second of the year 9999.
 const LAST = 253_402_300_799;
+const TIME_OF_DAY = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 /// What a server said of its machine, with only what this app can put in its
 /// own words: times, versions, numbers, domains and the words above. The rest counts
@@ -49,6 +50,7 @@ export function heardState(said: { [K in keyof HostState]?: unknown }): HostStat
     const { at, reason } = parts(v);
     return time(at) ? { at: time(at), reason: REASONS.has(reason as string) ? (reason as string) : "other" } : null;
   };
+  const known = (v: unknown) => (typeof v === "boolean" ? v : null);
   const failed = parts(said.updateFailed);
   const gap = parts(said.gap);
   return {
@@ -71,10 +73,28 @@ export function heardState(said: { [K in keyof HostState]?: unknown }): HostStat
     }),
     gap: time(gap.from) && time(gap.until) ? { from: time(gap.from), until: time(gap.until) } : null,
     diskUsed: whole(said.diskUsed, 100),
+    copied: time(said.copied),
+    away: said.away === true,
+    nightly: known(said.nightly),
+    encrypted: known(said.encrypted),
+    backupAt: typeof said.backupAt === "string" && TIME_OF_DAY.test(said.backupAt) ? said.backupAt : "",
+    backupWeeks: whole(said.backupWeeks, 104),
+    calls: (["ok", "down", "off"] as const).find((c) => c === said.calls) ?? "",
+    held: said.held === true,
+    notice: said.notice === true,
+    blindSince: time(said.blindSince),
+    offer: version(said.offer),
+    offerDue: time(said.offerDue),
+    updateDays: whole(said.updateDays, 30),
+    callNights: whole(said.callNights, 99),
+    hears: said.hears === true,
+    backupAsked: said.backupAsked === true,
+    updateAsked: said.updateAsked === true,
+    askedNothing: time(said.askedNothing),
   };
 }
 
-const because = (why: Map<string, string>, reason: string) => (why.has(reason) ? `: ${why.get(reason)}` : "");
+export const because = (why: Map<string, string>, reason: string) => (why.has(reason) ? `: ${why.get(reason)}` : "");
 
 /// From how full a disk is told of, and told of again; what was put away
 /// comes back only once it was below `DISK_WELL` in between.
@@ -117,6 +137,9 @@ export function troubles(h: HostState): Trouble[] {
   } else if (h.updateStuck) {
     // One id for every night: it is tried again each time.
     tell("stuck", `The update of your server on the night of ${dayOf(h.updateStuck)} didn't work, so ${h.runs || "the version before"} runs on. To try again and see why, type there: \`sudo moose update\``);
+  }
+  if (h.blindSince && h.now - h.blindSince >= 3 * 86_400) {
+    tell(`blind:${h.blindSince}`, `Since ${dayOf(h.blindSince)} your server can't tell which new versions are out, so it installs none. To see why, type there: \`sudo moose update\``);
   }
   if (h.copyFailed) {
     tell(
