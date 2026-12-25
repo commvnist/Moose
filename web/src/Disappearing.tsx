@@ -187,10 +187,13 @@ export function ConversationTimer({ client, conversation }: { client: Client; co
   );
 }
 
-export function TimerDialog({ client, conversation, onClose }: { client: Client; conversation: ConversationScreen; onClose: () => void }) {
+/// The details of a direct conversation: how long its messages stay, and
+/// `children` below that.
+export function TimerDialog({ client, conversation, onClose, children }: { client: Client; conversation: ConversationScreen; onClose: () => void; children?: ReactNode }) {
   return (
     <Dialog title={`Messages with ${conversation.name}`} onClose={onClose}>
       <ConversationTimer client={client} conversation={conversation} />
+      {children}
     </Dialog>
   );
 }

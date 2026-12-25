@@ -6,6 +6,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { expect, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import { PORT } from "../playwright.config";
+import type { StrictChoice } from "../src/strict";
 
 const PASSWORD = "purple kettle runs north";
 
@@ -25,8 +26,10 @@ class Server {
     private readonly browser: Browser,
     name: string,
     private readonly port: number,
+    /// The name it says it has, where that is another server's.
+    posing = name,
   ) {
-    this.host = `${name}.localhost`;
+    this.host = `${posing}.localhost`;
     this.origin = `http://${this.host}:${port}`;
     this.db = `trust_${name}`;
   }
@@ -119,6 +122,33 @@ int clock_gettime(clockid_t id, struct timespec *t) { int r = syscall(SYS_clock_
   }
 }
 
+/// The questions for who `name` at `server` is, to it or through one's home.
+const asksFor = (name: string, server: Server) => (url: URL) => url.href.includes(server.host) && url.pathname.endsWith(`/id/${name}`);
+
+const DAY = 24 * 3600 * 1000;
+
+/// Has `page`'s person choose `choice` under "Make this stricter".
+async function chooses(page: Page, choice: StrictChoice) {
+  const engine = page.workers().find((w) => ENGINE.test(w.url()))!;
+  await engine.evaluate((data) => void self.dispatchEvent(new MessageEvent("message", { data })), {
+    ...{ id: 900_001, request: { op: "strict", choices: [choice], on: true } },
+  });
+}
+
+/// The scripts whose clock decides what the app does.
+const ENGINE = /\/assets\/worker-[^/]+\.js$/;
+
+/// Opens the app on `page` again with its clock `ms` ahead.
+async function ahead(page: Page, ms: number) {
+  await page.context().route(ENGINE, async (route) => {
+    const response = await route.fetch({ url: route.request().url().replace(/\/\/[a-z0-9]+\.localhost:/, "//127.0.0.1:") });
+    const headers = { ...response.headers() };
+    for (const h of ["content-encoding", "content-length"]) delete headers[h];
+    await route.fulfill({ status: response.status(), headers, body: `(()=>{const n=Date.now.bind(Date);Date.now=()=>n()+${ms};})();` + (await response.text()) });
+  });
+  await page.reload();
+}
+
 const box = (page: Page, channel = "general") => page.getByRole("textbox", { name: `Message #${channel}` });
 const said = (page: Page, text: string) => page.locator(".message:not(.pending)", { hasText: text });
 async function says(page: Page, text: string, channel = "general") {
@@ -139,8 +169,10 @@ async function comes(page: Page, invite: string, community: string) {
   await page.getByRole("button", { name: "Add a server" }).click();
   await page.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(invite);
   await page.getByRole("button", { name: "Continue" }).click();
-  await page.getByRole("dialog", { name: `Join ${community}` }).getByRole("button", { name: `Join ${community}` }).click();
-  await expect(page.getByRole("heading", { name: community })).toBeVisible({ timeout: 60_000 });
+  const dialog = page.getByRole("dialog", { name: `Join ${community}` });
+  await dialog.getByRole("button", { name: `Join ${community}` }).click();
+  await page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: new RegExp(`^${community}`) }).click({ timeout: 60_000 });
+  await expect(page.getByRole("heading", { name: community, exact: true })).toBeVisible();
 }
 
 const cardOf = async (page: Page, name: string | RegExp) => {
@@ -221,3 +253,154 @@ test("two people from two servers see one number on each other's card and as fri
     await shot(ada, "2-verified");
   });
 });
+
+const friendsOf = async (page: Page) => {
+  await goHome(page);
+  const list = page.getByRole("button", { name: "Conversations", exact: true });
+  if (await list.isVisible()) await list.click();
+  await page.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Friends/ }).click();
+};
+const adds = async (page: Page, who: string) => {
+  await friendsOf(page);
+  await page.getByLabel("Add a friend by their address").fill(who);
+  await page.getByRole("button", { name: "Send request" }).click();
+};
+const accepts = async (page: Page, whose: string) => {
+  await friendsOf(page);
+  await page.getByRole("region", { name: "Friend requests" }).locator("li", { hasText: whose }).getByRole("button", { name: "Accept" }).click({ timeout: 60_000 });
+};
+/// The two of them have a conversation with each other.
+const befriended = (page: Page, whose: string) =>
+  expect(page.getByRole("region", { name: "Your friends" }).locator("li", { hasText: whose }).getByRole("button", { name: "Message" })).toBeVisible({ timeout: 60_000 });
+const twoKeys = (page: Page) => page.getByRole("region", { name: /^Two keys for / });
+
+test("a group goes on while its owner is away for nine days, once each person said so", async ({ browser }) => {
+  test.setTimeout(420_000);
+  const server = new Server(browser, "away", PORT + 320);
+  try {
+    await server.start();
+    const ada = await server.founded("Book club", "Ada");
+    const invite = await inviteOf(ada);
+    const names = ["Ben", "Cleo", "Dan", "Eve"];
+    const people = await Promise.all(names.map((name, i) => server.joined(invite, "Book club", name, i === 0)));
+    for (const name of names) await adds(ada, `${name.toLowerCase()}@${server.host}`);
+    await Promise.all(people.map((p) => accepts(p, "Ada")));
+    for (const name of names) await befriended(ada, name);
+    const groups: [string, number][] = [["Two", 1], ["Three", 2], ["Five", 4]];
+    for (const [group, n] of groups) {
+      await ada.getByRole("button", { name: "Start a group" }).click();
+      const dialog = ada.getByRole("dialog", { name: "Start a group" });
+      await dialog.getByLabel("Group name").fill(group);
+      for (const name of names.slice(0, n)) await dialog.getByLabel(name).check();
+      await dialog.getByRole("button", { name: "Start group" }).click();
+      await expect(dialog).toHaveCount(0, { timeout: 30_000 });
+      const field = ada.getByRole("textbox", { name: `Message ${group}` });
+      await field.fill(`welcome to ${group}`);
+      await field.press("Enter");
+      await expect(said(ada, `welcome to ${group}`).first()).toBeVisible({ timeout: 30_000 });
+    }
+    const opens = async (page: Page, group: string) => {
+      await goHome(page);
+      const list = page.getByRole("button", { name: "Conversations", exact: true });
+      if (await list.isVisible()) await list.click();
+      await page.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: new RegExp(`^${group}`) }).click({ timeout: 60_000 });
+    };
+    for (const [group, n] of groups) {
+      for (const p of people.slice(0, n)) {
+        await opens(p, group);
+        await expect(said(p, `welcome to ${group}`).first()).toBeVisible({ timeout: 60_000 });
+      }
+    }
+
+    await ada.goto("about:blank");
+    await server.ahead(9 * DAY);
+    await Promise.all(people.map((p) => ahead(p, 9 * DAY)));
+    const writes = async (page: Page, group: string, text: string) => {
+      const field = page.getByRole("textbox", { name: `Message ${group}` });
+      await field.fill(text);
+      await field.press("Enter");
+    };
+    const asks = (page: Page) => page.getByRole("button", { name: "Send anyway" });
+    const [ben, cleo] = people;
+
+    // Only he and the owner are there: nobody could have been removed.
+    await opens(ben, "Two");
+    await writes(ben, "Two", "still here");
+    await expect(said(ben, "still here").first()).toBeVisible({ timeout: 30_000 });
+    await expect(asks(ben)).toHaveCount(0);
+
+    for (const [group, n] of groups.slice(1)) {
+      const here = people.slice(0, n);
+      for (const [i, page] of here.entries()) {
+        await opens(page, group);
+        await writes(page, group, `${names[i]} in ${group}`);
+        await expect(asks(page)).toBeVisible({ timeout: 30_000 });
+        if (i < 2) await shot(page, `3-asked-${group}-${names[i]}`);
+        await asks(page).click();
+        await expect(asks(page)).toHaveCount(0);
+        // Asked once: the next goes by itself.
+        await writes(page, group, `${names[i]} again in ${group}`);
+      }
+      for (const page of here) {
+        for (const [i] of here.entries()) await expect(said(page, `${names[i]} again in ${group}`).first()).toBeVisible({ timeout: 60_000 });
+        await expect(asks(page)).toHaveCount(0);
+      }
+    }
+    await shot(cleo, "3-went-on");
+
+    // Whoever chose never to send meanwhile isn't asked: it waits.
+    const eve = people[3];
+    await chooses(eve, "ownerAway");
+    await expect(eve.getByText(/What you write here waits until Ada is back, as you chose in your settings\./)).toBeVisible();
+    await writes(eve, "Five", "for later");
+    await expect(eve.locator(".message", { hasText: "for later" })).toBeVisible();
+    await expect(asks(eve)).toHaveCount(0);
+    await shot(eve, "3-strict");
+    await writes(cleo, "Five", "and Cleo goes on");
+    await expect(said(eve, "and Cleo goes on").first()).toBeVisible({ timeout: 30_000 });
+    await expect(said(eve, "for later")).toHaveCount(0);
+    await expect(said(cleo, "for later")).toHaveCount(0);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("nothing is said of an owner away for a day, of the server of a chat across servers, or of saved lists after a sign-in", async ({ browser }) => {
+  test.setTimeout(300_000);
+  await twoServers(browser, "calm", 330, async (a, b, ada, ben) => {
+    await adds(ada, `ben@${b.host}`);
+    await accepts(ben, "Ada");
+    await befriended(ada, "Ben");
+    await ada.getByRole("region", { name: "Your friends" }).getByRole("button", { name: "Message" }).click();
+    const field = ada.getByRole("textbox", { name: "Message Ben" });
+    await field.fill("hello across");
+    await field.press("Enter");
+    await expect(said(ada, "hello across").first()).toBeVisible({ timeout: 30_000 });
+    await expect(ada.getByRole("region", { name: "Conversation's server" })).toHaveCount(0);
+    await shot(ada, "4-across-servers");
+    await ada.getByRole("button", { name: "Conversation details" }).click();
+    await expect(ada.getByRole("dialog").getByRole("region", { name: "Conversation's server" })).toBeVisible();
+    await shot(ada, "4-details");
+    await ada.keyboard.press("Escape");
+
+    // A new device after an ordinary sign-in, a second one to the account.
+    const phone = await a.person(true);
+    await phone.goto(a.origin);
+    await phone.getByLabel(/^(User ?name|Address|Your name here)/i).fill("ada");
+    await phone.getByLabel("Password", { exact: true }).fill(PASSWORD);
+    await phone.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(phone.getByRole("button", { name: "Channels" }).or(box(phone)).first()).toBeVisible({ timeout: 60_000 });
+    await expect(phone.getByRole("region", { name: "Your saved lists" })).toHaveCount(0);
+    await shot(phone, "4-signed-in");
+
+    // Ada's devices are closed for 25 hours.
+    await Promise.all([ada.goto("about:blank"), phone.goto("about:blank")]);
+    await a.ahead(25 * 3600 * 1000);
+    await ahead(ben, 25 * 3600 * 1000);
+    await ben.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Book club/ }).click();
+    await says(ben, "a day later");
+    await expect(ben.getByText(/seen since|hasn't shown recent activity/)).toHaveCount(0);
+    await shot(ben, "4-a-day-later");
+  });
+});
+

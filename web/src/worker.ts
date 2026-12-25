@@ -1813,7 +1813,6 @@ function emptyScreen(host: string): Screen {
     joinWaits: null,
     joinsAgain: false,
     moveWaits: {},
-    banner: null,
     failures: 0,
     reports: null,
     closedReports: [],
@@ -3606,7 +3605,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
 }
 
 function notice(
-  screen: Pick<Screen, "notice" | "banner" | "messages"> & { view: View | null },
+  screen: Pick<Screen, "notice" | "messages"> & { view: View | null },
   event: Extract<EngineEvent, { type: "notice" }>,
 ) {
   switch (event.notice) {
@@ -3623,12 +3622,7 @@ function notice(
       break;
     }
     case "trust":
-      screen.banner =
-        event.trust === "fine"
-          ? null
-          : event.trust === "warn"
-            ? "This server hasn't shown recent activity from the owner or two other moderators."
-            : "This server hasn't shown activity from the owner or two other moderators for a week, so sending is paused in private channels until they have been online.";
+      // The view says who wasn't seen (OwnerAway.tsx).
       break;
     case "equivocated": {
       const who = screen.view?.community?.members.find((x) => x.id === event.identity);
@@ -5041,6 +5035,7 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   statuses.begin(session);
   c.signedIn = false;
   spacesOffline(c);
+  session.stop_while_away(strict("ownerAway"));
   c.restored = fromSnapshot;
   c.screen.messages = {};
   c.screen.loaded = {};
@@ -5407,7 +5402,6 @@ function hostCommunity(
       earlier: [],
     spans: {},
       notice: null,
-      banner: null,
       failures: 0,
     },
     keptFor: null,
@@ -6229,6 +6223,13 @@ function strictChanged(before: Strict) {
   push();
 }
 
+  if (now.ownerAway !== before.ownerAway) {
+    const never = (session: Session) => session.stop_while_away(now.ownerAway);
+    for (const c of allConns()) {
+      for (const { session } of [c, ...c.spaces.values()]) if (session) apart(c.host, session, never);
+      after(c);
+    }
+  }
 /// Threads remembered as written in.
 const IN_THREADS = 500;
 
@@ -7216,7 +7217,6 @@ function openSpace(key: string) {
       earlier: [],
     spans: {},
       notice: null,
-      banner: null,
       failures: 0,
     },
     keptFor: null,
@@ -7278,6 +7278,7 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
   statuses.begin(s.session);
   s.restored = restored !== null;
   s.began = restored ? null : intent;
+  s.session.stop_while_away(strict("ownerAway"));
   s.inIt = null;
   s.signedInOn = null;
   // A founding adds the invites its intent names.
@@ -13317,7 +13318,10 @@ async function signInWith(
   const root = entries.find((e) => e.server === host)?.root;
   const profileKey = held<{ key: string }>("profile")?.key;
   const members = held<MemberEntry[]>("members");
-  const listsFrom = seen ? 0 : (indexOf(JSON.stringify(held("index")))?.at ?? 0);
+  // Another device, which has seen newer lists than these, says so itself
+  // (`lookAtStarts`): the person is asked only where there is none.
+  const alone = info(document).devices.length < 2;
+  const listsFrom = seen || !alone ? 0 : (indexOf(JSON.stringify(held("index")))?.at ?? 0);
   // An invite to a community hosted here that isn't its own.
   const hosted = inviteCode ? hostedJoin(host, inviteCode) : null;
   const state: Saved = {
@@ -16414,6 +16418,14 @@ async function serve(request: Request, on?: string): Promise<unknown> {
           return null;
         }
         throw new Problem("Your server holds other keys for this account than this device. Try again in a moment.");
+    case "ownerAway": {
+      const target = sessionOf(request.conversation ?? on ?? active);
+      if (!target) throw new Problem("Not connected yet.");
+      target.session.answer_away(request.channel, request.since, request.send, Date.now());
+      target.flush();
+      push();
+      return null;
+    }
       }
       const unfinished = unfinishedIn(saved);
       if (unfinished.length > 0) {

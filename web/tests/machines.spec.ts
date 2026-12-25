@@ -341,7 +341,7 @@ test("making someone an administrator sends each step once, and says what comes 
   const choose = page.getByRole("dialog", { name: "Choose an administrator" });
   const member = choose.getByLabel("Member");
   const give = choose.getByRole("button", { name: "Give role" });
-  await expect(choose).toContainText("After a week without you, they can't write in private channels until two moderators other than them have been here. They can make people moderators.");
+  await expect(choose).toContainText("After a week without you, they're asked before they write in private channels, until two moderators other than them have been here. They can make people moderators.");
   await member.selectOption(bea.id);
   await give.click();
   await expect.poll(actions).toEqual([make]);
@@ -371,7 +371,7 @@ test("making someone an administrator sends each step once, and says what comes 
 
   // With one administrator the settings still say what is missing.
   const top = role(4, "Administrator 2", 1);
-  const away = page.getByText("After a week without you, private channels pause until two moderators besides whoever writes have been here.");
+  const away = page.getByText("After a week without you, whoever writes in a private channel is asked first, until two moderators besides them have been here.");
   await show(page, now([{ ...bea, roles: [4] }, cem], [top, named, everyone]));
   await page.getByRole("button", { name: "Community settings" }).click();
   await expect(away).toContainText("and you have one.");

@@ -207,7 +207,7 @@ test("anyone in a group starts its name anew once nobody came for long", async (
         ...{ heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, signedOut: [] },
         conversations: [{ ...listed, unread: false, count: 0, mentions: 0, call: null, muted: false, heard: true, other: null }],
         conversation: {
-          ...{ ...listed, connection: "online", view, messages: {}, pending: [], uploads: [], ready: [1], waiting: [], awaits: {}, lacking: [], earlier: [], spans: {}, notice: null, banner: null, gone: false },
+          ...{ ...listed, connection: "online", view, messages: {}, pending: [], uploads: [], ready: [1], waiting: [], awaits: {}, lacking: [], earlier: [], spans: {}, notice: null, gone: false },
           ...{ joining: null, invited: [], people: {}, host: "here.example", moveTo: [], homes: [], keptAtHome: false, network: [], reading: null, keyChange: null, readFrom: null, blocked: null },
         },
       },

@@ -26,6 +26,7 @@ import { MoveTo, useMove } from "./ui/MoveTo";
 import { SectionEnd, SettingsSurface, type Section } from "./ui/SettingsSurface";
 import { Notice, Told } from "./ui/Notice";
 import { originOf } from "./links";
+import { awayLately } from "./OwnerAway";
 import { useStateOf } from "./Status";
 import { STATE_NAMES } from "./status";
 import type {
@@ -549,6 +550,7 @@ function Overview({
   const others = community.members.filter((m) => !m.owner && !m.bot && !m.former);
   const moderators = others.filter((m) => moderates(community, m)).length;
   const owns = community.members.some((m) => m.owner && m.id === screen.view?.me);
+  const away = awayLately(community);
   return (
     <>
       {manages ? (
@@ -586,10 +588,11 @@ function Overview({
         </>
       )}
       {manages && screen.copies && <Copies client={client} place={screen.host} name={community.name} copies={screen.copies} waits={screen.moveWaits} />}
+      {away && <Setting name="Not seen lately" about={away} />}
       {owns && others.length > 0 && moderators < 3 && (
         <Setting
           name="While you're away"
-          about={`After a week without you, private channels pause until two moderators besides whoever writes have been here. Three are enough for everyone, and you have ${["none", "one", "two"][moderators]}. Moderators have a role that can remove or ban members, or manage roles.`}
+          about={`After a week without you, whoever writes in a private channel is asked first, until two moderators besides them have been here. Three are enough for everyone, and you have ${["none", "one", "two"][moderators]}. Moderators have a role that can remove or ban members, or manage roles.`}
         />
       )}
       <div className="apart">
@@ -1677,7 +1680,7 @@ export async function takeOver(client: Client, community: Community, owner: Memb
   const name = owner.nickname || owner.name;
   const yes = await ask({
     title: `Take over ${community.name} from ${name}?`,
-    about: `You become its owner in place of ${name}, and can do everything here. You can leave only after handing it over to someone else. While you're away for a week, sending in private channels pauses unless two moderators were here. Members whose app is older than version 0.9 can't follow the community from then on until they update it.`,
+    about: `You become its owner in place of ${name}, and can do everything here. You can leave only after handing it over to someone else. While you're away for a week, everyone is asked before they write in private channels, unless two moderators were here. Members whose app is older than version 0.9 can't follow the community from then on until they update it.`,
     act: "Take over",
   });
   if (yes) void act(client, { kind: "takeOver", member: owner.id });

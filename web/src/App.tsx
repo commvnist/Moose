@@ -26,6 +26,7 @@ import { APP } from "./name";
 import { isLoading, lacksNames } from "./names";
 import { GroupNameUnread, NamedAnew, NamesUnread } from "./NamesAnew";
 import { CallAround, OpenedNotice, type Around } from "./Opened";
+import { awayLately, OwnerAwayNotice } from "./OwnerAway";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
 import { watchUse } from "./activity";
@@ -73,7 +74,7 @@ import {
   FolderPlusIcon,
   ForumIcon,
   HashIcon,
-  HourglassIcon,
+  EllipsisIcon,
   HomeIcon,
   LockIcon,
   PinIcon,
@@ -2248,8 +2249,7 @@ function Shell({
         (lost && <ChangeLost client={client} text={lost} conversation={conversation?.key} />) ||
         // One at a time over the chat: a warning there goes first.
         (!screen.warning &&
-          ((!!screen.home?.listsFrom && <ListsFrom at={screen.home.listsFrom / 1000} />) ||
-            (screen.home?.lockLeft && <LockLeft />) ||
+          ((screen.home?.lockLeft && <LockLeft />) ||
             (lowRoom !== null && <LowRoom free={lowRoom} />) ||
             (trouble && <ServerTrouble state={screen.home!.hostState!} trouble={trouble} />) ||
             (noPassword && <NoPassword home={screen.home!} />) || <NoticeBar />))
@@ -2266,6 +2266,7 @@ function Shell({
           code={joining.code}
           waits={screen.joinWaits}
           onJoin={() => setTaken(true)}
+      <ListsFrom at={screen.home?.listsFrom ? screen.home.listsFrom / 1000 : null} />
           onClose={() => setJoining(null)}
         />
       )}
@@ -3428,6 +3429,30 @@ function MoveConversation({
   keptAtHome: boolean;
   network: string[];
   named: string[];
+/// `MoveConversation` for `conversation`, where there is something to choose:
+/// in its details, or, `over` its messages, only while it moves or once that
+/// failed.
+function ConversationServer({ conversation: open, waits, over = false }: { conversation: NonNullable<HomeScreen["conversation"]>; waits: Record<string, string>; over?: boolean }) {
+  const moving = useMove(open.key);
+  const named = open.view?.community?.replicaServers ?? [];
+  if (open.gone || open.view?.removed || open.joining || (over && !moving)) return null;
+  if (open.moveTo.length + open.homes.length + open.network.length + named.length === 0) return null;
+  return (
+    <MoveConversation
+      over={over}
+      conversation={open.key}
+      name={open.name}
+      host={open.host}
+      moveTo={open.moveTo}
+      copies={open.homes.length > 0 ? (open.view?.community?.replicasOnHomes ?? null) : null}
+      keptAtHome={open.keptAtHome}
+      network={open.network}
+      named={named}
+      waits={waits}
+    />
+  );
+}
+
   /// Why moves under way wait, by the server each goes to.
   waits: Record<string, string>;
 }) {
@@ -3435,6 +3460,7 @@ function MoveConversation({
   const [asked, setOpen] = useState(false);
   const open = asked || moving !== null;
   const [copying, setBusy] = useState(false);
+  over,
   const busy = copying || (moving !== null && moving.failed === null);
   const [error, setError] = useState<string | null>(null);
   const setCopies = (on: boolean) => {
@@ -3445,6 +3471,8 @@ function MoveConversation({
       .catch((e: Error) => setError(e.message))
       .finally(() => setBusy(false));
   };
+  /// Over the messages, not in the details.
+  over: boolean;
   const setNetworkCopies = (on: boolean) => {
     setBusy(true);
     setError(null);
@@ -3465,7 +3493,7 @@ function MoveConversation({
     />
   );
   return (
-    <div className="banner" role="region" aria-label="Conversation's server">
+    <div className={over ? "banner" : "stack apart"} role="region" aria-label="Conversation's server">
       <p>This conversation is on {host}.</p>
       {copies === true && (
         <div className="row">
@@ -3940,7 +3968,7 @@ function Conversation({
   channel: Channel;
   /// The community's webhooks, whose posts show under their names.
   webhooks?: Webhook[];
-  screen: Pick<Screen, "view" | "messages" | "pending" | "uploads" | "ready" | "waiting" | "awaits" | "lacking" | "spans" | "banner" | "notice" | "connection">;
+  screen: Pick<Screen, "view" | "messages" | "pending" | "uploads" | "ready" | "waiting" | "awaits" | "lacking" | "spans" | "notice" | "connection">;
   /// The server's host, or the conversation's key: where its files live.
   where: string;
   members: Map<string, Member>;
@@ -4083,16 +4111,16 @@ function Conversation({
       // A thread's root stands apart from the replies, as what a gap leaves
       // out does from what is below it.
       ...foldBlocked(
-        messages.map((shown) => ({ shown, ...(shown.message.saving ? { saving: channel.opened ? ("held" as const) : online ? ("sending" as const) : ("waiting" as const) } : {}) })),
+        messages.map((shown) => ({ shown, ...(shown.message.saving ? { saving: waitsHere ? ("held" as const) : online ? ("sending" as const) : ("waiting" as const) } : {}) })),
         hidden,
         (above, below, at) => (inThread && at === 1) || (!!gap && above.id <= gap.after && below.id >= gap.before),
       ),
       ...pending.map((p) => ({
         shown: pendingShown(p, me ?? "", quoted(p.replyTo)),
-        state: p.failed ? failureOf(p) : channel.opened ? ("held" as const) : online ? ("sending" as const) : ("waiting" as const),
+        state: p.failed ? failureOf(p) : waitsHere ? ("held" as const) : online ? ("sending" as const) : ("waiting" as const),
       })),
     ];
-  }, [messages, pending, me, online, hidden, inThread, gap, channel.opened]);
+  }, [messages, pending, me, online, hidden, inThread, gap, waitsHere]);
 
   const hand = (o: Own) => {
     deliver(client, o).catch((e: unknown) => say(e instanceof Error ? e.message : String(e)));
@@ -4102,6 +4130,8 @@ function Conversation({
 
   const slowWait = useCountdown(channel.slowWait);
   const self = reportAs === undefined ? undefined : members.get(reportAs);
+  // Written, and not going out until a notice below is answered.
+  const waitsHere = !!channel.opened || !!channel.ownerAway;
   const heldBack = self?.unverified ? verification : undefined;
   const verifyWait = useCountdown(heldBack === "wait" ? verifyWaitLeft : 0);
   const [showPins, setShowPins] = useState(false);
@@ -4561,8 +4591,8 @@ function Conversation({
           </button>
         )}
         {onTimer && (
-          <button className="icon-button" onClick={onTimer} aria-label="Disappearing messages" title="Disappearing messages">
-            <HourglassIcon size={20} />
+          <button className="icon-button" onClick={onTimer} aria-label="Conversation details" title="Conversation details">
+            <EllipsisIcon size={20} />
           </button>
         )}
         {bell && <PlaceBell target={bell} />}
@@ -4592,7 +4622,7 @@ function Conversation({
             messages={messages}
             pending={pending}
             online={online}
-            held={!!channel.opened}
+            held={waitsHere}
             actions={actions}
             all={all}
             members={members}
@@ -4656,9 +4686,6 @@ function Conversation({
           onClose={() => setVerifying(false)}
         />
       )}
-      {screen.banner && (
-        <Notice kind="warning">{screen.banner}</Notice>
-      )}
       <OpenedNotice client={client} channel={channel} me={me} nameOf={(id) => label(members.get(id))} onAccess={onAccess} onRemove={onRemove} />
       <Told notice={screen.notice} />
       {!ready && channel.id in screen.awaits && messages.length + pending.length > 0 && (
@@ -4685,6 +4712,9 @@ function Conversation({
               ? "Reply in thread"
               : forum && maySend
                 ? "Write a new post"
+      {!channel.opened && !readOnly && (
+        <OwnerAwayNotice client={client} conversation={conversation} channel={channel} community={screen.view?.community ?? null} />
+      )}
                 : readOnly === "replaced"
               ? "A new conversation replaced it"
               : readOnly === "removed"
@@ -4941,27 +4971,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
           {open.reading} is back.
         </div>
       )}
-      {open &&
-        !open.gone &&
-        !open.view?.removed &&
-        !open.joining &&
-        (open.moveTo.length > 0 ||
-          open.homes.length > 0 ||
-          open.network.length > 0 ||
-          (open.view?.community?.replicaServers.length ?? 0) > 0) && (
-          <MoveConversation
-            key={open.key}
-            conversation={open.key}
-            name={open.name}
-            host={open.host}
-            moveTo={open.moveTo}
-            copies={open.homes.length > 0 ? (open.view?.community?.replicasOnHomes ?? null) : null}
-            keptAtHome={open.keptAtHome}
-            network={open.network}
-            named={open.view?.community?.replicaServers ?? []}
-            waits={screen.moveWaits}
-          />
-        )}
+      {open && <ConversationServer key={open.key} conversation={open} waits={screen.moveWaits} over />}
     </>
   );
   return (
@@ -5085,6 +5095,7 @@ function ConversationPane({
   banners,
 }: {
   conversation: NonNullable<HomeScreen["conversation"]>;
+            moveWaits={screen.moveWaits}
   banners: React.ReactNode;
   call: ConversationCall | null;
   unread: number;
@@ -5108,9 +5119,12 @@ function ConversationPane({
   const onSearch = useCallback(() => setSearching(true), []);
   const [details, setDetails] = useState(false);
   const [focus, setFocus] = useState<Focus | null>(null);
+  moveWaits,
   useViewing(conversation.key, channel?.id ?? null);
   useWantedChannel(conversation.key, (channel, id) => id !== undefined && setFocus({ channel, id }));
   if (!community || !channel) {
+  /// Why moves under way wait, by the server each goes to.
+  moveWaits: Record<string, string>;
     return (
       <>
         {banners}
@@ -5182,7 +5196,12 @@ function ConversationPane({
         onClose={() => setSearching(false)}
       />
     )}
-    {details && conversation.kind === "direct" && <TimerDialog key={conversation.key} client={client} conversation={conversation} onClose={() => setDetails(false)} />}
+    {details && conversation.kind === "direct" && (
+      <TimerDialog key={conversation.key} client={client} conversation={conversation} onClose={() => setDetails(false)}>
+        <ConversationServer conversation={conversation} waits={moveWaits} />
+        <Away community={community} />
+      </TimerDialog>
+    )}
     {details && conversation.kind === "group" && (
       <GroupDetails
         key={conversation.key}
@@ -5214,6 +5233,7 @@ function GroupDetails({
   const name = draft ?? group.name;
   const [adding, setAdding] = useState(false);
   const [added, setAdded] = useState(false);
+        waits={moveWaits}
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const me = community.members.find((m) => m.id === group.view?.me);
@@ -5221,17 +5241,32 @@ function GroupDetails({
   const run = (request: Parameters<typeof client.request>[0], then?: () => void) => {
     setBusy(true);
     setError(null);
+/// Whether nobody in charge was seen lately, in the details of a group or chat.
+function Away({ community }: { community: Community }) {
+  const says = awayLately(community);
+  return (
+    says && (
+      <div className="stack apart">
+        <Setting name="Not seen lately" about={says} />
+      </div>
+    )
+  );
+}
+
     setAdded(false);
     client
       .request(request)
       .then(then, (e: Error) => setError(e.message))
       .finally(() => setBusy(false));
   };
+  waits,
   const invited = friends.filter((f) => group.invited.includes(f.hex));
   // By members who are their friends: their names come once they join.
   const strangers = group.invited.filter((id) => !friends.some((f) => f.hex === id));
   const others = friends.filter((f) => !community.members.some((m) => m.id === f.hex) && !invited.includes(f));
   const room = GROUP_SIZE - community.members.length - group.invited.length;
+  /// Why moves under way wait, by the server each goes to.
+  waits: Record<string, string>;
   const remove = (
     id: string,
     name: string,
@@ -5395,6 +5430,8 @@ function GroupDetails({
               </button>
             </Setting>
           </div>
+        <ConversationServer conversation={group} waits={waits} />
+        <Away community={community} />
         )}
       </div>
     </Dialog>

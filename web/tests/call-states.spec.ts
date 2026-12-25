@@ -46,7 +46,7 @@ const screen: Screen = {
     conversations: [{ key: PLACE, name: "Ana", kind: "direct", replaced: false, unread: false, count: 0, mentions: 0, call: null, muted: false, heard: true, other: null }],
     conversation: {
       key: PLACE, name: "Ana", kind: "direct", connection: "online", view, messages: {}, pending: [], uploads: [], ready: [1], waiting: [], awaits: {}, lacking: [], earlier: [], spans: {},
-      notice: null, banner: null, gone: false, replaced: false, joining: null, invited: [], people: {}, host: "here.example", moveTo: [],
+      notice: null, gone: false, replaced: false, joining: null, invited: [], people: {}, host: "here.example", moveTo: [],
       homes: [], keptAtHome: false, network: [], reading: null, keyChange: null, readFrom: null,
       blocked: null,
     },

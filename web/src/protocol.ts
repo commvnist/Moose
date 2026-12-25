@@ -247,6 +247,9 @@ export type Request =
   /// `entry` stands for (`Channel.opened`).
   | { op: "sendAnyway"; channel: number; entry: number }
   /// `text`, the first of `changesLost` of the community shown or of
+  /// Sends in a channel though nobody in charge was seen since `since`
+  /// (`Community.trust`), or has what is written there wait for them.
+  | { op: "ownerAway"; conversation?: string; channel: number; since: number; send: boolean }
   /// conversation `key`, was read.
   | { op: "changeLostRead"; text: string; key?: string }
   /// Starts the names of the community shown, or of group `key`, anew
@@ -830,6 +833,10 @@ export interface Overwrite {
   member?: string;
   allow: number;
   deny: number;
+  /// What is written there waits, as nobody in charge was seen for a week
+  /// (`Community.trust`, OwnerAway.tsx): for the person's answer, or, once
+  /// they chose so (`waits`), for one of those. `holds`: something waits now.
+  ownerAway?: { waits: boolean; holds: boolean } | null;
 }
 
 export interface Role {
@@ -991,6 +998,12 @@ export interface View {
     replicasOnHomes: boolean;
     /// The servers its log names to keep copies of it besides members' homes.
     replicaServers: string[];
+    /// Whether the owner or two others in charge were seen lately ("warn":
+    /// not for a day, "paused": for a week), and when that was (Unix
+    /// seconds). `moderators`: how many could stand in for the owner, two of
+    /// them together. `strict`: the person chose never to send meanwhile.
+    /// Null while it isn't known.
+    trust?: { level: "fine" | "warn" | "paused"; since: number; moderators: number; strict: boolean } | null;
     verification: Verification;
     automod: AutomodRule[];
     /// Seconds until the wait level stops holding this member back (0: it doesn't).
@@ -1361,8 +1374,6 @@ export interface Screen {
   /// Why each move under way isn't through yet, by the server it goes to,
   /// while it is tried again.
   moveWaits: Record<string, string>;
-  /// A standing warning about the server, shown until it clears.
-  banner: string | null;
   /// How many failures were reported, so screens showing a change before
   /// it lands can drop it when one is refused.
   failures: number;
@@ -1576,7 +1587,6 @@ export interface ConversationScreen {
   earlier: number[];
   spans: Record<number, Span>;
   notice: string | null;
-  banner: string | null;
   /// Its server has been out of reach for a week, or it was replaced:
   /// read-only, from what this device kept.
   gone: boolean;
