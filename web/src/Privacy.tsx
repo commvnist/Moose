@@ -16,6 +16,7 @@ import { AppUpdates } from "./phoneSettings";
 import { canPreview, setPreviewSetting, usePreviewSetting } from "./previews";
 import { checksOf, headline, type Check, type Fix } from "./protection";
 import type { HomeScreen, Screen, SignedIn, SystemState } from "./protocol";
+import { Passkeys } from "./Passkeys";
 import { CheckRecoveryKey, isUnsaved, RecoverySetting, ReplaceRecoveryKey } from "./recovery";
 import { client } from "./session";
 import { ChangeKeys, DeviceLock, Devices, KeptByBrowser, LinkDevice, LOCK_CHANGED, useRun } from "./Settings";
@@ -30,7 +31,7 @@ import { Notice } from "./ui/Notice";
 /// The parts of the page, for `openSettings` to lead to.
 export type Part = "keys" | "device" | "devices" | "reach" | "others" | "stricter";
 
-type Open = "save" | "check" | "recovery" | "keys" | "password" | "link" | "stricter" | "helpers" | null;
+type Open = "save" | "check" | "recovery" | "keys" | "password" | "passkeys" | "link" | "stricter" | "helpers" | null;
 
 const LOOK_AGAIN_MS = 10_000;
 
@@ -145,6 +146,11 @@ function GettingBackIn({ home, screen, onOpen, onDistrust }: { home: HomeScreen;
       >
         <button type="button" aria-label={home.noPassword ? "Set a password…" : "Change password…"} onClick={() => onOpen("password")}>
           {home.noPassword ? "Set…" : "Change…"}
+        </button>
+      </Setting>
+      <Setting name="Passkeys" about="Sign in with your phone, computer or security key.">
+        <button type="button" aria-label="Manage your passkeys…" onClick={() => onOpen("passkeys")}>
+          Manage…
         </button>
       </Setting>
       <RecoverySetting
@@ -275,6 +281,7 @@ export function PrivacySettings({ screen, at }: { screen: Screen; at: Part | nul
       {open === "keys" && <ChangeKeys onClose={close} />}
       {open === "link" && <LinkDevice onClose={close} />}
       {open === "password" && home && <ChangePassword home={home} onClose={close} />}
+      {open === "passkeys" && home && <Passkeys home={home} onClose={close} />}
     </>
   );
 }

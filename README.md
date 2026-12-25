@@ -154,10 +154,10 @@ is wrong, and every setting.
   app icon for **Servers and invites**, where you also take a server off the
   list. See [android/README.md](android/README.md).
 
-The desktop app signs in with a password only. With only a passkey, sign in
-with it in a browser and link the app from there, or set a password under
-Settings › Privacy and security. The Android app takes passkeys from Android 14
-on. Both apps can get their own updates, if you let them
+The desktop app signs in with a password, or with your passkey through the
+browser: choose "Use your passkey in the browser" there. The Android app takes
+passkeys from Android 14 on, and through the browser before that. Both apps can
+get their own updates, if you let them
 ([record 0019](docs/adr/0019-updates-that-install-themselves.md)). Each release
 has both, except for macOS; their READMEs say how to install them, and how to
 build them from source.
@@ -171,7 +171,11 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 
 - **Nobody can make you another recovery key,** whoever runs your server
   included. If you forgot your password, have no signed-in device, no recovery
-  key and chose no friends who can get you back in, the account is lost.
+  key and chose no friends who can get you back in, the account is lost. A
+  device that is still signed in can set a new password, which counts after
+  three days; a lost recovery key it can't bring back.
+- **A sign-in lasts while you use it.** A device you don't open for 180 days
+  is signed out. One that was removed is signed out at once.
 - **Save the recovery key soon,** outside the device. In the first 30 days
   after you signed up, someone who has your unlocked phone can read it there
   and take the account.
@@ -256,8 +260,8 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 
 - **iPhones** have no app; use the website there.
 - **Passkeys** don't work in the desktop app, in the Android app before Android
-  14, nor there with a [private server](docs/self-hosting.md). Those ask for a
-  password.
+  14, nor there with a [private server](docs/self-hosting.md). Those open the
+  browser for them.
 - **macOS** has no ready app; build it from source.
 - **Servers with an ARM processor,** such as a Raspberry Pi, aren't supported.
 

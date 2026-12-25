@@ -399,7 +399,25 @@ async fn accept_over_stored(
     }
     let over = stored.as_ref().map(|s| s.encode_to_vec());
     let account = holds_account(pool, &newest.identity_key).await?;
+    let before = stored
+        .as_ref()
+        .and_then(|s| identity::verify_document(s).ok());
+    let by = match device {
+        Some((d, _))
+            if account
+                && crate::account::device_signed_in(pool, &newest.identity_key, d).await? =>
+        {
+            Some(d)
+        }
+        _ => None,
+    };
     let mut tx = pool.begin().await.map_err(ServerError::from)?;
+    if account
+        && let Some(before) = &before
+        && !crate::account::signin::document_brought(&mut tx, before, &newest, by).await?
+    {
+        return Ok(Some((newest, None)));
+    }
     if !store(
         &mut *tx,
         &newest,
@@ -413,9 +431,6 @@ async fn accept_over_stored(
         return Ok((now == stored).then_some((newest, None)));
     }
     if account {
-        let before = stored
-            .as_ref()
-            .and_then(|s| identity::verify_document(s).ok());
         for listing in before.iter().chain([&newest]) {
             note_listed(&mut tx, listing).await?;
         }
@@ -513,7 +528,7 @@ async fn may_readdress(
     Ok(
         crate::account::device_signed_in(pool, &held.identity_key, device).await?
             && (new.address.host().to_string() == server_name
-                || crate::account::device_may_move(pool, held, device).await?),
+                || crate::account::device_may_move(pool, held, device, &new.address).await?),
     )
 }
 

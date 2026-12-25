@@ -916,12 +916,12 @@ async fn drop_unanswered(tx: &mut PgConnection, name: &str) -> Result<(), Failur
     .bind(UNANSWERED_HOURS)
     .execute(&mut *tx)
     .await?;
-    settle_notice(tx, name).await
+    Ok(settle_notice(tx, name).await?)
 }
 
 /// "Friends were asked" goes with the last request it is about, and once
 /// that was given the account.
-async fn settle_notice(tx: &mut PgConnection, name: &str) -> Result<(), Failure> {
+async fn settle_notice(tx: &mut PgConnection, name: &str) -> Result<(), ServerError> {
     sqlx::query(
         "DELETE FROM account_notices WHERE name = $1 AND kind = $2
            AND NOT EXISTS (SELECT 1 FROM helper_requests
@@ -938,7 +938,7 @@ async fn settle_notice(tx: &mut PgConnection, name: &str) -> Result<(), Failure>
 /// Ends the requests of `name` that a friend said yes to: someone who can
 /// use the account stopped them, or signed in. The caller holds the
 /// account's row.
-pub(crate) async fn end_requests(tx: &mut PgConnection, name: &str) -> Result<(), Failure> {
+pub(crate) async fn end_requests(tx: &mut PgConnection, name: &str) -> Result<(), ServerError> {
     // As `settled` does, so that no two wait for each other's rows.
     sqlx::query("SELECT 1 FROM helper_sets WHERE name = $1 FOR UPDATE")
         .bind(name)

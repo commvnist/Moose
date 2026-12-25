@@ -64,7 +64,8 @@ from 0.16 on: this app, and the certificate releases are signed with. So a debug
 build offers none, and neither does the app with a private server, whose file
 nobody can read without its link. A page can ask for its own server's passkeys
 only. Whether a passkey needs the finger or takes the phone's PIN is up to the
-passkey app.
+passkey app. Where the app offers none, "Use your
+passkey in the browser" signs it in with one there.
 
 Room on the phone: the WebView deletes what its pages stored when the phone
 has less free than 2 GB, or a tenth of a smaller disk, unless little is stored

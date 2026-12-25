@@ -76,6 +76,10 @@ server sees is under [Security model](README.md#security-model).
   ([record 0016](docs/adr/0016-finding-swapped-keys.md)).
 - **A removed device** still knows the account's keys until its owner uses
   "Change keys".
+- **Someone with your unlocked device,** if it was on your account for 30
+  days, can ask for a new password. It counts after three days, unless you
+  sign in or cancel it on another device. Remove a lost device at once, or
+  sign in anywhere with your password.
 - **A suspended account, or a device removed from an account that has had more
   than 100 removed,** could with a changed app still send for up to two hours.
   Removing the person from the community ends that at once.
@@ -118,6 +122,11 @@ server sees is under [Security model](README.md#security-model).
   name; the others are still cleaned. What a coder writes into the picture or the sound itself, such as its own
   name, stays, as does the mark of an MP4's kind, which some makers have their
   own of. What older apps send isn't changed.
+- **Whoever has you type a code** from their screen into "Link a device", or
+  into the page that signs in an app with your passkey, gets into your account.
+  The code shows that nobody stands between the two devices, not whose they
+  are. Type one only from a device of yours, and only if you just started that
+  there.
 - **A bot's posts** wait without a word in a channel that a server let people
   into against the community's rules. Members' apps say so to people.
 - **Anyone with an account** can learn from the refusal of a push address

@@ -90,11 +90,11 @@ test("every page of the app before sign-in leads back to the choice of a server,
 test("the app says how a passkey still leads in, and the website offers an invite to those signed in only in the app", async ({ page, context }) => {
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await open(page, "/join?server=b.example#abc", false);
-  await expect(page.getByText("This app can't use a passkey here.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Use your passkey in the browser" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Copy the invite" })).toHaveCount(0);
   const website = await context.newPage();
   await open(website, "/join?server=b.example#abc", false, false, { linkTo: { link: "x", needsDoor: false } });
-  await expect(website.getByText("This app can't use a passkey here.")).toHaveCount(0);
+  await expect(website.getByRole("button", { name: "Use your passkey in the browser" })).toHaveCount(0);
   await website.getByRole("button", { name: "Copy the invite" }).click();
   await expect.poll(() => website.evaluate(() => navigator.clipboard.readText())).toBe("http://b.example/invite#abc");
   // A private server's, whose door this page doesn't have, would open nothing.
@@ -206,7 +206,7 @@ async function moving(page: Page, app: boolean) {
     });
   const there = { ...screen.servers[0], host: "there.example", name: "Chess club", home: false };
   const link = `http://there.example/${"0123456789abcdef".repeat(2)}/move`;
-  const answers = { mayMove: true, canTellHome: true, linkTo: { link, needsDoor: false }, moveHandover: true, moveTold: true };
+  const answers = { mayMove: true, canTellHome: true, moveAllow: true, linkTo: { link, needsDoor: false }, moveHandover: true, moveTold: true };
   await open(page, "/", true, true, answers, {}, { servers: [...screen.servers, there], notify: { on: true, text: true, levels: {}, push: null, refused: [] } });
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await page.getByRole("dialog", { name: "Settings" }).getByRole("button", { name: "Account" }).click();
@@ -224,7 +224,10 @@ test("the Android app opens its one window for a move only once it is told where
   const dialog = await moving(page, true);
   const agree = async () => {
     await dialog.getByRole("button", { name: "Make this my home" }).last().click();
-    await page.getByRole("alertdialog").getByRole("button", { name: "Hand over my account" }).click();
+    const agreeing = page.getByRole("dialog", { name: /^Make .* your home\?$/ });
+    await agreeing.getByLabel("Your password").fill("correct horse battery");
+    await agreeing.getByRole("button", { name: "Next" }).click();
+    await agreeing.getByRole("button", { name: "Hand over my account" }).click();
   };
   const url = `http://there.example/move#!${"0123456789abcdef".repeat(2)}`;
   await agree();

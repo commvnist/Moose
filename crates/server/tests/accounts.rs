@@ -4,6 +4,8 @@
 //! Set MOOSE_TEST_DATABASE_URL as for the gateway tests.
 
 mod common;
+#[path = "accounts/signin.rs"]
+mod signin;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
@@ -1054,28 +1056,6 @@ async fn concurrent_registrations_respect_an_invites_uses() {
 }
 
 #[tokio::test]
-async fn each_use_renews_a_session_for_30_days() {
-    let server = server().await;
-    let http = Http::new(&server);
-    let made = password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
-    let token = made.body["token"].as_str().unwrap().to_string();
-    sqlx::query(
-        "UPDATE account_sessions SET expires_at = now() + interval '1 day',
-             used_at = now() - interval '1 day', created_at = now() - interval '9 days'",
-    )
-    .execute(&server.pool)
-    .await
-    .unwrap();
-    assert_eq!(http.get_as("/v1/account/me", &token).await.status, 200);
-    let renewed: bool =
-        sqlx::query_scalar("SELECT expires_at > now() + interval '29 days' FROM account_sessions")
-            .fetch_one(&server.pool)
-            .await
-            .unwrap();
-    assert!(renewed, "a used session expires 30 days after its use");
-}
-
-#[tokio::test]
 async fn a_session_s_use_is_kept_by_the_day() {
     let server = server().await;
     let http = Http::new(&server);
@@ -1086,7 +1066,7 @@ async fn a_session_s_use_is_kept_by_the_day() {
     // earlier today.
     for (days, written) in [(1, true), (-1, true), (0, false)] {
         sqlx::query(
-            "UPDATE account_sessions SET created_at = now() - interval '9 days',
+            "UPDATE account_sessions SET signed_in_at = now() - interval '9 days',
                  used_at = date_trunc('day', now(), 'UTC') - make_interval(days => $1)",
         )
         .bind(days)
@@ -1103,10 +1083,8 @@ async fn a_session_s_use_is_kept_by_the_day() {
         assert_eq!(read().await != before, written, "{days} days ago");
         let days_alone: bool = sqlx::query_scalar(
             "SELECT used_at = date_trunc('day', now(), 'UTC')
-                 AND (NOT $1 OR expires_at = used_at + interval '30 days')
              FROM account_sessions ORDER BY id LIMIT 1",
         )
-        .bind(written)
         .fetch_one(&server.pool)
         .await
         .unwrap();
@@ -1136,34 +1114,6 @@ async fn a_session_s_use_is_kept_by_the_day() {
     let expected = [today, today + day / 2];
     assert!(expected.contains(&listed[1].1), "{listed:?}");
     assert!(listed[1].1 <= now() as i64, "{listed:?}");
-}
-
-#[tokio::test]
-async fn a_session_ends_90_days_after_it_was_made_however_often_used() {
-    let server = server().await;
-    let http = Http::new(&server);
-    let made = password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
-    let token = made.body["token"].as_str().unwrap().to_string();
-    sqlx::query(
-        "UPDATE account_sessions SET created_at = now() - interval '89 days',
-             used_at = now() - interval '1 day'",
-    )
-    .execute(&server.pool)
-    .await
-    .unwrap();
-    assert_eq!(http.get_as("/v1/account/me", &token).await.status, 200);
-    let ends_at_90: bool = sqlx::query_scalar(
-        "SELECT expires_at <= created_at + interval '90 days' FROM account_sessions",
-    )
-    .fetch_one(&server.pool)
-    .await
-    .unwrap();
-    assert!(ends_at_90, "renewal stops at 90 days from the making");
-    sqlx::query("UPDATE account_sessions SET created_at = now() - interval '90 days 1 second'")
-        .execute(&server.pool)
-        .await
-        .unwrap();
-    assert_eq!(http.get_as("/v1/account/me", &token).await.status, 401);
 }
 
 /// Starts a password registration under the setup link and returns the
@@ -1585,6 +1535,9 @@ async fn the_home_stores_its_identity_document_one_version_at_a_time() {
     // whoever looks the account up here.
     assert_eq!(prove(&http, &token, &owner.device).await, 204);
     let moved = document_listing(&owner, "owner@elsewhere.example", 4, &[], &owner.recovery);
+    assert_eq!(put_identity(&http, &token, &moved).await.status, 403);
+    let allowed = signin::allow_move(&http, &token, "owner", "pw", "elsewhere.example").await;
+    assert_eq!(allowed, 204);
     assert_eq!(put_identity(&http, &token, &moved).await.status, 204);
     let served = served_document(&http, "owner").await;
     assert_eq!(
@@ -1880,7 +1833,9 @@ async fn a_removal_ends_sessions_for_devices_the_document_does_not_list() {
     let made = password_register(&http, "owner", "pw", &owner, invite_admission(b"x")).await;
     let laptop = made.body["token"].as_str().unwrap().to_string();
     let address = format!("owner@{DOMAIN}");
-    let phone = SigningKey::generate().public();
+    assert_eq!(prove(&http, &laptop, &owner.device).await, 204);
+    let phone_key = SigningKey::generate();
+    let phone = phone_key.public();
     let phone_token =
         password_login_naming(&http, "owner", "pw", Some(B64.encode(phone.as_bytes())))
             .await
@@ -1890,24 +1845,14 @@ async fn a_removal_ends_sessions_for_devices_the_document_does_not_list() {
             .to_string();
     let listing = document_listing(&owner, &address, 2, &[phone], &owner.recovery);
     assert_eq!(put_identity(&http, &laptop, &listing).await.status, 204);
-    let mint = |token: String, device: PublicKey| {
-        let http = &http;
-        async move {
-            http.send(
-                http.client
-                    .post(format!("{}/v1/account/sessions", http.base))
-                    .bearer_auth(&token)
-                    .json(&json!({ "device_key": B64.encode(device.as_bytes()) })),
-            )
-            .await
-        }
-    };
+    assert_eq!(prove(&http, &phone_token, &phone_key).await, 204);
     let me = |token: String| {
         let http = &http;
         async move { http.get_as("/v1/account/me", &token).await.status }
     };
     // The phone (or whoever took its token) links a device of its own.
-    let minted = mint(phone_token.clone(), SigningKey::generate().public()).await;
+    let new = SigningKey::generate().public();
+    let minted = signin::links(&http, &phone_token, &phone_key, &new).await;
     assert_eq!(minted.status, 200, "{:?}", minted.body);
     let minted = minted.body["token"].as_str().unwrap().to_string();
     assert_eq!(me(minted.clone()).await, 200);
@@ -1925,9 +1870,10 @@ async fn a_removal_ends_sessions_for_devices_the_document_does_not_list() {
     assert_eq!(me(laptop.clone()).await, 200);
     // And no session is made for a removed device, nor for one the
     // document lists (which would outlive the asker's removal).
-    let refused = mint(laptop.clone(), phone).await;
+    let refused = signin::links(&http, &laptop, &owner.device, &phone).await;
     assert_eq!(refused.status, 400, "{:?}", refused.body);
-    let refused = mint(laptop, owner.device.public()).await;
+    let own = owner.device.public();
+    let refused = signin::links(&http, &laptop, &owner.device, &own).await;
     assert_eq!(refused.status, 400, "{:?}", refused.body);
 }
 
@@ -3080,6 +3026,7 @@ async fn a_move_proof_at_the_identity_s_current_home_is_refused() {
     // even once the gateway stores such a document from a sign-in, the
     // identity key alone replaces nothing here.
     let away = document_listing(&alice, "alice@elsewhere.example", 3, &[], &alice.recovery);
+    signin::move_let(&server, "alice", &alice.device, "elsewhere.example").await;
     let (_, signed_in) = Client::login_with(&server, &alice, away.clone()).await;
     signed_in.unwrap();
     assert_eq!(
@@ -3415,7 +3362,14 @@ async fn an_account_takes_a_new_address_only_from_a_device_signed_in_to_it() {
     sign_in(naming(elsewhere, 5, &[theirs])).await;
     assert_eq!(served().await, (here.clone(), 3));
 
-    // The account's own laptop tells of a move, but not of another name here.
+    // Nor from the account's own laptop, until its person showed a way in.
+    laptop
+        .request(publish(naming(elsewhere, 6, &[])))
+        .await
+        .unwrap();
+    assert_eq!(served().await, (here.clone(), 3));
+    signin::move_let(&server, "alice", &alice.device, "elsewhere.example").await;
+    // It then tells of a move, but not of another name here.
     laptop
         .request(publish(naming(&format!("anna@{DOMAIN}"), 6, &[])))
         .await
@@ -3717,13 +3671,10 @@ async fn only_a_listed_device_that_showed_its_key_removes_another() {
     let name = async |device: &SigningKey| {
         let body = json!({ "device_key": B64.encode(device.public().to_vec()) });
         let reply = http.put_as("/v1/account/session", &phones, body).await;
-        assert_eq!(reply.status, 200, "{:?}", reply.body);
-        reply.body["proved"].as_bool().unwrap()
+        (reply.status, reply.body["proved"].clone())
     };
-    assert!(name(&phone).await);
-    assert!(!name(&tablet).await);
-    assert_eq!(remove_device(&http, &phones, &target).await, 403);
-    assert!(!name(&phone).await);
+    assert_eq!(name(&phone).await, (200, json!(true)));
+    assert_eq!(name(&tablet).await.0, 400);
     assert!(!word(&http, &owner, &target).await.removed);
 
     // The person's laptop, once it showed its key, removes a lost phone.
@@ -3772,6 +3723,11 @@ impl Devices<'_> {
     }
 
     async fn moves(&self, token: &str) -> u16 {
+        let to = "elsewhere.example";
+        let allowed = signin::allow_move(self.http, token, "owner", "pw", to).await;
+        if allowed != 204 {
+            return allowed;
+        }
         let body = json!({ "address": "owner@elsewhere.example", "version": 50 });
         let reply = self.http.put_as("/v1/account/move", token, body).await;
         reply.status
@@ -4119,6 +4075,8 @@ async fn only_a_signed_in_device_says_where_the_account_moved_or_stays() {
 
     assert_eq!(say(&B64.encode([7; 32]), 10).await, 401);
     assert_eq!(prove(&http, token, &owner.device).await, 204);
+    let allowed = signin::allow_move(&http, token, "owner", "pw", "elsewhere.example").await;
+    assert_eq!(allowed, 204);
     assert_eq!(say(token, 10).await, 204);
     gateway(at(there, 10)).await;
     assert_eq!(said().await, Some((there.into(), 10)));
@@ -4199,6 +4157,8 @@ async fn an_account_that_moved_here_is_followed_when_it_moves_on() {
     let token = made.body["token"].as_str().unwrap();
     let move_on = async |address: &str, version| {
         let away = document_listing(&alice, address, version, &phone, &alice.recovery);
+        let to = address.split_once('@').unwrap().1;
+        signin::move_let(&server, "alice", &mover.device, to).await;
         let (_, signed_in) = Client::login_with(&server, &mover, away).await;
         signed_in.unwrap();
         served_document(&http, "alice").await.address.to_string()
@@ -4301,6 +4261,7 @@ async fn move_back_after_a_key_change(name: &str, changes: usize) {
     );
 
     // Alice moves away, which this server hears of from her own device.
+    signin::move_let(&server, "alice", &alice.device, "elsewhere.example").await;
     let moved = document_listing(&alice, "alice@elsewhere.example", 3, &[], &alice.recovery);
     let (_, signed_in) = Client::login_with(&server, &alice, moved).await;
     signed_in.unwrap();
@@ -5615,6 +5576,7 @@ async fn deleting_an_account_left_behind_leaves_its_person_a_member() {
     assert_eq!(put.status, 204, "{:?}", put.body);
     joins(&server, &bob, signed_document(&http, "bob").await).await;
     let away = document_listing(&bob, "bob@elsewhere.example", 9, &[], &bob.recovery);
+    signin::move_let(&server, "bob", &bob.device, "elsewhere.example").await;
     Client::login_with(&server, &bob, away.clone())
         .await
         .1
@@ -5824,6 +5786,12 @@ async fn a_sign_in_is_told_to_the_others_and_ended_by_a_proved_device() {
     let again = token_of(&again);
     assert_eq!(told(&laptop).await.len(), 2);
     assert_eq!(prove(&http, &again, &owner.device).await, 204);
+    assert_eq!(
+        me(&laptop).await,
+        401,
+        "its earlier sign-in ended with that"
+    );
+    let laptop = again.clone();
     assert_eq!(told(&laptop).await.len(), 1, "the thief's alone");
 
     // A device added since is told however often it signs in, and signs no
@@ -6074,11 +6042,9 @@ async fn a_device_back_by_a_link_is_named_in_the_notice_and_not_told_itself() {
     assert_eq!(prove(&http, &tablets, &tablet).await, 204);
 
     // The laptop links it under a key made for that.
-    let under = key(&SigningKey::generate());
-    let asked = json!({ "device_key": under });
-    let reply = http
-        .post_json_as("/v1/account/sessions", &laptop, asked)
-        .await;
+    let under_key = SigningKey::generate();
+    let under = key(&under_key);
+    let reply = signin::links(&http, &laptop, &owner.device, &under_key.public()).await;
     let phones = token_of(&reply);
     let told = async |token: &str| notices(&http, token, "sign-in").await;
     assert_eq!(told(&tablets).await[0]["device_key"], json!(under));
@@ -6193,10 +6159,14 @@ async fn a_password_change_is_told_though_the_session_that_made_it_signs_out_mea
         async move { password_change(&http, &token, "ada", "old", "new").await }
     });
     until_waiting(&server, 1).await;
-    let out = http.post_as("/v1/account/sign-out", &thiefs).await;
-    assert_eq!(out.status, 204, "{:?}", out.body);
+    let leaving = tokio::spawn({
+        let http = Http::new(&server);
+        async move { http.post_as("/v1/account/sign-out", &thiefs).await }
+    });
+    until_waiting(&server, 2).await;
     hold.commit().await.unwrap();
     assert_eq!(changing.await.unwrap().status, 204);
+    assert_eq!(leaving.await.unwrap().status, 204);
     assert_eq!(notices(&http, hers, "password").await.len(), 1);
 }
 

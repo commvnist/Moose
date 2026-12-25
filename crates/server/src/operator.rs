@@ -99,6 +99,7 @@ pub async fn suspend(pool: &PgPool, name: &str) -> Result<(), Refusal> {
         .bind(name)
         .execute(&mut *tx)
         .await?;
+    crate::account::signin::drop_password(&mut tx, name).await?;
     ended(&mut tx, &keys).await?;
     tx.commit().await?;
     Ok(())
