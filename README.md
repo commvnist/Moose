@@ -145,9 +145,11 @@ is wrong, and every setting.
   app icon for **Servers and invites**, where you also take a server off the
   list. See [android/README.md](android/README.md).
 
-The desktop and Android apps sign in with a password; passkeys are web
-only for now. With only a passkey, sign in with it in a browser and link the
-app from there, or set a password under Settings › Account. Releases from 0.9 on have both, except for macOS; their READMEs
+The desktop app signs in with a password only. With only a passkey, sign in
+with it in a browser and link the app from there, or set a password under
+Settings › Account. The Android app takes passkeys from Android 14 on.
+Both apps can install their own updates, if you let them
+([record 0019](docs/adr/0019-updates-that-install-themselves.md)). Releases from 0.9 on have both, except for macOS; their READMEs
 say how to install them, and how to build them from source.
 
 ## What Moose can't do

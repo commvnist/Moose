@@ -200,13 +200,23 @@ phone's old entry under Settings › Devices.
 
 ### When a newer version is out
 
-The app says so once for each version, and offers to open the releases page in
-the browser. It downloads and installs nothing. Without a network it says
-nothing and asks again when you next open it.
+The app says so once for each version, and can install it: in the window
+**Updates**, which opens from that notice, from Settings, and by a long press on
+the app's icon. There you choose whether new versions install by themselves. It
+is off until you turn it on. Android asks once whether Moose may install
+apps; before Android 12 it asks for each update.
 
-To know, it asks `github.com` which release is the newest when you open it.
-Once it has the answer, and you have closed the notice if there was one, it
-doesn't ask again for a day. GitHub learns what it learns from the desktop app
+By itself a version is installed once this phone has seen it on the releases
+page, unchanged, for three days (one day if the release is marked urgent), on
+Wi-Fi, and while you aren't using Moose. **Install now** skips only the wait.
+The app takes only a file that is the release's by its signed list of hashes
+(checked from Android 13 on, `Releases.java`) and by the certificate above
+(`AppUpdate.java`); Android checks the certificate again. One that failed isn't
+tried again by itself, and the window says why. Why it is done this way:
+[record 0019](../docs/adr/0019-updates-that-install-themselves.md).
+
+To know, it asks `github.com` once a day which release is the newest, also
+while the app is closed (`UpdateJob.java`). GitHub learns what it learns from the desktop app
 ([desktop/README.md](../desktop/README.md#when-a-newer-version-is-out)): your
 IP address, and that someone there uses Moose. Only a release asks: a debug
 build, or one signed with a key of your own, couldn't be updated by a release.

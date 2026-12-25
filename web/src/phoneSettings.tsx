@@ -9,6 +9,21 @@ import { Setting } from "./Manage";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice } from "./ui/Notice";
 
+const updates = (globalThis as { mooseUpdates?: { open(): void } }).mooseUpdates;
+
+/// Opens the app's own window about its updates, which alone can change
+/// anything about them. Null outside the Android app.
+export function AppUpdates() {
+  if (!updates) return null;
+  return (
+    <Setting name="App updates" about="Whether new versions install by themselves.">
+      <button type="button" onClick={() => updates.open()}>
+        Open…
+      </button>
+    </Setting>
+  );
+}
+
 /// Opening this device with a finger or face, beside its PIN or password.
 /// Null where that isn't asked for at each start, and where the phone can't.
 export function FingerprintLock({ client, state, onChanged }: { client: Client; state: LockState; onChanged: () => unknown }) {

@@ -85,6 +85,9 @@ public class MainActivity extends BridgeActivity {
         bridge.getWebView().addJavascriptInterface(new FilesBridge(saves), "mooseFiles");
         bridge.getWebView().addJavascriptInterface(call, "mooseCall");
         WebView view = bridge.getWebView();
+        if (Updates.isRelease(this)) view.addJavascriptInterface(new UpdatesBridge(() -> view.post(() -> {
+            if (Routes.isAppPage(view.getUrl())) Updates.open(this);
+        })), "mooseUpdates");
         view.addJavascriptInterface(new ServersBridge(view::getUrl, servers::remember, servers::forget, to -> client.open(view, setupPage(to)), view::post), "mooseServers");
         // Capacitor loads the bare setup page whenever the activity is made,
         // also when Android recreates it.

@@ -24,7 +24,7 @@ import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
 import { phoneMove } from "./phoneMove";
 import { phonePasskey } from "./phonePasskey";
-import { FingerprintLock } from "./phoneSettings";
+import { AppUpdates, FingerprintLock } from "./phoneSettings";
 import { canPreview, setPreviewSetting, usePreviewSetting } from "./previews";
 import { NewRecoveryKey, ProfileSettings } from "./profiles";
 import type { HomeScreen, KeyStoreState, LockState, Request, Screen, ServerTab, SignedIn, SystemState } from "./protocol";
@@ -191,6 +191,7 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
         </button>
       </Setting>
       <h4 className="dialog-section">This device</h4>
+      <AppUpdates />
       <Setting name="Sign out" about="Deletes what is kept here. Your account stays.">
         <button type="button" aria-label="Sign out of this device…" onClick={() => setOpen("out")}>
           Sign out…

@@ -150,6 +150,15 @@ what this prints with the installer's line in `SHA256SUMS`:
 certutil -hashfile moose-windows-x64.exe SHA256
 ```
 
+The apps make these checks themselves before they install an update of their own
+([record 0019](adr/0019-updates-that-install-themselves.md)): the desktop app
+always, the Android app the signature from Android 13 on.
+
+Google plans to let phones that have its services install only apps whose
+developer registered with it. Moose isn't registered. Where a phone refuses the
+app for that, Moose says so, and the version you have goes on
+working.
+
 Android checks by itself that an update is signed by the same key as the app
 it replaces ([android/README.md](../android/README.md#install-and-update)).
 
@@ -265,7 +274,10 @@ fills up. The Android app goes by that rule (`Room.java`, and
    the last release if there is one, and `moose-windows-x64.exe` on Windows. In
    each, open the app, sign in and send a message. No check does this: they run
    the desktop app on Linux only, and build the Android app without opening it.
-5. Publish every file in that folder on the tag's GitHub release, with the
+5. From 0.16 on, apps and servers install this by themselves, three days after
+   they first see it. To stop a release, delete it and its files from the page
+   within that time: a newer one alone doesn't stop it.
+   Publish every file in that folder on the tag's GitHub release, with the
    changelog's section as its notes, and mark it as the latest release.
    Never publish other files under a version that was published: make a new
    version.
