@@ -686,6 +686,37 @@ fn a_group_conversation_pauses_even_where_everyone_may_view() {
 }
 
 #[test]
+fn others_read_where_someone_but_the_two_of_them_does() {
+    let (owner, one, mut log) = community();
+    let text = |name: &str| {
+        Change::CreateChannel(pb::CreateChannel {
+            kind: pb::ChannelKind::Text as i32,
+            name: name.into(),
+            ..Default::default()
+        })
+    };
+    log.by(&owner, text("chat"));
+    let chat = *log.state.channels.keys().next().unwrap();
+    assert!(!others_read(&log.state, chat, &one.id(), 0));
+    let two = Person::new();
+    log.admit(&owner, &two);
+    assert!(others_read(&log.state, chat, &one.id(), 0));
+    // For the owner, either of them alone is another.
+    assert!(others_read(&log.state, chat, &owner.id(), 0));
+    let hide = Change::SetOverwrite(pb::SetOverwrite {
+        target: Some(pb::set_overwrite::Target::Channel(chat)),
+        subject: Some(pb::set_overwrite::Subject::Member(two.id().to_vec())),
+        allow: 0,
+        deny: Permissions::VIEW_CHANNEL.0,
+    });
+    log.by(&owner, hide);
+    assert!(!others_read(&log.state, chat, &one.id(), 0));
+    assert_eq!(other_moderators(&log.state, &one.id()), 0);
+    make_moderator(&mut log, &owner, &two);
+    assert_eq!(other_moderators(&log.state, &one.id()), 1);
+}
+
+#[test]
 fn a_new_owner_counts_from_taking_over_and_the_owner_before_no_more() {
     let (owner, bob, mut log) = community();
     let before = attested(&log, &owner, 5000);

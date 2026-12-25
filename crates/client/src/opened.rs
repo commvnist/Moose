@@ -315,11 +315,12 @@ impl Engine {
         waited.into_iter().filter(|ch| !still(ch)).collect()
     }
 
-    /// Whether `next`, queued in `channel`, waits for the person: words
-    /// they wrote. A deletion takes words away, an edit of a message deleted
+    /// Whether `next`, queued in `channel`, waits for the person, or for
+    /// somebody in charge ([`Engine::owner_away`]): words they wrote. A
+    /// deletion takes words away, an edit of a message deleted
     /// since says none, and the rest carries none.
     pub(crate) fn waits_for_person(&self, channel: Id, next: &Outgoing) -> bool {
-        self.opening(channel).is_some()
+        (self.opening(channel).is_some() || self.waits_for_owner(channel))
             && matches!(next, Outgoing::Text(text)
                 if text.deletes.is_empty() && !self.says_nothing(channel, text))
     }

@@ -4,8 +4,12 @@
 //! log head it holds; the server keeps each member's latest. A server that
 //! hides a kick from some members must also hide every moderator's
 //! attestation from them, so a member that hears from neither the owner nor
-//! two other moderators for a day is warned, and after a week sending pauses in channels @everyone
-//! can't view, where a hidden kick would let a removed member read.
+//! two other moderators for a day is told, and after a week what they write
+//! in channels @everyone can't view, where a hidden kick would let a removed
+//! member read, waits: until they say to send it anyway, or until the owner
+//! or two moderators are seen. An absent owner is far more often on holiday
+//! than hidden, so the person is asked. [`Engine::stop_while_away`] never
+//! sends instead.
 
 use std::collections::BTreeMap;
 
@@ -17,7 +21,7 @@ use moose_core::gossip::{
 use moose_core::keys::PublicKey;
 use moose_proto::v1::{self as pb, Signed, client_frame::Request};
 
-use crate::{Engine, Event, Notice, Pending};
+use crate::{Engine, Event, Notice, Outgoing, Pending};
 
 /// How often this member attests while online (ms).
 const ATTEST_EVERY_MS: u64 = 60 * 60 * 1000;
@@ -28,6 +32,76 @@ const HIDDEN_EVERY_SECONDS: u64 = 20 * 60 * 60;
 /// (ms); past this, trust is judged from those heard, so a server that
 /// never answers can't keep the warning from showing.
 const LOAD_WAIT_MS: u64 = 10_000;
+
+/// What is written in a channel waits, as nobody in charge was seen for a
+/// week.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Away {
+    /// When the owner or two others in charge had last been seen, or this
+    /// member joined (Unix seconds).
+    pub since: u64,
+    /// The person chose to wait for them.
+    pub waits: bool,
+    /// Something this person wrote waits now: until then nobody is asked.
+    pub holds: bool,
+    /// The person may send anyway.
+    pub asks: bool,
+}
+
+/// What this device knows of who is in charge, as the app shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InCharge {
+    /// How far the log is trusted for it.
+    pub trust: Trust,
+    /// When the owner or two others in charge were last seen, or this member
+    /// joined (Unix seconds).
+    pub since: u64,
+    /// How many others could stand in for the owner, two of them together.
+    pub moderators: usize,
+    /// The person chose never to send while none was seen for a week, and to
+    /// be warned before ([`Engine::stop_while_away`]).
+    pub strict: bool,
+}
+
+/// What the person chose in one channel: it stands while nobody in charge is
+/// seen later than `since`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Answer {
+    since: u64,
+    send: bool,
+}
+
+/// The person's choices about sending while nobody in charge is seen.
+#[derive(Debug, Default)]
+pub(crate) struct AwayAnswers {
+    by_channel: BTreeMap<Id, Answer>,
+    /// Nothing is sent meanwhile, whoever reads there.
+    never: bool,
+}
+
+impl AwayAnswers {
+    pub(crate) fn restored(state: &pb::ClientState) -> Self {
+        let answers = state.away_answers.iter();
+        let answers = answers.map(|a| {
+            let (since, send) = (a.since, a.send);
+            (a.channel, Answer { since, send })
+        });
+        Self {
+            by_channel: answers.collect(),
+            never: false,
+        }
+    }
+
+    pub(crate) fn save(&self, state: &mut pb::ClientState) {
+        let answers = self.by_channel.iter();
+        let answers = answers.map(|(&channel, a)| pb::AwayAnswer {
+            channel,
+            since: a.since,
+            send: a.send,
+        });
+        state.away_answers = answers.collect();
+    }
+}
 
 /// Attestation state of one connection.
 #[derive(Debug, Default)]
@@ -269,7 +343,15 @@ impl Engine {
             if self.attestations.shown.is_some() || trust != Trust::Fine {
                 self.events.push(Event::Notice(Notice::Trust(trust)));
             }
+            let paused = self.attestations.shown == Some(Trust::Paused);
             self.attestations.shown = Some(trust);
+            if trust != Trust::Paused && !self.away.by_channel.is_empty() {
+                self.away.by_channel.clear();
+                self.keep(crate::Keep::State);
+            }
+            if paused {
+                self.sync_queued();
+            }
         }
     }
 
@@ -287,6 +369,11 @@ impl Engine {
     /// Texts held for the stored attestations go (or fail) now.
     fn trust_loaded(&mut self) {
         self.attestations.loaded = true;
+        self.sync_queued();
+    }
+
+    /// Has each channel with something queued send what may go now.
+    fn sync_queued(&mut self) {
         let queued: Vec<Id> = self
             .channels
             .iter()
@@ -298,30 +385,110 @@ impl Engine {
         }
     }
 
-    /// Whether sending in `channel` waits for a moderator. Not before the
-    /// stored attestations have loaded: a text queued meanwhile is checked
-    /// when it is sealed.
-    pub(crate) fn paused_for_moderator(&self, channel: Id) -> bool {
+    /// Whether what is written in `channel` waits for the person or for
+    /// somebody in charge. Not before the stored attestations have loaded: a
+    /// text queued meanwhile is checked when it is sealed.
+    pub(crate) fn waits_for_owner(&self, channel: Id) -> bool {
         if !self.attestations.loaded {
             return false;
         }
-        match (self.trust(), &self.community) {
-            (Some(trust), Some(c)) => gossip::sending_paused(c, channel, trust),
-            _ => false,
+        let (Some(trust), Some(c)) = (self.trust(), &self.community) else {
+            return false;
+        };
+        if !gossip::sending_paused(c, channel, trust) {
+            return false;
         }
+        let since = self.in_charge_seen();
+        let sends = |a: &Answer| a.send && since.is_some_and(|since| since <= a.since);
+        self.away.never
+            || (gossip::others_read(c, channel, &self.identity(), self.now)
+                && !self.away.by_channel.get(&channel).is_some_and(sends))
+    }
+
+    /// Why what is written in `channel` waits for somebody in charge, if it
+    /// does.
+    pub fn owner_away(&self, channel: Id) -> Option<Away> {
+        if !self.waits_for_owner(channel) {
+            return None;
+        }
+        let since = self.in_charge_seen()?;
+        let answer = self.away.by_channel.get(&channel);
+        Some(Away {
+            since,
+            waits: answer.is_some_and(|a| !a.send && since <= a.since),
+            holds: self.holds_own(channel),
+            asks: !self.away.never,
+        })
+    }
+
+    /// Whether something waits in `channel` that the person wrote; a webhook's
+    /// post this device passes on isn't theirs.
+    fn holds_own(&self, channel: Id) -> bool {
+        let queued = self.channels.get(&channel).into_iter();
+        let own = |o: &Outgoing| matches!(o, Outgoing::Text(t) if t.relay.is_none());
+        queued
+            .flat_map(|ch| &ch.outbox)
+            .any(|o| own(o) && self.waits_for_person(channel, o))
+    }
+
+    /// The person's answer in `channel`, where [`Engine::owner_away`] asked
+    /// with this `since`: to send what waits there, and what they write next,
+    /// or to have it wait. It stands until somebody in charge is seen.
+    pub fn answer_away(&mut self, channel: Id, since: u64, send: bool, now_ms: u64) {
+        self.set_time(now_ms);
+        let asked = self.owner_away(channel);
+        if asked.is_none_or(|a| a.since != since || !a.asks) {
+            return;
+        }
+        self.away.by_channel.insert(channel, Answer { since, send });
+        self.keep(crate::Keep::State);
+        self.events.push(Event::CommunityChanged);
+        self.sync_channel(channel);
+        self.pump();
+    }
+
+    /// Whether nothing is sent, and nobody asked, while the owner or two
+    /// moderators haven't been seen for a week. Not kept: the app says so
+    /// each time it opens the engine, and when the person changes it.
+    pub fn stop_while_away(&mut self, never: bool) {
+        if self.away.never == never {
+            return;
+        }
+        self.away.never = never;
+        self.events.push(Event::CommunityChanged);
+        self.sync_queued();
+        self.pump();
+    }
+
+    /// What is known of who is in charge; nothing before the stored
+    /// attestations have loaded.
+    pub fn in_charge(&self) -> Option<InCharge> {
+        let c = self.community.as_ref()?;
+        Some(InCharge {
+            trust: self.trust().filter(|_| self.attestations.loaded)?,
+            since: self.in_charge_seen()?,
+            moderators: gossip::other_moderators(c, &self.identity()),
+            strict: self.away.never,
+        })
+    }
+
+    /// When the owner or two others in charge were last seen, as far as this
+    /// member could have heard: not before they joined.
+    fn in_charge_seen(&self) -> Option<u64> {
+        let c = self.community.as_ref()?;
+        let me = self.identity();
+        let joined = c.members.get(&me)?.joined_at;
+        let heard = self.attestations.heard();
+        let last = moderator_last_seen(c, &self.log, &heard, &me, self.now);
+        Some(last.unwrap_or(joined).max(joined))
     }
 
     /// When the trust could next change or an attestation is due (ms).
     pub(crate) fn trust_wakeup(&self) -> Option<u64> {
-        let c = self.community.as_ref()?;
         if !self.member {
             return None;
         }
-        let joined = c.members.get(&self.identity())?.joined_at;
-        let heard = self.attestations.heard();
-        let since = moderator_last_seen(c, &self.log, &heard, &self.identity(), self.now)
-            .unwrap_or(joined)
-            .max(joined);
+        let since = self.in_charge_seen()?;
         let change = [WARN_AFTER_SECONDS, PAUSE_AFTER_SECONDS]
             .into_iter()
             .map(|after| (since + after + 1) * 1000)

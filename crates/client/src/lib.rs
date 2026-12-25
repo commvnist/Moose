@@ -51,7 +51,8 @@ pub use place::{Awaits, Place};
 use place::{Outside, Restarts};
 pub use restored::Restored;
 use restored::Restoring;
-use trust::Attestations;
+use trust::{Attestations, AwayAnswers};
+pub use trust::{Away, InCharge};
 use unanswered::Asked;
 
 use moose_core::community::{
@@ -189,10 +190,6 @@ const MAX_EARLY: usize = 500;
 /// the answer only for its connection and asks again on its next one, so
 /// older requests are left.
 const KEYRING_REQUEST_FRESH: u64 = 3_600;
-/// Why nothing is sent in a restricted channel after a week without the
-/// owner's attestation or two other moderators'.
-const PAUSED: &str =
-    "Sending is paused here until the owner or two other moderators have been online.";
 /// What a person is told before a deletion goes signed in.
 const TELLS_SERVER: &str = "Deleting it now tells the server that you wrote it, which it may not know. Delete it again if that's all right.";
 /// Why an edit wasn't saved whose message was then deleted, but stayed.
@@ -612,8 +609,8 @@ pub enum Notice {
     Equivocated { identity: PublicKey },
     /// How far moderators' attestations let the log be trusted, when it
     /// changes: Warn is "This server hasn't shown recent activity from the
-    /// owner or two other moderators"; Paused also pauses sending in channels
-    /// @everyone can't view.
+    /// owner or two other moderators"; Paused also has what is written in
+    /// channels @everyone can't view wait ([`Engine::owner_away`]).
     Trust(Trust),
 }
 
@@ -1856,6 +1853,7 @@ pub struct Engine {
     /// This device's texts hubs took lately, newest last, at most
     /// `SENT_KEPT`: sent again if a split drops them.
     sent: VecDeque<SentText>,
+    away: AwayAnswers,
     /// As this server's last Ready said.
     hub_clears: bool,
     door: String,
@@ -1997,6 +1995,7 @@ impl Engine {
             hub_clears: false,
             door: String::new(),
             openings: Box::default(),
+            away: AwayAnswers::default(),
             statuses: Box::default(),
             server_clock: ServerClock::default(),
             opened_recent: VecDeque::new(),
@@ -2892,6 +2891,7 @@ impl Engine {
 
     /// The oldest log sequence a commit or welcome this device may yet
     /// judge can name: the head of each group it holds (a commit never winds
+        self.away.save(&mut state);
     /// a group back), or 0 if it reads a channel it holds no group for (a
     /// welcome there may name any head since it was listed) or holds no
     /// group at all.
@@ -2936,6 +2936,7 @@ impl Engine {
             Ok(SigningKey::from_seed(&seed))
         };
         let keys = Keys {
+        let away = AwayAnswers::restored(&state);
             identity: seed(&state.identity_seed)?,
             device: seed(&state.device_seed)?,
             document: state.document.ok_or(ClientError::Malformed)?,
@@ -2989,6 +2990,7 @@ impl Engine {
             let _ = engine.take_entry(entry);
         }
         let me = engine.identity();
+        engine.away = away;
         (engine.openings).replayed(engine.community.as_ref(), &me);
         engine.fetching_entries = false;
         engine.statuses_were_seen(&state.statuses_seen);
@@ -4237,6 +4239,9 @@ impl Engine {
 
     /// The server stores `edit` as message `id`: a deletion of the message
     /// it edits that waits here takes it back too. `sealed`: the server
+            if self.waits_for_owner(channel) {
+                self.events.push(Event::CommunityChanged);
+            }
     /// wasn't told who sent it, so nor may that deletion say so unasked.
     /// `said`: it is stored with its words, which stand should the deletion
     /// not go through.
@@ -4341,8 +4346,6 @@ impl Engine {
             Some(HIDING.into())
         } else if self.is_reading() {
             Some(READING.into())
-        } else if self.paused_for_moderator(channel) {
-            Some(PAUSED.into())
         } else if !text.deletes.is_empty() {
             // A deletion takes words away: what holds back a text (automod,
             // slow mode) doesn't hold it.
@@ -4377,6 +4380,10 @@ impl Engine {
     }
 
     /// Has the app keep `text` as it now waits in `channel`, in the place of
+        if self.waits_for_owner(channel) {
+            // The person is asked, now that something waits.
+            self.events.push(Event::CommunityChanged);
+        }
     /// what it was to keep of it before.
     fn keep_queued(&mut self, channel: Id, text: pb::QueuedText) {
         let same = |q: &&mut pb::QueuedSince| {
@@ -4730,6 +4737,7 @@ impl Engine {
             let queued = ch.outbox.iter().any(
                 |o| matches!(o, Outgoing::Text(t) if t.relay.is_some_and(|(_, id)| id == post.id)),
             );
+                && !self.waits_for_owner(post.channel)
             if ours && !queued {
                 ch.outbox.push_back(Outgoing::Text(Queued {
                     lasting: Lasting::text(community.message_timer),
@@ -9106,7 +9114,6 @@ impl Engine {
         };
         let gossip = self.log.last().cloned();
         let on_hold = self.sending_held();
-        let paused = self.paused_for_moderator(channel);
         let awaiting = self.awaiting_trust(channel);
         let names_key = self.first_names_key();
         let group = self.slots[&slot].group.as_ref().expect("checked above");
@@ -9129,12 +9136,6 @@ impl Engine {
         if self.gossip.hiding {
             if let Some(Outgoing::Text(text)) = ch.outbox.pop_front() {
                 self.give_up_text(channel, &text, HIDING);
-            }
-            return self.send_next(slot);
-        }
-        if paused && matches!(next, Outgoing::Text(_)) {
-            if let Some(Outgoing::Text(text)) = ch.outbox.pop_front() {
-                self.give_up_text(channel, &text, PAUSED);
             }
             return self.send_next(slot);
         }
