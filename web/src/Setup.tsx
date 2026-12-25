@@ -1,36 +1,31 @@
 // What is left to do after someone signs up or sets a server up: one small
 // card at the foot of the lists, whose steps open a dialog each.
 
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import { calls, useCall } from "./calls/live";
 import { date } from "./dates";
 import { CopyIcon } from "./icons";
-import { atRisk } from "./keep";
+import { atRisk, forgetsUnvisited } from "./keep";
+import { saveFile } from "./log/opened";
 import { act, roleName, type Community } from "./Manage";
+import { APP } from "./name";
 import { useShownNotice } from "./notices";
 import { Cancelled, openWithPasskey } from "./passkey";
 import { P } from "./permissions";
 import type { Action, Role, Screen } from "./protocol";
+import { endsAlike, goesSoon, keyText, printText } from "./savedKey";
 import { client } from "./session";
 import { openSettings } from "./Settings";
-import { useOnePane } from "./steps";
+import { inPhoneApp } from "./system";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, Told, say } from "./ui/Notice";
 import { nameInList } from "./unnamed";
 
-type Step = "lost" | "recovery" | "call" | "data" | "invite" | "admin";
+type Step = "call" | "data" | "invite" | "admin";
 
 const WORDS: Record<Step, { about: string; open: string }> = {
-  lost: {
-    about: "This device can't show your recovery key any more. If you never saved it, nobody can make you another: keep your password or passkey safe, and stay signed in on a second device.",
-    open: "Open settings",
-  },
-  recovery: {
-    about: "Save your recovery key: it's the only way back in if you lose your password or passkey.",
-    open: "Show key",
-  },
   call: { about: "Check that people can call each other here.", open: "Test a call" },
   data: {
     about: "Your browser may delete the messages kept on this device. See how to keep them.",
@@ -45,9 +40,6 @@ const WORDS: Record<Step, { about: string; open: string }> = {
 const KEPT = "moose.setup";
 const DAY_MS = 24 * 60 * 60 * 1000;
 const LATER_MS = 7 * DAY_MS;
-/// How long before this device drops the recovery key the card comes back,
-/// whatever "Later" said; "Later" then puts it off for a day.
-const LAST_MS = 7 * DAY_MS;
 /// Set once the step about this device's data was opened or put away.
 const DATA_SEEN = "moose.dataSeen";
 /// How long a community is new: one its owner keeps to themself isn't
@@ -68,9 +60,6 @@ function adminSeen(): string[] {
 /// Whether `role` makes who has it an administrator.
 const administers = (role: Role) => !role.everyone && (BigInt(role.permissions) & P.administrator) !== 0n;
 
-/// Whether this device drops the recovery key within days.
-const goesSoon = (screen: Screen) => screen.recoveryState === "plain" && screen.recoveryUntil - Date.now() <= LAST_MS;
-
 function dataWasSeen(): boolean {
   try {
     return localStorage.getItem(DATA_SEEN) !== null;
@@ -79,19 +68,17 @@ function dataWasSeen(): boolean {
   }
 }
 
-/// `last`: until when it is put off in the recovery key's last days.
 interface Kept {
   until: number;
-  last: number;
   steps: Step[];
 }
 
 function kept(): Kept {
   try {
-    const { until, last, steps } = JSON.parse(localStorage.getItem(KEPT) ?? "{}");
-    return { until: Number(until) || 0, last: Number(last) || 0, steps: Array.isArray(steps) ? steps : [] };
+    const { until, steps } = JSON.parse(localStorage.getItem(KEPT) ?? "{}");
+    return { until: Number(until) || 0, steps: Array.isArray(steps) ? steps.filter((s) => s in WORDS) : [] };
   } catch {
-    return { until: 0, last: 0, steps: [] };
+    return { until: 0, steps: [] };
   }
 }
 
@@ -105,30 +92,13 @@ function keep(next: Kept) {
   }
 }
 
-/// Has what can wait (`.banner.waits`) wait for the card above a phone's
-/// messages, so that both don't take their room.
-function GoesFirst() {
-  useLayoutEffect(() => {
-    document.documentElement.dataset.setup = "above";
-    return () => {
-      delete document.documentElement.dataset.setup;
-    };
-  }, []);
-  return null;
-}
-
-/// "Later" puts the card off for a week on this device. The recovery key
-/// stays at hand under Settings › Privacy and security meanwhile.
-///
-/// An owner is asked again even once only the copy that their password opens
-/// is left: nobody can bring a community's owner back.
+/// "Later" puts the card off for a week on this device.
 ///
 /// Inviting people is a step for an owner still alone in a new community;
-/// `onInvite` opens its dialog. `above` is the card above a phone's
-/// messages, for the recovery key alone: the lists are a screen away there.
-export function SetupCard({ screen, onInvite, above }: { screen: Screen; onInvite?: () => void; above?: boolean }) {
+/// `onInvite` opens its dialog.
+export function SetupCard({ screen, onInvite }: { screen: Screen; onInvite?: () => void }) {
   const [open, setOpen] = useState<Step | null>(null);
-  const [{ until, last, steps }, setKept] = useState(kept);
+  const [{ until, steps }, setKept] = useState(kept);
   useEffect(() => {
     const again = () => setKept(kept());
     addEventListener(KEPT, again);
@@ -139,10 +109,10 @@ export function SetupCard({ screen, onInvite, above }: { screen: Screen; onInvit
     screen.callCheck && screen.view?.member
       ? (screen.view.community?.channels.find((c) => c.kind === "voice" && c.canConnect) ?? null)
       : null;
-  const phone = useOnePane();
   const [data, setData] = useState(false);
   useEffect(() => {
-    if (!dataWasSeen()) void atRisk().then(setData);
+    // Safari's is a notice of its own (RecoveryNotices.tsx).
+    if (!forgetsUnvisited && !dataWasSeen()) void atRisk().then(setData);
   }, []);
   const dataSeen = () => {
     setData(false);
@@ -156,8 +126,6 @@ export function SetupCard({ screen, onInvite, above }: { screen: Screen; onInvit
   const community = screen.view?.member ? screen.view.community : null;
   const people = community?.members.filter((m) => !m.bot && !m.former) ?? [];
   const owns = people.some((m) => m.owner && m.id === screen.view?.me);
-  if (screen.recoveryLost) left.push("lost");
-  if (screen.recoveryState === "plain" || (screen.recoveryState === "copy" && owns)) left.push("recovery");
   if (voice) left.push("call");
   const alone = people.length === 1 && people[0].owner && people[0].joinedAt * 1000 > Date.now() - NEW_MS;
   if (data) left.push("data");
@@ -180,46 +148,36 @@ export function SetupCard({ screen, onInvite, above }: { screen: Screen; onInvit
     setKept(next);
   }, [now, known]);
   // Counted on every page, offered on the community's own.
-  const ending = step === "recovery" && goesSoon(screen);
-  const ofKey = step === "recovery" || step === "lost";
-  const waits = step !== "lost" && (ending ? last : until) > Date.now();
-  if (!step || (step === "invite" && !onInvite) || (above && (!phone || !ofKey)) || ((waits || urgent) && !open)) return null;
+  if (!step || (step === "invite" && !onInvite) || ((until > Date.now() || urgent) && !open)) return null;
   const later = () => {
-    const next = ending ? { until, last: Date.now() + DAY_MS, steps } : { until: Date.now() + LATER_MS, last, steps };
+    const next = { until: Date.now() + LATER_MS, steps };
     keep(next);
     setKept(next);
   };
-  const lostSeen = () => void client.request({ op: "copyEndSeen" }).catch((e: Error) => say(e.message));
   /// Puts away a step that needn't be done.
   const hide =
-    step === "lost"
-      ? lostSeen
-      : step === "data"
-        ? dataSeen
-        : step === "admin"
-          ? () => {
-              const next = [...adminSeen(), screen.host];
-              setNoAdmin(next);
-              try {
-                localStorage.setItem(ADMIN_SEEN, JSON.stringify(next));
-              } catch {
-                // Storage may be off: the step then comes back at the next visit.
-              }
+    step === "data"
+      ? dataSeen
+      : step === "admin"
+        ? () => {
+            const next = [...adminSeen(), screen.host];
+            setNoAdmin(next);
+            try {
+              localStorage.setItem(ADMIN_SEEN, JSON.stringify(next));
+            } catch {
+              // Storage may be off: the step then comes back at the next visit.
             }
-          : null;
+          }
+        : null;
   const go = () => {
     if (step === "invite") onInvite?.();
-    else if (step === "lost") {
-      lostSeen();
-      openSettings("keys");
-    } else if (step === "data") {
+    else if (step === "data") {
       dataSeen();
-      openSettings("devices");
+      openSettings("device");
     } else setOpen(step);
   };
   return (
-    <section className={above ? "setup above" : "setup"} aria-label="Finish setting up">
-      {above && <GoesFirst />}
+    <section className="setup" aria-label="Finish setting up">
       <p className="setup-head">
         <strong>Finish setting up</strong>
         {all > 1 && (
@@ -228,12 +186,8 @@ export function SetupCard({ screen, onInvite, above }: { screen: Screen; onInvit
           </span>
         )}
       </p>
-      <p className="muted">
-        {WORDS[step].about}
-        {ending && ` This device keeps it only until ${date(Math.floor(screen.recoveryUntil / 1000))}.`}
-      </p>
+      <p className="muted">{WORDS[step].about}</p>
       <FormEnd quiet action={WORDS[step].open} onAction={go} cancel={hide ? "Hide" : "Later"} onCancel={hide ?? later} />
-      {open === "recovery" && <SaveRecoveryKey screen={screen} onClose={() => setOpen(null)} />}
       {open === "admin" && community && <AppointAdmin screen={screen} community={community} onClose={() => setOpen(null)} />}
       {open === "call" && voice && <CallCheck host={screen.host} voice={voice} onClose={() => setOpen(null)} />}
     </section>
@@ -421,6 +375,8 @@ function ShownKey({ screen, recovery, last, onClose }: { screen: Screen; recover
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copy, setCopy] = useState(false);
+  /// What they type of the key they saved, once they said that they did.
+  const [typed, setTyped] = useState<string | null>(null);
   const plain = screen.recoveryState === "plain";
   const saved = async () => {
     setBusy(true);
@@ -433,6 +389,48 @@ function ShownKey({ screen, recovery, last, onClose }: { screen: Screen; recover
       setBusy(false);
     }
   };
+  const file = () => keyText(recovery, screen.home?.address ?? null);
+  if (typed !== null) {
+    return (
+      <form
+        className="stack"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (endsAlike(typed, recovery)) void saved();
+          else setError("The key doesn't end like that. Look at what you saved, or go back and save it again.");
+        }}
+      >
+        <p>Look at the key where you saved it, and type its last four characters.</p>
+        <label>
+          <span>Last four characters</span>
+          <input
+            value={typed}
+            onChange={(e) => {
+              setTyped(e.target.value);
+              setError(null);
+            }}
+            autoComplete="off"
+            autoCapitalize="characters"
+            spellCheck={false}
+            disabled={busy}
+            data-autofocus
+            autoFocus
+          />
+        </label>
+        {error && <Notice kind="error">{error}</Notice>}
+        <FormEnd
+          action="Done"
+          busy={busy && "Saving…"}
+          disabled={!typed.trim()}
+          cancel="Show the key"
+          onCancel={() => {
+            setTyped(null);
+            setError(null);
+          }}
+        />
+      </form>
+    );
+  }
   if (copy) return <GiveSignIn about="keep a copy on this device that only it opens" action="Keep a copy" onGiven={() => setCopy(false)} onClose={() => setCopy(false)} />;
   return (
     <div className="stack">
@@ -443,22 +441,36 @@ function ShownKey({ screen, recovery, last, onClose }: { screen: Screen; recover
         </Notice>
       )}
       <p>
-        It's the only way back in if you lose your password or passkey, and it locks out a lost device. Keep it
-        somewhere safe and not only on this device, like a password manager.
+        It gets you back in if you lose your password and your devices. Keep it in a password manager, as a file on another
+        device, or on paper.
       </p>
       <code className="recovery-key">{recovery}</code>
-      <CopyButton copying={copying} className="aside" icon={<CopyIcon size={16} />} label="Copy key" />
+      <div className="key-ways">
+        <CopyButton copying={copying} icon={<CopyIcon size={16} />} label="Copy key" />
+        <button
+          type="button"
+          onClick={() =>
+            void saveFile(new Blob([file()], { type: "text/plain" }), `${APP} recovery key.txt`).catch((e: Error) => setError(e.message))
+          }
+        >
+          Save as a file
+        </button>
+        {/* Android's web view can't print. */}
+        {!inPhoneApp && (
+          <button type="button" onClick={() => printText(file())}>
+            Print
+          </button>
+        )}
+      </div>
       {copying.failure}
-      {screen.home && (
-        <p>
-          You sign in as <strong>{screen.home.address}</strong>: keep that with it.
-        </p>
-      )}
+      <p className="muted">
+        Nobody will ever ask you for it. {screen.home && <>Keep your address, {screen.home.address}, with it.</>}
+      </p>
       {!last && (
         <p className="fine">
           {!plain
             ? "This is a copy that your password or passkey opens, so it doesn't help if you lose that."
-            : `Until you say that you've saved it, anyone using this device can see it here. This device keeps it until ${date(Math.floor(screen.recoveryUntil / 1000))}, and nobody can give your account another one after that.${
+            : `This device shows it until ${date(Math.floor(screen.recoveryUntil / 1000))}, or until you've saved it.${
                 screen.recoveryCopied ? " A copy stays that only your password or passkey opens, which doesn't help if you lose that." : ""
               }`}
           {goesSoon(screen) && !screen.recoveryCopied && (
@@ -472,7 +484,7 @@ function ShownKey({ screen, recovery, last, onClose }: { screen: Screen; recover
         </p>
       )}
       {error && <Notice kind="error">{error}</Notice>}
-      <FormEnd action="I've saved it" busy={busy && "Saving…"} onAction={() => void saved()} cancel={last ? "Close" : "Later"} onCancel={onClose} />
+      <FormEnd action="I've saved it" busy={busy && "Saving…"} onAction={() => setTyped("")} cancel={last ? "Close" : "Later"} onCancel={onClose} />
     </div>
   );
 }

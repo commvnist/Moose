@@ -117,6 +117,10 @@ pub enum Kind {
     /// A new sign-in to the account, as with `Account`.
     #[serde(skip_deserializing)]
     SignIn,
+    /// Something about the friends who can give the account back, as with
+    /// `Account`.
+    #[serde(skip_deserializing)]
+    Friends,
 }
 
 impl Kind {
@@ -127,15 +131,16 @@ impl Kind {
 
     /// About the account's safety: these go whatever else holds pushes back.
     pub(crate) fn of_safety(self) -> bool {
-        matches!(self, Kind::Account | Kind::SignIn)
+        matches!(self, Kind::Account | Kind::SignIn | Kind::Friends)
     }
 
-    pub(crate) const EVERY: [Kind; 5] = [
+    pub(crate) const EVERY: [Kind; 6] = [
         Kind::Message,
         Kind::Mention,
         Kind::All,
         Kind::Account,
         Kind::SignIn,
+        Kind::Friends,
     ];
 
     /// The kind `name` names.
@@ -150,6 +155,7 @@ impl Kind {
             Kind::All => "all",
             Kind::Account => "account",
             Kind::SignIn => "sign-in",
+            Kind::Friends => "friends",
         }
     }
 }

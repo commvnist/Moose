@@ -2,7 +2,7 @@
 // there and on the Privacy and security page.
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { afterCard, notices, useShownNotice, type NoticeAction, type NoticeItem } from "./notices";
+import { notices, useShownNotice, type NoticeAction, type NoticeItem } from "./notices";
 import { say } from "./ui/Notice";
 
 /// The buttons of `item`, and the dialog one of them opened. `over`: over the
@@ -64,7 +64,7 @@ export function NoticeBar() {
   }, [item?.id, text]);
   if (!item) return null;
   return (
-    <div ref={bar} className={afterCard(item) ? "banner waits" : "banner"} role="region" aria-label={item.name}>
+    <div ref={bar} className="banner" role="region" aria-label={item.name}>
       <p role={item.level === "act" ? "alert" : "status"}>{item.text}</p>
       <NoticeAnswers key={item.id} item={item} over />
     </div>

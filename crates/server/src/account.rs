@@ -228,7 +228,7 @@ impl Failure {
         Self::new(StatusCode::BAD_REQUEST, ErrorCode::Malformed, message)
     }
 
-    fn malformed() -> Self {
+    pub(crate) fn malformed() -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
             error: ApiError::malformed(),
@@ -811,7 +811,7 @@ fn limit_open(
 }
 
 /// The canonical (lowercase) form of a user name.
-fn check_name(name: &str) -> Result<String, Failure> {
+pub(crate) fn check_name(name: &str) -> Result<String, Failure> {
     address::parse_name(name).map_err(|_| {
         Failure::bad_request(
             "A user name has 1 to 32 lowercase letters, digits, dots, dashes or underscores, starting and ending with a letter or digit.",
@@ -1963,6 +1963,8 @@ pub async fn passkey_login_finish(
             .await?;
     }
     let token = new_session(&mut tx, &name, device).await?;
+    // They can get in without their friends.
+    crate::helpers::end_requests(&mut tx, &name).await?;
     let session = token_hash(&token)?;
     note_sign_in(&mut tx, &name, &session, device).await?;
     tx.commit().await?;
@@ -2097,12 +2099,18 @@ pub async fn password_login_finish(
 /// address, nor shows that two accounts signed in from one place; and hashed
 /// again with a key that isn't in the database (places.rs).
 fn place(app: &App, name: &str, ip: IpAddr) -> Vec<u8> {
+    network_hash(app, name, &community::site(ip))
+}
+
+/// `network` as it is kept for the account `name`, for no copy of the
+/// database to tell.
+pub(crate) fn network_hash(app: &App, name: &str, network: &str) -> Vec<u8> {
     let key = app.server.secret(b"sign-in places");
     let mut mac = HmacSha256::new_from_slice(&key).expect("any key length");
     mac.update(name.as_bytes());
     // Ends the name, which can't hold it.
     mac.update(&[0]);
-    mac.update(community::site(ip).as_bytes());
+    mac.update(network.as_bytes());
     app.places.sealed(&mac.finalize().into_bytes())
 }
 
@@ -2225,6 +2233,8 @@ async fn password_finish(
         _ => return Err(Failure::sign_in_failed()),
     }
     let token = new_session(&mut tx, name, device).await?;
+    // They can get in without their friends.
+    crate::helpers::end_requests(&mut tx, name).await?;
     let session = token_hash(&token)?;
     note_sign_in(&mut tx, name, &session, device).await?;
     tx.commit().await?;
@@ -2453,6 +2463,8 @@ pub async fn recovery_login_finish(
             }
         })?;
     let token = new_session(&mut tx, &name, device).await?;
+    // They can get in without their friends.
+    crate::helpers::end_requests(&mut tx, &name).await?;
     let session = token_hash(&token)?;
     note_sign_in(&mut tx, &name, &session, device).await?;
     tx.commit().await?;
@@ -2525,7 +2537,9 @@ const NOTICES_LISTED: i64 = 20;
 pub struct AccountNotice {
     pub id: i64,
     /// `password`: it was changed. `sign-in`: someone signed in, or a
-    /// device was linked. An app leaves out a kind it doesn't know.
+    /// device was linked. `friends`: they were asked to give the account to a
+    /// new device. `friends-changed`: who can do that was changed. An app
+    /// leaves out a kind it doesn't know.
     pub kind: String,
     /// The device that did it, as its sign-in named itself: a claim, which
     /// nothing proved.
@@ -2614,9 +2628,13 @@ async fn note_sign_in(
     Ok(())
 }
 
-/// Has the account's other devices read its notices again: those connected
-/// now, and those closed through a notification.
 async fn tell_sign_in(app: &App, name: &str, session: &[u8]) {
+    tell_account(app, name, crate::push::Kind::SignIn, session).await;
+}
+
+/// Has the devices of the account but the one of `session` read its notices
+/// again: those connected now, and those closed through a notification.
+pub(crate) async fn tell_account(app: &App, name: &str, kind: crate::push::Kind, session: &[u8]) {
     let identity: Result<Option<Vec<u8>>, _> =
         sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE name = $1")
             .bind(name)
@@ -2628,11 +2646,11 @@ async fn tell_sign_in(app: &App, name: &str, session: &[u8]) {
                 account_changed(app, identity);
             }
         }
-        // Signed in all the same; the others read it when they next look.
-        Err(e) => tracing::warn!(error = %e, "reading whom to tell of a sign-in failed"),
+        // It is done all the same; the others read it when they next look.
+        Err(e) => tracing::warn!(error = %e, "reading whom to tell of an account's notice failed"),
     }
     app.push
-        .wake_account_but(&app.pool, name, crate::push::Kind::SignIn, session)
+        .wake_account_but(&app.pool, name, kind, session)
         .await;
 }
 
@@ -3975,6 +3993,12 @@ pub async fn identity_put(
     .bind(document.recovery.sign_key.as_bytes().as_slice())
     .execute(&mut *tx)
     .await?;
+    if document.recovery != current.recovery || document.address != current.address {
+        crate::helpers::forget(&mut tx, &name).await?;
+    }
+    if document.recovery != current.recovery {
+        crate::helpers::replaced(&mut tx, &name).await?;
+    }
     for listing in [&current, &document] {
         crate::identity::note_listed(&mut tx, listing).await?;
     }
@@ -4163,7 +4187,7 @@ pub async fn rotate_start(
 /// Checks that `signature` (unpadded base64url) is `order` by the recovery
 /// key that `name`'s document pins, for the session that is kept here as
 /// `session`.
-async fn check_order(
+pub(crate) async fn check_order(
     app: &App,
     conn: &mut sqlx::PgConnection,
     name: &str,
@@ -4315,9 +4339,12 @@ pub async fn rotate_finish(
     .bind(record)
     .execute(&mut *tx)
     .await?;
-    // New keys answer whatever was done with the old ones.
-    sqlx::query("DELETE FROM account_notices WHERE name = $1")
+    crate::helpers::forget(&mut tx, &name).await?;
+    // New keys answer whatever was done with the old ones, but not who has
+    // the recovery key, which stays.
+    sqlx::query("DELETE FROM account_notices WHERE name = $1 AND kind <> $2")
         .bind(&name)
+        .bind(crate::helpers::GIVEN)
         .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM passkeys WHERE name = $1")

@@ -24,6 +24,7 @@ final class Notices {
     static final int MESSAGE_ID = 10;
     static final int ACCOUNT_ID = 11;
     private static final int SIGN_IN_ID = 12;
+    private static final int FRIENDS_ID = 16;
     static final int STOPPED_ID = 13;
 
     private final Context context;
@@ -39,6 +40,7 @@ final class Notices {
         String name = place == null ? null : place.name();
         switch (notice.what()) {
             case ACCOUNT -> show(ACCOUNT, ACCOUNT_ID, notice.origin(), null, false, context.getString(R.string.notice_password), context.getString(R.string.notice_not_you));
+            case FRIENDS -> show(ACCOUNT, FRIENDS_ID, notice.origin(), null, false, context.getString(R.string.notice_friends), context.getString(R.string.notice_friends_changed));
             case SIGN_IN -> show(ACCOUNT, SIGN_IN_ID, notice.origin(), null, false, context.getString(R.string.notice_sign_in), context.getString(R.string.notice_not_you));
             case STOPPED -> show(MESSAGES, STOPPED_ID, notice.origin(), null, false, context.getString(R.string.notice_stopped), context.getString(R.string.notice_stopped_why));
             default -> show(MESSAGES, MESSAGE_ID, notice.origin(), place == null ? null : place.place(), place != null && place.conversation(),

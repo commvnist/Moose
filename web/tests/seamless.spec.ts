@@ -345,7 +345,6 @@ async function shot(page: Page, name: string) {
 }
 
 test("an invited friend is at their first message after 2 fields and 4 taps, with nothing in between", async ({ browser }) => {
-  test.fixme(true, "until the lane rec is in");
   test.setTimeout(120_000);
   const world = new World(browser);
   try {
