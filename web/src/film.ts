@@ -141,7 +141,10 @@ function sizeOfEach(b: Uint8Array, kind: string, table: Box[], given: number): T
     if (samples > 0 && bytes > 0) return { bytes: bytes / samples, sure: bytes === samples };
   }
   const plain = PLAIN[entry.kind];
-  if (plain === undefined || version === 2) return { bytes: given, sure: given > 1 };
+  // Compressed, it can take less than the 1 said, and what stands after it
+  // would pass for sound.
+  need(given > 1 || (plain !== undefined && version !== 2));
+  if (plain === undefined || version === 2) return { bytes: given, sure: true };
   const bytes = v.getUint16(entry.from + 16) * (plain || Math.ceil(v.getUint16(entry.from + 18) / 8));
   return { bytes: Math.max(given, bytes), sure: given === bytes };
 }

@@ -178,12 +178,12 @@ test("a film loses its places, times, maker and names, where they stand, and pla
   await expect(clean(whole.subarray(0, whole.length - 200), "video/mp4")).rejects.toBeInstanceOf(Uncleanable);
 });
 
-/// A film with sound that isn't compressed, each sample said to be of `one`
-/// byte or bytes, and what a car's camera puts after it.
-function driven(picture: Buffer, one: number, after: string) {
+/// A film with sound that isn't compressed, or is as `kind` says, each sample
+/// said to be of `one` byte or bytes, and what a car's camera puts after it.
+function driven(picture: Buffer, one: number, after: string, kind = "sowt") {
   const whole = film(picture);
   const sound = Buffer.alloc(400, 5);
-  const sowt = box("sowt", Buffer.alloc(6), u16(1), Buffer.alloc(8), u16(1), u16(16), u32(0), u32(48_000 * 65_536));
+  const sowt = box(kind, Buffer.alloc(6), u16(1), Buffer.alloc(8), u16(1), u16(16), u32(0), u32(48_000 * 65_536));
   const build = (at: number) =>
     box(
       "trak",
@@ -211,6 +211,8 @@ test("what a car's camera hides after sound that isn't compressed goes, or the f
   // Where the samples' size is only said to be 1, more of the sound could follow.
   expect((await clean(driven(picture, 1, ""), "video/mp4")).includes(Buffer.alloc(400, 5))).toBe(true);
   await expect(clean(driven(picture, 1, `freeGPS ${SECRET}`), "video/mp4")).rejects.toBeInstanceOf(Uncleanable);
+  // Compressed as in the 1990s it takes less than it says, whatever follows.
+  for (const kind of ["ima4", "MAC3", "MAC6"]) await expect(clean(driven(picture, 1, "", kind), "video/mp4"), kind).rejects.toBeInstanceOf(Uncleanable);
 });
 
 test("a browser's own recordings are cleaned and play the same", async ({ page }) => {
