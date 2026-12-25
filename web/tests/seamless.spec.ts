@@ -620,12 +620,14 @@ test("a server that gives another key for a friend is found out", async ({ brows
     await ben.getByLabel("Add a friend by their address").fill(`ada@${a.host}`);
     await ben.getByRole("button", { name: "Send request" }).click();
     await ben.getByRole("dialog", { name: "This may be someone else" }).getByRole("button", { name: "Cancel" }).click();
-    await expect(ben.getByRole("region", { name: /^Two keys for / })).toContainText("than the one you know your friend Ada by.");
+    await expect(ben.getByRole("region", { name: /^Two keys for / })).toContainText("Your friend Ada is still the one you added, and nothing was changed.");
     await shot(ben, "3-swaps-a-key");
   } finally {
     await posing.stop();
     await world.end();
   }
+    await ben.setViewportSize({ width: 390, height: 844 });
+    await shot(ben, "3-swaps-a-key-phone");
 });
 
 test("a server that returns older saved lists is found out, and gets the newer ones back", async ({ browser }) => {

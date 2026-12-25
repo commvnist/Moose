@@ -347,7 +347,7 @@ test("a home that gives a key of its own for somebody is found out, as they are 
       await lies();
       await adds(ben, address);
       await asks.getByRole("button", { name: "Cancel" }).click({ timeout: 30_000 });
-      await expect(twoKeys(ben)).toContainText(`${a.host} gives another key for ${address} than the one you know your friend Ada by.`, { timeout: 30_000 });
+      await expect(twoKeys(ben)).toContainText(`Your friend Ada is still the one you added, and nothing was changed. But ${a.host} now gives another key for ${address}: someone may be posing as Ada.`, { timeout: 30_000 });
       await shot(ben, "24-notice");
       await twoKeys(ben).getByRole("button", { name: "Verify…" }).click();
       const which = ben.getByRole("dialog", { name: "Which one is Ada?" });
@@ -608,7 +608,7 @@ test("somebody who took a friend's address is found out by the community, and on
     await comes(ben, invite, "Book club");
     await says(ada, "hello from Ada");
     await says(ben, "hello from Ben");
-    await expect(twoKeys(ben)).toContainText(`Someone called Ada in Book club says they are ${address}, but has another key than your friend Ada.`, { timeout: 60_000 });
+    await expect(twoKeys(ben)).toContainText(`Your friend Ada is still the one you added, and nothing was changed. But someone called Ada in Book club says they are ${address}, with another key: someone may be posing as Ada.`, { timeout: 60_000 });
 
     // Cleo knows neither. She meets the false one in Ben's place, and is asked
     // once she is about to verify one of them. Nothing tells her that Ben
@@ -628,7 +628,7 @@ test("somebody who took a friend's address is found out by the community, and on
     await expect(cleo.getByRole("dialog", { name: "Verify Ada" }).locator(".safety-number")).toBeVisible();
     await cleo.keyboard.press("Escape");
     if (await cleo.getByRole("dialog").count()) await cleo.keyboard.press("Escape");
-    await expect(twoKeys(cleo)).toContainText(`Someone called Ada in Book club says they are ${address}, but has another key than the Ada you know.`, { timeout: 30_000 });
+    await expect(twoKeys(cleo)).toContainText(`The Ada you know is still the same, and nothing was changed. But someone called Ada in Book club says they are ${address}, with another key: someone may be posing as Ada.`, { timeout: 30_000 });
     await shot(cleo, "24-verifying");
     await cleo.setViewportSize({ width: 390, height: 844 });
     await shot(cleo, "24-verifying-phone");
