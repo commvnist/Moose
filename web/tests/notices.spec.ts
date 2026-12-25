@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
-import { NoticeQueue, type Level, type NoticeItem } from "../src/notices";
+import { readdirSync, readFileSync } from "node:fs";
+import { NoticeQueue, ORDER, type Level, type NoticeItem } from "../src/notices";
 import { watchConsole } from "./console";
 
 watchConsole();
@@ -79,4 +80,21 @@ test("a notice ends by itself at its time, and tells whoever shows it", async ()
   now = 20;
   await told;
   expect([notices.shown(), notices.standing()]).toEqual([null, []]);
+});
+
+test("every notice has its place in the order", () => {
+  const src = new URL("../src/", import.meta.url);
+  const unplaced: string[] = [];
+  let seen = 0;
+  for (const file of readdirSync(src).filter((f) => f.endsWith(".tsx"))) {
+    // A notice's id stands right before its level.
+    for (const [, ids] of readFileSync(new URL(file, src), "utf8").matchAll(/\bid: ([^\n]*),\n(?:\s*\/\/[^\n]*\n)*\s*level: "/g)) {
+      for (const [, id] of ids.matchAll(/["`]([a-z-]+)/g)) {
+        seen++;
+        if (!ORDER.includes(id)) unplaced.push(`${file}: ${id}`);
+      }
+    }
+  }
+  expect(unplaced).toEqual([]);
+  expect(seen).toBeGreaterThan(30);
 });

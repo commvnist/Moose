@@ -48,7 +48,7 @@ export interface NoticeItem {
 }
 
 /// Which goes first within a level. Those not named come after, as they came.
-const ORDER = [
+export const ORDER = [
   "storage",
   // Someone else may be taking the account, and there is only so long.
   "friends-given",
@@ -65,6 +65,9 @@ const ORDER = [
   "passkey-added",
   "passkey-removed",
   "new-sign-in",
+  // Another device, or someone with one, changed who can get back in.
+  "friends-changed",
+  "friends-were-asked",
   // What to type to sign in, which a phone shows before the card.
   "renamed",
   // Someone's account may be given away for want of an answer.
@@ -76,13 +79,15 @@ const ORDER = [
   "battery",
   "recovery-key",
   "recovery-key-gone",
-  "friends-changed",
   "friends-ended",
   "friends-few",
   "lock-left",
+  "strict-lock",
   "low-room",
   "server-trouble",
+  "server-needs-owner",
   "no-password",
+  "notifications",
 ];
 
 const place = ({ id }: NoticeItem) => (ORDER.indexOf(id.split(":")[0]) + 1 || ORDER.length + 1);

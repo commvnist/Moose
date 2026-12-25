@@ -101,36 +101,38 @@ export function HelpersSetting({ screen, home, onDistrust }: { screen: Screen; h
         </button>
       </Setting>
       {set && (
-        <ul className="people" aria-label="Friends who can get you back in">
-          {set.friends.map((f, slot) => (
-            <li key={f.identity || slot}>
-              <span className="who">
-                <strong>{f.name}</strong>
-                {f.trouble && f.trouble !== "unverified" && (
-                  <small className="muted">
-                    {TROUBLE[f.trouble]}
-                    {f.trouble === "runs" && ", and still counts until you choose again"}
-                  </small>
-                )}
-                {(f.dropsAt ?? set.dropsAt) !== null && <small className="muted">Goes on {day((f.dropsAt ?? set.dropsAt)!)}</small>}
-              </span>
-              <button type="button" aria-label={`Remove ${f.name} from those who can get you back in…`} onClick={() => setOpen(slot)}>
-                Remove…
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
-      {set && (
-        <div className="row">
+        // Seldom needed, but for a friend of whom there is something to say.
+        <details open={leaving || set.friends.some((f) => f.trouble && f.trouble !== "unverified") || undefined}>
+          <summary>{new Intl.ListFormat("en").format(set.friends.map((f) => f.name))}</summary>
+          <ul className="people" aria-label="Friends who can get you back in">
+            {set.friends.map((f, slot) => (
+              <li key={f.identity || slot}>
+                <span className="who">
+                  <strong>{f.name}</strong>
+                  {f.trouble && f.trouble !== "unverified" && (
+                    <small className="muted">
+                      {TROUBLE[f.trouble]}
+                      {f.trouble === "runs" && ", and still counts until you choose again"}
+                    </small>
+                  )}
+                  {(f.dropsAt ?? set.dropsAt) !== null && <small className="muted">Goes on {day((f.dropsAt ?? set.dropsAt)!)}</small>}
+                </span>
+                <button type="button" aria-label={`Remove ${f.name} from those who can get you back in…`} onClick={() => setOpen(slot)}>
+                  Remove…
+                </button>
+              </li>
+            ))}
+          </ul>
           <button type="button" onClick={() => setOpen("all")}>
             Remove all…
           </button>
-          {leaving && (
-            <button type="button" disabled={busy} onClick={() => void run(() => tell({ do: "undo" }))}>
-              Keep them
-            </button>
-          )}
+        </details>
+      )}
+      {leaving && (
+        <div className="row">
+          <button type="button" disabled={busy} onClick={() => void run(() => tell({ do: "undo" }))}>
+            Keep them
+          </button>
         </div>
       )}
       {error && <Notice kind="error">{error}</Notice>}

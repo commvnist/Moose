@@ -7598,7 +7598,7 @@ test("the browser is asked to keep what the app stores once an account is here, 
       }, firefox);
     const asked = (p: Page) => p.evaluate(() => Number(sessionStorage.getItem("asked")));
     const risk = (p: Page) => p.getByText("your browser may delete everything Moose stored here", { exact: false });
-    const ask = (p: Page) => p.getByRole("button", { name: "Ask the browser to keep this device's data" });
+    const ask = (p: Page) => p.getByRole("button", { name: "Ask my browser to keep this device's data" });
     for (const firefox of [false, true]) {
       const { context, page: other } = await person(browser);
       others.push(context);
@@ -8085,7 +8085,7 @@ test("a browser that deletes what isn't visited says so, and whoever isn't asked
     await other.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(other.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
     await expect(days((await settingsOf(other, "Devices"))).last()).toContainText("add Moose to your Home Screen or Dock");
-    await expect(other.getByRole("button", { name: "Ask the browser to keep this device's data" })).toHaveCount(0);
+    await expect(other.getByRole("button", { name: "Ask my browser to keep this device's data" })).toHaveCount(0);
 
     // Nobody is told of 7 days elsewhere. Once the rest is done, a step says
     // where to look, and never again.
@@ -15509,6 +15509,7 @@ test("most of the friends someone chose give their account back after 7 days, an
     await screen(mira, "150-choose-friends");
     await phones(mira, choosing, "150-choose-friends");
     await choose(null);
+    await account.locator("summary", { hasText: "Ruth" }).click({ timeout: 30_000 });
     await expect(account.getByRole("list", { name: "Friends who can get you back in" }).getByRole("listitem")).toHaveCount(4, { timeout: 30_000 });
     await screen(mira, "151-friends-chosen");
 

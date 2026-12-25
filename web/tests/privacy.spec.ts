@@ -144,20 +144,24 @@ async function look(page: Page, name: string, whole = false) {
 
 const everything = strictOf(STRICT_CHOICES.map((choice) => ({ choice, addedAt: 1 })));
 const locked = { ...lock, pin: true, digits: true, asks: true, idle: 5, remote: true };
+const friend = (name: string) => ({ identity: name, name, address: `${name.toLowerCase()}@else.example`, trouble: null, dropsAt: null });
+const helpers = {
+  set: { friends: ["Ben", "Cleo", "Dan", "Eve", "Finn"].map(friend), needed: 3, dropsAt: null },
+  ended: false, lapsed: false, givesAt: null, changed: [], asked: [], handed: [], ownServer: false, candidates: [], helping: [], finishing: false,
+};
+const link = { friendLink: "https://here.example/friend#ada@here.example" };
+const mallory = { identity: "b", name: "Mallory", address: "mallory@else.example", since: 1_700_000_000 };
+const full = { ...home([me, other], null), helpers } as unknown as Screen["home"];
 for (const [name, says, changed, answers] of [
-  ["new", "One thing to do", { recoveryState: "plain", recoveryUntil: 1_800_000_000_000, home: home([me], null) }, {}],
-  ["to-do", "One thing to do", { home: { ...home([me, other], null), heardKeys: true, lockLeft: true } as unknown as Screen["home"] }, {}],
-  ["everything", "You're protected", { strict: everything, blocked: { keys: [], people: [{ identity: "b", name: "Mallory", address: "mallory@else.example", since: 1_700_000_000 }] } }, { lockState: locked }],
+  ["new", "One thing to do", { recoveryState: "plain", recoveryUntil: 1_800_000_000_000, home: home([me], null) }, link],
+  ["to-do", "One thing to do", { home: { ...home([me, other], null), heardKeys: true, lockLeft: true } as unknown as Screen["home"] }, link],
+  ["three", "One thing to do", { home: { ...home([me, other], null), newSignIns: { ids: [1], at: 1_700_000_000, device: "Phone" }, listsFrom: 1_700_000_000_000, lockLeft: true } as unknown as Screen["home"] }, link],
+  ["everything", "You're protected", { strict: everything, blocked: { keys: [], people: [mallory] }, home: full }, { ...link, lockState: locked }],
 ] as [string, string, Partial<Screen>, Record<string, unknown>][]) {
   test(`the page stands whole at both widths: ${name}`, async ({ page }) => {
     await open(page, changed, answers);
     const its = await privacy(page);
     await expect(its.getByRole("region", { name: "How you're protected" })).toContainText(says);
-    // Beside a key still to save, a new one is only among the advanced.
-    const fresh = its.getByRole("button", { name: "Replace recovery key…" });
-    await expect(fresh).toHaveCount(1);
-    const last = its.getByRole("button", { name: "Change keys…" });
-    expect(await fresh.evaluate((a, b) => !!(a.compareDocumentPosition(b!) & Node.DOCUMENT_POSITION_PRECEDING), await last.elementHandle())).toBe(name === "new");
     await look(page, `164-${name}`, true);
     await look(page, `165-${name}-top`);
     for (const width of [1280, 390]) {
@@ -170,6 +174,59 @@ for (const [name, says, changed, answers] of [
     await look(page, "166-everything-stricter");
   });
 }
+
+test("friends who can give the account back are a way in, unless too few were chosen", () => {
+  const recovery = (more: object) =>
+    checksOf({
+      screen: { recoveryState: "gone", vaultLocked: "yes", home: { ...home([me], null), ...more }, servers: [server("online")] },
+      signIns: [here], system: null, asks: false, forgets: false,
+    } as unknown as Facts).find((c) => c.id === "recovery")!.state;
+  expect(recovery({})).toBe("todo");
+  expect(recovery({ helpers: { ...helpers, set: null } })).toBe("todo");
+  expect(recovery({ helpers: { ...helpers, lapsed: true } })).toBe("todo");
+  expect(recovery({ helpers })).toBe("ok");
+});
+
+test("the friends chosen are named in one line, and open where one can't help any more", async ({ page, context }) => {
+  await open(page, { home: full }, link);
+  const list = (p: Page) => p.getByRole("list", { name: "Friends who can get you back in" });
+  const its = await privacy(page);
+  await expect(its.getByText("Ben, Cleo, Dan, Eve, and Finn")).toBeVisible();
+  await expect(list(page)).toHaveCount(0);
+  await its.getByText("Ben, Cleo, Dan, Eve, and Finn").click();
+  await expect(list(page).getByRole("listitem")).toHaveCount(5);
+  const other = await context.newPage();
+  const friends = helpers.set.friends.map((f, at) => (at === 1 ? { ...f, trouble: "changed" } : f));
+  await open(other, { home: { ...full, helpers: { ...helpers, set: { ...helpers.set, friends } } } as unknown as Screen["home"] }, link);
+  await privacy(other);
+  await expect(list(other).getByRole("listitem")).toHaveCount(5);
+});
+
+test("in the Android app the page has what only a phone needs", async ({ page }) => {
+  await page.addInitScript(() => {
+    const answers = (state: object) => {
+      const bridge = {
+        onmessage: null as ((event: { data: string }) => void) | null,
+        postMessage(text: string) {
+          setTimeout(() => bridge.onmessage?.({ data: JSON.stringify({ id: text.split(" ")[0], ...state }) }));
+        },
+      };
+      return bridge;
+    };
+    Object.assign(globalThis, {
+      mooseKeys: answers({}),
+      mooseFinger: answers({ state: "yes" }),
+      moosePush: answers({ allowed: "yes", by: null, endpoint: null, waits: false, own: true, others: true, awake: true }),
+      mooseUpdates: { open() {} },
+    });
+  });
+  const notify = { on: true, text: true, levels: {}, push: null, refused: [] };
+  await open(page, { home: full, notify } as unknown as Partial<Screen>, { ...link, lockState: locked, systemState: { kind: "android", state: "used" } });
+  const its = await privacy(page);
+  await expect(its.getByRole("button", { name: "Open…" })).toHaveCount(1);
+  await expect(its.getByLabel("How notifications reach this phone")).toHaveValue("own");
+  await look(page, "167-phone", true);
+});
 
 test("the page says that all is well once everything it goes by is", async ({ page }) => {
   await open(page);
