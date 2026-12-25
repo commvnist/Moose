@@ -1,13 +1,19 @@
 package io.github.commvnist.moose;
 
-import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import java.math.BigInteger;
+import java.security.InvalidKeyException;
+import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.Signature;
+import java.security.SignatureException;
+import java.security.spec.InvalidKeySpecException;
+import java.security.spec.X509EncodedKeySpec;
 import java.util.Arrays;
 import java.util.Random;
 
@@ -49,11 +55,24 @@ public class Ed25519Test {
                 int bit = random.nextInt(each.length * 8);
                 each[bit / 8] ^= (byte) (1 << bit % 8);
                 assertFalse("round " + round, Ed25519.signed(key, message, signature));
+                assertFalse("round " + round, javaS(key, message, signature));
                 each[bit / 8] ^= (byte) (1 << bit % 8);
             }
-            signer.initVerify(pair.getPublic());
-            signer.update(message);
-            assertEquals(signer.verify(signature), Ed25519.signed(key, message, signature));
+            assertTrue(javaS(key, message, signature));
+        }
+    }
+
+    /** What Java's own says of it; a key or signature it can't read is none. */
+    private static boolean javaS(byte[] key, byte[] message, byte[] signature) throws Exception {
+        byte[] whole = Arrays.copyOf(hex("302a300506032b6570032100"), 44);
+        System.arraycopy(key, 0, whole, 12, 32);
+        try {
+            Signature check = Signature.getInstance("Ed25519");
+            check.initVerify(KeyFactory.getInstance("Ed25519").generatePublic(new X509EncodedKeySpec(whole)));
+            check.update(message);
+            return check.verify(signature);
+        } catch (InvalidKeySpecException | InvalidKeyException | SignatureException e) {
+            return false;
         }
     }
 
@@ -97,6 +116,17 @@ public class Ed25519Test {
         assertFalse("with a sign for x = 0", Ed25519.signed(key, hex("72"), hex("01" + "00".repeat(30) + "80" + "3a3b8a1c864e1e541d27dc85bf71f11b0836e486ae4e978757c4ad5cdc132f0c")));
         assertFalse("with a point of order 8 added to R, right only times 8", Ed25519.signed(key, hex("72"),
                 hex("40a4cf5c611d737a2f1c6fcca84d9cabfed80987f186a5a6c57e629bff1af27f3f1adaa919fc1eff62822ef0f4d57929e159750597d19af403b803a3745a0009")));
+    }
+
+    /** No one can sign for these keys, so that they are refused shows only here. */
+    @Test
+    public void aKeyWrittenAnotherWayOrOffTheCurveIsNone() {
+        assertNull(Ed25519.point(hex("02" + "00".repeat(31))));
+        // y = 3 is on the curve; p + 3 is the same point, and 0 has no sign.
+        assertNotNull(Ed25519.point(hex("03" + "00".repeat(31))));
+        assertNull(Ed25519.point(hex("f0" + "ff".repeat(30) + "7f")));
+        assertNotNull(Ed25519.point(hex("01" + "00".repeat(31))));
+        assertNull(Ed25519.point(hex("01" + "00".repeat(30) + "80")));
     }
 
     /** With the key 0, R = B and S = 1 are right for every message. */

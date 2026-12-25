@@ -27,7 +27,7 @@ final class Ed25519 {
             new BigInteger("46316835694926478169428394003475163141307993866256225615783033603165251855960"), BigInteger.ONE);
 
     /** x = X/Z and y = Y/Z. */
-    private record Point(BigInteger x, BigInteger y, BigInteger z) {}
+    record Point(BigInteger x, BigInteger y, BigInteger z) {}
 
     private Ed25519() {}
 
@@ -72,7 +72,7 @@ final class Ed25519 {
     }
 
     /** The point `bytes` stand for (5.1.3), or null. */
-    private static Point point(byte[] bytes) {
+    static Point point(byte[] bytes) {
         BigInteger number = number(bytes);
         boolean odd = number.testBit(255);
         BigInteger y = number.clearBit(255);

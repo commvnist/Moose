@@ -53,10 +53,13 @@ server sees is under [Security model](README.md#security-model).
   the whole machine. Turning the buttons off ends this
   ([self-hosting](docs/self-hosting.md#what-the-app-tells-you)).
 - **Updates of the apps.** They install themselves only if a person turns that
-  on, on Android and in the desktop app. Whoever has the release key could then
-  reach those devices (on Windows once the person agrees to that version), no sooner than three days after a release, or one if it
-  is called urgent ([record 0019](docs/adr/0019-updates-that-install-themselves.md)).
-  Android itself checks besides that the app comes from the same maker.
+  on, on Android and in the desktop app. Whoever has the release key and the
+  page with the releases could then reach computers with it, on Windows once the
+  person agrees to that version, no sooner than three days after a release, or
+  one if it is called urgent
+  ([record 0019](docs/adr/0019-updates-that-install-themselves.md)). An Android
+  phone takes no such app: Android and Moose both want the key of the app's
+  certificate as well, which is another one.
 - **A removed device** still knows the account's keys until its owner uses
   "Change keys".
 - **A suspended account, or a device removed from an account that has had more
