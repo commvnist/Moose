@@ -12,6 +12,7 @@
 // seals, and under one in the account's vault.
 
 import type { KeptCopies, RecoveryCopy } from "./recoveryCopy";
+import type { HeldKey, KeyDoubt, KeyWord } from "./keyChecks";
 import type { PlaceEntry } from "./levels";
 import type { ChatMessage, Draft, FileInfo, PendingMessage, Remembered, Request } from "./protocol";
 import { disappeared, emptied } from "./deletions";
@@ -146,6 +147,9 @@ export interface FriendEntry {
   door?: { host: string; door: string };
   /// The door of this account's home that the friend was told last.
   toldDoor?: string;
+  /// Their key with the recovery key their document named, by which their
+  /// honest key changes are told from another's key (decision record 0016).
+  held?: HeldKey;
 }
 
 /// A person whose safety number this account checked, as the vault item
@@ -288,6 +292,10 @@ export interface Saved {
   /// Key changes of friends and verified people, shown until
   /// acknowledged and kept a while after, so each is noted once.
   keyNotices: KeyNotice[];
+  /// Two sources that named different keys for one address, as far as this
+  /// device found out, and what friends told of that isn't looked at yet.
+  keyDoubts?: KeyDoubt[];
+  keyWords?: KeyWord[];
   conversations: ConversationEntry[];
   spaces: Record<string, SavedSpace>;
   /// People this account sent a friend request to, by identity key.

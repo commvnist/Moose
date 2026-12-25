@@ -6,6 +6,7 @@
 import type { Change } from "./changes";
 import type { KeyStoreAnswer, KeyStoreCall, KeyStoreError, KeyStoreKind } from "./keyStore";
 import type { PlaceEntry } from "./levels";
+import type { Source } from "./keyChecks";
 import type { Choice, MemberStatus, OwnStatus, Presence, StatusEntry } from "./status";
 import type { Strict, StrictChoice, StrictEntry } from "./strict";
 import type { BlockedEntry, ConversationEntry, FriendEntry, ListEntry, MemberEntry, SearchHit, SearchResult, VerifiedEntry } from "./store";
@@ -246,10 +247,10 @@ export type Request =
   /// written there from now on, though it was opened to those
   /// `entry` stands for (`Channel.opened`).
   | { op: "sendAnyway"; channel: number; entry: number }
-  /// `text`, the first of `changesLost` of the community shown or of
   /// Sends in a channel though nobody in charge was seen since `since`
   /// (`Community.trust`), or has what is written there wait for them.
   | { op: "ownerAway"; conversation?: string; channel: number; since: number; send: boolean }
+  /// `text`, the first of `changesLost` of the community shown or of
   /// conversation `key`, was read.
   | { op: "changeLostRead"; text: string; key?: string }
   /// Starts the names of the community shown, or of group `key`, anew
@@ -448,9 +449,20 @@ export type Request =
   | { op: "pushSubscription"; subscription: { endpoint: string; p256dh: string; auth: string } | null; problem?: string; by?: string }
   /// Sends a friend request to an address such as `bo@chat.example`, only
   /// if it is that of `identity` (hex) where that is given.
-  | { op: "addFriend"; address: string; identity?: string }
+  /// By an address or a friend link. Refused with the code `KEYS_DIFFER`,
+  /// unless `anyway`, where the answer names another key than is known here.
+  | { op: "addFriend"; address: string; identity?: string; anyway?: boolean }
+  /// This account's own friend link, to send somebody: a string.
+  | { op: "friendLink" }
+  /// Of the open doubt about `address`: the safety numbers of its two keys
+  /// (`{held, seen}` or null), which of them its home gives now ("held",
+  /// "seen", "other" or "away"), and that the person is done with it.
+  | { op: "keyDoubtNumbers"; address: string }
+  | { op: "keyDoubtHome"; address: string }
+  | { op: "keyDoubtDone"; address: string }
   /// Accepts or declines a friend request waiting in the inbox.
-  | { op: "answerRequest"; id: number; accept: boolean }
+  /// Refused as `addFriend` is.
+  | { op: "answerRequest"; id: number; accept: boolean; anyway?: boolean }
   | { op: "removeFriend"; identity: string }
   /// Withdraws a friend request not yet answered.
   | { op: "cancelRequest"; identity: string }
@@ -821,6 +833,10 @@ export interface Channel {
   /// `banned` or was `timedOut` as they made it, or, `themselves`, `by` came
   /// back before their own time-out ended.
   opened?: { by: string; entry: number; seen: string[]; count: number; everyone: boolean; joined?: "banned" | "timedOut" | "themselves" | null } | null;
+  /// What is written there waits, as nobody in charge was seen for a week
+  /// (`Community.trust`, OwnerAway.tsx): for the person's answer, or, once
+  /// they chose so (`waits`), for one of those. `holds`: something waits now.
+  ownerAway?: { waits: boolean; holds: boolean } | null;
   /// The overwrites that apply here: the category's while synced.
   overwrites: Overwrite[];
   synced: boolean;
@@ -833,10 +849,6 @@ export interface Overwrite {
   member?: string;
   allow: number;
   deny: number;
-  /// What is written there waits, as nobody in charge was seen for a week
-  /// (`Community.trust`, OwnerAway.tsx): for the person's answer, or, once
-  /// they chose so (`waits`), for one of those. `holds`: something waits now.
-  ownerAway?: { waits: boolean; holds: boolean } | null;
 }
 
 export interface Role {
@@ -986,6 +998,12 @@ export interface View {
     nameAnewAt?: number | null;
     /// Who last did, or named everything anew, and when (Unix seconds).
     namedAnew?: { by: string; at: number } | null;
+    /// Whether the owner or two others in charge were seen lately ("warn":
+    /// not for a day, "paused": for a week), and when that was (Unix
+    /// seconds). `moderators`: how many could stand in for the owner, two of
+    /// them together. `strict`: the person chose never to send meanwhile.
+    /// Null while it isn't known.
+    trust?: { level: "fine" | "warn" | "paused"; since: number; moderators: number; strict: boolean } | null;
     channels: Channel[];
     categories: Category[];
     members: Member[];
@@ -998,12 +1016,6 @@ export interface View {
     replicasOnHomes: boolean;
     /// The servers its log names to keep copies of it besides members' homes.
     replicaServers: string[];
-    /// Whether the owner or two others in charge were seen lately ("warn":
-    /// not for a day, "paused": for a week), and when that was (Unix
-    /// seconds). `moderators`: how many could stand in for the owner, two of
-    /// them together. `strict`: the person chose never to send meanwhile.
-    /// Null while it isn't known.
-    trust?: { level: "fine" | "warn" | "paused"; since: number; moderators: number; strict: boolean } | null;
     verification: Verification;
     automod: AutomodRule[];
     /// Seconds until the wait level stops holding this member back (0: it doesn't).
@@ -1459,6 +1471,18 @@ export interface KeyChange {
   verified: boolean;
 }
 
+/// Two sources name different keys for `address` (keyChecks.ts): `held`, which
+/// this account or the friend who told goes by, and `seen`, both hex.
+export interface ShownDoubt {
+  address: string;
+  name: string;
+  held: string;
+  seen: string;
+  from: Source;
+  /// The friend whose key `held` is (base64url), if one's.
+  friend: string | null;
+}
+
 /// What a server's machine says of itself. Times in Unix seconds, 0 or ""
 /// where not known, null where there is nothing to tell.
 export interface HostState {
@@ -1675,6 +1699,8 @@ export interface HomeScreen {
   requests: FriendRequest[];
   /// Friend requests sent and not yet answered.
   asked: { identity: string; address: string; name: string; waiting: boolean }[];
+  /// People whom two sources know by different keys, until answered.
+  keyDoubts?: ShownDoubt[];
   conversations: ConversationTab[];
   conversation: ConversationScreen | null;
   dmsAtHome: boolean;

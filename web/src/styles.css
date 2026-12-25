@@ -2322,6 +2322,11 @@ button.link.start {
   color: var(--accent-strong);
 }
 
+.verify button.chosen {
+  background: var(--chosen);
+  color: var(--accent-strong);
+}
+
 .safety-number {
   display: grid;
   gap: var(--space-4);

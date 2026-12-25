@@ -274,6 +274,82 @@ const befriended = (page: Page, whose: string) =>
   expect(page.getByRole("region", { name: "Your friends" }).locator("li", { hasText: whose }).getByRole("button", { name: "Message" })).toBeVisible({ timeout: 60_000 });
 const twoKeys = (page: Page) => page.getByRole("region", { name: /^Two keys for / });
 
+test("a home that gives a key of its own for somebody is found out, as they are added and once they are a friend", async ({ browser }) => {
+  test.setTimeout(300_000);
+  // It says it is Ada's home, and has an Ada of its own.
+  const posing = new Server(browser, "lieposing", PORT + 312, "liea");
+  try {
+    await posing.start();
+    await twoServers(browser, "lie", 310, async (a, b, ada, ben) => {
+      await posing.founded("Book club", "Ada");
+      const false_ = Buffer.from(await (await fetch(`http://127.0.0.1:${PORT + 312}/.well-known/moose/id/ada`)).arrayBuffer());
+      const lookup = asksFor("ada", a);
+      const lies = () => ben.context().route(lookup, (route) => route.fulfill({ status: 200, contentType: "application/x-protobuf", headers: { "access-control-allow-origin": "*" }, body: false_ }));
+      await says(ada, "hello from Ada");
+      await expect(said(ben, "hello from Ada")).toBeVisible({ timeout: 30_000 });
+      const address = `ada@${a.host}`;
+
+      await lies();
+      await adds(ben, address);
+      const asks = ben.getByRole("dialog", { name: "This may be someone else" });
+      await expect(asks).toContainText(`${a.host} gives another key for ${address} than someone called Ada in Book club shows. Someone may be posing as Ada.`, { timeout: 30_000 });
+      await shot(ben, "24-adding");
+      await asks.getByRole("button", { name: "Cancel" }).click();
+      await expect(ben.getByRole("region", { name: "Sent requests" })).toHaveCount(0);
+
+      // Her link has her own key.
+      await friendsOf(ada);
+      await ada.evaluate(() => {
+        navigator.clipboard.writeText = async (text) => void ((globalThis as unknown as { copied: string }).copied = text);
+      });
+      await ada.getByRole("region", { name: "Your friend link" }).getByRole("button", { name: "Copy" }).click();
+      await shot(ada, "24-friends");
+      const link = await ada.evaluate(() => (globalThis as unknown as { copied: string }).copied);
+      expect(link).toMatch(new RegExp(`/friend#ada\\.[\\w-]{43}$`));
+      await adds(ben, link);
+      await expect(ben.getByText(/^This link doesn't match the key /)).toBeVisible({ timeout: 30_000 });
+      await shot(ben, "24-link-refused");
+      await expect(ben.getByRole("region", { name: "Sent requests" })).toHaveCount(0);
+
+      // From the true home, both go.
+      await ben.context().unroute(lookup);
+      await adds(ben, link);
+      await expect(ben.getByRole("region", { name: "Sent requests" })).toBeVisible({ timeout: 30_000 });
+      await accepts(ada, "Ben");
+      await befriended(ben, "Ada");
+      await expect(twoKeys(ben)).toHaveCount(0);
+
+      // It lies again later, and is told of by itself.
+      await lies();
+      await adds(ben, address);
+      await asks.getByRole("button", { name: "Cancel" }).click({ timeout: 30_000 });
+      await expect(twoKeys(ben)).toContainText(`${a.host} gives another key for ${address} than the one you know your friend Ada by.`, { timeout: 30_000 });
+      await shot(ben, "24-notice");
+      await twoKeys(ben).getByRole("button", { name: "Verify…" }).click();
+      const which = ben.getByRole("dialog", { name: "Which one is Ada?" });
+      await expect(which.locator(".safety-number")).toHaveCount(2);
+      const [mine, theirs] = await which.locator(".safety-number").allTextContents();
+      expect(mine).not.toBe(theirs);
+      await shot(ben, "24-verify");
+      await which.getByRole("button", { name: "It's this one" }).first().click();
+      await expect(which).toContainText(`${a.host} isn't telling the truth about them.`);
+      await ben.setViewportSize({ width: 390, height: 844 });
+      await shot(ben, "24-verify-phone");
+      await which.getByRole("button", { name: "Done" }).click();
+      await expect(twoKeys(ben)).toHaveCount(0);
+
+      // Opened where nobody is signed in, the link says how to use it.
+      const guest = await a.person(true);
+      await guest.goto(link.replace(/^http:\/\/[^/]+/, a.origin));
+      await expect(guest.getByRole("heading", { name: `Add ${address} as a friend` })).toBeVisible();
+      await shot(guest, "24-link-opened");
+      void b;
+    });
+  } finally {
+    await posing.stop();
+  }
+});
+
 test("a group goes on while its owner is away for nine days, once each person said so", async ({ browser }) => {
   test.setTimeout(420_000);
   const server = new Server(browser, "away", PORT + 320);
@@ -402,6 +478,62 @@ test("nothing is said of an owner away for a day, of the server of a chat across
     await expect(ben.getByText(/seen since|hasn't shown recent activity/)).toHaveCount(0);
     await shot(ben, "4-a-day-later");
   });
+});
+
+test("somebody who took a friend's address is found out by the community, and other friends there hear of it", async ({ browser }) => {
+  test.setTimeout(420_000);
+  const a = new Server(browser, "tella", PORT + 340);
+  const b = new Server(browser, "tellb", PORT + 341);
+  // It says it is Ada's home, and has an Ada of its own.
+  const posing = new Server(browser, "tellposing", PORT + 342, "tella");
+  a.others = b.others = [a, b];
+  posing.others = [posing, b];
+  try {
+    await Promise.all([a.start(), b.start(), posing.start()]);
+    const [ada, ben, eve] = await Promise.all([a.founded("Book club", "Ada"), b.founded("Bens place", "Ben"), posing.founded("Book club", "Ada")]);
+    const invite = await inviteOf(ada);
+    const cleo = await a.joined(invite, "Book club", "Cleo");
+    await adds(cleo, `ben@${b.host}`);
+    await accepts(ben, "Cleo");
+    await befriended(cleo, "Ben");
+
+    // Ben, who doesn't know Ada yet, is lied to about her, and accepts Eve.
+    const address = `ada@${a.host}`;
+    const lie = Buffer.from(await (await fetch(`http://127.0.0.1:${PORT + 342}/.well-known/moose/id/ada`)).arrayBuffer());
+    const lookup = asksFor("ada", a);
+    await ben.context().route(lookup, (route) => route.fulfill({ status: 200, contentType: "application/x-protobuf", headers: { "access-control-allow-origin": "*" }, body: lie }));
+    await adds(eve, `ben@${b.host}`);
+    await accepts(ben, "Ada");
+    await expect(ben.getByRole("region", { name: "Your friends" }).locator("li", { hasText: "Ada" })).toBeVisible({ timeout: 30_000 });
+    await expect(twoKeys(ben)).toHaveCount(0);
+
+    // In Book club he meets the true Ada, whose own device signed who she is.
+    await comes(ben, invite, "Book club");
+    await says(ada, "hello from Ada");
+    await says(ben, "hello from Ben");
+    await expect(twoKeys(ben)).toContainText(`Someone called Ada in Book club says they are ${address}, but has another key than your friend Ada.`, { timeout: 60_000 });
+    await expect(twoKeys(cleo)).toContainText(`Ben's app has another key for ${address} than someone called Ada in Book club shows.`, { timeout: 60_000 });
+    await shot(cleo, "24-told");
+    await cleo.setViewportSize({ width: 390, height: 844 });
+    await shot(cleo, "24-told-phone");
+
+    // Asked, Ada reads out the number Book club shows.
+    await ben.context().unroute(lookup);
+    await twoKeys(ben).getByRole("button", { name: "Verify…" }).click();
+    const which = ben.getByRole("dialog", { name: "Which one is Ada?" });
+    await which.getByRole("button", { name: "It's this one" }).nth(1).click();
+    await expect(which).toContainText("Your friend entry isn't Ada");
+    await shot(ben, "24-wrong-friend");
+    await which.getByRole("button", { name: "Add Ada again" }).click({ timeout: 30_000 });
+    await expect(which).toHaveCount(0, { timeout: 30_000 });
+    await friendsOf(ben);
+    await expect(ben.getByRole("region", { name: "Your friends" }).locator("li", { hasText: "Ada" })).toHaveCount(0);
+    await accepts(ada, "Ben");
+    await befriended(ben, "Ada");
+    await expect(twoKeys(ben)).toHaveCount(0);
+  } finally {
+    await Promise.all([a.stop(), b.stop(), posing.stop()]);
+  }
 });
 
 test("a friend's changed keys hold messages back only for whoever chose so for every friend", async ({ browser }) => {

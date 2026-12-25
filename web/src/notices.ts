@@ -54,6 +54,7 @@ const ORDER = [
   "password-reset",
   "password-changed",
   "new-sign-in",
+  "key-doubt",
   "forgets-unvisited",
   "recovery-key",
 ];

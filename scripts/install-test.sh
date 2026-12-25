@@ -607,7 +607,7 @@ docker run -d --name moose-test-port -v "$WORK/empty:/etc/caddy/Caddyfile:ro" -v
 control="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' moose-test-port)"
 grep -oE '"/(v1|\.well-known|healthz)[^"]*"' crates/server/src/lib.rs | tr -d '"' | sed 's/{\*[a-z]*}/a\/b/g; s/{[a-z]*}/1/g' | sort -u > "$WORK/routes"
 [ "$(grep -c . "$WORK/routes")" -ge 70 ] || { echo "FAIL the server's routes weren't found in lib.rs"; exit 1; }
-printf '%s\n' / /index.html /invite /claim /join /link /move /manifest.webmanifest /sw.js /favicon.svg /assets/ /assets/x.js /livekit/ /livekit/rtc /livekit/twirp/x /nosuch /enter \
+printf '%s\n' / /index.html /invite /claim /join /link /move /friend /manifest.webmanifest /sw.js /favicon.svg /assets/ /assets/x.js /livekit/ /livekit/rtc /livekit/twirp/x /nosuch /enter \
     "/$(printf '%032d' 0)" "/$(printf '%032d' 0)/" "/$(printf '%032d' 0)/enter" "/$(printf '%.31s' "$door")/" "/${door}0/" "/x/$door/" \
     '/index.html?x=1' /index.html/ //index.html /./index.html /INDEX.HTML /index.html.gz /. /.. /%2e%2e/x /%00 /a%0ab /a%20b:%20c /%5cx / "/$(printf '%0300d' 0)" "/x/$(printf '%0300d' 0)/y" >> "$WORK/routes"
 as_seen_at() { # as_seen_at <address>: all a stranger gets there

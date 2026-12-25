@@ -4,7 +4,7 @@
 // side has a Java twin: android/native/.../Routes.java; change both).
 
 /// The paths the web app answers itself (App.tsx `route()`).
-const APP_PATHS = new Set(["/", "/invite", "/claim", "/join"]);
+const APP_PATHS = new Set(["/", "/invite", "/claim", "/join", "/friend"]);
 
 /// A private server's door: the first part of the path in a link people
 /// send (`https://chat.example/<door>/invite#…`), the end of the fragment in
@@ -14,7 +14,7 @@ const DOOR = "[0-9a-f]{32}";
 const DOOR_FIRST = new RegExp(`^/(${DOOR})(/.*)?$`);
 const DOOR_LAST = new RegExp(`!(${DOOR})$`);
 /// The pages whose address can hold the door of the server they are on.
-const LETS_IN = ["/", "/invite", "/claim"];
+const LETS_IN = ["/", "/invite", "/claim", "/friend"];
 
 /**
  * The page's own address for `url`, where that is a page behind a door;

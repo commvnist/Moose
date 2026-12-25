@@ -17,7 +17,7 @@ final class Routes {
     static final String SETUP_ORIGIN = "https://localhost";
 
     /** The paths the web app answers itself (web/src/App.tsx `route()`). */
-    private static final Set<String> APP_PATHS = Set.of("/", "/invite", "/claim", "/join");
+    private static final Set<String> APP_PATHS = Set.of("/", "/invite", "/claim", "/join", "/friend");
 
     /**
      * A private server's door: the first part of the path in a link people
@@ -106,7 +106,7 @@ final class Routes {
         String page = behind.group(2) == null ? "/" : behind.group(2);
         boolean opens = page.equals("/")
                 ? fragment.isEmpty() && uri.getRawQuery() == null
-                : (page.equals("/invite") || page.equals("/claim")) && !fragment.isEmpty();
+                : (page.equals("/invite") || page.equals("/claim") || page.equals("/friend")) && !fragment.isEmpty();
         if (!opens) return url;
         String query = uri.getRawQuery() == null ? "" : "?" + uri.getRawQuery();
         return origin + page + query + "#" + fragment + "!" + behind.group(1);

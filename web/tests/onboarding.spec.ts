@@ -3263,6 +3263,8 @@ test.describe.serial("a community from its setup link", () => {
     const erinBea = erin.getByRole("region", { name: "Your friends" }).getByRole("listitem").filter({ hasText: "bea@b.localhost" });
     await expect(erinBea).toHaveCount(1);
     await expect(erinBea).not.toContainText("verified");
+    // Nor is she asked which key is Bea's: Bea's recovery key signed for it.
+    await expect(erin.getByRole("region", { name: /^Two keys for / })).toHaveCount(0);
     await open(bea, /^Weekend plans/);
     await say(bea, "Weekend plans", "Sunday instead?");
     await open(erin, /^Weekend plans/);
@@ -4898,8 +4900,6 @@ test("a device keeps showing what it received after the server that hosted it is
   }
 });
 
-test("a conversation moves to another member's home server, and both follow it there", async ({ browser }) => {
-  test.setTimeout(240_000);
 /// Which server the conversation on show is on, in its details, opened first.
 async function where(page: Page) {
   const region = page.getByRole("dialog").getByRole("region", { name: "Conversation's server" });
@@ -4908,6 +4908,8 @@ async function where(page: Page) {
 }
 const shut = (page: Page) => page.getByRole("dialog").getByRole("button", { name: "Close" }).click();
 
+test("a conversation moves to another member's home server, and both follow it there", async ({ browser }) => {
+  test.setTimeout(240_000);
   // Alice's home hosts her conversation with Bob; Bob moves it to his.
   const at = (n: number, name: string) => ({ port: PORT + n, domain: `${name}.localhost`, db: `${DB}_${name}` });
   const [x, y] = [at(10, "m"), at(11, "n")];
@@ -6101,9 +6103,9 @@ test("a conversation moves by itself to the server its members have reached far 
     await bob.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Alice/ }).click({ timeout: 30_000 });
     await expect(await where(bob)).toContainText(`This conversation is on ${x.domain}.`, { timeout: 30_000 });
 
+    await shut(bob);
     // Each app measures the servers once the conversation has a message,
     // and shares what it found with the other as a control message.
-    await shut(bob);
     const measured = () =>
       Number(execFileSync("psql", [databaseUrl(x.db), "-tAc", "SELECT count(*) FROM messages WHERE control"]).toString().trim());
     let before = measured();

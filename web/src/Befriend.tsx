@@ -3,6 +3,7 @@
 
 import { useState } from "react";
 import { useBlocked } from "./Blocking";
+import { useBefriend } from "./KeyDoubts";
 import { Setting } from "./Manage";
 import type { HomeScreen, Member } from "./protocol";
 import { client } from "./session";
@@ -13,15 +14,15 @@ export function FriendSetting({ member, name, home, onClose }: { member: Member;
   // What was asked for, shown at once while the worker does it.
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const { befriend, asking } = useBefriend();
   // Under a member key, who they are is known once their profile comes.
   const known = !member.memberKey || member.identity !== member.id;
   if (member.bot || !known || blocked.has(member.id)) return null;
-  const run = (request: Parameters<typeof client.request>[0], then?: () => void) => {
+  const run = (request: Parameters<typeof client.request>[0]) => {
     setBusy(true);
     setError(null);
-    client
-      .request(request)
-      .then(then, (e: Error) => setError(e.message))
+    (request.op === "addFriend" || request.op === "answerRequest" ? befriend(request) : client.request(request))
+      .catch((e: Error) => setError(e.message))
       .finally(() => setBusy(false));
   };
   const friend = home.friends.find((f) => f.hex === member.identity);
@@ -68,6 +69,7 @@ export function FriendSetting({ member, name, home, onClose }: { member: Member;
         </Setting>
       )}
       {error && <Notice kind="error">{error}</Notice>}
+      {asking}
     </>
   );
 }

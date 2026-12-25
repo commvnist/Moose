@@ -21,7 +21,7 @@ after(() => signing.remove());
 
 const web = webFiles("0.10.0");
 const APP = "/assets/index-0100.js";
-const EVERYWHERE = ["/", "/invite", "/claim", "/join", "/link", "/move"];
+const EVERYWHERE = ["/", "/invite", "/claim", "/join", "/link", "/move", "/friend"];
 
 /// What the check says of a server that sends `served`, each reply as
 /// `change` leaves it, with these releases, the newest first.
