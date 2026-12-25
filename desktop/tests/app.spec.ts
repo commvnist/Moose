@@ -435,6 +435,9 @@ test.describe.serial("the desktop app", () => {
     await page.getByRole("button", { name: "Move home…" }).click();
     const dialog = page.getByRole("dialog", { name: "Move home" });
     await dialog.getByRole("button", { name: "Make this my home" }).click();
+    const agreeing = page.getByRole("dialog", { name: /^Make .* your home\?$/ });
+    await agreeing.getByLabel("Your password").fill("correct horse battery");
+    await agreeing.getByRole("button", { name: "Next" }).click();
     const opening = app.waitForEvent("window");
     await page.getByRole("button", { name: "Hand over my account" }).click();
     const moving = await opening;
