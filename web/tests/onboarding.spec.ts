@@ -2875,12 +2875,18 @@ test.describe.serial("a community from its setup link", () => {
     // of them alike, and Ada hears her as before.
     const sound = () =>
       erin.evaluate(async () => {
+        // Published anew, it is another stream; the one before may still be listed.
         const read = async () => {
+          const all = { packetsSent: 0, bytesSent: 0 };
           for (const c of (globalThis as { __peers?: RTCPeerConnection[] }).__peers ?? []) {
             if (c.connectionState !== "connected") continue;
-            for (const s of (await c.getStats()).values()) if (s.type === "outbound-rtp" && s.kind === "audio") return s as { packetsSent: number; bytesSent: number };
+            for (const s of (await c.getStats()).values()) {
+              if (s.type !== "outbound-rtp" || s.kind !== "audio") continue;
+              all.packetsSent += s.packetsSent;
+              all.bytesSent += s.bytesSent;
+            }
           }
-          return { packetsSent: 0, bytesSent: 0 };
+          return all;
         };
         const before = await read();
         await new Promise((done) => setTimeout(done, 1_000));
