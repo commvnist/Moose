@@ -289,6 +289,27 @@ test("a connection lost for a second isn't shown, and one lost for five is", asy
   await expect(line).toHaveCount(0);
 });
 
+test("on a phone the first tap on Try again counts, also below a message whose tools show", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  const page = await context.newPage();
+  await open(page, "n=200");
+  await tell(page, (fake) => fake.refuse("The app is busy."));
+  const field = page.getByRole("textbox", { name: "Message #general" });
+  await field.fill("words to keep");
+  await field.press("Enter");
+  const again = page.getByRole("button", { name: "Try again" });
+  await expect(again).toBeVisible();
+  await page.locator('[data-message="200"] .said').tap();
+  await expect(page.getByRole("toolbar", { name: "Message actions" })).toHaveCount(1);
+  await settled(page);
+  await tell(page, (fake) => fake.refuse(""));
+  // Where it stands: `tap` would scroll it into view first.
+  const at = (await again.boundingBox())!;
+  await page.touchscreen.tap(at.x + at.width / 2, at.y + at.height / 2);
+  await expect(again).toHaveCount(0);
+  await context.close();
+});
+
 test("a message that won't go keeps its words while looking elsewhere, and goes when tried again", async ({ page }) => {
   await open(page);
   await tell(page, (fake) => fake.refuse("The app is busy."));
