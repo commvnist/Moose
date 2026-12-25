@@ -781,6 +781,36 @@ test("only a song keeps the name of its file", async ({ context }) => {
   expect(names).toEqual(["recording.mp3", "07 Adagio.mp3", "recording-2.mp3"]);
 });
 
+test("a timer that waits is dropped once that isn't chosen any more, and a note of a call has it while it waits", async ({ context }) => {
+  const app = await amongFriends(context, { friends: [friendOf(1, "Ann")], strict: [{ choice: "vanishing", addedAt: 2 }] });
+  const place = `${HOME}/20`;
+  await app.worker.evaluate(
+    ([ann, home]) => {
+      const g = globalThis as any;
+      const { joinConversation, saved } = g.inside;
+      const from = saved().friends.find((f: any) => f.identity === ann);
+      joinConversation(from, { host: home, space: "20", root: "AA", inviteCode: "AA", kind: "direct", name: "" }, 2000);
+      g.fetch = () => Promise.reject(new TypeError("offline"));
+    },
+    [key(1), HOME] as const,
+  );
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  await expect.poll(() => app.worker.evaluate((at) => !!(globalThis as any).inside.sessionOf(at), place)).toBe(true);
+  await says(app, HOME, { space: "20", hubClears: true, community: { mayChangeTimer: false }, events: [{ type: "signedIn", member: true }] });
+  const after = await app.worker.evaluate(async (at) => {
+    const g = globalThis as any;
+    const { serve, saved, sessionOf } = g.inside;
+    g.acts = [];
+    sessionOf(at).session.act = (action: string) => void g.acts.push(action);
+    await serve({ op: "callNote", where: at, channel: 1, note: "missed" });
+    saved().strict = [{ choice: "vanishing", addedAt: 2, removedAt: 3 }];
+    await serve({ op: "send", key: "k", conversation: at, channel: 1, text: "stays" });
+    return sessionOf(at).session.texts.map((t: any) => [t.text, t.disappearsAfter ?? 0]);
+  }, place);
+  expect(after).toEqual([["Missed call", 30 * 86_400], ["stays", 0]]);
+  await says(app, HOME, { space: "20", community: { mayChangeTimer: true } });
+  await says(app, HOME, { space: "20", events: [{ type: "changed" }] });
+  expect(await app.worker.evaluate((at) => [(globalThis as any).acts, (globalThis as any).inside.saved().spaces[at].timer ?? 0], place)).toEqual([[], 0]);
 });
 
 test("one's own message keeps its time once a clock that was behind is put right", async ({ context }) => {

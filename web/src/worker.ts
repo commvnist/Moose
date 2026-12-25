@@ -6806,7 +6806,7 @@ function deliverMessage(pending: PendingMessage, request: SendRequest, where: st
   if (!target) throw new Problem("Not connected yet.");
   // One tried before may have reached the server all the same.
   const again = request.sendId !== undefined;
-  request.disappearsAfter ??= saved?.spaces[where]?.timer;
+  request.disappearsAfter ??= timerToSet(saved?.spaces[where]);
   request.sendId ??= b64(crypto.getRandomValues(new Uint8Array(16)));
   const message = {
     kind: "text",
@@ -7371,6 +7371,8 @@ function restore(place: string, snapshot: string, host: string, document = keysO
 
 function startSpace(c: Conn, s: Space, restored: Session | null, intent: string | null) {
   end(s);
+  const waits = saved?.spaces[s.key];
+  if (waits?.timer && !timerToSet(waits)) intent = waits.intent;
   const keyed = keyedOf(s);
   if (restored) {
     s.session = restored;
@@ -7744,7 +7746,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   // In a direct conversation, for how long messages stay, which only a
   // server that clears them by it needs.
   if (screen.view && (entry?.kind === "group" || (entry && screen.view.hubClears))) letMembersRename(s, screen.view);
-  if (kept.timer && screen.view) setTimerOnce(s, kept, screen.view);
+  if (timerToSet(kept) && screen.view) setTimerOnce(s, kept, screen.view);
   statuses.settle();
   push();
 }
@@ -7911,7 +7913,7 @@ function resumeSetup(s: Space, invites: SavedSpace["invites"]) {
   const entry = saved?.conversations.find((e) => e.conversation === s.key);
   if (!entry) return;
   s.inviting = invites.map((i) => i.code);
-  s.session?.resume_setup(JSON.stringify(startWith(entry.kind, entry.name, invites, saved?.spaces[s.key]?.timer)));
+  s.session?.resume_setup(JSON.stringify(startWith(entry.kind, entry.name, invites, timerToSet(saved?.spaces[s.key]))));
 }
 
 /// The intent that founds a conversation and invites people to it.
@@ -8018,6 +8020,22 @@ function letMembersRename(s: Space, view: View) {
 /// wants each to start with a timer: a month.
 const NEW_TIMER = 30 * 86_400;
 const timerForNew = (): Pick<SavedSpace, "timer"> => (strict("vanishing") ? { timer: NEW_TIMER } : {});
+
+/// The timer that waits to be set in the conversation `kept`; dropped once
+/// that isn't chosen any more.
+function timerToSet(kept: SavedSpace | undefined): number | undefined {
+  if (kept?.timer && !strict("vanishing")) {
+    delete kept.timer;
+    // Not founded yet, it would be with it.
+    const intent = kept.intent && JSON.parse(kept.intent);
+    if (intent?.start?.timer) {
+      delete intent.start.timer;
+      kept.intent = JSON.stringify(intent);
+    }
+    void persist();
+  }
+  return kept?.timer;
+}
 
 /// Whether another device of the account opened `e` since that was chosen.
 const newSinceChosen = (e: ConversationEntry) =>
@@ -15559,7 +15577,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       // connection is back could end another.
       if (request.note === "declined" && c.screen.connection !== "online") return null;
       const text = NOTE_WORDS[request.note][0];
-      s.session.send_content(request.channel, JSON.stringify({ kind: "text", text, attachments: [], emoji: [], previews: [], call: request.note }), Date.now());
+      s.session.send_content(request.channel, JSON.stringify({ kind: "text", text, attachments: [], emoji: [], previews: [], call: request.note, disappearsAfter: timerToSet(saved?.spaces[s.key]) }), Date.now());
       afterSpace(c, s);
       push();
       return null;
