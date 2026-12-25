@@ -72,7 +72,7 @@ const thumbs = new Map<string, string>();
 function hiddenNote(f: UploadChip): string | null {
   if (f.hidden === "stuck") return "Hidden data can't be removed";
   if (f.asIs) return "Goes as it is, with its hidden data";
-  if (f.song) return "Keeps its title, artist and the like";
+  if (f.song) return "Keeps its file name, title, artist and the like";
   if (f.hidden === "stays-author") return "May name its author";
   if (f.hidden === "stays-camera") return "Hidden data stays: it may say where it was made";
   return null;
@@ -281,10 +281,11 @@ export function Composer({
     const names = taken.map(() => crypto.randomUUID());
     setAdding((now) => [...now, ...names]);
     const sizes = await Promise.all(taken.map(sizeOf));
+    const batch = crypto.randomUUID();
     taken.forEach((file, i) => {
       const size = sizes[i];
       const asked = cleaning.current;
-      client.request<string>({ op: "attach", channel, community: conversation ? undefined : where, conversation, file, clean: asked, ...(size ? { size } : {}) }).then(
+      client.request<string>({ op: "attach", channel, community: conversation ? undefined : where, conversation, file, clean: asked, batch, ...(size ? { size } : {}) }).then(
         (id) => {
           if (cleaning.current !== asked) void client.request({ op: "cleanUploads", ids: [id], clean: cleaning.current });
           if (IMAGE_TYPES.includes(file.type)) thumbs.set(id, URL.createObjectURL(file));
@@ -422,7 +423,7 @@ export function Composer({
           />
           <span>
             Remove hidden data
-            <small className="muted">Place, time, device and file name of photos, videos and recordings</small>
+            <small className="muted">Place, time, device and file name of photos, videos and recordings.</small>
           </span>
         </label>
       )}
