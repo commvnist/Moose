@@ -345,13 +345,25 @@ pub async fn expire_claims(pool: &PgPool) -> Result<Option<Duration>, ServerErro
 }
 
 /// Deletes claims within seconds of their end, until the server stops:
-/// those of before its start too, and at rest while there are none.
+/// those of before its start too. While there are none it looks once an
+/// hour, for those a process that is gone since took.
 pub(crate) async fn forget_claims(app: Arc<crate::App>) {
+    let mut vacuumed = false;
     loop {
         let wait = match expire_claims(&app.pool).await {
             Ok(Some(left)) => left,
             Ok(None) => {
-                app.delivery.claimed.notified().await;
+                // Versions before 0.15 wrote the device itself, which stays
+                // in the table's file until its rows are cleared from it.
+                if !vacuumed {
+                    vacuumed = true;
+                    let vacuum = sqlx::raw_sql("VACUUM keyring_answers").execute(&app.pool);
+                    if let Err(e) = vacuum.await {
+                        tracing::warn!(error = %e, "clearing who answered requests for keys from the table's file failed; the next start tries again");
+                    }
+                }
+                let hour = Duration::from_secs(3600);
+                let _ = tokio::time::timeout(hour, app.delivery.claimed.notified()).await;
                 continue;
             }
             Err(e) => {

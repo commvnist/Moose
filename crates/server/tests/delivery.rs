@@ -5389,6 +5389,17 @@ async fn nothing_stored_or_passed_on_says_who_sent_a_community_s_control_message
 #[tokio::test]
 async fn a_claim_is_forgotten_within_seconds_of_its_end() {
     let (server, [(_, mut o), (_, mut a)], channel, epoch) = two_readers().await;
+    // What earlier versions wrote there is cleared from the table's file.
+    common::kept::until("the claims' table to be vacuumed", || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT vacuum_count FROM pg_stat_user_tables WHERE relname = 'keyring_answers'",
+        )
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+            > 0
+    })
+    .await;
     let first = a.send_as(channel, epoch, vec![1; 32], true).await.unwrap();
     let second = a.send_as(channel, epoch, vec![2; 32], true).await.unwrap();
     // One of a device that 0.14 noted, about to end.
