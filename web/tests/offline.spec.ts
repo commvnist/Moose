@@ -18,8 +18,9 @@ const CALL = ["livekit-client.esm", "callWorker", "noiseWorklet"];
 let server: Server;
 let origin: string;
 /// The release served: its name, its worker, and whether its files for calls
-/// arrive, or are waited for without end.
-let serves: { name: string; worker: string; calls: boolean | "never" };
+/// arrive, or are waited for without end. `shut`: its page is the empty one a
+/// private server gives strangers.
+let serves: { name: string; worker: string; calls: boolean | "never"; shut?: boolean };
 let asked: string[];
 
 const filesOf = (name: string) => ["index", "engine", ...CALL].map((file) => `assets/${file}-${name}.js`);
@@ -30,7 +31,8 @@ test.beforeAll(async () => {
     asked.push(path);
     const files = filesOf(serves.name);
     const say = (type: string, body: string) => response.writeHead(200, { "content-type": type, "cache-control": "no-store" }).end(body);
-    if (path === "") say("text/html", `<title>a tab</title><script type="module" src="/${files[0]}"></script>`);
+    if (path === "" && serves.shut) say("text/html", "");
+    else if (path === "") say("text/html", `<title>a tab</title><script type="module" src="/${files[0]}"></script>`);
     else if (path === "sw.js") say("text/javascript", serves.worker.replace("__RELEASE__", JSON.stringify(serves.name)).replace("__ASSETS__", JSON.stringify(files)));
     else if (serves.calls === "never" && CALL.some((c) => path.includes(c))) return;
     else if (files.includes(path) && (serves.calls || !CALL.some((c) => path.includes(c)))) say("text/javascript", `// ${path}`);
@@ -130,12 +132,13 @@ test("files for calls that never arrive don't keep the next release out", async 
   await context.close();
 });
 
-/// The storage of a worker that stalls: from the start, or once told to.
-const stalls = (worker: string, from: "start" | "told") => `let stalled = ${from === "start"};
-addEventListener("message", (event) => { if (event.data === "stall") stalled = true; });
+/// The storage of a worker that stalls: from the start, or once told to. Told
+/// "slow", it takes 4 seconds.
+const stalls = (worker: string, from: "start" | "told") => `let stalled = ${from === "start"}, slow = false;
+addEventListener("message", (event) => { slow = event.data === "slow"; if (slow || event.data === "stall") stalled = true; });
 for (const what of ["keys", "open", "match"]) {
   const real = CacheStorage.prototype[what];
-  CacheStorage.prototype[what] = function (...given) { return stalled && !self.installs ? new Promise(() => {}) : real.apply(this, given); };
+  CacheStorage.prototype[what] = function (...given) { return stalled && !self.installs ? new Promise((done) => { if (slow) setTimeout(() => done(real.apply(this, given)), 4_000); }) : real.apply(this, given); };
 }
 addEventListener("install", (event) => { self.installs = true; });
 addEventListener("activate", () => { self.installs = false; });
@@ -149,6 +152,12 @@ test("the app opens where the browser's storage stalls, with the server up, and 
   // Its answer to a page comes from the network; its script does after a wait.
   await page.reload({ timeout: 15_000 });
   expect(await page.title()).toBe("a tab");
+  // Slow, with a server that doesn't know this browser: the kept page comes.
+  await page.evaluate(() => navigator.serviceWorker.controller!.postMessage("slow"));
+  serves.shut = true;
+  await page.reload({ timeout: 30_000 });
+  expect(await page.title()).toBe("a tab");
+  serves.shut = false;
   // The next one's stalls as it takes over, and no page is answered meanwhile.
   await release(page, "next", stalls(NOW, "start"));
   await page.reload({ timeout: 15_000 });

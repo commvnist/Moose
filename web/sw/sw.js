@@ -189,17 +189,18 @@ async function page(event) {
   const looked = storage.then((cache) => cache.match(PAGE));
   const kept = await within(looked, KEPT_WAIT_MS);
   // Nothing kept: wait for the network after all, and fail as it does.
-  if (!kept) return either(fromNetwork, looked);
+  if (!kept) return either(fromNetwork, looked, () => usable);
   asked.abort();
   return kept;
 }
 
-/// The network's answer or what the storage gives late, whichever is first;
-/// the network's error only where nothing is kept.
-function either(fromNetwork, looked) {
+/// The network's answer, where it is `good`, or what the storage gives late,
+/// whichever is first; the network's error or another answer only where
+/// nothing is kept.
+function either(fromNetwork, looked, good) {
   const late = within(looked, KEPT_LAST_MS);
   const answered = fromNetwork.then(
-    async (response) => (response.ok ? response : ((await late) ?? response)),
+    async (response) => ((await good(response)) ? response : ((await late) ?? response)),
     async (error) => {
       const kept = await late;
       if (kept) return kept;
@@ -214,7 +215,7 @@ function asset(request) {
 }
 
 async function keptOrFetched(request, looked) {
-  return (await within(looked, KEPT_WAIT_MS)) ?? either(fetch(request), looked);
+  return (await within(looked, KEPT_WAIT_MS)) ?? either(fetch(request), looked, (response) => response.ok);
 }
 
 /// A file of the release before, for a tab still running it: from that
