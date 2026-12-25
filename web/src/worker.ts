@@ -318,12 +318,17 @@ class Problem extends Error {
 
 /// Runs `make`, by which the server makes the account `name`, which the page
 /// hears first. An error that leaves open whether it did, as no answer came or
-/// this device failed after a yes, says so: the account may be there.
+/// this device failed after a yes, says so: the account may be there. So may
+/// it where the server no longer knows the sign-up it is to finish: a browser
+/// sends a request again by itself whose answer was lost, and the first one
+/// used the sign-up up.
 async function maybeMade<T>(name: string, make: () => Promise<T>): Promise<T> {
   postMessage({ type: "making", name } satisfies Push);
   try {
     return await make();
   } catch (error) {
+    const usedUp = error instanceof Problem && error.status === 400 && error.code === "NOT_FOUND";
+    if (usedUp) throw new Problem("The server's answer was lost, or this took too long. Try again.", "MAYBE_MADE");
     if (error instanceof Problem && error.status !== undefined && error.status < 500) throw error;
     throw new Problem(error instanceof Problem ? error.message : plainly(error), "MAYBE_MADE");
   }

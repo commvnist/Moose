@@ -6563,56 +6563,62 @@ test("in the Android app a move tells the old home before the app goes on, and n
   }
 });
 
-test("a move whose last answer is lost says that the account may be there, and signing in there finds it", async ({ browser }) => {
-  test.setTimeout(240_000);
-  // Their name is taken at the new home: only the page says which one they got.
-  const { page, moving, serves, here, end } = await startedMove(browser, 76, ["qm", "qn"], { founder: "Quinn" });
-  try {
-    let lost = 0;
-    await moving.context().route("**/v1/account/password/register/finish", async (route) => {
-      const url = new URL(route.request().url());
-      url.hostname = "127.0.0.1";
-      const answer = await route.fetch({ url: url.href });
-      expect(answer.ok()).toBe(true);
-      lost++;
-      await route.abort();
-    });
-    await moving.getByRole("button", { name: "Move here" }).click();
-    await expect(moving.getByRole("alert")).toContainText("Your account may have been made here all the same.", { timeout: 30_000 });
-    expect(lost).toBe(1);
-    // Tried again with another password, which isn't the one it was made with.
-    await moving.getByLabel("Choose a password").fill("another horse battery staple");
-    await moving.getByRole("button", { name: "Move here" }).click();
-    await expect(moving.getByRole("alert")).toContainText("Your account was made here, though no answer came.", { timeout: 30_000 });
-    await expect(moving.getByRole("alert")).toContainText("the password you chose before, not the one you entered now");
-    expect(lost).toBe(1);
-    expect(await serves()).toBe(here);
-    const name = /sign in at \S+ as (\S+), with/.exec(await moving.getByRole("alert").innerText())![1];
-    expect(name).toMatch(/^quinn\d{4}$/);
-    await expect(moving.getByLabel("You'll sign in as")).toHaveValue(name);
+// A browser sends a request again by itself where the connection went before the answer came.
+for (const again of [false, true]) {
+  test(`a move whose last answer is lost${again ? ", so that the browser asks again," : ""} says that the account may be there, and signing in there finds it`, async ({ browser }) => {
+    test.setTimeout(240_000);
+    // Their name is taken at the new home: only the page says which one they got.
+    const { page, moving, serves, here, end } = await startedMove(browser, 76, ["qm", "qn"], { founder: "Quinn" });
+    try {
+      let lost = 0;
+      await moving.context().route("**/v1/account/password/register/finish", async (route) => {
+        const url = new URL(route.request().url());
+        url.hostname = "127.0.0.1";
+        const answer = await route.fetch({ url: url.href });
+        expect(answer.ok()).toBe(true);
+        lost++;
+        if (!again) return route.abort();
+        const second = await route.fetch({ url: url.href });
+        expect(second.status()).toBe(400);
+        await route.fulfill({ response: second });
+      });
+      await moving.getByRole("button", { name: "Move here" }).click();
+      await expect(moving.getByRole("alert")).toContainText("Your account may have been made here all the same.", { timeout: 30_000 });
+      expect(lost).toBe(1);
+      // Tried again with another password, which isn't the one it was made with.
+      await moving.getByLabel("Choose a password").fill("another horse battery staple");
+      await moving.getByRole("button", { name: "Move here" }).click();
+      await expect(moving.getByRole("alert")).toContainText("Your account was made here, though no answer came.", { timeout: 30_000 });
+      await expect(moving.getByRole("alert")).toContainText("the password you chose before, not the one you entered now");
+      expect(lost).toBe(1);
+      expect(await serves()).toBe(here);
+      const name = /sign in at \S+ as (\S+), with/.exec(await moving.getByRole("alert").innerText())![1];
+      expect(name).toMatch(/^quinn\d{4}$/);
+      await expect(moving.getByLabel("You'll sign in as")).toHaveValue(name);
 
-    // As the page says to do.
-    const url = new URL(moving.url());
-    const there = `${name}@${url.hostname}`;
-    await moving.close();
-    const home = await page.context().newPage();
-    await home.goto(url.origin);
-    await home.getByLabel("Your name here").fill(name);
-    await home.getByLabel("Password").fill("correct horse battery staple");
-    await home.getByRole("button", { name: "Sign in", exact: true }).click();
-    await expect(home.locator("footer.me")).toContainText(there, { timeout: 30_000 });
-    // The page at the old home hears of it, and follows once told so.
-    const asked = page.getByRole("region", { name: "Did you move your account?" });
-    await page.getByRole("dialog", { name: "Move home" }).getByRole("button", { name: "Done" }).click();
-    await closeSettings(page);
-    await expect(asked).toContainText(there, { timeout: 60_000 });
-    await asked.getByRole("button", { name: "I moved it" }).click();
-    await expect(page.getByRole("region", { name: "Your account moved" })).toBeVisible({ timeout: 30_000 });
-    await expect.poll(serves, { timeout: 30_000 }).toBe(there);
-  } finally {
-    await end();
-  }
-});
+      // As the page says to do.
+      const url = new URL(moving.url());
+      const there = `${name}@${url.hostname}`;
+      await moving.close();
+      const home = await page.context().newPage();
+      await home.goto(url.origin);
+      await home.getByLabel("Your name here").fill(name);
+      await home.getByLabel("Password").fill("correct horse battery staple");
+      await home.getByRole("button", { name: "Sign in", exact: true }).click();
+      await expect(home.locator("footer.me")).toContainText(there, { timeout: 30_000 });
+      // The page at the old home hears of it, and follows once told so.
+      const asked = page.getByRole("region", { name: "Did you move your account?" });
+      await page.getByRole("dialog", { name: "Move home" }).getByRole("button", { name: "Done" }).click();
+      await closeSettings(page);
+      await expect(asked).toContainText(there, { timeout: 60_000 });
+      await asked.getByRole("button", { name: "I moved it" }).click();
+      await expect(page.getByRole("region", { name: "Your account moved" })).toBeVisible({ timeout: 30_000 });
+      await expect.poll(serves, { timeout: 30_000 }).toBe(there);
+    } finally {
+      await end();
+    }
+  });
+}
 
 test("a moved account's page, closed over and over as it starts its conversations again, loses and doubles none", async ({ browser }) => {
   test.setTimeout(420_000);
