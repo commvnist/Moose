@@ -68,7 +68,7 @@ const worker = (screen: Screen, names: object) => `
 /// and while `lk.again` is set it changes the microphone only once that is
 /// over, as LiveKit does while it gets its connection back.
 const livekit = `
-  const lk = (window.lk = { hold: null, again: null, room: null, microphone: null, asked: null, joins: 0, there: [] });
+  const lk = (window.lk = { hold: null, again: null, room: null, microphone: null, asked: null, joins: 0, there: [], old: [], published: [] });
   export const RoomEvent = new Proxy({}, { get: (_, name) => name });
   export const Track = { Source: { Microphone: "microphone", Camera: "camera", ScreenShare: "screen_share", ScreenShareAudio: "screen_share_audio" }, Kind: { Audio: "audio", Video: "video" } };
   export const DisconnectReason = { CLIENT_INITIATED: 1, 1: "CLIENT_INITIATED", SIGNAL_CLOSE: 9, 9: "SIGNAL_CLOSE" };
@@ -89,9 +89,10 @@ const livekit = `
   }
   class Person {
     trackPublications = new Map(); connectionQuality = "good"; isEncrypted = true; isCameraEnabled = false; isScreenShareEnabled = false;
-    constructor(identity, name) { this.identity = identity; this.name = name; }
+    constructor(identity, name) { this.identity = identity; this.name = name; this.attributes = lk.old.includes(identity) ? {} : { sealed: "1" }; }
     getTrackPublication(source) { return this.trackPublications.get(source); }
-    async publishTrack(track, { source }) { await lk.again; this.trackPublications.set(source, { track, isEncrypted: true, get isMuted() { return track.isMuted; } }); }
+    async publishTrack(track, { source, audioPreset }) { lk.published.push(audioPreset?.maxBitrate); await lk.again; this.trackPublications.set(source, { track, isEncrypted: true, get isMuted() { return track.isMuted; } }); }
+    async unpublishTrack(track) { for (const [source, p] of this.trackPublications) if (p.track === track) this.trackPublications.delete(source); }
     async setMicrophoneEnabled(on) { await lk.again; const track = this.getTrackPublication("microphone")?.track; await (on ? track?.unmute() : track?.mute()); }
   }
   export class Room {
@@ -101,6 +102,7 @@ const livekit = `
     async setE2EEEnabled() {}
     async connect() { await lk.hold; }
     async disconnect() {}
+    leave(identity) { this.remoteParticipants.delete(identity); this.handlers.ParticipantDisconnected({ identity }); }
     enter(identity) { this.remoteParticipants.set(identity, new Person(identity, identity)); this.handlers.ParticipantConnected(); }
   }`;
 
@@ -523,4 +525,47 @@ test("someone verified carries the mark in a call, by the key they have everywhe
   await expect(there("Ben").getByTitle("Verified")).toHaveCount(0);
   await app.show({ contacts: { verified: [], changed: [] } });
   await expect(mark, "gone with a change of their key").toHaveCount(0);
+});
+
+test("less data is sent sealed, and only while everyone's app can open it", async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem("moose.voice", JSON.stringify({ quality: "low" }));
+    const forms: unknown[] = [];
+    Object.assign(window, { forms });
+    const post = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function (this: Worker, message: any, ...rest: any[]) {
+      if (message?.kind === "form") forms.push({ sealed: message.sealed, strict: message.strict });
+      return (post as any).call(this, message, ...rest);
+    };
+  });
+  const app = await open(page);
+  const form = () => page.evaluate(() => (window as any).forms.at(-1));
+  await talking(app);
+  expect(await app.lk((lk) => lk.published)).toEqual([24_000]);
+  expect(await form()).toEqual({ sealed: true, strict: false });
+
+  // Someone comes with an app from before: at once as at Standard, and
+  // nothing that the encoder still makes the other way.
+  await app.lk((lk) => { lk.old = ["bea"]; lk.room.enter("bea"); });
+  expect(await form()).toEqual({ sealed: false, strict: true });
+  await page.clock.runFor(30_000);
+  expect(await app.lk((lk) => lk.published)).toEqual([24_000]);
+
+  // Gone again, and not back within the while it waits.
+  await app.lk((lk) => { lk.room.leave("bea"); });
+  await page.clock.runFor(9_000);
+  expect(await form()).toEqual({ sealed: false, strict: true });
+  await page.clock.runFor(2_000);
+  await expect.poll(() => app.lk((lk) => lk.published)).toEqual([24_000, 24_000]);
+  expect(await form()).toEqual({ sealed: true, strict: false });
+  await expect.poll(() => heard(app)).toBe(true);
+
+  // An old app that is there first.
+  await app.bar.getByRole("button", { name: "Leave call" }).click();
+  await app.lk((lk) => { lk.there = ["bea"]; lk.published = []; });
+  await app.call();
+  await token(app);
+  await keys(app, ["mine", ME]);
+  await expect.poll(() => app.lk((lk) => lk.published)).toEqual([96_000]);
+  expect(await form()).toEqual({ sealed: false, strict: false });
 });

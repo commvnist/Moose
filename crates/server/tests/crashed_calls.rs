@@ -190,6 +190,7 @@ async fn joins(client: &mut Client, channel: u64) -> (Socket, String) {
         .request(Request::JoinVoice(pb::JoinVoice {
             channel,
             via: String::new(),
+            sealed: true,
         }))
         .await;
     let Ok(Reply::VoiceToken(token)) = joined else {

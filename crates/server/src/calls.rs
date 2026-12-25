@@ -93,6 +93,16 @@ pub fn sources(permissions: Permissions) -> Vec<&'static str> {
     sources
 }
 
+/// What a call token tells the others in the call of its holder's app: that
+/// it opens voice packets sent wholly sealed, where it does (`JoinVoice`).
+pub(crate) fn attributes(sealed: bool) -> Value {
+    if sealed {
+        json!({ "sealed": "1" })
+    } else {
+        json!({})
+    }
+}
+
 /// Whether a member with `permissions` may be in the call at all.
 pub fn entitled(permissions: Permissions) -> bool {
     permissions.contains(ENTITLED)
@@ -262,10 +272,10 @@ impl Calls {
         )
     }
 
-    /// What `device` of `identity` joins `channel`'s call in `community`'s
+    /// What `session`'s device joins `asked.channel`'s call in `community`'s
     /// space with, publishing what its permissions allow: a token for this
     /// server's LiveKit, or a ticket for the server the call is held on.
-    /// `via` is the server the device would rather use (empty from an app
+    /// `asked.via` is the server the device would rather use (empty from an app
     /// that can't take a ticket); it counts only for the first device to
     /// join, only with federated calls on, and only in a conversation one
     /// of whose members has it for a home, or whose log names it among the
@@ -276,14 +286,14 @@ impl Calls {
         app: &App,
         community: &CommunityService,
         session: &Session,
-        channel: Id,
-        via: &str,
+        asked: &pb::JoinVoice,
         now: u64,
     ) -> Result<Admission, ApiError> {
         let (identity, device) = (&session.identity, &session.device);
+        let (channel, via) = (asked.channel, asked.via.as_str());
         if !self.federated {
             return self
-                .token(app, community, session, channel, now)
+                .token(app, community, session, asked, now)
                 .await
                 .map(Admission::Token);
         }
@@ -314,7 +324,7 @@ impl Calls {
             })?;
         match named {
             None => self
-                .token(app, community, session, channel, now)
+                .token(app, community, session, asked, now)
                 .await
                 .map(Admission::Token),
             Some(held) if via.is_empty() => Err(ApiError::new(
@@ -374,10 +384,10 @@ impl Calls {
         app: &App,
         community: &CommunityService,
         session: &Session,
-        channel: Id,
+        asked: &pb::JoinVoice,
         now: u64,
     ) -> Result<pb::VoiceToken, ApiError> {
-        let (identity, device) = (&session.identity, &session.device);
+        let (identity, device, channel) = (&session.identity, &session.device, asked.channel);
         let Some(livekit) = &self.livekit else {
             return Err(Self::unavailable());
         };
@@ -400,6 +410,7 @@ impl Calls {
                 "name": b64(identity.as_bytes()),
                 "nbf": now.saturating_sub(60),
                 "exp": now + TOKEN_SECONDS,
+                "attributes": attributes(asked.sealed),
                 "video": {
                     "room": room,
                     "roomJoin": true,

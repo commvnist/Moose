@@ -119,6 +119,7 @@ pub(crate) struct Presented {
     pub identity: PublicKey,
     pub device: PublicKey,
     pub issuer: Host,
+    sealed: bool,
     document: pb::Signed,
 }
 
@@ -174,6 +175,7 @@ pub(crate) fn read_presented(body: &[u8], here: &Host, now: u64) -> Result<Prese
         identity,
         device,
         issuer,
+        sealed: redeem.sealed,
         document,
     })
 }
@@ -207,6 +209,7 @@ pub async fn redeem(
         identity,
         device,
         issuer,
+        sealed,
         document,
     } = read_presented(&body, &app.config.domain, now)?;
     // 4. An identity this server serves, or an issuer in its network.
@@ -305,6 +308,7 @@ pub async fn redeem(
             "name": calls::b64(identity.as_bytes()),
             "nbf": now.saturating_sub(60),
             "exp": now + TOKEN_SECONDS,
+            "attributes": calls::attributes(sealed),
             "video": {
                 "room": room,
                 "roomJoin": true,
