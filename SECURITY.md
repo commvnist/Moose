@@ -58,6 +58,13 @@ server sees is under [Security model](README.md#security-model).
   is called urgent ([record 0019](docs/adr/0019-updates-that-install-themselves.md)).
   Before Android 13 the app can't check that key's signature; Android itself
   checks there, as everywhere, that the app comes from the same maker.
+- **When you speak in a call.** Up to 0.15.2, the moments at which a voice's
+  packets left differed slightly with sound and silence: by less than a tenth
+  of a millisecond on average, which a test that knew when there was sound
+  found in 19 of 30 one-minute calls. Since 0.16.0 a steady clock lets them go,
+  and the same test finds no more than chance would. That was measured with
+  computer voices, music and noise between two browsers on one computer, not
+  on phones, in Safari or over a real network.
 - **A removed device** still knows the account's keys until its owner uses
   "Change keys".
 - **A suspended account, or a device removed from an account that has had more
