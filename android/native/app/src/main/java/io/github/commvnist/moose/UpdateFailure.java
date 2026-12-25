@@ -43,7 +43,11 @@ final class UpdateFailure extends Exception {
     final Why why;
 
     UpdateFailure(Why why) {
-        super(why.name());
+        this(why, null);
+    }
+
+    UpdateFailure(Why why, Exception cause) {
+        super(why.name(), cause);
         this.why = why;
     }
 }

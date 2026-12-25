@@ -28,6 +28,8 @@ public final class UpdateActivity extends AppCompatActivity {
     private CompoundButton auto;
     /** What is under way, or null. */
     private Integer doing;
+    /** Whether that is still done here, not by Android. */
+    private boolean running;
     /** What went wrong here, or null. */
     private UpdateFailure.Why wrong;
     /** The person was sent to Android's settings, to come back and go on. */
@@ -79,6 +81,8 @@ public final class UpdateActivity extends AppCompatActivity {
         super.onResume();
         shown = this;
         UpdateReceiver.untell(this);
+        // Android may have ended an install without a word.
+        if (!running) doing = null;
         show();
         if (allowing && update.allowed()) {
             allowing = false;
@@ -109,6 +113,7 @@ public final class UpdateActivity extends AppCompatActivity {
     private void run(int what, Work todo) {
         if (doing != null) return;
         doing = what;
+        running = true;
         wrong = null;
         show();
         work.execute(() -> {
@@ -117,6 +122,7 @@ public final class UpdateActivity extends AppCompatActivity {
                 try {
                     todo.run();
                 } catch (UpdateFailure e) {
+                    Log.w("Moose", "the update can't be installed", e);
                     why = e.why;
                 } catch (IOException e) {
                     Log.i("Moose", "no update", e);
@@ -126,6 +132,7 @@ public final class UpdateActivity extends AppCompatActivity {
             UpdateFailure.Why ended = why;
             runOnUiThread(() -> {
                 // Android goes on with it, and UpdateReceiver hears of it.
+                running = false;
                 if (ended != null || what != R.string.update_installing) doing = null;
                 wrong = ended;
                 show();

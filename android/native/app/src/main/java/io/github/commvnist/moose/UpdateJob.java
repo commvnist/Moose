@@ -97,6 +97,7 @@ public final class UpdateJob extends JobService {
                 if (update.outOfSight()) update.install();
                 else later(this, AGAIN_MS);
             } catch (UpdateFailure e) {
+                Log.w("Moose", "the update can't be installed", e);
                 UpdateReceiver.failed(this, due.version(), e.why);
             }
         }

@@ -20,6 +20,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.function.BooleanSupplier;
 
 /**
  * Finds, fetches and installs the app's own updates, in the process without a
@@ -33,6 +34,8 @@ final class AppUpdate {
     private static final int TIMEOUT_MS = 30_000;
     private static final int LARGEST_TEXT = 1_000_000;
     private static final int LARGEST = 200_000_000;
+    /** What is to stay free on the phone besides. */
+    private static final long SPARE = 20_000_000;
     /** The person may be in another app for something the page waits for (RoomWatch): so long at most. */
     private static final long HELD_MS = 3600_000;
 
@@ -155,13 +158,20 @@ final class AppUpdate {
         HttpURLConnection connection = open(one.version(), FILE);
         try {
             if (connection.getResponseCode() != 200) throw new IOException("answered " + connection.getResponseCode());
+            file.delete();
+            if (full(connection.getContentLengthLong())) throw new UpdateFailure(UpdateFailure.Why.FULL);
             try (InputStream in = connection.getInputStream(); FileOutputStream out = new FileOutputStream(file)) {
                 copy(in, out, LARGEST);
                 out.getFD().sync();
             }
             if (!said.hash().equals(hashOf(file))) throw new UpdateFailure(UpdateFailure.Why.CHANGED);
             check(file, one.version());
-        } catch (IOException | UpdateFailure e) {
+        } catch (IOException e) {
+            boolean full = full(0);
+            file.delete();
+            if (full) throw new UpdateFailure(UpdateFailure.Why.FULL);
+            throw e;
+        } catch (UpdateFailure e) {
             file.delete();
             throw e;
         } finally {
@@ -170,6 +180,11 @@ final class AppUpdate {
         notes.ready = one.version();
         notes.readySums = one.sums();
         notes.write();
+    }
+
+    /** Whether the phone has no room for `size` more. */
+    private boolean full(long size) {
+        return folder.getUsableSpace() < Math.max(size, 0) + SPARE;
     }
 
     private static String hashOf(File file) throws IOException {
@@ -245,6 +260,25 @@ final class AppUpdate {
         File file = apk();
         if (notes.ready == null || !file.isFile()) throw new IOException("nothing is ready");
         check(file, notes.ready);
+        install(() -> hand(file, notes.ready), () -> full(file.length()));
+    }
+
+    interface Hands {
+        void over() throws IOException;
+    }
+
+    /** Whatever Android throws here is a reason, and never the end of this process, which also brings the notifications. */
+    static void install(Hands hands, BooleanSupplier full) throws UpdateFailure {
+        try {
+            hands.over();
+        } catch (SecurityException e) {
+            throw new UpdateFailure(UpdateFailure.Why.BLOCKED, e);
+        } catch (IOException | RuntimeException e) {
+            throw new UpdateFailure(full.getAsBoolean() ? UpdateFailure.Why.FULL : UpdateFailure.Why.OTHER, e);
+        }
+    }
+
+    private void hand(File file, String version) throws IOException {
         PackageInstaller installer = context.getPackageManager().getPackageInstaller();
         // One that was left half-way.
         for (PackageInstaller.SessionInfo old : installer.getMySessions()) installer.abandonSession(old.getSessionId());
@@ -258,13 +292,13 @@ final class AppUpdate {
                 copy(in, out, LARGEST);
                 session.fsync(out);
             }
-            Intent heard = new Intent(context, UpdateReceiver.class).putExtra(UpdateReceiver.VERSION, notes.ready);
+            Intent heard = new Intent(context, UpdateReceiver.class).putExtra(UpdateReceiver.VERSION, version);
             // Android adds what it has to say.
             int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ? PendingIntent.FLAG_MUTABLE : 0);
             session.commit(PendingIntent.getBroadcast(context, id, heard, flags).getIntentSender());
         } catch (IOException | RuntimeException e) {
             installer.abandonSession(id);
-            throw e instanceof IOException io ? io : new IOException(e);
+            throw e;
         }
     }
 }
