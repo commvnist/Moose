@@ -1473,7 +1473,7 @@ export interface KeyChange {
 }
 
 /// Two sources name different keys for `address` (keyChecks.ts): `held`, which
-/// this account or the friend who told goes by, and `seen`, both hex.
+/// this account goes by, and `seen`, both hex.
 export interface ShownDoubt {
   address: string;
   name: string;

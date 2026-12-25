@@ -172,7 +172,7 @@ import { highest, indexOf, lacksAll, listingOf, lostFrom, olderIn, VaultSync, wh
 import { blockedKeys, blockedPeople, entriesOf, learnKeys } from "./blocked";
 import { channelPlace, FOR_GOOD, isMuted, levelIn, nextEnd, threadPlace, type PlaceEntry } from "./levels";
 import { type FriendLink, communityKey, domainOf, friendLink, hostNaming, originOf, parseCommunityKey, parseFriendLink, parseHost, serverName, splitDoor, typedUrl } from "./links";
-import { type Claim, type Compared, type HeldKey, KeyChecks, type KeyWord } from "./keyChecks";
+import { type Claim, type Compared, type HeldKey, KeyChecks, type Pin } from "./keyChecks";
 import {
   AuthMissing,
   History,
@@ -3036,7 +3036,6 @@ type EngineEvent =
   /// A channel's pins changed: `pins` as the list `id` (sent by `by`)
   /// gives them.
   /// `by` null, `id` 0 and no pins: the channel pins nothing yet.
-  | { type: "keyDiffers"; root: string; member: string; held: HeldKey }
   | { type: "pins"; channel: number; pins: ThreadRef[]; by: string | null; id: number }
   | { type: "reports"; reports: Report[] }
   | { type: "reported"; channel: number; id: number; reached: number; moderators: number }
@@ -7538,9 +7537,6 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       case "statusesChanged":
         changed = true;
         break;
-      case "keyDiffers":
-        keyWordFrom(s, event);
-        break;
       default:
         break;
     }
@@ -8984,8 +8980,11 @@ const keyChecks = new KeyChecks({
     return b64(new Uint8Array(await response.arrayBuffer()));
   },
   answer: (address) => answerOf(address, true),
-  pins: () =>
-    shownFriends().map(({ identity, address, name, held, homes }) => ({ identity, address, name, homes, ...(held?.key === identity && { held }) })),
+  pins: () => {
+    const friends = shownFriends().map(({ identity, address, name, held, homes }): Pin => ({ identity, address, name, homes, ...(held?.key === identity && { held }) }));
+    // A friend counts before anyone else.
+    return [...friends, ...otherPins.filter((p) => !friends.some((f) => f.address === p.address || f.identity === p.identity))];
+  },
   learnt: (identity, held) => noteFriend(identity, { held }),
   doubts: () => saved?.keyDoubts ?? [],
   keep(doubts) {
@@ -8997,13 +8996,13 @@ const keyChecks = new KeyChecks({
 });
 
 /// What the members of every place open here who are in `who`, addresses or
-/// hex keys, say of themselves.
-function claimsOf(who: string[]): Claim[] {
+/// hex keys, say of themselves; those of the place `only`, where given.
+function claimsOf(who: string[], only?: string): Claim[] {
   if (who.length === 0) return [];
   const claims: Claim[] = [];
   for (const { key, place } of sharedPlaces()) {
     const community = place.screen.view?.community;
-    if (!community || !place.session) continue;
+    if (!community || !place.session || (only && key !== only)) continue;
     const entry = present(saved!.conversations).find((e) => e.conversation === key);
     const placeName = entry ? title(entry, findSpace(key)) : community.name;
     const said = JSON.parse(place.session.claims(JSON.stringify(who))) as Omit<Claim, "place" | "root" | "placeName">[];
@@ -9012,6 +9011,37 @@ function claimsOf(who: string[]): Claim[] {
     }
   }
   return claims;
+}
+
+/// Those this account goes by a key of who are no friends: the other person in
+/// each direct chat, and the one being verified.
+let otherPins: Pin[] = [];
+let verifying: Pin | null = null;
+
+function findOtherPins() {
+  const pinOf = ({ held, address, name }: Claim): Pin => ({ identity: held.key, address, name, held, notFriend: true });
+  otherPins = verifying ? [verifying] : [];
+  for (const { key, place } of sharedPlaces()) {
+    if (!present(saved!.conversations).some((e) => e.conversation === key && e.kind === "direct")) continue;
+    const them = place.screen.view!.community!.members.map((m) => m.id);
+    otherPins.push(...claimsOf(them, key).map(pinOf).filter((p) => !blocked().has(hexOf(p.identity))));
+  }
+}
+
+/// Holds whoever is about to be verified, known by `identity`, against what
+/// the places here show for their address.
+async function checkVerifying(identity: string) {
+  const hex = hexOf(identity);
+  let address = shownFriends().find((f) => f.identity === identity)?.address;
+  if (!address) {
+    const members = sharedPlaces().flatMap(({ place }) => place.screen.view!.community!.members);
+    address = members.find((m) => m.identity === hex)?.address;
+    const own = address && claimsOf([address]).find((c) => c.held.key === identity);
+    if (!address || !own) return;
+    verifying = { identity, address, name: own.name, held: own.held, notFriend: true };
+    findOtherPins();
+  }
+  await keyChecks.claims(claimsOf([address]));
 }
 
 /// The communities and conversations open here that this account is in now.
@@ -9026,7 +9056,8 @@ let keysCheckedAt = 0;
 /// Views change with every message, and people's keys hardly ever.
 const CHECK_KEYS_EVERY_MS = 10_000;
 
-/// Holds friends' keys against what the places open here show, soon.
+/// Holds the keys people are known by against what the places open here show,
+/// soon.
 function checkKeysSoon() {
   if (checkingKeys || !saved || movedTo()) return;
   checkingKeys = setTimeout(
@@ -9042,72 +9073,9 @@ function checkKeysSoon() {
 
 async function checkKeys() {
   if (!saved) return;
-  await keyChecks.claims(claimsOf(shownFriends().map((f) => f.address)));
-  await keyWordsHeard();
-  if (!saved) return;
-  // Only those whom the community shows as members now, and only where they
-  // may know that this account is one.
-  const membersAt = (key: string) => sharedPlaces().find((p) => p.key === key)?.place;
-  keyChecks.tell(
-    ({ address, from }) => {
-      const place = membersAt(from.place);
-      const members = place?.screen.view?.community?.members ?? [];
-      if (!place?.session?.may_be_known() || !members.some((m) => m.id === from.member)) return [];
-      const waiting = new Set(unseen().map((n) => n.next));
-      return shownFriends()
-        .filter((f) => f.dm && f.address !== address && !waiting.has(f.identity) && members.some((m) => m.identity === hexOf(f.identity)))
-        .map((f) => f.identity);
-    },
-    (identity, { from, held }) => {
-      const dm = shownFriends().find((f) => f.identity === identity)?.dm;
-      const s = dm ? findSpace(dm) : null;
-      const on = s && connOf(s);
-      if (!s?.session || !on?.socket || readOnly(s)) return false;
-      const told = s.session.tell_key_differs(from.root, from.member, JSON.stringify(held), Date.now());
-      after(on);
-      return told;
-    },
-  );
+  findOtherPins();
+  await keyChecks.claims(claimsOf([...new Set([...shownFriends(), ...otherPins].map((p) => p.address))]));
 }
-
-/// A friend's app told that it knows somebody by another key: kept until this
-/// device knows who that member is, as their profile may come later.
-function keyWordFrom(s: Space, word: { root: string; member: string; held: HeldKey }) {
-  const friend = shownFriends().find((f) => f.dm === s.key);
-  if (!saved || !friend) return;
-  const words = saved.keyWords ?? [];
-  const theirs = words.filter((w) => w.friend === friend.identity);
-  if (theirs.length >= MOST_WORDS_EACH || theirs.some((w) => w.member === word.member && w.held.key === word.held.key)) return;
-  saved.keyWords = [...words, { friend: friend.identity, root: word.root, member: word.member, held: word.held, at: Date.now() }];
-  void persist();
-  checkKeysSoon();
-}
-
-async function keyWordsHeard() {
-  const done = new Set<KeyWord>();
-  for (const word of saved?.keyWords ?? []) {
-    const friend = shownFriends().find((f) => f.identity === word.friend);
-    if (!friend || Date.now() - word.at > KEY_WORD_KEPT_MS) {
-      done.add(word);
-      continue;
-    }
-    const at = sharedPlaces().find(({ place }) => place.screen.view!.community!.root === word.root);
-    // Told only of a place both are in.
-    if (!at?.place.screen.view!.community!.members.some((m) => m.identity === hexOf(friend.identity))) continue;
-  problem.identity = who.hex;
-  throw problem;
-    const claim = claimsOf([word.member]).find((c) => c.root === word.root && c.member === word.member);
-    if (claim && (await keyChecks.told(friend, word.held, claim))) done.add(word);
-  }
-  if (done.size === 0 || !saved) return;
-  saved.keyWords = saved.keyWords?.filter((w) => !done.has(w));
-  await persist();
-}
-
-/// How long a friend's word waits for the profile of the one it is about,
-/// and how many of one friend's.
-const KEY_WORD_KEPT_MS = 30 * 24 * 60 * 60 * 1000;
-const MOST_WORDS_EACH = 3;
 
 /// Stops an adding whose answer names another key than this account's friend
 /// or a member somewhere shows for that address, unless the person goes on
@@ -9120,20 +9088,14 @@ async function nobodyElse(who: Found, anyway: boolean) {
   const now = await answerOf(who.address, true);
   if (now.identity !== who.identity) throw new Problem(`${who.address} has just changed. Try again.`);
   against = (await keyChecks.against(who.address, now.held, claimsOf([who.address]))) ?? against;
-/// The address a place open here shows for `identity`, if another than
-/// `address`.
-function shownAddress(identity: string, address: string): string | undefined {
-  const hex = hexOf(identity);
-  const members = sharedPlaces().flatMap(({ place }) => place.screen.view!.community!.members);
-  return members.find((m) => m.identity === hex && m.address !== address)?.address;
-}
-
   const { shows, sure } = against;
   const home = domainOf(who.address);
   const problem = new Problem(
     `${home} gives another key for ${who.address} than ${shows}${sure ? "" : ", and doesn't say whether they changed it"}. Someone may be posing as ${who.name}. Ask them another way before you go on.`,
     "KEYS_DIFFER",
   );
+  problem.identity = who.hex;
+  throw problem;
 }
 
 /// The person a friend link names. It holds their key, so no other will do.
@@ -9154,6 +9116,14 @@ async function friendAt({ host, name, key, door }: FriendLink): Promise<Found> {
 const FOLLOW_FOR_MS = 30 * 24 * 60 * 60 * 1000;
 let followTimer: ReturnType<typeof setTimeout> | null = null;
 
+/// The address a place open here shows for `identity`, if another than
+/// `address`.
+function shownAddress(identity: string, address: string): string | undefined {
+  const hex = hexOf(identity);
+  const members = sharedPlaces().flatMap(({ place }) => place.screen.view!.community!.members);
+  return members.find((m) => m.identity === hex && m.address !== address)?.address;
+}
+
 /// Moves each friend (or someone asked) whose home now names a key that
 /// logs moved them to: the friend entry, their direct conversation and
 /// the inbox gate follow, and the old key loses its way in. Changes kept
@@ -9168,33 +9138,16 @@ async function followKeyChanges() {
   const lapsed = (change: (typeof follows)[number]) => now - change.at >= FOLLOW_FOR_MS;
   for (const change of [...follows]) {
     if (done.has(change)) continue;
-    const known = friend?.held?.key === friend?.identity ? friend?.held : undefined;
     if (change.followed) {
       // Followed; only the old key's way into the inbox is left to close.
-    let newHome: string | null = null;
       try {
         await forgetContact(change.old);
-      // They moved home too, and their old one knows nothing of the new key:
-      // the one they say they live at does. Whether it is theirs, only their
-      // recovery key tells, below.
-      const elsewhere = reached < 0 && known && shownAddress(chain[i].next, friend!.address);
-      if (elsewhere && (await verified(elsewhere, chain[i].next))) [reached, newHome] = [i, elsewhere];
         done.add(change);
       } catch (error) {
         console.warn("moose: a friend's old key still reaches this inbox:", error);
         if (lapsed(change)) done.add(change);
       }
       continue;
-    }
-    // Their community and their home say so, but not their recovery key: the
-    // person is asked, and the friend stays as they are.
-    const { held: theirs } = knownHeld(next);
-    if (friend && known) {
-      const homes = [...(friend.homes ?? []), ...(newHome ? [domainOf(newHome)!] : [])];
-      if (!theirs || !(await keyChecks.followable({ ...friend, held: known, homes }, theirs, newHome === null))) {
-        if (lapsed(chain[chain.length - 1])) for (const step of chain) done.add(step);
-        continue;
-      }
     }
     const friend = present(saved.friends).find((f) => f.identity === change.old);
     const ask = saved.asked[change.old];
@@ -9210,11 +9163,17 @@ async function followKeyChanges() {
       const step = follows.find((f) => !f.followed && !done.has(f) && f.old === last.next && !chain.includes(f));
       if (!step) break;
       chain.push(step);
-      if (newHome) await friendMoved(next, newHome);
     }
+    const known = friend?.held?.key === friend?.identity ? friend?.held : undefined;
     let reached = -1;
+    let newHome: string | null = null;
     for (let i = chain.length - 1; i >= 0 && reached < 0; i--) {
       if (await verified((friend ?? ask)!.address, chain[i].next)) reached = i;
+      // They moved home too, and their old one knows nothing of the new key:
+      // the one they say they live at does. Whether it is theirs, only their
+      // recovery key tells, below.
+      const elsewhere = reached < 0 && known && shownAddress(chain[i].next, friend!.address);
+      if (elsewhere && (await verified(elsewhere, chain[i].next))) [reached, newHome] = [i, elsewhere];
     }
     if (reached < 0) {
       // A chain lapses as a whole, timed from its newest step.
@@ -9222,6 +9181,16 @@ async function followKeyChanges() {
       continue;
     }
     const next = chain[reached].next;
+    // Their community and their home say so, but not their recovery key: the
+    // person is asked, and the friend stays as they are.
+    const { held: theirs } = knownHeld(next);
+    if (friend && known) {
+      const homes = [...(friend.homes ?? []), ...(newHome ? [domainOf(newHome)!] : [])];
+      if (!theirs || !(await keyChecks.followable({ ...friend, held: known, homes }, theirs, newHome === null))) {
+        if (lapsed(chain[chain.length - 1])) for (const step of chain) done.add(step);
+        continue;
+      }
+    }
     try {
       await allow(next, friend !== undefined);
     } catch (error) {
@@ -9236,6 +9205,7 @@ async function followKeyChanges() {
       ) as FriendEntry[];
       setFriend(next, { ...fields, ...knownHeld(next) });
       saved.dmsToStart = saved.dmsToStart.map((i) => (i === change.old ? next : i));
+      if (newHome) await friendMoved(next, newHome);
     }
     if (ask) {
       delete saved.asked[change.old];
@@ -15928,6 +15898,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return null;
     case "contactCheck": {
       const theirs = contactKey(request.identity);
+      checkVerifying(theirs).catch((error: unknown) => console.warn("moose: the key to verify wasn't compared:", error));
       return JSON.parse(contact_check(me!.identity, theirs)) as { number: string; qr: string };
     }
     case "checkContactCode": {
@@ -16149,7 +16120,6 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       if (!saved || !me) throw new Problem("Make an account first.");
       homeNotice = null;
       const link = parseFriendLink(typedUrl(request.address));
-        if (found.identity !== request_.identity) throw new Problem(`${request_.address} has just changed. Try again.`);
       const who = link ? await friendAt(link) : await lookUp(request.address);
       if (who.identity === me.identity) throw new Problem("That's your own address.");
       if (request.identity && who.hex !== request.identity) {
@@ -16179,6 +16149,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
           throw new Problem(`${request_.address} doesn't confirm this request came from them, so it can't be accepted.`);
         }
         const found = await lookUp(request_.address);
+        if (found.identity !== request_.identity) throw new Problem(`${request_.address} has just changed. Try again.`);
         await nobodyElse(found, request.anyway === true);
         const who = { ...request_, hex: found.hex };
         await befriend(

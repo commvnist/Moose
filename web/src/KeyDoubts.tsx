@@ -25,20 +25,17 @@ function sources({ address, name, from, friend }: ShownDoubt): { held: string; s
       return { held: `The key you know ${own} by`, seen: `What ${homeOf(address)} gives now` };
     case "place":
       return { held: `The key you know ${own} by`, seen: `What someone called ${from.name} in ${from.placeName} shows` };
-    case "friend":
-      return { held: `What ${from.friendName}'s app knows`, seen: `What someone called ${from.name} in ${from.placeName} shows` };
   }
 }
 
-function wordsFor({ address, name, from }: ShownDoubt): string {
+function wordsFor({ address, name, from, friend }: ShownDoubt): string {
+  const known = friend ? `your friend ${name}` : `the ${name} you know`;
   const may = `Someone may be posing as ${name}.`;
   switch (from.kind) {
     case "home":
-      return `${homeOf(address)} gives another key for ${address} than the one you know your friend ${name} by. ${may}`;
+      return `${homeOf(address)} gives another key for ${address} than the one you know ${friend ? known : name} by. ${may}`;
     case "place":
-      return `Someone called ${from.name} in ${from.placeName} says they are ${address}, but has another key than your friend ${name}. ${may}`;
-    case "friend":
-      return `${from.friendName}'s app has another key for ${address} than someone called ${from.name} in ${from.placeName} shows. ${may}`;
+      return `Someone called ${from.name} in ${from.placeName} says they are ${address}, but has another key than ${known}. ${may}`;
   }
 }
 
@@ -101,7 +98,7 @@ function KeyDoubtDialog({ doubt, onClose }: { doubt: ShownDoubt; onClose: () => 
     <div role="status" className="stack">
       {answer === "held" && (
         <p>
-          {from.kind === "friend" ? `${from.friendName} has the right key.` : `You have the right key, and what you write to ${name} is safe.`}{" "}
+          You have the right key, and what you write to {name} is safe.{" "}
           {from.kind === "home"
             ? `${homeOf(address)} isn't telling the truth about them. Tell ${name}.`
             : `The one called ${from.name} in ${from.placeName} isn't ${name}. Tell whoever runs it, and don't trust what they write.`}
@@ -109,8 +106,8 @@ function KeyDoubtDialog({ doubt, onClose }: { doubt: ShownDoubt; onClose: () => 
       )}
       {answer === "seen" && !friend && (
         <p>
-          The one in {from.kind === "home" ? homeOf(address) : from.placeName} is {name}.
-          {from.kind === "friend" && ` ${from.friendName}'s app has a wrong key: tell ${from.friendName}, not in ${APP}, so that they verify it too.`}
+          {from.kind === "home" ? `${homeOf(address)} gives the right key` : `The one in ${from.placeName} is ${name}`}. The one you knew isn't
+          them: write nothing there.
         </p>
       )}
       {answer === "seen" && friend && (
@@ -135,7 +132,7 @@ function KeyDoubtDialog({ doubt, onClose }: { doubt: ShownDoubt; onClose: () => 
       {answer === "unknown" && (
         <p>
           Then neither is sure yet. Write {name} nothing that only they should read, until you could ask them.
-          {from.kind !== "friend" && " If neither number is theirs, both are someone else's."} "Later" keeps this for tomorrow.
+          If neither number is theirs, both are someone else's. "Later" keeps this for tomorrow.
         </p>
       )}
     </div>

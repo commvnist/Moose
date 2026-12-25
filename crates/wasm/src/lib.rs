@@ -2738,7 +2738,7 @@ impl Session {
                     };
                     let mut earlier = m.identity.key_history();
                     earlier.retain(|key| key != id);
-                    // Their log moved the key they had to this one; both
+                    // Their log moved the keys they had to this one; all
                     // name who they are only in the profiles.
                     let mut was: Vec<PublicKey> = Vec::new();
                     if let Some(now) = behind {
@@ -3414,16 +3414,6 @@ fn event_json(event: &Event) -> Value {
         Event::CallLeft { channel, message } => {
             json!({"type": "callLeft", "channel": channel, "message": message})
         }
-        Event::KeyDiffers(told) => json!({
-            "type": "keyDiffers",
-            "root": b64(&told.community_root),
-            "member": hex(&told.member),
-            "held": {
-                "key": b64(told.identity.as_bytes()),
-                "recovery": b64(told.recovery.as_bytes()),
-                "changes": [],
-            },
-        }),
         Event::Notice(Notice::Trust(trust)) => {
             json!({"type": "notice", "notice": "trust", "trust": trust_name(*trust)})
         }

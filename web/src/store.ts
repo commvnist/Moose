@@ -12,7 +12,7 @@
 // seals, and under one in the account's vault.
 
 import type { KeptCopies, RecoveryCopy } from "./recoveryCopy";
-import type { HeldKey, KeyDoubt, KeyWord } from "./keyChecks";
+import type { HeldKey, KeyDoubt } from "./keyChecks";
 import type { PlaceEntry } from "./levels";
 import type { ChatMessage, Draft, FileInfo, PendingMessage, Remembered, Request } from "./protocol";
 import { disappeared, emptied } from "./deletions";
@@ -293,9 +293,8 @@ export interface Saved {
   /// acknowledged and kept a while after, so each is noted once.
   keyNotices: KeyNotice[];
   /// Two sources that named different keys for one address, as far as this
-  /// device found out, and what friends told of that isn't looked at yet.
+  /// device found out.
   keyDoubts?: KeyDoubt[];
-  keyWords?: KeyWord[];
   conversations: ConversationEntry[];
   spaces: Record<string, SavedSpace>;
   /// People this account sent a friend request to, by identity key.

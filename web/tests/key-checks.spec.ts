@@ -148,45 +148,56 @@ test("one notice stands for an address, and one member causes three at most", as
   expect(at.open().map((d) => d.address)).not.toContain("p0@a.example");
 });
 
-test("friends are told, again until it is on its way, and false claims don't use up a real one's", async () => {
-  const people = Array.from({ length: 9 }, (_, n) => ({ identity: `K${n}`, address: `p${n}@a.example`, name: `P${n}`, held: held(`K${n}`) }));
-  const { checks } = device(people);
-  // The flood: members of one place, each claiming three.
-  await checks.claims([0, 1, 2].map((n) => claim(`X${n}`, { address: `p${n}@a.example`, member: "flood" })));
-  await checks.claims([claim("Y", { address: "p8@a.example", member: "real" })]);
-  const told: string[] = [];
-  let online = false;
-  const pass = () =>
-    checks.tell(
-      () => ["f1", "f2", "f3"],
-      (friend, { address }) => online && !!told.push(`${friend} ${address}`),
-    );
-  pass();
-  expect(told).toEqual([]);
-  online = true;
-  pass();
-  expect(told.filter((t) => !t.endsWith("p8@a.example"))).toHaveLength(5);
-  expect(told.filter((t) => t.endsWith("p8@a.example"))).toHaveLength(3);
-  pass();
-  expect(told).toHaveLength(8);
+test("a friend from before is compared as soon as anything names their key", async () => {
+  const { at, checks } = device([{ identity: "K", address: "ada@a.example", name: "Ada" }]);
+  await checks.look("ada@a.example", held("K"), { kind: "home" });
+  expect(at.pins[0].held).toEqual(held("K"));
+  at.answers.set("ada@a.example", held("X", "R-X"));
+  await checks.look("ada@a.example", held("X", "R-X"), { kind: "home" });
+  expect(at.open()).toMatchObject([{ held: held("K"), from: { kind: "home" } }]);
+  // A later recovery key is kept with the changes that lead there, and one
+  // that nothing leads to isn't.
+  const later = { ...held("K"), changes: ["R>R2"] };
+  await checks.claims([claim("K", { held: later })]);
+  expect(at.pins[0].held).toEqual(later);
+  await checks.claims([claim("K", { held: { ...held("K", "R-X"), changes: ["1", "2"] } })]);
+  expect(at.pins[0].held).toEqual(later);
+  expect(at.open()).toHaveLength(1);
 });
 
-test("a friend's word is looked at here, changes nothing, and is asked about once", async () => {
-  const { at, checks } = device([]);
-  const ben = { identity: "BEN", name: "Ben" };
-  // The change he hasn't heard of.
-  at.statements.set("K", "K>K2:R");
-  expect(await checks.told(ben, held("K"), claim("K2", { held: held("K2") }))).toBe(true);
-  expect(at.kept).toEqual([]);
+test("what a home says takes the place of what a member says, and never the other way round", async () => {
+  const { at, checks } = device();
+  await checks.claims([claim("X")]);
+  expect(at.open()).toMatchObject([{ from: { kind: "place" } }]);
+  // One that doesn't say whether they changed it hides nothing.
   at.down = true;
-  expect(await checks.told(ben, held("Q"), claim("X"))).toBe(false);
+  await checks.look("ada@a.example", held("Y", "R-Y"), { kind: "home" });
+  expect(at.open()).toMatchObject([{ seen: { key: "X" } }]);
   at.down = false;
-  expect(await checks.told(ben, held("Q"), claim("X"))).toBe(true);
-  expect(at.open()).toMatchObject([{ from: { kind: "friend", friendName: "Ben" } }]);
-  checks.done("ada@a.example");
-  expect(await checks.told(ben, held("Q2"), claim("X"))).toBe(true);
-  expect(at.open()).toEqual([]);
-  expect(at.pins).toEqual([]);
+  at.answers.set("ada@a.example", held("Z", "R-Z"));
+  await checks.look("ada@a.example", held("Z", "R-Z"), { kind: "home" });
+  expect(at.open()).toMatchObject([{ seen: { key: "Z" }, from: { kind: "home" } }]);
+  await checks.claims([claim("W")]);
+  expect(at.open()).toMatchObject([{ seen: { key: "Z" } }]);
+
+  // The same key by both: it is the home's word.
+  const both = device();
+  await both.checks.claims([claim("X")]);
+  both.at.answers.set("ada@a.example", held("X", "R-X"));
+  await both.checks.look("ada@a.example", held("X", "R-X"), { kind: "home" });
+  expect(both.at.open()).toMatchObject([{ seen: { key: "X" }, from: { kind: "home" } }]);
+});
+
+test("a false claim matters only for someone known here, and one person known causes one notice", async () => {
+  const { at, checks } = device([{ identity: "K", address: "ada@a.example", name: "Ada", held: held("K"), notFriend: true }]);
+  await checks.claims([claim("X", { address: "nobody@a.example" })]);
+  expect(at.kept).toEqual([]);
+  await checks.claims([claim("X"), claim("Y")]);
+  expect(at.open()).toHaveLength(1);
+  // The other person in a direct chat says they are somebody else, and again.
+  at.pins = [{ identity: "K", address: "ben@a.example", name: "Ben", held: held("K"), notFriend: true }];
+  await checks.claims([claim("B", { address: "ben@a.example" })]);
+  expect(at.open()).toHaveLength(1);
 });
 
 test("adding someone stops where a place shows another key, and going on is asked once", async () => {

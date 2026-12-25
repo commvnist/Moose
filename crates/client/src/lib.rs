@@ -12,7 +12,6 @@
 
 mod call;
 mod catch_up;
-mod key_differs;
 mod leaving;
 mod lost;
 pub mod mentions;
@@ -32,7 +31,6 @@ mod unanswered;
 
 pub use call::{ADD_WAIT_MS, COMMIT_WAIT_MS, FrameKey, LEFT_GRACE_MS, UPDATE_EVERY_MS};
 pub use catch_up::MAX_MEMBER_ENTRIES;
-pub use key_differs::KeyDiffers;
 pub use moose_core::status::Status;
 pub use sealed::Signing;
 use sealed::{DeletionPlan, Pay, TextPlan};
@@ -347,9 +345,6 @@ pub enum Event {
         by: Option<PublicKey>,
         id: u64,
     },
-    /// In a direct conversation, the other person's app knows somebody by
-    /// another key than they show in a community.
-    KeyDiffers(Box<KeyDiffers>),
     /// Signed in; `member` is false until a join or founding lands.
     SignedIn { member: bool },
     /// This identity's home inbox changed (an item arrived or another
@@ -9633,7 +9628,6 @@ impl Engine {
             Some(pb::content::Kind::Measurements(m)) => {
                 self.measured.take(opened.device, &m, server_time, self.now);
             }
-            Some(pb::content::Kind::KeyDiffers(m)) => self.heard_key_differs(opened.identity, &m),
             _ => self.keyring_content(channel, id, &opened, newest, true),
         }
     }
@@ -9925,7 +9919,6 @@ impl Engine {
         // Heads the texts gossiped, checked once the page is shown.
         let mut heads = Vec::new();
         let mut carried_keys = Vec::new();
-        let mut key_differs = Vec::new();
         let mut profiles = Vec::new();
         for m in messages {
             if ch.seen.contains(&m.id) {
@@ -9973,9 +9966,6 @@ impl Engine {
                         }
                         Some(pb::content::Kind::Measurements(r)) => {
                             self.measured.take(o.device, r, m.server_time, self.now);
-                        }
-                        Some(pb::content::Kind::KeyDiffers(m)) => {
-                            key_differs.push((o.identity, m.clone()));
                         }
                         _ => {}
                     }
@@ -10060,9 +10050,6 @@ impl Engine {
                 shown += 1;
                 self.events.push(Event::Message(Box::new(message)));
             }
-        }
-        for (sender, told) in key_differs {
-            self.heard_key_differs(sender, &told);
         }
         for keys in carried_keys {
             self.offer_carried_names_keys(channel, &keys);

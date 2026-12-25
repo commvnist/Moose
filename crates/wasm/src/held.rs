@@ -3,7 +3,6 @@
 //! recovery key named with it and the signed changes of recovery key its
 //! document carries, all base64url.
 
-use moose_client::KeyDiffers;
 use moose_core::identity::{Compared, Held, compare};
 use moose_core::keys::PublicKey;
 use moose_core::member::is_member_address;
@@ -11,7 +10,7 @@ use moose_proto::Message as _;
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
 
-use crate::{Session, b64, err, hex, manage, signed, unb64};
+use crate::{Session, b64, err, hex, signed, unb64};
 
 pub(crate) fn held_json(held: &Held) -> Value {
     let changes = held.changes.iter().map(|c| b64(&c.encode_to_vec()));
@@ -71,37 +70,9 @@ pub fn compare_keys(
 
 #[wasm_bindgen]
 impl Session {
-    /// Tells the friend of this direct conversation that this account knows
-    /// `member` (hex) of the community founded by the entry hashed `root`
-    /// (base64url) as `held`. Answers whether it is on its way.
-    pub fn tell_key_differs(
-        &mut self,
-        root: &str,
-        member: &str,
-        held: &str,
-        now_ms: f64,
-    ) -> Result<bool, JsError> {
-        let held = held_of(held)?;
-        let told = KeyDiffers {
-            community_root: unb64(root)?.try_into().map_err(|_| JsError::new("root"))?,
-            member: PublicKey::from_bytes(
-                &manage::key_hex(member).map_err(|()| JsError::new("member"))?,
-            )
-            .map_err(err)?,
-            identity: held.key,
-            recovery: held.recovery,
-        };
-        Ok(self.engine.tell_key_differs(&told, now_ms as u64))
-    }
-
-    /// Whether the other members here may know who this account is.
-    pub fn may_be_known(&self) -> bool {
-        self.engine.may_be_known()
-    }
-
     /// What the members say of themselves who claim one of the addresses in
-    /// `who` (a JSON list) or are named there by their key (hex), in documents their devices signed, which the server can't
-    /// alter: JSON `[{member, address, name, held}]`, `member` hex. Bots and
+    /// `who` (a JSON list) or are named there by their key (hex), in documents
+    /// their devices signed, which the server can't alter: JSON `[{member, address, name, held}]`, `member` hex. Bots and
     /// those not known yet are left out.
     pub fn claims(&self, who: &str) -> Result<String, JsError> {
         let who: Vec<String> = serde_json::from_str(who).map_err(err)?;

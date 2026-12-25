@@ -1,9 +1,10 @@
 // Two sources that name different keys for one address: a home server that
 // gives a key of its own is found out without anybody comparing numbers
-// (decision record 0016). What this account goes by is a friend's key and the
+// (decision record 0016). What this account goes by is the key of a friend, of
+// the other person in a direct chat or of someone being verified, and the
 // recovery key named with it (a pin); against it are held a home's answer and
 // what somebody says of themselves in a community or conversation, in
-// documents their own devices signed.
+// documents their own devices signed. Nobody is told what was found.
 //
 // Only what the person's recovery key signed settles a difference: honest key
 // changes stay silent, and one that nothing settles is told of once.
@@ -28,8 +29,8 @@ export interface Claim {
   placeName: string;
 }
 
-/// A friend. One from before 0.16 has no `held` until something signed by
-/// their key shows it.
+/// Someone this account goes by a key of. A friend from before 0.16 has no
+/// `held` until something signed by their key shows it.
 export interface Pin {
   identity: string;
   address: string;
@@ -37,16 +38,8 @@ export interface Pin {
   held?: HeldKey;
   /// The servers that were their home before.
   homes?: string[];
-}
-
-/// What a friend's app told, until it can be looked at: they (`friend`, by
-/// identity) know `member` of the community `root` as `held`.
-export interface KeyWord {
-  friend: string;
-  root: string;
-  member: string;
-  held: HeldKey;
-  at: number;
+  /// Of a direct chat, or being verified, and no friend.
+  notFriend?: true;
 }
 
 /// What the engine says of two keys; `keys` are those whose replacement
@@ -64,9 +57,7 @@ export interface Against {
 /// Who says otherwise than the pin.
 export type Source =
   | { kind: "home" }
-  | { kind: "place"; place: string; root: string; placeName: string; member: string; name: string }
-  /// `friend` (identity) told of it: `placeName` shows another key than theirs.
-  | { kind: "friend"; friend: string; friendName: string; placeName: string; member: string; name: string };
+  | { kind: "place"; place: string; root: string; placeName: string; member: string; name: string };
 
 /// One difference nothing settled. Kept once answered, so it isn't told of
 /// again.
@@ -82,8 +73,6 @@ export interface KeyDoubt {
   /// couldn't be asked for.
   shown: boolean;
   done?: true;
-  /// The friends told, and when last.
-  told?: Record<string, number>;
 }
 
 export type Verdict =
@@ -117,17 +106,13 @@ export const UNANSWERED_FOR = 3 * DAY;
 const ASK_AGAIN = 3_600_000;
 /// A row of key changes is followed key by key; the engine ends it sooner.
 const MOST_ROUNDS = 20;
-/// Open ones that one member, or one friend's word, may cause.
+/// Open ones that one member may cause.
 const MOST_OPEN_EACH = 3;
 const MOST_KEPT = 200;
-/// Friends told in a day of what one member claims, and in all.
-const TOLD_EACH = 5;
-const TOLD_IN_ALL = 25;
-const TELL_AGAIN = 7 * DAY;
 
 const domainOf = (address: string) => address.slice(address.lastIndexOf("@") + 1);
 /// Whose doing a doubt is, for how many they may cause.
-const causeOf = (from: Source) => (from.kind === "home" ? "" : from.kind === "place" ? `${from.root} ${from.member}` : from.friend);
+const causeOf = (from: Source) => (from.kind === "home" ? "" : `${from.root} ${from.member}`);
 
 export class KeyChecks {
   /// What was judged, by the two pairs of keys, and until when it holds: a
@@ -161,13 +146,13 @@ export class KeyChecks {
     return "differs";
   }
 
-  /// Holds what `from` shows for `address` against the friend who has it.
+  /// Holds what `from` shows for `address` against the one known there.
   /// Runs one at a time, and never throws.
   look(address: string, seen: HeldKey, from: Source): Promise<void> {
     return (this.running = this.running.then(() => this.compareWithPin(address, seen, from)).catch((e: unknown) => console.warn("moose: a key wasn't compared:", e)));
   }
 
-  /// What members say who claim a friend's address, found again and again
+  /// What members say who claim an address known here, found again and again
   /// while the app runs.
   async claims(claims: Claim[]) {
     for (const { address, held, place, root, placeName, member, name } of claims) {
@@ -175,7 +160,7 @@ export class KeyChecks {
     }
   }
 
-  /// The friend at `address`, unless one there has the key `seen`.
+  /// The one known at `address`, unless one there has the key `seen`.
   private async pinAt(address: string, seen: string): Promise<(Pin & { held: HeldKey }) | null> {
     const pins = this.hooks.pins().filter((p) => p.address === address);
     const [pin] = pins;
@@ -197,6 +182,8 @@ export class KeyChecks {
 
   private async compareWithPin(address: string, seen: HeldKey, from: Source) {
     const now = this.hooks.now();
+    const own = this.hooks.pins().find((p) => p.address === address && p.identity === seen.key);
+    if (own) return this.learn(own, seen);
     const pin = await this.pinAt(address, seen.key);
     if (!pin) return;
     const pair = JSON.stringify([pin.held, seen]);
@@ -219,11 +206,16 @@ export class KeyChecks {
     // The friend may have been followed to a new key meanwhile.
     const still = this.hooks.pins().find((p) => p.address === address);
     if (still?.identity !== pin.identity) return;
-    // The changes that lead from the recovery key kept to a later one.
-    if (verdict === "same" && seen.key === pin.identity && seen.changes.length > pin.held.changes.length) this.hooks.learnt(pin.identity, seen);
     this.judged.set(JSON.stringify([pin.held, seen]), { verdict, until: verdict === "same" || verdict === "moved" ? Infinity : now + ASK_AGAIN });
     if (verdict === "same" || verdict === "moved") return this.settled(address, seen);
     this.doubt(pin, seen, from, verdict === "differs");
+  }
+
+  /// `seen` names the key the pin has. Kept with it are the first recovery key
+  /// named so, and then the changes that lead from there to a later one.
+  private learn({ identity, held }: Pin, seen: HeldKey) {
+    const later = held && seen.changes.length > held.changes.length && this.hooks.compare(held, seen, [], []).is === "same";
+    if (!held || later) this.hooks.learnt(identity, seen);
   }
 
   /// What was seen is settled: an honest change the home was late with.
@@ -241,12 +233,17 @@ export class KeyChecks {
     const same = here.find((d) => d.seen.key === seen.key && d.seen.recovery === seen.recovery && d.held.key === pin.held.key);
     if (same) {
       // Asked again just now, and still no answer after days of asking.
-      const shown = sure || now - same.at >= UNANSWERED_FOR;
-      if (same.done || same.shown || !shown) return;
-      return this.hooks.keep(doubts.map((d) => (d === same ? { ...d, shown } : d)));
+      const shown = same.shown || sure || now - same.at >= UNANSWERED_FOR;
+      const source = from.kind === "home" ? from : same.from;
+      if (same.done || (same.shown === shown && same.from.kind === source.kind)) return;
+      return this.hooks.keep(doubts.map((d) => (d === same ? { ...d, shown, from: source } : d)));
     }
-    // One at a time for an address; the next comes once that is answered.
-    if (here.some((d) => !d.done && (d.shown || !sure))) return;
+    // One at a time for an address; the next comes once that is answered. What
+    // their home says weighs more than what a member does.
+    const outweighs = (d: KeyDoubt) => sure && from.kind === "home" && d.from.kind !== "home";
+    if (here.some((d) => !d.done && (d.shown || !sure) && !outweighs(d))) return;
+    // Someone in a direct chat who takes on one address after another.
+    if (doubts.some((d) => !d.done && d.held.key === pin.held.key && d.address !== pin.address)) return;
     const cause = causeOf(from);
     if (cause && doubts.filter((d) => !d.done && causeOf(d.from) === cause).length >= MOST_OPEN_EACH) return;
     // One who was answered for this address, and now shows yet another key.
@@ -271,7 +268,8 @@ export class KeyChecks {
       if (verdict === "unanswered") sure = false;
     };
     const pin = await this.pinAt(address, seen.key);
-    if (pin) await hold(pin.held, { kind: "home" }, `the one you know your friend ${pin.name} by`, pin.homes);
+    // Any other shows in `claims`.
+    if (pin && !pin.notFriend) await hold(pin.held, { kind: "home" }, `the one you know your friend ${pin.name} by`, pin.homes);
     for (const { held, place, root, placeName, member, name } of claims) {
       if (held.key === seen.key) continue;
       await hold(held, { kind: "place", place, root, placeName, member, name }, `someone called ${name} in ${placeName} shows`);
@@ -307,51 +305,8 @@ export class KeyChecks {
     return this.hooks.doubts().find((d) => d.address === address && d.shown && !d.done);
   }
 
-  /// Whether what a friend told of holds here: `theirs` is what their app
-  /// knows, `claim` what the place they share shows. Answers false where that
-  /// can't be told yet.
-  async told(friend: { identity: string; name: string }, theirs: HeldKey, claim: Claim): Promise<boolean> {
-    const verdict = await this.judge(theirs, claim.held, [domainOf(claim.address)]);
-    if (verdict !== "differs") return verdict !== "unanswered";
-    const now = this.hooks.now();
-    const doubts = this.hooks.doubts();
-    // One's own check says so already, or this was answered.
-    if (doubts.some((d) => d.address === claim.address && (!d.done || causeOf(d.from) === friend.identity))) return true;
-    if (doubts.filter((d) => !d.done && causeOf(d.from) === friend.identity).length >= MOST_OPEN_EACH) return true;
-    const { address, name, held, member, placeName } = claim;
-    const from: Source = { kind: "friend", friend: friend.identity, friendName: friend.name, placeName, member, name };
-    this.hooks.keep([...doubts, { address, name, held: theirs, seen: held, from, at: now, shown: true }].slice(-MOST_KEPT) as KeyDoubt[]);
-    return true;
-  }
-
   /// Answers the doubt about `address`.
   done(address: string) {
     this.hooks.keep(this.hooks.doubts().map((d) => (d.address === address && d.shown ? { ...d, done: true as const } : d)));
-  }
-
-  /// Tells the friends who share the place where the person shows another key.
-  /// `sharing` are those, but for the one it is about; `tell` answers whether
-  /// it is on its way. Those that can't be told yet are tried again as long as
-  /// the difference stands.
-  tell(sharing: (doubt: KeyDoubt & { from: { kind: "place" } }) => string[], tell: (friend: string, doubt: KeyDoubt & { from: { kind: "place" } }) => boolean) {
-    const now = this.hooks.now();
-    let changed = false;
-    const all = this.hooks.doubts().map((d) => ({ ...d }));
-    const lately = (list: KeyDoubt[]) => list.flatMap((d) => Object.values(d.told ?? {})).filter((at) => now - at < DAY).length;
-    for (const doubt of all) {
-      if (!doubt.shown || doubt.from.kind !== "place" || now - doubt.at > 30 * DAY) continue;
-      const cause = causeOf(doubt.from);
-      const about = doubt as KeyDoubt & { from: { kind: "place" } };
-      for (const friend of sharing(about)) {
-        const at = doubt.told?.[friend];
-        // Once more after a week, as an app closed too soon loses it.
-        if (at !== undefined && (now - at < TELL_AGAIN || at - doubt.at >= TELL_AGAIN)) continue;
-        if (lately(all.filter((d) => causeOf(d.from) === cause)) >= TOLD_EACH || lately(all) >= TOLD_IN_ALL) break;
-        if (!tell(friend, about)) continue;
-        doubt.told = { ...doubt.told, [friend]: now };
-        changed = true;
-      }
-    }
-    if (changed) this.hooks.keep(all);
   }
 }
