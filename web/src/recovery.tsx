@@ -56,12 +56,12 @@ export function RecoverySetting({
   const unsaved = isUnsaved(screen);
   const typed = screen.recoveryTyped;
   const left = {
-    plain: `${typed ? "You typed it here, but haven't said that you saved it." : "Not saved yet. It's the only way back in if you lose your password or passkey."} This device keeps it until ${date(Math.floor(screen.recoveryUntil / 1000))}.`,
+    plain: `${typed ? "You typed it here, but haven't said that you saved it." : "Not saved yet. It gets you back in if you lose your password and your devices."} This device keeps it until ${date(Math.floor(screen.recoveryUntil / 1000))}.`,
     copy: `${typed ? "You typed it here, but haven't said that you saved it." : "Never saved."} This device has a copy that your password or passkey opens, which doesn't help if you lose that.`,
     shut: `Never saved. The copy on this device can't be opened any more, as your password or passkey changed. ${HELPS}`,
     gone: `Never saved, and gone from this device. ${HELPS}`,
     held: null,
-    unknown: "This device doesn't know whether you saved it. It's the only way back in if you lose your password or passkey.",
+    unknown: "This device doesn't know whether you saved it. It gets you back in if you lose your password and your devices.",
   }[state];
   return (
     <>

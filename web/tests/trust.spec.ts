@@ -654,10 +654,12 @@ test("somebody who took a friend's address is found out by the community, and on
 
 /// Shows `page`'s person their recovery key, and reads it.
 async function recoveryOf(page: Page): Promise<string> {
-  await page.getByRole("region", { name: "Finish setting up" }).getByRole("button", { name: "Show key" }).click();
+  await settingsAt(page, "Privacy and security");
+  await page.getByRole("button", { name: "Save recovery key…" }).click();
   const key = page.getByRole("dialog", { name: "Save your recovery key" });
   const recovery = (await key.locator("code.recovery-key").textContent())!.trim();
-  await key.getByRole("button", { name: "Close" }).click();
+  await key.getByRole("button", { name: "Later" }).click();
+  await page.getByRole("dialog", { name: "Settings", exact: true }).getByRole("button", { name: /^Close/ }).click();
   return recovery;
 }
 

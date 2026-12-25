@@ -4533,6 +4533,13 @@ impl Engine {
         );
     }
 
+    /// Whether `channel`'s newest messages were read since this connection let
+    /// this device in.
+    pub fn has_newest(&self, channel: Id) -> bool {
+        let channel = self.channels.get(&channel);
+        channel.is_some_and(|c| c.ready && c.newest_read)
+    }
+
     /// Fetches messages of `channel` by id, at most 50 (pinned messages
     /// and thread roots outside the loaded page); each comes as an
     /// [`Event::Message`], unless already shown.

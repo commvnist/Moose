@@ -4,6 +4,7 @@
 // and which it hands straight to the worker.
 
 import type { Change } from "./changes";
+import type { HelperEntry, HelpersRequest, HelpersScreen } from "./helpers";
 import type { KeyStoreAnswer, KeyStoreCall, KeyStoreError, KeyStoreKind } from "./keyStore";
 import type { PlaceEntry } from "./levels";
 import type { Source } from "./keyChecks";
@@ -41,6 +42,8 @@ export interface Handover {
   status?: StatusEntry[];
   /// Absent from a page of a release before stricter choices.
   strict?: StrictEntry[];
+  /// Absent from a page of a release before help from friends.
+  helpers?: HelperEntry[];
   conversations: ConversationEntry[];
   /// The key the account's profile is sealed with, and the profile itself
   /// as last read, to seal again for the new address.
@@ -447,6 +450,8 @@ export type Request =
   | { op: "strict"; choices: StrictChoice[]; on: boolean }
   /// Sets what `place` (levels.ts) notifies of, on all the account's
   /// devices: what is given changes. `until` as `PlaceEntry.until`.
+  /// Getting an account back through friends (helpers.ts).
+  | { op: "helpers"; ask: HelpersRequest }
   /// Chooses this account's state on all its devices, until then (Unix ms;
   /// null: until changed).
   | { op: "status"; choice: Choice; until: number | null }
@@ -1371,6 +1376,8 @@ export interface Screen {
   /// The person typed it here while this device could show it, so it may come
   /// from here.
   recoveryTyped?: boolean;
+  /// The person wrote a message since their account was made here.
+  wrote: boolean;
   /// The last copy of it here came to its end, and nobody was told yet.
   recoveryLost?: boolean;
   /// What opens the copy that is left once the key goes, where there is one.
@@ -1810,6 +1817,8 @@ export interface HomeScreen {
   noPassword?: true;
   /// Devices off the account that nobody told to delete what they kept.
   signedOut: { device: string; label: string }[];
+  /// The friends who can give the account back, and whom it helps.
+  helpers?: HelpersScreen;
   notice: string | null;
 }
 
@@ -1981,14 +1990,13 @@ export interface SystemState {
 ///   none        there is none here
 ///   failed      it, or the account's server, didn't do its part this time
 ///   signedOut   not before the person signed in again
-///   recovery    not before they saved their recovery key
 ///   password    not before they entered their account's password here
 ///   own         not before they entered the device's own, as the account has none
 ///   noPassword  not before they set one, as neither has any
 ///   moved       not here: the account is another server's now
 ///   passkey     not while a passkey locks this device
 ///   room        not before the disk has more room
-export type KeyStoreState = "used" | "waits" | "none" | "failed" | "signedOut" | "recovery" | "password" | "own" | "noPassword" | "moved" | "passkey" | "room";
+export type KeyStoreState = "used" | "waits" | "none" | "failed" | "signedOut" | "password" | "own" | "noPassword" | "moved" | "passkey" | "room";
 
 export interface Envelope {
   id: number;

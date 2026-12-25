@@ -27,6 +27,7 @@ pub mod failover;
 pub mod fuzzing;
 pub mod gateway;
 pub mod health;
+pub mod helpers;
 pub mod host;
 pub mod identity;
 pub mod inbox;
@@ -267,6 +268,10 @@ pub struct App {
     /// Remote-wipe unlock attempts per client network: 60 an hour. The
     /// per-share count of wrong proofs is what bounds guessing.
     pub device_lock_limits: ClientLimiter,
+    /// What friends' apps and new devices ask of `helpers`, per client
+    /// network: 4 a minute, 60 at once. A new device that waits asks once a
+    /// minute.
+    pub helper_limits: ClientLimiter,
     /// Probes per client network: 2 a second, 60 at once (an app times 5
     /// per server it weighs for a call).
     pub probe_limits: Limiter<String>,
@@ -464,6 +469,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         sockets: gateway::SocketPlaces::default(),
         ticket_limits: ClientLimiter::new(30.0 / 60.0, 30.0),
         device_lock_limits: ClientLimiter::new(60.0 / 3600.0, 60.0),
+        helper_limits: ClientLimiter::new(4.0 / 60.0, 60.0),
         probe_limits: Limiter::new(2.0, 60.0),
         missing_files: Limiter::new(2.0, 60.0),
         peer_ip_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
@@ -593,6 +599,40 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/v1/account/delete", post(account::delete))
         .route("/v1/account/sessions/{id}", delete(account::session_end))
+        .route("/v1/account/helpers", get(helpers::get).put(helpers::put))
+        .route("/v1/account/helpers/drop", post(helpers::drop))
+        .route("/v1/account/helpers/undo", post(helpers::undo))
+        .route("/v1/account/helpers/stop", post(helpers::stop))
+        // Friends' apps come from their own servers.
+        .merge(
+            Router::new()
+                .route(
+                    "/v1/helpers/ask",
+                    post(helpers::ask).options(account::invite_preflight),
+                )
+                .route(
+                    "/v1/helpers/look",
+                    post(helpers::look).options(account::invite_preflight),
+                )
+                .route(
+                    "/v1/helpers/yes",
+                    post(helpers::yes).options(account::invite_preflight),
+                )
+                .route(
+                    "/v1/helpers/no",
+                    post(helpers::no).options(account::invite_preflight),
+                )
+                .route(
+                    "/v1/helpers/share",
+                    post(helpers::share).options(account::invite_preflight),
+                )
+                .route(
+                    "/v1/helpers/pass",
+                    post(helpers::pass).options(account::invite_preflight),
+                )
+                .layer(axum::middleware::from_fn(helpers::evened))
+                .layer(axum::middleware::map_response(account::any_origin)),
+        )
         .route("/v1/account/device-lock", put(device_lock::put))
         .route("/v1/account/device-lock/{id}", delete(device_lock::delete))
         .route("/v1/device-lock/open", post(device_lock::open))
@@ -869,6 +909,9 @@ pub async fn serve(
             }
             if let Err(e) = account::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring account sessions failed; retrying in an hour");
+            }
+            if let Err(e) = helpers::expire(&expiring.pool).await {
+                tracing::warn!(error = %e, "expiring what friends were asked for failed; retrying in an hour");
             }
             if let Err(e) = expiring.places.seal_earlier(&expiring.pool).await {
                 tracing::warn!(error = %e, "hashing anew where accounts signed in from failed; retrying in an hour");
