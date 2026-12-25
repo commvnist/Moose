@@ -50,7 +50,7 @@ import java.util.Set;
  *
  * The window's own page says as `mooseMoving` when it starts to make the
  * account ("making"), and when that failed ("failed") or no answer came to it
- * ("unsure").
+ * ("unsure"); and after that word the name it is made under, or may have been.
  */
 final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener {
     private static final String NAME = "mooseMove";
@@ -76,6 +76,10 @@ final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener 
     /** Whether the window took up the page it was opened for. */
     private boolean began;
     private AlertDialog question;
+    /** The name the account may have been made under. */
+    private String name = "";
+    /** What to say where the account may have been made as Android ended the activity with its window: the next one does. */
+    private static String unsure;
     /** What the person asked the app for while it only waited to open the new home. */
     private Runnable then;
 
@@ -107,9 +111,11 @@ final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener 
         if (from == page) {
             main.post(() -> {
                 if (from != page) return;
-                if (said.equals(MAKING)) moves.making(true);
-                else if (said.equals(FAILED)) moves.making(false);
-                else if (said.equals(UNSURE)) moves.lost();
+                String[] words = said.split(" ", 2);
+                if (words.length > 1) name = words[1];
+                if (words[0].equals(MAKING)) moves.making(true);
+                else if (words[0].equals(FAILED)) moves.making(false);
+                else if (words[0].equals(UNSURE)) moves.lost();
             });
         } else if (said.startsWith(OPEN)) {
             asker = reply;
@@ -136,8 +142,24 @@ final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener 
 
     void destroyed() {
         asker = null;
+        if (moves.to() != null && !moves.arrived() && (moves.unsure() || !moves.mayStop())) unsure = unsureWhy();
         moves.stop();
         main.removeCallbacksAndMessages(null);
+    }
+
+    /** Says what the last activity could not. */
+    void started() {
+        if (unsure == null) return;
+        new AlertDialog.Builder(activity)
+                .setTitle(R.string.move_unsure_title)
+                .setMessage(unsure)
+                .setPositiveButton(android.R.string.ok, null)
+                .show();
+        unsure = null;
+    }
+
+    private String unsureWhy() {
+        return activity.getString(R.string.move_unsure_why, Uri.parse(moves.to()).getHost(), name);
     }
 
     /** The app's own page opens a window: true where it gets one. */
@@ -153,6 +175,7 @@ final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener 
     private void show() {
         page = new WebView(activity);
         began = false;
+        name = "";
         // As the app's own view (MainActivity): it shows the same app.
         WebSettings settings = page.getSettings();
         settings.setJavaScriptEnabled(true);
@@ -233,7 +256,7 @@ final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener 
         }
         question = new AlertDialog.Builder(activity)
                 .setTitle(R.string.move_stop_title)
-                .setMessage(activity.getString(moves.unsure() ? R.string.move_unsure_why : R.string.move_stop_why, Uri.parse(moves.to()).getHost()))
+                .setMessage(moves.unsure() ? unsureWhy() : activity.getString(R.string.move_stop_why))
                 .setPositiveButton(R.string.move_stop, (dialog, which) -> {
                     // The account may be on its way meanwhile.
                     if (!moves.mayStop()) return;
@@ -267,9 +290,8 @@ final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener 
 
         @Override
         public void onPageStarted(WebView from, String url, Bitmap icon) {
-            // Loaded anew, the page makes nothing any more.
             main.post(() -> {
-                if (from == page && Routes.isMovePage(url)) moves.making(false);
+                if (from == page && Routes.isMovePage(url)) moves.reloaded();
             });
         }
 

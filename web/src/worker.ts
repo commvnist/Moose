@@ -316,10 +316,11 @@ class Problem extends Error {
   wait?: number;
 }
 
-/// Runs `make`, by which the server makes the account. An error that leaves
-/// open whether it did, as no answer came or this device failed after a yes,
-/// says so: the account may be there.
-async function maybeMade<T>(make: () => Promise<T>): Promise<T> {
+/// Runs `make`, by which the server makes the account `name`, which the page
+/// hears first. An error that leaves open whether it did, as no answer came or
+/// this device failed after a yes, says so: the account may be there.
+async function maybeMade<T>(name: string, make: () => Promise<T>): Promise<T> {
+  postMessage({ type: "making", name } satisfies Push);
   try {
     return await make();
   } catch (error) {
@@ -15221,7 +15222,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         item: await passkeyWrapItem(request.credentialId),
         ciphertext: wrap_for_passkey(made.vaultKey, request.prfOutput, request.credentialId),
       });
-      await maybeMade(async () => {
+      await maybeMade(c.name, async () => {
         const signedIn = await api<{ token: string }>("/v1/account/passkey/register/finish", {
           ceremony: c.ceremony,
           credential: request.credential,
@@ -15260,7 +15261,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
           ciphertext: wrap_for_password(made.vaultKey, finished.exportKey),
         });
         made.state.keyStore = true;
-        await maybeMade(async () => {
+        await maybeMade(name, async () => {
           const signedIn = await api<{ token: string }>("/v1/account/password/register/finish", {
             ceremony: started.ceremony,
             upload: finished.upload,

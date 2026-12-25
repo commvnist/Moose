@@ -110,6 +110,7 @@ public class MainActivity extends BridgeActivity {
     public void onStart() {
         super.onStart();
         updates.check();
+        move.started();
         room.started();
         String shown = Routes.appOrigin(bridge.getWebView().getUrl());
         if (shown != null) new Notices(this).opened(shown);

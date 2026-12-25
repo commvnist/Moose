@@ -6423,7 +6423,7 @@ async function startedMove(
     founder = long ? LONG_NAME : "Yves",
     phone,
     before,
-  }: { ended?: boolean; long?: boolean; founder?: string; phone?: () => void; before?: (page: Page) => Promise<void> } = {},
+  }: { ended?: boolean; long?: boolean; founder?: string; phone?: () => void; before?: (page: Page, invite: string) => Promise<void> } = {},
 ) {
   const [x, y] = names.map((name, i) => ({ port: PORT + ports + i, domain: `${name}.localhost`, db: `${DB}_move${ports + i}` }));
   const who = long ? LONG_NAME : "Quinn";
@@ -6475,7 +6475,7 @@ async function startedMove(
     await expect(devicesIn(await settingsOf(page, "Devices"))).toHaveCount(2, { timeout: 30_000 });
     await closeSettings(page);
     if (ended) execFileSync("psql", [databaseUrl(x.db), "-qc", "UPDATE account_sessions SET expires_at = now() - interval '1 minute'"]);
-    await before?.(page);
+    await before?.(page, invite);
     await (await settingsOf(page, "Account")).getByRole("button", { name: "Move home…" }).click();
     await expect(page.getByRole("dialog", { name: "Move home" }).getByRole("status")).toHaveCount(ended ? 1 : 0, { timeout: 30_000 });
     if (ended && !long) await screen(page, "48-move-untold");
@@ -6483,9 +6483,10 @@ async function startedMove(
     const moving = await moveHome(page.getByRole("dialog", { name: "Move home" }));
     await expect(moving.getByRole("heading", { name: `Make ${y.domain} your home` })).toBeVisible({ timeout: 30_000 });
     await moving.getByLabel("Choose a password").fill("correct horse battery staple");
-    /// The address the first server serves for Quinn.
+    /// The address the first server serves for Quinn, who may have got a name
+    /// with a number at the second.
     const serves = async () =>
-      new RegExp(`${name}@[a-z.-]+localhost`).exec(
+      new RegExp(`${name}\\d*@[a-z.-]+localhost`).exec(
         Buffer.from(await servedDocument(`http://127.0.0.1:${x.port}`, name), "base64").toString("latin1"),
       )?.[0];
     return { page, laptop, moving, serves, here: `${name}@${x.domain}`, there: `${name}@${y.domain}`, end };
@@ -6539,7 +6540,7 @@ test("in the Android app a move tells the old home before the app goes on, and n
     expect((await heard()).at(-1)).toBe(`open ${new URL(moving.url()).origin}/move`);
     await moving.getByRole("button", { name: "Move here" }).click();
     await expect(moving.getByRole("heading", { name: "Yarn" })).toBeVisible({ timeout: 30_000 });
-    expect(await heard(moving)).toEqual(["making"]);
+    expect(await heard(moving)).toEqual(["making quinn", "making quinn"]);
     // What the app goes by, to take the window for the new home's.
     expect(new URL(moving.url()).pathname).toBe("/");
     await expect.poll(async () => (await heard()).at(-1), { timeout: 30_000 }).toBe("done");
@@ -6564,7 +6565,8 @@ test("in the Android app a move tells the old home before the app goes on, and n
 
 test("a move whose last answer is lost says that the account may be there, and signing in there finds it", async ({ browser }) => {
   test.setTimeout(240_000);
-  const { page, moving, serves, here, there, end } = await startedMove(browser, 76, ["qm", "qn"]);
+  // Their name is taken at the new home: only the page says which one they got.
+  const { page, moving, serves, here, end } = await startedMove(browser, 76, ["qm", "qn"], { founder: "Quinn" });
   try {
     let lost = 0;
     await moving.context().route("**/v1/account/password/register/finish", async (route) => {
@@ -6578,16 +6580,24 @@ test("a move whose last answer is lost says that the account may be there, and s
     await moving.getByRole("button", { name: "Move here" }).click();
     await expect(moving.getByRole("alert")).toContainText("Your account may have been made here all the same.", { timeout: 30_000 });
     expect(lost).toBe(1);
+    // Tried again with another password, which isn't the one it was made with.
+    await moving.getByLabel("Choose a password").fill("another horse battery staple");
     await moving.getByRole("button", { name: "Move here" }).click();
-    await expect(moving.getByRole("alert")).toContainText("You already have an account here", { timeout: 30_000 });
+    await expect(moving.getByRole("alert")).toContainText("Your account was made here, though no answer came.", { timeout: 30_000 });
+    await expect(moving.getByRole("alert")).toContainText("the password you chose before, not the one you entered now");
+    expect(lost).toBe(1);
     expect(await serves()).toBe(here);
+    const name = /sign in at \S+ as (\S+), with/.exec(await moving.getByRole("alert").innerText())![1];
+    expect(name).toMatch(/^quinn\d{4}$/);
+    await expect(moving.getByLabel("You'll sign in as")).toHaveValue(name);
 
     // As the page says to do.
-    const url = new URL(moving.url()).origin;
+    const url = new URL(moving.url());
+    const there = `${name}@${url.hostname}`;
     await moving.close();
     const home = await page.context().newPage();
-    await home.goto(url);
-    await home.getByLabel("Your name here").fill(there.split("@")[0]);
+    await home.goto(url.origin);
+    await home.getByLabel("Your name here").fill(name);
     await home.getByLabel("Password").fill("correct horse battery staple");
     await home.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(home.locator("footer.me")).toContainText(there, { timeout: 30_000 });
@@ -6600,6 +6610,78 @@ test("a move whose last answer is lost says that the account may be there, and s
     await expect(page.getByRole("region", { name: "Your account moved" })).toBeVisible({ timeout: 30_000 });
     await expect.poll(serves, { timeout: 30_000 }).toBe(there);
   } finally {
+    await end();
+  }
+});
+
+test("a moved account's page, closed over and over as it starts its conversations again, loses and doubles none", async ({ browser }) => {
+  test.setTimeout(420_000);
+  // As the Android app closes the window of a move once the old home knows.
+  const names = ["Fay", "Gus", "Hal"];
+  const friends: Page[] = [];
+  const contexts: BrowserContext[] = [];
+  const origins = [`http://qr.localhost:${PORT + 76}`, `http://qs.localhost:${PORT + 77}`];
+  const before = async (page: Page, invite: string) => {
+    for (const origin of origins) await atItsDomain(page.context(), origin);
+    for (const name of names) {
+      const { context, page: friend } = await person(browser);
+      contexts.push(context);
+      for (const origin of origins) await atItsDomain(context, origin);
+      await friend.goto(invite);
+      await friend.getByLabel("What should people call you?").fill(name);
+      await friend.getByLabel("Choose a password").fill("correct horse battery");
+      await friend.getByRole("button", { name: "Join Yarn" }).click();
+      await expect(friend.getByRole("heading", { name: "Yarn" })).toBeVisible({ timeout: 30_000 });
+      await goesTo(friend, /^Home/);
+      await friend.getByLabel("Add a friend by their address").fill("quinn@qr.localhost");
+      await friend.getByRole("button", { name: "Send request" }).click();
+      await goesTo(page, /^Home/);
+      await chatsOn(page).getByRole("button", { name: /^Friends/ }).click();
+      await page.getByRole("region", { name: "Friend requests" }).getByRole("button", { name: "Accept" }).click({ timeout: 30_000 });
+      await chatsOn(page).getByRole("button", { name: new RegExp(`^${name}`) }).click({ timeout: 60_000 });
+      await expect(page.getByRole("log", { name: `Messages in ${name}` }).getByText("Say hello!")).toBeVisible({ timeout: 60_000 });
+      await expect(chatsOn(friend).getByRole("button", { name: /^Quinn/ })).toBeVisible({ timeout: 60_000 });
+      friends.push(friend);
+    }
+  };
+  const { page, moving, serves, there, end } = await startedMove(browser, 76, ["qr", "qs"], { before });
+  const sql = (port: number, query: string) => Number(execFileSync("psql", [databaseUrl(`${DB}_move${port}`), "-tAc", query]).toString().trim());
+  const started = () => sql(77, "SELECT count(*) FROM spaces WHERE kind = 1 AND NOT replica");
+  try {
+    expect(sql(76, "SELECT count(*) FROM spaces WHERE kind = 1 AND NOT replica")).toBe(names.length);
+    await moving.getByRole("button", { name: "Move here" }).click();
+    let open = moving;
+    let cuts = 0;
+    // Closed right as the server made one, and somewhat later, as it is founded.
+    for (const wait of [0, 0, 40, 150]) {
+      const had = started();
+      await expect.poll(started, { timeout: 60_000, intervals: [10] }).toBeGreaterThan(had).then(() => cuts++, () => undefined);
+      if (wait) await open.waitForTimeout(wait);
+      await open.close();
+      open = await page.context().newPage();
+      await open.goto(origins[1]);
+    }
+    // Else nothing was cut off.
+    expect(cuts).toBeGreaterThan(1);
+    await expect.poll(serves, { timeout: 60_000 }).toBe(there);
+    await goesTo(open, /^Home/);
+    const listed = (on: Page, name: string, replaced: boolean) =>
+      chatsOn(on).getByRole("button", { name: new RegExp(replaced ? `^${name}(, [A-Z][a-z ]+)?, replaced` : `^${name}(, [A-Z][a-z ]+)?(, \\d+ unread messages?)?$`) });
+    for (const [i, name] of names.entries()) {
+      await expect(listed(open, name, false)).toHaveCount(1, { timeout: 60_000 });
+      await expect(listed(open, name, true)).toHaveCount(1, { timeout: 60_000 });
+      // Theirs is replaced too, and each hears the other in the new one.
+      await expect(listed(friends[i], "Quinn", true)).toHaveCount(1, { timeout: 90_000 });
+      await expect(listed(friends[i], "Quinn", false)).toHaveCount(1);
+      await listed(friends[i], "Quinn", false).click();
+      await friends[i].getByRole("textbox", { name: "Message Quinn" }).fill(`${name} found you`);
+      await friends[i].getByRole("textbox", { name: "Message Quinn" }).press("Enter");
+      await listed(open, name, false).click();
+      await expect(open.getByRole("log", { name: `Messages in ${name}` }).getByText(`${name} found you`)).toBeVisible({ timeout: 60_000 });
+    }
+    await expect(chatsOn(open).getByRole("button", { name: /^(Fay|Gus|Hal|chat|Conversation)/ })).toHaveCount(2 * names.length);
+  } finally {
+    for (const context of contexts) await context.close();
     await end();
   }
 });

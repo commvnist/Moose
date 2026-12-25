@@ -1533,6 +1533,14 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
   /// person chose instead, and the one the account got.
   const [given, setGiven] = useState(moving ? moving.address.split("@")[0] : "");
   const [chosen, setChosen] = useState<string | null>(null);
+  /// The name the server was last asked to make a moving account under:
+  /// another where `given` is taken there.
+  const [asked, setAsked] = useState<string | null>(null);
+  const askedNow = useRef("");
+  /// The tries of a move that got no clear answer, the last one first, by the
+  /// name and what signs in (null: a passkey). One of them may have made the
+  /// account.
+  const unanswered = useRef<{ name: string; password: string | null }[]>([]);
   const [communityName, setCommunityName] = useState("");
   const [password, setPassword] = useState("");
   const [stage, setStage] = useState<Stage>({ step: "form" });
@@ -1584,6 +1592,15 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
     };
   }, [name, moving !== null]);
 
+  useEffect(() => {
+    if (!moving) return;
+    return client.onMaking((name) => {
+      askedNow.current = name;
+      setAsked(name);
+      sayMaking("making", name);
+    });
+  }, [moving !== null]);
+
   /// The account is made, under the name `got`.
   function made(got: string, password?: string) {
     if (password !== undefined && got !== (chosen ?? given)) offerToKeep(got, password);
@@ -1604,13 +1621,32 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
   }
 
   /// Where an account that moves here may have been made though no answer
-  /// said so: what to do then.
-  function notMade(error: unknown): string | null {
+  /// said so, at this try (which signs in by `password`, or null: a passkey) or
+  /// an earlier one: what to do then.
+  function notMade(error: unknown, password: string | null): string | null {
     if (!moving) return null;
     const maybe = error instanceof WorkerError && error.code === "MAYBE_MADE";
-    sayMaking(maybe ? "unsure" : "failed");
-    if (!maybe) return null;
-    return `${error.message} Your account may have been made here all the same. If you try again and hear that you already have one here, close this window and sign in at ${location.hostname} with what you just chose. If you're asked whether you moved your account, say that you did.`;
+    if (maybe) {
+      const now = { name: askedNow.current, password };
+      unanswered.current = [now, ...unanswered.current.filter((t) => t.name !== now.name || t.password !== password)];
+    }
+    // A server that has the account refuses to start on another one. So the
+    // last try is the likeliest, and an earlier one made it only if its
+    // request was still on its way as the next one started.
+    const [last, ...earlier] = unanswered.current;
+    sayMaking(maybe ? "unsure" : "failed", last?.name);
+    setAsked(last?.name ?? null);
+    if (!last) return null;
+    const as = (t: typeof last) =>
+      `as ${t.name}, with the ${t.password === null ? "passkey you made" : t.password === password ? "password you chose" : "password you chose before, not the one you entered now"}`;
+    const then =
+      `close this window and sign in at ${location.hostname} ${as(last)}.` +
+      (earlier.length > 0 ? ` If that isn't accepted, sign in ${earlier.map((t) => `as ${t.name}, with the ${t.password === null ? "passkey" : "password"} of that earlier try`).join(", or ")}.` : "") +
+      " If you're asked whether you moved your account, say that you did.";
+    const said = (error as Error).message;
+    return /already have an account here/.test(said)
+      ? `Your account was made here, though no answer came. Now ${then}`
+      : `${said} Your account may have been made here ${maybe ? "all the same" : "by an earlier try"}. Try again. If you then hear that it was, ${then}`;
   }
 
   async function submit(event: FormEvent) {
@@ -1625,11 +1661,11 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
         return;
       }
       setStage({ step: "working" });
-      if (moving) sayMaking("making");
+      if (moving) sayMaking("making", asked ?? given);
       try {
         made(await client.request<string>({ op: "passwordRegister", displayName: name, admission, password, ...extra }), password);
       } catch (e) {
-        const said = notMade(e);
+        const said = notMade(e, password);
         if (linkSpent(e)) return;
         setStage({ step: "password", reason: "" });
         setError(said ?? (e as Error).message);
@@ -1647,18 +1683,19 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
       setStage({ step: "passkey" });
       const passkey = await makePasskey(options);
       setStage({ step: "working" });
-      if (moving) sayMaking("making");
+      if (moving) sayMaking("making", asked ?? given);
       made(await client.request<string>({ op: "passkeyFinish", ...passkey }));
     } catch (e) {
-      const said = notMade(e);
+      const said = notMade(e, null);
       if (linkSpent(e)) return;
       if (e instanceof NoPrf) {
         setUsePassword(true);
         setPasskeyOffered(false);
         setStage({ step: "password", reason: "Your browser's passkeys can't protect an encrypted account here." });
+        if (said) setError(said);
       } else if (e instanceof Cancelled) {
         setStage({ step: "form" });
-        setError("The passkey prompt was closed. Try again, or use a password instead.");
+        setError(said ?? "The passkey prompt was closed. Try again, or use a password instead.");
       } else {
         setStage({ step: "form" });
         setError(said ?? (e instanceof WorkerError || e instanceof Error ? e.message : String(e)));
@@ -1773,7 +1810,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
         </label>
         )}
         {(given || chosen !== null) && (
-          <SignInName shown={given} wanted={chosen} onChoose={moving ? undefined : setChosen} disabled={busy} />
+          <SignInName shown={asked ?? given} wanted={chosen} onChoose={moving ? undefined : setChosen} disabled={busy} />
         )}
         {passwordMode && (
           <label>

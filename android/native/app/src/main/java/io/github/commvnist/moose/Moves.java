@@ -123,12 +123,18 @@ final class Moves {
 
     /** The window's page starts to make the account, or could not. */
     void making(boolean now) {
-        if (at == null || arrived) return;
+        // Said again, as with the name it is made under, it goes on from when it started.
+        if (at == null || arrived || (now && making)) return;
         phone.forget(slow);
         late = false;
         making = now;
         if (making) phone.later(slow, MAKES_MS);
-        else if (alone) stop();
+        else if (alone && !unsure) stop();
+    }
+
+    /** The window's page is loaded anew: it hears no answer any more to what it asked for. */
+    void reloaded() {
+        if (making || late) lost();
     }
 
     /** The answer takes long, and may still come: the window stays, and the person may stop. */

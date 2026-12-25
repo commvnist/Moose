@@ -70,9 +70,9 @@ Android may stop an app that is out of sight as it stands, and when it goes on
 the WebView looks first. So with less than 4 GB to spare the app ends 5 seconds
 after it is out of sight, a file on its way or not. With more, a process
 beside it looks about every 15 minutes. It stays in a call, which Android
-doesn't stop, and looks itself; while a file is picked, with that process
-looking each minute; and before it has a server. An invite the person was at
-is opened again.
+doesn't stop, and looks itself; while a file is picked or an account is moved,
+with that process looking each minute; and before it has a server. An invite
+the person was at is opened again.
 `RoomOnPhoneTest` finds on an emulator whether a WebView still keeps to that
 rule; it fills the disk, so it runs only when asked for, as the file says.
 

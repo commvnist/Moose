@@ -30,9 +30,14 @@ doesn't exist.
   The old server no longer keeps whose app sent such a message. So if one
   reached it while it was thought to be out of reach, it may refuse the
   takeover, whoever sent the message.
+- **If the new server's last answer is lost, "Move home" now says that your
+  account may have been made there,** and which name to sign in with. Also on the
+  website and in the desktop app.
 
 ### Fixed
 
+- Notifications you turn off stay off on that device, also when your server
+  doesn't answer and you close the app, on the website and in both apps.
 - **"Remove hidden data" no longer takes some films from the 1990s for clean.**
   A QuickTime film with sound compressed as was usual then (IMA 4:1, MACE)
   can say its sound is longer than it is, and what a camera or a program wrote

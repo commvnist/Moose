@@ -234,6 +234,55 @@ public class MovesTest {
     }
 
     @Test
+    public void aRefusalAfterALostAnswerEndsNothingThoughThePageThatAskedIsGone() {
+        opened();
+        moves.making(true);
+        moves.lost();
+        moves.left();
+        moves.making(true);
+        moves.making(false);
+        assertEquals(List.of(), did());
+        assertTrue(moves.mayStop() && moves.unsure());
+        moves.stop();
+        assertEquals(List.of("close", "ended"), did());
+    }
+
+    @Test
+    public void saidAgainTheMinuteGoesOn() {
+        opened();
+        moves.making(true);
+        after(Moves.MAKES_MS / 2);
+        moves.making(true);
+        after(Moves.MAKES_MS / 2);
+        assertTrue(moves.mayStop() && moves.unsure());
+    }
+
+    @Test
+    public void loadedAnewThePageHearsNoAnswerToWhatItAskedFor() {
+        opened();
+        // As at first.
+        moves.reloaded();
+        assertFalse(moves.unsure());
+        moves.making(true);
+        moves.reloaded();
+        assertTrue(moves.mayStop() && moves.unsure());
+        after(60_000);
+        assertEquals(List.of(), did());
+        moves.stop();
+        did.clear();
+
+        opened();
+        moves.making(true);
+        after(Moves.MAKES_MS);
+        moves.reloaded();
+        assertTrue(moves.unsure());
+        moves.reloaded();
+        moves.making(true);
+        moves.making(false);
+        assertTrue(moves.unsure());
+    }
+
+    @Test
     public void whileNoAnswerComesThePersonIsNotHeldForLong() {
         opened();
         moves.making(true);

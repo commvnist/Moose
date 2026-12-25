@@ -277,7 +277,16 @@ test("a page that offers an account to move here is named, and nothing is taken 
         self.asked = [];
         onmessage = ({ data: { id, request } }) => {
           self.asked.push([request.op, request.from]);
-          if (request.op === "passwordRegister") return postMessage({ id, reply: self.asked.filter(([op]) => op === "passwordRegister").length > 1 ? { ok: false, message: "No answer.", code: "MAYBE_MADE" } : { ok: false, message: "No room here." } });
+          if (request.op === "passwordRegister") return (() => {
+            const [name, message, code] = [
+              ["ada", "No room here."],
+              ["ada1111", "No answer.", "MAYBE_MADE"],
+              ["ada2222", "No answer.", "MAYBE_MADE"],
+              [null, "You already have an account here. Sign in to it instead."],
+            ][self.asked.filter(([op]) => op === "passwordRegister").length - 1];
+            if (name) postMessage({ type: "making", name });
+            postMessage({ id, reply: { ok: false, message, code } });
+          })();
           postMessage({ id, reply: { ok: true, value: answers[request.op] ?? null } });
         };`,
     }),
@@ -306,11 +315,24 @@ test("a page that offers an account to move here is named, and nothing is taken 
   expect(await appHeard()).toEqual([]);
   await here.getByRole("button", { name: "Move here" }).click();
   await expect(here.getByRole("alert")).toContainText("No room here.");
-  expect(await appHeard()).toEqual(["making", "failed"]);
+  expect(await appHeard()).toEqual(["making ada", "making ada", "failed"]);
   await expect(here.getByRole("alert")).not.toContainText("all the same");
   await here.getByRole("button", { name: "Move here" }).click();
   await expect(here.getByRole("alert")).toContainText("No answer. Your account may have been made here all the same.");
-  expect(await appHeard()).toEqual(["making", "failed", "making", "unsure"]);
+  expect(await appHeard()).toEqual(["making ada", "making ada", "failed", "making ada", "making ada1111", "unsure ada1111"]);
+  // The name was taken: the one asked for shows, and is the one said.
+  await expect(here.getByLabel("You'll sign in as")).toHaveValue("ada1111");
+  await expect(here.getByRole("alert")).toContainText("as ada1111, with the password you chose.");
+  // Another password, and no answer again: either try may have made it.
+  await here.getByLabel("Choose a password").fill("another horse battery staple");
+  await here.getByRole("button", { name: "Move here" }).click();
+  await expect(here.getByRole("alert")).toContainText("as ada2222, with the password you chose. If that isn't accepted, sign in as ada1111, with the password of that earlier try.");
+  await here.getByLabel("Choose a password").fill("a third horse battery staple");
+  await here.getByRole("button", { name: "Move here" }).click();
+  await expect(here.getByRole("alert")).toContainText("Your account was made here, though no answer came.");
+  await expect(here.getByRole("alert")).toContainText("as ada2222, with the password you chose before, not the one you entered now.");
+  // The app names the same one.
+  expect((await appHeard()).at(-1)).toBe("failed ada2222");
 });
 
 test("a device signed out, removed or erased leaves no setting and no push subscription in its browser", async ({ page }) => {

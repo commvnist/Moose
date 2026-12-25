@@ -1754,6 +1754,8 @@ export type Push =
   | { type: "removed"; keysChanged: boolean }
   /// Another tab locked this device: reload into the unlock screen.
   | { type: "reload" }
+  /// The server is now asked to make the account, under this name.
+  | { type: "making"; name: string }
   /// Asks the page to call the system's key store, and answer by
   /// `systemAnswer`.
   | { type: "system"; id: number; call: KeyStoreCall; bytes?: Uint8Array };
