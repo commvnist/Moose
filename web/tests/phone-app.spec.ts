@@ -43,7 +43,7 @@ async function open(page: Page, path: string, account: boolean, phone = true, mo
       contentType: "text/javascript",
       body: `self.asked = [];
         const values = { init: { account: ${account} }, lockState: { pin: null, passkey: null, idle: 0, remote: false },
-          preview: { name: "Book club", member_count: 3 }, linkAccept: { address: "ada@here.example" },
+          preview: { name: "Book club", member_count: 3 }, linkAccept: { address: "ada@here.example" }, linkTo: { link: "https://here.example/", needsDoor: false },
           userName: "ada", passwordRegister: "ada", ...${JSON.stringify(more)} };
         onmessage = ({ data }) => {
           if (!("id" in data)) return;
