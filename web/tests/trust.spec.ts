@@ -314,6 +314,15 @@ test("a home that gives a key of its own for somebody is found out, as they are 
       await ada.getByRole("region", { name: "Your friend link" }).getByRole("button", { name: "Copy" }).click();
       await shot(ada, "24-friends");
       const link = await ada.evaluate(() => (globalThis as unknown as { copied: string }).copied);
+      const reach = (await settingsAt(ada, "Privacy and security")).getByRole("region", { name: "Your friend link" });
+      await reach.scrollIntoViewIfNeeded();
+      await expect(reach.getByRole("button", { name: "Copy" })).toBeVisible();
+      await shot(ada, "24-reach");
+      await ada.setViewportSize({ width: 390, height: 844 });
+      await reach.scrollIntoViewIfNeeded();
+      await shot(ada, "24-reach-phone");
+      await ada.setViewportSize({ width: 1280, height: 800 });
+      await ada.keyboard.press("Escape");
       expect(link).toMatch(new RegExp(`/friend#ada\\.[\\w-]{43}$`));
       await adds(ben, link);
       await expect(ben.getByText(/^This link doesn't match the key /)).toBeVisible({ timeout: 30_000 });
@@ -640,6 +649,7 @@ test("someone verified who changes keys twice is asked about each time, also whe
     const recovery = await recoveryOf(ada);
     for (const [i, word] of ["first", "second"].entries()) {
       await changesKeys(ada, recovery, `staple horse battery ${i}`);
+      await ada.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Bens place/ }).click();
       await says(ada, `after the ${word} change`);
       await expect(said(ben, `after the ${word} change`)).toBeVisible({ timeout: 60_000 });
       await cardOf(ben, /Ada/);
@@ -687,8 +697,9 @@ test("a friend who moved home and then changed keys while the app was closed is 
     const friend = ben.getByRole("region", { name: "Your friends" }).locator("li", { hasText: "Ada" });
     await expect(friend).toContainText(`ada@${b.host}`, { timeout: 90_000 });
     await expect(friend).toHaveCount(1);
-    await expect(changed(ben)).toBeVisible();
     await expect(twoKeys(ben)).toHaveCount(0);
+    await friend.getByRole("button", { name: "Message" }).click();
+    await expect(changed(ben)).toBeVisible();
     await shot(ben, "24-moved-and-changed");
   });
 });
