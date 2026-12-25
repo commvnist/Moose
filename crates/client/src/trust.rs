@@ -121,11 +121,9 @@ pub(crate) struct Attestations {
     due_ms: Option<u64>,
     /// The stored attestations' answer came (or failed).
     stored_done: bool,
-    /// This connection's own attestation awaits the server's answer.
-    own_pending: bool,
-    /// Both answers came (or failed), and the log was read to its end: only
-    /// from then is it known who was seen, and what is written in private
-    /// channels goes, or waits for the person.
+    /// That, and the log was read to its end: only from then is it known
+    /// who was seen, and what is written in private channels goes, or waits
+    /// for the person.
     answered: bool,
     /// That, or `due_ms` passed: trust is shown only from then, so a
     /// reconnect doesn't flash a warning that the stored attestations, or a
@@ -142,7 +140,6 @@ impl Attestations {
         self.fetched = false;
         self.due_ms = None;
         self.stored_done = false;
-        self.own_pending = false;
         self.answered = false;
         self.loaded = false;
     }
@@ -218,17 +215,12 @@ impl Engine {
                 Some(true) => stored && self.needed_though_hidden(),
                 Some(false) => true,
             };
-        if due && offline.is_none() {
-            self.attestations.own_pending = true;
-        }
         if due && !speaks && offline == Some(true) && stored {
             // Looked at again in an hour.
             self.attestations.attested_ms = Some(self.now_ms);
-            self.own_answered();
         }
         if let (true, Some(c)) = (speaks, &self.community) {
             self.attestations.attested_ms = Some(self.now_ms);
-            self.attestations.own_pending = true;
             let signed = sign_attestation(&self.keys.identity, c, self.now);
             self.request(
                 Pending::Attest(signed.clone()),
@@ -258,24 +250,14 @@ impl Engine {
     pub(crate) fn attested(&mut self, signed: &Signed) {
         let me = self.identity();
         self.heard_attestation(me, signed);
-        self.own_answered();
     }
 
-    /// The server refused or lost this member's attestation.
-    pub(crate) fn attest_failed(&mut self) {
-        self.own_answered();
-    }
-
-    fn own_answered(&mut self) {
-        self.attestations.own_pending = false;
-        self.load_if_answered();
-    }
-
-    /// Trust loads once the stored attestations and this connection's own
-    /// have both been answered, and the entries they name were fetched.
+    /// Trust loads as soon as the stored attestations came and the entries
+    /// they name were fetched. This connection's own isn't waited for: it
+    /// says nothing of who else was seen.
     pub(crate) fn load_if_answered(&mut self) {
         let a = &self.attestations;
-        if a.answered || !a.stored_done || a.own_pending || self.fetching_entries {
+        if a.answered || !a.stored_done || self.fetching_entries {
             return;
         }
         self.attestations.answered = true;
@@ -501,7 +483,17 @@ impl Engine {
             .into_iter()
             .map(|after| (since + after + 1) * 1000)
             .find(|&at| at > self.now_ms);
-        let attest = self.attestations.attested_ms.map(|at| at + ATTEST_EVERY_MS);
+        let attest = match self.attestations.attested_ms {
+            Some(at) => Some(at + ATTEST_EVERY_MS),
+            // It waited for the app to say whether this member appears
+            // offline, and that is known now.
+            None => match self.appears_offline() {
+                Some(true) if !self.attestations.stored_done => None,
+                known => known
+                    .filter(|_| self.attestations.fetched)
+                    .map(|_| self.now_ms),
+            },
+        };
         let load = self
             .attestations
             .due_ms
