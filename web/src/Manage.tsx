@@ -192,11 +192,42 @@ export function CreateChannel({
   const [kind, setKind] = useState<"text" | "forum" | "voice">("text");
   const voice = kind === "voice";
   const [inside, setInside] = useState<number | null>(category);
+  const [closed, setClosed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  /// The private channel is there, and what is left to do by hand.
+  const [left, setLeft] = useState<string | null>(null);
   const clean = channelName(name, voice);
   async function submit(e: FormEvent) {
     e.preventDefault();
-    if (!clean) return;
-    if (await act(client, { kind: "createChannel", name: clean, voice, forum: kind === "forum", category: inside ?? undefined })) onClose();
+    if (!clean || busy) return;
+    if (!closed) {
+      if (await act(client, { kind: "createChannel", name: clean, voice, forum: kind === "forum", category: inside ?? undefined })) onClose();
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const left = await client.request<string | null>({
+        op: "createPrivateChannel",
+        channel: { name: clean, voice, forum: kind === "forum", category: inside },
+      });
+      if (left) setLeft(left);
+      else onClose();
+    } catch (e) {
+      setError((e as Error).message);
+      setBusy(false);
+    }
+  }
+  if (left) {
+    return (
+      <Dialog title="Create channel" onClose={onClose}>
+        <div className="stack">
+          <Notice kind="warning">{left}</Notice>
+          <FormEnd action="Done" onAction={onClose} />
+        </div>
+      </Dialog>
+    );
   }
   return (
     <Dialog title="Create channel" onClose={onClose}>
@@ -217,8 +248,19 @@ export function CreateChannel({
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder={voice ? "Lounge" : "new-channel"} maxLength={100} autoFocus data-autofocus />
         </label>
         {community.categories.length > 0 && <CategorySelect categories={community.categories} value={inside} onChange={setInside} />}
-        <Told fresh notice={screen.notice} failures={screen.failures} />
-        <FormEnd action="Create channel" disabled={!clean} onCancel={onClose} />
+        {can(community.permissions, P.manageRoles) && (
+          <label className="toggle">
+            <input type="checkbox" checked={closed} onChange={(e) => setClosed(e.target.checked)} disabled={busy} />
+            <span>
+              <strong>Private</strong>
+              <small className="muted">
+                Only you, the owner and administrators see it, until you add others in its settings, under Permissions.
+              </small>
+            </span>
+          </label>
+        )}
+        {error ? <Notice kind="error">{error}</Notice> : !busy && <Told fresh notice={screen.notice} failures={screen.failures} />}
+        <FormEnd action="Create channel" busy={busy && "Creating…"} disabled={!clean} onCancel={onClose} />
       </form>
     </Dialog>
   );

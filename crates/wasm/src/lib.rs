@@ -2678,7 +2678,7 @@ impl Session {
                             "device": b64(device.as_bytes()),
                         })).collect::<Vec<_>>(),
                         "callStarted": self.engine.call_started().get(id),
-                        "overwrites": manage::overwrites(c, *id),
+                        "overwrites": manage::overwrites(c.overwrites_of(ch)),
                         "synced": ch.synced && ch.category.is_some(),
                         "viewers": viewers(c, *id, now),
                     })
@@ -2687,7 +2687,7 @@ impl Session {
             let categories: Vec<Value> = c
                 .categories
                 .iter()
-                .map(|(id, cat)| json!({"id": id, "name": cat.name, "position": cat.position}))
+                .map(|(id, cat)| json!({"id": id, "name": cat.name, "position": cat.position, "overwrites": manage::overwrites(&cat.overwrites)}))
                 .collect();
             let members: Vec<Value> = c
                 .members

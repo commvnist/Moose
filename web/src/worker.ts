@@ -83,6 +83,7 @@ import { UNOPENABLE, cutToSize, openFile, padFile, paddedSize, putSealed, sealFi
 import { FileSecrets, WrongLength, readSealed } from "./fileRead";
 import { cleaned, personName, thingName, visible } from "./clean";
 import { plain } from "./markdown";
+import { createPrivate } from "./privateChannel";
 import { recentOf, remove, type Hands } from "./removal";
 import type {
   AccountChange,
@@ -16177,6 +16178,14 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         void persist();
       }
       return linkFor(named);
+    }
+    case "createPrivateChannel": {
+      const c = shown(on);
+      if (cantTake(c)) throw new Problem(c.screen.notice!);
+      c.screen.notice = null;
+      const left = await createPrivate(handsOn(c), request.channel);
+      push();
+      return left;
     }
     case "invites":
       return invitesOf(shown(on, "reads"));
