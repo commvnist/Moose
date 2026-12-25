@@ -121,7 +121,8 @@ is wrong, and every setting.
 - **Web.** Every server serves the web app at its own address, such as
   `https://chat.example.org`.
   - As the server's owner, open the link the install printed, then name
-    your community and yourself. Use **Invite people** to make invite links.
+    your community and yourself. **Invite people** gives you a link that
+    works for 7 days; **Options** has others, also one that doesn't expire.
   - As a new user, open an invite link, type what people should call you,
     and choose a password (or **Use a passkey instead**). That server
     becomes your home. On a server whose owner turned on open sign-up,

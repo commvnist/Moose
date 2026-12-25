@@ -16156,6 +16156,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       // Known before the link is made: one without the door opens nothing.
       await isHidden(c.community?.host ?? c.host);
       c.screen.notice = null;
+      const hands = handsOn(c);
       let code: string | null = null;
       try {
         code = engineOf(c)!.create_invite(request.hours, request.maxUses, Date.now());
@@ -16165,6 +16166,9 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       flush(c);
       push();
       if (code === null) throw new Problem(c.screen.notice ?? "The invite couldn't be made.");
+      // Whoever gets it may open it at once.
+      const { refused, waiting } = await hands.settled();
+      if (refused || waiting) throw new Problem(refused ?? "The server hasn't answered, so there is no link yet. Try again once you're connected.");
       const root = c.screen.view?.community?.root;
       // At a hub the community moved to, the link names its space there.
       const at = c.community;
