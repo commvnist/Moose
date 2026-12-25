@@ -860,6 +860,26 @@ div.replied {
   flex-direction: column;
 }
 
+.upload .file-name small {
+  white-space: normal;
+}
+
+/* What to do with one that can't be cleaned, on a line of its own. */
+.upload:has(.upload-ways) {
+  flex-wrap: wrap;
+}
+
+.upload:has(.upload-ways) .file-name {
+  flex-basis: calc(100% - var(--height-36) - var(--space-8));
+}
+
+.upload-ways {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+  padding: 0 var(--space-4) var(--space-4);
+}
+
 .upload-clean {
   flex: none;
   display: flex;

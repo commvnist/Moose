@@ -22,7 +22,7 @@ const PROTOCOL = [
     // Getting an account back through friends (crates/core/src/helpers.rs).
     .concat(",helper-token,helper-share,helper-answer,helper-box,helper-pass,helper-code,helper-proof,helper-set,helper-drop,helper-request")
     // The web app's passkeys and device lock.
-    .concat(",vault prf salt 000001,device-lock kek,device-lock auth,device-lock share,device-lock wrap,device-lock system-pin,recovery-copy")
+    .concat(",vault prf salt 000001,device-lock kek,device-lock auth,device-lock share,device-lock wrap,device-lock system-pin,device-lock finger,recovery-copy")
     .split(",")
     .map((use) => `moose.v1 ${use}`),
   // Linking a device (crates/core/src/link.rs).

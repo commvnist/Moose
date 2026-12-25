@@ -40,9 +40,24 @@ server sees is under [Security model](README.md#security-model).
 - **Backups on another machine.** Whoever takes over your server gets the key
   for the copies on another machine. With it they can fill that disk and add
   false backups there, but not read, change or delete what is there.
-- **Updates at night.** New versions install themselves only if you turn that
-  on. They are checked against the release key like any other; whoever has
-  that key could then reach such servers without anyone typing a command.
+- **Updates at night.** Servers installed since 0.16.0 install new versions by
+  themselves unless their owner said no; older ones only if it was turned on.
+  Each is checked against the release key like any other, and waits 3 days from
+  when the server first saw it, 1 if it is marked urgent. Whoever has that key
+  and the page with the releases could reach such servers without anyone typing
+  a command, unless the release is taken back before.
+- **The owner's buttons.** Whoever takes over the server's program can have the
+  machine make a backup, 4 a day, and install the next signed version in the
+  coming night instead of after its wait, also where updates at night are off.
+  With the release key as well, that would be a version of their own, which has
+  the whole machine. Turning the buttons off ends this
+  ([self-hosting](docs/self-hosting.md#what-the-app-tells-you)).
+- **Updates of the apps.** They install themselves only if a person turns that
+  on, on Android and in the desktop app. Whoever has the release key could then
+  reach those devices (on Windows once the person agrees to that version), no sooner than three days after a release, or one if it
+  is called urgent ([record 0019](docs/adr/0019-updates-that-install-themselves.md)).
+  Before Android 13 the app can't check that key's signature; Android itself
+  checks there, as everywhere, that the app comes from the same maker.
 - **A removed device** still knows the account's keys until its owner uses
   "Change keys".
 - **A suspended account, or a device removed from an account that has had more
@@ -73,7 +88,15 @@ server sees is under [Security model](README.md#security-model).
   XL), videos (MP4, MOV, WebM, MKV) and sound (MP3, M4A, AAC, WAV, FLAC, and Ogg
   with Opus, Vorbis or Theora) before they are sealed. PDF, Office and raw camera
   files and other videos are sent as they are, with a note to the sender; ZIP files and all others without
-  one. What a coder writes into the picture or the sound itself, such as its own
+  one. An MP3 or FLAC with both a title and an artist keeps these, its album,
+  track number and cover, written into a tag made anew, unless its sender chose
+  "Remove hidden data from songs too": the first of each, up to its line's end and 150
+  letters, the cover a JPEG or PNG without its own notes and colour profile, and
+  an album named by a day not at all. The cover isn't drawn to see that it is a
+  picture: words somebody hid where its colours belong stay. A song whose name or
+  tags read like a recorder's keeps nothing, which is a guess by its words. A
+  sender can also let one file that can't be cleaned go as it is, under its own
+  name; the others are still cleaned. What a coder writes into the picture or the sound itself, such as its own
   name, stays, as does the mark of an MP4's kind, which some makers have their
   own of. What older apps send isn't changed.
 - **A bot's posts** wait without a word in a channel that a server let people

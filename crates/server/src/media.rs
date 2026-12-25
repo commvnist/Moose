@@ -519,6 +519,11 @@ impl Media {
         (size as f64 * (last / free).max(1.0)).min(self.per_hour)
     }
 
+    /// The largest file taken, in bytes before padding ([`limits`]).
+    pub fn max_file(&self) -> u64 {
+        self.max_file_mb.saturating_mul(1_000_000)
+    }
+
     fn too_large(&self) -> ApiError {
         ApiError::new(
             ErrorCode::TooLarge,

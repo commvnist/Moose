@@ -232,7 +232,6 @@ const screen: Screen = {
   joinWaits: null,
     joinsAgain: false,
   moveWaits: {},
-  banner: null,
   failures: 0,
   reports: null,
   closedReports: [],

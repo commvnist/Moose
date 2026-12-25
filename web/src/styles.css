@@ -1161,6 +1161,10 @@ button.primary.danger {
   border-top: 1px solid var(--line);
 }
 
+.dialog :is(section, form) > .dialog-section:first-child {
+  margin-top: 0;
+}
+
 .dialog .stack > legend + * {
   margin-top: 0;
 }
@@ -2344,6 +2348,11 @@ button.link.start {
   color: var(--accent-strong);
 }
 
+.verify button.chosen {
+  background: var(--chosen);
+  color: var(--accent-strong);
+}
+
 .safety-number {
   display: grid;
   gap: var(--space-4);
@@ -2964,4 +2973,23 @@ kbd {
   height: 0.75em;
   border-radius: var(--corner-6);
   background: var(--line);
+}
+
+/* "Your server": how each thing stands, and what to type to change it. */
+.host-line {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.host-command {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.host-command code {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }

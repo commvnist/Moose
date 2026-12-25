@@ -51,6 +51,7 @@ test("an app page moves to links, not to other sites", () => {
   const at = (/** @type {string} */ href) => mayNavigate(HOME, new URL(href));
   assert.ok(at("https://chat.example/"));
   assert.ok(at("https://home.example/join?server=chat.example#code"));
+  assert.ok(at("https://home.example/friend#ada.key"));
   assert.ok(at("https://b.example/invite#code"));
   assert.ok(!at("https://news.example/"));
   assert.ok(!at("https://news.example/article"));

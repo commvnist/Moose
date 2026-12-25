@@ -33,6 +33,9 @@ export interface DesktopBridge {
   /// Seconds since the computer was last used, locked counting as unused;
   /// null where the system doesn't tell. Absent up to 0.9.2.
   systemIdle?(): Promise<number | null>;
+  /// Whether the app may end and open again by itself, for an update
+  /// (restart.ts), and whether it is `busy`, so that it asks nothing now.
+  restartable?(can: boolean, busy: boolean): void;
   servers?: AppServers;
 }
 

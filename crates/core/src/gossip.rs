@@ -286,7 +286,7 @@ fn unreached(community: Community, appended: Vec<Signed>) -> CatchUp {
 /// After this long without the attestations [`moderator_last_seen`] counts,
 /// the client warns.
 pub const WARN_AFTER_SECONDS: u64 = 24 * 60 * 60;
-/// After this long, sending pauses in channels @everyone cannot view.
+/// After this long, sending in channels @everyone cannot view asks first.
 pub const PAUSE_AFTER_SECONDS: u64 = 7 * 24 * 60 * 60;
 
 /// How far ahead (seconds) of whoever judges it an attestation may be
@@ -307,7 +307,8 @@ pub enum Trust {
     /// The server hasn't shown recent activity from the owner or two other
     /// moderators.
     Warn,
-    /// Nor for a week: sending pauses in channels @everyone cannot view.
+    /// Nor for a week: sending in channels @everyone cannot view waits for
+    /// the person's word, or for the owner or two moderators.
     Paused,
 }
 
@@ -385,13 +386,39 @@ pub fn trust(kind: SpaceKind, now: u64, last_seen: Option<u64>, joined_at: u64) 
     }
 }
 
-/// Whether sending in `channel` pauses at this trust: only where a hidden
-/// kick would leak something, in community channels @everyone cannot view
-/// and in group conversations, whose channels are closed to everyone not
-/// invited.
+/// Whether sending in `channel` pauses at this trust.
 pub fn sending_paused(community: &Community, channel: Id, trust: Trust) -> bool {
-    trust == Trust::Paused
-        && (community.kind == SpaceKind::Group || !community.everyone_may_view(channel))
+    trust == Trust::Paused && may_pause(community, channel)
+}
+
+/// Whether sending in `channel` ever pauses: only where a hidden kick would
+/// leak something, in community channels @everyone cannot view and in group
+/// conversations, whose channels are closed to everyone not invited.
+pub fn may_pause(community: &Community, channel: Id) -> bool {
+    community.kind == SpaceKind::Group || !community.everyone_may_view(channel)
+}
+
+/// Whether anyone reads `channel` whose removal a server could be hiding
+/// from `me`: somebody besides them and whoever acts as the owner.
+pub fn others_read(community: &Community, channel: Id, me: &PublicKey, now: u64) -> bool {
+    community.members.keys().any(|who| {
+        who != me
+            && !community.acts_as_owner(who)
+            && community
+                .channel_permissions(who, channel, now)
+                .contains(Permissions::VIEW_CHANNEL)
+    })
+}
+
+/// How many members besides `me` and the owner could remove a member: two of
+/// them seen lately stand in for the owner.
+pub fn other_moderators(community: &Community, me: &PublicKey) -> usize {
+    let counts = |who: &&PublicKey| {
+        *who != me
+            && !community.acts_as_owner(who)
+            && community.base_permissions(who).intersects(MODERATION)
+    };
+    community.members.keys().filter(counts).count()
 }
 
 #[cfg(test)]

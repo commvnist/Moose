@@ -51,7 +51,8 @@ pub use place::{Awaits, Place};
 use place::{Outside, Restarts};
 pub use restored::Restored;
 use restored::Restoring;
-use trust::Attestations;
+use trust::{Attestations, AwayAnswers};
+pub use trust::{Away, InCharge};
 use unanswered::Asked;
 
 use moose_core::community::{
@@ -189,10 +190,6 @@ const MAX_EARLY: usize = 500;
 /// the answer only for its connection and asks again on its next one, so
 /// older requests are left.
 const KEYRING_REQUEST_FRESH: u64 = 3_600;
-/// Why nothing is sent in a restricted channel after a week without the
-/// owner's attestation or two other moderators'.
-const PAUSED: &str =
-    "Sending is paused here until the owner or two other moderators have been online.";
 /// What a person is told before a deletion goes signed in.
 const TELLS_SERVER: &str = "Deleting it now tells the server that you wrote it, which it may not know. Delete it again if that's all right.";
 /// Why an edit wasn't saved whose message was then deleted, but stayed.
@@ -326,9 +323,11 @@ pub enum Intent {
     /// Found a conversation in a space this identity made (see
     /// [`Engine::create_space`]): one text channel named `name`, and an
     /// invite for each `(identity, code)` that only that identity may use.
+    /// Messages stay for `timer` seconds from the first one on (0: for good).
     Start {
         kind: pb::SpaceKind,
         name: String,
+        timer: u32,
         invitees: Vec<(PublicKey, Vec<u8>)>,
     },
 }
@@ -612,8 +611,8 @@ pub enum Notice {
     Equivocated { identity: PublicKey },
     /// How far moderators' attestations let the log be trusted, when it
     /// changes: Warn is "This server hasn't shown recent activity from the
-    /// owner or two other moderators"; Paused also pauses sending in channels
-    /// @everyone can't view.
+    /// owner or two other moderators"; Paused also has what is written in
+    /// channels @everyone can't view wait ([`Engine::owner_away`]).
     Trust(Trust),
 }
 
@@ -882,6 +881,7 @@ enum Pending {
     Attest(Signed),
     Presence,
     HostState,
+    AskHost,
     /// The statuses after one key through another, of which `held` were
     /// named as held.
     Statuses {
@@ -1430,6 +1430,7 @@ fn kept_for(request: &Request) -> Keep {
         | Request::SetStatus(_)
         | Request::SetIdle(_)
         | Request::GetHostState(_)
+        | Request::AskHost(_)
         | Request::GetSendTokens(_)
         | Request::GetWebhookPosts(_)
         | Request::PreviewInvite(_)
@@ -1851,6 +1852,7 @@ pub struct Engine {
     /// The requests for keys this device answered lately, by who asked.
     answered: Answered,
     attestations: Attestations,
+    away: AwayAnswers,
     /// The round trips the member devices shared, to place the hub by.
     measured: placement::Measured,
     /// This device's texts hubs took lately, newest last, at most
@@ -1858,6 +1860,7 @@ pub struct Engine {
     sent: VecDeque<SentText>,
     /// As this server's last Ready said.
     hub_clears: bool,
+    max_file: u64,
     door: String,
     openings: Box<Openings>,
     statuses: Box<Statuses>,
@@ -1992,9 +1995,11 @@ impl Engine {
             restoring: Restoring::default(),
             answered: Answered::default(),
             attestations: Attestations::default(),
+            away: AwayAnswers::default(),
             measured: placement::Measured::default(),
             sent: VecDeque::new(),
             hub_clears: false,
+            max_file: 0,
             door: String::new(),
             openings: Box::default(),
             statuses: Box::default(),
@@ -2887,6 +2892,7 @@ impl Engine {
             ..Default::default()
         };
         self.openings.save(&mut state);
+        self.away.save(&mut state);
         state.encode_to_vec()
     }
 
@@ -2931,6 +2937,7 @@ impl Engine {
     pub fn restore(state: &[u8], server_name: &str) -> Result<Self, ClientError> {
         let state = pb::ClientState::decode(state).map_err(|_| ClientError::Malformed)?;
         let openings = Openings::restored(&state);
+        let away = AwayAnswers::restored(&state);
         let seed = |bytes: &[u8]| -> Result<SigningKey, ClientError> {
             let seed: [u8; 32] = bytes.try_into().map_err(|_| ClientError::Malformed)?;
             Ok(SigningKey::from_seed(&seed))
@@ -2984,6 +2991,7 @@ impl Engine {
             .import_store(state.store.into_iter().map(|e| (e.key, e.value)).collect());
         engine.statuses.introduced = state.introduced;
         *engine.openings = openings;
+        engine.away = away;
         engine.openings.replay();
         for entry in &state.log {
             let _ = engine.take_entry(entry);
@@ -3258,17 +3266,33 @@ impl Engine {
     }
 
     /// Asks how the machine of this server is doing, for the owner of its
-    /// own community: [`Event::HostState`] follows. Nothing does for anybody
-    /// else, nor from a server that doesn't tell.
+    /// own community, or whether it needs that owner, for an administrator:
+    /// [`Event::HostState`] follows. Nothing does for anybody else, nor from a
+    /// server that doesn't tell.
     pub fn fetch_host_state(&mut self, now_ms: u64) {
         self.set_time(now_ms);
         let me = self.identity();
-        let owns = |c: &Community| c.kind == pb::SpaceKind::Community && c.acts_as_owner(&me);
-        if self.space == 0 && self.signed_in && self.community.as_ref().is_some_and(owns) {
+        let asks = |c: &Community| {
+            c.kind == pb::SpaceKind::Community
+                && c.base_permissions(&me).contains(Permissions::ADMINISTRATOR)
+        };
+        if self.space == 0 && self.signed_in && self.community.as_ref().is_some_and(asks) {
             self.request(
                 Pending::HostState,
                 Request::GetHostState(pb::GetHostState {}),
             );
+            self.pump();
+        }
+    }
+
+    /// Asks the machine of this server, as its owner, for a backup now or the
+    /// next version tonight. [`Event::HostState`] follows, or
+    /// [`Event::Failed`] with why not.
+    pub fn ask_host(&mut self, wish: pb::HostWish, now_ms: u64) {
+        self.set_time(now_ms);
+        if self.space == 0 && self.signed_in {
+            let wish = wish as i32;
+            self.request(Pending::AskHost, Request::AskHost(pb::AskHost { wish }));
             self.pump();
         }
     }
@@ -3910,6 +3934,12 @@ impl Engine {
         self.hub_clears
     }
 
+    /// The largest file this server takes, in bytes before padding, as it said
+    /// when this device signed in; 0 where it hasn't said.
+    pub fn max_file(&self) -> u64 {
+        self.max_file
+    }
+
     /// The secret path a private server's addresses start with, as it said
     /// when this device signed in; none anywhere else. Kept out of logs and
     /// of this engine's saved state.
@@ -4232,6 +4262,9 @@ impl Engine {
         if !gone.is_empty() {
             self.queued.append(&mut gone);
             self.keep(Keep::Queued);
+            if self.waits_for_owner(channel) {
+                self.events.push(Event::CommunityChanged);
+            }
         }
     }
 
@@ -4341,8 +4374,6 @@ impl Engine {
             Some(HIDING.into())
         } else if self.is_reading() {
             Some(READING.into())
-        } else if self.paused_for_moderator(channel) {
-            Some(PAUSED.into())
         } else if !text.deletes.is_empty() {
             // A deletion takes words away: what holds back a text (automod,
             // slow mode) doesn't hold it.
@@ -4372,6 +4403,10 @@ impl Engine {
             .or_default()
             .outbox
             .push_back(Outgoing::Text(text));
+        if self.waits_for_owner(channel) {
+            // The person is asked, now that something waits.
+            self.events.push(Event::CommunityChanged);
+        }
         self.send_waiting(channel);
         self.pump();
     }
@@ -4732,6 +4767,7 @@ impl Engine {
                 .get(&post.webhook)
                 .is_some_and(|w| w.channel == post.channel)
                 && self.opening(post.channel).is_none()
+                && !self.waits_for_owner(post.channel)
                 && community.may_relay(&me, post.webhook, self.now);
             let ch = self.channels.entry(post.channel).or_default();
             let queued = ch.outbox.iter().any(
@@ -5692,8 +5728,8 @@ impl Engine {
             }
             (Pending::WebhookPosts, Reply::WebhookPosts(p)) => self.take_posts(p.posts),
             (Pending::Tokens, Reply::SendTokens(t)) => self.tokens_came(t),
-            (Pending::HostState, Reply::HostState(h)) => {
-                self.events.push(Event::HostState(Box::new(h)));
+            (Pending::HostState | Pending::AskHost, Reply::HostState(h)) => {
+                self.events.push(Event::HostState(h));
             }
             (Pending::LogAhead, Reply::Entries(e)) => self.looked_ahead(e),
             (Pending::LeftSegments { slot, channel, .. }, Reply::Segments(mut list)) => {
@@ -5830,6 +5866,7 @@ impl Engine {
                 self.fail(None, e.message);
                 self.entries_failed_for_catch_up();
                 self.giving_look_failed();
+                self.load_if_answered();
             }
             Pending::CreateSpace => self.events.push(Event::SpaceRefused { message: e.message }),
             Pending::MoveSpace { .. } => self.events.push(Event::MoveRefused {
@@ -6046,6 +6083,7 @@ impl Engine {
             Pending::Presence => {}
             // Not this server's owner, or a server that doesn't tell.
             Pending::HostState => {}
+            Pending::AskHost => self.fail(None, e.message),
             Pending::Statuses { .. } => self.statuses_refused(code),
             Pending::Status { .. } => self.status_refused(code),
             // Told again when it changes, or on the next connection.
@@ -6408,6 +6446,7 @@ impl Engine {
     fn ready_on(&mut self, ready: pb::Ready) {
         self.signed_in = true;
         self.hub_clears = ready.message_timer;
+        self.max_file = ready.max_file;
         self.door = ready.door;
         self.server_clock.heard(ready.server_time, self.now);
         self.sealing_reached();
@@ -7181,8 +7220,8 @@ impl Engine {
 
     /// What `intent` adds after its founding that the log lacks: for
     /// [`Intent::Found`], "#general", the "General" voice channel and the
-    /// invite; for [`Intent::Start`], the text channel and an invite for
-    /// each invitee. Each is judged on its own (a text channel of any name
+    /// invite; for [`Intent::Start`], how long messages stay, the text channel
+    /// and an invite for each invitee. Each is judged on its own (a text channel of any name
     /// counts, and an invite by its code, revoked or not), so a setup a
     /// restart cut off part way gets only what is missing. Empty for any
     /// other intent, or before the log is known.
@@ -7207,6 +7246,16 @@ impl Engine {
             _ => return missing,
         };
         if lacks(ChannelKind::Text) {
+            // Before there is a channel, so that nothing is written without it.
+            if let Intent::Start { timer, .. } = intent
+                && *timer != 0
+                && c.message_timer == 0
+            {
+                missing.push(Change::SetCommunity(pb::SetCommunity {
+                    message_timer_seconds: Some(*timer),
+                    ..Default::default()
+                }));
+            }
             missing.push(Change::CreateChannel(pb::CreateChannel {
                 kind: pb::ChannelKind::Text.into(),
                 name: text.into(),
@@ -9113,7 +9162,6 @@ impl Engine {
         };
         let gossip = self.log.last().cloned();
         let on_hold = self.sending_held();
-        let paused = self.paused_for_moderator(channel);
         let awaiting = self.awaiting_trust(channel);
         let names_key = self.first_names_key();
         let group = self.slots[&slot].group.as_ref().expect("checked above");
@@ -9136,12 +9184,6 @@ impl Engine {
         if self.gossip.hiding {
             if let Some(Outgoing::Text(text)) = ch.outbox.pop_front() {
                 self.give_up_text(channel, &text, HIDING);
-            }
-            return self.send_next(slot);
-        }
-        if paused && matches!(next, Outgoing::Text(_)) {
-            if let Some(Outgoing::Text(text)) = ch.outbox.pop_front() {
-                self.give_up_text(channel, &text, PAUSED);
             }
             return self.send_next(slot);
         }

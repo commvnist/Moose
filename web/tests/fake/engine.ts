@@ -29,6 +29,11 @@ export interface Part {
   breaks?: "taking" | "shown";
   /// What it knows of its server's clock from here on.
   clock?: Partial<Clock>;
+  /// The largest file its server takes, and that it deletes by the timer.
+  maxFile?: number;
+  hubClears?: boolean;
+  /// What its community is besides.
+  community?: Record<string, unknown>;
 }
 
 interface Clock {
@@ -51,6 +56,8 @@ class Engine {
   out: Uint8Array[] = [];
 
   clock: Clock = { serverAhead: null, newestSent: 0 };
+  server: Pick<Part, "maxFile" | "hubClears"> = {};
+  community: Record<string, unknown> = {};
 
   constructor(readonly space: string) {}
 
@@ -92,6 +99,14 @@ class Engine {
   audit() {
     return "[]";
   }
+  /// What its log tells of its community, newest first.
+  log: unknown[] = [];
+  audit_log() {
+    return JSON.stringify({ entries: this.log });
+  }
+  name_of(): string | undefined {
+    return undefined;
+  }
   act(action: string) {
     this.out.push(bytes({ acts: JSON.parse(action) }));
   }
@@ -104,6 +119,10 @@ class Engine {
   open: number | null = null;
   set_open_channel(channel?: number) {
     this.open = channel ?? null;
+  }
+  hostWishes: boolean[] = [];
+  ask_host(update: boolean) {
+    this.hostWishes.push(update);
   }
   hostAsked = 0;
   fetch_host_state() {
@@ -212,6 +231,10 @@ class Engine {
       Object.assign(this.clock, part.clock);
       this.events.push({ type: "changed" });
     }
+    const { maxFile = this.server.maxFile, hubClears = this.server.hubClears } = part;
+    this.server = { maxFile, hubClears };
+    Object.assign(this.community, part.community);
+    if (part.maxFile || part.community) this.events.push({ type: "changed" });
     this.events.push(...(part.events ?? []));
     this.texts = this.texts.filter((t) => t.text !== part.takes);
     const refused = (JSON.parse(this.queued()) as Text[]).find((t) => t.text === part.refuse);
@@ -232,7 +255,7 @@ class Engine {
   }
   view() {
     const none = { channels: [], categories: [], members: [], roles: [], bans: [], invited: [], replicaServers: [], automod: [], webhooks: [] };
-    return JSON.stringify({ me: "me", member: true, removed: false, reading: false, ...this.clock, community: { name: "", messageTimer: 0, root: `root ${this.space}`, permissions: "0", ...none } });
+    return JSON.stringify({ me: "me", member: true, removed: false, reading: false, ...this.clock, ...this.server, community: { name: "", messageTimer: 0, root: `root ${this.space}`, permissions: "0", ...none, ...this.community } });
   }
 }
 
@@ -243,7 +266,7 @@ function session(space: string): Session {
   const engine = new Engine(space);
   return new Proxy(engine, {
     get(_, name) {
-      if (name === "texts" || name === "idles" || name === "asked" || name === "roomAsked" || name === "open" || name === "hostAsked") return engine[name];
+      if (name === "texts" || name === "idles" || name === "asked" || name === "roomAsked" || name === "open" || name === "hostAsked" || name === "hostWishes") return engine[name];
       const call = (engine as unknown as Record<PropertyKey, unknown>)[name];
       return (...args: unknown[]) => {
         if (engine.broken) throw new Error("recursive use of an object detected");

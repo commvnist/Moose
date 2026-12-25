@@ -150,6 +150,7 @@ final class RoomWatch {
     /** The app is before the person again. */
     void started() {
         shown = true;
+        AppUpdate.hold(activity, false);
         activity.getSystemService(AlarmManager.class).cancel(away(activity));
         looks.removeCallbacksAndMessages(null);
         looks.post(() -> Room.remember(activity));
@@ -167,6 +168,7 @@ final class RoomWatch {
         looks.post(() -> Room.remember(activity));
         if (empty.getAsBoolean()) return;
         boolean picks = choosing.getAsBoolean();
+        AppUpdate.hold(activity, picks);
         long every = picks || CallService.runs() ? OFTEN_MS : AWAY_MS;
         PendingIntent away = PendingIntent.getBroadcast(activity, 0,
                 new Intent(activity, Away.class).putExtra(MARGIN, picks ? Room.PICK : Room.LEAVE), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);

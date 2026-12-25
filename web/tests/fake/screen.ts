@@ -45,7 +45,6 @@ export function baseScreen(): Screen {
     joinWaits: null,
     joinsAgain: false,
     moveWaits: {},
-    banner: null,
     failures: 0,
     reports: [],
     closedReports: [],

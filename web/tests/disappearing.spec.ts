@@ -49,7 +49,7 @@ async function shows(page: Page, set: Set, kind?: "direct" | "group", more: Part
       if (!kind) return fake.set({ view });
       const conversation: ConversationScreen = {
         ...{ key: "here/1", name: kind === "group" ? "Patches" : "Ana", kind, blocked: null, connection: "online", view },
-        ...{ messages: fake.screen.messages, pending: [], uploads: [], ready: [1], waiting: [], awaits: {}, lacking: [], earlier: [], spans: {}, notice: null, banner: null },
+        ...{ messages: fake.screen.messages, pending: [], uploads: [], ready: [1], waiting: [], awaits: {}, lacking: [], earlier: [], spans: {}, notice: null },
         ...{ gone: false, replaced: false, joining: null, invited: [], people: {}, host: "here", moveTo: [], homes: [], keptAtHome: false },
         ...{ network: [], reading: null, keyChange: null, readFrom: null },
         ...more,
@@ -110,7 +110,7 @@ for (const [who, set, kind, more, said] of [
 ] as [string, Set, "direct" | "group" | undefined, Partial<ConversationScreen>, string][]) {
   test(`how long messages stay can't be changed by ${who}, who is told why`, async ({ page }) => {
     await shows(page, { timer: WEEK, ...set }, kind, more);
-    await page.getByRole("button", { name: !kind ? "Community settings" : kind === "group" ? "Group details" : "Disappearing messages", exact: true }).click();
+    await page.getByRole("button", { name: !kind ? "Community settings" : kind === "group" ? "Group details" : "Conversation details", exact: true }).click();
     const dialog = page.getByRole("dialog");
     await expect(dialog.getByText(said)).toBeVisible();
     await expect(dialog.getByLabel("Disappearing messages")).toBeDisabled();
@@ -120,7 +120,7 @@ for (const [who, set, kind, more, said] of [
 
 test("a choice counts once it is saved, and a length of another app is shown as it is", async ({ page }) => {
   await shows(page, { timer: 2 * 86_400, may: true }, "direct");
-  await page.getByRole("button", { name: "Disappearing messages", exact: true }).click();
+  await page.getByRole("button", { name: "Conversation details", exact: true }).click();
   const dialog = page.getByRole("dialog");
   const choice = dialog.getByLabel("Disappearing messages");
   await expect(choice.locator("option")).toHaveText(["Off", "1 day", "2 days", "7 days", "30 days", "90 days", "1 year"]);
@@ -149,7 +149,7 @@ test("on a phone, a direct conversation's header has room for the name, the pers
   });
   await page.setViewportSize({ width: 360, height: 740 });
   const header = page.locator(".channel-header");
-  await expect(header.getByRole("button", { name: "Disappearing messages" })).toBeInViewport({ ratio: 1 });
+  await expect(header.getByRole("button", { name: "Conversation details" })).toBeInViewport({ ratio: 1 });
   await expect(header.locator(".peer-status")).toContainText("Do not disturb");
   if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/header-360.png` });
   for (const button of await header.getByRole("button").all()) await expect(button).toBeInViewport({ ratio: 1 });
@@ -191,7 +191,7 @@ test("a community's timer that couldn't be saved stays chosen, and the settings 
 
 test("a length chosen for one person isn't there for the next, and a server's refusal is said where it was chosen", async ({ page }) => {
   await shows(page, { may: true }, "direct");
-  await page.getByRole("button", { name: "Disappearing messages", exact: true }).click();
+  await page.getByRole("button", { name: "Conversation details", exact: true }).click();
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel("Disappearing messages").selectOption("7 days");
   await shows(page, { may: true }, "direct", { notice: "The server refused it." });

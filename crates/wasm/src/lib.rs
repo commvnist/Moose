@@ -46,6 +46,7 @@ extern "C" {
 }
 
 mod audit;
+mod held;
 mod helpers;
 mod inbox;
 mod manage;
@@ -148,6 +149,10 @@ fn intent_of(intent: &str) -> Result<ParsedIntent, JsError> {
         Intent::Start {
             kind: inbox::space_kind(s["kind"].as_str().unwrap_or_default())?,
             name: s["name"].as_str().unwrap_or_default().to_owned(),
+            timer: s["timer"]
+                .as_u64()
+                .and_then(|t| u32::try_from(t).ok())
+                .unwrap_or(0),
             invitees,
         }
     } else {
@@ -164,6 +169,14 @@ fn err(e: impl std::fmt::Display) -> JsError {
 /// key's first characters, from its address.
 fn member_name(address: &str) -> String {
     format!("Member {}", address.get(2..8).unwrap_or_default())
+}
+
+fn trust_name(trust: Trust) -> &'static str {
+    match trust {
+        Trust::Fine => "fine",
+        Trust::Warn => "warn",
+        Trust::Paused => "paused",
+    }
 }
 
 fn hex(key: &PublicKey) -> String {
@@ -2113,6 +2126,19 @@ impl Session {
         self.engine.send_anyway(channel, entry, now_ms as u64);
     }
 
+    /// The person's answer where [`Session::view`] showed the channel's
+    /// `ownerAway`, with `since` of its `trust`: to send anyway, or to wait.
+    pub fn answer_away(&mut self, channel: f64, since: f64, send: bool, now_ms: f64) {
+        self.changing()
+            .answer_away(channel as Id, since as u64, send, now_ms as u64);
+    }
+
+    /// Whether nothing goes out, and nobody is asked, while nobody in charge
+    /// was seen for a week. Not kept across a restore.
+    pub fn stop_while_away(&mut self, never: bool) {
+        self.changing().stop_while_away(never);
+    }
+
     /// This app shows and sets statuses. Call it before connecting.
     pub fn use_statuses(&mut self) {
         self.engine.use_statuses();
@@ -2149,6 +2175,17 @@ impl Session {
     /// community: a `hostState` event follows, or nothing.
     pub fn fetch_host_state(&mut self, now_ms: f64) {
         self.engine.fetch_host_state(now_ms as u64);
+    }
+
+    /// Asks it, as the owner, for a backup now, or with `update` for the next
+    /// version tonight. A `hostState` event follows, or one that says why not.
+    pub fn ask_host(&mut self, update: bool, now_ms: f64) {
+        let wish = if update {
+            pb::HostWish::Update
+        } else {
+            pb::HostWish::Backup
+        };
+        self.engine.ask_host(wish, now_ms as u64);
     }
 
     /// Names the names here anew, once `nameAnewAt` has come; false where
@@ -2674,6 +2711,15 @@ impl Session {
                         "canShareScreen": p.contains(Permissions::SHARE_SCREEN),
                         "slowmode": ch.slowmode_seconds,
                         "slowWait": self.engine.slowmode_wait(*id),
+                        // What is written there waits, as nobody in charge
+                        // was seen for a week (`trust`): for the person's
+                        // answer (`answer_away`), or, once they chose so
+                        // (`waits`) or where that is `strict`, for one of
+                        // those. `holds`: something they wrote waits now.
+                        "ownerAway": self.engine.owner_away(*id).map(|a| json!({
+                            "waits": a.waits,
+                            "holds": a.holds,
+                        })),
                         // Who opened it against the rules: what is written
                         // there waits for the person (`send_anyway` with
                         // `entry`, which stands for whom it is open to), or
@@ -2735,10 +2781,24 @@ impl Session {
                     };
                     let mut earlier = m.identity.key_history();
                     earlier.retain(|key| key != id);
+                    // Their log moved the keys they had to this one; all
+                    // name who they are only in the profiles.
+                    let mut was: Vec<PublicKey> = Vec::new();
+                    if let Some(now) = behind {
+                        let before = earlier
+                            .iter()
+                            .filter_map(|key| self.engine.member_profile(key));
+                        for key in before.map(|before| before.identity_key) {
+                            if key != now.identity_key && !was.contains(&key) {
+                                was.push(key);
+                            }
+                        }
+                    }
                     json!({
                         "id": hex(id),
                         "earlier": earlier.iter().map(hex).collect::<Vec<_>>(),
                         "identity": hex(&document.identity_key),
+                        "was": was.iter().map(hex).collect::<Vec<_>>(),
                         "memberKey": member_key,
                         "name": name,
                         "address": document.address.to_string(),
@@ -2790,6 +2850,17 @@ impl Session {
                     .engine
                     .named_anew()
                     .map(|(by, at)| json!({"by": hex(&by), "at": at})),
+                // Whether the owner or two others in charge were seen lately
+                // ("fine", "warn" after a day, "paused" after a week), when
+                // that was, Unix seconds, how many could stand in for the
+                // owner, and whether the person chose to be strict about it
+                // (`stop_while_away`); null: not known yet.
+                "trust": self.engine.in_charge().map(|c| json!({
+                    "level": trust_name(c.trust),
+                    "since": c.since,
+                    "moderators": c.moderators,
+                    "strict": c.strict,
+                })),
                 "channels": channels,
                 "categories": categories,
                 "members": members,
@@ -2833,6 +2904,8 @@ impl Session {
             "reading": self.engine.is_reading(),
             // This server deletes messages by their timer.
             "hubClears": self.engine.hub_clears(),
+            // The largest file it takes, in bytes; 0: it hasn't said.
+            "maxFile": self.engine.max_file(),
             // Its clock: seconds ahead of this device's (null: not heard, or
             // this device's was set anew since), and the newest time two
             // other members signed.
@@ -3001,8 +3074,11 @@ fn edit_json(u: &UnsentEdit) -> Value {
 /// `{type: "hostState", now, written, backup, stale, backupFailed: {at,
 /// reason}?, copyFailed: {at, reason}?, runs, newer, updatesAtNight,
 /// updateFailed: {at, version}?, updateStuck, undone, goesOnAt,
-/// gap: {from, until}?, diskUsed}`: times in Unix seconds, 0 or "" where not known, null where
-/// there is nothing to tell; `diskUsed` in percent.
+/// gap: {from, until}?, diskUsed, copied, away, nightly: bool?, encrypted: bool?, backupAt,
+/// backupWeeks, calls: "ok" | "down" | "off", held, notice, needsOwner, blindSince, offer,
+/// offerDue, updateDays, callNights, hears, backupAsked, updateAsked, askedNothing}`: times in Unix seconds, 0
+/// or "" where not known, null where there is nothing to tell or it isn't known; `diskUsed` in
+/// percent.
 fn host_state_json(s: &pb::HostState) -> Value {
     let failure =
         |f: &Option<pb::HostFailure>| f.as_ref().map(|f| json!({"at": f.at, "reason": f.reason}));
@@ -3026,6 +3102,25 @@ fn host_state_json(s: &pb::HostState) -> Value {
             .collect::<Vec<_>>(),
         "gap": (s.gap_from > 0).then(|| json!({"from": s.gap_from, "until": s.gap_until})),
         "diskUsed": s.disk_used_percent,
+        "copied": s.copied,
+        "away": s.away,
+        "nightly": s.nightly,
+        "encrypted": s.encrypted,
+        "backupAt": s.backup_at,
+        "backupWeeks": s.backup_weeks,
+        "calls": s.calls,
+        "held": s.held,
+        "notice": s.notice,
+        "needsOwner": s.needs_owner,
+        "blindSince": s.blind_since,
+        "offer": s.offer,
+        "offerDue": s.offer_due,
+        "updateDays": s.update_days,
+        "callNights": s.call_nights,
+        "hears": s.hears,
+        "backupAsked": s.backup_asked,
+        "updateAsked": s.update_asked,
+        "askedNothing": s.asked_nothing,
     })
 }
 
@@ -3387,12 +3482,7 @@ fn event_json(event: &Event) -> Value {
             json!({"type": "callLeft", "channel": channel, "message": message})
         }
         Event::Notice(Notice::Trust(trust)) => {
-            let trust = match trust {
-                Trust::Fine => "fine",
-                Trust::Warn => "warn",
-                Trust::Paused => "paused",
-            };
-            json!({"type": "notice", "notice": "trust", "trust": trust})
+            json!({"type": "notice", "notice": "trust", "trust": trust_name(*trust)})
         }
     }
 }

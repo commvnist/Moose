@@ -136,7 +136,7 @@ export function BlockedPeople({ screen }: { screen: Screen }) {
   return (
     <>
       {people.length === 0 ? (
-        <p>You haven't blocked anyone. You can from someone's card, their message or their friend request.</p>
+        <p className="muted">You haven't blocked anyone. You can from someone's card, their message or their friend request.</p>
       ) : (
         <ul className="people" aria-label="People you blocked">
           {people.map((p) => (

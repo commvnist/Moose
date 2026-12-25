@@ -12,6 +12,20 @@ unset MOOSE_SOURCE MOOSE_IMAGE MOOSE_PULL
 ready_to_release
 release "$WORK/r1" 99.1.0 "$WORK/key" "$WORK/key"
 export MOOSE_RELEASE="$WORK/r1"
+# The page releases are on, for a server that names none: page/v<version>.
+mkdir "$WORK/page" "$WORK/page-bin"
+cat > "$WORK/page-bin/curl" <<EOF
+#!/bin/sh
+case "\$*" in *https://github.com/commvnist/Moose/releases/*) ;; *) exec "$(command -v curl)" "\$@" ;; esac
+while [ "\$#" -gt 0 ]; do case "\$1" in -o) to="\$2"; shift ;; https://*) url="\$1" ;; esac; shift; done
+at="\${url%/*}"
+case "\$at" in */latest/download) at="\$(cat "$WORK/page/latest")" ;; *) at="\${at##*/}" ;; esac
+[ ! -f "$WORK/page/\$at/\${url##*/}" ] || exec cp "$WORK/page/\$at/\${url##*/}" "\$to"
+echo 'curl: (22) The requested URL returned error: 404' >&2
+exit 22
+EOF
+chmod +x "$WORK/page-bin/curl"
+offer() { ln -sfn "$1" "$WORK/page/v$2" && echo "v$2" > "$WORK/page/latest"; } # offer <release> <version>
 
 moose_here() { MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" "$@"; }
 does_here() { moose_here "$@" > "$WORK/out" 2>&1 < /dev/null || { cat "$WORK/out"; echo "FAIL moose $1"; exit 1; }; }
@@ -47,11 +61,15 @@ chmod +x "$WORK/arm/uname"
 no_arm() { ! PATH="$WORK/arm:$PATH" MOOSE_DIR="$WORK/none" sh "$WORK/r1/install.sh" not-there.moose.test > "$WORK/out" 2>&1 && grep -q 'this machine has another kind: aarch64' "$WORK/out" && [ ! -e "$WORK/none" ] || { cat "$WORK/out"; return 1; }; }
 check "a machine with an ARM processor is refused before its name in DNS is looked at" no_arm
 
-MOOSE_DIR="$WORK/stack" sh "$WORK/r1/install.sh" "$DOMAIN" > "$WORK/out" 2>&1 || { cat "$WORK/out"; exit 1; }
+offer "$WORK/r1" 99.1.0
+(unset MOOSE_RELEASE; PATH="$WORK/page-bin:$PATH" MOOSE_DIR="$WORK/stack" setsid -w sh "$WORK/r1/install.sh" "$DOMAIN" > "$WORK/out" 2>&1 < /dev/null) || { cat "$WORK/out"; exit 1; }
 flushes
 lose_power
 same_as_here() { for f in "$@"; do [ -s "$WORK/stack/$f" ] && cmp -s "$WORK/stack/$f" "$WORK/after/$f" || { echo "$f isn't on the disk"; return 1; }; done; }
 check "after an install, a power cut leaves all the server runs from" "same_as_here .env compose.yaml Caddyfile livekit.yaml install.sh after-restore.sql good/.env good/image good/compose.yaml"
+
+check "a new server installs new versions at night, says so, and how to turn it off" "grep -qx on '$WORK/stack/.auto-update' && grep -q 'New versions are installed at night, 3 days after' '$WORK/out' && grep -q 'auto-update off' '$WORK/out'"
+does_here auto-update off
 
 does_here backup
 lose_power
@@ -114,6 +132,21 @@ check "an update sets it up, and doctor has nothing to say of it" "recovers && g
 told() { docker exec moose-moosed-1 cat /var/lib/moose/host/state | sed -n "s/^$1: //p"; } # told <name>
 check "the server hears from the machine when the last backup was and what runs" "[ \"\$(docker exec moose-moosed-1 head -n 1 /var/lib/moose/host/state)\" = 'format: 1' ] && [ \"\$(told runs)\" = 99.1.0 ] && [ \"\$(told newer)\" = no ] && [ \"\$(told backup | tr -d ':-')\" = '$(basename "$(newest)")' ] && [ \$((\$(date +%s) - \$(date -d \"\$(told written)\" +%s))) -lt 60 ]"
 check "it can't change that" "! docker exec -u 0 moose-moosed-1 sh -c 'echo x > /var/lib/moose/host/state' 2>/dev/null"
+# What it can ask the machine for, as whoever took over its program would try.
+in_asked() { docker exec moose-moosed-1 sh -c "cd /var/lib/moose/asked && $1" >/dev/null 2>&1; }
+check "it has two files to ask in, and can make, rename or delete none" "[ \"\$(cd '$WORK/stack' && stat -c '%n %a %u' asked asked/* | tr '\n' ' ')\" = 'asked 755 0 asked/backup 600 10001 asked/update 600 10001 ' ] && ! in_asked 'echo x > other' && ! in_asked 'ln -s /etc/passwd new' && ! in_asked 'mv backup b' && ! in_asked 'rm -f backup' && ! in_asked 'ln -sf /etc/passwd backup' && in_asked 'echo x > backup' && [ \"\$(told buttons)\" = on ]"
+minute() { # what the machine does each minute
+    if [ -d /run/systemd/system ]; then systemctl start moose-asked.service; else sh -c "$(sed -n 's/^\* \* \* \* \* root //p' /etc/cron.d/moose-asked)"; fi
+}
+before="$(newest)"
+sleep 1
+minute
+check "asked for a backup, the machine makes one" "[ '$before' != \"\$(newest)\" ] && [ ! -s '$WORK/stack/asked/backup' ] && [ -e \"\$(newest)/.auto-update\" ]"
+before="$(newest)"
+in_asked 'i=0; while [ $i -lt 200 ]; do echo "\$(reboot) ; rm -rf / $i" >> backup; echo x >> update; i=$((i+1)); done; head -c 10000000 /dev/zero >> update'
+minute; minute
+check "asked over and over, it makes no other for 6 hours and keeps none of what was written" "[ '$before' = \"\$(newest)\" ] && [ \"\$(stat -c %s '$WORK/stack/asked/backup' '$WORK/stack/asked/update' | tr '\n' ' ')\" = '1 1 ' ]"
+: > "$WORK/stack/asked/backup"; : > "$WORK/stack/asked/update"
 power_cut_in set MOOSE_BOTS=no
 does_power_come_back
 check "it hears that a change was undone, and doctor says so" "[ -n \"\$(told undone)\" ] && doctor_says 'A change was cut off and then undone, on '"
@@ -145,6 +178,18 @@ sleep 1
 (PATH="$WORK/stand-in:$PATH"; does_here backup) || exit 1
 check "no more once a backup was made, by whatever command" "[ -z \"\$(told backup-failed)\" ] && [ \"\$(told backup)\" != '$last' ]"
 check "it says no name, address or path" "! grep -q -e '$DOMAIN' -e / -e '[0-9]\\.[0-9]*\\.[0-9]*\\.[0-9]' '$WORK/stack/state/state' && [ \"\$(stat -c '%s %a' '$WORK/stack/state/state')\" = '4096 644' ]"
+
+# A full disk, and a backup asked for: nothing is made, and the owner hears why.
+rm -f "$WORK/stack/.asked-backup"
+fill
+in_asked 'echo x > backup' || true
+echo x 1<> "$WORK/stack/asked/backup" 2>/dev/null || true
+before="$(newest)"
+minute || true
+check "with the disk full, asking for a backup makes none and harms nothing" "[ '$before' = \"\$(newest)\" ] && curl -fsSk https://$DOMAIN/healthz >/dev/null"
+rm "$WORK/stack/filler"
+: > "$WORK/stack/asked/backup"; rm -f "$WORK/stack/.asked-backup"
+does_here backup
 
 # A full disk is when somebody needs the commands most.
 MOOSE_RELEASE="$WORK/r2" does_here update
@@ -209,19 +254,39 @@ if [ -d /run/systemd/system ]; then
     check "doctor sees a timer that is turned off" "doctor_says 'sudo systemctl enable --now moose-backup.timer'"
 fi
 
-# New versions at night: off until the owner turns it on.
-night() { MOOSE_NIGHT_WAIT=0 MOOSE_RELEASE="$1" does_here backup --nightly; } # night <release on the page>
+# When, how long and who else hears: settings of the machine, not of the server.
+started="$(docker inspect -f '{{.State.StartedAt}}' moose-moosed-1)"
+does_here set MOOSE_BACKUP_TIME=05:08 MOOSE_BACKUP_WEEKS=9
+check "the nightly backup gets another time, without a restart" "[ \"\$(told backup-at) \$(told backup-weeks)\" = '05:08 9' ] && grep -q -e '^8 5 \* \* \* root ' -e '^OnCalendar=\*-\*-\* 05:08' ${nightly%% *} && [ \"\$(docker inspect -f '{{.State.StartedAt}}' moose-moosed-1)\" = '$started' ]"
+for wrong in MOOSE_BACKUP_TIME=24:00 MOOSE_BACKUP_TIME= MOOSE_BACKUP_WEEKS=0 MOOSE_BACKUP_WEEKS=1000 MOOSE_UPDATE_DAYS=0 MOOSE_UPDATE_DAYS=31 MOOSE_NOTICE_URL=http://a.example/x MOOSE_NOTICE_URL=https://127.0.0.1/x; do fails_here set "$wrong"; done
+check "what can't be right is refused, and nothing changes" "runs_with no && [ \"\$(told backup-at)\" = 05:08 ] && ! doctor_says \"isn't a setting\" > /dev/null"
+does_here set MOOSE_NOTICE_URL=https://localhost/secret-topic
+fails_here notice
+check "an address that leads to this machine isn't reached" "grep -q 'The test didn.t get there' '$WORK/out' && ! grep -q secret-topic '$WORK/out'"
+does_here set
+check "nor shown" "grep -q 'MOOSE_NOTICE_URL=(set)' '$WORK/out' && ! grep -q secret-topic '$WORK/out'"
+does_here set MOOSE_NOTICE_URL=
+fails_here notice
+check "without one it says how to set it" "grep -q 'No address is set' '$WORK/out'"
+
+# New versions at night. Which one, and after how long, is what
+# install-test-nights.sh tries; here they are installed.
+passes() { [ ! -s "$WORK/stack/.seen" ] || { awk -v s="$1" '{ $5 -= s; $7 -= s; print }' "$WORK/stack/.seen" > "$WORK/seen" && cat "$WORK/seen" > "$WORK/stack/.seen"; }; } # passes <seconds>
+night() { passes 86400; (unset MOOSE_RELEASE; PATH="$WORK/page-bin:$PATH" MOOSE_NIGHT_WAIT=0 does_here backup --nightly) || exit 1; }
 runs() { [ "$(docker exec moose-moosed-1 moosed version)" = "moosed $1" ] && [ "$(told runs)" = "$1" ] && curl -fsSk "https://$DOMAIN/healthz" >/dev/null; } # runs <version>
 release "$WORK/r3" 99.3.0 "$WORK/key" "$WORK/key"
-night "$WORK/r3"
-check "a new version isn't installed at night unless the owner wants it" "runs 99.2.0 && [ \"\$(told newer) \$(told updates)\" = 'yes off' ]"
+offer "$WORK/r3" 99.3.0
+night
+passes 864000
+night
+check "a new version isn't installed at night unless the owner wants it" "runs 99.2.0 && [ \"\$(told newer) \$(told updates) \$(told offer)\" = 'yes off 99.3.0' ]"
+rm "$WORK/stack/.seen"
 does_here auto-update on
-(released="$(date -u -d '-1 day' +%F)"; release "$WORK/r4" 99.4.0 "$WORK/key" "$WORK/key")
-night "$WORK/r4"
-check "turned on, one that came out a day ago waits" "runs 99.2.0 && [ \"\$(told newest) \$(told updates)\" = '99.4.0 on' ]"
+night; night; night
+check "turned on, one first seen two days ago waits" "runs 99.2.0 && [ \"\$(told newest) \$(told updates) \$(told offer)\" = '99.3.0 on 99.3.0' ] && [ -n \"\$(told offer-due)\" ]"
 docker exec moose-valkey-1 valkey-cli hset rooms a b >/dev/null
-night "$WORK/r3"
-check "so does any while people are in a call" "runs 99.2.0 && grep -q 'People were in a call' '$WORK/out'"
+night
+check "so does any while people are in a call" "runs 99.2.0 && grep -q 'People were in a call' '$WORK/out' && [ \"\$(told call-nights)\" = 1 ]"
 docker exec moose-valkey-1 valkey-cli del rooms >/dev/null
 # Nobody is in one when it is about to start, and then somebody is.
 cat > "$WORK/stand-in/docker" <<EOF
@@ -229,8 +294,8 @@ cat > "$WORK/stand-in/docker" <<EOF
 case "\$*" in *' hlen '*) if [ -e "$WORK/called" ]; then echo 1; else : > "$WORK/called"; echo 0; fi; exit ;; esac
 exec "$docker" "\$@"
 EOF
-(PATH="$WORK/stand-in:$PATH"; night "$WORK/r3") || exit 1
-check "or when a call starts while it is made ready, and it isn't noted as failed" "[ -e '$WORK/called' ] && runs 99.2.0 && [ -z \"\$(told update-failed)\" ] && grep -q 'waits until tomorrow night' '$WORK/out'"
+(PATH="$WORK/stand-in:$PATH"; night) || exit 1
+check "or when a call starts while it is made ready, and it isn't noted as failed" "[ -e '$WORK/called' ] && runs 99.2.0 && [ -z \"\$(told update-failed)\" ] && grep -q 'waits until tomorrow night' '$WORK/out' && [ \"\$(told call-nights)\" = 2 ]"
 # No room for it, say.
 cat > "$WORK/stand-in/docker" <<EOF
 #!/bin/sh
@@ -238,19 +303,44 @@ cat > "$WORK/stand-in/docker" <<EOF
 exec "$docker" "\$@"
 EOF
 docker rmi -f moose-release:99.3.0 >/dev/null 2>&1 || true
-(PATH="$WORK/stand-in:$PATH"; night "$WORK/r3") || exit 1
+(PATH="$WORK/stand-in:$PATH"; night) || exit 1
 check "one that can't even be fetched is said, and isn't noted as one that failed" "runs 99.2.0 && [ -z \"\$(told update-failed)\" ] && told update-stuck | grep -q Z && doctor_says 'get as far as starting the new version'"
-night "$WORK/r3"
-check "then it is installed, and the server hears of it" "runs 99.3.0 && told updated | grep -q 'Z 99.2.0 99.3.0\$'"
+docker exec moose-valkey-1 valkey-cli hset rooms a b >/dev/null
+night
+check "a third night in a call puts it off too" "runs 99.2.0 && [ \"\$(told call-nights)\" = 3 ]"
+# Whoever took over the server's program runs a file it can ask in, so that it can't be written to.
+in_use() {
+    in_asked "cat /bin/sleep > $1 && chmod 700 $1" && docker exec -d moose-moosed-1 "/var/lib/moose/asked/$1" 900 && sleep 1
+    if (: > "$WORK/stack/asked/$1") 2>/dev/null; then echo "FAIL $1 can be written to while it runs"; exit 1; fi
+}
+in_use update
+night
+check "then it is installed, call or not, and the server hears of it" "runs 99.3.0 && told updated | grep -q 'Z 99.2.0 99.3.0\$' && [ -z \"\$(told call-nights)\$(told update-stuck)\$(told offer)\" ]"
+docker exec moose-valkey-1 valkey-cli del rooms >/dev/null
+# With updates off, the owner asks for one.
+does_here auto-update off
+release "$WORK/r4" 99.4.0 "$WORK/key" "$WORK/key"
+offer "$WORK/r4" 99.4.0
+in_asked 'echo 99.9.9 > update'
+night
+check "asked for on the day it came out, it isn't installed yet" "runs 99.3.0 && [ -s '$WORK/stack/asked/update' ]"
+night
+check "the night after it is, though updates are off" "runs 99.4.0 && [ ! -s '$WORK/stack/asked/update' ] && [ \"\$(told updates)\" = off ]"
+does_here auto-update on
 (broken=1; release "$WORK/r5" 99.5.0 "$WORK/key" "$WORK/key")
-night "$WORK/r5"
-check "one that doesn't start is taken back, and the server hears of that" "runs 99.3.0 && told update-failed | grep -q 'Z 99.5.0\$' && doctor_says '99.5.0 was tried on .* and did not run here'"
-night "$WORK/r5"
-check "it isn't tried again" "runs 99.3.0 && ! grep -q 'didn.t work' '$WORK/out' && told update-failed | grep -q 'Z 99.5.0\$'"
+offer "$WORK/r5" 99.5.0
+night; passes 864000; night
+check "one that doesn't start is taken back, and the server hears of that" "runs 99.4.0 && told update-failed | grep -q 'Z 99.5.0\$' && doctor_says '99.5.0 was tried on .* and did not run here'"
+night
+check "it isn't tried again" "runs 99.4.0 && ! grep -q 'didn.t work' '$WORK/out' && told update-failed | grep -q 'Z 99.5.0\$'"
+in_asked 'echo x > update'
+night
+check "also if it is asked for" "runs 99.4.0 && [ ! -s '$WORK/stack/asked/update' ] && told asked-nothing | grep -q Z"
 sed -i '/^update-failed/d' "$WORK/stack/state/state"
 export MOOSE_RELEASE="$WORK/r5"; fails_here update; export MOOSE_RELEASE="$WORK/r1"
-night "$WORK/r5"
-check "nor is one that went back when its owner tried it" "runs 99.3.0 && ! grep -q 'didn.t work' '$WORK/out' && told update-failed | grep -q 'Z 99.5.0\$'"
+check "one that failed isn't what comes next" "told update-failed | grep -q 'Z 99.5.0\$' && [ -z \"\$(told offer)\" ]"
+night
+check "nor is one that went back when its owner tried it" "runs 99.4.0 && ! grep -q 'didn.t work' '$WORK/out' && told update-failed | grep -q 'Z 99.5.0\$'"
 release "$WORK/r6" 99.6.0 "$WORK/key" "$WORK/key"
 MOOSE_RELEASE="$WORK/r6" does_here update
 check "a release the owner names is installed, and from then on none by itself" "runs 99.6.0 && [ \"\$(told updates)\" = off ] && [ -z \"\$(told update-failed)\" ] && grep -q 'named a release yourself' '$WORK/out'"
@@ -259,8 +349,9 @@ sed -i '1a update-stuck: 2026-01-02T03:04:05Z' "$WORK/stack/state/state"
 MOOSE_RELEASE="$WORK/r6" does_here rollback
 check "a rollback takes back that an update got stuck" "[ -z \"\$(told update-stuck)\" ]"
 release "$WORK/r7" 99.7.0 "$WORK/key" "$WORK/key"
-night "$WORK/r7"
-check "after a rollback it stays where it is at night too" "runs 99.3.0 && [ \"\$(told newer)\" = yes ]"
+offer "$WORK/r7" 99.7.0
+night; passes 864000; night
+check "after a rollback it stays where it is at night too" "runs 99.4.0 && [ \"\$(told newer)\" = yes ]"
 
 # A backup that came by another account's hands isn't the server's own.
 in_files() { docker exec moose-moosed-1 sh -c "echo '$2' > /var/lib/moose/media/$1"; } # in_files <name> <what is in it>
@@ -301,7 +392,11 @@ does_here backup-copy now
 whole_there() { (cd "$there/$1" && sha256sum -c --quiet SHA256SUMS && while read -r size f; do [ "$(stat -c %s "../files/$f")" = "$size" ] || exit 1; done < files.list); } # whole_there <backup>
 check "then all backups are there, with members' files once" "for b in \$(ls '$WORK/stack/backups'); do whole_there \"\$b\" || exit 1; done && [ \"\$(cat '$there/files/m1')\" = one ] && [ -z \"\$(find '$there' -name '*.part' -o -perm /077 ! -path '$there' ! -path '$there/files')\" ] && [ -n \"\$(told copied)\" ] && [ -z \"\$(told copy-failed)\" ]"
 in_files m2 two
+in_use update
 does_here backup --nightly
+docker restart moose-moosed-1 >/dev/null
+for i in $(seq 60); do ! curl -fsSk "https://$DOMAIN/healthz" >/dev/null 2>&1 || break; sleep 1; done
+: > "$WORK/stack/asked/update"
 check "each night the new one is added" "whole_there '$(basename "$(newest)")' && [ \"\$(cat '$there/files/m2')\" = two ] && doctor_says 'They were last copied to another machine on'"
 
 # Whoever takes over this server has the key.
@@ -418,6 +513,6 @@ does_here backup-copy off
 check "also when it is off already" "grep -q 'copied to another machine' '$WORK/out'"
 
 does_here uninstall
-check "uninstall takes away what runs at night and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."
+check "uninstall takes away what runs at night, each minute and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."
 
 echo "install test of what a server does by itself passed"

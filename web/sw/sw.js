@@ -38,7 +38,7 @@ const ORDER_WAIT_MS = 3_000;
 /// How long the files for calls may take before they are given up for now.
 const LATE_WAIT_MS = 120_000;
 /// The paths the app is at (App.tsx `route()`).
-const PAGES = ["/", "/invite", "/claim", "/join", "/link", "/move"];
+const PAGES = ["/", "/invite", "/claim", "/join", "/link", "/move", "/friend"];
 /// A private server's link: its door comes first, and the server answers it
 /// with a cookie and sends the browser on.
 const THROUGH_DOOR = /^\/[0-9a-f]{32}(\/|$)/;

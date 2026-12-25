@@ -594,6 +594,7 @@ test("a name says only the kind of file; music keeps its own", () => {
   expect(named("Voice Memo.m4a", how("recording", "m4a"))).toBe("recording.m4a");
   expect(named("Main Street 12.m4a", how("recording", "m4a"))).toBe("recording.m4a");
   expect(named("Adagio in G.mp3", how("recording", "mp3"))).toBe("Adagio in G.mp3");
+  for (const name of ["25-12-26 Main St.mp3", "5-3-26.mp3", "Aufnahme 3.mp3"]) expect(named(name, how("recording", "mp3"))).toBe("recording.mp3");
   // Those that can't be cleaned lose their name at least.
   const camera = (name: string, type = "", ...taken: string[]) => plainName(new File([], name, { type }), cameraKind(new File([], name, { type })), taken);
   expect(camera("DSC_20261224.NEF")).toBe("photo.nef");

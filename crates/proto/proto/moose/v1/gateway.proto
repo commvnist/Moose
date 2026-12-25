@@ -69,6 +69,7 @@ message ClientFrame {
     GetStatuses get_statuses = 101;
     SetIdle set_idle = 102;
     GetHostState get_host_state = 110;
+    AskHost ask_host = 111;
   }
 }
 
@@ -192,6 +193,9 @@ message Ready {
   bool statuses = 23;
   // As it holds it for this member: others are told they are offline.
   bool hidden = 24;
+  // The largest file it takes, in bytes before padding, so that an app needn't
+  // work on a larger one first. 0: a server before this field.
+  uint64 max_file = 25;
 }
 
 // The side of a split of a conversation's log that won against this
@@ -1336,7 +1340,8 @@ message AccountActivity {
 // -- For whoever runs the server --------------------------------------------
 
 // In space 0, on the server itself, never through a relay: how the machine
-// it runs on is doing, for the owner of this server's own community only;
+// it runs on is doing, for the owner of this server's own community. Since
+// 0.16 its administrators are answered too, with `needs_owner` alone.
 // NOT_PERMITTED for everybody else. Servers before 0.11 answer MALFORMED:
 // there is nothing to show then.
 message GetHostState {}
@@ -1354,7 +1359,8 @@ message HostState {
   HostFailure backup_failed = 5;  // the last backup, while it stays so
   HostFailure copy_failed = 6;    // likewise its copy on another machine
   string runs = 7;                // the version the machine runs
-  // A newer one that is out; with updates_at_night, for 10 days or more.
+  // A newer one that is out; with updates_at_night, once it could have been
+  // installed for a week.
   string newer = 8;
   bool updates_at_night = 9;      // new versions are installed by themselves
   // An update that didn't start: the version before it runs on.
@@ -1373,6 +1379,52 @@ message HostState {
   // With updates_at_night, when an update last ended before the new version
   // was even started, while it stays so.
   uint64 update_stuck = 17;
+  uint64 copied = 18;  // when backups were last copied to another machine
+  // The backups are kept on another machine's disk.
+  bool away = 19;
+  // Whether backups are made each night, and encrypted; absent: not known.
+  optional bool nightly = 20;
+  optional bool encrypted = 21;
+  string backup_at = 22;    // "03:30", by the machine's clock
+  uint32 backup_weeks = 23; // how long one backup of each week is kept
+  string calls = 24;        // ok, down or off
+  // Since a rollback the server stays on its version.
+  bool held = 25;
+  // An address of the owner's hears of trouble (MOOSE_NOTICE_URL).
+  bool notice = 26;
+  // Something has been wrong for a week.
+  bool needs_owner = 27;
+  // Since when it couldn't be told which versions are out.
+  uint64 blind_since = 28;
+  // The version that comes next: what AskHost UPDATE has installed tonight.
+  // With updates_at_night, when it is installed by itself.
+  string offer = 29;
+  uint64 offer_due = 30;
+  uint32 update_days = 31;  // so many days one waits, unless it is urgent
+  uint32 call_nights = 32;  // so many nights calls put it off
+  // The machine hears AskHost; else there is only the command.
+  bool hears = 33;
+  bool backup_asked = 34;   // asked for, and not made yet
+  bool update_asked = 35;   // likewise
+  // An update was asked for, and there was none to install by then.
+  uint64 asked_nothing = 36;
+}
+
+// In space 0, on the server itself, never through a relay, by the owner of
+// this server's own community: has the machine do one of two things. BACKUP:
+// back up now, or 6 hours after the last that was asked for. UPDATE: install
+// the version in HostState.offer tonight, without the rest of its wait.
+// Answered with the new HostState. NOT_PERMITTED for everybody else, MALFORMED
+// for another wish, RATE_LIMITED for the same within an hour, UNAVAILABLE where
+// the machine doesn't hear. Servers before 0.16 answer MALFORMED.
+message AskHost {
+  HostWish wish = 1;
+}
+
+enum HostWish {
+  HOST_WISH_UNSPECIFIED = 0;
+  HOST_WISH_BACKUP = 1;
+  HOST_WISH_UPDATE = 2;
 }
 
 // A server that may go on with the community that is `space` here.
