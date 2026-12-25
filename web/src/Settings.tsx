@@ -935,8 +935,21 @@ const COPY_OPENS_ALL = "a copy of the app's files opens everything.";
 const COPY_OPENS_NOTHING = {
   // What stays for a while is said once it's done.
   then: "A copy of the app's files then can't be opened without it.",
-  now: "A copy of the app's files can't be opened without it. For a while after the change, traces of the old key can stay in the files.",
+  now: "A copy of the app's files can't be opened without it.",
 };
+
+/// What is true of any lock at first, for who wants to know.
+function Traces() {
+  return (
+    <details>
+      <summary>Right after you set it</summary>
+      <p className="muted">
+        Traces of the old key can stay in this device's files for a while. Until they're gone, someone who copies the
+        files may still open them.
+      </p>
+    </details>
+  );
+}
 
 /// What is said while part of what is stored here waits for room.
 function Unfinished({ short }: { short: number | null }) {
@@ -1056,6 +1069,7 @@ function KeptDevice({ state, kind: told, onChanged }: { state: LockState; kind: 
             : `${upper(keeper)} keeps the key to what's stored here`}
         {alone && state.account ? " or your account password" : ""}.{state.short === undefined && ` ${COPY_OPENS_NOTHING.now}`}
       </p>
+      {state.short === undefined && <Traces />}
       <Setting
         name={state.asks ? `If you forget your ${own}` : `If ${keeper} can't open it`}
         about={
@@ -1407,12 +1421,6 @@ export function DeviceLock() {
               This device is locked with {ways}. It's asked for each time the app opens, before anything kept here can
               be read.
             </p>
-            {state.remote && (
-              <p className="muted">
-                Remote wipe is on: your home server keeps a share this device needs to unlock, which goes when a
-                device you've had as long as this one, or longer, removes it from your account.
-              </p>
-            )}
             <LockAgain idle={state.idle} onIdle={setIdle} />
             {error && (
               <Notice kind="error">{error}</Notice>
@@ -1456,13 +1464,7 @@ export function DeviceLock() {
               Ask for a PIN, a password or a passkey each time the app opens. A copy of this device's files then can't
               be opened without it.
             </p>
-            <details>
-              <summary>Right after you set it</summary>
-              <p className="muted">
-                Traces of the old key can stay in this device's files for a while. Until they're gone, someone who copies
-                the files may still open them.
-              </p>
-            </details>
+            <Traces />
             {offered && (
               <Setting name="Passkey" about="Your fingerprint, face or security key.">
                 <button type="button" aria-label="Lock with a passkey…" onClick={() => setMode("passkey")}>

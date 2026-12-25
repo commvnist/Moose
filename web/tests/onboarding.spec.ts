@@ -15509,6 +15509,7 @@ test("most of the friends someone chose give their account back after 7 days, an
     await screen(mira, "150-choose-friends");
     await phones(mira, choosing, "150-choose-friends");
     await choose(null);
+    await account.locator("summary", { hasText: "Ruth" }).click({ timeout: 30_000 });
     await expect(account.getByRole("list", { name: "Friends who can get you back in" }).getByRole("listitem")).toHaveCount(4, { timeout: 30_000 });
     await screen(mira, "151-friends-chosen");
 

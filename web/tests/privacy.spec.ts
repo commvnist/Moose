@@ -187,6 +187,21 @@ test("friends who can give the account back are a way in, unless too few were ch
   expect(recovery({ helpers })).toBe("ok");
 });
 
+test("the friends chosen are named in one line, and open where one can't help any more", async ({ page, context }) => {
+  await open(page, { home: full }, link);
+  const list = (p: Page) => p.getByRole("list", { name: "Friends who can get you back in" });
+  const its = await privacy(page);
+  await expect(its.getByText("Ben, Cleo, Dan, Eve, and Finn")).toBeVisible();
+  await expect(list(page)).toHaveCount(0);
+  await its.getByText("Ben, Cleo, Dan, Eve, and Finn").click();
+  await expect(list(page).getByRole("listitem")).toHaveCount(5);
+  const other = await context.newPage();
+  const friends = helpers.set.friends.map((f, at) => (at === 1 ? { ...f, trouble: "changed" } : f));
+  await open(other, { home: { ...full, helpers: { ...helpers, set: { ...helpers.set, friends } } } as unknown as Screen["home"] }, link);
+  await privacy(other);
+  await expect(list(other).getByRole("listitem")).toHaveCount(5);
+});
+
 test("in the Android app the page has what only a phone needs", async ({ page }) => {
   await page.addInitScript(() => {
     const answers = (state: object) => {
@@ -209,7 +224,7 @@ test("in the Android app the page has what only a phone needs", async ({ page })
   await open(page, { home: full, notify } as unknown as Partial<Screen>, { ...link, lockState: locked, systemState: { kind: "android", state: "used" } });
   const its = await privacy(page);
   await expect(its.getByRole("button", { name: "Open…" })).toHaveCount(1);
-  await expect(its.getByLabel("How they reach this phone")).toHaveValue("own");
+  await expect(its.getByLabel("How notifications reach this phone")).toHaveValue("own");
   await look(page, "167-phone", true);
 });
 

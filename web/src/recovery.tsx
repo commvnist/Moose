@@ -72,7 +72,7 @@ export function RecoverySetting({
           left && !(state === "unknown" && screen.vaultLocked === "signedOut")
             ? left
             : screen.vaultLocked === "yes"
-              ? "Locks out a lost device that someone else may be using, and opens what your server keeps for you."
+              ? "Saved. It gets you back in, locks out a lost device, and opens what your server keeps for you."
               : screen.vaultLocked === "signedOut"
                 ? "Sign in again on this device, so your recovery key can open what your server keeps for you."
                 : "Locks out a lost device that someone else may be using. Connect to your server to see whether it also opens what is kept there."
