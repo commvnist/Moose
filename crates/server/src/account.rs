@@ -18,7 +18,9 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use hmac::{Hmac, Mac};
-use moose_core::account::{RecoveryOrder, Suite, verify_notice_answer, verify_session_proof};
+use moose_core::account::{
+    DeviceOrder, RecoveryOrder, Suite, verify_notice_answer, verify_session_proof,
+};
 use moose_core::address;
 use moose_core::community::{Hash, invite_code_hash};
 use moose_core::identity::{self, IdentityError, KnownIdentity};
@@ -521,6 +523,9 @@ pub struct PasswordChangeFinish {
     pub finalization: String,
     #[serde(default)]
     pub recovery: Option<String>,
+    /// A passkey of the account, in place of the current password.
+    #[serde(default)]
+    pub passkey: Option<signin::PasskeyProof>,
     pub ceremony: String,
     pub upload: String,
     /// The vault key wrapped under the new password: the vault item
@@ -1977,6 +1982,7 @@ pub async fn passkey_login_finish(
     }
     let token = new_session(&mut tx, &name, device).await?;
     let session = token_hash(&token)?;
+    way_in_shown(&mut tx, &name).await?;
     note_sign_in(&mut tx, &name, &session, device).await?;
     tx.commit().await?;
     remember_place(&app, peer, &headers, &name).await;
@@ -2248,6 +2254,7 @@ async fn password_finish(
     }
     let token = new_session(&mut tx, name, device).await?;
     let session = token_hash(&token)?;
+    way_in_shown(&mut tx, name).await?;
     note_sign_in(&mut tx, name, &session, device).await?;
     tx.commit().await?;
     tell_sign_in(app, name, &session).await;
@@ -2280,8 +2287,8 @@ pub async fn password_change_start(
 }
 
 /// `POST /v1/account/password/change/finish`: puts a new password in place
-/// of the account's current one, which the request proves, or by the
-/// recovery key's order, with the vault key wrapped under it, both or
+/// of the account's current one, which the request proves, or by a passkey
+/// or the recovery key's order, with the vault key wrapped under it, both or
 /// neither. A session alone isn't enough, so
 /// whoever holds one can't take the account over. Every other session ends
 /// but those that showed they hold the key of a listed device: one that the
@@ -2307,38 +2314,20 @@ pub async fn password_change_finish(
     if changing.as_ref() != Some(&name) {
         return Err(Failure::malformed());
     }
-    let state = match &body.recovery {
-        Some(_) => None,
-        None => {
-            let (proving, state) =
-                take_ceremony(&app.pool, "password-login", &body.login_ceremony).await?;
-            if proving.as_ref() != Some(&name) {
-                return Err(Failure::malformed());
-            }
-            Some(state)
-        }
+    let proof = signin::Proof {
+        password: body.passkey.is_none().then_some(signin::PasswordProof {
+            ceremony: body.login_ceremony,
+            finalization: body.finalization,
+        }),
+        passkey: body.passkey,
+        recovery: body.recovery,
     };
     let changed = async {
-        let proved = match &state {
-            Some(state) => Some(password_proved(state, &body.finalization)?),
-            None => None,
-        };
+        let shown = proof.take(&app, &name).await?;
         let mut tx = app.pool.begin().await?;
         lock_account(&mut tx, &name, &headers).await?;
-        if let Some(record_hash) = proved {
-            let current: Option<Vec<u8>> =
-                sqlx::query_scalar("SELECT opaque_record FROM home_accounts WHERE name = $1")
-                    .bind(&name)
-                    .fetch_one(&mut *tx)
-                    .await?;
-            if current.is_none_or(|r| Sha256::digest(&r).as_slice() != record_hash) {
-                return Err(Failure::sign_in_failed());
-            }
-        }
-        if let Some(order) = &body.recovery {
-            let ordered = RecoveryOrder::Password(&sent);
-            check_order(&app, &mut tx, &name, ordered, order, &session).await?;
-        }
+        let order = RecoveryOrder::Password(&sent);
+        shown.check(&app, &mut tx, &name, order, &session).await?;
         way_in_shown(&mut tx, &name).await?;
         signin::set_password(&mut tx, &name, &record, &wrapped).await?;
         note_password_change(&mut tx, &name, &session).await?;
@@ -2351,11 +2340,7 @@ pub async fn password_change_finish(
         tx.commit().await?;
         Ok(identity)
     };
-    // The recovery key's order is no guess at a password.
-    let identity = match &body.recovery {
-        Some(_) => changed.await?,
-        None => limit_guesses(&app, peer, &headers, &name, changed).await?,
-    };
+    let identity = signin::guessed(&app, peer, &headers, &name, &proof, changed).await?;
     if let Ok(identity) = PublicKey::from_bytes(&identity) {
         account_changed(&app, identity);
     }
@@ -2455,6 +2440,7 @@ pub async fn recovery_login_finish(
         })?;
     let token = new_session(&mut tx, &name, device).await?;
     let session = token_hash(&token)?;
+    way_in_shown(&mut tx, &name).await?;
     note_sign_in(&mut tx, &name, &session, device).await?;
     tx.commit().await?;
     remember_place(&app, peer, &headers, &name).await;
@@ -2597,15 +2583,13 @@ async fn note_password_change(
 
 /// Tells the sessions `name` has now that `device` signed in, or was
 /// linked, as `session` had it done. That one isn't told, nor is a later
-/// one, whose person would be told of what was there before. Whoever signs in
-/// has a way in, so a new password asked for without one is dropped.
+/// one, whose person would be told of what was there before.
 async fn note_sign_in(
     tx: &mut sqlx::PgConnection,
     name: &str,
     session: &[u8],
     device: Option<PublicKey>,
 ) -> Result<(), Failure> {
-    way_in_shown(tx, name).await?;
     sqlx::query(
         "INSERT INTO account_notices (name, kind, session, device_key)
          VALUES ($1, 'sign-in', $2, $3)",
@@ -3740,29 +3724,46 @@ pub async fn account_word(
     }))
 }
 
+/// `POST /v1/account/sign-out`: ends the asking session. With the device's
+/// signature the device leaves: every session of its goes, and its right to
+/// come back. Without, only this token ends where the session showed a
+/// device's key, as somebody may have copied it.
 pub async fn sign_out(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
+    body: Option<Json<signin::Ordered>>,
 ) -> Result<StatusCode, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
     let session = bearer_hash(&headers)?;
+    let answer = match &body {
+        Some(Json(ordered)) => Some(ordered.take(&app).await?),
+        None => None,
+    };
     let mut tx = app.pool.begin().await?;
     lock_account(&mut tx, &name, &headers).await?;
-    // Every one of the device's, or it would come back by another.
-    let device = proved_device(&mut tx, &name, &headers).await?;
-    if let Some(device) = &device {
-        let off = std::slice::from_ref(device);
-        signin::take_off(&mut tx, &name, off, Some(device)).await?;
+    if let Some(answer) = answer {
+        let device = answer
+            .by_asking(&app, &mut tx, &name, &headers, DeviceOrder::SignOut)
+            .await?;
+        let off = std::slice::from_ref(&device);
+        signin::take_off(&mut tx, &name, off, Some(&device)).await?;
+        // Every one of the device's, or it would come back by another.
+        sqlx::query("DELETE FROM account_sessions WHERE name = $1 AND proved_device = $2")
+            .bind(&name)
+            .bind(&device)
+            .execute(&mut *tx)
+            .await?;
+    } else if proved_device(&mut tx, &name, &headers).await?.is_some() {
+        sqlx::query("UPDATE account_sessions SET expires_at = now() WHERE token_hash = $1")
+            .bind(&session)
+            .execute(&mut *tx)
+            .await?;
+    } else {
+        sqlx::query("DELETE FROM account_sessions WHERE token_hash = $1")
+            .bind(&session)
+            .execute(&mut *tx)
+            .await?;
     }
-    sqlx::query(
-        "DELETE FROM account_sessions WHERE token_hash = $1 OR name = $2 AND proved_device = (
-             SELECT proved_device FROM account_sessions
-             WHERE token_hash = $1 AND proved_device = device_key)",
-    )
-    .bind(&session)
-    .bind(&name)
-    .execute(&mut *tx)
-    .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

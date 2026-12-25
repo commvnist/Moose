@@ -814,6 +814,7 @@ pub fn device_order(
         "renew" => DeviceOrder::Renew,
         "waiting" => DeviceOrder::Waiting,
         "cancel" => DeviceOrder::Cancel,
+        "sign-out" => DeviceOrder::SignOut,
         "link" => {
             new = PublicKey::from_bytes(&subject).map_err(err)?;
             DeviceOrder::Link(&new)

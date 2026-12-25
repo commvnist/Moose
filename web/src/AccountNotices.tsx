@@ -170,20 +170,22 @@ export function PasswordWaiting({ home }: { home: HomeScreen }) {
     waiting &&
       (waiting.mine
         ? {
-            id: "password-reset",
+            // Each request by itself: putting off one says nothing of the next.
+            id: `password-reset:${waiting.at}`,
             level: "ask",
             name: "Your new password",
             text: (
               <>
-                <strong>Your new password counts from {due} on.</strong> Until then your old one still works, and any of your devices can
-                cancel this.
+                <strong>A new password was asked for on this device.</strong> It counts from {due} on. Until then your old one still works,
+                and any of your devices can cancel this. Not you? Cancel it.
               </>
             ),
             actions: [{ label: "Cancel it", run: cancel }],
-            later: () => 24 * 3600 * 1000,
+            // Someone who held this device for a moment may have pressed it.
+            later: (times) => (times ? 24 : 1) * 3600 * 1000,
           }
         : {
-            id: "password-reset",
+            id: `password-reset:${waiting.at}`,
             level: "act",
             name: "Someone asked for a new password",
             text: (

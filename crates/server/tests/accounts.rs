@@ -243,6 +243,21 @@ async fn passkey_login_from(
     device_key: Option<String>,
     origin: &str,
 ) -> HttpReply {
+    let (ceremony, credential) = passkey_shown(http, passkey, user_handle, origin).await;
+    http.post(
+        "/v1/account/passkey/login/finish",
+        json!({ "ceremony": ceremony, "credential": credential, "device_key": device_key }),
+    )
+    .await
+}
+
+/// The passkey used over a fresh challenge, as a request shows it.
+async fn passkey_shown(
+    http: &Http,
+    passkey: &mut Passkey,
+    user_handle: Vec<u8>,
+    origin: &str,
+) -> (Value, PublicKeyCredential) {
     let started = http
         .post("/v1/account/passkey/login/start", json!({}))
         .await;
@@ -262,11 +277,7 @@ async fn passkey_login_from(
         .perform_auth(Url::parse(origin).unwrap(), options.public_key, 60_000)
         .unwrap();
     credential.response.user_handle = Some(user_handle);
-    http.post(
-        "/v1/account/passkey/login/finish",
-        json!({ "ceremony": started.body["ceremony"], "credential": credential, "device_key": device_key }),
-    )
-    .await
+    (started.body["ceremony"].clone(), credential)
 }
 
 async fn password_register(
@@ -5623,6 +5634,17 @@ async fn password_change(
         Ok(finished) => finished.message.serialize().to_vec(),
         Err(_) => other_finalization(),
     };
+    let shown = json!({
+        "login_ceremony": login.body["ceremony"],
+        "finalization": B64.encode(finalization),
+    });
+    password_put(http, token, new, shown).await
+}
+
+/// Puts the password `new` in place, by what `shown` holds.
+async fn password_put(http: &Http, token: &str, new: &str, shown: Value) -> HttpReply {
+    let decode = |r: &HttpReply| B64.decode(r.body["response"].as_str().unwrap()).unwrap();
+    let mut rng = rand_core::OsRng;
     let client = ClientRegistration::<Suite>::start(&mut rng, new.as_bytes()).unwrap();
     let request = json!({ "request": B64.encode(client.message.serialize()) });
     let started = http
@@ -5638,18 +5660,15 @@ async fn password_change(
             ClientRegistrationFinishParameters::default(),
         )
         .unwrap();
-    http.post_json_as(
-        "/v1/account/password/change/finish",
-        token,
-        json!({
-            "login_ceremony": login.body["ceremony"],
-            "finalization": B64.encode(finalization),
-            "ceremony": started.body["ceremony"],
-            "upload": B64.encode(finished.message.serialize()),
-            "wrapped": B64.encode("wrapped anew"),
-        }),
-    )
-    .await
+    let mut body = json!({
+        "ceremony": started.body["ceremony"],
+        "upload": B64.encode(finished.message.serialize()),
+        "wrapped": B64.encode("wrapped anew"),
+    });
+    let shown = shown.as_object().unwrap().clone();
+    body.as_object_mut().unwrap().extend(shown);
+    http.post_json_as("/v1/account/password/change/finish", token, body)
+        .await
 }
 
 #[tokio::test]

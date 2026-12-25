@@ -81,6 +81,37 @@ test("a renewal that ends after another account signed in here says whose token 
   }
 });
 
+test("a home too busy to renew, or out of reach, leaves open whether the sign-in goes on; one that refuses ends it", async () => {
+  let kept: SignInKept = { token: "first", at: Date.now(), renewed: Date.now() };
+  let answer: () => Response = () => Response.error();
+  const signIns = new SignIns({
+    now: () => ({ token: kept.token, kept, device: "device" }),
+    stored: async () => kept.token,
+    take: async (_, next) => void (kept = next),
+    sign: () => "signed",
+    post: async (path) => (path.endsWith("challenge") ? Response.json({ ceremony: "c", challenge: "c" }) : answer()),
+    strict: () => false,
+  });
+  try {
+    for (answer of [
+      () => new Response(null, { status: 429 }),
+      () => new Response(null, { status: 503 }),
+      () => {
+        throw new TypeError("Failed to fetch");
+      },
+    ]) {
+      expect(await signIns.renew("first")).toBeNull();
+      expect(signIns.unsure("first")).toBe(true);
+    }
+    answer = () => new Response(null, { status: 401 });
+    expect(await signIns.renew("first")).toBeNull();
+    expect(signIns.unsure("first")).toBe(false);
+    expect(signIns.over("first")).toBe(true);
+  } finally {
+    signIns.close();
+  }
+});
+
 test("a home without renewal, as one gone back to 0.15.2, is asked once each time and ends nothing; with it again, renewal goes on", async () => {
   let kept: SignInKept = { token: "first", at: Date.now() - 100 * DAY, renewed: Date.now() - 8 * DAY };
   let status = 404;
@@ -106,6 +137,7 @@ test("a home without renewal, as one gone back to 0.15.2, is asked once each tim
       expect(asked.length).toBe(2);
       expect(kept.token).toBe("first");
       expect(signIns.over("first")).toBe(false);
+      expect(signIns.unsure("first")).toBe(false);
     }
     status = 200;
     await signIns.tend();

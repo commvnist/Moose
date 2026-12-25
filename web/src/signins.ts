@@ -44,6 +44,8 @@ export class SignIns {
   /// The token that took the place of each.
   private readonly next = new Map<string, string>();
   private refused: { token: string; at: number } | null = null;
+  /// The token whose last renewal the home gave no answer to.
+  private unheard: string | null = null;
   private running: Promise<string | null> | null = null;
   /// To the other tabs, which hold the account too.
   private readonly channel = new BroadcastChannel("moose-sign-in");
@@ -99,8 +101,13 @@ export class SignIns {
   /// answers it; null where it doesn't.
   renew(token: string): Promise<string | null> {
     this.running ??= this.renewed(token)
+      .then((next) => {
+        this.unheard = null;
+        return next;
+      })
       .catch((error: unknown) => {
         console.warn("moose: this device's sign-in wasn't renewed:", error);
+        this.unheard = token;
         return null;
       })
       .finally(() => void (this.running = null));
@@ -127,8 +134,11 @@ export class SignIns {
       const now = this.hands.now();
       if (!ordered || now?.token !== token) return null;
       const response = await this.hands.post("/v1/account/session/renew", { device_key: now.device, ...ordered });
-      if (response.status === 401) this.refused = { token, at: Date.now() };
-      if (!response.ok) return null;
+      if (response.status === 401) {
+        this.refused = { token, at: Date.now() };
+        return null;
+      }
+      if (!response.ok) throw new Error(`the home's renewal answered ${response.status}`);
       const given = (await response.json()) as { token: string };
       // Lost before it is kept, the next request here renews again.
       await this.took(token, { token: given.token, at: kept.at, renewed: Date.now() });
@@ -140,6 +150,12 @@ export class SignIns {
     this.next.set(was, kept.token);
     this.channel.postMessage({ was, kept });
     await this.hands.take(was, kept);
+  }
+
+  /// Whether nobody knows yet if the sign-in with `token` goes on: the home
+  /// couldn't be asked, or was too busy.
+  unsure(token: string): boolean {
+    return this.unheard === token && !this.over(token);
   }
 
   close() {
