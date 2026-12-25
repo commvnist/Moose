@@ -20,6 +20,7 @@ pub mod elsewhere;
 pub mod error;
 pub mod expiry;
 pub mod failover;
+pub mod front;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing;

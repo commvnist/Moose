@@ -7,6 +7,8 @@
 //! `moosed private-check` says who and what wouldn't get in through this
 //! server's door (`moose private` asks);
 //! `moosed status` says how the server stands (`moose doctor` asks);
+//! `moosed front` shares port 443 between the web server and the call server
+//! (`MOOSE_CALLS_ON_443`), and `moosed front check` exits 0 while it runs;
 //! `moosed healthcheck` exits 0 when the running server answers its
 //! health check (for container health checks); `moosed help` lists these.
 
@@ -25,6 +27,8 @@ commands:
   status          say how the server stands: database, calls, disk, counts
   private-check   say how many devices, members, webhooks, invites and which
                   servers wouldn't get in if only the server's door led here
+  front           take connections for the web server and calls on one port;
+                  with check, exit 0 while that runs
   healthcheck     exit 0 when the server on this machine answers its health check
   help            show this
   version         print the version
@@ -42,7 +46,7 @@ async fn main() -> std::process::ExitCode {
         )
         .init();
     let command = std::env::args().nth(1);
-    // Help and the version need no settings.
+    // Help, the version and the front need no settings.
     match command.as_deref() {
         Some("help" | "-h" | "--help") => {
             println!("{USAGE}");
@@ -52,6 +56,7 @@ async fn main() -> std::process::ExitCode {
             println!("moosed {}", env!("CARGO_PKG_VERSION"));
             return std::process::ExitCode::SUCCESS;
         }
+        Some("front") => return front(std::env::args().nth(2).as_deref()).await,
         _ => {}
     }
     let config = match Config::from_env() {
@@ -110,6 +115,25 @@ async fn serve(config: Config) -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!(error = %e, "server stopped");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn front(what: Option<&str>) -> std::process::ExitCode {
+    let done = match what {
+        None => moose_server::front::run(stop_signal()).await,
+        Some("check") if moose_server::front::runs().await => Ok(()),
+        Some("check") => return std::process::ExitCode::FAILURE,
+        Some(other) => {
+            eprintln!("moosed: unknown command \"front {other}\"\n\n{USAGE}");
+            return std::process::ExitCode::from(2);
+        }
+    };
+    match done {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            tracing::error!(error = %e, "could not listen");
             std::process::ExitCode::FAILURE
         }
     }

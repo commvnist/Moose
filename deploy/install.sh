@@ -364,6 +364,7 @@ MOOSE_RELAY|true|Whether members' traffic to those conversations goes through th
 MOOSE_FAILOVER|true|Whether a conversation may go on here when its own server is gone
 MOOSE_HOST_FOR_MEMBERS|false|Whether conversations between members without an account here may move here
 MOOSE_ACCOUNTS_FOR_HOSTED|true|Whether people invited to a community that moved here may make an account
+MOOSE_CALLS_ON_443||Whether calls also work on networks that allow only web pages (yes or no)
 MOOSE_FEDERATED_CALLS|true|Whether calls may use another server's call service, and others this one's
 MOOSE_NETWORK_SERVERS||The other servers of a network this server keeps, with commas between
 MOOSE_NETWORK||The invite of a network this server joined
@@ -374,8 +375,11 @@ EOF
 # Adds what .env lacks (a first install, or a setting a newer version
 # needs) and keeps the rest. Only root can read the file.
 ensure_env() { # ensure_env <domain> <file> [<server image, if it's to be another>]
-    local env ip name value what image text
+    local env ip name value what image text calls
     env="$2" image="${3:-}"
+    # Off where a server runs already: it changes the way in for everyone.
+    calls=""
+    [ -f "$env" ] || calls=true
     # Kept once found, unless given again.
     ip=""
     if [ -n "${MOOSE_PUBLIC_IP:-}" ] || [ -z "$(setting MOOSE_PUBLIC_IP "$env")" ]; then
@@ -395,6 +399,7 @@ ensure_env() { # ensure_env <domain> <file> [<server image, if it's to be anothe
         has MOOSE_MEMORY_MB || printf 'MOOSE_MEMORY_MB=%s\n' "$(memory_share)"
         [ -n "$(setting MOOSE_DOOR "$env")" ] || printf 'MOOSE_DOOR=%s\n' "$(first_door)"
         [ -z "$image" ] || printf 'MOOSE_IMAGE=%s\n' "$image"
+        [ -z "$calls" ] || printf 'MOOSE_CALLS_ON_443=%s\n' "$calls"
         [ -z "$ip" ] || printf 'MOOSE_PUBLIC_IP=%s\n' "$ip"
     )"
     printf '%s\n' "$text" | grep -q '^# Settings' || text="$text
@@ -465,7 +470,7 @@ free_kb() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print $4
 name_unknown_settings() { # name_unknown_settings <the folder .env is in>
     local known name plain meant k
     # A version from before private mode doesn't name its settings, which wait.
-    known="$({ grep -ho '\${MOOSE_[A-Z_]*' "$1"/*.yaml | cut -c 3-; printf 'MOOSE_%s\n' DOOR DOOR_BEFORE DOOR_UNDONE PRIVATE; } | sort -u)"
+    known="$({ grep -ho '\${MOOSE_[A-Z0-9_]*' "$1"/*.yaml | cut -c 3-; printf 'MOOSE_%s\n' DOOR DOOR_BEFORE DOOR_UNDONE PRIVATE; } | sort -u)"
     sed -n 's/^\(MOOSE_[A-Za-z0-9_]*\)=.*/\1/p' "$1/.env" | sort -u | while read -r name; do
         ! printf '%s\n' "$known" | grep -qx "$name" || continue
         plain="$(printf '%s' "$name" | tr -d _ | tr '[:lower:]' '[:upper:]')"
@@ -492,11 +497,29 @@ check_settings() {
 # for: one could open the server to anyone. Doesn't show them.
 check_door() { # check_door <the folder .env is in>
     local before
+    check_shared "$1"
     knows_door "$1" || return 0
     is_door "$(setting MOOSE_DOOR "$1/.env")" || fail "MOOSE_DOOR in .env isn't 32 characters of 0-9 and a-f. It is the secret in this server's links, so put back what it was$([ ! -f "$GOOD/.env" ] || printf '; %s has it as it last worked' "$GOOD/.env"). $SAFE"
     before="$(setting MOOSE_DOOR_BEFORE "$1/.env")"
     [ -z "$before" ] || is_door "$before" || fail "MOOSE_DOOR_BEFORE in .env isn't 32 characters of 0-9 and a-f. Put back what it was, or take the line out. $SAFE"
     case "$(setting MOOSE_PRIVATE "$1/.env")" in '' | true | false) ;; *) fail "MOOSE_PRIVATE in .env is neither true nor false. $SAFE" ;; esac
+}
+
+# Any word would turn it on, `false` too.
+check_shared() { # check_shared <the folder .env is in>
+    case "$(setting MOOSE_CALLS_ON_443 "$1/.env")" in
+        '' | true) ;;
+        yes) put_setting MOOSE_CALLS_ON_443 true "$1/.env" || fail "$(no_room) $SAFE" ;;
+        false | no) put_setting MOOSE_CALLS_ON_443 "" "$1/.env" || fail "$(no_room) $SAFE" ;;
+        *) fail "MOOSE_CALLS_ON_443 in .env is neither yes nor no. $SAFE" ;;
+    esac
+}
+# Whether port 443 is shared with calls, by what a folder has.
+shares() { grep -qs '^  front:' "$1/compose.yaml" && [ -n "$(setting MOOSE_CALLS_ON_443 "$1/.env")" ]; } # shares <folder>
+
+say_unshared() {
+    say "   Calls don't get through on networks that allow only web pages. To let them:"
+    say "   sudo $MOOSE set MOOSE_CALLS_ON_443=yes"
 }
 
 # Whether the version whose files a folder has knows private mode.
@@ -563,7 +586,7 @@ ports_fail() { # ports_fail <what Docker said> <tcp|udp>:<port>...
     shift
     taken="$(ports_taken "$@")"
     if [ -n "$taken" ]; then
-        fail "Something on this machine already uses $taken. Moose needs ports 80 and 443 for HTTPS, and 7881 and UDP port 7882 for calls. Stop what uses it, then run this again. $SAFE"
+        fail "Something on this machine already uses $taken. Moose needs ports 80 and 443 for HTTPS, 7881 and UDP port 7882 for calls, and 44443 on this machine alone. Stop what uses it, then run this again. $SAFE"
     fi
     fail "Couldn't take ports 80, 443, 7881 and UDP port 7882, which Moose needs. Docker said: $said $SAFE"
 }
@@ -598,9 +621,9 @@ check_dns() {
     docker rm -f moose-dns-check >/dev/null 2>&1 || :
     # Holding every port also shows they're free. 7881 answers too, so the
     # call address can be tried below.
-    err="$(docker run -d --rm --name moose-dns-check -p 80:80 -p 443:443 \
+    err="$(docker run -d --rm --name moose-dns-check -p 80:80 -p 443:443 -p 127.0.0.1:44443:443 \
         -p 7881:80 -p 7882:7882/udp "$caddy" \
-        caddy respond --listen :80 "$token" 2>&1 >/dev/null)" || ports_fail "$err" tcp:80 tcp:443 tcp:7881 udp:7882
+        caddy respond --listen :80 "$token" 2>&1 >/dev/null)" || ports_fail "$err" tcp:80 tcp:443 tcp:44443 tcp:7881 udp:7882
     seen=""
     i=0
     while [ "$i" -lt 10 ] && [ "$seen" != "$token" ]; do
@@ -1145,11 +1168,16 @@ count_restarts() {
 # A Caddy that runs takes its new files before the server is replaced, and
 # then holds people's requests for the moment the server is away. In the
 # other order some of them fail.
+#
+# The two take port 443 from each other as sharing it is turned on or off, so
+# whoever has it no more goes first, and the other comes at once.
 caddy_first() {
     local c
+    shares "$DIR" || containers front | xargs -r docker rm -f >> "$LOG" 2>&1 || return 1
     c="$(container caddy)"
     [ -n "$c" ] && [ "$(docker inspect -f '{{.State.Status}}' "$c")" = running ] || return 0
-    compose up -d --wait --wait-timeout 60 --no-deps caddy >> "$LOG" 2>&1 && use_caddyfile
+    compose up -d --wait --wait-timeout 60 --no-deps caddy >> "$LOG" 2>&1 \
+        && { ! shares "$DIR" || compose up -d --wait --wait-timeout 60 --no-deps front >> "$LOG" 2>&1; } && use_caddyfile
 }
 
 # Caddy takes a new file while it runs, so nobody is turned away. Its
@@ -1180,7 +1208,7 @@ use_file() { # use_file <service> <file in $DIR> <the file in the container>
 why_not() {
     local s c said code silent
     silent=""
-    for s in postgres valkey livekit moosed caddy; do
+    for s in postgres valkey livekit moosed caddy front; do
         c="$(container "$s")"
         [ -n "$c" ] || continue
         ! is_healthy "$c" || continue
@@ -2106,7 +2134,7 @@ read_tls() { TLS="${MOOSE_TLS:-$(setting MOOSE_TLS)}"; TLS="${TLS:-public}"; }
 
 # From .env alone from here on: Compose would take these over it.
 forget_environment() {
-    unset MOOSE_TLS MOOSE_PUBLIC_IP MOOSE_DOMAIN MOOSE_PROCESSES
+    unset MOOSE_TLS MOOSE_PUBLIC_IP MOOSE_DOMAIN MOOSE_PROCESSES MOOSE_CALLS_ON_443
 }
 
 install() { # install <domain>
@@ -2226,6 +2254,7 @@ differs() {
     for f in $STACK; do cmp -s "$NEXT/$f" "$DIR/$f" || return 0; done
     hashes="$(compose_next config --hash '*' 2>> "$LOG")" || return 0
     for line in $(printf '%s\n' "$hashes" | tr ' ' '='); do
+        [ "${line%%=*}" != front ] || shares "$NEXT" || continue
         c="$(container "${line%%=*}")"
         [ -n "$c" ] && is_healthy "$c" || return 0
         [ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$c")" = "${line#*=}" ] || return 0
@@ -2376,6 +2405,7 @@ update() { # update [--newest] [--releases]
     say ""
     say "$done_text"
     [ "$was" = "$new" ] || say "If something is wrong with it, go back with: sudo $MOOSE rollback"
+    [ "$was" = "$new" ] || shares "$DIR" || say_unshared
     offer_key
     offer_updates
 }
@@ -3302,6 +3332,7 @@ change_settings() {
         put_setting "$name" "$value" || fail "$(no_room) $SAFE"
     done
     ensure_env "$domain" "$NEXT/.env"
+    check_shared "$NEXT"
     forget_environment
     name_unknown_settings "$NEXT"
     if differs; then
@@ -3360,7 +3391,7 @@ Nothing was changed." ;;
 
 all_run() {
     local s
-    for s in postgres valkey livekit moosed caddy; do is_healthy "$(container "$s")" || return 1; done
+    for s in postgres valkey livekit moosed caddy $(! shares "$DIR" || echo front); do is_healthy "$(container "$s")" || return 1; done
 }
 
 # start: runs the server as it is, after it or a part of it stopped. With
@@ -3767,11 +3798,13 @@ look_at_recover() {
     recovers_at_start || attention "If the power goes in the middle of a change, the server won't go back by itself" "To set that up: sudo $MOOSE update"
 }
 
-# Docker's side: each of the five containers.
+# Docker's side: each of the containers.
 look_at_parts() {
     local s c what well
     well=0
-    for s in postgres:database valkey:"link between server processes" livekit:"call server" moosed:server caddy:"web server (HTTPS)"; do
+    set -- postgres:database valkey:"link between server processes" livekit:"call server" moosed:server caddy:"web server (HTTPS)"
+    ! shares "$DIR" || set -- "$@" front:"way in on port 443"
+    for s in "$@"; do
         what="${s#*:}" s="${s%%:*}"
         c="$(container "$s")"
         if [ -z "$c" ]; then
@@ -3784,7 +3817,8 @@ look_at_parts() {
             well=$((well + 1))
         fi
     done
-    [ "$well" != 5 ] || ok "All five parts run: database, process link, call server, server, web server"
+    [ "$well" != $# ] || ok "All $# parts run: database, process link, call server, server, web server$(! shares "$DIR" || echo ", way in on port 443")"
+    shares "$DIR" || say_unshared
 }
 
 # The server's side: what it finds when it uses each of them.
@@ -4007,7 +4041,7 @@ logs() { # logs [-f] [<part>]
             database) part=postgres ;;
             calls) part=livekit ;;
             https) part=caddy ;;
-            moosed | postgres | livekit | caddy | valkey) part="$a" ;;
+            moosed | postgres | livekit | caddy | valkey | front) part="$a" ;;
             *) fail "There are logs of: server, calls, database, https. For example: sudo $MOOSE logs calls" ;;
         esac
     done

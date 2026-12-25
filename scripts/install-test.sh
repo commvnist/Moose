@@ -70,6 +70,23 @@ check "the database logs no values of a row it refuses" "[ \"\$(docker exec moos
 check "only the server reaches the database" "! docker exec moose-caddy-1 nc -zw2 postgres 5432 2>/dev/null && ! docker exec moose-livekit-1 nc -zw2 postgres 5432 2>/dev/null && [ \"\$(docker network inspect -f '{{.Internal}} {{len .Containers}}' moose_database)\" = 'true 2' ]"
 check "calls' ports and firewall are explained" "grep -q 'UDP port 7882 open' '$WORK/out2'"
 check "livekit answers through caddy" "curl -fsSk https://$DOMAIN/livekit/ >/dev/null"
+
+# Port 443, shared between pages and calls: on for a new server. A call shows
+# by its first bytes, and Caddy believes whom a connection is from only of
+# these containers' own network.
+stun() { printf '\000\024\000\001\000\000\041\022\244\102moose-test-1'; }
+says_443() { { "$@"; sleep 2; } | timeout 5 nc 127.0.0.1 443 2>/dev/null | head -c 12; }
+line='PROXY TCP4 9.9.9.9 9.9.9.8 1 2\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n'
+to_caddy() { docker exec "$1" sh -c "{ printf '$line'; sleep 2; } | nc -w 3 $2 443 2>/dev/null" | head -c 12; } # to_caddy <container> <address>
+check "a new server shares port 443 between pages and calls" "grep -qx 'MOOSE_CALLS_ON_443=true' '$WORK/stack/.env' && [ \"\$(docker inspect -f '{{.State.Health.Status}}' moose-front-1)\" = healthy ]"
+check "what isn't a call there reaches caddy" "[ \"\$(says_443 printf 'GET / HTTP/1.1\r\nHost: x\r\n\r\n')\" = 'HTTP/1.0 400' ]"
+check "what begins as a call does isn't answered by caddy" "[ -z \"\$(says_443 stun | tr -d '\\0')\" ]"
+check "caddy believes whom a connection is from inside its own network alone" "[ \"\$(to_caddy moose-valkey-1 caddy)\" = 'HTTP/1.0 400' ] && [ -z \"\$(to_caddy moose-caddy-1 127.0.0.1)\" ]"
+check "a word that is neither yes nor no is refused" "! MOOSE_DIR='$WORK/stack' sh '$WORK/stack/install.sh' set MOOSE_CALLS_ON_443=maybe > '$WORK/out443' 2>&1 && grep -q 'neither yes nor no' '$WORK/out443'"
+for word in no yes; do MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" set MOOSE_CALLS_ON_443=$word > "$WORK/out443$word" 2>&1 || { cat "$WORK/out443$word"; exit 1; }
+    [ "$word" = yes ] || check "with it off caddy has port 443 itself" "grep -qx 'MOOSE_CALLS_ON_443=' '$WORK/stack/.env' && [ -z \"\$(docker ps -aq --filter name=moose-front)\" ] && docker port moose-caddy-1 443/tcp | grep -q '0.0.0.0:443' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
+done
+check "and on again it is shared" "[ \"\$(docker port moose-caddy-1 443/tcp)\" = 127.0.0.1:44443 ] && docker port moose-front-1 8443/tcp | grep -q '0.0.0.0:443' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 check "livekit keys and address are set" "grep -Eq '^LIVEKIT_API_SECRET=[0-9a-f]{64}\$' '$WORK/stack/.env' && grep -qx 'MOOSE_PUBLIC_IP=127.0.0.1' '$WORK/stack/.env'"
 check "the server is told where calls are" "(cd '$WORK/stack' && docker compose exec -T moosed env) | grep -qx 'MOOSE_LIVEKIT_URL=wss://$DOMAIN/livekit'"
 check "a media cap is set from the disk" "grep -Eq '^MOOSE_MEDIA_MAX_GB=[1-9][0-9]*\$' '$WORK/stack/.env'"

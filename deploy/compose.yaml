@@ -166,6 +166,30 @@ services:
       timeout: 5s
       retries: 20
 
+  # Shares port 443 between the web server and calls, for networks that let
+  # nothing else through: only with MOOSE_CALLS_ON_443=true, else there is
+  # none. It has no secret, file or right of its own.
+  front:
+    <<: *rights
+    image: ${MOOSE_IMAGE}
+    command: ["front"]
+    mem_limit: ${MOOSE_MEMORY_MB:-1024}m
+    logging: *logging
+    scale: 0${MOOSE_CALLS_ON_443:+1}
+    # Each connection takes one of its own to the web server, from one
+    # address. So that many short ones don't use up the ports there are for
+    # them, nearly all may be used, and used again soon.
+    sysctls:
+      net.ipv4.ip_local_port_range: "1024 65535"
+      net.ipv4.tcp_tw_reuse: "1"
+    ports:
+      - "443:8443"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/moosed", "front", "check"]
+      interval: 5s
+      timeout: 6s
+      retries: 20
+
   caddy:
     <<: *rights
     image: caddy:2@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
@@ -179,9 +203,18 @@ services:
     depends_on:
       - moosed
       - livekit
+    # Where `front` has port 443, it says for whom each connection is, and
+    # is believed only from an address of these containers' own network.
+    command:
+      - sh
+      - -c
+      - |
+        ip -o addr show scope global | awk '{ a = a " " $$4 } END { if (a) print "allow" a }' > /config/own-network
+        exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
     ports:
       - "80:80"
-      - "443:443"
+      # Port 443, or where `front` has that, one for this machine alone.
+      - "${MOOSE_CALLS_ON_443:+127.0.0.1:44}443:443"
       - "443:443/udp"
     environment:
       MOOSE_DOMAIN: ${MOOSE_DOMAIN}
@@ -190,6 +223,7 @@ services:
       MOOSE_DOOR: ${MOOSE_DOOR:?run sudo moose update, which sets it}
       MOOSE_DOOR_BEFORE: ${MOOSE_DOOR_BEFORE:-${MOOSE_DOOR}}
       MOOSE_PRIVATE: ${MOOSE_PRIVATE:-false}
+      MOOSE_CALLS_ON_443: ${MOOSE_CALLS_ON_443:+true}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       # The empty page that strangers get in private mode.
