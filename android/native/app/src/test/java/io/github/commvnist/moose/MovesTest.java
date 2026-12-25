@@ -24,6 +24,7 @@ public class MovesTest {
 
     /** What the phone keeps. */
     private String unclear;
+    private String untold;
 
     private final Moves.Phone phone = new Moves.Phone() {
         @Override
@@ -47,7 +48,7 @@ public class MovesTest {
         }
 
         @Override
-        public void open(String url, String untold) {
+        public void open(String url) {
             did.add("open " + url + (untold == null ? "" : ", untold " + untold));
         }
 
@@ -69,6 +70,16 @@ public class MovesTest {
         @Override
         public void unclear(String origin) {
             unclear = origin;
+        }
+
+        @Override
+        public String untold() {
+            return untold;
+        }
+
+        @Override
+        public void untold(String origin) {
+            untold = origin;
         }
     };
     private Moves moves = new Moves(phone);
@@ -255,18 +266,30 @@ public class MovesTest {
     }
 
     @Test
-    public void aLostAnswerEndsNothingThoughThePageThatAskedIsGone() {
+    public void aLostAnswerKeepsTheWindowWhileThePageThatAskedIsThere() {
         opened();
         moves.making();
         moves.lost();
-        moves.left();
         // Tried again and refused: the window's page knows of the first try, and says so.
         moves.making();
         moves.lost();
         assertEquals(List.of(), did());
         assertTrue(moves.mayStop() && moves.unsure());
-        moves.stop();
+        // The page that asked locks itself: the keys in the window go too, and the app says what is unclear.
+        moves.left();
         assertEquals(List.of("close", "ended"), did());
+        assertEquals("https://b.example", moves.owed());
+
+        // Gone while the account was being made, the window ends once that is over, or takes long.
+        for (Runnable how : List.<Runnable>of(() -> moves.lost(), () -> after(Moves.MAKES_MS))) {
+            opened();
+            moves.making();
+            moves.left();
+            assertEquals(List.of(), did());
+            how.run();
+            assertEquals(List.of("close", "ended"), did());
+            assertEquals("https://b.example", moves.owed());
+        }
     }
 
     @Test
@@ -342,6 +365,33 @@ public class MovesTest {
     }
 
     @Test
+    public void anOldHomeThatMayNotKnowIsNamedAlsoAfterTheProcessEnded() {
+        opened();
+        moves.shows(NEW);
+        // Not while it may still be told.
+        assertNull(moves.untold());
+        killed();
+        assertEquals("https://chat.example", moves.untold());
+        killed();
+        assertEquals("https://chat.example", moves.untold());
+        moves.readUntold();
+        killed();
+        assertNull(moves.untold());
+
+        // It knows: told before the account's page is here, or after.
+        opened();
+        moves.told(true);
+        moves.shows(NEW);
+        killed();
+        assertNull(moves.untold());
+        opened();
+        moves.shows(NEW);
+        moves.told(true);
+        killed();
+        assertNull(moves.untold());
+    }
+
+    @Test
     public void whatIsUnclearAtOneServerStaysSoWhateverAnotherSays() {
         opened();
         moves.making();
@@ -385,42 +435,13 @@ public class MovesTest {
         moves.told(true);
         did.clear();
 
-        // Nor does the loss of the page that asked end the window then.
+        // Once the page that asked is gone too, the window ends, and the app says what is unclear.
         opened();
         moves.making();
-        moves.left();
         after(Moves.MAKES_MS);
-        assertEquals(List.of(), did());
-        assertTrue(moves.mayStop());
-        moves.stop();
+        moves.left();
         assertEquals(List.of("close", "ended"), did());
-
-        // Also where it goes only after that.
-        opened();
-        moves.making();
-        after(Moves.MAKES_MS);
-        moves.left();
-        assertEquals(List.of(), did());
-        moves.lost();
-        assertEquals(List.of(), did());
-        moves.stop();
-        did.clear();
-
-        // A refusal that comes late is an answer.
-        opened();
-        moves.making();
-        after(Moves.MAKES_MS);
-        moves.failed();
-        assertFalse(moves.unsure());
-        moves.stop();
-        did.clear();
-
-        // An answer in time leaves nothing of it.
-        opened();
-        moves.making();
-        moves.failed();
-        after(Moves.MAKES_MS);
-        assertFalse(moves.unsure());
+        assertEquals("https://b.example", moves.owed());
     }
 
     @Test

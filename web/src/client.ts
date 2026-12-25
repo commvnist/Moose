@@ -7,6 +7,7 @@ import { readCommon } from "./password";
 import { askKeyStore, inPhoneApp } from "./system";
 import { say } from "./ui/Notice";
 import engineUrl from "./wasm/moose_wasm_bg.wasm?url";
+import { sayMaking } from "./phoneMove";
 
 export type Notice = Extract<Push, { type: "notify" | "unnotify" }>;
 
@@ -48,6 +49,8 @@ export class Client {
           for (const listener of this.callListeners) listener(data.where, data.event);
         } else if (data.type === "reload") {
           location.reload();
+        } else if (data.type === "making") {
+          sayMaking("making");
         } else if (data.type === "system") {
           const { id, call, bytes } = data;
           void askKeyStore(call, bytes).then((answer) => this.request({ op: "systemAnswer", id, answer }));

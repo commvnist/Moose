@@ -280,12 +280,13 @@ test("a page that offers an account to move here is named, and nothing is taken 
           if (request.op === "passwordRegister") return (() => {
             const [name, message, code] = [
               [null, "No room here."],
-              ["ada1111", "No answer.", "MAYBE_MADE"],
+              ["ada1111", "No answer. Try again in a moment.", "MAYBE_MADE"],
               ["ada2222", "No answer.", "MAYBE_MADE"],
               [null, "You already have an account here. Sign in to it instead."],
               [null, "You already have an account here. Sign in to it instead."],
             ][self.asked.filter(([op]) => op === "passwordRegister").length - 1];
             self.answersNow = () => answers;
+            if (name) postMessage({ type: "making" });
             if (name) answers.moveTries = [{ id: name, name, by: "password", at: Date.now() }, ...(answers.moveTries ?? [])];
             postMessage({ id, reply: { ok: false, message, code } });
           })();
@@ -298,7 +299,7 @@ test("a page that offers an account to move here is named, and nothing is taken 
   // The Android app's window (MoveWindow.java) is told while the account is being made.
   await context.addInitScript(() => {
     const said: string[] = [];
-    Object.assign(globalThis, { appHeard: said, mooseMoving: { postMessage: (word: string) => void said.push(word) } });
+    Object.assign(globalThis, { appHeard: said, mooseMoving: { postMessage: (word: string) => void (word === "used" || said.push(word)) } });
   });
   await context.route("http://old.example/**", (route) =>
     route.fulfill({
@@ -320,11 +321,11 @@ test("a page that offers an account to move here is named, and nothing is taken 
   await expect.poll(appHeard).toEqual(["failed"]);
   await here.getByRole("button", { name: "Move here" }).click();
   await expect(here.getByRole("alert")).toContainText("No room here.");
-  expect(await appHeard()).toEqual(["failed", "making", "failed"]);
+  expect(await appHeard()).toEqual(["failed", "failed"]);
   await expect(here.getByRole("alert")).not.toContainText("all the same");
   await here.getByRole("button", { name: "Move here" }).click();
-  await expect(here.getByRole("alert")).toContainText("No answer. Your account may have been made here all the same.");
-  expect(await appHeard()).toEqual(["failed", "making", "failed", "making", "unsure"]);
+  await expect(here.getByRole("alert")).toContainText("No answer. Try again in a moment. Your account may have been made here all the same. If you then hear");
+  expect(await appHeard()).toEqual(["failed", "failed", "making", "unsure"]);
   // The name was taken: the one asked for shows, and is the one said.
   await expect(here.getByLabel("You'll sign in as")).toHaveValue("ada1111");
   await expect(here.getByRole("alert")).toContainText("as ada1111, with the password you chose when no answer came.");
@@ -344,6 +345,36 @@ test("a page that offers an account to move here is named, and nothing is taken 
   expect((await appHeard()).at(-1)).toBe("unsure");
 });
 
+test("a locked device locks again under the Android app's window for a move, once nothing is done in either", async ({ page, context }) => {
+  const there = { ...screen.servers[0], host: "there.example", name: "Chess club", home: false };
+  await context.route("http://there.example/**", (route) => route.fulfill({ contentType: "text/html", body: "" }));
+  await context.addInitScript(() => {
+    const mooseMove = {
+      onmessage: null as ((event: { data: string }) => void) | null,
+      postMessage: (said: string) => void (said.startsWith("open ") && setTimeout(() => mooseMove.onmessage?.({ data: "ready" }))),
+    };
+    Object.assign(globalThis, { mooseMove });
+  });
+  await page.clock.install();
+  await open(page, { servers: [...screen.servers, there] }, { linkTo: { link: "http://there.example/move", needsDoor: false }, lockState: { ...lock, asks: true, idle: 5 } });
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("navigation", { name: "Settings" }).getByRole("button", { name: "Account" }).click();
+  await page.getByRole("button", { name: "Move home…" }).click();
+  await page.getByRole("dialog", { name: "Move home" }).getByRole("button", { name: "Make this my home" }).last().click();
+  const opened = context.waitForEvent("page");
+  await page.getByRole("alertdialog", { name: "Make there.example your home?" }).getByRole("button", { name: "Hand over my account" }).click();
+  await page.clock.runFor(100);
+  await opened;
+  const dialog = page.getByRole("dialog", { name: "Move home" });
+  await page.clock.runFor(4 * 60_000);
+  await page.evaluate(() => (globalThis as any).mooseMove.onmessage({ data: "used" }));
+  await page.clock.runFor(4 * 60_000);
+  await expect(dialog).toBeVisible();
+  const again = page.waitForEvent("load");
+  await page.clock.runFor(2 * 60_000);
+  await again;
+});
+
 /// Keeps tries to move here on this device, as the worker does (moveTries.ts):
 /// each its name, what signs in, and how many days ago it was.
 const keepTries = (page: Page, tries: [string, "password" | "passkey" | "unknown", number][]) =>
@@ -355,7 +386,7 @@ const keepTries = (page: Page, tries: [string, "password" | "passkey" | "unknown
         opening.onerror = () => failed(opening.error);
         opening.onsuccess = () => {
           const tx = opening.result.transaction("tries", "readwrite");
-          for (const [name, by, days] of tries) tx.objectStore("tries").put({ id: crypto.randomUUID(), name, by, at: Date.now() - days * 86_400_000 });
+          for (const [name, by, days] of tries) tx.objectStore("tries").put({ id: crypto.randomUUID(), of: "someone", name, by, at: Date.now() - days * 86_400_000 });
           tx.oncomplete = () => (opening.result.close(), done());
         };
       }),

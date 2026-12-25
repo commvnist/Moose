@@ -317,14 +317,20 @@ class Problem extends Error {
   wait?: number;
 }
 
+/// Whose tries to move here are kept (moveTries.ts), by the identity's document.
+const triesOf = async (document: string) => b64(await sha256(new TextEncoder().encode(info(document).identity)));
+
 /// Runs `make`, by which the server makes the account, for a move the one in
-/// `move`, which is kept until that is settled (moveTries.ts). An error that
-/// leaves open whether it did, as no answer came or this device failed after a
-/// yes, says so: the account may be there. So may it where the server no
-/// longer knows the sign-up it is to finish: a browser sends a request again
-/// by itself whose answer was lost, and the first one used the sign-up up.
+/// `move`, which is kept until that is settled (moveTries.ts). The page hears
+/// that it starts once that is kept, so that the Android app never sends anyone
+/// to a page here that knows nothing. An error that leaves open whether it did,
+/// as no answer came or this device failed after a yes, says so: the account
+/// may be there. So may it where the server no longer knows the sign-up it is
+/// to finish: a browser sends a request again by itself whose answer was lost,
+/// and the first one used the sign-up up.
 async function maybeMade<T>(move: Pick<MoveTry, "name" | "by"> | null, make: () => Promise<T>): Promise<T> {
-  const id = move && (await noteTry(move.name, move.by));
+  const id = move && (await noteTry(await triesOf(movingHandover().document), move.name, move.by));
+  if (id) postMessage({ type: "making" } satisfies Push);
   try {
     return await make();
   } catch (error) {
@@ -14594,7 +14600,7 @@ async function finishAccount(state: Saved, session: { token: string }) {
   // No state saved before this one holds a text still to be sent.
   opened = true;
   // Whoever moved here is in.
-  await forgetMoveTries();
+  await forgetMoveTries(await triesOf(keysOf(state).document));
 }
 
 /// The home's connection: its community, or, for an account in none
@@ -16159,9 +16165,11 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return await linkCode();
     case "linkFinish":
       return await linkFinish();
-    case "moveTries":
-      if (request.has && (await moveTries()).length === 0) await noteTry(request.has, "unknown");
-      return await moveTries();
+    case "moveTries": {
+      const of = moving ? await triesOf(moving.handover.document) : undefined;
+      if (of && request.has && (await moveTries(of)).length === 0) await noteTry(of, request.has, "unknown");
+      return await moveTries(of);
+    }
     case "forgetMoveTries":
       await forgetMoveTries();
       return null;

@@ -23,16 +23,14 @@ function over(to: MooseMove) {
         to.onmessage = ({ data }) => {
           clearTimeout(timer);
           resolve(data === "ready");
+          if (data === "used") used = Date.now();
           if (data === "ended") {
-            isOpen = false;
             ended();
           }
         };
         to.postMessage(`open ${url}`);
       });
-      const opened = ready ? window.open(url, `move:${crypto.randomUUID()}`) : null;
-      isOpen = opened !== null;
-      return opened;
+      return ready ? window.open(url, `move:${crypto.randomUUID()}`) : null;
     },
     /// This page did what it does after a move: the app goes on to the new
     /// home, and says so where the old one doesn't know yet.
@@ -48,8 +46,15 @@ export function sayMaking(how: "making" | "failed" | "unsure") {
   (globalThis as { mooseMoving?: { postMessage(message: string): void } }).mooseMoving?.postMessage(how);
 }
 
-/// Whether the window is open, for all this page knows.
-let isOpen = false;
-export const moveIsOpen = () => isOpen;
+/// In that window: tells the app that the person does something there, for
+/// `moveUsed`.
+export function sayUsed() {
+  (globalThis as { mooseMoving?: { postMessage(message: string): void } }).mooseMoving?.postMessage("used");
+}
+
+/// When the person last did something in that window, which lies over this page
+/// and takes its input.
+let used = 0;
+export const moveUsed = () => used;
 
 export const phoneMove = bridge ? over(bridge) : null;

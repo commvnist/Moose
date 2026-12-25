@@ -359,7 +359,8 @@ export type Request =
   /// the origin `from`, and says which account it is.
   | { op: "moveTake"; port: MessagePort; from: string }
   /// The tries to make a moving account here that got no clear answer
-  /// (`MoveTry[]`, moveTries.ts), and an end to telling of them. `has`: the
+  /// (`MoveTry[]`, moveTries.ts): those of the account handed over, or before
+  /// that everybody's. And an end to telling of any. `has`: the
   /// server just said that the account is here, asked for one of that name.
   | { op: "moveTries"; has?: string }
   | { op: "forgetMoveTries" }
@@ -1759,6 +1760,8 @@ export type Push =
   | { type: "removed"; keysChanged: boolean }
   /// Another tab locked this device: reload into the unlock screen.
   | { type: "reload" }
+  /// The server is now asked to make the account that moves here.
+  | { type: "making" }
   /// Asks the page to call the system's key store, and answer by
   /// `systemAnswer`.
   | { type: "system"; id: number; call: KeyStoreCall; bytes?: Uint8Array };

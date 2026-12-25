@@ -35,9 +35,12 @@ import androidx.webkit.JavaScriptReplyProxy;
 import androidx.webkit.WebMessageCompat;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * The window an account moves in (Moves), over the app's own page, which goes
@@ -56,7 +59,9 @@ import java.util.Set;
  * ("unsure"), to this try or to one before. It says one of the last two as it
  * opens, too: that server's page keeps such tries (web/src/moveTries.ts), and
  * says there how to sign in. This app keeps the server, to say so itself where
- * the window is gone, whatever ended it.
+ * the window is gone, whatever ended it. And it says as "used" that the person
+ * does something there, which the account's page hears too, as its lock counts
+ * the time without that.
  */
 final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener {
     private static final String NAME = "mooseMove";
@@ -67,8 +72,10 @@ final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener 
     private static final String MAKING = "making";
     private static final String FAILED = "failed";
     private static final String UNSURE = "unsure";
+    private static final String USED = "used";
 
     private static final String UNCLEAR = "unclear-move";
+    private static final String UNTOLD_HOME = "untold-move";
 
     private final AppCompatActivity activity;
     private final SharedPreferences kept;
@@ -120,6 +127,7 @@ final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener 
                 if (said.equals(MAKING)) moves.making();
                 else if (said.equals(FAILED)) moves.failed();
                 else if (said.equals(UNSURE)) moves.lost();
+                else if (said.equals(USED)) tell(USED);
             });
         } else if (said.startsWith(OPEN)) {
             asker = reply;
@@ -151,15 +159,29 @@ final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener 
         main.removeCallbacksAndMessages(null);
     }
 
-    /** Says where an account may have been made in a window that ended before its person read of it: at each start, until they did. */
+    /**
+     * Says what a move left open, once its window is gone: where the account may
+     * have been made, and which old home may not know. At each start, until the
+     * person read it.
+     */
     void started() {
+        if (question != null && question.isShowing()) return;
         String at = moves.owed();
-        if (at == null || (question != null && question.isShowing())) return;
+        String old = moves.untold();
+        if (at != null) say(R.string.move_unsure_title, unsureWhy(at), moves::read);
+        else if (old != null) say(R.string.move_untold_title, activity.getString(R.string.move_untold_why, Uri.parse(old).getHost()), moves::readUntold);
+    }
+
+    private void say(int title, String text, Runnable read) {
+        Runnable then = () -> {
+            read.run();
+            main.post(this::started);
+        };
         question = new AlertDialog.Builder(activity)
-                .setTitle(R.string.move_unsure_title)
-                .setMessage(unsureWhy(at))
-                .setPositiveButton(android.R.string.ok, (dialog, which) -> moves.read())
-                .setOnCancelListener(dialog -> moves.read())
+                .setTitle(title)
+                .setMessage(text)
+                .setPositiveButton(android.R.string.ok, (dialog, which) -> then.run())
+                .setOnCancelListener(dialog -> then.run())
                 .show();
     }
 
@@ -193,10 +215,7 @@ final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener 
         page.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onCloseWindow(WebView closed) {
-                if (closed == page) main.post(() -> {
-                    moves.stop();
-                    started();
-                });
+                if (closed == page) main.post(moves::stop);
             }
         });
         client.prepare(page, moves.to());
@@ -213,7 +232,7 @@ final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener 
             }
         });
         ((ViewGroup) window.findViewById(R.id.move_page)).addView(page, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        window.findViewById(R.id.move_stop).setOnClickListener(v -> leave(() -> {}));
+        window.findViewById(R.id.move_stop).setOnClickListener(v -> leave(null, agreed -> {}));
         fill(window.getWindow(), window.findViewById(R.id.move_root));
         window.show();
         page.requestFocus();
@@ -243,13 +262,13 @@ final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener 
         int now = steps.getCurrentIndex();
         String before = now > 0 ? Routes.appOrigin(steps.getItemAtIndex(now - 1).getUrl()) : null;
         if (before != null && before.equals(Routes.appOrigin(page.getUrl()))) page.goBack();
-        else leave(() -> {});
+        else leave(null, agreed -> {});
     }
 
-    /** Asks whether to stop the move, then runs `next`. While the account is being made it says why that can't be. Once it was, `next` runs at the new home. */
-    void leave(Runnable next) {
+    /** Asks whether to stop the move, then runs `next`, which hears that the person agreed. While the account is being made it says why that can't be. Once it was, `next` runs at the new home, unasked. `to`: the link that opens then, or null. */
+    void leave(String to, Consumer<Boolean> next) {
         if (moves.arrived()) {
-            then = next;
+            then = () -> next.accept(false);
             return;
         }
         endQuestion();
@@ -262,16 +281,19 @@ final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener 
             return;
         }
         boolean unsure = moves.unsure();
+        List<String> why = new ArrayList<>();
+        if (unsure) why.add(unsureWhy(moves.to()));
+        else if (moves.untouched()) why.add(activity.getString(R.string.move_stop_why));
+        if (to != null) why.add(activity.getString(R.string.move_stop_then, Uri.parse(to).getHost()));
         question = new AlertDialog.Builder(activity)
                 .setTitle(R.string.move_stop_title)
-                .setMessage(unsure ? unsureWhy(moves.to()) : moves.untouched() ? activity.getString(R.string.move_stop_why) : null)
+                .setMessage(String.join("\n\n", why))
                 .setPositiveButton(R.string.move_stop, (dialog, which) -> {
                     // The account may be on its way meanwhile.
                     if (!moves.mayStop()) return;
                     moves.stop();
                     if (unsure) moves.read();
-                    else started();
-                    next.run();
+                    next.accept(true);
                 })
                 .setNegativeButton(R.string.move_go_on, null)
                 .show();
@@ -332,6 +354,16 @@ final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener 
     }
 
     @Override
+    public String untold() {
+        return kept.getString(UNTOLD_HOME, null);
+    }
+
+    @Override
+    public void untold(String origin) {
+        if (!Objects.equals(origin, untold())) kept.edit().putString(UNTOLD_HOME, origin).commit();
+    }
+
+    @Override
     public void windows(boolean may) {
         view.getSettings().setSupportMultipleWindows(may);
     }
@@ -366,18 +398,12 @@ final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener 
         // Gone before the app's own view opens the same server. Its own calls lead here only by `main`, as none of them may destroy it.
         old.stopLoading();
         old.destroy();
+        main.post(this::started);
     }
 
     @Override
-    public void open(String url, String untold) {
+    public void open(String url) {
         client.open(view, url);
-        if (untold != null) {
-            new AlertDialog.Builder(activity)
-                    .setTitle(R.string.move_untold_title)
-                    .setMessage(activity.getString(R.string.move_untold_why, Uri.parse(untold).getHost()))
-                    .setPositiveButton(android.R.string.ok, null)
-                    .show();
-        }
         if (then != null) main.post(then);
         then = null;
     }

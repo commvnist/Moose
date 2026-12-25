@@ -5,9 +5,9 @@
 // also once this one or its app was ended: the name, what signs in, and when.
 // Never a password.
 //
-// A try goes once the server refuses it, and all of them once somebody signs
-// in here, says to forget them, or takes an account of this server off this
-// device. Signing out at the old home can't reach them: another site's.
+// A try goes once the server refuses it, an account's once it is signed in
+// here, and all of them once somebody says to forget them, or takes an account
+// of this server off this device. Signing out at the old home can't reach them: another site's.
 
 /// How long a try is told of. By then the person has signed in, or knows from
 /// the old home, which asks about a move it hears of and names the account.
@@ -15,6 +15,9 @@ const KEPT_MS = 30 * 24 * 60 * 60 * 1000;
 
 export interface MoveTry {
   id: string;
+  /// Whose it is: a hash of the identity key of the account that moves. More
+  /// than one person may move from the same browser.
+  of: string;
   name: string;
   /// What signs in. "unknown": the server said that the account is here, and
   /// nothing on this device says how that came; `name` is the one wanted now.
@@ -58,8 +61,8 @@ async function table<T>(make: boolean, use: (tries: IDBObjectStore) => IDBReques
 }
 
 /// Keeps a try that starts now. Resolves what `dropTry` takes.
-export async function noteTry(name: string, by: MoveTry["by"]): Promise<string> {
-  const made: MoveTry = { id: crypto.randomUUID(), name, by, at: Date.now() };
+export async function noteTry(of: string, name: string, by: MoveTry["by"]): Promise<string> {
+  const made: MoveTry = { id: crypto.randomUUID(), of, name, by, at: Date.now() };
   await table(true, (tries) => tries.put(made)).catch((error: unknown) => {
     console.warn("moose: a try to move here isn't kept:", error);
     unkept.push(made);
@@ -73,18 +76,26 @@ export async function dropTry(id: string): Promise<void> {
   await table(false, (tries) => tries.delete(id)).catch((error: unknown) => console.warn("moose: a refused try to move here is still kept:", error));
 }
 
-/// Those kept, the last one first.
-export async function moveTries(): Promise<MoveTry[]> {
+/// Those kept, the last one first: all, or an account's alone.
+export async function moveTries(of?: string): Promise<MoveTry[]> {
   const kept = await table(false, (tries) => tries.getAll() as IDBRequest<MoveTry[]>).catch((error: unknown) => {
     console.warn("moose: the tries to move here can't be read:", error);
     return null;
   });
   const lasts = ({ at }: MoveTry) => Date.now() - at < KEPT_MS;
   for (const old of (kept ?? []).filter((t) => !lasts(t))) await dropTry(old.id);
-  return [...(kept ?? []), ...unkept].filter(lasts).sort((a, b) => b.at - a.at);
+  return [...(kept ?? []), ...unkept].filter((t) => lasts(t) && (of === undefined || t.of === of)).sort((a, b) => b.at - a.at);
 }
 
-export async function forgetMoveTries(): Promise<void> {
+/// All, or an account's alone.
+export async function forgetMoveTries(of?: string): Promise<void> {
+  if (of !== undefined) {
+    const all = await moveTries();
+    if (all.some((t) => t.of !== of)) {
+      for (const t of all) if (t.of === of) await dropTry(t.id);
+      return;
+    }
+  }
   unkept = [];
   await new Promise<void>((done, failed) => {
     const deleting = indexedDB.deleteDatabase(DB);

@@ -144,17 +144,19 @@ public class MainActivity extends BridgeActivity {
         // Capacitor also calls this while it makes the activity, before the
         // rest of onCreate, which opens the intent itself.
         if (client == null) return;
-        take(intent);
+        take(intent, false);
     }
 
-    private void take(Intent intent) {
+    /** `agreed`: the person just agreed to leave the page for it. */
+    private void take(Intent intent, boolean agreed) {
         // The app's icon leads back to an account that is being moved. All else ends that, once the person agrees.
         if (move.open()) {
-            if (place(intent) != null || linkIn(intent) != null || ACTION_SERVERS.equals(intent.getAction())) move.leave(() -> take(intent));
+            String to = place(intent) != null ? place(intent) : linkIn(intent);
+            if (to != null || ACTION_SERVERS.equals(intent.getAction())) move.leave(to, yes -> take(intent, yes));
             return;
         }
         if (place(intent) != null) {
-            openPlace(intent, place(intent));
+            openPlace(intent, place(intent), agreed);
             return;
         }
         // Over a page of the app (a call, say), a link opens only once the
@@ -165,7 +167,7 @@ public class MainActivity extends BridgeActivity {
         if (link == null && !ACTION_SERVERS.equals(intent.getAction()) && Routes.isAppPage(bridge.getWebView().getUrl())) return;
         // The page already shown, as after it was opened again.
         if (link != null && link.equals(bridge.getWebView().getUrl())) return;
-        if (link != null && Routes.isAppPage(bridge.getWebView().getUrl())) {
+        if (link != null && !agreed && Routes.isAppPage(bridge.getWebView().getUrl())) {
             AppWebViewClient.askToLeave(this, link, () -> open(intent));
             return;
         }
@@ -212,10 +214,11 @@ public class MainActivity extends BridgeActivity {
     }
 
     /** Has the page that is open go there, so a call in it goes on; another server's page is asked about first. */
-    private void openPlace(Intent intent, String url) {
+    private void openPlace(Intent intent, String url, boolean agreed) {
         WebView view = bridge.getWebView();
         if (Routes.isAppPage(view.getUrl()) && !Routes.appOrigin(url).equals(Routes.appOrigin(view.getUrl()))) {
-            AppWebViewClient.askToLeave(this, url, () -> open(intent));
+            if (agreed) open(intent);
+            else AppWebViewClient.askToLeave(this, url, () -> open(intent));
         } else if (!Routes.isAppPage(view.getUrl()) || view.getProgress() < 100) {
             open(intent);
         } else {

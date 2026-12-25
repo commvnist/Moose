@@ -6519,7 +6519,7 @@ test("in the Android app a move tells the old home before the app goes on, and n
     };
     Object.assign(globalThis, { appHeard: said, mooseKeys: bridge(answered({ kind: "none", run: "1" })) });
     // The window for the move has only this besides.
-    if (opener) return void Object.assign(globalThis, { mooseMoving: bridge((text) => (said.push(text), null)) });
+    if (opener) return void Object.assign(globalThis, { mooseMoving: bridge((text) => (text === "used" || said.push(text), null)) });
     Object.assign(globalThis, {
       moosePush: bridge(answered({ allowed: "yes", by: null, endpoint: null, error: "none" })),
       mooseMove: bridge((text) => (said.push(text), text.startsWith("open ") ? "ready" : null)),
@@ -6586,7 +6586,21 @@ for (const again of [false, true]) {
       await moving.getByRole("button", { name: "Move here" }).click();
       await expect(moving.getByRole("alert")).toContainText("Your account may have been made here all the same.", { timeout: 30_000 });
       expect(lost).toBe(1);
+      expect((await moving.getByRole("alert").innerText()).match(/try again/gi)).toHaveLength(1);
       if (again) {
+        // Somebody else's try in this browser is none of theirs.
+        await moving.evaluate(
+          () =>
+            new Promise<void>((done, failed) => {
+              const opening = indexedDB.open("moose-move-tries");
+              opening.onerror = () => failed(opening.error);
+              opening.onsuccess = () => {
+                const tx = opening.result.transaction("tries", "readwrite");
+                tx.objectStore("tries").put({ id: "x", of: "someone else", name: "mallory", by: "password", at: Date.now() });
+                tx.oncomplete = () => (opening.result.close(), done());
+              };
+            }),
+        );
         // Another window for the same move knows of it before anything is tried.
         await moving.close();
         await page.getByRole("dialog", { name: "Move home" }).getByRole("button", { name: "Done" }).click();
@@ -6595,6 +6609,7 @@ for (const again of [false, true]) {
         moving = await moveHome(page.getByRole("dialog", { name: "Move home" }));
         await expect(moving.getByText(/your account may have been made here already\..* as quinn\d{4}, with the password you chose when no answer came/)).toBeVisible({ timeout: 30_000 });
         await expect(moving.getByLabel("You'll sign in as")).toHaveValue(/^quinn\d{4}$/);
+        await expect(moving.getByText("mallory")).toHaveCount(0);
       }
       // Tried again with another password, which isn't the one it was made with.
       await moving.getByLabel("Choose a password").fill("another horse battery staple");
@@ -6623,7 +6638,7 @@ for (const again of [false, true]) {
       await home.getByRole("button", { name: "Sign in", exact: true }).click();
       await expect(home.locator("footer.me")).toContainText(there, { timeout: 30_000 });
       const kept = () => home.evaluate(async () => (await indexedDB.databases()).some((d) => d.name === "moose-move-tries"));
-      expect(await kept()).toBe(false);
+      expect(await kept()).toBe(again);
       // The page at the old home hears of it, and follows once told so.
       const asked = page.getByRole("region", { name: "Did you move your account?" });
       await page.getByRole("dialog", { name: "Move home" }).getByRole("button", { name: "Done" }).click();

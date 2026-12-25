@@ -104,7 +104,7 @@ import { WaitingDialog, waitingIn } from "./Waiting";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { P } from "./permissions";
 import type { MoveTry } from "./moveTries";
-import { moveIsOpen, sayMaking } from "./phoneMove";
+import { moveUsed, sayMaking, sayUsed } from "./phoneMove";
 import { plain } from "./markdown";
 import { fold, type Shown } from "./rich";
 import { library, named } from "./emoji";
@@ -160,9 +160,12 @@ import type {
 showUnreadOnIcon(client);
 watchUse(client, () => calls.snapshot().call !== null);
 
+const INPUTS = ["pointerdown", "keydown", "wheel", "touchstart"];
+
 /// Locks a locked device again after its chosen time without input, by
-/// reloading into the unlock screen; never during a call or while an account
-/// moves in a window over the app's page, and the time counts from its end.
+/// reloading into the unlock screen; never during a call, and the time counts
+/// from its end. What is done in the Android app's window for a move, which
+/// lies over this page, counts as input here.
 function useIdleLock() {
   const inCall = useRef(false);
   inCall.current = useInCall();
@@ -177,16 +180,15 @@ function useIdleLock() {
     void read();
     const seen = () => (last = Date.now());
     const check = () => {
-      if (inCall.current || moveIsOpen()) last = Date.now();
-      else if (idle !== null && Date.now() - last >= idle * 60_000) location.reload();
+      if (inCall.current) last = Date.now();
+      else if (idle !== null && Date.now() - Math.max(last, moveUsed()) >= idle * 60_000) location.reload();
     };
-    const inputs = ["pointerdown", "keydown", "wheel", "touchstart"];
-    for (const name of inputs) addEventListener(name, seen, { capture: true, passive: true });
+    for (const name of INPUTS) addEventListener(name, seen, { capture: true, passive: true });
     addEventListener(LOCK_CHANGED, read);
     document.addEventListener("visibilitychange", check);
     const timer = setInterval(check, 15_000);
     return () => {
-      for (const name of inputs) removeEventListener(name, seen, { capture: true });
+      for (const name of INPUTS) removeEventListener(name, seen, { capture: true });
       removeEventListener(LOCK_CHANGED, read);
       document.removeEventListener("visibilitychange", check);
       clearInterval(timer);
@@ -1678,9 +1680,8 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
     // Where this device can't keep any, only what the server said is left.
     const next = now.length > 0 ? ` close this window and ${signInAs(now)} ${SAY_MOVED}` : ` close this window and sign in at ${location.hostname}. ${SAY_MOVED}`;
     if (has) return `${isUnknown(now) ? "You already have an account here." : "Your account was made here, though no answer came."} Now${next}`;
-    if (!maybe && now.length === 0) return null;
-    if (!maybe && isUnknown(now)) return said;
-    return `${said} Your account may have been made here ${maybe ? "all the same" : "by an earlier try"}. Try again. If you then hear that it was,${next}`;
+    if (!maybe && isUnknown(now)) return null;
+    return `${said} Your account may have been made here ${maybe ? "all the same" : "by an earlier try"}. ${/try again/i.test(said) ? "" : "Try again. "}If you then hear that it was,${next}`;
   }
 
   async function submit(event: FormEvent) {
@@ -1695,7 +1696,6 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
         return;
       }
       setStage({ step: "working" });
-      if (moving) sayMaking("making");
       try {
         made(await client.request<string>({ op: "passwordRegister", displayName: name, admission, password, ...extra }), password);
       } catch (e) {
@@ -1717,7 +1717,6 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
       setStage({ step: "passkey" });
       const passkey = await makePasskey(options);
       setStage({ step: "working" });
-      if (moving) sayMaking("making");
       made(await client.request<string>({ op: "passkeyFinish", ...passkey }));
     } catch (e) {
       const said = await notMade(e);
@@ -1929,11 +1928,19 @@ function MoveHere({ onDone }: { onDone: () => void }) {
   const [error, setError] = useState<string | null>(null);
   // One route for the form, whose effects run once per route.
   const making = useMemo<Making | null>(() => account && { page: "moving", ...account }, [account]);
-  const [tries] = useMoveTries(true);
+  const [tries, lookAtTries] = useMoveTries(true);
   // The app hears how it stands from the first: it may know of an earlier try.
+  // Once the account is here, only its own tries count.
+  const unclear = tries && tries.length > 0;
   useEffect(() => {
-    if (tries) sayMaking(tries.length > 0 ? "unsure" : "failed");
-  }, [tries]);
+    if (unclear !== null) sayMaking(unclear ? "unsure" : "failed");
+  }, [unclear]);
+  useEffect(() => {
+    for (const name of INPUTS) addEventListener(name, sayUsed, { capture: true, passive: true });
+    return () => {
+      for (const name of INPUTS) removeEventListener(name, sayUsed, { capture: true });
+    };
+  }, []);
   useEffect(() => {
     const opener = window.opener as Window | null;
     if (!opener) {
@@ -1983,7 +1990,13 @@ function MoveHere({ onDone }: { onDone: () => void }) {
     setOffer(null);
     client
       .request<{ address: string; from: string }>({ op: "moveTake", port, from: origin }, [port])
-      .then(setAccount, (e: Error) => setError(e.message));
+      .then(
+        (its) => {
+          setAccount(its);
+          void lookAtTries();
+        },
+        (e: Error) => setError(e.message),
+      );
   }
   function refuse({ port }: NonNullable<typeof offer>) {
     port.close();

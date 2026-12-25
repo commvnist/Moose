@@ -31,11 +31,14 @@ final class Moves {
         void arrived(String origin);
         /** Takes the window away, if there is one. */
         void close();
-        /** Opens `url` in the app's own view. `untold`: the old home, where it may not know of the move yet, else null. */
-        void open(String url, String untold);
+        /** Opens `url` in the app's own view. */
+        void open(String url);
         /** The server that may have made an account though no answer said so, and of which the person hasn't read, or null. Kept also when the app is ended. */
         String unclear();
         void unclear(String origin);
+        /** The home an account left that may not know of it yet, and of which the person hasn't read, or null. Kept likewise. */
+        String untold();
+        void untold(String origin);
         void later(Runnable what, long ms);
         void forget(Runnable what);
     }
@@ -149,6 +152,7 @@ final class Moves {
         heard = true;
         making = false;
         phone.unclear(to());
+        if (alone) stop();
     }
 
     /** The window's page is loaded anew: it hears no answer any more to what it asked for. */
@@ -160,6 +164,7 @@ final class Moves {
     /** The answer takes long, and may still come: the window stays, and the person may stop. */
     private void slow() {
         making = false;
+        if (alone) stop();
     }
 
     /** Whether the server of the window may have made the account. */
@@ -182,9 +187,18 @@ final class Moves {
         phone.unclear(null);
     }
 
-    /** The page that asked is gone. What it started ends with it, but for an account that is being made or may have been: the window's page then says how that went. */
+    /** The old home to tell the person of, as it may not know yet that the account moved, or null. */
+    String untold() {
+        return at == null ? phone.untold() : null;
+    }
+
+    void readUntold() {
+        phone.untold(null);
+    }
+
+    /** The page that asked is gone, as where it locked itself. What it started ends with it, and the account's keys leave the window, but for an account that is being made: the window's page then says how that went. */
     void left() {
-        if (mayStop() && !unsure()) {
+        if (mayStop()) {
             stop();
             return;
         }
@@ -201,6 +215,7 @@ final class Moves {
         if (at == null || arrived || !Routes.isAppRoot(url) || !Routes.appOrigin(url).equals(to())) return;
         arrived = true;
         phone.arrived(to());
+        if (!done || !knows) phone.untold(from);
         phone.unclear(null);
         phone.forget(slow);
         if (done || alone) finish();
@@ -212,15 +227,15 @@ final class Moves {
         if (at == null) return;
         done = true;
         this.knows = knows;
+        if (knows && from.equals(phone.untold())) phone.untold(null);
         if (arrived) finish();
     }
 
     private void finish() {
         String home = to() + "/";
-        String untold = knows ? null : from;
         clear();
         phone.close();
-        phone.open(home, untold);
+        phone.open(home);
     }
 
     /** Ends what is under way: the person stopped it, or one of the two pages is gone. */
