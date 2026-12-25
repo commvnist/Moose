@@ -200,7 +200,8 @@ and a `/` after it. It signs nobody in, and lets nobody make an account who
 couldn't before: it only shows that the server is there. Invites and the
 setup link have it in them. The browser of someone who came by it keeps it in
 a cookie, which the server's own page can read: so an invite opened in a
-browser can be passed on to the visitor's app.
+browser can be passed on to the visitor's app. Pages on other ports of the same
+name can read it too, so run nothing there that you don't trust with the link.
 
 **Who gets in.** People who are signed in stay signed in, if their app has
 been open since the server was updated to a version with private mode: each

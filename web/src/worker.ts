@@ -83,7 +83,7 @@ import { UNOPENABLE, cutToSize, openFile, padFile, paddedSize, putSealed, sealFi
 import { FileSecrets, WrongLength, readSealed } from "./fileRead";
 import { cleaned, personName, thingName, visible } from "./clean";
 import { plain } from "./markdown";
-import { createPrivate } from "./privateChannel";
+import { createPrivate, keepClosed } from "./privateChannel";
 import { recentOf, remove, type Hands } from "./removal";
 import type {
   AccountChange,
@@ -16124,9 +16124,17 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     }
     case "act": {
       const c = shown(on);
-      const { failures } = c.screen;
       if (cantTake(c)) return false;
       c.screen.notice = null;
+      try {
+        await keepClosed(handsOn(c), request.action);
+      } catch (error) {
+        c.screen.notice = (error as Error).message;
+        c.screen.failures += 1;
+        push();
+        return false;
+      }
+      const { failures } = c.screen;
       engineOf(c)!.act(JSON.stringify(request.action), Date.now());
       flush(c);
       push();
@@ -16250,8 +16258,12 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       push();
       return left;
     }
-    case "invites":
-      return invitesOf(shown(on, "reads"));
+    case "invites": {
+      const c = shown(on, "reads");
+      // The links it gives need the door, as a new one does.
+      await isHidden(c.community?.host ?? c.host);
+      return invitesOf(c);
+    }
     case "recentOf":
       return recentOf(handsOn(shown(on, "reads")), request.member, Math.floor(Date.now() / 1000));
     case "remove": {

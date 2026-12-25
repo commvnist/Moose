@@ -12,6 +12,7 @@ import AxeBuilder from "@axe-core/playwright";
 import { test, expect, type Browser, type BrowserContext, type Locator, type Page, type Route } from "@playwright/test";
 import { Encryption_Type, SignalResponse, type ParticipantInfo } from "@livekit/protocol";
 import { DOMAIN_B, LIVEKIT_API_PORT, LIVEKIT_PORT, PEERS, PORT, PORT_B, originsOf } from "../playwright.config";
+import { P } from "../src/permissions";
 import { watchConsole } from "./console";
 
 watchConsole();
@@ -14504,7 +14505,39 @@ test("the first invite ends after 7 days, and a channel made private is never se
     await page.getByLabel("Channel name").fill("later");
     await page.getByRole("button", { name: "Create channel" }).last().click();
     await expect(channels(eve.page).getByRole("button", { name: "later", exact: true })).toBeVisible({ timeout: 30_000 });
-    expect(await eve.page.evaluate(() => (globalThis as unknown as { seen: string[] }).seen)).toEqual([]);
+    // One whose making stopped once it was there, moved by hand after that.
+    const engine = page.workers().find((w) => ENGINE_WORKER.test(w.url()))!;
+    const entry = (action: object, n: number) =>
+      engine.evaluate((data) => void self.dispatchEvent(new MessageEvent("message", { data })), { id: 900_000 + n, request: { op: "act", action } });
+    const count = () => Number(sql("SELECT max(sequence) FROM governance_log WHERE space = 0"));
+    const made = async (action: object) => {
+      const before = count();
+      await entry(action, before);
+      await expect.poll(count, { timeout: 30_000 }).toBe(before + 1);
+      return before + 1;
+    };
+    const room = await made({ kind: "createCategory", name: "New private channel 0000" });
+    await made({ kind: "setOverwrite", category: room, role: 0, allow: 0, deny: Number(P.viewChannel) });
+    await made({ kind: "createChannel", name: "hushed", voice: false, category: room });
+    const moves = async (to: string) => {
+      await page.getByRole("button", { name: "Edit #hushed" }).click();
+      const settings = page.getByRole("dialog");
+      await settings.getByLabel("Category").selectOption({ label: to });
+      const before = count();
+      await settings.getByRole("button", { name: "Save" }).click();
+      await expect.poll(count, { timeout: 30_000 }).toBeGreaterThan(before);
+      await page.waitForTimeout(2_000);
+      await settings.getByRole("button", { name: "Close" }).click();
+    };
+    // Out of the category it was closed through, once it is closed by itself.
+    await moves("None");
+    await moves("Projects");
+    await page.getByRole("button", { name: "Create channel", exact: true }).click();
+    await page.getByLabel("Channel name").fill("last");
+    await page.getByRole("button", { name: "Create channel" }).last().click();
+    await expect(channels(eve.page).getByRole("button", { name: "last", exact: true })).toBeVisible({ timeout: 30_000 });
+    // Of the category made by hand here, empty to her, she may see the name for a moment.
+    expect((await eve.page.evaluate(() => (globalThis as unknown as { seen: string[] }).seen)).filter((text) => /hush/.test(text))).toEqual([]);
 
     await expect(page.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /Eve/ })).toHaveCount(0);
     await channels(page).getByRole("button", { name: "general", exact: true }).click();

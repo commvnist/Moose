@@ -3,8 +3,7 @@
 // A channel's own permissions can only be set once it is there, and until
 // then everyone could read and write in it. One made in a category starts
 // with the category's. So it is made in a category closed beforehand, which
-// is taken away again: its channels then keep the permissions they had
-// through it. Whatever stops this halfway, a server that takes no more
+// is taken away again, once the channel has those permissions as its own. Whatever stops this halfway, a server that takes no more
 // changes too, there is no channel yet or a closed one.
 
 import { P } from "./permissions";
@@ -25,6 +24,30 @@ const NOT_ANSWERED = "The server hasn't answered, so the channel may not be ther
 const closedBut = ({ overwrites }: Pick<Category, "overwrites">, everyone: number, member: string | null) =>
   overwrites.some((o) => o.role === everyone && (BigInt(o.deny) & P.viewChannel) !== 0n) &&
   (member === null || overwrites.some((o) => o.member === member && (BigInt(o.allow) & P.viewChannel) !== 0n));
+
+/// Before `action` moves a channel that others can't see through its category
+/// alone: gives it that denial as its own, or it would take the access of
+/// where it goes, everyone's if that is nowhere. Throws why it can't be moved.
+export async function keepClosed(hands: Pick<Hands, "view" | "act" | "settled">, action: Action): Promise<void> {
+  if (action.kind !== "editChannel" || action.category === undefined) return;
+  const its = () => hands.view()?.community?.channels.find((c) => c.id === action.channel);
+  const everyone = hands.view()?.community?.roles.find((r) => r.everyone)?.id;
+  const inherited = () => {
+    const c = its();
+    if (!c?.synced || c.category === action.category) return undefined;
+    return c.overwrites.find((o) => o.role === everyone && (BigInt(o.deny) & P.viewChannel) !== 0n);
+  };
+  if (!inherited()) return;
+  // What waits already lands first, so that the answer is this one's.
+  await hands.settled();
+  const denial = inherited();
+  if (!denial) return;
+  hands.act({ kind: "setOverwrite", channel: action.channel, role: everyone, allow: denial.allow, deny: denial.deny });
+  const { refused, waiting } = await hands.settled();
+  if (refused || waiting || its()?.synced) {
+    throw new Error(refused ?? "The server hasn't answered, so the channel wasn't moved: others might have seen it. Try again once you're connected.");
+  }
+}
 
 /// Makes the channel `wanted`, which only this member, the owner and
 /// administrators see. Throws why it wasn't made; answers what is left to do
@@ -81,6 +104,11 @@ export async function createPrivate(hands: Pick<Hands, "view" | "act" | "settled
   const { id } = made;
   const its = () => community().channels.find((c) => c.id === id);
   try {
+    // Its own from here on: moved out by hand, it stays closed.
+    await step({ kind: "setOverwrite", channel: id, role: everyone, allow: 0, deny: view }, () => {
+      const c = its();
+      return c && !c.synced && closedBut(c, everyone, self) ? true : undefined;
+    });
     await step({ kind: "deleteCategory", category: room }, () => (inRoom() ? undefined : true));
     const { category } = wanted;
     if (category !== null && community().categories.some((k) => k.id === category)) {
