@@ -400,9 +400,11 @@ getting over a power cut or a full disk.
   with push to talk also while the key isn't held. That takes about 60 MB
   an hour for each person you hear, and the same for what you send; 19 MB
   for whoever chose "Less data", once everyone in the call has 0.16.
-  They can tell whether you are muted, and when your camera or screen is
-  on; the size of a picture follows how much moves in it. The others in the
-  call must have 0.14 or later for theirs to be sent so.
+  Both can tell who chose "Less data", as their packets are smaller, and
+  when someone with an older app joins, since that person's choice then
+  waits. They can tell whether you are muted, and when your camera or screen
+  is on; the size of a picture follows how much moves in it. The others in
+  the call must have 0.14 or later for theirs to be sent so.
 - **Who wrote a message.** In a community's channels the app sends
   messages without telling the server who wrote them, and so with files
   and messages that mention someone. The server does learn which members
