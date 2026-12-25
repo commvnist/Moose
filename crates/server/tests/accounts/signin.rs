@@ -398,7 +398,9 @@ async fn a_device_taken_off_by_any_route_does_not_come_back() {
                 assert_eq!(http.delete_as(&path, &a.laptop).await.status, 204);
             }
             "sign out" => {
-                let reply = http.post_as("/v1/account/sign-out", &a.phone).await;
+                let order = ordered(http, &a.phone_key, DeviceOrder::SignOut).await;
+                let path = "/v1/account/sign-out";
+                let reply = http.post_json_as(path, &a.phone, order).await;
                 assert_eq!(reply.status, 204);
             }
             "suspended" => {
@@ -426,6 +428,29 @@ async fn a_device_taken_off_by_any_route_does_not_come_back() {
         let removed = "SELECT coalesce(device_removed_at > now() - interval '1 hour', false) FROM home_accounts";
         assert_eq!(a.read::<bool>(removed).await, noted, "{route}");
     }
+}
+
+/// A copied token ends itself, and nothing else of its device.
+#[tokio::test]
+async fn a_token_alone_signs_only_itself_out() {
+    let a = Settled::new().await;
+    let http = &a.http;
+    assert_eq!(a.asks().await.status, 200);
+    let path = "/v1/account/sign-out";
+    let theirs = SigningKey::generate();
+    let forged = ordered(http, &theirs, DeviceOrder::SignOut).await;
+    let refused = http.post_json_as(path, &a.phone, forged).await;
+    assert_eq!(refused.status, 403, "{:?}", refused.body);
+    assert_eq!(a.me(&a.phone).await, 200);
+
+    assert_eq!(http.post_as(path, &a.phone).await.status, 204);
+    assert_eq!(a.me(&a.phone).await, 401);
+    assert!(a.waits().await, "what the phone asked for stands");
+    let noted = "SELECT device_removed_at IS NOT NULL FROM home_accounts";
+    assert!(!a.read::<bool>(noted).await);
+    let back = renew(http, &a.phone_key).await;
+    assert_eq!(back.status, 200, "{:?}", back.body);
+    assert_eq!(a.me(&token_of(&back)).await, 200);
 }
 
 /// The identity key alone, which a removed device still holds, signs nobody
@@ -497,6 +522,8 @@ async fn a_new_password_from_a_signed_in_device_counts_after_three_days() {
     let changed = notices(http, &a.laptop, "password").await;
     assert_eq!(changed.len(), 1);
     assert_eq!(changed[0]["asked"], Value::Null);
+    // Somebody else may have held the phone as it asked.
+    assert_eq!(notices(http, &a.phone, "password").await.len(), 1);
     let wrapped: Vec<u8> = a
         .read("SELECT ciphertext FROM vault_items WHERE item = 'wrap/password'")
         .await;
@@ -683,49 +710,79 @@ async fn a_move_needs_a_way_in() {
     assert_eq!(put_identity(http, &a.laptop, &moved).await.status, 204);
 }
 
+/// What adds a new passkey to the account, but for the order and the proof.
+async fn passkey_made(a: &Settled) -> (Value, Passkey) {
+    let http = &a.http;
+    let start = json!({ "display_name": "Owner" });
+    let path = "/v1/account/passkeys/start";
+    let started = http.post_json_as(path, &a.laptop, start).await;
+    assert_eq!(started.status, 200, "{:?}", started.body);
+    let mut options: CreationChallengeResponse =
+        serde_json::from_value(started.body["options"].clone()).unwrap();
+    let user_handle = options.public_key.user.id.to_vec();
+    let selection = options.public_key.authenticator_selection.as_mut().unwrap();
+    selection.resident_key = Some(webauthn_rs_proto::ResidentKeyRequirement::Discouraged);
+    selection.require_resident_key = false;
+    let mut authenticator = SoftPasskey::new(true);
+    let origin = Url::parse(ORIGIN).unwrap();
+    let credential = authenticator.do_registration(origin, options).unwrap();
+    let body = json!({
+        "adding": started.body["ceremony"],
+        "credential": credential,
+        "wrapped": B64.encode(b"the vault key under the passkey"),
+    });
+    let passkey = Passkey {
+        authenticator,
+        credential_id: credential.raw_id.to_vec(),
+        user_handle,
+    };
+    (body, passkey)
+}
+
+async fn adds_passkey(a: &Settled, device: &SigningKey, password: &str) -> (HttpReply, Passkey) {
+    let http = &a.http;
+    let (body, passkey) = passkey_made(a).await;
+    let order = DeviceOrder::AddPasskey(&passkey.credential_id);
+    let order = ordered(http, device, order).await;
+    let proof = password_shown(http, "owner", password).await;
+    let body = with(with(body, order), json!({ "proof": proof }));
+    let path = "/v1/account/passkeys/finish";
+    (http.post_json_as(path, &a.laptop, body).await, passkey)
+}
+
+#[tokio::test]
+async fn a_passkey_sets_a_password_at_once() {
+    let a = Settled::new().await;
+    let http = &a.http;
+    let (added, mut passkey) = adds_passkey(&a, &a.owner.device, "pw").await;
+    assert_eq!(added.status, 204, "{:?}", added.body);
+    // Also where there is none; and only one of the account's.
+    a.sql("UPDATE home_accounts SET opaque_record = NULL").await;
+    let (_, mut other) = passkey_made(&a).await;
+    for (used, status) in [(&mut other, 401), (&mut passkey, 204)] {
+        let handle = used.user_handle.clone();
+        let (ceremony, credential) = passkey_shown(http, used, handle, ORIGIN).await;
+        let proof = json!({ "ceremony": ceremony, "credential": credential });
+        let changed = password_put(http, &a.laptop, "pw", json!({ "passkey": proof })).await;
+        assert_eq!(changed.status, status, "{:?}", changed.body);
+    }
+    assert_eq!(password_login(http, "owner", "pw").await.status, 200);
+}
+
 #[tokio::test]
 async fn passkeys_are_added_and_removed_by_a_device_with_a_way_in() {
     let a = Settled::new().await;
     let http = &a.http;
-    let make = async || {
-        let start = json!({ "display_name": "Owner" });
-        let path = "/v1/account/passkeys/start";
-        let started = http.post_json_as(path, &a.laptop, start).await;
-        assert_eq!(started.status, 200, "{:?}", started.body);
-        let mut options: CreationChallengeResponse =
-            serde_json::from_value(started.body["options"].clone()).unwrap();
-        let user_handle = options.public_key.user.id.to_vec();
-        let selection = options.public_key.authenticator_selection.as_mut().unwrap();
-        selection.resident_key = Some(webauthn_rs_proto::ResidentKeyRequirement::Discouraged);
-        selection.require_resident_key = false;
-        let mut authenticator = SoftPasskey::new(true);
-        let origin = Url::parse(ORIGIN).unwrap();
-        let credential = authenticator.do_registration(origin, options).unwrap();
-        let body = json!({
-            "adding": started.body["ceremony"],
-            "credential": credential,
-            "wrapped": B64.encode(b"the vault key under the passkey"),
-        });
-        let passkey = Passkey {
-            authenticator,
-            credential_id: credential.raw_id.to_vec(),
-            user_handle,
-        };
-        (body, passkey)
-    };
-    let finish = "/v1/account/passkeys/finish";
-    let add = async |device: &SigningKey, password: &str| {
-        let (body, passkey) = make().await;
-        let order = DeviceOrder::AddPasskey(&passkey.credential_id);
-        let order = ordered(http, device, order).await;
-        let proof = password_shown(http, "owner", password).await;
-        let body = with(with(body, order), json!({ "proof": proof }));
-        (http.post_json_as(finish, &a.laptop, body).await, passkey)
-    };
     // A sign-in with the password, or with the device's key: neither alone.
-    assert_eq!(add(&SigningKey::generate(), "pw").await.0.status, 403);
-    assert_eq!(add(&a.owner.device, "no").await.0.status, 401);
-    let (added, mut passkey) = add(&a.owner.device, "pw").await;
+    assert_eq!(
+        adds_passkey(&a, &SigningKey::generate(), "pw")
+            .await
+            .0
+            .status,
+        403
+    );
+    assert_eq!(adds_passkey(&a, &a.owner.device, "no").await.0.status, 401);
+    let (added, mut passkey) = adds_passkey(&a, &a.owner.device, "pw").await;
     assert_eq!(added.status, 204, "{:?}", added.body);
     assert_eq!(notices(http, &a.phone, "passkey-added").await.len(), 1);
     assert_eq!(passkey_login(http, &mut passkey).await.status, 200);

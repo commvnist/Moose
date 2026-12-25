@@ -246,7 +246,7 @@ import { KEY_STORES_OFFERED, freeUp, keeperFailed, type KeyStoreAnswer, type Key
 import { dropTry, forgetMoveTries, moveTries, noteTry, type MoveTry } from "./moveTries";
 import { P } from "./permissions";
 import { noAnswer, refusalOf } from "./refusal";
-import { SignIns } from "./signins";
+import { SignIns, type Ordered } from "./signins";
 import { ShutOut, afterFailing, anyDoorOf, asksFirst, doorOf, doubt, enter, fetch, isHidden, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./ways";
 
 /// How long this device keeps a recovery key nobody has saved yet. After
@@ -12507,10 +12507,12 @@ async function signOutHere(anyway: boolean) {
   const { token } = saved;
   const own = public_key_of(keysOf(saved).deviceSeed);
   signingOut = true;
+  let ordered: Ordered | null = null;
   try {
     if (!token) throw new Problem("This device's sign-in has lapsed.");
     // The home then knows that this device left by itself.
     await proveSession();
+    ordered = await signInsHere.order("sign-out").catch(() => null);
     await withoutDevices(token, (d) => d === own);
   } catch (error) {
     if (!anyway) {
@@ -12525,7 +12527,7 @@ async function signOutHere(anyway: boolean) {
   }
   if (token) {
     await authed(token, "DELETE", "/v1/push/subscription").catch(() => null);
-    await signOut(token);
+    await signOut(token, ordered);
   }
   await removed();
 }
@@ -12535,7 +12537,12 @@ async function signOutHere(anyway: boolean) {
 /// order stands in for a password that was forgotten. Answers the recovery
 /// key where nobody saved it and the last copy here ended with this, as none
 /// could be kept for the new password.
-async function changePassword(current: string, next: string, recovery?: string): Promise<string | null> {
+async function changePassword(
+  current: string,
+  next: string,
+  recovery?: string,
+  passkey?: { ceremony: string; credential: unknown; prfOutput: string | null; credentialId: string },
+): Promise<string | null> {
   if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device to change your password.");
   const { token, vaultKey } = saved;
   const problem = await passwordProblem(next, ownNames(saved));
@@ -12548,6 +12555,13 @@ async function changePassword(current: string, next: string, recovery?: string):
     const kept = shown && copies.length > 0 ? typed : undefined;
     await setPassword(token, vaultKey, next, (upload) => ({ recovery: recovery_order(typed, location.hostname, "password", upload, token) }), kept);
     await typedRecovery(shown);
+    return lastSight(kept);
+  }
+  if (passkey) {
+    const { ceremony, credential, prfOutput, credentialId } = passkey;
+    await changeCopies((was) => was).catch(copyFailed);
+    const kept = (prfOutput === null ? [] : copies).map((c) => openCopy(c, { prfOutput: prfOutput!, credentialId })).find((key) => key !== null);
+    await setPassword(token, vaultKey, next, () => ({ passkey: { ceremony, credential } }), kept);
     return lastSight(kept);
   }
   const login = new PasswordLogin(current);
@@ -13570,6 +13584,10 @@ async function authed(token: string, method: string, path: string, body?: unknow
   if (said?.code && said.code !== "NOT_AUTHENTICATED") return response;
   const next = await signInsHere.renew(own);
   if (!next) {
+    if (signInsHere.unsure(own)) {
+      renewLater(own);
+      throw new Problem(NOT_REACHED);
+    }
     if (signInsHere.over(own) && Date.now() - waitingAsked > ASK_WAITING_MS) {
       waitingAsked = Date.now();
       void askWaiting();
@@ -13581,6 +13599,18 @@ async function authed(token: string, method: string, path: string, body?: unknow
   if (path === PROOF_PATH) return new Response(null, { status: 204 });
   return sentAs(next, method, path, body, headers);
 }
+
+/// Has the sign-in with `own` renewed in a while, where the home gave no
+/// answer: what waits for it may ask for nothing more by itself.
+function renewLater(own: string) {
+  renewSoon ??= setTimeout(() => {
+    renewSoon = null;
+    if (saved?.token === own) void authed(own, "GET", "/v1/account/me").then(readNotices, () => undefined);
+  }, RENEW_AGAIN_MS);
+}
+
+let renewSoon: ReturnType<typeof setTimeout> | null = null;
+const RENEW_AGAIN_MS = 30 * 1000;
 
 /// When a signed-out device last asked whether a new password waits, and how
 /// often it does: each of its requests is refused.
@@ -13633,9 +13663,11 @@ async function sentAs(token: string, method: string, path: string, body: unknown
       ...(raw ? {} : limitOf(path)),
     });
   } catch (error) {
-    throw new Problem(error instanceof ShutOut ? error.message : "Can't reach your server. Check your connection and try again.");
+    throw new Problem(error instanceof ShutOut ? error.message : NOT_REACHED);
   }
 }
+
+const NOT_REACHED = "Can't reach your server. Check your connection and try again.";
 
 /// Stores `document`, the account's next identity document, at its home.
 /// When another device stored a version first (409), `again` makes the
@@ -13657,9 +13689,9 @@ async function storeDocument(token: string, document: string, again: (current: s
 }
 
 /// Ends a session that unlocked nothing, so the home keeps no session for
-/// a device it never lists.
-function signOut(token: string): Promise<void> {
-  return authed(token, "POST", "/v1/account/sign-out").then(
+/// a device it never lists; or this device's own, by what it `ordered`.
+function signOut(token: string, ordered?: Ordered | null): Promise<void> {
+  return authed(token, "POST", "/v1/account/sign-out", ordered ?? undefined).then(
     (r) => {
       // Refused: it had ended already, as a removed device's does.
       if (!r.ok && r.status !== 401) console.warn(`signing out an unused session answered ${r.status}; it lapses after 30 days`);
@@ -13755,9 +13787,10 @@ async function linkStart(): Promise<{ link: string; qr: string }> {
 /// before: until then the link alone tells of this one's key.
 async function linkCode(): Promise<{ code: string }> {
   const link = linking;
-  if (link?.role !== "new") throw new Problem("Start linking again.");
+  // Under one key only one code is ever shown.
+  if (link?.role !== "new" || link.signedIn) throw new Problem("Start linking again.");
   const signedIn = await relayGet(link, 1);
-  if (!/^[A-Za-z0-9_-]{43}$/.test(signedIn)) throw new Problem(LINK_GONE);
+  if (link.signedIn || !/^[A-Za-z0-9_-]{43}$/.test(signedIn)) throw new Problem(LINK_GONE);
   link.signedIn = signedIn;
   // The home makes such a session only for a device it doesn't list, so one
   // that kept its account asks under a key made for this, and names its own
@@ -17031,7 +17064,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       joinNow(shown(on));
       return null;
     case "changePassword":
-      return await changePassword(request.current, request.next, request.recovery);
+      return await changePassword(request.current, request.next, request.recovery, request.passkey);
     case "askPassword":
       return await askPassword(request.next, request.current);
     case "cancelPassword":

@@ -234,28 +234,28 @@ pub struct Proof {
 }
 
 /// As a password sign-in ends.
-#[derive(Deserialize, Serialize, Debug)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct PasswordProof {
     pub ceremony: String,
     pub finalization: String,
 }
 
 /// As a passkey sign-in ends.
-#[derive(Deserialize, Serialize, Debug)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct PasskeyProof {
     pub ceremony: String,
     pub credential: PublicKeyCredential,
 }
 
 /// A `Proof` whose ceremony is spent.
-enum Shown {
+pub(super) enum Shown {
     Password { record: Vec<u8> },
     Passkey(Box<(PublicKeyCredential, DiscoverableAuthentication)>),
     Recovery(String),
 }
 
 impl Proof {
-    async fn take(&self, app: &App, name: &str) -> Result<Shown, Failure> {
+    pub(super) async fn take(&self, app: &App, name: &str) -> Result<Shown, Failure> {
         if let Some(signature) = &self.recovery {
             return Ok(Shown::Recovery(signature.clone()));
         }
@@ -277,7 +277,7 @@ impl Proof {
 
 impl Shown {
     /// Whether it is a way into the account of `name`, which is locked, now.
-    async fn check(
+    pub(super) async fn check(
         self,
         app: &App,
         conn: &mut sqlx::PgConnection,
@@ -337,7 +337,7 @@ impl Shown {
 
 /// Runs `attempt`, which checks `proof`, within the limits on wrong
 /// passwords where it is one: the recovery key's order is no guess.
-async fn guessed<T>(
+pub(super) async fn guessed<T>(
     app: &App,
     peer: SocketAddr,
     headers: &HeaderMap,
@@ -528,7 +528,8 @@ pub async fn password_request(
     let session = bearer_hash(&headers)?;
     note(&mut tx, &name, "password", &session, Some(&device), true).await?;
     tx.commit().await?;
-    tell(&app, &name, &session).await;
+    // The asking one too: it may have been in other hands for a moment.
+    tell(&app, &name, &[]).await;
     Ok(Json(PasswordRequest {
         at,
         due,
@@ -909,7 +910,6 @@ async fn password_due(app: &App, name: &str) -> Result<(), Failure> {
     };
     if stands && suspended == Some(false) {
         set_password(&mut tx, name, &record, &wrapped).await?;
-        // Its own device asked, and knows; every other is told.
         let session: Option<Vec<u8>> = sqlx::query_scalar(
             "SELECT token_hash FROM account_sessions WHERE name = $1 AND proved_device = $2
              ORDER BY id DESC LIMIT 1",
@@ -919,7 +919,9 @@ async fn password_due(app: &App, name: &str) -> Result<(), Failure> {
         .fetch_optional(&mut *tx)
         .await?;
         let session = session.unwrap_or_default();
-        note(&mut tx, name, "password", &session, Some(&device), false).await?;
+        // The device that asked is told as every other: somebody else may
+        // have held it then.
+        note(&mut tx, name, "password", &[], Some(&device), false).await?;
         end_unproved(&mut tx, name, &session).await?;
     }
     tx.commit().await?;

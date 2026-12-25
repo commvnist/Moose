@@ -7590,7 +7590,7 @@ test("the browser is asked to keep what the app stores once an account is here, 
       }, firefox);
     const asked = (p: Page) => p.evaluate(() => Number(sessionStorage.getItem("asked")));
     const risk = (p: Page) => p.getByText("your browser may delete everything Moose stored here", { exact: false });
-    const ask = (p: Page) => p.getByRole("button", { name: "Ask the browser to keep this device's data" });
+    const ask = (p: Page) => p.getByRole("button", { name: "Ask my browser to keep this device's data" });
     for (const firefox of [false, true]) {
       const { context, page: other } = await person(browser);
       others.push(context);
@@ -8077,7 +8077,7 @@ test("a browser that deletes what isn't visited says so, and whoever isn't asked
     await other.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(other.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
     await expect(days((await settingsOf(other, "Devices"))).last()).toContainText("add Moose to your Home Screen or Dock");
-    await expect(other.getByRole("button", { name: "Ask the browser to keep this device's data" })).toHaveCount(0);
+    await expect(other.getByRole("button", { name: "Ask my browser to keep this device's data" })).toHaveCount(0);
 
     // Nobody is told of 7 days elsewhere. Once the rest is done, a step says
     // where to look, and never again.
@@ -8340,6 +8340,21 @@ test("a device that is used stays signed in past its token, in every tab, and on
     // Out of use for four months, its token is long over.
     older(sql, 120);
     expect(await answers(first)).toBe(401);
+    // While its server is too busy to say, it isn't signed out, and asks again.
+    const renewal = "**/v1/account/session/renew";
+    let busy = 0;
+    await laptop.context().route(renewal, (route) => {
+      busy += 1;
+      return route.fulfill({ status: 503, body: "" });
+    });
+    await laptop.reload();
+    await expect(laptop.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    await expect.poll(() => busy, { timeout: 30_000 }).toBeGreaterThan(0);
+    await laptop.waitForTimeout(5_000);
+    await expect(laptop.getByRole("region", { name: "You're signed out" })).toHaveCount(0);
+    expect((await signInOf(laptop)).token).toBe(first);
+    await laptop.context().unroute(renewal);
+    await expect.poll(async () => (await signInOf(laptop)).token, { timeout: 90_000 }).not.toBe(first);
     await laptop.reload();
     await expect(laptop.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
     await expect.poll(async () => (await signInOf(laptop)).token, { timeout: 30_000 }).not.toBe(first);
@@ -10379,6 +10394,7 @@ test("a device whose sign-in ended comes back through one still signed in, as th
     await phone.getByRole("button", { name: "Set a password…" }).click();
     const setting = phone.getByRole("dialog", { name: "Set a password" });
     await expect(setting.getByLabel("Current password")).toHaveCount(0);
+    await setting.getByRole("button", { name: "Use your recovery key" }).click();
     await setting.getByLabel("Recovery key").fill("not my recovery key");
     await setting.getByLabel("New password").fill("lantern harbour quiet 9");
     await setting.getByRole("button", { name: "Set password" }).click();
@@ -10394,6 +10410,15 @@ test("a device whose sign-in ended comes back through one still signed in, as th
     await third.page.getByLabel("Password").fill("lantern harbour quiet 9");
     await third.page.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(third.page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    // Where the passkey is, it sets one at once.
+    await settingsOf(ruth.page, "Privacy and security");
+    await ruth.page.getByRole("button", { name: "Change password…" }).click();
+    const byPasskey = ruth.page.getByRole("dialog", { name: "Change password" });
+    await byPasskey.getByRole("button", { name: "Use your passkey" }).click();
+    await byPasskey.getByLabel("New password").fill("meadow candle river 4");
+    await byPasskey.getByRole("button", { name: "Change", exact: true }).click();
+    await expect(byPasskey).toHaveCount(0, { timeout: 30_000 });
+    await closeSettings(ruth.page);
     // The passkey goes on working, and neither device was signed out.
     await says(ruth.page, "still here");
     await arrived(phone, "still here");

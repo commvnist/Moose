@@ -583,7 +583,14 @@ export type Request =
   /// `recovery`: the recovery key as typed, in place of `current`. Answers
   /// the recovery key where nobody saved it and this device couldn't keep a
   /// copy for `next`: string | null.
-  | { op: "changePassword"; current: string; next: string; recovery?: string }
+  /// `passkey`: one just used, as `passkeyAsk` asked, in place of either.
+  | {
+      op: "changePassword";
+      current: string;
+      next: string;
+      recovery?: string;
+      passkey?: { ceremony: string; credential: unknown; prfOutput: string | null; credentialId: string };
+    }
   /// Joins the community shown again, as `Screen.joinsAgain` says.
   | { op: "joinAgain" }
   /// This device's answer to password changes and sign-ins: they were the

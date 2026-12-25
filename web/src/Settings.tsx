@@ -1211,7 +1211,7 @@ export function KeptByBrowser() {
               : `Your browser can agree not to delete it, more likely once ${APP} is installed as an app or may show notifications.`
           }
         >
-          <button type="button" aria-label="Ask the browser to keep this device's data" onClick={() => void again()}>
+          <button type="button" aria-label="Ask my browser to keep this device's data" onClick={() => void again()}>
             Ask my browser
           </button>
         </Setting>
