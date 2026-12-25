@@ -23,8 +23,8 @@ import { stepAtStart, useBack } from "./ui/back";
 import { goToMessage, Keyboard, lastChannel, useChannelKeys, useWantedChannel } from "./Keyboard";
 import { useTitle } from "./title";
 import { APP } from "./name";
-import { isLoading, lacksNames } from "./names";
-import { GroupNameUnread, NamedAnew, NamesUnread } from "./NamesAnew";
+import { isLoading, isUnread, lacksNames } from "./names";
+import { GroupNameUnread, NamedAnew, NameHere, NamesUnread } from "./NamesAnew";
 import { CallAround, OpenedNotice, type Around } from "./Opened";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
@@ -2076,7 +2076,7 @@ function ElsewhereAccount({ code, onSignedIn }: { code: string; onSignedIn: () =
       if (!found) {
         setSilent(domain);
         setError(
-          `No Moose server answers at ${domain}. A Moose address looks like an e-mail address, but it isn't one: it's the name you sign in with, then your server's address. Settings › Account shows yours. If ${domain} is your server and it is private, go on.`,
+          `No Moose server answers at ${domain}. Your e-mail address doesn't work here. Your Moose address is your name, then your server: Settings › Account shows it. If ${domain} is your private server, go on.`,
         );
         return;
       }
@@ -2566,7 +2566,7 @@ function OutOfCommunity({
     banned: "You were banned from this community. No invite link works until someone who manages it lifts the ban.",
     out: "You're out of this community. To come back, ask someone in it for an invite link.",
     waiting:
-      "This device doesn't have your key for this community. Open Moose on a device where you're in it, and it opens here too. If none of your devices has it any more, ask someone in the community for a new invite link: it brings you back.",
+      "Open Moose on a device where you're in this community, and it opens here too. If you have no such device any more, ask someone there for a new invite link.",
     never: "To join it, ask someone in it for an invite link.",
   };
   const title = tab.out === "waiting" ? `${serverName(screen.host)} is waiting for its key` : tab.out === "never" ? `You're not in ${serverName(screen.host)}'s community` : `You're no longer in ${name ?? `${serverName(screen.host)}'s community`}`;
@@ -2849,7 +2849,9 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
             <section key={g.id ?? "loose"}>
               {g.name && g.id !== null && (
                 <h3 className="category">
-                  <span>{g.name}</span>
+                  <span>
+                    <NameHere name={g.name} />
+                  </span>
                   {manageChannels && (
                     <span className="row-actions">
                       <button
@@ -2885,7 +2887,9 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
                         <span className="sigil" aria-hidden="true">
                           {c.forum ? <ForumIcon size={16} /> : <HashIcon size={16} />}
                         </span>
-                        <span className="channel-name">{c.name}</span>
+                        <span className="channel-name">
+                          <NameHere name={c.name} />
+                        </span>
                         {c.forum && <span className="visually-hidden"> (forum)</span>}
                         {c.id !== channel?.id && screen.badges[c.id] && (
                           <>
@@ -3190,8 +3194,11 @@ function addressOf(home: HomeScreen, c: ConversationTab): string {
 /// and what ends that. With none left, apps of 0.10.0 let the device in only
 /// once its member has joined again.
 function listedToo(names: string[], conversation: boolean): string {
+/// Where messages wait for a key that this device lacks.
+const EARLIER = "Some messages can't be opened here yet. They show once another device that has them is online.";
+
   if (!names.length)
-    return `Waiting for the app of someone here to let this device in. If that takes more than a few minutes, ${conversation ? "leave this conversation and ask to be added again" : "leave this community and join again"}.`;
+    return `Someone's app is letting this device in. If that takes more than a few minutes, ${conversation ? "leave this conversation and ask to be added again" : "leave this community and join again"}.`;
   const them = names.join(" and ");
   return `This device is also on the device list of ${them}, so the apps of others here may not let it in. That ends once ${conversation ? `${them} is out of this conversation` : `whoever manages this community removes ${them}`}.`;
 }
@@ -3713,9 +3720,8 @@ function RefuseMove({ onClose }: { onClose: () => void }) {
       <Dialog key="kept" title="Your account stays" onClose={onClose}>
         <div className="stack">
           <p role="status">
-            People find you at the address you had, and every device signed in to your account is on it. One that isn't
-            keeps its messages, and asks. Now change your keys: until you do, whoever has a copy of them can do this again
-            and act as you.
+            Your old address is yours again. Now change your keys: until you do, whoever has a copy of them can do this again
+            and act as you. A device that isn't signed in keeps its messages, and asks.
           </p>
           <FormEnd action="Change keys…" onAction={() => setStage("keys")} cancel="Later" onCancel={onClose} />
         </div>
@@ -4117,12 +4123,12 @@ function Conversation({
   const settingUp = typeof awaits === "object"
     ? listedToo(awaits.by.map((id) => label(members.get(id))), conversation !== undefined)
     : screen.waiting.includes(channel.id)
-    ? "Waiting for someone else here to come online. Their app lets this device in, and then you can read and write."
+    ? "Messages show here once someone else in this chat is online. You can already write."
     : awaits === "ownDevice"
-      ? "Waiting for your other device to let this one in. If it isn't open, that takes a few seconds."
+      ? "Open Moose on your other device to see the messages here. You can already write."
       : awaits === "others"
-        ? "Waiting for the app of someone here to let this device in. That can take a minute."
-        : "Setting up encryption for this conversation…";
+        ? "Someone's app is letting this device in. That can take a minute. You can already write."
+        : "Getting this chat ready…";
   /// What an empty channel says: nothing of its start before its name came
   /// or while it has messages that this device can't open yet.
   const nothingHere = (start: string) =>
@@ -4131,7 +4137,7 @@ function Conversation({
       : !title && isLoading(channel.name)
         ? "Loading…"
         : screen.lacking.includes(channel.id)
-          ? "Earlier messages show here once another device that has them is open."
+          ? EARLIER
           : start;
   const [verifying, setVerifying] = useState(false);
   // The bots that read this channel, and the commands they list.
@@ -4470,7 +4476,7 @@ function Conversation({
     };
   }, [mayAttach]);
 
-  const here = title ?? `#${channel.name}`;
+  const here = title ?? (isUnread(channel.name) ? "this channel" : `#${channel.name}`);
   const pinCommon = { ...common, maySend: false, canDelete: false, takesBack: false, threads: threaded && !readOnly, people: false, pins: false, pinned: undefined, blocked: undefined };
 
   return (
@@ -4509,7 +4515,9 @@ function Conversation({
                     {channel.forum ? <ForumIcon size={20} /> : <HashIcon size={20} />}
                   </span>
                 )}
-                <span className="channel-name">{title ?? channel.name}</span>
+                <span className="channel-name">
+                  <NameHere name={title ?? channel.name} />
+                </span>
                 {peer && <VerifiedBadge identity={peer.identity} contacts={peer.contacts} />}
               </h1>
               {peer && <PeerStatus member={peer.member} known={peer.known} />}
@@ -4663,7 +4671,7 @@ function Conversation({
       <Told notice={screen.notice} />
       {!ready && channel.id in screen.awaits && messages.length + pending.length > 0 && (
         <p className="timer-line muted" role="status">
-          {settingUp}
+          {ready ? EARLIER : settingUp}
         </p>
       )}
       <TimerLine place={screen} />
