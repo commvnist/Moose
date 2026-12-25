@@ -243,15 +243,14 @@ export function PasskeysChanged({ home }: { home: HomeScreen }) {
 /// Signs out what the notices `ids` tell of, then says what is left to do.
 /// Closed before that, the question stands as before.
 function NotMe({ ids, home, keyHere, onClose }: { ids: number[]; home: HomeScreen; keyHere: boolean; onClose: () => void }) {
-  const [out, setOut] = useState(false);
+  const [out, setOut] = useState<"now" | "before" | null>(null);
   const { busy, error, run } = useRun();
   const signOut = () =>
     run(async () => {
-      await client.request({ op: "notMine", ids });
-      setOut(true);
+      setOut((await client.request<boolean>({ op: "notMine", ids })) ? "now" : "before");
     });
   useEffect(() => void signOut(), []);
-  if (out) return <ShutOut home={home} keyHere={keyHere} onDone={() => void seen(ids)} onClose={onClose} />;
+  if (out) return <ShutOut before={out === "before"} home={home} keyHere={keyHere} onDone={() => void seen(ids)} onClose={onClose} />;
   return (
     <Dialog title="Signing it out" onClose={onClose}>
       <div className="stack">

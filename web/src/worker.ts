@@ -30,6 +30,7 @@ import init, {
   link_open_as_signed_in,
   link_seal_to_new_device,
   link_seal_to_signed_in,
+  link_shown,
   mark_entry,
   mark_server,
   merge_entries,
@@ -164,7 +165,7 @@ import { cameraKind, lookInto, plainName, Uncleanable, withoutHidden } from "./h
 import { roomFor } from "./pictures";
 import { isRow, Reading } from "./reading";
 import { deletionKey, disappeared, emptied } from "./deletions";
-import { openCopies, openCopy, passwordOf, sealCopies, sealCopy, signInsIn, type RecoveryCopy, type SignInKey } from "./recoveryCopy";
+import { copyWaits, openCopies, openCopy, passwordOf, sealCopies, sealCopy, signInsIn, type RecoveryCopy, type SignInKey } from "./recoveryCopy";
 import { clockBehind, dueUntil, hadAt, hiddenUntil, isDue, sweep, type Timed } from "./expiry";
 import { editsMessage } from "./rich";
 import { judgeStarts, risen } from "./starts";
@@ -250,9 +251,6 @@ const GIVEN_MS = 10 * 60_000;
 /// How long a change of the password waits for another tab that holds the
 /// copies: then it goes on without one.
 const COPIES_WAIT_MS = 2_000;
-/// How long a copy may wait for the home to have the sign-in that opens it:
-/// an answer that was lost may have told of a change still to come.
-const COPY_WAITS_MS = 60 * 60_000;
 /// What the page of the Android app hands this worker (given.ts), on which
 /// every request waits; null elsewhere.
 const given =
@@ -12203,6 +12201,8 @@ interface PasswordRequest {
   device_key: string;
 }
 let passwordRequest: PasswordRequest | null = null;
+/// While this device asks for one, which the home doesn't know of yet.
+let askingPassword = false;
 
 /// Asks the home whether a new password waits, as a device on the account
 /// whose own sign-in is over; with `cancel` it is dropped.
@@ -12230,6 +12230,7 @@ async function cancelPassword() {
   if (!response || response.status === 401) return askWaiting(true);
   await refusal(response);
   passwordRequest = null;
+  void lookAtCopies().catch(copyFailed);
   push();
 }
 
@@ -12255,7 +12256,10 @@ async function readNotices() {
     if (!response.ok) return;
     const told = (await response.json()) as { notices: AccountNotice[]; request?: PasswordRequest | null };
     accountNotices = told.notices.filter((n) => !n.asked);
+    const waited = passwordRequest !== null;
     passwordRequest = told.request ?? null;
+    // It counts now, or was cancelled.
+    if (waited && !passwordRequest) void lookAtCopies().catch(copyFailed);
     // The first of that second, should there be more: the others are told.
     const own = accountNotices.filter((n) => n.kind === "sign-in" && !n.device_key && n.at === ownSignIn).at(-1);
     if (own) {
@@ -12290,21 +12294,42 @@ async function noticesSeen(ids: number[]) {
   }
 }
 
-/// Signs out what the notices `ids` tell of. A sign-in only names a device,
-/// whose key is public: one that never showed that key is ended alone, so
-/// that a stranger who named the person's own device doesn't have it removed.
-async function notMine(ids: number[]) {
+/// Signs out what the notices `ids` tell of; false where nothing of it was
+/// left. A sign-in only names a device, whose key is public: one that never
+/// showed that key is ended alone, so that a stranger who named the person's
+/// own device doesn't have it removed.
+async function notMine(ids: number[]): Promise<boolean> {
   const told = accountNotices.filter((n) => ids.includes(n.id));
-  const sessions = (await homeSessions()) ?? [];
+  // It may have been put on the account since this device last heard of it.
+  const current = saved && (await homeDocument(homeName(saved)));
+  if (!current) throw new Problem("Can't reach your server. Check your connection and try again.");
+  await adopt(current);
+  const sessions = await homeSessions();
+  if (!sessions) throw new Problem("Your server doesn't say where you're signed in. Whoever runs it needs to update it.");
+  const ended = new Set<number>();
+  const end = async (id: number) => {
+    if (ended.has(id)) return;
+    await refusal(await account("DELETE", `/v1/account/sessions/${id}`));
+    ended.add(id);
+  };
   const removing = new Set<string>();
   for (const n of told) {
     // Both were written in one step, at one time.
     const made = sessions.filter((s) => s.created === n.at && s.device_key === n.device_key && !s.current);
-    for (const s of made.filter((s) => !s.proved)) await refusal(await account("DELETE", `/v1/account/sessions/${s.id}`));
+    for (const s of made.filter((s) => !s.proved)) await end(s.id);
     const before = sessions.some((s) => s.proved && s.device_key === n.device_key && s.created < n.at);
     if (n.device_key && (made.length > 0 ? made.some((s) => s.proved) : !before)) removing.add(n.device_key);
   }
-  for (const d of saved ? devices(saved) : []) if (removing.has(d.device) && !d.current) await takeOff(d.device);
+  let out = 0;
+  for (const d of saved ? devices(saved) : []) {
+    if (d.current) removing.delete(d.device);
+    if (!removing.delete(d.device)) continue;
+    await takeOff(d.device);
+    out += 1;
+  }
+  // Not on the account: only signed in.
+  for (const s of sessions) if (s.device_key && removing.has(s.device_key) && !s.current) await end(s.id);
+  return out + ended.size > 0;
 }
 
 /// The account's sign-ins as its home lists them, the last used first; null
@@ -12410,14 +12435,20 @@ async function askPassword(next: string, current?: { pin: string } | { prf: stri
     const wrapped = wrap_for_password(saved.vaultKey, exportKey);
     const ordered = await signInsHere.order("password", upload, wrapped);
     if (!ordered) throw new Problem("Your home server can't do this yet. Whoever runs it needs to update it.");
+    // An unsaved recovery key kept here opens with that one too, once it
+    // counts. Before the home has it, whose answer may be lost.
+    askingPassword = true;
+    await tookSignIn({ exportKey }, { wrapped, asked: true });
     const asked = await account("POST", "/v1/account/password/request", { change: started.ceremony, upload, wrapped, ...ordered });
     await refusal(asked);
     passwordRequest = (await asked.json()) as PasswordRequest;
-    // An unsaved recovery key kept here opens with that one too, once it counts.
-    await tookSignIn({ exportKey }, { wrapped });
     push();
     return { due: passwordRequest.due };
   } finally {
+    if (askingPassword) {
+      askingPassword = false;
+      void lookAtCopies().catch(copyFailed);
+    }
     registration.free();
   }
 }
@@ -13049,8 +13080,9 @@ const signInsHere = new SignIns({
     const kept = (await store?.load().catch(() => null)) as Saved | null | undefined;
     return kept && saved && kept.home === saved.home && keysOf(kept).deviceSeed === keysOf(saved).deviceSeed ? kept.token : null;
   },
-  async take(kept) {
-    if (!saved) return;
+  async take(was, kept) {
+    // Another account may be signed in to here since.
+    if (saved?.token !== was) return;
     saved.token = kept.token;
     saved.signIn = kept;
     await persist();
@@ -13123,15 +13155,16 @@ function signOut(token: string): Promise<void> {
 // -- Linking a device ---------------------------------------------------------
 
 /// A link under way on this device: as the new device (`new`), with its
-/// one-time key, or as the signed-in device (`signedIn`), with the new
-/// device's key read from its link and this device's own one-time key.
+/// one-time key, or as the signed-in device (`signedIn`), with what the new
+/// device's link shows of its key, this device's own one-time key, and `peer`,
+/// what the new device sent since: its one-time key and its device's.
 type Linking =
   | { role: "new"; id: string; secret: string; public: string; signedIn: string | null; ended: boolean }
-  | { role: "signedIn"; id: string; newDevice: string; secret: string; public: string; tries: number; ended: boolean };
+  | { role: "signedIn"; id: string; shown: string; peer: { key: string; deviceKey: string } | null; secret: string; public: string; tries: number; ended: boolean };
 let linking: Linking | null = null;
 
-/// Wrong codes allowed before a link ends: each try gives a relay that
-/// swapped keys a 1 in 10,000 chance.
+/// Wrong codes allowed before a link ends. Whoever swapped keys has a 1 in
+/// 1,000,000 chance that the one shown is right (core `link`).
 const LINK_TRIES = 3;
 const LINK_GONE = "This link has expired or was used. Start again on the new device.";
 const LINK_GONE_CODE = "LINK_GONE";
@@ -13176,14 +13209,14 @@ async function relayGet(link: Linking, slot: number): Promise<string> {
   }
 }
 
-/// The link a new device shows: `https://{home}/link#{id}.{key}`.
-function parseLink(text: string): { host: string; id: string; key: string } | null {
+/// The link a new device shows: `https://{home}/link#{id}.{shown}`.
+function parseLink(text: string): { host: string; id: string; shown: string } | null {
   try {
     const url = new URL(splitDoor(text.trim()).url);
-    const [id, key, extra] = url.hash.slice(1).split(".");
-    if (url.pathname !== "/link" || !id || !key || extra !== undefined) return null;
-    if (!/^[A-Za-z0-9_-]{22}$/.test(id) || !/^[A-Za-z0-9_-]{43}$/.test(key)) return null;
-    return { host: url.host, id, key };
+    const [id, shown, extra] = url.hash.slice(1).split(".");
+    if (url.pathname !== "/link" || !id || !shown || extra !== undefined) return null;
+    if (!/^[A-Za-z0-9_-]{22}$/.test(id) || !/^[A-Za-z0-9_-]{43}$/.test(shown)) return null;
+    return { host: url.host, id, shown };
   } catch {
     return null;
   }
@@ -13197,12 +13230,13 @@ async function linkStart(): Promise<{ link: string; qr: string }> {
   const { id } = await api<{ id: string }>("/v1/link", {});
   const key = JSON.parse(link_key()) as { secret: string; public: string };
   linking = { role: "new", id, secret: key.secret, public: key.public, signedIn: null, ended: false };
-  const link = linkFor(`${location.protocol}//${location.host}/link#${id}.${key.public}`);
+  const link = linkFor(`${location.protocol}//${location.host}/link#${id}.${link_shown(key.public)}`);
   return { link, qr: qr_svg(link) };
 }
 
 /// As the new device: waits for the signed-in device's key, sends this
-/// device's key sealed to it, and returns the code to type there.
+/// device's keys sealed to it, and returns the code to type there. Not
+/// before: until then the link alone tells of this one's key.
 async function linkCode(): Promise<{ code: string }> {
   const link = linking;
   if (link?.role !== "new") throw new Problem("Start linking again.");
@@ -13213,7 +13247,7 @@ async function linkCode(): Promise<{ code: string }> {
   // that kept its account asks under a key made for this, and names its own
   // once it has the session (`linkAgain`).
   const { deviceKey } = saved ? (JSON.parse(new_device()) as { deviceKey: string }) : await pendingDevice();
-  await relayPut(link, 2, link_seal_to_signed_in(signedIn, JSON.stringify({ deviceKey })));
+  await relayPut(link, 2, link_seal_to_signed_in(signedIn, link.public, JSON.stringify({ deviceKey })));
   return { code: link_code(link.public, signedIn) };
 }
 
@@ -13355,7 +13389,8 @@ async function linkAccept(text: string): Promise<{ address: string }> {
   const link: Linking = {
     role: "signedIn",
     id: parsed.id,
-    newDevice: parsed.key,
+    shown: parsed.shown,
+    peer: null,
     secret: key.secret,
     public: key.public,
     tries: 0,
@@ -13373,7 +13408,7 @@ async function linkOpen(text: string) {
   if (!parsed || parsed.host !== location.host) throw new Problem(LINK_GONE);
   if (linking) linking.ended = true;
   const key = JSON.parse(link_key()) as { secret: string; public: string };
-  const link: Linking = { role: "signedIn", id: parsed.id, newDevice: parsed.key, secret: key.secret, public: key.public, tries: 0, ended: false };
+  const link: Linking = { role: "signedIn", id: parsed.id, shown: parsed.shown, peer: null, secret: key.secret, public: key.public, tries: 0, ended: false };
   linking = link;
   await relayPut(link, 1, key.public);
 }
@@ -13384,8 +13419,7 @@ async function linkOpen(text: string) {
 async function linkByPasskey(code: string, ceremony: string, passkey: { credential: unknown; prfOutput: string | null; credentialId: string }) {
   const link = linking;
   if (link?.role !== "signedIn") throw new Problem(LINK_GONE, "LINK_ENDED");
-  codeMatches(link, code);
-  const deviceKey = await deviceLinked(link);
+  const deviceKey = await deviceLinked(link, code);
   const session = await api<{ token: string; name: string }>("/v1/account/passkey/login/finish", {
     ceremony,
     credential: passkey.credential,
@@ -13403,9 +13437,21 @@ async function linkByPasskey(code: string, ceremony: string, passkey: { credenti
   await sendLinked(link, { token: session.token, name: session.name, vaultKey });
 }
 
-/// Refuses `code` unless it is the one the new device shows.
-function codeMatches(link: Extract<Linking, { role: "signedIn" }>, code: string) {
-  if (code.trim() === link_code(link.newDevice, link.public)) return;
+/// The key of the device that shows the link. Refuses `code` unless it is the
+/// one that device shows.
+async function deviceLinked(link: Extract<Linking, { role: "signedIn" }>, code: string): Promise<string> {
+  if (!link.peer) {
+    const sealed = await relayGet(link, 2);
+    try {
+      const { key, text } = JSON.parse(link_open_as_signed_in(link.secret, link.shown, sealed)) as { key: string; text: string };
+      link.peer = { key, deviceKey: (JSON.parse(text) as { deviceKey: string }).deviceKey };
+    } catch {
+      link.ended = true;
+      linking = null;
+      throw new Problem(LINK_GONE, "LINK_ENDED");
+    }
+  }
+  if (code.replace(/\s/g, "") === link_code(link.peer.key, link.public)) return link.peer.deviceKey;
   link.tries += 1;
   if (link.tries >= LINK_TRIES) {
     link.ended = true;
@@ -13415,20 +13461,10 @@ function codeMatches(link: Extract<Linking, { role: "signedIn" }>, code: string)
   throw new Problem("That code doesn't match the one on your other device. Check it and type it again.");
 }
 
-/// The key of the device that shows the link.
-async function deviceLinked(link: Extract<Linking, { role: "signedIn" }>): Promise<string> {
-  const sealed = await relayGet(link, 2);
-  try {
-    return (JSON.parse(link_open_as_signed_in(link.secret, sealed)) as { deviceKey: string }).deviceKey;
-  } catch {
-    throw new Problem(LINK_GONE);
-  }
-}
-
 /// Sends the new device its account, sealed to its one-time key.
 async function sendLinked(link: Extract<Linking, { role: "signedIn" }>, account: LinkedAccount) {
   try {
-    await relayPut(link, 3, link_seal_to_new_device(link.newDevice, JSON.stringify(account)));
+    await relayPut(link, 3, link_seal_to_new_device(link.peer!.key, JSON.stringify(account)));
   } catch (e) {
     // The relay surely kept nothing: end the session no one received. On
     // any other failure it may have, so the session stays for the new
@@ -13446,8 +13482,7 @@ async function linkConfirm(code: string) {
   const link = linking;
   if (link?.role !== "signedIn") throw new Problem("Open the new device's link again.");
   if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device to link another.");
-  codeMatches(link, code);
-  const deviceKey = await deviceLinked(link);
+  const deviceKey = await deviceLinked(link, code);
   const seen = await vaultSeen();
   await proveSession();
   // A home up to 0.15.2 asks for no signature.
@@ -14473,6 +14508,14 @@ async function copiesHere(): Promise<void> {
   copies = ((kept && (await openCopies(kept, deviceSeed))) ?? []).filter((c) => c.recovery === recovery);
 }
 
+/// The password that waits at the home: null for none, undefined where the
+/// home doesn't say.
+async function waitingPassword(token: string): Promise<PasswordRequest | null | undefined> {
+  const response = await authed(token, "GET", "/v1/account/notices");
+  if (!response.ok) return undefined;
+  return ((await response.json()) as { request?: PasswordRequest | null }).request ?? null;
+}
+
 /// Reads the copies, and asks the home which sign-in the account has: the
 /// one that opens with it is kept alone. Where none does, none is deleted.
 async function lookAtCopies(): Promise<void> {
@@ -14480,9 +14523,12 @@ async function lookAtCopies(): Promise<void> {
   push();
   const token = saved?.token;
   if (!token || copies.length === 0) return;
+  // Asked first: one that counts by now is among the sign-ins then. Unknown,
+  // as at a home that doesn't answer, it stands.
+  const stands = askingPassword || (copies.some((c) => c.asked) && (await waitingPassword(token)) !== null);
   const now = await signInsIn(await vaultItems(token));
   const fits = (c: RecoveryCopy) => now.includes(c.by);
-  await changeCopies((kept) => (kept.some(fits) ? kept.filter((c) => fits(c) || Date.now() - c.at < COPY_WAITS_MS) : kept));
+  await changeCopies((kept) => (kept.some(fits) ? kept.filter((c) => fits(c) || copyWaits(c, stands)) : kept));
   copiesOpen = copies.some(fits);
   const ended = copyEnded();
   if (copiesOpen) delete saved?.copyEnded;
@@ -14495,8 +14541,9 @@ async function lookAtCopies(): Promise<void> {
 /// still unsaved gets a copy that this opens. `how.key`: the recovery key
 /// where it isn't kept here. `how.wrapped`: the vault key as the password
 /// wraps it, where the home is only about to take that; copies that open
-/// with what it has now stay beside it. Saved meanwhile, none is made.
-async function tookSignIn(key: SignInKey, how: { key?: string; wrapped?: string } = {}): Promise<void> {
+/// with what it has now stay beside it. `how.asked`: that only counts in some
+/// days. Saved meanwhile, none is made.
+async function tookSignIn(key: SignInKey, how: { key?: string; wrapped?: string; asked?: boolean } = {}): Promise<void> {
   if (!how.wrapped) holdSignIn(key);
   const kept = how.key ?? unsavedRecovery();
   if (!saved?.token || !kept) return;
@@ -14511,7 +14558,7 @@ async function tookSignIn(key: SignInKey, how: { key?: string; wrapped?: string 
       if (unwrap_for_password(wrapped, key.exportKey) !== saved.vaultKey) return;
       by = await passwordOf(wrapped);
     }
-    const copy = sealCopy(kept, recovery, by, key);
+    const copy = sealCopy(kept, recovery, by, key, how.asked);
     let made = false;
     await changeCopies(
       (was) => {
@@ -16424,8 +16471,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       await noticesSeen(request.ids);
       return null;
     case "notMine":
-      await notMine(request.ids);
-      return null;
+      return notMine(request.ids);
     case "signIns":
       return signIns();
     case "endSignIn":

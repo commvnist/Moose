@@ -16,8 +16,9 @@ export interface SignInHands {
   now(): { token: string | null; kept?: SignInKept; device: string } | null;
   /// The token another tab may have kept for the same account meanwhile.
   stored(): Promise<string | null>;
-  /// Takes `kept.token` as the account's, and keeps it.
-  take(kept: SignInKept): Promise<void>;
+  /// Takes `kept.token` in place of `was` as the account's, and keeps it; not
+  /// where the account's token isn't `was` any more.
+  take(was: string, kept: SignInKept): Promise<void>;
   /// This device's order signed over a challenge of the home's.
   sign(order: string, subject: string, wrapped: string, challenge: string): string;
   post(path: string, body: unknown): Promise<Response>;
@@ -50,7 +51,7 @@ export class SignIns {
   constructor(private readonly hands: SignInHands) {
     this.channel.onmessage = ({ data: { was, kept } }: MessageEvent<{ was: string; kept: SignInKept }>) => {
       this.next.set(was, kept.token);
-      if (this.hands.now()?.token === was) void this.hands.take(kept);
+      if (this.hands.now()?.token === was) void this.hands.take(was, kept);
     };
   }
 
@@ -85,7 +86,7 @@ export class SignIns {
     const now = this.hands.now();
     if (!now?.token) return;
     const kept = this.kept(now.token);
-    if (kept !== now.kept) await this.hands.take(kept);
+    if (kept !== now.kept) await this.hands.take(now.token, kept);
     if (Date.now() - kept.renewed > RENEW_AFTER_MS) await this.renew(now.token);
   }
 
@@ -110,7 +111,7 @@ export class SignIns {
     const last = this.current(token);
     if (last !== token) return last;
     const kept = this.kept(token);
-    if (this.hands.strict() && Date.now() - kept.at > STRICT_LAST_MS) return null;
+    if (this.lapsed(kept)) return null;
     if (this.refused?.token === token && Date.now() - this.refused.at < REFUSED_MS) return null;
     // One tab at a time: a renewal ends the token before it.
     return navigator.locks.request("moose-sign-in", async () => {
@@ -138,15 +139,21 @@ export class SignIns {
   private async took(was: string, kept: SignInKept) {
     this.next.set(was, kept.token);
     this.channel.postMessage({ was, kept });
-    await this.hands.take(kept);
+    await this.hands.take(was, kept);
   }
 
   close() {
     this.channel.close();
   }
 
-  /// Whether the home said that this device's sign-in with `token` is over.
+  /// Whether the person wants the password again before `kept` goes on.
+  private lapsed(kept: SignInKept): boolean {
+    return this.hands.strict() && Date.now() - kept.at > STRICT_LAST_MS;
+  }
+
+  /// Whether this device's sign-in with `token`, which the home refused, isn't
+  /// renewed any more.
   over(token: string): boolean {
-    return this.refused?.token === token;
+    return this.refused?.token === token || this.lapsed(this.kept(token));
   }
 }

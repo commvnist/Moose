@@ -740,7 +740,8 @@ function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
 /// Takes a device off that was on the account before this one, or erases
 /// one already `off`: only the recovery key has it delete what it kept,
 /// since whoever learned the password could be on this one.
-export function RemoveEarlier({ device, name, off, onClose }: { device: string; name: string; off: boolean; onClose: () => void }) {
+/// `first`: done before that, as the person chose.
+export function RemoveEarlier({ device, name, off, first, onClose }: { device: string; name: string; off: boolean; first?: () => Promise<void>; onClose: () => void }) {
   const [recovery, setRecovery] = useState("");
   const { busy, error, run } = useRun();
   const erases = off || recovery.trim() !== "";
@@ -751,6 +752,7 @@ export function RemoveEarlier({ device, name, off, onClose }: { device: string; 
         onSubmit={(event) => {
           event.preventDefault();
           void run(async () => {
+            await first?.();
             await client.request({ op: off ? "eraseOther" : "removeDevice", device, recovery });
             onClose();
           });

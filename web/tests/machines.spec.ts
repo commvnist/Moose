@@ -235,6 +235,33 @@ test("the desktop app says that its disk is nearly full, once until there is muc
   await expect(line).toBeVisible();
 });
 
+test("a sign-in that may not be the person's goes before a full disk, and what is put off lets that show", async ({ page }) => {
+  await page.addInitScript(() => {
+    const freeSpace = async () => ({ bytes: 8e8 });
+    (globalThis as unknown as { mooseDesktop: unknown }).mooseDesktop = { onMuteKey: () => () => {}, setMuteKey: async () => true, freeSpace };
+  });
+  const disk = page.getByRole("region", { name: "This computer's disk" });
+  const at = Math.floor(Date.now() / 1000);
+  const first = screen();
+  const home = first.home!;
+  await open(page, { ...first, home: { ...home, newSignIns: { ids: [1], at, device: "Chrome on Linux" } } });
+  const signIn = page.getByRole("region", { name: "New sign-in" });
+  await expect(signIn).toContainText("Was this you?");
+  await expect(disk).toHaveCount(0);
+  // Also where the chat has a warning of its own.
+  await show(page, { warning: "Your server gave this device an older copy." });
+  await expect(signIn).toBeVisible();
+  await show(page, { warning: null, home });
+  await expect(disk).toBeVisible();
+  await show(page, { home: { ...home, passwordWaiting: { at, due: at + 3 * 86400, mine: true, device: null } } });
+  const waiting = page.getByRole("region", { name: "Your new password" });
+  await expect(waiting).toBeVisible();
+  await expect(disk).toHaveCount(0);
+  await waiting.getByRole("button", { name: "Later" }).click();
+  await expect(waiting).toHaveCount(0);
+  await expect(disk).toBeVisible();
+});
+
 test("a channel says whom it waits for, also once something is written there", async ({ page }) => {
   const own = "Waiting for your other device to let this one in. If it isn't open, that takes a few seconds.";
   const setting = "Setting up encryption for this conversation…";

@@ -15,6 +15,8 @@ export interface RecoveryCopy {
   sealed: string;
   /// When it was made (Unix ms).
   at: number;
+  /// The password that opens it only counts in some days, if nobody objects.
+  asked?: true;
 }
 
 /// All copies kept, sealed under a key of this device's own, so that they
@@ -45,7 +47,18 @@ export async function signInsIn(items: { item: string; ciphertext: string }[]): 
   return [...items.map((i) => i.item).filter((item) => item.startsWith(PASSKEYS)), ...(wrapped ? [await passwordOf(wrapped.ciphertext)] : [])];
 }
 
-export function sealCopy(key: string, recovery: string, by: string, given: SignInKey): RecoveryCopy {
+/// How long a copy may wait for the home to have the sign-in that opens it:
+/// an answer that was lost may have told of a change still to come.
+const WAITS_MS = 60 * 60_000;
+
+/// Whether `copy`, which no sign-in of the account opens now, may still be
+/// opened by one to come. `stands`: a password that was asked for waits, or
+/// the home didn't say.
+export function copyWaits(copy: Pick<RecoveryCopy, "at" | "asked">, stands: boolean): boolean {
+  return copy.asked ? stands : Date.now() - copy.at < WAITS_MS;
+}
+
+export function sealCopy(key: string, recovery: string, by: string, given: SignInKey, asked = false): RecoveryCopy {
   const own = vault_key();
   return {
     recovery,
@@ -53,6 +66,7 @@ export function sealCopy(key: string, recovery: string, by: string, given: SignI
     wrap: "exportKey" in given ? wrap_for_password(own, given.exportKey) : wrap_for_passkey(own, given.prfOutput, given.credentialId),
     sealed: vault_seal(own, PLACE, new TextEncoder().encode(key)),
     at: Date.now(),
+    ...(asked && { asked }),
   };
 }
 

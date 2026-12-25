@@ -48,10 +48,11 @@ export interface NoticeItem {
 /// Which goes first within a level. Those not named come after, as they came.
 const ORDER = [
   "storage",
-  "signed-out",
+  // Someone else may be taking the account, and there is only so long.
+  "password-reset",
   "keys-heard",
   "moved",
-  "password-reset",
+  "signed-out",
   "password-changed",
   "passkey-added",
   "passkey-removed",
@@ -59,6 +60,10 @@ const ORDER = [
   "forgets-unvisited",
   "recovery-key",
 ];
+
+/// Those that ask whether something done to the account was the person's.
+const OF_ACCOUNT = ["password-reset", "password-changed", "passkey-added", "passkey-removed", "new-sign-in"];
+export const ofAccount = (item: NoticeItem) => OF_ACCOUNT.includes(item.id);
 
 /// What was put off, and which tips were read, on this device.
 interface PutOff {

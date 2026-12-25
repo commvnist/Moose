@@ -552,7 +552,8 @@ export type Request =
   /// person's own.
   | { op: "noticesSeen"; ids: number[] }
   /// The sign-ins these notices tell of weren't the person's: signs each out,
-  /// and takes the device it added off the account. The notices stay.
+  /// and takes the device it added off the account; answers false where nothing of
+  /// it was left. The notices stay.
   | { op: "notMine"; ids: number[] }
   /// Asks for the password `next` without the old one, which counts three
   /// days later unless somebody objects; answers when. `current` proves this
@@ -1667,9 +1668,6 @@ export interface AccountChange {
 /// this device can't read now.
 export type Deleted = { deleted: true; listing: string[] } | { deleted: false; unread: string[] };
 
-/// Where the account is signed in, as its home says. `device`, where that
-/// sign-in showed that it is this one; else it only `claims` to be one of
-/// the account's devices, or names none that is. Times in seconds.
 /// What shows that the person has a way into their account.
 export type WayIn =
   | { password: string }
@@ -1682,6 +1680,9 @@ export interface OwnPasskeys {
   password: boolean;
 }
 
+/// Where the account is signed in, as its home says. `device`, where that
+/// sign-in showed that it is this one; else it only `claims` to be one of
+/// the account's devices, or names none that is. Times in seconds.
 export interface SignedIn {
   id: number;
   device: string | null;

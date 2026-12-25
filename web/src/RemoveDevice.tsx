@@ -32,7 +32,7 @@ export function RemoveDevice({
   const [has, setHas] = useState(true);
   /// The devices it signed in, which whoever had it may hold.
   const [linked, setLinked] = useState<{ device: string; name: string }[]>([]);
-  const [withLinked, setWithLinked] = useState(true);
+  const [withLinked, setWithLinked] = useState(false);
   const { busy, error, run } = useRun();
   useEffect(() => {
     client.request<SignedIn[] | null>({ op: "signIns" }).then(
@@ -43,12 +43,15 @@ export function RemoveDevice({
       (e: unknown) => console.warn("moose: the devices it signed in aren't known:", e),
     );
   }, []);
-  if (step === "earlier") return <RemoveEarlier device={device} name={name} off={false} onClose={onClose} />;
+  const also = async () => {
+    if (withLinked) for (const one of linked) await client.request({ op: "removeDevice", device: one.device });
+  };
+  if (step === "earlier") return <RemoveEarlier device={device} name={name} off={false} first={also} onClose={onClose} />;
   if (step === "lost") return <ShutOut lost={name} erases={erases} home={home} keyHere={keyHere} onClose={onClose} />;
   const remove = (still: boolean) => {
     setHas(still);
     void run(async () => {
-      if (withLinked) for (const one of linked) await client.request({ op: "removeDevice", device: one.device });
+      await also();
       await client.request({ op: "removeDevice", device });
       if (still) onClose();
       else setStep("lost");

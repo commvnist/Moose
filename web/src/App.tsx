@@ -44,6 +44,7 @@ import { useListsHere } from "./ui/listsHere";
 import { MoveTo, useMove } from "./ui/MoveTo";
 import { Notice, Told, say } from "./ui/Notice";
 import { NoticeBar, NoticeDialogs } from "./NoticeBar";
+import { ofAccount, useShownNotice } from "./notices";
 import {
   Cancelled,
   NoPrf,
@@ -2358,6 +2359,7 @@ function Shell({
   }, [invited?.confirmed, taken]);
   useUnreadSound(screen);
   useCallSounds();
+  const noticed = useShownNotice();
   const lowRoom = useLowRoom();
   const trouble = useServerTrouble(screen.home?.hostState);
   const noPassword = useNoPassword(screen.home);
@@ -2376,8 +2378,11 @@ function Shell({
   return (
     <div className="shell">
       <LastSight screen={screen} />
-      {/* Seen also where this device is signed out: any device can object. */}
-      {(screen.home?.passwordWaiting && !screen.home.passwordWaiting.mine && <NoticeBar />) ||
+      {/* What may be somebody else's doing goes first, also where this device
+          is signed out: any device can object. */}
+      {noticed && (noticed.level === "act" || ofAccount(noticed)) ? (
+        <NoticeBar />
+      ) : (
         (lost && <ChangeLost client={client} text={lost} conversation={conversation?.key} />) ||
         // One at a time over the chat: a warning there goes first.
         (!screen.warning &&
@@ -2385,7 +2390,8 @@ function Shell({
             (screen.home?.lockLeft && <LockLeft />) ||
             (lowRoom !== null && <LowRoom free={lowRoom} />) ||
             (trouble && <ServerTrouble state={screen.home!.hostState!} trouble={trouble} />) ||
-            (noPassword && <NoPassword home={screen.home!} />) || <NoticeBar />))}
+            (noPassword && <NoPassword home={screen.home!} />) || <NoticeBar />))
+      )}
       <ServerRail screen={screen} onAdd={() => setAdding(true)} />
       {screen.atHome && screen.home ? (
         <Home home={screen.home} screen={screen} />

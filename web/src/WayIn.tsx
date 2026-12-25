@@ -17,11 +17,12 @@ export function useWayIn(noPassword: boolean) {
     void passkeysLikely().then((likely) => setPasskeys(likely && !inApp));
   }, []);
   const kind = chosen ?? (!noPassword ? "password" : passkeys ? "passkey" : "recovery");
-  const others: [Kind, string][] = [
+  const ways: [Kind, string][] = [
     ...(noPassword ? [] : [["password", "your password"] as [Kind, string]]),
     ...(passkeys ? [["passkey", "your passkey"] as [Kind, string]] : []),
     ["recovery", "your recovery key"],
   ];
+  const others = ways.filter(([k]) => k !== kind);
   return {
     ready: kind === "passkey" || !!typed.trim(),
     /// Asks the browser for the passkey, where that is the one.
@@ -56,11 +57,10 @@ export function useWayIn(noPassword: boolean) {
             />
           </label>
         )}
-        <p className="fine">
-          Or use{" "}
-          {others
-            .filter(([k]) => k !== kind)
-            .map(([k, name], i) => (
+        {others.length > 0 ? (
+          <p className="fine">
+            Or use{" "}
+            {others.map(([k, name], i) => (
               <span key={k}>
                 {i > 0 && " or "}
                 <button
@@ -76,8 +76,11 @@ export function useWayIn(noPassword: boolean) {
                 </button>
               </span>
             ))}
-          .
-        </p>
+            .
+          </p>
+        ) : (
+          <p className="fine">Don't have it? Set a password first, under Settings › Account.</p>
+        )}
       </div>
     ),
   };

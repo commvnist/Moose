@@ -141,7 +141,7 @@ export function ChangePassword({ home, onChanged, onClose }: { home: HomeScreen;
       setBusy(false);
     }
   }
-  if (asking) return <AskPassword names={needs?.names ?? []} onDone={onChanged} onClose={onClose} />;
+  if (asking) return <AskPassword home={home} names={needs?.names ?? []} onDone={onChanged} onClose={onClose} />;
   return (
     <Dialog title={first ? "Set a password" : "Change password"} onClose={onClose}>
       <form className="stack" onSubmit={(e) => void submit(e)}>
@@ -193,6 +193,15 @@ export function ChangePassword({ home, onChanged, onClose }: { home: HomeScreen;
             {first && needs.keyHere && <small className="muted">{KEY_HERE}</small>}
           </label>
         )}
+        {first && (
+          <p className="fine">
+            Don't have it?{" "}
+            <button type="button" className="link" disabled={busy} onClick={() => setAsking(true)}>
+              Set a password with this device
+            </button>
+            , which takes three days.
+          </p>
+        )}
         <label>
           <span>New password</span>
           <input
@@ -227,7 +236,7 @@ export function ChangePassword({ home, onChanged, onClose }: { home: HomeScreen;
 /// that has long been on the account: it counts after three days, so that the
 /// other devices can object. This device's lock is asked for, as somebody may
 /// have found it open.
-function AskPassword({ names, onDone, onClose }: { names: string[]; onDone?: () => void; onClose: () => void }) {
+function AskPassword({ home, names, onDone, onClose }: { home: HomeScreen; names: string[]; onDone?: () => void; onClose: () => void }) {
   const [next, setNext] = useState("");
   const [lock, setLock] = useState<LockState | null>(null);
   const [pin, setPin] = useState("");
@@ -259,7 +268,7 @@ function AskPassword({ names, onDone, onClose }: { names: string[]; onDone?: () 
         <div className="stack">
           <p role="status">It counts from {full(due)} on. Keep this device signed in until then.</p>
           <p>
-            Your other devices are told now, and any of them can cancel it. If it is cancelled and you didn't do that, a device you removed may
+            {others(home) > 0 && "Your other devices are told now, and any of them can cancel it. "}If it is cancelled and you didn't do that, a device you removed may
             still know your account's keys. Only "Change keys" ends that, with your recovery key.
           </p>
           <FormEnd action="OK" onAction={onClose} />
@@ -271,8 +280,8 @@ function AskPassword({ names, onDone, onClose }: { names: string[]; onDone?: () 
     <Dialog title="Set a new password" onClose={onClose}>
       <form className="stack" onSubmit={(e) => void submit(e)}>
         <p>
-          It counts after three days. Every device of yours is told and can cancel it, and so does signing in with the old password. That
-          keeps a thief with one of your devices out.
+          It counts after three days, unless someone signs in with your {home.noPassword ? "passkey" : "old password"} before that.
+          {others(home) > 0 && " Your other devices are told and can cancel it, so you can stop someone who has only one of them."}
         </p>
         <p className="fine">This doesn't bring back a lost recovery key.</p>
         {lock?.pin && (

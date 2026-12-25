@@ -12,10 +12,11 @@ import { FormEnd } from "./ui/FormEnd";
 
 /// `lost`: the name of a device the person no longer has; without it, a
 /// stranger had signed in. `erases`: the lost one deletes what it kept once
-/// it is online. `onDone`: the person went as far as they could.
+/// it is online. `before`: the stranger's sign-in was over already. `onDone`: the person went as far as they could.
 export function ShutOut({
   lost,
   erases,
+  before,
   home,
   keyHere,
   onDone,
@@ -23,6 +24,7 @@ export function ShutOut({
 }: {
   lost?: string;
   erases?: boolean;
+  before?: boolean;
   home: HomeScreen;
   keyHere: boolean;
   onDone?: () => void;
@@ -37,7 +39,7 @@ export function ShutOut({
   if (step === "password") return <ChangePassword home={home} onChanged={onDone} onClose={onClose} />;
   if (step === "ask") {
     return (
-      <Dialog title={lost ? "It's signed out. Make new keys too?" : "It's signed out. Do you have your recovery key?"} onClose={onClose}>
+      <Dialog title={lost ? "It's signed out. Make new keys too?" : `${before ? "That sign-in is over already" : "It's signed out"}. Do you have your recovery key?`} onClose={onClose}>
         <div className="stack">
           <p>
             {lost

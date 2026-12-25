@@ -2187,7 +2187,7 @@ test.describe.serial("a community from its setup link", () => {
     await erin.goto(await laptopLink.inputValue());
     const linkDialog = erin.getByRole("dialog", { name: "Link a device" });
     const laptopCode = erinLaptop.locator(".link-code");
-    await expect(laptopCode).toHaveText(/^\d{4}$/, { timeout: 30_000 });
+    await expect(laptopCode).toHaveText(/^\d{6}$/, { timeout: 30_000 });
     await linkDialog.getByLabel("Code shown on the new device").fill((await laptopCode.textContent())!);
     await linkDialog.getByRole("button", { name: "Link device" }).click();
     await expect(linkDialog.getByRole("status")).toHaveText("Now press Sign in on the new device.", { timeout: 30_000 });
@@ -2637,7 +2637,7 @@ test.describe.serial("a community from its setup link", () => {
     await dialog.getByRole("button", { name: "Continue" }).click();
     await expect(dialog.getByRole("note")).toContainText(`bea@${DOMAIN_B}:${PORT_B}`, { timeout: 30_000 });
     const shown = fresh.locator(".link-code");
-    await expect(shown).toHaveText(/^\d{4}$/, { timeout: 30_000 });
+    await expect(shown).toHaveText(/^\d{6}$/, { timeout: 30_000 });
     const firstCode = (await shown.textContent())!;
     const wrong = (n: number) => String((Number(firstCode) + n) % 10_000).padStart(4, "0");
     for (const n of [1, 2]) {
@@ -2663,7 +2663,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(bea).toHaveURL(`${ORIGIN_B}/`);
     dialog = bea.getByRole("dialog", { name: "Link a device" });
     await expect(dialog.getByRole("note")).toContainText(`bea@${DOMAIN_B}:${PORT_B}`, { timeout: 30_000 });
-    await expect(shown).toHaveText(/^\d{4}$/, { timeout: 30_000 });
+    await expect(shown).toHaveText(/^\d{6}$/, { timeout: 30_000 });
     await dialog.getByLabel("Code shown on the new device").fill((await shown.textContent())!);
     await dialog.getByRole("button", { name: "Link device" }).click();
     await expect(dialog.getByRole("status")).toHaveText("Now press Sign in on the new device.", { timeout: 30_000 });
@@ -2721,7 +2721,7 @@ test.describe.serial("a community from its setup link", () => {
     );
     await bea.goto(await linkField.inputValue());
     await expect(dialog.getByRole("note")).toContainText(`bea@${DOMAIN_B}:${PORT_B}`, { timeout: 30_000 });
-    await expect(shown).toHaveText(/^\d{4}$/, { timeout: 30_000 });
+    await expect(shown).toHaveText(/^\d{6}$/, { timeout: 30_000 });
     await dialog.getByLabel("Code shown on the new device").fill((await shown.textContent())!);
     await dialog.getByRole("button", { name: "Link device" }).click();
     await expect(dialog.getByRole("status")).toHaveText("Now press Sign in on the new device.", { timeout: 30_000 });
@@ -8284,6 +8284,12 @@ test("a forgotten password is replaced from a signed-in device after three days,
     await expect(asked).toHaveCount(0);
     await laptop.getByRole("button", { name: "OK" }).click();
     await closeSettings(laptop);
+    // The recovery key here opens with it too, once it counts, and not if it
+    // is cancelled.
+    const { identity, recovery } = (await keptAccount(laptop)) as { identity: string; recovery: string };
+    const { deviceSeed } = JSON.parse(identity) as { deviceSeed: string };
+    const copies = async () => (await copiesBy(laptop, deviceSeed))?.length;
+    expect(await copies()).toBe(2);
     const told = phone.getByRole("region", { name: "Someone asked for a new password" });
     await expect(told).toContainText("asked for a new password for your account.", { timeout: 30_000 });
     await screen(phone, "95-password-asked");
@@ -8293,6 +8299,7 @@ test("a forgotten password is replaced from a signed-in device after three days,
     await expect(told).toHaveCount(0, { timeout: 30_000 });
     await expect(laptop.getByRole("region", { name: "Your new password" })).toHaveCount(0, { timeout: 30_000 });
     expect(sql("SELECT count(*) FROM password_requests")).toBe("0");
+    await expect.poll(copies, { timeout: 30_000 }).toBe(1);
     // Asked again, and nobody objects. A device long signed out hears of it too.
     await ask("lantern harbour quiet 9");
     await laptop.getByRole("button", { name: "OK" }).click({ timeout: 30_000 });
@@ -8300,6 +8307,14 @@ test("a forgotten password is replaced from a signed-in device after three days,
     sql("DELETE FROM account_sessions WHERE id = (SELECT max(id) FROM account_sessions)");
     await phone.reload();
     await expect(told).toBeVisible({ timeout: 60_000 });
+    // Two hours and a start of the app later the copy waits still.
+    await copiesBy(laptop, deviceSeed, 2 * 3600 * 1000);
+    const looked = laptop.waitForResponse((r) => new URL(r.url()).pathname === "/v1/account/vault");
+    await laptop.reload();
+    await looked;
+    await expect(laptop.getByRole("region", { name: "Your new password" })).toBeVisible({ timeout: 30_000 });
+    await laptop.waitForTimeout(1_000);
+    expect(await copies()).toBe(2);
     sql("UPDATE password_requests SET due_at = now() - interval '1 second'");
     await fresh.goto(origin);
     await fresh.getByRole("button", { name: "Forgot your password?" }).click({ timeout: 30_000 });
@@ -8314,6 +8329,11 @@ test("a forgotten password is replaced from a signed-in device after three days,
     await fresh.getByLabel("Password").fill("lantern harbour quiet 9");
     await fresh.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(fresh.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    await changeKept(laptop, { set: { recoveryMadeAt: Date.now() - 31 * DAYS } });
+    await expect(laptop.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    expect((await keptAccount(laptop)).recovery).toBeNull();
+    expect(await keyBy(laptop, "lantern harbour quiet 9")).toBe(recovery);
+    expect(await copies()).toBe(1);
   } finally {
     await context.close();
     await end();
@@ -8387,11 +8407,11 @@ test("an app, which can't use passkeys, is signed in with one by the browser, on
     await web.goto(link);
     await expect(web.getByRole("heading", { name: "Sign in the app with your passkey" })).toBeVisible({ timeout: 30_000 });
     const code = inApp.locator(".link-code");
-    await expect(code).toHaveText(/^\d{4}$/, { timeout: 30_000 });
+    await expect(code).toHaveText(/^\d{6}$/, { timeout: 30_000 });
     await screen(web, "99-passkey-for-app");
     await phones(web, web.locator("main, body").first(), "99-phone-passkey-for-app");
     const right = (await code.textContent())!;
-    await web.getByLabel("The code the app shows").fill(right === "0000" ? "0001" : "0000");
+    await web.getByLabel("The code the app shows").fill(right === "000000" ? "000001" : "000000");
     await web.getByRole("button", { name: "Use your passkey" }).click();
     await expect(web.getByRole("alert")).toContainText("That code doesn't match", { timeout: 30_000 });
     expect(sql("SELECT count(*) FROM account_sessions")).toBe(before);
@@ -8926,9 +8946,10 @@ const keptCopies = (page: Page) =>
       }),
   );
 
-/// The copies `page`'s browser keeps, opened by a device's seed, or null.
-const copiesBy = (page: Page, seed: string) =>
-  page.evaluate(async (seed) => {
+/// The copies `page`'s browser keeps, opened by a device's seed, or null;
+/// put back as `older` ms older, where that is given.
+const copiesBy = (page: Page, seed: string, older = 0) =>
+  page.evaluate(async ([seed, older]) => {
     const db = await new Promise<IDBDatabase>((done, fail) => {
       const opening = indexedDB.open("moose");
       opening.onsuccess = () => done(opening.result);
@@ -8938,16 +8959,27 @@ const copiesBy = (page: Page, seed: string) =>
       const asked = db.transaction("kv").objectStore("kv").get("recovery-copy");
       asked.onsuccess = () => done(asked.result);
     });
-    db.close();
     const text = new TextEncoder();
     const base = await crypto.subtle.importKey("raw", text.encode(seed), "HKDF", false, ["deriveKey"]);
     const how = { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: text.encode("moose.v1 recovery-copy") };
-    const key = await crypto.subtle.deriveKey(how, base, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
-    return crypto.subtle.decrypt({ name: "AES-GCM", iv: kept.iv }, key, kept.sealed).then(
-      (data) => JSON.parse(new TextDecoder().decode(data)) as object[],
+    const key = await crypto.subtle.deriveKey(how, base, { name: "AES-GCM", length: 256 }, false, ["decrypt", "encrypt"]);
+    const copies = await crypto.subtle.decrypt({ name: "AES-GCM", iv: kept.iv }, key, kept.sealed).then(
+      (data) => JSON.parse(new TextDecoder().decode(data)) as { at: number }[],
       () => null,
     );
-  }, seed);
+    if (copies && older) {
+      const aged = text.encode(JSON.stringify(copies.map((c) => ({ ...c, at: c.at - older }))));
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const sealed = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, aged);
+      await new Promise<void>((done) => {
+        const tx = db.transaction("kv", "readwrite");
+        tx.objectStore("kv").put({ iv, sealed }, "recovery-copy");
+        tx.oncomplete = () => done();
+      });
+    }
+    db.close();
+    return copies;
+  }, [seed, older] as const);
 
 test("a recovery key nobody saved is asked about in its last days, and then only the password opens a copy of it, through every change of the password", async ({ browser }) => {
   test.setTimeout(300_000);
@@ -9991,7 +10023,7 @@ test("a device linked by another finds a whole older vault", async ({ browser })
     await laptop.goto(await link.inputValue());
     const dialog = laptop.getByRole("dialog", { name: "Link a device" });
     const code = phone.locator(".link-code");
-    await expect(code).toHaveText(/^\d{4}$/, { timeout: 30_000 });
+    await expect(code).toHaveText(/^\d{6}$/, { timeout: 30_000 });
     await dialog.getByLabel("Code shown on the new device").fill((await code.textContent())!);
     await dialog.getByRole("button", { name: "Link device" }).click();
     await expect(dialog.getByRole("status")).toHaveText("Now press Sign in on the new device.", { timeout: 30_000 });
@@ -10020,7 +10052,7 @@ async function links(other: Page, where: Page | Locator, signedIn: Page) {
   await signedIn.goto(await link.inputValue());
   const dialog = signedIn.getByRole("dialog", { name: "Link a device" });
   const code = other.locator(".link-code");
-  await expect(code).toHaveText(/^\d{4}$/, { timeout: 30_000 });
+  await expect(code).toHaveText(/^\d{6}$/, { timeout: 30_000 });
   await dialog.getByLabel("Code shown on the new device").fill((await code.textContent())!);
   await dialog.getByRole("button", { name: "Link device" }).click();
   await expect(dialog.getByRole("status")).toHaveText("Now press Sign in on the new device.", { timeout: 30_000 });
@@ -10079,7 +10111,27 @@ test("a device whose sign-in ended comes back through one still signed in, as th
       .poll(() => sql(`SELECT encode(device_key, 'hex') || ' ' || (proved_device = device_key) FROM account_sessions WHERE id = ${newest}`), { timeout: 30_000 })
       .toBe(`${named} true`);
 
-    // Ruth has only a passkey: a password is set by her recovery key.
+    // Ruth has only a passkey: a password is set by this device alone, in
+    // three days, or by her recovery key.
+    const asks = async () => {
+      await phone.getByRole("button", { name: "Set a password…" }).click();
+      await phone.getByRole("dialog", { name: "Set a password" }).getByRole("button", { name: "Set a password with this device" }).click();
+      const asking = phone.getByRole("dialog", { name: "Set a new password" });
+      await expect(asking).toContainText("unless someone signs in with your passkey before that");
+      await asking.getByLabel("New password").fill("lantern harbour quiet 9");
+      await asking.getByRole("button", { name: "Set it in three days" }).click();
+      return asking;
+    };
+    await settingsOf(phone, "Account");
+    const early = await asks();
+    await expect(early.getByRole("alert")).toContainText("30 days", { timeout: 30_000 });
+    await early.getByRole("button", { name: "Cancel" }).click();
+    sql("UPDATE home_accounts SET created_at = now() - interval '40 days', device_removed_at = NULL");
+    sql("UPDATE listed_devices SET listed_at = '-infinity'");
+    await asks();
+    const coming = phone.getByRole("dialog", { name: "Your new password is on its way" });
+    await coming.getByRole("button", { name: "OK" }).click({ timeout: 30_000 });
+    expect(sql("SELECT count(*) FROM password_requests")).toBe("1");
     const { recovery } = (await keptAccount(ruth.page)) as { recovery: string };
     const account = await settingsOf(phone, "Account");
     await expect(account).toContainText("You have none: you sign in with a passkey");
@@ -13419,7 +13471,7 @@ test("a device linked by another one keeps its key as it was until the account's
     await laptop.goto(await link.inputValue());
     const dialog = laptop.getByRole("dialog", { name: "Link a device" });
     const shown = page.locator(".link-code");
-    await expect(shown).toHaveText(/^\d{4}$/, { timeout: 30_000 });
+    await expect(shown).toHaveText(/^\d{6}$/, { timeout: 30_000 });
     await dialog.getByLabel("Code shown on the new device").fill((await shown.textContent())!);
     await dialog.getByRole("button", { name: "Link device" }).click();
     await expect(dialog.getByRole("status")).toHaveText("Now press Sign in on the new device.", { timeout: 30_000 });

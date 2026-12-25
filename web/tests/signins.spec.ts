@@ -12,7 +12,7 @@ test("a sign-in is renewed by the timer once it is a week old, and not before", 
   const signIns = new SignIns({
     now: () => ({ token: kept.token, kept, device: "device" }),
     stored: async () => kept.token,
-    take: async (next) => void (kept = next),
+    take: async (_, next) => void (kept = next),
     sign: () => "signed",
     post: async (path) => {
       asked.push(path);
@@ -31,6 +31,52 @@ test("a sign-in is renewed by the timer once it is a week old, and not before", 
     expect(signIns.current("first")).toBe("second");
   } finally {
     clearInterval(timer);
+    signIns.close();
+  }
+});
+
+test("where the password is asked for every 90 days, a sign-in counts as over once it isn't renewed any more", async () => {
+  let kept: SignInKept = { token: "first", at: Date.now() - 59 * DAY, renewed: Date.now() };
+  const signIns = new SignIns({
+    now: () => ({ token: kept.token, kept, device: "device" }),
+    stored: async () => kept.token,
+    take: async (_, next) => void (kept = next),
+    sign: () => "signed",
+    post: async () => {
+      throw new Error("nothing is asked for");
+    },
+    strict: () => true,
+  });
+  try {
+    expect(signIns.over("first")).toBe(false);
+    kept = { ...kept, at: Date.now() - 61 * DAY };
+    expect(await signIns.renew("first")).toBeNull();
+    expect(signIns.over("first")).toBe(true);
+  } finally {
+    signIns.close();
+  }
+});
+
+test("a renewal that ends after another account signed in here says whose token it is for", async () => {
+  let kept: SignInKept = { token: "ann", at: Date.now(), renewed: Date.now() };
+  const taken: string[] = [];
+  const signIns = new SignIns({
+    now: () => ({ token: kept.token, kept, device: "device" }),
+    stored: async () => kept.token,
+    take: async (was, next) => void taken.push(`${next.token} for ${was}`),
+    sign: () => "signed",
+    post: async (path) => {
+      if (path.endsWith("challenge")) return Response.json({ ceremony: "c", challenge: "c" });
+      kept = { ...kept, token: "bea" };
+      return Response.json({ token: "ann's next" });
+    },
+    strict: () => false,
+  });
+  try {
+    await signIns.renew("ann");
+    expect(taken).toEqual(["ann's next for ann"]);
+    expect(signIns.current("bea")).toBe("bea");
+  } finally {
     signIns.close();
   }
 });
