@@ -4736,6 +4736,24 @@ async fn a_device_s_share_opens_only_for_its_proofs_and_goes_after_ten_wrong_one
         6,
         "a right proof doesn't reset the count"
     );
+    // A passkey, a PIN and a finger at most.
+    let four = http
+        .put_as(
+            "/v1/account/device-lock",
+            &laptop,
+            lock_put(1, &[7, 8, 9, 10], None),
+        )
+        .await;
+    assert_eq!(four.status, 400);
+    let three = http
+        .put_as(
+            "/v1/account/device-lock",
+            &laptop,
+            lock_put(1, &[7, 8, 9], None),
+        )
+        .await;
+    assert_eq!(three.status, 204, "{:?}", three.body);
+    assert_eq!(lock_open(&http, 1, 9).await.status, 200);
     // Stored again (a new lock set), it counts from 0.
     let again = http
         .put_as("/v1/account/device-lock", &laptop, lock_put(1, &[7], None))
