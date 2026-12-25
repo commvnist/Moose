@@ -175,6 +175,12 @@ async function comes(page: Page, invite: string, community: string) {
   await expect(page.getByRole("heading", { name: community, exact: true })).toBeVisible();
 }
 
+/// Has `page` look at `community`, and at nothing else before it goes on.
+async function opens(page: Page, community: string) {
+  await page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: new RegExp(`^${community}`) }).click();
+  await expect(page.getByRole("heading", { name: community, exact: true })).toBeVisible();
+}
+
 const cardOf = async (page: Page, name: string | RegExp) => {
   await page.getByRole("complementary", { name: "Members" }).getByRole("button", { name }).click();
 };
@@ -649,7 +655,7 @@ test("someone verified who changes keys twice is asked about each time, also whe
     const recovery = await recoveryOf(ada);
     for (const [i, word] of ["first", "second"].entries()) {
       await changesKeys(ada, recovery, `staple horse battery ${i}`);
-      await ada.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Bens place/ }).click();
+      await opens(ada, "Bens place");
       await says(ada, `after the ${word} change`);
       await expect(said(ben, `after the ${word} change`)).toBeVisible({ timeout: 60_000 });
       await cardOf(ben, /Ada/);
@@ -689,7 +695,7 @@ test("a friend who moved home and then changed keys while the app was closed is 
     await expect(ada.getByRole("dialog", { name: "Move home" }).getByRole("status")).toContainText(`It's ada@${b.host} now.`, { timeout: 30_000 });
     await withPasskey(moving);
     await changesKeys(moving, recovery, "staple horse battery");
-    await moving.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Bens place/ }).click();
+    await opens(moving, "Bens place");
     await says(moving, "moved, with new keys");
 
     await ben.goto(b.origin);
