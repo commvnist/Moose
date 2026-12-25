@@ -1985,7 +1985,7 @@ async fn only_the_owner_is_told_how_the_machine_is_doing() {
     let ask = || Request::GetHostState(pb::GetHostState {});
     async fn told(client: &mut Client, request: Request) -> pb::HostState {
         match client.request(request).await.unwrap() {
-            Reply::HostState(state) => state,
+            Reply::HostState(state) => *state,
             other => panic!("unexpected reply {other:?}"),
         }
     }

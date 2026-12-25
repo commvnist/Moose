@@ -2158,6 +2158,17 @@ impl Session {
         self.engine.fetch_host_state(now_ms as u64);
     }
 
+    /// Asks it, as the owner, for a backup now, or with `update` for the next
+    /// version tonight. A `hostState` event follows, or one that says why not.
+    pub fn ask_host(&mut self, update: bool, now_ms: f64) {
+        let wish = if update {
+            pb::HostWish::Update
+        } else {
+            pb::HostWish::Backup
+        };
+        self.engine.ask_host(wish, now_ms as u64);
+    }
+
     /// Names the names here anew, once `nameAnewAt` has come; false where
     /// this member may not.
     pub fn name_anew(&mut self, now_ms: f64) -> bool {
@@ -3042,8 +3053,11 @@ fn edit_json(u: &UnsentEdit) -> Value {
 /// `{type: "hostState", now, written, backup, stale, backupFailed: {at,
 /// reason}?, copyFailed: {at, reason}?, runs, newer, updatesAtNight,
 /// updateFailed: {at, version}?, updateStuck, undone, goesOnAt,
-/// gap: {from, until}?, diskUsed}`: times in Unix seconds, 0 or "" where not known, null where
-/// there is nothing to tell; `diskUsed` in percent.
+/// gap: {from, until}?, diskUsed, copied, away, nightly: bool?, encrypted: bool?, backupAt,
+/// backupWeeks, calls: "ok" | "down" | "off", held, notice, needsOwner, blindSince, offer,
+/// offerDue, updateDays, callNights, hears, backupAsked, updateAsked, askedNothing}`: times in Unix seconds, 0
+/// or "" where not known, null where there is nothing to tell or it isn't known; `diskUsed` in
+/// percent.
 fn host_state_json(s: &pb::HostState) -> Value {
     let failure =
         |f: &Option<pb::HostFailure>| f.as_ref().map(|f| json!({"at": f.at, "reason": f.reason}));
@@ -3067,6 +3081,25 @@ fn host_state_json(s: &pb::HostState) -> Value {
             .collect::<Vec<_>>(),
         "gap": (s.gap_from > 0).then(|| json!({"from": s.gap_from, "until": s.gap_until})),
         "diskUsed": s.disk_used_percent,
+        "copied": s.copied,
+        "away": s.away,
+        "nightly": s.nightly,
+        "encrypted": s.encrypted,
+        "backupAt": s.backup_at,
+        "backupWeeks": s.backup_weeks,
+        "calls": s.calls,
+        "held": s.held,
+        "notice": s.notice,
+        "needsOwner": s.needs_owner,
+        "blindSince": s.blind_since,
+        "offer": s.offer,
+        "offerDue": s.offer_due,
+        "updateDays": s.update_days,
+        "callNights": s.call_nights,
+        "hears": s.hears,
+        "backupAsked": s.backup_asked,
+        "updateAsked": s.update_asked,
+        "askedNothing": s.asked_nothing,
     })
 }
 

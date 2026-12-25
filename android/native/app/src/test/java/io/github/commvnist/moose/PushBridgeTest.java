@@ -45,6 +45,8 @@ public class PushBridgeTest {
         boolean late;
         Runnable later = () -> {};
         String chosen = "sunup";
+        String door;
+        boolean awake;
         final List<String> did = new ArrayList<>();
 
         @Override
@@ -136,6 +138,33 @@ public class PushBridgeTest {
         public void settings() {
             did.add("settings");
         }
+
+        @Override
+        public String own() {
+            return "moose";
+        }
+
+        @Override
+        public void lines() {
+            did.add("lines " + book.listening().size());
+        }
+
+        @Override
+        public String door(String origin) {
+            return door;
+        }
+
+        @Override
+        public boolean awake() {
+            return awake;
+        }
+
+        @Override
+        public void keepAwake(Runnable asked) {
+            did.add("battery");
+            awake = true;
+            asked.run();
+        }
     }
 
     @Before
@@ -161,30 +190,87 @@ public class PushBridgeTest {
 
     @Test
     public void registersWithTheOneAppThereIs() throws Exception {
-        String answer = say("register", VAPID, "0");
+        String answer = say("register", VAPID, "0", "other");
         PushBook.Entry entry = book.of(ORIGIN);
         assertEquals("{\"id\":\"1\",\"endpoint\":\"" + AT + "\",\"p256dh\":\"" + entry.keys().p256dh() + "\",\"auth\":\"" + entry.keys().auth()
                 + "\",\"by\":\"\\u0022ntfy\\u0022\"}", answer);
         assertEquals(AT, entry.given());
         assertTrue(entry.token().matches("[0-9a-f]{64}"));
         // Again, as at each start: the same token and keys.
-        assertEquals(answer, say("register", VAPID, "0"));
+        assertEquals(answer, say("register", VAPID, "0", "other"));
         assertEquals(entry, book.of(ORIGIN));
-        assertEquals("{\"id\":\"1\",\"allowed\":\"yes\",\"endpoint\":\"" + AT + "\",\"by\":\"\\u0022ntfy\\u0022\",\"waits\":false}", say("state"));
+        assertEquals("{\"id\":\"1\",\"allowed\":\"yes\",\"endpoint\":\"" + AT + "\",\"by\":\"\\u0022ntfy\\u0022\",\"waits\":false,\"own\":false,\"others\":true,\"awake\":false}", say("state"));
+    }
+
+    @Test
+    public void theAppsOwnLineOpensOnceTheHomeHasItsToken() throws Exception {
+        phone.door = "__Host-way=abc";
+        String answer = say("register", VAPID, "0", "");
+        PushBook.Entry entry = book.of(ORIGIN);
+        assertEquals("{\"id\":\"1\",\"endpoint\":\"moose-line:" + entry.token() + "\",\"p256dh\":\"" + entry.keys().p256dh() + "\",\"auth\":\"" + entry.keys().auth()
+                + "\",\"by\":\"\\u0022moose\\u0022\"}", answer);
+        assertEquals(List.of(), phone.did);
+        assertEquals(List.of(), book.listening());
+        assertEquals("__Host-way=abc", entry.door());
+        say("listens");
+        assertEquals(List.of("lines 1"), phone.did);
+        // Again, as at each start: the same token and keys.
+        assertEquals(answer, say("register", VAPID, "0", ""));
+        assertTrue(say("state").contains("\"own\":true"));
+        // The server ended it, or somebody took it: another token, and the old one is forgotten.
+        book.hear(entry.token(), null, "gone");
+        assertEquals(List.of(), book.listening());
+        assertTrue(say("state").contains("\"endpoint\":null"));
+        say("register", VAPID, "0", "");
+        assertNotEquals(entry.token(), book.of(ORIGIN).token());
+        assertNull(book.find(entry.token()));
+        say("off");
+        assertNull(book.of(ORIGIN));
+        assertEquals("lines 0", phone.did.get(phone.did.size() - 2));
+    }
+
+    @Test
+    public void whoHasAnotherAppForItKeepsThatUntilTheyChoose() {
+        say("register", VAPID, "0", "other");
+        say("register", VAPID, "0", "");
+        assertEquals("ntfy", book.of(ORIGIN).distributor());
+        // Also after a move.
+        say("off");
+        sayFrom("https://b.example", "register", VAPID, "0", "");
+        assertEquals("ntfy", book.of("https://b.example").distributor());
+        sayFrom("https://b.example", "register", VAPID, "0", "own");
+        assertEquals("moose", book.of("https://b.example").distributor());
+        assertTrue(phone.did.contains("unregister ntfy"));
+        sayFrom("https://b.example", "register", VAPID, "0", "other");
+        assertEquals("ntfy", book.of("https://b.example").distributor());
+        // Taken off the phone, the app's own line takes its place.
+        phone.there = List.of();
+        sayFrom("https://b.example", "register", VAPID, "0", "");
+        assertEquals("moose", book.of("https://b.example").distributor());
+    }
+
+    @Test
+    public void aServersNewDoorIsKept() {
+        say("register", VAPID, "0", "");
+        phone.door = "__Host-way=new";
+        bridge.front(ORIGIN);
+        long until = System.nanoTime() + 5_000_000_000L;
+        while (!"__Host-way=new".equals(book.of(ORIGIN).door()) && System.nanoTime() < until) Thread.onSpinWait();
+        assertEquals("__Host-way=new", book.of(ORIGIN).door());
     }
 
     @Test
     public void asksWhichOnlyWhenThePersonTurnsItOn() {
         phone.there = List.of("ntfy", "sunup");
-        assertEquals("{\"id\":\"1\",\"error\":\"choose\"}", say("register", VAPID, "0"));
+        assertEquals("{\"id\":\"1\",\"error\":\"choose\"}", say("register", VAPID, "0", "other"));
         assertTrue(phone.did.isEmpty());
-        say("register", VAPID, "1");
+        say("register", VAPID, "1", "other");
         assertEquals("sunup", book.of(ORIGIN).distributor());
-        say("register", VAPID, "0");
+        say("register", VAPID, "0", "other");
         assertEquals(List.of("choose [ntfy, sunup]", "raise sunup", "register sunup", "register sunup"), phone.did);
         say("off");
         phone.chosen = null;
-        assertEquals("{\"id\":\"1\",\"error\":\"choose\"}", say("register", VAPID, "1"));
+        assertEquals("{\"id\":\"1\",\"error\":\"choose\"}", say("register", VAPID, "1", "other"));
         assertNull(book.of(ORIGIN));
     }
 
@@ -192,9 +278,9 @@ public class PushBridgeTest {
     @Test
     public void anotherServersPageGoesOnWithTheAppOfTheOneThatJustEnded() {
         phone.there = List.of("ntfy", "sunup");
-        say("register", VAPID, "1");
+        say("register", VAPID, "1", "other");
         say("off");
-        sayFrom("https://b.example", "register", VAPID, "0");
+        sayFrom("https://b.example", "register", VAPID, "0", "other");
         assertNull(book.of(ORIGIN));
         assertEquals("sunup", book.of("https://b.example").distributor());
     }
@@ -203,24 +289,24 @@ public class PushBridgeTest {
     public void bringsTheAppUpForItsFirstRegistrationAndNotAgainByItself() throws IOException {
         phone.says = null;
         // The page asks again when it is back in sight, which this brings about.
-        say("register", VAPID, "0");
-        say("register", VAPID, "0");
+        say("register", VAPID, "0", "other");
+        say("register", VAPID, "0", "other");
         phone.says = new String[] { null, "failed" };
-        say("register", VAPID, "0");
-        say("register", VAPID, "0");
+        say("register", VAPID, "0", "other");
+        say("register", VAPID, "0", "other");
         assertEquals(List.of("raise ntfy", "register ntfy", "register ntfy", "register ntfy", "unregister ntfy", "register ntfy"), phone.did);
         // The person turns it on again, or installed the app anew.
         phone.did.clear();
         phone.says = new String[] { AT, null };
         say("off");
-        say("register", VAPID, "1");
-        say("register", VAPID, "1");
+        say("register", VAPID, "1", "other");
+        say("register", VAPID, "1", "other");
         assertEquals(List.of("unregister ntfy", "clear", "raise ntfy", "register ntfy", "register ntfy"), phone.did);
         phone.there = List.of();
-        say("register", VAPID, "0");
+        say("register", VAPID, "0", "other");
         phone.there = List.of("ntfy");
         phone.did.clear();
-        say("register", VAPID, "0");
+        say("register", VAPID, "0", "other");
         assertEquals(List.of("raise ntfy", "register ntfy"), phone.did);
     }
 
@@ -254,15 +340,15 @@ public class PushBridgeTest {
             phone.late = true;
             phone.did.clear();
             bridge = new PushBridge(book, phone, Set.of(ORIGIN));
-            List<String> first = begin("register", VAPID, order[0]);
-            List<String> second = begin("register", VAPID, order[1]);
+            List<String> first = begin("register", VAPID, order[0], "other");
+            List<String> second = begin("register", VAPID, order[1], "other");
             workOn();
             assertEquals(List.of("raise ntfy"), phone.did);
             later();
             assertEquals(List.of("raise ntfy", "register ntfy"), phone.did);
             assertEquals(List.of(), first);
             // Nor brought up again while it has yet to answer.
-            List<String> third = begin("register", VAPID, "1");
+            List<String> third = begin("register", VAPID, "1", "other");
             workOn();
             assertEquals(List.of("raise ntfy", "register ntfy"), phone.did);
             later();
@@ -271,7 +357,7 @@ public class PushBridgeTest {
             assertEquals(first, second);
             assertEquals(first, third);
             // Answered, the next one is one of its own.
-            begin("register", VAPID, "0");
+            begin("register", VAPID, "0", "other");
             workOn();
             assertEquals(List.of("raise ntfy", "register ntfy", "register ntfy"), phone.did);
             later();
@@ -283,8 +369,8 @@ public class PushBridgeTest {
     @Test
     public void anotherServersPageWaitsUntilTheAppIsUpToo() {
         phone.late = true;
-        begin("register", VAPID, "1");
-        beginFrom("https://b.example", "register", VAPID, "0");
+        begin("register", VAPID, "1", "other");
+        beginFrom("https://b.example", "register", VAPID, "0", "other");
         workOn();
         assertEquals(List.of("raise ntfy"), phone.did);
         later();
@@ -294,13 +380,13 @@ public class PushBridgeTest {
     @Test
     public void oneThePersonAsksForBringsTheAppUpEvenIfAnotherWaits() {
         phone.says = null;
-        say("register", VAPID, "0");
+        say("register", VAPID, "0", "other");
         phone.did.clear();
         phone.late = true;
-        List<String> first = begin("register", VAPID, "0");
+        List<String> first = begin("register", VAPID, "0", "other");
         workOn();
         assertEquals(List.of("register ntfy"), phone.did);
-        List<String> second = begin("register", VAPID, "1");
+        List<String> second = begin("register", VAPID, "1", "other");
         phone.says = new String[] { AT, null };
         workOn();
         later();
@@ -313,7 +399,7 @@ public class PushBridgeTest {
     @Test
     public void turnedOffWhileTheAppComesUpNothingIsRegistered() {
         phone.late = true;
-        List<String> answers = begin("register", VAPID, "1");
+        List<String> answers = begin("register", VAPID, "1", "other");
         begin("off");
         workOn();
         later();
@@ -324,10 +410,10 @@ public class PushBridgeTest {
 
     @Test
     public void anAddressCountsOnlyOnceTheAppAnsweredThisTime() throws Exception {
-        say("register", VAPID, "1");
+        say("register", VAPID, "1", "other");
         String token = book.of(ORIGIN).token();
         phone.late = true;
-        List<String> answers = begin("register", VAPID, "0");
+        List<String> answers = begin("register", VAPID, "0", "other");
         workOn();
         assertEquals(List.of(), answers);
         later();
@@ -336,18 +422,18 @@ public class PushBridgeTest {
         // It doesn't answer at all.
         phone.late = false;
         phone.says = null;
-        assertEquals("{\"id\":\"1\",\"error\":\"failed\",\"by\":\"\\u0022ntfy\\u0022\"}", say("register", VAPID, "0"));
+        assertEquals("{\"id\":\"1\",\"error\":\"failed\",\"by\":\"\\u0022ntfy\\u0022\"}", say("register", VAPID, "0", "other"));
         assertEquals(token, book.of(ORIGIN).token());
     }
 
     @Test
     public void installedAnewItIsRegisteredFromTheStartInSight() throws Exception {
-        say("register", VAPID, "1");
+        say("register", VAPID, "1", "other");
         String token = book.of(ORIGIN).token();
         phone.did.clear();
         phone.late = true;
         phone.says = new String[] { "https://push.example/other", null };
-        List<String> answers = begin("register", VAPID, "0");
+        List<String> answers = begin("register", VAPID, "0", "other");
         workOn();
         assertEquals(List.of("register ntfy"), phone.did);
         later();
@@ -363,11 +449,11 @@ public class PushBridgeTest {
 
     @Test
     public void thePageRegistersAgainWhereTheAppIsGoneOrInstalledAnew() {
-        say("register", VAPID, "1");
+        say("register", VAPID, "1", "other");
         assertTrue(say("state").contains(AT));
         phone.installed = 2;
         assertTrue(say("state").contains("\"endpoint\":null"));
-        say("register", VAPID, "0");
+        say("register", VAPID, "0", "other");
         assertTrue(say("state").contains(AT));
         phone.there = List.of();
         assertTrue(say("state").contains("\"endpoint\":null"));
@@ -375,46 +461,46 @@ public class PushBridgeTest {
 
     @Test
     public void whileItsServerIsDownTheTokenStays() throws Exception {
-        say("register", VAPID, "1");
+        say("register", VAPID, "1", "other");
         String token = book.of(ORIGIN).token();
         phone.says = new String[] { AT, "wait" };
-        assertEquals("{\"id\":\"1\",\"error\":\"wait\",\"by\":\"\\u0022ntfy\\u0022\"}", say("register", VAPID, "0"));
-        assertTrue(say("state").endsWith("\"waits\":true}"));
+        assertEquals("{\"id\":\"1\",\"error\":\"wait\",\"by\":\"\\u0022ntfy\\u0022\"}", say("register", VAPID, "0", "other"));
+        assertTrue(say("state").contains("\"waits\":true"));
         phone.says = null;
-        assertEquals("{\"id\":\"1\",\"error\":\"wait\",\"by\":\"\\u0022ntfy\\u0022\"}", say("register", VAPID, "0"));
+        assertEquals("{\"id\":\"1\",\"error\":\"wait\",\"by\":\"\\u0022ntfy\\u0022\"}", say("register", VAPID, "0", "other"));
         phone.says = new String[] { AT, null };
-        assertTrue(say("register", VAPID, "0").contains(AT));
+        assertTrue(say("register", VAPID, "0", "other").contains(AT));
         assertEquals(token, book.of(ORIGIN).token());
     }
 
     @Test
     public void saysWhyThereIsNoAddress() {
         phone.there = List.of();
-        assertEquals("{\"id\":\"1\",\"error\":\"none\"}", say("register", VAPID, "1"));
+        assertEquals("{\"id\":\"1\",\"error\":\"none\"}", say("register", VAPID, "1", "other"));
         phone.there = List.of("ntfy");
         phone.says = null;
-        assertEquals("{\"id\":\"1\",\"error\":\"failed\",\"by\":\"\\u0022ntfy\\u0022\"}", say("register", VAPID, "1"));
+        assertEquals("{\"id\":\"1\",\"error\":\"failed\",\"by\":\"\\u0022ntfy\\u0022\"}", say("register", VAPID, "1", "other"));
         phone.says = new String[] { null, "action" };
-        assertEquals("{\"id\":\"1\",\"error\":\"action\",\"by\":\"\\u0022ntfy\\u0022\"}", say("register", VAPID, "1"));
-        assertEquals("{\"id\":\"1\",\"error\":\"refused\"}", say("register", "short", "1"));
+        assertEquals("{\"id\":\"1\",\"error\":\"action\",\"by\":\"\\u0022ntfy\\u0022\"}", say("register", VAPID, "1", "other"));
+        assertEquals("{\"id\":\"1\",\"error\":\"refused\"}", say("register", "short", "1", "other"));
     }
 
     @Test
     public void takesANewTokenOnceTheOldOneEnded() throws Exception {
-        say("register", VAPID, "1");
+        say("register", VAPID, "1", "other");
         String first = book.of(ORIGIN).token();
         book.hear(first, null, "gone");
-        say("register", VAPID, "0");
+        say("register", VAPID, "0", "other");
         String second = book.of(ORIGIN).token();
         assertNotEquals(first, second);
         // The home's own key changed.
-        say("register", "C".repeat(87), "0");
+        say("register", "C".repeat(87), "0", "other");
         assertNotEquals(second, book.of(ORIGIN).token());
         assertNull(book.find(first));
         assertNull(book.find(second));
         // The app that was chosen is gone, and another one is there.
         phone.there = List.of("sunup");
-        say("register", VAPID, "0");
+        say("register", VAPID, "0", "other");
         assertEquals("sunup", book.of(ORIGIN).distributor());
     }
 
@@ -423,7 +509,7 @@ public class PushBridgeTest {
         String[] names = { "id1", "Büro", "chat.example", "0", "", "id2", "", "k", "1", "0" };
         say("names", names);
         assertNull(book.of(ORIGIN));
-        say("register", VAPID, "0");
+        say("register", VAPID, "0", "other");
         say("names", names);
         assertEquals(Map.of("id1", new PushBook.Place("Büro", "chat.example", false, null), "id2", new PushBook.Place(null, "k", true, 0L)), book.of(ORIGIN).places());
         // Locked, with message text off: no name stays.
@@ -440,8 +526,8 @@ public class PushBridgeTest {
 
     @Test
     public void eachServersPageHasItsOwn() {
-        say("register", VAPID, "0");
-        sayFrom("https://b.example", "register", VAPID, "0");
+        say("register", VAPID, "0", "other");
+        sayFrom("https://b.example", "register", VAPID, "0", "other");
         assertNotEquals(book.of(ORIGIN).token(), book.of("https://b.example").token());
         sayFrom("https://b.example", "off");
         assertNull(book.of("https://b.example"));
@@ -453,11 +539,11 @@ public class PushBridgeTest {
 
     @Test
     public void tellsWhetherAndroidAllowsIt() {
-        assertEquals("{\"id\":\"1\",\"allowed\":\"yes\",\"endpoint\":null,\"by\":null,\"waits\":false}", say("allow"));
+        assertEquals("{\"id\":\"1\",\"allowed\":\"yes\",\"endpoint\":null,\"by\":null,\"waits\":false,\"own\":false,\"others\":true,\"awake\":false}", say("allow"));
         phone.allowed = false;
-        assertEquals("{\"id\":\"1\",\"allowed\":\"ask\",\"endpoint\":null,\"by\":null,\"waits\":false}", say("state"));
+        assertEquals("{\"id\":\"1\",\"allowed\":\"ask\",\"endpoint\":null,\"by\":null,\"waits\":false,\"own\":false,\"others\":true,\"awake\":false}", say("state"));
         // Android answered for the person.
-        assertEquals("{\"id\":\"1\",\"allowed\":\"no\",\"endpoint\":null,\"by\":null,\"waits\":false}", say("allow"));
+        assertEquals("{\"id\":\"1\",\"allowed\":\"no\",\"endpoint\":null,\"by\":null,\"waits\":false,\"own\":false,\"others\":true,\"awake\":false}", say("allow"));
         // Back from elsewhere, that is still so, until it is allowed there.
         assertTrue(say("state").contains("\"no\""));
         phone.allowed = true;

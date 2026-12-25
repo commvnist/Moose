@@ -42,6 +42,7 @@ import { FormEnd } from "./ui/FormEnd";
 import { useListsHere } from "./ui/listsHere";
 import { MoveTo, useMove } from "./ui/MoveTo";
 import { Notice, Told, say } from "./ui/Notice";
+import { NeedsOwner } from "./NeedsOwner";
 import { NoticeBar, NoticeDialogs } from "./NoticeBar";
 import { StrictLock, useStrict } from "./Stricter";
 import { useNotice, useShownNotice } from "./notices";
@@ -95,6 +96,7 @@ import { stateOf, STATE_NAMES, type MemberStatus } from "./status";
 import { channelPlace } from "./levels";
 import { MutedMark, PlaceBell, PlaceMenu, isQuiet, placeRow, type Target } from "./PlaceMenu";
 import { FriendSetting } from "./Befriend";
+import { useRestartable } from "./restart";
 import { ChangeKeys, LOCK_CHANGED, LinkDevice, OwnSettings, openSettings, useRun } from "./Settings";
 import { time } from "./dates";
 import { InviteDialog } from "./Invites";
@@ -131,6 +133,7 @@ import { mentionOptions } from "./mentions";
 import { KEEPER, KEYRING_AWAY, likelyStore, upper } from "./keyStore";
 import { inApp, useKeyStoreSlow } from "./system";
 import { forgetOldNames, useTypedName } from "./typedName";
+import { finger, NoFinger } from "./finger";
 import { NotificationOffer, clearBrowser, noPushes, useNotifications, useOpenedFor } from "./notify";
 import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./protocol";
 import { known, lastActivity, pinned, refOf, repliesOf, replyCount, replyCounts, topLevel } from "./threads";
@@ -730,9 +733,9 @@ function SignIn({
       <button type="button" className="link" onClick={() => setLinkingHere(true)}>
         Use a signed-in device
       </button>
-      {inApp && (
+      {inApp && !passkeyOffered && (
         <p className="fine">
-          A passkey works only in a browser. If you have no password, sign in with your passkey at {location.host} in a
+          This app can't use a passkey here. If you have no password, sign in with your passkey at {location.host} in a
           browser, then choose "Use a signed-in device" here. A private server opens there only by its own link.
         </p>
       )}
@@ -1210,7 +1213,7 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
     account: boolean;
     tries: number;
     total: number;
-    proof: { pin: string } | { prf: string };
+    proof: { pin: string } | { prf: string } | { finger: string };
   } | null>(null);
   const passkey = locked.passkey;
   // With a passkey, the PIN is the fallback, shown on request.
@@ -1243,23 +1246,33 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
         setTrying(false);
       });
   };
-  const open = (request: { op: "unlock"; pin: string } | { op: "unlock"; prf: string }) =>
+  // Until the phone says that it never opens again: then it goes from the
+  // lock too, with the PIN that opens it.
+  const [sealed, setSealed] = useState(finger && locked.finger?.sealed);
+  // While Android asks for the finger the PIN can be typed too; whichever comes first opens it.
+  const [fingering, setFingering] = useState(false);
+  const typed = useRef(false);
+  const open = (request: { op: "unlock"; pin: string } | { op: "unlock"; prf: string } | { op: "unlock"; finger: string }) =>
     client
       .request<Opened & { wrongTries: number; totalTries: number }>(request)
-      .then((r) => {
+      .then(async (r) => {
         if (r.kept) seedSteps(r.kept);
+        if (finger && locked.finger && !sealed && "pin" in request) {
+          await client.request({ op: "lockFinger", current: request, finger: null }).catch((e: unknown) => console.warn("moose: a finger stays in the lock:", e));
+        }
         if (r.wrongTries === 0 && r.totalTries < WARN_TRIES) return onOpen(r.account);
         setBusy(false);
         setWarned({
           account: r.account,
           tries: r.wrongTries,
           total: r.totalTries,
-          proof: "pin" in request ? { pin: request.pin } : { prf: request.prf },
+          proof: "pin" in request ? { pin: request.pin } : "finger" in request ? { finger: request.finger } : { prf: request.prf },
         });
       })
       .catch((err: Error) => {
         if (err instanceof WorkerError && err.code === "GONE") setGone(err.message);
         else setError(err.message);
+        typed.current = false;
         setPin("");
         setBusy(false);
       });
@@ -1267,6 +1280,7 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
     e.preventDefault();
     setBusy(true);
     setError(null);
+    typed.current = true;
     void open({ op: "unlock", pin });
   };
   const unlockWithPasskey = () => {
@@ -1287,6 +1301,38 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
       },
     );
   };
+  const unlockWithFinger = () => {
+    if (!finger || !sealed) return;
+    setFingering(true);
+    setError(null);
+    finger.open(sealed).then(
+      (opened) => {
+        setFingering(false);
+        if (typed.current) return;
+        setBusy(true);
+        void open({ op: "unlock", finger: opened });
+      },
+      (err: Error) => {
+        setFingering(false);
+        // Dismissed, the PIN below is what is left.
+        if (!(err instanceof NoFinger && err.cancelled)) setError(err.message);
+        if (err instanceof NoFinger && err.changed) setSealed(null);
+      },
+    );
+  };
+  // Asked for by itself, once, as soon as the person sees this.
+  const fingerAsked = useRef(false);
+  useEffect(() => {
+    if (!sealed) return;
+    const look = () => {
+      if (fingerAsked.current || document.visibilityState !== "visible") return;
+      fingerAsked.current = true;
+      unlockWithFinger();
+    };
+    look();
+    document.addEventListener("visibilitychange", look);
+    return () => document.removeEventListener("visibilitychange", look);
+  }, []);
   if (warned) {
     const near = warned.total >= WARN_TRIES;
     const reset = () => {
@@ -1294,7 +1340,7 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
       setError(null);
       client
         .request(
-          locked.kept && "pin" in warned.proof
+          locked.kept && !("prf" in warned.proof)
             ? { op: "systemSet", current: warned.proof, pin: "keep", asks: true }
             : {
                 op: "lockSet",
@@ -1352,6 +1398,11 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
         <p className="muted">Remote wipe is on: unlocking asks your home server, {locked.remote}.</p>
       )}
       <div className="stack sign-in">
+        {sealed && (
+          <button type="button" className="primary" onClick={unlockWithFinger} disabled={busy || fingering}>
+            Unlock with your finger or face
+          </button>
+        )}
         {passkey && (
           <button type="button" className="primary" onClick={unlockWithPasskey} disabled={busy}>
             {busy && !withPin ? "Unlocking…" : "Unlock with your passkey"}
@@ -1384,11 +1435,11 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
                 value={pin}
                 onChange={(e) => setPin(e.target.value)}
                 autoComplete="off"
-                autoFocus
+                autoFocus={!sealed}
                 disabled={busy}
               />
             </label>
-            <button className="primary" type="submit" disabled={busy || !pin}>
+            <button className={sealed ? undefined : "primary"} type="submit" disabled={busy || !pin}>
               {busy ? "Unlocking…" : "Unlock"}
             </button>
           </form>
@@ -1915,7 +1966,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
           </button>
         )}
       </form>
-      {!passwordMode && <p className="fine">In the apps, choose “Use a signed-in device” to sign in: they can't use passkeys.</p>}
+      {!passwordMode && <p className="fine">The desktop app can't use passkeys: choose “Use a signed-in device” there.</p>}
       <p className="fine">
         Your account lives on <strong>{location.hostname}</strong>. Messages are end-to-end encrypted.
       </p>
@@ -2242,6 +2293,8 @@ function Shell({
   useMuteKey(calls, inCall);
   useTalkKey(calls, inCall);
   useIdleLock();
+  const parts = [screen, screen.home?.conversation];
+  useRestartable(inCall || parts.some((at) => !!at && at.pending.length + at.uploads.length > 0));
   useEffect(() => {
     // The invite's code or the link is held here now; keep it out of the
     // address bar.
@@ -2258,6 +2311,7 @@ function Shell({
       <MoveNotices home={screen.home} />
       <AccountWarning screen={screen} />
       <MachineNotices host={screen.home?.hostState} />
+      <NeedsOwner home={screen.home} />
       <StrictLock screen={screen} />
       <NotificationOffer client={client} screen={screen} />
       {screen.home && <NoPassword home={screen.home} />}

@@ -63,6 +63,7 @@ const ORDER = [
   "new-sign-in",
   "key-doubt",
   "forgets-unvisited",
+  "battery",
   "recovery-key",
 ];
 

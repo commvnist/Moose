@@ -879,6 +879,7 @@ enum Pending {
     Attest(Signed),
     Presence,
     HostState,
+    AskHost,
     /// The statuses after one key through another, of which `held` were
     /// named as held.
     Statuses {
@@ -1427,6 +1428,7 @@ fn kept_for(request: &Request) -> Keep {
         | Request::SetStatus(_)
         | Request::SetIdle(_)
         | Request::GetHostState(_)
+        | Request::AskHost(_)
         | Request::GetSendTokens(_)
         | Request::GetWebhookPosts(_)
         | Request::PreviewInvite(_)
@@ -3260,17 +3262,33 @@ impl Engine {
     }
 
     /// Asks how the machine of this server is doing, for the owner of its
-    /// own community: [`Event::HostState`] follows. Nothing does for anybody
-    /// else, nor from a server that doesn't tell.
+    /// own community, or whether it needs that owner, for an administrator:
+    /// [`Event::HostState`] follows. Nothing does for anybody else, nor from a
+    /// server that doesn't tell.
     pub fn fetch_host_state(&mut self, now_ms: u64) {
         self.set_time(now_ms);
         let me = self.identity();
-        let owns = |c: &Community| c.kind == pb::SpaceKind::Community && c.acts_as_owner(&me);
-        if self.space == 0 && self.signed_in && self.community.as_ref().is_some_and(owns) {
+        let asks = |c: &Community| {
+            c.kind == pb::SpaceKind::Community
+                && c.base_permissions(&me).contains(Permissions::ADMINISTRATOR)
+        };
+        if self.space == 0 && self.signed_in && self.community.as_ref().is_some_and(asks) {
             self.request(
                 Pending::HostState,
                 Request::GetHostState(pb::GetHostState {}),
             );
+            self.pump();
+        }
+    }
+
+    /// Asks the machine of this server, as its owner, for a backup now or the
+    /// next version tonight. [`Event::HostState`] follows, or
+    /// [`Event::Failed`] with why not.
+    pub fn ask_host(&mut self, wish: pb::HostWish, now_ms: u64) {
+        self.set_time(now_ms);
+        if self.space == 0 && self.signed_in {
+            let wish = wish as i32;
+            self.request(Pending::AskHost, Request::AskHost(pb::AskHost { wish }));
             self.pump();
         }
     }
@@ -5693,8 +5711,8 @@ impl Engine {
             }
             (Pending::WebhookPosts, Reply::WebhookPosts(p)) => self.take_posts(p.posts),
             (Pending::Tokens, Reply::SendTokens(t)) => self.tokens_came(t),
-            (Pending::HostState, Reply::HostState(h)) => {
-                self.events.push(Event::HostState(Box::new(h)));
+            (Pending::HostState | Pending::AskHost, Reply::HostState(h)) => {
+                self.events.push(Event::HostState(h));
             }
             (Pending::LogAhead, Reply::Entries(e)) => self.looked_ahead(e),
             (Pending::LeftSegments { slot, channel, .. }, Reply::Segments(mut list)) => {
@@ -6047,6 +6065,7 @@ impl Engine {
             Pending::Presence => {}
             // Not this server's owner, or a server that doesn't tell.
             Pending::HostState => {}
+            Pending::AskHost => self.fail(None, e.message),
             Pending::Statuses { .. } => self.statuses_refused(code),
             Pending::Status { .. } => self.status_refused(code),
             // Told again when it changes, or on the next connection.

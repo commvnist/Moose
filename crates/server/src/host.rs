@@ -18,9 +18,6 @@ const MAX_BYTES: u64 = 4096;
 /// A machine that made no backup, or noted nothing, for this long is
 /// trouble of its own: its nightly job doesn't run.
 const STALE_SECONDS: u64 = 48 * 3600;
-/// Where new versions are installed at night, one is told of only once it is
-/// out this long and still isn't installed.
-const NIGHTS_SECONDS: u64 = 10 * 86_400;
 /// Why a backup or its copy failed. Any other word is told as `other`, so
 /// nothing the file might hold beside them reaches an app.
 const REASONS: [&str; 8] = [
@@ -36,18 +33,33 @@ const REASONS: [&str; 8] = [
 
 /// What the owner is told now.
 pub async fn state(app: &App) -> pb::HostState {
-    let now = crate::gateway::now_seconds();
-    let mut state = match noted(&app.config).await {
-        Some(noted) => parse(&noted, now),
-        None => pb::HostState::default(),
-    };
-    state.now = now;
+    let mut state = machine(app).await;
     state.goes_on_at = crate::failover::goes_on_at(app)
         .await
         .unwrap_or_else(|e| {
             tracing::warn!(error = %e, "which servers go on with what was taken over here couldn't be read; the owner isn't told of them now");
             Vec::new()
         });
+    state
+}
+
+/// The same without what the database knows.
+pub(crate) async fn machine(app: &App) -> pb::HostState {
+    let now = crate::gateway::now_seconds();
+    let mut state = match noted(&app.config).await {
+        Some(noted) => parse(&noted, now),
+        None => pb::HostState::default(),
+    };
+    state.now = now;
+    state.calls = match (app.calls.available(), app.calls.outage.is_on()) {
+        (false, _) => "off",
+        (true, true) => "down",
+        (true, false) => "ok",
+    }
+    .into();
+    state.notice = app.config.notice_url.is_some();
+    state.backup_asked = crate::asks::is_open(&app.config, pb::HostWish::Backup);
+    state.update_asked = crate::asks::is_open(&app.config, pb::HostWish::Update);
     if let Some(disk) = crate::health::disk_of(&app.config).await {
         // The backups' disk may be another, and only the machine sees that.
         state.disk_used_percent = state.disk_used_percent.max(disk.used_percent.into());
@@ -111,13 +123,17 @@ fn parse(text: &str, now: u64) -> pb::HostState {
         Some([from, until]) => seconds(from).zip(seconds(until)).unwrap_or_default(),
         _ => Default::default(),
     };
-    let updates_at_night = value("updates") == Some("on");
-    let out_long = || {
-        value("newest-date")
-            .and_then(|day| seconds(&format!("{day}T00:00:00Z")))
-            .is_some_and(|out| out + NIGHTS_SECONDS <= now)
+    let yes = |name: &str| match value(name) {
+        Some("yes") => Some(true),
+        Some("no") => Some(false),
+        _ => None,
     };
-    let newer = value("newer") == Some("yes") && (!updates_at_night || out_long());
+    let updates_at_night = value("updates") == Some("on");
+    let number = |name: &str| value(name).and_then(|v| v.parse::<u32>().ok());
+    // Where they are installed at night, the owner needn't do anything about
+    // one until it could have been for a week.
+    let newer =
+        value("newer") == Some("yes") && (!updates_at_night || yes("overdue") == Some(true));
     pb::HostState {
         now,
         written,
@@ -148,7 +164,40 @@ fn parse(text: &str, now: u64) -> pb::HostState {
         } else {
             0
         },
+        copied: time("copied"),
+        away: yes("away") == Some(true),
+        nightly: yes("nightly"),
+        encrypted: yes("encrypted"),
+        backup_at: value("backup-at")
+            .filter(|at| is_time_of_day(at))
+            .unwrap_or_default()
+            .into(),
+        backup_weeks: number("backup-weeks")
+            .filter(|weeks| (1..=104).contains(weeks))
+            .unwrap_or_default(),
+        calls: String::new(),
+        held: yes("held") == Some(true),
+        notice: false,
+        needs_owner: false,
+        blind_since: time("no-look"),
+        offer: version("offer"),
+        offer_due: time("offer-due"),
+        update_days: number("update-days").unwrap_or_default(),
+        call_nights: number("call-nights").unwrap_or_default(),
+        // A machine that no longer notes anything no longer looks either.
+        hears: value("buttons") == Some("on") && written != 0 && !old(written),
+        backup_asked: false,
+        update_asked: false,
+        asked_nothing: time("asked-nothing"),
     }
+}
+
+/// `03:30`, say.
+fn is_time_of_day(said: &str) -> bool {
+    let number = |s: &str| (s.len() == 2 && all_digits(s)).then(|| s.parse::<u8>().ok())?;
+    said.split_once(':').is_some_and(|(hour, minute)| {
+        number(hour).is_some_and(|h| h < 24) && number(minute).is_some_and(|m| m < 60)
+    })
 }
 
 /// A version, digits and dots.
@@ -230,7 +279,10 @@ mod tests {
              copy-failed: 2026-12-23T03:52:44Z /home/ann@203.0.113.9\nupdates: on\n\
              update-failed: 2026-12-23T03:49:00Z 0.11.1\nupdate-stuck: 2026-12-23T03:50:00Z\n\
              undone: 2026-12-23T03:10:00Z\ngap: 2026-12-18T04:00:00Z 2026-12-23T03:00:00Z\ndisk-used-percent: 91\n\
-             disk-free-mb: 1830\nlater: something new\n\n\n",
+             disk-free-mb: 1830\ncopied: 2026-12-22T04:00:00Z\naway: no\nnightly: yes\n\
+             encrypted: no\nbackup-at: 02:15\nbackup-weeks: 8\nheld: yes\noverdue: yes\n\
+             no-look: 2026-12-20T04:00:00Z\noffer: 0.11.2\noffer-due: 2026-12-24T04:00:00Z\nupdate-days: 3\n\
+             call-nights: 2\nbuttons: on\nasked-nothing: 2026-12-22T04:00:00Z\nlater: something new\n\n\n",
             NOW,
         );
         let expected = pb::HostState {
@@ -257,6 +309,21 @@ mod tests {
             gap_until: NOW - 3600,
             disk_used_percent: 91,
             update_stuck: NOW - 600,
+            copied: NOW - 86_400,
+            away: false,
+            nightly: Some(true),
+            encrypted: Some(false),
+            backup_at: "02:15".into(),
+            backup_weeks: 8,
+            held: true,
+            blind_since: NOW - 3 * 86_400,
+            offer: "0.11.2".into(),
+            offer_due: NOW + 86_400,
+            update_days: 3,
+            call_nights: 2,
+            hears: true,
+            asked_nothing: NOW - 86_400,
+            ..Default::default()
         };
         assert_eq!(told, expected);
     }
@@ -285,11 +352,21 @@ mod tests {
             let text = format!("format: 1\nnewest: 0.11.1\nnewer: yes\n{rest}");
             parse(&text, NOW).newer
         };
-        assert_eq!(newer("updates: on\nnewest-date: 2026-12-13"), "0.11.1");
-        for early in ["\nnewest-date: 2026-12-14", "\nnewest-date: soon", ""] {
+        assert_eq!(newer("updates: on\noverdue: yes"), "0.11.1");
+        // The date it came out says nothing of how long this server waited.
+        for early in ["\nnewest-date: 2020-01-01", "\noverdue: soon", ""] {
             assert_eq!(newer(&format!("updates: on{early}")), "", "{early}");
         }
-        assert_eq!(newer("updates: off\nnewest-date: 2026-12-23"), "0.11.1");
+        assert_eq!(newer("updates: off"), "0.11.1");
+    }
+
+    #[test]
+    fn a_machine_that_notes_nothing_any_more_hears_nothing() {
+        let hears = |rest: &str| parse(&format!("format: 1\n{rest}"), NOW).hears;
+        assert!(hears("written: 2026-12-22T04:00:00Z\nbuttons: on"));
+        assert!(!hears("written: 2026-12-21T03:59:59Z\nbuttons: on"));
+        assert!(!hears("buttons: on"));
+        assert!(!hears("written: 2026-12-22T04:00:00Z"));
     }
 
     #[test]
@@ -326,7 +403,8 @@ mod tests {
         let told = parse(
             "format: 1\nwritten: yesterday\nbackup-failed: disk-full\ngap: 2026-12-18T04:00:00Z\n\
              newer: yes\nnewest: <b>1</b>\nupdate-failed: 2026-12-23T03:49:00Z ../..\n\
-             disk-used-percent: 900\nno colon here\nupdates: perhaps",
+             disk-used-percent: 900\nbackup-at: 24:00\nbackup-weeks: 0\nnightly: 1\n\
+             encrypted: perhaps\noffer: ../x\noffer-due: soon\nupdate-days: -1\nbuttons: yes\ncopied: now\nno colon here\nupdates: perhaps",
             NOW,
         );
         assert_eq!(told, pb::HostState { now: NOW, ..empty });

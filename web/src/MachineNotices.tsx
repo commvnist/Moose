@@ -10,6 +10,7 @@ import { localSettings } from "./localSettings";
 import { sizeText } from "./log/opened";
 import { useNotice } from "./notices";
 import type { HostState } from "./protocol";
+import { openSettings } from "./Settings";
 
 const list = (saved: unknown) => (Array.isArray(saved) ? saved.filter((id) => typeof id === "string") : []);
 const settings = localSettings("moose.machine", (saved) => {
@@ -38,7 +39,10 @@ export function MachineNotices({ host }: { host: HostState | undefined }) {
         level: "ask",
         name: "Your server",
         text: trouble.text.split("`").map((part, i) => (i % 2 ? <code key={i}>{part}</code> : part)),
-        actions: [{ label: "OK", run: () => settings.set({ away: putAway(host, settings.get().away, trouble) }) }],
+        actions: [
+          { label: "OK", run: () => settings.set({ away: putAway(host, settings.get().away, trouble) }) },
+          { label: "Look", run: () => openSettings("server") },
+        ],
       },
   );
   useNotice(

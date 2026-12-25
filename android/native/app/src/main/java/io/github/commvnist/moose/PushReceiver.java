@@ -45,13 +45,19 @@ public final class PushReceiver extends BroadcastReceiver {
             Log.w("Moose", "a push intent wasn't taken: " + e.getClass().getSimpleName());
             return;
         }
-        if (outcome.entry() == null) {
+        // What comes over the app's own line no other app brings.
+        if (outcome.entry() == null || outcome.entry().distributor().equals(context.getPackageName())) {
             Log.w("Moose", "ignored a push intent that isn't from the chosen app");
             return;
         }
         if (id != null && id.length() <= LONGEST_ID) {
             context.sendBroadcast(new Intent(ACK).setPackage(outcome.entry().distributor()).putExtra("token", outcome.entry().token()).putExtra("id", id));
         }
+        show(context, book, outcome);
+    }
+
+    /** Shows what came of a push, or of its end. */
+    static void show(Context context, PushBook book, Pushes.Outcome outcome) {
         if (outcome.news()) context.sendBroadcast(new Intent(NEWS).setPackage(context.getPackageName()));
         // Looked at, the page shows what arrived itself.
         if (outcome.notice() == null || (inFront(context) && outcome.notice().origin().equals(book.front()))) return;
