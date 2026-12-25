@@ -5,7 +5,7 @@
 import { useEffect, useState } from "react";
 import { BlockedPeople } from "./Blocking";
 import { ShieldCheckIcon } from "./icons";
-import { forgetsUnvisited } from "./keep";
+import { atRisk, forgetsUnvisited } from "./keep";
 import { Setting } from "./Manage";
 import { NoticeAnswers } from "./NoticeBar";
 import { useStandingNotices } from "./notices";
@@ -65,6 +65,14 @@ const FIXES: Record<Fix, string> = {
 
 function Standing({ screen, onFix }: { screen: Screen; onFix: (fix: Fix) => void }) {
   const standing = useStandingNotices();
+  // Being kept isn't up to the person, so it doesn't change the line, but is said.
+  const [mayGo, setMayGo] = useState(false);
+  useEffect(() => {
+    const look = () => void atRisk().then(setMayGo);
+    look();
+    const timer = setInterval(look, LOOK_AGAIN_MS);
+    return () => clearInterval(timer);
+  }, []);
   const line = headline(standing, checksOf({ screen, ...useAsked(screen.home), forgets: forgetsUnvisited }));
   const rest = standing.filter((n) => line.is !== "notice" || n !== line.notice);
   const answer = ({ fix }: Check) =>
@@ -81,7 +89,9 @@ function Standing({ screen, onFix }: { screen: Screen; onFix: (fix: Fix) => void
             <ShieldCheckIcon size={20} />
             <strong>You're protected</strong>
           </p>
-          <p className="muted">There's nothing you need to do.</p>
+          <p className="muted">
+            {mayGo ? "But this browser may delete what's kept here. See “This device's data” below." : "There's nothing you need to do."}
+          </p>
         </>
       ) : (
         <>
