@@ -2933,8 +2933,10 @@ pub async fn session_prove(
         .map_err(|_| not_shown())?;
     // All of it or nothing: a session that has shown its key isn't asked to
     // again, so what follows from it would never be done. And only while the
-    // session still names that device.
+    // session still names that device. The account's row comes first, as where
+    // a device is removed, or each could wait for the other.
     let mut tx = app.pool.begin().await?;
+    lock_account(&mut tx, &name, &headers).await?;
     let proved = sqlx::query(
         "UPDATE account_sessions SET proved_device = $2 WHERE token_hash = $1 AND device_key = $2",
     )
