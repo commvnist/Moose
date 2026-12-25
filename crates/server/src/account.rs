@@ -169,7 +169,11 @@ impl Accounts {
             .host_str()
             .ok_or_else(|| ServerError::Corrupt("the web origin has no host".into()))?;
         let webauthn = WebauthnBuilder::new(rp_id, origin)
-            .and_then(|b| b.rp_name("Moose").build())
+            .and_then(|b| {
+                b.rp_name("Moose")
+                    .append_allowed_origin(&crate::android::origin())
+                    .build()
+            })
             .map_err(|e| ServerError::Corrupt(format!("WebAuthn settings: {e}")))?;
         let opaque = match db::setting(pool, OPAQUE_SETUP).await? {
             Some(bytes) => ServerSetup::<Suite>::deserialize(&bytes)

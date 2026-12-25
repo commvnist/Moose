@@ -62,7 +62,12 @@ const ORDER = [
   "passkey-removed",
   "new-sign-in",
   "forgets-unvisited",
+  "battery",
   "recovery-key",
+  "lock-left",
+  "low-room",
+  "server-trouble",
+  "no-password",
 ];
 
 /// Those that ask whether something done to the account was the person's.

@@ -16,8 +16,8 @@ use opaque_ke::{
     ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse,
 };
 use serde_json::{Value, json};
-use webauthn_authenticator_rs::WebauthnAuthenticator;
 use webauthn_authenticator_rs::softpasskey::SoftPasskey;
+use webauthn_authenticator_rs::{AuthenticatorBackend, WebauthnAuthenticator};
 use webauthn_rs::prelude::{
     CreationChallengeResponse, PublicKeyCredential, RequestChallengeResponse, Url,
 };
@@ -232,6 +232,17 @@ async fn passkey_login_as(
     user_handle: Vec<u8>,
     device_key: Option<String>,
 ) -> HttpReply {
+    passkey_login_from(http, passkey, user_handle, device_key, ORIGIN).await
+}
+
+/// The same from `origin`, whatever a browser would say to it.
+async fn passkey_login_from(
+    http: &Http,
+    passkey: &mut Passkey,
+    user_handle: Vec<u8>,
+    device_key: Option<String>,
+    origin: &str,
+) -> HttpReply {
     let started = http
         .post("/v1/account/passkey/login/start", json!({}))
         .await;
@@ -248,7 +259,7 @@ async fn passkey_login_as(
     }];
     let mut credential: PublicKeyCredential = passkey
         .authenticator
-        .do_authentication(Url::parse(ORIGIN).unwrap(), options)
+        .perform_auth(Url::parse(origin).unwrap(), options.public_key, 60_000)
         .unwrap();
     credential.response.user_handle = Some(user_handle);
     http.post(
@@ -2537,6 +2548,41 @@ async fn a_password_sign_in_past_its_ceremony_when_keys_change_makes_no_session(
 }
 
 #[tokio::test]
+async fn a_passkey_signs_in_from_the_android_app_and_from_no_other() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let (mut passkey, _) = passkey_register(&http, "owner", &owner, claim(&server))
+        .await
+        .unwrap_or_else(|r| panic!("{r:?}"));
+    let handle = passkey.user_handle.clone();
+    let app = "android:apk-key-hash:BeZr3I9ihmR61AEnh3qAyxpFNcv0F03DAxtLAVVfwg0";
+    let from_app = passkey_login_from(&http, &mut passkey, handle.clone(), None, app).await;
+    assert_eq!(from_app.status, 200, "{:?}", from_app.body);
+    for other in [
+        "android:apk-key-hash:AeZr3I9ihmR61AEnh3qAyxpFNcv0F03DAxtLAVVfwg0",
+        "android:apk-key-hash:",
+        "android:apk-key-hash:bezr3i9ihmr61aenh3qayxpfncv0f03daxtlavvfwg0",
+        "https://evil.example",
+        "http://chat.example.org",
+    ] {
+        let refused = passkey_login_from(&http, &mut passkey, handle.clone(), None, other).await;
+        assert_ne!(refused.status, 200, "{other}");
+    }
+
+    let links = http.get_as("/.well-known/assetlinks.json", "").await;
+    assert_eq!(links.status, 200);
+    let target = &links.body[0]["target"];
+    assert_eq!(target["package_name"], "io.github.commvnist.moose");
+    assert_eq!(
+        target["sha256_cert_fingerprints"],
+        json!([
+            "05:E6:6B:DC:8F:62:86:64:7A:D4:01:27:87:7A:80:CB:1A:45:35:CB:F4:17:4D:C3:03:1B:4B:01:55:5F:C2:0D"
+        ])
+    );
+}
+
+#[tokio::test]
 async fn a_passkey_sign_in_begun_before_a_key_change_cannot_finish_after_it() {
     let (server, _, _admin) = founded_with_invite(b"x", 0).await;
     let http = Http::new(&server);
@@ -4697,6 +4743,24 @@ async fn a_device_s_share_opens_only_for_its_proofs_and_goes_after_ten_wrong_one
         6,
         "a right proof doesn't reset the count"
     );
+    // A passkey, a PIN and a finger at most.
+    let four = http
+        .put_as(
+            "/v1/account/device-lock",
+            &laptop,
+            lock_put(1, &[7, 8, 9, 10], None),
+        )
+        .await;
+    assert_eq!(four.status, 400);
+    let three = http
+        .put_as(
+            "/v1/account/device-lock",
+            &laptop,
+            lock_put(1, &[7, 8, 9], None),
+        )
+        .await;
+    assert_eq!(three.status, 204, "{:?}", three.body);
+    assert_eq!(lock_open(&http, 1, 9).await.status, 200);
     // Stored again (a new lock set), it counts from 0.
     let again = http
         .put_as("/v1/account/device-lock", &laptop, lock_put(1, &[7], None))

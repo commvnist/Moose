@@ -32,6 +32,8 @@ android {
     defaultConfig {
         // Which builds are releases, for Updates.java.
         buildConfigField 'String', 'RELEASE_CERTIFICATE', "\"${rootProject.file('../release-certificate').text.trim()}\""
+        // The keys that sign releases, for the app's own updates (Releases.java).
+        buildConfigField 'String', 'RELEASE_SIGNERS', groovy.json.JsonOutput.toJson(rootProject.file('../../deploy/release-signers').text)
         applicationId "io.github.commvnist.moose"
         minSdkVersion rootProject.ext.minSdkVersion
         versionCode 23

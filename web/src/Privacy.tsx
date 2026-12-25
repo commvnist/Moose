@@ -5,10 +5,12 @@
 import { useEffect, useState } from "react";
 import { BlockedPeople } from "./Blocking";
 import { ShieldCheckIcon } from "./icons";
-import { forgetsUnvisited } from "./keep";
+import { atRisk, forgetsUnvisited } from "./keep";
 import { Setting } from "./Manage";
 import { NoticeAnswers } from "./NoticeBar";
 import { useStandingNotices } from "./notices";
+import { NotifyWay } from "./notify";
+import { AppUpdates } from "./phoneSettings";
 import { canPreview, setPreviewSetting, usePreviewSetting } from "./previews";
 import { checksOf, headline, type Check, type Fix } from "./protection";
 import type { HomeScreen, Screen, SignedIn, SystemState } from "./protocol";
@@ -64,6 +66,14 @@ const FIXES: Record<Fix, string> = {
 
 function Standing({ screen, onFix }: { screen: Screen; onFix: (fix: Fix) => void }) {
   const standing = useStandingNotices();
+  // Being kept isn't up to the person, so it doesn't change the line, but is said.
+  const [mayGo, setMayGo] = useState(false);
+  useEffect(() => {
+    const look = () => void atRisk().then(setMayGo);
+    look();
+    const timer = setInterval(look, LOOK_AGAIN_MS);
+    return () => clearInterval(timer);
+  }, []);
   const line = headline(standing, checksOf({ screen, ...useAsked(screen.home), forgets: forgetsUnvisited }));
   const rest = standing.filter((n) => line.is !== "notice" || n !== line.notice);
   const answer = ({ fix }: Check) =>
@@ -80,7 +90,9 @@ function Standing({ screen, onFix }: { screen: Screen; onFix: (fix: Fix) => void
             <ShieldCheckIcon size={20} />
             <strong>You're protected</strong>
           </p>
-          <p className="muted">There's nothing you need to do.</p>
+          <p className="muted">
+            {mayGo ? "But this browser may delete what's kept here. See “This device's data” below." : "There's nothing you need to do."}
+          </p>
         </>
       ) : (
         <>
@@ -126,7 +138,7 @@ function GettingBackIn({ home, screen, onOpen }: { home: HomeScreen; screen: Scr
         name="Password"
         about={
           home.noPassword
-            ? "You have none: you sign in with a passkey, which works only in a browser."
+            ? "You have none: you sign in with a passkey, which the desktop app and older Android phones can't use."
             : "What you sign in with on a new device."
         }
       >
@@ -159,6 +171,7 @@ function WhatOthersLearn({ home }: { home: HomeScreen | null }) {
         Only the people in a chat can read it. The servers it's on see who is in it, when messages come and roughly how large
         they are, and your network address.
       </p>
+      <NotifyWay client={client} />
       <StrictToggle choice="hidePush" />
       {canPreview && (
         <label className="toggle">
@@ -222,6 +235,7 @@ export function PrivacySettings({ screen, at }: { screen: Screen; at: Part | nul
       <section className="stack" id="privacy-device">
         <DeviceLock />
         <KeptByBrowser />
+        <AppUpdates />
       </section>
       {heading("devices", "Where you're signed in")}
       {home ? <Devices home={home} screen={screen} /> : waits}

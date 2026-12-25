@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { Cancelled, passkeysLikely, usePasskey } from "./passkey";
 import type { WayIn } from "./protocol";
 import { client } from "./session";
+import { phonePasskey } from "./phonePasskey";
 import { inApp } from "./system";
 
 type Kind = "password" | "passkey" | "recovery";
@@ -14,7 +15,7 @@ export function useWayIn(noPassword: boolean) {
   const [chosen, setKind] = useState<Kind | null>(null);
   const [typed, setTyped] = useState("");
   useEffect(() => {
-    void passkeysLikely().then((likely) => setPasskeys(likely && !inApp));
+    void passkeysLikely().then((likely) => setPasskeys(likely && (!inApp || !!phonePasskey)));
   }, []);
   const kind = chosen ?? (!noPassword ? "password" : passkeys ? "passkey" : "recovery");
   const ways: [Kind, string][] = [

@@ -6,13 +6,13 @@ import { useEffect, useState } from "react";
 import { APP } from "./name";
 import { full, sentence, when } from "./dates";
 import { localSettings } from "./localSettings";
+import { useNoPasskeys } from "./noPasskeys";
 import type { HomeScreen } from "./protocol";
 import { useNotice } from "./notices";
 import { client } from "./session";
 import { ChangeKeys, openSettings, useRun } from "./Settings";
 import { ShutOut } from "./ShutOut";
 import { ChangePassword } from "./SignIn";
-import { inApp } from "./system";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, say } from "./ui/Notice";
@@ -76,12 +76,13 @@ const putOff = localSettings<{ at: number }>("moose.passwordLater", (saved) => {
 });
 const LATER_MS = 30 * 24 * 3600 * 1000;
 
-/// Told in the apps, which can't use passkeys, so that the end of a sign-in
+/// Told in the apps, where they can't use passkeys, so that the end of a sign-in
 /// there leaves only another signed-in device or the recovery key.
 export function NoPassword({ home }: { home: HomeScreen }) {
   const { at } = putOff.use();
+  const noPasskeys = useNoPasskeys();
   useNotice(
-    inApp &&
+    noPasskeys &&
       home.noPassword === true &&
       Date.now() - at > LATER_MS && {
         id: "no-password",

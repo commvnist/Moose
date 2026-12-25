@@ -1,7 +1,8 @@
 // The Android app's way to notifications (PushBridge.java): its WebView has
 // neither the browser's notifications nor its pushes. The app shows them
-// itself, and pushes reach it through an app the person chose for that
-// (UnifiedPush), also while this page doesn't run. So it is told what the
+// itself, and pushes reach it over its own line to the server (PushLine.java)
+// or through an app the person chose for that (UnifiedPush), also while this
+// page doesn't run. So it is told what the
 // places are called that a push can name.
 
 interface MoosePush {
@@ -17,7 +18,19 @@ export interface PhoneState {
   by: string | null;
   endpoint: string | null;
   waits?: boolean;
+  /// `own`: they come over the app's own line. `others`: an
+  /// app on the phone could bring them too. `awake`: Android lets the app use
+  /// the network while the phone sleeps.
+  own: boolean;
+  others: boolean;
+  awake: boolean;
 }
+
+/// How pushes are to reach the phone: "" leaves it as it is, and is the app's
+/// own line where nothing was chosen yet.
+export type PushWay = "" | "own" | "other";
+/// What an address of the app's own line begins with.
+export const LINE = "moose-line:";
 
 /// What the home is to send pushes to, or why there is nothing:
 ///   none    no app on the phone delivers them
@@ -126,11 +139,17 @@ function over(to: MoosePush) {
     state: () => ask(to, "state") as unknown as Promise<PhoneState>,
     /// Has Android ask the person, where it may.
     allow: () => askFor(PERSON_WAIT_MS, to, "allow") as unknown as Promise<PhoneState>,
+    /// Has Android ask whether the app may stay connected while the phone sleeps.
+    battery: () => askFor(PERSON_WAIT_MS, to, "battery") as unknown as Promise<PhoneState>,
     /// `choosing`: the person is there to choose an app, if there are several.
-    async register(vapid: string, choosing: boolean): Promise<PhoneSubscription> {
-      const answer = (await askFor(choosing ? PERSON_WAIT_MS : WAIT_MS, to, "register", vapid, flag(choosing))) as unknown as PhoneSubscription;
+    async register(vapid: string, choosing: boolean, way: PushWay): Promise<PhoneSubscription> {
+      const answer = (await askFor(choosing ? PERSON_WAIT_MS : WAIT_MS, to, "register", vapid, flag(choosing), way)) as unknown as PhoneSubscription;
       if (!answer.error) await names();
       return answer;
+    },
+    /// The home took `endpoint`: the app's own line opens, if it is that.
+    async taken(endpoint: string) {
+      if (endpoint.startsWith(LINE)) await ask(to, "listens");
     },
     names,
     show: (n: { place: string; conversation: boolean; title: string; body: string }) => tell(to, "show", n.place, flag(n.conversation), n.title, n.body),

@@ -180,19 +180,42 @@ says how to check that a file is the release's.
 
 ### When a newer version is out
 
-The installed app says so once for each version, over its window, and offers
-to open the releases page in the browser. It downloads and installs nothing.
-Without a network it says nothing and asks again later.
+On Windows, and as an AppImage, the app asks once whether it should get
+updates by itself. The File menu and the tray's menu have the choice too, and
+an entry that installs the newest version at once. By itself the app takes a
+version once this computer has seen it on the releases page, unchanged, for
+three days (one day if the release is marked urgent).
+
+- **An AppImage** replaces itself as it starts, before the window opens, or
+  after ten minutes with no window open, unless there is a call, something still
+  being sent, or a PIN to type after it.
+- **On Windows** the app downloads the version and asks once whether to install
+  it now or at the next start. The installer shows a window of its own while it
+  works.
+
+It never asks during a call. It takes only files that `SHA256SUMS` lists, signed
+by a key the app carries (`src/install.js`), and asks again right before whether
+the version is still offered. Without room on the disk it says so and changes
+nothing. One that failed isn't tried again by itself, and the version you have
+goes on working. Why it is done this way:
+[record 0019](../docs/adr/0019-updates-that-install-themselves.md).
+
+If you chose to be told only, the app says once for each version, over the
+window, that it is out.
+
+The .deb and the macOS app install nothing: they say once for each version,
+over the window, that it is out, and offer to open the releases page in the
+browser. Without a network the app says nothing and asks again later.
 
 To know, it asks `github.com` once a day while it runs, and at each start,
 which release is the newest. So GitHub sees your IP address and that someone
 there uses Moose; it isn't told your account, your server, the app's version
 or your system, and gets no cookies back. No server of yours or anyone's is
-asked. From the answer the app takes only a version number, and it opens only
-the one address written in it (`src/update.js`), so neither a server nor a
+asked. From the answer the app takes only a version number, and it opens and
+fetches from only the one address written in it (`src/update.js`), so neither a server nor a
 release can send you elsewhere.
 
-The File menu and the tray's menu keep an entry that opens the page until you
+Where the app only tells, its menus keep an entry that opens the page until you
 have the new version. An app run from source (`npm start`) doesn't ask. One you
 packaged yourself (`npm run dist`) does, and what the page offers is the
 project's release, which replaces yours and keeps your account.

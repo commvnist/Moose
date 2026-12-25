@@ -7,6 +7,7 @@ import { Cancelled, makePasskey, passkeysLikely, type MadePasskey } from "./pass
 import type { HomeScreen, OwnPasskeys } from "./protocol";
 import { client } from "./session";
 import { useRun } from "./Settings";
+import { phonePasskey } from "./phonePasskey";
 import { inApp } from "./system";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
@@ -21,7 +22,7 @@ export function Passkeys({ home, onClose }: { home: HomeScreen; onClose: () => v
   const read = () => client.request<OwnPasskeys | null>({ op: "passkeys" }).then(setOwn);
   useEffect(() => {
     void run(read);
-    void passkeysLikely().then((likely) => setCanMake(likely && !inApp));
+    void passkeysLikely().then((likely) => setCanMake(likely && (!inApp || !!phonePasskey)));
   }, []);
   const make = () =>
     run(async () => {

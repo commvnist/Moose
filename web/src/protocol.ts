@@ -64,6 +64,8 @@ export type Request =
   /// PRF output (base64url) for the lock's salt.
   | { op: "unlock"; pin: string }
   | { op: "unlock"; prf: string }
+  /// By a finger or face: the bytes the phone opened for it (base64).
+  | { op: "unlock"; finger: string }
   /// Asks the system's key store again; answers as `init` does.
   | { op: "unlockAgain" }
   /// Goes on to the other ways while the system's key store hasn't answered;
@@ -86,12 +88,16 @@ export type Request =
   /// off. `current` proves a way set now, when one is.
   | {
       op: "lockSet";
-      current?: { pin: string } | { prf: string };
+      current?: { pin: string } | { prf: string } | { finger: string };
       pin: { pin: string } | "keep" | null;
       passkey: LockPasskey | "keep" | null;
       /// Remote wipe on or off; left out, as it is.
       remote?: boolean;
     }
+  /// Has a finger or face the phone knows open this device too, or no
+  /// longer: 32 bytes it gives back only then, and what it made of them
+  /// (base64).
+  | { op: "lockFinger"; current: { pin: string }; finger: { opened: string; sealed: string } | null }
   /// How the system's key store and this device stand. The system may ask the
   /// person for a password first.
   | { op: "systemState" }
@@ -107,7 +113,7 @@ export type Request =
   /// was opened with.
   | {
       op: "systemSet";
-      current?: { pin: string } | { byAccount: true };
+      current?: { pin: string } | { finger: string } | { byAccount: true };
       pin: { pin: string } | "keep" | null;
       asks: boolean;
       /// Remote wipe on or off; left out, as it is.
@@ -250,6 +256,10 @@ export type Request =
   /// `text`, the first of `changesLost` of the community shown or of
   /// conversation `key`, was read.
   | { op: "changeLostRead"; text: string; key?: string }
+  /// Asks anew how the machine of the account's own server is doing
+  /// (`HomeScreen.hostState`), or with `wish` has it back up now or install
+  /// the next version tonight. Fails with why it won't.
+  | { op: "hostState"; wish?: "backup" | "update" }
   /// Starts the names of the community shown, or of group `key`, anew
   /// (`nameAnewAt`).
   | { op: "nameAnew"; key?: string }
@@ -1432,8 +1442,9 @@ export interface PlaceChoice {
 }
 
 /// Whether the home took this device's push address; `later`: it couldn't
-/// just now, and may still have an earlier one.
-export type PushTaken = "yes" | "no" | "later";
+/// just now, and may still have an earlier one; `again`: it is another
+/// account's, so the phone needs a new one.
+export type PushTaken = "yes" | "no" | "later" | "again";
 
 /// This device's notification settings.
 export interface NotifyState {
@@ -1501,6 +1512,35 @@ export interface HostState {
   gap: { from: number; until: number } | null;
   /// Percent of the fuller disk.
   diskUsed: number;
+  /// When backups were last copied to another machine; whether they are on
+  /// another's disk anyway.
+  copied: number;
+  away: boolean;
+  /// Backed up each night, and encrypted; null where the machine doesn't say.
+  nightly: boolean | null;
+  encrypted: boolean | null;
+  /// "03:30", by the machine's clock, and how many weeks one of each is kept.
+  backupAt: string;
+  backupWeeks: number;
+  calls: "ok" | "down" | "off" | "";
+  /// It stays on its version since a rollback.
+  held: boolean;
+  /// An address of the owner's is told of trouble.
+  notice: boolean;
+  /// Since when it couldn't be told which versions are out.
+  blindSince: number;
+  /// The version that comes next, when it installs itself, how many days one
+  /// waits, and how many nights calls put it off.
+  offer: string;
+  offerDue: number;
+  updateDays: number;
+  callNights: number;
+  /// The machine does what the app asks (`hostState` with a wish), what was
+  /// asked and isn't done yet, and when there was nothing to install.
+  hears: boolean;
+  backupAsked: boolean;
+  updateAsked: boolean;
+  askedNothing: number;
 }
 
 /// How a server named to keep a copy of a community says its copy is;
@@ -1755,8 +1795,11 @@ export interface HomeScreen {
   /// How the machine of the account's own server is doing, for the owner of
   /// that server's community, where the server says.
   hostState?: HostState;
+  /// For another administrator there: something has been wrong with it for a
+  /// week, and only its owner, called so, can mend it.
+  needsOwner?: { owner: string };
   /// The account has no password: only its passkeys sign in to it, which the
-  /// apps can't use.
+  /// desktop app can't use, nor every Android phone.
   noPassword?: true;
   /// Devices off the account that nobody told to delete what they kept.
   signedOut: { device: string; label: string }[];
@@ -1874,6 +1917,8 @@ export interface LockedWays {
   remote?: string;
   pin?: { digits: boolean };
   passkey?: { credentialId: string; salt: string };
+  /// A finger or face the phone knows, by what it sealed (base64url).
+  finger?: { sealed: string };
   /// Signing in to the account does.
   account?: true;
   /// The system's key store had a part in opening it, and gave nothing.
@@ -1899,6 +1944,8 @@ export interface LockState {
   /// That is a PIN, of digits only.
   digits: boolean;
   passkey: { credentialId: string; salt: string } | null;
+  /// A finger or face opens it too.
+  finger?: true;
   /// Something is asked for each time the app opens.
   asks: boolean;
   /// Signing in to the account opens this device too.

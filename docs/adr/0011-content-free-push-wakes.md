@@ -8,6 +8,7 @@ decision-makers: Nick (project owner; 2026-12-15: "Go with your recommendation")
 
 ## Status and changes
 
+- 2026-12-25: the Android app can keep a line of its own to its home for the same pushes, and new set-ups do (record 0018). A UnifiedPush app stays a choice.
 - 2026-12-24: the Android app's half is built (0.11), as Web Push to a UnifiedPush app the person installs, such as ntfy. There is no FCM fallback: a phone without such an app is notified only while Moose is open. A home sends pushes only to public addresses over HTTPS.
 
 ## Context and Problem Statement

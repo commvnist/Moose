@@ -3656,7 +3656,7 @@ test.describe.serial("a community from its setup link", () => {
       await closeSettings(laptop);
       // Her old home takes no move from the laptop, as the browser was on
       // the account before it, and the laptop says so.
-      await expect(laptop.getByRole("region", { name: "Your account moved" })).toContainText("this device can't tell it", {
+      await expect(laptop.getByRole("region", { name: "Your account moved" })).toContainText("That server doesn't know", {
         timeout: 60_000,
       });
       expect(await served(atE)).toBe(removal);
@@ -5394,7 +5394,7 @@ test("a community moves to a server keeping its copy, its members follow it, and
     // code, so none is in the way. Then a new one, which a join proves.
     await expect(await settings(alice)).toContainText(`${x.domain} is in a network with ${y.domain}`, { timeout: 60_000 });
     // What that brings about is said before; until then nothing is copied.
-    await expect(copies(alice)).toContainText("the community moves to one of them by itself");
+    await expect(copies(alice)).toContainText("the community moves to one of them");
     expect(atY("SELECT count(*) FROM spaces WHERE replica")).toBe("0");
     await copies(alice).getByRole("button", { name: `Keep copies on ${x.domain}'s network` }).click();
     await expect(copies(alice)).toContainText(`Asked to keep its history: ${y.domain}`, { timeout: 30_000 });
@@ -7222,7 +7222,7 @@ async function joinsQuilting(browser: Browser, owner: Page, name: string, app?: 
   await page.getByLabel("What should people call you?").fill(name);
   await page.getByRole("button", { name: "Use a passkey instead" }).click();
   if (!app) {
-    await expect(page.getByText("In the apps, choose “Use your passkey in the browser” to sign in")).toBeVisible();
+    await expect(page.getByText("In the desktop app, choose “Use your passkey in the browser” to sign in")).toBeVisible();
     await screen(page, "89-with-a-passkey");
   }
   await page.getByRole("button", { name: "Join Quilting" }).click();
@@ -7260,7 +7260,7 @@ test("a new device says that earlier messages come once another one is open, and
     await page.goto("about:blank");
     const laptop = await signIn();
     const empty = laptop.locator(".messages .empty");
-    await expect(empty).toHaveText("Earlier messages show here once another device that has them is open.", { timeout: 90_000 });
+    await expect(empty).toHaveText("Some messages can't be opened here yet. They show once another device that has them is online.", { timeout: 90_000 });
     await screen(laptop, "90-earlier-messages");
     await page.goto(origin);
     await arrived(laptop, "said before");
@@ -9905,7 +9905,7 @@ test("a device given an older copy of a saved list puts the newer one back, and 
     );
     older();
     await changeKept(page, { drop: ["olderLists"] });
-    await expect(warning).toContainText("the newest ones may not be back there yet", { timeout: 30_000 });
+    await expect(warning).toContainText("Open Moose on your other devices: they may have the new one.", { timeout: 30_000 });
     await screen(page, "61-older-lists-there");
     await page.unroute("**/v1/account/vault/blocked");
     await page.reload();
@@ -10494,7 +10494,7 @@ test("a community joined on another device waits for its member key on a device 
     await expect(waitsHere(phone)).toBeVisible();
     // Also at the next start.
     await phone.reload();
-    await expect(phone.getByRole("region", { name: "Warning" })).toContainText("the newest ones may not be back there yet", { timeout: 30_000 });
+    await expect(phone.getByRole("region", { name: "Warning" })).toContainText("Open Moose on your other devices: they may have the new one.", { timeout: 30_000 });
     await expect(shown(phone)).toHaveCount(0);
 
     // The person who goes on without the lists was told what that means.
@@ -10607,7 +10607,7 @@ test("a saved list no device has any more is given up on a device in use, and on
 
     await phone.goto(origin);
     const warning = phone.getByRole("region", { name: "Warning" });
-    await expect(warning).toContainText("the newest ones may not be back there yet", { timeout: 30_000 });
+    await expect(warning).toContainText("Open Moose on your other devices: they may have the new one.", { timeout: 30_000 });
     await screen(phone, "70-lists-gone-warning");
     await phones(phone, warning, "70-phone-lists-gone-warning");
     const asks = phone.getByRole("alertdialog", { name: "Use what this device has?" });
@@ -10628,7 +10628,7 @@ test("a saved list no device has any more is given up on a device in use, and on
     await expect(devices).toContainText("Your server doesn't have the newest copy of: blocked people.");
     await screen(phone, "72-lists-gone-settings");
     await phones(phone, devices, "72-phone-lists-gone-settings");
-    await devices.getByRole("button", { name: "Use what this device has…" }).click();
+    await devices.getByRole("button", { name: "Use what this device has…" }).first().click();
     await screen(phone, "73-use-lists-here");
     await phones(phone, asks, "73-phone-use-lists-here");
     await asks.getByRole("button", { name: "Use what this device has" }).click();
@@ -10744,7 +10744,7 @@ test("a device that put back an older list still asks before it changes the keys
     // The phone saves its own list there, which its server takes.
     await phone.goBack();
     const there = await vaultOf(phone, sql);
-    await expect(warning).toContainText("the newest ones may not be back there yet", { timeout: 30_000 });
+    await expect(warning).toContainText("Open Moose on your other devices: they may have the new one.", { timeout: 30_000 });
     await expect.poll(async () => (await there.index())?.items.blocked, { timeout: 30_000 }).toBeGreaterThan(2);
     await (await settingsOf(phone, "Recovery")).getByRole("button", { name: "Change keys…" }).click();
     const change = phone.getByRole("dialog", { name: "Change keys" });
@@ -10767,7 +10767,7 @@ test("a device that put back an older list still asks before it changes the keys
     await expect(lost).toBeVisible({ timeout: 60_000 });
     await change.getByRole("button", { name: "Cancel" }).click();
     await closeSettings(phone);
-    await expect(warning).toContainText("the newest ones may not be back there yet");
+    await expect(warning).toContainText("Open Moose on your other devices: they may have the new one.");
 
     await laptop.goBack();
     await expect.poll(async () => (await vault.names("blocked")).sort(), { timeout: 30_000 }).toEqual(["Mallory", "Trudy"]);

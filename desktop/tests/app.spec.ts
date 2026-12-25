@@ -313,7 +313,7 @@ test.describe.serial("the desktop app", () => {
   test("a link written in the app is previewed by the writer's device, and readers fetch nothing", async () => {
     // The page reaches the computer only through the preload's bridge
     // (the mute key, previews, the unread count on the app's icon, how long
-    // the computer wasn't used, the system's key store and the way to the servers), whose preview call refuses links on this machine.
+    // the computer wasn't used, the system's key store, whether a restart would lose nothing, and the way to the servers), whose preview call refuses links on this machine.
     expect(await owner.page.evaluate(() => Object.keys((globalThis as { mooseDesktop?: object }).mooseDesktop ?? {}))).toEqual([
       "setMuteKey",
       "onMuteKey",
@@ -324,6 +324,7 @@ test.describe.serial("the desktop app", () => {
       "sealKey",
       "openKey",
       "freeSpace",
+      "restartable",
       "servers",
     ]);
     const local = await owner.page.evaluate(() =>

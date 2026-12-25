@@ -24,6 +24,8 @@ import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
 import { SuggestPassword } from "./SuggestPassword";
 import { phoneMove } from "./phoneMove";
+import { phonePasskey } from "./phonePasskey";
+import { FingerprintLock } from "./phoneSettings";
 import { PrivacySettings, type Part } from "./Privacy";
 import { ProfileSettings } from "./profiles";
 import type { HomeScreen, KeyStoreState, LockState, Request, Screen, ServerTab, SignedIn, SystemState } from "./protocol";
@@ -45,12 +47,13 @@ import { DeleteAccount, SignOut } from "./SignIn";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { SettingsSurface, type Section } from "./ui/SettingsSurface";
 import { Choice, VoiceSettingsSection } from "./VoiceSettings";
+import { YourServer } from "./YourServer";
 
 /// Told when this device's lock settings change, so the idle lock reads
 /// them again.
 export const LOCK_CHANGED = "moose-lock-changed";
 
-type Name = "profile" | "account" | "privacy" | "appearance" | "notifications" | "voice" | "emoji" | "shortcuts";
+type Name = "profile" | "account" | "privacy" | "appearance" | "notifications" | "voice" | "emoji" | "shortcuts" | "server";
 /// A section, or a part of the page Privacy and security.
 type Place = Name | Part;
 const PARTS: Record<Part, true> = { keys: true, device: true, devices: true, reach: true, others: true, stricter: true };
@@ -112,6 +115,7 @@ export function OwnSettings({ screen }: { screen: Screen }) {
     },
     { id: "voice", name: "Voice and video", body: <VoiceSettingsSection /> },
     { id: "emoji", name: "Emoji", body: <CustomEmojiSettings /> },
+    ...(home?.hostState ? [{ id: "server", name: "Your server", body: <YourServer state={home.hostState} /> }] : []),
     // Not where there are no keys to press.
     ...(matchMedia("(any-pointer: fine)").matches ? [{ id: "shortcuts", name: "Shortcuts", body: <ShortcutsList /> }] : []),
   ];
@@ -1080,6 +1084,7 @@ function KeptDevice({ state, kind: told, onChanged }: { state: LockState; kind: 
           <small className="muted">For a password or a PIN, before anything here can be read.</small>
         </span>
       </label>
+      <FingerprintLock client={client} state={state} onChanged={onChanged} />
       {state.asks && <LockAgain idle={state.idle} onIdle={(idle) => void run(() => saveIdle(idle).then(onChanged))} />}
       {state.asks && (state.remote || state.remoteOffered) && (
         <Setting name="Remote wipe" about={REMOTE_ABOUT}>
@@ -1231,7 +1236,8 @@ export function DeviceLock() {
   };
   useEffect(() => {
     void read();
-    void passkeysLikely().then(setOffered);
+    // On a phone, its fingerprint or face does that (FingerprintLock).
+    if (!phonePasskey) void passkeysLikely().then(setOffered);
   }, []);
   if (!state) return null;
   const heading = <h4 className="dialog-section">{inApp ? "This device's data" : "Lock this device"}</h4>;
@@ -1409,6 +1415,7 @@ export function DeviceLock() {
                 {state.pin ? "Change…" : "Add…"}
               </button>
             </Setting>
+            <FingerprintLock client={client} state={state} onChanged={read} />
             {state.passkey && state.pin && (
               <Setting name="Passkey" about="Opens the app, with your PIN or password as the other way in.">
                 <button type="button" aria-label="Remove the passkey…" onClick={() => setMode("removePasskey")}>
