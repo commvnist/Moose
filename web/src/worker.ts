@@ -318,6 +318,8 @@ class Problem extends Error {
 
   /// Of a request refused for its rate: the seconds to wait, where said.
   wait?: number;
+  /// With `KEYS_DIFFER`: the key it is said of, hex.
+  identity?: string;
 }
 
 /// Whose tries to move here are kept (moveTries.ts), by the identity's document.
@@ -9092,6 +9094,8 @@ async function keyWordsHeard() {
     const at = sharedPlaces().find(({ place }) => place.screen.view!.community!.root === word.root);
     // Told only of a place both are in.
     if (!at?.place.screen.view!.community!.members.some((m) => m.identity === hexOf(friend.identity))) continue;
+  problem.identity = who.hex;
+  throw problem;
     const claim = claimsOf([word.member]).find((c) => c.root === word.root && c.member === word.member);
     if (claim && (await keyChecks.told(friend, word.held, claim))) done.add(word);
   }
@@ -9126,7 +9130,7 @@ function shownAddress(identity: string, address: string): string | undefined {
 
   const { shows, sure } = against;
   const home = domainOf(who.address);
-  throw new Problem(
+  const problem = new Problem(
     `${home} gives another key for ${who.address} than ${shows}${sure ? "" : ", and doesn't say whether they changed it"}. Someone may be posing as ${who.name}. Ask them another way before you go on.`,
     "KEYS_DIFFER",
   );
@@ -16145,6 +16149,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       if (!saved || !me) throw new Problem("Make an account first.");
       homeNotice = null;
       const link = parseFriendLink(typedUrl(request.address));
+        if (found.identity !== request_.identity) throw new Problem(`${request_.address} has just changed. Try again.`);
       const who = link ? await friendAt(link) : await lookUp(request.address);
       if (who.identity === me.identity) throw new Problem("That's your own address.");
       if (request.identity && who.hex !== request.identity) {
@@ -16889,7 +16894,7 @@ onmessage = async (event: MessageEvent<Envelope>) => {
     reply = { ok: true, value: await serve(request, on) };
   } catch (error) {
     if (error instanceof Problem) {
-      reply = { ok: false, message: error.message, code: error.code };
+      reply = { ok: false, message: error.message, code: error.code, ...(error.identity && { identity: error.identity }) };
     } else {
       console.error("moose worker:", error);
       reply = { ok: false, message: plainly(error) };

@@ -451,6 +451,7 @@ export type Request =
   /// if it is that of `identity` (hex) where that is given.
   /// By an address or a friend link. Refused with the code `KEYS_DIFFER`,
   /// unless `anyway`, where the answer names another key than is known here.
+  /// `identity`, hex: only if the answer names this one.
   | { op: "addFriend"; address: string; identity?: string; anyway?: boolean }
   /// This account's own friend link, to send somebody: a string.
   | { op: "friendLink" }
@@ -793,7 +794,7 @@ export interface Webhook {
 
 export type Reply =
   | { ok: true; value?: unknown }
-  | { ok: false; message: string; code?: string };
+  | { ok: false; message: string; code?: string; identity?: string };
 
 export interface Channel {
   id: number;

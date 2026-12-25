@@ -185,10 +185,12 @@ export function useBefriend(): { befriend: (request: Asked) => Promise<boolean>;
       await client.request(request);
       return true;
     } catch (e) {
-      if ((e as { code?: string }).code !== "KEYS_DIFFER") throw e;
+      const { code, identity } = e as { code?: string; identity?: string };
+      if (code !== "KEYS_DIFFER") throw e;
       const anyway = await new Promise<boolean>((answer) => setAsking({ words: wordsOf(e), answer }));
       setAsking(null);
-      if (anyway) await client.request({ ...request, anyway: true });
+      // For the key it was said of, and no other.
+      if (anyway) await client.request({ ...request, ...(request.op === "addFriend" && { identity }), anyway: true });
       return anyway;
     }
   }, []);
