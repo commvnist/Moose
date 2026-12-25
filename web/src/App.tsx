@@ -3134,7 +3134,7 @@ function MemberList({
                     onClick={() => onPick(m.id)}
                   >
                     <MemberName member={m} me={me} />
-                    <VerifiedBadge identity={m.id} contacts={contacts} />
+                    <VerifiedBadge identity={m.identity} contacts={contacts} />
                     {blocked.has(m.id) && <span className="badge">blocked</span>}
                     {m.owner && (
                       <span className="badge" title="Owner">

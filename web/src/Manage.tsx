@@ -1723,8 +1723,12 @@ export function MemberCard({
   const [held, setHeld] = useLocal(member.roles, screen.failures);
   const [verifying, setVerifying] = useState(false);
   const name = member.nickname || member.name;
-  const keyChange = screen.contacts.changed.find((c) => c.identity === member.id);
-  const verified = screen.contacts.verified.includes(member.id);
+  // What is compared is the key they have everywhere, not the one made for
+  // this community, which stands for them until their profile comes.
+  const { identity } = member;
+  const known = !member.memberKey || identity !== member.id;
+  const keyChange = screen.contacts.changed.find((c) => c.identity === identity);
+  const verified = screen.contacts.verified.includes(identity);
 
   function setRole(role: number, on: boolean) {
     const roles = on ? [...held, role] : held.filter((r) => r !== role);
@@ -1738,24 +1742,32 @@ export function MemberCard({
         {profile}
         <p className="muted">
           {member.address} · {STATE_NAMES[useStateOf(member, me)]}
-          <VerifiedBadge identity={member.id} contacts={screen.contacts} />
+          <VerifiedBadge identity={identity} contacts={screen.contacts} />
         </p>
         {keyChange && <KeyChangeNotice client={client} change={keyChange} />}
         {!self && first}
         {!self && (
           <Setting
             name="Encryption"
-            about={verified ? `You made sure it's really ${name} you're writing to.` : `Make sure it's really ${name} you're writing to.`}
-            mark={verified && <VerifiedBadge identity={member.id} contacts={screen.contacts} />}
+            about={
+              !known
+                ? "You can verify them once they have written here and this device has read it."
+                : verified
+                  ? `You made sure it's really ${name} you're writing to.`
+                  : `Make sure it's really ${name} you're writing to.`
+            }
+            mark={verified && <VerifiedBadge identity={identity} contacts={screen.contacts} />}
           >
-            <button type="button" onClick={() => setVerifying(true)}>
-              {verified ? "Check…" : "Verify…"}
-            </button>
+            {known && (
+              <button type="button" onClick={() => setVerifying(true)}>
+                {verified ? "Check…" : "Verify…"}
+              </button>
+            )}
           </Setting>
         )}
         {!self && between}
         {verifying && (
-          <VerifyDialog client={client} identity={member.id} name={name} contacts={screen.contacts} onClose={() => setVerifying(false)} />
+          <VerifyDialog client={client} identity={identity} name={name} contacts={screen.contacts} onClose={() => setVerifying(false)} />
         )}
         {timedOut && <Notice kind="warning" still>Timed out until {time(member.timeoutUntil)}</Notice>}
         {member.unverified && (

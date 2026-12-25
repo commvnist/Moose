@@ -2707,10 +2707,20 @@ impl Session {
                     };
                     let mut earlier = m.identity.key_history();
                     earlier.retain(|key| key != id);
+                    // Their log moved the key they had to this one; both
+                    // name who they are only in the profiles.
+                    let was = behind.and_then(|now| {
+                        let before = earlier.iter().rev();
+                        before
+                            .filter_map(|key| self.engine.member_profile(key))
+                            .map(|before| before.identity_key)
+                            .find(|before| *before != now.identity_key)
+                    });
                     json!({
                         "id": hex(id),
                         "earlier": earlier.iter().map(hex).collect::<Vec<_>>(),
                         "identity": hex(&document.identity_key),
+                        "was": was.as_ref().map(hex),
                         "memberKey": member_key,
                         "name": name,
                         "address": document.address.to_string(),

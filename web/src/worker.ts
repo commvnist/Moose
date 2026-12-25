@@ -8864,6 +8864,20 @@ function follow(old: string, next: string, name: string | null) {
   void syncInbox();
 }
 
+/// Follows each member of `view` whose community moved them to a new key
+/// behind which another identity stands: a log says so only of the keys made
+/// for it, not of the identity a friend or a verified person is known by.
+function learnChanged(view: View) {
+  for (const m of view.community?.members ?? []) {
+    const [old, next] = [m.was && b64OfHex(m.was), b64OfHex(m.identity)];
+    if (!saved || !old || !next || saved.follows?.some((f) => f.old === old && f.next === next)) continue;
+    if (!isVerified(old) && !present(saved.friends).some((f) => f.identity === old)) continue;
+    if (saved.keyNotices.some((n) => n.next === next)) continue;
+    // A view is read while the screen is being sent.
+    queueMicrotask(() => follow(old, next, m.nickname || m.name));
+  }
+}
+
 /// How long a key change heard of is checked with the friend's home.
 const FOLLOW_FOR_MS = 30 * 24 * 60 * 60 * 1000;
 let followTimer: ReturnType<typeof setTimeout> | null = null;
@@ -11107,6 +11121,7 @@ function withStatuses(view: View, session: Session): View {
 function viewOf(session: Session): View {
   const view = withStatuses(cleaned(readable(JSON.parse(session.view(Date.now())) as View, namesClosedIn.has(session))), session);
   learnBlocked(view);
+  learnChanged(view);
   return view;
 }
 
