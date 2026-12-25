@@ -223,7 +223,7 @@ test("the owner of a server has one line on its machine, puts it away, and hears
   await expect(line).toContainText("The last backup of your server failed: its disk is full.");
   await expect(line.locator("code")).toHaveText("sudo moose doctor");
   await look(page, "110-server-backup");
-  await line.getByRole("button", { name: "OK" }).click();
+  await line.getByRole("button", { name: "OK", exact: true }).click();
   await expect(line).toHaveCount(0);
   await page.reload();
   await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible();
@@ -297,7 +297,7 @@ test("the desktop app says that its disk is nearly full, once until there is muc
   await room(8e8);
   await expect(line).toContainText("almost full: 800.0 MB left.");
   await look(page, "118-disk-low");
-  await line.getByRole("button", { name: "OK" }).click();
+  await line.getByRole("button", { name: "OK", exact: true }).click();
   await expect(line).toHaveCount(0);
   await room(5e8);
   await expect(line).toHaveCount(0);
@@ -352,7 +352,7 @@ test("changes that weren't made are said one after the other, each until it was 
   await show(page, { changesLost: [long, next], notice: null });
   await expect(line.getByRole("alert")).toHaveText(long);
   await look(page, "126-changes-lost");
-  await line.getByRole("button", { name: "OK" }).click();
+  await line.getByRole("button", { name: "OK", exact: true }).click();
   const asked = () => page.workers()[0].evaluate(() => (self as unknown as { asked: { op: string }[] }).asked.filter((r) => r.op === "changeLostRead"));
   await expect.poll(asked).toEqual([{ op: "changeLostRead", text: long }]);
   await show(page, { changesLost: [next] });
