@@ -13055,15 +13055,15 @@ test("a PIN asked for each time needs the system's key store too, can be set ane
     await quilting(page);
 
     // Stopped: the key lies beside the data as before, and the vault's secret
-    // is emptied, not deleted.
-    const items = () => sql("SELECT count(*) || ' ' || max(length(ciphertext)) FROM vault_items WHERE item LIKE 'device-key/%'");
+    // is emptied, not deleted. The other one is the first device's.
+    const items = () => sql("SELECT count(*) || ' ' || min(length(ciphertext)) FROM vault_items WHERE item LIKE 'device-key/%'");
     const full = items();
     devices = await settingsOf(page, "Devices");
     await devices.getByRole("button", { name: "Stop using it… (keyring storage)" }).click();
     await devices.getByRole("button", { name: "Stop using it", exact: true }).click();
     await waysOf(page).toEqual(["device"]);
     await expect.poll(items, { timeout: 30_000 }).not.toBe(full);
-    expect(items()).toMatch(/^1 /);
+    expect(items()).toMatch(/^2 /);
     await startAgain(page, store);
     await quilting(page);
     await startAgain(page, store);
@@ -13128,6 +13128,9 @@ test("on Windows the system's key store isn't offered, whatever it answers, and 
     store.kind = "windows";
     await page.goto(origin);
     await page.getByLabel("Your name here").fill("quinn");
+    // The first device's, which isn't on Windows.
+    const items = () => sql("SELECT count(*) FROM vault_items WHERE item LIKE 'device-key/%'");
+    await expect.poll(items, { timeout: 30_000 }).toBe("1");
     await page.getByLabel("Password").fill("correct horse battery");
     await screen(page, "89-windows-sign-in");
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
@@ -13148,7 +13151,7 @@ test("on Windows the system's key store isn't offered, whatever it answers, and 
     }
     store.fail = null;
     expect(await lockOf(page)).toMatchObject({ ways: [], trial: false });
-    expect([store.sealed, sql("SELECT count(*) FROM vault_items WHERE item LIKE 'device-key/%'")]).toEqual([0, "0"]);
+    expect([store.sealed, items()]).toEqual([0, "1"]);
     await screen(page, "90-windows-devices");
 
     // A PIN asked for each time works as it does without a store.
@@ -13308,13 +13311,17 @@ test("a device linked by another one keeps its key as it was until the account's
 test("an account without a password never leaves a device to the system's key store alone: the device needs a password of its own", async ({ browser }) => {
   test.setTimeout(300_000);
   const stores: StandInStore[] = [];
-  const home = await oneHome(browser, 94, "kn", async (context) => void stores.push(await withKeyStore(context)));
+  const home = await oneHome(browser, 94, "kn", async (context) => {
+    stores.push(await withKeyStore(context));
+    stores[0].fail = "none";
+  });
   const { page, sql } = home;
   try {
     const store = stores[0];
     sql("DELETE FROM vault_items WHERE item = 'wrap/password'");
     await savesKey(page);
     await expect(page.getByRole("dialog", { name: "Save your recovery key" })).toHaveCount(0, { timeout: 30_000 });
+    store.fail = null;
     for (let i = 0; i < 2; i++) {
       await startAgain(page, store);
       await quilting(page);
@@ -13474,13 +13481,15 @@ test("a device moves its key to the system's key store, or gets a lock, only wit
 }) => {
   test.setTimeout(300_000);
   const stores: StandInStore[] = [];
-  const home = await oneHome(browser, 24, "kr", async (context) => void stores.push(await withKeyStore(context)));
+  const home = await oneHome(browser, 24, "kr", async (context) => {
+    stores.push(await withKeyStore(context));
+    stores[0].free = 100_000_000;
+  });
   const { page } = home;
   try {
     const store = stores[0];
     await send(page, "kept on this device");
     await expect(log(page).locator(".message:not(.pending)", { hasText: "kept on this device" })).toBeVisible({ timeout: 60_000 });
-    store.free = 100_000_000;
     await savesKey(page);
     const says = async (text: string) => {
       const devices = await settingsOf(page, "Devices");
