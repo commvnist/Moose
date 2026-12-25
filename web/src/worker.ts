@@ -13621,7 +13621,7 @@ async function sentAs(token: string, method: string, path: string, body: unknown
   try {
     // Bytes go as they are; anything else as JSON.
     const raw = body instanceof Uint8Array;
-    return await fetch(path, {
+    const response = await fetch(path, {
       method,
       headers: {
         authorization: `Bearer ${token}`,
@@ -13632,6 +13632,9 @@ async function sentAs(token: string, method: string, path: string, body: unknown
       // Pictures take as long as the connection needs.
       ...(raw ? {} : limitOf(path)),
     });
+    // A server from before this question was one answers it with the app's page.
+    const page = response.ok && (response.headers.get("content-type") ?? "").startsWith("text/html");
+    return page ? new Response(null, { status: 404 }) : response;
   } catch (error) {
     throw new Problem(error instanceof ShutOut ? error.message : "Can't reach your server. Check your connection and try again.");
   }
