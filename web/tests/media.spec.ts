@@ -282,7 +282,15 @@ test("sound loses its notes and sounds the same", async ({ page }) => {
   expect((await clean(wave(list), "audio/wav")).equals(wave())).toBe(true);
   // What is kept says how it is played, once, and no more than its kind has to say.
   const more = cat(u16(22).reverse(), Buffer.alloc(22, 1));
-  expect((await clean(waveOf(more, list), "audio/wav")).equals(waveOf(more))).toBe(true);
+  expect((await clean(waveOf(more, list), "audio/wav")).equals(waveOf(u16(0)))).toBe(true);
+  const kindOf = (made: Buffer) => {
+    made.writeUInt16LE(0xfffe, 20);
+    return made;
+  };
+  expect((await clean(kindOf(waveOf(more, list)), "audio/wav")).equals(kindOf(waveOf(more)))).toBe(true);
+  // An odd length has room after it, which can hold a letter.
+  const odd = (last: string) => kindOf(waveOf(cat(u16(5).reverse(), Buffer.alloc(5, 1), text(last))));
+  expect((await clean(odd("S"), "audio/wav")).equals(kindOf(waveOf(cat(u16(5).reverse(), Buffer.alloc(5, 1)))))).toBe(true);
   const fact = (words: string) => cat(text("fact"), le32(4 + words.length), le32(4800), text(words));
   const half = wave().subarray(0, 36);
   expect((await clean(cat(half, fact(SECRET), wave().subarray(36)), "audio/wav")).includes(SECRET)).toBe(false);
@@ -368,7 +376,9 @@ test("of an MP3, an AAC or a FLAC only the sound is left, whatever stands around
   }
 
   const block = (kind: number, body: Buffer) => cat(Buffer.from([kind]), u32(body.length).subarray(1), body);
+  // Its last 16 are the sum of the whole sound, which goes.
   const info = Buffer.alloc(34, 1);
+  const infoKept = cat(info.subarray(0, 18), Buffer.alloc(16));
   // By number, with one whose sum comes out by chance half way through it too.
   // Each writes its two channels in another way, as real ones do.
   const flacFrame = (n: number, body = Buffer.alloc(300, n + 1)) => summed([0xff, 0xf8, 0xc9, [0x18, 0x88, 0x98, 0xa8][n], n], body);
@@ -381,7 +391,7 @@ test("of an MP3, an AAC or a FLAC only the sound is left, whatever stands around
   const last = flacFrame(2).length;
   for (const [sound, end] of [[plain, last], [cat(flacFrame(0), flacFrame(1), flacFrame(2, chance)), flacFrame(2, chance).length], [cat(flacFrame(0), flacFrame(1), empty), empty.length], [cat(flacFrame(0), flacFrame(1), bothEmpty), bothEmpty.length]] as const) {
     const whole = cat(text("fLaC"), block(0, info), block(4, text(SECRET)), block(3, text(SECRET)), block(0, cat(info, text(SECRET))), block(6, text(SECRET)), block(0x81, Buffer.alloc(9)), sound);
-    const kept = cat(text("fLaC"), block(0x80, info), sound);
+    const kept = cat(text("fLaC"), block(0x80, infoKept), sound);
     expect((await clean(whole, "audio/flac")).equals(kept)).toBe(true);
     for (const room of [0, 1, 36, 5000]) {
       for (const [name, notes] of Object.entries(known))

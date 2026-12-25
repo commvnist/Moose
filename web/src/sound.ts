@@ -123,11 +123,15 @@ function needNoFlac(b: Uint8Array, at: number) {
 /// others can hold words, the one with places to jump to included, which
 /// players do without.
 const FLAC_INFO = 34;
+/// Where in it the sum of the whole sound starts, to its end. Nothing but
+/// zeros says that it isn't known.
+const FLAC_SUM = 18;
 
 export function flac(b: Bytes): Bytes[] {
   need(b.length > 8 + FLAC_INFO && (b[4] & 0x7f) === 0 && b[5] === 0 && b[6] === 0 && b[7] === FLAC_INFO);
   const info = b.slice(4, 8 + FLAC_INFO);
   info[0] = 0x80;
+  info.fill(0, 4 + FLAC_SUM);
   let at = 4;
   for (let last = false; !last; ) {
     need(at + 4 <= b.length);
@@ -249,8 +253,10 @@ export function emptyFlac(b: Uint8Array, at: number, end: number) {
     need(at + 4 <= end);
     const next = at + 4 + (b[at + 1] << 16) + (b[at + 2] << 8) + b[at + 3];
     need(next <= end);
-    if (at === first) need((b[at] & 0x7f) === 0 && next === at + 4 + FLAC_INFO);
-    else {
+    if (at === first) {
+      need((b[at] & 0x7f) === 0 && next === at + 4 + FLAC_INFO);
+      b.fill(0, at + 4 + FLAC_SUM, next);
+    } else {
       b[at] = (b[at] & 0x80) | 1;
       b.fill(0, at + 4, next);
     }
@@ -259,6 +265,9 @@ export function emptyFlac(b: Uint8Array, at: number, end: number) {
 }
 
 // -- WAV ----------------------------------------------------------------------------
+
+/// Samples as whole numbers, and as fractions.
+const PLAIN = [1, 3];
 
 export function wav(b: Bytes): Bytes[] {
   const v = viewOf(b);
@@ -272,11 +281,21 @@ export function wav(b: Bytes): Bytes[] {
     need(end <= b.length);
     if (kind === "fmt " || kind === "fact" || kind === "data") {
       need(!kept.has(kind));
-      // What a kind of sound says more of itself is as long as it says, up
-      // to the longest in use.
-      if (kind === "fmt ") need(size === 16 || size === 18 || (size > 18 && size <= 50 && size === 18 + v.getUint16(at + 24, true)));
-      if (kind === "fact") need(size >= 4);
-      const part = b.slice(at, kind === "fact" ? at + 12 : end);
+      let to = end;
+      if (kind === "fmt " && size !== 16) {
+        need(size >= 18 && size <= 50);
+        // What a kind of sound says more of itself is as long as it says.
+        // Plain samples have nothing more to say.
+        const more = v.getUint16(at + 24, true);
+        need(size === 18 || size === 18 + more || size === 18 + more + (more & 1));
+        to = PLAIN.includes(v.getUint16(at + 8, true)) ? at + 26 : Math.min(end, at + 26 + more);
+      }
+      if (kind === "fact") {
+        need(size >= 4);
+        to = at + 12;
+      }
+      const part = b.slice(at, to);
+      if (kind === "fmt " && part.length === 26) part.fill(0, 24);
       viewOf(part).setUint32(4, part.length - 8, true);
       kept.set(kind, part);
     }
@@ -300,6 +319,9 @@ const OGG = [
   { starts: "\x80theora", size: () => 42, notes: "\x81theora\0\0\0\0\0\0\0\0" },
 ];
 
+/// Of an Ogg, one after another or at once: far more than any has.
+const MOST_STREAMS = 1000;
+
 export function ogg(b: Bytes): Bytes[] {
   const v = viewOf(b);
   const streams = new Map<number, { notes: string; packet: number; emptied: number }>();
@@ -313,7 +335,7 @@ export function ogg(b: Bytes): Bytes[] {
     const serial = v.getUint32(at + 14, true);
     if (b[at + 5] & 2) {
       const kind = OGG.find((k) => ascii(b, from, k.starts.length) === k.starts);
-      need(!!kind && !streams.has(serial) && end - from === kind.size(b, from));
+      need(!!kind && !streams.has(serial) && streams.size < MOST_STREAMS && end - from === kind.size(b, from));
       streams.set(serial, { notes: kind.notes, packet: 0, emptied: 0 });
     }
     const stream = streams.get(serial);

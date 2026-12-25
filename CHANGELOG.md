@@ -22,8 +22,8 @@ doesn't exist.
   anything within it, as some joined ones have, and the rare MP3 that doesn't
   say its bit rate.
 - **What such files say of how they are played is looked at too,** in FLAC, WAV
-  and Ogg: words put there no longer stay. A FLAC loses its list of places to
-  jump to, which players do without.
+  and Ogg: only as much stays as that kind of sound needs. A FLAC loses its list
+  of places to jump to and the sum of its sound, which players do without.
 - A sound file made to take up all the memory, or hours of time, no longer can.
   "Remove hidden data" says that it can't clean it, or cleans it.
 
