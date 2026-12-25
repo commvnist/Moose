@@ -124,8 +124,9 @@ const EDITED: Record<Going, string> = {
   waiting: "(edited, waiting for a connection)",
   held: "(edited, waiting: read the notice below)",
 };
-/// "held": until the person answers the notice over what they type.
-export type State = Going | Failure;
+/// "held": until the person answers the notice over what they type;
+/// "asking": until the server says who in charge was seen, which it is slow to.
+export type State = Going | "asking" | Failure;
 
 /// How a message that wasn't sent stands: one "lost" hasn't got its files at
 /// hand any more, one "unsure" may have arrived all the same.
@@ -179,7 +180,7 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
   if (tools) classes.push("active");
   if (state) classes.push("pending");
   if (failure) classes.push("failed");
-  const label = state === "waiting" ? "Waiting for a connection" : state === "held" ? "Waiting: read the notice below" : "Sending";
+  const label = state === "waiting" ? "Waiting for a connection" : state === "held" ? "Waiting: read the notice below" : state === "asking" ? ASKING : "Sending";
   const when = state ? (
     failure ? null : (
       <span className="sending muted" role="img" aria-label={label} title={label}>
@@ -317,6 +318,7 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
         {failure && (
           <NotSent how={failure} tabIndex={-1} onRemove={() => actions.discard(k)} onRetry={() => actions.retry(k)} />
         )}
+        {state === "asking" && <Asking tabIndex={-1} onRemove={() => actions.discard(k)} />}
       </div>
       {!state && !open && may !== 0 && may !== MAY.person && (
         tools ? (
@@ -330,6 +332,22 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
     </div>
   );
 });
+
+const ASKING = "Not sent yet: waiting for the server to answer";
+
+/// A message the server's answer is waited for with: it goes by itself then.
+export function Asking({ tabIndex, onRemove }: { tabIndex?: number; onRemove: () => void }) {
+  return (
+    <div className="row-end">
+      <span className="muted">{ASKING}</span>
+      <div className="actions">
+        <button type="button" tabIndex={tabIndex} onClick={onRemove}>
+          Remove
+        </button>
+      </div>
+    </div>
+  );
+}
 
 /// What ends a message that wasn't sent.
 export function NotSent({

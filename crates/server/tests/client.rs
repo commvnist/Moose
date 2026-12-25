@@ -114,6 +114,9 @@ struct Double {
     /// Attestations the device makes are answered as kept without reaching
     /// the server, as by one whose clock moved on with the device's.
     keep_attestations: bool,
+    /// This many requests for the stored attestations fail as the server
+    /// failing.
+    fail_attestations: usize,
     /// Requests for entries fail as the server failing.
     fail_entries: bool,
     /// Control messages the device sent.
@@ -625,6 +628,13 @@ impl Peer {
                     }
                 }
                 Some(Request::GetAttestations(_)) if self.double.ignore_attestations => continue,
+                Some(Request::GetAttestations(_)) if self.double.fail_attestations > 0 => {
+                    self.double.fail_attestations -= 1;
+                    self.engine
+                        .receive(&refuse(ErrorCode::Internal).encode_to_vec(), self.clock())
+                        .unwrap();
+                    continue;
+                }
                 Some(Request::GetAttestations(_) | Request::Attest(_))
                     if self.double.hold_attestations =>
                 {
@@ -3491,6 +3501,22 @@ async fn after_a_week_without_a_moderator_the_person_is_asked_once_in_private_ch
     let clock = bob_peer.clock();
     bob_peer.engine.send_text(general, "anyone?", clock);
     alongside(&mut owner_peer, bob_peer.text(general, "anyone?")).await;
+
+    // The answer holds for a week, and then it is asked once again.
+    bob_peer.clock_ahead_ms += 6 * 24 * HOUR_MS;
+    let clock = bob_peer.clock();
+    bob_peer.engine.send_text(general, "day six", clock);
+    alongside(&mut owner_peer, bob_peer.text(general, "day six")).await;
+    bob_peer.clock_ahead_ms += 25 * HOUR_MS;
+    let clock = bob_peer.clock();
+    bob_peer.engine.send_text(general, "day eight", clock);
+    waits(&mut owner_peer, &mut bob_peer, "day eight").await;
+    let away = bob_peer.engine.owner_away(general).unwrap();
+    assert!(away.holds && away.asks && !away.waits, "{away:?}");
+    // The question stands while time passes, and its answer counts.
+    let clock = clock + TEN_MINUTES_MS;
+    (bob_peer.engine).answer_away(general, away.since, true, clock);
+    alongside(&mut owner_peer, bob_peer.text(general, "day eight")).await;
 }
 
 #[tokio::test]
@@ -3906,9 +3932,82 @@ async fn after_everybody_was_away_nobody_is_asked_while_a_slow_server_owes_who_w
     bob_peer.engine.tick(bob_peer.clock());
     waits(&mut owner_peer, &mut bob_peer, "back again").await;
     assert_eq!(bob_peer.engine.owner_away(general), None);
+    // The person sees what it waits for.
+    assert!(bob_peer.engine.awaits_server(general));
     bob_peer.release_held().await;
     alongside(&mut owner_peer, bob_peer.text(general, "back again")).await;
     assert_eq!(bob_peer.engine.owner_away(general), None);
+    assert!(!bob_peer.engine.awaits_server(general));
+}
+
+#[tokio::test]
+async fn a_text_a_slow_server_holds_up_says_so_after_a_while_and_can_be_taken_back() {
+    let (server, owner, mut owner_peer, bob_peer, general) = with_bob().await;
+    make_private(&server, &owner, general, bob_peer.engine.identity()).await;
+    let mut bob_peer = reconnect(&server, bob_peer, 0, slow_to_say()).await;
+    alongside(&mut owner_peer, bob_peer.until_held()).await;
+    let send = |peer: &mut Peer, text: &str| {
+        let clock = peer.clock();
+        peer.engine.send_text(general, text, clock);
+        let queued = peer.engine.queued();
+        queued.iter().find(|u| u.text.body == text).unwrap().send_id
+    };
+    let taken = send(&mut bob_peer, "never mind");
+    send(&mut bob_peer, "this one");
+    assert!(!bob_peer.engine.awaits_server(general));
+    bob_peer.clock_ahead_ms += 11_000;
+    bob_peer.engine.tick(bob_peer.clock());
+    assert!(bob_peer.engine.awaits_server(general));
+    assert!(bob_peer.engine.take_back(&taken).is_some());
+    assert!(bob_peer.engine.take_back(&taken).is_none());
+    bob_peer.release_held().await;
+    alongside(&mut owner_peer, bob_peer.text(general, "this one")).await;
+    let run = owner_peer.run_for(Duration::from_secs(2));
+    alongside(&mut bob_peer, run).await;
+    let came = |e: &Event| matches!(e, Event::Message(m) if m.text == "never mind");
+    assert!(!owner_peer.events.iter().any(came));
+    assert!(!bob_peer.engine.awaits_server(general));
+}
+
+/// An error isn't an answer: the server is asked again until it gives one.
+#[tokio::test]
+async fn a_server_that_fails_to_say_who_was_seen_is_asked_again_and_nobody_else_is() {
+    let (server, owner, mut owner_peer, bob_peer, general) = with_bob().await;
+    make_private(&server, &owner, general, bob_peer.engine.identity()).await;
+    attested_later(&server, &owner, &owner_peer, WEEK_AND_A_DAY_MS).await;
+    let failing = Double {
+        fail_attestations: 2,
+        ..Double::default()
+    };
+    let mut bob_peer = reconnect(&server, bob_peer, WEEK_AND_A_DAY_MS, failing).await;
+    let signed_in = |e: &Event| matches!(e, Event::SignedIn { .. });
+    bob_peer.until(signed_in).await;
+    let clock = bob_peer.clock();
+    bob_peer.engine.send_text(general, "back again", clock);
+    waits(&mut owner_peer, &mut bob_peer, "back again").await;
+    assert_eq!(bob_peer.engine.owner_away(general), None);
+    alongside(&mut owner_peer, bob_peer.text(general, "back again")).await;
+    assert_eq!(bob_peer.double.fail_attestations, 0);
+}
+
+/// A laptop wakes after more than a week, and its connection seems alive.
+#[tokio::test]
+async fn after_a_long_sleep_nobody_is_asked_before_the_server_answered_anew() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    make_private(&server, &owner, general, bob_peer.engine.identity()).await;
+    alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(1))).await;
+    attested_later(&server, &owner, &owner_peer, WEEK_AND_A_DAY_MS).await;
+    bob_peer.double.hold_attestations = true;
+    bob_peer.clock_ahead_ms = WEEK_AND_A_DAY_MS;
+    let clock = bob_peer.clock();
+    bob_peer.engine.send_text(general, "just woke", clock);
+    assert_eq!(bob_peer.engine.owner_away(general), None);
+    waits(&mut owner_peer, &mut bob_peer, "just woke").await;
+    assert_eq!(bob_peer.engine.owner_away(general), None);
+    let paused = |e: &Event| matches!(e, Event::Notice(Notice::Trust(_)));
+    assert!(!bob_peer.events.iter().any(paused));
+    bob_peer.release_held().await;
+    alongside(&mut owner_peer, bob_peer.text(general, "just woke")).await;
 }
 
 #[tokio::test]

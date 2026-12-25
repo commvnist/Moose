@@ -44,6 +44,8 @@ import { MoveTo, useMove } from "./ui/MoveTo";
 import { Notice, Told, say } from "./ui/Notice";
 import { NeedsOwner } from "./NeedsOwner";
 import { NoticeBar, NoticeDialogs } from "./NoticeBar";
+import { RecoveryNotices } from "./RecoveryNotices";
+import { AskFriends, HelperNotices, HelpSetting, HelpThem } from "./HelpFromFriends";
 import { StrictLock, useStrict } from "./Stricter";
 import { useNotice, useShownNotice } from "./notices";
 import {
@@ -118,12 +120,13 @@ import { answered } from "./drafts";
 import { Composer, type ComposerHandle, type Written } from "./log/Composer";
 import { deliver, forget, ownOf, useOwn, type Own } from "./log/own";
 import { FileCard } from "./log/Files";
-import { failureOf, NotSent, type RowActions } from "./log/MessageRow";
+import { Asking, failureOf, NotSent, type RowActions } from "./log/MessageRow";
 import { LoneMessage, Messages, webhookName, type Common, type Entry, type MessagesHandle } from "./log/Messages";
 import type { FileRef } from "./log/opened";
 import { foldBlocked, keepSame, pendingShown, rowKey } from "./log/rows";
 import { Viewer } from "./log/Viewer";
 import { MentionOptions } from "./log/writing";
+import { AddFirst, PasteLink } from "./HomeScreen";
 import { askToKeep, forgetHadAccount, forgetsUnvisited, hadAccount, noteAccount, notingFirst } from "./keep";
 import { arrivedWith, forgetDoor, openedAt } from "./arrive";
 import { behindDoor, domainOf, invitedTo, isServer, joinLink, originOf, parseFriendLink, parseHost, parseInvite, parseServer, parseServerLink, serverName, typedUrl } from "./links";
@@ -146,6 +149,7 @@ import type {
   ConversationCall,
   ConversationTab,
   CustomEmoji,
+  Friend,
   HomeScreen,
   InitReply,
   Opened,
@@ -527,6 +531,7 @@ export function App() {
     <SignedOut>
       <Logo />
       <h1>Welcome to {APP}</h1>
+      <AddFirst />
       {signup === "open" ? (
         <>
           <p className="muted">Private chat and calls with your friends and communities.</p>
@@ -539,10 +544,11 @@ export function App() {
           Private chat and calls for your community. To join, open the invite link someone sent you.
         </p>
       )}
+      <PasteLink />
       <h2>Already have an account here?</h2>
       {forgetsUnvisited && (
         <p className="muted">
-          This browser deletes what {APP} stored after 7 days without a visit. If your account was here, sign in to use it again.
+          If your account was here, sign in to use it again: this browser may have deleted it.
         </p>
       )}
       <SignIn second={signup === "open"} onDone={() => setAccount(true)} />
@@ -634,6 +640,7 @@ function SignIn({
   const [password, setPassword] = useState(true);
   const [passkeyOffered, setPasskeyOffered] = useState(false);
   const [recovering, setRecovering] = useState(false);
+  const [byFriends, setByFriends] = useState(false);
   const [name, setName] = useTypedName(own === undefined ? "sign-in" : null, own);
   const [secret, setSecret] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
@@ -671,6 +678,10 @@ function SignIn({
       .request<{ address: string } | null>({ op: "linkKept" })
       .then((kept) => kept && setLinkingHere(true))
       .catch((e: Error) => console.warn("couldn't read a kept linked account", e));
+    client
+      .request({ op: "helpers", ask: { do: "asking" } })
+      .then((asking) => asking && setByFriends(true))
+      .catch((e: Error) => console.warn("couldn't read what friends were asked for", e));
   }, []);
 
   async function withPasskey() {
@@ -718,15 +729,23 @@ function SignIn({
     return <ListsMissing about={missing} onDone={onDone} onBack={back} />;
   }
   if (linkingHere) return <LinkHere inviteCode={inviteCode} onDone={onDone} onBack={() => setLinkingHere(false)} onStopped={stopped} />;
+  if (byFriends) {
+    return <AskFriends name={name} fixed={!!own} onDone={onDone} onBack={() => setByFriends(false)} onStopped={stopped} />;
+  }
   if (recovering) {
     return (
       <SignInRecovery name={name} fixed={!!own} inviteCode={inviteCode} onDone={onDone} onBack={() => setRecovering(false)} onStopped={stopped} />
     );
   }
   const lostAll = busy === null && (
-    <button type="button" className="link" onClick={() => setRecovering(true)}>
-      Forgot your password? Use your recovery key
-    </button>
+    <>
+      <button type="button" className="link" onClick={() => setRecovering(true)}>
+        Forgot your password? Use your recovery key
+      </button>
+      <button type="button" className="link" onClick={() => setByFriends(true)}>
+        Lost everything? Ask your friends
+      </button>
+    </>
   );
   const fromDevice = busy === null && (
     <>
@@ -1872,6 +1891,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
           )}
         </>
       )}
+      {!moving && !busy && <AddFirst link={!signingUp} />}
       <form onSubmit={submit} className="stack">
         {founding && (
           <label>
@@ -2313,6 +2333,8 @@ function Shell({
       <MachineNotices host={screen.home?.hostState} />
       <NeedsOwner home={screen.home} />
       <StrictLock screen={screen} />
+      <RecoveryNotices screen={screen} />
+      {screen.home && <HelperNotices screen={screen} home={screen.home} />}
       <NotificationOffer client={client} screen={screen} />
       {screen.home && <NoPassword home={screen.home} />}
       <ServerRail screen={screen} onAdd={() => setAdding(true)} />
@@ -2797,7 +2819,6 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
     <>
       {/* Each server its own: a lost connection is one that server had. */}
       {!screen.storageFails && <ConnectionBanner key={screen.host} connection={screen.connection} shutOut={screen.shutOut} />}
-      <SetupCard screen={screen} above />
     </>
   );
   const remove =
@@ -3124,7 +3145,12 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
               onClose={close}
               profile={<MemberProfile member={m} me={screen.view?.me} />}
               first={screen.home && <FriendSetting member={m} name={label(m)} home={screen.home} onClose={close} />}
-              between={<BlockSetting person={{ identity: m.id, name: label(m), address: m.address }} />}
+              between={
+                <>
+                  {screen.home && <HelpSetting hex={m.identity} home={screen.home} />}
+                  <BlockSetting person={{ identity: m.id, name: label(m), address: m.address }} />
+                </>
+              }
             />
           ) : null;
         })()}
@@ -4139,6 +4165,7 @@ function Conversation({
   const inThread = !!root;
   // Written, and not going out until a notice below is answered.
   const waitsHere = !!channel.opened || !!channel.ownerAway;
+  const unanswered = !!channel.awaitsServer;
   const entries = useMemo<Entry[]>(() => {
     const quoted = (id: number | undefined) => (id === undefined ? undefined : messages.find((m) => m.message.id === id));
     return [
@@ -4151,10 +4178,10 @@ function Conversation({
       ),
       ...pending.map((p) => ({
         shown: pendingShown(p, me ?? "", quoted(p.replyTo)),
-        state: p.failed ? failureOf(p) : waitsHere ? ("held" as const) : online ? ("sending" as const) : ("waiting" as const),
+        state: p.failed ? failureOf(p) : waitsHere ? ("held" as const) : !online ? ("waiting" as const) : unanswered && p.ref ? ("asking" as const) : ("sending" as const),
       })),
     ];
-  }, [messages, pending, me, online, hidden, inThread, gap, waitsHere]);
+  }, [messages, pending, me, online, hidden, inThread, gap, waitsHere, unanswered]);
 
   const hand = (o: Own) => {
     deliver(client, o).catch((e: unknown) => say(e instanceof Error ? e.message : String(e)));
@@ -4657,6 +4684,7 @@ function Conversation({
             pending={pending}
             online={online}
             held={waitsHere}
+            unanswered={unanswered}
             actions={actions}
             all={all}
             members={members}
@@ -4855,6 +4883,7 @@ function Posts({
   pending,
   online,
   held,
+  unanswered,
   actions,
   all,
   members,
@@ -4868,6 +4897,7 @@ function Posts({
   pending: PendingMessage[];
   online: boolean;
   held: boolean;
+  unanswered: boolean;
   actions: RowActions;
   all: ChatMessage[];
   members: Map<string, Member>;
@@ -4893,6 +4923,8 @@ function Posts({
           ))}
           {p.failed ? (
             <NotSent how={failureOf(p)} onRemove={() => actions.discard(p.key)} onRetry={() => actions.retry(p.key)} />
+          ) : unanswered && online && !held && p.ref ? (
+            <Asking onRemove={() => actions.discard(p.key)} />
           ) : (
             <small className="muted">{held ? "Waiting: read the notice below" : online ? "Sending…" : "Waiting for a connection"}</small>
           )}
@@ -5563,6 +5595,7 @@ function Friends({
   contacts: Contacts;
 }) {
   const [verifying, setVerifying] = useState<{ identity: string; name: string } | null>(null);
+  const [helping, setHelping] = useState<Friend | null>(null);
   const [address, setAddress] = useState(openedLink.text ?? "");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -5701,6 +5734,14 @@ function Friends({
                   >
                     <ShieldCheckIcon size={16} />
                   </button>
+                  <button
+                    className="icon-button small"
+                    aria-label={`Help ${f.name} get back in`}
+                    title="Help them get back in"
+                    onClick={() => setHelping(f)}
+                  >
+                    <LockIcon size={16} />
+                  </button>
                   <BlockButton person={{ identity: f.hex, name: f.name, address: f.address }} />
                   <button
                     className="icon-button small"
@@ -5722,6 +5763,7 @@ function Friends({
             </ul>
           )}
         </section>
+        {helping && <HelpThem friend={helping} home={home} onClose={() => setHelping(null)} />}
         {verifying && (
           <VerifyDialog
             client={client}
