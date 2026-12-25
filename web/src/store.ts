@@ -130,6 +130,16 @@ export interface FriendEntry {
   /// The version of the friend's document whose home last confirmed
   /// `address` after a move: an address from an older one is never taken.
   addressVersion?: number;
+  /// The servers that were their home before this one, as this account saw
+  /// them move: what they invite to takes the place of a direct conversation
+  /// hosted there.
+  homes?: string[];
+  /// The direct conversation this account's own move started again, which
+  /// theirs may cross.
+  again?: string;
+  /// When the friend sent the invite to a direct conversation taken last,
+  /// by their clock: an older one that waited longer changes nothing.
+  invitedAt?: number;
   /// The door of the friend's home, where that is private, and which server
   /// it is of: never tried at another, where the friend may have moved.
   door?: { host: string; door: string };

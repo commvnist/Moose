@@ -58,6 +58,8 @@ account in the Android app, update the app and both servers.
   the bot never got it.
 - A device that signs in by a device that is still signed in is always named in
   the notice your other devices show, also when the server stopped just then.
+- After you move home, a friend whose home is the server you left keeps one
+  conversation with you, instead of getting a second beside it.
 
 ## [0.14.0] - 2026-12-24
 

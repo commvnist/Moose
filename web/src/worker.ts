@@ -7976,7 +7976,9 @@ function listConversation(entry: Omit<ConversationEntry, "addedAt" | "removedAt"
 
 /// Asks this account's server for a new space and founds a conversation
 /// of `kind` in it with `friends`, who are invited once it is founded.
-async function startConversation(kind: "direct" | "group", friends: FriendEntry[], name: string): Promise<string> {
+/// `instead`, a direct conversation it takes the place of, is marked in the
+/// same save, so that no cut leaves one without the other.
+async function startConversation(kind: "direct" | "group", friends: FriendEntry[], name: string, instead?: string): Promise<string> {
   if (!saved) throw new Problem("Make an account first.");
   // The old home of an account that moved hosts nothing new of it.
   const moved = movedTo();
@@ -8001,7 +8003,12 @@ async function startConversation(kind: "direct" | "group", friends: FriendEntry[
   const intent = startWith(kind, name, invites);
   saved.spaces[key] = { snapshot: null, intent: JSON.stringify(intent), invites };
   listConversation({ conversation: key, host: saved.home, space, kind, name });
-  if (kind === "direct") setFriend(friends[0].identity, { dm: key });
+  if (instead) replaceConversation(instead, friends[0].name);
+  if (kind === "direct") {
+    // One left here before counts no longer: this one is newer than that.
+    const homes = saved.friends.find((f) => f.identity === friends[0].identity)?.homes?.filter((h) => h !== serverName(saved!.home));
+    setFriend(friends[0].identity, { dm: key, ...(instead && { again: key, homes }) });
+  }
   await persist();
   openSpace(key);
   return key;
@@ -8014,14 +8021,19 @@ function chosenFriends(identities: string[]): FriendEntry[] {
   return chosen;
 }
 
-/// Joins a conversation a friend invited this account to.
-function joinConversation(from: FriendEntry, invite: Record<string, unknown>) {
+/// Joins a conversation a friend invited this account to. A direct one is
+/// the one with them from then on, but for one that is replaced already.
+/// `sentAt`: when the invite was sent, by their clock.
+function joinConversation(from: FriendEntry, invite: Record<string, unknown>, sentAt: number) {
   if (!saved) return;
   const host = parseHost(String(invite.host));
   const space = String(invite.space);
   if (!host || !/^\d+$/.test(space)) return;
   const key = spaceKey(host, space);
   const kind = invite.kind === "group" ? "group" : "direct";
+  // An invite handled again, after a newer one: that one stands.
+  if (kind === "direct" && present(saved.conversations).some((e) => e.conversation === key && e.replaced)) return;
+  const stays = kind === "direct" && settleDirect(from.identity, key, sentAt);
   const intent = JSON.stringify({ join: { inviteCode: invite.inviteCode }, root: invite.root });
   const kept = saved.spaces[key];
   // One being founded here, or whose membership moves to new keys, goes on
@@ -8045,9 +8057,48 @@ function joinConversation(from: FriendEntry, invite: Record<string, unknown>) {
     saved.spaces[key] = { snapshot: null, intent, invites: [] };
     listConversation({ conversation: key, host, space, kind, name: listedName(invite.name), root: String(invite.root) });
   }
-  if (kind === "direct") setFriend(from.identity, { dm: key });
+  if (stays) replaceConversation(key, from.name);
+  else if (kind === "direct") setFriend(from.identity, { dm: key, invitedAt: sentAt });
   void persist();
   openSpace(key);
+}
+
+/// Decides between the direct conversation this account has with a friend
+/// and `next`, which they invite it to. Theirs is taken, and the one before
+/// marked as replaced where they started it again after moving home: it
+/// is hosted at a home they left, this account's own included, or at
+/// neither's home. Where both moved from the same home, not knowing of each
+/// other, both started it again: the one of the lower identity key stands,
+/// on both sides. An invite older than the one last taken, which waited
+/// longer, changes nothing. Returns whether the one before stays the one.
+function settleDirect(identity: string, next: string, sentAt: number): boolean {
+  const friend = present(saved!.friends).find((f) => f.identity === identity);
+  const was = friend?.dm;
+  if (!friend || !was || was === next) return false;
+  if (sentAt < (friend.invitedAt ?? 0)) return true;
+  const at = serverName(hostOf(was));
+  const theirs = domainOf(friend.address);
+  const left = at !== theirs && (friend.homes ?? []).includes(at);
+  const crossed = !left && friend.again === was;
+  if (crossed && me!.hex < hexOf(identity)) {
+    // The invite to it may lie at the home they left: they get another.
+    inviteAgain(was, friend);
+    return true;
+  }
+  if (left || crossed || (at !== serverName(saved!.home) && at !== theirs)) replaceConversation(was, friend.name);
+  return false;
+}
+
+/// Invites `friend` once more to conversation `key`, which this account
+/// started, unless an invite still waits here.
+function inviteAgain(key: string, friend: FriendEntry) {
+  const kept = saved?.spaces[key];
+  if (!kept || kept.invites.length > 0) return;
+  const { host, space } = { host: hostOf(key), space: spaceOf(key) };
+  if (saved!.outbox.some((o) => o.recipient === friend.identity && o.kind.host === host && o.kind.space === space)) return;
+  kept.invites = [inviteFor(friend)];
+  const s = findSpace(key);
+  if (s) sendInvites(s);
 }
 
 /// The name an invite gives a conversation: none for a sealed placeholder,
@@ -8368,10 +8419,22 @@ async function published(domain: string, what: "id" | "profile", name: string): 
   return from(domain);
 }
 
+/// A home's answer to a lookup that names nobody, as against none.
+class Unknown extends Problem {}
+
+type Found = { identity: string; hex: string; address: string; name: string; version: number };
+
 /// The identity an address names, read from its home server.
-async function lookUp(
-  address: string,
-): Promise<{ identity: string; hex: string; address: string; name: string; version: number }> {
+async function lookUp(address: string): Promise<Found> {
+  const text = address.trim().toLowerCase();
+  const found = await documentAt(text);
+  if (found.address !== text) throw new Unknown(`${domainOf(text)} gave a different person for ${text}.`);
+  return found;
+}
+
+/// The identity document the server `address` names keeps under its name,
+/// which names another address once the person moved home.
+async function documentAt(address: string): Promise<Found> {
   const text = address.trim().toLowerCase();
   const at = text.lastIndexOf("@");
   const domain = domainOf(text);
@@ -8390,16 +8453,12 @@ async function lookUp(
     throw error instanceof Problem ? error : away();
   }
   if (!response) throw away();
-  if (response.status === 404) throw new Problem(`No one has the address ${text}.`);
-  if (!response.ok) throw new Problem(await refusalOf(response, domain));
-  const found = JSON.parse(identity_of(new Uint8Array(await response.arrayBuffer()))) as {
-    identity: string;
-    hex: string;
-    address: string;
-    name: string;
-    version: number;
-  };
-  if (found.address !== text) throw new Problem(`${domain} gave a different person for ${text}.`);
+  if (response.status === 404) throw new Unknown(`No one has the address ${text}.`);
+  if (!response.ok) {
+    const said = await refusalOf(response, domain);
+    throw response.status === 429 || response.status >= 500 ? new Problem(said) : new Unknown(said);
+  }
+  const found = JSON.parse(identity_of(new Uint8Array(await response.arrayBuffer()))) as Found;
   return { ...found, name: personName(found.name) };
 }
 
@@ -8410,6 +8469,8 @@ const confirmed = new Set<string>();
 const confirmedVersions = new Map<string, number>();
 const unconfirmed = new Map<string, number>();
 const unreachable = new Map<string, number>();
+/// Those of `unconfirmed` whose home gave no answer about them.
+const unanswered = new Map<string, number>();
 const ASK_AGAIN_MS = 5 * 60 * 1000;
 
 function confirmedNow(address: string, identity: string): boolean {
@@ -8433,6 +8494,7 @@ async function verified(address: string, identity: string): Promise<boolean> {
     if (ok) confirmedVersions.set(key, found.version);
   } catch (e) {
     // Unreachable or unknown: not confirmed.
+    if (!(e instanceof Unknown)) unanswered.set(key, Date.now() + ASK_AGAIN_MS);
     if (e instanceof Problem && e.code === "UNREACHABLE") unreachable.set(domain, Date.now() + ASK_AGAIN_MS);
   }
   if (ok) confirmed.add(key);
@@ -8957,8 +9019,9 @@ function startDms(): Promise<void> {
 /// On a move's new home's device, once signed in there: lets every friend
 /// reach this account here, and starts each direct conversation the old
 /// home hosted again here, as the old home may be gone, which the friend's
-/// app takes in place of the old one. Kept until all of it is done, so
-/// what fails is tried again each time the home is reached.
+/// app takes in place of the old one. One with a friend whose own home that
+/// still is goes on there instead. Kept until all of it is done, so what
+/// fails is tried again each time the home is reached.
 async function settleMove() {
   if (!saved?.movedFrom || !saved.token) return;
   // The friends and conversations the old page handed over: nothing is
@@ -8978,8 +9041,11 @@ async function settleMove() {
     const was = friend.dm;
     if (was && hostOf(was) === old) {
       try {
-        await startConversation("direct", [friend], "chat");
-        replaceConversation(was, friend.name);
+        if (await livesAt(friend, serverName(old))) continue;
+        // Where they moved too, by the address just learnt.
+        const now = present(saved.friends).find((f) => f.identity === friend.identity);
+        if (now?.dm !== was) continue;
+        await startConversation("direct", [now], "chat", was);
       } catch {
         left = true;
       }
@@ -8996,6 +9062,29 @@ async function settleMove() {
     delete saved.movedFrom;
     await persist();
   }
+}
+
+/// Whether server `home` answers that it is `friend`'s home now. Where it
+/// says that they moved, their new address is followed; while that can't
+/// be, it throws, as nobody reads at the old one what is sent there.
+async function livesAt(friend: FriendEntry, home: string): Promise<boolean> {
+  if (domainOf(friend.address) !== home || (unreachable.get(home) ?? 0) > Date.now()) return false;
+  let found: Found;
+  try {
+    found = await documentAt(friend.address);
+  } catch (e) {
+    // Unreachable, so not asked once for each friend, or it knows them no
+    // longer.
+    if (e instanceof Problem && e.code === "UNREACHABLE") unreachable.set(home, Date.now() + ASK_AGAIN_MS);
+    return false;
+  }
+  if (found.identity !== friend.identity) return false;
+  if (found.address === friend.address) return true;
+  await friendMoved(friend.identity, found.address);
+  if (present(saved!.friends).find((f) => f.identity === friend.identity)?.address === friend.address) {
+    throw new Problem(`${found.address} can't be reached right now.`);
+  }
+  return false;
 }
 
 // -- Moving a conversation to another server ---------------------------------------
@@ -10043,14 +10132,34 @@ async function friendMoved(identity: string, address: string): Promise<boolean> 
   let found: Awaited<ReturnType<typeof lookUp>> | null = null;
   try {
     found = await lookUp(address);
-  } catch {
+  } catch (e) {
     // Unreachable or unknown: asked again later.
+    if (!(e instanceof Unknown)) unanswered.set(key, Date.now() + ASK_AGAIN_MS);
   }
   if (!found || found.identity !== identity || found.version <= (friend.addressVersion ?? 0)) {
     unconfirmed.set(key, Date.now() + ASK_AGAIN_MS);
     return false;
   }
-  setFriend(identity, { address, addressVersion: found.version, ...knownDoor(address) });
+  const now = domainOf(address);
+  const left = domainOf(friend.address);
+  const homes = [...new Set([...(friend.homes ?? []), ...(left ? [left] : [])])].filter((h) => h !== now);
+  setFriend(identity, { address, addressVersion: found.version, homes, ...knownDoor(address) });
+  // What still waits to go to the home they left goes to the new one.
+  for (const o of saved?.outbox ?? []) {
+    if (o.recipient === identity && o.address === friend.address) Object.assign(o, { address, nextAt: Date.now(), tries: 0 });
+  }
+  for (const { invites } of Object.values(saved?.spaces ?? {})) {
+    for (const i of invites) if (i.identity === identity) i.address = address;
+  }
+  // One taken there after they left is read by nobody: where they aren't
+  // in the conversation this account started again, they are invited anew.
+  const moved = present(saved!.friends).find((f) => f.identity === identity);
+  if (moved?.dm && moved.dm === moved.again) {
+    const members = findSpace(moved.dm)?.screen.view?.community?.members ?? [];
+    if (!members.some((m) => m.id === hexOf(identity))) inviteAgain(moved.dm, moved);
+  }
+  void persist();
+  void flushOutbox();
   return true;
 }
 
@@ -10163,21 +10272,12 @@ async function inboxOnce() {
         case "conversationInvite":
           if (friend) {
             await friendMoved(who.identity, who.address);
-            const was = friend.dm;
-            joinConversation(friend, opened.kind);
-            // A friend who moved home starts the direct conversation their
-            // old home hosted again, which replaces that one: a direct
-            // conversation hosted neither here nor at the friend's home now.
-            const now = present(saved.friends).find((f) => f.identity === who.identity);
-            const hostName = was ? serverName(hostOf(was)) : null;
-            if (
-              was &&
-              now?.dm !== was &&
-              hostName !== serverName(saved.home) &&
-              hostName !== domainOf(now?.address ?? who.address)
-            ) {
-              replaceConversation(was, friend.name);
-            }
+            // Their new home, which can't be asked yet, hosts what it invites
+            // to: both wait for it.
+            const now = present(saved.friends).find((f) => f.identity === who.identity) ?? friend;
+            const away = (unanswered.get(`${who.identity} ${who.address}`) ?? 0) > Date.now();
+            if (opened.kind.kind !== "group" && now.address !== who.address && away) break;
+            joinConversation(now, opened.kind, opened.sentAt);
             drop(id, true);
           } else if (asked) {
             // Someone asked, whose invite overtook their answer: the invite
@@ -10189,7 +10289,7 @@ async function inboxOnce() {
               // answer still decides it, so the ask is kept for it.
               if (opened.kind.kind !== "group") delete saved.asked[who.identity];
               await persist();
-              joinConversation(present(saved.friends).find((f) => f.identity === who.identity)!, opened.kind);
+              joinConversation(present(saved.friends).find((f) => f.identity === who.identity)!, opened.kind, opened.sentAt);
               drop(id, true);
             }
           } else {

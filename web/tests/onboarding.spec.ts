@@ -6489,7 +6489,12 @@ async function startedMove(
       new RegExp(`${name}\\d*@[a-z.-]+localhost`).exec(
         Buffer.from(await servedDocument(`http://127.0.0.1:${x.port}`, name), "base64").toString("latin1"),
       )?.[0];
-    return { page, laptop, moving, serves, here: `${name}@${x.domain}`, there: `${name}@${y.domain}`, end };
+    // The first server goes down, and comes back.
+    const stopFirst = () => stop(servers[0]);
+    const startFirst = async () => {
+      servers[0] = await startServer(x.db, x.domain, x.port, { MOOSE_PEER_ORIGINS: originsOf([x, y]) });
+    };
+    return { page, laptop, moving, serves, here: `${name}@${x.domain}`, there: `${name}@${y.domain}`, stopFirst, startFirst, end };
   } catch (error) {
     await end();
     throw error;
@@ -13803,6 +13808,175 @@ async function befriend(asker: Page, page: Page, address: string, names: { asker
   await page.getByRole("textbox", { name: `Message ${names.asker}` }).press("Enter");
   await chatsOn(asker).getByRole("button", { name: new RegExp(`^${names.other}`) }).click({ timeout: 60_000 });
   await expect(asker.getByRole("log", { name: `Messages in ${names.other}` }).getByText("hello there")).toBeVisible({ timeout: 30_000 });
+}
+
+/// Quinn about to move home, with a friend, Cora, whose home is the server
+/// Quinn leaves, where they talked, and who is in the next one's community
+/// too.
+async function friendLeftBehind(browser: Browser, ports: number, names: [string, string]) {
+  const origins = names.map((name, i) => `http://${name}.localhost:${PORT + ports + i}`);
+  const { context, page: cora } = await person(browser);
+  const contexts = [context];
+  for (const origin of origins) await atItsDomain(context, origin);
+  const before = async (page: Page, invite: string) => {
+    for (const origin of origins) await atItsDomain(page.context(), origin);
+    await goesTo(page, /^Quilting/);
+    await page.getByRole("button", { name: "Invite people" }).click();
+    await cora.goto(await page.getByLabel("Community invite link").inputValue());
+    await page.keyboard.press("Escape");
+    await cora.getByLabel("What should people call you?").fill("Cora");
+    await cora.getByLabel("Choose a password").fill("correct horse battery");
+    await cora.getByRole("button", { name: "Join Quilting" }).click();
+    await expect(cora.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    await cora.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: "Add a server" }).click();
+    const add = cora.getByRole("dialog", { name: "Add a server" });
+    await add.getByLabel("Invite link").fill(invite);
+    await add.getByRole("button", { name: "Continue" }).click();
+    await cora.getByRole("dialog", { name: "Join Yarn" }).getByRole("button", { name: "Join Yarn" }).click();
+    await expect(cora.getByRole("heading", { name: "Yarn" })).toBeVisible({ timeout: 30_000 });
+    await befriend(cora, page, `quinn@${names[0]}.localhost`, { asker: "Cora", other: "Quinn" });
+  };
+  const move = await startedMove(browser, ports, names, { before });
+  /// Cora's page at the next server, up to choosing how to sign in there.
+  const coraMoves = async () => {
+    await (await settingsOf(cora, "Account")).getByRole("button", { name: "Move home…" }).click();
+    const moving = await moveHome(cora.getByRole("dialog", { name: "Move home" }));
+    await expect(moving.getByRole("heading", { name: `Make ${names[1]}.localhost your home` })).toBeVisible({ timeout: 30_000 });
+    await moving.getByLabel("Choose a password").fill("correct horse battery staple");
+    return moving;
+  };
+  const end = async () => {
+    for (const c of contexts) await c.close();
+    await move.end();
+  };
+  return { ...move, cora, coraMoves, contexts, origins, end };
+}
+
+/// That `page` lists one conversation with `name` in use, and `replaced`
+/// replaced ones.
+async function talksIn(page: Page, name: string, replaced: number) {
+  const all = chatsOn(page).getByRole("button", { name: new RegExp(`^(${name}|chat|Conversation)\\b`) });
+  const old = chatsOn(page).getByRole("button", { name: new RegExp(`^${name}(, [A-Z][a-z ]+)?, replaced`) });
+  await expect(old).toHaveCount(replaced, { timeout: 120_000 });
+  await expect(all).toHaveCount(replaced + 1, { timeout: 30_000 });
+}
+
+/// `from` writes `text` to `other` in the conversation in use, and `to`
+/// reads it in theirs.
+async function reaches(from: Page, other: string, to: Page, name: string, text: string) {
+  const inUse = (page: Page, who: string) =>
+    chatsOn(page).getByRole("button", { name: new RegExp(`^${who}(, (?!replaced)[A-Z][a-z ]+)?(, \\d+ unread messages?)?$`) });
+  await inUse(from, other).click({ timeout: 60_000 });
+  await from.getByRole("textbox", { name: `Message ${other}` }).fill(text);
+  await from.getByRole("textbox", { name: `Message ${other}` }).press("Enter");
+  await inUse(to, name).click({ timeout: 60_000 });
+  await expect(to.getByRole("log", { name: `Messages in ${name}` }).getByText(text)).toBeVisible({ timeout: 90_000 });
+}
+
+test("a friend at the home an account left keeps the one conversation, until they move too", async ({ browser }) => {
+  test.setTimeout(420_000);
+  const { moving, serves, there, cora, coraMoves, end } = await friendLeftBehind(browser, 90, ["ra", "rb"]);
+  try {
+    await moving.getByRole("button", { name: "Move here" }).click();
+    await expect(moving.getByRole("heading", { name: "Yarn" })).toBeVisible({ timeout: 30_000 });
+    await expect.poll(serves, { timeout: 60_000 }).toBe(there);
+    await goesTo(moving, /^Home/);
+    await reaches(cora, "Quinn", moving, "Cora", "still here");
+    await expect(moving.getByRole("log", { name: "Messages in Cora" }).getByText("hello there")).toBeVisible({ timeout: 60_000 });
+    await reaches(moving, "Cora", cora, "Quinn", "me too");
+    // The move is settled by now, on a page opened again too.
+    await moving.reload();
+    await goesTo(moving, /^Home/);
+    await reaches(moving, "Cora", cora, "Quinn", "opened again");
+    await talksIn(moving, "Cora", 0);
+    await talksIn(cora, "Quinn", 0);
+
+    // Cora moves as well: neither lives where it is hosted any more, so it
+    // starts again at her new home, for both.
+    const next = await coraMoves();
+    await next.getByRole("button", { name: "Move here" }).click();
+    await expect(next.getByRole("heading", { name: "Yarn" })).toBeVisible({ timeout: 30_000 });
+    await goesTo(next, /^Home/);
+    await talksIn(next, "Quinn", 1);
+    await talksIn(moving, "Cora", 1);
+    await reaches(next, "Quinn", moving, "Cora", "from my new home");
+    await reaches(moving, "Cora", next, "Quinn", "welcome");
+  } finally {
+    await end();
+  }
+});
+
+test("a conversation started again while a friend's home was down replaces the one hosted there, on every device of theirs", async ({ browser }) => {
+  test.setTimeout(420_000);
+  const { moving, cora, stopFirst, startFirst, contexts, origins, end } = await friendLeftBehind(browser, 92, ["rc", "rd"]);
+  try {
+    await stopFirst();
+    await moving.getByRole("button", { name: "Move here" }).click();
+    await expect(moving.getByRole("heading", { name: "Yarn" })).toBeVisible({ timeout: 30_000 });
+    await goesTo(moving, /^Home/);
+    await talksIn(moving, "Cora", 1);
+    await startFirst();
+    await talksIn(cora, "Quinn", 1);
+    await reaches(cora, "Quinn", moving, "Cora", "found you");
+    await reaches(moving, "Cora", cora, "Quinn", "good");
+    await chatsOn(cora).getByRole("button", { name: /^Quinn(, [A-Z][a-z ]+)?, replaced/ }).click();
+    await expect(cora.getByRole("log", { name: "Messages in Quinn" }).getByText("hello there")).toBeVisible({ timeout: 30_000 });
+
+    const { context, page: tablet } = await person(browser);
+    contexts.push(context);
+    for (const origin of origins) await atItsDomain(context, origin);
+    await tablet.goto(origins[0]);
+    await tablet.getByLabel("Your name here").fill("cora");
+    await tablet.getByLabel("Password").fill("correct horse battery");
+    await tablet.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(tablet.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    await goesTo(tablet, /^Home/);
+    await talksIn(tablet, "Quinn", 1);
+    await reaches(moving, "Cora", tablet, "Quinn", "there as well");
+  } finally {
+    await end();
+  }
+});
+
+for (const lost of [false, true]) {
+  test(`two friends who both leave a home that is down end up in one conversation${lost ? ", though that home takes their invites, which nobody reads there" : ""}`, async ({ browser }) => {
+    test.setTimeout(420_000);
+    const { page, moving, cora, coraMoves, stopFirst, startFirst, origins, end } = await friendLeftBehind(browser, 97, ["re", "rf"]);
+    // Whose invite went to the home the other left.
+    const sent = new Set<BrowserContext>();
+    for (const context of [page.context(), cora.context()]) {
+      await context.route(
+        (url) => url.hostname === new URL(origins[0]).hostname && /^\/v1\/inbox\/[^/]+$/.test(url.pathname),
+        (route) => {
+          if (route.request().method() !== "POST") return route.fallback();
+          sent.add(context);
+          return lost ? route.fulfill({ status: 204, headers: { "access-control-allow-origin": "*" } }) : route.abort();
+        },
+      );
+    }
+    try {
+      const next = await coraMoves();
+      await stopFirst();
+      // Neither hears of the other's move, so both start it again.
+      for (const open of [moving, next]) {
+        await open.getByRole("button", { name: "Move here" }).click();
+        await expect(open.getByRole("heading", { name: "Yarn" })).toBeVisible({ timeout: 30_000 });
+        await goesTo(open, /^Home/);
+      }
+      await expect.poll(() => sent.size, { timeout: 60_000 }).toBe(2);
+      await talksIn(moving, "Cora", 1);
+      await talksIn(next, "Quinn", 1);
+      // The conversation it hosts says where each went.
+      await startFirst();
+      // That one, and one of the two started again.
+      await talksIn(moving, "Cora", 2);
+      await talksIn(next, "Quinn", 2);
+      await reaches(next, "Quinn", moving, "Cora", "here too");
+      await reaches(moving, "Cora", next, "Quinn", "small world");
+    } finally {
+      await end();
+    }
+  });
 }
 
 /// The panel at the foot of the list, opened for `then`.
