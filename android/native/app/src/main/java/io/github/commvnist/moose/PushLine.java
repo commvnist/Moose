@@ -55,9 +55,14 @@ final class PushLine implements Runnable {
     /** How long a server that says more is left alone at first, and at most. */
     private static final long REST_MS = 5 * 60_000;
     private static final int REST_DOUBLED_MOST = 4;
-    /** Once no line opened for so long, and in so many tries with a network, the person is told. */
-    private static final long SILENT_MS = 3 * HOUR_MS;
-    private static final int SILENT_TRIES = 5;
+    /** How long the server may take to hear that, from one piece of its answer to the next. */
+    private static final int SAYING_MS = 10_000;
+    /** What each millisecond costs of that which the phone stays awake to say what it has. */
+    private static final double LINES_PER_MS_AWAKE = 10 / 1000.0;
+    /** Once no line opened for so long with a network, the person is told. */
+    private static final long SHUT_MS = 3 * HOUR_MS;
+    /** What counts at most from one try to the next, as the network may have been gone between them. */
+    private static final long SHUT_STEP_MS = 30 * 60_000;
     /** What the server's own refusals say. */
     private static final Pattern NOT_KNOWN = Pattern.compile("\"code\"\\s*:\\s*\"NOT_AUTHENTICATED\"");
     private static final Pattern LIMITED = Pattern.compile("\"code\"\\s*:\\s*\"RATE_LIMITED\"");
@@ -95,12 +100,15 @@ final class PushLine implements Runnable {
     private int every = EVERY;
     private double mayLines = LINES_MOST;
     private long lastLine;
-    /** Since when, and how often, no line opened though there was a network. */
-    private long failing;
-    private int failed;
+    /** For how long no line opened though there was a network, and when that was last seen, or -1. */
+    private long shutFor;
+    private long shutAt = -1;
+    private boolean saidShut;
 
     // Below: shared with the threads that look at it, under the lock of this.
     private HttpURLConnection open;
+    /** The one that says what the phone has. */
+    private HttpURLConnection saying;
     private boolean listens;
     /** When it last said anything, or was begun. */
     private long heard;
@@ -145,12 +153,14 @@ final class PushLine implements Runnable {
     }
 
     private void cut() {
-        HttpURLConnection now;
+        HttpURLConnection now, also;
         synchronized (this) {
             now = open;
+            also = saying;
         }
         // Closes its socket, which ends a read of it.
         if (now != null) now.disconnect();
+        if (also != null) also.disconnect();
     }
 
     @Override
@@ -173,7 +183,6 @@ final class PushLine implements Runnable {
                 phone.ended();
                 return;
             }
-            tellIfSilent();
             if (end == End.TOO_MUCH) {
                 rest(REST_MS << Math.min(rests++, REST_DOUBLED_MOST));
                 continue;
@@ -192,10 +201,17 @@ final class PushLine implements Runnable {
         return taken.size() >= TAKEN_MOST;
     }
 
-    /** Says once that none opens: an old door, say, that the server forgot, which only the page can renew. */
-    private void tellIfSilent() {
-        if (failed == SILENT_TRIES && phone.now() - failing > SILENT_MS) {
-            failed++;
+    /** No line opened. Says once that none does: an old door, say, that the server forgot, which only the page can renew. */
+    private void shut() {
+        if (!phone.network()) {
+            shutAt = -1;
+            return;
+        }
+        long now = phone.now();
+        if (shutAt >= 0) shutFor += Math.min(now - shutAt, SHUT_STEP_MS);
+        shutAt = now;
+        if (shutFor > SHUT_MS && !saidShut) {
+            saidShut = true;
             phone.silent();
         }
     }
@@ -261,8 +277,13 @@ final class PushLine implements Runnable {
                 open = null;
                 listens = false;
             }
-            if (opened) failed = 0;
-            else if (phone.network() && failed < SILENT_TRIES && failed++ == 0) failing = phone.now();
+            if (opened) {
+                shutFor = 0;
+                shutAt = -1;
+                saidShut = false;
+            } else {
+                shut();
+            }
             if (connection != null) connection.disconnect();
             phone.busy(false);
         }
@@ -369,8 +390,13 @@ final class PushLine implements Runnable {
         if (ids.isEmpty()) return;
         // Where this fails it comes again with the next line, and is known then.
         HttpURLConnection connection = null;
+        long from = phone.now();
         try {
-            connection = connect("/v1/push/heard", TIMEOUT_MS);
+            connection = connect("/v1/push/heard", SAYING_MS);
+            synchronized (this) {
+                if (stopped || poked) return;
+                saying = connection;
+            }
             connection.setRequestMethod("POST");
             connection.setDoOutput(true);
             connection.setRequestProperty("Content-Type", "application/json");
@@ -381,8 +407,13 @@ final class PushLine implements Runnable {
         } catch (IOException | RuntimeException e) {
             // As above.
         } finally {
+            synchronized (this) {
+                saying = null;
+            }
             if (connection != null) connection.disconnect();
             ids.clear();
+            // The phone was awake for it: a server that takes its time is one that says too much.
+            mayLines -= (phone.now() - from) * LINES_PER_MS_AWAKE;
         }
     }
 }

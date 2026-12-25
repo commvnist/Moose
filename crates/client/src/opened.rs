@@ -446,7 +446,6 @@ pub(crate) mod tests {
         r.e.openings.start(head);
         // Nothing waits for word of the moderators.
         r.e.attestations_failed();
-        r.e.attest_failed();
         (r, by, mallory)
     }
 

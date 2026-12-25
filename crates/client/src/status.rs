@@ -1964,9 +1964,17 @@ mod tests {
     fn an_owner_who_appears_offline_attests_once_a_day_where_nobody_else_did() {
         let (mut r, mut server) = (Read::owned(), Server::default());
         connect(&mut r, false);
-        // Not before it is known.
+        // Not before it is known, and at once then.
         server.serve(&mut [&mut r]);
         assert_eq!(attests(&server), 0);
+        assert!(r.e.trust_wakeup().is_some_and(|at| at > r.e.now_ms));
+        let shown = wish(State::Online, "");
+        let mut told = twin(&r);
+        connect(&mut told, false);
+        told.e.now_ms = r.e.now_ms;
+        told.e.attest_if_due();
+        give(&mut told, shown, false);
+        assert_eq!(told.e.trust_wakeup(), Some(told.e.now_ms));
         let hidden = Wish {
             hidden: true,
             ..wish(State::Online, "")
