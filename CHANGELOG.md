@@ -8,6 +8,9 @@ doesn't exist.
 
 ## [Unreleased]
 
+To update a server from 0.9.0 or later, run `sudo moose update`. To move an
+account in the Android app, update the app and both servers.
+
 ### Added
 
 - **"Move home" works in the Android app.** Take your account to another server
