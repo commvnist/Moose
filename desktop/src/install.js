@@ -60,12 +60,12 @@ export async function look(waiting, { now, current, newest, ask }) {
 }
 
 /** The newest version that has waited long enough and is newer than the last
- * that failed; with `now`, the newest whether or not it has waited.
+ * that failed.
  * @param {Waiting[]} waiting
  * @param {string | null} failed
  */
-export function due(waiting, failed, now = false) {
-  const its = waiting.filter(({ version, urgent, waited }) => now || (waited >= (urgent ? 1 : 3) * DAY_MS - EARLY_MS && (!failed || isNewer(version, failed))));
+export function due(waiting, failed) {
+  const its = waiting.filter(({ version, urgent, waited }) => waited >= (urgent ? 1 : 3) * DAY_MS - EARLY_MS && (!failed || isNewer(version, failed)));
   return its.reduce((/** @type {Waiting | null} */ best, one) => (best && isNewer(best.version, one.version) ? best : one), null);
 }
 
@@ -214,10 +214,11 @@ export class Installs {
   }
 
   /** Looks for newer releases, and with the person's yes fetches the one that
-   * is due; `now` fetches the newest at once, for the menu. Whether one is
+   * is due; `now` is the version the person asked for in the menu, which is
+   * fetched without the wait, and no other in its place. Whether one is
    * ready. Throws where the releases page can't be asked.
    */
-  async look(now = false) {
+  async look(/** @type {string | null} */ now = null) {
     if (this.#busy) return this.kept.ready !== null;
     this.#busy = true;
     try {
@@ -230,7 +231,7 @@ export class Installs {
       // Taken back or changed since it was fetched.
       if (ready && !waiting.some((one) => one.version === ready.version && one.sums === ready.sums)) this.kept.ready = null;
       await this.#save();
-      const next = now || this.kept.auto ? due(waiting, this.kept.failed, now) : null;
+      const next = now ? waiting.find((one) => one.version === now) : this.kept.auto ? due(waiting, this.kept.failed) : null;
       if (next && next.version !== this.kept.ready?.version) await this.#fetch(next);
       await this.#clear();
       return this.kept.ready !== null;
