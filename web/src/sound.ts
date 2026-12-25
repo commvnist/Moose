@@ -119,29 +119,24 @@ function needNoFlac(b: Uint8Array, at: number) {
 
 // -- FLAC ---------------------------------------------------------------------------
 
-/// What it is played by, and where to jump to.
-const FLAC_KEPT = [0, 3];
+/// How long the block is that says how it is played, always the first. The
+/// others can hold words, the one with places to jump to included, which
+/// players do without.
+const FLAC_INFO = 34;
 
 export function flac(b: Bytes): Bytes[] {
-  const kept: Bytes[] = [];
-  for (let at = 4, last = false; !last; ) {
+  need(b.length > 8 + FLAC_INFO && (b[4] & 0x7f) === 0 && b[5] === 0 && b[6] === 0 && b[7] === FLAC_INFO);
+  const info = b.slice(4, 8 + FLAC_INFO);
+  info[0] = 0x80;
+  let at = 4;
+  for (let last = false; !last; ) {
     need(at + 4 <= b.length);
     last = (b[at] & 0x80) !== 0;
     const end = at + 4 + (b[at + 1] << 16) + (b[at + 2] << 8) + b[at + 3];
     need(end < b.length);
-    if (FLAC_KEPT.includes(b[at] & 0x7f)) {
-      const part = b.slice(at, end);
-      part[0] &= 0x7f;
-      kept.push(part);
-    }
     at = end;
-    if (last) {
-      need(kept.length > 0 && (kept[0][0] & 0x7f) === 0);
-      kept.at(-1)![0] |= 0x80;
-      kept.push(b.subarray(at, endOfFlac(b, at)));
-    }
   }
-  return [bytesOf("fLaC"), ...kept];
+  return [bytesOf("fLaC"), info, b.subarray(at, endOfFlac(b, at))];
 }
 
 /// How often something may look like a frame's start or end by chance: half a
@@ -230,8 +225,9 @@ function endOfFlac(b: Uint8Array, from: number): number {
       return end === b.length || noted(b, end);
     });
     need(known.length < 2);
-    // Its sum may end in an empty byte, which can't be told from room.
-    const end = known.length === 0 ? at : known[0] + (b[known[0]] === 0 ? 1 : 0);
+    // Its sum is two bytes, which can be empty and not be told from room.
+    let end = known[0] ?? at;
+    for (let i = 0; i < 2 && known.length > 0 && b[end] === 0; i++) end++;
     need(end > from);
     return end;
   }
@@ -249,11 +245,12 @@ const SUMS_16 = sumsOf(16, 0x8005);
 
 /// Blocks from `at` to `end` that say more than how it is played become room.
 export function emptyFlac(b: Uint8Array, at: number, end: number) {
-  while (at < end) {
+  for (const first = at; at < end; ) {
     need(at + 4 <= end);
     const next = at + 4 + (b[at + 1] << 16) + (b[at + 2] << 8) + b[at + 3];
     need(next <= end);
-    if (!FLAC_KEPT.includes(b[at] & 0x7f)) {
+    if (at === first) need((b[at] & 0x7f) === 0 && next === at + 4 + FLAC_INFO);
+    else {
       b[at] = (b[at] & 0x80) | 1;
       b.fill(0, at + 4, next);
     }
@@ -265,8 +262,8 @@ export function emptyFlac(b: Uint8Array, at: number, end: number) {
 
 export function wav(b: Bytes): Bytes[] {
   const v = viewOf(b);
-  const kept: Bytes[] = [];
-  let played = false;
+  // One of each: how it is played, how long it is, and the sound.
+  const kept = new Map<string, Bytes>();
   for (let at = 12; at + 8 <= b.length; ) {
     const kind = ascii(b, at, 4);
     const size = v.getUint32(at + 4, true);
@@ -274,32 +271,38 @@ export function wav(b: Bytes): Bytes[] {
     const end = kind === "data" ? Math.min(at + 8 + size, b.length) : at + 8 + size;
     need(end <= b.length);
     if (kind === "fmt " || kind === "fact" || kind === "data") {
-      const part = b.slice(at, end);
+      need(!kept.has(kind));
+      // What a kind of sound says more of itself is as long as it says, up
+      // to the longest in use.
+      if (kind === "fmt ") need(size === 16 || size === 18 || (size > 18 && size <= 50 && size === 18 + v.getUint16(at + 24, true)));
+      if (kind === "fact") need(size >= 4);
+      const part = b.slice(at, kind === "fact" ? at + 12 : end);
       viewOf(part).setUint32(4, part.length - 8, true);
-      kept.push(part, new Uint8Array(part.length & 1));
+      kept.set(kind, part);
     }
-    played ||= kind === "data";
     at = end + (size & 1);
   }
-  need(played);
+  need(kept.has("fmt ") && kept.has("data"));
+  const parts = [...kept.values()].flatMap((part) => [part, new Uint8Array(part.length & 1)]);
   const head = b.slice(0, 12);
-  viewOf(head).setUint32(4, 4 + kept.reduce((sum, p) => sum + p.length, 0), true);
-  return [head, ...kept];
+  viewOf(head).setUint32(4, 4 + parts.reduce((sum, p) => sum + p.length, 0), true);
+  return [head, ...parts];
 }
 
 // -- Ogg ----------------------------------------------------------------------------
 
-/// How the first packet of a stream starts, and what its second, the notes,
-/// becomes: nobody's words, none of them.
+/// How the first packet of a stream starts, how long it is, and what its
+/// second, the notes, becomes: nobody's words, none of them.
 const OGG = [
-  { starts: "OpusHead", notes: "OpusTags\0\0\0\0\0\0\0\0" },
-  { starts: "\x01vorbis", notes: "\x03vorbis\0\0\0\0\0\0\0\0\x01" },
-  { starts: "\x80theora", notes: "\x81theora\0\0\0\0\0\0\0\0" },
+  // Which speaker each channel is for, where it says so.
+  { starts: "OpusHead", size: (b: Uint8Array, at: number) => (b[at + 18] === 0 ? 19 : 21 + b[at + 9]), notes: "OpusTags\0\0\0\0\0\0\0\0" },
+  { starts: "\x01vorbis", size: () => 30, notes: "\x03vorbis\0\0\0\0\0\0\0\0\x01" },
+  { starts: "\x80theora", size: () => 42, notes: "\x81theora\0\0\0\0\0\0\0\0" },
 ];
 
 export function ogg(b: Bytes): Bytes[] {
   const v = viewOf(b);
-  const streams = new Map<number, { notes: string; packet: number; pieces: [number, number][] }>();
+  const streams = new Map<number, { notes: string; packet: number; emptied: number }>();
   let at = 0;
   while (at + 27 <= b.length && ascii(b, at, 4) === "OggS") {
     const count = b[at + 26];
@@ -310,8 +313,8 @@ export function ogg(b: Bytes): Bytes[] {
     const serial = v.getUint32(at + 14, true);
     if (b[at + 5] & 2) {
       const kind = OGG.find((k) => ascii(b, from, k.starts.length) === k.starts);
-      need(!!kind);
-      streams.set(serial, { notes: kind.notes, packet: 0, pieces: [] });
+      need(!!kind && !streams.has(serial) && end - from === kind.size(b, from));
+      streams.set(serial, { notes: kind.notes, packet: 0, emptied: 0 });
     }
     const stream = streams.get(serial);
     need(!!stream);
@@ -320,8 +323,8 @@ export function ogg(b: Bytes): Bytes[] {
       const next = piece + lengths[i];
       if (stream.packet === 1) {
         // Written as it comes: the start of the notes, then nothing.
-        const done = stream.pieces.reduce((sum, [f, t]) => sum + t - f, 0);
-        stream.pieces.push([piece, next]);
+        const done = stream.emptied;
+        stream.emptied += lengths[i];
         if (done === 0) need(ascii(b, piece, 7) === stream.notes.slice(0, 7) && lengths[i] >= stream.notes.length);
         b.fill(0, piece, next);
         if (done === 0) b.set(bytesOf(stream.notes), piece);
@@ -338,7 +341,7 @@ export function ogg(b: Bytes): Bytes[] {
   }
   need(streams.size > 0 && [...streams.values()].every((s) => s.packet > 1));
   // What follows the last page is no sound, unless more pages come.
-  for (let next = b.indexOf(0x4f, at); next >= 0; next = b.indexOf(0x4f, next + 1)) need(ascii(b, next, 4) !== "OggS");
+  for (let next = b.indexOf(0x4f, at); next >= 0; next = b.indexOf(0x4f, next + 1)) need(b[next + 1] !== 0x67 || b[next + 2] !== 0x67 || b[next + 3] !== 0x53);
   return [b.subarray(0, at)];
 }
 
@@ -369,7 +372,7 @@ export function emptyNotesOf(b: Uint8Array, from: number, end: number) {
   const kind = OGG.find((k) => ascii(b, at, k.starts.length) === k.starts);
   if (!kind) return;
   const notes = at + first;
-  need(notes + second <= end && second >= kind.notes.length && ascii(b, notes, 7) === kind.notes.slice(0, 7));
+  need(first === kind.size(b, at) && notes + second <= end && second >= kind.notes.length && ascii(b, notes, 7) === kind.notes.slice(0, 7));
   b.fill(0, notes, notes + second);
   b.set(bytesOf(kind.notes), notes);
 }
