@@ -6,6 +6,7 @@
 //! serves the gateway every device connects to.
 
 pub mod account;
+pub mod android;
 pub mod budget;
 pub mod bus;
 pub mod calls;
@@ -665,6 +666,7 @@ pub fn router(app: Arc<App>) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::disable())
                 .layer(axum::middleware::map_response(media::any_origin)),
         )
+        .route("/.well-known/assetlinks.json", get(android::links))
         .route(
             "/.well-known/moose/server",
             get(servers::card).layer(axum::middleware::map_response(account::any_origin)),
