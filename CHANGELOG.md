@@ -8,6 +8,21 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The app opens where the browser's storage stalls.** Opening or reloading it
+  could wait for minutes on a file the browser had kept, with a new release
+  waiting behind it. After 2 seconds it asks the server instead.
+- **"Remove hidden data" leaves no notes at the end of a sound that was cut.**
+  They could pass for its last piece. The last piece of an MP3 or AAC, mostly
+  less than a tenth of a second, is now always silent, and an Ogg's last page
+  goes when it isn't whole. A WAV shorter than it says is refused, unless it
+  was recorded with its length unknown: then the notes after it go.
+- A WebM keeps no words after what says how its Opus sound is played.
+- Cleaned instead of refused: Ogg files joined one after another, Opus sound
+  for all directions, and WAV files that don't say how much they tell of
+  themselves.
+
 ## [0.15.1] - 2026-12-25
 
 ### Fixed
