@@ -12581,7 +12581,7 @@ test("a PIN changed while its proof wasn't kept never gives the home the old PIN
     await settings.getByRole("button", { name: "Turn on remote wipe…" }).click();
     await settings.getByRole("button", { name: "Use your passkey instead" }).click();
     await settings.getByRole("button", { name: "Turn on remote wipe", exact: true }).click();
-    await expect(settings.getByRole("alert")).toHaveText("Unlock once with each of your PIN and passkey, then try again.", {
+    await expect(settings.getByRole("alert")).toHaveText("Unlock once in each of your ways, then try again.", {
       timeout: 30_000,
     });
     await context.close();
