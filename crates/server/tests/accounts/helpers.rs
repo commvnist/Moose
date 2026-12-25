@@ -690,6 +690,7 @@ async fn a_change_of_keys_address_or_recovery_key_ends_the_set() {
             }
         };
         assert_eq!(prove(&case.http, &case.token, &owner.device).await, 204);
+        signin::move_let(&case.server, "owner", &owner.device, "elsewhere.example").await;
         let put = put_identity(&case.http, &case.token, &next).await;
         assert_eq!(put.status, 204, "{what}: {:?}", put.body);
         assert_eq!(case.held().await["set"].is_null(), ends, "{what}");

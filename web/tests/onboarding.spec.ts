@@ -8076,7 +8076,7 @@ test("a browser that deletes what isn't visited says so, and whoever isn't asked
     await other.getByLabel("Password").fill("correct horse battery");
     await other.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(other.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
-    await expect(days((await settingsOf(other, "Devices")))).toContainText("add Moose to your Home Screen or Dock");
+    await expect(days((await settingsOf(other, "Devices"))).last()).toContainText("add Moose to your Home Screen or Dock");
     await expect(other.getByRole("button", { name: "Ask the browser to keep this device's data" })).toHaveCount(0);
 
     // Nobody is told of 7 days elsewhere. Once the rest is done, a step says
@@ -9333,8 +9333,11 @@ test("a recovery key nobody saved is asked about in its last days, and then only
     await changesPassword(other, first, "a horse from elsewhere");
     await page.reload();
     // Behind what is more urgent.
-    for (const name of ["Your password was changed", "New sign-in"]) {
-      await page.getByRole("region", { name }).getByRole("button", { name: "It was me" }).click({ timeout: 30_000 });
+    for (const [name, answer] of [
+      ["Your password was changed", "It was me"],
+      ["New sign-in", "Yes"],
+    ]) {
+      await page.getByRole("region", { name }).getByRole("button", { name: answer }).click({ timeout: 30_000 });
     }
     await expect(keyNotice(page)).toContainText("This device can't show your recovery key any more.", { timeout: 30_000 });
     const account = await settingsOf(page, "Recovery");
