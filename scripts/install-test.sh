@@ -1246,9 +1246,11 @@ rm -rf "$WORK/stack"
 printf '%s\n' "$other_key" > "$WORK/keyfile2"
 new_here() { MOOSE_DIR="$WORK/new" setsid -w sh "$@" > "$WORK/outv" 2>&1 < /dev/null; }
 gone() { (cd "$WORK/new" && docker compose down -v >/dev/null 2>&1) || true; rm -rf "$WORK/new"; }
+echo on > "$WORK/usb/.auto-update"
 (export MOOSE_IMAGE=moose:test-next; new_here deploy/install.sh restore "$WORK/usb" --key-file "$WORK/keyfile2") || { hide "$WORK/outv"; exit 1; }
 check "a private server is private on a new machine, and its link is said" "[ ! -e '$WORK/usb/.env' ] && stranger_gets_nothing && by_door '$door' && grep -qx '    https://$DOMAIN/$door/' '$WORK/outv'"
 check "the empty page's time is the one it had there" "[ \"\$(stat -c %Y '$WORK/new/page/index.html')\" = '${page_time%% *}' ]"
+check "it goes on installing new versions at night" "[ \"\$(cat '$WORK/new/.auto-update')\" = on ]"
 check "its data is there, and its backups go on being encrypted" "[ \"\$(docker exec moose-postgres-1 psql -U moose -Atqc \"SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'\")\" = findme-092 ] && cmp -s '$WORK/recipient2' '$WORK/new/backup-recipient'"
 until_out "server: friend.example.net ok"
 check "the device and the other server get in by the link that came back" "device_opens '$door' && says_out 'devices: 0' && friend_has '$door' && friend_gets_in"

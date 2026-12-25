@@ -1,0 +1,243 @@
+#!/bin/sh
+# Tries which version a server installs at night, and when: the parts of
+# deploy/install.sh that look, wait and choose, against a page of releases of
+# this test's own. Needs neither Docker nor root, and installs nothing: that
+# is install-test-care.sh's.
+set -eu
+cd "$(dirname "$0")/.."
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+check() { if (eval "$2"); then echo "ok   $1"; else echo "FAIL $1"; cat "$WORK/stack/.seen" 2>/dev/null; exit 1; fi; }
+
+# The page: $WORK/page/v<version> for each release, and `latest`. A file
+# `answers` in place of a release is the status the page gives for it.
+mkdir -p "$WORK/page" "$WORK/bin" "$WORK/stack/good" "$WORK/stack/asked"
+export PATH="$WORK/bin:$PATH" PAGE="$WORK/page"
+cat > "$WORK/bin/curl" <<'EOT'
+#!/bin/sh
+# Options as `download` gives them: the address, then -o and the file.
+while [ "$#" -gt 0 ]; do case "$1" in -o) to="$2"; shift ;; https://*) url="$1" ;; esac; shift; done
+name="${url##*/}" at="${url%/*}"
+echo "$url" >> "$PAGE/asked-for"
+[ ! -e "$PAGE/down" ] || { echo 'curl: (7) Failed to connect to github.com port 443' >&2; exit 7; }
+case "$at" in */latest/download) dir="$PAGE/$(cat "$PAGE/latest" 2>/dev/null || echo none)" ;; */download/v*) dir="$PAGE/${at##*/}" ;; *) dir="$PAGE/none" ;; esac
+said=404
+[ ! -f "$dir/answers" ] || said="$(cat "$dir/answers")"
+[ "$said" = 404 ] && [ ! -f "$dir/answers" ] && [ -f "$dir/$name" ] && { cp "$dir/$name" "$to"; exit 0; }
+echo "curl: (22) The requested URL returned error: $said" >&2
+exit 22
+EOT
+printf '#!/bin/sh\nexit 1\n' > "$WORK/bin/docker"
+chmod +x "$WORK/bin/curl" "$WORK/bin/docker"
+ssh-keygen -q -t ed25519 -N '' -C test -f "$WORK/key"
+ssh-keygen -q -t ed25519 -N '' -C test -f "$WORK/other"
+
+# All of the script but its last line, which starts it.
+sed '$d' deploy/install.sh > "$WORK/install.sh"
+[ "$(tail -n 1 deploy/install.sh)" = 'main "$@"' ] || { echo "FAIL deploy/install.sh no longer ends as this test expects"; exit 1; }
+unset MOOSE_RELEASE MOOSE_SOURCE MOOSE_IMAGE
+MOOSE_DIR="$WORK/stack"
+. "$WORK/install.sh"
+SIGNERS="releases@moose namespaces=\"git,moose-release\" $(cut -d ' ' -f 1,2 "$WORK/key.pub")
+"
+CRON="$WORK/cron-backup" ASKED_CRON="$WORK/cron-asked"
+if [ -d /run/systemd/system ]; then is_nightly_on() { [ -s "$CRON" ]; }; asks_on() { [ -s "$ASKED_CRON" ]; }; fi
+echo "30 3 * * * root MOOSE_DIR=$DIR sh $DIR/install.sh backup --nightly" > "$CRON"
+echo "* * * * * root MOOSE_DIR=$DIR sh $DIR/install.sh asked" > "$ASKED_CRON"
+
+put() { # put <version> [<line for RELEASE> [<signed with>]]: puts a release on the page, as the newest
+    rm -rf "$PAGE/v$1"
+    mkdir "$PAGE/v$1"
+    printf 'Moose v%s\ncommit 0\ndate 2026-01-02\n%s' "$1" "${2:+$2
+}" > "$PAGE/v$1/RELEASE"
+    (cd "$PAGE/v$1" && echo "$1 ${4:-}" > install.sh && sha256sum RELEASE install.sh > SHA256SUMS)
+    ssh-keygen -Y sign -q -f "${3:-$WORK/key}" -n moose-release "$PAGE/v$1/SHA256SUMS" 2>/dev/null
+    echo "v$1" > "$PAGE/latest"
+}
+runs() { echo "$1" > "$GOOD/version"; echo "$1" > "$DIR/.newest-ran"; } # runs <version>
+anew() { # anew: a server on 1.0.0 that installs at night and saw nothing yet, and an empty page
+    rm -rf "$SEEN" "$TOLD" "$DIR/.held" "$PAGE"
+    mkdir -p "$PAGE" "$DIR/state"
+    runs 1.0.0
+    printf 'MOOSE_IMAGE=moose-release:1.0.0\n' > "$DIR/.env"
+    echo on > "$NIGHTLY_UPDATES"
+    : > "$ASKED/backup"; : > "$ASKED/update"
+}
+look() { mkdir -p "$NEXT"; look_for_new; rm -rf "$NEXT"; }
+# As if the last look was <seconds> ago, by this machine's uptime.
+passes() { awk -v s="$1" '{ $5 -= s; $7 -= s; print }' "$SEEN" > "$SEEN.new" && mv "$SEEN.new" "$SEEN"; }
+night() { [ ! -s "$SEEN" ] || passes 86400; look; }
+# What is installed tonight, and what a press would have installed.
+tonight() { [ -z "$LOOKED" ] || choose_version 7200 "$(longest_wait)" | cut -d ' ' -f 1; }
+is_tonight() { got="$(tonight)"; [ "$got" = "$1" ] || { echo "tonight: '$got', not '$1'"; return 1; }; }
+near() { [ "$1" -ge "$2" ] && [ "$1" -le $(($2 + 5)) ] || { echo "$1, not $2"; return 1; }; }
+waited() { sed -n "s/^[0-9a-f]* $1 [a-z-]* \([0-9]*\) .*/\1/p" "$SEEN"; } # waited <version>
+
+anew
+for day in 1 2 3; do put "1.0.$day"; night; is_tonight "" || exit 1; done
+put 1.0.4; night
+check "with a release every day, the one first seen 3 days ago is installed" "is_tonight 1.0.1"
+runs 1.0.1; put 1.0.5; night
+check "and the next one the night after" "is_tonight 1.0.2 && ! grep -q ' 1.0.1 ' '$SEEN'"
+
+anew
+echo 'MOOSE_UPDATE_DAYS=30' >> "$DIR/.env"
+for day in $(seq 30); do put "1.0.$day"; night; done
+check "one whose owner waits 30 days doesn't get any before" "is_tonight ''"
+put 1.0.31; night
+check "and gets the first then, although one came each day" "is_tonight 1.0.1"
+for wrong in 0 31 x 3.5 ''; do sed -i "s/^MOOSE_UPDATE_DAYS=.*/MOOSE_UPDATE_DAYS=$wrong/" "$DIR/.env"; [ "$(update_days)" = 3 ] || { echo "FAIL $wrong days"; exit 1; }; done
+
+anew
+put 1.1.0; look
+check "a release from last week that is first seen tonight isn't installed" "is_tonight '' && [ \"\$(waited 1.1.0)\" = 0 ]"
+night; night
+check "nor before the third night" "is_tonight ''"
+mv "$PAGE/v1.1.0" "$PAGE/kept"; night
+check "one that is withdrawn is let go" "is_tonight '' && [ -z \"\$(waited 1.1.0)\" ]"
+mv "$PAGE/kept" "$PAGE/v1.1.0"; night
+check "and starts anew when it comes back" "is_tonight '' && [ \"\$(waited 1.1.0)\" = 0 ]"
+
+anew
+put 1.1.0; look; put 1.2.0; night; night
+rm -r "$PAGE/v1.2.0"; echo v1.1.0 > "$PAGE/latest"; night
+check "with the newest withdrawn, the one before it is installed" "is_tonight 1.1.0"
+
+anew
+put 1.1.0; look; night; night
+for said in 403 503 429; do echo "$said" > "$PAGE/v1.1.0/answers"; before="$(waited 1.1.0)"; night; [ "$(waited 1.1.0)" = "$before" ] && is_tonight '' || { echo "FAIL $said"; exit 1; }; done
+: > "$PAGE/down"; night
+check "without an answer nothing is installed, and the time doesn't count" "near \"\$(waited 1.1.0)\" 172800 && is_tonight ''"
+check "its owner is told since when that is so" "told no-look | grep -q Z"
+since="$(told no-look)"; sleep 1; night
+check "since the first time, however often it fails" "[ \"\$(told no-look)\" = '$since' ]"
+rm "$PAGE/down" "$PAGE/v1.1.0/answers"; look
+check "until all are answered for" "[ -z \"\$(told no-look)\" ] && [ -n \"\$(told asked)\" ]"
+night
+check "and then it goes on where it was" "is_tonight 1.1.0"
+echo none > "$PAGE/latest"; look
+check "a page that shows no release at all is said too" "told no-look | grep -q Z && is_tonight ''"
+
+anew
+put 1.1.0; look; cp -r "$PAGE/v1.1.0" "$WORK/first"; night; night
+put 1.1.0 '' "$WORK/key" swapped; night
+check "other files under the same version wait anew" "is_tonight '' && [ \"\$(waited 1.1.0)\" = 0 ]"
+rm -r "$PAGE/v1.1.0"; cp -r "$WORK/first" "$PAGE/v1.1.0"; night
+check "also the first ones, once they are back" "is_tonight '' && [ \"\$(waited 1.1.0)\" = 0 ] && [ \"\$(grep -c . '$SEEN')\" = 1 ]"
+night; night
+put 1.1.0 '' "$WORK/other" others; night
+check "one that isn't signed as it should be is let go and not noted" "is_tonight '' && [ -z \"\$(waited 1.1.0)\" ]"
+
+anew
+put 1.1.0; look
+echo x >> "$PAGE/v1.1.0/SHA256SUMS"; night
+check "nor is one whose checksums were changed" "[ -z \"\$(waited 1.1.0)\" ]"
+
+anew
+put 1.1.0 'urgent yes'; look; is_tonight '' || exit 1; night
+check "an urgent one is installed the night after" "is_tonight 1.1.0"
+anew
+put 1.1.0; look; night; put 1.1.0 'urgent yes'; night
+check "one marked urgent later waits its own day from then" "is_tonight '' && night && is_tonight 1.1.0"
+anew
+put 1.1.0 'urgent no'; look; night
+check "other words don't make one urgent" "is_tonight ''"
+
+anew
+put 1.1.0; look; put 1.2.0; look; night; night; night
+tell update-failed "2026-01-01T00:00:00Z 1.2.0"
+check "after one that didn't start, none before it is tried either" "is_tonight ''"
+put 1.3.0; look; night; night; night
+check "only a newer one" "is_tonight 1.3.0"
+echo 1.4.0 > "$DIR/.newest-ran"
+check "nor is one older than what ever ran here" "is_tonight ''"
+
+# The clock.
+anew
+put 1.1.0; look; line="$(cat "$SEEN")"
+jumps() { # jumps <the clock's change> <uptime's change> <same start?>: the seconds that count then
+    printf '%s\n' "$line" | awk -v c="$1" -v u="$2" -v same="$3" '{ $5 -= c; $7 -= u; if (same != "same") $6 = "0-0"; print }' > "$SEEN"
+    look
+    waited 1.1.0
+}
+check "while the machine runs, a clock set forward a year gives nothing" "near \"\$(jumps 31536000 60 same)\" 60"
+check "nor does one set back take anything" "near \"\$(jumps -31536000 60 same)\" 60"
+check "an uptime that goes back counts as none" "near \"\$(jumps 60 -60 same)\" 0"
+check "over a start the clock counts" "near \"\$(jumps 3600 0 other)\" 3600"
+check "for a day at most" "near \"\$(jumps 1790000000 0 other)\" 86400"
+check "and not when it went back" "near \"\$(jumps -31536000 0 other)\" 0"
+
+anew
+put 1.1.0; look
+sed -n 1p "$SEEN" > "$WORK/good-line"
+{ echo 'x 9.9.9 - 999999 1 1-1 1'; sed 's/ 1\.1\.0 / 9.9.9;x /' "$WORK/good-line"; echo; sed 's/ 1\.1\.0 - 0 / 9.9.9 - 08x /' "$WORK/good-line"; } > "$SEEN"
+check "lines that aren't as they should be count for nothing" "[ -z \"\$(seen_lines)\" ] && look && [ \"\$(cut -d ' ' -f 2 '$SEEN')\" = 1.1.0 ]"
+check "only root reads what is noted" "[ \"\$(stat -c %a '$SEEN')\" = 600 ]"
+for n in $(seq 105); do sed "s/^......../$(printf %08x "$n")/; s/ 1\.1\.0 / 2.0.$n /" "$WORK/good-line"; done > "$SEEN"
+: > "$PAGE/down"; look; rm "$PAGE/down"
+check "the newest 100 are kept" "[ \"\$(grep -c . '$SEEN')\" = 100 ] && ! grep -q ' 2.0.5 ' '$SEEN' && grep -q ' 2.0.105 ' '$SEEN'"
+
+# What the owner is told, and what they can ask for.
+anew
+echo off > "$NIGHTLY_UPDATES"
+put 1.1.0; look; tell
+check "with updates off, the owner is told which version a press installs" "[ \"\$(told offer)\" = 1.1.0 ] && [ -z \"\$(told offer-due)\$(told overdue)\" ] && [ \"\$(told buttons)\" = on ]"
+echo x > "$ASKED/update"
+check "one first seen tonight isn't installed though they ask" "is_tonight '' && (update_at_night) && [ -s '$ASKED/update' ]"
+night
+check "the night after it is" "is_tonight 1.1.0"
+: > "$ASKED/update"
+check "and not without being asked" "[ \"\$(choose_version 7200 \"\$(longest_wait)\")\" = '' ]"
+echo x > "$ASKED/update"; rm -r "$PAGE/v1.1.0"; echo none > "$PAGE/latest"; put 1.0.0; night; update_at_night
+check "one that was withdrawn since isn't, and the owner is told" "[ ! -s '$ASKED/update' ] && told asked-nothing | grep -q Z && [ -z \"\$(told offer)\" ]"
+echo x > "$ASKED/update"; mv "$ASKED_CRON" "$WORK/cron-off"; : > "$ASKED_CRON"; tell
+check "with that turned off, asking does nothing and the app shows no buttons" "! is_asked update && [ -z \"\$(told buttons)\" ] && update_at_night && [ ! -s '$ASKED/update' ]"
+mv "$WORK/cron-off" "$ASKED_CRON"
+put 1.1.0; look; night; echo x > "$ASKED/update"; echo '1 Jan 2026' > "$DIR/.held"; update_at_night; tell
+check "nor after a rollback" "[ ! -s '$ASKED/update' ] && [ -z \"\$(told offer)\" ] && [ \"\$(told held)\" = yes ]"
+anew
+put 1.1.0; look; tell
+in_days() { near $(((($(date -d "$(told offer-due)" +%s) - $(date +%s)) + 43200) / 86400)) "$1"; }
+check "with updates on, the owner is told when it is installed" "[ \"\$(told offer)\" = 1.1.0 ] && [ \"\$(told updates) \$(told update-days)\" = 'on 3' ] && in_days 3"
+for n in 1 2 3 4 5 6 7 8 9; do night; done; tell
+check "it isn't late before it could be installed for a week" "[ -z \"\$(told overdue)\" ]"
+night; tell
+check "but from then on" "[ \"\$(told overdue)\" = yes ]"
+for n in 1 2 3; do call_puts_off 3 || { echo "FAIL night $n"; exit 1; }; done
+check "calls put a version off for three nights and no more" "[ \"\$(told call-nights)\" = 3 ] && ! call_puts_off 3"
+printf 'MOOSE_IMAGE=moose\n' > "$DIR/.env"; look; tell
+check "a server its owner builds waits for none" "[ ! -e '$SEEN' ] && [ -z \"\$(told offer)\$(told no-look)\" ]"
+
+# The two files the server's program can write in.
+head -c 3000000 /dev/zero > "$ASKED/backup"; head -c 3000000 /dev/zero > "$ASKED/update"
+cut_asked
+check "what was written into them is cut to a byte" "[ \"\$(stat -c %s '$ASKED/backup' '$ASKED/update' | tr '\n' ' ')\" = '1 1 ' ]"
+made() { rm -f "$WORK/made"; (begin() { :; }; untouched() { :; }; need_database() { :; }; drop_old_backups() { :; }; take_backup() { BACKUP=x; : > "$WORK/made"; }; asked_for > /dev/null); [ -e "$WORK/made" ]; }
+check "a backup is made when one was asked for" "made && [ ! -s '$ASKED/backup' ]"
+echo x > "$ASKED/backup"
+check "not again within 6 hours, but it stays asked for" "! made && [ -s '$ASKED/backup' ]"
+echo $(($(date +%s) - 21601)) > "$DIR/.asked-backup"
+check "and is made then" "made && [ ! -s '$ASKED/backup' ]"
+echo x > "$ASKED/backup"; echo $(($(date +%s) + 9999999)) > "$DIR/.asked-backup"
+check "a time from a clock that was wrong keeps none from being made" "made"
+echo x > "$ASKED/backup"; rm "$DIR/.asked-backup"
+flock "$DIR/.lock" sleep 2 & sleep 0.5
+check "while another command is at work it stays asked for" "! made && [ -s '$ASKED/backup' ]"
+wait
+check "and is made after" "made"
+: > "$ASKED/backup"
+check "none is made that wasn't asked for" "! made"
+
+# When, and how long.
+for t in 00:00 23:59 03:30; do is_time "$t" || exit 1; done
+for t in 24:00 3:30 03:60 '03:30 x' '' '*:*'; do ! is_time "$t" || { echo "FAIL time '$t'"; exit 1; }; done
+echo 'MOOSE_BACKUP_TIME=05:08' >> "$DIR/.env"
+if [ ! -d /run/systemd/system ]; then
+    move_nightly > /dev/null
+    check "the nightly backup gets another time" "[ \"\$(cat '$CRON')\" = '8 5 * * * root MOOSE_DIR=$DIR sh $DIR/install.sh backup --nightly' ] && [ \"\$(nightly_at)\" = 05:08 ]"
+    : > "$CRON"; move_nightly
+    check "one that is turned off stays so" "[ ! -s '$CRON' ]"
+fi
+
+echo "test of a server's nights passed"

@@ -56,10 +56,11 @@ It is UTF-8 text whose lines end in a line feed. The first is `Moose v` and
 the version: three numbers with dots between, compared number by number.
 Each other line is a word, a space and the rest: `commit`; `date`, the day
 of the release as in the changelog; `previous`, the version of the release
-before it; and one `size` for each file, in bytes,
-then the file's name, which has no space in it. Skip a line whose first word
+before it; `urgent yes` in one that servers should have sooner
+([below](#an-urgent-release-and-one-taken-back)); and one `size` for each file,
+in bytes, then the file's name, which has no space in it. Skip a line whose first word
 you don't know: later releases may add some. `date` and `size` are there
-since 0.9.0, `previous` since 0.10.0.
+since 0.9.0, `previous` since 0.10.0, `urgent` since 0.16.0.
 
 Before using any of it, check in this order, and use nothing if one fails:
 
@@ -272,6 +273,20 @@ fills up. The Android app goes by that rule (`Room.java`, and
 6. Rebuild on a second machine with `scripts/verify-release.sh --rebuild`
    before announcing it, so a release that doesn't reproduce is caught by
    its maker.
+
+### An urgent release, and one taken back
+
+Servers that install new versions at night wait 3 days from when they first see
+one, so that a fault can still be mended. For a weakness that is being used, or
+will be once it is known, make the release with `scripts/release.sh --urgent
+vX.Y.Z`: they then wait 1 day. A server may see only the newest release of a
+day, so mark any release within 3 days after an urgent one as well.
+
+To take one back, delete the release and its files from the page. Publishing a
+newer one isn't enough: each version waits for itself, and is installed when
+its time comes. A server asks for it each night at its own address, and lets
+it go once the page answers that it isn't there. One that was installed
+already stays; for those, publish a newer version.
 
 The image is put together from the `release` stage of `deploy/Dockerfile`,
 the one `docker build` makes by default. Its `moosed` and web files are the

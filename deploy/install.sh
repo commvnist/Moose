@@ -326,7 +326,7 @@ tidy_up() {
     docker rm -f moose-dns-check moose-port-check >/dev/null 2>&1 || :
     # Nothing is installed: leave no trace.
     if [ ! -e "$DIR/.env" ] && [ ! -e "$DIR/backups" ]; then
-        for f in $MADE last.log .lock; do rm -f "${DIR:?}/${f:?}"; done
+        for f in $MADE .auto-update last.log .lock; do rm -f "${DIR:?}/${f:?}"; done
         rm -rf "${AGE_DIR:?}"
         rmdir "$DIR" 2>/dev/null || :
     fi
@@ -357,6 +357,10 @@ MOOSE_MEDIA_MAX_GB|20|All members' files together, in GB
 MOOSE_NETWORK_BANS|false|Whether a ban also holds the network last connected from; keeps members' addresses for 30 days
 MOOSE_PROCESSES|1|How many server processes share the load
 MOOSE_MEMORY_MB|1024|The most memory each part of the server may take, in MB
+MOOSE_BACKUP_TIME|03:30|When it is backed up each night, by this machine's clock; within half an hour after
+MOOSE_BACKUP_WEEKS|4|How many weeks back one backup of each week is kept, 1 to 104
+MOOSE_UPDATE_DAYS|3|How many days a new version waits before it is installed at night, 1 to 30
+MOOSE_NOTICE_URL||An https address of yours that is told when something is wrong with the server
 MOOSE_PUBLIC_IP||The address apps send calls to: this machine's public one
 MOOSE_HUB_MOVES|true|Whether conversations may move between this server and others
 MOOSE_REPLICAS|true|Whether this server keeps copies of its members' conversations on other servers
@@ -369,6 +373,21 @@ MOOSE_NETWORK_SERVERS||The other servers of a network this server keeps, with co
 MOOSE_NETWORK||The invite of a network this server joined
 MOOSE_GROUP_MODE|shared|How channels are encrypted: shared, or per-channel if sharing must be off
 EOF
+}
+
+# These are for this script alone, so no part of the server is started anew for
+# them. Whoever edits .env may write anything: what can't be right counts as not
+# set.
+is_whole() { case "$1" in '' | *[!0-9]* | 0* | ?????*) return 1 ;; esac; [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]; } # is_whole <value> <least> <most>
+is_time() { printf '%s\n' "$1" | grep -qx '\([01][0-9]\|2[0-3]\):[0-5][0-9]'; }
+backup_weeks() { local n; n="$(setting MOOSE_BACKUP_WEEKS)"; if is_whole "$n" 1 104; then echo "$n"; else echo 4; fi; }
+update_days() { local n; n="$(setting MOOSE_UPDATE_DAYS)"; if is_whole "$n" 1 30; then echo "$n"; else echo 3; fi; }
+check_value() { # check_value <name> <value>
+    case "$1" in
+        MOOSE_BACKUP_TIME) is_time "$2" || fail "MOOSE_BACKUP_TIME is a time of day like 03:30. $SAFE" ;;
+        MOOSE_BACKUP_WEEKS) is_whole "$2" 1 104 || fail "MOOSE_BACKUP_WEEKS is a number of weeks from 1 to 104. $SAFE" ;;
+        MOOSE_UPDATE_DAYS) is_whole "$2" 1 30 || fail "MOOSE_UPDATE_DAYS is a number of days from 1 to 30. To install new versions yourself: sudo $MOOSE auto-update off. $SAFE" ;;
+    esac
 }
 
 # Adds what .env lacks (a first install, or a setting a newer version
@@ -465,7 +484,7 @@ free_kb() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print $4
 name_unknown_settings() { # name_unknown_settings <the folder .env is in>
     local known name plain meant k
     # A version from before private mode doesn't name its settings, which wait.
-    known="$({ grep -ho '\${MOOSE_[A-Z_]*' "$1"/*.yaml | cut -c 3-; printf 'MOOSE_%s\n' DOOR DOOR_BEFORE DOOR_UNDONE PRIVATE; } | sort -u)"
+    known="$({ grep -ho '\${MOOSE_[A-Z_]*' "$1"/*.yaml | cut -c 3-; printf 'MOOSE_%s\n' DOOR DOOR_BEFORE DOOR_UNDONE PRIVATE BACKUP_TIME BACKUP_WEEKS UPDATE_DAYS; } | sort -u)"
     sed -n 's/^\(MOOSE_[A-Za-z0-9_]*\)=.*/\1/p' "$1/.env" | sort -u | while read -r name; do
         ! printf '%s\n' "$known" | grep -qx "$name" || continue
         plain="$(printf '%s' "$name" | tr -d _ | tr '[:lower:]' '[:upper:]')"
@@ -745,12 +764,15 @@ not_the_signed() { # not_the_signed <name>
 download() { # download <name> <to> <most bytes>
     local said code
     if [ -d "$FROM" ]; then
+        [ -e "$FROM/$1" ] || : > "$NEXT/.gone"
         cp "$FROM/$1" "$2" 2>/dev/null || fail "Couldn't copy $1 from $FROM. $SAFE"
     else
         code=0
         said="$(curl -fsSL --connect-timeout 20 --speed-limit 1000 --speed-time 60 --max-filesize "$3" "$FROM/$1" -o "$2" 2>&1)" || code=$?
         # 63: longer than the most bytes, which the signed one isn't.
         [ "$code" != 63 ] || not_the_signed "$1"
+        # Not there, which is another thing than no answer: see `offered`.
+        case "$said" in *'returned error: 404'*) : > "$NEXT/.gone" ;; esac
         [ "$code" = 0 ] || fail "Couldn't download $1 from $FROM. $(printf '%s\n' "$said" | last_line) $SAFE"
     fi
 }
@@ -768,6 +790,7 @@ get_release() { # get_release <newest | its version>
     esac
     make_next
     for f in SHA256SUMS SHA256SUMS.sig; do download "$f" "$NEXT/$f" 1000000; done
+    : > "$NEXT/.answered"
     printf '%s' "$SIGNERS" > "$NEXT/.signers" || fail "$(no_room) $SAFE"
     said="$(ssh-keygen -Y verify -f "$NEXT/.signers" -I releases@moose -n moose-release -s "$NEXT/SHA256SUMS.sig" < "$NEXT/SHA256SUMS" 2>&1)" \
         || fail "The release at $FROM isn't signed with a key this server trusts, so none of it was used. Someone may have changed it, or the release key was replaced. Don't get past this with another install script or key from that page or its repository: they may have been changed too. Ask people you know who run a server, or the maintainers elsewhere. More: \"If a release is refused\" in docs/releases.md. ssh-keygen said: $(printf '%s\n' "$said" | last_line) $SAFE"
@@ -974,6 +997,7 @@ put_in_place() { # put_in_place <file>...
 
 start_stack() {
     { mkdir -p "$DIR/state" && chmod 755 "$DIR/state"; } 2>> "$LOG" || :
+    make_asked || :
     make_page \
         && caddy_first \
         && compose up -d >> "$LOG" 2>&1 \
@@ -1042,7 +1066,15 @@ tell_it() {
         last="$(backups | tail -n 1)"
         [ -z "$last" ] || line backup "$(date -u -d "@$(made_at "$DIR/backups/$last")" +%FT%TZ)"
         line updates "$(updates_on && echo on || echo off)"
-        for name in updated update-failed update-stuck backup-failed copied copy-failed undone; do line "$name" "$(still "$name")"; done
+        line update-days "$(update_days)"
+        say_offer
+        [ ! -f "$DIR/.held" ] || line held yes
+        ! asks_on || line buttons on
+        if is_nightly_on; then line nightly yes; line backup-at "$(nightly_at)"; else line nightly no; fi
+        line backup-weeks "$(backup_weeks)"
+        line encrypted "$(has_key && echo yes || echo no)"
+        ! are_away || line away yes
+        for name in no-look asked-nothing call-nights updated update-failed update-stuck backup-failed copied copy-failed undone; do line "$name" "$(still "$name")"; done
         line gap "$(gap_until "$now")"
         df -Pk "$(docker info -f '{{.DockerRootDir}}' 2>/dev/null)" "$DIR" 2>/dev/null \
             | awk 'NR > 1 { share = $5 + 0; if (share >= used) { used = share; free = int($4 / 1024) } } END { if (NR > 1) printf "disk-used-percent: %d\ndisk-free-mb: %d\n", used, free }'
@@ -1105,19 +1137,6 @@ say_word() { # say_word <one of those words>: ", as the disk is full", or nothin
     esac
 }
 
-# Learns which version is the newest, by the three small files that `update`
-# asks for first, and as signed. A server its owner builds has none to ask for.
-# Without an answer, what was known stays.
-look_for_newest() {
-    local found
-    runs_release || return 0
-    found="$(
-        NEXT="$NEXT/look" SOURCE=""
-        get_release newest >/dev/null 2>> "$LOG"
-        printf '%s %s' "$VERSION" "$(released_on)"
-    )" || return 0
-    tell newest "${found% *}" newest-date "${found#* }" asked "$(date -u +%FT%TZ)"
-}
 released_on() { sed -n 's/^date \([0-9]\{4\}-[0-9][0-9]-[0-9][0-9]\)$/\1/p' "$NEXT/RELEASE" 2>/dev/null; }
 
 # Waits for each of the server's containers to be well: up to 10 minutes, for a version
@@ -1667,6 +1686,9 @@ take_backup() {
             cp -p "$DIR/$f" "$part/$f" || fail "Couldn't copy $f into the backup. $SAFE"
         fi
     done
+    # Not one of STATE, which a change that fails takes back: its owner may have
+    # chosen anew since.
+    [ ! -f "$NIGHTLY_UPDATES" ] || cp -p "$NIGHTLY_UPDATES" "$part/.auto-update" || fail "Couldn't copy .auto-update into the backup. $SAFE"
     ensure_postgres || fail "The database doesn't run, so it couldn't be backed up. $(why_not) $SAFE"
     need="$(query "SELECT pg_database_size('moose') / 1024")" \
         || fail "The database didn't answer, so it couldn't be backed up. $(last_line < "$LOG") $SAFE"
@@ -1745,11 +1767,12 @@ last_other_version() {
 }
 
 # Deletes backups past their time. Kept are those of the last 24 hours, the
-# newest of each of the last 7 days and 4 weeks that have one, and the
-# newest of an earlier version that ran well, which `rollback` goes back to.
+# newest of each of the last 7 days and 4 weeks (MOOSE_BACKUP_WEEKS) that have
+# one, and the newest of an earlier version that ran well, which `rollback` goes back to.
 # Then takes files/ from the oldest left, if they take too much room.
 drop_old_backups() {
-    local other days weeks last_day last_week a_day_ago b day week wanted
+    local other days weeks most last_day last_week a_day_ago b day week wanted
+    most="$(backup_weeks)"
     other="$(last_other_version)"
     days=0 weeks=0 last_day="" last_week="" a_day_ago="$(date -u -d '24 hours ago' +%Y%m%d%H%M%S)"
     for b in $(backups | sort -r); do
@@ -1757,7 +1780,7 @@ drop_old_backups() {
         week="$(date -u -d "$day" +%G%V)"
         wanted=""
         if [ "$day" != "$last_day" ] && [ "$days" -lt 7 ]; then days=$((days + 1)) last_day="$day" wanted=1; fi
-        if [ "$week" != "$last_week" ] && [ "$weeks" -lt 4 ]; then weeks=$((weeks + 1)) last_week="$week" wanted=1; fi
+        if [ "$week" != "$last_week" ] && [ "$weeks" -lt "$most" ]; then weeks=$((weeks + 1)) last_week="$week" wanted=1; fi
         [ "$b" != "$other" ] || wanted=1
         [ "$(printf '%s' "$b" | tr -d TZ)" -lt "$a_day_ago" ] || wanted=1
         [ -z "$wanted" ] || continue
@@ -2139,6 +2162,8 @@ install() { # install <domain>
     if [ -z "$SOURCE" ]; then get_image; IMAGE="moose-release:$VERSION"; fi
     # shellcheck disable=SC2086 # a list of names
     put_in_place $STACK $TOOLS
+    # `offer_updates` makes on or off of it, once the server runs.
+    put_text "$NIGHTLY_UPDATES" "$([ -n "$SOURCE${MOOSE_RELEASE:-}" ] && echo off || echo new)" || fail "$(no_room) $SAFE"
     # From here a run that stopped can be finished by running it again.
     ensure_env "$domain" "$DIR/.env" "$IMAGE"
     SAFE="Nothing is lost: run the same command again to finish."
@@ -2182,6 +2207,7 @@ run_installed() { # run_installed <domain> [restored]
     add_command
     [ -n "${2:-}" ] || show_claim_link "$1"
     back_up_nightly
+    listen
     recover_at_start
     tell undone ""
     [ -n "${2:-}" ] || { offer_key; offer_updates; }
@@ -2256,7 +2282,7 @@ apply_next() { # apply_next <domain> <what to call the change: The update, say>
         ok "Backup taken and read back: $DIR/backups/$BACKUP"
     fi
     # Someone may have started a call since.
-    if [ -n "$AT_NIGHT" ] && is_in_call; then
+    if [ -n "$AT_NIGHT" ] && is_in_call && call_puts_off "$(is_urgent && echo 1 || echo 3)"; then
         warn "People are in a call, so the new version waits until tomorrow night"
         exit 0
     fi
@@ -2302,12 +2328,11 @@ update() { # update [--newest] [--releases]
             # further than --newest says.
             choose_software "$(setting MOOSE_IMAGE "$NEXT/.env")" "$MOOSE update ${MOOSE_HANDED_OVER:+--newest }--releases"
             doing "Fetching the newest version"
+            if [ -n "$nightly" ]; then get_waited; else
             # Asked again, as Docker may have been too busy to tell when the
             # version was noted.
             get_newest "$({ versions_in "$GOOD/version" "$DIR/.newest-ran"; version_of "$(image_of moosed)"; echo; } | newest_of)"
-            # Another may have come out since it was looked for, or the owner
-            # changed something.
-            [ -z "$nightly" ] || { updates_on && runs_release && is_due "$VERSION" "$(released_on)"; } || exit 0
+            fi
             hand_over --update "$@"
         fi
     fi
@@ -2336,7 +2361,7 @@ update() { # update [--newest] [--releases]
         [ "$was" = "$new" ] || [ -n "$SOURCE" ] || is_held || TRYING="$VERSION"
         apply_next "$domain" "The update to $new"
         AT_NIGHT="" TRYING=""
-        tell update-failed "" ${nightly:+updated "$(date -u +%FT%TZ) $was $VERSION"}
+        tell update-failed "" call-nights "" ${nightly:+updated "$(date -u +%FT%TZ) $was $VERSION"}
         done_text="Updated: $was → $new"
         [ "$was" != "$new" ] || done_text="Updated. The version is still $new; its files, settings or other parts changed."
     else
@@ -2362,8 +2387,11 @@ update() { # update [--newest] [--releases]
     drop_old_backups
     add_command
     back_up_nightly
+    listen
     recover_at_start
-    is_held || [ -n "$SOURCE" ] || tell update-stuck "" newest "$VERSION" newest-date "$(released_on)" asked "$(date -u +%FT%TZ)"
+    forget_asked update
+    # What is installed at night needn't be the newest there is.
+    is_held || [ -n "$SOURCE" ] || [ -n "$nightly" ] || tell update-stuck "" no-look "" newest "$VERSION" newest-date "$(released_on)" asked "$(date -u +%FT%TZ)"
     if [ -z "$done_text" ]; then
         set_up=""
         [ -n "$had_command" ] || [ ! -e "$OWN_COMMAND" ] || set_up="the $MOOSE command"
@@ -2474,7 +2502,7 @@ no_such_backup() {
 
 # backup: takes one now. The nightly one waits for a change under way.
 back_up() { # back_up [--nightly]
-    if [ "${1:-}" = --nightly ]; then JOB=backup; begin 3600; else begin; fi
+    if [ "${1:-}" = --nightly ]; then cut_asked; JOB=backup; begin 3600; else begin; fi
     untouched
     need_server
     need_database
@@ -2486,7 +2514,7 @@ back_up() { # back_up [--nightly]
     ! has_key || encrypt_old_backups
     [ -e "$DIR/backups/.copied" ] || look_at_copies
     if [ "${1:-}" = --nightly ]; then
-        look_for_newest
+        look_for_new
         update_at_night
         if copies_on; then
             unlock
@@ -2572,7 +2600,7 @@ offer_key() {
 # turned off stays off, and another program's of the same name is left alone.
 back_up_nightly() {
     if [ -d /run/systemd/system ]; then
-        ! is_our_nightly "$TIMER" || return 0
+        if is_our_nightly "$TIMER"; then move_nightly; return 0; fi
         if [ ! -e "$TIMER" ] && { [ ! -e "$TIMED" ] || is_our_nightly "$TIMED"; }; then
             if put_nightly "$TIMED" "[Unit]
 Description=Back up the server in $DIR
@@ -2585,7 +2613,7 @@ ExecStart=/bin/sh $DIR/install.sh backup --nightly" && put_nightly "$TIMER" "[Un
 Description=Back up the server in $DIR each night
 
 [Timer]
-OnCalendar=*-*-* 03:30
+OnCalendar=*-*-* $(wanted_time)
 RandomizedDelaySec=30min
 Persistent=true
 
@@ -2598,14 +2626,42 @@ WantedBy=timers.target" \
             rm -f "$TIMER" "$TIMED"
         fi
     elif [ -d /etc/cron.d ]; then
-        ! is_our_nightly "$CRON" || return 0
+        if is_our_nightly "$CRON"; then move_nightly; return 0; fi
         if [ ! -e "$CRON" ] && put_nightly "$CRON" "# Backs up the server each night. Empty this file to turn that off.
-30 3 * * * root MOOSE_DIR=$DIR sh $DIR/install.sh backup --nightly > $DIR/backup.log 2>&1"; then
+$(cron_time "$(wanted_time)") * * * root MOOSE_DIR=$DIR sh $DIR/install.sh backup --nightly > $DIR/backup.log 2>&1"; then
             ok "It is backed up each night, to $DIR/backups"
             return
         fi
     fi
     warn "Nightly backups couldn't be set up here. Have 'sudo $MOOSE backup' run each night yourself."
+}
+
+wanted_time() { local at; at="$(setting MOOSE_BACKUP_TIME)"; if is_time "$at"; then echo "$at"; else echo 03:30; fi; }
+cron_time() { local h m; h="${1%:*}" m="${1#*:}"; echo "${m#0} ${h#0}"; } # cron_time <03:30>: 30 3
+# When it runs, as 03:30, or nothing where its owner wrote another kind of time.
+nightly_at() {
+    if [ -d /run/systemd/system ]; then sed -n 's/^OnCalendar=\*-\*-\* \([0-2][0-9]:[0-5][0-9]\)$/\1/p' "$TIMER" 2>/dev/null | head -n 1
+    else sed -n 's/^\([0-9]\{1,2\}\) \([0-9]\{1,2\}\) \* \* \* root .*/\2 \1/p' "$CRON" 2>/dev/null | head -n 1 | awk 'NF == 2 { printf "%02d:%02d\n", $1, $2 }'; fi
+}
+# Gives it the time in .env, if there is one: who wrote another into the file
+# itself keeps it.
+move_nightly() {
+    local at f stamp
+    at="$(setting MOOSE_BACKUP_TIME)"
+    is_time "$at" && [ "$at" != "$(nightly_at)" ] || return 0
+    if [ -d /run/systemd/system ]; then
+        [ -s "$TIMER" ] || return 0
+        put_nightly "$TIMER" "$(sed "s/^OnCalendar=.*/OnCalendar=*-*-* $at/" "$TIMER")" || { warn "Couldn't write $TIMER, so the nightly backup keeps its time"; return 0; }
+        # systemd would make up at once for a night it takes for missed.
+        stamp=/var/lib/systemd/timers/stamp-moose-backup.timer
+        [ ! -e "$stamp" ] || touch "$stamp"
+        systemctl daemon-reload >> "$LOG" 2>&1 || :
+        ! systemctl is-active --quiet moose-backup.timer 2>/dev/null || systemctl restart moose-backup.timer >> "$LOG" 2>&1 || :
+    else
+        [ -s "$CRON" ] || return 0
+        put_nightly "$CRON" "$(sed "s/^[^#]* root MOOSE_DIR=/$(cron_time "$at") * * * root MOOSE_DIR=/" "$CRON")" || { warn "Couldn't write $CRON, so the nightly backup keeps its time"; return 0; }
+    fi
+    ok "It is backed up each night at $at, or up to half an hour later"
 }
 
 # Whole or not at all: an empty one would count as turned off.
@@ -2828,16 +2884,195 @@ copy_them() {
     tell copied "$(date -u +%FT%TZ)" copy-failed ""
 }
 
-# ---- New versions at night (.auto-update) ----
+# ---- New versions at night (.auto-update, .seen) ----
 #
-# Off unless whoever runs the server turned it on: the file then holds "on".
-# "off" means they were asked, so that nobody is asked twice.
+# .auto-update holds "on" or "off". A new server has "new" in it until its
+# install is done, and then "on", unless its owner says no. Without the file,
+# as on servers from before 0.16.0 whose owner was never asked, it is off.
+#
+# A version waits before it is installed, so that a fault others meet first, or
+# a release that shouldn't be, can still be taken back. The wait is time this
+# server itself saw go by since it first saw exactly these signed checksums:
+# neither the date a release gives nor its number shortens it. .seen has a line
+# for each that waits:
+#   <SHA-256 of its SHA256SUMS> <version> <"urgent" or -> <seconds it waited>
+#   and as of the last look: the clock, the id of the machine's start, and the
+#   seconds since that start
 
 NIGHTLY_UPDATES="$DIR/.auto-update"
 updates_on() { [ "$(cat "$NIGHTLY_UPDATES" 2>/dev/null)" = on ]; }
-# How many days a version has been out before it's installed at night, so that
-# a fault others meet first can still be mended.
-DAYS_OUT=3
+SEEN="$DIR/.seen"
+# Whether tonight all that waits was looked for, and there was an answer.
+LOOKED=""
+# So long one waits that is marked urgent, and one the owner asked for.
+URGENT_WAIT=86400
+ASKED_WAIT=43200
+ANY=9999999999
+
+say_wait() {
+    local days
+    days="$(update_days)"
+    printf '%s' "New versions are installed at night, $days day$(s_if "$days") after this server first saw them$([ "$days" = 1 ] || printf ', urgent ones after 1')"
+}
+
+hash_of() { sha256sum < "$1" | cut -d ' ' -f 1; } # hash_of <file>
+is_urgent() { grep -qsx 'urgent yes' "$NEXT/RELEASE"; }
+clocks() { printf '%s %s %s' "$(date +%s)" "$(cat /proc/sys/kernel/random/boot_id)" "$(cut -d . -f 1 /proc/uptime)"; }
+
+# The seconds between two of those. While the machine runs on, its clock may be
+# set to anything, and doesn't count. Over a start it is all there is, so it
+# counts for a day at most.
+between() { # between <clock> <start> <seconds since> <the three later>
+    local gone
+    if [ "$2" = "$5" ]; then gone=$(($6 - $3)); else
+        gone=$(($4 - $1))
+        [ "$gone" -le 86400 ] || gone=86400
+    fi
+    [ "$gone" -gt 0 ] || gone=0
+    echo "$gone"
+}
+
+# The lines of .seen that are as they should be.
+seen_lines() { grep -sx '[0-9a-f]\{64\} [0-9][0-9.]* [a-z-]* [0-9]\{1,10\} [0-9]\{1,11\} [0-9a-f-]* -\{0,1\}[0-9]\{1,10\}' "$SEEN" || :; }
+
+# What the releases' page has for a version: `same` if it's what had this hash,
+# or else its hash, version, "urgent" or -, and date; `gone` if the page says
+# that it isn't there; `bad` if it isn't signed or is another; nothing if
+# there was no answer.
+offered() { # offered <newest | version> [<hash>]
+    local look
+    look="$NEXT/look"
+    rm -rf "${look:?}"
+    (
+        NEXT="$look" SOURCE=""
+        if [ -n "${2:-}" ]; then
+            make_next
+            FROM="${MOOSE_RELEASE:-$RELEASES/download/v$1}"
+            download SHA256SUMS "$NEXT/SHA256SUMS" 1000000
+            [ "$(hash_of "$NEXT/SHA256SUMS")" != "$2" ] || { echo same; exit 0; }
+        fi
+        get_release "$1" > /dev/null
+        printf '%s %s %s %s\n' "$(hash_of "$NEXT/SHA256SUMS")" "$VERSION" "$(is_urgent && echo urgent || echo -)" "$(released_on)"
+    ) 2>> "$LOG" && return 0
+    if [ -f "$look/.gone" ]; then echo gone; elif [ -f "$look/.answered" ]; then echo bad; fi
+}
+
+# Each night: learns which version is the newest, and asks for each one that
+# waits. One that isn't there as it was is let go, and starts anew if it comes
+# back. A server its owner builds has none to ask for.
+look_for_new() {
+    local newest now lines others blind got runs hash version urgent waited clock start up
+    LOOKED=""
+    if ! runs_release; then
+        rm -f "$SEEN"
+        tell no-look ""
+        return 0
+    fi
+    now="$(clocks)" lines="" others="" blind=""
+    newest="$(offered newest)"
+    [ -n "$newest" ] || blind=1
+    while read -r hash version urgent waited clock start up; do
+        [ -n "$hash" ] || continue
+        got=""
+        # Without an answer it isn't known whether the page still has it, so
+        # that time doesn't count, for this one and those not asked for.
+        [ -n "$blind" ] || got="$(offered "$version" "$hash")"
+        case "$got" in
+            '') blind=1 ;;
+            # shellcheck disable=SC2086 # three words
+            same) waited=$((waited + $(between "$clock" "$start" "$up" $now))) ;;
+            gone | bad) continue ;;
+            *)
+                others="$others$got
+"
+                continue ;;
+        esac
+        lines="$lines$hash $version $urgent $waited $now
+"
+    done <<EOT
+$(seen_lines)
+EOT
+    while read -r hash version urgent got; do
+        case "$hash" in '' | gone | bad) continue ;; esac
+        case "$lines" in *"$hash "*) continue ;; esac
+        lines="$lines$hash $version $urgent 0 $now
+"
+    done <<EOT
+$others$newest
+EOT
+    runs="$(versions_in "$GOOD/version" | newest_of)"
+    lines="$(printf '%s' "$lines" | sort -k 2,2V | while read -r hash version got; do
+        [ -n "$runs" ] && ! is_newer "$version" "$runs" || printf '%s\n' "$hash $version $got"
+    done | tail -n 100)"
+    put_text "$SEEN" "$lines" || blind=1
+    case "$newest" in
+        '' | gone | bad) blind=1 ;;
+        *)
+            # shellcheck disable=SC2086 # its words
+            set -- $newest
+            tell newest "$2" newest-date "${4:-}" asked "$(date -u +%FT%TZ)" ;;
+    esac
+    if [ -z "$blind" ]; then
+        LOOKED=1
+        tell no-look ""
+    elif [ -z "$(told no-look)" ]; then tell no-look "$(date -u +%FT%TZ)"; fi
+}
+
+# The newest version that has waited long enough: newer than all that ran here
+# and than the last that didn't start. Prints it, its hash, the seconds it
+# still lacks, and "urgent" or -.
+choose_version() { # choose_version <seconds it may lack> [<the longest wait>]
+    local ran tried now need lacks hash version urgent waited clock start up
+    ran="$(versions_in "$GOOD/version" "$DIR/.newest-ran" | newest_of)" tried="$(told update-failed)" now="$(clocks)"
+    [ -n "$ran" ] || return 0
+    seen_lines | sort -r -k 2,2V | while read -r hash version urgent waited clock start up; do
+        is_newer "$version" "$ran" && { [ -z "$tried" ] || is_newer "$version" "${tried#* }"; } || continue
+        need=$(($(update_days) * 86400))
+        [ "$urgent" != urgent ] || need="$URGENT_WAIT"
+        [ -z "${2:-}" ] || [ "$need" -lt "$2" ] || need="$2"
+        # shellcheck disable=SC2086 # three words
+        lacks=$((need - waited - $(between "$clock" "$start" "$up" $now)))
+        [ "$lacks" -le "$1" ] || continue
+        printf '%s %s %s %s\n' "$version" "$hash" "$lacks" "$urgent"
+        break
+    done
+}
+longest_wait() { if is_asked update; then echo "$ASKED_WAIT"; fi; }
+
+# For its owner: the version that comes next, which is the one that is
+# installed tonight if they ask for it, and when it is installed by itself.
+say_offer() { # called where `tell_it` has its `line`
+    local next
+    runs_release && [ ! -f "$DIR/.held" ] && is_nightly_on || return 0
+    next="$(choose_version "$ANY")"
+    [ -n "$next" ] || return 0
+    # shellcheck disable=SC2086 # its words
+    set -- $next
+    line offer "$1"
+    updates_on || return 0
+    line offer-due "$(date -u -d "@$(($(date +%s) + ($3 > 0 ? $3 : 0)))" +%FT%TZ)"
+    # For a week it could have been installed, and wasn't.
+    [ "$3" -gt -604800 ] || line overdue yes
+}
+
+# Puts that version into next/, if it is still offered as it was when it began
+# to wait. Ends this run if there is none.
+get_waited() {
+    local next
+    { updates_on || is_asked update; } && runs_release || exit 0
+    next="$(choose_version 0 "$(longest_wait)")"
+    [ -n "$next" ] || exit 0
+    # shellcheck disable=SC2086 # its words
+    set -- $next
+    case "$(offered "$1" "$2")" in
+        same) ;;
+        '') fail "$RELEASES didn't answer when it was asked for $1. $SAFE" ;;
+        *) warn "$1 isn't offered any more as it was, so it isn't installed"; exit 0 ;;
+    esac
+    get_release "$1"
+    [ "$(hash_of "$NEXT/SHA256SUMS")" = "$2" ] || not_the_signed SHA256SUMS
+    fetch install.sh
+}
 
 auto_update() { # auto_update [on | off]
     need_tools
@@ -2862,23 +3097,44 @@ auto_update() { # auto_update [on | off]
     esac
 }
 say_updates_on() {
-    ok "New versions are installed at night, $DAYS_OUT days after they come out"
+    ok "$(say_wait)"
     say "Each is checked and backed up first, as by sudo $MOOSE update. One that doesn't"
-    say "start is taken back and not tried again. It waits while a call is on."
+    say "start is taken back and not tried again. A call puts it off, for 3 nights at most."
     warn_not_nightly
     ! is_held || say "Since the rollback the server stays on its version, also at night, until: sudo $MOOSE update --newest"
 }
 
-# Asked once, of someone at a terminal.
+# Asked once, of someone at a terminal. On a new server it is on until they say
+# no; where nobody was asked before, it stays off unless they say yes.
 offer_updates() {
-    local answer
-    [ ! -e "$NIGHTLY_UPDATES" ] && runs_release && ! is_held && [ -z "${MOOSE_RELEASE:-}" ] && [ -t 1 ] && has_terminal || return 0
+    local answer new
+    new=""
+    if [ "$(cat "$NIGHTLY_UPDATES" 2>/dev/null)" = new ]; then
+        if [ -n "${MOOSE_RELEASE:-}" ] || ! runs_release; then put_text "$NIGHTLY_UPDATES" off || :; return 0; fi
+        put_text "$NIGHTLY_UPDATES" on || return 0
+        tell
+        new=1
+        if [ ! -t 1 ] || ! has_terminal; then
+            ok "$(say_wait)"
+            say "To install them yourself instead: sudo $MOOSE auto-update off"
+            return 0
+        fi
+    fi
+    { [ -n "$new" ] || [ ! -e "$NIGHTLY_UPDATES" ]; } && runs_release && ! is_held && [ -z "${MOOSE_RELEASE:-}" ] && [ -t 1 ] && has_terminal || return 0
     unlock
     SAFE="The server runs as it is."
     let_interrupt
     say ""
-    say "New versions can install themselves at night, $DAYS_OUT days after they come out. One"
-    say "that doesn't start is taken back by itself."
+    if [ -n "$new" ]; then
+        say "New versions install themselves at night, $(update_days) days after this server first saw"
+        say "them. One that doesn't start is taken back by itself."
+        printf '%s ' "Press Enter to leave that on, or type no to update yourself:" > /dev/tty
+        answer="$(typed)" || { answer=""; say ""; }
+        case "$answer" in [Nn] | [Nn][Oo]) (auto_update off) || : ;; *) ok "On. To turn it off later: sudo $MOOSE auto-update off" ;; esac
+        return 0
+    fi
+    say "New versions can install themselves at night, $(update_days) days after this server first"
+    say "saw them. One that doesn't start is taken back by itself."
     printf '%s ' "Turn that on? Type yes, or press Enter to go on updating yourself:" > /dev/tty
     answer="$(typed)" || { answer=""; say ""; }
     if [ "$answer" = yes ]; then (auto_update on) || :
@@ -2888,33 +3144,170 @@ offer_updates() {
     fi
 }
 
-# Whether a version may be installed at night: it is newer than what runs, has
-# been out long enough and isn't one that went back here.
-is_due() { # is_due <version> <the day it came out>
-    local tried
-    tried="$(told update-failed)"
-    is_newer "$1" "$(versions_in "$GOOD/version" | newest_of)" && [ "$1" != "${tried#* }" ] \
-        && [ "$(seconds_of "$2")" != 0 ] && [ $(($(date +%s) - $(seconds_of "$2"))) -ge $((DAYS_OUT * 86400)) ]
-}
-
 # The call server notes each call in Valkey while someone is in it.
 is_in_call() { [ "$(docker exec "$(container valkey)" valkey-cli --raw hlen rooms 2>/dev/null)" -gt 0 ] 2>/dev/null; }
+
+# Whether a call puts a new version off for another night, which is noted. Not
+# for ever: one device left in a call would keep the server as it is for good.
+call_puts_off() { # call_puts_off <how many nights it may>
+    local nights
+    nights="$(told call-nights)"
+    [ "${nights:-0}" -lt "$1" ] || return 1
+    tell call-nights $((${nights:-0} + 1))
+}
 
 # After the nightly backup. Servers don't all ask at once, and a call isn't cut
 # off: it waits for its end for 2 hours, and then until the next night.
 update_at_night() {
-    local i
-    updates_on && runs_release && ! is_held && is_due "$(told newest)" "$(told newest-date)" || return 0
+    local next i
+    # It was turned off, so what the app asks for isn't heard.
+    asks_on || forget_asked update
+    { updates_on || is_asked update; } || return 0
+    if ! runs_release || is_held; then not_installed; return 0; fi
+    [ -n "$LOOKED" ] || return 0
+    next="$(choose_version 7200 "$(longest_wait)")"
+    if [ -z "$next" ]; then
+        tell update-stuck ""
+        # One that was first seen tonight can be what the owner asked for.
+        [ -n "$(choose_version "$ANY")" ] || not_installed
+        return 0
+    fi
+    # shellcheck disable=SC2086 # its words
+    set -- $next
     unlock
-    sleep "${MOOSE_NIGHT_WAIT:-$((0x$(random_hex | cut -c 1-4) % 2400))}"
+    i=$((0x$(random_hex | cut -c 1-4) % 2400))
+    [ "$3" -le "$i" ] || i="$3"
+    sleep "${MOOSE_NIGHT_WAIT:-$i}"
     i=0
     while is_in_call; do
         i=$((i + 1))
-        [ "$i" -le 24 ] || { warn "People were in a call all the time, so the new version waits until tomorrow night"; return 0; }
+        if [ "$i" -gt 24 ]; then
+            call_puts_off "$([ "$4" = urgent ] && echo 1 || echo 3)" || break
+            warn "People were in a call all the time, so the new version waits until tomorrow night"
+            return 0
+        fi
         sleep "${MOOSE_NIGHT_WAIT:-300}"
     done
     MOOSE_DIR="$DIR" sh "$DIR/install.sh" update --nightly && i="" || i="$(date -u +%FT%TZ)"
     tell update-stuck "$i"
+    next="$(told update-failed)"
+    if [ "$(versions_in "$GOOD/version" | newest_of)" = "$1" ] || [ "${next#* }" = "$1" ]; then forget_asked update; fi
+}
+
+# ---- What the owner asks for in the app (asked/) ----
+#
+# The server's program can write into two files here, `backup` and `update`, and
+# can't make, rename or delete any. What is in them is never read: one that
+# isn't empty says that this was asked for. So whoever takes over that program
+# has these two done, as often as is allowed here, and nothing else.
+
+ASKED="$DIR/asked"
+ASKED_TIMER=/etc/systemd/system/moose-asked.timer
+ASKED_TIMED=/etc/systemd/system/moose-asked.service
+ASKED_CRON=/etc/cron.d/moose-asked
+# The least time between two backups that were asked for.
+ASKED_BACKUPS=21600
+
+is_asked() { [ -s "$ASKED/$1" ] && asks_on; } # is_asked <backup | update>
+forget_asked() { [ ! -f "$ASKED/$1" ] || : > "$ASKED/$1"; } # forget_asked <backup | update>
+# The owner asked for an update, and there is none to install.
+not_installed() {
+    ! is_asked update || tell asked-nothing "$(date -u +%FT%TZ)"
+    forget_asked update
+}
+
+make_asked() {
+    local f
+    { mkdir -p "$ASKED" && chown 0:0 "$ASKED" && chmod 755 "$ASKED"; } 2>> "$LOG" || return 1
+    for f in "$ASKED/backup" "$ASKED/update"; do
+        # The user the server runs as (deploy/Dockerfile).
+        { { [ -f "$f" ] || (umask 077; : > "$f"); } && chown 10001:10001 "$f" && chmod 600 "$f"; } 2>> "$LOG" || return 1
+    done
+}
+
+# What was written there beyond a byte would only fill the disk.
+cut_asked() {
+    local f
+    for f in "$ASKED/backup" "$ASKED/update"; do
+        [ ! -f "$f" ] || [ "$(stat -c %s "$f")" -le 1 ] || truncate -s 1 "$f" || :
+    done
+}
+
+# Each minute: makes a backup, if one was asked for and the last such isn't too
+# recent. Until then, and while another command is at work, it stays asked for.
+asked_for() {
+    local last
+    cut_asked
+    [ -s "$ASKED/backup" ] || return 0
+    last="$(cat "$DIR/.asked-backup" 2>/dev/null)" || last=""
+    case "$last" in '' | *[!0-9]* | ????????????*) last=0 ;; esac
+    last=$(($(date +%s) - last))
+    # A time to come is of a clock that was wrong.
+    [ "$last" -lt 0 ] || [ "$last" -ge "$ASKED_BACKUPS" ] || return 0
+    (exec 9>"$DIR/.lock" && flock -n 9) 2>/dev/null || return 0
+    begin
+    untouched
+    need_server
+    JOB=backup
+    forget_asked backup
+    put_text "$DIR/.asked-backup" "$(date +%s)" || fail "$(no_room) $SAFE"
+    need_database
+    take_backup
+    drop_old_backups
+    ok "Backup taken and read back, as the owner asked in the app: $DIR/backups/$BACKUP"
+}
+
+# Whether that is looked for. Turned off as the nightly backup is: by emptying
+# its file, or disabling its timer.
+asks_on() {
+    [ -f "$ASKED/backup" ] && [ -f "$ASKED/update" ] || return 1
+    if [ -d /run/systemd/system ]; then
+        [ -s "$ASKED_TIMER" ] && is_ours_asked "$ASKED_TIMER" && [ -s "$ASKED_TIMED" ] && is_ours_asked "$ASKED_TIMED" \
+            && systemctl is-enabled --quiet moose-asked.timer 2>/dev/null && systemctl is-active --quiet moose-asked.timer 2>/dev/null
+    else [ -s "$ASKED_CRON" ] && is_ours_asked "$ASKED_CRON"; fi
+}
+is_ours_asked() { # is_ours_asked <file>: this server's, or emptied to turn it off
+    [ -f "$1" ] || return 1
+    [ ! -s "$1" ] || grep -qF -e "$DIR/install.sh asked" -e "asked for at the server in $DIR" "$1"
+}
+
+# Has `asked` run each minute, by systemd or else cron.
+listen() {
+    if [ -d /run/systemd/system ]; then
+        [ ! -e "$ASKED_TIMER" ] && { [ ! -e "$ASKED_TIMED" ] || is_ours_asked "$ASKED_TIMED"; } || return 0
+        # Without a line in the machine's log for each minute.
+        if put_nightly "$ASKED_TIMED" "[Unit]
+Description=Do what the owner asked for at the server in $DIR
+After=docker.service
+
+[Service]
+Type=oneshot
+LogLevelMax=notice
+Environment=MOOSE_DIR=$DIR
+ExecStart=/bin/sh $DIR/install.sh asked" && put_nightly "$ASKED_TIMER" "[Unit]
+Description=See each minute what the owner asked for at the server in $DIR
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target" \
+            && systemctl daemon-reload >> "$LOG" 2>&1 && systemctl enable --now moose-asked.timer >> "$LOG" 2>&1; then
+            tell
+            return 0
+        fi
+        rm -f "$ASKED_TIMER" "$ASKED_TIMED"
+    elif [ -d /etc/cron.d ]; then
+        [ ! -e "$ASKED_CRON" ] || return 0
+        if put_nightly "$ASKED_CRON" "# Sees each minute whether the server's owner asked for a backup in the app. Empty
+# this file to turn that off, and the button for an update with it.
+* * * * * root MOOSE_DIR=$DIR sh $DIR/install.sh asked > /dev/null 2>&1"; then
+            tell
+            return 0
+        fi
+    fi
+    warn "The app's buttons for a backup and an update couldn't be set up here. The commands work as before."
 }
 
 # Whether that is set up, and is this server's.
@@ -2955,6 +3348,8 @@ no_more_nightly() {
     local f
     if is_our_recover "$RECOVERS"; then systemctl disable moose-recover.service >> "$LOG" 2>&1 || :; fi
     for f in "$RECOVERS" "$RECOVERS_CRON"; do ! is_our_recover "$f" || rm -f "$f"; done
+    if is_ours_asked "$ASKED_TIMER"; then systemctl disable --now moose-asked.timer >> "$LOG" 2>&1 || :; fi
+    for f in "$ASKED_TIMER" "$ASKED_TIMED" "$ASKED_CRON"; do ! is_ours_asked "$f" || rm -f "$f"; done
     if is_our_nightly "$TIMER"; then systemctl disable --now moose-backup.timer >> "$LOG" 2>&1 || :; fi
     for f in "$TIMER" "$TIMED" "$CRON"; do ! is_our_nightly "$f" || rm -f "$f"; done
 }
@@ -3201,6 +3596,9 @@ restore_new() { # restore_new <folder>
     put_in_place $STACK $TOOLS
     if [ -z "$keeps" ]; then rm -f "${DIR:?}/.held"
     elif [ "$held" != "$DIR/.held" ]; then put_text "$DIR/.held" "$(cat "$held")" || fail "$(no_room) $SAFE"; fi
+    # What its owner chose goes along, but not onto a server that has a choice.
+    case "$(cat "$1/.auto-update" 2>/dev/null)" in on) f=on ;; off) f=off ;; *) f="" ;; esac
+    [ -z "$f" ] || [ -e "$NIGHTLY_UPDATES" ] || put_text "$NIGHTLY_UPDATES" "$f" || fail "$(no_room) $SAFE"
     [ -z "$ran" ] || put_text "$DIR/.newest-ran" "$ran" || fail "$(no_room) $SAFE"
     # From here a run that stopped can be finished by running it again.
     SAFE="Nothing is lost: the backup is untouched. Run the same command again to finish."
@@ -3271,7 +3669,8 @@ change_settings() {
         settings_list | while IFS='|' read -r name value what; do
             now="$(setting "$name")"
             # An invite lets in whoever holds it, so it isn't shown.
-            if [ "$name" = MOOSE_NETWORK ] && [ -n "$now" ]; then now="(set)"; fi
+            # Nor is an address that whoever knows it can write to.
+            case "$name" in MOOSE_NETWORK | MOOSE_NOTICE_URL) now="${now:+(set)}" ;; esac
             say ""
             say "  $name=${now:-$value}$([ -n "$now" ] || printf '   (not set)')"
             say "      $what"
@@ -3299,6 +3698,7 @@ change_settings() {
         esac
         changed="${changed:+$changed, }$name"
         case "$value" in *[!A-Za-z0-9_.,:/#@+=-]*) fail "The value of $name holds a character that can't be in one. $SAFE" ;; esac
+        check_value "$name" "$value"
         put_setting "$name" "$value" || fail "$(no_room) $SAFE"
     done
     ensure_env "$domain" "$NEXT/.env"
@@ -3307,12 +3707,33 @@ change_settings() {
     if differs; then
         apply_next "$domain" "The change"
         ok "The server runs with the new value of $changed"
+    elif ! cmp -s "$NEXT/.env" "$DIR/.env"; then
+        put_in_use "$NEXT/.env" "$DIR/.env" || fail "$(no_room) $SAFE"
+        keep_good
+        ok "Saved the new value of $changed"
     else
         put_in_use "$NEXT/.env" "$DIR/.env" || fail "$(no_room) $SAFE"
         keep_good
         ok "The server runs with that value of $changed already"
     fi
+    if is_nightly_on; then move_nightly; fi
+    tell
+    case ", $changed," in *', MOOSE_NOTICE_URL,'*) [ -z "$(setting MOOSE_NOTICE_URL)" ] || say "To send it a test: sudo $MOOSE notice" ;; esac
     add_command
+}
+
+# notice: sends the owner's own address a test.
+notice() {
+    local said status
+    need_tools
+    need_server
+    said="" status=0
+    said="$(docker exec "$(container moosed)" moosed notice 2>&1)" || status=$?
+    case "$status" in
+        0) ok "Sent a test to the address in MOOSE_NOTICE_URL. Look whether it came" ;;
+        3) fail "No address is set. To have one of yours told when something is wrong: sudo $MOOSE set MOOSE_NOTICE_URL=https://ntfy.example.org/a-long-random-name" ;;
+        *) fail "The test didn't get there. $(printf '%s\n' "$said" | sed -n 's/^moosed: //p' | last_line)" ;;
+    esac
 }
 
 # After a database was put in place by hand: the owner says whether it went
@@ -3789,7 +4210,7 @@ look_at_parts() {
 
 # The server's side: what it finds when it uses each of them.
 look_at_server() {
-    local c said name value errors newest out tried said_stuck
+    local c said name value errors newest out tried said_stuck blind
     c="$(container moosed)"
     [ -n "$c" ] && [ "$(docker inspect -f '{{.State.Status}}' "$c")" = running ] || return 0
     said="$(docker exec "$c" moosed status 2>&1 | sed 's/\x1b\[[0-9;]*m//g')"
@@ -3800,7 +4221,9 @@ look_at_server() {
     [ -z "$tried" ] || attention "${tried#* } was tried on $(day_of "${tried% *}") and did not run here, so $value runs on" "To try again and see why: sudo $MOOSE update"
     said_stuck="$(told update-stuck)"
     [ -n "$tried" ] || [ -z "$said_stuck" ] || ! updates_on || attention "The update on the night of $(day_of "$said_stuck") didn't get as far as starting the new version" "To try again and see why: sudo $MOOSE update"
-    ! updates_on || ! is_nightly_on || ok "New versions are installed at night, $DAYS_OUT days after they come out"
+    ! updates_on || ! is_nightly_on || ok "$(say_wait)"
+    blind="$(told no-look)"
+    [ -z "$blind" ] || [ $(($(date +%s) - $(seconds_of "$blind"))) -lt 259200 ] || attention "Since $(day_of "$blind") it couldn't be told which versions are out, so none is installed at night" "To see why: sudo $MOOSE update"
     if is_held; then attention "It runs $value and stays on it, since a rollback${out:+. $out}" "For the newest version: sudo $MOOSE update --newest"
     elif [ -n "$out" ]; then attention "It runs version $value, and $out" "To go over to it: sudo $MOOSE update. What is new: $RELEASES"
     elif [ -n "$newest" ] && [ "$(($(date +%s) - $(seconds_of "$(told asked)")))" -lt 259200 ]; then ok "It runs version $value, the newest there was on $(day_of "$(told asked)")"
@@ -3940,6 +4363,8 @@ look_at_key() {
     else attention "Backups aren't encrypted: whoever gets a copy can read who is on this server and pretend to be it" "To encrypt them: sudo $MOOSE backup-key"; fi
 }
 
+disk_of_backups() { df -P "$DIR/backups" 2>/dev/null | awk 'NR == 2 { print $1 }'; }
+are_away() { case "$(disk_of_backups)" in *:* | //*) return 0 ;; esac; return 1; }
 # Where the backups are: on the server's own disk they go with it. The line
 # the owner is given leaves a mark each time it has copied them.
 look_at_copies() {
@@ -3957,10 +4382,8 @@ look_at_copies() {
         attention "The backups haven't been copied to another machine since $(date -u -r "$DIR/backups/.copied" '+%-d %b %Y')" "See why: $(if [ -f "$COPIES/to" ]; then echo "sudo $MOOSE backup-copy now"; else echo "run the rsync command from sudo crontab -l yourself."; fi)"
         return
     fi
-    here="$(df -P "$DIR/backups" 2>/dev/null | awk 'NR == 2 { print $1 }')"
-    case "$here" in
-        *:* | //*) ok "They are kept on another machine's disk"; return ;;
-    esac
+    ! are_away || { ok "They are kept on another machine's disk"; return; }
+    here="$(disk_of_backups)"
     data="$(df -P "$(files_folder)" 2>/dev/null | awk 'NR == 2 { print $1 }')"
     if [ "$data" = "$here" ]; then
         attention "Every backup is on the same disk as the server. If that disk breaks, the server and all its backups are lost together"
@@ -4099,7 +4522,7 @@ uninstall() { # uninstall [--delete-data]
         docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^moose-backup:' -e '^moose-good:' -e '^moose-release:' \
             | xargs -r docker rmi >/dev/null 2>&1 || :
         # Only what this script made: the folder may hold other things.
-        for f in backups backup.log start.log state good copies copies.new .copy-lock .auto-update .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
+        for f in backups backup.log start.log state good copies copies.new .copy-lock .auto-update .seen asked .asked-backup .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
         ok "Everything of $domain is deleted from this machine"
         return
     fi
@@ -4120,6 +4543,7 @@ usage() {
     use "update --releases" "the same, to change from an image you built to the"
     use "" "signed releases"
     use "auto-update on|off" "have new versions installed at night by themselves"
+    use notice "send a test to the address that hears of trouble"
     use "rollback [<backup>]" "go back to the version before, keeping messages as they are"
     use backup "back up now (it also happens each night)"
     use "backup-copy <user>@<machine>:<folder>"
@@ -4163,6 +4587,8 @@ main() {
     trap '' PIPE
     name_command
     command="${1:-help}"
+    # Each minute, so before anything else is looked at.
+    [ "${command#--}" != asked ] || { asked_for; exit 0; }
     is_handed_over || { say_shown; [ "$command" = doctor ] || ! is_undone || warn "$(undone_link)"; }
     [ "$#" = 0 ] || shift
     case "${command#--}" in
@@ -4174,6 +4600,7 @@ main() {
         restore) restore "$@" ;;
         set) change_settings "$@" ;;
         restored) restored "$@" ;;
+        notice) notice ;;
         auto-update) auto_update "$@" ;;
         backup-copy) backup_copy "$@" ;;
         private) private "$@" ;;

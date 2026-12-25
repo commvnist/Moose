@@ -2,8 +2,10 @@
 # Builds a release's files from the commit checked out, signs their
 # checksums and tags the commit, both with the release key.
 #
-#   scripts/release.sh v0.4.0 [key]
+#   scripts/release.sh [--urgent] v0.4.0 [key]
 #
+# --urgent marks it so in RELEASE: servers that install new versions at night
+# then wait 1 day instead of 3 (docs/releases.md says when).
 # key is the private half of an SSH key listed in deploy/release-signers
 # (default ~/.ssh/moose-release). Needs git, docker with buildx,
 # ssh-keygen, and what scripts/check.sh needs: every check passes here, on
@@ -19,7 +21,9 @@
 # scripts/verify-release.sh, and rebuild all but the apps to the same bytes
 # with its --rebuild.
 set -eu
-version="${1:?usage: scripts/release.sh <version, e.g. v0.4.0> [key]}"
+urgent=""
+if [ "${1:-}" = --urgent ]; then urgent=1; shift; fi
+version="${1:?usage: scripts/release.sh [--urgent] <version, e.g. v0.4.0> [key]}"
 key="${2:-$HOME/.ssh/moose-release}"
 cd "$(dirname "$0")/.."
 root="$(pwd)"
@@ -107,6 +111,7 @@ release_apps "$commit" "$out"
     {
         printf 'Moose %s\ncommit %s\ndate %s\n' "$version" "$commit" "$date"
         [ -z "$previous" ] || printf 'previous %s\n' "${previous#v}"
+        [ -z "$urgent" ] || printf 'urgent yes\n'
         printf '%s\n' "$sizes"
     } > RELEASE
     sums="$(sha256sum -- *)"
