@@ -229,8 +229,9 @@ export type Request =
   /// Seals and uploads `file` for the channel, without its hidden data unless
   /// `clean` is false; answers the upload's id at
   /// once, its progress showing in `uploads`.
+  /// `batch`: those chosen at once, so that what is too large is named together.
   /// `size`: a picture's or video's, in pixels, where the page could tell.
-  | { op: "attach"; channel: number; community?: string; conversation?: string; file: File; size?: { width: number; height: number }; clean?: boolean }
+  | { op: "attach"; channel: number; community?: string; conversation?: string; file: File; size?: { width: number; height: number }; clean?: boolean; batch?: string }
   /// Uploads the files `ids` in the composer again, with or without their
   /// hidden data.
   | { op: "cleanUploads"; ids: string[]; clean: boolean }

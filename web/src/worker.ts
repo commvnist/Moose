@@ -160,7 +160,7 @@ import {
   REPORTED,
 } from "./protocol";
 import { Sent } from "./changes";
-import { cameraKind, isSong, lookInto, plainName, Uncleanable, withoutHidden } from "./hidden";
+import { cameraKind, isSong, lookInto, MOST as MOST_CLEANED, plainName, Uncleanable, withoutHidden } from "./hidden";
 import { roomFor } from "./pictures";
 import { isRow, Reading } from "./reading";
 import { deletionKey, disappeared, emptied } from "./deletions";
@@ -6895,6 +6895,8 @@ interface Upload {
   hidden?: UploadChip["hidden"];
   asIs?: boolean;
   song?: boolean;
+  /// Those chosen, or cleaned, at once with it.
+  batch: string;
   /// Whether it was looked into for hidden data yet.
   known: boolean;
   /// A picture's or video's width and height.
@@ -6967,7 +6969,7 @@ function uploadAnswered(
   answer?.(event.type === "uploadReady" ? { blob: event.blob, token: event.token } : { message: event.message });
 }
 
-function newUpload(where: string, channel: number, file: File, pixels?: Upload["pixels"], clean = false): Upload {
+function newUpload(where: string, channel: number, file: File, pixels?: Upload["pixels"], clean = false, batch: string = crypto.randomUUID()): Upload {
   const keys = JSON.parse(attachment_keys()) as { key: string; secret: string; readHash: string };
   return {
     id: crypto.randomUUID(),
@@ -6979,6 +6981,7 @@ function newUpload(where: string, channel: number, file: File, pixels?: Upload["
     file,
     chosen: file,
     clean,
+    batch,
     known: false,
     ...(pixels ? { pixels } : {}),
     ...keys,
@@ -6991,16 +6994,39 @@ function newUpload(where: string, channel: number, file: File, pixels?: Upload["
 
 const sealedSize = (file: File) => attachment_sealed_len(paddedSize(file.size));
 
+/// Whether `u` is over what its server takes, where that has said it.
+function tooLarge(u: Upload): boolean {
+  const most = placeKnown(u.where)?.screen.view?.maxFile;
+  return !!most && sealedSize(u.file) > attachment_sealed_len(paddedSize(most));
+}
+
+async function mayShrink(file: File): Promise<boolean> {
+  const found = file.size > MOST_CLEANED ? null : await lookInto(file);
+  return found !== null && typeof found !== "string";
+}
+
+class TooLarge extends Problem {}
+/// Those too large of the batch last refused one of, by upload.
+let large = { batch: "", names: new Map<string, string>() };
+
+/// Why `u` isn't taken, which names those refused with it too.
+function refused(u: Upload): TooLarge {
+  if (large.batch !== u.batch) large = { batch: u.batch, names: new Map() };
+  large.names.set(u.id, u.chosen.name || "A file");
+  const names = [...large.names.values()];
+  const last = names.pop();
+  const all = names.length ? `${names.join(", ")} and ${last} are` : `${last} is`;
+  return new TooLarge(`${all} too large. Files can be up to ${Math.floor(placeKnown(u.where)!.screen.view!.maxFile! / 1_000_000)} MB here.`);
+}
+
 /// Starts sealing and uploading `file`, without its hidden data where `clean`;
 /// answers its id at once.
-function attach(where: string, channel: number, file: File, pixels: Upload["pixels"], clean: boolean): string {
+async function attach(where: string, channel: number, file: File, pixels: Upload["pixels"], clean: boolean, batch?: string): Promise<string> {
   if (!sessionOf(where)) throw new Problem("Not connected yet.");
-  // Said at once, before minutes go into looking through it.
-  const most = placeKnown(where)?.screen.view?.maxFile;
-  if (most && sealedSize(file) > attachment_sealed_len(paddedSize(most))) {
-    throw new Problem(`${file.name || "This file"} is too large. Files can be up to ${Math.floor(most / 1_000_000)} MB here.`);
-  }
-  const u = newUpload(where, channel, file, pixels, clean);
+  const u = newUpload(where, channel, file, pixels, clean, batch);
+  // Said at once, before minutes go into reading all of it: not of one that
+  // may be small enough once its hidden data is out.
+  if (tooLarge(u) && (!clean || !(await mayShrink(file)))) throw refused(u);
   uploads.set(u.id, u);
   push();
   void upload(u);
@@ -7009,7 +7035,7 @@ function attach(where: string, channel: number, file: File, pixels: Upload["pixe
 
 /// Uploads the file `id` in a composer again, now with or without its hidden
 /// data, where that changes what is sent.
-function cleanUpload(id: string, clean: boolean) {
+function cleanUpload(id: string, clean: boolean, batch?: string) {
   const was = uploads.get(id);
   if (!was || was.clean === clean || was.asIs) return;
   // Nothing can be taken out of it: the same file goes.
@@ -7022,7 +7048,7 @@ function cleanUpload(id: string, clean: boolean) {
     return push();
   }
   // Its place in the message stays.
-  const u = { ...newUpload(was.where, was.channel, was.chosen, was.pixels, clean), id, ...(was.hidden ? { hidden: "goes" as const } : {}) };
+  const u = { ...newUpload(was.where, was.channel, was.chosen, was.pixels, clean, batch), id, ...(was.hidden ? { hidden: "goes" as const } : {}) };
   uploads.set(id, u);
   abandon(was);
   push();
@@ -7109,7 +7135,10 @@ async function upload(u: Upload) {
   const gone = () => uploads.get(u.id) !== u;
   try {
     // First, as the server makes room for the size that is sent.
-    if ((await prepare(u, gone)) && !gone()) await putUpload(u, gone);
+    if ((await prepare(u, gone)) && !gone()) {
+      if (tooLarge(u)) throw refused(u);
+      await putUpload(u, gone);
+    }
     push();
   } catch (e) {
     u.put = null;
@@ -7118,7 +7147,7 @@ async function upload(u: Upload) {
     uploads.delete(u.id);
     if (u.blob) removeBlob(u);
     const target = sessionOf(u.where);
-    if (target) target.screen.notice = `${u.name}: ${e instanceof Error ? e.message : String(e)}`;
+    if (target) target.screen.notice = e instanceof TooLarge ? e.message : `${u.name}: ${e instanceof Error ? e.message : String(e)}`;
     push();
   }
 }
@@ -16044,10 +16073,12 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       await keepDrafts(request.drafts);
       return null;
     case "attach":
-      return attach(writtenAt(request), request.channel, request.file, request.size, request.clean ?? true);
-    case "cleanUploads":
-      for (const id of request.ids) cleanUpload(id, request.clean);
+      return attach(writtenAt(request), request.channel, request.file, request.size, request.clean ?? true, request.batch);
+    case "cleanUploads": {
+      const batch = crypto.randomUUID();
+      for (const id of request.ids) cleanUpload(id, request.clean, batch);
       return null;
+    }
     case "uploadAsIs":
       uploadAsIs(request.id);
       return null;

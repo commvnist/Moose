@@ -9,7 +9,7 @@ import { isRecording } from "./song";
 import { ogg, flac, tagged, wav } from "./sound";
 
 /// The largest file cleaned here, in bytes.
-const MOST = 512 * 1024 * 1024;
+export const MOST = 512 * 1024 * 1024;
 /// What tells the kind of a file is within its first bytes.
 const START = 1024;
 

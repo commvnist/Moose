@@ -281,10 +281,11 @@ export function Composer({
     const names = taken.map(() => crypto.randomUUID());
     setAdding((now) => [...now, ...names]);
     const sizes = await Promise.all(taken.map(sizeOf));
+    const batch = crypto.randomUUID();
     taken.forEach((file, i) => {
       const size = sizes[i];
       const asked = cleaning.current;
-      client.request<string>({ op: "attach", channel, community: conversation ? undefined : where, conversation, file, clean: asked, ...(size ? { size } : {}) }).then(
+      client.request<string>({ op: "attach", channel, community: conversation ? undefined : where, conversation, file, clean: asked, batch, ...(size ? { size } : {}) }).then(
         (id) => {
           if (cleaning.current !== asked) void client.request({ op: "cleanUploads", ids: [id], clean: cleaning.current });
           if (IMAGE_TYPES.includes(file.type)) thumbs.set(id, URL.createObjectURL(file));

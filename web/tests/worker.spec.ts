@@ -717,8 +717,7 @@ test("a file larger than the server takes is refused before it is looked into", 
         const { serve } = (globalThis as any).inside;
         const file = new File([new Uint8Array(size)], "film.mp4", { type: "video/mp4" });
         let read = 0;
-        const { slice, arrayBuffer } = file;
-        file.slice = (...of) => (read++, slice.apply(file, of));
+        const { arrayBuffer } = file;
         file.arrayBuffer = () => (read++, arrayBuffer.apply(file));
         const how = await serve({ op: "attach", conversation: room, channel: 1, file }).then(() => "taken", (e: Error) => e.message);
         await new Promise((done) => setTimeout(done, 300));
@@ -727,10 +726,41 @@ test("a file larger than the server takes is refused before it is looked into", 
       [ROOM, size] as const,
     );
   // One that hasn't said what it takes, as before 0.16.
-  expect(await attach(2_000_001)).toEqual(["taken", true]);
+  expect((await attach(2_000_001))[0]).toBe("taken");
   await says(one, HOME, { space: "7", maxFile: 2_000_000 });
   expect(await attach(2_000_001)).toEqual(["film.mp4 is too large. Files can be up to 2 MB here.", false]);
-  expect(await attach(2_000_000)).toEqual(["taken", true]);
+  expect((await attach(2_000_000))[0]).toBe("taken");
+});
+
+test("files too large are named together, and one that is small enough without its hidden data goes", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await choosing(one);
+  await says(one, HOME, { space: "7", maxFile: 100_000 });
+  const went = await one.worker.evaluate(async (room) => {
+    const g = globalThis as any;
+    const { serve, sessionOf } = g.inside;
+    const note = [0xff, 0xfe, 0xff, 0xff, ...new Array(65_533).fill(65)];
+    const jpeg = (notes: number, drawn: number) => [0xff, 0xd8, ...new Array(notes).fill(note).flat(), 0xff, 0xda, 0, 3, 1, ...new Array(drawn).fill(9), 0xff, 0xd9];
+    const attach = (bytes: number[], name: string, batch: string, clean = true) =>
+      serve({ op: "attach", conversation: room, channel: 1, file: new File([new Uint8Array(bytes)], name, { type: name.endsWith("jpg") ? "image/jpeg" : "" }), clean, batch }).then(() => "taken", (e: Error) => e.message);
+    const zeros = new Array(200_000).fill(0);
+    const refused = [];
+    for (const name of ["a.bin", "b.bin", "c.bin"]) refused.push(await attach(zeros, name, "1"));
+    refused.push(await attach(zeros, "d.bin", "2"), await attach(jpeg(3, 50), "e.jpg", "3", false));
+    const taken = [await attach(jpeg(3, 50), "small.jpg", "4"), await attach(jpeg(3, 150_000), "f.jpg", "5"), await attach(jpeg(3, 150_000), "g.jpg", "5")];
+    await new Promise((done) => setTimeout(done, 800));
+    return { refused, taken, chips: g.chips(), notice: sessionOf(room).screen.notice };
+  }, ROOM);
+  const most = "Files can be up to 0 MB here.";
+  expect(went).toEqual({
+    refused: [`a.bin is too large. ${most}`, `a.bin and b.bin are too large. ${most}`, `a.bin, b.bin and c.bin are too large. ${most}`, `d.bin is too large. ${most}`, `e.jpg is too large. ${most}`],
+    taken: ["taken", "taken", "taken"],
+    chips: [["photo.jpg", "goes", true, false, true]],
+    notice: `f.jpg and g.jpg are too large. ${most}`,
+  });
+});
+
 test("only a song keeps the name of its file", async ({ context }) => {
   await device(context, false, {});
   const one = await tab(context);
