@@ -7,6 +7,7 @@ import { date } from "./dates";
 import { CopyIcon } from "./icons";
 import { atRisk } from "./keep";
 import { act, roleName, type Community } from "./Manage";
+import { useShownNotice } from "./notices";
 import { Cancelled, openWithPasskey } from "./passkey";
 import { P } from "./permissions";
 import type { Action, Role, Screen } from "./protocol";
@@ -165,6 +166,8 @@ export function SetupCard({ screen, onInvite, above }: { screen: Screen; onInvit
   if (owns && people.length > 1 && !noAdmin.includes(screen.host) && (!helped || open === "admin")) left.push("admin");
   const step = left[0];
   const all = new Set([...(left.length > 0 ? steps : []), ...left]).size;
+  // It waits while something serious is said over the app.
+  const urgent = useShownNotice()?.level === "act";
   const known = steps.join();
   const now = left.join();
   useEffect(() => {
@@ -179,7 +182,7 @@ export function SetupCard({ screen, onInvite, above }: { screen: Screen; onInvit
   const ending = step === "recovery" && goesSoon(screen);
   const ofKey = step === "recovery" || step === "lost";
   const waits = step !== "lost" && (ending ? last : until) > Date.now();
-  if (!step || (step === "invite" && !onInvite) || (above && (!phone || !ofKey)) || (waits && !open)) return null;
+  if (!step || (step === "invite" && !onInvite) || (above && (!phone || !ofKey)) || ((waits || urgent) && !open)) return null;
   const later = () => {
     const next = ending ? { until, last: Date.now() + DAY_MS, steps } : { until: Date.now() + LATER_MS, last, steps };
     keep(next);

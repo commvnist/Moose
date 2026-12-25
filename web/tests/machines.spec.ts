@@ -389,7 +389,13 @@ test("one thing at a time stands over a phone's messages", async ({ page }) => {
   await show(page, { warning: "You're signed out." });
   await expect(page.getByRole("region", { name: "Warning" })).toBeVisible();
   await expect(card).toHaveCount(0);
+  // On a computer, where there is room, and in every other pane.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await expect(page.getByRole("region", { name: "Warning" })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Finish setting up" })).toHaveCount(0);
   await show(page, { warning: null });
+  await expect(page.getByRole("region", { name: "Finish setting up" })).toBeVisible();
+  await page.setViewportSize({ width: 360, height: 740 });
   await expect(card).toBeVisible();
   await card.getByRole("button", { name: "Later" }).click();
   await expect(card).toHaveCount(0);
