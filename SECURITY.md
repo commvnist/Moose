@@ -87,6 +87,12 @@ server sees is under [Security model](README.md#security-model).
   an album named by a day not at all. The cover isn't drawn to see that it is a
   picture: words somebody hid where its colours belong stay. A song whose name or
   tags read like a recorder's keeps nothing, which is a guess by its words. A
+  song also goes by its own file name, and every other cleaned file by a name that
+  says only what it is. A colour profile in a JPEG, PNG or WebP is written anew
+  with only the numbers its colours are worked out from, or goes where it can't be
+  read; those numbers, where somebody measured a monitor of their own, can still
+  tell that two pictures were made on the same one. The profile of a HEIC, AVIF,
+  TIFF, GIF or JPEG XL stays whole, with the name of what it was made for. A
   sender can also let one file that can't be cleaned go as it is, under its own
   name; the others are still cleaned. What a coder writes into the picture or the sound itself, such as its own
   name, stays, as does the mark of an MP4's kind, which some makers have their

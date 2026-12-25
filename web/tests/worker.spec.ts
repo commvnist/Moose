@@ -731,6 +731,26 @@ test("a file larger than the server takes is refused before it is looked into", 
   await says(one, HOME, { space: "7", maxFile: 2_000_000 });
   expect(await attach(2_000_001)).toEqual(["film.mp4 is too large. Files can be up to 2 MB here.", false]);
   expect(await attach(2_000_000)).toEqual(["taken", true]);
+test("only a song keeps the name of its file", async ({ context }) => {
+  await device(context, false, {});
+  const one = await tab(context);
+  await choosing(one);
+  const names = await one.worker.evaluate(async () => {
+    const g = globalThis as any;
+    const note = (name: string, said: string) => [...new TextEncoder().encode(name), 0, 0, 0, said.length + 1, 0, 0, 0, ...new TextEncoder().encode(said)];
+    const notes = [...note("TIT2", "Adagio"), ...note("TPE1", "Anna")];
+    const frame = [0xff, 0xfb, 0x90, 0, ...new Array(413).fill(7)];
+    const sound = [...frame, ...frame, ...frame];
+    const song = [0x49, 0x44, 0x33, 3, 0, 0, 0, 0, 0, notes.length, ...notes, ...sound];
+    await g.attach(sound, "Interview Jane Doe, Kyiv, Main Street 12.mp3", "audio/mpeg");
+    await g.attach(song, "07 Adagio.mp3", "audio/mpeg");
+    g.inside.saved().strict = [{ choice: "stripMusic", addedAt: 1 }];
+    await g.attach(song, "08 Adagio.mp3", "audio/mpeg");
+    return g.chips().map((c: any) => c[0]);
+  });
+  expect(names).toEqual(["recording.mp3", "07 Adagio.mp3", "recording-2.mp3"]);
+});
+
 });
 
 test("one's own message keeps its time once a clock that was behind is put right", async ({ context }) => {

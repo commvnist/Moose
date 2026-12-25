@@ -7058,7 +7058,10 @@ async function prepare(u: Upload, gone: () => boolean): Promise<boolean> {
   let file: File;
   try {
     file = await withoutHidden(u.chosen, found, u.name, !strict("stripMusic"));
-    if (await isSong(file)) u.song = true;
+    if (await isSong(file)) {
+      u.song = true;
+      u.name = u.chosen.name;
+    }
   } catch (e) {
     if (!(e instanceof Uncleanable)) throw e;
     u.hidden = "stuck";
