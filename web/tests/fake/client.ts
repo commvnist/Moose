@@ -4,6 +4,7 @@
 // worker tells it (src/changes.ts). It answers only what a conversation
 // asks; whoever tests with it drives the rest through `window.fake`.
 
+import { strictOf } from "../../src/strict";
 import { apply, Sent } from "../../src/changes";
 import type { Channel, ChatMessage, Draft, FileInfo, Member, Push, Request, Screen } from "../../src/protocol";
 import { roomFor } from "../../src/pictures";
@@ -162,6 +163,7 @@ const screen: Screen = {
   status: null,
   blocked: { keys: [], people: [] },
   places: {},
+  strict: strictOf([]),
   host: location.host,
   servers: [
     { host: location.host, name: "Perf", connection: "online", unread: false, mentions: 0, home: true, member: true, out: null, confirmed: true },

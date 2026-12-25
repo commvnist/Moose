@@ -42,6 +42,7 @@ import { FormEnd } from "./ui/FormEnd";
 import { useListsHere } from "./ui/listsHere";
 import { MoveTo, useMove } from "./ui/MoveTo";
 import { Notice, Told, say } from "./ui/Notice";
+import { NoticeBar, NoticeDialogs } from "./NoticeBar";
 import {
   Cancelled,
   NoPrf,
@@ -2232,7 +2233,7 @@ function Shell({
             (screen.home?.lockLeft && <LockLeft />) ||
             (lowRoom !== null && <LowRoom free={lowRoom} />) ||
             (trouble && <ServerTrouble state={screen.home!.hostState!} trouble={trouble} />) ||
-            (noPassword && <NoPassword home={screen.home!} />)))
+            (noPassword && <NoPassword home={screen.home!} />) || <NoticeBar />))
       )}
       <ServerRail screen={screen} onAdd={() => setAdding(true)} />
       {screen.atHome && screen.home ? (
@@ -2255,6 +2256,7 @@ function Shell({
       {linkingFrom && <LinkDevice link={linkingFrom} onClose={() => setLinkingFrom(null)} />}
       {screen.home && <Ringing conversations={screen.home.conversations} />}
       <Keyboard client={client} screen={screen} />
+      <NoticeDialogs />
     </div>
   );
 }
