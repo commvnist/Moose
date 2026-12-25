@@ -251,7 +251,8 @@ test("a WebM loses its title, time, tags, attachments and what isn't known", asy
   // What its coder starts with can hold an Ogg's notes, or a FLAC's.
   const vorbis = cat(Buffer.from([2, 30, 40]), text("\x01vorbis"), Buffer.alloc(23), text("\x03vorbis"), text(SECRET), Buffer.alloc(13), text("\x05vorbis setup"));
   const flac = cat(text("fLaC"), Buffer.from([0, 0, 0, 34]), Buffer.alloc(34, 1), Buffer.from([3, 0, 0, SECRET.length]), text(SECRET), Buffer.from([0x84, 0, 0, SECRET.length]), text(SECRET));
-  for (const start of [vorbis, flac]) {
+  const opus = cat(text("OpusHead\x01\x01"), Buffer.alloc(9), text(SECRET));
+  for (const start of [vorbis, flac, opus]) {
     const film = cat(plain.subarray(0, at), element("1654ae6b", element("ae", element("83", Buffer.from([2])), element("63a2", start))), plain.subarray(at));
     const without = await clean(film, "video/webm");
     expect([without.includes(SECRET), without.length]).toEqual([false, film.length]);
@@ -292,6 +293,17 @@ test("sound loses its notes and sounds the same", async ({ page }) => {
   const odd = (last: string) => kindOf(waveOf(cat(u16(5).reverse(), Buffer.alloc(5, 1), text(last))));
   expect((await clean(odd("S"), "audio/wav")).equals(kindOf(waveOf(cat(u16(5).reverse(), Buffer.alloc(5, 1)))))).toBe(true);
   const fact = (words: string) => cat(text("fact"), le32(4 + words.length), le32(4800), text(words));
+  // One that forgets how much more it says.
+  expect((await clean(kindOf(waveOf(cat(u16(0), Buffer.alloc(22, 1)))), "audio/wav")).equals(kindOf(waveOf(more)))).toBe(true);
+  // Recorded as it came, its length unknown, with notes put after it; and one that was cut.
+  const endless = (length: number, ...after: Buffer[]) => {
+    const made = cat(wave(), ...after);
+    made.writeUInt32LE(length, 40);
+    return made;
+  };
+  const v1 = cat(text("TAG"), text(SECRET), Buffer.alloc(125 - SECRET.length));
+  for (const after of [[], [list], [list, fact(""), list], [list, v1], [v1]]) expect((await clean(endless(0xffffffff, ...after), "audio/wav")).equals(wave())).toBe(true);
+  await expect(clean(endless(20_000, list), "audio/wav")).rejects.toBeInstanceOf(Uncleanable);
   const half = wave().subarray(0, 36);
   expect((await clean(cat(half, fact(SECRET), wave().subarray(36)), "audio/wav")).includes(SECRET)).toBe(false);
   for (const made of [waveOf(text(SECRET)), waveOf(cat(u16(0), text(SECRET))), wave(half.subarray(12)), wave(fact("")), wave(Buffer.alloc(8_000_000, fact("")))]) await expect(clean(made, "audio/wav")).rejects.toBeInstanceOf(Uncleanable);
@@ -310,6 +322,16 @@ test("sound loses its notes and sounds the same", async ({ page }) => {
   // Stray bytes between its pages don't cost the rest of the sound.
   const second = plain.indexOf("OggS", 4);
   await expect(clean(cat(plain.subarray(0, second), text("????"), plain.subarray(second)), "audio/ogg")).rejects.toBeInstanceOf(Uncleanable);
+  // Cut, with notes for the end of its last page: that page goes.
+  const lastPage = plain.lastIndexOf("OggS");
+  for (const words of [text(SECRET), Buffer.alloc(3000, SECRET)])
+    for (const left of [40, 60, plain.length - lastPage - 5]) expect((await clean(cat(plain.subarray(0, lastPage + left), words), "audio/ogg")).equals(await clean(plain.subarray(0, lastPage), "audio/ogg"))).toBe(true);
+  // Two joined, of one number.
+  const twice = await clean(cat(dirty, plain), "audio/ogg");
+  expect([twice.includes(SECRET), twice.length]).toEqual([false, dirty.length + plain.length]);
+  // Channels mixed by numbers it brings: 4 of them, from 2 and 1.
+  const mixed = cat(packets.head.subarray(0, 9), Buffer.from([4]), packets.head.subarray(10, 18), Buffer.from([3, 2, 1]), Buffer.alloc(24, 1));
+  expect((await clean(oggOf([mixed, tags(SECRET), ...packets.sound]), "audio/ogg")).includes(SECRET)).toBe(false);
   // Words after what says how it is played; and many notes, which take no longer for each.
   await expect(clean(oggOf([cat(packets.head, text(SECRET)), tags("someone"), ...packets.sound]), "audio/ogg")).rejects.toBeInstanceOf(Uncleanable);
   const began = performance.now();
@@ -334,6 +356,8 @@ test("of an MP3, an AAC or a FLAC only the sound is left, whatever stands around
   const mp3 = cat(Buffer.from([0xff, 0xfb, 0x90, 0]), Buffer.alloc(413, 7));
   const aac = cat(Buffer.from([0xff, 0xf1, 0x50, 0x80, 400 >> 3, ((400 & 7) << 5) | 31, 0xfc]), Buffer.alloc(393, 7));
   const three = (one: Buffer) => cat(one, one, one);
+  // The last one's place, silent.
+  const quiet = (one: Buffer) => (one[1] === 0xfb ? cat(one.subarray(0, 4), Buffer.alloc(one.length - 4)) : cat(one.subarray(0, 4), Buffer.from([16 >> 3, ((16 & 7) << 5) | 31, 0xfc, 0x21, 0, 0x49, 0x90, 2, 0x19, 0, 0x23, 0x80])));
   const id3 = cat(text("ID3\x04\0\0"), Buffer.from([0, 0, 0, SECRET.length]), text(SECRET));
   const field = (words: string, size: number) => cat(text(words), Buffer.alloc(size - words.length));
   const v1 = cat(text("TAG"), field(SECRET, 30), field("VINTAGE", 30), field("SABOTAGE", 30), text("2001a\tb\n"), Buffer.alloc(24), Buffer.from([0, 5, 17]));
@@ -350,29 +374,28 @@ test("of an MP3, an AAC or a FLAC only the sound is left, whatever stands around
   const unknown = { headless: cat(text(SECRET), ape(0)), numbers: text(`${SECRET}-00015LYRICS200`), cut: v1.subarray(3), "a kind of its own": cat(Buffer.from([1, 2, 3]), text(`NEWNOTES${SECRET}`), Buffer.alloc(3000, SECRET)) };
 
   for (const [type, one] of [["audio/mpeg", mp3], ["audio/aac", aac]] as const) {
-    const sound = three(one);
-    expect((await clean(sound, type)).equals(sound)).toBe(true);
-    expect((await clean(cat(id3, id3, Buffer.alloc(9), headed, sound), type)).equals(sound)).toBe(true);
+    const whole = three(one);
+    const sound = cat(one, one, quiet(one));
+    expect((await clean(whole, type)).equals(sound)).toBe(true);
+    await expect(clean(one, type)).rejects.toBeInstanceOf(Uncleanable);
+    // With the sum of what it held, which its silence hasn't.
+    const checked = cat(Buffer.from([one[0], one[1] & 0xfe]), one.subarray(2));
+    expect((await clean(three(checked), type)).equals(cat(checked, checked, quiet(one)))).toBe(true);
+    expect((await clean(cat(id3, id3, Buffer.alloc(9), headed, whole), type)).equals(sound)).toBe(true);
     for (const room of [0, 1, 36, 126, 5000])
       for (const after of [Buffer.alloc(0), text("\n"), text("stray")]) {
-        for (const [name, notes] of Object.entries(known)) expect((await clean(cat(sound, notes, after, Buffer.alloc(room)), type)).equals(sound), `${type}, ${name}, ${room}, ${after}`).toBe(true);
-        // Nobody can say where these start: they may have the end of the last frame's place.
-        for (const [name, notes] of Object.entries(unknown)) expect((await clean(cat(sound, notes, after, Buffer.alloc(room)), type)).equals(sound.subarray(one.length)), `${type}, ${name}, ${room}, ${after}`).toBe(true);
+        for (const [name, notes] of [...Object.entries(known), ...Object.entries(unknown)]) expect((await clean(cat(whole, notes, after, Buffer.alloc(room)), type)).equals(sound), `${type}, ${name}, ${room}, ${after}`).toBe(true);
       }
     // A recording that was cut, with notes put after it, which its last frame then seems to hold.
     for (const room of [0, 1, 128, 1000])
       for (const [name, notes] of [...Object.entries(known), ...Object.entries(unknown)])
         for (let left = 8; left < one.length; left += room ? 7 : 1) {
-          const cut = await clean(cat(sound, one.subarray(0, left), notes, Buffer.alloc(room)), type);
-          // Of notes nobody knows, what the frame holds can't be told from it where they end with it, or
-          // go on after it with the letters known ones start with.
-          const rest = notes.toString("latin1", one.length - left);
-          if (name in unknown && ((rest === "" && !room) || rest.startsWith("TAG"))) continue;
-          expect([cut.length <= sound.length, cut.equals(sound.subarray(0, cut.length)) || cut.equals(sound)], `${type}, ${name}, ${left}, ${room}`).toEqual([true, true]);
+          const cut = await clean(cat(whole, one.subarray(0, left), notes, Buffer.alloc(room)), type);
+          expect(cut.equals(sound) || cut.equals(cat(whole, quiet(one))), `${type}, ${name}, ${left}, ${room}`).toBe(true);
         }
     // Files that were joined: what is sound and what isn't can't be told.
-    for (const notes of [id3, v1, headed, text(SECRET)]) await expect(clean(cat(sound, notes, sound), type)).rejects.toBeInstanceOf(Uncleanable);
-    for (const more of [one === mp3 ? three(aac) : three(mp3), cat(text("fLaC"), Buffer.from([0x80, 0, 0, 34]), Buffer.alloc(34, 1))]) await expect(clean(cat(sound, more), type)).rejects.toBeInstanceOf(Uncleanable);
+    for (const notes of [id3, v1, headed, text(SECRET)]) await expect(clean(cat(whole, notes, whole), type)).rejects.toBeInstanceOf(Uncleanable);
+    for (const more of [one === mp3 ? three(aac) : three(mp3), cat(text("fLaC"), Buffer.from([0x80, 0, 0, 34]), Buffer.alloc(34, 1))]) await expect(clean(cat(whole, more), type)).rejects.toBeInstanceOf(Uncleanable);
   }
 
   const block = (kind: number, body: Buffer) => cat(Buffer.from([kind]), u32(body.length).subarray(1), body);

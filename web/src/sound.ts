@@ -22,7 +22,7 @@ export function tagged(b: Bytes): Bytes[] {
     need(from < end);
   }
   if (is(from, "fLaC")) return flac(b.subarray(from));
-  return [b.subarray(from, endOfFrames(b, from))];
+  return frames(b, from);
 }
 
 /// A frame, a piece of sound of some milliseconds: how long it is, and what
@@ -68,10 +68,12 @@ function frameAt(b: Uint8Array, at: number): Frame | null {
   return { size, alike: ((one & 0xfe) << 8) | (two & 0x0c) };
 }
 
-/// Where the last whole frame ends of those that start at `from`, one right
-/// after the other. All after it is no sound, whatever it is, and goes; more
-/// sound after that would go with it, so then the file can't be cleaned.
-function endOfFrames(b: Uint8Array, from: number): number {
+/// The whole frames that start at `from`, one right after the other. All after
+/// them is no sound, whatever it is, and goes; more sound after that would go
+/// with it, so then the file can't be cleaned. A frame that was cut short may
+/// have taken its last bytes from notes after it, which can't be told from
+/// sound, so the last one is made silent.
+function frames(b: Bytes, from: number): Bytes[] {
   const alike = frameAt(b, from)?.alike;
   let end = from;
   let last = from;
@@ -94,13 +96,35 @@ function endOfFrames(b: Uint8Array, from: number): number {
   };
   for (let at = b.indexOf(0xff, end); at >= 0; at = b.indexOf(0xff, at + 1)) need(!sounds(at));
   needNoFlac(b, end);
-  // One cut short may have taken its last bytes from the notes after it: it
-  // stays only where it is seen to end, and none start within it.
-  const whole = end === b.length || noted(b, end) || frameAt(b, end)?.alike === alike;
-  for (let at = last; whole && at < end; at++) if (noted(b, at) || (b[at] === 0x54 && ascii(b, at, 5) === "TAGEX")) end = last;
-  if (!whole) end = last;
-  need(end > from);
-  return end;
+  need(last > from);
+  return [b.subarray(from, last), silent(b.slice(last, last + frameAt(b, last)!.size))];
+}
+
+/// Silence for an AAC's frame of one and of two channels (ISO 14496-3,
+/// raw_data_block): a single band, with nothing in it.
+const SILENCE = [
+  [0x00, 0xc8, 0x00, 0x80, 0x23, 0x80],
+  [0x21, 0x00, 0x49, 0x90, 0x02, 0x19, 0x00, 0x23, 0x80],
+];
+
+/// `frame` with no sound in it; nothing where its silence isn't known.
+function silent(frame: Bytes): Bytes {
+  const aac = (frame[1] & 0xf6) === 0xf0;
+  // No sum of what it held.
+  frame[1] |= 1;
+  if (!aac) return frame.fill(0, 4);
+  const nothing = SILENCE[(((frame[2] & 1) << 2) | (frame[3] >> 6)) - 1];
+  if (!nothing) return frame.slice(0, 0);
+  const size = 7 + nothing.length;
+  const left = new Uint8Array(size);
+  left.set(frame.subarray(0, 7));
+  left.set(nothing, 7);
+  left[3] &= 0xfc;
+  left[4] = size >> 3;
+  left[5] = (left[5] & 0x1f) | ((size & 7) << 5);
+  // One block.
+  left[6] &= 0xfc;
+  return left;
 }
 
 /// Whether notes that are known by their first letters start at `at`.
@@ -268,6 +292,24 @@ export function emptyFlac(b: Uint8Array, at: number, end: number) {
 
 /// Samples as whole numbers, and as fractions.
 const PLAIN = [1, 3];
+/// One that names its kind further on.
+const EXTENSIBLE = 0xfffe;
+/// From this length on, a WAV means that it doesn't know it.
+const UNKNOWN = 0x7ff00000;
+
+/// Where samples of unknown length end that start at `from`: before the
+/// chunks after them, if the file ends in such, and before an ID3v1.
+function endOfSamples(b: Uint8Array, from: number): number {
+  const v = viewOf(b);
+  let end = b.length;
+  if (end - from >= 128 && ascii(b, end - 128, 3) === "TAG") end -= 128;
+  const named = (at: number) => b.subarray(at, at + 4).every((letter) => letter >= 0x20 && letter < 0x7f);
+  for (let at = end - 8; at >= from; at--) {
+    const over = end - at - 8 - v.getUint32(at + 4, true);
+    if ((over === 0 || over === 1) && named(at)) end = at;
+  }
+  return end;
+}
 
 export function wav(b: Bytes): Bytes[] {
   const v = viewOf(b);
@@ -276,16 +318,19 @@ export function wav(b: Bytes): Bytes[] {
   for (let at = 12; at + 8 <= b.length; ) {
     const kind = ascii(b, at, 4);
     const size = v.getUint32(at + 4, true);
-    // One recorded as it came may not know its length: all there is.
-    const end = kind === "data" ? Math.min(at + 8 + size, b.length) : at + 8 + size;
+    // One recorded as it came may not know its length, and says one no file
+    // has. One cut short may have notes for its last sound.
+    const end = kind === "data" && size >= UNKNOWN ? endOfSamples(b, at + 8) : at + 8 + size;
     need(end <= b.length);
     if (kind === "fmt " || kind === "fact" || kind === "data") {
       need(!kept.has(kind));
       let to = end;
       if (kind === "fmt " && size !== 16) {
-        need(size >= 18 && size <= 50);
+        need(size >= 18 && size <= 52);
         // What a kind of sound says more of itself is as long as it says.
         // Plain samples have nothing more to say.
+        // Some that say more forget how much.
+        if (v.getUint16(at + 8, true) === EXTENSIBLE && size === 40) v.setUint16(at + 24, 22, true);
         const more = v.getUint16(at + 24, true);
         need(size === 18 || size === 18 + more || size === 18 + more + (more & 1));
         to = PLAIN.includes(v.getUint16(at + 8, true)) ? at + 26 : Math.min(end, at + 26 + more);
@@ -299,6 +344,7 @@ export function wav(b: Bytes): Bytes[] {
       viewOf(part).setUint32(4, part.length - 8, true);
       kept.set(kind, part);
     }
+    if (kind === "data" && size >= UNKNOWN) break;
     at = end + (size & 1);
   }
   need(kept.has("fmt ") && kept.has("data"));
@@ -314,10 +360,16 @@ export function wav(b: Bytes): Bytes[] {
 /// second, the notes, becomes: nobody's words, none of them.
 const OGG = [
   // Which speaker each channel is for, where it says so.
-  { starts: "OpusHead", size: (b: Uint8Array, at: number) => (b[at + 18] === 0 ? 19 : 21 + b[at + 9]), notes: "OpusTags\0\0\0\0\0\0\0\0" },
+  { starts: "OpusHead", size: (b: Uint8Array, at: number) => opusSize(b[at + 18], b[at + 9], b[at + 19] + b[at + 20]), notes: "OpusTags\0\0\0\0\0\0\0\0" },
   { starts: "\x01vorbis", size: () => 30, notes: "\x03vorbis\0\0\0\0\0\0\0\0\x01" },
   { starts: "\x80theora", size: () => 42, notes: "\x81theora\0\0\0\0\0\0\0\0" },
 ];
+
+/// By how the channels are mapped to speakers (RFC 7845, RFC 8486).
+function opusSize(mapping: number, channels: number, coded: number): number {
+  if (mapping === 0) return 19;
+  return 21 + (mapping === 3 ? 2 * coded * channels : channels);
+}
 
 /// Of an Ogg, one after another or at once: far more than any has.
 const MOST_STREAMS = 1000;
@@ -326,16 +378,24 @@ export function ogg(b: Bytes): Bytes[] {
   const v = viewOf(b);
   const streams = new Map<number, { notes: string; packet: number; emptied: number }>();
   let at = 0;
+  let begun = 0;
+  let cut = 0;
   while (at + 27 <= b.length && ascii(b, at, 4) === "OggS") {
     const count = b[at + 26];
     const from = at + 27 + count;
     const lengths = b.subarray(at + 27, from);
     const end = from + lengths.reduce((sum, n) => sum + n, 0);
-    need(end <= b.length);
+    // A recording that was cut may have notes for the end of its last page,
+    // whose sum is wrong then: it goes, as players leave it out.
+    if (end > b.length || (ascii(b, end, 4) !== "OggS" && !summedRight(b.subarray(at, end)))) {
+      cut = 1;
+      break;
+    }
     const serial = v.getUint32(at + 14, true);
     if (b[at + 5] & 2) {
       const kind = OGG.find((k) => ascii(b, from, k.starts.length) === k.starts);
-      need(!!kind && !streams.has(serial) && streams.size < MOST_STREAMS && end - from === kind.size(b, from));
+      // Joined files can use one number, one after the other.
+      need(!!kind && (streams.get(serial)?.packet ?? 2) > 1 && begun++ < MOST_STREAMS && end - from === kind.size(b, from));
       streams.set(serial, { notes: kind.notes, packet: 0, emptied: 0 });
     }
     const stream = streams.get(serial);
@@ -363,7 +423,7 @@ export function ogg(b: Bytes): Bytes[] {
   }
   need(streams.size > 0 && [...streams.values()].every((s) => s.packet > 1));
   // What follows the last page is no sound, unless more pages come.
-  for (let next = b.indexOf(0x4f, at); next >= 0; next = b.indexOf(0x4f, next + 1)) need(b[next + 1] !== 0x67 || b[next + 2] !== 0x67 || b[next + 3] !== 0x53);
+  for (let next = b.indexOf(0x4f, at + cut); next >= 0; next = b.indexOf(0x4f, next + 1)) need(b[next + 1] !== 0x67 || b[next + 2] !== 0x67 || b[next + 3] !== 0x53);
   return [b.subarray(0, at)];
 }
 
@@ -378,10 +438,27 @@ function sumOf(page: Uint8Array): number {
   return sum >>> 0;
 }
 
+/// Whether an Ogg's page has the sum it says, taken with none in its place.
+function summedRight(page: Uint8Array): boolean {
+  const v = viewOf(page);
+  const said = v.getUint32(22, true);
+  v.setUint32(22, 0, true);
+  const right = sumOf(page) === said;
+  v.setUint32(22, said, true);
+  return right;
+}
+
 /// What a WebM gives a track's coder to start with can hold the notes an Ogg
 /// or a FLAC has: they are emptied.
 export function emptyNotesOf(b: Uint8Array, from: number, end: number) {
   if (ascii(b, from, 4) === "fLaC") return emptyFlac(b, from + 4, end);
+  const opus = OGG[0];
+  if (ascii(b, from, opus.starts.length) === opus.starts) {
+    const said = from + opus.size(b, from);
+    need(said <= end);
+    b.fill(0, said, end);
+    return;
+  }
   // Three packets: how long the first two are, then all of them.
   if (b[from] !== 2) return;
   let at = from + 1;
