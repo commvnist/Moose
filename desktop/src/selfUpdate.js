@@ -156,7 +156,7 @@ export function selfUpdate(installs, on) {
     tell();
   }
 
-  async function look(now = false) {
+  async function look(/** @type {string | null} */ now = null) {
     try {
       await installs.look(now);
       askedAt = Date.now();
@@ -169,20 +169,28 @@ export function selfUpdate(installs, on) {
     }
   }
 
-  /// Where it is no longer offered as it was, the newest one that is.
+  /// The version that is ready, and no other: one that came since hasn't waited.
   async function restart() {
-    if (!(await apply(false))) await now();
+    const version = installs.kept.ready?.version;
+    if (version && !(await apply(false))) {
+      on.changed();
+      notNow(`${APP} ${version} wasn't installed`, installs.kept.ready ? "Check your connection and try again later." : "It isn't offered any more. Nothing was changed.");
+    }
   }
 
-  async function now() {
+  /// The version the menu named, without the wait.
+  async function now(/** @type {string} */ version) {
     fetching = true;
     on.changed();
-    const looked = await look(true);
+    await look(version);
     fetching = false;
     on.changed();
-    if (looked && installs.kept.ready && (await apply(false))) return;
+    if (installs.kept.ready?.version !== version || !(await apply(false))) notNow(`${APP} couldn't get version ${version}`, "Check your connection and try again later.");
+  }
+
+  function notNow(/** @type {string} */ message, /** @type {string} */ detail) {
     const over = on.window();
-    const options = { type: /** @type {const} */ ("info"), message: `${APP} couldn't get the new version`, detail: "Check your connection and try again later." };
+    const options = { type: /** @type {const} */ ("info"), message, detail };
     void (over ? dialog.showMessageBox(over, options) : dialog.showMessageBox(options));
   }
 
@@ -195,9 +203,11 @@ export function selfUpdate(installs, on) {
         if (await installs.open()) failed = installs.kept.failed;
         before = installs.kept.hidden;
         const { auto, ready, offered } = installs.kept;
-        // On Windows, the one the person left for now, and they are there.
-        const agreed = auto && ready && (!ASKS || (ready.version === offered && !hidden));
-        if (agreed && may()) await apply(hidden, START_MS, may);
+        // On Windows, the one the person left for this start.
+        const agreed = auto && ready && (!ASKS || ready.version === offered);
+        // Opened at login, there is nobody to see the installer: asked again once they are there.
+        if (agreed && ASKS && hidden) await answered("offered", null);
+        else if (agreed && may()) await apply(hidden, START_MS, may);
       } catch (error) {
         console.error(`couldn't look after updates: ${error}`);
       }
@@ -227,7 +237,7 @@ export function selfUpdate(installs, on) {
         : ready
           ? { label: WINDOWS ? `Install Version ${ready.version} Now` : `Restart to Update to ${ready.version}`, click: () => void restart() }
           : waiting.length
-            ? { label: `Install Version ${waiting[0].version} Now`, click: () => void now() }
+            ? { label: `Install Version ${waiting[0].version} Now`, click: () => void now(waiting[0].version) }
             : null;
       return [
         ...(label ? [label] : []),

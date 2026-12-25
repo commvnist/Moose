@@ -54,6 +54,8 @@ public class PushLineTest {
         volatile String door;
         volatile int patience = Integer.MAX_VALUE;
         volatile boolean network = true;
+        /** One for each time the line wasn't opened. */
+        final BlockingQueue<Boolean> tries = new LinkedBlockingQueue<>();
         final AtomicInteger silent = new AtomicInteger();
 
         @Override
@@ -95,6 +97,7 @@ public class PushLineTest {
 
         @Override
         public boolean network() {
+            tries.add(true);
             return network;
         }
 
@@ -301,7 +304,10 @@ public class PushLineTest {
     @Test
     public void silentInTheMiddleItAsksToBeToldMoreOften() throws Exception {
         phone.patience = 300;
-        next().say(STREAM);
+        // The first may have been opened before that.
+        next().end(SHUT);
+        soon().say(STREAM);
+        Thread.sleep(400);
         for (int every : new int[] { 120, 60, 60 }) {
             Asked open = soon();
             assertTrue(open.text(), open.text().contains("?every=" + every + " "));
@@ -357,31 +363,65 @@ public class PushLineTest {
     }
 
     @Test
+    public void aServerSlowToHearIsLeftAloneToo() throws Exception {
+        Asked open = next();
+        open.say(STREAM + push("one", "a"));
+        Asked said = next();
+        // Two and a half minutes awake for one push.
+        phone.ahead.addAndGet(150_000);
+        said.end(DONE);
+        open.say(push("two", "b"));
+        next().end(DONE);
+        phone.ahead.addAndGet(10);
+        open.say(push("three", "c"));
+        int answers = 0;
+        for (Asked more; (more = asked.poll(500, TimeUnit.MILLISECONDS)) != null; ) {
+            assertTrue("goes on answering", ++answers < 20);
+            assertTrue("opened again", more.text().startsWith("POST"));
+            phone.ahead.addAndGet(20_000);
+            more.end(DONE);
+            open.say(push("more" + phone.ahead.get(), "d"));
+        }
+        line.look();
+        assertNull("opened again", asked.poll(300, TimeUnit.MILLISECONDS));
+        assertFalse(phone.busy);
+    }
+
+    private static final String SHUT = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n";
+
+    /** Tries for `minutes`, a quarter of an hour apart. */
+    private void shutFor(int minutes) throws Exception {
+        for (int i = 0; i < minutes / 15; i++) {
+            soon().end(SHUT);
+            phone.tries.poll(5, TimeUnit.SECONDS);
+            phone.ahead.addAndGet(15 * 60_000);
+        }
+    }
+
+    @Test
     public void aDoorThatStaysShutIsSaidOnce() throws Exception {
-        String gone = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n";
-        for (int i = 0; i < 8; i++) soon().end(gone);
+        shutFor(165);
         assertEquals(0, phone.silent.get());
-        phone.ahead.addAndGet(4 * 3600_000);
-        for (int i = 0; i < 8; i++) soon().end(gone);
+        shutFor(120);
         assertEquals(1, phone.silent.get());
         // Opened, and shut again: told once more after as long.
         soon().end(STREAM);
-        for (int i = 0; i < 8; i++) soon().end(gone);
+        shutFor(165);
         assertEquals(1, phone.silent.get());
-        phone.ahead.addAndGet(4 * 3600_000);
-        for (int i = 0; i < 2; i++) soon().end(gone);
-        soon();
+        shutFor(60);
         assertEquals(2, phone.silent.get());
     }
 
     @Test
-    public void withoutANetworkNothingIsSaid() throws Exception {
+    public void onlyTimeWithANetworkCounts() throws Exception {
+        shutFor(120);
         phone.network = false;
-        String gone = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n";
-        for (int i = 0; i < 8; i++) soon().end(gone);
-        phone.ahead.addAndGet(4 * 3600_000);
-        for (int i = 0; i < 4; i++) soon().end(gone);
-        soon();
-        assertEquals(0, phone.silent.get());
+        shutFor(600);
+        assertEquals("told without a network", 0, phone.silent.get());
+        phone.network = true;
+        shutFor(45);
+        assertEquals("time without a network counted", 0, phone.silent.get());
+        shutFor(60);
+        assertEquals(1, phone.silent.get());
     }
 }

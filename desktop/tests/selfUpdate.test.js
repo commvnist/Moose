@@ -1,0 +1,138 @@
+// @ts-check
+// What the app asks and does about its updates on Windows, over a stand-in
+// for Electron: the installer is a script here that notes how it was started.
+
+import assert from "node:assert/strict";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { after, test } from "node:test";
+
+/** What the app showed, and what the next questions are answered with. */
+const shown = /** @type {any[]} */ ([]);
+const answers = /** @type {number[]} */ ([]);
+Object.assign(globalThis, {
+  electron: {
+    app: { getVersion: () => "1.0.0", relaunch: () => {} },
+    BrowserWindow: { getAllWindows: () => [] },
+    dialog: {
+      showMessageBox: async (/** @type {any[]} */ ...given) => {
+        const options = given.at(-1);
+        shown.push(options);
+        return { response: answers.shift() ?? options.cancelId };
+      },
+    },
+    powerMonitor: { on: () => {} },
+  },
+});
+registerHooks({
+  resolve: (name, context, next) => (name === "electron" ? { url: "stand-in:electron", shortCircuit: true } : next(name, context)),
+  load: (url, context, next) =>
+    url === "stand-in:electron"
+      ? { format: "module", shortCircuit: true, source: "export const { app, BrowserWindow, dialog, powerMonitor } = globalThis.electron;" }
+      : next(url, context),
+});
+const system = Object.getOwnPropertyDescriptor(process, "platform");
+Object.defineProperty(process, "platform", { ...system, value: "win32" });
+const { selfUpdate } = await import("../src/selfUpdate.js");
+Object.defineProperty(process, "platform", /** @type {PropertyDescriptor} */ (system));
+const every = globalThis.setInterval;
+globalThis.setInterval = /** @type {any} */ (() => 0);
+
+const dir = mkdtempSync(path.join(tmpdir(), "moose-self-update-"));
+after(() => {
+  globalThis.setInterval = every;
+  rmSync(dir, { recursive: true, force: true });
+});
+const settled = () => new Promise((done) => setTimeout(done, 50));
+
+/** The app with 1.1.0 fetched and `more` kept; `offered`: whether it still is. */
+function ready(more = {}, offered = true) {
+  shown.length = 0;
+  const started = path.join(dir, `started-${Math.random()}`);
+  const installer = path.join(dir, "installer");
+  writeFileSync(installer, `#!/bin/sh\necho "$@" > "${started}"\n`);
+  chmodSync(installer, 0o755);
+  const looked = /** @type {(string | null)[]} */ ([]);
+  const kept = { auto: true, waiting: [{ version: "1.2.0" }, { version: "1.1.0" }], ready: { version: "1.1.0" }, trying: null, hidden: false, failed: null, asked: null, offered: null, ...more };
+  const installs = {
+    kept,
+    open: async () => false,
+    look: async (/** @type {string | null} */ now) => void looked.push(now),
+    take: async () => (offered ? installer : null),
+    answered: async (/** @type {"asked" | "offered"} */ what, /** @type {string | null} */ version) => void (kept[what] = /** @type {any} */ (version)),
+    failed: async () => {},
+  };
+  const state = { quit: false, window: /** @type {any} */ ({}), busy: false, told: /** @type {string[]} */ ([]) };
+  const updates = selfUpdate(/** @type {any} */ (installs), {
+    window: () => state.window,
+    busy: () => state.busy,
+    restartable: () => true,
+    changed: () => {},
+    tell: (version) => void state.told.push(version),
+    download: () => {},
+    quit: () => void (state.quit = true),
+  });
+  return { updates, kept, state, looked, started };
+}
+
+test("on Windows the installer runs in sight, and only at the start the person chose", async () => {
+  const first = ready();
+  assert.deepEqual(await first.updates.start(() => true, false), { hidden: false, leaving: false });
+  first.updates.tell();
+  await settled();
+  assert.deepEqual([shown.length, shown[0].message, shown[0].buttons], [1, "Moose 1.1.0 is ready", ["Install Now", "At the Next Start"]]);
+  assert.equal(first.kept.offered, "1.1.0");
+  first.updates.tell();
+  assert.equal(shown.length, 1, "asked once");
+  assert.equal(first.state.quit, false);
+
+  const next = ready({ offered: "1.1.0" });
+  assert.equal((await next.updates.start(() => true, false)).leaving, true);
+  await settled();
+  assert.equal(next.state.quit, true);
+  assert.equal(readFileSync(next.started, "utf8").trim(), "--updated --force-run", "with its window");
+});
+
+test("opened at login, it asks again once somebody is there", async () => {
+  const { updates, kept, state, started } = ready({ offered: "1.1.0" });
+  state.window = null;
+  assert.equal((await updates.start(() => true, true)).leaving, false);
+  assert.equal(kept.offered, null);
+  assert.equal(existsSync(started), false);
+  state.window = {};
+  answers.push(0);
+  updates.tell();
+  await settled();
+  assert.equal(shown[0].message, "Moose 1.1.0 is ready");
+  assert.equal(state.quit, true);
+});
+
+test("where the version that is ready can't be had, no other is taken in its place", async () => {
+  const { updates, state, looked } = ready({}, false);
+  answers.push(0);
+  updates.tell();
+  await settled();
+  assert.deepEqual(looked, []);
+  assert.equal(state.quit, false);
+  assert.equal(shown[1].message, "Moose 1.1.0 wasn't installed");
+  // The menu's entry for a version that waits names it, and fetches that one.
+  const waits = ready({ ready: null });
+  const entry = waits.updates.items()[0];
+  assert.equal(entry.label, "Install Version 1.2.0 Now");
+  /** @type {any} */ (entry).click();
+  await settled();
+  assert.deepEqual(waits.looked, ["1.2.0"]);
+  assert.equal(waits.state.quit, false);
+});
+
+test("told only: each version once by the app's own notice, and nothing in a call", async () => {
+  const { updates, state } = ready({ auto: false });
+  state.busy = true;
+  updates.tell();
+  assert.deepEqual(state.told, []);
+  state.busy = false;
+  updates.tell();
+  assert.deepEqual([state.told, shown], [["1.2.0"], []]);
+});
