@@ -1100,9 +1100,14 @@ connects.
 With it on, a small part of the server called `front` holds port 443. It looks
 at the first bytes of a connection, which show whether it is a call or a web
 page, and passes it on unread to the call server or to Caddy. It holds no key
-or certificate, and leads nowhere else. Caddy then has port 44443 instead, for
+or certificate, and leads nowhere else. Caddy then has port 14443 instead, for
 this machine alone. If you have changed Caddy's ports in a Compose file of your
 own, leave this off.
+
+Each update replaces `front`, so with this on, port 443 refuses connections
+for about half a second then, and calls that go through it connect again. Apps
+try again by themselves; someone who opens the site at that moment has to load
+it again.
 
 It doesn't help on networks that force everything through a web proxy, or that
 look into port 443 and drop what isn't HTTPS. The app says there that the

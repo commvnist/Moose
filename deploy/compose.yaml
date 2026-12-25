@@ -204,17 +204,18 @@ services:
       - moosed
       - livekit
     # Where `front` has port 443, it says for whom each connection is, and
-    # is believed only from an address of these containers' own network.
+    # is believed only from an address of these containers' own network. That
+    # is written down in memory, where a full disk can't get in the way.
     command:
       - sh
       - -c
       - |
-        ip -o addr show scope global | awk '{ a = a " " $$4 } END { if (a) print "allow" a }' > /config/own-network
+        ip -o addr show scope global | awk '{ a = a " " $$4 } END { if (a) print "allow" a }' > /dev/shm/own-network
         exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
     ports:
       - "80:80"
       # Port 443, or where `front` has that, one for this machine alone.
-      - "${MOOSE_CALLS_ON_443:+127.0.0.1:44}443:443"
+      - "${MOOSE_CALLS_ON_443:+127.0.0.1:14}443:443"
       - "443:443/udp"
     environment:
       MOOSE_DOMAIN: ${MOOSE_DOMAIN}

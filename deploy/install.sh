@@ -586,7 +586,7 @@ ports_fail() { # ports_fail <what Docker said> <tcp|udp>:<port>...
     shift
     taken="$(ports_taken "$@")"
     if [ -n "$taken" ]; then
-        fail "Something on this machine already uses $taken. Moose needs ports 80 and 443 for HTTPS, 7881 and UDP port 7882 for calls, and 44443 on this machine alone. Stop what uses it, then run this again. $SAFE"
+        fail "Something on this machine already uses $taken. Moose needs ports 80 and 443 for HTTPS, 7881 and UDP port 7882 for calls, and 14443 on this machine alone. Stop what uses it, then run this again. $SAFE"
     fi
     fail "Couldn't take ports 80, 443, 7881 and UDP port 7882, which Moose needs. Docker said: $said $SAFE"
 }
@@ -621,9 +621,9 @@ check_dns() {
     docker rm -f moose-dns-check >/dev/null 2>&1 || :
     # Holding every port also shows they're free. 7881 answers too, so the
     # call address can be tried below.
-    err="$(docker run -d --rm --name moose-dns-check -p 80:80 -p 443:443 -p 127.0.0.1:44443:443 \
+    err="$(docker run -d --rm --name moose-dns-check -p 80:80 -p 443:443 -p 127.0.0.1:14443:443 \
         -p 7881:80 -p 7882:7882/udp "$caddy" \
-        caddy respond --listen :80 "$token" 2>&1 >/dev/null)" || ports_fail "$err" tcp:80 tcp:443 tcp:44443 tcp:7881 udp:7882
+        caddy respond --listen :80 "$token" 2>&1 >/dev/null)" || ports_fail "$err" tcp:80 tcp:443 tcp:14443 tcp:7881 udp:7882
     seen=""
     i=0
     while [ "$i" -lt 10 ] && [ "$seen" != "$token" ]; do

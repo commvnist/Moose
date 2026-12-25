@@ -86,7 +86,7 @@ check "a word that is neither yes nor no is refused" "! MOOSE_DIR='$WORK/stack' 
 for word in no yes; do MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" set MOOSE_CALLS_ON_443=$word > "$WORK/out443$word" 2>&1 || { cat "$WORK/out443$word"; exit 1; }
     [ "$word" = yes ] || check "with it off caddy has port 443 itself" "grep -qx 'MOOSE_CALLS_ON_443=' '$WORK/stack/.env' && [ -z \"\$(docker ps -aq --filter name=moose-front)\" ] && docker port moose-caddy-1 443/tcp | grep -q '0.0.0.0:443' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 done
-check "and on again it is shared" "[ \"\$(docker port moose-caddy-1 443/tcp)\" = 127.0.0.1:44443 ] && docker port moose-front-1 8443/tcp | grep -q '0.0.0.0:443' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
+check "and on again it is shared" "[ \"\$(docker port moose-caddy-1 443/tcp)\" = 127.0.0.1:14443 ] && docker port moose-front-1 8443/tcp | grep -q '0.0.0.0:443' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 check "livekit keys and address are set" "grep -Eq '^LIVEKIT_API_SECRET=[0-9a-f]{64}\$' '$WORK/stack/.env' && grep -qx 'MOOSE_PUBLIC_IP=127.0.0.1' '$WORK/stack/.env'"
 check "the server is told where calls are" "(cd '$WORK/stack' && docker compose exec -T moosed env) | grep -qx 'MOOSE_LIVEKIT_URL=wss://$DOMAIN/livekit'"
 check "a media cap is set from the disk" "grep -Eq '^MOOSE_MEDIA_MAX_GB=[1-9][0-9]*\$' '$WORK/stack/.env'"

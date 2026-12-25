@@ -44,7 +44,7 @@
 		listener_wrappers {
 			proxy_protocol {
 				timeout 5s
-				import /config/own-network
+				import /dev/shm/own-network
 				fallback_policy reject
 			}
 			tls
