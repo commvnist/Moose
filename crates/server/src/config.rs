@@ -153,6 +153,12 @@ pub struct Config {
     /// The file in which the machine notes for the owner how it is doing
     /// (`MOOSE_HOST_STATE`, host.rs). Unset, there is none.
     pub host_state: Option<std::path::PathBuf>,
+    /// The folder with the two files in which the owner's buttons are handed to
+    /// the machine (`MOOSE_HOST_ASKED`, asks.rs). Unset, there are none.
+    pub host_asked: Option<std::path::PathBuf>,
+    /// Who else hears that something is wrong with the server
+    /// (`MOOSE_NOTICE_URL`, trouble.rs): only who runs the machine sets it.
+    pub notice_url: Option<reqwest::Url>,
     /// The largest file, in megabytes of 1,000,000 bytes, before sealing
     /// (`MOOSE_MAX_FILE_MB`, default 100).
     pub max_file_mb: u64,
@@ -277,6 +283,19 @@ impl Config {
         let host_state = lookup("MOOSE_HOST_STATE")
             .filter(|f| !f.is_empty())
             .map(Into::into);
+        let host_asked = lookup("MOOSE_HOST_ASKED")
+            .filter(|f| !f.is_empty())
+            .map(Into::into);
+        let notice_url = lookup("MOOSE_NOTICE_URL")
+            .filter(|url| !url.is_empty())
+            .map(|url| {
+                crate::push::https_by_name(&url).ok_or_else(|| {
+                    // Not shown: who knows the address may read what is sent there.
+                    let why = "it takes an https:// address with a name in it, not an IP address";
+                    ConfigError::Invalid("MOOSE_NOTICE_URL", why.into())
+                })
+            })
+            .transpose()?;
         let max_file_mb = positive(&lookup, "MOOSE_MAX_FILE_MB", 100)?;
         let media_max_gb = positive(&lookup, "MOOSE_MEDIA_MAX_GB", 20)?;
         let group_mode = match lookup("MOOSE_GROUP_MODE").as_deref() {
@@ -292,6 +311,8 @@ impl Config {
         Ok(Config {
             media_dir,
             host_state,
+            host_asked,
+            notice_url,
             max_file_mb,
             media_max_gb,
             move_max_bytes: media_max_gb.saturating_mul(100_000_000),
@@ -590,6 +611,8 @@ mod tests {
         assert_eq!(config.media_max_gb, 20);
         assert_eq!(config.media_dir.to_str(), Some("/var/lib/moose/media"));
         assert!(config.host_state.is_none());
+        assert!(config.host_asked.is_none());
+        assert!(config.notice_url.is_none());
         assert_eq!(config.group_mode, moose_core::encryption::GroupMode::Shared);
     }
 
@@ -611,6 +634,33 @@ mod tests {
         }
         let err = with("ture").unwrap_err();
         assert!(err.to_string().starts_with("MOOSE_BOTS is invalid"));
+    }
+
+    #[test]
+    fn a_notice_goes_only_to_a_name_over_https_and_a_refusal_keeps_it_to_itself() {
+        let with = |value: &'static str| {
+            Config::from_lookup(lookup(&[
+                ("MOOSE_DOMAIN", "a.example"),
+                ("MOOSE_DATABASE_URL", "postgres://x"),
+                ("MOOSE_NOTICE_URL", value),
+            ]))
+            .map(|c| c.notice_url.map(String::from))
+        };
+        let right = "https://ntfy.example/topic";
+        assert_eq!(with(right).unwrap().as_deref(), Some(right));
+        assert_eq!(with("").unwrap(), None);
+        for wrong in [
+            "http://ntfy.example/topic",
+            "https://10.0.0.1/topic",
+            "https://[::1]/topic",
+            "https://2130706433/topic",
+            "https://me:topic@ntfy.example/",
+            "file:///topic",
+            "topic",
+        ] {
+            let said = with(wrong).unwrap_err().to_string();
+            assert!(!said.contains("topic"), "{said}");
+        }
     }
 
     #[test]

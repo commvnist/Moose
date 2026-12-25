@@ -1988,6 +1988,15 @@ impl CommunityService {
         guard.as_ref().is_some_and(|c| c.acts_as_owner(identity)) && !self.held_out(identity)
     }
 
+    /// Whether `identity` is a person here with the Administrator permission.
+    pub async fn administers(&self, identity: &PublicKey) -> bool {
+        let guard = self.state.read().await;
+        guard.as_ref().is_some_and(|c| {
+            c.base_permissions(identity)
+                .contains(moose_core::permissions::Permissions::ADMINISTRATOR)
+        }) && !self.held_out(identity)
+    }
+
     /// The keys banned, as [`Self::is_banned`] tells of each.
     pub(crate) async fn banned(&self) -> Vec<Vec<u8>> {
         let guard = self.state.read().await;

@@ -41,6 +41,7 @@ import { FormEnd } from "./ui/FormEnd";
 import { useListsHere } from "./ui/listsHere";
 import { MoveTo, useMove } from "./ui/MoveTo";
 import { Notice, Told, say } from "./ui/Notice";
+import { NeedsOwner } from "./NeedsOwner";
 import { NoticeBar, NoticeDialogs } from "./NoticeBar";
 import { StrictLock, useStrict } from "./Stricter";
 import { useNotice, useShownNotice } from "./notices";
@@ -2230,6 +2231,7 @@ function Shell({
       <MoveNotices home={screen.home} />
       <AccountWarning screen={screen} />
       <MachineNotices host={screen.home?.hostState} />
+      <NeedsOwner home={screen.home} />
       <StrictLock screen={screen} />
       <NotificationOffer client={client} screen={screen} />
       {screen.home && <NoPassword home={screen.home} />}

@@ -137,10 +137,16 @@ services:
       # What install.sh has to say to the owner: the last backup, the newest
       # version. A folder, as the file in it is replaced each time.
       MOOSE_HOST_STATE: /var/lib/moose/host/state
+      # Where the owner's two buttons are heard (install.sh, "What the owner
+      # asks for in the app").
+      MOOSE_HOST_ASKED: /var/lib/moose/asked
+      # An address of the owner's that is told when something is wrong.
+      MOOSE_NOTICE_URL: ${MOOSE_NOTICE_URL:-}
       RUST_LOG: info,sqlx=warn
     volumes:
       - media:/var/lib/moose/media
       - ./state:/var/lib/moose/host:ro
+      - ./asked:/var/lib/moose/asked
 
   livekit:
     <<: *rights

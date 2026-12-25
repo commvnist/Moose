@@ -11,6 +11,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("cargo:rerun-if-changed={}", path.display());
     }
     let descriptors = protox::compile(&protos, ["proto"])?;
-    prost_build::Config::new().compile_fds(descriptors)?;
+    prost_build::Config::new()
+        // Much larger than the other answers.
+        .boxed(".moose.v1.Response.result.host_state")
+        .compile_fds(descriptors)?;
     Ok(())
 }

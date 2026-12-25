@@ -236,6 +236,7 @@ import { heardState } from "./host";
 import { MIN_PASSWORD, giveCommon, passwordProblem } from "./password";
 import { KEY_STORES_OFFERED, freeUp, keeperFailed, type KeyStoreAnswer, type KeyStoreCall, type KeyStoreError, type KeyStoreKind, likelyStore } from "./keyStore";
 import { dropTry, forgetMoveTries, moveTries, noteTry, type MoveTry } from "./moveTries";
+import { P } from "./permissions";
 import { noAnswer, refusalOf } from "./refusal";
 import { ShutOut, afterFailing, anyDoorOf, asksFirst, doorOf, doubt, enter, fetch, isHidden, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./ways";
 
@@ -1898,6 +1899,10 @@ interface Conn extends Wakeful {
   hostStateAsked?: number;
   /// It signed in since.
   hostStateDue?: boolean;
+  /// Its server's machine needs its owner, who is another.
+  needsOwner?: boolean;
+  /// Told how the owner's wish of the machine ended: why not, or null.
+  hostWish?: (refused: string | null) => void;
   /// Conversations hosted on this server, by key.
   spaces: Map<string, Space>;
   /// Spaces asked for, answered in order.
@@ -2992,7 +2997,7 @@ type EngineEvent =
   | { type: "moveRefused"; message: string; again: boolean }
   | { type: "replicaProgress"; from: string; space: string; stage: "copying" | "ready" | "hub"; to: string }
   | { type: "replicaRefused"; from: string; space: string; message: string }
-  | ({ type: "hostState" } & HostState)
+  | ({ type: "hostState"; needsOwner?: boolean } & HostState)
   | { type: "relayEnded"; reason: string }
   | { type: "inboxChanged" }
   | { type: "changed" }
@@ -3269,6 +3274,8 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
       case "hostState": {
         const { type: _, ...state } = event;
         c.hostState = heardState(state);
+        c.needsOwner = event.needsOwner === true;
+        c.hostWish?.(null);
         changed = true;
         break;
       }
@@ -3524,6 +3531,10 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         }
         // Signed in, but what the join asks for next was refused: a ban
         // is told there.
+        if (event.channel === null && c.hostWish) {
+          c.hostWish(event.message);
+          break;
+        }
         if (event.channel === null && joinRefused(c, kept, event.message)) return;
         if (event.channel === null && CLOCK_OFF.test(event.message) && kept?.intent && !screen.view?.member) joinSoon(c);
         screen.notice = event.message;
@@ -8231,7 +8242,7 @@ const HOST_STATE_AGAIN_MS = 60_000;
 /// 0.11 refuses, and nothing shows.
 function askHostState() {
   const c = saved?.home ? conns.get(saved.home) : undefined;
-  if (!ownsServer(c) || !c.signedIn || !c.session || Date.now() - (c.hostStateAsked ?? 0) < (c.hostStateDue ? HOST_STATE_AGAIN_MS : HOST_STATE_MS)) return;
+  if (!(ownsServer(c) || administersServer(c)) || !c.signedIn || !c.session || Date.now() - (c.hostStateAsked ?? 0) < (c.hostStateDue ? HOST_STATE_AGAIN_MS : HOST_STATE_MS)) return;
   c.hostStateAsked = Date.now();
   c.hostStateDue = false;
   c.session.fetch_host_state(Date.now());
@@ -8244,6 +8255,38 @@ setInterval(askHostState, 60_000);
 function ownsServer(c: Conn | undefined): c is Conn {
   const view = !c || c.community ? null : c.screen.view;
   return !!view?.community?.members.some((m) => m.id === view.me && m.owner);
+}
+
+/// Whether this account is another administrator of that community.
+function administersServer(c: Conn | undefined): c is Conn {
+  const community = !c || c.community ? null : c.screen.view?.community;
+  return !!community && !ownsServer(c) && (BigInt(community.permissions) & P.administrator) !== 0n;
+}
+
+/// Has the machine of this account's own server do `wish`, or say anew how it
+/// is. Fails with what the server says to it.
+async function askHost(wish?: "backup" | "update") {
+  const c = saved?.home ? conns.get(saved.home) : undefined;
+  if (!ownsServer(c)) return;
+  if (!c.signedIn || !c.session) throw new Problem("Your server can't be reached right now.");
+  c.hostStateAsked = Date.now();
+  if (!wish) {
+    c.session.fetch_host_state(Date.now());
+    flush(c);
+    return;
+  }
+  const { session } = c;
+  const refused = await new Promise<string | null>((done) => {
+    const late = setTimeout(() => c.hostWish?.("Your server didn't answer. Look again in a moment."), 15_000);
+    c.hostWish = (why) => {
+      clearTimeout(late);
+      c.hostWish = undefined;
+      done(why);
+    };
+    session.ask_host(wish === "update", Date.now());
+    flush(c);
+  });
+  if (refused) throw new Problem(refused);
 }
 
 function homeScreen(): HomeScreen | null {
@@ -8333,6 +8376,7 @@ function homeScreen(): HomeScreen | null {
     heardKeys: saved.heardKeys === true,
     // One listed again since it was signed out is shown as listed only.
     ...(ownsServer(home) && home.hostState ? { hostState: named(home, home.hostState) } : {}),
+    ...(administersServer(home) && home.needsOwner ? { needsOwner: { owner: home.screen.view!.community!.members.find((m) => m.owner)?.name ?? "" } } : {}),
     ...(passwordKnown === false && !movedTo() ? { noPassword: true } : {}),
     signedOut: signedOut.filter((d) => !info(keysOf(saved!).document).devices.some((l) => l.device === d.device)),
     notice: homeNotice,
@@ -16146,6 +16190,9 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       push();
       return c.screen.failures === failures;
     }
+    case "hostState":
+      await askHost(request.wish);
+      return null;
     case "changeLostRead": {
       const place = request.key ?? on ?? active;
       lostRead(place, request.text);

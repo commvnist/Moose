@@ -42,12 +42,13 @@ import { DeleteAccount, SignOut } from "./SignIn";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { SettingsSurface, type Section } from "./ui/SettingsSurface";
 import { Choice, VoiceSettingsSection } from "./VoiceSettings";
+import { YourServer } from "./YourServer";
 
 /// Told when this device's lock settings change, so the idle lock reads
 /// them again.
 export const LOCK_CHANGED = "moose-lock-changed";
 
-type Name = "profile" | "account" | "privacy" | "appearance" | "notifications" | "voice" | "emoji" | "shortcuts";
+type Name = "profile" | "account" | "privacy" | "appearance" | "notifications" | "voice" | "emoji" | "shortcuts" | "server";
 /// A section, or a part of the page Privacy and security.
 type Place = Name | Part;
 const PARTS: Record<Part, true> = { keys: true, device: true, devices: true, reach: true, others: true, stricter: true };
@@ -109,6 +110,7 @@ export function OwnSettings({ screen }: { screen: Screen }) {
     },
     { id: "voice", name: "Voice and video", body: <VoiceSettingsSection /> },
     { id: "emoji", name: "Emoji", body: <CustomEmojiSettings /> },
+    ...(home?.hostState ? [{ id: "server", name: "Your server", body: <YourServer state={home.hostState} /> }] : []),
     // Not where there are no keys to press.
     ...(matchMedia("(any-pointer: fine)").matches ? [{ id: "shortcuts", name: "Shortcuts", body: <ShortcutsList /> }] : []),
   ];

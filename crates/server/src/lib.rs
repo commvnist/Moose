@@ -6,6 +6,7 @@
 //! serves the gateway every device connects to.
 
 pub mod account;
+pub mod asks;
 pub mod budget;
 pub mod bus;
 pub mod calls;
@@ -56,6 +57,7 @@ pub mod shares;
 pub mod spaces;
 pub mod status;
 pub mod tickets;
+pub mod trouble;
 mod turns;
 pub mod uploaders;
 pub mod web;
@@ -1006,6 +1008,7 @@ pub async fn serve(
     });
     let files = tokio::spawn(open_files::watch());
     let watching = tokio::spawn(health::watch(app.clone()));
+    let troubled = tokio::spawn(trouble::watch(app.clone()));
     let reading = tokio::spawn(servers::read_keys(app.clone()));
     let greeting = tokio::spawn(doors::follow(app.clone()));
     // Streams never finish by themselves: they end as the server stops,
@@ -1040,6 +1043,7 @@ pub async fn serve(
     networking.abort();
     load.abort();
     watching.abort();
+    troubled.abort();
     reading.abort();
     greeting.abort();
     pushing.abort();
