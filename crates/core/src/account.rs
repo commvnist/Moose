@@ -113,6 +113,43 @@ pub fn verify_session_proof(
     device.verify(Purpose::SessionProof, &signed).map(|_| ())
 }
 
+/// What a device signs as its person says who some sign-ins were, for all of
+/// the account's devices: the account's server, the device's key and the
+/// server's own numbers of the notices. A session's bearer token alone, which
+/// may have been stolen, answers for nobody else. A host holds no NUL, and the
+/// rest is of fixed lengths.
+fn notice_answer_body(server: &Host, device: &PublicKey, notices: &[i64]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(server.as_str().len() + 33 + 8 * notices.len());
+    body.extend_from_slice(server.as_str().as_bytes());
+    body.push(0);
+    body.extend_from_slice(device.as_bytes());
+    for notice in notices {
+        body.extend_from_slice(&notice.to_be_bytes());
+    }
+    body
+}
+
+/// Signs the answer to `notices` (see [`notice_answer_body`]); returns the
+/// 64-byte signature.
+pub fn sign_notice_answer(device: &SigningKey, server: &Host, notices: &[i64]) -> Vec<u8> {
+    let body = notice_answer_body(server, &device.public(), notices);
+    device.sign(Purpose::NoticeAnswer, body).signature
+}
+
+/// Checks that `device` signed the answer to exactly `notices` at `server`.
+pub fn verify_notice_answer(
+    device: &PublicKey,
+    signature: &[u8],
+    server: &Host,
+    notices: &[i64],
+) -> Result<(), KeyError> {
+    let signed = Signed {
+        body: notice_answer_body(server, device, notices),
+        signature: signature.to_vec(),
+    };
+    device.verify(Purpose::NoticeAnswer, &signed).map(|_| ())
+}
+
 /// What an account's recovery key orders its home to do, and to what.
 #[derive(Clone, Copy, Debug)]
 pub enum RecoveryOrder<'a> {
@@ -370,6 +407,25 @@ mod tests {
         // A name cannot run into the host: "a" at "b.example\0c" isn't
         // "a\0..." at another host, since neither part may hold a NUL.
         assert!(Host::parse("chat.example\0ana").is_err());
+    }
+
+    #[test]
+    fn an_answer_to_notices_counts_for_those_there_and_for_its_device_only() {
+        let (device, other) = (SigningKey::generate(), SigningKey::generate());
+        let server = Host::parse("chat.example").unwrap();
+        let signature = sign_notice_answer(&device, &server, &[3, 4]);
+        let check = |by: &SigningKey, at: &str, notices: &[i64]| {
+            verify_notice_answer(&by.public(), &signature, &Host::parse(at).unwrap(), notices)
+        };
+        assert_eq!(check(&device, "chat.example", &[3, 4]), Ok(()));
+        for (by, at, notices) in [
+            (&other, "chat.example", &[3, 4][..]),
+            (&device, "b.example", &[3, 4]),
+            (&device, "chat.example", &[3]),
+            (&device, "chat.example", &[4, 3]),
+        ] {
+            assert_eq!(check(by, at, notices), Err(KeyError::BadSignature));
+        }
     }
 
     #[test]

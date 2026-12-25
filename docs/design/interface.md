@@ -18,6 +18,7 @@ In the sidebar, every leading icon is centred on one line and every count or but
 | Settings, yours or a community's or channel's | `SettingsSurface` | The same frame each time: sections at the left, one at the right. It keeps its size. On a phone it fills the screen, the list first, then a section with a back arrow |
 | A few things to pick from, or more about what was pressed | `Popover` | Beside what opened it, on the side with room |
 | What is wrong now: offline, a server gone | A banner (`.banner`) | Under the page's header. Plain, with no filled button |
+| What stands until something ends it: a question about a sign-in, a move, a full disk | `useNotice` (`notices.ts`) | One at a time over the app, in the order of `ORDER`: what is stopped or lost now, then what only the person can answer, then tips. All of them, on the page Privacy and security |
 | What is left to set up | The card at the foot of the lists (`Setup.tsx`) | Never over a conversation |
 
 ## What a button's look means
@@ -150,6 +151,8 @@ The mark stands for the app, not for a place in it: on the sign-in and setup pag
 | Working | The button says so and holds. A page that waits says for what |
 | Failed | `Notice kind="error"` beside what failed: what happened, then what to do. What was typed stays |
 | Not as it should be | `Notice kind="warning"` |
+| Still to come, as a name whose key this device lacks | A grey bar (`NameHere`), and one line that says what brings it |
+| How the account is protected | The first line of Privacy and security (`protection.ts`): "You're protected", or the one thing to do, or what couldn't be checked. Never the first while anything is unknown |
 | Done, and the screen doesn't show it | `say("…")`, for a moment at the window's foot |
 | Nothing here yet | One line: what will be here, and how to start |
 | Offline | One line over the messages, which moves nothing. Reading and writing go on, and what is written waits with a clock; what can't be done is off, with the reason |

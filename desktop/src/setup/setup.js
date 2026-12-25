@@ -42,7 +42,7 @@ form.addEventListener("submit", async (event) => {
   const linking = linkingAt(input.value);
   if (linking) {
     return say(
-      `That link is for a device that is already signed in: open it there, or paste it there under Settings › Devices › Link a device. To sign in on this one, type ${linking} here and choose "Use a signed-in device".`,
+      `That link is for a device that is already signed in: open it there, or paste it there under Settings › Privacy and security › Link a device. To sign in on this one, type ${linking} here and choose "Use a signed-in device".`,
     );
   }
   const server = typedServer(input.value);
