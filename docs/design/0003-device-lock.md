@@ -144,7 +144,7 @@ Four more ways wrap `K`, beside those above:
 
 - `system`: under a random secret that the store seals. It opens with nothing asked.
 - `system-pin`: under HKDF of the PIN's Argon2id output and that secret, for a PIN of digits: a copy of the files can't be used to guess it.
-- `finger`: under HKDF of a random secret that opens only with a finger or face the phone calls strong, in the Android app, beside a PIN or password. The secret is sealed by a key of the Android Keystore that wants the finger for each use and is void once a finger is added or removed; the PIN then opens as before, and the way goes from the lock. It goes too whenever `K` is renewed. With remote wipe on it is one more proof at the home.
+- `finger`: under HKDF of a random secret that opens only with a finger or face the phone calls strong, in the Android app, beside a PIN or password. The secret is sealed by a key of the Android Keystore that wants the finger for each use and is void once a finger or face is added to the phone, or all are removed; the PIN then opens as before, and the way goes from the lock. It goes too whenever `K` is renewed. With remote wipe on it is one more proof at the home.
 - `account`: under a random secret in the account's vault, item `device-key/<32 hex>`, which the account's password opens. The device keeps a copy sealed under `K`, and puts it back where the vault lost it or has an older one.
 
 The sealed secret is in the lock once, as `lock.system = {blob, hash, next?: {blob, run}}`. When the store asks for it to be sealed anew, the new blob waits as `next` and takes the other's place once it opened in another run of the app.

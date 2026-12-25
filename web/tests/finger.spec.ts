@@ -94,6 +94,16 @@ test("dismissed, or after too many tries, the PIN opens it", async ({ page }) =>
   expect(await asked(page, "lockFinger")).toEqual([]);
 });
 
+test("while the phone still asks for the finger, the PIN opens it", async ({ page }) => {
+  await open(page, {}, locked);
+  await expect.poll(() => calls(page)).toEqual(["open +/8"]);
+  await expect(page.getByRole("button", { name: "Unlock with your finger or face" })).toBeDisabled();
+  await page.getByLabel("Your PIN").fill("123456");
+  await page.getByRole("button", { name: "Unlock", exact: true }).click();
+  await opened(page);
+  expect(await asked(page, "unlock")).toEqual([{ op: "unlock", pin: "123456" }]);
+});
+
 test("once the phone's fingers changed, only the PIN opens it, and the lock forgets the finger", async ({ page }) => {
   await open(page, { says: [{ error: "changed" }] }, locked);
   await expect(page.getByText("Your fingerprints changed. Use your PIN or password.")).toBeVisible();

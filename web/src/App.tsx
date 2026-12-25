@@ -1226,6 +1226,9 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
   // Until the phone says that it never opens again: then it goes from the
   // lock too, with the PIN that opens it.
   const [sealed, setSealed] = useState(finger && locked.finger?.sealed);
+  // While Android asks for the finger the PIN can be typed too; whichever comes first opens it.
+  const [fingering, setFingering] = useState(false);
+  const typed = useRef(false);
   const open = (request: { op: "unlock"; pin: string } | { op: "unlock"; prf: string } | { op: "unlock"; finger: string }) =>
     client
       .request<Opened & { wrongTries: number; totalTries: number }>(request)
@@ -1246,6 +1249,7 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
       .catch((err: Error) => {
         if (err instanceof WorkerError && err.code === "GONE") setGone(err.message);
         else setError(err.message);
+        typed.current = false;
         setPin("");
         setBusy(false);
       });
@@ -1253,6 +1257,7 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
     e.preventDefault();
     setBusy(true);
     setError(null);
+    typed.current = true;
     void open({ op: "unlock", pin });
   };
   const unlockWithPasskey = () => {
@@ -1275,15 +1280,20 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
   };
   const unlockWithFinger = () => {
     if (!finger || !sealed) return;
-    setBusy(true);
+    setFingering(true);
     setError(null);
     finger.open(sealed).then(
-      (opened) => open({ op: "unlock", finger: opened }),
+      (opened) => {
+        setFingering(false);
+        if (typed.current) return;
+        setBusy(true);
+        void open({ op: "unlock", finger: opened });
+      },
       (err: Error) => {
+        setFingering(false);
         // Dismissed, the PIN below is what is left.
         if (!(err instanceof NoFinger && err.cancelled)) setError(err.message);
         if (err instanceof NoFinger && err.changed) setSealed(null);
-        setBusy(false);
       },
     );
   };
@@ -1366,7 +1376,7 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
       )}
       <div className="stack sign-in">
         {sealed && (
-          <button type="button" className="primary" onClick={unlockWithFinger} disabled={busy}>
+          <button type="button" className="primary" onClick={unlockWithFinger} disabled={busy || fingering}>
             Unlock with your finger or face
           </button>
         )}
