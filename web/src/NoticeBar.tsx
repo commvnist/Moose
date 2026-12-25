@@ -1,7 +1,7 @@
 // The one notice shown over the app, and how a notice looks and is answered,
 // there and on the Privacy and security page.
 
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { afterCard, notices, useShownNotice, type NoticeAction, type NoticeItem } from "./notices";
 import { say } from "./ui/Notice";
 
@@ -45,11 +45,26 @@ export function NoticeDialogs() {
 export function NoticeBar() {
   const item = useShownNotice();
   const text = typeof item?.text === "string" ? item.text : null;
-  // Said anew where its words changed.
-  useEffect(() => item?.onShown?.(), [item?.id, text]);
+  const bar = useRef<HTMLDivElement>(null);
+  // Some are said only once, so one counts as shown only when nothing hides
+  // it, such as a dialog that fills a phone. Said anew where its words changed.
+  useEffect(() => {
+    const shown = item?.onShown;
+    if (!shown) return;
+    const look = () => {
+      const at = bar.current?.getBoundingClientRect();
+      if (!at || document.visibilityState !== "visible") return;
+      if (!bar.current!.contains(document.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2))) return;
+      clearInterval(timer);
+      shown();
+    };
+    const timer = setInterval(look, 500);
+    look();
+    return () => clearInterval(timer);
+  }, [item?.id, text]);
   if (!item) return null;
   return (
-    <div className={afterCard(item) ? "banner waits" : "banner"} role="region" aria-label={item.name}>
+    <div ref={bar} className={afterCard(item) ? "banner waits" : "banner"} role="region" aria-label={item.name}>
       <p role={item.level === "act" ? "alert" : "status"}>{item.text}</p>
       <NoticeAnswers key={item.id} item={item} over />
     </div>

@@ -113,6 +113,7 @@ const MOST_KEPT = 200;
 const domainOf = (address: string) => address.slice(address.lastIndexOf("@") + 1);
 /// Whose doing a doubt is, for how many they may cause.
 const causeOf = (from: Source) => (from.kind === "home" ? "" : `${from.root} ${from.member}`);
+const byHome = (d: Pick<KeyDoubt, "from">) => d.from.kind === "home";
 
 export class KeyChecks {
   /// What was judged, by the two pairs of keys, and until when it holds: a
@@ -157,6 +158,35 @@ export class KeyChecks {
   async claims(claims: Claim[]) {
     for (const { address, held, place, root, placeName, member, name } of claims) {
       await this.look(address, held, { kind: "place", place, root, placeName, member, name });
+    }
+  }
+
+  /// Looks again at what waits for a home's answer, whatever that home or
+  /// anybody shows meanwhile: a home that keeps the statement back, or names
+  /// another key each time, is told of in the end.
+  again(): Promise<void> {
+    return (this.running = this.running.then(() => this.lookAgain()).catch((e: unknown) => console.warn("moose: a key wasn't looked at again:", e)));
+  }
+
+  private async lookAgain() {
+    for (const { address, held, seen, from } of this.hooks.doubts().filter((d) => !d.done && !d.shown)) {
+      const known = () => this.hooks.pins().find((p) => p.address === address);
+      const pin = known();
+      // Their chat may not be open yet.
+      if (!pin) continue;
+      // Known by another key meanwhile.
+      const still = () => known()?.identity === held.key;
+      if (!still()) {
+        this.settled(address, seen);
+        continue;
+      }
+      const pair = JSON.stringify([held, seen]);
+      const before = this.judged.get(pair);
+      const fresh = before && before.until > this.hooks.now();
+      const verdict = fresh ? before.verdict : await this.judge(held, seen, [domainOf(address), ...(pin.homes ?? [])]);
+      if (!fresh) this.judged.set(pair, { verdict, until: this.hooks.now() + ASK_AGAIN });
+      if (!still() || verdict === "same" || verdict === "moved") this.settled(address, seen);
+      else this.doubt({ ...pin, held }, seen, from, verdict === "differs");
     }
   }
 
@@ -229,28 +259,39 @@ export class KeyChecks {
   private doubt(pin: Pin & { held: HeldKey }, seen: HeldKey, from: Source, sure: boolean) {
     const now = this.hooks.now();
     const doubts = this.hooks.doubts();
-    const here = doubts.filter((d) => d.address === pin.address);
-    const same = here.find((d) => d.seen.key === seen.key && d.seen.recovery === seen.recovery && d.held.key === pin.held.key);
-    if (same) {
-      // Asked again just now, and still no answer after days of asking.
-      const shown = same.shown || sure || now - same.at >= UNANSWERED_FOR;
-      const source = from.kind === "home" ? from : same.from;
-      if (same.done || (same.shown === shown && same.from.kind === source.kind)) return;
-      return this.hooks.keep(doubts.map((d) => (d === same ? { ...d, shown, from: source } : d)));
-    }
-    // One at a time for an address; the next comes once that is answered. What
-    // their home says weighs more than what a member does.
-    const outweighs = (d: KeyDoubt) => sure && from.kind === "home" && d.from.kind !== "home";
-    if (here.some((d) => !d.done && (d.shown || !sure) && !outweighs(d))) return;
-    // Someone in a direct chat who takes on one address after another.
-    if (doubts.some((d) => !d.done && d.held.key === pin.held.key && d.address !== pin.address)) return;
+    const home = from.kind === "home";
     const cause = causeOf(from);
-    if (cause && doubts.filter((d) => !d.done && causeOf(d.from) === cause).length >= MOST_OPEN_EACH) return;
+    const { address, name, held } = pin;
+    const here = doubts.filter((d) => d.address === address);
+    // What was answered of a member's word says nothing of the home's.
+    const covers = (d: KeyDoubt) => !home || !d.done || byHome(d);
+    const same = here.find((d) => d.seen.key === seen.key && d.seen.recovery === seen.recovery && d.held.key === held.key && covers(d));
+    if (same?.done) return;
+    if (same?.shown) {
+      if (home && !byHome(same)) this.hooks.keep(doubts.map((d) => (d === same ? { ...d, from } : d)));
+      return;
+    }
     // One who was answered for this address, and now shows yet another key.
     if (cause && here.some((d) => d.done && causeOf(d.from) === cause)) return;
-    const { address, name, held } = pin;
-    const kept = doubts.filter((d) => d.done || d.address !== address);
-    this.hooks.keep([...kept, { address, name, held, seen, from, at: now, shown: sure }].slice(-MOST_KEPT));
+    // What waits already for the same source's sake, whatever key it named.
+    const waiting = here.filter((d) => !d.done && !d.shown && (d === same || causeOf(d.from) === cause));
+    const others = here.filter((d) => !d.done && !waiting.includes(d));
+    // One at a time for an address, and beside it what is asked of its home;
+    // the next comes once that is answered.
+    if (!home && others.some((d) => d.shown || (!sure && !byHome(d)))) return;
+    if (waiting.length === 0) {
+      // Someone in a direct chat who takes on one address after another.
+      if (doubts.some((d) => !d.done && d.held.key === held.key && d.address !== address)) return;
+      if (cause && doubts.filter((d) => !d.done && causeOf(d.from) === cause).length >= MOST_OPEN_EACH) return;
+    }
+    const at = Math.min(now, ...waiting.map((d) => d.at));
+    const due = sure || now - at >= UNANSWERED_FOR;
+    // What their home says weighs more than what a member does.
+    const shown = due && !others.some((d) => d.shown && !(sure && !byHome(d)));
+    const [was] = waiting;
+    if (was && waiting.length === 1 && was === same && was.shown === shown && was.from.kind === from.kind) return;
+    const left = doubts.filter((d) => !waiting.includes(d) && !(shown && others.includes(d) && (home || !byHome(d))));
+    this.hooks.keep([...left, { address, name, held, seen, from, at, shown }].slice(-MOST_KEPT));
   }
 
   /// What `claims` and the friends at `address` show, where the answer `seen`

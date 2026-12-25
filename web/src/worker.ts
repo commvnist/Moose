@@ -9215,6 +9215,7 @@ async function checkKeys() {
   if (!saved) return;
   findOtherPins();
   await keyChecks.claims(claimsOf([...new Set([...shownFriends(), ...otherPins].map((p) => p.address))]));
+  await keyChecks.again();
 }
 
 /// Stops an adding whose answer names another key than this account's friend
@@ -9227,7 +9228,8 @@ async function nobodyElse(who: Found, anyway: boolean) {
   // What was answered may be from before they changed their keys.
   const now = await answerOf(who.address, true);
   if (now.identity !== who.identity) throw new Problem(`${who.address} has just changed. Try again.`);
-  against = (await keyChecks.against(who.address, now.held, claimsOf([who.address]))) ?? against;
+  against = await keyChecks.against(who.address, now.held, claimsOf([who.address]));
+  if (!against) return;
   const { shows, sure } = against;
   const home = domainOf(who.address);
   const problem = new Problem(
@@ -15913,9 +15915,21 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       await retrySend(request.key);
       return null;
     case "discard": {
-      const screen = sessionOf(request.conversation ?? active)?.screen;
-      // Only one that failed: the engine still sends the others.
-      if (screen?.pending.some((p) => p.key === request.key && !p.failed)) return null;
+      const at = sessionOf(request.conversation ?? active);
+      const screen = at?.screen;
+      // The engine still sends one that didn't fail, but for one that waits
+      // for the server's answer (`awaitsServer`).
+      if (at && screen?.pending.some((p) => p.key === request.key && !p.failed)) {
+        const kept = unsent.get(request.key);
+        const done = kept?.request.sendId && at.session.take_back(unb64(kept.request.sendId));
+        if (!done) return null;
+        saver.found([{ place: kept.where, text: b64(done) }]);
+        screen.pending = screen.pending.filter((p) => p.key !== request.key);
+        settled(request.key, "removed");
+        at.flush();
+        push();
+        return null;
+      }
       if (screen) screen.pending = screen.pending.filter((p) => p.key !== request.key);
       if (await claim(request.key, true)) settled(request.key, "removed");
       else drop(request.key);

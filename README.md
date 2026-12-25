@@ -390,8 +390,12 @@ getting over a power cut or a full disk.
   it: then it is only signed out.
 - **Who can read** is decided by a log of community changes that members
   sign, which the server and every app replay with the same code. A server
-  can't make itself or anyone else a reader, and apps detect a server that
-  hides changes from them. Members allowed to read history get it from
+  can't make itself or anyone else a reader. Apps find out that a server
+  hides changes from them as soon as a message or a device of somebody who
+  knows of the change reaches them. If it hides those too, a removed member
+  may still read what is written in groups and private channels: after a week
+  without anybody in charge you are asked before you send, and after each
+  further week again. Members allowed to read history get it from
   other members' devices, not from the server.
 - **Calls** go through LiveKit, which forwards frames it can't decrypt: each
   call has its own MLS group, and frame keys come from it.
