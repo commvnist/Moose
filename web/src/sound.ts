@@ -9,7 +9,7 @@ import { ascii, type Bytes, bytesOf, need, viewOf } from "./bytes";
 export function tagged(b: Bytes): Bytes[] {
   const v = viewOf(b);
   let from = 0;
-  let end = b.length;
+  const end = b.length;
   const is = (at: number, what: string) => at >= from && ascii(b, at, what.length) === what;
   for (;;) {
     if (is(from, "ID3") && from + 10 <= end) {
@@ -21,33 +21,55 @@ export function tagged(b: Bytes): Bytes[] {
     else break;
     need(from < end);
   }
+  const sound = b.subarray(from, beforeNotes(b, from));
+  if (ascii(sound, 0, 4) === "fLaC") return flac(sound);
+  need(sound[0] === 0xff && (sound[1] & 0xe0) === 0xe0 && !notedWithin(sound));
+  return [sound];
+}
+
+/// Where the sound ends that starts at `from`: before the notes put after it.
+function beforeNotes(b: Uint8Array, from: number): number {
+  let end = b.length;
+  const is = (at: number, what: string) => at >= from && ascii(b, at, what.length) === what;
   for (;;) {
+    end = beforeRoom(b, from, end);
     if (is(end - 128, "TAG")) end -= is(end - 355, "TAG+") ? 355 : 128;
-    else if (is(end - 32, "APETAGEX")) end -= v.getUint32(end - 20, true) + (b[end - 9] & 0x80 ? 32 : 0);
+    else if (is(end - 32, "APETAGEX")) end -= viewOf(b).getUint32(end - 20, true) + (b[end - 9] & 0x80 ? 32 : 0);
     else if (is(end - 10, "3DI")) end -= 20 + ((b[end - 4] << 21) | (b[end - 3] << 14) | (b[end - 2] << 7) | b[end - 1]);
     else if (is(end - 9, "LYRICS200")) end -= Number(ascii(b, end - 15, 6)) + 15;
     else if (is(end - 9, "LYRICSEND")) {
       const at = ascii(b, Math.max(from, end - 5100), Math.min(5100, end - from)).lastIndexOf("LYRICSBEGIN");
       need(at >= 0);
       end = Math.max(from, end - 5100) + at;
-    } else break;
+    } else return end;
     need(end > from);
   }
-  const sound = b.subarray(from, end);
-  if (ascii(sound, 0, 4) === "fLaC") return flac(sound);
-  need(sound[0] === 0xff && (sound[1] & 0xe0) === 0xe0 && !notedWithin(sound));
-  return [sound];
+}
+
+/// Where the notes before `end` end, if only empty room some apps leave stands
+/// after them; else `end`. They can end in up to 125 empty bytes of their own.
+function beforeRoom(b: Uint8Array, from: number, end: number): number {
+  if (b[end - 1] !== 0) return end;
+  let filled = end;
+  while (filled > from && b[filled - 1] === 0) filled--;
+  const is = (at: number, what: string) => at >= from && ascii(b, at, what.length) === what;
+  for (let to = Math.min(end, filled + 125); to >= filled; to--) {
+    if ((is(to - 128, "TAG") && !is(to - 131, "APETAGEX")) || is(to - 32, "APETAGEX") || is(to - 10, "3DI") || is(to - 9, "LYRICS200") || is(to - 9, "LYRICSEND")) return to;
+  }
+  return end;
 }
 
 /// Whether notes stand in the middle, as where files were joined.
 function notedWithin(b: Uint8Array): boolean {
   const is = (at: number, what: string) => ascii(b, at, what.length) === what;
   for (let at = 0; at + 10 <= b.length; at++) {
-    // "I", "A", "L" and "T"; looked at closer only where one stands.
+    // "I", "A", "L", "f" and "T"; looked at closer only where one stands.
     const first = b[at];
     if (first === 0x49 && is(at, "ID3") && b[at + 3] < 5 && b[at + 3] > 1 && b.subarray(at + 6, at + 10).every((n) => n < 128)) return true;
     if (first === 0x41 && is(at, "APETAGEX")) return true;
     if (first === 0x4c && is(at, "LYRICSBEGIN")) return true;
+    // Another FLAC, with notes of its own.
+    if (first === 0x66 && is(at, "fLaC")) return true;
     // Words alone, for as long as such notes are.
     if (first === 0x54 && is(at, "TAG") && at + 128 <= b.length && b.subarray(at + 3, at + 127).every((n) => n === 0 || n >= 32)) return true;
   }
@@ -75,8 +97,9 @@ export function flac(b: Bytes): Bytes[] {
     if (last) {
       need(kept.length > 0 && (kept[0][0] & 0x7f) === 0 && b[at] === 0xff);
       kept.at(-1)![0] |= 0x80;
-      const tail = b.length >= 128 && ascii(b, b.length - 128, 3) === "TAG" ? 128 : 0;
-      kept.push(b.subarray(at, b.length - tail));
+      const sound = b.subarray(at, beforeNotes(b, at));
+      need(!notedWithin(sound));
+      kept.push(sound);
     }
   }
   return [bytesOf("fLaC"), ...kept];

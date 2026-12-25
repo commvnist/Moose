@@ -48,6 +48,9 @@ account in the Android app, update the app and both servers.
   A QuickTime film with sound compressed as was usual then (IMA 4:1, MACE)
   can say its sound is longer than it is, and what a camera or a program wrote
   after it stayed in the file. The app now says it can't clean such a film.
+- **"Remove hidden data" takes out the notes at the end of any FLAC,** also where
+  they aren't the very last thing in the file. MP3 and AAC files with empty room
+  after such notes are cleaned too, where the app used to say it couldn't.
 - A device that signs in by a device that is still signed in is always named in
   the notice your other devices show, also when the server stopped just then.
 

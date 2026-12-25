@@ -302,6 +302,15 @@ test("sound loses its notes and sounds the same", async ({ page }) => {
   expect((await clean(noted, "audio/mpeg")).equals(frames)).toBe(true);
   const foot = cat(id3, text("3DI\x04\0\x10"), id3.subarray(6, 10));
   expect((await clean(cat(frames, foot, v1), "audio/mpeg")).equals(frames)).toBe(true);
+  // Some apps leave empty room after the notes, which can end in empty bytes themselves.
+  const short = cat(text(`TAG${SECRET}`), Buffer.alloc(125 - SECRET.length));
+  const ends = { v1, short, ape: cat(text(SECRET), ape(0)), lyrics, foot, two: cat(ape(0xa0), text(SECRET), ape(0x80), short) };
+  for (const room of [1, 3, 126, 5000])
+    for (const [name, notes] of Object.entries(ends))
+      expect((await clean(cat(frames, notes, Buffer.alloc(room)), "audio/mpeg")).length, `${name}, ${room}`).toBe(frames.length);
+  // Empty bytes that belong to the sound stay.
+  const quiet = cat(frames, Buffer.alloc(300));
+  expect((await clean(quiet, "audio/mpeg")).equals(quiet)).toBe(true);
   // Files that were joined have notes in the middle.
   for (const notes of [id3, v1]) await expect(clean(cat(frames, notes, frames), "audio/mpeg")).rejects.toBeInstanceOf(Uncleanable);
 
@@ -311,6 +320,9 @@ test("sound loses its notes and sounds the same", async ({ page }) => {
   const kept = cat(text("fLaC"), block(0x80, info), frames);
   expect((await clean(flac, "audio/flac")).equals(kept)).toBe(true);
   expect((await clean(cat(id3, flac, v1), "audio/flac")).equals(kept)).toBe(true);
+  for (const notes of [cat(v1, Buffer.alloc(7)), short, cat(ape(0xa0), text(SECRET), ape(0x80)), cat(lyrics, v1), foot])
+    expect((await clean(cat(flac, notes), "audio/flac")).equals(kept)).toBe(true);
+  for (const after of [cat(id3, frames), cat(v1, frames), flac]) await expect(clean(cat(flac, after), "audio/flac")).rejects.toBeInstanceOf(Uncleanable);
 });
 
 /// The sound in a WebM of Opus: its head, and each packet.
