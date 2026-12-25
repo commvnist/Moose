@@ -4751,7 +4751,7 @@ function Conversation({
         </Dialog>
       )}
       {heldBack === "approval" && !channel.canSend && (
-        <p className="slowmode muted">You can read now. You can write once a moderator approves you. They can see that you're waiting.</p>
+        <p className="slowmode muted">You can read now, and write once a moderator approves you. They can see that you're waiting.</p>
       )}
       {maySend && channel.slowmode > 0 && (
         <p className="slowmode muted" role="status">

@@ -809,7 +809,7 @@ function Copies({
 const LEVELS: [Verification, string, string][] = [
   ["none", "None", "New members can send and speak at once."],
   ["wait", "Wait 10 minutes", "New members can read at once, and send or speak 10 minutes after joining."],
-  ["approval", "Approval", "New members can read, and send or speak once a moderator approves them. Everyone here now is approved."],
+  ["approval", "Approval", "Newcomers can read every channel that isn't private right away. They can write and speak once a moderator approves them. Everyone here now is approved."],
 ];
 
 /// Verification for new members and the automod rules.
@@ -1803,7 +1803,7 @@ export function MemberCard({
         {member.unverified && (
           <Notice kind="warning" still>
             {community.verification === "approval"
-              ? "New member: can read, and can send or speak once approved."
+              ? "New member: can already read the channels that aren't private, and can write and speak once approved."
               : `New member: can send or speak from ${time(member.joinedAt + 600)}.`}
           </Notice>
         )}
