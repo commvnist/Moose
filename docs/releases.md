@@ -274,31 +274,30 @@ fills up. The Android app goes by that rule (`Room.java`, and
    the last release if there is one, and `moose-windows-x64.exe` on Windows. In
    each, open the app, sign in and send a message. No check does this: they run
    the desktop app on Linux only, and build the Android app without opening it.
-5. From 0.16 on, apps and servers install this by themselves, three days after
-   they first see it; on Windows the app downloads it then and asks. To stop a release, delete it and its files from the page
-   within that time: a newer one alone doesn't stop it.
-   Files somebody kept can still be offered again: publish a newer version soon.
-   Publish every file in that folder on the tag's GitHub release, with the
+5. Publish every file in that folder on the tag's GitHub release, with the
    changelog's section as its notes, and mark it as the latest release.
    Never publish other files under a version that was published: make a new
-   version.
+   version. Apps and servers that may do so install it three days after they
+   first see it. Until then it can be
+   [taken back](#an-urgent-release-and-one-taken-back).
 6. Rebuild on a second machine with `scripts/verify-release.sh --rebuild`
    before announcing it, so a release that doesn't reproduce is caught by
    its maker.
 
 ### An urgent release, and one taken back
 
-Servers that install new versions at night wait 3 days from when they first see
-one, so that a fault can still be mended. For a weakness that is being used, or
-will be once it is known, make the release with `scripts/release.sh --urgent
-vX.Y.Z`: they then wait 1 day. A server may see only the newest release of a
+Servers that install new versions at night, and apps that get their own updates,
+wait 3 days from when they first see one, so that a fault can still be mended.
+For a weakness that is being used, or will be once it is known, make the release
+with `scripts/release.sh --urgent vX.Y.Z`: they then wait 1 day. A server may see only the newest release of a
 day, so mark any release within 3 days after an urgent one as well.
 
 To take one back, delete the release and its files from the page. Publishing a
 newer one isn't enough: each version waits for itself, and is installed when
 its time comes. A server asks for it each night at its own address, and lets
-it go once the page answers that it isn't there. One that was installed
-already stays; for those, publish a newer version.
+it go once the page answers that it isn't there. Publish a newer version soon
+all the same: one that was installed already stays, and files somebody kept can
+be offered again.
 
 The image is put together from the `release` stage of `deploy/Dockerfile`,
 the one `docker build` makes by default. Its `moosed` and web files are the

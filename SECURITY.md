@@ -64,14 +64,16 @@ server sees is under [Security model](README.md#security-model).
   removed, and hides everybody who knows of it too, lets that member go on
   reading what they write in groups and private channels. After 7 days without
   the owner or two moderators the app asks before it sends. Whoever sends
-  anyway does so for a week, then it asks again; "Never send while nobody in
-  charge has been seen for a week" stops it there
+  anyway does so for a week, then it asks again; "Don't send while nobody in
+  charge is around" stops it there
   ([record 0017](docs/adr/0017-asking-while-nobody-in-charge-is-seen.md)).
 - **A home server that gives a false key for someone** is found out by the
   apps of those who share a community or conversation with that person, knew
   them as a friend before or have their friend link. It isn't found out where
   it lies to one person about somebody they share no place with, or lied to
   everyone from the start and the person is known by lookups there alone.
+  The app can also warn though all is honest, where a friend changed their
+  keys, moved, and their old server is gone for good.
   Compare safety numbers, or use a friend link
   ([record 0016](docs/adr/0016-finding-swapped-keys.md)).
 - **A removed device** still knows the account's keys until its owner uses
@@ -83,6 +85,10 @@ server sees is under [Security model](README.md#security-model).
 - **A suspended account, or a device removed from an account that has had more
   than 100 removed,** could with a changed app still send for up to two hours.
   Removing the person from the community ends that at once.
+- **"Was this you?"** is answered for all your devices by any one that was on
+  the account before that sign-in, also by one in a thief's hands.
+- **"No friend requests from strangers"** only hides them. Such a request still
+  reaches your home server, and may wake your devices.
 - **An unsaved recovery key** can be read on the unlocked device that made it
   for 30 days. After that only the password or passkey opens the copy there.
   Someone with the files of that device, if it isn't locked, can then guess at

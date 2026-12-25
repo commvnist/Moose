@@ -749,7 +749,7 @@ can show it to someone who helps.
 | Someone's right password is refused with "Slow down" | Others are guessing at it. The last 10 places they signed in from can still sign in; a new one can't until it stops, nor can a home connection whose IPv4 address changed | Sign in with a passkey, or go on with a device that is already signed in. |
 | `doctor` says another server changed its key | It was set up anew, or someone else answers under its name | [Ask its owner](other-servers.md#when-another-servers-key-changes) |
 | Someone can't send or get in after a restore | Their app is ahead of the server | [Putting a backup back](#putting-a-backup-back) |
-| You lost the owner's password and every signed-in device | There is no way back into that account yet, also not from the machine | The server runs on, but nobody can manage it as its owner. Now, while you can: sign in on a second device, and give someone you trust a role with Administrator. After a week without the owner, and without two moderators, people are asked before what they write in a private channel is sent. An administrator can make people moderators. If two of your devices made the role at the same moment, delete the one nobody has: Community settings, Roles. |
+| You lost the owner's password and every signed-in device | Only the recovery key, or friends the owner chose for this, bring that account back, and nothing on the machine does | On the sign-in page, choose **Forgot your password?**. Without either, the server runs on, but nobody can manage it as its owner. Now, while you can: save the recovery key, sign in on a second device, and give someone you trust a role with Administrator. After a week without the owner, and without two moderators, people are asked before what they write in a private channel is sent. An administrator can make people moderators. If two of your devices made the role at the same moment, delete the one nobody has: Community settings, Roles. |
 
 **Logs.** `sudo moose logs` shows the server's; add `calls`, `database` or
 `https` for the other parts, and `-f` to go on reading as it writes. Lines
@@ -828,6 +828,10 @@ backup is made. They are kept in `/opt/moose/.env`.
 | `MOOSE_NETWORK_BANS` | `false` | Whether a ban also holds the network last connected from; keeps members' addresses for 30 days |
 | `MOOSE_PROCESSES` | `1` | How many server processes share the load |
 | `MOOSE_MEMORY_MB` | a fifth of the machine's, when installed | The most memory each part of the server (database, server process, call server, web server) may take, in MB. After adding memory to the machine, raise it |
+| `MOOSE_BACKUP_TIME` | `03:30` | When it is backed up each night, by the machine's clock; within half an hour after |
+| `MOOSE_BACKUP_WEEKS` | `4` | How many weeks back one backup of each week is kept, 1 to 104 |
+| `MOOSE_UPDATE_DAYS` | `3` | How many days a new version waits before it is installed at night, 1 to 30 |
+| `MOOSE_NOTICE_URL` |  | An `https` address of yours that is [told of trouble](#word-to-an-address-of-yours) |
 | `MOOSE_PUBLIC_IP` | where the name points | The address apps send calls to: this machine's public one |
 | `MOOSE_HUB_MOVES` | `true` | Whether conversations may move between this server and others |
 | `MOOSE_REPLICAS` | `true` | Whether this server keeps copies of its members' conversations on other servers |
@@ -986,8 +990,8 @@ someone's inbox, their server can see who sent it, as the item itself says so.
 It also keeps, readable, whose answers and invites each account takes: its
 friends, and for 44 days those it asked. Only by that can it refuse them from
 strangers while the person's apps are closed. Backups
-hold what the server held when they were taken: up to 4 weeks of it here,
-and as long as you keep the copies you make.
+hold what the server held when they were taken: up to 4 weeks of it here
+(`MOOSE_BACKUP_WEEKS`), and as long as you keep the copies you make.
 
 A ban holds the banned person's identity. To also hold, for 30 days, the
 network they last connected from, so that joining from it needs an invite
