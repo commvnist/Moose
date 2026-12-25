@@ -9116,6 +9116,14 @@ async function nobodyElse(who: Found, anyway: boolean) {
   const now = await answerOf(who.address, true);
   if (now.identity !== who.identity) throw new Problem(`${who.address} has just changed. Try again.`);
   against = (await keyChecks.against(who.address, now.held, claimsOf([who.address]))) ?? against;
+/// The address a place open here shows for `identity`, if another than
+/// `address`.
+function shownAddress(identity: string, address: string): string | undefined {
+  const hex = hexOf(identity);
+  const members = sharedPlaces().flatMap(({ place }) => place.screen.view!.community!.members);
+  return members.find((m) => m.identity === hex && m.address !== address)?.address;
+}
+
   const { shows, sure } = against;
   const home = domainOf(who.address);
   throw new Problem(
@@ -9156,16 +9164,33 @@ async function followKeyChanges() {
   const lapsed = (change: (typeof follows)[number]) => now - change.at >= FOLLOW_FOR_MS;
   for (const change of [...follows]) {
     if (done.has(change)) continue;
+    const known = friend?.held?.key === friend?.identity ? friend?.held : undefined;
     if (change.followed) {
       // Followed; only the old key's way into the inbox is left to close.
+    let newHome: string | null = null;
       try {
         await forgetContact(change.old);
+      // They moved home too, and their old one knows nothing of the new key:
+      // the one they say they live at does. Whether it is theirs, only their
+      // recovery key tells, below.
+      const elsewhere = reached < 0 && known && shownAddress(chain[i].next, friend!.address);
+      if (elsewhere && (await verified(elsewhere, chain[i].next))) [reached, newHome] = [i, elsewhere];
         done.add(change);
       } catch (error) {
         console.warn("moose: a friend's old key still reaches this inbox:", error);
         if (lapsed(change)) done.add(change);
       }
       continue;
+    }
+    // Their community and their home say so, but not their recovery key: the
+    // person is asked, and the friend stays as they are.
+    const { held: theirs } = knownHeld(next);
+    if (friend && known) {
+      const homes = [...(friend.homes ?? []), ...(newHome ? [domainOf(newHome)!] : [])];
+      if (!theirs || !(await keyChecks.followable({ ...friend, held: known, homes }, theirs, newHome === null))) {
+        if (lapsed(chain[chain.length - 1])) for (const step of chain) done.add(step);
+        continue;
+      }
     }
     const friend = present(saved.friends).find((f) => f.identity === change.old);
     const ask = saved.asked[change.old];
@@ -9181,6 +9206,7 @@ async function followKeyChanges() {
       const step = follows.find((f) => !f.followed && !done.has(f) && f.old === last.next && !chain.includes(f));
       if (!step) break;
       chain.push(step);
+      if (newHome) await friendMoved(next, newHome);
     }
     let reached = -1;
     for (let i = chain.length - 1; i >= 0 && reached < 0; i--) {
@@ -9200,11 +9226,7 @@ async function followKeyChanges() {
     }
     if (friend) {
       // What was told was sealed to the old key.
-      const { identity: _i, addedAt: _a, removedAt: _r, toldDoor: _t, held, ...fields } = friend;
-      // Their community and their home say so, but not their recovery key:
-      // the person is asked, and the friend stays as they are.
-      const { held: theirs } = knownHeld(next);
-      if (held?.key === friend.identity && theirs && !(await keyChecks.followable({ ...friend, held }, theirs))) continue;
+      const { identity: _i, addedAt: _a, removedAt: _r, toldDoor: _t, held: _h, ...fields } = friend;
       saved.friends = JSON.parse(
         mark_entry(JSON.stringify(saved.friends), "identity", change.old, false, Date.now(), "{}"),
       ) as FriendEntry[];

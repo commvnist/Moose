@@ -293,11 +293,12 @@ export class KeyChecks {
 
   /// Whether the friend at `address`, known as `held`, may be followed to the
   /// key their community and their home name now: only where their recovery
-  /// key signed for it. Where it didn't, the person is told.
-  async followable(pin: Pin & { held: HeldKey }, seen: HeldKey): Promise<boolean> {
+  /// key signed for it. Where it didn't, the person is told, if the home they
+  /// are known at (`theirHome`) says so.
+  async followable(pin: Pin & { held: HeldKey }, seen: HeldKey, theirHome = true): Promise<boolean> {
     const verdict = await this.judge(pin.held, seen, [domainOf(pin.address), ...(pin.homes ?? [])]);
     if (verdict === "same" || verdict === "moved") return true;
-    this.doubt(pin, seen, { kind: "home" }, verdict === "differs");
+    if (theirHome) this.doubt(pin, seen, { kind: "home" }, verdict === "differs");
     return false;
   }
 
