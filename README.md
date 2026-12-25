@@ -407,10 +407,12 @@ getting over a power cut or a full disk.
   and messages that mention someone. The server does learn which members
   and roles a message names, so that it can notify them, and how large
   its files are, roughly. It is told the sender in a channel with slow
-  mode, of a pin, when an app asks for a channel's keys or passes them on
-  (which it keeps no record of since 0.15), and where it runs a version
-  before 0.14 or gives the app no way to send without. By the time and the network address, whoever
-  runs a server can often tell the sender of the others too.
+  mode, of a pin, of a webhook's message that an app passes on, when an app
+  asks for a channel's keys or a part of the member list's log or passes them
+  on (which it keeps no record of since 0.15), and where it runs a version
+  before 0.14 or gives the app no way to send without. By the time and the
+  network address, whoever runs a server can often tell the sender of the
+  others too.
 
   In direct and group conversations the server sees who sends each
   message as it arrives, and uses that to check that they may. It doesn't

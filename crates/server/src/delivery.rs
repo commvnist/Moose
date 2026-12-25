@@ -379,7 +379,8 @@ pub(crate) async fn forget_claims(app: Arc<crate::App>) {
 /// Clears what deleted claims leave behind. Versions before 0.15 wrote the
 /// device itself, which stays in the table's file until its rows are cleared
 /// from it, and as a sample in PostgreSQL's statistics, which an empty table
-/// never replaces.
+/// never replaces. From then on no query and no backup shows it; its bytes in
+/// the statistics' own file go once PostgreSQL uses that room again.
 pub async fn clear_old_claims(pool: &PgPool) -> Result<(), ServerError> {
     sqlx::raw_sql("VACUUM keyring_answers")
         .execute(pool)
