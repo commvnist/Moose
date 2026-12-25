@@ -24,8 +24,9 @@ doesn't exist.
   was recorded with its length unknown: then the notes after it go, or it is
   refused where their end can't be told.
 - A WebM keeps no words after what says how its Opus sound is played.
-- A photo, film or sound made to take up all the memory, or minutes of time, no
-  longer can: "Remove hidden data" refuses it, or cleans it in seconds.
+- "Remove hidden data" has limits now, far above what real files reach, against
+  photos, films and sounds made to take up all the memory or minutes of time.
+  All such files known are refused, or cleaned in seconds.
 - Cleaned instead of refused: Ogg files joined one after another, Opus sound
   for all directions, and WAV files that don't say how much they tell of
   themselves.

@@ -525,6 +525,37 @@ test("a picture or a film made of millions of pieces is refused before they fill
   for (const [bytes, type] of made) await expect(clean(bytes, type), type).rejects.toBeInstanceOf(Uncleanable);
 });
 
+test("a picture or a film that names the same place over and over is refused, or cleaned at once", async () => {
+  const heic = box("ftyp", text("heic\0\0\0\0"));
+  const empty = [full("iinf", 0, u16(0)), full("iloc", 0, Buffer.from([0x44, 0]), u16(0))];
+  const metas = cat(heic, ...Array.from({ length: 3000 }, () => full("meta", 0, ...empty)), box("mdat", Buffer.alloc(50_000_000)));
+  // One name, said of one picture some millions of times.
+  const said = cat(u16(1), Buffer.from([255]), Buffer.alloc(255, 1));
+  const named = box("iprp", box("ipco", full("auxC", 0, text("urn:".padEnd(300, "x")))), full("ipma", 0, u32(40_000), Buffer.alloc(said.length * 40_000, said)));
+  const names = cat(heic, full("meta", 0, ...empty, full("iref", 0), named), box("mdat", Buffer.alloc(8)));
+  // Pages that start one entry after the other, each with thousands.
+  const pages = 20_000;
+  const tiff = Buffer.alloc(8 + 12 * (pages + 65_000) + 6);
+  tiff.write("II*\0\x08", "latin1");
+  for (let at = 8; at + 14 <= tiff.length; at += 12) tiff.writeUInt16LE(65_000, at);
+  for (let k = 0; k < pages - 1; k++) tiff.writeUInt32LE(8 + 12 * (k + 1), 8 + 12 * k + 2 + 65_000 * 12);
+  // A film's sound, all of it at one place; and more places than are kept in mind.
+  const track = (kind: string, bytes: number, chunks: number, at: number) => {
+    const entry = box("twos", Buffer.alloc(6), u16(1), Buffer.alloc(8), u16(2), u16(16), Buffer.alloc(4), u32(48_000 << 16 >>> 0));
+    const table = box("stbl", full("stsd", 0, u32(1), entry), full("stsc", 0, u32(1), u32(1), u32(1), u32(1)), full("stsz", 0, u32(bytes), u32(chunks)), full("stco", 0, u32(chunks), Buffer.alloc(chunks * 4, u32(at))));
+    return box("trak", full("tkhd", 0, Buffer.alloc(80)), box("mdia", full("mdhd", 0, Buffer.alloc(20)), full("hdlr", 0, u32(0), text(kind), Buffer.alloc(13)), box("minf", table)));
+  };
+  const film = (room: number, ...tracks: Buffer[]) => cat(box("ftyp", text("isom\0\0\0\0")), box("mdat", Buffer.alloc(room)), box("moov", full("mvhd", 0, Buffer.alloc(96)), ...tracks));
+  const same = film(50_000_000, track("soun", 1, 500, 24));
+  const places = film(1000, ...Array.from({ length: 6 }, () => track("soun", 4, 1_000_000, 24)));
+  // Alone and few, such a track is cleaned.
+  expect((await clean(film(1000, track("soun", 4, 1, 24)), "video/mp4")).length).toBeGreaterThan(1000);
+  const began = performance.now();
+  for (const [bytes, type] of [[metas, "image/heic"], [tiff, "image/tiff"], [same, "video/mp4"], [places, "video/mp4"]] as const) await expect(clean(bytes, type), type).rejects.toBeInstanceOf(Uncleanable);
+  await clean(names, "image/heic").catch((e) => expect(e).toBeInstanceOf(Uncleanable));
+  expect(performance.now() - began).toBeLessThan(10_000);
+});
+
 test("a film or a sound damaged anywhere is refused or cleaned, and it ends", async ({ page }) => {
   const kinds: [Buffer, string][] = [[film(await frame(page)), "video/mp4"], [await recorded(page, "video/webm"), "video/webm"], [wave(), "audio/wav"]];
   // Nothing in it is whole.

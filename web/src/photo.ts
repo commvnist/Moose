@@ -255,7 +255,7 @@ export function heif(b: Bytes): Bytes[] {
     // What a maker put after the picture isn't in a box: it is cut off.
     if (!(e instanceof Damaged)) throw e;
   }
-  need(tops.some((t) => t.kind === "meta"));
+  need(tops.filter((t) => t.kind === "meta").length === 1);
   const kept = b.subarray(0, tops.at(-1)!.end);
   for (const top of tops) {
     if (top.kind === "meta") {
@@ -430,7 +430,10 @@ function auxiliary(b: Uint8Array, parts: Box[]): Map<number, string> {
   if (!props) return says;
   const inside = [...boxes(b, props.from, props.end)];
   const list = inside.find((p) => p.kind === "ipco");
-  const known = list ? [...boxes(b, list.from, list.end)] : [];
+  // Read once: they can be named any number of times.
+  const known = (list ? [...boxes(b, list.from, list.end)] : []).map((prop) =>
+    prop.kind === "auxC" ? ascii(b, prop.from + 4, Math.min(200, prop.end - prop.from - 4)).split("\0")[0] : null,
+  );
   for (const of of inside.filter((p) => p.kind === "ipma")) {
     const [wide, long] = [b[of.from] > 0, (b[of.from + 3] & 1) === 1];
     let at = of.from + 8;
@@ -442,7 +445,7 @@ function auxiliary(b: Uint8Array, parts: Box[]): Map<number, string> {
       for (let n = 0; n < count; n++, at += long ? 2 : 1) {
         const prop = known[(long ? v.getUint16(at) & 0x7fff : b[at] & 0x7f) - 1];
         need(says.size <= MOST_PIECES);
-        if (prop?.kind === "auxC") says.set(id, ascii(b, prop.from + 4, Math.min(200, prop.end - prop.from - 4)).split("\0")[0]);
+        if (typeof prop === "string") says.set(id, prop);
       }
     }
   }
@@ -480,13 +483,16 @@ export function tiff(b: Bytes): Bytes[] {
   let next = { in: out[0], at: 4 };
   let pages = 0;
   let copied = 0;
+  let entries = 0;
   const seen = new Set<number>();
   for (let at = long(4); at !== 0; ) {
     need(!seen.has(at) && at + 2 <= b.length && seen.size < MOST_PIECES);
     seen.add(at);
     const count = short(at);
     const last = at + 2 + count * 12;
-    need(last + 4 <= b.length);
+    // Pages don't share their entries.
+    entries += count;
+    need(last + 4 <= b.length && entries * 12 <= b.length);
     const tags = new Map<number, { kind: number; count: number; value: Bytes }>();
     for (let e = at + 2; e < last; e += 12) {
       const [tag, kind, n] = [short(e), short(e + 2), long(e + 4)];

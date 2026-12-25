@@ -50,13 +50,22 @@ export function mp4(b: Bytes): Bytes[] {
   // Where a film comes in pieces, those of one track aren't looked for.
   need(!pieces || left.size === 0);
   if (!pieces) {
-    const chunks = tracks.map((t) => chunksOf(kept, t));
+    // All tracks together, as all are held at once.
+    let many = 0;
+    const chunks = tracks.map((t) => {
+      const of = chunksOf(kept, t, MOST_NUMBERS - many);
+      many += of.length;
+      return of;
+    });
     const starts = [...new Set(chunks.flatMap((c) => c.map(([from]) => from)))].sort((x, y) => x - y);
     const played: [number, number][] = [];
     const rooms = tops.filter((t) => t.kind === "mdat");
+    let searched = 0;
+    let read = 0;
     tracks.forEach((track, i) => {
       if (!track.played) return;
-      need(track.one.sure || rooms.length * chunks[i].length <= 100 * MOST_NUMBERS);
+      if (!track.one.sure) searched += rooms.length * chunks[i].length;
+      need(searched <= 100 * MOST_NUMBERS);
       for (const [from, to] of chunks[i]) {
         need(to <= kept.length);
         played.push([from, to]);
@@ -64,7 +73,11 @@ export function mp4(b: Bytes): Bytes[] {
         // Up to what follows there may be more of it, or what no table names,
         // such as a car camera's places: which of them can't be told.
         const room = rooms.find((t) => t.from <= from && from < t.end);
-        need(!!room && kept.subarray(to, Math.min(after(starts, from) ?? room.end, room.end)).every((n) => n === 0));
+        need(!!room);
+        const next = Math.min(after(starts, from) ?? room.end, room.end);
+        // Each is looked at once, unless many are said to lie in one place.
+        read += Math.max(next - to, 0);
+        need(read <= kept.length && kept.subarray(to, next).every((n) => n === 0));
       }
     });
     overwriteBetween(kept, rooms, played);
@@ -157,7 +170,7 @@ function sizeOfEach(b: Uint8Array, kind: string, table: Box[], given: number): T
 }
 
 /// Where in the file each run of a track's samples lies.
-function chunksOf(b: Uint8Array, { table, one }: Track): [number, number][] {
+function chunksOf(b: Uint8Array, { table, one }: Track, most: number): [number, number][] {
   const v = viewOf(b);
   const of = (kind: string) => table.find((t) => t.kind === kind);
   const [runs, places, far, sizes, small] = [of("stsc"), of("stco"), of("co64"), of("stsz"), of("stz2")];
@@ -165,7 +178,7 @@ function chunksOf(b: Uint8Array, { table, one }: Track): [number, number][] {
   need(!!runs && !!placed && (!!sizes || !!small));
   const count = v.getUint32(placed.from + 4);
   const step = places ? 4 : 8;
-  need(placed.from + 8 + count * step <= placed.end && count <= MOST_NUMBERS);
+  need(placed.from + 8 + count * step <= placed.end && count <= most);
   const samples = v.getUint32((sizes ?? small)!.from + 8);
   const bits = small ? b[small.from + 7] : 32;
   const from = (sizes ?? small)!.from + 12;
