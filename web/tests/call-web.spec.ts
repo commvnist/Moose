@@ -1,6 +1,6 @@
 // Calls where only the web's port is open: which addresses the browser is
 // offered then (callWeb.ts). That a call goes through so, with the real call
-// server and `moosed front`, is in onboarding.spec.ts.
+// server and `moosed front`, is in doors.spec.ts.
 
 import { test, expect } from "@playwright/test";
 import { atPort, webPort } from "../src/callWeb";

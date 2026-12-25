@@ -1,12 +1,12 @@
 // Private mode in the web app, through the Caddy and the Caddyfile that a
 // server runs (deploy/): whoever has the link gets in and stays in, and the
-// link's secret goes nowhere others read.
+// link's secret goes nowhere others read. And a call through the web's port.
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { networkInterfaces, tmpdir } from "node:os";
 import path from "node:path";
-import { expect, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
+import { chromium, expect, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import { PORT } from "../playwright.config";
 import { watchConsole } from "./console";
 
@@ -17,6 +17,8 @@ const SECOND = "22222222222222222222222222222222";
 /// The call server of these two alone: another server there would take out
 /// people it doesn't know.
 const CALLS_PORT = PORT + 40;
+/// The web's port that `shared` shares with calls, and a call server of its own.
+const SHARED = { port: PORT + 23, calls: PORT + 45 };
 const work = mkdtempSync(path.join(tmpdir(), "moose-doors-"));
 
 /// A server with its Caddy, as `install.sh` sets them up.
@@ -28,6 +30,7 @@ class Site {
     readonly name: string,
     private ip: string,
     private port: number,
+    private shared?: typeof SHARED,
   ) {
     this.origin = `https://${name}`;
     const db = this.db;
@@ -35,7 +38,9 @@ class Site {
     const file = readFileSync("../deploy/Caddyfile", "utf8")
       .replace(/^\{\n/m, "{\n\tadmin off\n\tauto_https disable_redirects\n\tskip_install_trust\n")
       .replace(/dynamic a moosed 8080 \{[^}]*\}/, `to 127.0.0.1:${port}`)
-      .replace("livekit:7880", `127.0.0.1:${CALLS_PORT}`)
+      .replace("livekit:7880", `127.0.0.1:${shared?.calls ?? CALLS_PORT}`)
+      .replace("servers :443 {", `servers ${ip}:443 {`)
+      .replace("import /dev/shm/own-network", "allow 127.0.0.0/8")
       .replace("{$MOOSE_DOMAIN} {\n", `{$MOOSE_DOMAIN} {\n\tbind ${ip}\n`);
     const peers = `
 http://127.0.0.1:${port + 10} {
@@ -59,16 +64,18 @@ http://127.0.0.1:${port + 10} {
   }
   private env(settings: { door: string; before?: string; private: boolean }) {
     const media = path.join(work, this.db);
+    const { port, calls } = this.shared ?? { port: 443, calls: CALLS_PORT };
     mkdirSync(media, { recursive: true });
     return {
       ...process.env,
       MOOSE_DATABASE_URL: `${process.env.MOOSE_TEST_DATABASE_URL!.replace(/\/[^/]*$/, "")}/${this.db}`,
       ...{ MOOSE_DOMAIN: this.name, MOOSE_LISTEN: `127.0.0.1:${this.port}`, MOOSE_WEB_ORIGIN: this.origin, MOOSE_WEB_DIR: "dist", MOOSE_MEDIA_DIR: media },
-      ...{ MOOSE_LIVEKIT_URL: `wss://${this.name}/livekit`, MOOSE_LIVEKIT_API_URL: `http://127.0.0.1:${CALLS_PORT}` },
+      ...{ MOOSE_LIVEKIT_URL: `wss://${this.name}${port === 443 ? "" : `:${port}`}/livekit`, MOOSE_LIVEKIT_API_URL: `http://127.0.0.1:${calls}` },
       ...{ MOOSE_LIVEKIT_API_KEY: "moose", MOOSE_LIVEKIT_API_SECRET: "e2e-livekit-secret-of-at-least-32-characters" },
       ...{ MOOSE_DOOR: settings.door, MOOSE_DOOR_BEFORE: settings.before ?? settings.door, MOOSE_PRIVATE: String(settings.private) },
       // Through each other's Caddy, whose certificates only a test takes.
       MOOSE_PEER_ORIGINS: `hidden.localhost=http://127.0.0.1:${PORT + 30},open.localhost=http://127.0.0.1:${PORT + 31}`,
+      MOOSE_CALLS_ON_443: this.shared ? "true" : "",
       ...{ MOOSE_BOTS: "yes", MOOSE_TLS: "internal", XDG_DATA_HOME: work, XDG_CONFIG_HOME: work },
     };
   }
@@ -81,6 +88,12 @@ http://127.0.0.1:${port + 10} {
       spawn("../target/debug/moosed", ["serve"], { env, stdio: "ignore" }),
       spawn(process.env.MOOSE_TEST_CADDY!, ["run", "--adapter", "caddyfile", "--config", this.caddyfile], { env, stdio: "ignore" }),
     ];
+    if (this.shared) {
+      // LiveKit knows a call by which of its addresses it came to: the one it
+      // named to the browser.
+      const own = Object.values(networkInterfaces()).flat().find((i) => i!.family === "IPv4" && !i!.internal)!.address;
+      this.running.push(spawn("../target/debug/moosed", ["front", String(this.shared.port), `${this.ip}:443`, `${own}:${this.shared.calls + 1}`], { stdio: "ignore" }));
+    }
     const up = () =>
       execFileSync("curl", ["-sk", "-o", "/dev/null", "-w", "%{http_code}", "--resolve", `${this.name}:443:${this.ip}`, `${this.origin}/${settings.door}/healthz`]).toString();
     await expect.poll(() => { try { return up(); } catch { return "none"; } }, { timeout: 30_000 }).toBe("200");
@@ -885,4 +898,64 @@ test("a friend whose app is 0.9.2 and someone on a private server write each oth
   await chats(eve).getByRole("button", { name: /^Ada/ }).first().click({ timeout: 60_000 });
   await direct([eve, "Eve"], [ada, "Ada"], "after both began anew");
   expect(told).toEqual([]);
+});
+
+test("a call goes through the web's port where a network lets out nothing else", async () => {
+  test.setTimeout(120_000);
+  const server = spawn("sh", ["scripts/e2e-livekit.sh"], { env: { ...process.env, E2E_LIVEKIT_PORT: String(SHARED.calls), E2E_PORT: String(PORT + 22) }, stdio: "ignore" });
+  const shared = new Site("shared.localhost", "127.0.0.3", PORT + 22, SHARED);
+  const browser = await chromium.launch({
+    args: [
+      "--use-fake-ui-for-media-stream",
+      "--use-fake-device-for-media-stream",
+      "--ignore-certificate-errors",
+      `--host-resolver-rules=MAP shared.localhost 127.0.0.3:${SHARED.port}`,
+      "--disable-features=LocalNetworkAccessChecks",
+      // No UDP.
+      "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+      "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+    ],
+  });
+  try {
+    const setup = await shared.run({ door: FIRST, private: false });
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    // Nor the call server's own TCP port: what it says of that leads nowhere.
+    await context.addInitScript((shut) => {
+      const peers: RTCPeerConnection[] = ((globalThis as { __peers?: RTCPeerConnection[] }).__peers = []);
+      const nowhere = (text: string) => text.replaceAll(` ${shut} typ host tcptype`, " 9 typ host tcptype");
+      const connection = RTCPeerConnection.prototype;
+      const describe = connection.setRemoteDescription as (d: RTCSessionDescriptionInit) => Promise<void>;
+      const add = connection.addIceCandidate as (c: RTCIceCandidateInit) => Promise<void>;
+      connection.setRemoteDescription = function (this: RTCPeerConnection, d: RTCSessionDescriptionInit) {
+        if (!peers.includes(this)) peers.push(this);
+        return describe.call(this, { type: d.type, sdp: nowhere(d.sdp ?? "") });
+      } as typeof connection.setRemoteDescription;
+      connection.addIceCandidate = function (this: RTCPeerConnection, c: RTCIceCandidateInit) {
+        const { candidate, sdpMid, sdpMLineIndex, usernameFragment } = c;
+        return add.call(this, { candidate: nowhere(candidate ?? ""), sdpMid, sdpMLineIndex, usernameFragment });
+      } as typeof connection.addIceCandidate;
+    }, SHARED.calls + 1);
+    const page = await context.newPage();
+    await found(page, setup, "Night owls", "Ada");
+    await page.getByRole("button", { name: "Join General" }).click();
+    await expect(page.getByRole("region", { name: "Call" })).toContainText("Connected", { timeout: 40_000 });
+    const ways = () =>
+      page.evaluate(async () => {
+        const out = new Set<string>();
+        for (const peer of (globalThis as unknown as { __peers: RTCPeerConnection[] }).__peers) {
+          const stats = await peer.getStats();
+          for (const s of stats.values()) {
+            if (s.type !== "candidate-pair" || !s.nominated || s.bytesSent < 20_000) continue;
+            const to = stats.get(s.remoteCandidateId);
+            out.add(`${to.protocol} ${to.port}`);
+          }
+        }
+        return [...out];
+      });
+    await expect.poll(ways, { timeout: 20_000 }).toEqual([`tcp ${SHARED.port}`]);
+  } finally {
+    await browser.close();
+    server.kill();
+    await shared.stop();
+  }
 });
