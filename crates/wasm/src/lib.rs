@@ -258,7 +258,13 @@ pub fn link_key() -> String {
     json!({ "secret": b64(&secret), "public": b64(&public) }).to_string()
 }
 
-/// The 4-digit code for a link between the new device's and the signed-in
+/// What the new device's link shows of its one-time public key.
+#[wasm_bindgen]
+pub fn link_shown(new_device: &str) -> Result<String, JsError> {
+    Ok(b64(&moose_core::link::shown(&key32(new_device)?)))
+}
+
+/// The 6-digit code for a link between the new device's and the signed-in
 /// device's one-time public keys.
 #[wasm_bindgen]
 pub fn link_code(new_device: &str, signed_in: &str) -> Result<String, JsError> {
@@ -268,21 +274,34 @@ pub fn link_code(new_device: &str, signed_in: &str) -> Result<String, JsError> {
     ))
 }
 
-/// `text`, sealed by the new device to the signed-in device's one-time key.
+/// The new device's one-time public key and `text`, sealed to the signed-in
+/// device's.
 #[wasm_bindgen]
-pub fn link_seal_to_signed_in(signed_in: &str, text: &str) -> Result<String, JsError> {
+pub fn link_seal_to_signed_in(
+    signed_in: &str,
+    new_device: &str,
+    text: &str,
+) -> Result<String, JsError> {
     Ok(b64(&moose_core::link::seal_to_signed_in(
         &key32(signed_in)?,
+        &key32(new_device)?,
         text.as_bytes(),
     )))
 }
 
-/// Opens what the new device sealed, with the signed-in device's secret.
+/// Opens what the new device sealed, with the signed-in device's secret and
+/// what the link showed. Returns JSON: `key`, the new device's one-time public
+/// key, and `text`.
 #[wasm_bindgen]
-pub fn link_open_as_signed_in(secret: &str, sealed: &str) -> Result<String, JsError> {
-    let opened =
-        moose_core::link::open_as_signed_in(&key32(secret)?, &unb64(sealed)?).map_err(err)?;
-    String::from_utf8(opened.to_vec()).map_err(err)
+pub fn link_open_as_signed_in(secret: &str, shown: &str, sealed: &str) -> Result<String, JsError> {
+    let (key, text) = moose_core::link::open_as_signed_in(
+        &key32(secret)?,
+        &key32(shown)?,
+        &unb64(sealed)?,
+    )
+    .map_err(err)?;
+    let text = String::from_utf8(text).map_err(err)?;
+    Ok(json!({ "key": b64(&key), "text": text }).to_string())
 }
 
 /// `text`, sealed by the signed-in device to the new device's one-time key.

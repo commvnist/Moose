@@ -70,6 +70,11 @@ server sees is under [Security model](README.md#security-model).
   one. What a coder writes into the picture or the sound itself, such as its own
   name, stays, as does the mark of an MP4's kind, which some makers have their
   own of. What older apps send isn't changed.
+- **Whoever has you type a code** from their screen into "Link a device", or
+  into the page that signs in an app with your passkey, gets into your account.
+  The code shows that nobody stands between the two devices, not whose they
+  are. Type one only from a device of yours, and only if you just started that
+  there.
 - **A bot's posts** wait without a word in a channel that a server let people
   into against the community's rules. Members' apps say so to people.
 - **Anyone with an account** can learn from the refusal of a push address
