@@ -93,6 +93,7 @@ machine has another public address, or its address changes, set it:
 | `sudo moose backup-key` | have backups [encrypted](#encrypted-backups) |
 | `sudo moose restore` | put a backup back, here or on a new machine |
 | `sudo moose restored yes` (or `no`) | after you put a database in place by hand: say whether it went back in time |
+| `sudo moose notice` | send a test to the address that [hears of trouble](#word-to-an-address-of-yours) |
 | `sudo moose set` | see the settings, and `set NAME=value` to change one |
 | `sudo moose start` | start the server, after it or a part of it stopped |
 | `sudo moose logs` | read what the server wrote in the last 2 days |
@@ -158,10 +159,29 @@ own (see [Notifications](#notifications)).
 
 ### What the app tells you
 
-You needn't look at the machine to know that it works. When something needs
-you, the app shows one line about it to the owner of the server's community,
-and to nobody else, with what to do. **OK** puts it away until
-something new is wrong.
+**Settings › Your server** shows the owner how the machine stands: when it was
+last backed up, where the backups are, whether calls and the disk are well,
+which version runs and which comes next. Beside each is the command that
+changes it, and there are two buttons:
+
+- **Back up now** makes a backup within a minute or so, at most one in 6 hours.
+- **Install tonight** installs the version named there after the nightly backup,
+  without the rest of [its wait](#new-versions-at-night), also where new
+  versions don't install themselves. It must have been out for 12 hours, and be
+  offered unchanged.
+
+The server's program can't do either itself. It writes a byte into a file in
+`/opt/moose/asked`, and a job of the machine looks there each minute. So
+someone who took over that program could have these two done, and nothing else;
+the version is one signed with the release key that the machine found by itself.
+To have neither, turn the job off: `sudo systemctl disable --now
+moose-asked.timer`, or empty `/etc/cron.d/moose-asked`. The buttons are gone
+then.
+
+When something needs you, the app shows one line about it to the owner of the server's community,
+with what to do. **OK** puts it away until something new is wrong. Its other
+administrators are told one thing: after a week of trouble, that the owner is
+needed, not why.
 
 | The app says | What to do |
 |---|---|
@@ -171,6 +191,7 @@ something new is wrong.
 | The server noted nothing for some days | If it was only switched off: `sudo moose restored no`. If its disk was put back to an earlier state: `sudo moose restored yes` |
 | A change was cut off, so it was undone | `sudo moose doctor` shows how the server is now |
 | A new version didn't start, or the update at night didn't work | `sudo moose update` tries again and says why |
+| It can't be told which versions are out, for 3 days | `sudo moose update` tries and says why not. Until then no new version is installed at night |
 | A community may be going on in two places | Your server took it over, and its old server is back after more than a week. [Agree with its owner on which one to keep](other-servers.md#when-a-server-is-gone) |
 | A new version is out | `sudo moose update --newest` installs it |
 
@@ -179,6 +200,28 @@ newest, as `sudo moose update` does, and changes nothing. One you built
 yourself doesn't ask. An old server in private mode that came back with
 another link isn't noticed, so nothing is said of it. If the server is down
 altogether, the app can't say why: [start here](#when-something-is-wrong).
+
+### Word to an address of yours
+
+The server can also tell an address of yours, such as a topic at
+[ntfy](https://ntfy.sh) that your phone follows:
+
+```sh
+sudo moose set MOOSE_NOTICE_URL=https://ntfy.example.org/a-long-random-name
+sudo moose notice
+```
+
+The second line sends a test. From then on the address gets a sentence of
+plain text, by `POST`, once a backup, the disk, an update, looking for new
+versions or calls have been in trouble for 10 minutes, and again each week
+while that lasts. It says nothing of your server's name, its members or what
+they write, since whoever runs the service at that address can read it. Whoever knows
+the address can too, so make it hard to guess. It has to be `https://` with a
+name, and is only reached on the public internet, never in your own network.
+
+A server that is down can't say so. For that, have a service elsewhere ask
+`https://chat.example.org/healthz` every few minutes; it answers `ok` while all
+is well. In [private mode](#private-mode) that address is hidden from strangers.
 
 ## Private mode
 
@@ -388,28 +431,41 @@ want.
 sudo moose auto-update on
 ```
 
-It is off unless you turn it on, and an install or update at a terminal asks
-about it once. New versions are then installed after the nightly backup, just
+On a server installed since 0.16.0 this is on, unless you said no when the
+install asked, or named a release or a build of your own. One installed before
+keeps what it had: off, unless you turned it on. New versions are then
+installed after the nightly backup, just
 as `sudo moose update` does it: checked, backed up first, and taken back if
 they don't start.
 
-- A version is installed once it has been out for 3 days, so that a fault
-  others meet first can still be mended. If a newer one comes out meanwhile,
-  the 3 days start again with that. For one that can't wait, type
-  `sudo moose update` yourself.
+- A version is installed 3 days after your server first saw it, and only if
+  exactly the same signed files are still offered then. So a fault others meet
+  first can still be mended, and a release that shouldn't be can be taken back.
+  The date it carries doesn't count, and each version waits for itself, also
+  when newer ones come out meanwhile. One marked urgent waits a day.
+  `sudo moose set MOOSE_UPDATE_DAYS=7` has them wait longer, up to 30 days.
+- The time counts by your server's own clock, and only while the page with the
+  releases answers. If it can't be reached for 3 days, the app tells you. It
+  also does when a newer version was out a week longer than one waits, and none
+  was installed.
 - While people are in a call it waits, for up to 2 hours, and otherwise until
-  the next night. The server is away for some seconds, as at any update.
+  the next night, but for 3 nights at most (1 if it is urgent). Then it is
+  installed at the end of the 2 hours, call or not. The server is away for some
+  seconds, as at any update.
+- On a machine without systemd, a night on which it was off isn't made up for.
 - One that didn't start isn't tried again. The app tells you, and `sudo moose update`
   says why.
 - After a `rollback` the server stays on its version, at night too. A server
   you built yourself is left alone.
 
-It needs no backup key. `sudo moose auto-update off` turns it off again.
+It needs no backup key. `sudo moose auto-update off` turns it off again. What
+you chose is in each backup, and goes along to a new machine.
 
 ## Backups
 
 Your server backs itself up each night at about 3:30, and before each
-update. Each backup is a folder in `/opt/moose/backups`, readable only by
+update. For another time, by the machine's clock: `sudo moose set
+MOOSE_BACKUP_TIME=05:00`. Each backup is a folder in `/opt/moose/backups`, readable only by
 root and named by its time (UTC). It holds the database, members' files,
 `.env` with the server's secrets, and which version ran. It is read back
 once it is written. Files are stored once, however many backups hold them.
@@ -417,7 +473,8 @@ once it is written. Files are stored once, however many backups hold them.
 If one fails, [the app tells you](#what-the-app-tells-you).
 
 Kept are all backups of the last 24 hours, the newest of each of the last 7
-days and 4 weeks, and the newest of an earlier version, for `rollback`.
+days and 4 weeks, and the newest of an earlier version, for `rollback`. For
+more weeks or fewer, up to 104: `sudo moose set MOOSE_BACKUP_WEEKS=12`.
 
 Files that members delete stay in the backups made before, and go on taking
 room. When they take more than a quarter of `MOOSE_MEDIA_MAX_GB`, or less than
@@ -890,8 +947,8 @@ installer tries to download them.
 
 ### Pinning a release
 
-Nothing updates the server by itself unless you [turned that
-on](#new-versions-at-night). To install or update to a particular release
+New versions install themselves only where that [is on](#new-versions-at-night).
+To install or update to a particular release
 rather than the newest, name where it is:
 
 ```sh
@@ -1028,7 +1085,10 @@ Members turn notifications on in the app's Settings. With the app closed,
 your server wakes their devices with standard Web Push (RFC 8030, 8291 and
 8292): a browser's own push service (Google's for Chrome and Android's
 Chrome, Mozilla's for Firefox, Apple's for Safari) or a UnifiedPush
-distributor such as ntfy delivers it. With those there is nothing to set up,
+distributor such as ntfy delivers it. The Android app fetches it from your
+server itself, over a connection it keeps open
+([record 0018](adr/0018-the-android-app-s-own-line.md)), unless the
+person chooses such an app. With all of these there is nothing to set up,
 and no account with anyone: the server makes its own push key (VAPID) on first
 start and keeps it in the database.
 
@@ -1069,12 +1129,14 @@ after it does. A message from another server
 that comes just as yours restarts may wake nobody either; it is there once the
 app is opened.
 
-**On Android** the app needs another app that delivers pushes, such as ntfy;
-Moose's settings say what to do. If someone clears that app's data, pushes
-come again once they have opened Moose.
+**On Android** a proxy or load balancer in front of your server that ends
+quiet connections should allow at least five minutes: your server writes
+something on such a line every four, or oftener once the app finds that lines
+went dead. A push the app can't fetch waits for a day. Members who chose ntfy or the like get pushes again, after
+that app's data were cleared, once they have opened Moose.
 
-Pushes need outbound HTTPS from the server to the push services, which a
-default install has. The desktop app shows notifications only while it runs.
+Pushes to browsers and through ntfy need outbound HTTPS from the server to
+the push services, which a default install has. The desktop app shows notifications only while it runs.
 
 ### Calls on restricted networks
 

@@ -55,7 +55,7 @@ use crate::identity::Session;
 use crate::json::Json;
 use crate::limits::{ClientLimiter, Limiter};
 use crate::servers::{Names, body_within};
-use crate::{App, random_bytes};
+use crate::{App, push_line, random_bytes};
 
 /// The shortest time between two pushes to one device for one place: a
 /// server it gave a wake token, or this one's own. By place, so that none
@@ -126,11 +126,24 @@ impl Kind {
     }
 
     /// About the account's safety: these go whatever else holds pushes back.
-    fn of_safety(self) -> bool {
+    pub(crate) fn of_safety(self) -> bool {
         matches!(self, Kind::Account | Kind::SignIn)
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) const EVERY: [Kind; 5] = [
+        Kind::Message,
+        Kind::Mention,
+        Kind::All,
+        Kind::Account,
+        Kind::SignIn,
+    ];
+
+    /// The kind `name` names.
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        Self::EVERY.into_iter().find(|kind| kind.name() == name)
+    }
+
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Kind::Message => "message",
             Kind::Mention => "mention",
@@ -298,20 +311,7 @@ impl Push {
             .as_bytes()
             .try_into()
             .expect("an uncompressed P-256 point is 65 bytes");
-        let builder = reqwest::Client::builder()
-            .timeout(SEND_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            // A proxy would choose the address itself.
-            .no_proxy();
-        let client = if config.push_any_endpoint {
-            builder.build()
-        } else {
-            builder
-                .https_only(true)
-                .dns_resolver(Arc::new(crate::servers::PublicOnly))
-                .build()
-        }
-        .expect("an HTTP client");
+        let client = outward(config.push_any_endpoint);
         let (queue, jobs) = mpsc::channel(crate::turns::WAITING);
         let (outbound, outbound_jobs) = mpsc::channel(crate::turns::WAITING);
         Ok(Self {
@@ -421,7 +421,8 @@ impl Push {
 
     /// Sends one queued push, deleting the subscription when its push
     /// service says it is gone.
-    async fn send(&self, pool: &PgPool, job: Job) {
+    async fn send(&self, app: &App, job: Job) {
+        let pool = &app.pool;
         let row: Result<Option<StoredSubscription>, _> = sqlx::query_as(
             "SELECT p.endpoint, p.p256dh, p.auth, coalesce(a.quiet_until > now(), false)
              FROM push_subscriptions p
@@ -447,29 +448,19 @@ impl Push {
                 return;
             }
         };
+        if let Some(line) = push_line::of_stored(&endpoint) {
+            let place = job.token_id.unwrap_or_default();
+            if let Err(e) = push_line::keep(app, &job.session, &line, job.kind, &place).await {
+                tracing::warn!(error = %e, "keeping a push for a phone's line failed; push dropped");
+            }
+            return;
+        }
         let Ok(url) = reqwest::Url::parse(&endpoint) else {
             tracing::warn!("a stored push endpoint doesn't parse; push dropped");
             return;
         };
-        let (Ok(ua_public), Ok(auth)) = (
-            <[u8; 65]>::try_from(p256dh.as_slice()),
-            <[u8; 16]>::try_from(auth.as_slice()),
-        ) else {
-            tracing::warn!("stored push keys are the wrong size; push dropped");
+        let Some(body) = sealed(&p256dh, &auth, job.kind, job.token_id.as_deref()) else {
             return;
-        };
-        let plaintext = Self::payload(job.kind, job.token_id.as_deref());
-        let body = loop {
-            let Ok(ephemeral) = p256::SecretKey::from_slice(&random_bytes::<32>()) else {
-                continue;
-            };
-            match crypto::encrypt(&ua_public, &auth, &plaintext, &ephemeral, random_bytes()) {
-                Ok(body) => break body,
-                Err(e) => {
-                    tracing::warn!(error = e, "encrypting a push failed; push dropped");
-                    return;
-                }
-            }
         };
         let urgency = if job.kind.urgent() { "high" } else { "normal" };
         let answer = self
@@ -515,6 +506,34 @@ impl Push {
     }
 }
 
+/// A push of `kind` for the place `token_id` names, encrypted to a
+/// subscription's keys; None, logged, where that can't be.
+pub(crate) fn sealed(
+    p256dh: &[u8],
+    auth: &[u8],
+    kind: Kind,
+    token_id: Option<&[u8]>,
+) -> Option<Vec<u8>> {
+    let (Ok(ua_public), Ok(auth)) = (<[u8; 65]>::try_from(p256dh), <[u8; 16]>::try_from(auth))
+    else {
+        tracing::warn!("stored push keys are the wrong size; push dropped");
+        return None;
+    };
+    let plaintext = Push::payload(kind, token_id);
+    loop {
+        let Ok(ephemeral) = p256::SecretKey::from_slice(&random_bytes::<32>()) else {
+            continue;
+        };
+        match crypto::encrypt(&ua_public, &auth, &plaintext, &ephemeral, random_bytes()) {
+            Ok(body) => return Some(body),
+            Err(e) => {
+                tracing::warn!(error = e, "encrypting a push failed; push dropped");
+                return None;
+            }
+        }
+    }
+}
+
 /// The push service at `url` as the log names it: one that very many use, by
 /// its name. Any other may be one person's own, so its name would say whose
 /// device it was.
@@ -543,7 +562,7 @@ pub async fn run(app: Arc<App>) {
         let app = app.clone();
         async move {
             for job in batch {
-                app.push.send(&app.pool, job).await;
+                app.push.send(&app, job).await;
             }
         }
     })
@@ -577,16 +596,17 @@ pub struct Subscription {
     pub auth: String,
 }
 
-/// `s` as it is stored, its endpoint, key and secret, if pushes may go there:
-/// over HTTPS to a host given by name, unless `any_endpoint`.
-pub(crate) fn checked(
-    s: &Subscription,
-    any_endpoint: bool,
-) -> Option<(reqwest::Url, Vec<u8>, Vec<u8>)> {
-    if s.endpoint.len() > MAX_ENDPOINT {
+/// `said` as an address this server may send to: over HTTPS to a host given by
+/// name, for a client that resolves names by [`crate::servers::PublicOnly`].
+pub(crate) fn https_by_name(said: &str) -> Option<reqwest::Url> {
+    address(said, false)
+}
+
+fn address(said: &str, any_endpoint: bool) -> Option<reqwest::Url> {
+    if said.len() > MAX_ENDPOINT {
         return None;
     }
-    let url = reqwest::Url::parse(&s.endpoint).ok()?;
+    let url = reqwest::Url::parse(said).ok()?;
     let scheme_ok = url.scheme() == "https" || (any_endpoint && url.scheme() == "http");
     // A host given as an IP address is connected to without the resolver
     // that keeps pushes to public addresses: only names are taken.
@@ -596,19 +616,51 @@ pub(crate) fn checked(
             .parse::<std::net::IpAddr>()
             .is_err()
     });
-    if !scheme_ok
-        || url.host_str().is_none()
-        || !(named || any_endpoint)
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return None;
+    let right = scheme_ok
+        && url.host_str().is_some()
+        && (named || any_endpoint)
+        && url.username().is_empty()
+        && url.password().is_none();
+    right.then_some(url)
+}
+
+/// What sends to such addresses: to public ones only, without following
+/// where an answer points, unless `any_endpoint` (tests).
+pub(crate) fn outward(any_endpoint: bool) -> reqwest::Client {
+    let builder = reqwest::Client::builder()
+        .timeout(SEND_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        // A proxy would choose the address itself.
+        .no_proxy();
+    if any_endpoint {
+        builder.build()
+    } else {
+        builder
+            .https_only(true)
+            .dns_resolver(Arc::new(crate::servers::PublicOnly))
+            .build()
     }
+    .expect("an HTTP client")
+}
+
+/// `s` as it is stored, its endpoint, key and secret, if pushes may go there:
+/// over HTTPS to a host given by name, unless `any_endpoint`.
+pub(crate) fn checked(
+    s: &Subscription,
+    any_endpoint: bool,
+) -> Option<(reqwest::Url, Vec<u8>, Vec<u8>)> {
+    let url = address(&s.endpoint, any_endpoint)?;
+    let (p256dh, auth) = keys(s)?;
+    Some((url, p256dh, auth))
+}
+
+/// The key and secret of `s`, if they are such.
+fn keys(s: &Subscription) -> Option<(Vec<u8>, Vec<u8>)> {
     let p256dh = B64.decode(&s.p256dh).ok()?;
     let auth = B64.decode(&s.auth).ok()?;
     let whole =
         auth.len() == 16 && p256dh.len() == 65 && p256::PublicKey::from_sec1_bytes(&p256dh).is_ok();
-    whole.then_some((url, p256dh, auth))
+    whole.then_some((p256dh, auth))
 }
 
 /// `PUT /v1/push/subscription`: replaces the session's subscription.
@@ -619,8 +671,13 @@ pub async fn subscribe(
 ) -> Result<StatusCode, Failure> {
     let person = signed_in(&app.pool, &headers).await?;
     let session = bearer_hash(&headers)?;
-    let (url, p256dh, auth) = checked(&s, app.push.any_endpoint)
-        .ok_or_else(|| Failure::bad_request("That push subscription isn't valid."))?;
+    let invalid = || Failure::bad_request("That push subscription isn't valid.");
+    if let Some(line) = push_line::given(&s.endpoint) {
+        let (p256dh, auth) = keys(&s).ok_or_else(invalid)?;
+        store(&app, &session, &push_line::stored(&line), &p256dh, &auth).await?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let (url, p256dh, auth) = checked(&s, app.push.any_endpoint).ok_or_else(invalid)?;
     // Nothing would ever arrive there, and the person would never learn why.
     let host = url.host_str().unwrap_or_default();
     if !app.push.any_endpoint && app.push.names.only_private(&person, host).await {
@@ -630,18 +687,73 @@ pub async fn subscribe(
             "This server finds no public address for that push service, and sends pushes to no other.",
         ));
     }
+    store(&app, &session, url.as_str(), &p256dh, &auth).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Stores a session's subscription, and ends the line of the one before.
+async fn store(
+    app: &App,
+    session: &[u8],
+    endpoint: &str,
+    p256dh: &[u8],
+    auth: &[u8],
+) -> Result<(), Failure> {
+    let mut tx = app.pool.begin().await?;
+    let before: Option<String> =
+        sqlx::query_scalar("SELECT endpoint FROM push_subscriptions WHERE session = $1")
+            .bind(session)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if push_line::of_stored(endpoint).is_some() {
+        // The phone's earlier sign-in, to the same account or over.
+        sqlx::query(
+            "DELETE FROM push_subscriptions p USING account_sessions old, account_sessions new
+             WHERE p.endpoint = $1 AND p.session <> $2 AND old.token_hash = p.session
+               AND new.token_hash = $2 AND (old.name = new.name OR old.expires_at <= now())",
+        )
+        .bind(endpoint)
+        .bind(session)
+        .execute(&mut *tx)
+        .await?;
+    }
     sqlx::query(
         "INSERT INTO push_subscriptions (session, endpoint, p256dh, auth, updated_at)
          VALUES ($1, $2, $3, $4, now())
          ON CONFLICT (session) DO UPDATE SET endpoint = $2, p256dh = $3, auth = $4, updated_at = now()",
     )
-    .bind(&session)
-    .bind(url.as_str())
-    .bind(&p256dh)
-    .bind(&auth)
-    .execute(&app.pool)
-    .await?;
-    Ok(StatusCode::NO_CONTENT)
+    .bind(session)
+    .bind(endpoint)
+    .bind(p256dh)
+    .bind(auth)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| match e.as_database_error() {
+        // Someone else's line. That it is one, its token told them already.
+        Some(why) if why.is_unique_violation() => Failure::new(
+            StatusCode::CONFLICT,
+            ErrorCode::AlreadyDone,
+            "That line belongs to another account. Turn notifications off and on again.",
+        ),
+        _ => e.into(),
+    })?;
+    tx.commit().await?;
+    look_again(app, before);
+    Ok(())
+}
+
+async fn endpoint_of(app: &App, session: &[u8]) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT endpoint FROM push_subscriptions WHERE session = $1")
+        .bind(session)
+        .fetch_optional(&app.pool)
+        .await
+}
+
+/// Has the line of a subscription that changed or went look at it.
+fn look_again(app: &App, endpoint: Option<String>) {
+    if let Some(line) = endpoint.as_deref().and_then(push_line::of_stored) {
+        push_line::tell(app, &line, push_line::News::Look);
+    }
 }
 
 /// `DELETE /v1/push/subscription`: removes it, if any.
@@ -650,10 +762,12 @@ pub async fn unsubscribe(
     headers: HeaderMap,
 ) -> Result<StatusCode, Failure> {
     let session = session_of(&app, &headers).await?;
+    let before = endpoint_of(&app, &session).await?;
     sqlx::query("DELETE FROM push_subscriptions WHERE session = $1")
         .bind(&session)
         .execute(&app.pool)
         .await?;
+    look_again(&app, before);
     Ok(StatusCode::NO_CONTENT)
 }
 

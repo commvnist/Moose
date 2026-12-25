@@ -66,8 +66,8 @@ forget_moose() {
     ! grep -qs "$WORK/" /usr/local/bin/moose || rm -f /usr/local/bin/moose
     for f in /etc/cron.d/moose-* /etc/systemd/system/moose-*.service; do
         grep -qs "$WORK/" "$f" || continue
-        [ ! -d /run/systemd/system ] || systemctl disable --now moose-backup.timer moose-recover.service >/dev/null 2>&1 || true
-        rm -f "$f" /etc/systemd/system/moose-backup.timer
+        [ ! -d /run/systemd/system ] || systemctl disable --now moose-backup.timer moose-asked.timer moose-recover.service >/dev/null 2>&1 || true
+        rm -f "$f" /etc/systemd/system/moose-backup.timer /etc/systemd/system/moose-asked.timer
     done
 }
 trap cleanup EXIT

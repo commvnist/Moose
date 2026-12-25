@@ -38,7 +38,7 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, forgetKept, lostIn, uploadsFor, openListed };
+globalThis.inside = { homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor, openListed };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -1865,20 +1865,22 @@ test("a conversation started again as its engine breaks is told which channel is
 test("an account that owns its server's community is told how the machine does, and nobody else asks", async ({ context }) => {
   await device(context);
   const app = await tab(context);
-  const as = (owner: boolean) =>
+  const as = (owner: boolean, permissions = "0") =>
     app.worker.evaluate(
-      ([home, owner]) => {
+      ([home, owner, permissions]) => {
         const c = (globalThis as any).inside.conns.get(home);
         const lists = { channels: [], categories: [], roles: [], webhooks: [], bans: [], invited: [], automod: [], replicaServers: [] };
-        const view = { member: true, community: { ...lists, name: "Book club", permissions: "0", members: [{ id: "me", owner, name: "Ada" }] }, me: "me" };
+        const view = { member: true, community: { ...lists, name: "Book club", permissions, members: [{ id: "me", owner, name: "Bea" }, { id: "ada", owner: !owner, name: "Ada" }] }, me: "me" };
         c.session = new Proxy(c.session, { get: (s, name) => (name === "view" ? () => JSON.stringify(view) : s[name]) });
         c.screen.view = view;
       },
-      [HOME, owner] as const,
+      [HOME, owner, permissions] as const,
     );
   const asked = () => app.worker.evaluate((home) => (globalThis as any).inside.conns.get(home).session.hostAsked, HOME);
   const shown = () => app.worker.evaluate(() => (globalThis as any).inside.homeScreen()?.hostState ?? null);
-  const state = { now: 9, written: 8, backup: 7, stale: false, backupFailed: { at: 6, reason: "disk-full" }, copyFailed: null, runs: "0.11.0", newer: "", updatesAtNight: true, updateFailed: null, updateStuck: 0, undone: 0, goesOnAt: [], gap: null, diskUsed: 40 };
+  const state = { now: 9, written: 8, backup: 7, stale: false, backupFailed: { at: 6, reason: "disk-full" }, copyFailed: null, runs: "0.11.0", newer: "", updatesAtNight: true, updateFailed: null, updateStuck: 0, undone: 0, goesOnAt: [], gap: null, diskUsed: 40,
+    ...{ copied: 0, away: false, nightly: true, encrypted: false, backupAt: "03:30", backupWeeks: 4, calls: "ok", held: false, notice: false, blindSince: 0 },
+    ...{ offer: "0.11.1", offerDue: 5, updateDays: 3, callNights: 0, hears: true, backupAsked: false, updateAsked: false, askedNothing: 0 } };
   await as(false);
   await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
   await says(app, HOME, { space: "", events: [{ type: "hostState", ...state }] });
@@ -1924,6 +1926,31 @@ test("an account that owns its server's community is told how the machine does, 
   expect(await asked()).toBe(2);
   await minutesOn(2);
   expect(await asked()).toBe(3);
+
+  // What the owner asks of the machine, and what the server says to it.
+  const wish = (wish: string) =>
+    app.worker.evaluate((wish) => {
+      (globalThis as any).wished = (globalThis as any).inside.askHost(wish).then(() => "done", (e: Error) => e.message);
+    }, wish);
+  const ended = () => app.worker.evaluate(() => (globalThis as any).wished);
+  await wish("backup");
+  await says(app, HOME, { space: "", events: [{ type: "hostState", ...state, backupAsked: true }] });
+  expect([await ended(), (await shown()).backupAsked]).toEqual(["done", true]);
+  await wish("update");
+  await says(app, HOME, { space: "", events: [{ type: "failed", channel: null, message: "That was asked for less than an hour ago.", unsent: null }] });
+  expect(await ended()).toBe("That was asked for less than an hour ago.");
+  expect(await app.worker.evaluate((home) => (globalThis as any).inside.conns.get(home).session.hostWishes, HOME)).toEqual([false, true]);
+
+  // Another administrator is only told that the owner is needed.
+  const needs = () => app.worker.evaluate(() => { const h = (globalThis as any).inside.homeScreen(); return [h.hostState ?? null, h.needsOwner ?? null]; });
+  await as(false, "1");
+  await says(app, HOME, { space: "", events: [{ type: "hostState", ...state, needsOwner: true }] });
+  expect(await needs()).toEqual([null, { owner: "Ada" }]);
+  await wish("backup");
+  await ended();
+  expect(await app.worker.evaluate((home) => (globalThis as any).inside.conns.get(home).session.hostWishes.length, HOME)).toBe(2);
+  await as(false);
+  expect(await needs()).toEqual([null, null]);
 });
 
 test("the servers named to keep a community's copy say how it is, and one that doesn't answer holds up none", async ({ context }) => {

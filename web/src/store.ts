@@ -556,6 +556,18 @@ export interface SystemPinWay {
   shared?: Uint8Array<ArrayBuffer>;
 }
 
+/// 32 bytes the phone gives back only for a finger or face it knows, joined
+/// with `salt` (`fingerSecret`). Only ever beside a PIN or password that is
+/// asked for: the phone forgets them when its fingers or faces change.
+export interface FingerWay {
+  kind: "finger";
+  /// What the phone made of them (finger.ts).
+  sealed: Uint8Array<ArrayBuffer>;
+  salt: Uint8Array<ArrayBuffer>;
+  wrap: Sealed;
+  shared?: Uint8Array<ArrayBuffer>;
+}
+
 /// A secret in the account's vault, which signing in gives where the other
 /// ways are lost.
 export interface AccountWay {
@@ -566,7 +578,7 @@ export interface AccountWay {
   shared?: Uint8Array<ArrayBuffer>;
 }
 
-export type Way = PinWay | PasskeyWay | DeviceWay | SystemWay | SystemPinWay | AccountWay;
+export type Way = PinWay | PasskeyWay | DeviceWay | SystemWay | SystemPinWay | FingerWay | AccountWay;
 type Kind = Exclude<Way["kind"], "device">;
 type Bare<W> = W extends Way ? Omit<W, "wrap" | "shared"> : never;
 
@@ -667,6 +679,8 @@ export interface LockInfo {
   remote?: boolean;
   pin?: { digits: boolean };
   passkey?: { credentialId: string; salt: Uint8Array<ArrayBuffer> };
+  /// The phone's fingerprint or face, by what it sealed.
+  finger?: { sealed: Uint8Array<ArrayBuffer> };
   /// The system's key store opens it with nothing asked.
   system?: boolean;
   /// The account can.
@@ -725,8 +739,8 @@ type KeptAuth = { salt: number[]; auth: number[] };
 type Auths = Partial<Record<Salted["kind"], KeptAuth>> & { seen?: { id: string; failures: number } };
 /// The ways with a salt. The account's proof isn't kept beside theirs: its
 /// secret is (`RECOVERY`).
-type Salted = PinWay | PasskeyWay | SystemPinWay;
-const SALTED = ["pin", "passkey", "system-pin"] as const;
+type Salted = PinWay | PasskeyWay | SystemPinWay | FingerWay;
+const SALTED = ["pin", "passkey", "system-pin", "finger"] as const;
 type NewAuths = Partial<Record<Kind, Uint8Array<ArrayBuffer>>>;
 
 /// Whether `kept` was noted for `way`, by its salt.
@@ -782,8 +796,16 @@ export async function systemPinSecret(
   pin: Uint8Array<ArrayBuffer>,
   system: Uint8Array<ArrayBuffer>,
 ): Promise<Uint8Array<ArrayBuffer>> {
-  const base = await crypto.subtle.importKey("raw", new Uint8Array([...pin, ...system]), "HKDF", false, ["deriveBits"]);
-  const info = new TextEncoder().encode("moose.v1 device-lock system-pin");
+  return joined(pin, system, "moose.v1 device-lock system-pin");
+}
+
+/// The secret of a `finger` way, from the bytes the phone opened.
+export const fingerSecret = (opened: Uint8Array<ArrayBuffer>, salt: Uint8Array<ArrayBuffer>) =>
+  joined(opened, salt, "moose.v1 device-lock finger");
+
+async function joined(one: Uint8Array<ArrayBuffer>, other: Uint8Array<ArrayBuffer>, what: string): Promise<Uint8Array<ArrayBuffer>> {
+  const base = await crypto.subtle.importKey("raw", new Uint8Array([...one, ...other]), "HKDF", false, ["deriveBits"]);
+  const info = new TextEncoder().encode(what);
   const bits = await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info }, base, 256);
   return new Uint8Array(bits);
 }
@@ -1271,6 +1293,7 @@ export class Store {
       if (way.kind === "pin") info.pin = { digits: way.digits };
       if (way.kind === "passkey") info.passkey = { credentialId: way.credentialId, salt: way.salt };
       if (way.kind === "system-pin") info.pin = { digits: true };
+      if (way.kind === "finger") info.finger = { sealed: way.sealed };
       if (way.kind === "system") info.system = true;
       if (way.kind === "account") info.account = true;
     }
@@ -1381,9 +1404,11 @@ export class Store {
           ? "That account doesn't open this device."
           : way.kind === "system"
             ? "The system's key store doesn't open this device."
-            : way.kind === "system-pin" || way.digits
-              ? "That PIN isn't right."
-              : "That password isn't right.";
+            : way.kind === "finger"
+              ? "Your finger or face doesn't open this device."
+              : way.kind === "system-pin" || way.digits
+                ? "That PIN isn't right."
+                : "That password isn't right.";
     let share: Uint8Array<ArrayBuffer> | null = null;
     let failures = 0;
     if (this.lock?.server && way.kind !== "system" && way.shared) {
@@ -1598,6 +1623,12 @@ export class Store {
     return !this.way("system") && (this.typedWay() !== null || this.passkeyWay() !== null);
   }
 
+  /// Every way as it is, for a change of one.
+  asIs(): NextWays {
+    const kinds = this.lock?.ways.flatMap((w) => (w.kind === "device" ? [] : [w.kind])) ?? [];
+    return Object.fromEntries(kinds.map((kind) => [kind, "keep"])) as NextWays;
+  }
+
   /// Whether remote wipe is on.
   isRemote(): boolean {
     return !!this.lock?.server;
@@ -1653,11 +1684,15 @@ export class Store {
       key = await unwrapUnder(device.key, device.wrap, true);
     }
     const kept = await this.read<Auths>([AUTHS]);
+    // A finger stays as long as a PIN or password is asked for beside it.
+    const typed = !next.system && !!(next.pin || next["system-pin"]);
+    const fingers = typed ? (next.finger === undefined && this.way("finger") ? "keep" : next.finger) : null;
+    const changes: NextWays = { ...next, finger: fingers };
     const auths: NewAuths = {};
     if (current) auths[current.kind] = await authOf(current.secret);
     let ways: Way[] = [];
-    for (const kind of ["passkey", "system", "system-pin", "pin", "account"] as const) {
-      const set = next[kind];
+    for (const kind of ["passkey", "finger", "system", "system-pin", "pin", "account"] as const) {
+      const set = changes[kind];
       if (set === "keep") {
         const way = this.way(kind);
         if (!way) throw new Error(`No ${kind} to keep.`);
@@ -1682,7 +1717,7 @@ export class Store {
     } else if (remote) {
       const needed = ways.map((w) => w.kind as Kind);
       if (needed.some((kind) => !auths[kind])) {
-        throw new AuthMissing("Unlock once with each of your PIN and passkey, then try again.");
+        throw new AuthMissing("Unlock once in each of your ways, then try again.");
       }
       const share = crypto.getRandomValues(new Uint8Array(32));
       const id = randomId();

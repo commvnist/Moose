@@ -2962,3 +2962,22 @@ kbd {
   border-radius: var(--corner-6);
   background: var(--line);
 }
+
+/* "Your server": how each thing stands, and what to type to change it. */
+.host-line {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.host-command {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.host-command code {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}

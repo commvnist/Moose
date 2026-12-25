@@ -6,6 +6,8 @@
 //! serves the gateway every device connects to.
 
 pub mod account;
+pub mod android;
+pub mod asks;
 pub mod budget;
 pub mod bus;
 pub mod calls;
@@ -44,6 +46,7 @@ pub mod places;
 pub mod presence;
 pub mod profile;
 pub mod push;
+pub mod push_line;
 pub mod relay;
 pub mod replicas;
 pub mod reports;
@@ -56,6 +59,7 @@ pub mod shares;
 pub mod spaces;
 pub mod status;
 pub mod tickets;
+pub mod trouble;
 mod turns;
 pub mod uploaders;
 pub mod web;
@@ -326,6 +330,8 @@ pub struct App {
     pub doors: doors::Doors,
     /// Content-free pushes to this server's account's devices.
     pub push: push::Push,
+    /// Phones' own lines for them.
+    pub lines: push_line::Lines,
     /// Devices that may have vanished, and what they would have been woken
     /// for.
     pub missed: missed::Missed,
@@ -488,6 +494,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         network,
         doors: doors::Doors::default(),
         push,
+        lines: push_line::Lines::default(),
         missed: missed::Missed::default(),
         tokens,
         gathered: failover::Gathered::default(),
@@ -661,6 +668,7 @@ pub fn router(app: Arc<App>) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::disable())
                 .layer(axum::middleware::map_response(media::any_origin)),
         )
+        .route("/.well-known/assetlinks.json", get(android::links))
         .route(
             "/.well-known/moose/server",
             get(servers::card).layer(axum::middleware::map_response(account::any_origin)),
@@ -711,6 +719,8 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/v1/push/tokens", post(push::token))
         .route("/v1/push/wake", post(push::wake))
+        .route("/v1/push/listen", get(push_line::listen))
+        .route("/v1/push/heard", post(push_line::heard))
         // From LiveKit inside the deployment only; the proxy answers 404
         // for it from outside, and only LiveKit's signature admits it.
         .route("/v1/livekit/webhook", post(calls::webhook))
@@ -877,6 +887,9 @@ pub async fn serve(
             if let Err(e) = push::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring unrenewed wakes failed; retrying in an hour");
             }
+            if let Err(e) = push_line::expire(&expiring.pool).await {
+                tracing::warn!(error = %e, "forgetting pushes no phone fetched failed; retrying in an hour");
+            }
             if let Err(e) = webhooks::expire(&expiring).await {
                 tracing::warn!(error = %e, "expiring webhook posts failed; retrying in an hour");
             }
@@ -1006,6 +1019,7 @@ pub async fn serve(
     });
     let files = tokio::spawn(open_files::watch());
     let watching = tokio::spawn(health::watch(app.clone()));
+    let troubled = tokio::spawn(trouble::watch(app.clone()));
     let reading = tokio::spawn(servers::read_keys(app.clone()));
     let greeting = tokio::spawn(doors::follow(app.clone()));
     // Streams never finish by themselves: they end as the server stops,
@@ -1040,6 +1054,7 @@ pub async fn serve(
     networking.abort();
     load.abort();
     watching.abort();
+    troubled.abort();
     reading.abort();
     greeting.abort();
     pushing.abort();

@@ -10,4 +10,14 @@
             android:targetPackage="io.github.commvnist.moose"
             android:targetClass="io.github.commvnist.moose.MainActivity" />
     </shortcut>
+    <shortcut
+        android:shortcutId="updates"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_updates">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="io.github.commvnist.moose"
+            android:targetClass="io.github.commvnist.moose.UpdateActivity" />
+    </shortcut>
 </shortcuts>

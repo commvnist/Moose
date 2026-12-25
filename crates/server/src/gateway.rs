@@ -1570,6 +1570,7 @@ async fn handle(
                 | Request::PreviewInvite(_)
                 | Request::PublishIdentity(_)
                 | Request::GetHostState(_)
+                | Request::AskHost(_)
         );
     if !failover
         && !account
@@ -1626,14 +1627,40 @@ async fn handle(
             if to.0 != 0 {
                 return to.error(id, &ApiError::malformed(), "host state outside space 0");
             }
+            if community.is_owner(&session.identity).await {
+                return to.reply(
+                    id,
+                    Reply::HostState(Box::new(crate::host::state(app).await)),
+                );
+            }
+            if community.administers(&session.identity).await {
+                let needs = crate::trouble::needs_owner(app).await;
+                return to.reply(id, Reply::HostState(Box::new(needs)));
+            }
+            let e = ApiError::new(
+                ErrorCode::NotPermitted,
+                "Only the owner of this server's community is told how its machine is doing.",
+            );
+            to.error(id, &e, "host state asked by another")
+        }
+        Request::AskHost(a) => {
+            if to.0 != 0 {
+                return to.error(id, &ApiError::malformed(), "ask host outside space 0");
+            }
             if !community.is_owner(&session.identity).await {
                 let e = ApiError::new(
                     ErrorCode::NotPermitted,
-                    "Only the owner of this server's community is told how its machine is doing.",
+                    "Only the owner of this server's community can ask that of its machine.",
                 );
-                return to.error(id, &e, "host state asked by another");
+                return to.error(id, &e, "host asked by another");
             }
-            to.reply(id, Reply::HostState(crate::host::state(app).await))
+            match crate::asks::ask(app, a.wish).await {
+                Ok(()) => to.reply(
+                    id,
+                    Reply::HostState(Box::new(crate::host::state(app).await)),
+                ),
+                Err(f) => to.failure(id, f),
+            }
         }
         Request::MoveSpace(m) => {
             if to.0 != 0 {

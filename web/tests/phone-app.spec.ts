@@ -43,8 +43,13 @@ async function open(page: Page, path: string, account: boolean, phone = true, mo
       contentType: "text/javascript",
       body: `self.asked = [];
         const values = { init: { account: ${account} }, lockState: { pin: null, passkey: null, idle: 0, remote: false },
-          preview: { name: "Book club", member_count: 3 }, linkAccept: { address: "ada@here.example" },
+<<<<<<< HEAD
+          preview: { name: "Book club", member_count: 3 }, linkAccept: { address: "ada@here.example" }, linkTo: { link: "https://here.example/", needsDoor: false },
           userName: "ada", passwordRegister: "ada", ...${JSON.stringify(more)} };
+=======
+          preview: { name: "Book club", member_count: 3 }, linkAccept: { address: "ada@here.example" },
+          userName: "ada", passwordRegister: "ada", linkTo: { link: location.origin + "/", needsDoor: false }, ...${JSON.stringify(more)} };
+>>>>>>> 0.16-page
         onmessage = ({ data }) => {
           if (!("id" in data)) return;
           self.asked.push(data.request);
@@ -90,11 +95,11 @@ test("every page of the app before sign-in leads back to the choice of a server,
 test("the app says how a passkey still leads in, and the website offers an invite to those signed in only in the app", async ({ page, context }) => {
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await open(page, "/join?server=b.example#abc", false);
-  await expect(page.getByText("A passkey works only in a browser.")).toBeVisible();
+  await expect(page.getByText("This app can't use a passkey here.")).toBeVisible();
   await expect(page.getByRole("button", { name: "Copy the invite" })).toHaveCount(0);
   const website = await context.newPage();
   await open(website, "/join?server=b.example#abc", false, false, { linkTo: { link: "x", needsDoor: false } });
-  await expect(website.getByText("A passkey works only in a browser.")).toHaveCount(0);
+  await expect(website.getByText("This app can't use a passkey here.")).toHaveCount(0);
   await website.getByRole("button", { name: "Copy the invite" }).click();
   await expect.poll(() => website.evaluate(() => navigator.clipboard.readText())).toBe("http://b.example/invite#abc");
   // A private server's, whose door this page doesn't have, would open nothing.

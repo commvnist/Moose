@@ -56,10 +56,11 @@ It is UTF-8 text whose lines end in a line feed. The first is `Moose v` and
 the version: three numbers with dots between, compared number by number.
 Each other line is a word, a space and the rest: `commit`; `date`, the day
 of the release as in the changelog; `previous`, the version of the release
-before it; and one `size` for each file, in bytes,
-then the file's name, which has no space in it. Skip a line whose first word
+before it; `urgent yes` in one that servers should have sooner
+([below](#an-urgent-release-and-one-taken-back)); and one `size` for each file,
+in bytes, then the file's name, which has no space in it. Skip a line whose first word
 you don't know: later releases may add some. `date` and `size` are there
-since 0.9.0, `previous` since 0.10.0.
+since 0.9.0, `previous` since 0.10.0, `urgent` since 0.16.0.
 
 Before using any of it, check in this order, and use nothing if one fails:
 
@@ -149,6 +150,15 @@ what this prints with the installer's line in `SHA256SUMS`:
 ```bat
 certutil -hashfile moose-windows-x64.exe SHA256
 ```
+
+The apps make these checks themselves before they install an update of their own
+([record 0019](adr/0019-updates-that-install-themselves.md)): the desktop app
+always, the Android app the signature from Android 13 on.
+
+Google plans to let phones that have its services install only apps whose
+developer registered with it. Moose isn't registered. Where a phone refuses the
+app for that, Moose says so, and the version you have goes on
+working.
 
 Android checks by itself that an update is signed by the same key as the app
 it replaces ([android/README.md](../android/README.md#install-and-update)).
@@ -265,13 +275,31 @@ fills up. The Android app goes by that rule (`Room.java`, and
    the last release if there is one, and `moose-windows-x64.exe` on Windows. In
    each, open the app, sign in and send a message. No check does this: they run
    the desktop app on Linux only, and build the Android app without opening it.
-5. Publish every file in that folder on the tag's GitHub release, with the
+5. From 0.16 on, apps and servers install this by themselves, three days after
+   they first see it; on Windows the app downloads it then and asks. To stop a release, delete it and its files from the page
+   within that time: a newer one alone doesn't stop it.
+   Files somebody kept can still be offered again: publish a newer version soon.
+   Publish every file in that folder on the tag's GitHub release, with the
    changelog's section as its notes, and mark it as the latest release.
    Never publish other files under a version that was published: make a new
    version.
 6. Rebuild on a second machine with `scripts/verify-release.sh --rebuild`
    before announcing it, so a release that doesn't reproduce is caught by
    its maker.
+
+### An urgent release, and one taken back
+
+Servers that install new versions at night wait 3 days from when they first see
+one, so that a fault can still be mended. For a weakness that is being used, or
+will be once it is known, make the release with `scripts/release.sh --urgent
+vX.Y.Z`: they then wait 1 day. A server may see only the newest release of a
+day, so mark any release within 3 days after an urgent one as well.
+
+To take one back, delete the release and its files from the page. Publishing a
+newer one isn't enough: each version waits for itself, and is installed when
+its time comes. A server asks for it each night at its own address, and lets
+it go once the page answers that it isn't there. One that was installed
+already stays; for those, publish a newer version.
 
 The image is put together from the `release` stage of `deploy/Dockerfile`,
 the one `docker build` makes by default. Its `moosed` and web files are the
