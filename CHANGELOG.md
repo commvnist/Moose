@@ -51,6 +51,8 @@ account in the Android app, update the app and both servers.
 - **"Remove hidden data" takes out the notes at the end of any FLAC,** also where
   they aren't the very last thing in the file. MP3 and AAC files with empty room
   after such notes are cleaned too, where the app used to say it couldn't.
+- A command for a bot whose program hasn't connected yet is refused, and the app
+  says so. It used to show as sent, but the bot never got it.
 - A device that signs in by a device that is still signed in is always named in
   the notice your other devices show, also when the server stopped just then.
 

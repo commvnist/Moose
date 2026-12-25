@@ -12162,7 +12162,11 @@ test("an admin adds a bot by its card and a webhook; the bot answers a command a
     const box = page.getByRole("textbox", { name: "Message #general" });
     await box.fill("/wea");
     await expect(page.getByRole("list", { name: "Bot commands" })).toContainText("/weather");
-    await send(page, "/weather paris");
+    // Refused, and not lost, until the bot's program is in the channel.
+    await expect(async () => {
+      await send(page, "/weather paris");
+      await expect(log(page)).toContainText("Used a command for Weather", { timeout: 2000 });
+    }).toPass({ timeout: 45_000 });
     await expect.poll(() => heard.find((e) => e.type === "command")?.args, { timeout: 30_000 }).toBe("paris");
     const command = heard.find((e) => e.type === "command")!;
     expect(command).toMatchObject({ name: "weather", channelName: "general", senderName: "Gil" });

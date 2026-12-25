@@ -10097,6 +10097,34 @@ async fn a_command_opens_for_its_bot_with_its_channel_and_sender() {
         .await;
 }
 
+/// Sent all the same, it would show as used while its bot never reads it.
+#[tokio::test]
+async fn a_command_for_a_bot_that_never_connected_is_refused_and_not_sent() {
+    use moose_core::permissions::Permissions as P;
+    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
+    let bot = Person::new();
+    let secret = moose_core::bot_commands::CommandSecret::generate();
+    let commands = [("weather".to_owned(), "Today's forecast".to_owned())];
+    let grant = P::VIEW_CHANNEL.union(P::SEND_MESSAGES);
+    let add = add_bot_with(&bot, general, grant, secret.public(), &commands);
+    assert!(owner_peer.engine.change(add, owner_peer.clock()));
+    let to = bot.identity.public();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while (owner_peer.engine.community()).is_none_or(|c| c.bot(&to).is_none()) {
+        assert!(tokio::time::Instant::now() < deadline, "never added");
+        owner_peer.run_for(Duration::from_millis(50)).await;
+    }
+    let before = stored_messages(&server, general).await;
+    owner_peer
+        .engine
+        .send_command(general, &to, "weather", "paris", owner_peer.clock());
+    owner_peer
+        .until(|e| matches!(e, Event::Failed { channel: Some(c), message, .. } if *c == general && message.contains("isn't connected yet")))
+        .await;
+    owner_peer.run_for(Duration::from_millis(300)).await;
+    assert_eq!(stored_messages(&server, general).await, before);
+}
+
 #[tokio::test]
 async fn the_sweep_keeps_only_fresh_posts_of_live_webhooks() {
     let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
