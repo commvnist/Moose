@@ -4533,6 +4533,13 @@ impl Engine {
         );
     }
 
+    /// Whether `channel`'s newest messages were read since this connection let
+    /// this device in.
+    pub fn has_newest(&self, channel: Id) -> bool {
+        let channel = self.channels.get(&channel);
+        channel.is_some_and(|c| c.ready && c.newest_read)
+    }
+
     /// Fetches messages of `channel` by id, at most 50 (pinned messages
     /// and thread roots outside the loaded page); each comes as an
     /// [`Event::Message`], unless already shown.
@@ -5029,6 +5036,7 @@ impl Engine {
         self.missing_keys_tick();
         self.ask_for_names();
         self.attest_if_due();
+        self.asking_tick();
         self.calls_tick();
         if self.names_retry_at.is_some_and(|at| self.now_ms >= at) {
             self.names_retry_at = None;
@@ -5058,8 +5066,10 @@ impl Engine {
     }
 
     fn set_time(&mut self, now_ms: u64) {
+        let before = self.now_ms;
         self.now_ms = self.now_ms.max(now_ms);
         self.now = self.now_ms / 1000;
+        self.time_passed(self.now_ms - before);
     }
 
     /// Takes one frame from the server; `now_ms` is Unix milliseconds.
@@ -5859,7 +5869,7 @@ impl Engine {
                 self.fail(None, e.message);
                 self.entries_failed_for_catch_up();
                 self.giving_look_failed();
-                self.load_if_answered();
+                self.attestations_failed();
             }
             Pending::CreateSpace => self.events.push(Event::SpaceRefused { message: e.message }),
             Pending::MoveSpace { .. } => self.events.push(Event::MoveRefused {
@@ -6071,7 +6081,8 @@ impl Engine {
             // Asked again on the next connection; a refused attestation is
             // made again at the next hourly one or on reconnecting.
             Pending::Attestations => self.attestations_failed(),
-            Pending::Attest(_) => self.attest_failed(),
+            // Made again in an hour.
+            Pending::Attest(_) => {}
             // Shown as offline until the next connection asks again.
             Pending::Presence => {}
             // Not this server's owner, or a server that doesn't tell.
@@ -6315,6 +6326,7 @@ impl Engine {
     // -- Signing in and the log ---------------------------------------------
 
     fn ready(&mut self, mut ready: pb::Ready) {
+        self.asking_begins();
         self.statuses_ready(std::mem::take(&mut ready.statuses), ready.hidden);
         if self.only_signs_in {
             self.signed_in = true;
@@ -6890,6 +6902,7 @@ impl Engine {
         }
         self.tell_restored();
         self.caught_up();
+        self.load_if_answered();
         self.fetched_for_catch_up();
     }
 

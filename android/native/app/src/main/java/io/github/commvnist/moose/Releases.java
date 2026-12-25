@@ -6,13 +6,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.security.GeneralSecurityException;
-import java.security.KeyFactory;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.security.PublicKey;
-import java.security.Signature;
-import java.security.spec.X509EncodedKeySpec;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -40,8 +35,6 @@ final class Releases {
     private static final Pattern VERSION = Pattern.compile("([0-9]{1,6})\\.([0-9]{1,6})\\.([0-9]{1,6})");
     private static final Pattern SIGNER = Pattern.compile("releases@moose namespaces=\"([^\"]*)\" ssh-ed25519 ([A-Za-z0-9+/=]+)(?: .*|\r?)");
     private static final Pattern ARMOUR = Pattern.compile("-----BEGIN SSH SIGNATURE-----\n([A-Za-z0-9+/=\n]+)\n-----END SSH SIGNATURE-----\n?");
-    /** What comes before the 32 bytes of an Ed25519 key in the form Java reads (RFC 8410). */
-    private static final byte[] ED25519 = { 0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00 };
 
     /** A release that waits: the SHA-256 of its list of files, and how long it was seen there, last at `at`. */
     record Waiting(String version, String sums, boolean urgent, long waited, long at) {}
@@ -107,24 +100,14 @@ final class Releases {
         return null;
     }
 
-    /**
-     * What the three files say of `version`. Where the phone can't check the
-     * signature (before Android 13), the release's own certificate stands for
-     * the file, and an urgent mark, which could be anybody's, isn't believed.
-     */
+    /** What the three files say of `version`. */
     static Said read(String version, byte[] sums, byte[] signature, byte[] about, String name, String signers) {
-        boolean checked;
-        try {
-            if (!signedBy(signers, sums, new String(signature, StandardCharsets.UTF_8))) return Said.GONE;
-            checked = true;
-        } catch (NoSuchAlgorithmException e) {
-            checked = false;
-        }
+        if (!signedBy(signers, sums, new String(signature, StandardCharsets.UTF_8))) return Said.GONE;
         Map<String, String> listed = listOf(new String(sums, StandardCharsets.UTF_8));
         if (listed == null || !sha256(about).equals(listed.get("RELEASE"))) return Said.GONE;
         List<String> lines = Arrays.asList(new String(about, StandardCharsets.UTF_8).split("\n"));
         if (!lines.get(0).equals("Moose v" + version)) return Said.GONE;
-        return new Said(sha256(sums), checked && lines.contains("urgent yes"), listed.get(name));
+        return new Said(sha256(sums), lines.contains("urgent yes"), listed.get(name));
     }
 
     /** The lines "&lt;sha256&gt;  &lt;name&gt;" of `list`, by name, or null where one isn't such a line. */
@@ -140,12 +123,9 @@ final class Releases {
     /**
      * Whether `armoured` is `ssh-keygen -Y sign`'s signature of `bytes` for a
      * release, by one of the keys in `signers` (allowed_signers; OpenSSH's
-     * PROTOCOL.sshsig). Throws NoSuchAlgorithmException where the phone knows
-     * no Ed25519.
+     * PROTOCOL.sshsig).
      */
-    static boolean signedBy(String signers, byte[] bytes, String armoured) throws NoSuchAlgorithmException {
-        KeyFactory keys = KeyFactory.getInstance("Ed25519");
-        Signature check = Signature.getInstance("Ed25519");
+    static boolean signedBy(String signers, byte[] bytes, String armoured) {
         Matcher body = ARMOUR.matcher(armoured.replace("\r\n", "\n"));
         if (!body.matches()) return false;
         try {
@@ -175,13 +155,8 @@ final class Releases {
                 out.writeInt(part.length);
                 out.write(part);
             }
-            byte[] whole = Arrays.copyOf(ED25519, ED25519.length + raw.length);
-            System.arraycopy(raw, 0, whole, ED25519.length, raw.length);
-            PublicKey signer = keys.generatePublic(new X509EncodedKeySpec(whole));
-            check.initVerify(signer);
-            check.update(said.toByteArray());
-            return check.verify(signed);
-        } catch (IOException | GeneralSecurityException | IllegalArgumentException e) {
+            return Ed25519.signed(raw, said.toByteArray(), signed);
+        } catch (IOException | NoSuchAlgorithmException | IllegalArgumentException e) {
             return false;
         }
     }

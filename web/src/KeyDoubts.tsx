@@ -50,10 +50,7 @@ function KeyDoubtNotice({ doubt }: { doubt: ShownDoubt }) {
     level: "ask",
     name: `Two keys for ${doubt.name}`,
     text: wordsFor(doubt),
-    actions: [
-      { label: "Verify…", dialog: (close) => <KeyDoubtDialog doubt={doubt} onClose={close} /> },
-      { label: "Done", run: () => client.request({ op: "keyDoubtDone", address: doubt.address }) },
-    ],
+    actions: [{ label: "Verify…", dialog: (close) => <KeyDoubtDialog doubt={doubt} onClose={close} /> }],
     later: () => DAY_MS,
   });
   return null;
@@ -214,7 +211,7 @@ export function YourFriendLink() {
   if (!link) return null;
   return (
     <section aria-label="Your friend link">
-      <Setting name="Your friend link" about="Whoever adds you by it gets you and nobody posing as you. Send it another way, such as by text or email.">
+      <Setting name="Your friend link" about="Whoever adds you by it gets you and nobody posing as you, as long as nobody changed the link on its way. Send it another way, such as by text or email.">
         <CopyButton copying={copying} label="Copy" />
       </Setting>
       {copying.failure && <input readOnly value={link} aria-label="Your friend link" onFocus={(e) => e.target.select()} />}

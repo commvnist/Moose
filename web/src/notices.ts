@@ -43,7 +43,7 @@ export interface NoticeItem {
   /// Puts it off for so long (ms), by a button "Later": it then stands on the
   /// page only. `times` counts how often that was pressed before.
   later?: (times: number) => number;
-  /// Called as it is shown over the app.
+  /// Called once it is in sight over the app.
   onShown?: () => void;
 }
 
@@ -51,20 +51,32 @@ export interface NoticeItem {
 const ORDER = [
   "storage",
   // Someone else may be taking the account, and there is only so long.
+  "friends-given",
+  "friends-asked",
   "password-reset",
+  "friends-finish",
   "keys-heard",
   "moved",
   "signed-out",
+  "friends-lapsed",
   "warning",
   "change-lost",
   "password-changed",
   "passkey-added",
   "passkey-removed",
   "new-sign-in",
+  // Someone's account may be given away for want of an answer.
+  "friends-wrote",
+  "friends-helping",
   "key-doubt",
+  "lists-from",
   "forgets-unvisited",
   "battery",
   "recovery-key",
+  "recovery-key-gone",
+  "friends-changed",
+  "friends-ended",
+  "friends-few",
   "lock-left",
   "low-room",
   "server-trouble",
@@ -72,10 +84,6 @@ const ORDER = [
 ];
 
 const place = ({ id }: NoticeItem) => (ORDER.indexOf(id.split(":")[0]) + 1 || ORDER.length + 1);
-
-/// Whether `item` waits for the card that asks to save the recovery key,
-/// where a phone has room for one of them.
-export const afterCard = (item: NoticeItem) => item.level !== "act" && place(item) >= ORDER.indexOf("recovery-key") + 1;
 
 /// What was put off, and which tips were read, on this device.
 interface PutOff {

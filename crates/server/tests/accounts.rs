@@ -6259,3 +6259,6 @@ async fn a_suspended_account_is_not_offered_the_community_and_does_not_take_it()
     let refused = operator::delete(&server.pool, here, "ada", false).await;
     assert!(matches!(refused, Err(operator::Refusal::Owner(_))));
 }
+
+#[path = "accounts/helpers.rs"]
+mod helpers;

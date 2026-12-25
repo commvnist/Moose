@@ -47,6 +47,7 @@ extern "C" {
 
 mod audit;
 mod held;
+mod helpers;
 mod inbox;
 mod manage;
 mod servers;
@@ -723,7 +724,8 @@ pub fn notice_answer(device_seed: &str, host: &str, ids: &str) -> Result<String,
 /// device `subject` deletes what it kept. `password`: the OPAQUE upload
 /// `subject` becomes the account's password. `delete`: the account of the
 /// identity key `subject` is deleted. `sign-in`: `subject` is the server's
-/// challenge, and `token` the account's name as it is written. All else but
+/// challenge, and `token` the account's name as it is written. `helpers`
+/// and `drop-helpers`: `subject` is their digest. All else but
 /// the order, the key and the host is unpadded base64url.
 #[wasm_bindgen]
 pub fn recovery_order(
@@ -743,6 +745,14 @@ pub fn recovery_order(
         "erase" => signed(RecoveryOrder::Erase(&key()?), &unb64(token)?),
         "delete" => signed(RecoveryOrder::Delete(&key()?), &unb64(token)?),
         "password" => signed(RecoveryOrder::Password(&subject), &unb64(token)?),
+        "helpers" => signed(
+            RecoveryOrder::Helpers(&key32(&b64(&subject))?),
+            &unb64(token)?,
+        ),
+        "drop-helpers" => signed(
+            RecoveryOrder::DropHelpers(&key32(&b64(&subject))?),
+            &unb64(token)?,
+        ),
         "sign-in" => {
             let challenge = subject.as_slice().try_into().map_err(err)?;
             signed(RecoveryOrder::SignIn(&challenge), token.as_bytes())
@@ -1685,6 +1695,16 @@ impl Session {
         Ok(self.engine.forget_queued(&id))
     }
 
+    /// The person removes the text of `send_id` (16 bytes), which waits in
+    /// a channel whose [`Session::view`] says `awaitsServer`: answers as
+    /// [`Session::forget_queued`].
+    pub fn take_back(&mut self, send_id: &[u8]) -> Result<Option<Vec<u8>>, JsError> {
+        let id = send_id
+            .try_into()
+            .map_err(|_| JsError::new("a send id is 16 bytes"))?;
+        Ok(self.changing().take_back(&id))
+    }
+
     /// Gives a session restored as a member the `{"found": ...}` or
     /// `{"start": ...}` intent that founded its community or conversation,
     /// while its setup isn't yet seen done: once caught up, it adds the
@@ -1928,6 +1948,11 @@ impl Session {
     /// Fetches the newest page of the thread `root` roots in `channel`.
     pub fn load_thread(&mut self, channel: f64, root: f64) {
         self.engine.load_thread(channel as Id, root as u64);
+    }
+
+    /// Whether `channel`'s newest messages were read on this connection.
+    pub fn has_newest(&self, channel: f64) -> bool {
+        self.engine.has_newest(channel as Id)
     }
 
     /// Fetches messages of `channel` by id: `ids` is a JSON array of
@@ -2705,6 +2730,9 @@ impl Session {
                             "waits": a.waits,
                             "holds": a.holds,
                         })),
+                        // Something they wrote has waited there for a while
+                        // for the server to say who in charge was seen.
+                        "awaitsServer": self.engine.awaits_server(*id),
                         // Who opened it against the rules: what is written
                         // there waits for the person (`send_anyway` with
                         // `entry`, which stands for whom it is open to), or

@@ -217,6 +217,7 @@ const screen: Screen = {
   recovery: null,
   recoveryUntil: 0,
     recoveryState: "held",
+    wrote: true,
     recoveryCopied: null,
   vaultLocked: "unknown",
   renamed: null,

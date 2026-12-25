@@ -445,8 +445,7 @@ pub(crate) mod tests {
         let head = r.log().head_sequence;
         r.e.openings.start(head);
         // Nothing waits for word of the moderators.
-        r.e.attestations_failed();
-        r.e.attest_failed();
+        r.e.stored_attestations(pb::Attestations::default());
         (r, by, mallory)
     }
 
