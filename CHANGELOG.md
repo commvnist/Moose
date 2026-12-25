@@ -8,6 +8,15 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Fixed
+
+- **"Remove hidden data" no longer takes some films from the 1990s for clean.**
+  A QuickTime film with sound compressed as was usual then (IMA 4:1, MACE)
+  can say its sound is longer than it is, and what a camera or a program wrote
+  after it stayed in the file. The app now says it can't clean such a film.
+- A device that signs in by a device that is still signed in is always named in
+  the notice your other devices show, also when the server stopped just then.
+
 ## [0.14.0] - 2026-12-24
 
 To update a server from 0.9.0 or later, run `sudo moose update`. Files and

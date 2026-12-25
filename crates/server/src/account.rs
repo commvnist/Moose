@@ -2931,13 +2931,16 @@ pub async fn session_prove(
         .ok_or_else(not_shown)?;
     verify_session_proof(&device, &signature, &app.config.domain, &session)
         .map_err(|_| not_shown())?;
-    // Only while the session still names that device.
+    // All of it or nothing: a session that has shown its key isn't asked to
+    // again, so what follows from it would never be done. And only while the
+    // session still names that device.
+    let mut tx = app.pool.begin().await?;
     let proved = sqlx::query(
         "UPDATE account_sessions SET proved_device = $2 WHERE token_hash = $1 AND device_key = $2",
     )
     .bind(&session)
     .bind(device.to_vec())
-    .execute(&app.pool)
+    .execute(&mut *tx)
     .await?;
     if proved.rows_affected() == 0 {
         return Err(not_shown());
@@ -2956,9 +2959,13 @@ pub async fn session_prove(
     .bind(&name)
     .bind(device.to_vec())
     .bind(&session)
-    .execute(&app.pool)
+    .execute(&mut *tx)
     .await?;
-    settle_own_sign_in(&app, &name, &session, &device).await?;
+    let changed = settle_own_sign_in(&mut tx, &name, &session, &device).await?;
+    tx.commit().await?;
+    if let Some(identity) = changed {
+        account_changed(&app, identity);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2970,13 +2977,13 @@ pub async fn session_prove(
 /// A newer one is still told, or someone who added theirs by a sign-in could
 /// sign in until the notice of the first was pushed out, and take back the
 /// rest.
+/// Gives the account's key where its devices are to be told of a change.
 async fn settle_own_sign_in(
-    app: &App,
+    conn: &mut sqlx::PgConnection,
     name: &str,
     session: &[u8],
     device: &PublicKey,
-) -> Result<(), Failure> {
-    let mut conn = app.pool.acquire().await?;
+) -> Result<Option<PublicKey>, Failure> {
     sqlx::query(
         "INSERT INTO account_notices_seen (notice, session, device_key)
          SELECT id, $2, $3 FROM account_notices
@@ -2988,11 +2995,11 @@ async fn settle_own_sign_in(
     .bind(device.to_vec())
     .execute(&mut *conn)
     .await?;
-    let Some(document) = account_document(&mut conn, name).await? else {
-        return Ok(());
+    let Some(document) = account_document(conn, name).await? else {
+        return Ok(None);
     };
-    if !on_account(&mut conn, &document, &device.to_vec()).await? {
-        return Ok(());
+    if !on_account(conn, &document, &device.to_vec()).await? {
+        return Ok(None);
     }
     // Of a link's, only the notice written with this very session, at one
     // time: whoever signs in later can name the same key, and is told as
@@ -3034,11 +3041,7 @@ async fn settle_own_sign_in(
     .execute(&mut *conn)
     .await?
     .rows_affected();
-    drop(conn);
-    if named + settled > 0 {
-        account_changed(app, document.identity_key);
-    }
-    Ok(())
+    Ok((named + settled > 0).then_some(document.identity_key))
 }
 
 /// The device of the asking session, where the session showed that it holds
