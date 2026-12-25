@@ -59,9 +59,12 @@ async function through(call: "make" | "use", options: object): Promise<PasskeyJs
 
 /// Passkey apps read this from the server, and take no passkey for one that
 /// doesn't send it: one from before 0.16.0, or a private one, which shows
-/// itself to nobody without its link. So it is asked for as they do.
-const named = async () =>
-  (await fetch("/.well-known/assetlinks.json", { credentials: "omit", cache: "no-store" }).catch(() => null))?.ok === true;
+/// itself to nobody without its link. So it is asked for as they do. The one
+/// from before answers with the app's page.
+const named = async () => {
+  const response = await fetch("/.well-known/assetlinks.json", { credentials: "omit", cache: "no-store" }).catch(() => null);
+  return response?.ok === true && (response.headers.get("content-type") ?? "").startsWith("application/json");
+};
 
 export const phonePasskey = phone
   ? {
