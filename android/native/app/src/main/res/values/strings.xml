@@ -53,6 +53,8 @@
     <string name="notice_open">Open Moose to read it.</string>
     <string name="notice_password">Your password was changed</string>
     <string name="notice_sign_in">New sign-in to your account</string>
+    <string name="notice_friends">Getting your account back through friends</string>
+    <string name="notice_friends_changed">Something changed. Not you? Open Moose now.</string>
     <string name="notice_not_you">Not you? Open Moose now.</string>
     <string name="notice_stopped">Notifications have stopped</string>
     <string name="notice_stopped_why">Open Moose to start them again.</string>

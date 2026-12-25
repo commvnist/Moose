@@ -442,12 +442,12 @@ test("a friend elsewhere answers someone on a private server, hears of its new l
 
 /// Changes the keys of who is signed in on `page`, with the recovery key it still shows.
 async function changeKeys(page: Page) {
-  await page.getByRole("region", { name: "Finish setting up" }).getByRole("button", { name: "Show key" }).click({ timeout: 30_000 });
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("dialog", { name: "Settings", exact: true }).getByRole("button", { name: "Privacy and security", exact: true }).click();
+  await page.getByRole("button", { name: "Save recovery key…" }).click({ timeout: 30_000 });
   const shown = page.getByRole("dialog", { name: "Save your recovery key" });
   const recovery = (await shown.locator("code.recovery-key").textContent())!.trim();
   await shown.getByRole("button", { name: "Close" }).click();
-  await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await page.getByRole("dialog", { name: "Settings", exact: true }).getByRole("button", { name: "Privacy and security", exact: true }).click();
   await page.getByRole("button", { name: "Change keys…" }).click();
   const dialog = page.getByRole("dialog", { name: "Change keys" });
   await dialog.getByLabel("Recovery key").fill(recovery);

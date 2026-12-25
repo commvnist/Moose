@@ -4,6 +4,7 @@
 
 import { useEffect, useState } from "react";
 import { BlockedPeople } from "./Blocking";
+import { ChooseHelpers, HelpersSetting } from "./HelpFromFriends";
 import { ShieldCheckIcon } from "./icons";
 import { atRisk, forgetsUnvisited } from "./keep";
 import { YourFriendLink } from "./KeyDoubts";
@@ -30,7 +31,7 @@ import { Notice } from "./ui/Notice";
 /// The parts of the page, for `openSettings` to lead to.
 export type Part = "keys" | "device" | "devices" | "reach" | "others" | "stricter";
 
-type Open = "save" | "check" | "recovery" | "keys" | "password" | "passkeys" | "link" | "stricter" | null;
+type Open = "save" | "check" | "recovery" | "keys" | "password" | "passkeys" | "link" | "stricter" | "helpers" | null;
 
 const LOOK_AGAIN_MS = 10_000;
 
@@ -132,7 +133,7 @@ function Standing({ screen, onFix }: { screen: Screen; onFix: (fix: Fix) => void
   );
 }
 
-function GettingBackIn({ home, screen, onOpen }: { home: HomeScreen; screen: Screen; onOpen: (open: Open) => void }) {
+function GettingBackIn({ home, screen, onOpen, onDistrust }: { home: HomeScreen; screen: Screen; onOpen: (open: Open) => void; onDistrust: () => void }) {
   return (
     <>
       <Setting
@@ -159,6 +160,7 @@ function GettingBackIn({ home, screen, onOpen }: { home: HomeScreen; screen: Scr
         onCheck={() => onOpen("check")}
         onReplace={() => onOpen("recovery")}
       />
+      <HelpersSetting screen={screen} home={home} onDistrust={onDistrust} />
     </>
   );
 }
@@ -216,8 +218,20 @@ const heading = (part: Part, name: string) => (
 /// `at`: the part to begin at.
 export function PrivacySettings({ screen, at }: { screen: Screen; at: Part | null }) {
   const [open, setOpen] = useState<Open>(null);
+  /// Someone who could get them back in is distrusted: new keys come after
+  /// the new recovery key.
+  const [thenKeys, setThenKeys] = useState(false);
   const { home } = screen;
-  const close = () => setOpen(null);
+  const close = () => {
+    setThenKeys(false);
+    setOpen(null);
+  };
+  /// A new recovery key ended what the friends had, while it is at hand.
+  const afterKey = () => (thenKeys ? setOpen("keys") : home?.helpers?.ended ? setOpen("helpers") : close());
+  const distrust = () => {
+    setThenKeys(true);
+    setOpen("recovery");
+  };
   const show = (part: Part) => document.getElementById(`privacy-${part}`)?.scrollIntoView({ block: "start" });
   useEffect(() => {
     if (at) show(at);
@@ -232,7 +246,7 @@ export function PrivacySettings({ screen, at }: { screen: Screen; at: Part | nul
     <>
       <Standing screen={screen} onFix={fix} />
       {heading("keys", "Getting back in")}
-      {home ? <GettingBackIn home={home} screen={screen} onOpen={setOpen} /> : waits}
+      {home ? <GettingBackIn home={home} screen={screen} onOpen={setOpen} onDistrust={distrust} /> : waits}
       <section className="stack" id="privacy-device">
         <DeviceLock />
         <KeptByBrowser />
@@ -261,7 +275,8 @@ export function PrivacySettings({ screen, at }: { screen: Screen; at: Part | nul
       {home && isUnsaved(screen) && <ReplaceRecoveryKey unsaved onReplace={() => setOpen("recovery")} />}
       {open === "stricter" && <StricterDialog screen={screen} onClose={close} />}
       {open === "recovery" && <NewRecoveryKey client={client} state={screen.recoveryState} onMade={() => setOpen("save")} onClose={close} />}
-      {open === "save" && <SaveRecoveryKey screen={screen} onClose={close} />}
+      {open === "save" && <SaveRecoveryKey screen={screen} onClose={afterKey} />}
+      {open === "helpers" && home && <ChooseHelpers screen={screen} home={home} onClose={close} />}
       {open === "check" && <CheckRecoveryKey client={client} onClose={close} />}
       {open === "keys" && <ChangeKeys onClose={close} />}
       {open === "link" && <LinkDevice onClose={close} />}

@@ -1,0 +1,660 @@
+// What the app promises as a whole: a friend is in with a few taps, a quiet
+// month stays quiet, and a server that lies is still told of. Two servers and
+// the people on them, started here beside the usual ones.
+
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { expect, test, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
+import { PORT } from "../playwright.config";
+
+const PASSWORD = "purple kettle runs north";
+const DAY = 24 * 3600 * 1000;
+const ANDROID = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36";
+
+/// Whatever the app puts before somebody without being asked.
+const NOTICES = ".banner, .notice, section.setup, dialog[open], [role=dialog], [role=alertdialog]";
+/// While a page connects, it says so for a moment.
+const CONNECTING = /^(You're offline\.|Connecting…|Loading…)/;
+
+const urlOf = (db: string) => `${process.env.MOOSE_TEST_DATABASE_URL!.replace(/\/[^/]*$/, "")}/${db}`;
+
+/// A notice shown to somebody: over the app, or in the chat called `at`.
+type Told = { who: string; day: number; text: string; at: string; beside: string };
+
+/// Servers that reach each other, on one clock, and what their people were told.
+class World {
+  day = 0;
+  watching = false;
+  readonly told: Told[] = [];
+  readonly servers: Server[] = [];
+
+  constructor(readonly browser: Browser) {}
+
+  async server(name: string, port: number, posing = name): Promise<Server> {
+    const server = new Server(this, name, PORT + port, posing);
+    if (posing === name) this.servers.push(server);
+    return server;
+  }
+
+  /// Everybody closes the app, and `day` days have passed since the start.
+  async goTo(day: number) {
+    for (const s of this.servers) for (const c of s.contexts) for (const p of c.pages()) await p.goto("about:blank");
+    this.day = day;
+    await Promise.all(this.servers.map((s) => s.restart()));
+  }
+
+  async end() {
+    await Promise.all(this.servers.map((s) => s.stop()));
+  }
+}
+
+class Server {
+  readonly contexts: BrowserContext[] = [];
+  private process: ChildProcess | undefined;
+  readonly origin: string;
+  readonly host: string;
+  private readonly db: string;
+  /// Its own copy of the app's files, which an update changes.
+  private readonly app: string;
+
+  constructor(
+    private readonly world: World,
+    name: string,
+    readonly port: number,
+    /// The name it says it has, where that is another server's.
+    posing: string,
+  ) {
+    this.host = `${posing}.localhost`;
+    this.origin = `http://${this.host}:${port}`;
+    this.db = `seamless_${name}`;
+    this.app = `${tmpdir()}/seamless_app_${name}`;
+  }
+
+  private env(): NodeJS.ProcessEnv {
+    const media = `${tmpdir()}/seamless_media_${this.db}`;
+    mkdirSync(media, { recursive: true });
+    return {
+      ...process.env,
+      MOOSE_DATABASE_URL: urlOf(this.db),
+      MOOSE_DOMAIN: this.host,
+      MOOSE_LISTEN: `127.0.0.1:${this.port}`,
+      MOOSE_WEB_ORIGIN: this.origin,
+      MOOSE_WEB_DIR: this.app,
+      MOOSE_MEDIA_DIR: media,
+      MOOSE_PEER_ORIGINS: this.world.servers.map((s) => `${s.host}=http://127.0.0.1:${s.port}`).join(","),
+    };
+  }
+
+  async start() {
+    rmSync(this.app, { recursive: true, force: true });
+    cpSync("dist", this.app, { recursive: true });
+    execFileSync("psql", [process.env.MOOSE_TEST_DATABASE_URL!, "-qc", `DROP DATABASE IF EXISTS ${this.db} WITH (FORCE)`, "-c", `CREATE DATABASE ${this.db}`]);
+    await this.run();
+  }
+
+  private async run() {
+    const env = this.env();
+    if (this.world.day > 0) env.LD_PRELOAD = clockAhead(this.world.day * DAY);
+    this.process = spawn("../target/debug/moosed", ["serve"], { env, stdio: "ignore" });
+    const up = () => fetch(`http://127.0.0.1:${this.port}/healthz`).then((r) => r.ok, () => false);
+    await expect.poll(up, { timeout: 30_000 }).toBe(true);
+  }
+
+  private async halt() {
+    const gone = new Promise((done) => this.process!.once("exit", done));
+    this.process!.kill();
+    await gone;
+  }
+
+  async restart() {
+    await this.halt();
+    await this.run();
+  }
+
+  async stop() {
+    for (const c of this.contexts) await c.close().catch(() => {});
+    if (this.process?.exitCode === null) await this.halt();
+    rmSync(this.app, { recursive: true, force: true });
+  }
+
+  /// The next release: the app's scripts under new names, the old ones gone.
+  update() {
+    const names = readdirSync(`${this.app}/assets`).filter((f) => /^(index|worker)-[\w-]+\.js$/.test(f));
+    expect(names.length).toBeGreaterThan(1);
+    const next = (text: string) => names.reduce((t, name) => t.replaceAll(name, name.replace(/-[\w-]+\.js$/, "-nextrelease.js")), text);
+    for (const file of readdirSync(this.app, { recursive: true, encoding: "utf8" })) {
+      const path = `${this.app}/${file}`;
+      // Made of the files as they were.
+      if (/\.(br|gz|zst)$/.test(file)) rmSync(path);
+      else if (/\.(js|html)$/.test(file)) writeFileSync(path, next(readFileSync(path, "utf8")));
+    }
+    for (const name of names) renameSync(`${this.app}/assets/${name}`, `${this.app}/assets/${next(name)}`);
+  }
+
+  sql(query: string): string {
+    return execFileSync("psql", [urlOf(this.db), "-tAc", query]).toString().trim();
+  }
+
+  async person(who: string, { phone = false, lies = false } = {}): Promise<Page> {
+    const context = await this.world.browser.newContext(
+      phone ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, userAgent: ANDROID } : { viewport: { width: 1280, height: 800 } },
+    );
+    this.contexts.push(context);
+    for (const s of this.world.servers) {
+      await context.route((url) => url.host === s.host, (route) => route.continue({ url: route.request().url().replace(`http://${s.host}/`, `${s.origin}/`) }));
+    }
+    // The scripts whose clock decides what is shown run on the world's.
+    await context.route(/\/assets\/(index|worker)-[\w-]+\.js$/, async (route) => {
+      const response = await route.fetch({ url: route.request().url().replace(/\/\/[a-z0-9]+\.localhost:/, "//127.0.0.1:") });
+      const headers = { ...response.headers() };
+      for (const h of ["content-encoding", "content-length"]) delete headers[h];
+      const before = lies && /\/worker-/.test(route.request().url()) ? HIDING_SERVER : "";
+      await route.fulfill({ status: response.status(), headers, body: `${before}(()=>{const n=Date.now.bind(Date);Date.now=()=>n()+${this.world.day * DAY};})();` + (await response.text()) });
+    });
+    await context.exposeBinding("toldOf", (_, text: string, at: string, beside: string) => {
+      const { day, told, watching } = this.world;
+      // Still there after a reload, it is the same one.
+      const known = told.some((t) => t.who === who && t.day === day && t.text === text && t.at === at);
+      if (watching && !known && !CONNECTING.test(text)) told.push({ who, day, text, at, beside });
+    });
+    await context.addInitScript((all) => {
+      const before = new Set<string>();
+      const look = () => {
+        const now = [...document.querySelectorAll<HTMLElement>(all)]
+          .filter((e) => e.checkVisibility() && !e.parentElement?.closest(all))
+          .map((e) => ({
+            text: `${e.getAttribute("aria-label") ?? ""} ${e.innerText}`.replace(/\s+/g, " ").trim(),
+            at: (e.closest("main") && document.querySelector("main h1")?.textContent) || "",
+          }));
+        for (const { text, at } of now) {
+          if (!text || before.has(at + text)) continue;
+          before.add(at + text);
+          const beside = now.filter((t) => t.text !== text).map((t) => t.text.slice(0, 30)).join(" + ");
+          void (globalThis as unknown as { toldOf(text: string, at: string, beside: string): void }).toldOf(text, at, beside);
+        }
+      };
+      new MutationObserver(look).observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
+    }, NOTICES);
+    const page = await context.newPage();
+    page.setDefaultTimeout(30_000);
+    return page;
+  }
+
+  /// Sets this server up with a community of `name`'s.
+  async founded(community: string, name: string): Promise<Page> {
+    const page = await this.person(name);
+    const link = execFileSync("../target/debug/moosed", ["claim-link"], { env: this.env() }).toString();
+    await page.goto(`${this.origin}/claim#${/claim#(\S+)/.exec(link)![1]}`);
+    await page.getByLabel("Community name").fill(community);
+    await page.getByLabel("What should people call you?").fill(name);
+    await page.getByLabel("Choose a password").fill(PASSWORD);
+    await page.getByRole("button", { name: "Create community" }).click();
+    await expect(box(page)).toBeVisible({ timeout: 60_000 });
+    return page;
+  }
+
+  async joined(invite: string, community: string, name: string, as?: { lies: boolean }): Promise<Page> {
+    const page = await this.person(name, as);
+    await page.goto(invite);
+    await page.getByLabel("What should people call you?").fill(name);
+    await page.getByLabel("Choose a password").fill(PASSWORD);
+    await page.getByRole("button", { name: `Join ${community}` }).click();
+    await expect(box(page)).toBeVisible({ timeout: 60_000 });
+    return page;
+  }
+}
+
+/// A library that has the system's clock answer `ms` ahead.
+function clockAhead(ms: number): string {
+  const at = `${tmpdir()}/seamless_clock_${ms}`;
+  if (existsSync(`${at}.so`)) return `${at}.so`;
+  writeFileSync(
+    `${at}.c`,
+    `#define _GNU_SOURCE
+#include <time.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+int clock_gettime(clockid_t id, struct timespec *t) { int r = syscall(SYS_clock_gettime, id, t); if (!r && id == CLOCK_REALTIME) t->tv_sec += ${ms / 1000}; return r; }
+`,
+  );
+  execFileSync("cc", ["-shared", "-fPIC", "-o", `${at}.so`, `${at}.c`]);
+  return `${at}.so`;
+}
+
+/// Put before the app's worker: what the server says goes through one that
+/// hides, from this device alone, the community's changes from number
+/// `self.hidesFrom` on, and refuses those the device gives back
+/// (`Double` in crates/server/tests/client.rs, in a browser).
+const HIDING_SERVER = `(() => {
+  self.hidesFrom = Infinity;
+  const read = (bytes) => {
+    const fields = [];
+    let at = 0;
+    const number = () => { let n = 0, by = 1, b; do { b = bytes[at++]; n += (b & 127) * by; by *= 128; } while (b & 128); return n; };
+    while (at < bytes.length) {
+      const from = at, tag = number(), no = Math.floor(tag / 8), kind = tag % 8;
+      let value;
+      if (kind === 0) value = number();
+      else if (kind === 2) { const n = number(); value = bytes.subarray(at, at += n); }
+      else at += kind === 1 ? 8 : 4;
+      fields.push({ no, value, raw: bytes.subarray(from, at) });
+    }
+    return fields;
+  };
+  const varint = (n) => { const out = []; do { out.push(n % 128 + (n >= 128 ? 128 : 0)); n = Math.floor(n / 128); } while (n > 0); return out; };
+  const put = (no, value) => typeof value === "number" ? [...varint(no * 8), ...varint(value)] : [...varint(no * 8 + 2), ...varint(value.length), ...value];
+  const get = (fields, no) => fields.find((f) => f.no === no)?.value;
+  const write = (fields) => fields.flatMap((f) => f.changed ? put(f.no, f.changed) : [...f.raw]);
+  const hidden = (signed) => (get(read(get(read(signed), 1)), 1) ?? 0) >= self.hidesFrom;
+  /// What the device gets of \`frame\`, or null.
+  const passed = (frame) => {
+    const fields = read(frame);
+    if (get(fields, 4)) return frame;
+    const event = get(fields, 3), response = fields.find((f) => f.no === 2);
+    if (event) { const entry = get(read(event), 1); return entry && hidden(entry) ? null : frame; }
+    if (!response) return frame;
+    const parts = read(response.value), entries = parts.find((f) => f.no === 12);
+    if (!entries) return frame;
+    const kept = read(entries.value).filter((f) => f.no !== 1 || !hidden(f.value));
+    for (const f of kept) {
+      if (f.no !== 2) continue;
+      const head = read(f.value), last = head.find((h) => h.no === 2);
+      if (last?.value >= self.hidesFrom) { last.changed = self.hidesFrom - 1; f.changed = write(head); }
+    }
+    entries.changed = write(kept);
+    response.changed = write(parts);
+    return new Uint8Array(write(fields));
+  };
+  const Real = WebSocket;
+  self.WebSocket = class extends Real {
+    constructor(url, protocols) {
+      super(url, protocols);
+      if (!String(url).endsWith("/v1/gateway")) return;
+      this.addEventListener("message", (event) => {
+        if (event.ours || !(event.data instanceof ArrayBuffer) || self.hidesFrom === Infinity) return;
+        const frame = new Uint8Array(event.data), left = passed(frame);
+        if (left === frame) return;
+        event.stopImmediatePropagation();
+        if (left) this.answers(left);
+      });
+    }
+    answers(bytes) {
+      this.dispatchEvent(Object.assign(new MessageEvent("message", { data: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length) }), { ours: true }));
+    }
+    send(data) {
+      if (self.hidesFrom !== Infinity && typeof data !== "string") {
+        const fields = read(new Uint8Array(data.buffer ?? data, data.byteOffset ?? 0, data.byteLength));
+        const entry = get(fields, 13);
+        // Given back: not permitted.
+        if (entry && !get(fields, 2) && get(read(entry), 3)) {
+          const refusal = put(2, [...put(1, get(fields, 1)), ...put(2, put(1, 6))]);
+          return void setTimeout(() => this.answers(new Uint8Array(refusal)));
+        }
+      }
+      super.send(data);
+    }
+  };
+})();
+`;
+
+const box = (page: Page, where = "#general") => page.getByRole("textbox", { name: `Message ${where}`, exact: true });
+const said = (page: Page, text: string) => page.locator(".message:not(.pending)", { hasText: text }).first();
+async function says(page: Page, text: string, where?: string) {
+  await box(page, where).fill(text);
+  await box(page, where).press("Enter");
+  await expect(said(page, text)).toBeVisible({ timeout: 60_000 });
+}
+
+async function inviteOf(owner: Page): Promise<string> {
+  await owner.getByRole("button", { name: "Invite people" }).click();
+  const link = await owner.getByLabel("Community invite link").inputValue();
+  await owner.getByRole("dialog").getByRole("button", { name: "Close" }).click();
+  return link;
+}
+
+const rail = (page: Page, name: RegExp) => page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name });
+const chats = (page: Page) => page.getByRole("navigation", { name: "Conversations" });
+const opens = async (page: Page, conversation: RegExp) => {
+  await rail(page, /^Home/).click();
+  await chats(page).getByRole("button", { name: conversation }).click({ timeout: 60_000 });
+};
+
+/// Has `page`, at home elsewhere, join by `invite`.
+async function comes(page: Page, invite: string, community: string) {
+  await page.getByRole("button", { name: "Add a server" }).click();
+  await page.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(invite);
+  await page.getByRole("button", { name: "Continue" }).click();
+  await page.getByRole("dialog", { name: `Join ${community}` }).getByRole("button", { name: `Join ${community}` }).click();
+  await rail(page, new RegExp(`^${community}`)).click({ timeout: 60_000 });
+  await expect(box(page)).toBeVisible({ timeout: 60_000 });
+}
+
+async function befriend(asks: Page, address: string, accepts: Page, asker: string, name: string) {
+  await opens(asks, /^Friends/);
+  await asks.getByLabel("Add a friend by their address").fill(address);
+  await asks.getByRole("button", { name: "Send request" }).click();
+  await opens(accepts, /^Friends/);
+  await accepts.getByRole("region", { name: "Friend requests" }).locator("li", { hasText: asker }).getByRole("button", { name: "Accept" }).click({ timeout: 60_000 });
+  await expect(asks.getByRole("region", { name: "Your friends" }).locator("li", { hasText: name }).getByRole("button", { name: "Message" })).toBeVisible({ timeout: 60_000 });
+}
+
+/// Pictures for whoever looks at the screens, where MOOSE_SHOTS names a folder.
+async function shot(page: Page, name: string) {
+  if (process.env.MOOSE_SHOTS) await page.screenshot({ path: `${process.env.MOOSE_SHOTS}/seamless-${name}.png` });
+}
+
+test("an invited friend is at their first message after 2 fields and 4 taps, with nothing in between", async ({ browser }) => {
+  test.fixme(true, "until the lane rec is in");
+  test.setTimeout(120_000);
+  const world = new World(browser);
+  try {
+    const a = await world.server("sa", 340);
+    await a.start();
+    const ada = await a.founded("Book club", "Ada");
+    await says(ada, "welcome to the club");
+    const invite = await inviteOf(ada);
+
+    const ben = await a.person("Ben", { phone: true });
+    // Counted by the browser: what is pressed, and what is typed in.
+    await ben.addInitScript(() => {
+      const did = { taps: 0, fields: new Set<string>() };
+      Object.assign(globalThis, { did });
+      addEventListener("click", (e) => void (e.isTrusted && (did.taps += 1)), true);
+      addEventListener("input", (e) => void (e.target instanceof HTMLInputElement && did.fields.add(e.target.closest("label")!.innerText)), true);
+    });
+    const did = () =>
+      ben.evaluate(() => {
+        const { taps, fields } = (globalThis as unknown as { did: { taps: number; fields: Set<string> } }).did;
+        return { taps, fields: fields.size };
+      });
+    const lines = new Set<string>();
+    const reads = async () => {
+      for (const line of (await ben.locator("body").innerText()).split("\n")) if (line.trim()) lines.add(line.trim());
+    };
+    world.watching = true;
+    await ben.goto(invite);
+    await expect(ben.getByRole("heading", { name: "Book club" })).toBeVisible();
+    await reads();
+    const types = async (field: Locator, text: string) => {
+      await field.tap();
+      await field.fill(text);
+    };
+    await types(ben.getByLabel("What should people call you?"), "Ben");
+    await types(ben.getByLabel("Choose a password"), PASSWORD);
+    await reads();
+    await ben.getByRole("button", { name: "Join Book club" }).tap();
+    await expect(box(ben)).toBeVisible({ timeout: 60_000 });
+    await expect(said(ben, "welcome to the club")).toBeVisible({ timeout: 60_000 });
+    await reads();
+    await shot(ben, "1-in");
+    await types(box(ben), "hi, it's Ben");
+    expect(await did()).toEqual({ taps: 4, fields: 2 });
+    expect(world.told.filter((t) => t.who === "Ben")).toEqual([]);
+    await ben.getByRole("button", { name: "Send", exact: true }).tap();
+    await expect(said(ada, "hi, it's Ben")).toBeVisible({ timeout: 30_000 });
+    const words = [...lines].join(" ").split(/\s+/).length;
+    console.log(`words shown to an invited friend: ${words}`);
+    expect(words).toBeLessThan(130);
+    await shot(ben, "1-sent");
+  } finally {
+    await world.end();
+  }
+});
+
+/// The questions of a quiet month that are about security: to whom, on which
+/// day. Each is asked once, and nothing else of the kind is shown.
+const QUESTIONS: { who: string; day: number; at: string; text: RegExp }[] = [
+  { who: "Ada", day: 2, at: "", text: /^New sign-in Your account was signed in to on another device/ },
+  // Whoever writes while the owner is away for over a week, where only some
+  // people read.
+  ...["Ben", "Cleo"].flatMap((who) => ["circle", "Three"].map((at) => ({ who, day: 13, at, text: /^Ada hasn't been seen since / }))),
+];
+/// How long the first message after opening the app may take to reach
+/// everyone who has it open (ms), on a busy machine too.
+const ARRIVES_MS = 5_000;
+/// What a new account is reminded of until it is done or put off.
+const REMINDERS = /^(Finish setting up|Recovery key) /;
+
+test("a quiet month in a group across two servers brings no security notice but the questions meant for it", async ({ browser }) => {
+  test.setTimeout(900_000);
+  const late: string[] = [];
+  const world = new World(browser);
+  try {
+    const [a, b] = [await world.server("qa", 342), await world.server("qb", 343)];
+    await Promise.all([a.start(), b.start()]);
+    const [ada, ben] = await Promise.all([a.founded("Book club", "Ada"), b.founded("Bens place", "Ben")]);
+    const invite = await inviteOf(ada);
+    await comes(ben, invite, "Book club");
+    // From another server, he has a name here once he wrote.
+    await says(ben, "hello, Ben here");
+    await expect(said(ada, "hello, Ben here")).toBeVisible({ timeout: 30_000 });
+    const cleo = await a.joined(invite, "Book club", "Cleo");
+    await befriend(ada, `ben@${b.host}`, ben, "Ada", "Ben");
+    await befriend(ada, `cleo@${a.host}`, cleo, "Ada", "Cleo");
+    await ada.getByRole("button", { name: "Start a group" }).click();
+    const dialog = ada.getByRole("dialog", { name: "Start a group" });
+    await dialog.getByLabel("Group name").fill("Three");
+    for (const name of ["Ben", "Cleo"]) await dialog.getByLabel(name).check();
+    await dialog.getByRole("button", { name: "Start group" }).click();
+    await expect(dialog).toHaveCount(0, { timeout: 30_000 });
+    await says(ada, "welcome, you two", "Three");
+
+    // A private channel that both are let into.
+    await rail(ada, /^Book club/).click();
+    await ada.getByRole("button", { name: "Create channel", exact: true }).click();
+    await ada.getByLabel("Channel name").fill("circle");
+    await ada.getByRole("checkbox", { name: /^Private/ }).check();
+    await ada.getByRole("button", { name: "Create channel" }).last().click();
+    await expect(ada.getByRole("dialog")).toHaveCount(0, { timeout: 30_000 });
+    await ada.getByRole("button", { name: "Edit #circle" }).click();
+    await ada.getByRole("button", { name: "Permissions", exact: true }).click();
+    for (const name of ["Ben", "Cleo"]) {
+      const add = ada.getByLabel("Add a role or member");
+      await add.selectOption((await add.locator("option", { hasText: name }).getAttribute("value"))!);
+      await ada.getByRole("button", { name: "Add", exact: true }).click();
+      await expect(ada.getByRole("button", { name: `Permissions of ${name}` })).toBeVisible({ timeout: 30_000 });
+    }
+    await ada.getByRole("dialog").getByRole("button", { name: "Close" }).click();
+
+    const people = { Ada: ada, Ben: ben, Cleo: cleo };
+    type Name = keyof typeof people;
+    const all: Name[] = ["Ada", "Ben", "Cleo"];
+    const inBookClub = (channel: string) => async (page: Page) => {
+      await rail(page, /^Book club/).click({ timeout: 60_000 });
+      await page.getByRole("navigation", { name: "Channels" }).getByRole("button", { name: new RegExp(`^${channel}`) }).click({ timeout: 60_000 });
+    };
+    /// Where they write: `asks` while the owner is away.
+    const places: { name: string; box: (who: Name) => string; open: (page: Page, who: Name) => Promise<void>; readers: Name[]; asks?: true }[] = [
+      { name: "general", box: () => "#general", open: inBookClub("general"), readers: all },
+      { name: "circle", box: () => "#circle", open: inBookClub("circle"), readers: all, asks: true },
+      { name: "Three", box: () => "Three", open: (page) => opens(page, /^Three/), readers: all, asks: true },
+      ...(["Ben", "Cleo"] as const).map((other) => {
+        const from = (who: Name) => (who === "Ada" ? other : "Ada");
+        const open = (page: Page, who: Name) => opens(page, new RegExp(`^${from(who)}`));
+        return { name: `Ada and ${other}`, box: from, open, readers: ["Ada", other] as Name[] };
+      }),
+    ];
+    /// Each opens the app anew at each place and all write there at once, then
+    /// once more. `ownerAway`: they are asked, and send it anyway.
+    const together = async (names: Name[], ownerAway = false) => {
+      for (const place of places) {
+        const there = place.readers.filter((n) => names.includes(n));
+        await Promise.all(
+          there.map(async (who) => {
+            await people[who].goto(who === "Ben" ? b.origin : a.origin);
+            await place.open(people[who], who);
+            await expect(box(people[who], place.box(who))).toBeVisible();
+          }),
+        );
+        for (const n of [1, 2]) {
+          await Promise.all(
+            there.map(async (who) => {
+              const text = `${who} on day ${world.day}, ${n}`;
+              const field = box(people[who], place.box(who));
+              await field.fill(text);
+              await field.press("Enter");
+              if (ownerAway && place.asks && n === 1) await people[who].getByRole("button", { name: "Send anyway" }).click();
+              const from = Date.now();
+              await Promise.all(there.map((other) => expect(said(people[other], text)).toBeVisible({ timeout: 90_000 })));
+              const took = Date.now() - from;
+              const line = `day ${world.day}, ${place.name}, ${who}'s message ${n}: ${took} ms`;
+              console.log(line);
+              if (took > ARRIVES_MS) late.push(line);
+            }),
+          );
+        }
+        for (const who of there) await shot(people[who], `2-day-${world.day}-${place.name.replaceAll(" ", "-")}-${who}`);
+      }
+    };
+    world.watching = true;
+    await together(all);
+
+    await world.goTo(2);
+    const phone = await a.person("Ada's phone", { phone: true });
+    await phone.goto(a.origin);
+    await phone.getByLabel("Your name here").fill("ada");
+    await phone.getByLabel("Password").fill(PASSWORD);
+    await phone.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(phone.getByRole("button", { name: "Channels" })).toBeVisible({ timeout: 60_000 });
+    await phone.waitForTimeout(3_000);
+    await shot(phone, "2-day-2-phone");
+    await together(all);
+    const signIn = ada.getByRole("region", { name: "New sign-in" });
+    await signIn.getByRole("button", { name: /^(Yes|It was me)$/ }).click();
+    await expect(signIn).toHaveCount(0);
+    await ada.waitForTimeout(2_000);
+
+    await world.goTo(4);
+    await together(all);
+
+    // Ada is away, and nobody else could have removed anyone.
+    await world.goTo(8);
+    await together(["Ben", "Cleo"]);
+    await world.goTo(13);
+    await together(["Ben", "Cleo"], true);
+
+    await world.goTo(14);
+    await together(all);
+    await phone.goto(a.origin);
+    await expect(phone.getByRole("button", { name: "Channels" })).toBeVisible({ timeout: 60_000 });
+
+    for (const s of world.servers) s.update();
+    await world.goTo(20);
+    await together(all);
+    for (const day of [25, 30]) {
+      await world.goTo(day);
+      await together(all);
+    }
+    await phone.goto(a.origin);
+    await expect(phone.getByRole("button", { name: "Channels" })).toBeVisible({ timeout: 60_000 });
+    await phone.waitForTimeout(3_000);
+  } finally {
+    for (const t of world.told) console.log(`${t.who}, day ${t.day}${t.at && ` in ${t.at}`}: ${t.text}${t.beside && ` [beside ${t.beside}]`}`);
+    await world.end();
+  }
+  expect(late).toEqual([]);
+  const others = world.told.filter((t) => !REMINDERS.test(t.text));
+  const asked = (q: (typeof QUESTIONS)[number]) => others.filter((t) => t.who === q.who && t.day === q.day && t.at === q.at && q.text.test(t.text));
+  expect(others.filter((t) => !QUESTIONS.some((q) => asked(q).includes(t)))).toEqual([]);
+  for (const q of QUESTIONS) expect(asked(q), `${q.who}, day ${q.day}, ${q.at}: ${q.text}`).toHaveLength(1);
+});
+
+test("a server that hides a removal is found out by the next message, and nothing more is sent there", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const world = new World(browser);
+  try {
+    const a = await world.server("ha", 345);
+    await a.start();
+    const ada = await a.founded("Book club", "Ada");
+    const invite = await inviteOf(ada);
+    const ben = await a.joined(invite, "Book club", "Ben", { lies: true });
+    await a.joined(invite, "Book club", "Cleo");
+    await says(ada, "all three are here");
+    await says(ben, "so I see");
+    const cleo = (page: Page) => page.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /Cleo/ });
+    await expect(cleo(ben)).toBeVisible();
+    world.watching = true;
+    const last = Number(a.sql("SELECT max(sequence) FROM governance_log WHERE space = 0"));
+    await ben.workers().find((w) => /\/worker-/.test(w.url()))!.evaluate((from) => void Object.assign(self, { hidesFrom: from }), last + 1);
+
+    await cleo(ada).click();
+    await ada.getByRole("button", { name: "Remove…" }).click();
+    await ada.getByRole("dialog", { name: "Remove or ban Cleo" }).getByRole("button", { name: /^Remove/ }).last().click();
+    await expect(ada.getByRole("dialog")).toHaveCount(0, { timeout: 30_000 });
+    await expect(cleo(ada)).toHaveCount(0, { timeout: 30_000 });
+    await says(ada, "Cleo is out");
+    const hiding = ben.getByText("This server may be hiding changes, so sending is paused.");
+    await expect(hiding).toBeVisible({ timeout: 60_000 });
+    await expect(cleo(ben), "it did hide it").toBeVisible();
+    await shot(ben, "3-hides-a-removal");
+    await box(ben).fill("can Cleo read this?");
+    await box(ben).press("Enter");
+    await ben.waitForTimeout(5_000);
+    await expect(said(ada, "can Cleo read this?")).toHaveCount(0);
+  } finally {
+    await world.end();
+  }
+});
+
+test("a server that gives another key for a friend is found out", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const world = new World(browser);
+  // It says it is Ada's home, and has an Ada of its own.
+  const posing = await world.server("kposing", 349, "ka");
+  try {
+    const [a, b] = [await world.server("ka", 347), await world.server("kb", 348)];
+    await Promise.all([a.start(), b.start(), posing.start()]);
+    const [ada, ben] = await Promise.all([a.founded("Book club", "Ada"), b.founded("Bens place", "Ben")]);
+    await posing.founded("Book club", "Ada");
+    await comes(ben, await inviteOf(ada), "Book club");
+    await befriend(ben, `ada@${a.host}`, ada, "Ben", "Ada");
+    world.watching = true;
+    const other = Buffer.from(await (await fetch(`http://127.0.0.1:${posing.port}/.well-known/moose/id/ada`)).arrayBuffer());
+    await ben.context().route(
+      (url) => url.href.includes(a.host) && url.pathname.endsWith("/id/ada"),
+      (route) => route.fulfill({ status: 200, contentType: "application/x-protobuf", headers: { "access-control-allow-origin": "*" }, body: other }),
+    );
+    // Looked up again, as when somebody asks for the address.
+    await opens(ben, /^Friends/);
+    await ben.getByLabel("Add a friend by their address").fill(`ada@${a.host}`);
+    await ben.getByRole("button", { name: "Send request" }).click();
+    await ben.getByRole("dialog", { name: "This may be someone else" }).getByRole("button", { name: "Cancel" }).click();
+    await expect(ben.getByRole("region", { name: /^Two keys for / })).toContainText("than the one you know your friend Ada by.");
+    await shot(ben, "3-swaps-a-key");
+  } finally {
+    await posing.stop();
+    await world.end();
+  }
+});
+
+test("a server that returns older saved lists is found out, and gets the newer ones back", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const world = new World(browser);
+  try {
+    const a = await world.server("oa", 351);
+    await a.start();
+    const ada = await a.founded("Book club", "Ada");
+    await a.joined(await inviteOf(ada), "Book club", "Cleo");
+    const lists = () => a.sql("SELECT coalesce(string_agg(item || encode(ciphertext, 'hex'), ' ' ORDER BY item), '') FROM vault_items WHERE name = 'ada'");
+    await expect.poll(lists, { timeout: 30_000 }).not.toBe("");
+    await ada.waitForTimeout(3_000);
+    a.sql("CREATE TABLE older AS SELECT * FROM vault_items");
+    const before = lists();
+    await ada.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /Cleo/ }).click();
+    await ada.getByRole("button", { name: /^Block/ }).click();
+    await ada.getByRole("alertdialog").or(ada.getByRole("dialog")).last().getByRole("button", { name: /^Block/ }).click();
+    await expect.poll(lists, { timeout: 30_000 }).not.toBe(before);
+    await ada.waitForTimeout(3_000);
+    const newer = lists();
+    await ada.goto("about:blank");
+    a.sql("DELETE FROM vault_items; INSERT INTO vault_items SELECT * FROM older");
+    expect(lists()).not.toBe(newer);
+    await ada.goto(a.origin);
+    await expect(ada.getByText("Your server had an old copy of your lists of friends and blocked people.")).toBeVisible({ timeout: 60_000 });
+    await shot(ada, "3-returns-old-lists");
+    await expect.poll(lists, { timeout: 30_000 }).not.toBe(before);
+  } finally {
+    await world.end();
+  }
+});

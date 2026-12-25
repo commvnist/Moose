@@ -544,7 +544,7 @@ pub async fn password_request_cancel(
     let name = signed_in(&app.pool, &headers).await?;
     let mut tx = app.pool.begin().await?;
     lock_account(&mut tx, &name, &headers).await?;
-    way_in_shown(&mut tx, &name).await?;
+    drop_password(&mut tx, &name).await?;
     tx.commit().await?;
     tell(&app, &name, &bearer_hash(&headers)?).await;
     Ok(StatusCode::NO_CONTENT)
@@ -615,7 +615,7 @@ pub async fn password_waiting(
         let request = request_of(&mut tx, &name).await?;
         let dropped = body.cancel && request.is_some();
         if dropped {
-            way_in_shown(&mut tx, &name).await?;
+            drop_password(&mut tx, &name).await?;
         }
         tx.commit().await?;
         if dropped {
@@ -681,9 +681,19 @@ fn waits(what: &str) -> Failure {
     )
 }
 
-/// Someone showed a way into the account of `name`, or objected: a password
-/// that waits is dropped.
+/// Someone showed a way into the account of `name`: a password that waits
+/// is dropped, and what friends were asked for ends, as neither is needed.
+/// The caller holds the account's row.
 pub(crate) async fn way_in_shown(
+    conn: &mut sqlx::PgConnection,
+    name: &str,
+) -> Result<(), ServerError> {
+    drop_password(conn, name).await?;
+    crate::helpers::end_requests(conn, name).await
+}
+
+/// Drops the password that waits for `name`, if any.
+pub(crate) async fn drop_password(
     conn: &mut sqlx::PgConnection,
     name: &str,
 ) -> Result<(), ServerError> {
@@ -749,7 +759,7 @@ async fn takes_off(
             return Ok(false);
         }
         if off.contains(&asked) {
-            way_in_shown(conn, name).await?;
+            drop_password(conn, name).await?;
         }
     }
     note_removal(conn, name).await?;
@@ -890,7 +900,7 @@ async fn password_due(app: &App, name: &str) -> Result<(), Failure> {
     let Some((device, record, wrapped)) = row else {
         return Ok(());
     };
-    way_in_shown(&mut tx, name).await?;
+    drop_password(&mut tx, name).await?;
     let stands = match account_document(&mut tx, name).await? {
         Some(d) if *d.address.host() == app.config.domain => {
             on_account(&mut tx, &d, &device).await?

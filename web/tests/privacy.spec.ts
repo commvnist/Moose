@@ -30,7 +30,7 @@ const server = (connection: string) =>
   ({ host: "here.example", name: "Book club", connection, unread: false, mentions: 0, home: true, member: false, out: "never", confirmed: true, heard: true }) as unknown as Screen["servers"][number];
 
 const STORES: (KeyStoreState | "unknown" | null)[] = [
-  null, "unknown", "used", "waits", "none", "failed", "signedOut", "recovery", "password", "own", "noPassword", "moved", "passkey", "room",
+  null, "unknown", "used", "waits", "none", "failed", "signedOut", "password", "own", "noPassword", "moved", "passkey", "room",
 ];
 const notice = (level: NoticeItem["level"]): NoticeItem => ({ id: level, level, name: level, text: level, actions: [] });
 
@@ -79,7 +79,7 @@ test("every combination of states gives the right line, unknowns included", () =
                     if (line.is === "protected") well++;
                   }
   expect(wrong.slice(0, 3)).toEqual([]);
-  expect(seen).toBe(3 * 6 * 2 * 3 * 2 * 14 * 2 * 3 * 2 * 2 * 4);
+  expect(seen).toBe(3 * 6 * 2 * 3 * 2 * 13 * 2 * 3 * 2 * 2 * 4);
   expect(well).toBeGreaterThan(0);
   expect(headline([], []).is).toBe("unknown");
 });

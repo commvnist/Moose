@@ -509,28 +509,6 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   margin: 0;
 }
 
-/* Above the messages where the lists are a screen away. */
-.setup.above {
-  border-top: 0;
-  border-bottom: 1px solid var(--line);
-}
-
-/* One at a time over a phone's messages: a banner over the app goes before
-   the card, and the card before a banner that can wait, which keeps its row
-   of the grid. One in the chat goes before the card too. */
-.shell > .banner:not(.waits) ~ .app .setup.above,
-.banner ~ .setup.above {
-  display: none;
-}
-
-[data-setup="above"] .shell > .banner.waits {
-  visibility: hidden;
-  height: 0;
-  padding: 0;
-  border: 0;
-  overflow: hidden;
-}
-
 .setup .actions {
   width: 100%;
 }
@@ -639,6 +617,31 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   border-radius: var(--corner-8);
   overflow-wrap: anywhere;
   user-select: all;
+}
+
+.key-ways {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+}
+
+.print-sheet {
+  display: none;
+}
+
+/* One sheet alone (savedKey.ts). */
+@media print {
+  [data-print="sheet"] body > * {
+    display: none !important;
+  }
+
+  [data-print="sheet"] body > .print-sheet {
+    display: block !important;
+    font-family: var(--mono);
+    white-space: pre-wrap;
+    color: canvastext;
+    color-scheme: light;
+  }
 }
 
 .channel-header {
