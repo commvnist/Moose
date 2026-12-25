@@ -8874,10 +8874,12 @@ test("a recovery key nobody saved is asked about in its last days, and then only
     await closeSettings(other);
     await changesPassword(other, first, "a horse from elsewhere");
     await page.reload();
+    // Behind what is more urgent.
+    await page.getByRole("region", { name: "Your password was changed" }).getByRole("button", { name: "It was me" }).click({ timeout: 30_000 });
+    await expect(keyNotice(page)).toContainText("This device can't show your recovery key any more.", { timeout: 30_000 });
     const account = await settingsOf(page, "Account");
     await expect(account.getByText("The copy on this device can't be opened any more")).toBeVisible({ timeout: 30_000 });
     await screen(page, "85-copy-shut");
-    await expect(keyNotice(page)).toContainText("This device can't show your recovery key any more.");
     // Whoever lost the key hears that it takes the key to make a new one.
     await expect(account.getByText("If you lost it, nobody can give you a new one.")).toBeVisible();
     await account.getByRole("button", { name: "Replace recovery key…" }).click();
@@ -9260,6 +9262,8 @@ test("a recovery key whose copy couldn't be kept as the keys changed shows once 
     await holdsCopies(tab);
     await page.reload();
     await expect(card).toBeVisible({ timeout: 30_000 });
+    // Else the next start takes the new keys again, now with the copy.
+    await expect.poll(async () => (await keptAccount(page)).keyChange, { timeout: 30_000 }).toBeUndefined();
     await tab.close();
     await page.reload();
     await expect(card).toBeVisible({ timeout: 30_000 });

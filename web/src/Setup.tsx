@@ -437,8 +437,8 @@ function ShownKey({ screen, recovery, last, onClose }: { screen: Screen; recover
         </Notice>
       )}
       <p>
-        It gets you back in if you lose your password and your devices, and it locks out a lost one. Nobody will ever ask
-        you for it, so never give it to anyone.
+        It gets you back in if you lose your password and your devices. Keep it in a password manager, as a file on another
+        device, or on paper.
       </p>
       <code className="recovery-key">{recovery}</code>
       <div className="key-ways">
@@ -460,19 +460,13 @@ function ShownKey({ screen, recovery, last, onClose }: { screen: Screen; recover
       </div>
       {copying.failure}
       <p className="muted">
-        Keep it in a password manager, on another device or on paper, not only here. If someone else can open your
-        password manager, keep the key somewhere else.
+        Nobody will ever ask you for it. {screen.home && <>Keep your address, {screen.home.address}, with it.</>}
       </p>
-      {screen.home && (
-        <p>
-          You sign in as <strong>{screen.home.address}</strong>: keep that with it.
-        </p>
-      )}
       {!last && (
         <p className="fine">
           {!plain
             ? "This is a copy that your password or passkey opens, so it doesn't help if you lose that."
-            : `Until you say that you've saved it, anyone using this device can see it here. This device keeps it until ${date(Math.floor(screen.recoveryUntil / 1000))}, and nobody can give your account another one after that.${
+            : `This device shows it until ${date(Math.floor(screen.recoveryUntil / 1000))}, or until you've saved it.${
                 screen.recoveryCopied ? " A copy stays that only your password or passkey opens, which doesn't help if you lose that." : ""
               }`}
           {goesSoon(screen) && !screen.recoveryCopied && (

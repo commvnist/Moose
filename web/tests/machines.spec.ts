@@ -308,19 +308,19 @@ test("one thing at a time stands over a phone's messages", async ({ page }) => {
   await expect(server).toHaveCount(0);
   await look("127-one-at-a-time-lost");
   await show(page, { changesLost: [] });
-  await expect(card).toBeVisible();
-  await expect(server).toHaveCount(0);
-  await look("128-one-at-a-time-card");
+  await expect(server).toBeVisible();
+  await expect(card).toHaveCount(0);
+  await look("128-one-at-a-time-server");
   // A banner in the chat goes before it too.
   await show(page, { warning: "You're signed out." });
   await expect(page.getByRole("main").getByText("You're signed out.")).toBeVisible();
-  await expect(card).toHaveCount(0);
+  await expect(server).toHaveCount(0);
   await show(page, { warning: null });
-  await expect(card).toBeVisible();
-  await card.getByRole("button", { name: "Later" }).click();
-  await expect(card).toHaveCount(0);
   await expect(server).toBeVisible();
-  await look("129-one-at-a-time-server");
+  await server.getByRole("button", { name: "OK" }).click();
+  await expect(server).toHaveCount(0);
+  await expect(card).toBeVisible();
+  await look("129-one-at-a-time-card");
 });
 
 test("making someone an administrator sends each step once, and says what comes of it when the owner is gone", async ({ page }) => {

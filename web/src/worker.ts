@@ -4013,7 +4013,12 @@ function received(
     if (event.targetRef) takeDeletion(where, k, event.channel, event.deletion.target, event.sender, event.targetRef);
     return null;
   }
-  helpers.wrote(b64OfHex(k.screen.view?.community?.members.find((m) => m.id === event.sender)?.identity ?? event.sender) ?? "", event.sentAt * 1000);
+  // Another tab, or another device, sent the first one.
+  if (saved?.wrote === false && event.sender === k.screen.view?.me) {
+    delete saved.wrote;
+    void persist().catch((error: unknown) => console.warn("moose: that a message was written wasn't kept:", error));
+  }
+  helpers.wrote(b64OfHex(k.screen.view?.community?.members.find((m) => m.id === event.sender)?.identity ?? event.sender) ?? "", Math.max(event.sentAt, event.serverTime) * 1000);
   let m: KeptMessage = asLeft({
     id: event.id,
     channel: event.channel,
