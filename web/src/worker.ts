@@ -6807,7 +6807,9 @@ async function retrySend(key: string) {
     return push();
   }
   try {
-    const files = sent.files.map((u) => newUpload(u.where, u.channel, u.file, u.pixels));
+    // By the name it was to go by: the file of one that can't be cleaned has
+    // its own.
+    const files = sent.files.map((u) => ({ ...newUpload(u.where, u.channel, u.file, u.pixels), name: u.name }));
     await Promise.all(files.map((u) => putUpload(u)));
     // It arrived meanwhile, or was removed.
     if (outgoing.get(key) !== sent) return;

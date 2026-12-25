@@ -635,6 +635,53 @@ test("a photo goes without its hidden data unless that is unticked, and one that
   expect(went.notice).toBe(null);
 });
 
+/// Files chosen in `ROOM`, and what the engine is told of those sent.
+async function choosing(one: Tab) {
+  await one.worker.evaluate((room) => {
+    const g = globalThis as any;
+    const { inside } = g;
+    g.XMLHttpRequest = class {
+      upload = {};
+      status = 204;
+      open() {}
+      setRequestHeader() {}
+      send(this: any) {
+        setTimeout(() => this.onload());
+      }
+    };
+    g.carried = [];
+    const { session } = inside.sessionOf(room);
+    const send = session.send_content;
+    session.send_content = (channel: number, json: string) => {
+      g.carried.push(JSON.parse(json).attachments.map((a: any) => [a.name, a.size]));
+      return send(channel, json);
+    };
+    g.attach = async (bytes: number[], name: string, type: string) => {
+      const id = await inside.serve({ op: "attach", conversation: room, channel: 1, file: new File([new Uint8Array(bytes)], name, { type }) });
+      await new Promise((done) => setTimeout(done, 300));
+      return id;
+    };
+    g.chips = () => inside.uploadsFor(room).map((u: any) => [u.name, u.hidden, u.clean, u.asIs ?? false, u.ready]);
+  }, ROOM);
+}
+
+test("a file sent again goes by the name it went by first", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await choosing(one);
+  await one.worker.evaluate(async (room) => {
+    const g = globalThis as any;
+    const id = await g.attach([1, 2, 3], "2026-12-25 Main St.avi", "video/x-msvideo");
+    await g.inside.serve({ op: "send", conversation: room, key: "k1", channel: 1, text: "with it", files: [id] });
+  }, ROOM);
+  await says(one, HOME, { space: "7", refuse: "with it" });
+  await expect.poll(() => rows(one)).toEqual([["with it", "not sent"]]);
+  await ask(one, { op: "sendAgain", key: "k1" });
+  expect(await one.worker.evaluate(() => (globalThis as any).carried)).toEqual([[["video.avi", 3]], [["video.avi", 3]]]);
+});
+
+});
+
 test("one's own message keeps its time once a clock that was behind is put right", async ({ context }) => {
   await device(context);
   const one = await tab(context);
