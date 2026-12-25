@@ -187,7 +187,7 @@ async function inviteFrom(page: Page): Promise<string> {
 async function devices(page: Page) {
   await page.getByRole("button", { name: "Settings", exact: true }).click({ timeout: 30_000 });
   const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
-  await dialog.getByRole("button", { name: "Devices", exact: true }).click();
+  await dialog.getByRole("button", { name: "Privacy and security", exact: true }).click();
   return dialog;
 }
 
@@ -444,7 +444,7 @@ async function changeKeys(page: Page) {
   const recovery = (await shown.locator("code.recovery-key").textContent())!.trim();
   await shown.getByRole("button", { name: "Close" }).click();
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await page.getByRole("dialog", { name: "Settings", exact: true }).getByRole("button", { name: "Account", exact: true }).click();
+  await page.getByRole("dialog", { name: "Settings", exact: true }).getByRole("button", { name: "Privacy and security", exact: true }).click();
   await page.getByRole("button", { name: "Change keys…" }).click();
   const dialog = page.getByRole("dialog", { name: "Change keys" });
   await dialog.getByLabel("Recovery key").fill(recovery);

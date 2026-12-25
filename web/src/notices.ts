@@ -35,28 +35,41 @@ export interface NoticeItem {
   /// What it is called on the page, and to a screen reader.
   name: string;
   text: ReactNode;
-  /// The first stands first. None where there is nothing to press but what
-  /// `later` or a tip's "OK" gives.
+  /// The first stands first. A tip without any gets "OK", which ends it for
+  /// good on this device.
   actions: NoticeAction[];
   /// When it goes by itself (Unix ms).
   until?: number;
   /// Puts it off for so long (ms), by a button "Later": it then stands on the
   /// page only. `times` counts how often that was pressed before.
   later?: (times: number) => number;
+  /// Called as it is shown over the app.
+  onShown?: () => void;
 }
 
 /// Which goes first within a level. Those not named come after, as they came.
 const ORDER = [
   "storage",
-  "signed-out",
+  // Someone else may be taking the account, and there is only so long.
+  "password-reset",
   "keys-heard",
   "moved",
-  "password-reset",
+  "signed-out",
+  "warning",
+  "change-lost",
   "password-changed",
+  "passkey-added",
+  "passkey-removed",
   "new-sign-in",
   "forgets-unvisited",
   "recovery-key",
 ];
+
+const place = ({ id }: NoticeItem) => (ORDER.indexOf(id.split(":")[0]) + 1 || ORDER.length + 1);
+
+/// Whether `item` waits for the card that asks to save the recovery key,
+/// where a phone has room for one of them.
+export const afterCard = (item: NoticeItem) => item.level !== "act" && place(item) >= ORDER.indexOf("recovery-key") + 1;
 
 /// What was put off, and which tips were read, on this device.
 interface PutOff {
@@ -144,7 +157,6 @@ export class NoticeQueue {
     for (const [id, { until }] of this.items) if (until !== undefined && until <= now) this.items.delete(id);
     const putOff = this.putOff.get();
     const hiddenUntil = ({ id }: NoticeItem) => putOff[id]?.until ?? 0;
-    const place = ({ id }: NoticeItem) => (ORDER.indexOf(id.split(":")[0]) + 1 || ORDER.length + 1);
     const sorted = [...this.items.values()].sort((a, b) => LEVELS.indexOf(a.level) - LEVELS.indexOf(b.level) || place(a) - place(b));
     this.all = sorted.filter((item) => item.level !== "tip" || hiddenUntil(item) <= now);
     this.first = this.all.find((item) => hiddenUntil(item) <= now) ?? null;

@@ -53,7 +53,7 @@ export class ShutOut extends Error {
     const whom = owner ? 'On the server itself, "sudo moose private link" shows it. If someone else runs the server, ask them.' : "Or ask its owner.";
     super(
       host === location.host
-        ? `${there} doesn't let this device in without the server's link. Another device you're signed in on shows it in Settings › Devices, under "Open on another device". ${whom} ${OPEN_IT} Nothing on this device is lost.`
+        ? `${there} doesn't let this device in without the server's link. Another device you're signed in on shows it in Settings › Privacy and security, under "Open on another device". ${whom} ${OPEN_IT} Nothing on this device is lost.`
         : `${there} doesn't let this device in. Paste the whole link you were sent for it, under "Add a server". ${whom} Nothing on this device is lost.`,
     );
   }

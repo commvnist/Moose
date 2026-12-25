@@ -86,7 +86,7 @@ Microphone and camera: Capacitor gives them only to pages at its own address,
 and the app's pages have a server's, so `AppChromeClient` asks Android itself
 (`Captures.java` has who gets them). After an update of Capacitor or of the
 Android tools, make a call from an emulator to a browser.
-The camera also reads another device's code under Settings › Devices › "Link a
+The camera also reads another device's code under Settings › Privacy and security › "Link a
 device", and a person's in "Verify". The WebView's own reader
 (`BarcodeDetector`) needs a Google library in the app and ends an app without
 one, so the app brings a reader (`web/src/ui/Scanner.tsx`), which runs apart
@@ -133,7 +133,7 @@ and never otherwise (`HomeNetwork.java`).
 
 Saved data: the account is kept as the website keeps it, encrypted in the
 app's private storage, and excluded from backups and device transfers.
-Once the person locks the device (Settings › Lock this device), its key
+Once the person locks the device (Settings › Privacy and security), its key
 is kept only wrapped under a PIN or passphrase (record 0007), the same
 code as the website's.
 
@@ -170,11 +170,11 @@ uninstalled first, and **uninstalling deletes the app's data: your account's
 keys and the messages kept on the phone.** So before you uninstall it:
 
 1. Link a second device, such as a computer: open Moose there, choose **Use a
-   signed-in device**, and on the phone use Settings › Devices › **Link a
+   signed-in device**, and on the phone use Settings › Privacy and security › **Link a
    device**. Check that your messages show there. It can sign the new app in.
 2. If you have no second device, have your password and your recovery key at
    hand. A recovery key you haven't saved yet is only on the phone, under
-   Settings › Account. You sign in again with the password; messages that no
+   Settings › Privacy and security. You sign in again with the password; messages that no
    other device keeps are gone.
 
 An app that closes as soon as it opens, as builds of 0.8.1 do, can't link a
@@ -182,7 +182,7 @@ device or show the recovery key any more: you need your password, or another
 device that is still signed in.
 
 Then uninstall the old app, install the release, sign in, and remove the
-phone's old entry under Settings › Devices.
+phone's old entry under Settings › Privacy and security.
 
 ### When a newer version is out
 

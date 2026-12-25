@@ -114,8 +114,8 @@ for (const [what, answer] of Object.entries(ANSWERS)) {
     // The list of common passwords is the page's too.
     await page.getByRole("button", { name: "Settings", exact: true }).click();
     const settings = page.getByRole("dialog", { name: "Settings", exact: true });
-    await settings.getByRole("button", { name: "Devices", exact: true }).click();
-    const devices = settings.getByRole("region", { name: "Devices", exact: true });
+    await settings.getByRole("button", { name: "Privacy and security", exact: true }).click();
+    const devices = settings.getByRole("region", { name: "Privacy and security", exact: true });
     await devices.getByRole("button", { name: "Lock with a PIN or password…" }).click();
     await devices.getByLabel("PIN or password").fill("password12345");
     await devices.getByLabel("Again").fill("password12345");
