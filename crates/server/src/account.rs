@@ -3610,7 +3610,7 @@ pub async fn session_end(
             return Err(Failure::new(
                 StatusCode::FORBIDDEN,
                 ErrorCode::NotPermitted,
-                "That device was on your account before this one. Remove it under Devices instead.",
+                "That device was on your account before this one. Remove it in Settings › Privacy and security instead.",
             ));
         }
     }

@@ -12573,7 +12573,7 @@ async function signOutHere(anyway: boolean) {
       signingOut = false;
       const why = error instanceof Problem ? error.message : "Your home server can't be reached.";
       throw new Problem(
-        `${why} Signed out now, this device stays on your account's list until you remove it under Devices on another one.`,
+        `${why} Signed out now, this device stays on your account's list until another one removes it in Settings › Privacy and security.`,
         "STILL_LISTED",
       );
     }
@@ -16932,7 +16932,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       if (request.identity && who.hex !== request.identity) {
         throw new Problem(`${who.address} belongs to someone else now, or they changed their keys. Ask them for their address and add it under Friends.`);
       }
-      if (blocked().has(who.hex)) throw new Problem(`You blocked ${who.name}. Unblock them first, in Settings under Blocked.`);
+      if (blocked().has(who.hex)) throw new Problem(`You blocked ${who.name}. Unblock them first, in Settings › Privacy and security.`);
       if (present(saved.friends).some((f) => f.identity === who.identity)) {
         throw new Problem(`${who.name} is already your friend.`);
       }
