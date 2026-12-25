@@ -28,8 +28,8 @@ import java.util.regex.Pattern;
 
 /**
  * The page's way to notifications, as `moosePush`, since a WebView has none:
- * to show one, and to be woken by pushes through an app the person chose for
- * it (UnifiedPush). A message listener like KeyBridge, for the same reasons,
+ * to show one, and to be woken by pushes, over the app's own line to the server
+ * (PushLine) or through an app the person chose for it (UnifiedPush). A message listener like KeyBridge, for the same reasons,
  * and answered only to the app's own page.
  *
  * The page sends "&lt;id&gt; &lt;call&gt;" and the call's values, each in
@@ -37,7 +37,9 @@ import java.util.regex.Pattern;
  *
  *   state                     whether Android lets the app notify, which app brings pushes, to what address, and whether that one waits for its server
  *   allow                     the same, once the person was asked
- *   register vapid ask        the address and keys for the home, or why there are none; only with ask "1" may it ask the person
+ *   register vapid ask way    the address and keys for the home, or why there are none; only with ask "1" may it ask the person. Way "own" is the app's own line, "other" another app, and "" what there is, or the own
+ *   listens                   the home took the address: the own line opens
+ *   battery                   has Android ask whether the app may run while the phone sleeps, then as state
  *   names (id name place conversation until)*   what a push's places are called
  *   show place conversation title body
  *   close place
@@ -87,6 +89,16 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
         /** The page of `origin` is there now: if the person looks at it, it shows itself what is new. */
         void opened(String origin);
         void settings();
+        /** The app's own name as a package. */
+        String own();
+        /** Opens and ends the app's own lines, as the book has them now. */
+        void lines();
+        /** The cookie of `origin`, or null. */
+        String door(String origin);
+        /** Whether the app may use the network while the phone sleeps. */
+        boolean awake();
+        /** Has Android ask for that, then runs `asked`. */
+        void keepAwake(Runnable asked);
     }
 
     /** A registration the distributor hasn't answered yet, and the page's calls that wait for that. */
@@ -139,10 +151,31 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
         WORK.execute(() -> {
             try {
                 book.front(origin);
+                throughDoor(origin);
             } catch (IOException e) {
                 // At worst a push shows for the page the person looks at.
             }
         });
+    }
+
+    /** The app goes out of sight: from now on the line needs the door the page of `origin` has by now. */
+    void left(String origin) {
+        WORK.execute(() -> {
+            try {
+                if (throughDoor(origin)) phone.lines();
+            } catch (IOException e) {
+                // The next time, then: the line says so if it stays shut.
+            }
+        });
+    }
+
+    /** Keeps the door of a private server for the line, which may be another since: whether it is. */
+    private boolean throughDoor(String origin) throws IOException {
+        PushBook.Entry entry = book.of(origin);
+        String door = phone.door(origin);
+        if (entry == null || !isOwn(entry) || door == null || door.equals(entry.door())) return false;
+        book.keep(entry.through(door));
+        return true;
     }
 
     @Override
@@ -209,7 +242,15 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
                     done.accept(state(origin));
                 })));
             }
-            case "register 2" -> register(work, origin, with[0], with[1].equals("1"), done);
+            case "register 3" -> register(work, origin, with[0], with[1].equals("1"), with[2], done);
+            case "listens 0" -> {
+                PushBook.Entry entry = book.of(origin);
+                if (entry != null && isOwn(entry) && !entry.listens()) book.keep(entry.gave(entry.line()));
+                throughDoor(origin);
+                phone.lines();
+                done.accept(ok);
+            }
+            case "battery 0" -> phone.keepAwake(() -> work.execute(() -> attempt(done, () -> done.accept(state(origin)))));
             case "names" -> {
                 names(origin, with);
                 done.accept(ok);
@@ -249,10 +290,15 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
         boolean allowed = phone.allowed();
         if (allowed) refused = false;
         return "\"allowed\":\"" + (allowed ? "yes" : phone.asks() && !refused ? "ask" : "no") + "\",\"endpoint\":" + quoted(same ? heard.endpoint() : null)
-                + ",\"by\":" + by(entry) + ",\"waits\":" + (heard != null && WAIT.equals(heard.failed()));
+                + ",\"by\":" + by(entry) + ",\"waits\":" + (heard != null && WAIT.equals(heard.failed()))
+                + ",\"own\":" + (entry != null && isOwn(entry)) + ",\"others\":" + !phone.distributors().isEmpty() + ",\"awake\":" + phone.awake();
     }
 
-    private void register(Executor work, String origin, String vapid, boolean ask, Consumer<String> done) throws IOException, GeneralSecurityException {
+    private boolean isOwn(PushBook.Entry entry) {
+        return entry.distributor().equals(phone.own());
+    }
+
+    private void register(Executor work, String origin, String vapid, boolean ask, String way, Consumer<String> done) throws IOException, GeneralSecurityException {
         if (!VAPID.matcher(vapid).matches()) {
             done.accept("\"error\":\"refused\"");
             return;
@@ -260,6 +306,11 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
         List<String> there = phone.distributors();
         raised.retainAll(there);
         PushBook.Entry entry = book.of(origin);
+        String kind = entry == null ? last : entry.distributor();
+        if (way.equals("own") || (way.isEmpty() && (kind == null || !there.contains(kind)))) {
+            own(entry, origin, vapid, done);
+            return;
+        }
         String kept = entry != null && there.contains(entry.distributor()) ? entry.distributor() : null;
         String failed = entry == null ? null : book.heard(entry.token()).failed();
         // A token that failed or ended isn't used again.
@@ -285,6 +336,20 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
         }
     }
 
+    /** The app's own line: the home is given its token, and it opens once the home has that (listens). */
+    private void own(PushBook.Entry before, String origin, String vapid, Consumer<String> done) throws IOException, GeneralSecurityException {
+        PushBook.Entry entry = before;
+        if (entry == null || !isOwn(entry) || !entry.vapid().equals(vapid) || book.heard(entry.token()).failed() != null) {
+            entry = make(origin, phone.own(), vapid);
+            String door = phone.door(origin);
+            if (door != null) book.keep(entry = entry.through(door));
+            book.hear(entry.token(), entry.line(), null);
+        }
+        installs.remove(origin);
+        book.front(origin);
+        done.accept(given(entry, entry.line()));
+    }
+
     private PushBook.Entry make(String origin, String distributor, String vapid) throws IOException, GeneralSecurityException {
         PushBook.Entry before = book.of(origin);
         if (before != null) drop(before);
@@ -292,14 +357,15 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
         RANDOM.nextBytes(random);
         StringBuilder token = new StringBuilder();
         for (byte each : random) token.append(String.format("%02x", each));
-        PushBook.Entry entry = new PushBook.Entry(token.toString(), origin, distributor, vapid, WebPush.make(), null, Map.of());
+        PushBook.Entry entry = new PushBook.Entry(token.toString(), origin, distributor, vapid, WebPush.make(), null, Map.of(), null);
         book.keep(entry);
         return entry;
     }
 
     private void drop(PushBook.Entry entry) throws IOException {
         book.forget(entry.token());
-        phone.unregister(entry);
+        if (isOwn(entry)) phone.lines();
+        else phone.unregister(entry);
     }
 
     /**
@@ -372,8 +438,13 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
         }
         installs.put(asked.origin, phone.installed(entry.distributor()));
         if (entry.given() == null) book.keep(entry.gave(heard.endpoint()));
-        answer(asked, "\"endpoint\":" + quoted(heard.endpoint()) + ",\"p256dh\":" + quoted(entry.keys().p256dh())
-                + ",\"auth\":" + quoted(entry.keys().auth()) + ",\"by\":" + by(entry));
+        answer(asked, given(entry, heard.endpoint()));
+    }
+
+    /** What the home is given for `entry`. */
+    private String given(PushBook.Entry entry, String endpoint) {
+        return "\"endpoint\":" + quoted(endpoint) + ",\"p256dh\":" + quoted(entry.keys().p256dh())
+                + ",\"auth\":" + quoted(entry.keys().auth()) + ",\"by\":" + by(entry);
     }
 
     /** Kept only where pushes come: elsewhere nothing reads them. */

@@ -56,7 +56,7 @@ public class MainActivity extends BridgeActivity {
         servers = new Servers(this);
         updates = new Updates(this);
         Questions questions = new Questions(this);
-        client = new AppWebViewClient(bridge, this, servers, new PushPhone(this, questions));
+        client = new AppWebViewClient(bridge, this, servers, new PushPhone(this, questions), new FingerPhone(this));
         bridge.setWebViewClient(client);
         call = new InCall(this, bridge.getWebView(), questions, () -> room.left(), () -> room.restart());
         home = new HomeNetwork(this, bridge.getWebView(), questions);
@@ -85,6 +85,9 @@ public class MainActivity extends BridgeActivity {
         bridge.getWebView().addJavascriptInterface(new FilesBridge(saves), "mooseFiles");
         bridge.getWebView().addJavascriptInterface(call, "mooseCall");
         WebView view = bridge.getWebView();
+        if (Updates.isRelease(this)) view.addJavascriptInterface(new UpdatesBridge(() -> view.post(() -> {
+            if (Routes.isAppPage(view.getUrl())) Updates.open(this);
+        })), "mooseUpdates");
         view.addJavascriptInterface(new ServersBridge(view::getUrl, servers::remember, servers::forget, to -> client.open(view, setupPage(to)), view::post), "mooseServers");
         // Capacitor loads the bare setup page whenever the activity is made,
         // also when Android recreates it.
@@ -109,6 +112,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onStart() {
         super.onStart();
+        LineService.start(this);
         updates.check();
         move.started();
         room.started();
@@ -126,6 +130,8 @@ public class MainActivity extends BridgeActivity {
         super.onStop();
         // Out of sight it isn't needed: the page looks again when it is back.
         unregisterReceiver(pushNews);
+        String shown = Routes.appOrigin(bridge.getWebView().getUrl());
+        if (shown != null) client.left(shown);
         room.stopped();
     }
 

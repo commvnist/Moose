@@ -9,6 +9,8 @@ import { atRisk, forgetsUnvisited } from "./keep";
 import { Setting } from "./Manage";
 import { NoticeAnswers } from "./NoticeBar";
 import { useStandingNotices } from "./notices";
+import { NotifyWay } from "./notify";
+import { AppUpdates } from "./phoneSettings";
 import { canPreview, setPreviewSetting, usePreviewSetting } from "./previews";
 import { checksOf, headline, type Check, type Fix } from "./protection";
 import type { HomeScreen, Screen, SignedIn, SystemState } from "./protocol";
@@ -135,7 +137,7 @@ function GettingBackIn({ home, screen, onOpen }: { home: HomeScreen; screen: Scr
         name="Password"
         about={
           home.noPassword
-            ? "You have none: you sign in with a passkey, which the desktop and Android apps can't use."
+            ? "You have none: you sign in with a passkey, which the desktop app and older Android phones can't use."
             : "What you sign in with on a new device."
         }
       >
@@ -163,6 +165,7 @@ function WhatOthersLearn({ home }: { home: HomeScreen | null }) {
         Only the people in a chat can read it. The servers it's on see who is in it, when messages come and roughly how large
         they are, and your network address.
       </p>
+      <NotifyWay client={client} />
       <StrictToggle choice="hidePush" />
       {canPreview && (
         <label className="toggle">
@@ -226,6 +229,7 @@ export function PrivacySettings({ screen, at }: { screen: Screen; at: Part | nul
       <section className="stack" id="privacy-device">
         <DeviceLock />
         <KeptByBrowser />
+        <AppUpdates />
       </section>
       {heading("devices", "Where you're signed in")}
       {home ? <Devices home={home} screen={screen} /> : waits}

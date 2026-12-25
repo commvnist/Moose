@@ -3,6 +3,8 @@
 // A passkey's PRF output unlocks the account's vault. The salt is fixed, so
 // the same passkey gives the same output on every device it syncs to.
 
+import { phonePasskey, type PasskeyJson } from "./phonePasskey";
+
 const PRF_SALT = new TextEncoder().encode("moose.v1 vault prf salt 000001");
 
 function b64(bytes: ArrayBuffer | Uint8Array): string {
@@ -19,10 +21,12 @@ function unb64(text: string): Uint8Array<ArrayBuffer> {
 
 /// Whether this browser could make a passkey that unlocks a vault: false
 /// when it says it can't, true when it says it can or doesn't say.
-/// The desktop and Android apps (built with VITE_MOOSE_PACKAGED=1) use
-/// passwords: their platforms tie passkeys to domains an app must declare
-/// ahead, which self-hosted servers can't be (desktop/README.md).
+/// The desktop app (built with VITE_MOOSE_PACKAGED=1, as the Android app is)
+/// uses passwords: its platforms tie passkeys to domains an app must declare
+/// ahead, which self-hosted servers can't be (desktop/README.md). On Android
+/// it is the server that names the app (phonePasskey.ts).
 export async function passkeysLikely(): Promise<boolean> {
+  if (phonePasskey) return phonePasskey.likely();
   if (import.meta.env.VITE_MOOSE_PACKAGED === "1") return false;
   if (typeof PublicKeyCredential === "undefined" || !navigator.credentials) return false;
   const withCapabilities = PublicKeyCredential as unknown as {
@@ -58,10 +62,45 @@ export interface MadePasskey {
   credentialId: string;
 }
 
+/// The answer of a passkey made or used through the Android app, as the
+/// server takes a browser's.
+function fromPhone({ id, rawId, type, response, clientExtensionResults }: PasskeyJson) {
+  const output = clientExtensionResults?.prf?.results?.first;
+  return {
+    credential: { id, rawId, type, response, extensions: {} },
+    prfOutput: output ? b64(unb64(output)) : null,
+    credentialId: b64(unb64(rawId)),
+  };
+}
+
+const withPrf = (options: { extensions?: unknown }) => ({
+  ...options,
+  extensions: { ...(options.extensions as object | undefined), prf: { eval: { first: b64(PRF_SALT) } } },
+});
+
+async function throughPhone(call: "make" | "use", options: object, dismissed: string) {
+  try {
+    return fromPhone(await phonePasskey![call](withPrf(options)));
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "NotAllowedError") throw new Cancelled(dismissed);
+    throw error;
+  }
+}
+
 /// Makes a passkey from the server's options and reads its PRF output,
 /// asking a second time only on browsers that don't give it on creation.
 export async function makePasskey(options: ServerOptions): Promise<MadePasskey> {
   const pk = options.publicKey;
+  if (phonePasskey) {
+    const made = await throughPhone("make", pk, "The passkey wasn't made.");
+    // Some give it only as the passkey is used.
+    const allowCredentials = [{ type: "public-key", id: made.credentialId }];
+    const challenge = b64(crypto.getRandomValues(new Uint8Array(32)));
+    const prfOutput =
+      made.prfOutput ?? (await throughPhone("use", { challenge, allowCredentials, userVerification: "required" }, "").catch(() => null))?.prfOutput;
+    if (!prfOutput) throw new NoPrf("This passkey can't unlock an encrypted vault.");
+    return { ...made, prfOutput };
+  }
   const publicKey: PublicKeyCredentialCreationOptions = {
     ...(pk as unknown as PublicKeyCredentialCreationOptions),
     challenge: unb64(pk.challenge),
@@ -144,6 +183,7 @@ export async function usePasskey(options: { publicKey: Record<string, unknown> }
     extensions?: AuthenticationExtensionsClientInputs;
     [key: string]: unknown;
   };
+  if (phonePasskey) return throughPhone("use", pk, "No passkey was used.");
   const publicKey: PublicKeyCredentialRequestOptions = {
     ...(pk as unknown as PublicKeyCredentialRequestOptions),
     challenge: unb64(pk.challenge),

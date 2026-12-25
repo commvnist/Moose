@@ -64,6 +64,8 @@ export type Request =
   /// PRF output (base64url) for the lock's salt.
   | { op: "unlock"; pin: string }
   | { op: "unlock"; prf: string }
+  /// By a finger or face: the bytes the phone opened for it (base64).
+  | { op: "unlock"; finger: string }
   /// Asks the system's key store again; answers as `init` does.
   | { op: "unlockAgain" }
   /// Goes on to the other ways while the system's key store hasn't answered;
@@ -86,12 +88,16 @@ export type Request =
   /// off. `current` proves a way set now, when one is.
   | {
       op: "lockSet";
-      current?: { pin: string } | { prf: string };
+      current?: { pin: string } | { prf: string } | { finger: string };
       pin: { pin: string } | "keep" | null;
       passkey: LockPasskey | "keep" | null;
       /// Remote wipe on or off; left out, as it is.
       remote?: boolean;
     }
+  /// Has a finger or face the phone knows open this device too, or no
+  /// longer: 32 bytes it gives back only then, and what it made of them
+  /// (base64).
+  | { op: "lockFinger"; current: { pin: string }; finger: { opened: string; sealed: string } | null }
   /// How the system's key store and this device stand. The system may ask the
   /// person for a password first.
   | { op: "systemState" }
@@ -107,7 +113,7 @@ export type Request =
   /// was opened with.
   | {
       op: "systemSet";
-      current?: { pin: string } | { byAccount: true };
+      current?: { pin: string } | { finger: string } | { byAccount: true };
       pin: { pin: string } | "keep" | null;
       asks: boolean;
       /// Remote wipe on or off; left out, as it is.
@@ -1411,8 +1417,9 @@ export interface PlaceChoice {
 }
 
 /// Whether the home took this device's push address; `later`: it couldn't
-/// just now, and may still have an earlier one.
-export type PushTaken = "yes" | "no" | "later";
+/// just now, and may still have an earlier one; `again`: it is another
+/// account's, so the phone needs a new one.
+export type PushTaken = "yes" | "no" | "later" | "again";
 
 /// This device's notification settings.
 export interface NotifyState {
@@ -1746,7 +1753,7 @@ export interface HomeScreen {
   /// week, and only its owner, called so, can mend it.
   needsOwner?: { owner: string };
   /// The account has no password: only its passkeys sign in to it, which the
-  /// apps can't use.
+  /// desktop app can't use, nor every Android phone.
   noPassword?: true;
   /// Devices off the account that nobody told to delete what they kept.
   signedOut: { device: string; label: string }[];
@@ -1864,6 +1871,8 @@ export interface LockedWays {
   remote?: string;
   pin?: { digits: boolean };
   passkey?: { credentialId: string; salt: string };
+  /// A finger or face the phone knows, by what it sealed (base64url).
+  finger?: { sealed: string };
   /// Signing in to the account does.
   account?: true;
   /// The system's key store had a part in opening it, and gave nothing.
@@ -1889,6 +1898,8 @@ export interface LockState {
   /// That is a PIN, of digits only.
   digits: boolean;
   passkey: { credentialId: string; salt: string } | null;
+  /// A finger or face opens it too.
+  finger?: true;
   /// Something is asked for each time the app opens.
   asks: boolean;
   /// Signing in to the account opens this device too.

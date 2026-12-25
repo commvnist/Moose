@@ -38,6 +38,8 @@ import { isAppOrigin, isAppPage, isMovePage, linkFromAppLink, mayMove, mayNaviga
 import { freeSpace } from "./space.js";
 import { accelerator, mayCaptureScreen, mayCheck, mayRequest, pageOrigin } from "./permissions.js";
 import { makePreview, pinnedFetch } from "./preview.js";
+import { Installs, ownFile, UPDATED_ARG } from "./install.js";
+import { selfUpdate } from "./selfUpdate.js";
 import { isNewer, newerVersion, releaseFile, RELEASES, versionAt } from "./update.js";
 import { visit } from "./visitor.js";
 import { checkServer, LATE_MS, serverAt, WAY, WHOLE_MS, withinLimit } from "./webcheck.js";
@@ -376,6 +378,33 @@ function askFor(
   });
 }
 
+/// One file of the release `version`, its parts given to `take`; its status.
+const releaseGet = async (/** @type {string} */ version, /** @type {string} */ file, /** @type {import("./webcheck.js").Take} */ take, /** @type {AbortSignal} */ ended) =>
+  (
+    await askFor(
+      { url: releaseFile(version, file), session: session.fromPartition("updates"), credentials: "omit" },
+      [["User-Agent", APP], ["Accept-Language", "en"]],
+      take,
+      ended,
+      true,
+    )
+  ).status;
+
+/// The updates that install themselves (install.js), or null where the app
+/// only tells of new versions.
+const installs = () => {
+  const name = app.isPackaged && ownFile({ platform: process.platform, arch: process.arch, appImage: process.env.APPIMAGE, appDir: process.env.APPDIR, resources: process.resourcesPath });
+  if (!name) return null;
+  return new Installs({
+    dir: path.join(app.getPath("userData"), "updates"),
+    name,
+    current: app.getVersion(),
+    signers: () => readFile(signersPath(), "utf8"),
+    newest: async () => versionAt(await newestRelease()),
+    get: (version, file, take) => releaseGet(version, file, take, AbortSignal.timeout(WHOLE_MS)),
+  });
+};
+
 /// Compares a server's website with the releases (webcheck.js), as a visitor
 /// who comes for the first time: in a session apart, emptied before.
 async function checkWebsite(
@@ -410,14 +439,8 @@ async function checkWebsite(
     fetch: async (version, file) => {
       /** @type {Uint8Array[]} */
       const parts = [];
-      const answer = await askFor(
-        { url: releaseFile(version, file), session: session.fromPartition("updates"), credentials: "omit" },
-        [["User-Agent", APP], ["Accept-Language", "en"]],
-        withinLimit((part) => parts.push(part)),
-        ended,
-        true,
-      );
-      if (answer.status !== 200) throw new Error(`answered ${answer.status}`);
+      const status = await releaseGet(version, file, withinLimit((part) => parts.push(part)), ended);
+      if (status !== 200) throw new Error(`answered ${status}`);
       return Buffer.concat(parts);
     },
   });
@@ -739,6 +762,24 @@ ipcMain.handle("moose:forget-server", (event, /** @type {unknown} */ origin) => 
 const idle = idleClock(powerMonitor, { wayland: process.platform === "linux" && (process.env.XDG_SESSION_TYPE === "wayland" || !!process.env.WAYLAND_DISPLAY) });
 ipcMain.handle("moose:system-idle", (event) => (pageOrigin(event.senderFrame, event.sender.mainFrame, appOrigins) === null ? null : idle.seconds()));
 
+/// Whether the page can be ended and opened again with nobody noticing: no
+/// call, nothing on its way, and no PIN to type (web/src/restart.ts). Only
+/// for the page it was said by.
+/** @type {Electron.WebContents | null} */
+let restartable = null;
+/// The page in a call, or with something on its way: no question comes over it.
+/** @type {Electron.WebContents | null} */
+let busy = null;
+ipcMain.handle("moose:restartable", (event, /** @type {unknown} */ can, /** @type {unknown} */ isBusy) => {
+  if (pageOrigin(event.senderFrame, event.sender.mainFrame, appOrigins) === null) return;
+  restartable = can === true ? event.sender : null;
+  busy = isBusy === true ? event.sender : null;
+});
+
+/// The updates that install themselves (selfUpdate.js), where they can.
+/** @type {ReturnType<typeof selfUpdate> | null} */
+let updates = null;
+
 /// Shows `url` in the window, opening one if there is none (macOS keeps
 /// running without windows).
 /** @type {(url: string) => void} */
@@ -801,6 +842,8 @@ function menu() {
 /// The newer version the person was told of, while they don't have it.
 /** @returns {Electron.MenuItemConstructorOptions[]} */
 function updateItems() {
+  const own = updates?.items() ?? [];
+  if (own.length) return [...own, { type: "separator" }];
   if (!isNewer(toldVersion, app.getVersion())) return [];
   return [{ label: `Version ${toldVersion} Is Available…`, click: () => openOutside(RELEASES) }, { type: "separator" }];
 }
@@ -869,7 +912,10 @@ if (!app.requestSingleInstanceLock()) {
       show: false,
       webPreferences: PAGE,
     });
-    win.on("show", () => tellUpdate());
+    win.on("show", () => (updates ? updates.tell() : tellUpdate()));
+    win.webContents.on("did-start-navigation", ({ isMainFrame, isSameDocument }) => {
+      if (isMainFrame && !isSameDocument) restartable = busy = null;
+    });
     const stayHidden = hidden;
     hidden = false;
     win.once("ready-to-show", () => stayHidden || win?.show());
@@ -909,6 +955,7 @@ if (!app.requestSingleInstanceLock()) {
   /// again each hour while there is no answer (offline, say).
   let askedAt = 0;
   const checkUpdate = async () => {
+    if (updates) return updates.check();
     if (Date.now() - askedAt < 24 * 3600_000) return;
     try {
       newer = newerVersion(await newestRelease(), app.getVersion());
@@ -1043,6 +1090,28 @@ if (!app.requestSingleInstanceLock()) {
       });
       await loadState();
       if (app.isPackaged) await refreshLogin();
+      const own = installs();
+      if (own) {
+        updates = selfUpdate(own, {
+          window: () => (win?.isVisible() ? win : null),
+          restartable: () => !!win && restartable === win.webContents,
+          // A page from before 0.16 doesn't say; a call is mostly heard.
+          busy: () => !!win && (busy === win.webContents || win.webContents.isCurrentlyAudible()),
+          changed: menu,
+          tell: (version) => {
+            newer = version;
+            tellUpdate();
+          },
+          download: () => openOutside(RELEASES),
+          quit: () => {
+            quitting = true;
+            app.quit();
+          },
+        });
+        const { hidden: wasHidden, leaving } = await updates.start(() => !pending, hidden);
+        if (leaving) return;
+        if (process.argv.includes(UPDATED_ARG)) hidden = TRAY && wasHidden;
+      }
       // Windows takes the scheme at run time; macOS and Linux from the
       // installed app's description (electron-builder.yml `protocols`).
       if (process.platform === "win32" && app.isPackaged) app.setAsDefaultProtocolClient("moose");

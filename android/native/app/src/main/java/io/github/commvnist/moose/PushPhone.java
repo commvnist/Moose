@@ -1,6 +1,7 @@
 package io.github.commvnist.moose;
 
 import android.Manifest;
+import android.annotation.SuppressLint;
 import android.app.AlertDialog;
 import android.app.BroadcastOptions;
 import android.app.NotificationManager;
@@ -10,7 +11,9 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.PowerManager;
 import android.provider.Settings;
+import android.webkit.CookieManager;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
@@ -30,12 +33,16 @@ final class PushPhone implements PushBridge.Phone {
     /** What waits until the distributor was before the person. */
     private final ActivityResultLauncher<Intent> up;
     private Runnable once;
+    /** What waits until Android asked about the battery. */
+    private final ActivityResultLauncher<Intent> power;
+    private Runnable powered;
 
     /** While the activity is made. */
     PushPhone(AppCompatActivity activity, Questions questions) {
         this.activity = activity;
         this.questions = questions;
         up = activity.registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> wasUp());
+        power = activity.registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> wasPowered());
         notices = new Notices(activity.getApplicationContext());
     }
 
@@ -162,6 +169,46 @@ final class PushPhone implements PushBridge.Phone {
         activity.runOnUiThread(() -> {
             if (activity.getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.STARTED)) notices.opened(origin);
         });
+    }
+
+    @Override
+    public String own() {
+        return activity.getPackageName();
+    }
+
+    @Override
+    public void lines() {
+        LineService.changed(activity.getApplicationContext());
+    }
+
+    @Override
+    public String door(String origin) {
+        return CookieManager.getInstance().getCookie(origin);
+    }
+
+    @Override
+    public boolean awake() {
+        return activity.getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(activity.getPackageName());
+    }
+
+    @Override
+    @SuppressLint("BatteryLife") // Without Google's pushes, messages come late to a sleeping phone else.
+    public void keepAwake(Runnable asked) {
+        activity.runOnUiThread(() -> {
+            wasPowered();
+            powered = asked;
+            try {
+                power.launch(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.fromParts("package", activity.getPackageName(), null)));
+            } catch (ActivityNotFoundException | SecurityException | IllegalStateException e) {
+                wasPowered();
+            }
+        });
+    }
+
+    private void wasPowered() {
+        Runnable next = powered;
+        powered = null;
+        if (next != null) next.run();
     }
 
     @Override

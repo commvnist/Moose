@@ -5,13 +5,13 @@ import { useEffect, useState, type FormEvent } from "react";
 import { WorkerError } from "./client";
 import { noteAccount, notingFirst } from "./keep";
 import { clearBrowser } from "./notify";
+import { useNoPasskeys } from "./noPasskeys";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
 import type { Deleted, HomeScreen, Screen } from "./protocol";
 import { client } from "./session";
 import { KEY_HERE } from "./recovery";
 import { SaveRecoveryKey, showLast } from "./Setup";
-import { inApp } from "./system";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, say } from "./ui/Notice";
@@ -20,6 +20,7 @@ const others = (home: HomeScreen) => home.devices.filter((d) => !d.current).leng
 
 /// Says what goes and what stays, then signs this device out.
 export function SignOut({ home, screen, onClose }: { home: HomeScreen; screen: Screen; onClose: () => void }) {
+  const noPasskeys = useNoPasskeys();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   /// The home couldn't be told: this device would stay on the list.
@@ -64,7 +65,7 @@ export function SignOut({ home, screen, onClose }: { home: HomeScreen; screen: S
           Your account, friends and servers stay. To come back, sign in as <strong>{home.address}</strong> with your
           password or passkey: no one can reset it for you.
         </p>
-        {inApp && home.noPassword && (
+        {noPasskeys && home.noPassword && (
           <Notice kind="warning" still>
             You have no password, and this app can't use your passkey. To come back here without another signed-in device, set a
             password first, under Account.

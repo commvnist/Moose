@@ -1,0 +1,57 @@
+---
+status: accepted
+date: 2026-12-25
+decision-makers: Nick (project owner)
+---
+
+# Apps that install their own updates
+
+## Context and Problem Statement
+
+The desktop and Android apps told of a new version once and opened the download page. Fetching and installing it was left to the person, so apps fell behind their server and kept faults that were fixed long ago. An app that installs its own updates is also the shortest way onto everybody's devices for whoever could put a false one there.
+
+## Decision Drivers
+
+1. Whoever holds the download page, the network or a Moose server must not be able to install anything.
+2. A release that shouldn't have been must be stoppable before it is on most devices.
+3. No new library with a trust of its own, no store, no certificate that must be bought.
+4. Never in the middle of a call or of anything the person is at.
+
+## Considered Options
+
+1. The apps check the project's own release signature and wait three days.
+2. Electron's updater, or `electron-updater`, and a store for Android.
+3. Updates from the person's own server.
+4. Only telling, as before.
+
+## Decision Outcome
+
+Chosen option: 1, off until the person says yes.
+
+- **Which.** The newest release that this device has seen on the project's page for three days, with the same `SHA256SUMS` at each look. One marked urgent in the signed `RELEASE` waits one day. A release taken back goes, one whose files changed starts anew, and a newer one starts no wait anew. Never the same or an older version. The person can have the newest at once with **Install Version … Now**, on Android **Install now**. Servers use the same rule at night.
+- **Trust, desktop.** `SHA256SUMS.sig` by a key in `deploy/release-signers`, which the app carries; `RELEASE` names the version; the file has the listed hash, looked at again right before use. Windows and the AppImage only: a .deb needs root, and the macOS app isn't signed for it.
+- **Trust, Android.** The file is this app, of that version, newer, and signed by the certificate in `android/release-certificate` alone. Android checks that again. From Android 13 on, which knows Ed25519, `SHA256SUMS.sig` is checked too. Before that an urgent mark isn't believed.
+- **When.** AppImage: as the app starts, before its window; after ten minutes with no window open, where no call, no message on its way and no lock would notice; or from the menu. Windows: the app downloads by itself and asks once for each version, "Install Now" or "At the Next Start"; the installer then runs in sight, with the person there. Android: on Wi-Fi, while the app is out of sight and in no call. Just before, the desktop app asks once more whether the version is still offered.
+- **Who decides.** The question and the buttons are the app's own windows and menus. A server's page can only open Android's window about it.
+- A version that failed isn't tried again by itself. Nothing that goes wrong with updates keeps the app from opening.
+- **Unseen on Windows only once it was seen to work.** The installer has a mode without a window, and the app could start it as it replaces an AppImage. It was never watched on a real Windows, with its virus scanner and a full disk, and an install that ends half-way there leaves no app. The code is behind one constant, `SILENT_ON_WINDOWS` in `desktop/src/selfUpdate.js`, which is off.
+
+### Consequences
+
+- Good: faults are gone from most devices days after a release.
+- Good: a release taken back within three days reaches only those who pressed **Install now**.
+- Bad: whoever holds the release key and the page can reach every desktop app that said yes after three days, unless somebody notices. On Android they need the app's own key too.
+- Bad: a release taken back stays rightly signed. Whoever holds the page can offer it again, and it is installed after a fresh wait by apps that are older than it. A newer release ends that for everybody who took it.
+- Bad: on Windows a person still has to answer once for each version.
+- Bad: GitHub sees each app's address once a day, also while the Android app is closed.
+- Bad: Android asks each person once to allow it, and before Android 12 for each update. Google plans to let phones with its services install only apps whose developer it knows; where that holds, the app says that the phone didn't allow it.
+
+### Confirmation
+
+One table of releases and clocks run against both apps; every file changed in turn; an update from one signed build to the next on emulators, and of a packaged AppImage. The Windows installer started by the app wasn't tried on Windows.
+
+## Pros and Cons of the Options
+
+- Option 2: the updater trusts whoever holds the page unless each file has a bought certificate, and a store decides what people may install.
+- Option 3: a server could then put its own program on its members' devices.
+- Option 4: driver 2 holds, but devices stay behind.
