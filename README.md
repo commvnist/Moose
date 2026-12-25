@@ -132,6 +132,8 @@ is wrong, and every setting.
     recovery key.
   - Already have an account on another server? On the invite page, enter
     your address (`you@your.server`); you join from your own server's app.
+  - Rather use the desktop or Android app? The invite page offers the one for
+    your system, from this project's releases, and opens the invite in it.
   - Add a friend by their address under **Home**; join more servers with
     **Add a server**.
 - **Desktop.** On first start, type your server's name (`chat.example`) to
@@ -218,9 +220,6 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 - **After you lock a device,** traces of the old key can stay in the browser's
   files for a while. That is so in the Android app too; the desktop app clears
   them after its next two starts.
-- **An invite to a server in private mode** can't be passed on to your own app
-  if your account is on another server: copy the link and paste it there,
-  under "Add a server".
 
 **Servers**
 
