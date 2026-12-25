@@ -130,6 +130,32 @@ test("files for calls that never arrive don't keep the next release out", async 
   await context.close();
 });
 
+/// The storage of a worker that stalls: from the start, or once told to.
+const stalls = (worker: string, from: "start" | "told") => `let stalled = ${from === "start"};
+addEventListener("message", (event) => { if (event.data === "stall") stalled = true; });
+for (const what of ["keys", "open", "match"]) {
+  const real = CacheStorage.prototype[what];
+  CacheStorage.prototype[what] = function (...given) { return stalled && !self.installs ? new Promise(() => {}) : real.apply(this, given); };
+}
+addEventListener("install", (event) => { self.installs = true; });
+addEventListener("activate", () => { self.installs = false; });
+${worker}`;
+
+test("the app opens where the browser's storage stalls, with the server up, and while the next release takes over", async ({ browser }) => {
+  const context = await browser.newContext({ serviceWorkers: "allow" });
+  const page = await context.newPage();
+  await release(page, "fine", stalls(NOW, "told"));
+  await page.evaluate(() => navigator.serviceWorker.controller!.postMessage("stall"));
+  // Its answer to a page comes from the network; its script does after a wait.
+  await page.reload({ timeout: 15_000 });
+  expect(await page.title()).toBe("a tab");
+  // The next one's stalls as it takes over, and no page is answered meanwhile.
+  await release(page, "next", stalls(NOW, "start"));
+  await page.reload({ timeout: 15_000 });
+  expect(await page.title()).toBe("a tab");
+  await context.close();
+});
+
 test("a tab whose files for calls are gone knows that another release is there, and nothing else passes for one", async ({ page }) => {
   const vite: ViteDevServer = await createVite({
     root: fileURLToPath(new URL("..", import.meta.url)),

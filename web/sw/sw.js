@@ -12,7 +12,8 @@
 // A browser lets the next release's worker in only once this one has
 // nothing left to do, for up to five minutes. So nothing here may wait on
 // the network without an end: one page request on a dead connection would
-// keep the old release in charge of every tab.
+// keep the old release in charge of every tab. Nor on the browser's storage,
+// which can stall: a page being opened would wait as long, and see nothing.
 
 const RELEASE = __RELEASE__;
 const ASSETS = __ASSETS__;
@@ -28,6 +29,12 @@ const UNFINISHED = "/unfinished";
 const CACHE = `moose-${RELEASE}`;
 const PAGE = "/";
 const PAGE_WAIT_MS = 800;
+/// How long the browser's storage may take to give a file before the network
+/// is asked, and how long where the network has nothing either.
+const KEPT_WAIT_MS = 2_000;
+const KEPT_LAST_MS = 20_000;
+/// How long page loads may wait for a new worker to put things in order.
+const ORDER_WAIT_MS = 3_000;
 /// How long the files for calls may take before they are given up for now.
 const LATE_WAIT_MS = 120_000;
 /// The paths the app is at (App.tsx `route()`).
@@ -35,6 +42,11 @@ const PAGES = ["/", "/invite", "/claim", "/join", "/link", "/move"];
 /// A private server's link: its door comes first, and the server answers it
 /// with a cookie and sends the browser on.
 const THROUGH_DOOR = /^\/[0-9a-f]{32}(\/|$)/;
+
+/// What `promise` gives, or undefined when it fails or takes over `ms`.
+function within(promise, ms) {
+  return Promise.race([promise.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, ms))]);
+}
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -59,26 +71,27 @@ self.addEventListener("install", (event) => {
 });
 
 self.addEventListener("activate", (event) => {
-  event.waitUntil(
-    (async () => {
-      // A tab still open on the release before asks for that release's
-      // files under their own names (LiveKit as a call starts, the emoji
-      // as the picker opens), and the server has them no more: its cache
-      // stays until the release after next, or now when no tab is open.
-      // Only a cache whose install finished holds the page (put last), so
-      // one left empty by a failed install never takes the place of the
-      // release a tab runs. One still without its files for calls does: the
-      // tab needs the rest. Caches are listed oldest first.
-      const before = (await caches.keys()).filter((name) => name.startsWith("moose-") && name !== CACHE);
-      const whole = [];
-      for (const name of before) if (await (await caches.open(name)).match(PAGE)) whole.push(name);
-      const open = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-      const kept = open.length > 0 ? whole.at(-1) : undefined;
-      for (const name of before) if (name !== kept) await caches.delete(name);
-      await self.clients.claim();
-    })(),
-  );
+  // No page is answered until this is over. A cache left behind goes with the
+  // next release.
+  event.waitUntil(within(Promise.all([order(), self.clients.claim()]), ORDER_WAIT_MS));
 });
+
+async function order() {
+  // A tab still open on the release before asks for that release's
+  // files under their own names (LiveKit as a call starts, the emoji
+  // as the picker opens), and the server has them no more: its cache
+  // stays until the release after next, or now when no tab is open.
+  // Only a cache whose install finished holds the page (put last), so
+  // one left empty by a failed install never takes the place of the
+  // release a tab runs. One still without its files for calls does: the
+  // tab needs the rest. Caches are listed oldest first.
+  const before = (await caches.keys()).filter((name) => name.startsWith("moose-") && name !== CACHE);
+  const whole = [];
+  for (const name of before) if (await (await caches.open(name)).match(PAGE)) whole.push(name);
+  const open = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  const kept = open.length > 0 ? whole.at(-1) : undefined;
+  for (const name of before) if (name !== kept) await caches.delete(name);
+}
 
 /// Fetches the files left out at the install, all or none, so that whether
 /// the first is there answers for the others.
@@ -103,7 +116,7 @@ function finish() {
 /// has been quiet, so what was left out can be fetched.
 self.addEventListener("message", (event) => {
   if (event.data === "enter") self.skipWaiting();
-  if (event.data === "rest") event.waitUntil(finish());
+  if (event.data === "rest") event.waitUntil(within(finish(), LATE_WAIT_MS));
   if (event.data === "assets" && event.ports[0]) event.ports[0].postMessage(ASSETS);
 });
 
@@ -155,44 +168,59 @@ async function shutOut(request, response) {
 /// files it doesn't), so the kept page stays current with what the server
 /// puts on it (its headers included) within the release.
 async function page(event) {
-  const cache = await caches.open(CACHE);
+  const storage = caches.open(CACHE);
   const asked = new AbortController();
   const fromNetwork = fetch(event.request, { signal: asked.signal }).then(async (response) => {
     // Read to its end, so a page that stops half way doesn't count.
     if (isPage(response)) await response.clone().text();
     return response;
   });
-  event.waitUntil(
-    fromNetwork
-      .then(async (response) => {
-        // Both copies are taken now: once the page has its answer, the
-        // response can no longer be copied.
-        const copy = response.clone();
-        if (!(await notOwnPage(response.clone()))) await cache.put(PAGE, copy);
-      })
-      .catch(() => undefined),
-  );
+  const put = fromNetwork.then(async (response) => {
+    // Both copies are taken now: once the page has its answer, the
+    // response can no longer be copied.
+    const copy = response.clone();
+    if (!(await notOwnPage(response.clone()))) await (await storage).put(PAGE, copy);
+  });
+  event.waitUntil(within(put, KEPT_LAST_MS));
   const late = new Promise((resolve) => setTimeout(() => resolve(null), PAGE_WAIT_MS));
   const usable = fromNetwork.then(async (response) => response.status >= 500 || (await shutOut(event.request, response)) ? null : response).catch(() => null);
   const first = await Promise.race([usable, late]);
   if (first) return first;
-  const kept = await cache.match(PAGE);
+  const looked = storage.then((cache) => cache.match(PAGE));
+  const kept = await within(looked, KEPT_WAIT_MS);
   // Nothing kept: wait for the network after all, and fail as it does.
-  if (!kept) return fromNetwork;
+  if (!kept) return either(fromNetwork, looked);
   asked.abort();
   return kept;
 }
 
-async function asset(request) {
-  const kept = await caches.match(request, { cacheName: CACHE });
-  return kept ?? fetch(request);
+/// The network's answer or what the storage gives late, whichever is first;
+/// the network's error only where nothing is kept.
+function either(fromNetwork, looked) {
+  const late = within(looked, KEPT_LAST_MS);
+  const answered = fromNetwork.then(
+    async (response) => (response.ok ? response : ((await late) ?? response)),
+    async (error) => {
+      const kept = await late;
+      if (kept) return kept;
+      throw error;
+    },
+  );
+  return Promise.race([answered, late.then((kept) => kept ?? answered)]);
+}
+
+function asset(request) {
+  return keptOrFetched(request, caches.match(request, { cacheName: CACHE }));
+}
+
+async function keptOrFetched(request, looked) {
+  return (await within(looked, KEPT_WAIT_MS)) ?? either(fetch(request), looked);
 }
 
 /// A file of the release before, for a tab still running it: from that
 /// release's kept cache, else the network.
-async function earlier(request) {
-  const kept = await caches.match(request);
-  return kept ?? fetch(request);
+function earlier(request) {
+  return keptOrFetched(request, caches.match(request));
 }
 
 // -- Pushes ----------------------------------------------------------------------
