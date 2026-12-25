@@ -19,6 +19,7 @@ import { disappeared, emptied } from "./deletions";
 import { changes, dueAt, isDue, strays, sweep } from "./expiry";
 import { plain } from "./markdown";
 import type { QueuedText } from "./saver";
+import type { SignInKept } from "./signins";
 import type { StatusEntry } from "./status";
 import type { HelperEntry } from "./helpers";
 import type { StrictEntry } from "./strict";
@@ -275,6 +276,8 @@ export interface Saved {
   /// server's account API; null for accounts made before the list synced.
   vaultKey: string | null;
   token: string | null;
+  /// When that was given, and when the person last signed in here.
+  signIn?: SignInKept;
   /// The home server's own key (base64url), as read when this device was
   /// last signed in to the account there. Another one later: the server was
   /// set up anew. Absent until read, as in what apps up to 0.9.0 kept.

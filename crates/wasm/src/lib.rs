@@ -272,7 +272,13 @@ pub fn link_key() -> String {
     json!({ "secret": b64(&secret), "public": b64(&public) }).to_string()
 }
 
-/// The 4-digit code for a link between the new device's and the signed-in
+/// What the new device's link shows of its one-time public key.
+#[wasm_bindgen]
+pub fn link_shown(new_device: &str) -> Result<String, JsError> {
+    Ok(b64(&moose_core::link::shown(&key32(new_device)?)))
+}
+
+/// The 6-digit code for a link between the new device's and the signed-in
 /// device's one-time public keys.
 #[wasm_bindgen]
 pub fn link_code(new_device: &str, signed_in: &str) -> Result<String, JsError> {
@@ -282,21 +288,31 @@ pub fn link_code(new_device: &str, signed_in: &str) -> Result<String, JsError> {
     ))
 }
 
-/// `text`, sealed by the new device to the signed-in device's one-time key.
+/// The new device's one-time public key and `text`, sealed to the signed-in
+/// device's.
 #[wasm_bindgen]
-pub fn link_seal_to_signed_in(signed_in: &str, text: &str) -> Result<String, JsError> {
+pub fn link_seal_to_signed_in(
+    signed_in: &str,
+    new_device: &str,
+    text: &str,
+) -> Result<String, JsError> {
     Ok(b64(&moose_core::link::seal_to_signed_in(
         &key32(signed_in)?,
+        &key32(new_device)?,
         text.as_bytes(),
     )))
 }
 
-/// Opens what the new device sealed, with the signed-in device's secret.
+/// Opens what the new device sealed, with the signed-in device's secret and
+/// what the link showed. Returns JSON: `key`, the new device's one-time public
+/// key, and `text`.
 #[wasm_bindgen]
-pub fn link_open_as_signed_in(secret: &str, sealed: &str) -> Result<String, JsError> {
-    let opened =
-        moose_core::link::open_as_signed_in(&key32(secret)?, &unb64(sealed)?).map_err(err)?;
-    String::from_utf8(opened.to_vec()).map_err(err)
+pub fn link_open_as_signed_in(secret: &str, shown: &str, sealed: &str) -> Result<String, JsError> {
+    let (key, text) =
+        moose_core::link::open_as_signed_in(&key32(secret)?, &key32(shown)?, &unb64(sealed)?)
+            .map_err(err)?;
+    let text = String::from_utf8(text).map_err(err)?;
+    Ok(json!({ "key": b64(&key), "text": text }).to_string())
 }
 
 /// `text`, sealed by the signed-in device to the new device's one-time key.
@@ -724,9 +740,11 @@ pub fn notice_answer(device_seed: &str, host: &str, ids: &str) -> Result<String,
 /// device `subject` deletes what it kept. `password`: the OPAQUE upload
 /// `subject` becomes the account's password. `delete`: the account of the
 /// identity key `subject` is deleted. `sign-in`: `subject` is the server's
-/// challenge, and `token` the account's name as it is written. `helpers`
-/// and `drop-helpers`: `subject` is their digest. All else but
-/// the order, the key and the host is unpadded base64url.
+/// challenge, and `token` the account's name as it is written. `move`: the
+/// account may move to the server `subject`, a host. `add-passkey` and
+/// `remove-passkey`: of the credential id `subject`. `helpers` and
+/// `drop-helpers`: `subject` is their digest. All else but the order,
+/// the key and the host is unpadded base64url.
 #[wasm_bindgen]
 pub fn recovery_order(
     recovery: &str,
@@ -738,6 +756,11 @@ pub fn recovery_order(
     use moose_core::account::RecoveryOrder;
     let recovery = RecoveryKey::parse(recovery).map_err(err)?.signing_key();
     let host = Host::parse(host).map_err(err)?;
+    if order == "move" {
+        let to = Host::parse(subject).map_err(err)?;
+        let signed = RecoveryOrder::Move(&to).sign(&recovery, &host, &unb64(token)?);
+        return Ok(b64(&signed));
+    }
     let subject = unb64(subject)?;
     let key = || PublicKey::from_bytes(&subject).map_err(err);
     let signed = |order: RecoveryOrder, token: &[u8]| b64(&order.sign(&recovery, &host, token));
@@ -745,6 +768,8 @@ pub fn recovery_order(
         "erase" => signed(RecoveryOrder::Erase(&key()?), &unb64(token)?),
         "delete" => signed(RecoveryOrder::Delete(&key()?), &unb64(token)?),
         "password" => signed(RecoveryOrder::Password(&subject), &unb64(token)?),
+        "add-passkey" => signed(RecoveryOrder::AddPasskey(&subject), &unb64(token)?),
+        "remove-passkey" => signed(RecoveryOrder::RemovePasskey(&subject), &unb64(token)?),
         "helpers" => signed(
             RecoveryOrder::Helpers(&key32(&b64(&subject))?),
             &unb64(token)?,
@@ -759,6 +784,46 @@ pub fn recovery_order(
         }
         _ => return Err(JsError::new("no such order")),
     })
+}
+
+/// The order `order` signed by the device of `device_seed` for its account's
+/// home at `host`, in answer to that one's `challenge`
+/// (`moose_core::account::DeviceOrder`). `subject`: the new device's key for
+/// `link`, the credential id for `add-passkey` and `remove-passkey`, the
+/// OPAQUE upload for `password`, whose `wrapped` is the vault key under it;
+/// else empty. All but the order and the host is unpadded base64url.
+#[wasm_bindgen]
+pub fn device_order(
+    device_seed: &str,
+    host: &str,
+    order: &str,
+    subject: &str,
+    wrapped: &str,
+    challenge: &str,
+) -> Result<String, JsError> {
+    use moose_core::account::DeviceOrder;
+    let host = Host::parse(host).map_err(err)?;
+    let device = signing_key(device_seed)?;
+    let (subject, wrapped) = (unb64(subject)?, unb64(wrapped)?);
+    let challenge = unb64(challenge)?.as_slice().try_into().map_err(err)?;
+    let new;
+    let order = match order {
+        "renew" => DeviceOrder::Renew,
+        "waiting" => DeviceOrder::Waiting,
+        "cancel" => DeviceOrder::Cancel,
+        "link" => {
+            new = PublicKey::from_bytes(&subject).map_err(err)?;
+            DeviceOrder::Link(&new)
+        }
+        "password" => DeviceOrder::Password {
+            upload: &subject,
+            wrapped: &wrapped,
+        },
+        "add-passkey" => DeviceOrder::AddPasskey(&subject),
+        "remove-passkey" => DeviceOrder::RemovePasskey(&subject),
+        _ => return Err(JsError::new("no such order")),
+    };
+    Ok(b64(&order.sign(&device, &host, &challenge)))
 }
 
 /// The member part of a move proof ([`move_proof`]) by an identity that

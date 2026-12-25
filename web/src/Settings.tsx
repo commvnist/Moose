@@ -18,9 +18,11 @@ import { CustomEmojiSettings } from "./MessageParts";
 import { APP } from "./name";
 import { claimedName } from "./names";
 import { NotificationSettings, unsubscribe } from "./notify";
+import { useWayIn } from "./WayIn";
 import { Cancelled, NoPrf, lockPasskeyPrf, lockSalt, makeLockPasskey, makePasskey, passkeysLikely } from "./passkey";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
+import { SuggestPassword } from "./SuggestPassword";
 import { phoneMove } from "./phoneMove";
 import { phonePasskey } from "./phonePasskey";
 import { FingerprintLock } from "./phoneSettings";
@@ -38,7 +40,8 @@ import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, say } from "./ui/Notice";
 import { canScan, Scanner } from "./ui/Scanner";
-import { KEY_HERE } from "./recovery";
+import { KEY_HERE, keyHere } from "./recovery";
+import { RemoveDevice } from "./RemoveDevice";
 import { showLast } from "./Setup";
 import { DeleteAccount, SignOut } from "./SignIn";
 import { ChooseHelpers } from "./HelpFromFriends";
@@ -173,7 +176,7 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
       </Setting>
       {open === "delete" && <DeleteAccount home={home} keyHere={screen.recoveryState === "plain" || screen.recoveryState === "copy"} onClose={close} />}
       {open === "out" && <SignOut home={home} screen={screen} onClose={close} />}
-      {open === "move" && <MoveHome address={home.address} servers={screen.servers} onClose={close} />}
+      {open === "move" && <MoveHome home={home} servers={screen.servers} onClose={close} />}
     </>
   );
 }
@@ -227,8 +230,69 @@ async function leftBehind(app: NonNullable<typeof phoneMove>) {
   app.done(await told);
 }
 
+/// Says what the server at `host` gets, and asks for a way into the account:
+/// a move is for good, and a device found open isn't enough for it. Where
+/// this home can't be reached to be asked, or ended this device's sign-in,
+/// the account can leave all the same.
+function HandOver({
+  host,
+  home,
+  loses,
+  canTell,
+  onGo,
+  onClose,
+}: {
+  host: string;
+  home: HomeScreen;
+  loses: string | null;
+  canTell: boolean;
+  onGo: () => void;
+  onClose: () => void;
+}) {
+  const there = serverName(host);
+  const here = serverName(location.host);
+  const way = useWayIn(home.noPassword === true);
+  /// Whether the home let it go; false where it couldn't be asked.
+  const [let_, setLet] = useState<boolean | null>(canTell ? null : false);
+  const { busy, error, run } = useRun();
+  const allow = (event: FormEvent) => {
+    event.preventDefault();
+    // Pressed again once that is known, as a browser opens a window only at
+    // once after a click.
+    if (let_ !== null) onGo();
+    else void run(async () => setLet(await client.request<boolean>({ op: "moveAllow", host, way: await way.show() })));
+  };
+  return (
+    <Dialog title={`Make ${there} your home?`} onClose={onClose}>
+      <form className="stack" onSubmit={allow}>
+        <p>
+          Your account's key goes to {there}. The people who run it could then act as you: write in your name, and read what you can read. Only
+          changing your keys, in Settings › Privacy and security, takes that back.
+          {loses && ` What this device doesn't have of your saved lists (${loses}) is then gone for good.`}
+        </p>
+        {let_ === null ? (
+          <>
+            {way.fields(busy)}
+            <p className="fine">Have none of them? Set a new password first, under Privacy and security. That takes three days.</p>
+          </>
+        ) : let_ ? (
+          <p role="status">That was right. The last step opens a window of {there}.</p>
+        ) : (
+          <Notice kind="warning">
+            {canTell ? `${here} doesn't answer.` : `This device's sign-in at ${here} has ended.`} You can still move, but {here} isn't told: your
+            other devices ask you before they follow, and people may still be given your old address.
+          </Notice>
+        )}
+        {error && <Notice kind="error">{error}</Notice>}
+        <FormEnd action={let_ === null ? "Next" : "Hand over my account"} busy={busy && "Asking your server…"} disabled={let_ === null && !way.ready} onCancel={onClose} />
+      </form>
+    </Dialog>
+  );
+}
+
 /// Moving this account to another server whose community it belongs to.
-function MoveHome({ address, servers, onClose }: { address: string; servers: ServerTab[]; onClose: () => void }) {
+function MoveHome({ home, servers, onClose }: { home: HomeScreen; servers: ServerTab[]; onClose: () => void }) {
+  const { address } = home;
   const [error, setError] = useState<string | null>(null);
   const [opened, setOpened] = useState<string | null>(null);
   const [from] = useState(address);
@@ -244,6 +308,7 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
   // The identity goes only to a server whose community this account is
   // known to be in: that server checks membership only once it holds it.
   const others = servers.filter((s) => s.host !== location.host && s.member);
+  const [chosen, setChosen] = useState<{ host: string; link: string } | null>(null);
   async function moveTo(host: string) {
     setError(null);
     const there = serverName(host);
@@ -252,12 +317,10 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
       setError(`${there} is private, and this device doesn't have its link. Ask its owner for it, then paste it under "Add a server".`);
       return;
     }
-    const yes = await ask({
-      title: `Make ${there} your home?`,
-      about: `Your account's key goes to ${there}. The people who run it could then act as you: write in your name, and read what you can read. Only changing your keys, in Settings › Privacy and security, takes that back.${loses ? ` What this device doesn't have of your saved lists (${loses}) is then gone for good.` : ""}`,
-      act: "Hand over my account",
-    });
-    if (!yes) return;
+    setChosen({ host, link });
+  }
+  async function handOver({ host, link }: { host: string; link: string }) {
+    setChosen(null);
     if (!(await startMove(host, link, () => setOpened(null)))) {
       setError(
         inApp
@@ -292,6 +355,11 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
           <FormEnd action="Done" onAction={onClose} />
         </div>
       </Dialog>
+    );
+  }
+  if (chosen) {
+    return (
+      <HandOver host={chosen.host} home={home} loses={loses ?? null} canTell={canTell} onGo={() => void handOver(chosen)} onClose={() => setChosen(null)} />
     );
   }
   return (
@@ -354,7 +422,7 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
 
 /// Locks out every other device, for one that may be in someone else's
 /// hands: new keys, a new passkey or password in place of every old one.
-export function ChangeKeys({ onClose }: { onClose: () => void }) {
+export function ChangeKeys({ onChanged, onClose }: { onChanged?: () => void; onClose: () => void }) {
   const [recovery, setRecovery] = useState("");
   const [password, setPassword] = useState("");
   const [needs, setNeeds] = useState<{ password: boolean; passkey: boolean; names: string[]; keyHere: boolean } | null>(null);
@@ -398,6 +466,7 @@ export function ChangeKeys({ onClose }: { onClose: () => void }) {
         setStage("working");
       }
       const left = await client.request<string | null>({ op: "changeKeysFinish", passkey });
+      onChanged?.();
       if (chosen) setAgain(true);
       else onClose();
       if (left) showLast({ key: left, after: "Your keys were changed" });
@@ -448,19 +517,22 @@ export function ChangeKeys({ onClose }: { onClose: () => void }) {
           </small>
         </label>
         {needs?.password && (
-          <label>
-            <span>New password</span>
-            <input
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="At least 12 characters"
-              autoComplete="new-password"
-              aria-describedby="changed-password-hint"
-              disabled={busy}
-            />
-            <PasswordHint id="changed-password-hint" password={password} names={needs.names} />
-          </label>
+          <>
+            <label>
+              <span>New password</span>
+              <input
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="At least 12 characters"
+                autoComplete="new-password"
+                aria-describedby="changed-password-hint"
+                disabled={busy}
+              />
+              <PasswordHint id="changed-password-hint" password={password} names={needs.names} />
+            </label>
+            <SuggestPassword password={password} names={needs.names} disabled={busy} onSuggest={setPassword} />
+          </>
         )}
         {error && (
           <Notice kind="error">{error}</Notice>
@@ -481,8 +553,9 @@ export function ChangeKeys({ onClose }: { onClose: () => void }) {
 export function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
   const [leaving, setLeaving] = useState(false);
   const [linking, setLinking] = useState(false);
-  /// The earlier device being taken off, or already off and to be erased.
-  const [earlier, setEarlier] = useState<{ device: string; name: string; off: boolean } | null>(null);
+  const [removing, setRemoving] = useState<{ device: string; name: string; erases: boolean } | null>(null);
+  /// The earlier device already off the account and to be erased.
+  const [earlier, setEarlier] = useState<{ device: string; name: string } | null>(null);
   const { busy, error, run } = useRun();
   const [signIns, setSignIns] = useState<SignedIn[] | null>(null);
   const read = () => client.request<SignedIn[] | null>({ op: "signIns" }).then(setSignIns);
@@ -528,16 +601,7 @@ export function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) 
                 onClick={async () => {
                   const name = claimedName(d.label) || "Unnamed device";
                   const erases = await client.request<boolean>({ op: "removalErases", device: d.device }).catch(() => true);
-                  if (!erases) {
-                    setEarlier({ device: d.device, name, off: false });
-                    return;
-                  }
-                  const yes = await ask({
-                    title: `Remove ${name} from your account?`,
-                    about: "It's signed out everywhere and deletes what it kept.",
-                    act: "Remove",
-                  });
-                  if (yes) void run(() => client.request({ op: "removeDevice", device: d.device }));
+                  setRemoving({ device: d.device, name, erases });
                 }}
               >
                 <TrashIcon size={16} />
@@ -565,7 +629,7 @@ export function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) 
                 if (!yes) return;
                 const erases = await client.request<boolean>({ op: "removalErases", device: d.device }).catch(() => true);
                 if (erases) void run(() => client.request({ op: "eraseOther", device: d.device }));
-                else setEarlier({ device: d.device, name: d.label || "Unnamed device", off: true });
+                else setEarlier({ device: d.device, name: d.label || "Unnamed device" });
               }}
             >
               Erase it
@@ -578,7 +642,7 @@ export function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) 
           <h3>Other sign-ins</h3>
           <p className="muted">
             These haven't shown that they are one of the devices above. An app that wasn't updated yet doesn't. If you
-            don't know one, change your keys under Account: ending it here only signs it out.
+            don't know one, change your keys below: ending it here only signs it out.
           </p>
           <ul className="people" aria-label="Other sign-ins">
             {others.map((s) => (
@@ -631,7 +695,8 @@ export function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) 
         </button>
       </Setting>
       {linking && <LinkDevice onClose={() => setLinking(false)} />}
-      {earlier && <RemoveEarlier {...earlier} onClose={() => setEarlier(null)} />}
+      {removing && <RemoveDevice {...removing} home={home} keyHere={keyHere(screen)} onClose={() => setRemoving(null)} />}
+      {earlier && <RemoveEarlier {...earlier} off onClose={() => setEarlier(null)} />}
       {leaving && <SignOut home={home} screen={screen} onClose={() => setLeaving(false)} />}
     </>
   );
@@ -640,7 +705,8 @@ export function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) 
 /// Takes a device off that was on the account before this one, or erases
 /// one already `off`: only the recovery key has it delete what it kept,
 /// since whoever learned the password could be on this one.
-function RemoveEarlier({ device, name, off, onClose }: { device: string; name: string; off: boolean; onClose: () => void }) {
+/// `first`: done before that, as the person chose.
+export function RemoveEarlier({ device, name, off, first, onClose }: { device: string; name: string; off: boolean; first?: () => Promise<void>; onClose: () => void }) {
   const [recovery, setRecovery] = useState("");
   const { busy, error, run } = useRun();
   const erases = off || recovery.trim() !== "";
@@ -651,6 +717,7 @@ function RemoveEarlier({ device, name, off, onClose }: { device: string; name: s
         onSubmit={(event) => {
           event.preventDefault();
           void run(async () => {
+            await first?.();
             await client.request({ op: off ? "eraseOther" : "removeDevice", device, recovery });
             onClose();
           });
@@ -798,7 +865,7 @@ export function LinkDevice({ link, onClose }: { link?: string; onClose: () => vo
             <span>Code shown on the new device</span>
             <input
               value={code}
-              onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 4))}
+              onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
               inputMode="numeric"
               autoComplete="one-time-code"
               disabled={busy}
@@ -808,7 +875,7 @@ export function LinkDevice({ link, onClose }: { link?: string; onClose: () => vo
           {error && (
             <Notice kind="error">{error}</Notice>
           )}
-          <FormEnd action="Link device" busy={busy && "Linking…"} disabled={code.length !== 4} onCancel={onClose} />
+          <FormEnd action="Link device" busy={busy && "Linking…"} disabled={code.length !== 6} onCancel={onClose} />
         </form>
       )}
     </Dialog>

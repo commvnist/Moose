@@ -51,7 +51,7 @@ async function open(page: Page, { says = {} as object, links = 200 }) {
 
 test("a passkey signs in with what the phone gave for this server", async ({ page }) => {
   await open(page, { says: { result: JSON.stringify(used) } });
-  await expect(page.getByText("This app can't use a passkey here.", { exact: false })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Use your passkey in the browser" })).toHaveCount(0);
   await page.getByRole("button", { name: "Sign in with a passkey instead" }).click();
   await page.getByRole("button", { name: "Sign in with your passkey" }).click();
   const calls = () => page.evaluate(() => (globalThis as unknown as { calls: { call: string; options: Record<string, any> }[] }).calls);
@@ -67,7 +67,7 @@ test("a passkey signs in with what the phone gave for this server", async ({ pag
 
 test("dismissed, that is said; without a passkey there, the password is named", async ({ page }) => {
   await open(page, { says: { error: "none" } });
-  await expect(page.getByText("This app can't use a passkey here.", { exact: false })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Use your passkey in the browser" })).toHaveCount(0);
   await page.getByRole("button", { name: "Sign in with a passkey instead" }).click();
   await page.getByRole("button", { name: "Sign in with your passkey" }).click();
   await expect(page.getByText("Your phone has no passkey for this server.", { exact: false })).toBeVisible();
@@ -77,6 +77,6 @@ test("dismissed, that is said; without a passkey there, the password is named", 
 test("where the server doesn't name the app, no passkey is offered", async ({ page }) => {
   await open(page, { links: 404 });
   await expect(page.getByRole("button", { name: /^sign in/i }).first()).toBeVisible();
-  await expect(page.getByText("This app can't use a passkey here.", { exact: false })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Use your passkey in the browser" })).toBeVisible();
   await expect(page.getByRole("button", { name: /with (a|your) passkey/i })).toHaveCount(0);
 });

@@ -232,8 +232,9 @@ export type Request =
   /// Seals and uploads `file` for the channel, without its hidden data unless
   /// `clean` is false; answers the upload's id at
   /// once, its progress showing in `uploads`.
+  /// `batch`: those chosen at once, so that what is too large is named together.
   /// `size`: a picture's or video's, in pixels, where the page could tell.
-  | { op: "attach"; channel: number; community?: string; conversation?: string; file: File; size?: { width: number; height: number }; clean?: boolean }
+  | { op: "attach"; channel: number; community?: string; conversation?: string; file: File; size?: { width: number; height: number }; clean?: boolean; batch?: string }
   /// Uploads the files `ids` in the composer again, with or without their
   /// hidden data.
   | { op: "cleanUploads"; ids: string[]; clean: boolean }
@@ -589,6 +590,31 @@ export type Request =
   /// This device's answer to password changes and sign-ins: they were the
   /// person's own.
   | { op: "noticesSeen"; ids: number[] }
+  /// The sign-ins these notices tell of weren't the person's: signs each out,
+  /// and takes the device it added off the account; answers false where nothing of
+  /// it was left. The notices stay.
+  | { op: "notMine"; ids: number[] }
+  /// Asks for the password `next` without the old one, which counts three
+  /// days later unless somebody objects; answers when. `current` proves this
+  /// device's lock, where it has one.
+  | { op: "askPassword"; next: string; current?: { pin: string } | { prf: string } }
+  /// Drops the password that waits.
+  | { op: "cancelPassword" }
+  /// The options for a passkey of the account, and their ceremony, for a
+  /// `WayIn`.
+  | { op: "passkeyAsk" }
+  /// Has this home let the account move to `host`; false where it can't be
+  /// reached.
+  | { op: "moveAllow"; host: string; way: WayIn }
+  /// The account's passkeys: OwnPasskeys, or null from an older home.
+  | { op: "passkeys" }
+  | { op: "addPasskeyStart" }
+  | { op: "addPasskeyFinish"; adding: string; passkey: { credential: unknown; prfOutput: string; credentialId: string }; way: WayIn }
+  | { op: "removePasskey"; id: string; way: WayIn }
+  /// In a browser signed in to nothing: takes an app's link, then signs that
+  /// app in with a passkey used here, once the code typed matches.
+  | { op: "linkOpen"; link: string }
+  | { op: "linkByPasskey"; code: string; ceremony: string; passkey: { credential: unknown; prfOutput: string | null; credentialId: string } }
   /// The person read that the last copy of the recovery key ended.
   | { op: "copyEndSeen" }
   /// Leaves what it can reach, then deletes the account by the recovery key,
@@ -1748,6 +1774,18 @@ export interface AccountChange {
 /// this device can't read now.
 export type Deleted = { deleted: true; listing: string[] } | { deleted: false; unread: string[] };
 
+/// What shows that the person has a way into their account.
+export type WayIn =
+  | { password: string }
+  | { recovery: string }
+  | { passkey: { credential: unknown }; ceremony: string };
+
+/// The account's passkeys (Unix seconds), and whether it has a password too.
+export interface OwnPasskeys {
+  passkeys: { id: string; created: number }[];
+  password: boolean;
+}
+
 /// Where the account is signed in, as its home says. `device`, where that
 /// sign-in showed that it is this one; else it only `claims` to be one of
 /// the account's devices, or names none that is. Times in seconds.
@@ -1758,6 +1796,8 @@ export interface SignedIn {
   current: boolean;
   created: number;
   used: number;
+  /// The device that signed it in, by its key.
+  linkedBy: string | null;
 }
 
 export interface HomeScreen {
@@ -1787,6 +1827,13 @@ export interface HomeScreen {
   passwordChanged: AccountChange | null;
   /// The sign-ins since this device's own that it hasn't answered.
   newSignIns: AccountChange | null;
+  /// The passkeys other devices added and removed since.
+  passkeyAdded?: AccountChange | null;
+  passkeyRemoved?: AccountChange | null;
+  /// A new password asked for without the old one, from `at` on, which
+  /// counts from `due` on (Unix seconds): by this device (`mine`), or by the
+  /// one that calls itself `device`.
+  passwordWaiting?: { at: number; due: number; mine: boolean; device: string | null } | null;
   /// A change this device heard of and its home has no word of: the person
   /// is asked. `address`, where it moves the account; `removed`, that it
   /// takes this device off the account.

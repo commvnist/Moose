@@ -13,7 +13,7 @@ const at = (path) => fileURLToPath(new URL(`../../${path}`, import.meta.url));
 /// these, wherever they stand. Adding a use adds its line here.
 const PROTOCOL = [
   // Signatures (crates/core/src/keys.rs).
-  ..."device-certificate,identity-document,rotation-statement,recovery-change,login-challenge,community-entry,attestation,vouch,message,inbox-item,move-proof,server-card,load-card,call-ticket,ticket-presentation,peer-request,copy-grant,hub-request,network-list,reachability,invite-proof,member-binding,report-key,bot-card,session-proof,notice-answer,hand-over,recovery-order,safety-number,device-start,device-details,member-status"
+  ..."device-certificate,identity-document,rotation-statement,recovery-change,login-challenge,community-entry,attestation,vouch,message,inbox-item,move-proof,server-card,load-card,call-ticket,ticket-presentation,peer-request,copy-grant,hub-request,network-list,reachability,invite-proof,member-binding,report-key,bot-card,session-proof,notice-answer,hand-over,recovery-order,device-order,safety-number,device-start,device-details,member-status"
     // Vaults, recovery, messages, names, tokens, reports, bots and files.
     .concat(",vault-wrap passkey,vault-wrap password,vault-wrap recovery,recovery sign,recovery seal,member-device,member-recovery")
     .concat(",epoch-key,channel-key,envelope,key-commitment,keyring,head,message ref,committer,names-key,names-key derive")
@@ -26,7 +26,7 @@ const PROTOCOL = [
     .split(",")
     .map((use) => `moose.v1 ${use}`),
   // Linking a device (crates/core/src/link.rs).
-  ...["to the signed-in device", "to the new device", "code"].map((use) => `moose link v1: ${use}`),
+  ...["to the signed-in device", "to the new device", "code", "key"].map((use) => `moose link v2: ${use}`),
 ];
 
 /// What is stored, or read by another server or version, by the file that
@@ -104,7 +104,7 @@ const walk = (dir) => {
     } else if (SOURCES.test(entry.name)) {
       // Whole strings only, of any name: a renamed one is then a stranger
       // here, as well as missing.
-      for (const [, text] of readFileSync(at(path), "utf8").matchAll(/["`]([a-z]+(?:\.v1| link v1:) [^"`\n]+)["`]/gi)) {
+      for (const [, text] of readFileSync(at(path), "utf8").matchAll(/["`]([a-z]+(?:\.v1| link v2:) [^"`\n]+)["`]/gi)) {
         if (!found.has(text)) found.set(text, path);
       }
     }

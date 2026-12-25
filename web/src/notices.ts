@@ -65,6 +65,8 @@ const ORDER = [
   "passkey-added",
   "passkey-removed",
   "new-sign-in",
+  // What to type to sign in, which a phone shows before the card.
+  "renamed",
   // Someone's account may be given away for want of an answer.
   "friends-wrote",
   "friends-helping",

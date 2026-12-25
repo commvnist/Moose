@@ -83,6 +83,10 @@ server sees is under [Security model](README.md#security-model).
   on phones, in Safari or over a real network.
 - **A removed device** still knows the account's keys until its owner uses
   "Change keys".
+- **Someone with your unlocked device,** if it was on your account for 30
+  days, can ask for a new password. It counts after three days, unless you
+  sign in or cancel it on another device. Remove a lost device at once, or
+  sign in anywhere with your password.
 - **A suspended account, or a device removed from an account that has had more
   than 100 removed,** could with a changed app still send for up to two hours.
   Removing the person from the community ends that at once.
@@ -121,10 +125,21 @@ server sees is under [Security model](README.md#security-model).
   an album named by a day not at all. The cover isn't drawn to see that it is a
   picture: words somebody hid where its colours belong stay. A song whose name or
   tags read like a recorder's keeps nothing, which is a guess by its words. A
+  song also goes by its own file name, and every other cleaned file by a name that
+  says only what it is. A colour profile in a JPEG, PNG or WebP is written anew
+  with only the numbers its colours are worked out from, or goes where it can't be
+  read; those numbers, where somebody measured a monitor of their own, can still
+  tell that two pictures were made on the same one. The profile of a HEIC, AVIF,
+  TIFF, GIF or JPEG XL stays whole, with the name of what it was made for. A
   sender can also let one file that can't be cleaned go as it is, under its own
   name; the others are still cleaned. What a coder writes into the picture or the sound itself, such as its own
   name, stays, as does the mark of an MP4's kind, which some makers have their
   own of. What older apps send isn't changed.
+- **Whoever has you type a code** from their screen into "Link a device", or
+  into the page that signs in an app with your passkey, gets into your account.
+  The code shows that nobody stands between the two devices, not whose they
+  are. Type one only from a device of yours, and only if you just started that
+  there.
 - **A bot's posts** wait without a word in a channel that a server let people
   into against the community's rules. Members' apps say so to people.
 - **Anyone with an account** can learn from the refusal of a push address

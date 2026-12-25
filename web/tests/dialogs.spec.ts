@@ -87,6 +87,7 @@ async function open(page: Page, changed: Partial<Screen> = {}, answers: Record<s
         self.asked = [];
         onmessage = ({ data: { id, request } }) => {
           self.asked.push(request.op);
+          (self.whole ??= []).push(request);
           const reply = (reply) => postMessage({ id, reply });
           if (request.op === "moveCommunity") return void (self.answerMove = reply);
           reply({ ok: true, value: answers[request.op] ?? null });
@@ -251,19 +252,22 @@ test("the account goes to another server only once the person agrees to what its
   await context.route("http://there.example/**", (route) =>
     route.fulfill({ contentType: "text/html", body: `<script>opener.postMessage({ type: "moose-move-ready" }, "*")</script>` }),
   );
-  await open(page, { servers: [...screen.servers, there] }, { linkTo: { link: "http://there.example/move", needsDoor: false } });
+  await open(page, { servers: [...screen.servers, there] }, { mayMove: true, canTellHome: true, moveAllow: true, linkTo: { link: "http://there.example/move", needsDoor: false } });
   const handedOver = () => page.workers()[0].evaluate(() => (self as any).asked.filter((op: string) => op === "moveHandover").length);
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await page.getByRole("navigation", { name: "Settings" }).getByRole("button", { name: "Account" }).click();
   await page.getByRole("button", { name: "Move home…" }).click();
   const choose = page.getByRole("dialog", { name: "Move home" }).getByRole("button", { name: "Make this my home" }).last();
-  const question = page.getByRole("alertdialog", { name: "Make there.example your home?" });
+  const question = page.getByRole("dialog", { name: "Make there.example your home?" });
   await choose.click();
   await expect(question).toContainText("The people who run it could then act as you");
   await question.getByRole("button", { name: "Cancel" }).click();
   await expect(question).toHaveCount(0);
   expect([context.pages().length, await handedOver()]).toEqual([1, 0]);
   await choose.click();
+  await expect(question.getByRole("button", { name: "Hand over my account" })).toHaveCount(0);
+  await question.getByLabel("Your password").fill("correct horse battery");
+  await question.getByRole("button", { name: "Next" }).click();
   await question.getByRole("button", { name: "Hand over my account" }).click();
   await expect.poll(handedOver).toBe(1);
   expect(context.pages().map((p) => new URL(p.url()).origin)).toContain("http://there.example");
@@ -356,13 +360,16 @@ test("a locked device locks again under the Android app's window for a move, onc
     Object.assign(globalThis, { mooseMove });
   });
   await page.clock.install();
-  await open(page, { servers: [...screen.servers, there] }, { linkTo: { link: "http://there.example/move", needsDoor: false }, lockState: { ...lock, asks: true, idle: 5 } });
+  await open(page, { servers: [...screen.servers, there] }, { mayMove: true, canTellHome: true, moveAllow: true, linkTo: { link: "http://there.example/move", needsDoor: false }, lockState: { ...lock, asks: true, idle: 5 } });
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await page.getByRole("navigation", { name: "Settings" }).getByRole("button", { name: "Account" }).click();
   await page.getByRole("button", { name: "Move home…" }).click();
   await page.getByRole("dialog", { name: "Move home" }).getByRole("button", { name: "Make this my home" }).last().click();
   const opened = context.waitForEvent("page");
-  await page.getByRole("alertdialog", { name: "Make there.example your home?" }).getByRole("button", { name: "Hand over my account" }).click();
+  const question = page.getByRole("dialog", { name: "Make there.example your home?" });
+  await question.getByLabel("Your password").fill("correct horse battery");
+  await question.getByRole("button", { name: "Next" }).click();
+  await question.getByRole("button", { name: "Hand over my account" }).click();
   await page.clock.runFor(100);
   await opened;
   const dialog = page.getByRole("dialog", { name: "Move home" });
@@ -560,4 +567,35 @@ test("signing out says how many messages were never sent", async ({ page }) => {
   await page.screenshot({ path: `${dir}/130-sign-out-unsent.png` });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.screenshot({ path: `${dir}/130-sign-out-unsent-phone.png` });
+});
+
+test("removing a device that was here first also removes what it signed in, only where that is ticked", async ({ page }) => {
+  const device = (n: string, label: string, current: boolean) => ({ device: n.repeat(32), label, issuedAt: 0, current });
+  const devices = [device("aa", "Phone", true), device("bb", "Old laptop", false), device("cc", "Tablet", false)] as unknown as NonNullable<Screen["home"]>["devices"];
+  const signIns = [{ id: 3, device: "cc".repeat(32), claims: null, current: false, created: 0, used: 0, linkedBy: "bb".repeat(32) }];
+  await open(page, { home: { ...screen.home!, devices } }, { signIns, removalErases: false });
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("dialog", { name: "Settings" }).getByRole("button", { name: "Privacy and security", exact: true }).click();
+  const removed = () =>
+    page.workers()[0].evaluate(() => (self as unknown as { whole: { op: string; device: string }[] }).whole.filter((r) => r.op === "removeDevice").map((r) => r.device.slice(0, 2)));
+  for (const tick of [false, true]) {
+    await page.getByRole("button", { name: /^Remove.*Old laptop/ }).click();
+    const dialog = page.getByRole("dialog", { name: "Remove Old laptop from your account?" });
+    const also = dialog.getByLabel("Also remove what it signed in: Tablet");
+    await expect(also).not.toBeChecked();
+    if (tick) await also.check();
+    await dialog.getByRole("button", { name: "Yes, remove it" }).click();
+    await dialog.getByRole("button", { name: "Remove", exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    expect(await removed()).toEqual(tick ? ["bb", "cc", "bb"] : ["bb"]);
+  }
+});
+
+test("a sign-in that was over before the person said it wasn't theirs isn't said to be signed out now", async ({ page }) => {
+  for (const [left, title] of [[true, "It's signed out. Do you have your recovery key?"], [false, "That sign-in is over already. Do you have your recovery key?"]] as const) {
+    await open(page, { home: { ...screen.home!, newSignIns: { ids: [1], at: Math.floor(Date.now() / 1000), device: null } } }, { notMine: left });
+    await page.getByRole("region", { name: "New sign-in" }).getByRole("button", { name: "No", exact: true }).click();
+    await expect(page.getByRole("dialog", { name: title })).toBeVisible();
+    await page.unroute(/\/assets\/worker-[\w-]+\.js$/);
+  }
 });
