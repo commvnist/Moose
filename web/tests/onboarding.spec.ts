@@ -6411,12 +6411,19 @@ const LONG_NAME = "Quinn-Alexandrina Featherstonehaugh";
 /// With `ended`, the browsers' sign-ins at the first server end before.
 /// With `long`, the browsers are phones, and Quinn goes by a long name.
 /// `founder` is who the other community is of: with the same name, Quinn's
-/// account gets another there.
+/// account gets another there. `phone` runs in every page of Quinn's first
+/// browser before all else, and `before` with that page before the move.
 async function startedMove(
   browser: Browser,
   ports: number,
   names: [string, string],
-  { ended = false, long = false, founder = long ? LONG_NAME : "Yves" }: { ended?: boolean; long?: boolean; founder?: string } = {},
+  {
+    ended = false,
+    long = false,
+    founder = long ? LONG_NAME : "Yves",
+    phone,
+    before,
+  }: { ended?: boolean; long?: boolean; founder?: string; phone?: () => void; before?: (page: Page) => Promise<void> } = {},
 ) {
   const [x, y] = names.map((name, i) => ({ port: PORT + ports + i, domain: `${name}.localhost`, db: `${DB}_move${ports + i}` }));
   const who = long ? LONG_NAME : "Quinn";
@@ -6435,6 +6442,7 @@ async function startedMove(
     const found = async (s: typeof x, community: string, name: string) => {
       const { context, page } = await person(browser, true, long);
       contexts.push(context);
+      if (phone && s === x) await context.addInitScript(phone);
       await page.goto(setupLink(s.db, s.domain, originOf(s)));
       await page.getByLabel("Community name").fill(community);
       await page.getByLabel("What should people call you?").fill(name);
@@ -6467,6 +6475,7 @@ async function startedMove(
     await expect(devicesIn(await settingsOf(page, "Devices"))).toHaveCount(2, { timeout: 30_000 });
     await closeSettings(page);
     if (ended) execFileSync("psql", [databaseUrl(x.db), "-qc", "UPDATE account_sessions SET expires_at = now() - interval '1 minute'"]);
+    await before?.(page);
     await (await settingsOf(page, "Account")).getByRole("button", { name: "Move home…" }).click();
     await expect(page.getByRole("dialog", { name: "Move home" }).getByRole("status")).toHaveCount(ended ? 1 : 0, { timeout: 30_000 });
     if (ended && !long) await screen(page, "48-move-untold");
@@ -6485,6 +6494,115 @@ async function startedMove(
     throw error;
   }
 }
+
+test("in the Android app a move tells the old home before the app goes on, and notifications go along", async ({ browser }) => {
+  test.setTimeout(240_000);
+  // The app's side (MoveWindow.java, PushBridge.java, KeyBridge.java), stood in for.
+  const phone = () => {
+    type Bridge = { onmessage: ((event: { data: string }) => void) | null; postMessage(said: string): void };
+    const said: string[] = [];
+    const bridge = (answer: (said: string) => string | null): Bridge => {
+      const its: Bridge = {
+        onmessage: null,
+        postMessage(text) {
+          const data = answer(text);
+          if (data !== null) setTimeout(() => its.onmessage?.({ data }));
+        },
+      };
+      return its;
+    };
+    const answered = (fields: object) => (text: string) => {
+      const [id, call] = text.split(" ");
+      if (call === "off") said.push("off");
+      return JSON.stringify({ id, ...fields });
+    };
+    Object.assign(globalThis, { appHeard: said, mooseKeys: bridge(answered({ kind: "none", run: "1" })) });
+    // The window for the move has only this besides.
+    if (opener) return void Object.assign(globalThis, { mooseMoving: bridge((text) => (said.push(text), null)) });
+    Object.assign(globalThis, {
+      moosePush: bridge(answered({ allowed: "yes", by: null, endpoint: null, error: "none" })),
+      mooseMove: bridge((text) => (said.push(text), text.startsWith("open ") ? "ready" : null)),
+    });
+  };
+  const notifies = async (page: Page) => (await settingsOf(page, "Notifications")).getByRole("checkbox", { name: "Show notifications" });
+  const before = async (page: Page) => {
+    await (await notifies(page)).check();
+    // Its state comes back from the worker.
+    const text = page.getByRole("checkbox", { name: "Show message text" });
+    await text.click();
+    await expect(text).not.toBeChecked();
+    await closeSettings(page);
+  };
+  const { page, moving, serves, there, end } = await startedMove(browser, 76, ["qk", "ql"], { phone, before });
+  const heard = (at = page) => at.evaluate(() => (globalThis as unknown as { appHeard: string[] }).appHeard);
+  try {
+    expect((await heard()).at(-1)).toBe(`open ${new URL(moving.url()).origin}/move`);
+    await moving.getByRole("button", { name: "Move here" }).click();
+    await expect(moving.getByRole("heading", { name: "Yarn" })).toBeVisible({ timeout: 30_000 });
+    expect(await heard(moving)).toEqual(["making"]);
+    // What the app goes by, to take the window for the new home's.
+    expect(new URL(moving.url()).pathname).toBe("/");
+    await expect.poll(async () => (await heard()).at(-1), { timeout: 30_000 }).toBe("done");
+    expect(await serves()).toBe(there);
+    expect((await heard()).slice(-2, -1)).toEqual(["off"]);
+    await page.getByRole("dialog", { name: "Move home" }).getByRole("button", { name: "Done" }).click();
+    await closeSettings(page);
+    await expect(await notifies(page)).not.toBeChecked();
+    // The app then ends both pages, and opens the new home's.
+    const url = moving.url();
+    await page.close();
+    await moving.close();
+    const app = await moving.context().newPage();
+    await app.goto(url);
+    await expect(app.locator("footer.me")).toContainText(there, { timeout: 30_000 });
+    await expect(await notifies(app)).toBeChecked();
+    await expect(app.getByRole("checkbox", { name: "Show message text" })).not.toBeChecked();
+  } finally {
+    await end();
+  }
+});
+
+test("a move whose last answer is lost says that the account may be there, and signing in there finds it", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, moving, serves, here, there, end } = await startedMove(browser, 76, ["qm", "qn"]);
+  try {
+    let lost = 0;
+    await moving.context().route("**/v1/account/password/register/finish", async (route) => {
+      const url = new URL(route.request().url());
+      url.hostname = "127.0.0.1";
+      const answer = await route.fetch({ url: url.href });
+      expect(answer.ok()).toBe(true);
+      lost++;
+      await route.abort();
+    });
+    await moving.getByRole("button", { name: "Move here" }).click();
+    await expect(moving.getByRole("alert")).toContainText("Your account may have been made here all the same.", { timeout: 30_000 });
+    expect(lost).toBe(1);
+    await moving.getByRole("button", { name: "Move here" }).click();
+    await expect(moving.getByRole("alert")).toContainText("You already have an account here", { timeout: 30_000 });
+    expect(await serves()).toBe(here);
+
+    // As the page says to do.
+    const url = new URL(moving.url()).origin;
+    await moving.close();
+    const home = await page.context().newPage();
+    await home.goto(url);
+    await home.getByLabel("Your name here").fill(there.split("@")[0]);
+    await home.getByLabel("Password").fill("correct horse battery staple");
+    await home.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(home.locator("footer.me")).toContainText(there, { timeout: 30_000 });
+    // The page at the old home hears of it, and follows once told so.
+    const asked = page.getByRole("region", { name: "Did you move your account?" });
+    await page.getByRole("dialog", { name: "Move home" }).getByRole("button", { name: "Done" }).click();
+    await closeSettings(page);
+    await expect(asked).toContainText(there, { timeout: 60_000 });
+    await asked.getByRole("button", { name: "I moved it" }).click();
+    await expect(page.getByRole("region", { name: "Your account moved" })).toBeVisible({ timeout: 30_000 });
+    await expect.poll(serves, { timeout: 30_000 }).toBe(there);
+  } finally {
+    await end();
+  }
+});
 
 test("a move no signed-in device made changes nothing at home, is asked about, and is refused for good", async ({ browser }) => {
   test.setTimeout(240_000);

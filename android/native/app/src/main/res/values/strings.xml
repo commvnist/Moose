@@ -39,4 +39,15 @@
     <string name="home_refused">It is in your own network, which Moose isn\'t allowed to use. To allow it, open Moose\'s settings, then Permissions, then Nearby devices.</string>
     <string name="home_settings">Open settings</string>
     <string name="home_not_now">Not now</string>
+    <string name="move_title">Moving to %s</string>
+    <string name="move_stop">Stop</string>
+    <string name="move_stop_title">Stop the move?</string>
+    <string name="move_stop_why">Until you choose \"Move here\", nothing has changed: your account stays where it is.</string>
+    <string name="move_unsure_why">It isn\'t certain whether your account was made at %s. If you stop, open that server in Moose and sign in with what you chose here; if that fails, nothing has moved. If you\'re asked whether you moved your account, say that you did.</string>
+    <string name="move_making_title">Your account is moving</string>
+    <string name="move_making_why">It is being made at %s now. If you stopped halfway, this phone could be left without it. If no answer comes within a minute, you can stop.</string>
+    <string name="move_go_on">Go on</string>
+    <string name="move_done">Your account is at %s now. Moose tells your old server, then opens there.</string>
+    <string name="move_untold_title">Your account moved</string>
+    <string name="move_untold_why">%1$s may not know that yet, and may still give people your old address. Once it can be reached, open it in Moose, under Servers and invites, and sign in if it asks: Moose then tells it. Until then, or if it is gone for good, tell your friends your new address.</string>
 </resources>

@@ -45,17 +45,22 @@ final class HomeNetwork {
 
     /** The page at `url` opened, or is before the person again. */
     void opened(String url) {
+        opened(url, view::reload);
+    }
+
+    /** `anew`: loads that page once the app may reach its server. */
+    void opened(String url, Runnable anew) {
         if (android.os.Build.VERSION.SDK_INT < SINCE || !Routes.isAppPage(url)) return;
         if (allowed()) {
             // In the settings, meanwhile.
-            if (refused) view.reload();
+            if (refused) anew.run();
             refused = false;
             return;
         }
         String host = Uri.parse(url).getHost();
         if (host == null || asked.contains(host)) return;
         finds.execute(() -> {
-            if (atHome(host)) activity.runOnUiThread(() -> ask(host));
+            if (atHome(host)) activity.runOnUiThread(() -> ask(host, anew));
         });
     }
 
@@ -67,14 +72,14 @@ final class HomeNetwork {
         return activity.checkSelfPermission(PERMISSION) == PackageManager.PERMISSION_GRANTED;
     }
 
-    private void ask(String host) {
+    private void ask(String host, Runnable anew) {
         if (activity.isFinishing() || activity.isDestroyed() || allowed() || !asked.add(host)) return;
         // Android's own question speaks of devices nearby, not of a server.
         new AlertDialog.Builder(activity)
                 .setTitle(activity.getString(R.string.home_title, host))
                 .setMessage(R.string.home_why)
                 .setPositiveButton(R.string.home_next, (dialog, which) -> questions.ask(new String[] { PERMISSION }, () -> {
-                    if (allowed()) view.reload();
+                    if (allowed()) anew.run();
                     else sayWhere(host);
                 }))
                 .setNegativeButton(R.string.home_not_now, (dialog, which) -> refused = true)

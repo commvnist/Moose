@@ -34,6 +34,7 @@ public class MainActivity extends BridgeActivity {
     private RoomWatch room;
     private InCall call;
     private HomeNetwork home;
+    private MoveWindow move;
 
     private final BroadcastReceiver pushNews = new BroadcastReceiver() {
         @Override
@@ -59,11 +60,13 @@ public class MainActivity extends BridgeActivity {
         bridge.setWebViewClient(client);
         call = new InCall(this, bridge.getWebView(), questions, () -> room.left(), () -> room.restart());
         home = new HomeNetwork(this, bridge.getWebView(), questions);
-        AppChromeClient chrome = new AppChromeClient(bridge, this, servers, questions, call::allowed);
+        move = new MoveWindow(this, bridge.getWebView(), client, servers, home);
+        client.setMove(move);
+        AppChromeClient chrome = new AppChromeClient(bridge, this, servers, questions, call::allowed, move);
         bridge.getWebView().setWebChromeClient(chrome);
-        room = new RoomWatch(this, bridge.getWebView(), chrome::choosing, () -> !servers.hold());
+        room = new RoomWatch(this, bridge.getWebView(), () -> chrome.choosing() || move.open(), () -> !servers.hold());
         // The page needs none of these: no files, no content providers, no
-        // location, no windows opened by script.
+        // location, no windows opened by script but the one MoveWindow lets it.
         WebSettings settings = bridge.getWebView().getSettings();
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
@@ -76,6 +79,7 @@ public class MainActivity extends BridgeActivity {
             saves.abortAll();
             chrome.pageStarted();
             call.end();
+            move.pageStarted();
             home.opened(bridge.getWebView().getUrl());
         });
         bridge.getWebView().addJavascriptInterface(new FilesBridge(saves), "mooseFiles");
@@ -112,7 +116,8 @@ public class MainActivity extends BridgeActivity {
         ContextCompat.registerReceiver(this, pushNews, new IntentFilter(PushReceiver.NEWS), ContextCompat.RECEIVER_NOT_EXPORTED);
         // The microphone may have been allowed in the settings meanwhile.
         call.allowed();
-        home.opened(bridge.getWebView().getUrl());
+        // It may load the page anew, which would end a move.
+        if (!move.open()) home.opened(bridge.getWebView().getUrl());
     }
 
     @Override
@@ -126,6 +131,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onDestroy() {
         call.end();
+        move.destroyed();
         home.destroyed();
         super.onDestroy();
         room.destroyed();
@@ -137,6 +143,15 @@ public class MainActivity extends BridgeActivity {
         // Capacitor also calls this while it makes the activity, before the
         // rest of onCreate, which opens the intent itself.
         if (client == null) return;
+        take(intent);
+    }
+
+    private void take(Intent intent) {
+        // The app's icon leads back to an account that is being moved. All else ends that, once the person agrees.
+        if (move.open()) {
+            if (place(intent) != null || linkIn(intent) != null || ACTION_SERVERS.equals(intent.getAction())) move.leave(() -> take(intent));
+            return;
+        }
         if (place(intent) != null) {
             openPlace(intent, place(intent));
             return;

@@ -213,6 +213,9 @@ public class SystemKeyTest {
         assertEquals(ORIGIN, KeyBridge.pageOrigin(ORIGIN, true, ORIGIN + "/", origins));
         assertEquals(ORIGIN, KeyBridge.pageOrigin(ORIGIN + ":443", true, ORIGIN + "/invite#abc", origins));
         assertEquals("https://b.example:8443", KeyBridge.pageOrigin("https://b.example:8443", true, "https://b.example:8443/", origins));
+        // The page an account moves to keeps its device's key there too.
+        assertEquals(ORIGIN, KeyBridge.pageOrigin(ORIGIN, true, ORIGIN + "/move", origins));
+        assertNull(KeyBridge.pageOrigin(ORIGIN, true, ORIGIN + "/move/x", origins));
         // A frame within the page.
         assertNull(KeyBridge.pageOrigin(ORIGIN, false, ORIGIN + "/", origins));
         for (String other : new String[] {"https://other.example", "http://chat.example", "https://chat.example:8443", Routes.SETUP_ORIGIN, "null", ""}) {

@@ -131,6 +131,35 @@ public class RoutesTest {
         }
     }
 
+    /** The same lists as in routes.test.js. */
+    @Test
+    public void onlyAnAppsFrontPageOpensTheWindowAnAccountMovesIn() {
+        assertTrue(Routes.mayMove(HOME, "https://b.example/move"));
+        assertTrue(Routes.mayMove(HOME, behind("https://b.example/move#!{D}")));
+        for (String to : new String[] {
+            "https://chat.example/move",
+            "https://b.example/",
+            "https://b.example/move/x",
+            "https://b.example/move?x=1",
+            "https://b.example/move#x",
+            "https://b.example/{D}/move",
+            "http://b.example/move",
+            "https://user:pw@b.example/move",
+            "https://localhost/move",
+            "javascript:alert(1)//move",
+            "",
+            null,
+        }) {
+            assertFalse(to, Routes.mayMove(HOME, to == null ? null : behind(to)));
+        }
+        String move = "https://b.example/move";
+        for (String from : new String[] { SETUP, "https://chat.example/invite#x", "https://chat.example/v1/x", "https://c.example/move", null }) {
+            assertFalse(from, Routes.mayMove(from, move));
+        }
+        assertFalse(Routes.mayNavigate(move, "https://c.example/invite#x"));
+        assertFalse(Routes.mayNavigate(move, "https://b.example/"));
+    }
+
     @Test
     public void onlyTheAppsOwnFirstPageIsTheSetupPage() {
         assertTrue(Routes.isSetup("https://localhost/?servers=x"));

@@ -10,8 +10,7 @@ import java.util.regex.Pattern;
  * Which addresses the app opens as its own pages: the Android twin of
  * desktop/src/setup/routes.js, which the setup page itself runs. Change both
  * together. Unlike the desktop app, only HTTPS: the phone is no server, and
- * https://localhost is Capacitor's own origin for the setup page. And no
- * window for an account that moves (`mayMove` there), as there is one view.
+ * https://localhost is Capacitor's own origin for the setup page.
  */
 final class Routes {
     /** The setup page's origin (Capacitor's local server). */
@@ -62,6 +61,25 @@ final class Routes {
     static boolean isAppPage(String url) {
         URI uri = parse(url);
         return appOrigin(url) != null && APP_PATHS.contains(pathOf(uri));
+    }
+
+    /**
+     * Whether `url` is the page that takes in an account that moves to its
+     * server (web/src/App.tsx `MoveHere`). Only a window of its own shows it
+     * (MoveWindow).
+     */
+    static boolean isMovePage(String url) {
+        URI uri = parse(url);
+        return appOrigin(url) != null && pathOf(uri).equals("/move") && uri.getRawQuery() == null
+                && DOOR_LAST.matcher(fragmentOf(uri)).replaceFirst("").isEmpty();
+    }
+
+    /**
+     * Whether the page at `from` may open the window at `to` that an account
+     * moves in, once its person said where to (web/src/Settings.tsx `startMove`).
+     */
+    static boolean mayMove(String from, String to) {
+        return isAppRoot(from) && isMovePage(to) && !appOrigin(to).equals(appOrigin(from));
     }
 
     private static String pathOf(URI uri) {

@@ -24,7 +24,25 @@ asks before leaving it, as it does for an invite link in a message. Once you are
 server at each start. "Use another server", on a page where nobody is signed in, leads back to the setup page,
 as does "Servers and invites" when you long-press the app icon: it opens another
 link, switches to another server you have an account on, or takes one off the list, which deletes nothing
-(`ServersBridge.java`). An account can't move home in this app, whose one view can't show both servers' pages.
+(`ServersBridge.java`).
+
+An account that moves home takes two servers' pages at once, which message each
+other as a browser's window and its `opener`. So the account's page asks the app
+(`mooseMove`, `web/src/phoneMove.ts`) for one window at one address, `/move` on
+the other server, and `MoveWindow` shows it in a second WebView over the first,
+from the app's own files too. Only for that does the first WebView open windows
+at all; any other link still goes to the browser. The window is no activity, so
+no other app can open it. The account's keys go from page to page and never
+through the app's own code. Once the account is made there, the window closes,
+the app opens the new home, and the old home was told, or is the next time its
+page is open (`Moves.java`). Ending the app or going back before "Move here" was
+chosen leaves the account where it was; while the account is being made there,
+which the page says (`mooseMoving`), neither back nor a link ends the window for
+up to a minute. After that the person may, and hears that the account may be
+there. Where the old home couldn't be told, the app says so at the new one.
+After an update of the WebView or of Capacitor, run `MoveOnPhoneTest` and move
+an account on an emulator.
+
 A private server's link has its door first in the path; the app opens it at the
 page's own address, as the desktop app does (desktop/README.md).
 
@@ -196,10 +214,10 @@ GitHub account to download.
 
 `native/app/src/test` holds unit tests for which addresses run as the app and
 who reaches the key store (`./gradlew testDebugUnitTest`).
-`native/app/src/androidTest` tries the real key store and the real WebView, on
-an emulator or a phone without an account in the app. Run it twice: the second
-run opens what the first one sealed. `./gradlew connectedAndroidTest` would
-uninstall the app in between, so:
+`native/app/src/androidTest` tries the real key store, the real WebView and the
+two pages of a move (`MoveOnPhoneTest`), on an emulator or a phone without an
+account in the app. Run it twice: the second run opens what the first one
+sealed. `./gradlew connectedAndroidTest` would uninstall the app in between, so:
 
 ```sh
 ./gradlew installDebug installDebugAndroidTest

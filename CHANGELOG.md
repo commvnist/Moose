@@ -8,6 +8,13 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Added
+
+- **"Move home" works in the Android app.** Take your account to another server
+  you're a member of without a browser or the desktop app. The new server's page
+  opens over the app, and once you have chosen how to sign in there, the app goes
+  on at your new home. Notifications go along if you had them on.
+
 ### Changed
 
 - **A community's server no longer writes down whose device asked for a

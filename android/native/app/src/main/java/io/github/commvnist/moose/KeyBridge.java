@@ -90,12 +90,12 @@ final class KeyBridge implements WebViewCompat.WebMessageListener {
     /**
      * The origin of the app's own page that speaks, or null: for a frame
      * within it, and for a page that isn't the app's or isn't one of those
-     * it shows from its own files.
+     * it shows from its own files, the one an account moves to among them.
      */
     static String pageOrigin(String source, boolean isMainFrame, String page, Set<String> appOrigins) {
         String origin = Routes.appOrigin(source);
         if (!isMainFrame || origin == null || !appOrigins.contains(origin)) return null;
-        return Routes.isAppPage(page) && origin.equals(Routes.appOrigin(page)) ? origin : null;
+        return (Routes.isAppPage(page) || Routes.isMovePage(page)) && origin.equals(Routes.appOrigin(page)) ? origin : null;
     }
 
     /** The answer to `text` for the page at `origin` (null: not the app's own), or null where there is no id to answer to. */
