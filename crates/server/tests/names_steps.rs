@@ -674,8 +674,8 @@ async fn two_who_write_names_anew_at_once_read_each_others() {
 }
 
 /// Bob and Carol, who manage nothing, have held no key for three days, and
-/// both say that names are to be named anew: one does it, the other is told,
-/// and once whoever holds the older key is back everyone reads all of them.
+/// both say that names are to be named anew: one does it, the other is told or
+/// has that key by then, and once whoever holds the older key is back everyone reads all of them.
 #[tokio::test]
 async fn two_who_name_everything_anew_at_once_name_one_key_and_get_the_old_names_back() {
     let (server, _owner, mut app, _) = set_up(|_| ()).await;
@@ -708,11 +708,12 @@ async fn two_who_name_everything_anew_at_once_name_one_key_and_get_the_old_names
         assert!(app.engine.name_anew(at));
     }
     let both = [&mut bob, &mut carol];
-    run("one key, told", both, |a| a.iter().all(|a| roots(a) == 1)).await;
+    run("one key", both, |a| a.iter().all(|a| roots(a) == 1)).await;
     let log = bob.engine.community().unwrap();
     assert_eq!(log.names_steps.len(), 1);
     let failed = |a: &App| a.events.iter().any(|e| matches!(e, Event::Failed { .. }));
-    assert!(failed(&bob) != failed(&carol), "whose came second is told");
+    // Whose came second hears nothing where the key came before the answer.
+    assert!(!(failed(&bob) && failed(&carol)), "one of them named it");
 
     let engine = Engine::restore(&kept, DOMAIN).unwrap();
     let mut app = App::connect(&server, engine, 0).await;
