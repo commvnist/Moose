@@ -3,7 +3,7 @@
 
 import { test, expect } from "@playwright/test";
 import { withoutStun } from "../src/callAddresses";
-import { evenly, evenMessage, evenTransformer, hush, padded, silent } from "../src/callSound";
+import { evenly, evenMessage, evenTransformer, hush, padded, silent, take } from "../src/callSound";
 
 const ANSWER = [
   "v=0",
@@ -46,6 +46,9 @@ test("the connection is asked for a constant bitrate, silence sent as sound is, 
       .map((l) => (l.startsWith("a=fmtp:111") ? "a=fmtp:111 minptime=10;maxaveragebitrate=96000;useinbandfec=0;usedtx=0;cbr=1" : l)),
   );
   expect(evenly(evenly(ANSWER)), "asked again").toBe(evenly(ANSWER));
+  const slower = evenly(ANSWER.replace("a=rtpmap:63", "a=ptime:20\r\na=maxptime:20\r\na=rtpmap:63"), 40).split("\r\n");
+  expect(slower.filter((l) => /ptime:/.test(l))).toEqual(["a=ptime:40"]);
+  expect(slower.filter((l) => !/ptime:/.test(l))).toEqual(lines);
   const bare = ANSWER.replace(/a=fmtp:111 .*\r\n/, "");
   expect(evenly(bare)).toContain("a=rtpmap:111 opus/48000/2\r\na=fmtp:111 useinbandfec=0;usedtx=0;cbr=1\r\n");
 });
@@ -158,4 +161,73 @@ test("speech, silence and a talk key not held leave in packets that look the sam
     expect((await sent(packets, "b", script)).map(frames)).toEqual(packets.map(frames));
   }
   expect(hush({ kind: "encode" })).toBe(false);
+});
+
+/// What comes out for `packets` a member sent, on the way to the decoder.
+async function received(packets: Uint8Array[], script: boolean) {
+  const out: Uint8Array[] = [];
+  const writable = new WritableStream({ write: (frame: { data: ArrayBuffer }) => void out.push(new Uint8Array(frame.data)) });
+  const readable = new ReadableStream();
+  let into: WritableStream;
+  if (script) into = evenTransformer({ readable, writable, options: { kind: "decode" } }).writable;
+  else {
+    const message = { kind: "decode", data: { readableStream: readable, writableStream: writable } };
+    evenMessage(message);
+    into = message.data.writableStream;
+  }
+  const writer = into.getWriter();
+  for (const p of packets) await writer.write({ data: p.slice().buffer });
+  await writer.close();
+  await expect.poll(() => out.length).toBe(packets.length);
+  return out;
+}
+
+// Each way Opus has at a low bitrate, 40 ms a packet: speech, speech with
+// high tones, and everything else in two frames, mono and stereo.
+const WAYS = [0x50, 0x68 | 1, 0x78 | 1, 0xd8 | 1, 0xf8 | 1, 0xfc | 1];
+
+test("sealed packets are all alike to the call server, and the others get what was in them", async () => {
+  const packets = WAYS.map((toc, i) => new Uint8Array([toc, ...sound(100, i)]));
+  take({ kind: "form", sealed: true, strict: false });
+  try {
+    for (const script of [false, true]) {
+      const seen = await sent(packets, "s", script);
+      // The second byte says that no frame follows, so that an app that
+      // can't open the packet plays nothing.
+      expect(new Set(seen.map((p) => `${p.length} ${p[0]} ${p[1]}`))).toEqual(new Set(["128 251 0"]));
+      expect((await received(seen, script)).map((p) => [p[0]! & 0xfc, frames(p)])).toEqual(packets.map((p) => [p[0]! & 0xfc, frames(p)]));
+      // What isn't sealed passes as it is.
+      expect(await received(packets, script)).toEqual(packets);
+    }
+  } finally {
+    take({ kind: "form", sealed: false, strict: false });
+  }
+});
+
+test("while a higher bitrate takes hold, what would tell by its first byte is sent as silence of the same length", async () => {
+  const low = WAYS.slice(0, 4).map((toc, i) => new Uint8Array([toc, ...sound(100, i)]));
+  const high = [0, 1].map((i) => new Uint8Array([0xf9, ...sound(480, i)]));
+  const stereo = [0, 1].map((i) => new Uint8Array([0xfd, ...sound(480, i)]));
+  expect(take({ kind: "form", sealed: false, strict: true })).toBe(true);
+  try {
+    for (const script of [false, true]) {
+      const seen = await sent([...low, ...high, ...low], "t", script);
+      expect(new Set(seen.map((p) => p[0]))).toEqual(new Set([0xfb]));
+      const none = [[0xff, 0xfe], [0xff, 0xfe]];
+      expect(seen.map(frames)).toEqual([...low.map(() => none), ...high.map(frames), ...low.map(() => none)]);
+      expect(new Set((await sent([...stereo, ...low], "u", script)).map((p) => p[0])), "in stereo too").toEqual(new Set([0xff]));
+    }
+  } finally {
+    take({ kind: "form", sealed: false, strict: false });
+  }
+  expect(take({ kind: "hush" })).toBe(false);
+});
+
+test("a talk key not held sends silence as long as the packets it stands for", async () => {
+  hush({ kind: "hush", track: "w", on: true });
+  const packets = WAYS.map((toc, i) => new Uint8Array([toc, ...sound(100, i)]));
+  const seen = await sent(packets, "w", false);
+  expect(seen.map((p) => p[0]! & 0xfc)).toEqual(WAYS.map((toc) => toc & 0xfc));
+  expect(seen.map((p) => frames(p).length)).toEqual(WAYS.map((toc) => (toc & 3) + 1));
+  hush({ kind: "hush", track: "w", on: false });
 });
