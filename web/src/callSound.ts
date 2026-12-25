@@ -204,14 +204,49 @@ const STEP = 32;
 /// as much as one takes at the bitrate they are for.
 const SEALED = 128;
 
+/// How far apart the moments are at which packets may leave, in ms.
+const BEAT = 5;
+
+/// Has packets leave at a steady beat, 10 to 15 ms after they come and never
+/// more than 20, unless the computer itself is late. An
+/// encoder takes a little longer over some sounds than over others, which
+/// would show in when each leaves. The clock runs by itself: a timer set for
+/// each packet would pass on part of when it came.
+class Beat {
+  private clock: ReturnType<typeof setInterval> | null = null;
+  private now = 0;
+  private next = 0;
+  private waiting: { at: number; go: () => void }[] = [];
+
+  /// Waits until a packet of `ms` that came now may leave.
+  on(ms: number): Promise<void> {
+    this.next += Math.round(ms / BEAT);
+    // Out of step: the first one, one that comes late, or clocks that differ.
+    if (this.clock === null || this.next <= this.now || this.next > this.now + 4) this.next = this.now + 3;
+    this.clock ??= setInterval(() => this.tick(), BEAT);
+    return new Promise((go) => this.waiting.push({ at: this.next, go }));
+  }
+
+  private tick() {
+    this.now++;
+    while (this.waiting.length && this.waiting[0]!.at <= this.now) this.waiting.shift()!.go();
+    // Nothing for a second: whoever speaks next starts it again.
+    if (this.now > this.next + 1000 / BEAT) {
+      clearInterval(this.clock!);
+      this.clock = null;
+    }
+  }
+}
+
 /// Pads each Opus packet that passes to the size of the largest so far, so
 /// that all are of one size within the first few, sealed or not. Pictures
 /// pass as they are.
 export function evenPackets(track?: unknown): TransformStream<RTCEncodedAudioFrame | RTCEncodedVideoFrame, RTCEncodedAudioFrame | RTCEncodedVideoFrame> {
   let size = 0;
   let stereo: number | null = null;
+  const beat = new Beat();
   return new TransformStream({
-    transform(frame, controller) {
+    async transform(frame, controller) {
       if (!("type" in frame)) {
         const packet = new Uint8Array(frame.data);
         const least = padded(packet, 0);
@@ -222,6 +257,7 @@ export function evenPackets(track?: unknown): TransformStream<RTCEncodedAudioFra
           if (full || stereo === null) stereo = packet[0]! & STEREO;
           const ms = frameCount(packet) * frameMs(packet[0]!);
           const sound = !seal && strict && !full ? silence(FULL | stereo, Math.max(1, Math.round(ms / 20))) : hushed.has(track) ? silent(packet) : packet;
+          await beat.on(ms);
           frame.data = (seal ? sealed(padded(sound, size - SEAL.length)!) : padded(sound, size)!).buffer as ArrayBuffer;
         } else if (hushed.has(track) || form.sealed || form.strict) return;
       }
