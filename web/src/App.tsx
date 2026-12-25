@@ -103,6 +103,7 @@ import { ReportDialog, ReportsDialog } from "./Reports";
 import { WaitingDialog, waitingIn } from "./Waiting";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { P } from "./permissions";
+import { moveIsOpen, sayMaking } from "./phoneMove";
 import { plain } from "./markdown";
 import { fold, type Shown } from "./rich";
 import { library, named } from "./emoji";
@@ -159,8 +160,8 @@ showUnreadOnIcon(client);
 watchUse(client, () => calls.snapshot().call !== null);
 
 /// Locks a locked device again after its chosen time without input, by
-/// reloading into the unlock screen; never during a call, and the time
-/// counts from the call's end.
+/// reloading into the unlock screen; never during a call or while an account
+/// moves in a window over the app's page, and the time counts from its end.
 function useIdleLock() {
   const inCall = useRef(false);
   inCall.current = useInCall();
@@ -175,7 +176,7 @@ function useIdleLock() {
     void read();
     const seen = () => (last = Date.now());
     const check = () => {
-      if (inCall.current) last = Date.now();
+      if (inCall.current || moveIsOpen()) last = Date.now();
       else if (idle !== null && Date.now() - last >= idle * 60_000) location.reload();
     };
     const inputs = ["pointerdown", "keydown", "wheel", "touchstart"];
@@ -383,10 +384,10 @@ export function App() {
       return (
         <Centered>
           <Logo />
-          <h1>This browser already has an account here</h1>
+          <h1>This {inApp ? "app" : "browser"} already has an account here</h1>
           <p className="muted">
-            To move another account to {location.hostname}, use a browser that isn't signed in here, or remove this
-            device from its account first.
+            To move another account to {location.hostname}, use a browser that isn't signed in here, or{" "}
+            {inApp ? "sign out of the one here" : "remove this device from its account"} first.
           </p>
         </Centered>
       );
@@ -1602,6 +1603,16 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
     return spent;
   }
 
+  /// Where an account that moves here may have been made though no answer
+  /// said so: what to do then.
+  function notMade(error: unknown): string | null {
+    if (!moving) return null;
+    const maybe = error instanceof WorkerError && error.code === "MAYBE_MADE";
+    sayMaking(maybe ? "unsure" : "failed");
+    if (!maybe) return null;
+    return `${error.message} Your account may have been made here all the same. If you try again and hear that you already have one here, close this window and sign in at ${location.hostname} with what you just chose. If you're asked whether you moved your account, say that you did.`;
+  }
+
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (!ready) return;
@@ -1614,12 +1625,14 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
         return;
       }
       setStage({ step: "working" });
+      if (moving) sayMaking("making");
       try {
         made(await client.request<string>({ op: "passwordRegister", displayName: name, admission, password, ...extra }), password);
       } catch (e) {
+        const said = notMade(e);
         if (linkSpent(e)) return;
         setStage({ step: "password", reason: "" });
-        setError((e as Error).message);
+        setError(said ?? (e as Error).message);
       }
       return;
     }
@@ -1634,8 +1647,10 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
       setStage({ step: "passkey" });
       const passkey = await makePasskey(options);
       setStage({ step: "working" });
+      if (moving) sayMaking("making");
       made(await client.request<string>({ op: "passkeyFinish", ...passkey }));
     } catch (e) {
+      const said = notMade(e);
       if (linkSpent(e)) return;
       if (e instanceof NoPrf) {
         setUsePassword(true);
@@ -1646,7 +1661,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
         setError("The passkey prompt was closed. Try again, or use a password instead.");
       } else {
         setStage({ step: "form" });
-        setError(e instanceof WorkerError || e instanceof Error ? e.message : String(e));
+        setError(said ?? (e instanceof WorkerError || e instanceof Error ? e.message : String(e)));
       }
     }
   }

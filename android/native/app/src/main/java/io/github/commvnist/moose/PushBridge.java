@@ -115,6 +115,8 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
     private final Map<String, Asked> open = new HashMap<>();
     /** When the distributor that last answered for an origin was installed. */
     private final Map<String, Long> installs = new HashMap<>();
+    /** The distributor of the page that ended its pushes last: that of an account which moves goes on to the next one's. */
+    private String last;
     /** Whether Android answered for the person, who refused for good. */
     private boolean refused;
 
@@ -222,7 +224,10 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
             }
             case "off 0" -> {
                 PushBook.Entry entry = book.of(origin);
-                if (entry != null) drop(entry);
+                if (entry != null) {
+                    last = entry.distributor();
+                    drop(entry);
+                }
                 phone.clear(origin);
                 done.accept(ok);
             }
@@ -268,6 +273,8 @@ final class PushBridge implements WebViewCompat.WebMessageListener {
             done.accept("\"error\":\"none\"");
         } else if (kept != null || there.size() == 1) {
             begin(work, make(origin, kept != null ? kept : there.get(0), vapid), ask, done);
+        } else if (!ask && last != null && there.contains(last)) {
+            begin(work, make(origin, last, vapid), false, done);
         } else if (!ask) {
             done.accept("\"error\":\"choose\"");
         } else {

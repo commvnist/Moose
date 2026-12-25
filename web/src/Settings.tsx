@@ -18,10 +18,11 @@ import { OpenElsewhere } from "./OpenElsewhere";
 import { CustomEmojiSettings } from "./MessageParts";
 import { APP } from "./name";
 import { claimedName } from "./names";
-import { NotificationSettings } from "./notify";
+import { NotificationSettings, unsubscribe } from "./notify";
 import { Cancelled, NoPrf, lockPasskeyPrf, lockSalt, makeLockPasskey, makePasskey, passkeysLikely } from "./passkey";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
+import { phoneMove } from "./phoneMove";
 import { canPreview, setPreviewSetting, usePreviewSetting } from "./previews";
 import { NewRecoveryKey, ProfileSettings } from "./profiles";
 import type { HomeScreen, KeyStoreState, LockState, Request, Screen, ServerTab, SignedIn, SystemState } from "./protocol";
@@ -216,23 +217,48 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
 /// as a browser blocks a window that opens long after a click,
 /// and once that page says it is ready, hands this worker one end of a
 /// channel and that page the other, for the identity to cross. Returns
-/// false when the browser blocked the window.
-function startMove(host: string, link: string): boolean {
+/// false when the browser blocked the window. `ended`: in the Android app,
+/// the window is gone again.
+async function startMove(host: string, link: string, ended: () => void): Promise<boolean> {
   const origin = originOf(host);
-  // The desktop app opens a window for a move alone, which it knows by this
-  // name, and reads a door only at the end of the address (desktop/src/main.js).
+  // The apps read a door only at the end of the address. The desktop app opens
+  // a window for a move alone, which it knows by this name (desktop/src/main.js).
   const { url, door } = splitDoor(link);
-  const opened = desktop ? window.open(door ? `${url}#!${door}` : url, `move:${crypto.randomUUID()}`) : window.open(link, "_blank");
+  const its = door ? `${url}#!${door}` : url;
+  const opened = phoneMove
+    ? await phoneMove.open(its, ended)
+    : desktop
+      ? window.open(its, `move:${crypto.randomUUID()}`)
+      : window.open(link, "_blank");
   if (!opened) return false;
   const listener = (event: MessageEvent<{ type?: string }>) => {
     if (event.source !== opened || event.origin !== origin || event.data?.type !== "moose-move-ready") return;
     window.removeEventListener("message", listener);
     const channel = new MessageChannel();
-    void client.request({ op: "moveHandover", port: channel.port1 }, [channel.port1]);
+    client.request<boolean>({ op: "moveHandover", port: channel.port1 }, [channel.port1]).then(
+      (moved) => (moved && phoneMove ? leftBehind(phoneMove) : undefined),
+      (e: unknown) => console.error("moose: the account wasn't handed over:", e),
+    );
     opened.postMessage({ type: "moose-move" }, origin, [channel.port2]);
   };
   window.addEventListener("message", listener);
   return true;
+}
+
+/// In the Android app, this page makes way for the new home's, which then
+/// has the phone's notifications: they end here, whether or not the old home
+/// answers, and the app waits for the word to it.
+async function leftBehind(app: NonNullable<typeof phoneMove>) {
+  const told = client.request<boolean>({ op: "moveTold" }).catch(() => false);
+  try {
+    if (client.screen()?.notify?.on) {
+      await unsubscribe();
+      await client.request({ op: "notify", on: false });
+    }
+  } catch (e) {
+    console.warn("moose: notifications of the old home not ended:", e);
+  }
+  app.done(await told);
 }
 
 /// Moving this account to another server whose community it belongs to.
@@ -266,10 +292,10 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
       act: "Hand over my account",
     });
     if (!yes) return;
-    if (!startMove(host, link)) {
+    if (!(await startMove(host, link, () => setOpened(null)))) {
       setError(
         inApp
-          ? "The window for the move couldn't open. Update the app, then try again."
+          ? "The window for the move couldn't open. Try again."
           : "Your browser blocked the new window. Allow pop-ups for this site, then try again.",
       );
       return;
@@ -284,18 +310,18 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
       </Dialog>
     );
   }
-  if (inPhoneApp) {
-    // A move takes two pages at once, which can ask each other: the app has one.
+  if (inPhoneApp && !phoneMove) {
     return (
       <Dialog title="Move home" onClose={onClose}>
         <div className="stack">
           <p>
-            The Android app can't move your account. Sign in to it in a browser or the desktop app, and move it there, under
-            Settings › Account. This phone then shows you where to sign in.
+            This phone's Android System WebView is too old to move your account. Update it in the app store, then open {APP}{" "}
+            again. Or sign in to your account in a browser or the desktop app and move it there, under Settings › Account:
+            this phone then shows you where to sign in.
           </p>
           <p className="muted">
-            If this phone was on your account before that device, change your keys there first. You need your recovery key for
-            that, and this phone is then signed out and deletes what it kept.
+            If this phone was on your account before that other device, change your keys there first. You need your recovery
+            key for that, and this phone is then signed out and deletes what it kept.
           </p>
           <FormEnd action="Done" onAction={onClose} />
         </div>

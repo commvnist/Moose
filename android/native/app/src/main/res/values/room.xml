@@ -24,4 +24,11 @@
         <item name="android:windowBackground">@color/room_canvas</item>
         <item name="colorAccent">@color/room_accent</item>
     </style>
+
+    <!-- The window an account moves in, over the app (MoveWindow.java). -->
+    <style name="AppTheme.Move" parent="AppTheme.Room">
+        <item name="android:windowIsFloating">false</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
 </resources>

@@ -8,6 +8,13 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Added
+
+- **"Move home" works in the Android app.** Take your account to another server
+  you're a member of without a browser or the desktop app. The new server's page
+  opens over the app, and once you have chosen how to sign in there, the app goes
+  on at your new home. Notifications go along if you had them on.
+
 ## [0.14.0] - 2026-12-24
 
 To update a server from 0.9.0 or later, run `sudo moose update`. Files and

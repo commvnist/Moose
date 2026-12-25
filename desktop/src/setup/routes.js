@@ -83,8 +83,7 @@ export function isMovePage(url) {
 
 /**
  * Whether the page at `from` may open the window at `to` that an account
- * moves in, once its person said where to (Settings.tsx `startMove`). The
- * Android app has one view, and moves none.
+ * moves in, once its person said where to (Settings.tsx `startMove`).
  * @param {URL} from
  * @param {URL} to
  */

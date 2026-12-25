@@ -5,6 +5,7 @@ import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
+import android.os.Message;
 import android.provider.Settings;
 import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
@@ -32,16 +33,18 @@ final class AppChromeClient extends BridgeWebChromeClient implements Captures.Ph
     private final Set<String> refusedOnce = new HashSet<>();
     /** Runs when the person answered Android. */
     private final Runnable answered;
+    private final MoveWindow move;
     /** Whether the person is picking a file, or taking a picture, for the page. */
     private boolean choosing;
 
-    AppChromeClient(Bridge bridge, AppCompatActivity activity, Servers servers, Questions questions, Runnable answered) {
+    AppChromeClient(Bridge bridge, AppCompatActivity activity, Servers servers, Questions questions, Runnable answered, MoveWindow move) {
         super(bridge);
         this.activity = activity;
         this.view = bridge.getWebView();
         this.servers = servers;
         this.questions = questions;
         this.answered = answered;
+        this.move = move;
     }
 
     /** A page starts loading: what the one before it asked for is refused. */
@@ -60,6 +63,12 @@ final class AppChromeClient extends BridgeWebChromeClient implements Captures.Ph
             choosing = false;
             chosen.onReceiveValue(files);
         }, params);
+    }
+
+    /** Only while an account's page may open the one an account moves in. */
+    @Override
+    public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
+        return move.opens(view, isDialog, isUserGesture, resultMsg);
     }
 
     @Override

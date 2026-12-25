@@ -277,10 +277,16 @@ test("a page that offers an account to move here is named, and nothing is taken 
         self.asked = [];
         onmessage = ({ data: { id, request } }) => {
           self.asked.push([request.op, request.from]);
+          if (request.op === "passwordRegister") return postMessage({ id, reply: self.asked.filter(([op]) => op === "passwordRegister").length > 1 ? { ok: false, message: "No answer.", code: "MAYBE_MADE" } : { ok: false, message: "No room here." } });
           postMessage({ id, reply: { ok: true, value: answers[request.op] ?? null } });
         };`,
     }),
   );
+  // The Android app's window (MoveWindow.java) is told while the account is being made.
+  await context.addInitScript(() => {
+    const said: string[] = [];
+    Object.assign(globalThis, { appHeard: said, mooseMoving: { postMessage: (word: string) => void said.push(word) } });
+  });
   await context.route("http://old.example/**", (route) =>
     route.fulfill({
       contentType: "text/html",
@@ -295,6 +301,16 @@ test("a page that offers an account to move here is named, and nothing is taken 
   await here.getByRole("button", { name: "Move it here" }).click();
   await expect(here.getByText("ada@old.example moves here")).toBeVisible();
   expect(await taken()).toEqual([["moveTake", "http://old.example"]]);
+  const appHeard = () => here.evaluate(() => (globalThis as unknown as { appHeard: string[] }).appHeard);
+  await here.getByLabel("Choose a password").fill("correct horse battery staple");
+  expect(await appHeard()).toEqual([]);
+  await here.getByRole("button", { name: "Move here" }).click();
+  await expect(here.getByRole("alert")).toContainText("No room here.");
+  expect(await appHeard()).toEqual(["making", "failed"]);
+  await expect(here.getByRole("alert")).not.toContainText("all the same");
+  await here.getByRole("button", { name: "Move here" }).click();
+  await expect(here.getByRole("alert")).toContainText("No answer. Your account may have been made here all the same.");
+  expect(await appHeard()).toEqual(["making", "failed", "making", "unsure"]);
 });
 
 test("a device signed out, removed or erased leaves no setting and no push subscription in its browser", async ({ page }) => {

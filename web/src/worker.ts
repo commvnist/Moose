@@ -316,6 +316,18 @@ class Problem extends Error {
   wait?: number;
 }
 
+/// Runs `make`, by which the server makes the account. An error that leaves
+/// open whether it did, as no answer came or this device failed after a yes,
+/// says so: the account may be there.
+async function maybeMade<T>(make: () => Promise<T>): Promise<T> {
+  try {
+    return await make();
+  } catch (error) {
+    if (error instanceof Problem && error.status !== undefined && error.status < 500) throw error;
+    throw new Problem(error instanceof Problem ? error.message : plainly(error), "MAYBE_MADE");
+  }
+}
+
 async function api<T>(
   path: string,
   body: unknown,
@@ -11287,7 +11299,7 @@ async function adopt(document: string, from: "heard" | "home" | "own" = "home") 
   void lookAtStarts();
   // An app up to 0.6.2 changes it without this.
   if (next.recovery !== mine.recovery) void sealedAgain();
-  if (moved) void tellHome();
+  if (moved) telling = tellHome();
   // The new home may have had word of a removal before this device followed.
   if (next.address !== mine.address && from !== "own") void lookForRemoval();
   if (out.length > 0) void lookAtSignedOut();
@@ -11553,6 +11565,9 @@ async function refuseMove() {
 /// Whether this device's home, which the account left, still names the old
 /// address though this device tried to tell it.
 let homeUntold = false;
+/// The last time this device told it, after a change of its document: whether
+/// it then knew.
+let telling: Promise<boolean> = Promise.resolve(false);
 /// Whether nobody signed in to the account said that it moved: this device
 /// then followed on a log's word, with an app up to 0.6.2.
 let moveUnsure = false;
@@ -11561,10 +11576,10 @@ let moveUnsure = false;
 /// It takes that only from a device signed in to the account: each server
 /// is told as this device connects, and the home here too, by the account's
 /// session. Looked at again each time the app starts.
-async function tellHome() {
+async function tellHome(): Promise<boolean> {
   if (saved?.moveMine && saved.token) {
     await proveSession();
-    if (!saved?.token) return;
+    if (!saved?.token) return false;
     // The account's other devices here follow on this word.
     const { address, version } = info(keysOf(saved).document);
     await authed(saved.token, "PUT", "/v1/account/move", { address, version }).catch(() => undefined);
@@ -11580,13 +11595,14 @@ async function tellHome() {
     if (first.next && saved?.token) {
       await authed(saved.token, "PUT", "/v1/account/identity", { document: first.document }).catch(() => undefined);
     }
-    await new Promise((done) => setTimeout(done, 10_000));
+    if (!(await told())?.done) await new Promise((done) => setTimeout(done, 10_000));
   }
   const last = await told();
   homeUntold = last !== null && !last.done;
   const words = saved && !saved.documentHere ? await accountWords(public_key_of(keysOf(saved).deviceSeed)) : [];
   moveUnsure = words.length > 0 && words.every((w) => w.moved_to !== movedTo()?.address);
   push();
+  return last?.done === true;
 }
 
 /// Another document of this identity at this device's own version: two
@@ -14364,7 +14380,11 @@ async function moveLoses(): Promise<string | null> {
 /// that community knows the account by a member key, its log never names
 /// the identity's document, so the new home's page also sends it back on
 /// `port`, adopted like any document of this identity.
-function handOver(port: MessagePort) {
+///
+/// Answers true once this device followed the move, false if no move came of
+/// it. In the Android app the page there may take as long as the app keeps its
+/// window, as the app shows this page no more once the account moved.
+async function handOver(port: MessagePort): Promise<boolean> {
   if (!saved) throw new Problem("Sign in first.");
   const keys = keysOf(saved);
   const handover: Handover = {
@@ -14382,17 +14402,21 @@ function handOver(port: MessagePort) {
     profile: profiles.get(info(keys.document).address)?.profile ?? null,
     members: saved.members,
     ...(store?.asksProof() ? { locked: true } : {}),
+    ...(given && saved.notify?.on ? { notify: { text: saved.notify.text } } : {}),
   };
   port.postMessage({ handover });
-  const timer = setTimeout(() => port.close(), 10 * 60_000);
-  port.onmessage = (event: MessageEvent<{ moved?: unknown }>) => {
-    clearTimeout(timer);
-    port.close();
-    if (typeof event.data?.moved === "string" && saved) {
-      saved.moveMine = true;
-      void adopt(event.data.moved, "own");
-    }
-  };
+  const moved = await new Promise<unknown>((resolve) => {
+    const timer = given ? undefined : setTimeout(resolve, 10 * 60_000);
+    port.onmessage = (event: MessageEvent<{ moved?: unknown }>) => {
+      clearTimeout(timer);
+      resolve(event.data?.moved);
+    };
+  });
+  port.close();
+  if (typeof moved !== "string" || !saved) return false;
+  saved.moveMine = true;
+  await adopt(moved, "own");
+  return true;
 }
 
 /// On the new home's page: waits for the identity on `port`, from a page
@@ -14451,7 +14475,7 @@ function sealedVault(vaultKey: string, values: Record<string, unknown>, by: { do
 /// listed in the identity's next document, which names the new address,
 /// and a new vault key sealing what the old page handed over.
 function movedAccount(name: string) {
-  const { identitySeed, document, changedAt, list, profileKey, members } = movingHandover();
+  const { identitySeed, document, changedAt, list, profileKey, members, notify } = movingHandover();
   const host = location.host;
   const oldName = info(document).address.split("@")[0];
   const device = JSON.parse(new_device()) as { deviceSeed: string; deviceKey: string };
@@ -14490,6 +14514,7 @@ function movedAccount(name: string) {
     // This server's community may know the account by a member key.
     ...(members ? { members } : {}),
     ...(movingHandover().locked ? { lockLeft: true } : {}),
+    ...(given && notify ? { notify: { on: true, text: notify.text, levels: {}, push: null, tokens: {} } } : {}),
   };
   return { document: made.document, vaultKey, items, state };
 }
@@ -14769,7 +14794,7 @@ function atWork() {
     .then(() => {
       moveAsked = true;
       push();
-      if (movedTo()) return tellHome();
+      if (movedTo()) return tellHome().then(() => undefined);
       return lookBack();
     });
   void lookAtSignedOut();
@@ -15156,8 +15181,9 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "moveLoses":
       return moveLoses();
     case "moveHandover":
-      handOver(request.port);
-      return null;
+      return handOver(request.port);
+    case "moveTold":
+      return telling;
     case "moveTake":
       return takeHandover(request.port, request.from);
     case "userName":
@@ -15195,12 +15221,14 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         item: await passkeyWrapItem(request.credentialId),
         ciphertext: wrap_for_passkey(made.vaultKey, request.prfOutput, request.credentialId),
       });
-      const signedIn = await api<{ token: string }>("/v1/account/passkey/register/finish", {
-        ceremony: c.ceremony,
-        credential: request.credential,
-        account: { identity_document: made.document, vault: made.items },
+      await maybeMade(async () => {
+        const signedIn = await api<{ token: string }>("/v1/account/passkey/register/finish", {
+          ceremony: c.ceremony,
+          credential: request.credential,
+          account: { identity_document: made.document, vault: made.items },
+        });
+        await finishAccount(made.state, signedIn);
       });
-      await finishAccount(made.state, signedIn);
       void tookSignIn({ prfOutput: request.prfOutput, credentialId: request.credentialId });
       accountMade(c.admission);
       return c.name;
@@ -15232,12 +15260,14 @@ async function serve(request: Request, on?: string): Promise<unknown> {
           ciphertext: wrap_for_password(made.vaultKey, finished.exportKey),
         });
         made.state.keyStore = true;
-        const signedIn = await api<{ token: string }>("/v1/account/password/register/finish", {
-          ceremony: started.ceremony,
-          upload: finished.upload,
-          account: { identity_document: made.document, vault: made.items },
+        await maybeMade(async () => {
+          const signedIn = await api<{ token: string }>("/v1/account/password/register/finish", {
+            ceremony: started.ceremony,
+            upload: finished.upload,
+            account: { identity_document: made.document, vault: made.items },
+          });
+          await finishAccount(made.state, signedIn);
         });
-        await finishAccount(made.state, signedIn);
         void tookSignIn({ exportKey: finished.exportKey });
         accountMade(admission);
         return name;
@@ -15560,6 +15590,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         // Off: the home forgets this device's subscription, and servers
         // their wakes.
         notify.push = null;
+        // Kept before the home answers, which it may never do.
+        await persist();
         await authed(saved.token, "DELETE", "/v1/push/subscription").catch(() => null);
       }
       await persist();

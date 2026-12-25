@@ -52,7 +52,7 @@ final class RoomWatch {
 
     private final Activity activity;
     private final WebView page;
-    /** Whether the person is in another app to pick a file for the page, which gets it only if it is still there. */
+    /** Whether the person may be in another app for something the page waits for, which gets it only if it is still there: a file, or a password for an account that moves. */
     private final BooleanSupplier choosing;
     /** Whether the app never had a server, so nothing stored to lose. */
     private final BooleanSupplier empty;
@@ -111,7 +111,7 @@ final class RoomWatch {
     /**
      * The room the app needs to go on. STOP where it looks for itself: in
      * sight, and in a call that Android keeps running. Else LEAVE, but for a
-     * file being picked, which Away watches more closely, and for an app with
+     * file being picked or an account being moved, which Away watches more closely, and for an app with
      * nothing to lose.
      */
     private long margin() {

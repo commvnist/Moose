@@ -26,9 +26,9 @@ const screen = {
 } as unknown as Screen;
 
 /// `account`: whether this device is signed in; `phone`: whether it is the
-/// Android app; `more`: what else the worker answers, or fails with; `at`: more of its home screen.
-async function open(page: Page, path: string, account: boolean, phone = true, more: Record<string, unknown> = {}, at: object = {}) {
-  const shows = { ...screen, home: { ...home, ...at } };
+/// Android app; `more`: what else the worker answers, or fails with; `at`: more of its home screen; `all`: more of its screen.
+async function open(page: Page, path: string, account: boolean, phone = true, more: Record<string, unknown> = {}, at: object = {}, all: object = {}) {
+  const shows = { ...screen, ...all, home: { ...home, ...at } };
   if (phone)
     await page.addInitScript(() => {
       const told: string[] = [];
@@ -164,14 +164,76 @@ test("after a move the app leads to its first page with the new server filled in
   await expect.poll(() => told(closed)).toEqual(["signed in", "show "]);
 });
 
-test("the Android app says where to move an account instead, and hands nothing over", async ({ page }) => {
-  await open(page, "/", true, true, { mayMove: true, canTellHome: true });
+/// The dialog "Move home" of an account that is in a second server's community
+/// too, whose private link this device has; `app`: whether the Android app has a
+/// window for the move, whose answers `answer` gives.
+async function moving(page: Page, app: boolean) {
+  if (app)
+    await page.addInitScript(() => {
+      const asked: string[] = [];
+      Object.assign(globalThis, { moveAsked: asked, mooseMove: { postMessage: (message: string) => void asked.push(message), onmessage: null } });
+    });
+  const there = { ...screen.servers[0], host: "there.example", name: "Chess club", home: false };
+  const link = `http://there.example/${"0123456789abcdef".repeat(2)}/move`;
+  const answers = { mayMove: true, canTellHome: true, linkTo: { link, needsDoor: false }, moveHandover: true, moveTold: true };
+  await open(page, "/", true, true, answers, {}, { servers: [...screen.servers, there], notify: { on: true, text: true, levels: {}, push: null, refused: [] } });
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await page.getByRole("dialog", { name: "Settings" }).getByRole("button", { name: "Account" }).click();
   await page.getByRole("button", { name: "Move home…" }).click();
-  const dialog = page.getByRole("dialog", { name: "Move home" });
-  await expect(dialog).toContainText("The Android app can't move your account.");
+  return page.getByRole("dialog", { name: "Move home" });
+}
+const moveAsked = (page: Page) => page.evaluate(() => (globalThis as unknown as { moveAsked: string[] }).moveAsked);
+const answer = (page: Page, data: string) =>
+  page.evaluate((data) => (globalThis as unknown as { mooseMove: { onmessage(event: { data: string }): void } }).mooseMove.onmessage({ data }), data);
+
+test("the Android app opens its one window for a move only once it is told where to, and goes on when the page is done", async ({ page, context }) => {
+  await context.route("http://there.example/**", (route) =>
+    route.fulfill({ contentType: "text/html", body: `<script>opener.postMessage({ type: "moose-move-ready" }, "*")</script>` }),
+  );
+  const dialog = await moving(page, true);
+  const agree = async () => {
+    await dialog.getByRole("button", { name: "Make this my home" }).last().click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Hand over my account" }).click();
+  };
+  const url = `http://there.example/move#!${"0123456789abcdef".repeat(2)}`;
+  await agree();
+  await expect.poll(() => moveAsked(page)).toEqual([`open ${url}`]);
+  expect(context.pages().length, "a window before the app is ready").toBe(1);
+  await answer(page, "refused");
+  await expect(dialog.getByRole("alert")).toContainText("The window for the move couldn't open.");
+  expect([context.pages().length, await asked(page, "moveHandover")]).toEqual([1, []]);
+
+  await agree();
+  await expect.poll(() => moveAsked(page)).toHaveLength(2);
+  const [there] = await Promise.all([context.waitForEvent("page"), answer(page, "ready")]);
+  await expect(dialog.getByRole("status")).toContainText("Finish in the window that opened");
+  expect(there.url()).toBe(url);
+  // The new home's page has the phone's notifications from here on.
+  await expect.poll(async () => (await moveAsked(page)).slice(2)).toEqual(["done"]);
+  expect(await asked(page, "moveHandover")).toHaveLength(1);
+  expect(await asked(page, "notify")).toEqual([{ op: "notify", on: false }]);
+  await page.setViewportSize({ width: 390, height: 800 });
+  await page.screenshot({ path: "test-results/phone-move.png" });
+  // Stopped in the app, the person may choose again.
+  await answer(page, "ended");
+  await expect(dialog.getByRole("button", { name: "Make this my home" }).last()).toBeVisible();
+});
+
+test("an Android app without a window for a move says what to do instead, and hands nothing over", async ({ page }) => {
+  const dialog = await moving(page, false);
+  await expect(dialog).toContainText("This phone's Android System WebView is too old to move your account.");
   await expect(dialog.getByRole("button", { name: "Make this my home" })).toHaveCount(0);
+  await page.setViewportSize({ width: 390, height: 800 });
+  await page.screenshot({ path: "test-results/phone-move-old.png" });
+});
+
+test("the page an account moves to stays where it is while the app has another account there", async ({ page }) => {
+  await open(page, "/move", true);
+  await expect(page.getByRole("heading", { name: "This app already has an account here" })).toBeVisible();
+  await expect(page.getByText("sign out of the one here first")).toBeVisible();
+  // The app takes a page that leaves this address for one that made the account (Moves.java).
+  await page.waitForTimeout(500);
+  expect(new URL(page.url()).pathname).toBe("/move");
 });
 
 test("a server's bare address under Add a server is explained, and an invite works without its https://", async ({ page }) => {

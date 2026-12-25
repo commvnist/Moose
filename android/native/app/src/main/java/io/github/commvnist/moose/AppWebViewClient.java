@@ -16,6 +16,7 @@ import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeWebViewClient;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -62,6 +63,8 @@ final class AppWebViewClient extends BridgeWebViewClient {
     private final Servers servers;
     /** The origins the view opened app pages on; only these get the app's files. */
     private final Set<String> appOrigins = ConcurrentHashMap.newKeySet();
+    /** Those whose pages the app's own view may open: they have their ways to the app there. */
+    private final Set<String> opened = new HashSet<>();
     private final KeyBridge keys;
     private final PushBridge pushes;
 
@@ -71,11 +74,20 @@ final class AppWebViewClient extends BridgeWebViewClient {
         this.assets = context.getAssets();
         this.servers = servers;
         appOrigins.addAll(servers.list());
+        opened.addAll(appOrigins);
         PhoneKeys phone = new PhoneKeys(context);
         keys = new KeyBridge(new SystemKey(phone, phone, KeyBridge.RUN), () -> new StatFs(context.getDataDir().getPath()).getAvailableBytes(), appOrigins);
         keys.listen(bridge.getWebView());
         pushes = new PushBridge(PushReceiver.book(context), notices, appOrigins);
         pushes.listen(bridge.getWebView());
+    }
+
+    private MoveWindow move;
+
+    /** Has the pages opened from now on reach the window an account moves in. */
+    void setMove(MoveWindow window) {
+        move = window;
+        move.listen(appOrigins);
     }
 
     /** Runs whenever a page starts loading: the page before it is gone. */
@@ -98,24 +110,42 @@ final class AppWebViewClient extends BridgeWebViewClient {
      */
     void open(WebView view, String url) {
         String origin = Routes.appOrigin(url);
-        if (origin != null && appOrigins.add(origin)) {
+        if (origin != null && opened.add(origin)) {
+            appOrigins.add(origin);
             keys.listen(view);
             pushes.listen(view);
+            move.listen(appOrigins);
         }
         view.loadUrl(url);
     }
 
+    /** Gives `window`, which is about to show the page an account moves to at `origin`, that page and its way to the key store. */
+    void prepare(WebView window, String origin) {
+        appOrigins.add(origin);
+        keys.listen(window);
+    }
+
+    /** Whether the app's own page speaks, as KeyBridge asks it. */
+    boolean isAppsOwn(String source, boolean isMainFrame, String page) {
+        return KeyBridge.pageOrigin(source, isMainFrame, page, appOrigins) != null;
+    }
+
     @Override
     public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+        WebResourceResponse own = answer(request, false);
+        return own != null ? own : super.shouldInterceptRequest(view, request);
+    }
+
+    /** The app's own file for `request`, or null for what goes to the network. `moves`: in the window an account moves in. */
+    WebResourceResponse answer(WebResourceRequest request, boolean moves) {
         String url = request.getUrl().toString();
         String origin = Routes.appOrigin(url);
         if ("GET".equals(request.getMethod()) && origin != null && appOrigins.contains(origin)) {
             String path = request.getUrl().getPath();
-            String asset = Routes.isAppPage(url) ? "index.html" : path != null && !path.contains("..") ? path.substring(1) : null;
-            WebResourceResponse found = asset == null || asset.isEmpty() ? null : open(asset);
-            if (found != null) return found;
+            String asset = Routes.isAppPage(url) || (moves && Routes.isMovePage(url)) ? "index.html" : path != null && !path.contains("..") ? path.substring(1) : null;
+            if (asset != null && !asset.isEmpty()) return open(asset);
         }
-        return super.shouldInterceptRequest(view, request);
+        return null;
     }
 
     /** The app's file `asset`, or null when the build has no such file. */
@@ -135,6 +165,7 @@ final class AppWebViewClient extends BridgeWebViewClient {
     @Override
     public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
         String asked = request.getUrl().toString();
+        if (request.isForMainFrame() && move.strays(asked)) return true;
         // Behind a door: opened at the page's own address, never asked of the server.
         String to = Routes.pageOf(asked);
         if (request.isForMainFrame() && Routes.mayNavigate(view.getUrl(), to)) {
@@ -142,7 +173,7 @@ final class AppWebViewClient extends BridgeWebViewClient {
                 askToLeave(context, to, () -> open(view, to));
                 return true;
             }
-            if (to.equals(asked) && appOrigins.contains(Routes.appOrigin(to))) return false;
+            if (to.equals(asked) && opened.contains(Routes.appOrigin(to))) return false;
             // Not left to the view, which is already on its way there.
             view.post(() -> open(view, to));
             return true;

@@ -188,6 +188,17 @@ public class PushBridgeTest {
         assertNull(book.of(ORIGIN));
     }
 
+    /** After a move: the old home's page ends its pushes, and the new one's begins without the person. */
+    @Test
+    public void anotherServersPageGoesOnWithTheAppOfTheOneThatJustEnded() {
+        phone.there = List.of("ntfy", "sunup");
+        say("register", VAPID, "1");
+        say("off");
+        sayFrom("https://b.example", "register", VAPID, "0");
+        assertNull(book.of(ORIGIN));
+        assertEquals("sunup", book.of("https://b.example").distributor());
+    }
+
     @Test
     public void bringsTheAppUpForItsFirstRegistrationAndNotAgainByItself() throws IOException {
         phone.says = null;

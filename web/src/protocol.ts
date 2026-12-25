@@ -46,6 +46,9 @@ export interface Handover {
   members?: MemberEntry[];
   /// Its device asks for a PIN or a passkey, which stays with that page.
   locked?: true;
+  /// Notifications are on in the Android app, which shows them for the new
+  /// home as well. In a browser each site is allowed them by itself.
+  notify?: { text: boolean };
 }
 
 export type Request =
@@ -351,6 +354,7 @@ export type Request =
   /// `port`; the move's document reaches this device through the new
   /// home's community log.
   | { op: "moveHandover"; port: MessagePort }
+  | { op: "moveTold" }
   /// On the new home's page: takes what comes on `port`, sent by a page of
   /// the origin `from`, and says which account it is.
   | { op: "moveTake"; port: MessagePort; from: string }
