@@ -29,6 +29,8 @@ Chosen: option 1. Option 2 fails D1. Option 3 would send to someone removed with
 
 - After 7 days without the owner or two other moderators, what a person writes in such a channel or group waits, and the app asks once: "Send anyway" or "Send when they are back". The first holds for that channel until somebody in charge is seen; then the next absence asks anew. What waits goes by itself when they are seen.
 - Where nobody but the person and the owner reads, there is nobody who could have been removed, and nothing is asked.
+- The owner is never asked: they are there. A moderator is, unless the owner or two others were seen, as their own presence doesn't tell whether the one other who was seen has been removed.
+- Not known yet isn't not seen: until the server has given the log and what it stored of who was seen, however long that takes, what is written there waits quietly and nobody is asked. A server that never answers so gets nothing sent.
 - The warning after 24 hours is in the details only.
 - "Never send while nobody in charge has been seen for a week, and warn after a day", under the stricter choices, keeps the pause of before.
 - A server caught hiding changes still stops sending, whatever was answered.

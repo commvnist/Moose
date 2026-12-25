@@ -5849,6 +5849,7 @@ impl Engine {
                 self.fail(None, e.message);
                 self.entries_failed_for_catch_up();
                 self.giving_look_failed();
+                self.load_if_answered();
             }
             Pending::CreateSpace => self.events.push(Event::SpaceRefused { message: e.message }),
             Pending::MoveSpace { .. } => self.events.push(Event::MoveRefused {

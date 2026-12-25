@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 
-use moose_core::community::{Attested, Id, sign_attestation, verify_attestation};
+use moose_core::community::{Attested, Community, Id, sign_attestation, verify_attestation};
 use moose_core::gossip::{
     self, ATTESTED_AHEAD_SECONDS, PAUSE_AFTER_SECONDS, Trust, WARN_AFTER_SECONDS,
     moderator_last_seen,
@@ -29,9 +29,11 @@ const ATTEST_EVERY_MS: u64 = 60 * 60 * 1000;
 /// charge did meanwhile.
 const HIDDEN_EVERY_SECONDS: u64 = 20 * 60 * 60;
 /// How long the stored attestations and this connection's own may take
-/// (ms); past this, trust is judged from those heard, so a server that
-/// never answers can't keep the warning from showing.
-const LOAD_WAIT_MS: u64 = 10_000;
+/// (ms); past this, trust is shown as those heard say, so a server that
+/// never answers can't keep the warning from showing. What is written in
+/// private channels goes on waiting, and the person isn't asked: nobody
+/// knows yet whom the server saw.
+const LOAD_WAIT_MS: u64 = 60_000;
 
 /// What is written in a channel waits, as nobody in charge was seen for a
 /// week.
@@ -121,9 +123,13 @@ pub(crate) struct Attestations {
     stored_done: bool,
     /// This connection's own attestation awaits the server's answer.
     own_pending: bool,
-    /// Both answers came (or failed, or `due_ms` passed): trust is shown
-    /// only from then, so a reconnect doesn't flash a warning that the
-    /// stored attestations, or a returning moderator's own, would clear.
+    /// Both answers came (or failed), and the log was read to its end: only
+    /// from then is it known who was seen, and what is written in private
+    /// channels goes, or waits for the person.
+    answered: bool,
+    /// That, or `due_ms` passed: trust is shown only from then, so a
+    /// reconnect doesn't flash a warning that the stored attestations, or a
+    /// returning moderator's own, would clear.
     loaded: bool,
     /// The trust last shown.
     shown: Option<Trust>,
@@ -137,6 +143,7 @@ impl Attestations {
         self.due_ms = None;
         self.stored_done = false;
         self.own_pending = false;
+        self.answered = false;
         self.loaded = false;
     }
 
@@ -194,8 +201,9 @@ impl Engine {
                 .due_ms
                 .is_some_and(|due| self.now_ms >= due)
         {
-            self.update_trust_loaded();
+            self.attestations.loaded = true;
         }
+        self.load_if_answered();
         let due = self
             .attestations
             .attested_ms
@@ -264,12 +272,17 @@ impl Engine {
     }
 
     /// Trust loads once the stored attestations and this connection's own
-    /// have both been answered.
-    fn load_if_answered(&mut self) {
+    /// have both been answered, and the entries they name were fetched.
+    pub(crate) fn load_if_answered(&mut self) {
         let a = &self.attestations;
-        if !a.loaded && a.stored_done && !a.own_pending {
-            self.update_trust_loaded();
+        if a.answered || !a.stored_done || a.own_pending || self.fetching_entries {
+            return;
         }
+        self.attestations.answered = true;
+        self.attestations.loaded = true;
+        self.update_trust();
+        // Texts held until then go, or wait for the person, now.
+        self.sync_queued();
     }
 
     /// An attestation from the server, stored or just made.
@@ -308,22 +321,26 @@ impl Engine {
         self.load_if_answered();
     }
 
-    fn update_trust_loaded(&mut self) {
-        // Judged before held texts are sealed.
-        self.attestations.loaded = true;
-        self.update_trust();
-        self.trust_loaded();
-    }
-
     /// The trust the log has now, if this device is a member.
     pub(crate) fn trust(&self) -> Option<Trust> {
         let (c, true) = (self.community.as_ref()?, self.member) else {
             return None;
         };
         let joined = c.members.get(&self.identity())?.joined_at;
+        Some(gossip::trust(c.kind, self.now, self.last_seen(c), joined))
+    }
+
+    /// When the owner, or two others in charge, were last seen. The owner is
+    /// there while they use the app, whatever became of their attestation. A
+    /// moderator's own presence tells them nothing: the change kept from them
+    /// may be about the one other who was seen.
+    fn last_seen(&self, c: &Community) -> Option<u64> {
+        let me = self.identity();
+        if c.acts_as_owner(&me) {
+            return Some(self.now);
+        }
         let heard = self.attestations.heard();
-        let last = moderator_last_seen(c, &self.log, &heard, &self.identity(), self.now);
-        Some(gossip::trust(c.kind, self.now, last, joined))
+        moderator_last_seen(c, &self.log, &heard, &me, self.now)
     }
 
     #[cfg(test)]
@@ -356,19 +373,14 @@ impl Engine {
     }
 
     /// Whether a text for `channel` waits to be sealed until the stored
-    /// attestations load: only where a pause could apply.
+    /// attestations load: only where a pause could apply. The owner's waits
+    /// only until the log says that they still are.
     pub(crate) fn awaiting_trust(&self, channel: Id) -> bool {
-        !self.attestations.loaded
-            && self
-                .community
-                .as_ref()
-                .is_some_and(|c| gossip::may_pause(c, channel))
-    }
-
-    /// Texts held for the stored attestations go (or fail) now.
-    fn trust_loaded(&mut self) {
-        self.attestations.loaded = true;
-        self.sync_queued();
+        let Some(c) = &self.community else {
+            return false;
+        };
+        let owner = self.attestations.fetched && c.acts_as_owner(&self.identity());
+        !self.attestations.answered && !owner && gossip::may_pause(c, channel)
     }
 
     /// Has each channel with something queued send what may go now.
@@ -388,7 +400,7 @@ impl Engine {
     /// somebody in charge. Not before the stored attestations have loaded: a
     /// text queued meanwhile is checked when it is sealed.
     pub(crate) fn waits_for_owner(&self, channel: Id) -> bool {
-        if !self.attestations.loaded {
+        if !self.attestations.answered {
             return false;
         }
         let (Some(trust), Some(c)) = (self.trust(), &self.community) else {
@@ -475,11 +487,8 @@ impl Engine {
     /// member could have heard: not before they joined.
     fn in_charge_seen(&self) -> Option<u64> {
         let c = self.community.as_ref()?;
-        let me = self.identity();
-        let joined = c.members.get(&me)?.joined_at;
-        let heard = self.attestations.heard();
-        let last = moderator_last_seen(c, &self.log, &heard, &me, self.now);
-        Some(last.unwrap_or(joined).max(joined))
+        let joined = c.members.get(&self.identity())?.joined_at;
+        Some(self.last_seen(c).unwrap_or(joined).max(joined))
     }
 
     /// When the trust could next change or an attestation is due (ms).
