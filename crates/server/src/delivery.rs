@@ -348,17 +348,15 @@ pub async fn expire_claims(pool: &PgPool) -> Result<Option<Duration>, ServerErro
 /// those of before its start too. While there are none it looks once an
 /// hour, for those a process that is gone since took.
 pub(crate) async fn forget_claims(app: Arc<crate::App>) {
-    let mut vacuumed = false;
+    // Twice, as the first time a long read may still hold on to old rows.
+    let mut clearings = 2;
     loop {
         let wait = match expire_claims(&app.pool).await {
             Ok(Some(left)) => left,
             Ok(None) => {
-                // Versions before 0.15 wrote the device itself, which stays
-                // in the table's file until its rows are cleared from it.
-                if !vacuumed {
-                    vacuumed = true;
-                    let vacuum = sqlx::raw_sql("VACUUM keyring_answers").execute(&app.pool);
-                    if let Err(e) = vacuum.await {
+                if clearings > 0 {
+                    clearings -= 1;
+                    if let Err(e) = clear_old_claims(&app.pool).await {
                         tracing::warn!(error = %e, "clearing who answered requests for keys from the table's file failed; the next start tries again");
                     }
                 }
@@ -371,9 +369,27 @@ pub(crate) async fn forget_claims(app: Arc<crate::App>) {
                 Duration::from_secs(60)
             }
         };
-        // Those that end about together go together.
-        tokio::time::sleep(wait.max(CLAIMS_FORGOTTEN_EVERY)).await;
+        // Those that end about together go together. None takes longer than a
+        // whole claim, also where the database's clock was set back.
+        let whole = Duration::from_secs(KEYRING_CLAIM_MINUTES as u64 * 60);
+        tokio::time::sleep(wait.clamp(CLAIMS_FORGOTTEN_EVERY, whole)).await;
     }
+}
+
+/// Clears what deleted claims leave behind. Versions before 0.15 wrote the
+/// device itself, which stays in the table's file until its rows are cleared
+/// from it, and as a sample in PostgreSQL's statistics, which an empty table
+/// never replaces.
+pub async fn clear_old_claims(pool: &PgPool) -> Result<(), ServerError> {
+    sqlx::raw_sql("VACUUM keyring_answers")
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "SELECT pg_clear_attribute_stats(current_schema()::text, 'keyring_answers', 'device_key', false)",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// What the row of `m` holds as its send id, which a unique index keeps to

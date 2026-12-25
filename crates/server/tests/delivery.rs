@@ -5387,6 +5387,43 @@ async fn nothing_stored_or_passed_on_says_who_sent_a_community_s_control_message
 }
 
 #[tokio::test]
+async fn no_statistics_name_a_device_that_answered() {
+    let (server, [_, (_, mut a)], channel, epoch) = two_readers().await;
+    for n in 1..=4u8 {
+        let request = a.send_as(channel, epoch, vec![n; 32], true).await.unwrap();
+        // As 0.14 noted it.
+        sqlx::query(
+            "INSERT INTO keyring_answers (space, message_id, device_key) VALUES (0, $1, $2)",
+        )
+        .bind(request as i64)
+        .bind(vec![n; 32])
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    }
+    let sampled = async || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_stats WHERE tablename = 'keyring_answers' AND attname = 'device_key'",
+        )
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+    };
+    for sql in [
+        "ANALYZE keyring_answers",
+        "DELETE FROM keyring_answers",
+        "ANALYZE keyring_answers",
+    ] {
+        sqlx::raw_sql(sql).execute(&server.pool).await.unwrap();
+    }
+    assert_eq!(sampled().await, 1);
+    moose_server::delivery::clear_old_claims(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(sampled().await, 0);
+}
+
+#[tokio::test]
 async fn a_claim_is_forgotten_within_seconds_of_its_end() {
     let (server, [(_, mut o), (_, mut a)], channel, epoch) = two_readers().await;
     // What earlier versions wrote there is cleared from the table's file.
