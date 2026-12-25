@@ -37,6 +37,7 @@ import init, {
   fork_winner,
   merge_fork,
   move_proof,
+  notice_answer,
   session_proof,
   recovery_order,
   device_starts,
@@ -12201,7 +12202,9 @@ async function noticesSeen(ids: number[]) {
   for (const id of ids) answeredNotices.add(id);
   push();
   try {
-    await refusal(await account("POST", "/v1/account/notices/seen", { ids }));
+    await proveSession();
+    const signature = notice_answer(keysOf(saved!).deviceSeed, location.hostname, JSON.stringify(ids));
+    await refusal(await account("POST", "/v1/account/notices/seen", { ids, signature }));
   } catch (error) {
     for (const id of ids) answeredNotices.delete(id);
     push();
