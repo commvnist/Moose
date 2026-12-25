@@ -304,6 +304,8 @@ export function HelpThem({ friend, home, onClose }: { friend: Friend; home: Home
   const [step, setStep] = useState<"how" | "wrote" | "code" | "unsure" | "done">("how");
   const [code, setCode] = useState("");
   const [told, setTold] = useState(true);
+  /// Their earlier request ended, and they asked again.
+  const [anew, setAnew] = useState(false);
   const { busy, error, run } = useTry();
   const title = `Help ${name} get back in`;
 
@@ -312,7 +314,7 @@ export function HelpThem({ friend, home, onClose }: { friend: Friend; home: Home
     setTold(answer.told);
     setStep("done");
   };
-  if (step === "done" || helping) {
+  if (step === "done" || (helping && !anew)) {
     return (
       <Dialog title={title} onClose={onClose} start="dialog">
         <div className="stack">
@@ -322,6 +324,11 @@ export function HelpThem({ friend, home, onClose }: { friend: Friend; home: Home
           </p>
           {!told && <p>The app couldn't write to {name} yet, so tell them some other way that somebody asked.</p>}
           <p className="muted">If you have any doubt until then, take it back.</p>
+          {step !== "done" && (
+            <button type="button" className="link" disabled={busy} onClick={() => setAnew(true)}>
+              {name} has a new code
+            </button>
+          )}
           {error && <Notice kind="error">{error}</Notice>}
           <FormEnd
             action="Done"

@@ -440,7 +440,7 @@ export class Helpers {
     if (response.status === 404 || response.status === 405) throw host.problem(`${name}'s server can't do this yet.`);
     await host.refusal(response);
     const { found } = (await response.json()) as { found: Found | null };
-    if (!found) throw host.problem(`${name} didn't choose you for this, or it was taken back since.`);
+    if (!found) throw host.problem(`${name} didn't choose you for this, or it was taken back since. If you were chosen just now, try again in a few minutes.`);
     let tie: string | undefined;
     const open = found.requests.find((r) => (tie = helper_tie(typed, address, r.id, r.key, r.proof)));
     if (!open || !tie) throw host.problem("No device asks with that code. Have it read to you again. If it still doesn't fit, someone may be in between: stop here.");

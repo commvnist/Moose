@@ -64,11 +64,12 @@ const ORDER = [
   "passkey-added",
   "passkey-removed",
   "new-sign-in",
+  // Someone's account may be given away for want of an answer.
+  "friends-wrote",
   "forgets-unvisited",
   "recovery-key",
   "recovery-key-gone",
   "friends-changed",
-  "friends-wrote",
   "friends-ended",
   "friends-few",
   "low-room",

@@ -8695,10 +8695,10 @@ test("a recovery key is asked for after the first message, ever more seldom but 
     await rey.getByLabel("What should people call you?").fill("Rey");
     await rey.getByLabel("Choose a password").fill("a ninth horse battery");
     await rey.getByRole("button", { name: "Join Quilting" }).click();
-    await expect(rey.getByRole("heading", { name: "Quilting", exact: true })).toBeVisible({ timeout: 60_000 });
+    await expect(box(rey)).toBeVisible({ timeout: 60_000 });
     const asks = keyNotice(rey);
     await rey.reload();
-    await expect(rey.getByRole("heading", { name: "Quilting", exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(box(rey)).toBeVisible({ timeout: 30_000 });
     await rey.waitForTimeout(1500);
     await expect(asks).toHaveCount(0);
     await send(rey, "a first patch");
@@ -8886,7 +8886,9 @@ test("a recovery key nobody saved is asked about in its last days, and then only
     await changesPassword(other, first, "a horse from elsewhere");
     await page.reload();
     // Behind what is more urgent.
-    await page.getByRole("region", { name: "Your password was changed" }).getByRole("button", { name: "It was me" }).click({ timeout: 30_000 });
+    for (const name of ["Your password was changed", "New sign-in"]) {
+      await page.getByRole("region", { name }).getByRole("button", { name: "It was me" }).click({ timeout: 30_000 });
+    }
     await expect(keyNotice(page)).toContainText("This device can't show your recovery key any more.", { timeout: 30_000 });
     const account = await settingsOf(page, "Recovery");
     await expect(account.getByText("The copy on this device can't be opened any more")).toBeVisible({ timeout: 30_000 });
@@ -12947,7 +12949,7 @@ test("in the apps the system's key store keeps a new device's key from its secon
     await quilting(page);
     expect((await lockOf(page))?.ways).toEqual(["account", "system"]);
     // The recovery key nobody saved came through it all.
-    expect(await keyBy(page, "correct horse battery")).toBe(recovery);
+    expect(await readsKey(page)).toBe(recovery);
 
     // What opens it is put back where the vault lost it.
     const { item } = (await lockOf(page))!;
@@ -14980,7 +14982,7 @@ async function verifiedFriends(page: Page, address: string, others: Record<strin
 }
 
 test("most of the friends someone chose give their account back after 7 days, and nobody else can take it so", async ({ browser }) => {
-  test.setTimeout(600_000);
+  test.setTimeout(900_000);
   const home = await homeAndRooks(browser, 150, "fr", undefined, true);
   const { page: quinn, origin, ruth, sql, restart } = home;
   const domain = new URL(origin).hostname;
@@ -14996,7 +14998,7 @@ test("most of the friends someone chose give their account back after 7 days, an
     await page.getByLabel("What should people call you?").fill(name);
     await page.getByLabel("Choose a password").fill("correct horse battery");
     await page.getByRole("button", { name: "Join Quilting" }).click();
-    await expect(page.getByRole("heading", { name: "Quilting", exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(box(page)).toBeVisible({ timeout: 60_000 });
     return page;
   };
   try {
@@ -15079,7 +15081,7 @@ test("most of the friends someone chose give their account back after 7 days, an
     const saysYes = async (page: Page, dialog: Locator) => {
       await dialog.getByLabel("Code").fill(code.toLowerCase().replaceAll("-", " "));
       await dialog.getByRole("button", { name: "It's Mira" }).click();
-      await expect(dialog.getByText("You said that it's Mira.")).toBeVisible({ timeout: 30_000 });
+      await expect(dialog).toContainText("You said that it's Mira.", { timeout: 30_000 });
       await dialog.getByRole("button", { name: "Done" }).click();
       await expect(page.getByRole("dialog")).toHaveCount(0);
     };
@@ -15100,6 +15102,7 @@ test("most of the friends someone chose give their account back after 7 days, an
     await chatsOn(mira).getByRole("button", { name: /^Ann/ }).click();
     await expect(mira.getByRole("log").getByText("Someone who says they're you asked me for help").first()).toBeVisible({ timeout: 30_000 });
     const again = await helps(ann);
+    await again.getByRole("button", { name: "Mira has a new code" }).click();
     await again.getByRole("button", { name: "We met" }).click();
     await saysYes(ann, again);
 
@@ -15264,7 +15267,14 @@ test("most of the friends someone chose give their account back after 7 days, an
     for (const page of three) {
       const dialog = await helps(page);
       await dialog.getByRole("button", { name: "We met" }).click();
-      await saysYes(page, dialog);
+      // Mira's keys are new, and a friend's app asks her home for them only
+      // every 5 minutes.
+      await expect(async () => {
+        await dialog.getByLabel("Code").fill(code);
+        await dialog.getByRole("button", { name: "It's Mira" }).click();
+        await expect(dialog).toContainText("You said that it's Mira.", { timeout: 5_000 });
+      }).toPass({ timeout: 330_000 });
+      await dialog.getByRole("button", { name: "Done" }).click();
     }
     homesTimeIsOver();
     for (const page of three) await later(page);
