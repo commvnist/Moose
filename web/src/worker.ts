@@ -14892,6 +14892,8 @@ function newAccount(
 const PROFILE_PADDED = 48 * 1024;
 /// A profile is read again after this long, when it is still wanted.
 const PROFILE_FRESH_MS = 10 * 60_000;
+/// How long the first of several profiles read waits for the others.
+const PROFILES_TOGETHER_MS = 100;
 /// People whose profile keys are kept at most; past it, the oldest go.
 const PROFILE_KEYS_KEPT = 5000;
 
@@ -15020,12 +15022,23 @@ async function readProfile(address: string) {
     // Saved, or its key replaced, since this was asked: the answer is older.
     if (profiles.get(address) !== before) return;
     profiles.set(address, { at: Date.now(), profile });
-    pushProfiles();
+    profilesCome();
   } catch {
     // Unreachable for now: asked again when next wanted.
   } finally {
     profileReads.delete(address);
   }
+}
+
+/// Tells the page of the profiles read lately, all in one go: a large
+/// community has a thousand, each push holds every one of them with its
+/// picture, and the page draws all their places again for each.
+let comingProfiles: ReturnType<typeof setTimeout> | null = null;
+function profilesCome() {
+  comingProfiles ??= setTimeout(() => {
+    comingProfiles = null;
+    if (saved) pushProfiles();
+  }, PROFILES_TOGETHER_MS);
 }
 
 function pushProfiles() {
