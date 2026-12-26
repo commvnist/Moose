@@ -35,6 +35,14 @@ doesn't exist.
   files.
 - **With large text** the list of members no longer cuts the name at the top of
   a conversation.
+- **A damaged file no longer holds up your messages.** Hidden data is taken out
+  beside everything else, and for a limited time. A file that takes longer counts
+  as one that can't be cleaned.
+- **An update never ends a call,** also one that begins while the update is being
+  installed. If you ask for an update during a call, the app asks again after it.
+- **Less stays in what you send.** The colour profile of a HEIC, AVIF, TIFF, GIF
+  or film no longer names what it was made for, and notes between MP3s that were
+  joined are mostly found.
 - **"Share again" after a dropped call** shares the screen and its sound every
   time, or says that it couldn't.
 
