@@ -270,7 +270,7 @@ async function savesKey(page: Page): Promise<string> {
   if (opened) await (await settingsOf(page, "Recovery")).getByRole("button", { name: "Save recovery key…" }).click({ timeout: 30_000 });
   const key = (await shown.locator("code.recovery-key").textContent({ timeout: 30_000 }))!;
   await shown.getByRole("button", { name: "I've saved it" }).click();
-  await shown.getByLabel("Last four characters").fill(key.replaceAll("-", "").slice(-4));
+  await shown.getByLabel("Last group of your key").fill(key.split("-").at(-1)!);
   await shown.getByRole("button", { name: "Done" }).click();
   await expect(shown).toHaveCount(0, { timeout: 30_000 });
   if (opened) await closeSettings(page);
@@ -9227,13 +9227,13 @@ test("a recovery key is asked for after the first message, ever more seldom but 
     await expect(rey.locator(".print-sheet")).toHaveCount(0);
 
     await shown.getByRole("button", { name: "I've saved it" }).click();
-    const last = shown.getByLabel("Last four characters");
+    const last = shown.getByLabel("Last group of your key");
     await last.fill("zzzz");
     await shown.getByRole("button", { name: "Done" }).click();
     await expect(shown.getByRole("alert")).toContainText("The key doesn't end like that.");
     await screen(rey, "81-key-typed");
     await expect(shown.locator("code.recovery-key")).toHaveCount(0);
-    await last.fill(key.replaceAll("-", "").slice(-4).toLowerCase());
+    await last.fill(key.slice(key.lastIndexOf("-")).toLowerCase());
     await shown.getByRole("button", { name: "Done" }).click();
     await expect(shown).toHaveCount(0, { timeout: 30_000 });
     await expect(asks).toHaveCount(0);

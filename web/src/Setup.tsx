@@ -400,9 +400,9 @@ function ShownKey({ screen, recovery, last, onClose }: { screen: Screen; recover
           else setError("The key doesn't end like that. Look at what you saved, or go back and save it again.");
         }}
       >
-        <p>Look at the key where you saved it, and type its last four characters.</p>
+        <p>Look at the key where you saved it, and type the last group of your key, after the last dash.</p>
         <label>
-          <span>Last four characters</span>
+          <span>Last group of your key</span>
           <input
             value={typed}
             onChange={(e) => {
