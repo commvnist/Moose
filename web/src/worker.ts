@@ -2722,7 +2722,7 @@ function connect(c: Conn) {
       // Closed to make room for others signing in, from anywhere: the
       // server is busy, not this network.
       const busy = closed.code === 1013 && !OWN_NETWORK.test(closed.reason);
-      void keepJoining(c, c.joining, busy, closedAnew.has(ws));
+      void keepJoining(c, c.joining, busy, closedAnew.has(ws) || closedUnstored.has(ws));
       return;
     }
     if (closedUnstored.has(ws) || closedForDoor.has(ws)) {
@@ -2777,9 +2777,10 @@ async function keepJoining(c: Conn, joining: NonNullable<Conn["joining"]>, busy:
   // looks here as if it were away: its card tells the two apart.
   const there = c.turnedAway || busy || (await isThere(c.host));
   if (c.joining !== joining || c.socket || c.closed) return;
+  const late = Date.now() >= joining.until;
   // Nothing is kept of a join that didn't start.
-  if (!there) return fail(c, shutOut(c.host) ? new ShutOut(c.host).message : `${serverName(c.host)} can't be reached right now. Try again later.`, "JOIN_WAITED");
-  if (Date.now() >= joining.until)
+  if (!there || (late && anew)) return fail(c, shutOut(c.host) ? new ShutOut(c.host).message : `${serverName(c.host)} can't be reached right now. Try again later.`, "JOIN_WAITED");
+  if (late)
     return fail(
       c,
       busy

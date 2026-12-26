@@ -2672,6 +2672,19 @@ test("a join begun again as the network changed doesn't speak of others joining"
   expect(closed).toBe(true);
   await expect.poll(() => connections(app, HUB), { timeout: 10_000 }).toBe(2);
   expect(await app.worker.evaluate((host) => (globalThis as any).inside.conns.get(host).screen.joinWaits ?? null, HUB)).toBe(null);
+  // Nor once its time went by asleep.
+  await app.worker.evaluate((host) => {
+    const g = globalThis as any;
+    g.inside.conns.get(host).joining.reject = ((reject) => (e: any) => {
+      g.ended = e.message;
+      reject(e);
+    })(g.inside.conns.get(host).joining.reject);
+    const now = Date.now;
+    Date.now = () => now() + 3 * 60_000;
+    dispatchEvent(new Event("online"));
+    g.sockets.findLast((s: any) => s.host === host).onclose({ code: 1006, reason: "" });
+  }, HUB);
+  await expect.poll(() => app.worker.evaluate(() => (globalThis as any).ended)).toBe("hub.example can't be reached right now. Try again later.");
 });
 
 test("a join closed for those signing in from everywhere says the server is busy, not that many join from the network", async ({
