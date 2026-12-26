@@ -2,7 +2,7 @@
 // picture large with the rest in a strip, or all of them the same size.
 // Without any picture it is a row of names, in the call's conversation.
 
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useCallback, useLayoutEffect, useRef, useState } from "react";
 import { sameList } from "../callState";
 import { ChevronDownIcon, ChevronUpIcon, MaximizeIcon, MinimizeIcon } from "../icons";
 import { Avatar } from "../ui/Avatar";
@@ -24,20 +24,8 @@ export const CallSide = memo(function CallSide({ where }: { where: string | null
   const place = useCall((v) => v.call?.place);
   const { hidden } = useView();
   const ref = useRef<HTMLDivElement>(null);
-  // What calls.css goes by on what holds this: whether the person writes
-  // there, and whether there are pictures to stand beside it.
-  useEffect(() => {
-    const pane = ref.current!.parentElement!;
-    const writing = () => pane.toggleAttribute("data-writing", !!document.activeElement?.closest(".composer"));
-    // Focus has no place yet while it moves.
-    const left = () => setTimeout(writing);
-    pane.addEventListener("focusin", writing);
-    pane.addEventListener("focusout", left);
-    return () => {
-      pane.removeEventListener("focusin", writing);
-      pane.removeEventListener("focusout", left);
-    };
-  }, []);
+  // What calls.css goes by on what holds this: whether there are pictures to
+  // stand beside it.
   useLayoutEffect(() => {
     ref.current!.parentElement!.toggleAttribute("data-pictures", pictured && !hidden);
   }, [pictured, hidden]);
