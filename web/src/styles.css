@@ -2844,7 +2844,6 @@ fieldset > .setting > span {
 }
 
 .shortcuts th {
-  white-space: nowrap;
   padding-right: var(--space-16);
 }
 
@@ -2857,6 +2856,9 @@ kbd {
   border-bottom-width: 2px;
   border-radius: var(--corner-6);
   background: var(--surface);
+  /* Each line of long ones is framed whole. */
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
 }
 
 /* Under a new password: why it won't do yet, or that it will. */
