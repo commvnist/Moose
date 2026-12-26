@@ -1,7 +1,7 @@
 // The app's window itself: where it opens, and what the person does and sees
 // around the page.
 
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -94,4 +94,24 @@ test("a page whose process ended is loaded anew, and asked about when it goes on
   await endsAndComesBack();
   expect(await asked()).toEqual(["Moose stopped working"]);
   await app.close();
+});
+
+test("the window goes with the theme chosen in the page, also from its next start on", async () => {
+  const dir = home();
+  const first = await launch(dir);
+  const theme = (app: ElectronApplication) =>
+    app.evaluate(({ BrowserWindow, nativeTheme }) => [nativeTheme.themeSource, BrowserWindow.getAllWindows()[0].getBackgroundColor().toLowerCase()]);
+  const canvas = readFileSync(path.resolve(import.meta.dirname, "../../web/src/tokens.css"), "utf8").match(/--canvas: light-dark\((#\w+), (#\w+)\)/)!;
+  await first.page.evaluate(() => localStorage.setItem("moose.appearance", JSON.stringify({ theme: "dark" })));
+  await first.page.reload();
+  await expect.poll(() => theme(first.app)).toEqual(["dark", canvas[2]]);
+  await first.app.close();
+
+  const again = await launch(dir);
+  expect(await theme(again.app)).toEqual(["dark", canvas[2]]);
+  await again.page.evaluate(() => (document.documentElement.dataset.theme = "light"));
+  await expect.poll(() => theme(again.app)).toEqual(["light", canvas[1]]);
+  await again.page.evaluate(() => delete document.documentElement.dataset.theme);
+  await expect.poll(() => again.app.evaluate(({ nativeTheme }) => nativeTheme.themeSource)).toBe("system");
+  await again.app.close();
 });

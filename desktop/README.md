@@ -70,7 +70,8 @@ key's press but not its release.
 Hardening: context isolation, the Chromium sandbox for every page, no Node
 in pages, a preload (`src/preload.cjs`) that gives pages only the mute key,
 link previews, the unread count, how long the computer wasn't used
-(`src/idle.js`) and the system's key store (below), each
+(`src/idle.js`) and the system's key store (below), takes the theme chosen in
+Settings › Appearance for the title bar and menus, each
 answered only for the app's own pages,
 no `<webview>`, the server's own content security
 policy on every app page, all permissions refused except writing to the

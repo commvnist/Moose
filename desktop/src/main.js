@@ -14,6 +14,7 @@ import {
   globalShortcut,
   ipcMain,
   Menu,
+  nativeTheme,
   net,
   powerMonitor,
   protocol,
@@ -169,6 +170,10 @@ let toldVersion = "";
 /// Where the window is, or was when it was last open.
 /** @type {import("./place.js").Place | null} */
 let place = null;
+/// Light or dark, as chosen in Settings › Appearance of the page that was
+/// open last: the title bar, menus and the app's other windows go with it.
+/** @type {"system" | "light" | "dark"} */
+let theme = "system";
 const statePath = () => path.join(app.getPath("userData"), "state.json");
 
 async function loadState() {
@@ -184,6 +189,7 @@ async function loadState() {
   if (typeof saved?.closeToTray === "boolean") closeToTray = saved.closeToTray && TRAY;
   if (typeof saved?.toldVersion === "string") toldVersion = saved.toldVersion;
   place = readPlace(saved?.window);
+  if (saved?.theme === "light" || saved?.theme === "dark") nativeTheme.themeSource = theme = saved.theme;
   const list = saved?.servers;
   servers = (Array.isArray(list) ? list : []).flatMap((origin) => {
     try {
@@ -201,7 +207,7 @@ async function loadState() {
 let saving = Promise.resolve();
 
 function saveState() {
-  const text = JSON.stringify({ servers, closeToTray, toldVersion, window: place });
+  const text = JSON.stringify({ servers, closeToTray, toldVersion, window: place, theme });
   saving = saving
     .then(() => writeFile(`${statePath()}.tmp`, text))
     .then(() => rename(`${statePath()}.tmp`, statePath()))
@@ -464,6 +470,7 @@ function openCheck() {
     minWidth: 360,
     minHeight: 420,
     title: "Check a server's website",
+    backgroundColor: ground(),
     autoHideMenuBar: true,
     show: false,
     webPreferences: {
@@ -520,6 +527,9 @@ const PAGE = {
   safeDialogs: true,
 };
 
+/// What a window has behind its page until that is drawn: `--canvas` of web/src/tokens.css.
+const ground = () => (nativeTheme.shouldUseDarkColors ? "#16161b" : "#ffffff");
+
 /// The windows accounts move in that are still to load, each with the one
 /// address it was opened for.
 /** @type {WeakMap<Electron.WebContents, string>} */
@@ -532,7 +542,7 @@ function guard(/** @type {Electron.WebContents} */ contents) {
     const [from, to] = [URL.parse(contents.getURL()), URL.parse(url)];
     if (from && to && frameName.startsWith("move:") && appOrigins.has(from.origin) && mayMove(from, to)) {
       appOrigins.add(to.origin);
-      return { action: "allow", overrideBrowserWindowOptions: { width: 900, height: 800, minWidth: 420, minHeight: 520, title: APP, webPreferences: PAGE } };
+      return { action: "allow", overrideBrowserWindowOptions: { width: 900, height: 800, minWidth: 420, minHeight: 520, title: APP, backgroundColor: ground(), webPreferences: PAGE } };
     }
     openOutside(url);
     return { action: "deny" };
@@ -652,6 +662,7 @@ async function pickScreen(/** @type {BrowserWindow} */ owner, /** @type {boolean
     width: 760,
     height: 560,
     title: "Share your screen",
+    backgroundColor: ground(),
     autoHideMenuBar: true,
     show: false,
     webPreferences: {
@@ -936,6 +947,7 @@ if (!app.requestSingleInstanceLock()) {
       ...boxFor(place, [main, ...others].map(({ workArea }) => workArea)),
       ...LEAST,
       title: APP,
+      backgroundColor: ground(),
       show: false,
       webPreferences: PAGE,
     });
@@ -995,6 +1007,14 @@ if (!app.requestSingleInstanceLock()) {
       })
       .then(({ response }) => (response === 0 ? reload() : app.quit()));
   };
+  nativeTheme.on("updated", () => win?.setBackgroundColor(ground()));
+  // Only the window's own page: one an account moves in is another server's, with a choice of its own.
+  ipcMain.handle("moose:theme", (event, /** @type {unknown} */ chosen) => {
+    if (event.sender !== win?.webContents || pageOrigin(event.senderFrame, event.sender.mainFrame, appOrigins) === null) return;
+    if (chosen === theme || (chosen !== "system" && chosen !== "light" && chosen !== "dark")) return;
+    nativeTheme.themeSource = theme = chosen;
+    saveState();
+  });
   const start = () => (servers.length ? `${servers[0]}/` : SETUP_URL);
   reveal = () => {
     if (!win) return open(start());

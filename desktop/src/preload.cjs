@@ -52,3 +52,12 @@ contextBridge.executeInMainWorld({
   },
   args: [() => void ipcRenderer.invoke("moose:to-front")],
 });
+
+// The theme chosen in Settings › Appearance (web/src/appearance.ts), for the
+// title bar, the menus and the app's other windows.
+addEventListener("DOMContentLoaded", () => {
+  const root = document.documentElement;
+  const tell = () => void ipcRenderer.invoke("moose:theme", root.dataset.theme ?? "system");
+  new MutationObserver(tell).observe(root, { attributes: true, attributeFilter: ["data-theme"] });
+  tell();
+});
