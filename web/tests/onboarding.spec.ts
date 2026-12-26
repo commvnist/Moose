@@ -3573,17 +3573,24 @@ test.describe.serial("a call in a community's voice channel", () => {
     await expect.poll(audible, { timeout: 30_000 }).toBe(1);
 
     // Where the connection breaks as she shares, nothing is wrong with her
-    // screen: she is told what happened, and one press shares it.
-    breaks = "owner";
-    await share.click();
-    await expect(ownerBar).toContainText("The call dropped, so your screen isn't shared.", { timeout: 30_000 });
-    await expect(ownerBar).toContainText("Connected", { timeout: 30_000 });
-    await screen(owner, "19a-share-dropped");
-    await ownerBar.getByRole("button", { name: "Share again" }).click();
-    await expect.poll(audible, { timeout: 30_000 }).toBe(2);
-    await expect(ownerBar.getByRole("alert")).toHaveCount(0);
-    await share.click();
-    await expect.poll(audible, { timeout: 30_000 }).toBe(1);
+    // screen: she is told what happened, and one press shares it, with its
+    // sound. Then with the screen's first picture late, which LiveKit waits
+    // for a second: only the sound is on its way as the connection breaks.
+    for (let i = 0; i < 3; i++) {
+      if (i > 0) await owner.evaluate(() => void (HTMLVideoElement.prototype.requestVideoFrameCallback = () => 0));
+      breaks = "owner";
+      await share.click();
+      await expect(ownerBar).toContainText("The call dropped, so your screen isn't shared.", { timeout: 30_000 });
+      await expect(ownerBar).toContainText("Connected", { timeout: 30_000 });
+      if (i === 0) await screen(owner, "19a-share-dropped");
+      await ownerBar.getByRole("button", { name: "Share again" }).click();
+      await expect.poll(audible, { timeout: 30_000 }).toBe(2);
+      await expect.poll(playing(adaScreen), { timeout: 30_000 }).toBe(true);
+      await expect(ownerBar.getByRole("alert")).toHaveCount(0);
+      await share.click();
+      await expect.poll(audible, { timeout: 30_000 }).toBe(1);
+      await expect(erin.getByRole("region", { name: "Video" })).toHaveCount(0, { timeout: 30_000 });
+    }
 
     // The call server never holds a frame key: none of the keys either
     // browser gave LiveKit is anywhere in the LiveKit server's memory, as

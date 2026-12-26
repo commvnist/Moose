@@ -298,6 +298,8 @@ interface Live {
   talkHeld: boolean;
   releaseTimer: ReturnType<typeof setTimeout> | null;
   showing: Showing;
+  /// The person is picking a screen, or it is on its way to the others.
+  startsSharing: Promise<unknown> | null;
   /// Joined again by itself, and not yet said to be back.
   returning: boolean;
   /// Set while this call is an automatic rejoin not yet connected.
@@ -592,6 +594,7 @@ export class Calls {
       talkHeld: false,
       releaseTimer: null,
       showing: { camera: false, sharing: false },
+      startsSharing: null,
       returning: rejoin !== null,
       rejoin,
       tries: new RejoinTries(rejoin?.attempt ?? 0),
@@ -979,19 +982,26 @@ export class Calls {
   /// window or tab; closing its picker shares nothing and is no error.
   async setSharing(on: boolean) {
     const live = this.live;
-    if (!live?.room || (on && (!live.state.canShareScreen || !canShareScreens))) return;
+    if (!live?.room || (on && (!live.state.canShareScreen || !canShareScreens || live.startsSharing))) return;
     if (!on) live.showing.sharing = false;
     const dropped = this.drops(live);
     try {
-      const shared = await live.room.localParticipant.setScreenShareEnabled(on, screenCapture(live.lk), screenPublish(live.lk));
-      if (on && shared) {
+      if (on) {
+        const starts = this.shareScreen(live, live.room);
+        live.startsSharing = starts;
+        const screen = await starts.finally(() => (live.startsSharing = null));
         live.showing.sharing = true;
         live.state.sharingStopped = false;
         // Stopped from the browser's own bar, or its window closed; a
         // connection that drops doesn't end the capture so.
-        shared.track?.mediaStreamTrack.addEventListener("ended", () => (live.showing.sharing = false), { once: true });
+        screen.addEventListener("ended", () => (live.showing.sharing = false), { once: true });
+      } else {
+        // Its sound may still be on its way.
+        await live.startsSharing?.catch(() => {});
+        await live.room.localParticipant.setScreenShareEnabled(false);
       }
     } catch (e) {
+      if (this.live !== live) return;
       const name = (e as Error).name;
       if (name !== "NotAllowedError" && name !== "AbortError") {
         console.error("the screen couldn't be shared", e);
@@ -1001,6 +1011,34 @@ export class Calls {
       }
     }
     this.roster(live);
+  }
+
+  /// Shares the screen the person picks, and its sound where there is one:
+  /// both or neither. LiveKit's own `setScreenShareEnabled` fails with the
+  /// first of the two, and still publishes the other, captured no more, once
+  /// a dropped connection is back: nobody sees it, and it passes for a screen
+  /// being shared.
+  private async shareScreen(live: Live, room: Room): Promise<MediaStreamTrack> {
+    const capture = screenCapture(live.lk);
+    const tracks = await live.lk.createLocalScreenTracks(capture);
+    const screen = tracks[0].mediaStreamTrack;
+    screen.contentHint = capture.contentHint;
+    const me = room.localParticipant;
+    // Ended while the person was choosing.
+    if (this.live !== live) {
+      for (const track of tracks) track.stop();
+      throw new Error("the call ended");
+    }
+    const publishing = tracks.map((track) => me.publishTrack(track, screenPublish(live.lk)));
+    try {
+      await Promise.all(publishing);
+    } catch (e) {
+      for (const track of tracks) track.stop();
+      await Promise.allSettled(publishing);
+      await Promise.allSettled(tracks.map((track) => me.unpublishTrack(track)));
+      throw e;
+    }
+    return screen;
   }
 
   async setCamera(on: boolean) {
