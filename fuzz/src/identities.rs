@@ -1,14 +1,14 @@
 //! Identity documents, device certificates, rotations and recovery changes.
 
 use moose_core::identity::{
-    KnownIdentity, device_starts, fork_winner, merge_fork, verify_device_certificate,
-    verify_document, verify_rotation,
+    Compared, Held, KnownIdentity, compare, device_starts, fork_winner, merge_fork,
+    verify_device_certificate, verify_document, verify_rotation,
 };
 use moose_core::keys::Purpose;
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, Signed};
 
-use crate::people::{self, people, person};
+use crate::people::{self, SPARE, people, person};
 use crate::reach::{reached, read};
 use crate::records::Records;
 
@@ -24,6 +24,7 @@ const KINDS: u8 = 5;
 pub fn identity(data: &[u8]) {
     let mut known: Option<KnownIdentity> = None;
     let mut documents: Vec<Signed> = vec![];
+    let (mut statements, mut changes): (Vec<Signed>, Vec<Signed>) = (vec![], vec![]);
     for (tag, bytes) in Records(data).take(16) {
         let mut signed = match tag % KINDS {
             SIGNED => Signed::decode(bytes).unwrap_or_default(),
@@ -46,6 +47,15 @@ pub fn identity(data: &[u8]) {
             ),
             ROTATION => people::rotation(&mut signed),
             RECOVERY => people::recovery_change(&mut signed),
+            _ => {}
+        }
+        match tag % KINDS {
+            ROTATION => statements.push(signed.clone()),
+            RECOVERY => changes.push(signed.clone()),
+            SIGNED => {
+                statements.push(signed.clone());
+                changes.push(signed.clone());
+            }
             _ => {}
         }
         if let Ok(document) = verify_document(&signed) {
@@ -85,6 +95,7 @@ pub fn identity(data: &[u8]) {
             let _ = (known.key_history(), known.document_is_current());
         }
     }
+    whose(&statements, &changes);
     for pair in documents.windows(2) {
         let (a, b) = (&pair[0], &pair[1]);
         let winner = fork_winner(a, b);
@@ -96,5 +107,42 @@ pub fn identity(data: &[u8]) {
             verify_document(&merged).expect("a merged document verifies");
             reached("merged");
         }
+    }
+}
+
+/// Whether a key seen is taken for that of someone known, by what a home and
+/// others say of it: never without a statement that moves the one to the
+/// other.
+fn whose(statements: &[Signed], changes: &[Signed]) {
+    let me = &people()[0];
+    let held = Held {
+        key: me.key.public(),
+        recovery: me.recovery.signing_key().public(),
+        changes: vec![],
+    };
+    for (n, by) in [
+        (0, &me.recovery),
+        (SPARE, &me.next_recovery),
+        (SPARE, &me.recovery),
+    ] {
+        let seen = Held {
+            key: people()[n].key.public(),
+            recovery: by.signing_key().public(),
+            changes: changes.to_vec(),
+        };
+        match compare(&held, &seen, statements, &[]) {
+            Compared::Same | Compared::Moved => {
+                let moves = statements.iter().any(|s| {
+                    pb::RotationStatement::decode(s.body.as_slice())
+                        .is_ok_and(|s| s.old_identity_key == held.key.to_vec())
+                });
+                assert!(n == 0 || moves, "another's key is taken for theirs");
+                reached(if n == 0 { "same person" } else { "moved on" });
+            }
+            Compared::Unsettled(keys) => assert!(!keys.is_empty()),
+            Compared::Differs => {}
+        }
+        let nobody = compare(&held, &seen, &[], &[held.key, seen.key]);
+        assert!(!matches!(nobody, Compared::Unsettled(_)), "asked for again");
     }
 }

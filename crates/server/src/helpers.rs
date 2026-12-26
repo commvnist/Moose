@@ -85,14 +85,8 @@ pub struct SetPut {
     pub order: String,
 }
 
-/// `PUT /v1/account/helpers`: this set takes the place of any other, by the
-/// recovery key's order. Requests under way end.
-pub async fn put(
-    extract::State(app): extract::State<Arc<App>>,
-    headers: HeaderMap,
-    Json(body): Json<SetPut>,
-) -> Result<StatusCode, Failure> {
-    let name = signed_in(&app.pool, &headers).await?;
+/// The set that `body` holds, and how many of it must agree.
+pub(crate) fn set_of(body: &SetPut) -> Result<(HelperSet, usize), Failure> {
     let slots = body.slots.iter().map(|slot| {
         Ok(Slot {
             token_hash: bytes(&slot.token)?,
@@ -107,9 +101,18 @@ pub async fn put(
         boxes: decode_b64(&body.boxes)?,
     };
     let needed = helpers::majority(set.slots.len()).filter(|_| set.is_whole());
-    let Some(needed) = needed else {
-        return Err(Failure::malformed());
-    };
+    Ok((set, needed.ok_or_else(Failure::malformed)?))
+}
+
+/// `PUT /v1/account/helpers`: this set takes the place of any other, by the
+/// recovery key's order. Requests under way end.
+pub async fn put(
+    extract::State(app): extract::State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<SetPut>,
+) -> Result<StatusCode, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    let (set, needed) = set_of(&body)?;
     let session = bearer_hash(&headers)?;
     let mut tx = app.pool.begin().await?;
     lock_account(&mut tx, &name, &headers).await?;
