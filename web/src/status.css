@@ -58,11 +58,13 @@
   flex: none;
 }
 
-.peer-status {
-  display: flex;
-  align-items: center;
-  gap: var(--space-4);
+.channel-header .peer-status {
   white-space: pre;
+}
+
+.peer-status > .status-mark {
+  display: inline-block;
+  margin-inline-end: var(--space-4);
 }
 
 .popover.status-panel {

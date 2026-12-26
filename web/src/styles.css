@@ -2117,6 +2117,17 @@ button.link.start {
     display: inline-flex;
     align-self: center;
   }
+
+  /* The header's icons go without their words, so its buttons fit beside
+     the name; screen readers still read the words. */
+  .channel-header .header-word {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
 }
 
 /* -- Home: friends and conversations ---------------------------------------- */
@@ -2494,10 +2505,16 @@ button.link.start {
   margin-left: 0;
 }
 
+.channel-bots .badge {
+  margin-right: var(--space-4);
+}
+
+/* Gives way before the channel's name does; whole in its tooltip. */
 .channel-bots {
-  display: inline-flex;
-  gap: var(--space-4);
-  align-items: center;
+  flex: 0 100 auto;
+  min-width: 5rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: var(--text-xs);
   line-height: var(--line-xs);
   white-space: nowrap;
@@ -2593,16 +2610,6 @@ button.link.start {
   .lock .icon {
     width: var(--icon-16);
     height: var(--icon-16);
-  }
-  /* The header's icons go without their words, so its buttons fit a
-     phone's width beside the name; screen readers still read the words. */
-  .channel-header .header-word {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
   }
 }
 

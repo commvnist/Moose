@@ -392,6 +392,10 @@ button.surface-item.active:hover:not(:disabled) {
     margin-left: calc(-1 * var(--space-12));
   }
 
+  .channel-header .icon-button + :is(.icon-button, .call-start:has(> .icon-button)) {
+    margin-left: calc(-1 * var(--space-8));
+  }
+
   .dialog-header {
     padding-block: var(--space-8);
   }
@@ -506,6 +510,39 @@ button.surface-item.active:hover:not(:disabled) {
 
   .call-control[aria-pressed="true"] {
     border-color: Highlight;
+  }
+}
+
+/* -- The bar over a conversation where it is narrow ---------------------------- */
+
+/* Too narrow for both, as with large text, the name has a line of its own and
+   the buttons the next, unless the window is too low to spare one. */
+@media (min-height: 31.25em) {
+  .channel-header:has(> .channel-title) {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .channel-title {
+    --both: 26rem;
+    flex-basis: clamp(0px, (var(--both) - 100%) * 999, 100%);
+  }
+}
+
+@media (max-width: 37.5em) {
+  .channel-title {
+    margin-right: 0;
+  }
+
+  /* What is always so makes way for the name. */
+  .channel-header > .lock {
+    display: none;
+  }
+
+  /* The way back stands on the name's line. */
+  .channel-title {
+    --both: 18rem;
+    max-width: calc(100% - var(--space-32));
   }
 }
 
