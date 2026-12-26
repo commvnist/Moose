@@ -191,7 +191,7 @@ test("why a version asked for didn't come is said after a call, not over it", as
     };
     /** @type {any} */ (updates.items()[0]).click();
     await calmed();
-    assert.deepEqual(shown, []);
+    assert.equal(shown.length, 0);
     state.busy = false;
     await calmed();
     assert.deepEqual(shown.map((one) => one.message), [message]);
@@ -204,7 +204,7 @@ test("what meets a call waits for its end, said once and one thing after the oth
   away.state.busy = true;
   for (let i = 0; i < 3; i++) /** @type {any} */ (away.updates.items()[0]).click();
   await calmed();
-  assert.deepEqual(shown, []);
+  assert.equal(shown.length, 0);
   away.state.busy = false;
   await calmed();
   assert.deepEqual(shown.map(({ message }) => message).filter((m) => m.includes("wasn't")), ["Moose 1.1.0 wasn't installed"]);
@@ -222,7 +222,7 @@ test("what meets a call waits for its end, said once and one thing after the oth
   state.window = {};
   updates.tell();
   await calmed();
-  assert.deepEqual(shown, []);
+  assert.equal(shown.length, 0);
   state.busy = false;
   await calmed();
   assert.deepEqual(shown.map(({ message }) => message), ["Moose 1.2.0 is ready"]);
@@ -278,7 +278,7 @@ test("nor is it said later that there was none, once a look by itself went well"
   state.window = {};
   updates.tell();
   await settled();
-  assert.deepEqual(shown, []);
+  assert.equal(shown.length, 0);
 });
 
 test("a look while another is under way doesn't put off the next", async () => {
