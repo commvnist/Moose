@@ -17,7 +17,7 @@ computers and Android have fixes of their own.
 
 - **Large communities are much quicker.** With hundreds of members and channels,
   a message, a reaction, a status or an upload no longer has the app draw every
-  row again, which takes it a third to a half of the time.
+  row again. Each now takes a third to a half of the time it did.
 - **Whom you're talking to stays readable on a phone.** The name at the top of a
   conversation comes first, at every text size. The rest gives way, and the
   lock that said the same in every conversation isn't shown on phones.
@@ -63,7 +63,8 @@ computers and Android have fixes of their own.
 - Messages go on while the window for saving a file is open.
 - An update may take its time on a slow connection, says before it downloads
   when there is no room for it, and installs when you ask for it.
-- The number of unread messages goes when you sign out.
+- The number of unread messages on the app's icon no longer stays behind when
+  you sign out or the page has to be loaded again.
 
 #### Android
 
