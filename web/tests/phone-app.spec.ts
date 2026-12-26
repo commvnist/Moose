@@ -5,10 +5,13 @@ import { readFileSync } from "node:fs";
 import { test, expect, type Page } from "@playwright/test";
 import type { Screen } from "../src/protocol";
 import { watchConsole } from "./console";
+import { CHROMIUM } from "./engine";
 import { baseScreen } from "./fake/screen";
 import { initSync, qr_svg } from "../src/wasm/moose_wasm.js";
 
 watchConsole();
+
+test.skip(!CHROMIUM, "the phone app's pages run in Android's WebView, which is Chromium");
 
 const LINK = "https://here.example/link#0123456789abcdef.0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
 

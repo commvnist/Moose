@@ -5,6 +5,7 @@
 import { test, expect, type Page } from "@playwright/test";
 import type { CallEvent, Channel, Member, Screen, View } from "../src/protocol";
 import { watchConsole } from "./console";
+import { MOBILE } from "./engine";
 import { permissionsOf } from "./fake/permissions";
 import { baseScreen } from "./fake/screen";
 
@@ -699,7 +700,7 @@ test("someone verified carries the mark in a call, by the key they have everywhe
 });
 
 test.describe("under a finger", () => {
-  test.use({ hasTouch: true, isMobile: true, viewport: { width: 360, height: 740 } });
+  test.use({ hasTouch: true, isMobile: MOBILE, viewport: { width: 360, height: 740 } });
 
   test("the middle of a small picture makes it large, and its name opens what is there for them", async ({ page }) => {
     const app = await open(page, screen, PLACE, { [ANA]: { name: "Ana Featherstone", address: "ana@here.example", identity: ANA } });

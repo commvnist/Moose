@@ -5,6 +5,7 @@ import { test, expect, type Page } from "@playwright/test";
 import { deflateSync, inflateSync } from "node:zlib";
 import { lookInto, Uncleanable, withoutHidden } from "../src/hidden";
 import { watchConsole } from "./console";
+import { CHROMIUM } from "./engine";
 
 watchConsole();
 
@@ -460,6 +461,7 @@ const plainOf = (page: Page, type: string) => (type === "image/gif" ? Buffer.fro
 const uses = (type: string) => type !== "image/gif";
 
 test("a colour profile keeps the numbers its picture is drawn by, and nobody's monitor, name or day", async ({ page }) => {
+  test.skip(!CHROMIUM, "without a screen Firefox draws no picture by its colour profile, and WebKit built for Linux few");
   for (const [type, { put, get }] of Object.entries(COLOURED)) {
     const plain = await plainOf(page, type);
     for (const version of [2, 4]) {
@@ -523,7 +525,8 @@ test("the colour profile of an AVIF or HEIC is written anew where it stands", as
   const plain = await seen(page, await avif(page), type);
   for (const version of [2, 4]) {
     const dirty = await avif(page, "avif", monitor([], version));
-    expect(await seen(page, dirty, type), "it is used").not.toBe(plain);
+    // As above, only Chromium draws by it here.
+    if (CHROMIUM) expect(await seen(page, dirty, type), "it is used").not.toBe(plain);
     const left = await cleans(page, dirty, type);
     expect([left.length, left.includes("GPS"), left.indexOf("ipma")]).toEqual([dirty.length, false, dirty.indexOf("ipma")]);
     const icc = room(left);

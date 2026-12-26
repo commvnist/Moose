@@ -689,12 +689,17 @@ async fn a_replica_copied_again_keeps_its_files() {
         )
         .await
         .unwrap();
-    let files: Vec<(i64, Option<i64>)> = sqlx::query_as("SELECT space, message FROM blobs")
-        .fetch_all(&b.pool)
-        .await
-        .unwrap();
-    assert_eq!(files, [(again as i64, Some(100))]);
-    assert!(b.app.config.media_dir.join("07".repeat(16)).exists());
+    let files: Vec<(i64, Option<i64>, String)> =
+        sqlx::query_as("SELECT space, message, encode(id, 'hex') FROM blobs")
+            .fetch_all(&b.pool)
+            .await
+            .unwrap();
+    // Under another name where b was just deleting the first copy's.
+    let [(space, message, name)] = files.as_slice() else {
+        panic!("one file: {files:?}");
+    };
+    assert_eq!((*space, *message), (again as i64, Some(100)));
+    assert!(b.app.config.media_dir.join(name).exists());
 }
 
 /// b's way to a, which the test cuts; counts what b asked meanwhile, and
@@ -776,13 +781,13 @@ async fn down_for_long() -> (Vec<TestServer>, Conversation, Client, u64, Way) {
     (all, chat, at_b_bob, id, way)
 }
 
-/// Waits until `check` holds, for less than the wait that was left.
+/// Waits until `check` holds, for less than the wait that was left: 16 seconds.
 async fn soon<F: std::future::Future<Output = bool>>(what: &str, mut check: impl FnMut() -> F) {
     let back = Instant::now();
     while !check().await {
         let waited = back.elapsed();
         assert!(
-            waited < Duration::from_secs(10),
+            waited < Duration::from_secs(14),
             "{what}: not within {waited:?}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;

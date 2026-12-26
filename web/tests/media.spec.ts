@@ -4,6 +4,7 @@
 import { test, expect, type Page } from "@playwright/test";
 import { cameraKind, lookInto, plainName, Uncleanable, type Cleaner, withoutHidden } from "../src/hidden";
 import { watchConsole } from "./console";
+import { CHROMIUM, FIREFOX, RECORDS, WEBKIT } from "./engine";
 
 watchConsole();
 
@@ -163,14 +164,16 @@ function film(picture: Buffer, { far = false, sizes = "stsz" } = {}) {
 }
 
 test("a film loses its places, times, maker and names, where they stand, and plays the same", async ({ page }) => {
+  test.skip(!CHROMIUM, "neither Firefox nor WebKit opens this film before it is cleaned either");
   const picture = await frame(page);
   for (const how of [{}, { far: true }, { sizes: "stz2" }]) {
     const dirty = film(picture, how);
+    const before = await seen(page, dirty, "video/mp4");
     const left = await clean(dirty, "video/mp4");
     for (const gone of [SECRET, "WHEN", "mebx", "GoPr", "appl", "cdsc"]) expect(left.includes(gone), gone).toBe(false);
     expect(left.length).toBe(dirty.length);
     expect(left.includes(picture)).toBe(true);
-    expect(await seen(page, left, "video/mp4")).toBe(await seen(page, dirty, "video/mp4"));
+    expect(await seen(page, left, "video/mp4")).toBe(before);
   }
   // So does a track of pictures that isn't the film itself: how much shows through, or a cover.
   for (const kind of ["auxv", "pict"]) {
@@ -224,17 +227,21 @@ test("what a car's camera hides after sound that isn't compressed goes, or the f
 });
 
 test("a browser's own recordings are cleaned and play the same", async ({ page }) => {
-  for (const type of ["video/webm", "video/mp4"]) {
+  test.skip(WEBKIT, RECORDS);
+  // Firefox built for Linux records no MP4.
+  for (const type of FIREFOX ? ["video/webm"] : ["video/webm", "video/mp4"]) {
     const plain = await recorded(page, type);
     const left = await clean(plain, type);
     expect(left.length, type).toBeGreaterThan(plain.length / 2);
     expect(await seen(page, left, type), type).toBe(await seen(page, plain, type));
     expect(await heard(page, left), type).toBe(await heard(page, plain));
-    if (type === "video/webm") expect([plain.includes("Chrome"), left.includes("Chrome")]).toEqual([true, false]);
+    const maker = FIREFOX ? "QTmuxingAppLibWebM" : "Chrome";
+    if (type === "video/webm") expect([plain.includes(maker), left.includes(maker)]).toEqual([true, false]);
   }
 });
 
 test("a WebM loses its title, time, tags, attachments and what isn't known", async ({ page }) => {
+  test.skip(WEBKIT, RECORDS);
   const size = (n: number) => cat(Buffer.from([0x10 | (n >>> 24)]), u32(n).subarray(1));
   const element = (id: string, ...body: Buffer[]) => cat(Buffer.from(id, "hex"), size(cat(...body).length), ...body);
   const long = Buffer.alloc(400, SECRET);
@@ -285,6 +292,7 @@ function waveOf(longer: Buffer, ...more: Buffer[]) {
 }
 
 test("sound loses its notes and sounds the same", async ({ page }) => {
+  test.skip(!CHROMIUM, "its sound is cut out of a recording as Chromium lays it out");
   await page.goto("/");
   const list = cat(text("LIST"), le32(SECRET.length), text(SECRET));
   expect((await clean(wave(list), "audio/wav")).equals(wave())).toBe(true);
@@ -666,6 +674,7 @@ test("a picture or a film that names the same place over and over is refused, or
 });
 
 test("a film or a sound damaged anywhere is refused or cleaned, and it ends", async ({ page }) => {
+  test.skip(WEBKIT, RECORDS);
   const kinds: [Buffer, string][] = [[film(await frame(page)), "video/mp4"], [await recorded(page, "video/webm"), "video/webm"], [wave(), "audio/wav"]];
   // Nothing in it is whole.
   await expect(clean(cat(u32(999), text("free")), "video/quicktime")).rejects.toBeInstanceOf(Uncleanable);

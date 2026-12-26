@@ -10,6 +10,9 @@ import path from "node:path";
 import { chromium, expect, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import { PORT } from "../playwright.config";
 import { watchConsole } from "./console";
+import { CALLS as NO_CALLS, CHROMIUM, started, WEBKIT } from "./engine";
+
+const ONE_ADDRESS = "Firefox and WebKit find every name below localhost at 127.0.0.1, and two servers here share a port";
 
 watchConsole();
 
@@ -111,15 +114,14 @@ http://127.0.0.1:${port + 10} {
 }
 
 test.use({
-  launchOptions: {
-    args: [
-      "--use-fake-ui-for-media-stream",
-      "--use-fake-device-for-media-stream",
-      "--ignore-certificate-errors",
-      "--host-resolver-rules=MAP hidden.localhost 127.0.0.1, MAP open.localhost 127.0.0.2",
-      "--disable-features=LocalNetworkAccessChecks",
-    ],
-  },
+  // Other engines find the names as the machine does, by its hosts file.
+  launchOptions: started([
+    "--use-fake-ui-for-media-stream",
+    "--use-fake-device-for-media-stream",
+    "--ignore-certificate-errors",
+    "--host-resolver-rules=MAP hidden.localhost 127.0.0.1, MAP open.localhost 127.0.0.2",
+    "--disable-features=LocalNetworkAccessChecks",
+  ]),
 });
 
 let calls: ChildProcess;
@@ -227,12 +229,14 @@ const plain = (page: Page) => {
 };
 
 test("people of a private server sign up, link a device, share files and calls, and get in after the link changed", async ({ browser }) => {
+  test.skip(WEBKIT, NO_CALLS);
   test.setTimeout(300_000);
   const setup = await hidden.run({ door: FIRST, private: true });
   expect(setup).toContain(`${hidden.origin}/${FIRST}/claim#`);
 
   const stranger = await (await browserOf(browser)).newPage();
-  await stranger.goto(hidden.origin);
+  // Firefox shows an empty answer as an error.
+  await stranger.goto(hidden.origin).catch(() => null);
   expect(await stranger.content()).not.toContain("Moose");
 
   const owners = await browserOf(browser);
@@ -376,6 +380,7 @@ async function direct([page, from]: [Page, string], [reader, whom]: [Page, strin
 }
 
 test("a friend elsewhere answers someone on a private server, hears of its new link, and two private servers' people talk", async ({ browser }) => {
+  test.skip(!CHROMIUM, ONE_ADDRESS);
   test.setTimeout(300_000);
   await Promise.all([hidden.stop(), open.stop()]);
   hidden = new Site("hidden.localhost", "127.0.0.1", PORT + 20);
@@ -473,6 +478,7 @@ async function changeKeys(page: Page) {
 }
 
 test("a friend whose checked keys changed hears the link again only once that is acknowledged, and a refusal after one's own change isn't the last word", async ({ browser }) => {
+  test.skip(!CHROMIUM, ONE_ADDRESS);
   test.setTimeout(300_000);
   await Promise.all([hidden.stop(), open.stop()]);
   hidden = new Site("hidden.localhost", "127.0.0.1", PORT + 20);
@@ -549,6 +555,7 @@ const ownDoor = (page: Page) =>
   );
 
 test("a server that isn't private shows no door, and someone from another server still gets in once it is", async ({ browser }) => {
+  test.skip(!CHROMIUM, ONE_ADDRESS);
   test.setTimeout(240_000);
   await Promise.all([hidden.stop(), open.stop()]);
   hidden = new Site("hidden.localhost", "127.0.0.1", PORT + 20);
@@ -652,6 +659,7 @@ async function anew(site: Site): Promise<Site> {
   return site === hidden ? new Site("hidden.localhost", "127.0.0.1", PORT + 20) : new Site("open.localhost", "127.0.0.2", PORT + 21);
 }
 test("an account moves its home from a private server to another one, signs in at the old one to have it back, and gets into both communities each time", async ({ browser }) => {
+  test.skip(!CHROMIUM, ONE_ADDRESS);
   test.setTimeout(300_000);
   hidden = await anew(hidden);
   open = await anew(open);
@@ -754,6 +762,7 @@ test("a webhook at a private server has the door in its address, and gets nowher
 });
 
 test("a file chosen while the server is away waits in the message, and goes with it once the server is back", async ({ browser }) => {
+  test.skip(!CHROMIUM, ONE_ADDRESS);
   test.setTimeout(180_000);
   open = await anew(open);
   const ada = await (await browserOf(browser)).newPage();
@@ -779,6 +788,7 @@ test("a file chosen while the server is away waits in the message, and goes with
 });
 
 test("with the app closed, a push from a private server shows, and a click on it opens the place it names", async ({ browser }) => {
+  test.skip(!CHROMIUM, "a push is handed over by Chromium's own tools");
   test.setTimeout(240_000);
   hidden = await anew(hidden);
   open = await anew(open);
@@ -959,6 +969,7 @@ test("the Android app's own line brings its pushes at once through Caddy, also o
 });
 
 test("a friend whose app is 0.15.2 and someone on a private server write each other", async ({ browser }) => {
+  test.skip(!CHROMIUM, ONE_ADDRESS);
   test.skip(!process.env.E2E_OLD_APP, "needs the web app of 0.15.2");
   test.setTimeout(240_000);
   hidden = await anew(hidden);
@@ -993,6 +1004,7 @@ test("a friend whose app is 0.15.2 and someone on a private server write each ot
 });
 
 test("a call goes through the web's port where a network lets out nothing else", async () => {
+  test.skip(!CHROMIUM, "a network without UDP is played by Chromium's switches");
   test.setTimeout(120_000);
   const server = spawn("sh", ["scripts/e2e-livekit.sh"], { env: { ...process.env, E2E_LIVEKIT_PORT: String(SHARED.calls), E2E_PORT: String(PORT + 22) }, stdio: "ignore" });
   const shared = new Site("shared.localhost", "127.0.0.3", PORT + 22, SHARED);

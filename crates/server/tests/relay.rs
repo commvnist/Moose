@@ -317,6 +317,8 @@ async fn a_device_reaches_its_conversation_through_its_home() {
     let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
     let id = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
     at_b_bob.space = id;
+    // As a copy is that is complete, but that the server doesn't serve yet.
+    b.app.spaces.forget(id).await;
 
     let opened = through_home(
         &mut at_b_bob,

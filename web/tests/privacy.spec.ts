@@ -8,9 +8,11 @@ import { checksOf, headline, type Facts } from "../src/protection";
 import type { KeyStoreState, Screen, SignedIn } from "../src/protocol";
 import { STRICT_CHOICES, strictOf } from "../src/strict";
 import { watchConsole } from "./console";
+import { NAMED } from "./engine";
 import { baseScreen } from "./fake/screen";
 
 watchConsole();
+test.use(NAMED);
 
 const shots = process.env.E2E_SHOTS;
 

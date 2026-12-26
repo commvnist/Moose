@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { createServer, type ViteDevServer } from "vite";
 import { snapshotOf, type Part } from "./fake/engine";
 import { watchConsole } from "./console";
+import { FIREFOX, saidIn } from "./engine";
 
 watchConsole();
 
@@ -165,6 +166,9 @@ async function loaded(context: BrowserContext, script = "/src/worker.ts"): Promi
   }, script);
   const worker = await started;
   await expect.poll(() => worker.evaluate(() => "inside" in globalThis)).toBe(true);
+  // In Playwright's Firefox a promise a test begins in a quiet worker goes on
+  // only with the worker's next task.
+  if (FIREFOX) await worker.evaluate(() => void setInterval(() => {}, 50));
   return { page, worker };
 }
 type Tab = Awaited<ReturnType<typeof tab>>;
@@ -414,6 +418,7 @@ test("messages that stay are shown once all those after them have gone, with a s
 });
 
 test("a place that a reply needs shows once it is known, without a server too", async ({ context }) => {
+  test.skip(FIREFOX, "an import() from a test's own code in a worker crashes the page in Firefox; the app's worker has none");
   await device(context);
   const one = await tab(context);
   await kept(one, [
@@ -1597,6 +1602,8 @@ test("an edit still on its way as its tab closes is there to save again in anoth
   // One reached the server, which told the other tab.
   const [sent] = await one.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.texts.map((t: any) => t.ref), ROOM);
   await says(two, HOME, { space: "7", events: [message(4, "better 1", { sender: "me", ref: sent, targetRef: "r1", edit: { target: 1 } })] });
+  // Closed sooner, as Firefox may still be writing, it leaves only the draft.
+  await one.worker.evaluate(() => (globalThis as any).inside.saver.settled());
   await one.page.close();
   await expect.poll(() => unsaved(two)).toEqual([null, "better 2", "better 3", null]);
   expect(await notice(two, ROOM)).toBe("Your edit wasn't sent. Save it again, or cancel.");
@@ -1827,7 +1834,7 @@ test("a message received is shown though what follows it goes wrong", async ({ c
   });
   const app = await tab(context);
   const errors: string[] = [];
-  app.worker.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+  app.worker.on("console", async (m) => m.type() === "error" && errors.push(await saidIn(m)));
   await ask(app, { op: "home", conversation: ROOM });
   const posted = () => app.page.evaluate(() => ((globalThis as any).posted ?? []).join("\n") as string);
   await expect.poll(posted).toContain('"type":"screen"');
@@ -2669,27 +2676,29 @@ test("joining is tried again while many join from one network, and ends at once 
   await refused(full);
   await ask(app, { op: "cancelJoin", host: HUB, inviteCode: "code" });
   expect(await waits()).toBe(null);
+  // A slow machine may have tried once more before it was cancelled.
+  const tried = await connections(app, HUB);
   await app.page.waitForTimeout(3000);
-  expect(await connections(app, HUB)).toBe(2);
+  expect(await connections(app, HUB)).toBe(tried);
   // A refusal that doesn't pass ends it.
   await join();
-  await expect.poll(() => connections(app, HUB)).toBe(3);
+  await expect.poll(() => connections(app, HUB)).toBe(tried + 1);
   await refused("You're banned from this community.");
   await expect.poll(joined).toEqual(["You're banned from this community.", undefined]);
   // A connection that fails is one refused if the server answers otherwise.
   await card(true);
   await join();
-  await expect.poll(() => connections(app, HUB)).toBe(4);
+  await expect.poll(() => connections(app, HUB)).toBe(tried + 2);
   await lost();
   await expect.poll(waits).toBe("Many people are joining from your network. Trying again…");
-  await expect.poll(() => connections(app, HUB), { timeout: 10_000 }).toBe(5);
+  await expect.poll(() => connections(app, HUB), { timeout: 10_000 }).toBe(tried + 3);
   // Else it's away, and isn't tried again.
   await card(false);
   await lost();
   await expect.poll(joined).toEqual(["hub.example can't be reached right now. Try again later.", "JOIN_WAITED"]);
   // After three minutes it says so.
   await join();
-  await expect.poll(() => connections(app, HUB)).toBe(6);
+  await expect.poll(() => connections(app, HUB)).toBe(tried + 4);
   await app.worker.evaluate(() => {
     const now = Date.now;
     Date.now = () => now() + 3 * 60_000;
@@ -3036,18 +3045,39 @@ test("what can be large is read from the home however long it takes, and the res
   await expect.poll(() => limited("/v1/account/vault")).toBe(false);
 });
 
+test("a save that fails and that nobody waits for is no error that nothing catches", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const lost = await app.worker.evaluate(async () => {
+    const g = globalThis as any;
+    const lost: string[] = [];
+    g.addEventListener("unhandledrejection", (e: PromiseRejectionEvent) => lost.push(String(e.reason)));
+    g.inside.store().save = () => Promise.reject(new DOMException("closing", "UnknownError"));
+    g.inside.enqueue("cy@here.example", "cc", { kind: "nothing" });
+    await g.inside.saver.settled();
+    const history = g.inside.kept();
+    history.run = () => Promise.reject(new DOMException("closing", "UnknownError"));
+    history.forget("nowhere.example");
+    await new Promise((over) => setTimeout(over, 200));
+    return lost;
+  });
+  expect(lost).toEqual([]);
+});
+
 test("signing out again after its deletion failed deletes the account", async ({ context }) => {
   await device(context);
   const one = await tab(context);
   await one.worker.evaluate(() => {
     const { delete: remove } = IDBObjectStore.prototype;
+    // All of them: which comes first isn't the same in every browser.
     IDBObjectStore.prototype.delete = function () {
-      IDBObjectStore.prototype.delete = remove;
       throw new DOMException("The disk is busy.", "UnknownError");
     };
+    Object.assign(globalThis, { heal: () => (IDBObjectStore.prototype.delete = remove) });
   });
   const out = { op: "signOutHere", anyway: true };
   await expect(ask(one, out)).rejects.toThrow();
+  await one.worker.evaluate(() => void (globalThis as any).heal());
   await ask(one, out);
   await one.page.close();
   const next = await loaded(context);

@@ -405,11 +405,12 @@ export function Messages({
     if (key !== pointed) setPointed(key);
   };
   // With a finger, a tap on a message shows what can be done with it, and
-  // another tap puts that away.
-  const touch = useRef(false);
+  // another tap puts that away. What pressed says whether it was one: WebKit
+  // may call the click after a finger a mouse's.
+  const pressed = useRef("");
+  const onPointerDown = (e: PointerEvent<HTMLElement>) => void (pressed.current = e.pointerType);
   const onClick = (e: MouseEvent<HTMLElement>) => {
-    touch.current = (e.nativeEvent as globalThis.PointerEvent).pointerType !== "mouse";
-    if (!touch.current || (e.target as Element).closest(CONTROL)) return;
+    if (pressed.current === "mouse" || (e.target as Element).closest(CONTROL)) return;
     if (!getSelection()?.isCollapsed) return;
     const key = rowAt(e.target);
     if (key !== null) log.current?.hold(key);
@@ -599,6 +600,7 @@ export function Messages({
         onKeyDown={onKeyDown}
         onFocus={onFocus}
         onBlur={onBlur}
+        onPointerDown={onPointerDown}
         onPointerOver={onPointerOver}
         onPointerLeave={() => setPointed(null)}
         onClick={onClick}

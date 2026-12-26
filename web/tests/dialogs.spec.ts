@@ -4,6 +4,7 @@
 import { test, expect, type Page } from "@playwright/test";
 import type { Channel, LockState, Member, Screen } from "../src/protocol";
 import { watchConsole } from "./console";
+import { readsClipboard, WEBKIT } from "./engine";
 import { baseScreen } from "./fake/screen";
 
 watchConsole();
@@ -505,7 +506,25 @@ test("an error in one of the worker's jobs doesn't fail the others", async ({ pa
   await logged;
 });
 
+test("a conversation opens by a press on it though the list is sorted anew meanwhile", async ({ page }) => {
+  const [bea, cho] = ["Bea", "Cho"].map((name) => ({ key: name, kind: "group", name, unread: false, mentions: 0, muted: false, other: null, blocked: null, gone: false }));
+  const listed = (...conversations: unknown[]) => ({ ...screen.home!, conversations }) as Screen["home"];
+  await open(page, { home: listed(bea, cho) });
+  await page.workers()[0].evaluate(() => postMessage({ type: "screen", change: { set: { atHome: true } } }));
+  const rows = page.getByRole("navigation", { name: "Conversations" }).getByRole("list").last().getByRole("button");
+  await expect(rows).toHaveText([/Bea/, /Cho/]);
+  const at = (await rows.first().boundingBox())!;
+  await page.mouse.move(at.x + at.width / 2, at.y + at.height / 2);
+  await page.mouse.down();
+  await page.workers()[0].evaluate((home) => postMessage({ type: "screen", change: { set: { home } } }), listed({ ...cho, unread: true }, bea));
+  await expect(page.locator(".channel.unread")).toHaveText(/Cho/);
+  await page.mouse.up();
+  await expect.poll(() => page.workers()[0].evaluate(() => (self as any).whole.filter((r: any) => r.op === "home"))).toEqual([{ op: "home", conversation: "Bea" }]);
+  await expect(rows).toHaveText([/Cho/, /Bea/]);
+});
+
 test("someone whose scanned code didn't match can't be marked as verified", async ({ page }) => {
+  test.skip(WEBKIT, "WebKit built for Linux has no camera");
   await page.addInitScript(() => {
     (globalThis as any).BarcodeDetector = class {
       detect = async () => [{ rawValue: "another person's" }];
@@ -612,7 +631,7 @@ test("people without a name yet are told apart in every list, and are someone ne
 });
 
 test("the text of a message that wasn't sent can be copied, as it reads", async ({ page, context }) => {
-  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await readsClipboard(context);
   const failed = { key: "k1", channel: 1, text: `can <@${me}> read this?`, files: [], failed: true, at: 1_700_000_000 };
   await open(page, {
     loaded: { 1: [] },

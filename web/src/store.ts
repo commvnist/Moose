@@ -3976,7 +3976,7 @@ export class History {
     for (const each of this.unkept.keys()) if (each.place.where === where) this.unkept.delete(each);
     for (const all of [this.unindexed, ...this.searching]) for (const each of all) if (each.place.where === where) all.delete(each);
     this.failed = this.failed.filter((each) => this.unkept.has(each));
-    void this.run("forget messages", async () => {
+    this.run("forget messages", async () => {
       await this.follow();
       await this.remove(IDBKeyRange.bound([where], [where, []]));
       await transaction(this.db, "readwrite", async (tx) => {
@@ -3987,7 +3987,7 @@ export class History {
         for (const kind of [NAMES, ANSWERS, LINKED, TIMED]) meta.delete(IDBKeyRange.bound([kind, where], [kind, where, []]));
       });
       await this.index.forget(where);
-    });
+    }).catch(() => undefined); // `run` says so
   }
 
   /// Drops every message: another account's, before one made here, which

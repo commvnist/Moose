@@ -41,6 +41,7 @@ import { Centered, Logo } from "./ui/Card";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
+import { useHeldOrder } from "./ui/heldOrder";
 import { useListsHere } from "./ui/listsHere";
 import { MoveTo, useMove } from "./ui/MoveTo";
 import { Notice, Told, orSay, quietly, say, wordsOf } from "./ui/Notice";
@@ -5284,6 +5285,7 @@ async function deleteMessage(m: ChatMessage, sender: string) {
 /// Friends, friend requests and conversations with friends.
 function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
   const [grouping, setGrouping] = useState(false);
+  const [conversations, holds] = useHeldOrder(home.conversations);
   const open = home.conversation;
   useTitle(open?.name ?? "Home", unreadCount(screen));
   const [pane, setPane] = useState<Pane>(open || openedLink.text ? "main" : "list");
@@ -5357,8 +5359,8 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
               </button>
             </span>
           </h3>
-          <ul>
-            {home.conversations.map((c) => (
+          <ul {...holds}>
+            {conversations.map((c) => (
               <li key={c.key} className="channel-row">
                 <button
                   className={`channel${open?.key === c.key ? " active" : ""}${c.unread && !c.muted ? " unread" : ""}${c.muted ? " quiet" : ""}`}

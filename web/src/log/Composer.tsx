@@ -560,8 +560,9 @@ export function Composer({
           type="submit"
           disabled={!maySend || waiting || wait > 0 || nothing}
           title={waiting ? undefined : "Send (Enter)"}
-          // The field keeps focus, and a phone its keyboard.
-          onPointerDown={(e) => e.preventDefault()}
+          // The field keeps focus, and a phone its keyboard. Not by the
+          // pointer's event: without that, WebKit makes no click of a tap.
+          onMouseDown={(e) => e.preventDefault()}
         >
           {waiting ? (
             "Sending after upload…"

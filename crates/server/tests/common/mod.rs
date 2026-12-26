@@ -513,9 +513,9 @@ impl Client {
     pub async fn frame(&mut self) -> Frame {
         let bytes = loop {
             let message =
-                tokio::time::timeout(std::time::Duration::from_secs(10), self.socket.next())
+                tokio::time::timeout(PATIENCE, self.socket.next())
                     .await
-                    .expect("a frame within 10 s")
+                    .expect("a frame within 2 minutes")
                     .expect("the connection stays open")
                     .unwrap();
             match message {

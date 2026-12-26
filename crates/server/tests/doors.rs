@@ -310,6 +310,11 @@ async fn a_private_server_tells_those_it_deals_with_its_door_and_is_reached_by_i
     front.set(|gate| gate.doors = vec![SECOND]);
     b = b.restart_with(private(SECOND)).await;
     until_checked(&b, "server: a.example waiting").await;
+    // Not before the test has seen that it is needed.
+    sqlx::query("UPDATE doors SET next_at = 1 << 40")
+        .execute(&b.pool)
+        .await
+        .unwrap();
     std::fs::create_dir_all(&config.media_dir).unwrap();
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     a = TestServer::start_listening(listener, pool, |c| *c = config).await;

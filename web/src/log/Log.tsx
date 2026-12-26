@@ -98,7 +98,7 @@ export function Log({
   children?: ReactNode;
   empty?: ReactNode;
   foot?: ReactNode;
-} & Pick<React.HTMLAttributes<HTMLDivElement>, "onKeyDown" | "onPointerOver" | "onPointerLeave" | "onClick" | "onFocus" | "onBlur" | "onCopy" | "onDragOver" | "onDrop">) {
+} & Pick<React.HTMLAttributes<HTMLDivElement>, "onKeyDown" | "onPointerDown" | "onPointerOver" | "onPointerLeave" | "onClick" | "onFocus" | "onBlur" | "onCopy" | "onDragOver" | "onDrop">) {
   const scroller = useRef<HTMLDivElement>(null);
   const space = useRef<HTMLDivElement>(null);
   const block = useRef<HTMLDivElement>(null);

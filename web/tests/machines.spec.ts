@@ -7,9 +7,11 @@ import { hostLines } from "../src/hostLines";
 import { heardState, putAway, stillAway, toTell, troubles } from "../src/host";
 import type { Action, Channel, HostState, Member, Role, Screen } from "../src/protocol";
 import { watchConsole } from "./console";
+import { NAMED } from "./engine";
 import { baseScreen } from "./fake/screen";
 
 watchConsole();
+test.use(NAMED);
 
 const at = (when: string) => Date.parse(when) / 1000;
 const well: HostState = {
