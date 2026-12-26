@@ -73,15 +73,16 @@ pub fn helper_token(seed: &str, owner: &str, address: &str) -> Result<String, Js
     Ok(b64(token.as_ref()))
 }
 
-/// A new request: JSON `{token, secret, key, code, tie, proof}`, the code for
-/// people alone, and the tie for this device.
+/// A new request, made at `asked` (Unix seconds): JSON `{token, secret, key,
+/// code, tie, proof}`, the code for people alone, and the tie for this device.
 #[wasm_bindgen]
-pub fn helper_request(address: &str) -> Result<String, JsError> {
+pub fn helper_request(address: &str, asked: f64) -> Result<String, JsError> {
     let address = Address::parse(address).map_err(err)?;
     let token = random_bytes::<32>();
     let (secret, key) = helpers::request_key();
     let code = helpers::new_code();
-    let tie = helpers::tie(&code, &address, &helpers::request_id(&token), &key)
+    let id = helpers::request_id(&token);
+    let tie = helpers::tie(&code, &address, &id, &key, asked as i64)
         .ok_or_else(|| JsError::new("a new code isn't one"))?;
     let made = json!({
         "token": b64(&token),
@@ -94,8 +95,8 @@ pub fn helper_request(address: &str) -> Result<String, JsError> {
     Ok(made.to_string())
 }
 
-/// The tie of the request `id` with `key` and `proof` for the account at
-/// `address`, where `typed` is its code; nothing where it isn't.
+/// The tie of the request `id`, made at `asked`, with `key` and `proof` for
+/// the account at `address`, where `typed` is its code; nothing where it isn't.
 #[wasm_bindgen]
 pub fn helper_tie(
     typed: &str,
@@ -103,10 +104,11 @@ pub fn helper_tie(
     id: &str,
     key: &str,
     proof: &str,
+    asked: f64,
 ) -> Result<Option<String>, JsError> {
     let address = Address::parse(address).map_err(err)?;
     let proof = key32(proof)?;
-    let tie = helpers::tie(typed, &address, &key32(id)?, &key32(key)?);
+    let tie = helpers::tie(typed, &address, &key32(id)?, &key32(key)?, asked as i64);
     Ok(tie
         .filter(|tie| helpers::proof(tie) == proof)
         .map(|tie| b64(tie.as_ref())))

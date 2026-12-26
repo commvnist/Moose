@@ -182,6 +182,7 @@ export function ChooseHelpers({ screen, home, recovery: given = "", onClose }: {
           {host} alone, if most of these friends use its website or have a password there that can be guessed.{" "}
           <strong>Don't choose anyone who runs {host}.</strong>
         </Notice>
+        <p className="muted">Friends whose app or server has a version before 0.16 can't help until it is updated.</p>
         <p className="muted">
           A stolen phone that is still signed in can stop your friends from helping. It can also remove them after 7 days, if you're signed
           in nowhere else.
@@ -479,7 +480,7 @@ export function AskFriends({ name: given, fixed, onDone, onBack, onStopped }: { 
       disabled={busy}
       onClick={() =>
         void (async () => {
-          const about = "The code is worth nothing then, and your friends have to say yes again to a new one.";
+          const about = "The code is worth nothing then, and what your friends said is gone. You can ask again with a new code, also for another account.";
           if (await ask({ title: "Stop asking your friends?", about, act: "Stop asking", keep: "Go on" })) await stop();
         })()
       }
@@ -585,12 +586,19 @@ export function AskFriends({ name: given, fixed, onDone, onBack, onStopped }: { 
         {asking.code}
       </p>
       <p role="status">
-        {asking.yes === 0
-          ? "Nobody has said yes yet."
-          : `${asking.yes} of the ${asking.needed} you need said yes.${asking.readyAt ? ` You get your account on ${day(asking.readyAt)} at the soonest.` : ""}`}
+        {asking.trouble !== null
+          ? `${asking.trouble} Your request goes on, and the code stays the same.`
+          : asking.yes === 0
+            ? "Nobody has said yes yet."
+            : `${asking.yes} of the ${asking.needed} you need said yes.${asking.readyAt ? ` You get your account on ${day(asking.readyAt)} at the soonest.` : ""}`}
       </p>
-      <p className="muted">They open your profile and choose “Help them get back in”. Have this page open while you call. You can close it in between: the code stays
-        the same.</p>
+      {asking.yes === 0 && asking.trouble === null && (
+        <p className="muted">Do friends hear that no device asks with this code? Press “Stop asking”, then ask again.</p>
+      )}
+      <p className="muted">
+        They open your profile and choose “Help them get back in”. Have this page open while you call. You can close it in between: the code
+        stays the same.
+      </p>
       <KeepsAsking asked />
       {error && <Notice kind="error">{error}</Notice>}
       {leave}
