@@ -1705,6 +1705,10 @@ pub struct Engine {
     /// key that links others, as that was drawn.
     names_key_due_at: Option<u64>,
     names_key_due_after: Option<KeyId>,
+    /// Whose keys put that off already, each of them once.
+    names_key_put_off_by: BTreeSet<PublicKey>,
+    /// The log's newest names key where this device lacks it.
+    newest_missing: Option<lost::Missing>,
     /// Since when this device has held no key of the names here, Unix ms.
     names_lacked_since: Option<u64>,
     /// The newest of them, where this device lacks it, and when it asks
@@ -1930,6 +1934,8 @@ impl Engine {
             names_key_telling: None,
             names_key_due_at: None,
             names_key_due_after: None,
+            names_key_put_off_by: BTreeSet::new(),
+            newest_missing: None,
             names_lacked_since: None,
             names_ask: None,
             anew: Vec::new(),
@@ -3244,6 +3250,7 @@ impl Engine {
     /// Frames to send, in order, and events to show, since the last call.
     pub fn take(&mut self) -> (Vec<Vec<u8>>, Vec<Event>) {
         // These follow from what was read and answered, which has no event.
+        self.look_for_names_key();
         self.note_names_lacked();
         self.plan_names_ask();
         let names = (

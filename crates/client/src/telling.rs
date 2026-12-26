@@ -91,8 +91,8 @@ pub(crate) fn text_channels(c: &Community) -> impl Iterator<Item = Id> + '_ {
 
 impl Engine {
     /// The names key this device is to tell: the newest of those this
-    /// identity made that no other key held opens; else the log's newest,
-    /// where it heard that from someone. Not one it is done with, nor the
+    /// identity made that no other key held opens; else the log's newest, or
+    /// the newest it holds, where it heard that from someone. Not one it is done with, nor the
     /// log's first, which every message carries.
     pub(crate) fn names_key_to_tell(&self) -> Option<KeyId> {
         let c = self.community.as_ref()?;
@@ -104,7 +104,7 @@ impl Engine {
             untold.partition(|id| names::recover(&self.keys.identity, id).is_some());
         let order = |id: &KeyId| c.names_steps.get(&names::check_of(id)).map(|s| s.order);
         let heard = self.names_key_telling.as_ref().map(|t| t.id);
-        let newest = |id: &KeyId| c.names_key_newest == Some(*id) && heard == Some(*id);
+        let newest = |id: &KeyId| self.is_newest_to_tell(id) && heard == Some(*id);
         let mine = mine.into_iter().max_by_key(order);
         mine.or_else(|| others.into_iter().find(newest))
     }
@@ -447,7 +447,7 @@ impl Engine {
         let c = self.community.as_ref();
         let step = c.and_then(|c| c.names_steps.get(&names::check_of(&id)));
         let fresh = step.is_some_and(|s| self.now < s.at.saturating_add(RELAY_DAYS * 86_400));
-        let newest = c.is_some_and(|c| c.names_key_newest == Some(id));
+        let newest = self.is_newest_to_tell(&id);
         let of_another = names::recover(&self.keys.identity, &id).is_none();
         if fresh
             && newest
@@ -462,6 +462,19 @@ impl Engine {
             self.plan_telling(least + random_below(most - least));
         }
         self.told_names_key(slot, id);
+    }
+
+    /// Whether `id` names the log's newest key, or where this device lacks
+    /// that one the newest it holds: a key nobody is told keeps no other from
+    /// being told on.
+    fn is_newest_to_tell(&self, id: &KeyId) -> bool {
+        let Some(c) = &self.community else {
+            return false;
+        };
+        let newest = c.names_key_newest;
+        let held = || c.names_key(&names::check(&self.names_keys.newest(c)?));
+        let lacked = newest.is_some_and(|id| self.names_keys.get(&id).is_none());
+        (if lacked { held() } else { newest }) == Some(*id)
     }
 
     fn is_others(&self, id: &KeyId) -> bool {
