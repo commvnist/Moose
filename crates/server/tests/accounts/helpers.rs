@@ -684,6 +684,53 @@ async fn only_the_recovery_key_sets_helpers_and_a_session_alone_drops_them_slowl
     assert_eq!(case.drops(None, None).await, 404);
 }
 
+/// As if the server hadn't run for the last `interval`, or had run a version
+/// that knows nothing of this.
+async fn off_for(case: &Case, interval: &str) {
+    let sql = "INSERT INTO server_alive (id, at) VALUES (1, now() - $1::interval)
+               ON CONFLICT (id) DO UPDATE SET at = EXCLUDED.at";
+    let pool = &case.server.pool;
+    sqlx::query(sql).bind(interval).execute(pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_time_the_server_did_not_run_is_added_to_the_seven_days() {
+    let day = 24 * 3600;
+    let case = case(4).await;
+    case.asks().await;
+    for slot in 0..3 {
+        assert_eq!(case.says(slot, "yes").await, 200);
+    }
+    // One day it ran, then eight not. The first to come is a friend's app.
+    case.later("9 days").await;
+    off_for(&case, "8 days").await;
+    assert_eq!(case.passes(0).await, 403);
+    let left = case.asks().await["ready_at"].as_u64().unwrap() - now();
+    assert!((6 * day - 60..=6 * day).contains(&left), "{left} s left");
+    case.later("5 days 23 hours").await;
+    assert_eq!(case.passes(0).await, 403);
+    case.later("1 hour").await;
+    assert_eq!(case.passes(0).await, 204);
+
+    // Friends whom a session alone removed, all or one.
+    for (slot, left) in [(None, 0), (Some(3), 3)] {
+        let case = self::case(4).await;
+        assert_eq!(case.drops(slot, None).await, 204);
+        case.later("9 days").await;
+        off_for(&case, "8 days").await;
+        moose_server::helpers::expire(&case.server.pool)
+            .await
+            .unwrap();
+        assert_eq!(case.held().await["set"], B64.encode(case.set.id));
+        let count = |held: Value| held["slots"].as_array().map(Vec::len);
+        assert_eq!(count(case.held().await), Some(4));
+        case.later("6 days").await;
+        let held = case.held().await;
+        assert_eq!(held["set"].is_null(), left == 0);
+        assert_eq!(count(held).unwrap_or(0), left);
+    }
+}
+
 #[tokio::test]
 async fn a_change_of_keys_address_or_recovery_key_ends_the_set() {
     // Changed keys.
