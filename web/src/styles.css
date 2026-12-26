@@ -3058,15 +3058,13 @@ kbd {
 }
 
 /* Over the open keyboard there is no room for one beside the conversation's
-   bar: it is back once the typing ends. */
-@media (max-width: 37.5em) and (max-height: 31.25em) {
-  .shell:has(.composer textarea:focus) {
-    grid-template-rows: auto minmax(0, 1fr);
-  }
+   bar: it is back once the typing ends (ui/writing.ts). */
+.shell:has(.composer[data-writing="low"]) {
+  grid-template-rows: auto minmax(0, 1fr);
+}
 
-  .shell:has(.composer textarea:focus) > .banner {
-    display: none;
-  }
+.shell:has(.composer[data-writing="low"]) > .banner {
+  display: none;
 }
 
 /* The first line of the Privacy and security page: what to do, if anything. */

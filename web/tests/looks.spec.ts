@@ -124,10 +124,88 @@ test.describe("under a finger", () => {
           await page.locator(".composer textarea").focus();
           const high = await page.locator(".channel-header").evaluate((e) => e.getBoundingClientRect().height);
           await page.setViewportSize({ width, height: 440 });
+          await expect(page.locator(".banner")).toBeHidden();
           await whole(page, `${size} at ${width}, over the keyboard`);
           expect(await page.locator(".channel-header").evaluate((e) => e.getBoundingClientRect().height), `${size} at ${width}: its height`).toBe(high);
         }
     });
+
+  // Each at the middle of what is pressed, with the notice's height between
+  // where it is and where it would go.
+  const PRESSED = { "the status in the rail": ".rail button[aria-label^='Your status']", "the way back": ".channel-header button:has(svg)", "a line of the conversation": ".messages .empty" };
+  for (const [what, selector] of Object.entries(PRESSED))
+    for (const way of ["a click", "a long press as the keyboard goes", "a tap"])
+      test(`${way} on ${what} beside the open keyboard reaches it, and the notice is back after it`, async ({ page }) => {
+        await page.setViewportSize({ width: 412, height: 480 });
+        await open(page, { atHome: true, recoveryState: "plain" }, talk(2, "Maren Holt"));
+        const banner = page.locator(".banner");
+        await expect(banner).toBeVisible();
+        await page.locator(".composer textarea").focus();
+        await expect(banner).toBeHidden();
+        const target = page.locator(selector).first();
+        await target.evaluate((e) => e.addEventListener("click", () => void ((globalThis as { hit?: true }).hit = true), { capture: true }));
+        const at = () => target.evaluate((e) => new Promise<number>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done(e.getBoundingClientRect().y)))));
+        const { x, y, width, height } = (await target.boundingBox())!;
+        const middle = [x + width / 2, y + height / 2] as const;
+        if (way === "a tap") await page.touchscreen.tap(...middle);
+        else {
+          const before = await at();
+          await page.mouse.move(...middle);
+          await page.mouse.down();
+          if (way !== "a click") {
+            await page.waitForTimeout(700);
+            // The line in the middle of what is left goes with the height.
+            if (selector !== PRESSED["a line of the conversation"]) await page.setViewportSize({ width: 412, height: 780 });
+          }
+          // Pressed, a button is a little smaller.
+          expect(Math.abs((await at()) - before), "how far it moved").toBeLessThan(2);
+          await expect(banner).toBeHidden();
+          await page.mouse.up();
+        }
+        await expect.poll(() => page.evaluate(() => (globalThis as { hit?: true }).hit)).toBe(true);
+        await expect(banner).toBeVisible();
+      });
+
+  test("a notice is back however the typing ends", async ({ page }) => {
+    await page.setViewportSize({ width: 412, height: 480 });
+    await open(page, { atHome: true, recoveryState: "plain" }, talk(2, "Maren Holt"));
+    const [banner, field] = [page.locator(".banner"), page.locator(".composer textarea")];
+    // Those of a call, which go by the same.
+    await page.locator(".conversation").evaluate((e) => e.insertAdjacentHTML("afterbegin", '<div class="call-people">In this call</div>'));
+    const typing = async (on: boolean) => {
+      for (const each of [banner, page.locator(".call-people")]) await expect(each).toBeVisible({ visible: !on });
+    };
+    await typing(false);
+    // A press that is cancelled, as by scrolling, and one whose release no page hears of.
+    for (const [type, buttons] of [["pointercancel", 0], ["pointermove", 0]] as const) {
+      await field.focus();
+      await typing(true);
+      await page.evaluate(() => {
+        document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, buttons: 1, pointerId: 7 }));
+        (document.activeElement as HTMLElement).blur();
+      });
+      await page.waitForTimeout(200);
+      await typing(true);
+      await page.evaluate(([type, buttons]) => void document.body.dispatchEvent(new PointerEvent(type, { bubbles: true, buttons, pointerId: 7 })), [type, buttons] as const);
+      await typing(false);
+    }
+    // The Tab key, backwards: past the last button Firefox goes on to its own.
+    await field.focus();
+    await typing(true);
+    for (let n = 0; n < 8 && (await page.evaluate(() => !!document.activeElement?.closest(".composer"))); n++) await page.keyboard.press("Shift+Tab");
+    await typing(false);
+    // The keyboard's own button: the field keeps the focus.
+    await field.focus();
+    await typing(true);
+    await page.setViewportSize({ width: 412, height: 780 });
+    await expect(banner).toBeVisible();
+    await expect(field).toBeFocused();
+    await page.setViewportSize({ width: 412, height: 480 });
+    await typing(true);
+    // The composer went with its conversation.
+    await page.evaluate(() => document.querySelector(".composer")!.remove());
+    await typing(false);
+  });
 
   test("a phone on its side keeps the bar on one line", async ({ page }) => {
     await page.setViewportSize({ width: 740, height: 360 });
