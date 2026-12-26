@@ -25,6 +25,15 @@ doesn't exist.
   same goes for a device removed from an account with very many removed.
 - **Nobody can list a device that is signed in to somebody else's account** on
   the same server.
+- **What you asked for and failed is said,** everywhere, and the control goes
+  back to what is so.
+- **The app opens by itself** once a part of it that didn't load can be had, or
+  the release that replaced it. A tab that opens during an update keeps its
+  files.
+- **With large text** the list of members no longer cuts the name at the top of
+  a conversation.
+- **"Share again" after a dropped call** shares the screen and its sound every
+  time, or says that it couldn't.
 
 ## [0.17.0] - 2026-12-26
 

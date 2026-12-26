@@ -11797,7 +11797,11 @@ async fn a_server_that_refuses_token_fetches_gets_texts_signed_in() {
     alice_peer.send(general, "older server").await;
     owner_peer.text(general, "older server").await;
     alice_peer.send(general, "still signed in").await;
-    assert_eq!(alice_peer.double.token_fetches, 1);
+    alice_peer.send(general, "and still").await;
+    // The first text asks, and the app itself once at a random moment of the
+    // hour, which may be now.
+    let asked = alice_peer.double.token_fetches;
+    assert!((1..=2).contains(&asked), "{asked}");
     assert_eq!(alice_peer.double.sealed_posts, 0);
     assert_eq!(sealed_texts(&server).await, 0);
 }
