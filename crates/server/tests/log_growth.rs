@@ -596,8 +596,14 @@ async fn new_identities_hold_up_only_other_newcomers() {
     let (next, change) = new_key(&owner.recovery, owner.id(), 2, 1, writer.now);
     writer.write(&next, change).await.unwrap();
 
-    // A restart reads who is new back.
+    // A restart reads who is new back, and when they wrote: at the time
+    // they were judged at, however long the test took since.
     let at = writer.now;
+    sqlx::query("UPDATE governance_log SET appended_at = least(appended_at, to_timestamp($1))")
+        .bind(at as f64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
     let server = server.restart().await;
     let writer = Writer {
         server: &server,

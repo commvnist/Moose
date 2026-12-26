@@ -832,6 +832,30 @@ async fn wrong_passwords_are_limited_per_name_and_network_and_starts_lock_no_one
     assert_eq!(password_login(&http, "owner", "pw").await.status, 200);
 }
 
+/// Whether a wrong password for "owner" from `address` is looked at, and not
+/// refused as one too many.
+async fn guess_is_taken(http: &mut Http, address: String) -> bool {
+    http.forwarded_for = Some(address);
+    let answer = password_login(http, "owner", "guess").await;
+    match answer.status {
+        401 => true,
+        429 => {
+            assert_eq!(answer.code(), "RATE_LIMITED");
+            false
+        }
+        other => panic!("{other}: {:?}", answer.body),
+    }
+}
+
+/// Guesses from fresh sites, `site` the next, until the name takes no more:
+/// one comes back every 36 seconds, so also in the middle of a slow test.
+async fn name_is_spent(http: &mut Http, site: &mut u32) {
+    while guess_is_taken(http, format!("2001:db8:{site:x}::1")).await {
+        *site += 1;
+    }
+    *site += 1;
+}
+
 #[tokio::test]
 async fn wrong_passwords_are_limited_per_site_and_per_name_across_networks() {
     let server = TestServer::start_configured(fresh_database().await, |c| {
@@ -848,44 +872,49 @@ async fn wrong_passwords_are_limited_per_site_and_per_name_across_networks() {
     http.forwarded_for = Some("10.3.0.1".into());
     let recovered = recovery_login(&http, "owner", &owner.recovery).await;
     assert_eq!(recovered.status, 200, "{:?}", recovered.body);
-    // Every /64 of one /56 spends the same 10 a minute.
-    for n in 0..10 {
-        http.forwarded_for = Some(format!("2001:db8:9:1{n:02x}::1"));
-        assert_eq!(password_login(&http, "owner", "guess").await.status, 401);
+    // Every /64 of one /56 spends the same 10 a minute, and what comes back
+    // while the guesses are made.
+    let started = std::time::Instant::now();
+    let mut n = 0;
+    while guess_is_taken(&mut http, format!("2001:db8:9:1{n:02x}::1")).await {
+        n += 1;
+        let most = 10 + started.elapsed().as_secs() / 6 + 1;
+        assert!(n <= most, "{n} wrong passwords from one /56");
     }
-    http.forwarded_for = Some("2001:db8:9:1ff::1".into());
-    let limited = password_login(&http, "owner", "guess").await;
-    assert_eq!(
-        (limited.status, limited.code()),
-        (429, "RATE_LIMITED"),
-        "an 11th wrong password from another /64 of the same /56"
-    );
+    assert!(n >= 10, "only {n} wrong passwords from one /56");
     // Across sites, the name takes only so many wrong passwords an hour.
-    let per_name = moose_server::account::WRONG_PASSWORDS_PER_NAME as usize;
-    for n in 10..per_name {
-        http.forwarded_for = Some(format!("2001:db8:{:x}::1", 0x100 + n));
-        assert_eq!(
-            password_login(&http, "owner", "guess").await.status,
-            401,
-            "guess {n}"
-        );
+    let per_name = moose_server::account::WRONG_PASSWORDS_PER_NAME as u64;
+    let mut site = 0x100;
+    while guess_is_taken(&mut http, format!("2001:db8:{site:x}::1")).await {
+        (n, site) = (n + 1, site + 1);
+        let most = per_name + started.elapsed().as_secs() / 36 + 1;
+        assert!(n <= most, "{n} wrong passwords for one name");
     }
-    http.forwarded_for = Some("2001:db8:ffff::1".into());
-    let limited = password_login(&http, "owner", "guess").await;
-    assert_eq!(
-        (limited.status, limited.code()),
-        (429, "RATE_LIMITED"),
-        "a wrong password past the name's share, from a fresh site"
-    );
+    assert!(n >= per_name, "only {n} wrong passwords for one name");
     // The right one too, or an answer would tell that it was right.
-    let there = password_login(&http, "owner", "pw").await;
-    assert_eq!(there.status, 429, "the right password, from a fresh site");
+    let mut refused = false;
+    for _ in 0..5 {
+        name_is_spent(&mut http, &mut site).await;
+        http.forwarded_for = Some(format!("2001:db8:{site:x}::2"));
+        site += 1;
+        refused = password_login(&http, "owner", "pw").await.status == 429;
+        if refused {
+            break;
+        }
+    }
+    assert!(refused, "the right password is taken from a fresh site");
     // Where the owner signed up or in before, a wrong one is answered alike,
     // and the right one still signs in.
     for before in ["10.1.0.1", "10.2.0.1", "10.3.0.1"] {
-        http.forwarded_for = Some(before.into());
-        let wrong = password_login(&http, "owner", "guess").await;
-        assert_eq!((wrong.status, wrong.code()), (429, "RATE_LIMITED"));
+        let mut taken = true;
+        for _ in 0..5 {
+            name_is_spent(&mut http, &mut site).await;
+            taken = guess_is_taken(&mut http, before.into()).await;
+            if !taken {
+                break;
+            }
+        }
+        assert!(!taken, "a wrong password from {before} is told apart");
         let right = password_login(&http, "owner", "pw").await;
         assert_eq!(right.status, 200, "{before}: {:?}", right.body);
     }
