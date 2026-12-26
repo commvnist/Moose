@@ -78,5 +78,7 @@ CREATE TABLE helper_given (
     request BYTEA NOT NULL,
     set_id BYTEA NOT NULL,
     slots SMALLINT[] NOT NULL,
+    -- What the device can have made of them.
+    recovery_key BYTEA NOT NULL,
     PRIMARY KEY (name, request)
 );

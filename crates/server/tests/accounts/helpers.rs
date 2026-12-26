@@ -336,8 +336,8 @@ async fn whoever_can_use_the_account_is_told_of_a_request_and_ends_it() {
         assert_eq!(case.says(0, "yes").await, 200, "{way}");
         // Not by calling off another way in.
         sqlx::query(
-            "INSERT INTO password_requests (name, device_key, record, wrapped, due_at)
-             VALUES ('owner', $1, '', '', now() + interval '3 days')",
+            "INSERT INTO password_requests (name, instead_of, device_key, record, wrapped, due_at)
+             VALUES ('owner', '', $1, '', '', now() + interval '3 days')",
         )
         .bind(case.owner.device.public().to_vec())
         .execute(&case.server.pool)
@@ -1210,4 +1210,84 @@ async fn in_no_order_of_steps_is_an_account_given_untold_or_to_an_older_request(
         walk.had,
         walk.taken_back
     );
+}
+
+/// Gone back to, 0.15.2 changes keys, signs in and deletes notices without
+/// knowing of friends. Each statement is as 0.15.2 writes it.
+#[tokio::test]
+async fn what_the_version_before_did_counts_for_friends() {
+    let given = "friends-given";
+    // Whether friends still can give the account back, whether what they were
+    // asked for goes on, and what the devices are told.
+    for (done, set, goes_on, told) in [
+        (vec![], true, true, vec![given]),
+        (
+            vec!["UPDATE identities SET recovery_key = sha256('new')"],
+            false,
+            false,
+            vec![],
+        ),
+        // Friends were dropped before.
+        (
+            vec![
+                "UPDATE helper_requests SET state = 'ended'",
+                "DELETE FROM helper_sets",
+                "UPDATE identities SET recovery_key = sha256('new')",
+            ],
+            false,
+            false,
+            vec![],
+        ),
+        // As `moosed accounts suspend` does.
+        (
+            vec!["UPDATE home_accounts SET suspended_at = now()"],
+            true,
+            false,
+            vec![given],
+        ),
+        (
+            vec!["UPDATE identities SET address = 'owner@elsewhere.example'"],
+            false,
+            false,
+            vec![given],
+        ),
+        (
+            vec![
+                "INSERT INTO account_sessions (token_hash, name, expires_at, device_key)
+                 VALUES (sha256('t'), 'owner', now() + interval '30 days', NULL)",
+            ],
+            true,
+            false,
+            vec![given],
+        ),
+        (
+            vec!["DELETE FROM account_notices WHERE name = 'owner'"],
+            true,
+            true,
+            vec![given],
+        ),
+    ] {
+        let mut case = case(3).await;
+        case.has_all_passed_on().await;
+        let earlier = "UPDATE account_sessions SET signed_in_at = signed_in_at - interval '7 days'";
+        for sql in [earlier].iter().chain(&done) {
+            sqlx::query(*sql).execute(&case.server.pool).await.unwrap();
+        }
+        // The second start finds nothing left to do.
+        for _ in 0..2 {
+            case.server = case.server.restart_with(|_| {}).await;
+        }
+        // Read from the tables, as one that is suspended is told nothing.
+        let found: (bool, bool, Vec<String>) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM helper_sets),
+                    EXISTS (SELECT 1 FROM helper_requests WHERE state <> 'ended'),
+                    ARRAY(SELECT kind FROM account_notices
+                          WHERE kind LIKE 'friends%' AND kind <> 'friends-changed')",
+        )
+        .fetch_one(&case.server.pool)
+        .await
+        .unwrap();
+        let told = told.into_iter().map(String::from).collect();
+        assert_eq!(found, (set, goes_on, told), "{done:?}");
+    }
 }

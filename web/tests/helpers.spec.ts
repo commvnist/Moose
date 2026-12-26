@@ -234,6 +234,10 @@ test("a yes whose answer was lost, or whom nobody could be told of, is made good
   await both.helpers.tend();
   expect(both.written).toEqual([]);
 
+  // Put back to 0.15.2, the home doesn't know the question.
+  const older = account([yes(1000, { confirmed: false })], {}, { answers: () => 405 });
+  await older.helpers.tend();
+  expect(older.helpers.screen().helping).toHaveLength(1);
   // A clear refusal takes it back.
   const refused = account([yes(1000, { confirmed: false })], {}, { answers: () => 404 });
   await refused.helpers.tend();
