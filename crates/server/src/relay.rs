@@ -48,6 +48,7 @@ use crate::gateway::{self, AssemblySlot, To, client_ip, now_seconds};
 use crate::identity::{self, Session};
 use crate::limits::Episodes;
 use crate::presence::Connected;
+use crate::spaces::Lookup;
 use crate::{App, community, peer};
 
 /// Relayed requests one home's network may send each second, and at once,
@@ -998,10 +999,11 @@ impl Relays {
             Err(e) => return Some(to.error(id, &ApiError::internal(), &e.to_string())),
         };
         // Only for a member, and refused as one not kept otherwise, so no
-        // account learns which conversations others here are in.
-        match self.app.spaces.get(space).await {
+        // account learns which conversations others here are in. A copy is
+        // said to be complete a moment before this process serves it.
+        match self.app.spaces.lookup(space).await {
             // It counts for them from now on: its hub is told the door.
-            Ok(Some(replica)) if replica.is_member(&self.session.identity).await => {
+            Ok(Lookup::Served(replica)) if replica.is_member(&self.session.identity).await => {
                 crate::doors::opened(&self.app, &replica, &self.session.identity).await;
             }
             Ok(_) => return Some(to.error(id, &not_kept(), "not a member of the replica")),
