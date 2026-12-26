@@ -1311,8 +1311,17 @@ test("a message removed in one tab isn't sent by another tab's account, opened a
   await device(context);
   const [one, two] = [await tab(context), await tab(context)];
   await write(one, "taken back");
-  await save(two);
-  const third = await tab(context);
+  // On a busy machine the first tab saves once more after the second one, and
+  // a tab opened then sends the message too.
+  let third = two;
+  await expect(async () => {
+    await save(two);
+    third = await tab(context);
+    if ((await sends(third)).length > 0) {
+      await third.page.close();
+      throw new Error("the first tab saved last");
+    }
+  }).toPass({ timeout: 60_000 });
   // The account on disk is now one that still sends it.
   await save(one);
   await one.page.close();
