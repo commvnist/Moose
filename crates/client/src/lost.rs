@@ -67,6 +67,10 @@ const NAMES_ASK_APART_MS: (u64, u64) = (5_000, 5 * 60 * 1000);
 /// what waits for it does.
 pub(crate) const KEY_WAIT_MS: u64 = 10 * 60 * 1000;
 
+/// For how long a member whose key never came in that time is taken for one
+/// who tells nobody theirs. They may have lost it with their only device.
+const KEPT_KEY_COUNTS_MS: u64 = 24 * 60 * 60 * 1000;
+
 /// The log's newest names key where this device lacks it.
 pub(crate) struct Missing {
     id: KeyId,
@@ -242,10 +246,15 @@ impl Engine {
 
     /// Whether the log's newest names key is here, with since when it isn't.
     pub(crate) fn look_for_names_key(&mut self) {
+        let (now, held) = (self.now_ms, &self.names_keys);
+        self.names_waited.retain(|id, since| {
+            held.get(id).is_none() && now < *since + KEY_WAIT_MS + KEPT_KEY_COUNTS_MS
+        });
         let Some(id) = self.newest_names_key_lacked() else {
             self.newest_missing = None;
             return;
         };
+        self.names_waited.entry(id).or_insert(now);
         if self.newest_missing.as_ref().is_some_and(|m| m.id == id) {
             return;
         }
@@ -266,19 +275,38 @@ impl Engine {
             .is_some_and(|m| self.now_ms >= m.until() || self.is_of_who_keeps_keys(&m.id))
     }
 
-    /// Whether the member who named `id` named another before that never
-    /// came here, though it had time to.
+    /// A connection is there again: only then does the wait for a names key
+    /// go on.
+    pub(crate) fn names_keys_may_come(&mut self) {
+        let Some(away) = self.names_away.take() else {
+            return;
+        };
+        let now = self.now_ms;
+        let newest = self.newest_missing.as_mut().map(|m| &mut m.since);
+        for since in self.names_waited.values_mut().chain(newest) {
+            if *since + KEY_WAIT_MS > away {
+                *since += now.saturating_sub(away.max(*since));
+            }
+        }
+    }
+
+    /// Whether the member who named `id` named another that never came here,
+    /// though this device waited for it for as long as one has to come. Two
+    /// named while it was away say nothing.
     fn is_of_who_keeps_keys(&self, id: &KeyId) -> bool {
         let Some(c) = &self.community else {
             return false;
         };
-        let by = c.names_steps.get(&names::check_of(id)).map(|s| s.by);
-        let now = self.server_clock.at(self.now);
-        c.names_steps.values().any(|s| {
-            Some(s.by) == by
-                && s.id != *id
-                && s.at.saturating_add(KEY_WAIT_MS / 1000) <= now
-                && self.names_keys.get(&s.id).is_none()
+        let by = |id: &KeyId| c.names_steps.get(&names::check_of(id)).map(|s| s.by);
+        let (Some(member), now) = (by(id), self.now_ms) else {
+            return false;
+        };
+        self.names_waited.iter().any(|(waited, since)| {
+            let ended = since + KEY_WAIT_MS;
+            waited != id
+                && (ended..ended + KEPT_KEY_COUNTS_MS).contains(&now)
+                && self.names_keys.get(waited).is_none()
+                && by(waited) == Some(member)
         })
     }
 

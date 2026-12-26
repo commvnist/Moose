@@ -1716,6 +1716,11 @@ pub struct Engine {
     names_key_put_off_by: BTreeSet<PublicKey>,
     /// The log's newest names key where this device lacks it.
     newest_missing: Option<lost::Missing>,
+    /// The names keys this device lacks that it saw as the log's newest, with
+    /// since when it waits for each (ms).
+    names_waited: BTreeMap<KeyId, u64>,
+    /// Since when (ms) it had no connection by which they could come.
+    names_away: Option<u64>,
     /// Since when this device has held no key of the names here, Unix ms.
     names_lacked_since: Option<u64>,
     /// The newest of them, where this device lacks it, and when it asks
@@ -1943,6 +1948,8 @@ impl Engine {
             names_key_due_after: None,
             names_key_put_off_by: BTreeSet::new(),
             newest_missing: None,
+            names_waited: BTreeMap::new(),
+            names_away: Some(0),
             names_lacked_since: None,
             names_ask: None,
             anew: Vec::new(),
@@ -3749,6 +3756,7 @@ impl Engine {
         // An announcement may have been missed while away.
         self.unclaimable.clear();
         self.signed_in = false;
+        self.names_away.get_or_insert(self.now_ms);
         self.door.clear();
         self.online.clear();
         self.voice.clear();
@@ -6479,6 +6487,7 @@ impl Engine {
     /// Goes on signing in, once nothing of the groups held is needed.
     fn ready_on(&mut self, ready: pb::Ready) {
         self.signed_in = true;
+        self.names_keys_may_come();
         self.hub_clears = ready.message_timer;
         self.max_file = ready.max_file;
         self.door = ready.door;

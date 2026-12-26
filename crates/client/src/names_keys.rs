@@ -1794,6 +1794,95 @@ fn a_key_is_told_on_though_a_newer_one_is_told_nobody() {
 }
 
 #[test]
+fn two_keys_named_while_this_device_was_away_say_nothing_of_who_named_them() {
+    let wait = crate::lost::KEY_WAIT_MS;
+    let ready = |r: &mut Read| {
+        r.e.signed_in = true;
+        r.e.names_keys_may_come();
+        r.e.look_for_names_key();
+    };
+    let (mut r, bob) = (Read::owned(), SigningKey::generate());
+    r.admit(&bob);
+    let first = r.first;
+    ready(&mut r);
+    // While it is away, or before it heard anything of them.
+    r.e.disconnected();
+    names_untruly(&mut r, &bob, 1, &[first], false);
+    r.e.set_time(r.e.now_ms + 2 * wait);
+    names_untruly(&mut r, &bob, 2, &[first], false);
+    ready(&mut r);
+    assert!(!r.e.newest_never_came());
+
+    // Waited for here, the second one counts, but not for good.
+    r.e.set_time(r.e.now_ms + wait);
+    assert!(r.e.newest_never_came());
+    names_untruly(&mut r, &bob, 3, &[first], false);
+    assert!(r.e.newest_never_came());
+    r.e.set_time(r.e.now_ms + 3 * 24 * 60 * 60 * 1000);
+    names_untruly(&mut r, &bob, 4, &[first], false);
+    assert!(!r.e.newest_never_came());
+}
+
+#[test]
+fn long_chains_of_one_members_keys_push_out_none_that_opens_names() {
+    // Each with the names there under keys of others, or only their own.
+    for over_others in [false, true] {
+        let (mut r, bob) = (Read::owned(), SigningKey::generate());
+        r.admit(&bob);
+        let real = r.step("plans");
+        let mut given = vec![real];
+        for chain in 0..names::MAX_OLDER + 1 {
+            let mut held = match over_others {
+                true => NamesKeys::of(r.log(), [r.first]),
+                false => NamesKeys::default(),
+            };
+            for n in 0..3 {
+                let (key, step) = names::next_step(&bob, r.log(), &held);
+                let mut name = nickname(&bob, &format!("Bob {chain} {n}"));
+                if n == 2 {
+                    names::seal_change(&mut name, &key, true);
+                }
+                r.write(&bob, name, Some(step));
+                held = NamesKeys::of(r.log(), [key]);
+            }
+            given.extend(held.roots());
+        }
+        given.reverse();
+        let held = NamesKeys::of(r.log(), given);
+        assert_eq!(held.roots().len(), names::MAX_OLDER + 2);
+        let owner = r.owner_key();
+        let (key, step) = names::next_step(&owner, r.log(), &held);
+        assert_eq!(step.older.len(), names::MAX_OLDER);
+        let mut change = channel("news");
+        names::seal_change(&mut change, &key, true);
+        r.write(&owner, change, Some(step));
+        assert!(NamesKeys::of(r.log(), [key]).holds(&real), "{over_others}");
+    }
+}
+
+#[test]
+fn a_member_without_names_under_their_key_has_a_place_beside_one_with_many_keys() {
+    let (mut r, bob, carol) = (
+        Read::owned(),
+        SigningKey::generate(),
+        SigningKey::generate(),
+    );
+    r.admit(&bob);
+    r.admit(&carol);
+    let theirs = part(&mut r, &carol, "Cy");
+    for n in 0..2 * names::MAX_OLDER {
+        part(&mut r, &bob, &format!("Bob {n}"));
+    }
+    let (key, step) = names::next_step(&r.owner_key(), r.log(), &r.e.names_keys);
+    let owner = r.owner_key();
+    let mut change = channel("news");
+    names::seal_change(&mut change, &key, true);
+    r.write(&owner, change, Some(step));
+    let next = NamesKeys::of(r.log(), [key]);
+    assert!(next.holds(&theirs) && next.holds(&r.first));
+}
+
+#[test]
 fn many_keys_that_open_nothing_push_out_none_that_opens_names() {
     let (mut r, bob) = (Read::owned(), SigningKey::generate());
     r.admit(&bob);

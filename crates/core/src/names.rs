@@ -19,7 +19,7 @@
 //! The replay never judges sealed values: [`shown`] applies the display
 //! rules, so apps of every version agree on what the log holds.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -198,15 +198,61 @@ impl NamesKeys {
         roots
     }
 
-    /// Those held that no other one held opens, the one that opens the most
-    /// before the others: a member who names many that open nothing pushes
-    /// out none that opens names.
-    fn most_first(&self, log: &Community) -> Vec<NamesKey> {
-        let mut roots = self.roots.clone();
-        let opens = |key: &NamesKey| NamesKeys::of(log, [*key]).keys.len();
-        let named = |key: &NamesKey| log.names_steps.get(&check(key)).map(|s| s.order);
-        roots.sort_by_cached_key(|key| std::cmp::Reverse((opens(key), named(key))));
-        roots
+    /// The keys the next one links: those held that no other one held opens,
+    /// or [`MAX_OLDER`] of them. First comes whichever opens the most names
+    /// that those before it don't, then, where none opens any more, the next
+    /// of whoever made the fewest of those before. So a member who names many
+    /// keys, or long chains of them, pushes out none that opens names, nor
+    /// another member's.
+    fn to_link(&self, log: &Community) -> Vec<NamesKey> {
+        struct Root {
+            key: NamesKey,
+            by: Option<PublicKey>,
+            opens: usize,
+            names: BTreeSet<usize>,
+            named: Option<usize>,
+        }
+        let names = names_under(log);
+        let roots = self.roots.iter().map(|key| {
+            let (step, opened) = (
+                log.names_steps.get(&check(key)),
+                NamesKeys::of(log, [*key]).keys,
+            );
+            let by = step.map(|s| s.by);
+            let opens = |(_, (under, whose)): &(usize, &(Check, Option<PublicKey>))| {
+                // Anyone can put a name of their own under a key of theirs.
+                opened.contains_key(under) && (whose.is_none() || *whose != by)
+            };
+            Root {
+                key: *key,
+                by,
+                opens: opened.len(),
+                names: names
+                    .iter()
+                    .enumerate()
+                    .filter(opens)
+                    .map(|(n, _)| n)
+                    .collect(),
+                named: step.map(|s| s.order),
+            }
+        });
+        let mut roots: Vec<Root> = roots.collect();
+        let (mut linked, mut makers) = (Vec::new(), Vec::new());
+        let mut open = BTreeSet::new();
+        while linked.len() < MAX_OLDER {
+            let next = roots.iter().enumerate().max_by_key(|(_, root)| {
+                let made = makers.iter().filter(|by| **by == root.by).count();
+                let more = root.names.difference(&open).count();
+                (more, std::cmp::Reverse(made), root.opens, root.named)
+            });
+            let Some(root) = next.map(|(n, _)| n).map(|n| roots.swap_remove(n)) else {
+                break;
+            };
+            open.extend(root.names);
+            makers.push(root.by);
+            linked.push(root.key);
+        }
+        linked
     }
 
     /// The key that opens `sealed`, by the check it starts with.
@@ -224,6 +270,21 @@ impl NamesKeys {
     }
 }
 
+/// The key each sealed name in `log` is under now, by its check, with the
+/// member whose own name it is.
+fn names_under(log: &Community) -> Vec<(Check, Option<PublicKey>)> {
+    let categories = log.categories.values().map(|c| &c.sealed_name);
+    let channels = log.channels.values();
+    let channels = channels.flat_map(|c| [&c.sealed_name, &c.sealed_topic]);
+    let shared = [&log.sealed_name].into_iter().chain(categories);
+    let shared = (shared.chain(channels)).chain(log.roles.values().map(|r| &r.sealed_name));
+    let members = log.members.iter();
+    let members = members.map(|(who, m)| (&m.sealed_nickname, Some(*who)));
+    let all = shared.map(|sealed| (sealed, None)).chain(members);
+    all.filter_map(|(sealed, whose)| Some((*sealed.first_chunk::<CHECK>()?, whose)))
+        .collect()
+}
+
 /// A new key by `identity` for the names `log` is given from the next entry
 /// on, and the step that names it, linking what `held` holds.
 pub fn next_step(
@@ -232,7 +293,7 @@ pub fn next_step(
     held: &NamesKeys,
 ) -> (NamesKey, pb::NamesKeyStep) {
     let (key, id) = new_key(identity);
-    let linked = held.most_first(log).into_iter().take(MAX_OLDER);
+    let linked = held.to_link(log).into_iter();
     let older = linked
         .filter_map(|older| {
             Some(pb::OlderKey {
