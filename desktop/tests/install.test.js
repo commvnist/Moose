@@ -180,6 +180,29 @@ test("the one that is ready is installed at the person's word, though a newer on
   assert.deepEqual(files(dir), ["1.1.0-app.exe"]);
 });
 
+test("asked for while another version is on its way, it doesn't wait for that one", { timeout: 10_000 }, async () => {
+  const { installs } = app({ "1.2.0": offered("1.2.0") });
+  await installs.open();
+  await installs.look();
+  installs.io.newest = async () => "1.3.0";
+  const page = { "1.3.0": offered("1.3.0"), "1.2.0": offered("1.2.0") };
+  let begun = () => {};
+  const coming = new Promise((resolve) => (begun = () => resolve(null)));
+  installs.io.get = async (version, file, take, ended) => {
+    if (version === "1.3.0" && file === "app.exe") {
+      begun();
+      return new Promise((_, reject) => ended.addEventListener("abort", () => reject(new Error("ended"))));
+    }
+    take(Buffer.from(page[/** @type {keyof typeof page} */ (version)][file]));
+    return 200;
+  };
+  const slow = installs.look("1.3.0").catch(() => "ended");
+  await coming;
+  assert.equal(await installs.look("1.2.0"), true);
+  assert.equal(await slow, "ended");
+  assert.equal(installs.kept.ready?.version, "1.2.0");
+});
+
 test("without room for it, it isn't fetched, and that is said", async () => {
   const { installs, dir } = app({ "1.1.0": offered("1.1.0") });
   installs.io.room = async (folder) => folder;

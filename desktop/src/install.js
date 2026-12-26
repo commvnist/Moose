@@ -134,6 +134,11 @@ export class Installs {
   #done = Promise.resolve();
   /// Ends what is under way before it is done.
   #ending = new AbortController();
+  /// The version whose file is on its way, and the one the person waits for.
+  /** @type {string | null} */
+  #coming = null;
+  /** @type {string | null} */
+  #asked = null;
 
   /** @param {{
    *   dir: string, name: string, current: string,
@@ -245,14 +250,17 @@ export class Installs {
   /** Looks for newer releases, and with the person's yes fetches the one that
    * is due; `now` is the version the person asked for in the menu, which is
    * fetched without the wait, and no other in its place; a look under way is
-   * waited for then. Whether one is ready. Throws where the releases page can't be asked, or the disk has no
+   * waited for then, and the download of another version ended. Whether one is ready. Throws where the releases page can't be asked, or the disk has no
    * room (NoRoom).
    */
   async look(/** @type {string | null} */ now = null) {
     while (this.#busy) {
       if (!now) return this.kept.ready !== null;
+      this.#asked = now;
+      if (this.#coming && this.#coming !== now) this.#ending.abort();
       await this.#done;
     }
+    this.#asked = null;
     const done = this.#begin();
     try {
       const newest = await this.io.newest();
@@ -265,7 +273,10 @@ export class Installs {
       if (ready && !waiting.some((one) => one.version === ready.version && one.sums === ready.sums)) this.kept.ready = null;
       await this.#save();
       const next = now ? waiting.find((one) => one.version === now) : this.kept.auto ? due(waiting, this.kept.failed) : null;
-      if (next && next.version !== this.kept.ready?.version) await this.#fetch(next);
+      if (next && next.version !== this.kept.ready?.version && (!this.#asked || this.#asked === next.version)) {
+        this.#coming = next.version;
+        await this.#fetch(next).finally(() => (this.#coming = null));
+      }
       await this.#clear();
       return this.kept.ready !== null;
     } finally {
