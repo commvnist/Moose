@@ -189,6 +189,8 @@ export function selfUpdate(installs, on) {
   /// The version the menu named, without the wait.
   async function now(/** @type {string} */ version) {
     fetching = true;
+    // Of an earlier look: there may be room by now.
+    full = null;
     on.changed();
     await look(version);
     fetching = false;
