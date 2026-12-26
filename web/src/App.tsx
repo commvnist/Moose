@@ -3438,37 +3438,12 @@ const MemberList = memo(function MemberList({
           <h2>
             {g.role ? <RoleTag role={g.role} /> : g.title} — {g.members.length}
           </h2>
-          <ul>
-            {members.length <= WHOLE
-              ? g.members.map(row)
-              : Array.from({ length: Math.ceil(g.members.length / PART) }, (_, i) => (
-                  <Part key={i} rows={Math.min(PART, g.members.length - i * PART)}>
-                    {g.members.slice(i * PART, (i + 1) * PART).map(row)}
-                  </Part>
-                ))}
-          </ul>
+          <ul>{g.members.map(row)}</ul>
         </section>
       ))}
     </>
   );
 });
-
-/// More members than this are listed in parts of so many, and the browser goes
-/// only through those near the screen: with a thousand rows, every key typed
-/// beside them waited for all. Finding in the page still finds the others.
-const WHOLE = 80;
-const PART = 40;
-/// A row's height as styles.css has it, for a part not seen yet.
-const MEMBER_REM = 2.5;
-
-/// `rows` rows of a list. For who hears the page, they are the list's own.
-function Part({ rows, children }: { rows: number; children: React.ReactNode }) {
-  return (
-    <li role="none" className="member-part" style={{ containIntrinsicHeight: `auto ${rows * MEMBER_REM}rem` }}>
-      <ul role="none">{children}</ul>
-    </li>
-  );
-}
 
 const MemberRow = memo(function MemberRow({
   member: m,
@@ -3486,7 +3461,7 @@ const MemberRow = memo(function MemberRow({
   onPick: (id: string) => void;
 }) {
   return (
-    <li role="listitem">
+    <li className="member-row">
       <button className={here ? "member" : "member offline"} title={m.address} onClick={() => onPick(m.id)}>
         <MemberName member={m} me={me} />
         <VerifiedBadge identity={m.identity} contacts={contacts} />

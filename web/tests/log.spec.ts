@@ -149,6 +149,21 @@ test("in a large community only what changed is drawn again, and the browser goe
   expect(seen).toMatchObject({ rows: 1000, bare: 0 });
   expect(Math.min(seen.skipped, seen.after)).toBeGreaterThan(800);
   expect(seen.moved).toBeLessThan(40);
+
+  // Others come and go: whoever goes through the list by the keyboard stays where they are.
+  const row = list.getByRole("region", { name: /^Offline/ }).locator(".member").nth(40);
+  const name = await row.locator(".member-name").innerText();
+  await row.focus();
+  for (let i = 0; i < 3; i++) {
+    await tell(page, (fake) => {
+      const { view } = fake.screen;
+      const { community } = view!;
+      const next = [...community!.members].filter((m) => !m.online).sort((a, b) => (a.nickname || a.name).localeCompare(b.nickname || b.name))[0];
+      fake.set({ view: { ...view!, community: { ...community!, members: community!.members.map((m) => (m === next ? { ...m, online: true } : m)) } } });
+    });
+    await settled(page);
+    expect(await page.evaluate(() => document.activeElement?.querySelector(".member-name")?.textContent)).toContain(name);
+  }
 });
 
 test("without room for them beside a conversation, the members are made only when asked for", async ({ page }) => {

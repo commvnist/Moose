@@ -2123,17 +2123,11 @@ button.link.start {
   opacity: 0.65;
 }
 
-/* Some rows of a long list of members, skipped by the browser while they are
-   far from the screen. What it clips there leaves room for the focus ring. */
-.member-part {
+/* The browser skips the rows that are far from the screen: there may be
+   thousands. It would clip the focus ring, so not the row that has it. */
+.member-row:not(:focus-within) {
   content-visibility: auto;
-  overflow-clip-margin: var(--space-4);
-  margin: 0 calc(-1 * var(--space-4));
-  padding: 0 var(--space-4);
-}
-
-.member-part > ul {
-  margin: 0;
+  contain-intrinsic-height: auto 2.5rem;
 }
 
 @media (max-width: 56.25em) {
