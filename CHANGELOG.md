@@ -19,6 +19,8 @@ doesn't exist.
 - **Someone who may only read a channel gets back in by themselves** when their
   device couldn't follow a change of its encryption. The server and somebody
   who may write there need this version.
+- **In a call,** an app that couldn't follow a change of the encryption joins the
+  group another app has started, instead of starting one more.
 - **Names and statuses are held up for an hour at most at a time** by a member
   who makes keys and tells nobody, and new names after a lost key only once per
   member.
