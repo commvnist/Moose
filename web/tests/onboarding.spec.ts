@@ -16178,11 +16178,12 @@ test("most of the friends someone chose give their account back after 7 days, an
       const said = dialog.getByText("You said that it's Mira.");
       const unsure = dialog.getByRole("button", { name: "Help all the same" });
       await expect(async () => {
-        if (await unsure.isVisible()) await unsure.click();
-        else if (!(await said.isVisible())) {
+        if (!(await said.or(unsure).first().isVisible())) {
           await dialog.getByLabel("Code").fill(code, { timeout: 5_000 });
           await dialog.getByRole("button", { name: "It's Mira" }).click({ timeout: 5_000 });
+          await expect(said.or(unsure).first()).toBeVisible({ timeout: 15_000 });
         }
+        if (await unsure.isVisible()) await unsure.click({ timeout: 5_000 });
         await expect(said).toBeVisible({ timeout: 15_000 });
       }).toPass({ timeout: 120_000 });
       await dialog.getByRole("button", { name: "Done" }).click();
