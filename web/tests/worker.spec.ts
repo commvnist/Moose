@@ -14,6 +14,8 @@ watchConsole();
 const path = (p: string) => fileURLToPath(new URL(p, import.meta.url));
 let server: ViteDevServer;
 let origin: string;
+/// How many times in a row the worker's script, and the engine, won't load.
+let cut = { script: 0, engine: 0 };
 
 /// Put before the worker: every server is out of its reach, until a test
 /// speaks for one.
@@ -77,11 +79,16 @@ test.beforeAll(async () => {
             return code + missing.map((n) => `\nexport const ${n} = () => { throw new Error("${n}: not in the stand-in"); };`).join("");
           if (id.includes("/src/worker.ts")) {
             const made = id.endsWith("?keeps-none") ? code.replace(/const KEEP_HISTORY = [^;]+;/, "const KEEP_HISTORY = false;") : code;
-            return ALONE + made + INSIDE;
+            return `${ALONE}globalThis.engineCut = ${cut.engine};${made}${INSIDE}`;
           }
         },
-        configureServer: (s) => () => {
-          s.middlewares.use((_, response) => response.setHeader("content-type", "text/html").end("<title>a tab</title>"));
+        configureServer: (s) => {
+          s.middlewares.use((request, response, next) => {
+            if (!request.url!.startsWith("/src/worker.ts") || cut.script === 0) return next();
+            cut.script -= 1;
+            response.writeHead(503).end();
+          });
+          return () => s.middlewares.use((_, response) => response.setHeader("content-type", "text/html").end("<title>a tab</title>"));
         },
       },
     ],
@@ -635,6 +642,108 @@ test("a photo goes without its hidden data unless that is unticked, and one that
   expect(went.unticked).toEqual([["bad.jpg", "goes", false, true], ["p.jpg", "goes", false, true]]);
   expect(went.after).toEqual([["bad.jpg", 18], ["p.jpg", 28]]);
   expect(went.notice).toBe(null);
+});
+
+test("a file lost on its way to the server stays in the message and is sent again, a few times", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await says(one, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  await one.worker.evaluate(async (room) => {
+    const g = globalThis as any;
+    const later = g.setTimeout;
+    // Five seconds pass in a moment.
+    g.setTimeout = (run: any, ms: number, ...rest: unknown[]) => later(run, ms === 5_000 ? 50 : ms, ...rest);
+    g.puts = 0;
+    g.losing = 1;
+    g.XMLHttpRequest = class {
+      upload = {};
+      status = 204;
+      open() {}
+      setRequestHeader() {}
+      send(this: any) {
+        g.puts++;
+        later(() => (g.losing-- > 0 ? this.onerror() : this.onload()));
+      }
+    };
+    g.attach = () => g.inside.serve({ op: "attach", conversation: room, channel: 1, file: new File(["words"], "a.txt", { type: "text/plain" }) });
+    await g.attach();
+  }, ROOM);
+  const stands = () =>
+    one.worker.evaluate((room) => {
+      const g = globalThis as any;
+      return { puts: g.puts, files: g.inside.uploadsFor(room).map((u: any) => u.ready), notice: g.inside.sessionOf(room).screen.notice };
+    }, ROOM);
+  await expect.poll(stands).toEqual({ puts: 2, files: [true], notice: null });
+  await one.worker.evaluate(() => {
+    const g = globalThis as any;
+    Object.assign(g, { puts: 0, losing: 100 });
+    return g.attach();
+  });
+  await expect.poll(stands).toEqual({
+    puts: 5,
+    files: [true],
+    notice: "a.txt: Can't reach the server. Check your connection and attach the file again.",
+  });
+});
+
+test("the recovery key used to get back in isn't kept once the account has new keys", async ({ context }) => {
+  await device(context, false, { cameBack: { recovery: "the old key", identity: "" } });
+  const app = await tab(context);
+  const kept = () => app.worker.evaluate(() => (globalThis as any).inside.saved().cameBack ?? null);
+  expect(await kept()).not.toBeNull();
+  await app.worker.evaluate(() => (globalThis as any).inside.takeNewKeys({ identity: JSON.stringify({ document: btoa("new keys") }), vaultKey: null }));
+  expect(await kept()).toBeNull();
+});
+
+test("a request that went as another tab renewed the sign-in goes again with the new one", async ({ context }) => {
+  await device(context, false, { token: "the old", vaultKey: null });
+  const app = await tab(context);
+  const answer = await app.worker.evaluate(async () => {
+    const g = globalThis as any;
+    const went: string[] = [];
+    g.fetch = async (path: string, how: any) => {
+      if (path !== "/v1/push/key") throw new TypeError("offline");
+      const by = how.headers.authorization;
+      went.push(by);
+      if (by !== "Bearer the old") return Response.json({ key: "a key" });
+      new BroadcastChannel("moose-sign-in").postMessage({ was: "the old", kept: { token: "the new", at: Date.now(), renewed: Date.now() } });
+      while (g.inside.saved().token === "the old") await new Promise((done) => setTimeout(done, 20));
+      return Response.json({ code: "NOT_AUTHENTICATED", message: "You're signed out. Sign in again." }, { status: 401 });
+    };
+    const key = await g.inside.serve({ op: "pushKey" }).catch((e: Error) => e.message);
+    return { key, went };
+  });
+  expect(answer).toEqual({ key: "a key", went: ["Bearer the old", "Bearer the new"] });
+});
+
+test("what a person chose shows, and is answered, only once it is kept", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const order = await app.worker.evaluate(async () => {
+    const g = globalThis as any;
+    const next = "A".repeat(43);
+    g.inside.saved().keyNotices = [{ old: "an old key", next, name: "Bea", at: Date.now(), seen: false }];
+    g.inside.push();
+    await new Promise((done) => setTimeout(done, 200));
+    const seen: string[] = [];
+    const at = g.inside.store();
+    const save = at.save.bind(at);
+    at.save = async (...all: unknown[]) => {
+      await new Promise((done) => setTimeout(done, 300));
+      await save(...all);
+      seen.push("kept");
+    };
+    const tell = g.postMessage.bind(g);
+    g.postMessage = (said: any) => {
+      if (said.id === 9_999) seen.push("answered");
+      else if (said.type === "screen" || said.type === "changes") seen.push("shown");
+      tell(said);
+    };
+    await g.onmessage({ data: { id: 9_999, request: { op: "keyChangeSeen", identity: "00".repeat(32) } } });
+    return seen;
+  });
+  expect(order[0]).toBe("kept");
+  expect(order.at(-1)).toBe("answered");
 });
 
 /// Files chosen in `ROOM`, and what the engine is told of those sent.
@@ -2157,6 +2266,79 @@ test("a connection that has sent nothing for a minute asks its server something,
   expect(await at(120_000)).toBe(2);
 });
 
+test("a new message notifies and counts as unread on a device whose clock is ten minutes fast", async ({ context }) => {
+  await device(context, false, {
+    notify: { on: true, text: true, levels: {}, push: null, tokens: {} },
+    conversations: [{ conversation: ROOM, host: HOME, space: "7", kind: "direct", name: "Bea", root: "root 7", addedAt: 1 }],
+  });
+  const app = await tab(context);
+  await app.worker.evaluate(() => {
+    const { postMessage: tell } = globalThis;
+    globalThis.postMessage = ((m: any, ...more: []) => (m?.type === "notify" && ((globalThis as any).notified ??= []).push(m.body), tell(m, ...more))) as typeof tell;
+    // As where this device just came into the conversation.
+    delete (globalThis as any).inside.saved().read;
+  });
+  const now = ago(0) - 600;
+  await says(app, HOME, { space: "7", clock: { serverAhead: -600 } });
+  await says(app, HOME, { space: "7", events: [message(1, "written before", { serverTime: now - 300 }), message(2, "just now", { serverTime: now + 60 })] });
+  await expect.poll(() => app.worker.evaluate(() => (globalThis as any).notified ?? [])).toEqual(["just now"]);
+  await expect.poll(() => app.worker.evaluate((room) => (globalThis as any).inside.homeScreen().conversations.find((c: any) => c.key === room)?.count, ROOM)).toBe(1);
+});
+
+test("a connection whose server no longer answers is closed and made again", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  const asks = (answered: boolean) =>
+    app.worker.evaluate(
+      async ([home, answered]) => {
+        const g = globalThis as any;
+        const socket = g.sockets.findLast((s: any) => s.host === home);
+        socket.readyState = 1;
+        // The waits for an answer, over at once.
+        const { setTimeout: wait } = g;
+        const waits: (() => void)[] = [];
+        g.setTimeout = (act: () => void, ms: number) => (ms === 30_000 ? waits.push(act) : wait(act, ms));
+        const c = g.inside.conns.get(home);
+        c.sentAt = c.signedInAt = Date.now() - 61_000;
+        g.inside.keepOpen();
+        await new Promise((done) => wait(done, 100));
+        if (answered) socket.onmessage({ data: new TextEncoder().encode(JSON.stringify([])).buffer });
+        for (const over of waits) over();
+        g.setTimeout = wait;
+        return { waited: waits.length, closed: socket.closed === true };
+      },
+      [HOME, answered] as const,
+    );
+  expect(await asks(true)).toEqual({ waited: 1, closed: false });
+  expect(await asks(false)).toEqual({ waited: 1, closed: true });
+});
+
+test("the network back, a lost connection is made again at once, unless the server asked for a longer wait", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const drop = (code: number, reason: string) =>
+    app.worker.evaluate(
+      async ([home, code, reason]) => {
+        const g = globalThis as any;
+        g.inside.conns.get(home).backoff = 30_000;
+        g.sockets.findLast((s: any) => s.host === home).onclose({ code, reason });
+        await new Promise((done) => setTimeout(done, 300));
+      },
+      [HOME, code, reason] as const,
+    );
+  const back = () => app.worker.evaluate(() => void dispatchEvent(new Event("online")));
+  await expect.poll(() => connections(app, HOME)).toBe(1);
+  await drop(1006, "");
+  expect(await connections(app, HOME)).toBe(1);
+  await back();
+  await expect.poll(() => connections(app, HOME)).toBe(2);
+  await drop(1013, "600 seconds");
+  await back();
+  await app.page.waitForTimeout(300);
+  expect(await connections(app, HOME)).toBe(2);
+});
+
 test("an app that got a message tells its server so, where this device has a wake set", async ({ context }) => {
   await device(context);
   const app = await tab(context);
@@ -2475,6 +2657,21 @@ test("a leave whose answer was lost with the connection counts, unless somebody 
   await app.worker.evaluate((hub) => void ((globalThis as any).inside.conns.get(hub).session.audit = () => "[]"), HUB);
   await says(app, HUB, { space: "", events: [{ type: "signedIn", member: false }] });
   expect(await listed()).toBe(false);
+});
+
+test("leaving a community that can't be reached says so at once, and isn't taken for a leave later", async ({ context }) => {
+  await device(context, false, { servers: { [HUB]: { snapshot: snapshotOf(""), intent: null, inviteLink: null } }, list: [{ server: HUB, addedAt: 1 }] });
+  const app = await tab(context);
+  const told = () => app.worker.evaluate((hub) => (globalThis as any).inside.conns.get(hub).screen.notice, HUB);
+  await app.worker.evaluate(async (hub) => {
+    const { inside } = globalThis as any;
+    await inside.serve({ op: "switch", host: hub });
+    await inside.serve({ op: "leave" }, hub);
+  }, HUB);
+  expect(await told()).toBe("This community can't be reached right now. Try again in a moment.");
+  await app.worker.evaluate((hub) => void ((globalThis as any).inside.conns.get(hub).screen.notice = null), HUB);
+  await says(app, HUB, { space: "", events: [{ type: "signedIn", member: true }] });
+  expect(await told()).toBeNull();
 });
 
 test("someone removed, for whom the server has no place, isn't tried again and again", async ({ context }) => {
@@ -3104,7 +3301,18 @@ test("changes lost with the connection are kept where they were made until they 
 
   await ask(other, { op: "changeLostRead", key: ROOM, text: both[1] });
   expect(await lost(other, ROOM)).toEqual(both);
+  // On a slow disk it stays on the screen until it is gone from there.
+  await other.worker.evaluate(() => {
+    const at = (globalThis as any).inside.store();
+    const write = at.changeWritten.bind(at);
+    at.changeWritten = async (...all: unknown[]) => {
+      await new Promise((done) => setTimeout(done, 300));
+      await write(...all);
+      (globalThis as any).written = true;
+    };
+  });
   await ask(other, { op: "changeLostRead", key: ROOM, text: both[0] });
+  expect(await other.worker.evaluate(() => (globalThis as any).written)).toBe(true);
   expect(await lost(other, ROOM)).toEqual([both[1]]);
   await other.worker.evaluate(() => (globalThis as any).inside.saver.settled());
   const third = await tab(context);
@@ -3233,4 +3441,65 @@ test("another device of the account gives a conversation begun since that was ch
   await says(app, HOME, { space: "30", events: [{ type: "changed" }] });
   await write(app, "stays", place);
   expect(await app.worker.evaluate((at) => [(globalThis as any).acts, (globalThis as any).inside.sessionOf(at).session.texts.map((t: any) => t.disappearsAfter ?? 0)], place)).toEqual([[], [0]]);
+});
+
+/// The app's page side in a tab, and what it is told when it asks to start.
+async function opened(context: BrowserContext): Promise<{ page: Page; answer: Promise<unknown> }> {
+  const page = await context.newPage();
+  await page.goto(origin);
+  const answer = page.evaluate(async (client) => {
+    const { Client } = await import(client);
+    return new Client().request({ op: "init" }).then(
+      (r: { account?: boolean }) => ({ account: r.account }),
+      (e: Error) => e.message,
+    );
+  }, "/src/client.ts");
+  answer.catch(() => {});
+  return { page, answer };
+}
+
+test("the app opens though its worker or its engine didn't load at first", async ({ context }) => {
+  await device(context);
+  for (const parts of [{ script: 2, engine: 0 }, { script: 0, engine: 2 }]) {
+    server.moduleGraph.invalidateAll();
+    cut = { ...parts };
+    const { page, answer } = await opened(context);
+    expect(await answer, JSON.stringify(parts)).toEqual({ account: true });
+    await page.close();
+  }
+  cut = { script: 0, engine: 0 };
+});
+
+test("a part of the app that never loads is told in plain words, with what to do", async ({ context }) => {
+  await device(context);
+  for (const parts of [{ script: 99, engine: 0 }, { script: 0, engine: 99 }]) {
+    server.moduleGraph.invalidateAll();
+    cut = { ...parts };
+    const { page, answer } = await opened(context);
+    expect(await answer, JSON.stringify(parts)).toBe("Part of the app didn't load. Check your connection, then reload the page.");
+    await page.close();
+  }
+  cut = { script: 0, engine: 0 };
+  server.moduleGraph.invalidateAll();
+});
+
+test("one job that fails as the app starts isn't taken for the app not starting", async ({ context }) => {
+  await device(context);
+  const holder = await context.newPage();
+  await holder.goto(origin);
+  await holder.evaluate(async () => {
+    await new Promise<void>((held) => void navigator.locks.request("moose-keys", () => (held(), new Promise((free) => ((globalThis as any).free = free)))));
+  });
+  const page = await context.newPage();
+  await page.goto(origin);
+  const started = page.waitForEvent("worker");
+  const answer = page.evaluate(async (client) => {
+    const { Client } = await import(client);
+    return new Client().request({ op: "init" }).then(() => "opened", (e: Error) => e.message);
+  }, "/src/client.ts");
+  const worker = await started;
+  await expect.poll(() => worker.evaluate(() => "inside" in globalThis)).toBe(true);
+  await worker.evaluate(() => new Promise<void>((done) => setTimeout(() => (setTimeout(done, 50), (globalThis as any).nothing.here))));
+  await holder.evaluate(() => (globalThis as any).free());
+  expect(await answer).toBe("opened");
 });

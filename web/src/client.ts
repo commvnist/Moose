@@ -2,7 +2,7 @@
 
 import { apply } from "./changes";
 import type { CallEvent, Draft, Envelope, Profile, Push, ReplyEnvelope, Request, Screen } from "./protocol";
-import type { Given } from "./given";
+import { NOT_LOADED, NOT_WHOLE, type Given } from "./given";
 import { readCommon } from "./password";
 import { askKeyStore, inPhoneApp } from "./system";
 import { say } from "./ui/Notice";
@@ -22,15 +22,20 @@ export class WorkerError extends Error {
   }
 }
 
+/// The waits before the worker's script is loaded again where it didn't load,
+/// as while the connection drops or the computer is busy.
+const LOAD_AGAIN_MS = [500, 2_500];
+const CANT_START = inPhoneApp ? NOT_WHOLE : NOT_LOADED;
+
 export class Client {
-  // Named as in given.ts: the build takes nothing but plain text here.
-  private worker = inPhoneApp
-    ? new Worker(new URL("./worker.ts", import.meta.url), { type: "module", name: "given" })
-    : new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
+  private worker!: Worker;
   /// Whether the worker sent anything yet: its script runs.
   private heard = false;
+  /// How often its script didn't load.
+  private failed = 0;
   private next = 1;
-  private waiting = new Map<number, (reply: ReplyEnvelope["reply"]) => void>();
+  /// Requests not answered yet; `again` is null for one that can't be sent twice.
+  private waiting = new Map<number, { answer: (reply: ReplyEnvelope["reply"]) => void; again: Envelope | null }>();
   private listeners = new Set<(screen: Screen) => void>();
   private callListeners = new Set<(where: string, event: CallEvent) => void>();
   private removedListeners = new Set<(keysChanged: boolean) => void>();
@@ -42,7 +47,15 @@ export class Client {
   private draftListeners = new Set<(drafts: Record<string, Draft>) => void>();
 
   constructor() {
-    if (inPhoneApp) void this.give();
+    this.start();
+  }
+
+  private start() {
+    // Named as in given.ts: the build takes nothing but plain text here.
+    this.worker = inPhoneApp
+      ? new Worker(new URL("./worker.ts", import.meta.url), { type: "module", name: "given" })
+      : new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
+    if (inPhoneApp) void this.give(this.worker);
     this.worker.onmessage = (event: MessageEvent<ReplyEnvelope | Push>) => {
       this.heard = true;
       const data = event.data;
@@ -66,33 +79,48 @@ export class Client {
           for (const listener of this.draftListeners) listener(data.drafts);
         } else if (data.type === "notify" || data.type === "unnotify") {
           for (const listener of this.noticeListeners) listener(data);
-        } else {
+        } else if (data.type === "screen") {
           this.last = apply(this.last, data.change);
           for (const listener of this.listeners) listener(this.last);
         }
         return;
       }
-      this.waiting.get(data.id)?.(data.reply);
+      this.waiting.get(data.id)?.answer(data.reply);
       this.waiting.delete(data.id);
     };
-    // Before the worker's first message, its script itself failed (an old
-    // page after an update, a blocked file): nothing will answer, so say so
-    // instead of waiting. After it, one job in it threw, and the rest go on.
+    // Before the worker's first message, which it sends as soon as it runs,
+    // its script itself failed: it is loaded again, and where that doesn't
+    // help (an old page after an update, a blocked file) nothing will answer,
+    // so say so instead of waiting. After it, one job in it threw, and the
+    // rest go on.
     this.worker.onerror = (event) => {
       event.preventDefault();
       if (this.heard) {
         console.error("moose: an error in the worker:", event.message, `${event.filename}:${event.lineno}`);
         return;
       }
-      for (const answer of this.waiting.values()) {
-        answer({ ok: false, message: "The app couldn't start. Reload the page to try again." });
-      }
-      this.waiting.clear();
+      this.worker.terminate();
+      const wait = LOAD_AGAIN_MS[this.failed++];
+      if (wait === undefined) return this.giveUp(() => true);
+      setTimeout(() => {
+        this.start();
+        this.giveUp(({ again }) => !again);
+        for (const { again } of this.waiting.values()) this.worker.postMessage(again);
+      }, wait);
     };
   }
 
-  /// Hands the worker its files. It holds every request until then.
-  private async give() {
+  /// Answers the requests `which` names that nothing will.
+  private giveUp(which: (asked: { again: Envelope | null }) => boolean) {
+    for (const [id, asked] of [...this.waiting]) {
+      if (!which(asked)) continue;
+      this.waiting.delete(id);
+      asked.answer({ ok: false, message: CANT_START });
+    }
+  }
+
+  /// Hands `worker` its files. It holds every request until then.
+  private async give(worker: Worker) {
     let given: Given = { missing: true };
     try {
       const read = async () => {
@@ -105,22 +133,24 @@ export class Client {
     } catch (error) {
       console.error("moose: the app's own files:", error);
     }
-    this.worker.postMessage(given, "engine" in given ? [given.engine] : []);
+    worker.postMessage(given, "engine" in given ? [given.engine] : []);
   }
 
   /// Sends `request`, handing the worker `transfer` (a message port).
   request<T = unknown>(request: Request, transfer: Transferable[] = []): Promise<T> {
-    const id = this.next++;
+    const envelope: Envelope = { id: this.next++, request, on: this.last?.host };
     return new Promise<T>((resolve, reject) => {
-      this.waiting.set(id, (reply) => {
+      const answer = (reply: ReplyEnvelope["reply"]) => {
         if (reply.ok) resolve(reply.value as T);
         else {
           // Whatever asked is gone from the screen with its community.
           if (reply.code === "MEANWHILE") say(reply.message);
           reject(new WorkerError(reply.message, reply.code, reply.identity));
         }
-      });
-      this.worker.postMessage({ id, request, on: this.last?.host } satisfies Envelope, transfer);
+      };
+      if (!this.heard && this.failed > LOAD_AGAIN_MS.length) return answer({ ok: false, message: CANT_START });
+      this.waiting.set(envelope.id, { answer, again: transfer.length > 0 ? null : envelope });
+      this.worker.postMessage(envelope, transfer);
     });
   }
 

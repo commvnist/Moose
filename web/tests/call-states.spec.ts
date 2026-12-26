@@ -491,6 +491,57 @@ test("joining again says who is heard, and calls those who have left", async ({ 
   await expect(app.bar).toContainText("Ana didn't answer");
 });
 
+test("a call left while the microphone is still being asked for leaves nothing running", async ({ page }) => {
+  await page.addInitScript(() => {
+    const running = ((window as any).running = { readings: new Set<unknown>(), workers: 0 });
+    const { Worker } = window;
+    window.Worker = class extends Worker {
+      private call: boolean;
+      constructor(url: string | URL, options?: WorkerOptions) {
+        super(url, options);
+        this.call = String(url).includes("callWorker");
+        if (this.call) running.workers += 1;
+      }
+      terminate() {
+        if (this.call) running.workers -= 1;
+        super.terminate();
+      }
+    };
+  });
+  const app = await open(page);
+  // After the test's clock is in place, which has timers of its own.
+  await page.evaluate(() => {
+    const { readings } = (window as any).running;
+    const { setInterval, clearInterval } = window;
+    window.setInterval = ((act: () => void, ms: number) => {
+      const id = setInterval(act, ms);
+      if (ms === 200) readings.add(id);
+      return id;
+    }) as typeof window.setInterval;
+    window.clearInterval = ((id: number) => (readings.delete(id), clearInterval(id))) as typeof window.clearInterval;
+  });
+  const running = () => page.evaluate(() => ({ readings: (window as any).running.readings.size, workers: (window as any).running.workers }));
+  await ringing(app);
+  await expect.poll(running).toEqual({ readings: 1, workers: 1 });
+  await app.bar.getByRole("button", { name: "Leave" }).click();
+  await expect.poll(running).toEqual({ readings: 0, workers: 0 });
+  // The browser's question about the microphone stands open.
+  await app.lk((lk) => {
+    lk.again = new Promise((done) => (lk.done = done));
+  });
+  const captured = await app.lk((lk) => lk.captures);
+  await app.call();
+  await token(app);
+  await expect.poll(() => app.lk((lk) => lk.captures)).toBeGreaterThan(captured as number);
+  await app.bar.getByRole("button", { name: "Leave" }).click();
+  await app.lk((lk) => {
+    lk.done();
+    lk.again = null;
+  });
+  await page.waitForTimeout(300);
+  expect(await running()).toEqual({ readings: 0, workers: 0 });
+});
+
 test("a join the server never answers ends and says so", async ({ page }) => {
   const app = await open(page);
   await app.call();

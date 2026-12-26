@@ -16,4 +16,7 @@ export interface GivenFiles {
 /// What such a worker is told once, before or after the first requests.
 export type Given = GivenFiles | { missing: true };
 
+/// Said where a part of the website's or the desktop app's didn't load.
+export const NOT_LOADED = "Part of the app didn't load. Check your connection, then reload the page.";
+
 export const NOT_WHOLE = "The app couldn't read all of its own files. Quit it and open it again. If that doesn't help, update it.";

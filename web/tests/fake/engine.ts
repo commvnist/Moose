@@ -211,6 +211,7 @@ class Engine {
   keep_open() {
     const kept = ((globalThis as { keptOpen?: string[] }).keptOpen ??= []);
     kept.push(this.space);
+    this.out.push(bytes("keep open"));
   }
   send_content(channel: number, json: string) {
     const { kind, target, targetRef, disappearsAfter, targetTime, text = "", sendId = b64(crypto.getRandomValues(new Uint8Array(16))) } = JSON.parse(json);
@@ -297,7 +298,14 @@ export class Session {
 /// What a device keeps of a conversation in `space` with nothing to send.
 export const snapshotOf = (space: string) => b64(bytes({ space, texts: [] }));
 
-export default async () => undefined;
+/// Fails as many times as a test has it, as where the network is gone.
+export default async () => {
+  const at = globalThis as { engineCut?: number };
+  if ((at.engineCut ?? 0) > 0) {
+    at.engineCut! -= 1;
+    throw new TypeError("Failed to fetch");
+  }
+};
 /// The document after a key change, which isn't empty, is another identity's.
 export const identity_of = (document?: Uint8Array) => {
   const identity = document?.length ? "me, new keys" : "me";

@@ -1919,6 +1919,8 @@ export interface Draft {
 }
 
 export type Push =
+  /// The worker's script runs.
+  | { type: "running" }
   /// What changed of the screen (changes.ts).
   | { type: "screen"; change: Change }
   /// Every profile this device could open, by address, whenever one changes.

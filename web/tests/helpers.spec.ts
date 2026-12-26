@@ -457,6 +457,40 @@ test("one bad share, or a recovery key replaced since, leaves room for another f
   expect(signedIn).toEqual([recovery, identity]);
 });
 
+test("the old keys' change isn't offered as unfinished while it is under way, only once it failed", async () => {
+  const { identity, address, seeds, made } = mira();
+  let kept: unknown = null;
+  let said: object = {};
+  let back = false;
+  const seen: Record<string, boolean> = {};
+  const { helpers } = account([], {}, {}, {
+    me: () => null,
+    post: async () => Response.json({ ended: false, yes: 3, needed: 3, ready_at: 1, given: null, ...said }),
+    loadRequest: async () => kept,
+    async saveRequest(request) {
+      kept = request;
+      if (back) seen.forgetting = helpers.screen().finishing;
+    },
+    async signIn() {
+      back = true;
+      seen.signedIn = helpers.screen().finishing;
+    },
+    async replaceKeys() {
+      seen.replacing = helpers.screen().finishing;
+      throw new Error("no answer");
+    },
+    finishing: () => back,
+  });
+  await helpers.handle({ do: "ask", name: "mira" });
+  const { tie, key } = kept as Made;
+  const shares = [0, 1, 2].map((slot) => [slot, helper_pass(seeds[slot], identity, address, made.set, slot, made.slots[slot].share, tie, key)]);
+  said = { given: { set: made.set, shares, boxes: made.boxes } };
+  await helpers.handle({ do: "asking" });
+  expect(await helpers.handle({ do: "take", password: "p" })).toMatchObject({ done: false, left: null });
+  expect(seen).toEqual({ signedIn: false, forgetting: false, replacing: false });
+  expect(helpers.screen().finishing).toBe(true);
+});
+
 /// A device that asked for Mira's account at `asked` (Unix ms), and the app of
 /// Ben, who can help. `shows`: the requests that the home shows Ben instead.
 async function asksFor(asked: number, given: Given = {}, shows: (real: Shown) => Shown[] = (real) => [real]) {

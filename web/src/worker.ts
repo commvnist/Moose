@@ -83,7 +83,7 @@ import init, {
   wrap_for_password,
 } from "./wasm/moose_wasm.js";
 import wasmUrl from "./wasm/moose_wasm_bg.wasm?url";
-import { UNOPENABLE, cutToSize, openFile, padFile, paddedSize, putSealed, sealFile } from "./files";
+import { PutLost, UNOPENABLE, cutToSize, openFile, padFile, paddedSize, putSealed, sealFile } from "./files";
 import { FileSecrets, WrongLength, readSealed } from "./fileRead";
 import { cleaned, personName, thingName, visible } from "./clean";
 import { plain } from "./markdown";
@@ -239,7 +239,7 @@ import { Helpers, type HelperEntry } from "./helpers";
 import { isStrict, STRICT_CHOICES, strictOf, type Strict, type StrictChoice, type StrictEntry } from "./strict";
 import { Statuses, type Place as StatusPlace } from "./statuses";
 import { end, Saver, type Keep } from "./saver";
-import { GIVEN, NOT_WHOLE, type Given, type GivenFiles } from "./given";
+import { GIVEN, NOT_LOADED, NOT_WHOLE, type Given, type GivenFiles } from "./given";
 import { heardState } from "./host";
 import { MIN_PASSWORD, giveCommon, passwordProblem } from "./password";
 import { KEY_STORES_OFFERED, freeUp, keeperFailed, type KeyStoreAnswer, type KeyStoreCall, type KeyStoreError, type KeyStoreKind, likelyStore } from "./keyStore";
@@ -274,9 +274,22 @@ const given =
       })
     : null;
 if (given) giveCommon(given.then(({ common }) => common));
-const ready = init({ module_or_path: given ? given.then(({ engine }) => engine) : wasmUrl });
-// What wasn't handed over is told to whoever asks for something.
-if (given) ready.catch(() => {});
+const ready = given ? init({ module_or_path: given.then(({ engine }) => engine) }) : loadEngine();
+// What isn't there is told to whoever asks for something.
+ready.catch(() => {});
+
+/// Loads the engine, more than once where the connection drops meanwhile.
+async function loadEngine() {
+  for (const wait of [500, 2_500, null]) {
+    try {
+      return await init({ module_or_path: wasmUrl });
+    } catch (error) {
+      console.warn("moose: the engine didn't load:", error);
+      if (wait !== null) await new Promise((done) => setTimeout(done, wait));
+    }
+  }
+  throw new Problem(NOT_LOADED);
+}
 
 // -- Small helpers ----------------------------------------------------------
 
@@ -1938,6 +1951,13 @@ interface Conn extends Wakeful {
   /// message last came in.
   sentAt: number;
   gotAt: number;
+  /// When any frame last came in; and, where the next one out is a question
+  /// that shows whether its server is still there, how long that may take to
+  /// answer (`sayWhere`).
+  heardAt: number;
+  asks: number | null;
+  /// Until when its server asked this device to stay away.
+  awayUntil: number;
   /// How this server's machine is doing, told to the owner of its own
   /// community, and when that was asked.
   hostState?: HostState;
@@ -2500,22 +2520,25 @@ function push() {
   });
 }
 
-/// How long a received message may wait to be shown for its write beside
-/// the account; past it, it is shown, and the next save takes it.
+/// How long a received message or a choice may wait to be shown for its
+/// write; past it, it is shown, and the next save takes it.
 const SHOWN_WRITTEN_MS = 2_000;
 
-/// Resolves once what was received so far is on the disk (`Store.onDisk`),
-/// so that what is shown is there at the next start, whenever the app
-/// ends; null when it is.
+/// Resolves once what was received so far (`Store.onDisk`) or chosen here is
+/// on the disk, so that what is shown is there at the next start, whenever
+/// the app ends; null when it is.
 function onDisk(): Promise<void> | null {
-  if (!store?.onDisk()) return null;
+  const waits = () => store?.onDisk() ?? choosing;
+  if (!waits()) return null;
   return (async () => {
     const until = performance.now() + SHOWN_WRITTEN_MS;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const late = new Promise<void>((r) => (timer = setTimeout(r, SHOWN_WRITTEN_MS)));
-    for (let writing = store?.onDisk(); writing && performance.now() < until; writing = store?.onDisk()) {
-      if ((await Promise.race([writing.then(() => "written"), late.then(() => "late")])) === "late") {
-        console.error(`moose: received messages are shown before they are on the disk, which took over ${SHOWN_WRITTEN_MS} ms`);
+    for (let writing = waits(); writing && performance.now() < until; writing = waits()) {
+      // A choice that couldn't be kept shows beside why (`notStored`).
+      const written = () => "written";
+      if ((await Promise.race([writing.then(written, written), late.then(() => "late")])) === "late") {
+        console.error(`moose: received messages or a choice are shown before they are on the disk, which took over ${SHOWN_WRITTEN_MS} ms`);
         break;
       }
     }
@@ -2677,7 +2700,10 @@ function connect(c: Conn) {
     // and a save due now would count it as handled.
     after(c);
   };
-  ws.onmessage = (event) => afterKept(() => take(event.data as ArrayBuffer));
+  ws.onmessage = (event) => {
+    c.heardAt = Date.now();
+    afterKept(() => take(event.data as ArrayBuffer));
+  };
   const ended = (closed: CloseEvent) => {
     if (c.socket !== ws) return;
     const wasSignedIn = c.signedIn;
@@ -2726,6 +2752,7 @@ function connect(c: Conn) {
     const out = c.screen.view?.removed || saved?.servers[c.host]?.banned;
     if (out && (c.turnedAway || closed.code === 1013) && c.host !== saved?.home && c.spaces.size === 0) wait = Math.max(wait, OUT_WAITS_MS);
     c.backoff = Math.min(c.backoff * 2, 30_000);
+    c.awayUntil = floor > 0 || wait >= OUT_WAITS_MS ? Date.now() + wait : 0;
     c.retryTimer = setTimeout(() => connect(c), wait);
     if (!wasSignedIn) void lookForDoor(c);
   };
@@ -2798,7 +2825,10 @@ function afterOwn(c: Conn, session: Session) {
     () => {
       if (ws && ws === c.socket && ws.readyState === WebSocket.OPEN) {
         for (const frame of frames) ws.send(frame);
-        if (frames.length > 0) c.sentAt = Date.now();
+        if (frames.length > 0) {
+          c.sentAt = Date.now();
+          expectAnswer(c, ws);
+        }
         for (const request of sealed) void postSealed(c, session, request);
       }
     },
@@ -5046,6 +5076,9 @@ function newConn(host: string, into = conns, key = host): Conn {
     failedAt: 0,
     sentAt: 0,
     gotAt: -1,
+    heardAt: 0,
+    asks: null,
+    awayUntil: 0,
     signedInAt: 0,
     spaces: new Map(),
     creating: [],
@@ -5404,7 +5437,7 @@ function forget(host: string) {
   delete saved.servers[host];
   waiting.delete(host);
   saved.list = JSON.parse(mark_server(JSON.stringify(saved.list), host, false, Date.now(), undefined)) as ListEntry[];
-  void persist();
+  keepChoice();
   void syncList();
   push();
 }
@@ -5694,7 +5727,7 @@ function addToList(host: string, root?: string) {
   const member = !!root && present(saved.members ?? []).some((m) => m.root === root);
   const extra = JSON.stringify(root ? { root, member } : {});
   saved.list = JSON.parse(mark_entry(JSON.stringify(saved.list), "server", host, true, Date.now(), extra)) as ListEntry[];
-  void persist();
+  keepChoice();
   void syncList();
 }
 
@@ -5704,7 +5737,7 @@ function markLeft(host: string, root?: string) {
   if (!saved) return;
   const extra = JSON.stringify({ ...(root ? { root } : {}), left: true });
   saved.list = JSON.parse(mark_entry(JSON.stringify(saved.list), "server", host, true, Date.now(), extra)) as ListEntry[];
-  void persist();
+  keepChoice();
   void syncList();
 }
 
@@ -5712,6 +5745,19 @@ async function persist() {
   await saver.save().catch((error: unknown) => {
     if (error instanceof StaleKey) stale();
     throw error;
+  });
+}
+
+/// What a person chose, being kept: what shows it waits (`onDisk`).
+let choosing: Promise<void> | null = null;
+
+/// Keeps what a person chose before it shows, so that whoever closes the app
+/// once they see it finds it at the next start.
+function keepChoice() {
+  const kept = persist();
+  choosing = kept;
+  void kept.finally(() => {
+    if (choosing === kept) choosing = null;
   });
 }
 
@@ -6021,12 +6067,25 @@ function readSoon() {
   }, 2000);
 }
 
-function marksOf(place: string): ReadMarks | null {
+/// The server's time (Unix seconds), by which messages are stamped: this
+/// device's clock may be wrong.
+const serverNow = (k: Keeper) => Date.now() / 1000 + (k.screen.view?.serverAhead ?? 0);
+
+/// Places first counted before the server's time was known, by this device's
+/// clock alone: put right once it is.
+const unclocked = new Set<string>();
+
+function marksOf(place: string, k: Keeper): ReadMarks | null {
   if (!saved) return null;
   saved.read ??= {};
+  const ahead = k.screen.view?.serverAhead ?? null;
   let marks = saved.read[place];
   if (!marks) {
-    marks = saved.read[place] = { since: Math.floor(Date.now() / 1000), channels: {} };
+    marks = saved.read[place] = { since: Math.floor(serverNow(k)), channels: {} };
+    if (ahead === null) unclocked.add(place);
+    readSoon();
+  } else if (ahead !== null && unclocked.delete(place)) {
+    marks.since += Math.floor(ahead);
     readSoon();
   }
   return marks;
@@ -6039,7 +6098,7 @@ function markSeen() {
   const place = atHome ? selected : active;
   if (place !== viewing.place) return;
   const k = atHome ? findSpace(place) : conns.get(place);
-  const marks = k && marksOf(place);
+  const marks = k && marksOf(place, k);
   if (!k || !marks) return;
   const channels = atHome ? Object.keys(k.screen.messages).map(Number) : viewing.channel === null ? [] : [viewing.channel];
   for (const channel of channels) {
@@ -6059,7 +6118,7 @@ function markSeen() {
 function badges(place: string, k: Keeper): { channels: Record<number, Badge>; count: number; mentions: number } {
   const out = { channels: {} as Record<number, Badge>, count: 0, mentions: 0 };
   const me = k.screen.view?.me;
-  const marks = me ? marksOf(place) : null;
+  const marks = me ? marksOf(place, k) : null;
   if (!me || !marks) return out;
   const session = k.screen.view?.community ? sessionIn(k) : null;
   const now = Date.now();
@@ -6206,7 +6265,7 @@ const statuses = new Statuses({
   mark(kind, on, fields) {
     if (!saved) return;
     saved.status = JSON.parse(mark_entry(JSON.stringify(saved.status ?? []), "kind", kind, on, Date.now(), JSON.stringify(fields))) as StatusEntry[];
-    void persist();
+    keepChoice();
     void syncVault("status");
   },
   act(at, act) {
@@ -6282,7 +6341,7 @@ function chooseStrict(choices: StrictChoice[], on: boolean) {
   for (const choice of choices) if (before[choice] !== on) list = mark_entry(list, "choice", choice, on, Date.now(), "{}");
   saved.strict = JSON.parse(list) as StrictEntry[];
   strictChanged(before);
-  void persist();
+  keepChoice();
   void syncVault("strict");
 }
 
@@ -6364,7 +6423,7 @@ function notifyOf(place: string, k: Keeper, m: KeptMessage, conversation: boolea
   if (view && m.sender === view.me && m.thread) wroteIn(place, m);
   if (statuses.isDnd()) return;
   if (!notify?.on || !view || m.sender === view.me || m.held || blocked().has(m.sender)) return;
-  if (Date.now() / 1000 - m.serverTime > NOTIFY_FRESH_SECONDS) return;
+  if (serverNow(k) - m.serverTime > NOTIFY_FRESH_SECONDS) return;
   const level = levelIn((p) => placesNow().get(p), place, m.channel, levelOf(place, conversation), Date.now());
   if (level === "none") return;
   const mention = sessionIn(k)?.mentions_me(m.channel, m.sender, m.text, Date.now()) ?? false;
@@ -6938,7 +6997,14 @@ interface Upload {
   put: (() => void) | null;
   /// Whether it waits for the connection, on which it is asked for again.
   waits?: boolean;
+  /// How often it was lost on its way while the connection seemed to stay.
+  lost?: number;
 }
+
+/// How long a file lost on its way waits, and how often it is sent again,
+/// where no new sign-in comes first.
+const PUT_AGAIN_MS = 5_000;
+const PUT_TRIES = 5;
 
 /// The connection was gone before the server made room for a file.
 class NotReached extends Problem {}
@@ -7195,6 +7261,14 @@ async function upload(u: Upload) {
     // loses the connection while a second file is looked for.
     if (e instanceof NotReached) {
       u.waits = true;
+      return push();
+    }
+    // So does one lost on its way. The server may answer here all the while,
+    // when no sign-in would send it again.
+    if (e instanceof PutLost && (u.lost = (u.lost ?? 0) + (reaches(u.where) ? 1 : 0)) < PUT_TRIES) {
+      removeBlob(u);
+      Object.assign(u, { blob: null, sent: 0, waits: true });
+      setTimeout(() => !gone() && u.waits && reaches(u.where) && void upload(u), PUT_AGAIN_MS);
       return push();
     }
     // A failed upload says why and leaves the composer.
@@ -8902,7 +8976,7 @@ function setFriend(identity: string, fields: FriendFields, at = Date.now()) {
   saved.friends = JSON.parse(
     mark_entry(JSON.stringify(saved.friends), "identity", identity, true, at, JSON.stringify({ ...kept, ...fields })),
   ) as FriendEntry[];
-  void persist();
+  keepChoice();
   void syncVault("friends");
 }
 
@@ -9047,7 +9121,7 @@ function setVerified(identity: string, verified: boolean) {
   ) as VerifiedEntry[];
   // Checking the number again settles any notice that it changed.
   if (verified) for (const n of saved.keyNotices) if (n.next === identity) n.seen = true;
-  void persist();
+  keepChoice();
   void syncVault("verified");
   push();
 }
@@ -9128,7 +9202,7 @@ function holdForKnownChanges() {
 function keyChangeSeen(identity: string) {
   if (!saved) return;
   for (const n of saved.keyNotices) if (n.next === identity) n.seen = true;
-  void persist();
+  keepChoice();
   void tellFriends();
   push();
 }
@@ -9247,7 +9321,7 @@ const keyChecks = new KeyChecks({
   keep(doubts) {
     if (!saved) return;
     saved.keyDoubts = doubts;
-    void persist();
+    keepChoice();
     push();
   },
 });
@@ -10171,15 +10245,53 @@ function keepOpen() {
   sayWhere((c) => now - Math.max(c.sentAt, c.signedInAt) >= KEEP_OPEN_MS);
 }
 
-function sayWhere(due: (c: Conn) => boolean) {
+function sayWhere(due: (c: Conn) => boolean, within = ANSWER_MS) {
   const now = Date.now();
   for (const c of allConns()) {
     if (!c.signedIn || !c.session || c.socket?.readyState !== WebSocket.OPEN || !due(c)) continue;
     c.sentAt = now;
+    c.asks = within;
     apart(c.host, c.session, (session) => session.keep_open(now));
     after(c);
   }
 }
+
+/// How long a server may take to answer that question, and how long after the
+/// network changed, when the connection is likely gone.
+const ANSWER_MS = 30_000;
+const ANSWER_BACK_MS = 10_000;
+
+/// Closes `ws`, just asked something, unless anything comes over it in time.
+/// After sleep or on another network it may be dead without the browser
+/// noticing for many minutes, in which nothing arrives.
+function expectAnswer(c: Conn, ws: WebSocket) {
+  if (c.asks === null) return;
+  const asked = Date.now();
+  setTimeout(() => {
+    if (c.socket === ws && c.heardAt < asked) ws.close();
+  }, c.asks);
+  c.asks = null;
+}
+
+/// The network is back, or the device awake: connects at once where a wait
+/// is left from before, and asks whether the open connections still work.
+function networkBack() {
+  for (const c of allConns()) {
+    if (c.socket) {
+      if (c.socket.readyState !== WebSocket.CONNECTING) continue;
+      // Begun on the network that is gone, it could take minutes to fail.
+      c.backoff = 1000;
+      c.socket.close();
+      continue;
+    }
+    if (!c.retryTimer || c.closed || c.halted || c.awayUntil > Date.now()) continue;
+    clearTimeout(c.retryTimer);
+    c.backoff = 1000;
+    connect(c);
+  }
+  sayWhere(() => true, ANSWER_BACK_MS);
+}
+addEventListener("online", networkBack);
 
 /// A server wakes a device whose connection ends before its app said
 /// something after a message (crates/server/src/missed.rs), so the app does,
@@ -10211,7 +10323,15 @@ function tellsOfMessage(frame: Uint8Array): boolean {
   return frame[at + 1] === 0x32; // message
 }
 
-setInterval(keepOpen, PLACEMENT_TICK_MS);
+/// A tick this late means that the device slept.
+const SLEPT_MS = 90_000;
+let tickedAt = Date.now();
+setInterval(() => {
+  const slept = Date.now() - tickedAt > SLEPT_MS;
+  tickedAt = Date.now();
+  if (slept) networkBack();
+  else keepOpen();
+}, PLACEMENT_TICK_MS);
 
 /// Once `c` has stayed unreachable a while, reads each conversation it
 /// hosts from a copy of it, read-only (`readReplica`).
@@ -10627,7 +10747,7 @@ function dropConversation(key: string) {
     mark_entry(JSON.stringify(saved.conversations), "conversation", key, false, Date.now(), "{}"),
   ) as ConversationEntry[];
   stopConversation(key);
-  void persist();
+  keepChoice();
   void syncVault("conversations");
   push();
 }
@@ -13640,6 +13760,8 @@ function changeKeys(s: Saved, change: KeptKeyChange) {
   s.vaultKey = change.vaultKey;
   s.keysChangedAt = Date.now();
   delete s.keyChange;
+  // These are the keys the way back in was to end with.
+  delete s.cameBack;
   const was = me?.identity;
   whoAmI(s);
   confirmed.clear();
@@ -13756,7 +13878,12 @@ async function authed(token: string, method: string, path: string, body?: unknow
     void readNotices();
     void helpers.read();
   }
-  if (response.status !== 401 || own !== saved?.token) return response;
+  if (response.status !== 401) return response;
+  if (own !== saved?.token) {
+    // Renewed while this was on its way, which ended the one it went with.
+    const since = signInsHere.current(own);
+    return since !== own && since === saved?.token ? sentAs(since, method, path, body, headers) : response;
+  }
   const said = (await response.clone().json().catch(() => null)) as { code?: string } | null;
   // Any other says that a proof was wrong.
   if (said?.code && said.code !== "NOT_AUTHENTICATED") return response;
@@ -16516,6 +16643,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     }
     case "leave": {
       const c = shown(on);
+      if (cantTake(c)) return null;
       c.screen.notice = null;
       const failures = c.screen.failures;
       c.leaving = true;
@@ -17042,7 +17170,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         } else if (r?.ok) notify.push = { on: true };
         else if (!r || r.status === 429 || r.status >= 500) {
           taken = "later";
-          if (!notify.push?.on) notify.push = { on: false, problem: `Your server couldn't take this device's push address just now. ${request.by ? "It is tried again." : "Turn this off and on again later."}` };
+          if (!notify.push?.on) notify.push = { on: false, problem: "Your server couldn't take this device's push address just now. It is tried again." };
         } else if (r.status === 409) taken = "again";
         else {
           taken = "no";
@@ -17365,6 +17493,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "changeLostRead": {
       const place = request.key ?? on ?? active;
       lostRead(place, request.text);
+      // Gone from the screen, it is gone for good.
+      await keepNow();
       const k = placeKnown(place);
       if (k) k.screen.changesLost = lostIn(place);
       push();
@@ -17476,7 +17606,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const kept = keptOf(c);
       if (kept) {
         kept.links = { ...kept.links, [invite_id(code)]: named };
-        void persist();
+        keepChoice();
       }
       return linkFor(named);
     }
@@ -17867,3 +17997,5 @@ onmessage = async (event: MessageEvent<Envelope>) => {
   pushNow();
   postMessage({ id, reply } satisfies ReplyEnvelope);
 };
+
+postMessage({ type: "running" } satisfies Push);

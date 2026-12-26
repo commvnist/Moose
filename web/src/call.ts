@@ -1074,6 +1074,8 @@ export class Calls {
     for (const { element } of live.screenSounds.values()) element.remove();
     this.stopOwnLevel(live);
     await live.room?.disconnect().catch(() => {});
+    // LiveKit leaves it running, one for each call.
+    live.worker?.terminate();
     await live.context?.close().catch(() => {});
   }
 
@@ -1223,6 +1225,8 @@ export class Calls {
     await live.keys.connected();
     report();
     await this.syncMicrophone(live, "Your microphone isn't available. You can still listen.");
+    // Left while the browser asked for the microphone.
+    if (this.live !== live) return;
     live.meterTimer = setInterval(() => void this.measure(live), MEASURE_MS);
     this.changed();
   }
