@@ -133,4 +133,13 @@ public class RoomTest {
         assertEquals(1234, Room.size(at));
         for (File file : new File[] { new File(in, "one"), in, in.getParentFile(), new File(at, "two"), at }) assertTrue(file.delete());
     }
+
+    @Test
+    public void aPageThatEndsAgainWithinAMinuteIsntStartedAgain() {
+        long now = 1_800_000_000_000L;
+        assertFalse("never before", Room.againSoon(0, now));
+        assertTrue(Room.againSoon(now - 2_000, now));
+        assertFalse(Room.againSoon(now - 60_000, now));
+        assertFalse("the clock was put back", Room.againSoon(now + 5_000, now));
+    }
 }

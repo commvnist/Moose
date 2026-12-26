@@ -14,6 +14,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebBackForwardList;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -318,6 +319,11 @@ final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener 
             if (!began) main.post(moves::stop);
             else AppWebViewClient.openOutside(activity, request.getUrl());
             return true;
+        }
+
+        @Override
+        public boolean onRenderProcessGone(WebView from, RenderProcessGoneDetail detail) {
+            return client.onRenderProcessGone(from, detail);
         }
 
         @Override

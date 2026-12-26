@@ -66,6 +66,7 @@ public class MainActivity extends BridgeActivity {
         AppChromeClient chrome = new AppChromeClient(bridge, this, servers, questions, call::allowed, move);
         bridge.getWebView().setWebChromeClient(chrome);
         room = new RoomWatch(this, bridge.getWebView(), () -> chrome.choosing() || move.open(), () -> !servers.hold());
+        client.onPageEnd(room::pageEnded);
         // The page needs none of these: no files, no content providers, no
         // location, no windows opened by script but the one MoveWindow lets it.
         WebSettings settings = bridge.getWebView().getSettings();

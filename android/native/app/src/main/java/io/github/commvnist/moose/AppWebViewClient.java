@@ -9,6 +9,7 @@ import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.StatFs;
 import android.util.Log;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
@@ -21,6 +22,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
 
 /**
  * Shows the web app from the app's own files under the address of the server
@@ -221,6 +223,18 @@ final class AppWebViewClient extends BridgeWebViewClient {
         steps.shows(view.copyBackForwardList().getCurrentIndex());
         back.setEnabled(steps.can());
         if (Routes.isAppRoot(url)) pushes.front(Routes.appOrigin(url));
+    }
+
+    private BooleanSupplier pageEnded = () -> false;
+
+    /** Runs once the process that draws the app's pages has ended, with every view of them; false leaves the rest to Android, which ends the app. */
+    void onPageEnd(BooleanSupplier run) {
+        pageEnded = run;
+    }
+
+    @Override
+    public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+        return pageEnded.getAsBoolean();
     }
 
     /** What Back does in the page. To be asked for last, so that it comes before what a call does with it. */
