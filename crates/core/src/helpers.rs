@@ -7,8 +7,9 @@
 //! under a key made of that majority's shares, the boxes. The account's home
 //! keeps both, and can open neither.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use argon2::{Algorithm, Argon2, Params, Version};
 use hkdf::Hkdf;
 use rand_core::OsRng;
 use sha2::{Digest, Sha256};
@@ -26,7 +27,8 @@ const ANSWER: &[u8] = b"moose.v1 helper-answer";
 const BOX: &[u8] = b"moose.v1 helper-box";
 const PASS: &[u8] = b"moose.v1 helper-pass";
 const CODE: &[u8] = b"moose.v1 helper-code";
-const PROOF: &[u8] = b"moose.v1 helper-proof";
+const MASK: &[u8] = b"moose.v1 helper-code-mask";
+const TIE: &[u8] = b"moose.v1 helper-tie";
 const SET: &[u8] = b"moose.v1 helper-set";
 const DROP: &[u8] = b"moose.v1 helper-drop";
 const REQUEST: &[u8] = b"moose.v1 helper-request";
@@ -40,8 +42,14 @@ pub const SEALED_BYTES: usize = 32 + 24 + 32 + 16;
 /// Bytes of a share passed on, with the identity key of its account.
 pub const PASSED_BYTES: usize = SEALED_BYTES + 32;
 /// Characters of a request's code, 5 bits each.
-const CODE_CHARS: usize = 16;
-const CODE_BYTES: usize = 10;
+const CODE_CHARS: usize = 24;
+/// Bytes of its two parts (`new_code`).
+const DEVICE_BYTES: usize = 10;
+const WORD_BYTES: usize = 5;
+/// What each guess at another request with the same code costs: Argon2id, one
+/// pass over this much memory, in one lane. A friend's app works it out once
+/// for each request it is shown.
+const CODE_MEMORY_KIB: u32 = 2 * 1024;
 /// As a recovery key's: no letter that reads as a digit.
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -53,6 +61,8 @@ pub enum HelperError {
     BadKey,
     #[error("the sealed data doesn't open: it is another's, or was changed")]
     Unopened,
+    #[error("the friends know the account by different keys")]
+    Differ,
 }
 
 pub type SetId = [u8; SET_ID_BYTES];
@@ -201,14 +211,29 @@ pub fn request_id(token: &[u8; 32]) -> [u8; 32] {
         .into()
 }
 
-/// A new code for a request, in groups of 4. Its person tells it to the
-/// helpers by voice; the home never has it, so what is tied to it shows that
-/// it came from the device or a helper.
-pub fn new_code() -> String {
-    let bytes: [u8; CODE_BYTES] = random_bytes();
-    let bits = bytes
-        .iter()
-        .fold(0u128, |bits, byte| bits << 8 | u128::from(*byte));
+/// The code of the `request` with this `key` for the account at `address`,
+/// which its device says it `asked` for then (Unix seconds), and what ties it
+/// to what the helpers pass on (`tie`). Its person reads it to them.
+///
+/// The first 80 bits say which device: they are made of the request, so it is
+/// the code of no other. They are no secret. Whoever knows the code can't
+/// have a request of their own answered with it, nor the home change this one.
+///
+/// The other 40, the word, say that what the device is given comes from who
+/// was told the code, and not from the home alone. They are random, and
+/// nothing the home has can show it whether a guess is right. They also cover
+/// the first part, so that a slip anywhere makes the code no request's.
+pub fn new_code(
+    address: &Address,
+    request: &[u8; 32],
+    key: &[u8; 32],
+    asked: i64,
+) -> (String, Zeroizing<[u8; 32]>) {
+    let word: [u8; WORD_BYTES] = random_bytes();
+    let digest = request_digest(address, request, key, asked);
+    let mut bytes = masked(device_part(&digest), &word).to_vec();
+    bytes.extend_from_slice(&word);
+    let bits = bytes.iter().fold(0u128, |n, b| n << 8 | u128::from(*b));
     let mut code = String::new();
     for i in 0..CODE_CHARS {
         if i > 0 && i % 4 == 0 {
@@ -217,14 +242,12 @@ pub fn new_code() -> String {
         let value = bits >> (5 * (CODE_CHARS - 1 - i)) & 31;
         code.push(ALPHABET[value as usize] as char);
     }
-    code
+    (code, tie_of(&word, &digest))
 }
 
-/// What the code `typed` ties to the `request` with this `key` for the
-/// account at `address`, which its device says it `asked` for then (Unix
-/// seconds): the home can't have it be older or younger. None for what is no
-/// code. Case, spaces and dashes don't matter, and I, L and O are read as 1,
-/// 1 and 0.
+/// What ties what is passed on for this request to its code, where `typed`
+/// is that; None where it isn't. Case, spaces and dashes don't matter, and I,
+/// L and O are read as 1, 1 and 0.
 pub fn tie(
     typed: &str,
     address: &Address,
@@ -232,30 +255,72 @@ pub fn tie(
     key: &[u8; 32],
     asked: i64,
 ) -> Option<Zeroizing<[u8; 32]>> {
-    let mut code = Zeroizing::new(Vec::with_capacity(CODE_CHARS));
+    let (device, word) = parts(typed)?;
+    let digest = request_digest(address, request, key, asked);
+    (masked(device_part(&digest), &word) == device).then(|| tie_of(&word, &digest))
+}
+
+/// Whether `typed` has the form of a code.
+pub fn is_code(typed: &str) -> bool {
+    parts(typed).is_some()
+}
+
+fn parts(typed: &str) -> Option<([u8; DEVICE_BYTES], [u8; WORD_BYTES])> {
+    let mut bits = 0u128;
+    let mut chars = 0;
     for c in typed.chars().filter(|c| !matches!(c, '-' | ' ')) {
         let c = match c.to_ascii_uppercase() {
             'I' | 'L' => '1',
             'O' => '0',
             c => c,
         };
-        code.push(ALPHABET.iter().position(|a| char::from(*a) == c)? as u8);
+        let value = ALPHABET.iter().position(|a| char::from(*a) == c)?;
+        chars += 1;
+        if chars > CODE_CHARS {
+            return None;
+        }
+        bits = bits << 5 | value as u128;
     }
-    if code.len() != CODE_CHARS {
+    if chars != CODE_CHARS {
         return None;
     }
-    let mut info = CODE.to_vec();
-    info.extend_from_slice(request);
-    info.extend_from_slice(key);
-    info.extend_from_slice(&asked.to_be_bytes());
-    info.extend_from_slice(address.to_string().as_bytes());
-    Some(expand(&code, &info))
+    let bytes = bits.to_be_bytes();
+    let (device, word) = bytes[1..].split_at(DEVICE_BYTES);
+    Some((device.try_into().ok()?, word.try_into().ok()?))
 }
 
-/// What a request shows the helpers beside its key: who has the code sees
-/// that the home put no other key or time in its place.
-pub fn proof(tie: &[u8; 32]) -> [u8; 32] {
-    *expand(tie, PROOF)
+/// All that a request is. Everything but the address, which comes last, is
+/// of fixed length.
+fn request_digest(address: &Address, request: &[u8; 32], key: &[u8; 32], asked: i64) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(CODE)
+        .chain_update(request)
+        .chain_update(key)
+        .chain_update(asked.to_be_bytes())
+        .chain_update(address.to_string())
+        .finalize()
+        .into()
+}
+
+fn device_part(digest: &[u8; 32]) -> [u8; DEVICE_BYTES] {
+    let mut part = [0u8; DEVICE_BYTES];
+    let params = Params::new(CODE_MEMORY_KIB, 1, 1, Some(DEVICE_BYTES)).expect("valid parameters");
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(digest, CODE, &mut part)
+        .expect("the label is long enough a salt");
+    part
+}
+
+/// Whoever has the code can take this off again.
+fn masked(mut part: [u8; DEVICE_BYTES], word: &[u8; WORD_BYTES]) -> [u8; DEVICE_BYTES] {
+    for (byte, mask) in part.iter_mut().zip(expand(word, MASK).iter()) {
+        *byte ^= mask;
+    }
+    part
+}
+
+fn tie_of(word: &[u8; WORD_BYTES], digest: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    expand(word, &[TIE, digest].concat())
 }
 
 /// The answer key that `sealed` holds for the helper with the key `own`, in
@@ -304,7 +369,10 @@ pub fn pass_on(
 /// `passed` on to the request of which this device has the `secret` and the
 /// `tie`, by slot. Those of a majority must name the same account: the home
 /// alone could have made up another. One that was changed or isn't the
-/// helper's is no matter where a majority of the others is there.
+/// helper's is no matter where a majority of the others is there. The first
+/// of each slot counts alone, so whoever doesn't know the code's word has one
+/// guess each time. [`HelperError::Differ`] where helpers who were told the
+/// code name different accounts.
 pub fn give_back(
     secret: &[u8; 32],
     address: &Address,
@@ -315,7 +383,11 @@ pub fn give_back(
 ) -> Result<(RecoveryKey, PublicKey), HelperError> {
     let secret = x25519_dalek::StaticSecret::from(*secret);
     let mut accounts: BTreeMap<[u8; 32], BTreeMap<u8, Zeroizing<[u8; 32]>>> = BTreeMap::new();
+    let mut seen = BTreeSet::new();
     for (slot, sealed) in passed {
+        if !seen.insert(*slot) {
+            continue;
+        }
         let label = passing(address, id, *slot, tie);
         let Ok(plain) = sealed_box::open(&label, &secret, sealed) else {
             continue;
@@ -353,7 +425,11 @@ pub fn give_back(
             }
         }
     }
-    Err(HelperError::Unopened)
+    Err(if accounts.len() > 1 {
+        HelperError::Differ
+    } else {
+        HelperError::Unopened
+    })
 }
 
 /// The slots of each smallest majority of `helpers`, the lowest first.
@@ -615,7 +691,7 @@ mod tests {
     }
 
     #[test]
-    fn a_home_without_the_code_makes_up_no_account() {
+    fn a_home_that_was_not_told_the_code_makes_up_no_account() {
         // The home seals a set of its own making to the request's key, and
         // says that friends passed it on.
         let (real, false_one) = (case(3), case(3));
@@ -645,49 +721,93 @@ mod tests {
         split[0] = named[0].clone();
         split.pop();
         assert!(back(&split).is_none());
+        let differ = give_back(&secret, &real.address, &set.id, &tie, &split, &set.boxes);
+        assert_eq!(differ.err(), Some(HelperError::Differ));
+    }
+
+    /// Worked out apart from this code (Python's hashlib and hmac, OpenSSL's
+    /// Argon2id): the request is 32 bytes of 1, its key 32 of 2, its time 7,
+    /// and the word 12 34 56 78 9a.
+    const SHOWN: &str = "ETYY-JSTN-WAR0-9HZ2-28T5-CY4T";
+
+    fn shown(typed: &str) -> Option<Zeroizing<[u8; 32]>> {
+        let address = Address::parse("ada@home.example").unwrap();
+        tie(typed, &address, &[1; 32], &[2; 32], 7)
     }
 
     #[test]
-    fn a_code_ties_one_account_request_key_and_time_and_forgives_how_it_is_typed() {
-        let address = Address::parse("ada@home.example").unwrap();
-        let code = new_code();
-        assert_eq!(code.len(), 19);
-        assert_ne!(code, new_code());
-        // HKDF-SHA256 of the 16 values of these letters, without salt, with
-        // "moose.v1 helper-code" || [1; 32] || [2; 32] || 7 in 8 bytes ||
-        // "ada@home.example", and of that with "moose.v1 helper-proof", worked out apart from
-        // this code (Python hmac).
-        let shown = "DXW7-K277-AZ18-BW3N";
-        let of = |typed: &str| tie(typed, &address, &[1; 32], &[2; 32], 7);
-        let tied = of(shown).unwrap();
+    fn a_code_is_made_of_its_request_as_written_down() {
+        let tied = shown(SHOWN).unwrap();
         assert_eq!(
             hex(tied.as_ref()),
-            "514e7002d56eafbac80071eabcebad39e0229dcdc334bb5ca4bd013c1be634b6"
+            "3105b1defdd4c1e39497bea202301fc20dd9e0d5b27b86c74f4626a2647681e9"
         );
         assert_eq!(
-            hex(&proof(&tied)),
-            "cd67127f2600bc94c8309a2d6505813ead4d20618bd50cb2cefe20da226a81ba"
+            shown(&SHOWN.to_lowercase().replace('-', " ")).unwrap(),
+            tied
         );
-        assert_eq!(of(&shown.to_lowercase().replace('-', " ")).unwrap(), tied);
-        assert_eq!(of(&shown.replace('1', "l")).unwrap(), tied);
+        let address = Address::parse("ada@home.example").unwrap();
+        let (first, tied) = new_code(&address, &[1; 32], &[2; 32], 7);
+        assert_eq!(first.len(), 29);
+        assert_eq!(shown(&first).unwrap(), tied);
+        // The word is another each time.
+        let (second, _) = new_code(&address, &[1; 32], &[2; 32], 7);
+        assert_ne!(shown(&second).unwrap(), tied);
+        // Read as people write: a code with these in it.
+        let (code, asked) = (0..)
+            .map(|asked| (new_code(&address, &[1; 32], &[2; 32], asked).0, asked))
+            .find(|(code, _)| code.contains('1') && code.contains('0'))
+            .unwrap();
+        for one in ["i", "L"] {
+            let typed = code.replace('1', one).replace('0', "o");
+            assert!(tie(&typed, &address, &[1; 32], &[2; 32], asked).is_some());
+        }
+    }
+
+    #[test]
+    fn whoever_knows_a_code_has_no_other_request_answered_with_it() {
+        let address = Address::parse("ada@home.example").unwrap();
+        let elsewhere = Address::parse("ada@other.example").unwrap();
+        for (address, id, key, asked) in [
+            (&elsewhere, 1, 2, 7),
+            (&address, 3, 2, 7),
+            (&address, 1, 3, 7),
+            (&address, 1, 2, 8),
+        ] {
+            assert!(tie(SHOWN, address, &[id; 32], &[key; 32], asked).is_none());
+        }
+    }
+
+    #[test]
+    fn a_slip_anywhere_in_a_code_makes_it_no_requests() {
+        for at in (0..SHOWN.len()).filter(|at| at % 5 != 4) {
+            let mut typed = SHOWN.as_bytes().to_vec();
+            typed[at] = if typed[at] == b'7' { b'8' } else { b'7' };
+            let typed = String::from_utf8(typed).unwrap();
+            assert!(is_code(&typed) && shown(&typed).is_none(), "{at}");
+        }
         for none in [
             "",
-            &shown[1..],
-            "DXW7-K277-AZ18-BW3NA",
-            "DXW7-K277-AZ18-BW3U",
+            &SHOWN[1..],
+            &format!("{SHOWN}A"),
+            &format!("U{}", &SHOWN[1..]),
         ] {
-            assert!(of(none).is_none(), "{none}");
+            assert!(!is_code(none) && shown(none).is_none(), "{none}");
         }
-        assert_ne!(of("DXW7-K277-AZ18-BW3P").unwrap(), tied);
-        let elsewhere = Address::parse("ada@other.example").unwrap();
-        for other in [
-            tie(shown, &elsewhere, &[1; 32], &[2; 32], 7),
-            tie(shown, &address, &[3; 32], &[2; 32], 7),
-            tie(shown, &address, &[1; 32], &[3; 32], 7),
-            tie(shown, &address, &[1; 32], &[2; 32], 8),
-        ] {
-            assert_ne!(other.unwrap(), tied);
-        }
+    }
+
+    #[test]
+    fn the_word_of_a_code_is_guessed_once_each_time() {
+        let case = case(3);
+        let (secret, key) = request_key();
+        let (wrong, right) = ([6; 32], [7; 32]);
+        let of = |tie: &[u8; 32]| [0, 1].map(|s| (s, case.passes(s, tie, &key)));
+        let set = &case.set;
+        let back = |passed: &[_]| {
+            give_back(&secret, &case.address, &set.id, &right, passed, &set.boxes).is_ok()
+        };
+        assert!(back(&of(&right)));
+        assert!(!back(&[of(&wrong), of(&right)].concat()));
     }
 
     fn hex(bytes: &[u8]) -> String {

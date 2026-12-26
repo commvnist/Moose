@@ -2,7 +2,7 @@
 //! are unpadded base64url, slots plain numbers.
 
 use moose_core::address::Address;
-use moose_core::helpers::{self, HelperSet, SetId};
+use moose_core::helpers::{self, HelperError, HelperSet, SetId};
 use moose_core::identity::RecoveryKey;
 use moose_core::keys::{PublicKey, random_bytes};
 use serde_json::json;
@@ -74,44 +74,43 @@ pub fn helper_token(seed: &str, owner: &str, address: &str) -> Result<String, Js
 }
 
 /// A new request, made at `asked` (Unix seconds): JSON `{token, secret, key,
-/// code, tie, proof}`, the code for people alone, and the tie for this device.
+/// code, tie}`, the code for people alone, and the tie for this device.
 #[wasm_bindgen]
 pub fn helper_request(address: &str, asked: f64) -> Result<String, JsError> {
     let address = Address::parse(address).map_err(err)?;
     let token = random_bytes::<32>();
     let (secret, key) = helpers::request_key();
-    let code = helpers::new_code();
     let id = helpers::request_id(&token);
-    let tie = helpers::tie(&code, &address, &id, &key, asked as i64)
-        .ok_or_else(|| JsError::new("a new code isn't one"))?;
+    let (code, tie) = helpers::new_code(&address, &id, &key, asked as i64);
     let made = json!({
         "token": b64(&token),
         "secret": b64(&secret),
         "key": b64(&key),
         "code": code,
         "tie": b64(tie.as_ref()),
-        "proof": b64(&helpers::proof(&tie)),
     });
     Ok(made.to_string())
 }
 
-/// The tie of the request `id`, made at `asked`, with `key` and `proof` for
-/// the account at `address`, where `typed` is its code; nothing where it isn't.
+/// Whether `typed` has the form of a request's code.
+#[wasm_bindgen]
+pub fn helper_is_code(typed: &str) -> bool {
+    helpers::is_code(typed)
+}
+
+/// The tie of the request `id`, made at `asked`, with `key` for the account
+/// at `address`, where `typed` is its code; nothing where it isn't.
 #[wasm_bindgen]
 pub fn helper_tie(
     typed: &str,
     address: &str,
     id: &str,
     key: &str,
-    proof: &str,
     asked: f64,
 ) -> Result<Option<String>, JsError> {
     let address = Address::parse(address).map_err(err)?;
-    let proof = key32(proof)?;
     let tie = helpers::tie(typed, &address, &key32(id)?, &key32(key)?, asked as i64);
-    Ok(tie
-        .filter(|tie| helpers::proof(tie) == proof)
-        .map(|tie| b64(tie.as_ref())))
+    Ok(tie.map(|tie| b64(tie.as_ref())))
 }
 
 /// The key every answer takes, from what the home keeps `sealed` for the
@@ -153,7 +152,8 @@ pub fn helper_pass(
     Ok(b64(&passed.map_err(err)?))
 }
 
-/// JSON `{recovery, identity}`: the recovery key, as shown to people, and the
+/// "differ" where friends who were told the code know the account by different
+/// keys; else JSON `{recovery, identity}`: the recovery key, as shown to people, and the
 /// identity key of the account it is of, from the `shares` (JSON, `[slot,
 /// sealed]` each) passed on to the request with the `tie`, whose `secret`
 /// this is.
@@ -175,6 +175,9 @@ pub fn helper_give_back(
     let tie = key32(tie)?;
     let (secret, set, boxes) = (key32(secret)?, set_id(set)?, unb64(boxes)?);
     let back = helpers::give_back(&secret, &address, &set, &tie, &shares, &boxes);
+    if let Err(HelperError::Differ) = back {
+        return Ok("\"differ\"".into());
+    }
     let (recovery, identity) = back.map_err(err)?;
     let back = json!({ "recovery": recovery.to_display(), "identity": b64(identity.as_bytes()) });
     Ok(back.to_string())

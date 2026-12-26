@@ -33,14 +33,13 @@ pub fn text(data: &[u8]) {
         reached("recovery key");
     }
     let home = Address::parse("ada@home.example").expect("an address");
-    if let Some(tie) = helpers::tie(text, &home, &[1; 32], &[2; 32], 7) {
+    // One that fits is out of a fuzzer's reach.
+    if helpers::is_code(text) {
         // However it is written.
         let plain: String = text.chars().filter(|c| !" -".contains(*c)).collect();
-        let again = helpers::tie(&plain.to_lowercase(), &home, &[1; 32], &[2; 32], 7);
-        assert_eq!(again.as_deref(), Some(&*tie));
-        let other = helpers::tie(text, &home, &[1; 32], &[3; 32], 7).expect("the same code");
-        assert_ne!(*other, *tie, "a code serves for another key");
-        let _ = helpers::proof(&tie);
+        assert!(helpers::is_code(&plain.to_lowercase()));
+        let fits = helpers::tie(text, &home, &[1; 32], &[2; 32], 7);
+        assert!(fits.is_none() || helpers::tie(text, &home, &[1; 32], &[3; 32], 7).is_none());
         reached("friends' code");
     }
     let [a, b] = [0, 1].map(|n: usize| people()[n].key.public());

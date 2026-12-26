@@ -4,8 +4,8 @@
 // them; what this app must not rely on the home for, it does itself: the
 // wait before a share is passed on, the word to the person, and the code.
 
-import { helper_answer, helper_drop_digest, helper_give_back, helper_pass, helper_request, helper_set, helper_tie, helper_token } from "./wasm/moose_wasm.js";
-import { date } from "./dates";
+import { helper_answer, helper_drop_digest, helper_give_back, helper_is_code, helper_pass, helper_request, helper_set, helper_tie, helper_token } from "./wasm/moose_wasm.js";
+import { date, full } from "./dates";
 import type { FriendEntry } from "./store";
 
 const DAY_MS = 24 * 3600 * 1000;
@@ -14,6 +14,17 @@ export const HELP_WAIT_MS = 7 * DAY_MS;
 /// A request can be answered for 30 days.
 const REQUEST_MS = 30 * DAY_MS;
 const HELP_KEPT_MS = 31 * DAY_MS;
+/// How far ahead of this device's clock a request may have been made. Its
+/// time comes from the home, so past that this clock is behind, or the home
+/// says a wrong time.
+const AHEAD_MS = 10 * 60_000;
+/// How many requests are looked through for the one with a code, the newest
+/// first: each takes time, and the home says how many there are. An honest
+/// one has no more than 55.
+const LOOKED_THROUGH = 64;
+/// How often what is passed on may turn out to be no friend's. Friends who
+/// each pass on something wrong get to three.
+const MOST_FALSE = 5;
 /// How soon a chat that couldn't be read is tried again, and how long before
 /// the friend is asked instead.
 const READ_AGAIN_MS = 10_000;
@@ -139,6 +150,10 @@ export interface Asking {
   given: boolean;
   /// What enough of them passed on didn't open the account.
   failed: boolean;
+  /// Those who were told the code know this person by different keys.
+  differ: boolean;
+  /// It came from the server and not from friends too often: over.
+  isFalse: boolean;
   ended: boolean;
   /// Why the home couldn't be asked just now: `yes` and what follows it say
   /// nothing then.
@@ -183,12 +198,16 @@ interface Request {
   key: string;
   code: string;
   tie: string;
-  proof: string;
   asked: number;
   given?: Given;
   /// What was given and didn't open the account: not to be tried again until
   /// another friend adds theirs.
   failed?: Given;
+  /// Those who were told the code don't name the same account.
+  differ?: true;
+  /// How often what was given didn't open: all of it counts, so that the
+  /// home can't tell by when this device stops how near it came.
+  falseGiven?: number;
   ended?: true;
 }
 interface Given {
@@ -207,7 +226,7 @@ interface Found {
   set: string;
   slot: number;
   answer: string;
-  requests: { id: string; key: string; proof: string; asked: number }[];
+  requests: { id: string; key: string; asked: number }[];
 }
 /// `GET /v1/account/helpers`
 interface Held {
@@ -558,6 +577,7 @@ export class Helpers {
     const me = host.me();
     if (!me) throw host.problem("Sign in again on this device first.");
     const { address, name } = this.friend(friend);
+    if (!helper_is_code(typed)) throw host.problem("That isn't the whole code: it has 6 groups of 4 letters and digits.");
     const lookFor = async (identity: string) => {
       const response = await this.post(address, "look", { token: helper_token(me.seed, identity, address) });
       if (response.status === 404 || response.status === 405) throw host.problem(`${name}'s server can't do this yet.`);
@@ -574,16 +594,33 @@ export class Helpers {
     }
     if (!found) throw host.problem(`${name} didn't choose you for this, or it was taken back since. If you were chosen just now, try again in a few minutes.`);
     let tie: string | undefined;
-    const open = found.requests.find((r) => (tie = helper_tie(typed, address, r.id, r.key, r.proof, r.asked)));
+    let open: Found["requests"][number] | undefined;
+    const requests = [...found.requests].sort((a, b) => b.asked - a.asked);
+    for (const r of requests.slice(0, LOOKED_THROUGH)) {
+      tie = helper_tie(typed, address, r.id, r.key, r.asked);
+      if (tie) open = r;
+      if (open) break;
+      // It is slow on purpose: others have their turn in between.
+      await new Promise((done) => setTimeout(done));
+    }
     if (!open || !tie) {
       throw host.problem(
-        `No device asks with that code. Ask ${name} to open the page that shows it, and to read it to you again. If it still doesn't fit then, someone may be in between: stop here.`,
+        requests.length > LOOKED_THROUGH
+          ? `So many devices ask for ${name}'s account that the app didn't look at all of them. Someone may be doing that on purpose. Ask ${name} to press “Stop asking”, start again and read you the new code.`
+          : `No device asks with that code. Ask ${name} to open the page that shows it, and to read it to you again. If it still doesn't fit then, someone may be in between: stop here.`,
       );
     }
-    const asked = Math.min(open.asked * 1000, Date.now());
+    const now = Date.now();
+    const says = `This device says it is ${full(Math.floor(now / 1000))}.`;
+    if (open.asked * 1000 > now + AHEAD_MS) {
+      throw host.problem(`${name}'s device began to ask on ${full(open.asked)}, which is still to come here. ${says} If that is wrong, set its clock and try again. If it is right, stop here.`);
+    }
+    const asked = Math.min(open.asked * 1000, now);
     const endsAt = asked + REQUEST_MS;
-    if (Date.now() + HELP_WAIT_MS >= endsAt) {
-      throw host.problem(`This code is too old: it ends on ${date(Math.floor(endsAt / 1000))}, before your 7 days would be over. Ask ${name} to press “Stop asking”, start again and read you the new code.`);
+    if (now + HELP_WAIT_MS >= endsAt) {
+      throw host.problem(
+        `This code is too old: it ends on ${date(Math.floor(endsAt / 1000))}, before your 7 days would be over. ${says} If that is wrong, set its clock and try again. Else ask ${name} to press “Stop asking”, start again and read you the new code.`,
+      );
     }
     return { me, identity, address, name, found, open, tie, asked, endsAt };
   }
@@ -755,7 +792,7 @@ export class Helpers {
     // By the home's clock, as it takes none made before one that was stopped,
     // and none too old: this device's may be wrong.
     const asked = await this.host.homeTime();
-    const made = JSON.parse(helper_request(address, asked)) as Pick<Request, "token" | "secret" | "key" | "code" | "tie" | "proof">;
+    const made = JSON.parse(helper_request(address, asked)) as Pick<Request, "token" | "secret" | "key" | "code" | "tie">;
     const request: Request = { name, address, ...made, asked };
     await this.host.saveRequest(request);
     this.request = request;
@@ -771,12 +808,13 @@ export class Helpers {
   private async asking(): Promise<Asking | null> {
     const request = await this.asked();
     if (!request) return null;
-    const { address, code, name, token, key, proof, asked } = request;
-    let said: Asked = { ended: !!request.ended, yes: 0, needed: null, ready_at: null, given: null };
+    const { address, code, name, token, key, asked } = request;
+    const isFalse = (request.falseGiven ?? 0) >= MOST_FALSE;
+    let said: Asked = { ended: !!request.ended || isFalse, yes: 0, needed: null, ready_at: null, given: null };
     let trouble: string | null = null;
-    if (!request.given && !request.ended) {
+    if (!request.given && !said.ended) {
       try {
-        const response = await this.host.post(null, "/v1/helpers/ask", { name, token, key, proof, asked });
+        const response = await this.host.post(null, "/v1/helpers/ask", { name, token, key, asked });
         if (response.status === 404 || response.status === 405) throw this.host.problem("This server can't do this yet. Whoever runs it needs to update it.");
         await this.host.refusal(response);
         said = (await response.json()) as Asked;
@@ -788,13 +826,17 @@ export class Helpers {
       else if (given && !isSame(given, request.failed)) request.given = given;
       if (request.ended || request.given) await this.host.saveRequest(request);
     }
-    return { address, code, yes: said.yes, needed: said.needed, readyAt: ms(said.ready_at), given: !!request.given, failed: !!request.failed, ended: said.ended, trouble };
+    return { address, code, yes: said.yes, needed: said.needed, readyAt: ms(said.ready_at), given: !!request.given, failed: !!request.failed, differ: !!request.differ, isFalse, ended: said.ended, trouble };
   }
 
   /// What friends passed on doesn't open the account: the home is asked again,
-  /// so that another of them can help.
-  private async dropGiven(request: Request) {
+  /// so that another of them can help. `why`: it doesn't open with the code,
+  /// or those who know the code don't mean the same account.
+  private async dropGiven(request: Request, why?: "false" | "differ") {
     request.failed = request.given;
+    delete request.differ;
+    if (why === "differ") request.differ = true;
+    if (why) request.falseGiven = (request.falseGiven ?? 0) + 1;
     delete request.given;
     await this.host.saveRequest(request);
   }
@@ -805,11 +847,15 @@ export class Helpers {
     const { request, host } = this;
     if (!request?.given) throw host.problem("Your friends haven't given enough yet.");
     const { tie, secret, address, name, given } = request;
-    let back: { recovery: string; identity: string };
+    type Back = { recovery: string; identity: string } | "differ";
+    let back: Back | null = null;
     try {
-      back = JSON.parse(helper_give_back(tie, secret, address, given.set, JSON.stringify(given.shares), given.boxes)) as typeof back;
+      back = JSON.parse(helper_give_back(tie, secret, address, given.set, JSON.stringify(given.shares), given.boxes)) as Back;
     } catch {
-      await this.dropGiven(request);
+      // Not what friends pass on.
+    }
+    if (back === null || back === "differ") {
+      await this.dropGiven(request, back ?? "false");
       return { done: false, left: null, failed: true };
     }
     try {

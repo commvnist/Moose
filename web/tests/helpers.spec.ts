@@ -353,7 +353,6 @@ function mira() {
 interface Made {
   token: string;
   key: string;
-  proof: string;
   tie: string;
   code: string;
   asked: number;
@@ -363,7 +362,7 @@ test("a friend whose keys changed since is followed at once, not minutes later",
   const { address, identity, seeds, made } = mira();
   const kept: Made[] = [];
   await account([], {}, {}, { post: async () => Response.json({}), saveRequest: async (r) => void kept.push(r as Made) }).helpers.handle({ do: "ask", name: "mira" });
-  const { token, key, proof, code, asked } = kept[0];
+  const { token, key, code, asked } = kept[0];
   const id = createHash("sha256").update("moose.v1 helper-request").update(Buffer.from(token, "base64url")).digest("base64url");
   const old = public_key_of(seedOf(8));
   let known = old;
@@ -378,7 +377,7 @@ test("a friend whose keys changed since is followed at once, not minutes later",
       if (!path.endsWith("/look")) return Response.json({});
       const { token } = body as { token: string };
       looked.push(token);
-      const requests = [{ id, key, proof, asked }];
+      const requests = [{ id, key, asked }];
       return Response.json({ found: token === mine ? { set: made.set, slot: 1, answer: made.slots[1].answer, requests } : null });
     },
   });
@@ -444,9 +443,8 @@ test("one bad share, or a recovery key replaced since, leaves room for another f
 });
 
 /// A device that asked for Mira's account at `asked` (Unix ms), and the app of
-/// Ben, who can help. `said`: what the home changes in what it tells Ben of
-/// the request.
-async function asksFor(asked: number, given: Given = {}, said: { asked?: number } = {}) {
+/// Ben, who can help. `shows`: the requests that the home shows Ben instead.
+async function asksFor(asked: number, given: Given = {}, shows: (real: Shown) => Shown[] = (real) => [real]) {
   const all = mira();
   const { address, identity, seeds, made } = all;
   const kept: Made[] = [];
@@ -455,7 +453,7 @@ async function asksFor(asked: number, given: Given = {}, said: { asked?: number 
     homeTime: async () => Math.floor(asked / 1000),
     saveRequest: async (r) => void kept.push(r as Made),
   }).helpers.handle({ do: "ask", name: "mira" });
-  const { token, key, proof, code } = kept[0];
+  const { token, key, code } = kept[0];
   const id = createHash("sha256").update("moose.v1 helper-request").update(Buffer.from(token, "base64url")).digest("base64url");
   const friend = () =>
     account([], {}, given, {
@@ -463,12 +461,113 @@ async function asksFor(asked: number, given: Given = {}, said: { asked?: number 
       friends: () => [{ identity, address, name: "Mira", addedAt: 1 }],
       async post(_, path) {
         if (!path.endsWith("/look")) return Response.json({});
-        const requests = [{ id, key, proof, asked: kept[0].asked, ...said }];
+        const requests = shows({ id, key, asked: kept[0].asked });
         return Response.json({ found: { set: made.set, slot: 1, answer: made.slots[1].answer, requests } });
       },
     });
-  return { ...all, code, friend };
+  return { ...all, code, key, friend };
 }
+interface Shown {
+  id: string;
+  key: string;
+  asked: number;
+}
+
+test("whoever knows the code has nobody help their own device, nor does the home put another there", async () => {
+  // Of somebody who overheard the code, or a friend who was told it: listed
+  // first, and made at the same time.
+  const theirs = { id: seedOf(0), key: public_key_of(seedOf(7)) };
+  const both = await asksFor(Date.now(), {}, (real) => [{ ...real, ...theirs }, { ...real, key: theirs.key }, real]);
+  const ben = both.friend();
+  await ben.helpers.handle({ do: "yes", friend: both.identity, code: both.code, knows: null });
+  expect((ben.entries()[0] as HelpingEntry).key).toBe(both.key);
+
+  // The home shows that one alone, or changes one thing of the real one.
+  for (const change of [theirs, { id: theirs.id }, { key: theirs.key }, { asked: Math.floor(Date.now() / 1000) - 60 }]) {
+    const only = await asksFor(Date.now(), {}, (real) => [{ ...real, ...change }]);
+    const { helpers, entries } = only.friend();
+    await expect(helpers.handle({ do: "yes", friend: only.identity, code: only.code, knows: null }), JSON.stringify(change)).rejects.toThrow("No device asks with that code");
+    expect(entries()).toEqual([]);
+  }
+  const real = await asksFor(Date.now());
+  await expect(real.friend().helpers.handle({ do: "look", friend: real.identity, code: real.code.slice(0, -1) })).rejects.toThrow("6 groups of 4");
+});
+
+test("a home that shows a great many requests keeps the friend waiting for a bounded time, and that is said", async () => {
+  const many = (n: number, later = -1) => (real: Shown) => [...Array.from({ length: n }, (_, i) => ({ ...real, id: seedOf(i % 250), key: seedOf(i % 249), asked: real.asked + later })), real];
+  // The newest first.
+  const flooded = await asksFor(Date.now(), {}, many(500));
+  await flooded.friend().helpers.handle({ do: "look", friend: flooded.identity, code: flooded.code });
+  const hidden = await asksFor(Date.now(), {}, many(500, 1));
+  const began = performance.now();
+  await expect(hidden.friend().helpers.handle({ do: "look", friend: hidden.identity, code: hidden.code })).rejects.toThrow("didn't look at all of them");
+  console.log(`64 requests looked through in ${Math.round(performance.now() - began)} ms`);
+});
+
+test("a friend's device whose clock is wrong says so before anything is said", async () => {
+  const { friend, identity, code } = await asksFor(Date.now());
+  const clock = Date.now;
+  try {
+    for (const [off, said] of [
+      [-10 * DAY, "still to come here"],
+      [-11 * 60_000, "still to come here"],
+      [25 * DAY, "This code is too old"],
+    ] as const) {
+      Date.now = () => clock() + off;
+      const ben = friend();
+      const answer = expect(ben.helpers.handle({ do: "yes", friend: identity, code, knows: null }));
+      await answer.rejects.toThrow(said);
+      await expect(ben.helpers.handle({ do: "look", friend: identity, code })).rejects.toThrow("set its clock and try again");
+      expect(ben.entries()).toEqual([]);
+    }
+  } finally {
+    Date.now = clock;
+  }
+});
+
+test("nothing the home gets is made of the code's word, and what isn't from friends ends the request after a few times", async () => {
+  const { address, identity, seeds, made } = mira();
+  let kept: string | null = null;
+  let given: object | null = null;
+  const sent: [string, Record<string, unknown>][] = [];
+  const device = () =>
+    account([], {}, {}, {
+      me: () => null,
+      post: async (_, path, body) => (sent.push([path, body as Record<string, unknown>]), Response.json({ ended: false, yes: 3, needed: 3, ready_at: 1, given })),
+      loadRequest: async () => (kept === null ? null : (JSON.parse(kept) as unknown)),
+      saveRequest: async (request) => void (kept = request === null ? null : JSON.stringify(request)),
+    }).helpers;
+  await device().handle({ do: "ask", name: "mira" });
+  const { tie, key } = JSON.parse(kept!) as Made;
+  const share = (slot: number, by: string, whose = identity) => [slot, helper_pass(seeds[slot], whose, address, made.set, slot, made.slots[slot].share, by, key)];
+  const gives = (...shares: unknown[]) => (given = { set: made.set, shares, boxes: made.boxes });
+  // Three who were told the code, of whom one knows Mira by another key.
+  gives(share(0, tie), share(1, tie), share(2, tie, public_key_of(seedOf(8))));
+  const takes = async () => {
+    const on = device();
+    const asking = await on.handle({ do: "asking" });
+    if ((asking as { given: boolean }).given) await on.handle({ do: "take", password: "p" });
+    return on.handle({ do: "asking" });
+  };
+  expect(await takes()).toMatchObject({ differ: true, failed: true, ended: false, isFalse: false });
+  // The home tries words of its own. The same once more isn't tried again.
+  // The one above counts too.
+  for (let n = 2; n <= 5; n++) {
+    gives(...[0, 1, 2].map((slot) => share(slot, seedOf(100 + n))));
+    expect(await takes(), `${n}`).toMatchObject({ differ: false, failed: true, ended: n === 5, isFalse: n === 5 });
+    expect(await takes()).toMatchObject({ ended: n === 5 });
+  }
+  // The right ones come too late.
+  gives(share(0, tie), share(1, tie), share(2, tie));
+  expect(await takes()).toMatchObject({ given: false, ended: true });
+
+  // The device's words, which are drawn before the code is made; none of it
+  // changes whether a word was right.
+  expect(new Set(sent.map(([path, body]) => `${path} ${Object.keys(body).sort().join(" ")}`))).toEqual(new Set(["/v1/helpers/ask asked key name token"]));
+  expect(new Set(sent.map(([, body]) => JSON.stringify(body))).size).toBe(1);
+  // And a friend's: one part is as long as any other.
+  expect(new Set([0, 1, 2].map((slot) => (share(slot, seedOf(slot))[1] as string).length)).size).toBe(1);
+});
 
 test("what a friend wrote counts since they asked, also where it couldn't be read at first", async () => {
   const asked = Date.now() - 2 * DAY;
@@ -543,11 +642,11 @@ test("a request stands while the home doesn't answer, and is gone once the accou
 test("neither the home nor whoever asks makes a request younger than the yes", async () => {
   const now = Math.floor(Date.now() / 1000);
   // The home alone: the code doesn't fit any more.
-  const moved = await asksFor(Date.now(), {}, { asked: now + 20 * 86_400 });
+  const moved = await asksFor(Date.now(), {}, (real) => [{ ...real, asked: now + 5 * 60 }]);
   await expect(moved.friend().helpers.handle({ do: "look", friend: moved.identity, code: moved.code })).rejects.toThrow("No device asks with that code");
   // With whoever holds the device, it does.
   const given: Given = {};
-  const { friend, identity, code } = await asksFor(Date.now() + 20 * DAY, given);
+  const { friend, identity, code } = await asksFor(Date.now() + 9 * 60_000, given);
   const ben = friend();
   await ben.helpers.handle({ do: "look", friend: identity, code });
   expect(ben.lookedSince[0]).toBeLessThanOrEqual(Date.now());

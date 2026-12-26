@@ -480,8 +480,8 @@ test("a server goes from 0.15.2 to this version and back, twice, and nobody on i
         INSERT INTO helper_slots (name, slot, token_hash, answer_hash, answer, share)
           SELECT o.name, slot, sha256(token_hash || o.set_id), sha256(answer_hash || o.set_id), answer, share
           FROM helper_slots s, helper_sets o WHERE s.name = 'ada' AND o.name <> 'ada';
-        INSERT INTO helper_requests (name, id, set_id, state, key, proof, site, wide, asked_at, waits_from)
-          SELECT name, sha256(set_id), set_id, 'waiting', sha256('key'), sha256('proof'), 'site', 'wide', now(), now()
+        INSERT INTO helper_requests (name, id, set_id, state, key, site, wide, asked_at, waits_from)
+          SELECT name, sha256(set_id), set_id, 'waiting', sha256('key'), 'site', 'wide', now(), now()
           FROM helper_sets WHERE name <> 'ada'`);
     /// Whose friends stand, each with how far a request to them is.
     const helped = () => a.sql("SELECT coalesce(string_agg(h.name || coalesce(' ' || state, ''), ', ' ORDER BY h.name), '') FROM helper_sets h LEFT JOIN helper_requests USING (name)");
