@@ -14,7 +14,7 @@ use std::net::IpAddr;
 use moose_core::address::Host;
 use moose_core::community::{self, Community, Effect, EntryError, Hash, Hub, Id, Invite};
 use moose_core::encryption::{Assignment, GroupMode, ReaderTracker, Readers};
-use moose_core::identity::KnownIdentity;
+use moose_core::identity::{KnownIdentity, REVOKED_KEPT, verify_document};
 use moose_core::keys::PublicKey;
 use moose_core::wait;
 use moose_proto::Message;
@@ -1479,6 +1479,46 @@ impl CommunityService {
     /// 0 before the community is founded.
     pub async fn rights(&self) -> u64 {
         self.state.read().await.as_ref().map_or(0, |c| c.rights)
+    }
+
+    /// Whether, since `since` (Unix seconds), somebody lost the right to send
+    /// here without [`Self::rights`] saying so: an account here was suspended
+    /// or deleted, or a member changed a document that names so many removed
+    /// devices that older ones may have made room for the newest, whose
+    /// removal then doesn't show in their number.
+    pub(crate) async fn lost_unsaid_since(&self, since: u64) -> Result<bool, ServerError> {
+        let since = i64::try_from(since).unwrap_or(i64::MAX);
+        let ended: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM home_accounts WHERE suspended_at >= to_timestamp($1))
+                 OR EXISTS (SELECT 1 FROM closed_identities WHERE closed_at >= to_timestamp($1))",
+        )
+        .bind(since)
+        .fetch_one(&self.pool)
+        .await?;
+        if ended {
+            return Ok(true);
+        }
+        // No shorter entry holds that many keys.
+        let least = i32::try_from(REVOKED_KEPT * 32).expect("a few thousand");
+        let entries: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT entry FROM governance_log
+             WHERE space = $1 AND appended_at >= to_timestamp($2) AND length(entry) > $3",
+        )
+        .bind(self.sql_space())
+        .bind(since)
+        .bind(least)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(entries.iter().any(|entry| {
+            let signed = Signed::decode(entry.as_slice()).ok();
+            let entry = signed.and_then(|s| pb::CommunityEntry::decode(s.body.as_slice()).ok());
+            let Some(Change::UpdateIdentity(u)) = entry.and_then(|e| e.change) else {
+                return false;
+            };
+            u.document
+                .and_then(|d| verify_document(&d).ok())
+                .is_some_and(|d| d.revoked.len() >= REVOKED_KEPT)
+        }))
     }
 
     /// Whether `channel` has slow mode on, for anyone: a sealed text there
