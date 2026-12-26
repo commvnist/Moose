@@ -413,6 +413,10 @@ export async function unsubscribe() {
   await (await registration?.pushManager.getSubscription())?.unsubscribe();
 }
 
+/// What the Android app's own connection costs.
+const OWN_COSTS =
+  "Android shows a notification for it, which you can hide. It uses some battery, and your server sees this phone's network address all day, and so roughly where it is.";
+
 /// How notifications reach this phone, and a choice where there is one: over
 /// the app's own connection, or through another app. Null outside the Android
 /// app and while they are off.
@@ -440,6 +444,7 @@ export function NotifyWay({ client }: { client: Client }) {
           </select>
         </label>
       )}
+      {state.own && <p className="fine">{OWN_COSTS}</p>}
       {late(state) && (
         <p className="fine">
           Messages may come late while your phone sleeps.{" "}
@@ -508,9 +513,10 @@ export function NotificationOffer({ client, screen }: { client: Client; screen: 
   return null;
 }
 
-/// What it costs, where a company passes the pushes on.
+/// What it costs, where a company passes the pushes on, or the app itself
+/// stays connected.
 const WHO_LEARNS = phonePush
-  ? `They come over ${APP}'s own connection to your server.`
+  ? `They come over ${APP}'s own connection to your server. ${OWN_COSTS}`
   : "The company behind your browser then sees when this device is woken, but not what was written or by whom.";
 
 /// The Notifications part of Settings.

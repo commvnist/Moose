@@ -221,11 +221,13 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 **Being reached**
 
 - **The Android app stays connected to notify you while it is closed.** Android
-  shows a notification for that, which you can hide, and some phones end such
-  connections to save power: Moose asks to be left alone there. You can have
-  an app such as ntfy deliver them instead. If the phone loses its network, messages from a conversation on another
-  server may not notify you for up to two minutes. A notification stays there
-  until you open Moose, also if you read the message on another device.
+  shows a notification for that, which you can hide. It uses some battery, and
+  your server sees the phone's network address all day, and so roughly where it
+  is. Some phones end such connections to save power: Moose asks to be left alone
+  there. You can have an app such as ntfy deliver them instead. If the phone
+  loses its network, messages from a conversation on another server may not
+  notify you for up to two minutes. A notification stays there until you open
+  Moose, also if you read the message on another device.
 - **"Appear offline" hides your status, not what you do.** Who sees you write,
   react or join a call knows that you are there. The servers know it too.
 - **A phone with Android 15 or newer shows you as offline** a few seconds
