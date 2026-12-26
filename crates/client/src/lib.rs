@@ -2508,7 +2508,7 @@ impl Engine {
     pub fn measure(&mut self, round_trips: &[(String, u32)], now_ms: u64) {
         let device = self.device.device_key();
         let at = now_ms / 1000;
-        let Some(&(channel, _)) = self.text_channels().first() else {
+        let Some(&channel) = self.text_channel_ids().first() else {
             return;
         };
         if !self.measured.due(&device, at) {
@@ -3665,32 +3665,42 @@ impl Engine {
         &self.online
     }
 
-    /// The text channels this identity may view, by position then id.
+    /// The text channels this identity may view, by position then id, with
+    /// their names.
     pub fn text_channels(&self) -> Vec<(Id, String)> {
         let Some(c) = &self.community else {
             return Vec::new();
         };
-        let me = self.identity();
-        let mut list: Vec<_> = c
-            .channels
-            .iter()
-            .filter(|(id, ch)| {
-                ch.kind == moose_core::community::ChannelKind::Text
-                    && c.channel_permissions(&me, **id, self.now)
-                        .contains(Permissions::VIEW_CHANNEL)
-            })
-            .map(|(id, ch)| {
-                let name = names::show(
-                    &self.names_keys,
-                    names::Field::ChannelName,
-                    &ch.name,
-                    &ch.sealed_name,
-                );
-                (ch.position, *id, name)
-            })
-            .collect();
-        list.sort();
-        list.into_iter().map(|(_, id, name)| (id, name)).collect()
+        let named = self.text_channel_ids().into_iter().map(|id| {
+            let ch = &c.channels[&id];
+            let field = names::Field::ChannelName;
+            let name = names::show(&self.names_keys, field, &ch.name, &ch.sealed_name);
+            (id, name)
+        });
+        named.collect()
+    }
+
+    /// Those channels alone: opening every sealed name takes a while, which
+    /// whatever only asks where this identity reads needn't wait for.
+    pub(crate) fn text_channel_ids(&self) -> Vec<Id> {
+        let Some(c) = &self.community else {
+            return Vec::new();
+        };
+        let ids = c.channels.keys().copied();
+        let mut ids: Vec<Id> = ids.filter(|&id| self.reads_texts(id)).collect();
+        ids.sort_by_key(|id| (c.channels[id].position, *id));
+        ids
+    }
+
+    /// Whether `channel` is a text channel this identity may view.
+    fn reads_texts(&self, channel: Id) -> bool {
+        self.community.as_ref().is_some_and(|c| {
+            c.channels
+                .get(&channel)
+                .is_some_and(|ch| ch.kind == moose_core::community::ChannelKind::Text)
+                && c.channel_permissions(&self.identity(), channel, self.now)
+                    .contains(Permissions::VIEW_CHANNEL)
+        })
     }
 
     /// The connection closed: forgets what was in flight. Call before
@@ -4368,7 +4378,7 @@ impl Engine {
     /// Queues a text for `channel`, or gives it up at once where none may
     /// be sent.
     fn queue_text(&mut self, channel: Id, mut text: Queued) {
-        let refused = if !self.text_channels().iter().any(|(id, _)| *id == channel) {
+        let refused = if !self.reads_texts(channel) {
             Some("Messages can't be sent here.".to_owned())
         } else if self.gossip.hiding {
             Some(HIDING.into())
@@ -4482,7 +4492,7 @@ impl Engine {
             c.channel_permissions(&me, channel, self.now)
                 .contains(Permissions::MANAGE_MESSAGES)
         });
-        if !self.text_channels().iter().any(|(id, _)| *id == channel) || !may {
+        if !self.reads_texts(channel) || !may {
             return self.fail(Some(channel), "You can't change the pins here.");
         }
         if pins.len() > MAX_PINS {
@@ -7216,7 +7226,7 @@ impl Engine {
         self.submit_next();
         // An unlisted device is refused every channel until its entry lands.
         if listed {
-            for (id, _) in self.text_channels() {
+            for id in self.text_channel_ids() {
                 self.sync_channel(id);
             }
             self.sync_calls();
@@ -7338,7 +7348,7 @@ impl Engine {
     /// newest set and this device is in step in every channel it reads.
     fn forget_old_packages(&mut self) {
         let in_step = |id| self.channels.get(id).is_some_and(|ch| ch.ready);
-        if self.old_packages && self.text_channels().iter().all(|(id, _)| in_step(id)) {
+        if self.old_packages && self.text_channel_ids().iter().all(in_step) {
             self.old_packages = false;
             self.forget_packages(SETS_KEPT);
         }
@@ -7708,7 +7718,11 @@ impl Engine {
     }
 
     fn can_read(&self, channel: Id) -> bool {
-        self.readers_with_me(channel).is_some()
+        let newest = self.community.as_ref().map(|c| c.head_sequence);
+        newest.is_some_and(|newest| {
+            let me = self.device.device_key();
+            self.tracker.read_since(channel, &me, newest)
+        })
     }
 
     // -- Events ---------------------------------------------------------------
@@ -9486,8 +9500,7 @@ impl Engine {
         self.names_retry_at = None;
         // Entries after the one named were set aside; they come again.
         self.fetch_entries();
-        let channels: Vec<Id> = self.text_channels().into_iter().map(|(c, _)| c).collect();
-        for channel in channels {
+        for channel in self.text_channel_ids() {
             self.sync_channel(channel);
         }
     }

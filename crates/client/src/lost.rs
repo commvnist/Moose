@@ -128,8 +128,8 @@ impl Engine {
 
     /// Whether this device is in step and has read the newest messages.
     fn has_read_all(&self) -> bool {
-        let channels = self.text_channels();
-        self.log_is_settled() && channels.iter().all(|(ch, _)| self.has_read(*ch))
+        let channels = self.text_channel_ids();
+        self.log_is_settled() && channels.iter().all(|&ch| self.has_read(ch))
     }
 
     /// From when on this member may name the names anew though they manage
@@ -227,7 +227,7 @@ impl Engine {
             return;
         }
         let may = self.signed_in && self.member && !self.is_reading() && !self.fetching_entries;
-        let mut channels = self.text_channels().into_iter().map(|(ch, _)| ch);
+        let mut channels = self.text_channel_ids().into_iter();
         let channel = channels.find(|&ch| may && self.may_answer(ch));
         let Some(ask) = &mut self.names_ask else {
             return;
