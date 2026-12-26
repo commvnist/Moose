@@ -327,7 +327,13 @@ async fn nobody_waits_for_tokens_that_never_come() {
     let mut app = loop {
         round += 1;
         let mut app = App::joining(&server, &Person::new()).await;
-        say(&mut owner_app, general, &format!("hello {round}"), [&mut app]).await;
+        say(
+            &mut owner_app,
+            general,
+            &format!("hello {round}"),
+            [&mut app],
+        )
+        .await;
         app.engine.set_sealed_sending(true);
         app.sent.clear();
         // As many as one request for tokens pays for. Texts of this round
