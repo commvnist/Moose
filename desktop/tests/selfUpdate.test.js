@@ -144,6 +144,16 @@ test("without room to download one, it names the folder: each time it was asked 
   assert.deepEqual(shown.map(({ message }) => message), ["Not enough room to update Moose", "Not enough room to update Moose"]);
 });
 
+test("a look while another is under way doesn't put off the next", async () => {
+  const { updates, installs, looked } = ready({ ready: null });
+  const io = Object.assign(installs, { busy: true });
+  await updates.check();
+  io.busy = false;
+  await updates.check();
+  await updates.check();
+  assert.deepEqual(looked, [null, null], "the second counts, and the third is for tomorrow");
+});
+
 test("told only: each version once by the app's own notice, and nothing in a call", async () => {
   const { updates, state } = ready({ auto: false });
   state.busy = true;

@@ -258,6 +258,11 @@ export class Installs {
     }
   }
 
+  /** Whether something is under way: a look made now does nothing. */
+  get busy() {
+    return this.#busy;
+  }
+
   #begin() {
     let over = () => {};
     this.#busy = true;

@@ -158,9 +158,11 @@ export function selfUpdate(installs, on) {
   }
 
   async function look(/** @type {string | null} */ now = null) {
+    // One under way says for itself how it ended.
+    const other = !now && installs.busy;
     try {
       await installs.look(now);
-      askedAt = Date.now();
+      if (!other) askedAt = Date.now();
       return true;
     } catch (error) {
       console.error(`couldn't look for updates: ${error}`);
