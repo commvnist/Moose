@@ -13,6 +13,18 @@ doesn't exist.
 - **Android: the strips behind the phone's bars follow Moose's theme.** With
   the phone dark and Moose light, or the other way round, they had the phone's
   colour. The app's own windows and the picture shown as it starts follow too.
+- **One member's changed app can't stop a channel any more.** Keys nothing can
+  be encrypted to no longer keep others from joining, leaving or changing keys,
+  and a group that keeps failing is started anew ever less often.
+- **Someone who may only read a channel gets back in by themselves** when their
+  device couldn't follow a change of its encryption. The server and somebody
+  who may write there need this version.
+- **Names and statuses are held up for an hour at most** by a member who makes
+  keys and tells nobody, and new names after a lost key only once per member.
+- **A suspended account can send for about an hour at most,** no longer two. The
+  same goes for a device removed from an account with very many removed.
+- **Nobody can list a device that is signed in to somebody else's account** on
+  the same server.
 
 ## [0.17.0] - 2026-12-26
 
