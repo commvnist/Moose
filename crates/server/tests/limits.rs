@@ -2242,6 +2242,7 @@ async fn a_call_ticket_has_another_server_asked_only_for_who_showed_who_they_are
                 device.sign(Purpose::TicketPresentation, presentation.encode_to_vec()),
             ),
             identity_document: Some(person.document(1, vec![])),
+            sealed: true,
         };
         reqwest::Client::new()
             .post(url(&server, "/v1/calls/ticket"))

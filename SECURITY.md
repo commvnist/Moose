@@ -76,6 +76,14 @@ server sees is under [Security model](README.md#security-model).
   keys, moved, and their old server is gone for good.
   Compare safety numbers, or use a friend link
   ([record 0016](docs/adr/0016-finding-swapped-keys.md)).
+- **When you speak in a call.** Up to 0.15.2, the moments at which a voice's
+  packets left differed slightly with sound and silence: by less than a tenth
+  of a millisecond on average, which a test that knew when there was sound
+  found in 19 of 30 one-minute calls. Since 0.16.0 a steady clock lets them go,
+  and the same test finds no more than chance would. That was measured with
+  computer voices, music and noise between two browsers on one computer, which
+  was kept busy for a moment in each call, not on phones, in Safari or over a
+  real network.
 - **A removed device** still knows the account's keys until its owner uses
   "Change keys".
 - **Someone with your unlocked device,** if it was on your account for 30

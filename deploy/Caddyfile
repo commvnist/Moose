@@ -32,7 +32,28 @@
 	}
 }
 
+# With MOOSE_CALLS_ON_443, `moosed front` has port 443 and passes on what
+# isn't a call, each connection with a line that says whom it is from. That
+# line counts from these containers' own network alone, which compose.yaml has
+# the web server write down as it starts; from elsewhere it is refused.
+(shared_) {
+}
+
+(shared_true) {
+	servers :443 {
+		listener_wrappers {
+			proxy_protocol {
+				timeout 5s
+				import /dev/shm/own-network
+				fallback_policy reject
+			}
+			tls
+		}
+	}
+}
+
 {
+	import shared_{$MOOSE_CALLS_ON_443}
 	log default {
 		exclude http.log.error
 		import private

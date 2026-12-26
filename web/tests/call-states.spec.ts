@@ -54,10 +54,10 @@ const screen: Screen = {
 };
 
 /// Answers every request, and passes on what the test has the engine say.
-const worker = (screen: Screen) => `
+const worker = (screen: Screen, names: object) => `
   const test = new BroadcastChannel("worker");
   test.onmessage = ({ data }) => postMessage(data);
-  const answers = { init: { account: true }, lockState: { pin: null, passkey: null, idle: 0, remote: false }, callNames: {}, invites: [], recentOf: { hour: 0, day: 0, week: 0 } };
+  const answers = { init: { account: true }, lockState: { pin: null, passkey: null, idle: 0, remote: false }, callNames: ${JSON.stringify(names)}, invites: [], recentOf: { hour: 0, day: 0, week: 0 } };
   onmessage = ({ data: { id, request } }) => {
     test.postMessage(request);
     postMessage({ id, reply: { ok: true, value: answers[request.op] ?? null } });
@@ -70,7 +70,7 @@ const worker = (screen: Screen) => `
 /// what is being published, and `lk.gone` is set where there is no microphone,
 /// `lk.refuses` where this device may no longer speak.
 const livekit = `
-  const lk = (window.lk = { hold: null, again: null, room: null, microphone: null, asked: null, joins: 0, there: [], fails: null, gone: false, refuses: false, captures: 0, publishing: 0, published: 0 });
+  const lk = (window.lk = { hold: null, again: null, room: null, microphone: null, asked: null, joins: 0, there: [], old: [], bitrates: [], fails: null, gone: false, refuses: false, captures: 0, publishing: 0, published: 0 });
   export const RoomEvent = new Proxy({}, { get: (_, name) => name });
   export const Track = { Source: { Microphone: "microphone", Camera: "camera", ScreenShare: "screen_share", ScreenShareAudio: "screen_share_audio" }, Kind: { Audio: "audio", Video: "video" } };
   export const DisconnectReason = { CLIENT_INITIATED: 1, 1: "CLIENT_INITIATED", SIGNAL_CLOSE: 9, 9: "SIGNAL_CLOSE" };
@@ -93,9 +93,10 @@ const livekit = `
   }
   class Person {
     trackPublications = new Map(); connectionQuality = "good"; isEncrypted = true; isCameraEnabled = false; isScreenShareEnabled = false;
-    constructor(identity, name) { this.identity = identity; this.name = name; }
+    constructor(identity, name) { this.identity = identity; this.name = name; this.attributes = lk.old.includes(identity) ? {} : { sealed: "1" }; }
     getTrackPublication(source) { return this.trackPublications.get(source); }
-    async publishTrack(track, { source }) { if (lk.refuses) throw new Error("insufficient permissions"); lk.publishing += 1; await lk.again; await lk.fails; lk.published += 1; this.trackPublications.set(source, { track, isEncrypted: true, get isMuted() { return track.isMuted; } }); }
+    async publishTrack(track, { source, audioPreset }) { if (lk.refuses) throw new Error("insufficient permissions"); lk.publishing += 1; lk.bitrates.push(audioPreset?.maxBitrate); await lk.again; await lk.fails; lk.published += 1; this.trackPublications.set(source, { track, isEncrypted: true, get isMuted() { return track.isMuted; } }); }
+    async unpublishTrack(track) { for (const [source, p] of this.trackPublications) if (p.track === track) this.trackPublications.delete(source); }
     async setCameraEnabled() { await lk.fails; }
     async setMicrophoneEnabled(on) { await lk.again; const track = this.getTrackPublication("microphone")?.track; await (on ? track?.unmute() : track?.mute()); }
   }
@@ -106,10 +107,11 @@ const livekit = `
     async setE2EEEnabled() {}
     async connect() { await lk.hold; }
     async disconnect() {}
+    leave(identity) { this.remoteParticipants.delete(identity); this.handlers.ParticipantDisconnected({ identity }); }
     enter(identity) { this.remoteParticipants.set(identity, new Person(identity, identity)); this.handlers.ParticipantConnected(); }
   }`;
 
-async function open(page: Page, shown = screen, where = PLACE) {
+async function open(page: Page, shown = screen, where = PLACE, names = {}) {
   await page.clock.install();
   await page.addInitScript(() => {
     const bus = new BroadcastChannel("worker");
@@ -117,7 +119,7 @@ async function open(page: Page, shown = screen, where = PLACE) {
     bus.onmessage = ({ data }) => requests.push(data);
     Object.assign(window, { requests, say: (message: unknown) => bus.postMessage(message) });
   });
-  await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) => route.fulfill({ contentType: "text/javascript", body: worker(shown) }));
+  await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) => route.fulfill({ contentType: "text/javascript", body: worker(shown, names) }));
   await page.route(/\/assets\/livekit-client[\w.-]+\.js$/, (route) => route.fulfill({ contentType: "text/javascript", body: livekit }));
   await page.goto("/");
   const bar = page.getByRole("region", { name: "Call", exact: true });
@@ -586,4 +588,142 @@ test("whoever left a call for someone let into its channel sees who it was, and 
   await keys(app, ["mine", ME]);
   await expect(app.state).toHaveText("Connected");
   expect(await app.asked("sendAnyway")).toHaveLength(1);
+});
+
+test("a call that reaches the server but can't get through names the network, by hand and once every try is used up", async ({ page }) => {
+  const app = await open(page);
+  const { bar } = app;
+  const fails = (signalled: boolean) =>
+    app.lk(`(lk) => { lk.hold = new Promise((_, no) => (lk.go = no)); lk.signalled = ${signalled}; }` as never);
+  const goes = async () => {
+    await expect.poll(() => app.lk((lk) => lk.joins)).toBe(app.tokens);
+    await app.lk((lk) => { if (lk.signalled) lk.room.handlers.SignalConnected(); lk.go(new Error("no way through")); });
+  };
+  await app.call();
+  await fails(false);
+  await token(app);
+  await goes();
+  await expect(bar).toContainText("Check your connection");
+
+  await bar.getByRole("button", { name: "Try again" }).click();
+  await fails(true);
+  await token(app);
+  await goes();
+  await expect(bar).toContainText("Your network seems to block calls. Try another one, such as mobile data.");
+  await expect(bar).not.toContainText("Check your connection");
+
+  // Moved to such a network in the middle of a call.
+  await app.lk((lk) => { lk.hold = null; });
+  await bar.getByRole("button", { name: "Try again" }).click();
+  await token(app);
+  await keys(app, ["mine", ME]);
+  await expect(app.state).toHaveText("Calling…");
+  // It says so before it is connected; what is sent goes out once it is.
+  await expect.poll(() => app.lk((lk) => lk.publishing)).toBe(1);
+  await app.lk((lk) => { lk.room.handlers.Disconnected(9); });
+  for (let i = 1; i <= 5; i++) {
+    await expect(app.state).toContainText(`try ${i}`);
+    await fails(true);
+    await page.clock.runFor(16_000);
+    await token(app);
+    await goes();
+  }
+  await expect(bar).toContainText("Your network seems to block calls.");
+});
+
+test("someone verified carries the mark in a call, by the key they have everywhere", async ({ page }) => {
+  const known = "03".repeat(32);
+  const names = { [ANA]: { name: "Ana", address: "ana@here.example", identity: known }, [ME]: { name: "Ben", address: "ben@here.example", identity: ME } };
+  const app = await open(page, { ...screen, contacts: { verified: [ANA], changed: [] } }, PLACE, names);
+  await talking(app);
+  const there = (name: string) => page.getByRole("list", { name: "In this call" }).getByRole("listitem").filter({ hasText: name });
+  const mark = there("Ana").getByTitle("Verified");
+  await expect(there("Ana")).toBeVisible();
+  await expect(mark, "the key they take part by isn't the one that was verified").toHaveCount(0);
+  await app.show({ contacts: { verified: [known], changed: [] } });
+  await expect(mark).toHaveCount(1);
+  await expect(there("Ben").getByTitle("Verified")).toHaveCount(0);
+  await app.show({ contacts: { verified: [], changed: [] } });
+  await expect(mark, "gone with a change of their key").toHaveCount(0);
+});
+
+/// Chooses "Less data", and keeps what the worker is told of how to send.
+async function savesData(page: Page) {
+  await page.addInitScript(() => {
+    localStorage.setItem("moose.voice", JSON.stringify({ quality: "low" }));
+    const forms: unknown[] = [];
+    Object.assign(window, { forms });
+    const post = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function (this: Worker, message: any, ...rest: any[]) {
+      if (message?.kind === "form") forms.push({ sealed: message.sealed, strict: message.strict });
+      return (post as any).call(this, message, ...rest);
+    };
+  });
+}
+
+const lastForm = (page: Page) => page.evaluate(() => (window as any).forms.at(-1));
+
+test("less data is sent sealed, and only while everyone's app can open it", async ({ page }) => {
+  await savesData(page);
+  const app = await open(page);
+  const form = () => lastForm(page);
+  await talking(app);
+  expect(await app.lk((lk) => lk.bitrates)).toEqual([24_000]);
+  expect(await form()).toEqual({ sealed: true, strict: false });
+
+  // Someone comes with an app from before: at once as at Standard, and
+  // nothing that the encoder still makes the other way.
+  await app.lk((lk) => { lk.old = ["bea"]; lk.room.enter("bea"); });
+  expect(await form()).toEqual({ sealed: false, strict: true });
+  await page.clock.runFor(30_000);
+  expect(await app.lk((lk) => lk.bitrates)).toEqual([24_000]);
+
+  // Gone again, and not back within the while it waits.
+  await app.lk((lk) => { lk.room.leave("bea"); });
+  await page.clock.runFor(9_000);
+  expect(await form()).toEqual({ sealed: false, strict: true });
+  await page.clock.runFor(2_000);
+  await expect.poll(() => app.lk((lk) => lk.bitrates)).toEqual([24_000, 24_000]);
+  expect(await form()).toEqual({ sealed: true, strict: false });
+  await expect.poll(() => heard(app)).toBe(true);
+
+  // An old app that is there first.
+  await app.bar.getByRole("button", { name: "Leave call" }).click();
+  await app.lk((lk) => { lk.there = ["bea"]; lk.bitrates = []; });
+  await app.call();
+  await token(app);
+  await keys(app, ["mine", ME]);
+  await expect.poll(() => app.lk((lk) => lk.bitrates)).toEqual([96_000]);
+  expect(await form()).toEqual({ sealed: false, strict: false });
+});
+
+test("with less data a microphone published again after a break goes out sealed, or at Standard once someone's app can't open it", async ({ page }) => {
+  await savesData(page);
+  const app = await open(page);
+  for (const old of [false, true]) {
+    for (const backFirst of [false, true]) {
+      app.tokens = (await app.asked("joinCall")).length;
+      await app.call();
+      await app.lk((lk) => {
+        Object.assign(lk, { room: null, microphone: null, there: [], old: [], bitrates: [], publishing: 0, published: 0 });
+        lk.fails = new Promise((_, no) => (lk.no = () => no(new Error("Cancelled publication by calling unpublish"))));
+        lk.fails.catch(() => {});
+      });
+      await token(app);
+      await keys(app, ["mine", ME]);
+      await expect.poll(() => app.lk((lk) => lk.publishing)).toBe(1);
+      await app.lk((lk) => lk.room.handlers.SignalReconnecting());
+      if (old) await app.lk((lk) => { lk.old = ["bea"]; lk.room.enter("bea"); });
+      const fail = () => app.lk((lk) => lk.no());
+      const back = () => app.lk((lk) => { lk.fails = null; lk.room.handlers.Reconnected(); });
+      for (const step of backFirst ? [back, fail] : [fail, back]) {
+        await step();
+        await page.clock.runFor(1_000);
+      }
+      await expect.poll(() => heard(app)).toBe(true);
+      expect(await app.lk((lk) => lk.bitrates)).toEqual([24_000, old ? 96_000 : 24_000]);
+      expect(await lastForm(page)).toEqual({ sealed: !old, strict: false });
+      await app.bar.getByRole("button", { name: "Leave call" }).click();
+    }
+  }
 });

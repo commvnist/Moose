@@ -8,7 +8,7 @@ import { ChevronDownIcon, ChevronUpIcon, MaximizeIcon, MinimizeIcon } from "../i
 import { Avatar } from "../ui/Avatar";
 import { useBack } from "../ui/back";
 import { CallBar, CallControls, CallWords } from "./CallBar";
-import { CallPeople, Muted, PersonName, QualityBars, useName } from "./CallPerson";
+import { CallPeople, Muted, PersonName, QualityBars, useName, Verified } from "./CallPerson";
 import { calls, useCall, useCount, usePerson } from "./live";
 import { grid, keyOf, largeOf, type Picture } from "./tiles";
 import { newestScreens, setView, useView } from "./view";
@@ -216,6 +216,7 @@ const Tile = memo(function Tile({ device, kind, large, width }: Picture & { larg
       />
       <figcaption>
         {screen ? <span className="person-plain">{what}</span> : <PersonName person={person} name={what} />}
+        {!screen && <Verified person={person} />}
         {speaking && <span className="visually-hidden">, speaking</span>}
         {!screen && person.leaving && <span>leaving</span>}
         {!screen && person.muted && !person.joining && !person.leaving && <Muted />}

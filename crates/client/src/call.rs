@@ -185,6 +185,7 @@ impl Engine {
             Request::JoinVoice(pb::JoinVoice {
                 channel,
                 via: via.into(),
+                sealed: true,
             }),
         );
         self.pump();
@@ -533,6 +534,7 @@ impl Engine {
                             .sign(Purpose::TicketPresentation, presentation.encode_to_vec()),
                     ),
                     identity_document: Some(self.keys.document.clone()),
+                    sealed: true,
                 };
                 if let Some(call) = self.calls.get_mut(&channel) {
                     call.held_on = Some(issued.via.clone());
