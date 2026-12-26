@@ -44,11 +44,11 @@ public final class CallService extends Service {
         context.stopService(new Intent(context, CallService.class));
     }
 
-    /** Tells the person that the call ended for want of room, as the app ends out of sight. */
-    static void sayEnded(Context context) {
+    /** Tells the person that the call ended, and why, as the app ends out of sight. */
+    static void sayEnded(Context context, int reason) {
         NotificationManager notices = context.getSystemService(NotificationManager.class);
         notices.createNotificationChannel(new NotificationChannel(ENDED_CHANNEL, context.getString(R.string.call_ended_channel), NotificationManager.IMPORTANCE_DEFAULT));
-        String why = context.getString(R.string.call_ended_why);
+        String why = context.getString(reason);
         notices.notify(ENDED_ID, new NotificationCompat.Builder(context, ENDED_CHANNEL)
                 .setSmallIcon(android.R.drawable.stat_sys_warning)
                 .setContentTitle(context.getString(R.string.call_ended))
