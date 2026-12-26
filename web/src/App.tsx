@@ -2466,7 +2466,7 @@ function Shell({
   useTalkKey(calls, inCall);
   useIdleLock();
   const parts = [screen, screen.home?.conversation];
-  useRestartable(inCall || parts.some((at) => !!at && at.pending.length + at.uploads.length > 0));
+  useRestartable(inCall, parts.some((at) => !!at && at.pending.length + at.uploads.length > 0));
   useEffect(() => {
     // The invite's code or the link is held here now; keep it out of the
     // address bar.

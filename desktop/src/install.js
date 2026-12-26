@@ -7,7 +7,7 @@
 // a Java twin (android/native/.../Releases.java; change both).
 
 import { createHash } from "node:crypto";
-import { closeSync, createReadStream, existsSync, fsyncSync, openSync, writeSync } from "node:fs";
+import { closeSync, createReadStream, existsSync, fsyncSync, openSync, renameSync, writeSync } from "node:fs";
 import { chmod, copyFile, mkdir, open, readdir, readFile, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { isNewer } from "./update.js";
@@ -366,6 +366,12 @@ export class Installs {
     }
   }
 
+  /** The version taken isn't put in place now, and stays ready. */
+  async putOff() {
+    this.kept.trying = null;
+    await this.#save();
+  }
+
   /** The version taken couldn't be put in place. */
   async failed() {
     this.kept.failed = this.kept.trying;
@@ -375,8 +381,14 @@ export class Installs {
   }
 }
 
-/** Puts the AppImage at `from` in the place of the one at `to`, whole or not at all. */
-export async function replaceAppImage(/** @type {string} */ from, /** @type {string} */ to) {
+/** Puts the AppImage at `from` in the place of the one at `to`, whole or not at
+ * all: `may` says whether it still may once the copying, of some seconds, is
+ * done. Where it answers true, nothing else runs between that and the end.
+ * @param {string} from
+ * @param {string} to
+ * @param {() => Promise<boolean>} may
+ */
+export async function replaceAppImage(from, to, may = async () => true) {
   const beside = `${to}.new`;
   try {
     const { mode } = await stat(to);
@@ -384,7 +396,10 @@ export async function replaceAppImage(/** @type {string} */ from, /** @type {str
     await chmod(beside, mode | 0o100);
     const file = await open(beside, "r+");
     await file.sync().finally(() => file.close());
-    await rename(beside, to);
+    const goes = await may();
+    if (goes) renameSync(beside, to);
+    else await rm(beside, { force: true });
+    return goes;
   } catch (error) {
     await rm(beside, { force: true }).catch(() => {});
     throw error;

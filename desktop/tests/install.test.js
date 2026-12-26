@@ -358,6 +358,25 @@ test("an AppImage is replaced whole, or stays", async () => {
   assert.equal(readFileSync(to, "utf8"), "new");
   assert.equal(statSync(to).mode & 0o777, 0o755);
   assert.deepEqual(readdirSync(dir).sort(), ["Moose.AppImage", "new"]);
+  // A call began while it was copied: asked once all of it is there, and nothing changes.
+  writeFileSync(from, "newer");
+  let copied = "";
+  const may = async () => ((copied = readFileSync(`${to}.new`, "utf8")), false);
+  assert.equal(await replaceAppImage(from, to, may), false);
+  assert.deepEqual([copied, readFileSync(to, "utf8"), readdirSync(dir).sort()], ["newer", "new", ["Moose.AppImage", "new"]]);
+});
+
+test("a version that was put off is still ready, and isn't taken for one that failed", async () => {
+  const page = { "1.1.0": offered("1.1.0") };
+  const { installs, dir } = app(page);
+  await installs.open();
+  await installs.look("1.1.0");
+  assert.ok(await installs.take(() => false));
+  await installs.putOff();
+  const next = app(page, dir).installs;
+  assert.equal(await next.open(), false);
+  assert.equal(next.kept.ready?.version, "1.1.0");
+  assert.ok(await next.take(() => false));
 });
 
 test("only the app people install for themselves updates itself", () => {
