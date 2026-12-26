@@ -2164,6 +2164,60 @@ test("a connection that has sent nothing for a minute asks its server something,
   expect(await at(120_000)).toBe(2);
 });
 
+test("a connection whose server no longer answers is closed and made again", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  const asks = (answered: boolean) =>
+    app.worker.evaluate(
+      async ([home, answered]) => {
+        const g = globalThis as any;
+        const socket = g.sockets.findLast((s: any) => s.host === home);
+        socket.readyState = 1;
+        // The waits for an answer, over at once.
+        const { setTimeout: wait } = g;
+        const waits: (() => void)[] = [];
+        g.setTimeout = (act: () => void, ms: number) => (ms === 30_000 ? waits.push(act) : wait(act, ms));
+        const c = g.inside.conns.get(home);
+        c.sentAt = c.signedInAt = Date.now() - 61_000;
+        g.inside.keepOpen();
+        await new Promise((done) => wait(done, 100));
+        if (answered) socket.onmessage({ data: new TextEncoder().encode(JSON.stringify([])).buffer });
+        for (const over of waits) over();
+        g.setTimeout = wait;
+        return { waited: waits.length, closed: socket.closed === true };
+      },
+      [HOME, answered] as const,
+    );
+  expect(await asks(true)).toEqual({ waited: 1, closed: false });
+  expect(await asks(false)).toEqual({ waited: 1, closed: true });
+});
+
+test("the network back, a lost connection is made again at once, unless the server asked for a longer wait", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const drop = (code: number, reason: string) =>
+    app.worker.evaluate(
+      async ([home, code, reason]) => {
+        const g = globalThis as any;
+        g.inside.conns.get(home).backoff = 30_000;
+        g.sockets.findLast((s: any) => s.host === home).onclose({ code, reason });
+        await new Promise((done) => setTimeout(done, 300));
+      },
+      [HOME, code, reason] as const,
+    );
+  const back = () => app.worker.evaluate(() => void dispatchEvent(new Event("online")));
+  await expect.poll(() => connections(app, HOME)).toBe(1);
+  await drop(1006, "");
+  expect(await connections(app, HOME)).toBe(1);
+  await back();
+  await expect.poll(() => connections(app, HOME)).toBe(2);
+  await drop(1013, "600 seconds");
+  await back();
+  await app.page.waitForTimeout(300);
+  expect(await connections(app, HOME)).toBe(2);
+});
+
 test("an app that got a message tells its server so, where this device has a wake set", async ({ context }) => {
   await device(context);
   const app = await tab(context);

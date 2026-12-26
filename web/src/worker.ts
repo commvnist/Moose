@@ -1951,6 +1951,13 @@ interface Conn extends Wakeful {
   /// message last came in.
   sentAt: number;
   gotAt: number;
+  /// When any frame last came in; and, where the next one out is a question
+  /// that shows whether its server is still there, how long that may take to
+  /// answer (`sayWhere`).
+  heardAt: number;
+  asks: number | null;
+  /// Until when its server asked this device to stay away.
+  awayUntil: number;
   /// How this server's machine is doing, told to the owner of its own
   /// community, and when that was asked.
   hostState?: HostState;
@@ -2690,7 +2697,10 @@ function connect(c: Conn) {
     // and a save due now would count it as handled.
     after(c);
   };
-  ws.onmessage = (event) => afterKept(() => take(event.data as ArrayBuffer));
+  ws.onmessage = (event) => {
+    c.heardAt = Date.now();
+    afterKept(() => take(event.data as ArrayBuffer));
+  };
   const ended = (closed: CloseEvent) => {
     if (c.socket !== ws) return;
     const wasSignedIn = c.signedIn;
@@ -2739,6 +2749,7 @@ function connect(c: Conn) {
     const out = c.screen.view?.removed || saved?.servers[c.host]?.banned;
     if (out && (c.turnedAway || closed.code === 1013) && c.host !== saved?.home && c.spaces.size === 0) wait = Math.max(wait, OUT_WAITS_MS);
     c.backoff = Math.min(c.backoff * 2, 30_000);
+    c.awayUntil = floor > 0 || wait >= OUT_WAITS_MS ? Date.now() + wait : 0;
     c.retryTimer = setTimeout(() => connect(c), wait);
     if (!wasSignedIn) void lookForDoor(c);
   };
@@ -2811,7 +2822,10 @@ function afterOwn(c: Conn, session: Session) {
     () => {
       if (ws && ws === c.socket && ws.readyState === WebSocket.OPEN) {
         for (const frame of frames) ws.send(frame);
-        if (frames.length > 0) c.sentAt = Date.now();
+        if (frames.length > 0) {
+          c.sentAt = Date.now();
+          expectAnswer(c, ws);
+        }
         for (const request of sealed) void postSealed(c, session, request);
       }
     },
@@ -5059,6 +5073,9 @@ function newConn(host: string, into = conns, key = host): Conn {
     failedAt: 0,
     sentAt: 0,
     gotAt: -1,
+    heardAt: 0,
+    asks: null,
+    awayUntil: 0,
     signedInAt: 0,
     spaces: new Map(),
     creating: [],
@@ -10184,15 +10201,53 @@ function keepOpen() {
   sayWhere((c) => now - Math.max(c.sentAt, c.signedInAt) >= KEEP_OPEN_MS);
 }
 
-function sayWhere(due: (c: Conn) => boolean) {
+function sayWhere(due: (c: Conn) => boolean, within = ANSWER_MS) {
   const now = Date.now();
   for (const c of allConns()) {
     if (!c.signedIn || !c.session || c.socket?.readyState !== WebSocket.OPEN || !due(c)) continue;
     c.sentAt = now;
+    c.asks = within;
     apart(c.host, c.session, (session) => session.keep_open(now));
     after(c);
   }
 }
+
+/// How long a server may take to answer that question, and how long after the
+/// network changed, when the connection is likely gone.
+const ANSWER_MS = 30_000;
+const ANSWER_BACK_MS = 10_000;
+
+/// Closes `ws`, just asked something, unless anything comes over it in time.
+/// After sleep or on another network it may be dead without the browser
+/// noticing for many minutes, in which nothing arrives.
+function expectAnswer(c: Conn, ws: WebSocket) {
+  if (c.asks === null) return;
+  const asked = Date.now();
+  setTimeout(() => {
+    if (c.socket === ws && c.heardAt < asked) ws.close();
+  }, c.asks);
+  c.asks = null;
+}
+
+/// The network is back, or the device awake: connects at once where a wait
+/// is left from before, and asks whether the open connections still work.
+function networkBack() {
+  for (const c of allConns()) {
+    if (c.socket) {
+      if (c.socket.readyState !== WebSocket.CONNECTING) continue;
+      // Begun on the network that is gone, it could take minutes to fail.
+      c.backoff = 1000;
+      c.socket.close();
+      continue;
+    }
+    if (!c.retryTimer || c.closed || c.halted || c.awayUntil > Date.now()) continue;
+    clearTimeout(c.retryTimer);
+    c.backoff = 1000;
+    connect(c);
+  }
+  sayWhere(() => true, ANSWER_BACK_MS);
+}
+addEventListener("online", networkBack);
 
 /// A server wakes a device whose connection ends before its app said
 /// something after a message (crates/server/src/missed.rs), so the app does,
@@ -10224,7 +10279,15 @@ function tellsOfMessage(frame: Uint8Array): boolean {
   return frame[at + 1] === 0x32; // message
 }
 
-setInterval(keepOpen, PLACEMENT_TICK_MS);
+/// A tick this late means that the device slept.
+const SLEPT_MS = 90_000;
+let tickedAt = Date.now();
+setInterval(() => {
+  const slept = Date.now() - tickedAt > SLEPT_MS;
+  tickedAt = Date.now();
+  if (slept) networkBack();
+  else keepOpen();
+}, PLACEMENT_TICK_MS);
 
 /// Once `c` has stayed unreachable a while, reads each conversation it
 /// hosts from a copy of it, read-only (`readReplica`).

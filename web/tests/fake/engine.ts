@@ -211,6 +211,7 @@ class Engine {
   keep_open() {
     const kept = ((globalThis as { keptOpen?: string[] }).keptOpen ??= []);
     kept.push(this.space);
+    this.out.push(bytes("keep open"));
   }
   send_content(channel: number, json: string) {
     const { kind, target, targetRef, disappearsAfter, targetTime, text = "", sendId = b64(crypto.getRandomValues(new Uint8Array(16))) } = JSON.parse(json);
