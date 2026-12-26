@@ -212,6 +212,8 @@ interface Request {
   falseParts?: string[];
   /// When its 30 days began (Unix ms).
   madeAt: number;
+  /// Whether the home took it.
+  known?: true;
   ended?: true;
 }
 interface Given {
@@ -326,7 +328,6 @@ export class Helpers {
   private readonly host: HelpersHost;
   /// What the home last said; null before.
   private held: Held | null = null;
-  private request: Request | null | undefined;
   private tending = false;
   /// The last step of an account that came back is under way.
   private replacing = false;
@@ -793,18 +794,16 @@ export class Helpers {
 
   /// As it is kept by now: another tab may have changed or stopped it.
   private async asked(): Promise<Request | null> {
-    this.request = ((await this.host.loadRequest()) as Request | null) ?? null;
-    return this.request;
+    return ((await this.host.loadRequest()) as Request | null) ?? null;
   }
 
   private async forget() {
-    this.request = null;
     await this.host.alone(() => this.host.saveRequest(null));
   }
 
-  private async ask(typed: string): Promise<Asking> {
+  private async ask(typed: string): Promise<Asking | null> {
     // Friends may have said yes to this one: another would start over.
-    if (await this.asked()) return (await this.asking())!;
+    if (await this.asked()) return this.asking();
     const name = this.host.nameHere(typed);
     const address = `${name}@${location.hostname}`;
     // By the home's clock, as it takes none made before one that was stopped,
@@ -817,9 +816,17 @@ export class Helpers {
     await this.host.alone(async () => {
       if (!(await this.asked())) await this.host.saveRequest(request);
     });
-    const asking = (await this.asking())!;
-    if (asking.trouble === null) return asking;
-    await this.forget();
+    const asking = await this.asking();
+    if (!asking || asking.trouble === null) return asking;
+    // One the home never took is none, unless another tab made it or was
+    // answered: its code may have been read to friends.
+    const none = await this.host.alone(async () => {
+      const now = await this.asked();
+      if (now?.token !== request.token || now.known) return false;
+      await this.host.saveRequest(null);
+      return true;
+    });
+    if (!none) return asking;
     throw this.host.problem(asking.trouble);
   }
 
@@ -848,7 +855,9 @@ export class Helpers {
       // each would give the home as many guesses again.
       const now = await this.host.alone(async () => {
         const now = await this.asked();
-        if (now?.token === token) await this.heard(now, said, isOver);
+        if (now?.token !== token) return now;
+        if (trouble === null && !now.known) await this.host.saveRequest(Object.assign(now, { known: true }));
+        await this.heard(now, said, isOver);
         return now;
       });
       if (now?.token !== token) return this.asking();
@@ -880,7 +889,8 @@ export class Helpers {
   /// Answers whether all of it is done, or that what the friends passed on
   /// isn't the account's (`failed`); what is left goes on in the app.
   private async take(password: string): Promise<{ done: boolean; left: string | null; failed?: true }> {
-    const { request, host } = this;
+    const { host } = this;
+    const request = await this.asked();
     if (!request?.given) throw host.problem("Your friends haven't given enough yet.");
     const { name, given } = request;
     const back = opened(request, given);

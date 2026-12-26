@@ -674,11 +674,12 @@ test("a request stands while the home doesn't answer, and is gone once the accou
   mira();
   let kept: string | null = null;
   let status = 503;
+  let answers: (() => number) | null = null;
   const clock = Date.now;
   const device = (me = false) =>
     account([], {}, {}, {
       ...(me ? {} : { me: () => null }),
-      post: async () => (status === 0 ? Promise.reject(new Error("no way there")) : Response.json({ ended: false, yes: 2, needed: 3, ready_at: 1, given: null }, { status })),
+      post: async () => (status === 0 ? Promise.reject(new Error("no way there")) : Response.json({ ended: false, yes: 2, needed: 3, ready_at: 1, given: null }, { status: answers?.() ?? status })),
       refusal: async (response) => {
         if (!response.ok) throw new Error(`refused ${response.status}`);
       },
@@ -714,6 +715,16 @@ test("a request stands while the home doesn't answer, and is gone once the accou
   }
   await device(true).read();
   expect(kept).toBeNull();
+  // Two tabs ask at once: the home takes it from one, and the other gets no
+  // answer. The code that is shown stays.
+  let posts = 0;
+  answers = () => (posts++ === 0 ? 200 : 503);
+  const both = (await Promise.all([device(), device()].map((tab) => tab.handle({ do: "ask", name: "mira" })))) as { code: string }[];
+  expect(posts).toBe(2);
+  answers = null;
+  expect(both[1].code).toBe(both[0].code);
+  expect(await device().handle({ do: "asking" })).toMatchObject({ code: both[0].code, trouble: null });
+  await device().handle({ do: "forget" });
   // Made while this device's clock was 40 days behind, which is set right
   // later: it isn't over then.
   try {

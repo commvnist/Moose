@@ -515,7 +515,7 @@ export function AskFriends({ name: given, fixed, onDone, onBack, onStopped }: { 
         className="stack sign-in"
         onSubmit={(e) => {
           e.preventDefault();
-          void run(async () => setAsking(await tell<Asking>({ do: "ask", name })));
+          void run(async () => setAsking(await tell<Asking | null>({ do: "ask", name })));
         }}
       >
         <p>If you chose friends for this before, they can give you your account back. It takes at least 7 days.</p>
