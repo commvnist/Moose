@@ -48,6 +48,30 @@ const WAITING_AFTER_MS: u64 = 5 * 60 * 1000;
 /// the person is told by whom: once can be a fault that is gone.
 const TAKEN_OUT_TOLD: usize = 2;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+const HOUR_MS: u64 = 60 * 60 * 1000;
+
+/// How long a device that can't read a change to a group, nor make one, waits
+/// before it asks to be added anew: whoever else couldn't read it may replace
+/// the group meanwhile. This, and up to as much again as the second at random.
+const ANEW_WAIT_MS: u64 = 3_000;
+const ANEW_SPREAD_MS: u64 = 7_000;
+/// How long until it asks again, with nobody there to add it, or a server
+/// that doesn't know the asking; and the least where somebody came online.
+const ANEW_AGAIN_MS: u64 = HOUR_MS;
+const ANEW_AGAIN_SPREAD_MS: u64 = 10 * 60 * 1000;
+const ANEW_ONLINE_MS: u64 = 15 * 60 * 1000;
+/// How long one device added anew in a group isn't again. Whoever asks
+/// without need would have everyone fetch a change each time.
+const ANEW_ONCE_MS: u64 = HOUR_MS;
+
+/// How long a group that this device can't go on with waits before it is
+/// replaced, by how often it was lately. A member whose changed app spoils it
+/// each time costs everyone a new group, of megabytes in a large one, for a
+/// change of a few kilobytes: so in one past [`RESTART_DEVICES`] these grow
+/// further. Those who can't go on wait meanwhile; it ends once that member is
+/// removed.
+const ROUND_WAITS_MS: [u64; 5] = [0, 5_000, 15_000, 30_000, 60_000];
+const ROUND_WAITS_LARGE_MS: [u64; 5] = [0, 15_000, 60_000, 180_000, 600_000];
 
 /// What keeps this device out of a channel it may read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -119,6 +143,9 @@ pub(crate) struct Outside {
     pub(crate) group_head: Option<u64>,
     /// When the wait is saved next, or there is more to tell.
     pub(crate) look_at: Option<u64>,
+    /// When it next asks to be added anew, and when it last did.
+    ask_at: Option<u64>,
+    asked_ms: Option<u64>,
     /// Who took this device out without a reason in the log, and when.
     taken: Vec<(PublicKey, u64)>,
     /// Told once this device is back: by whom, and how often.
@@ -158,7 +185,223 @@ impl Restarts {
     }
 }
 
+/// How often a slot's group had to be replaced lately, as this device saw.
+#[derive(Default)]
+pub(crate) struct Rounds {
+    count: usize,
+    last_ms: u64,
+    /// This device couldn't go on with the group, and no other replaced it
+    /// yet.
+    open: bool,
+}
+
+impl Rounds {
+    fn count(&mut self, now: u64) {
+        if now >= self.last_ms + HOUR_MS {
+            self.count = 0;
+        }
+        self.count += 1;
+        self.last_ms = now;
+    }
+
+    /// This device can't go on with the group: when it may be replaced.
+    pub(crate) fn begin(&mut self, now: u64, large: bool) -> u64 {
+        if !std::mem::replace(&mut self.open, true) {
+            self.count(now);
+        }
+        let waits = match large {
+            true => ROUND_WAITS_LARGE_MS,
+            false => ROUND_WAITS_MS,
+        };
+        self.last_ms + waits[self.count.min(waits.len()) - 1]
+    }
+
+    /// Whether this device waits to replace the group.
+    pub(crate) fn waits(&self) -> bool {
+        self.open
+    }
+
+    /// Another group took its place.
+    pub(crate) fn over(&mut self, now: u64) {
+        if !std::mem::take(&mut self.open) {
+            self.count(now);
+        }
+    }
+}
+
+/// A device that asked to be added anew to a group.
+pub(crate) struct Anew {
+    /// The start of the group that held it: another one's first commit added
+    /// it.
+    start: u64,
+    at: u64,
+    /// A commit added it since, by whomever.
+    done: bool,
+}
+
 impl Engine {
+    /// This device can't go on with the slot's group, which stands at the
+    /// server's epoch `at`: it replaces it, once its time came
+    /// ([`ROUND_WAITS_MS`]) and the server told it that no other device does.
+    pub(crate) fn replace_in_turn(&mut self, slot: Id, at: u64) -> Result<(), ClientError> {
+        if self.contested() {
+            return self.replace_group(slot, at);
+        }
+        let readers = self.current_readers(self.lead(slot));
+        let large = readers.is_some_and(|r| r.devices.len() > RESTART_DEVICES);
+        let now = self.now_ms;
+        let s = self.slots.entry(slot).or_default();
+        let from = s.rounds.begin(now, large);
+        if now < from {
+            s.turn_at = Some(from);
+            self.idle(slot);
+            return Ok(());
+        }
+        match self.claim_restart(slot, at) {
+            Turn::Now => {}
+            Turn::Later => {
+                self.idle(slot);
+                return Ok(());
+            }
+            Turn::Claiming => return Ok(()),
+        }
+        let s = self.slots.entry(slot).or_default();
+        s.rounds.open = false;
+        // Not refused: the claim waited for it.
+        let _ = s.restarts.start(now);
+        self.replace_group(slot, at)
+    }
+
+    /// Lets go of the slot's group, keeping its keys.
+    pub(crate) fn let_go(&mut self, slot: Id) -> Result<(), ClientError> {
+        let s = self.slots.entry(slot).or_default();
+        s.sent_commit = None;
+        s.out_at = s.group.as_ref().map(Group::epoch).or(s.out_at);
+        let groups = [s.group.take(), s.previous.take()];
+        for group in groups.into_iter().flatten() {
+            Self::keep_keys(&mut self.channels, &group);
+            group.delete(&self.device)?;
+            self.keep(Keep::Now);
+        }
+        self.unready(slot);
+        Ok(())
+    }
+
+    /// Whether a group of the slot went on without this device, which keeps
+    /// its keys: it may hold this device nowhere, or in a place it can't read
+    /// by, and perhaps no one.
+    fn left_behind(&self, slot: Id) -> bool {
+        self.slot_channels(slot).iter().any(|c| {
+            self.channels.get(c).is_some_and(|ch| {
+                !ch.kept_keys.is_empty() && !ch.inherited && (ch.left_out || !self.shared())
+            })
+        })
+    }
+
+    /// Asks those who may commit to the slot's group to add this device anew,
+    /// if a group went on without it and it may start none itself: to them it
+    /// may still be in there.
+    fn ask_to_add_anew(&mut self, slot: Id) {
+        if self.may_commit(slot)
+            || self.log_differs()
+            || !self.held_as_mine(slot)
+            || !self.left_behind(slot)
+        {
+            return;
+        }
+        let now = self.now_ms;
+        let out = &mut self.slots.entry(slot).or_default().outside;
+        let first = || now + ANEW_WAIT_MS + random_below(ANEW_SPREAD_MS);
+        let mut at = *out.ask_at.get_or_insert_with(first);
+        if now >= at {
+            at = now + ANEW_AGAIN_MS + random_below(ANEW_AGAIN_SPREAD_MS);
+            out.ask_at = Some(at);
+            out.asked_ms = Some(now);
+            let ask = Request::AddAnew(pb::AddAnew { group: slot });
+            self.request(Pending::AddAnew, ask);
+        }
+        let s = self.slots.entry(slot).or_default();
+        s.turn_at = Some(s.turn_at.map_or(at, |turn| turn.min(at)));
+    }
+
+    /// Somebody came online: a device that asked in vain to be added anew asks
+    /// again soon.
+    pub(crate) fn somebody_may_add_anew(&mut self) {
+        let now = self.now_ms;
+        for s in self.slots.values_mut() {
+            let out = &mut s.outside;
+            if out.ask_at.is_some() && out.asked_ms.is_some_and(|at| now >= at + ANEW_ONLINE_MS) {
+                let at = now + ANEW_WAIT_MS + random_below(ANEW_SPREAD_MS);
+                out.ask_at = Some(at);
+                s.turn_at = Some(s.turn_at.map_or(at, |turn| turn.min(at)));
+            }
+        }
+    }
+
+    /// A device asks to be added anew to a group: done in this device's turn,
+    /// if the log entitles it and it wasn't within the hour.
+    pub(crate) fn asked_to_add_anew(&mut self, ask: &pb::ToAddAnew) {
+        let slot = ask.group;
+        let Ok(device) = PublicKey::from_bytes(&ask.device) else {
+            return;
+        };
+        let entitled = self
+            .current_readers(self.lead(slot))
+            .is_some_and(|r| r.devices.contains_key(&device));
+        if !entitled || device == self.device.device_key() || !self.may_commit(slot) {
+            return;
+        }
+        let now = self.now_ms;
+        let Some(s) = self.slots.get_mut(&slot) else {
+            return;
+        };
+        s.anew.retain(|_, a| now < a.at + ANEW_ONCE_MS);
+        let held = (s.group.as_ref()).filter(|g| g.members().iter().any(|(_, d)| *d == device));
+        let Some(start) = held.map(Group::start) else {
+            return;
+        };
+        if s.anew.contains_key(&device) {
+            return;
+        }
+        let (at, done) = (now, false);
+        s.anew.insert(device, Anew { start, at, done });
+        let ranked = ask.ranked.iter();
+        let ranked = ranked.filter_map(|k| PublicKey::from_bytes(k).ok());
+        s.ranked = Some((ask.head_sequence, ranked.collect()));
+        self.unclaimable.remove(&device);
+        self.sync_slot(slot);
+    }
+
+    /// The devices to add anew to `group`, the slot's.
+    pub(crate) fn asked_anew(&self, slot: Id, group: &Group) -> BTreeSet<PublicKey> {
+        let Some(s) = self.slots.get(&slot).filter(|s| !s.anew.is_empty()) else {
+            return BTreeSet::new();
+        };
+        let (now, readers) = (self.now_ms, self.current_readers(self.lead(slot)));
+        let due = s.anew.iter().filter(|(device, a)| {
+            now < a.at + ANEW_ONCE_MS
+                && readers
+                    .as_ref()
+                    .is_some_and(|r| r.devices.contains_key(device))
+                && !a.done
+                && a.start == group.start()
+        });
+        due.map(|(device, _)| *device).collect()
+    }
+
+    /// The slot's group took a commit: who that added needs no other one.
+    pub(crate) fn added_anew(&mut self, slot: Id) {
+        let Some(s) = self.slots.get_mut(&slot) else {
+            return;
+        };
+        let added = s.group.iter().flat_map(Group::added);
+        for device in added {
+            if let Some(a) = s.anew.get_mut(device) {
+                a.done = true;
+            }
+        }
+    }
+
     /// Whether `readers` hold this device as this identity's.
     pub(crate) fn holds_me(&self, readers: &Readers) -> bool {
         readers.devices.get(&self.device.device_key()) == Some(&self.identity())
@@ -267,6 +510,7 @@ impl Engine {
             out.start_at = None;
             out.group_head = None;
             out.look_at = None;
+            out.ask_at = None;
             s.restart_from = None;
         }
     }
@@ -538,20 +782,14 @@ impl Engine {
             .readers_with_me(self.lead(slot))
             .filter(|r| may && self.holds_me(r));
         let Some(devices) = readers.map(|r| r.devices.len()) else {
+            self.ask_to_add_anew(slot);
             return self.idle(slot);
         };
-        // A group that went on without this device may hold it nowhere, and
-        // perhaps no one.
-        let taken_out = self.slot_channels(slot).iter().any(|c| {
-            self.channels.get(c).is_some_and(|ch| {
-                !ch.kept_keys.is_empty() && !ch.inherited && (ch.left_out || !self.shared())
-            })
-        });
         // No other device may read here, so none will ever add this one: an
         // identity that was the channel's only reader moved to new keys,
         // say.
         let alone = devices == 1;
-        let wait = if taken_out {
+        let wait = if self.left_behind(slot) {
             WaitFor::WayBack
         } else {
             self.who_could_add_it(slot)
@@ -740,10 +978,12 @@ fn carried_document(entry: &Signed) -> Option<Document> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::names_keys::Read;
     use crate::tests::{T0, engine};
     use moose_core::address::Address;
+    use moose_core::community::invite_code_hash;
     use moose_core::identity::{
         DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
     };
@@ -837,5 +1077,402 @@ mod tests {
         community.disputed.insert(me, 0);
         e.community = Some(community);
         assert!(e.contested_since(0));
+    }
+
+    /// Puts something nothing can be sealed to in place of every key above
+    /// the leaves of the groups stored here.
+    fn spoil_above_the_leaves(device: &Device) {
+        let mut spoiled = 0;
+        let mut store = device.export_store();
+        for (_, value) in &mut store {
+            let text = String::from_utf8_lossy(value).into_owned();
+            let mut parts = text.split("\"encryption_key\":");
+            let mut out = parts.next().unwrap_or_default().to_owned();
+            for part in parts {
+                out.push_str("\"encryption_key\":");
+                let key = part.find('[').zip(part.find(']'));
+                match key {
+                    Some((from, to))
+                        if part[to..]
+                            .trim_start_matches([']', '}'])
+                            .starts_with(",\"parent_hash") =>
+                    {
+                        let len = part[from..to].split(',').count();
+                        out.push_str(&part[..=from]);
+                        out.push_str(&vec!["255"; len].join(","));
+                        out.push_str(&part[to..]);
+                        spoiled += 1;
+                    }
+                    _ => out.push_str(part),
+                }
+            }
+            if out != text {
+                *value = out.into_bytes();
+            }
+        }
+        assert!(spoiled > 0);
+        device.import_store(store);
+    }
+
+    /// `group`, started by `device`, once `them` were added and what one of
+    /// them put there keeps `device` from changing it.
+    pub(crate) fn nobody_can_change(
+        device: &Device,
+        mut group: Group,
+        them: [&Device; 3],
+        readers: &Readers,
+    ) -> Group {
+        let packages = them.map(|o| (o.device_key(), o.key_package().unwrap()));
+        let packages = BTreeMap::from(packages);
+        let commit = device
+            .reconcile(&mut group, readers, &|d| packages.get(d).cloned(), true)
+            .unwrap()
+            .unwrap();
+        group.merge_own_commit(device).unwrap();
+        let hint = moose_core::encryption::commit_head_hint(&commit.commit);
+        let (welcome, tree) = (commit.welcome.unwrap(), commit.tree.unwrap());
+        let mut groups = them.map(|o| {
+            o.join_at(&welcome, &tree, hint, |_| Ok(readers.clone()))
+                .unwrap()
+        });
+        // Each commits once, so that keys of theirs stand above the leaves.
+        for (n, own) in them.into_iter().enumerate() {
+            let commit = own
+                .reconcile(&mut groups[n], readers, &|_| None, true)
+                .unwrap()
+                .unwrap();
+            groups[n].merge_own_commit(own).unwrap();
+            let theirs = them.into_iter().zip(&mut groups).enumerate();
+            let theirs = theirs.filter(|(other, _)| *other != n).map(|(_, at)| at);
+            for (device, group) in theirs.chain([(device, &mut group)]) {
+                device
+                    .process_commit(group, &commit.commit, |_| Ok(readers.clone()))
+                    .unwrap();
+            }
+        }
+        spoil_above_the_leaves(device);
+        let (id, carried) = (group.group_id().to_vec(), group.carried());
+        let mut group = device.load_group(&id, carried, group.head()).unwrap();
+        let made = device.reconcile(&mut group, readers, &|_| None, true);
+        assert!(made.is_err());
+        group
+    }
+
+    /// A community of this member's and three others, each with a device.
+    pub(crate) fn four() -> (Read, [Engine; 3]) {
+        let mut r = Read::owned();
+        let by = r.owner_key();
+        let them = [engine(), engine(), engine()];
+        for other in &them {
+            let who = SigningKey::from_seed(&other.keys.identity.to_seed());
+            let invite = pb::CreateInvite {
+                code_hash: invite_code_hash(who.public().as_bytes()).to_vec(),
+                ..Default::default()
+            };
+            r.write(&by, Change::CreateInvite(invite), None);
+            let join = pb::Join {
+                invite_code: who.public().to_vec(),
+                identity_document: Some(other.keys.document.clone()),
+                ..Default::default()
+            };
+            r.write(&who, Change::Join(join), None);
+        }
+        (r, them)
+    }
+
+    /// What the engine asks for once the server told it that the group of
+    /// `channel` stands where it does here: the devices whose key packages it
+    /// claims.
+    fn claims_in_step(r: &mut Read, channel: Id) -> Vec<Vec<u8>> {
+        r.requests();
+        let group = r.e.slots[&channel].group.as_ref().unwrap();
+        let (epoch, head) = (group.epoch(), group.head().unwrap().sequence);
+        r.answer(
+            |p| matches!(p, Pending::Commits { .. }),
+            Reply::Commits(pb::Commits {
+                epoch,
+                head_sequence: head,
+                ..Default::default()
+            }),
+        );
+        let asked = r.requests().into_iter();
+        let claims = asked.filter_map(|(_, request)| match request {
+            Request::ClaimKeyPackage(c) => Some(c.device_key),
+            _ => None,
+        });
+        claims.collect()
+    }
+
+    /// The group of `r`'s channel with `them` in it, held by `r`, and by the
+    /// second of them; and what asks `r` to add a device anew.
+    fn asked_by_a_reader(
+        r: &mut Read,
+        them: &[Engine; 3],
+    ) -> (Group, impl Fn(PublicKey) -> pb::ToAddAnew + use<>) {
+        let channel = r.channel;
+        let readers = r.e.current_readers(channel).unwrap();
+        let device = &r.e.device;
+        let mut group = device.create_group(channel, 0, readers.head).unwrap();
+        let packages = them
+            .each_ref()
+            .map(|o| (o.device.device_key(), o.device.key_package().unwrap()));
+        let packages = BTreeMap::from(packages);
+        let commit = device
+            .reconcile(&mut group, &readers, &|d| packages.get(d).cloned(), true)
+            .unwrap()
+            .unwrap();
+        group.merge_own_commit(device).unwrap();
+        r.e.slots.entry(channel).or_default().group = Some(group);
+        let hint = moose_core::encryption::commit_head_hint(&commit.commit);
+        let (welcome, tree) = (commit.welcome.unwrap(), commit.tree.unwrap());
+        let theirs = &them[1].device;
+        let theirs = theirs.join_at(&welcome, &tree, hint, |_| Ok(readers.clone()));
+        let (me, head_sequence) = (device.device_key(), readers.head.sequence);
+        let ask = move |device: PublicKey| pb::ToAddAnew {
+            group: channel,
+            device: device.to_vec(),
+            head_sequence,
+            ranked: vec![me.to_vec()],
+        };
+        (theirs.unwrap(), ask)
+    }
+
+    fn is_claim(p: &Pending) -> bool {
+        matches!(p, Pending::Claim { .. })
+    }
+
+    fn commits(r: &mut Read) -> usize {
+        let asked = r.requests().into_iter();
+        asked
+            .filter(|(_, request)| matches!(request, Request::SubmitCommit(_)))
+            .count()
+    }
+
+    #[test]
+    fn a_device_that_asks_to_be_added_anew_is_at_most_once_an_hour() {
+        for last_resort in [false, true] {
+            let (mut r, them) = four();
+            let channel = r.channel;
+            let (_, ask) = asked_by_a_reader(&mut r, &them);
+            let asker = &them[0].device;
+            let key = asker.device_key();
+            let always = asker.last_resort_key_package().unwrap();
+            let epoch = |r: &Read| r.e.slots[&channel].group.as_ref().unwrap().epoch();
+
+            // One that reads nothing there isn't.
+            r.e.asked_to_add_anew(&ask(engine().device.device_key()));
+            r.e.pump();
+            assert!(r.requests().is_empty());
+
+            // Without a key package that can be used it isn't taken out
+            // either, nor asked for another at once.
+            let first = epoch(&r);
+            let none = Reply::Error(pb::Error {
+                code: ErrorCode::NotFound.into(),
+                ..Default::default()
+            });
+            let package = vec![7; 100];
+            let damaged = Reply::KeyPackage(pb::KeyPackage { package });
+            for unusable in [none, damaged] {
+                r.e.set_time(r.e.now_ms + HOUR_MS);
+                r.e.asked_to_add_anew(&ask(key));
+                r.e.pump();
+                assert_eq!(claims_in_step(&mut r, channel), [key.to_vec()]);
+                r.answer(is_claim, unusable);
+                assert_eq!(commits(&mut r), 0);
+                r.e.sync_slot(channel);
+                r.e.pump();
+                assert!(claims_in_step(&mut r, channel).is_empty());
+            }
+            assert_eq!(epoch(&r), first);
+
+            for (hours, added) in [(1, true), (0, false), (1, true)] {
+                let before = epoch(&r);
+                r.e.set_time(r.e.now_ms + hours * HOUR_MS);
+                r.e.asked_to_add_anew(&ask(key));
+                r.e.pump();
+                if !added {
+                    assert!(r.requests().is_empty(), "in step, and nothing to do");
+                    continue;
+                }
+                assert_eq!(claims_in_step(&mut r, channel), [key.to_vec()]);
+                let package = match last_resort {
+                    true => always.clone(),
+                    false => asker.key_package().unwrap(),
+                };
+                r.answer(is_claim, Reply::KeyPackage(pb::KeyPackage { package }));
+                assert_eq!(commits(&mut r), 1);
+                r.answer(
+                    |p| matches!(p, Pending::Commit { .. }),
+                    Reply::CommitAccepted(pb::CommitAccepted::default()),
+                );
+                assert_eq!(epoch(&r), before + 1);
+                assert!(claims_in_step(&mut r, channel).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_device_somebody_else_added_anew_is_not_added_once_more() {
+        let (mut r, them) = four();
+        let channel = r.channel;
+        let readers = r.e.current_readers(channel).unwrap();
+        let (mut theirs, ask) = asked_by_a_reader(&mut r, &them);
+        let asker = them[0].device.device_key();
+        let package = them[0].device.last_resort_key_package().unwrap();
+        // Their package stood there before, so the leaf stays the same.
+        for asked in [false, true] {
+            if asked {
+                r.e.asked_to_add_anew(&ask(asker));
+            } else {
+                r.e.sync_slot(channel);
+            }
+            r.e.pump();
+            r.requests();
+            let renew = moose_core::encryption::Renew {
+                if_added: [asker].into(),
+                ..Default::default()
+            };
+            let (own, epoch) = (&them[1].device, theirs.epoch());
+            let packages = |_: &PublicKey| Some(package.clone());
+            let commit = own
+                .reconcile_renewing(&mut theirs, &readers, &renew, &packages, false)
+                .unwrap()
+                .unwrap();
+            theirs.merge_own_commit(own).unwrap();
+            let commit = pb::GroupCommit {
+                epoch,
+                commit: commit.commit,
+                head_sequence: readers.head.sequence,
+                has_welcome: true,
+                ..Default::default()
+            };
+            r.answer(
+                |p| matches!(p, Pending::Commits { .. }),
+                Reply::Commits(pb::Commits {
+                    epoch: epoch + 1,
+                    head_sequence: readers.head.sequence,
+                    commits: vec![commit],
+                    ..Default::default()
+                }),
+            );
+            let group = r.e.slots[&channel].group.as_ref().unwrap();
+            assert_eq!(group.epoch(), epoch + 1);
+            let claims =
+                |(_, request): &(u64, Request)| matches!(request, Request::ClaimKeyPackage(_));
+            assert!(!r.requests().iter().any(claims), "{asked}");
+        }
+    }
+
+    /// As an app from before [`pb::ToAddAnew`] reads that.
+    #[test]
+    fn an_event_that_this_app_does_not_know_changes_nothing() {
+        let (mut r, _) = four();
+        r.requests();
+        r.e.take();
+        // Event { 999: "" } in a ServerFrame.
+        let (event, now) = ([0x1a, 3, 0xba, 0x3e, 0], r.e.now_ms);
+        let frame = pb::ServerFrame::decode(event.as_slice()).unwrap();
+        let unknown = moose_proto::v1::server_frame::Frame::Event(pb::Event { event: None });
+        assert_eq!(frame.frame, Some(unknown));
+        r.e.receive(&event, now).unwrap();
+        assert!(r.requests().is_empty());
+        assert!(r.e.take().1.is_empty());
+    }
+
+    #[test]
+    fn a_group_spoiled_again_and_again_is_replaced_ever_later() {
+        for (large, waits) in [(false, ROUND_WAITS_MS), (true, ROUND_WAITS_LARGE_MS)] {
+            let (mut rounds, mut now) = (Rounds::default(), T0);
+            for n in 0..8 {
+                let from = rounds.begin(now, large);
+                assert_eq!(from - now, waits[n.min(4)]);
+                // Looked at again meanwhile, it is the same round.
+                assert_eq!(rounds.begin(now + 1, large), from);
+                now = from;
+                rounds.over(now);
+            }
+            // Those that others had to go through count as well.
+            let mut rounds = Rounds::default();
+            rounds.over(now);
+            rounds.over(now);
+            assert_eq!(rounds.begin(now, large) - now, waits[2]);
+            rounds.over(now);
+            assert_eq!(rounds.begin(now + HOUR_MS, large) - now, HOUR_MS);
+        }
+    }
+
+    #[test]
+    fn a_group_nobody_can_change_any_more_is_replaced() {
+        let (mut r, mut them) = four();
+        // In the order they are added: with one of the last two gone, what
+        // stands above them would be too.
+        them.sort_by_key(|o| o.device.device_key());
+        let channel = r.channel;
+        let readers = r.e.current_readers(channel).unwrap();
+        assert_eq!(readers.devices.len(), 4);
+        let device = &r.e.device;
+        let start = device.create_group(channel, 0, readers.head).unwrap();
+        let others = them.each_ref().map(|o| &o.device);
+        let group = nobody_can_change(device, start, others, &readers);
+        let epoch = group.epoch();
+
+        // One of them leaves, which only a new group follows.
+        let gone = SigningKey::from_seed(&them[0].keys.identity.to_seed());
+        r.write(&gone, Change::Leave(pb::Leave {}), None);
+        let slot = r.e.slots.entry(channel).or_default();
+        (slot.group, slot.busy) = (Some(group), true);
+        // The third within the hour waits.
+        slot.rounds.over(r.e.now_ms);
+        slot.rounds.over(r.e.now_ms);
+        let readers = r.e.current_readers(channel).unwrap();
+        r.e.commit(channel, &readers).unwrap();
+        r.e.pump();
+        assert!(r.requests().is_empty());
+        let at = r.e.now_ms + ROUND_WAITS_MS[2];
+        assert_eq!(r.e.slots[&channel].turn_at, Some(at));
+        r.e.set_time(at);
+        r.e.commit(channel, &readers).unwrap();
+        r.e.pump();
+        // Not before the server said that nobody else does.
+        assert!(!r.e.slots[&channel].unordered);
+        r.requests();
+        r.answer(
+            |p| matches!(p, Pending::RestartLease { .. }),
+            Reply::CommitLease(pb::CommitLease::default()),
+        );
+        r.e.commit(channel, &readers).unwrap();
+        r.e.pump();
+        let slot = &r.e.slots[&channel];
+        assert!(slot.unordered && slot.previous.is_some());
+        let claims = r.requests().into_iter();
+        let claims = claims.filter_map(|(_, request)| match request {
+            Request::ClaimKeyPackage(c) => Some(c.device_key),
+            _ => None,
+        });
+        let claims: BTreeSet<_> = claims.collect();
+        assert_eq!(claims.len(), 2);
+        for other in &them[1..] {
+            let device = other.device.device_key();
+            assert!(claims.contains(&device.to_vec()));
+            let package = other.device.key_package().unwrap();
+            r.answer(
+                |p| matches!(p, Pending::Claim { device: d, .. } if *d == device),
+                Reply::KeyPackage(pb::KeyPackage { package }),
+            );
+        }
+        let submitted = r
+            .requests()
+            .into_iter()
+            .find_map(|(_, request)| match request {
+                Request::SubmitCommit(c) => Some(c),
+                _ => None,
+            });
+        let submitted = submitted.unwrap();
+        let (id, _) = commit_frame(&submitted.commit).unwrap();
+        assert_eq!(
+            (submitted.epoch, id),
+            (epoch, group_id(channel, epoch).to_vec())
+        );
     }
 }

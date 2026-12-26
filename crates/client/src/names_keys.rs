@@ -1693,3 +1693,207 @@ fn the_wait_to_name_anew_outlasts_the_app_and_is_for_those_who_may_change_their_
     }
     assert_eq!(r.e.may_name_anew_at(), None);
 }
+
+/// Another member names a key and tells nobody, or `told` this device, in an
+/// entry that says it opens `links`, which it doesn't.
+fn names_untruly(r: &mut Read, who: &SigningKey, n: u64, links: &[NamesKey], told: bool) {
+    let (key, mut step) = names::next_step(who, r.log(), &NamesKeys::default());
+    step.older = links
+        .iter()
+        .map(|older| pb::OlderKey {
+            key_id: r.log().names_key(&names::check(older)).unwrap().to_vec(),
+            sealed: vec![7; 100],
+        })
+        .collect();
+    r.write(who, nickname(who, &format!("Bob {n}")), Some(step));
+    r.e.after_entry(vec![]);
+    if told {
+        r.e.offer_names_key(key);
+    }
+}
+
+/// Lets `minutes` go by, doing `each` every nine: the minutes at which this
+/// device's app named a key that joins all it held.
+fn joined_within(r: &mut Read, minutes: u64, mut each: impl FnMut(&mut Read, u64)) -> Vec<u64> {
+    let start = r.e.now_ms;
+    let mut joined = Vec::new();
+    for minute in 0..minutes {
+        r.e.tick(start + minute * 60_000);
+        if minute % 9 == 0 {
+            each(r, minute);
+        }
+        r.e.pump();
+        if r.submitted().pop().is_some() {
+            r.answer(
+                |p| matches!(p, Pending::Submit(_)),
+                Reply::EntryAccepted(pb::EntryAccepted::default()),
+            );
+            if r.e.names_keys.roots().len() == 1 {
+                joined.push(minute);
+            }
+        }
+    }
+    joined
+}
+
+#[test]
+fn a_member_who_goes_on_naming_keys_puts_off_no_joining() {
+    // Told or not, saying each time that theirs opens the others.
+    for told in [true, false] {
+        let (mut r, bob) = (Read::owned(), SigningKey::generate());
+        r.admit(&bob);
+        let other = part(&mut r, &bob, "Rob");
+        let first = r.first;
+        let joined = joined_within(&mut r, 60, |r, n| {
+            names_untruly(r, &bob, n, &[first, other], told);
+        });
+        assert!(
+            joined.first().is_some_and(|m| *m <= 45),
+            "{told}: {joined:?}"
+        );
+    }
+}
+
+#[test]
+fn a_member_who_goes_on_naming_keys_puts_naming_anew_off_only_once() {
+    let (mut r, bob) = lost_in_a_group();
+    let day = 24 * 60 * 60 * 1000;
+    let start = r.e.now_ms;
+    let mut n = 0;
+    for days in [2, 4] {
+        r.e.set_time(start + days * day);
+        n += 1;
+        names_untruly(&mut r, &bob, n, &[], false);
+        let _ = r.e.take();
+        assert!(!r.e.name_anew(r.e.now_ms));
+    }
+    assert!(r.e.name_anew(start + 5 * day + 1_000));
+}
+
+#[test]
+fn whoever_asks_for_the_names_is_answered_though_the_newest_key_never_came() {
+    let (mut r, bob) = (Read::owned(), SigningKey::generate());
+    r.admit(&bob);
+    let first = r.first;
+    names_untruly(&mut r, &bob, 1, &[first], false);
+    let carol = SigningKey::generate();
+    assert!(r.e.leaves_names_ask(carol.public(), true));
+    r.e.set_time(r.e.now_ms + crate::lost::KEY_WAIT_MS);
+    assert!(!r.e.leaves_names_ask(carol.public(), true));
+}
+
+#[test]
+fn a_key_is_told_on_though_a_newer_one_is_told_nobody() {
+    let (mut r, bob) = (Read::joined(), SigningKey::generate());
+    r.admit(&bob);
+    let told = part(&mut r, &bob, "Rob");
+    names_untruly(&mut r, &bob, 1, &[], false);
+    let id = r.log().names_key(&names::check(&told)).unwrap();
+    r.e.heard_names_key(r.channel, id);
+    assert_eq!(r.e.names_key_to_tell(), Some(id));
+}
+
+#[test]
+fn two_keys_named_while_this_device_was_away_say_nothing_of_who_named_them() {
+    let wait = crate::lost::KEY_WAIT_MS;
+    let ready = |r: &mut Read| {
+        r.e.signed_in = true;
+        r.e.names_keys_may_come();
+        r.e.look_for_names_key();
+    };
+    let (mut r, bob) = (Read::owned(), SigningKey::generate());
+    r.admit(&bob);
+    let first = r.first;
+    ready(&mut r);
+    // While it is away, or before it heard anything of them.
+    r.e.disconnected();
+    names_untruly(&mut r, &bob, 1, &[first], false);
+    r.e.set_time(r.e.now_ms + 2 * wait);
+    names_untruly(&mut r, &bob, 2, &[first], false);
+    ready(&mut r);
+    assert!(!r.e.newest_never_came());
+
+    // Waited for here, the second one counts, but not for good.
+    r.e.set_time(r.e.now_ms + wait);
+    assert!(r.e.newest_never_came());
+    names_untruly(&mut r, &bob, 3, &[first], false);
+    assert!(r.e.newest_never_came());
+    r.e.set_time(r.e.now_ms + 3 * 24 * 60 * 60 * 1000);
+    names_untruly(&mut r, &bob, 4, &[first], false);
+    assert!(!r.e.newest_never_came());
+}
+
+#[test]
+fn long_chains_of_one_members_keys_push_out_none_that_opens_names() {
+    // Each with the names there under keys of others, or only their own.
+    for over_others in [false, true] {
+        let (mut r, bob) = (Read::owned(), SigningKey::generate());
+        r.admit(&bob);
+        let real = r.step("plans");
+        let mut given = vec![real];
+        for chain in 0..names::MAX_OLDER + 1 {
+            let mut held = match over_others {
+                true => NamesKeys::of(r.log(), [r.first]),
+                false => NamesKeys::default(),
+            };
+            for n in 0..3 {
+                let (key, step) = names::next_step(&bob, r.log(), &held);
+                let mut name = nickname(&bob, &format!("Bob {chain} {n}"));
+                if n == 2 {
+                    names::seal_change(&mut name, &key, true);
+                }
+                r.write(&bob, name, Some(step));
+                held = NamesKeys::of(r.log(), [key]);
+            }
+            given.extend(held.roots());
+        }
+        given.reverse();
+        let held = NamesKeys::of(r.log(), given);
+        assert_eq!(held.roots().len(), names::MAX_OLDER + 2);
+        let owner = r.owner_key();
+        let (key, step) = names::next_step(&owner, r.log(), &held);
+        assert_eq!(step.older.len(), names::MAX_OLDER);
+        let mut change = channel("news");
+        names::seal_change(&mut change, &key, true);
+        r.write(&owner, change, Some(step));
+        assert!(NamesKeys::of(r.log(), [key]).holds(&real), "{over_others}");
+    }
+}
+
+#[test]
+fn a_member_without_names_under_their_key_has_a_place_beside_one_with_many_keys() {
+    let (mut r, bob, carol) = (
+        Read::owned(),
+        SigningKey::generate(),
+        SigningKey::generate(),
+    );
+    r.admit(&bob);
+    r.admit(&carol);
+    let theirs = part(&mut r, &carol, "Cy");
+    for n in 0..2 * names::MAX_OLDER {
+        part(&mut r, &bob, &format!("Bob {n}"));
+    }
+    let (key, step) = names::next_step(&r.owner_key(), r.log(), &r.e.names_keys);
+    let owner = r.owner_key();
+    let mut change = channel("news");
+    names::seal_change(&mut change, &key, true);
+    r.write(&owner, change, Some(step));
+    let next = NamesKeys::of(r.log(), [key]);
+    assert!(next.holds(&theirs) && next.holds(&r.first));
+}
+
+#[test]
+fn many_keys_that_open_nothing_push_out_none_that_opens_names() {
+    let (mut r, bob) = (Read::owned(), SigningKey::generate());
+    r.admit(&bob);
+    let real = r.step("plans");
+    for n in 0..names::MAX_OLDER + 1 {
+        part(&mut r, &bob, &format!("Bob {n}"));
+    }
+    let owner = r.owner_key();
+    let (key, step) = names::next_step(&owner, r.log(), &r.e.names_keys);
+    let mut change = channel("news");
+    names::seal_change(&mut change, &key, true);
+    r.write(&owner, change, Some(step));
+    assert!(NamesKeys::of(r.log(), [key]).holds(&real));
+}

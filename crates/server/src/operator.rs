@@ -218,6 +218,29 @@ async fn with_earlier(
     .await
 }
 
+/// Whether a session of `device`, which showed that it holds its key, is
+/// signed in to an account here that none of `keys` is or was the key of. One
+/// that moved away may have changed its key there, so it doesn't count.
+pub(crate) async fn signed_in_to_another(
+    pool: &PgPool,
+    device: &PublicKey,
+    keys: &[PublicKey],
+) -> Result<bool, sqlx::Error> {
+    let accounts: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT DISTINCT a.identity_key FROM account_sessions s JOIN home_accounts a USING (name)
+         WHERE s.proved_device = $1 AND s.device_key = $1
+           AND NOT EXISTS (SELECT 1 FROM announced_moves m WHERE m.identity_key = a.identity_key)",
+    )
+    .bind(device.to_vec())
+    .fetch_all(pool)
+    .await?;
+    if accounts.is_empty() {
+        return Ok(false);
+    }
+    let known = with_earlier(&mut *pool.acquire().await?, &accounts).await?;
+    Ok(!keys.iter().any(|k| known.contains(&k.to_vec())))
+}
+
 /// Deletes the account `name`, and with it its ways in, its vault, what
 /// waited for it and every table's note of its keys, earlier ones too, but
 /// these: a hash of each, by which none comes back; the word to a device to

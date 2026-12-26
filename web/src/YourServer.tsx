@@ -8,14 +8,14 @@ import type { HostState } from "./protocol";
 import { client } from "./session";
 import { useRun } from "./Settings";
 import { CopyButton, useCopy } from "./ui/Copy";
-import { Notice } from "./ui/Notice";
+import { Notice, quietly } from "./ui/Notice";
 
 const AGAIN_MS = 30_000;
 
 export function YourServer({ state }: { state: HostState }) {
   const { busy, error, run } = useRun();
   useEffect(() => {
-    const look = () => void client.request({ op: "hostState" }).catch(() => {});
+    const look = () => quietly(client.request({ op: "hostState" }));
     look();
     const timer = setInterval(look, AGAIN_MS);
     return () => clearInterval(timer);

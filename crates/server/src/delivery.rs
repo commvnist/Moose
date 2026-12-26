@@ -58,7 +58,7 @@ pub const MAX_HISTORY_IDS: usize = 50;
 /// A page of commits stops once past this size (it always holds one).
 pub const MAX_COMMITS_PAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Commits are kept this long; a device offline longer is added again.
-const COMMIT_DAYS: i32 = 30;
+const COMMIT_DAYS: i32 = moose_core::encryption::COMMITS_KEPT_DAYS as i32;
 /// How long a deleted message's mark stands (`deleted_sends`). An app keeps
 /// a text it got no answer for, and sends it again whenever it next opens; a
 /// device that stayed away longer signs in anew.
@@ -86,6 +86,12 @@ const CLAIMS_FORGOTTEN_EVERY: Duration = Duration::from_secs(5);
 /// together can still take all 10 an hour. Counted in each process apart.
 pub const ONE_TIME_CLAIMS_PER_CLAIMER: f64 = 4.0;
 pub const ONE_TIME_CLAIMS_PER_DEVICE: f64 = 10.0;
+/// How often a device may ask at once to be added anew to a group, refilled at
+/// this many an hour, and all of a member's devices together: each time,
+/// somebody's app makes a commit that every reader fetches. One change can keep
+/// all of them out at once. Counted in each process apart.
+pub const ADD_ANEW_ASKS: f64 = 4.0;
+pub const ADD_ANEW_ASKS_PER_MEMBER: f64 = 20.0;
 
 /// Spaces whose commits and messages are stored at once. Each holds one of
 /// the pool's 20 connections and may ask for a second meanwhile, so this
@@ -113,6 +119,10 @@ pub struct Delivery {
     /// per device (each also per kind: call packages or not).
     one_time_by_claimer: Limiter<(PublicKey, PublicKey, bool)>,
     one_time_by_device: Limiter<(PublicKey, bool)>,
+    /// Asks of each device, and of each member, to be added anew, by space
+    /// and group.
+    add_anew_asks: Limiter<(u64, u64, PublicKey)>,
+    add_anew_asks_by_member: Limiter<(u64, u64, PublicKey)>,
     /// Messages each bot may still send.
     bot_sends: Limiter<PublicKey>,
     /// Bytes of control messages members stored while timed out.
@@ -810,6 +820,11 @@ impl Delivery {
                 ONE_TIME_CLAIMS_PER_DEVICE / 3600.0,
                 ONE_TIME_CLAIMS_PER_DEVICE,
             ),
+            add_anew_asks: Limiter::new(ADD_ANEW_ASKS / 3600.0, ADD_ANEW_ASKS),
+            add_anew_asks_by_member: Limiter::new(
+                ADD_ANEW_ASKS_PER_MEMBER / 3600.0,
+                ADD_ANEW_ASKS_PER_MEMBER,
+            ),
             bot_sends: crate::webhooks::bot_send_limits(),
             timed_out_bytes: Limiter::new(TIMED_OUT_BYTES / 3600.0, TIMED_OUT_BYTES),
             timed_out_refused: Episodes::default(),
@@ -1307,6 +1322,40 @@ impl Delivery {
             .await
             .map_err(ServerError::from)?;
         }
+        Ok(())
+    }
+
+    /// Passes on that the asking device, which reads in the group, can't read
+    /// a commit of it and has to be added anew.
+    pub async fn add_anew(
+        &self,
+        community: &CommunityService,
+        session: &Session,
+        a: &pb::AddAnew,
+    ) -> Result<(), Failure> {
+        community.catch_up().await?;
+        let Some(view) = community.group(a.group) else {
+            return Err(not_found("group").into());
+        };
+        if view.readers.devices.get(&session.device) != Some(&session.identity) {
+            return Err(ApiError::not_permitted().into());
+        }
+        let (space, now) = (community.space(), std::time::Instant::now());
+        self.add_anew_asks
+            .take(&(space, a.group, session.device), now)
+            .and_then(|()| {
+                let member = (space, a.group, session.identity);
+                self.add_anew_asks_by_member.take(&member, now)
+            })
+            .map_err(|wait| {
+                ApiError::new(
+                    ErrorCode::RateLimited,
+                    format!("Slow down. Try again {}.", wait::after(wait)),
+                )
+            })?;
+        community
+            .announce_to_add_anew(a.group, &session.device)
+            .await;
         Ok(())
     }
 

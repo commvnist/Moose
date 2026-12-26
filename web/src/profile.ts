@@ -3,7 +3,7 @@
 // its serial number, and when. Of one that goes along, only what the colours
 // are worked out from is taken, and written into a profile made anew.
 
-import { ascii, type Bytes, bytesOf, Damaged, need, says, viewOf } from "./bytes";
+import { ascii, type Box, boxes, type Bytes, bytesOf, Damaged, need, says, viewOf } from "./bytes";
 
 /// The largest one read: those of printing presses take two or three.
 const MOST = 8 << 20;
@@ -19,17 +19,17 @@ const KEPT = ["rXYZ", "gXYZ", "bXYZ", "wtpt", "chad", "cicp", ...CURVES, ...TABL
 const NEEDED: Record<string, string[]> = { "RGB ": ["rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC"], GRAY: ["kTRC"], CMYK: ["A2B0"] };
 
 /// `b`, a profile, with nothing in it but numbers for colours; null for one
-/// that can't be read.
-export function onlyColours(b: Bytes): Bytes | null {
+/// that can't be read, or would take more than `room`.
+export function onlyColours(b: Bytes, room = Infinity): Bytes | null {
   try {
-    return anew(b);
+    return anew(b, room);
   } catch (e) {
     if (e instanceof Damaged || e instanceof RangeError) return null;
     throw e;
   }
 }
 
-function anew(b: Bytes): Bytes {
+function anew(b: Bytes, room: number): Bytes {
   const v = viewOf(b);
   need(b.length >= 132 && b.length <= MOST && says(b, 36, "acsp"));
   const [version, kind, space, between] = [b[8], ascii(b, 12, 4), ascii(b, 16, 4), ascii(b, 20, 4)];
@@ -60,14 +60,23 @@ function anew(b: Bytes): Bytes {
     nothing.set(bytesOf("enUS"), 16);
     nothing.set([28], 27);
   } else nothing[11] = 1;
-  const tags: [string, Bytes][] = [["desc", nothing], ["cprt", version === 4 ? nothing : bytesOf("text\0\0\0\0\0")], ...found];
-  const places = new Map<Bytes, number>();
-  let end = 132 + 12 * tags.length;
-  for (const [, body] of tags) {
-    if (places.has(body)) continue;
-    places.set(body, end);
-    end += (body.length + 3) & ~3;
-  }
+  const both: [string, Bytes][] = [["desc", nothing], ["cprt", version === 4 ? nothing : bytesOf("text\0\0\0\0\0")]];
+  let tags: [string, Bytes][];
+  let places: Map<Bytes, number>;
+  let end: number;
+  do {
+    tags = [...both, ...found];
+    places = new Map();
+    end = 132 + 12 * tags.length;
+    for (const [, body] of tags) {
+      if (places.has(body)) continue;
+      places.set(body, end);
+      end += (body.length + 3) & ~3;
+    }
+    // One made as small as can be has less than these take: programs do
+    // without them, though they shouldn't have to.
+  } while (end > room && both.pop());
+  need(end <= room);
   const out = new Uint8Array(end);
   const o = viewOf(out);
   o.setUint32(0, end);
@@ -85,6 +94,47 @@ function anew(b: Bytes): Bytes {
     out.set(body, places.get(body)!);
   }
   return out;
+}
+
+/// How many bytes the two kinds that are numbers alone have.
+const NUMBERS: Record<string, number> = { nclx: 11, nclc: 10 };
+
+/// Leaves of the colours a HEIC, AVIF or MP4 tells in `box` only numbers, in
+/// the same place, so that nothing after it moves. Those that can't be read
+/// become empty room, and it answers false.
+export function onlyColoursIn(b: Bytes, { at, from, end }: Box): boolean {
+  const kind = from + 4 <= end ? ascii(b, from, 4) : "";
+  if (kind in NUMBERS) {
+    b.fill(0, Math.min(from + NUMBERS[kind], end), end);
+    return true;
+  }
+  const start = from + 4;
+  const colours = kind === "prof" || kind === "rICC" ? onlyColours(b.slice(start, end), end - start) : null;
+  b.fill(0, colours ? start : from, end);
+  if (!colours) {
+    b.set(bytesOf("free"), at + 4);
+    return false;
+  }
+  b.set(colours, start);
+  viewOf(b).setUint32(start, end - start);
+  return true;
+}
+
+/// The same for a film's or a moving picture's `entry`, which says how its
+/// pictures are coded.
+export function onlyColoursOf(b: Bytes, entry: Box) {
+  try {
+    for (const part of boxes(b, entry.from + 78, entry.end)) if (part.kind === "colr") onlyColoursIn(b, part);
+  } catch (e) {
+    // Some end with bytes that are no part.
+    if (!(e instanceof Damaged)) throw e;
+  }
+}
+
+/// Whose coder made the pictures of a film's `entry`, and that one's name.
+export function clearCoder(b: Bytes, entry: Box) {
+  b.fill(0, entry.from + 12, entry.from + 16);
+  b.fill(0, entry.from + 42, entry.from + 74);
 }
 
 /// The numbers of one part, as long as their kind makes them; null for what

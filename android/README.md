@@ -107,6 +107,13 @@ If the page doesn't leave the call when asked to there, it is loaded anew
 after 3 seconds; one that gives no sign for 5 seconds is ended with the app's
 process, so that it can't keep the microphone (`Leave.java`).
 
+Light or dark: the page tells the app what was chosen under Settings ›
+Appearance (`mooseTheme`, `web/src/appearance.ts`), and the app sets its own
+night mode by it (`Themes.java`). So the strips behind the system's bars, their
+icons and the app's own windows look as the page does.
+Android 15's own launcher colours the three navigation buttons by the phone's
+setting whatever an app asks for; later versions don't.
+
 Android may end the process that draws the page to take its memory back. The
 app then starts again where it was, or, out of sight, waits to be opened
 (`RoomWatch.java` `pageEnded`). If that happens twice within a minute, it ends.

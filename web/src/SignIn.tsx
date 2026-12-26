@@ -18,7 +18,7 @@ import { SaveRecoveryKey, showLast } from "./Setup";
 import { askPasskey, usePasskeysHere } from "./WayIn";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
-import { Notice, say } from "./ui/Notice";
+import { Notice, quietly, say } from "./ui/Notice";
 
 const others = (home: HomeScreen) => home.devices.filter((d) => !d.current).length;
 
@@ -452,7 +452,7 @@ export function ListsMissing({ about, onDone, onBack }: { about: string; onDone:
         type="button"
         className="link"
         onClick={() => {
-          void client.request({ op: "signInStop" });
+          quietly(client.request({ op: "signInStop" }));
           onBack();
         }}
         disabled={busy !== null}

@@ -101,6 +101,10 @@ fn lacks(engine: &Engine, before: Option<Vec<(Vec<u8>, Vec<u8>)>>) -> bool {
 /// that device's engine and the real server.
 #[derive(Default)]
 struct Double {
+    /// Asks to be added anew, which are answered as a server that doesn't
+    /// know them does while `knows_no_anew`.
+    anew_asked: usize,
+    knows_no_anew: bool,
     /// Entries from this sequence on are kept from the device: never
     /// announced, never supplied, and the head it reports stops before.
     hide_from: Option<u64>,
@@ -548,6 +552,14 @@ impl Peer {
                     continue;
                 }
                 Some(Request::ClaimKeyPackage(_)) => self.claims += 1,
+                Some(Request::AddAnew(_)) => {
+                    self.double.anew_asked += 1;
+                    if self.double.knows_no_anew {
+                        // As it reads it.
+                        decoded.request = None;
+                        frame = decoded.encode_to_vec();
+                    }
+                }
                 Some(Request::ClaimKeyringRequest(_)) if self.double.refuse_keyring_claims > 0 => {
                     self.double.refuse_keyring_claims -= 1;
                     self.engine
@@ -4847,7 +4859,10 @@ impl Meddler {
         let group = self.group.as_mut().unwrap();
         let epoch = group.epoch();
         let packages = |d: &PublicKey| (*d == victim).then(|| package.to_vec());
-        let renewed = [victim].into();
+        let renewed = moose_core::encryption::Renew {
+            regardless: [victim].into(),
+            ..Default::default()
+        };
         let commit = self
             .device
             .reconcile_renewing(group, &readers, &renewed, &packages, false)
@@ -4979,6 +4994,27 @@ impl Meddler {
             restart_at: self.commits(group, 0).await.epoch,
         };
         let _ = self.raw.request(Request::ClaimCommit(claim)).await;
+    }
+
+    /// Makes a change to the group that no device can read.
+    async fn spoil(&mut self, channel: u64) {
+        self.follow(channel).await;
+        let group = self.group.take().unwrap();
+        let mut commit = vec![0, 1, 0, 2, 16];
+        commit.extend(group.group_id());
+        commit.extend((group.epoch() - group.start()).to_be_bytes());
+        commit.extend([3, 0, 0, 0]);
+        let submit = pb::SubmitCommit {
+            channel,
+            epoch: group.epoch(),
+            commit,
+            head_sequence: self.raw.head().await.sequence,
+            ..Default::default()
+        };
+        self.raw
+            .request(Request::SubmitCommit(submit))
+            .await
+            .unwrap();
     }
 
     /// Replaces the group by one that no device can join.
@@ -8508,6 +8544,204 @@ async fn a_reader_who_may_not_send_never_takes_a_turn_to_commit() {
     assert!(failed.is_empty(), "{failed:?}");
 }
 
+/// `peer`'s app opened anew, with other private keys in its groups than its
+/// own: what the next change to one holds for this device opens nothing, as
+/// where a member's changed app spoiled that part, and the others read it.
+async fn reopened_with_spoiled_keys(server: &TestServer, peer: Peer) -> Peer {
+    let mut state = pb::ClientState::decode(peer.engine.snapshot().as_slice()).unwrap();
+    let mut spoiled = 0;
+    for entry in &mut state.store {
+        // Those of its key packages, by which it is added anew, are fine.
+        if entry.key.windows(10).any(|w| w == b"KeyPackage") {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&entry.value).into_owned();
+        let mut parts = text.split("\"private_key\":");
+        let mut out = parts.next().unwrap().to_owned();
+        for part in parts {
+            let from = part.find('[').unwrap() + 1;
+            let to = from + part[from..].find([',', ']']).unwrap();
+            let byte: u8 = part[from..to].trim().parse().unwrap();
+            out += "\"private_key\":";
+            out += &part[..from];
+            out += &(byte ^ 1).to_string();
+            out += &part[to..];
+            spoiled += 1;
+        }
+        if out != text {
+            entry.value = out.into_bytes();
+        }
+    }
+    assert!(spoiled > 0);
+    drop(peer);
+    let engine = Engine::restore(&state.encode_to_vec(), DOMAIN).unwrap();
+    Peer::connect_engine(server, engine, Double::default()).await
+}
+
+/// The owner, Carol, who may read but not send, and Dave, all in the group
+/// of the channel given.
+async fn with_a_reader() -> (TestServer, Person, Peer, Peer, Peer, u64) {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let (carol, dave) = (Person::new(), Person::new());
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    alongside(&mut owner_peer, carol_peer.ready(general)).await;
+    let mut dave_peer = Peer::of(&server, &dave, joining()).await;
+    alongside(&mut owner_peer, dave_peer.ready(general)).await;
+    let deny = Change::SetOverwrite(pb::SetOverwrite {
+        target: Some(pb::set_overwrite::Target::Channel(general)),
+        subject: Some(pb::set_overwrite::Subject::Member(carol.id().to_vec())),
+        allow: 0,
+        deny: moose_core::permissions::Permissions::SEND_MESSAGES.0,
+    });
+    let mut admin = Client::login(&server, &owner).await.0;
+    let entry = admin.entry(&owner.identity, deny).await;
+    let denied = admin.submit(entry).await.unwrap().sequence;
+    alongside(&mut owner_peer, dave_peer.at_head(denied)).await;
+    alongside(&mut owner_peer, carol_peer.at_head(denied)).await;
+    (server, owner, owner_peer, carol_peer, dave_peer, general)
+}
+
+#[tokio::test]
+async fn a_reader_who_cannot_read_a_change_nor_make_one_is_added_anew() {
+    let (server, owner, mut owner_peer, carol_peer, mut dave_peer, general) = with_a_reader().await;
+    let mut carol_peer = reopened_with_spoiled_keys(&server, carol_peer).await;
+    let head = carol_peer.engine.community().unwrap().head_sequence;
+    alongside(&mut owner_peer, carol_peer.at_head(head)).await;
+
+    // Dave goes, which takes a change with a new secret for each who stays.
+    let mut admin = Client::login(&server, &owner).await.0;
+    let kick = Change::Kick(pb::Kick {
+        member: dave_peer.engine.identity().to_vec(),
+        ..Default::default()
+    });
+    let entry = admin.entry(&owner.identity, kick).await;
+    admin.submit(entry).await.unwrap();
+    alongside(&mut owner_peer, dave_peer.run_for(Duration::from_secs(2))).await;
+    owner_peer.send(general, "without Dave").await;
+    let refused =
+        |e: &Event| matches!(e, Event::Failed { message, .. } if message.contains("was refused"));
+    alongside(&mut owner_peer, carol_peer.until(refused)).await;
+
+    // A server that doesn't know what she asks: she says nothing of it, and
+    // asks again an hour later, or once somebody came online after a while.
+    carol_peer.double.knows_no_anew = true;
+    alongside(&mut owner_peer, carol_peer.run_for(Duration::from_secs(13))).await;
+    assert_eq!(carol_peer.double.anew_asked, 1);
+    let failed = |e: &Event| matches!(e, Event::Failed { .. });
+    assert!(
+        !carol_peer.events.iter().any(failed),
+        "{:?}",
+        carol_peer.events
+    );
+    carol_peer.double.knows_no_anew = false;
+    carol_peer.clock_ahead_ms += 16 * 60 * 1000;
+    let erin = Person::new();
+    let mut erin_peer = Peer::of(&server, &erin, joining()).await;
+    let ready = alongside(&mut erin_peer, carol_peer.ready(general));
+    alongside(&mut owner_peer, ready).await;
+    assert_eq!(carol_peer.double.anew_asked, 2);
+    owner_peer.send(general, "Carol is back").await;
+    alongside(&mut owner_peer, carol_peer.text(general, "Carol is back")).await;
+}
+
+/// The server hands out only `device`'s last-resort package from now on.
+async fn only_the_last_resort(server: &TestServer, device: PublicKey) {
+    sqlx::query("DELETE FROM key_packages WHERE device_key = $1 AND NOT last_resort")
+        .bind(device.as_bytes().as_slice())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+}
+
+/// As [`with_a_reader`], without Dave, and Carol added anew by her
+/// last-resort package, which `Meddler` did, whose the package is.
+async fn with_a_reader_added_by_a_last_resort() -> (TestServer, Peer, Peer, Meddler, Vec<u8>, u64) {
+    let (server, _owner, mut owner_peer, mut carol_peer, _, general) = with_a_reader().await;
+    let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
+    let carol = carol_peer.engine.device_key();
+    alongside(&mut owner_peer, carol_peer.run_for(Duration::from_secs(1))).await;
+    only_the_last_resort(&server, carol).await;
+    let package = meddler.claim(carol).await;
+    assert_eq!(package, meddler.claim(carol).await);
+    meddler.renew(general, carol, &package, true).await;
+    owner_peer.run_for(Duration::from_secs(1)).await;
+    owner_peer.send(general, "added anew").await;
+    alongside(&mut owner_peer, carol_peer.text(general, "added anew")).await;
+    (server, owner_peer, carol_peer, meddler, package, general)
+}
+
+/// How often `peer` was told of a change it can't read.
+fn refusals(peer: &Peer) -> usize {
+    let refused =
+        |e: &&Event| matches!(e, Event::Failed { message, .. } if message.contains("was refused"));
+    peer.events.iter().filter(refused).count()
+}
+
+/// Lets the 3 to 10 s pass after which `peer` asks to be added anew.
+async fn until_she_asks(peer: &mut Peer) {
+    peer.run_for(Duration::from_secs(2)).await;
+    peer.clock_ahead_ms += 10_000;
+    peer.run_for(Duration::from_secs(2)).await;
+}
+
+/// Such a package opens the same welcome again and again, which leads only to
+/// the change she can't read.
+#[tokio::test]
+async fn a_reader_added_by_a_last_resort_package_asks_to_be_added_anew() {
+    let (server, mut owner_peer, mut carol_peer, mut meddler, _, general) =
+        with_a_reader_added_by_a_last_resort().await;
+    let carol = carol_peer.engine.device_key();
+    let head = owner_peer.engine.community().unwrap().head_sequence;
+
+    // The second time, she was already added anew by it.
+    for round in 1..=2 {
+        println!("round {round}");
+        owner_peer.engine.disconnected();
+        let owner_state = owner_peer.engine.snapshot();
+        drop(owner_peer);
+        carol_peer.events.clear();
+        carol_peer.double.anew_asked = 0;
+        meddler.spoil(general).await;
+        until_she_asks(&mut carol_peer).await;
+        assert_eq!(
+            (refusals(&carol_peer), carol_peer.double.anew_asked),
+            (1, 1)
+        );
+
+        // Nor does an app opened anew look at it again.
+        let engine = Engine::restore(&carol_peer.engine.snapshot(), DOMAIN).unwrap();
+        carol_peer = Peer::connect_engine(&server, engine, Double::default()).await;
+        until_she_asks(&mut carol_peer).await;
+        assert_eq!(
+            (refusals(&carol_peer), carol_peer.double.anew_asked),
+            (0, 1)
+        );
+
+        only_the_last_resort(&server, carol).await;
+        let engine = Engine::restore(&owner_state, DOMAIN).unwrap();
+        owner_peer = Peer::connect_engine(&server, engine, Double::default()).await;
+        owner_peer.at_head(head).await;
+        alongside(&mut owner_peer, carol_peer.run_for(Duration::from_secs(3))).await;
+        let text = format!("back {round}");
+        owner_peer.send(general, &text).await;
+        alongside(&mut owner_peer, carol_peer.text(general, &text)).await;
+    }
+}
+
+/// As above, where a change took her out.
+#[tokio::test]
+async fn a_reader_added_by_a_last_resort_package_and_taken_out_is_out_once() {
+    let (_server, owner_peer, mut carol_peer, mut meddler, package, general) =
+        with_a_reader_added_by_a_last_resort().await;
+    let carol = carol_peer.engine.device_key();
+    drop(owner_peer);
+    carol_peer.events.clear();
+    meddler.renew(general, carol, &package, false).await;
+    until_she_asks(&mut carol_peer).await;
+    assert_eq!(told_of_place(&carol_peer, general).1, vec![]);
+    assert_eq!(carol_peer.double.anew_asked, 1);
+}
+
 #[tokio::test]
 async fn a_reader_who_may_send_in_another_of_the_groups_channels_commits_there() {
     let (server, owner, mut owner_peer, general) = set_up().await;
@@ -11750,7 +11984,11 @@ async fn a_server_that_refuses_token_fetches_gets_texts_signed_in() {
     alice_peer.send(general, "older server").await;
     owner_peer.text(general, "older server").await;
     alice_peer.send(general, "still signed in").await;
-    assert_eq!(alice_peer.double.token_fetches, 1);
+    alice_peer.send(general, "and still").await;
+    // The first text asks, and the app itself once at a random moment of the
+    // hour, which may be now.
+    let asked = alice_peer.double.token_fetches;
+    assert!((1..=2).contains(&asked), "{asked}");
     assert_eq!(alice_peer.double.sealed_posts, 0);
     assert_eq!(sealed_texts(&server).await, 0);
 }

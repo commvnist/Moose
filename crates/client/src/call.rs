@@ -64,6 +64,13 @@ pub struct FrameKey {
     pub key: [u8; moose_core::call_keys::KEY_BYTES],
 }
 
+/// Whether `commit` starts a group of `channel`'s call that replaces another.
+fn replaces_call(channel: Id, commit: &pb::GroupCommit) -> bool {
+    commit_frame(&commit.commit)
+        .and_then(|(group, epoch)| Some((parse_call_group_id(&group)?, epoch)))
+        .is_some_and(|((c, start), epoch)| c == channel && start == commit.epoch && epoch == 0)
+}
+
 /// One call this device is in.
 #[derive(Default)]
 pub(crate) struct Call {
@@ -109,6 +116,11 @@ pub(crate) struct Call {
     /// No commit is sent before this time (ms): the server refused the
     /// last one.
     retry_at: Option<u64>,
+    /// How often the group was replaced lately, by whomever.
+    rounds: Rounds,
+    /// The epoch at which this device last came to be in no group of this
+    /// call, or couldn't go on with one: as `Slot::out_at`.
+    out_at: Option<u64>,
     /// When (ms) the group's commits are read again: the last reading
     /// failed, or the group was given up with its first commit.
     read_again_at: Option<u64>,
@@ -667,6 +679,10 @@ impl Engine {
         };
         let call = self.calls.get_mut(&channel).expect("syncing a call");
         let mut lost = call.server_lost(&page);
+        // A server put back to an older backup counts from there again.
+        call.out_at = call.out_at.filter(|&at| !lost && at <= page.epoch);
+        let mut out_at = None;
+        let mut replaced = false;
         let mut group = call.group.take();
         let sent = call.sent_commit.clone();
         let mut led = None;
@@ -698,6 +714,10 @@ impl Engine {
                 // Another device's group (or its own start of one at the
                 // same id) was ordered first: this one is over.
                 lost = true;
+                if !unordered {
+                    replaced = true;
+                    out_at = Some(commit.epoch);
+                }
                 break;
             }
             let result = self.call_device.process_commit(g, &commit.commit, |head| {
@@ -707,13 +727,27 @@ impl Engine {
                 Ok(_) => {
                     led = Some(commit);
                     moved = true;
+                    if !g.is_active() {
+                        out_at = Some(commit.epoch);
+                        break;
+                    }
                 }
                 Err(EncryptionError::UnknownHead) => {
                     behind = true;
                     break;
                 }
                 Err(_) => {
-                    refused = true;
+                    out_at = Some(commit.epoch);
+                    // A group that replaced this one later on is joined.
+                    let later =
+                        |c: &&pb::GroupCommit| c.epoch > commit.epoch && replaces_call(channel, c);
+                    if let Some(later) = commits.iter().rfind(later) {
+                        lost = true;
+                        replaced = true;
+                        out_at = Some(later.epoch);
+                    } else {
+                        refused = true;
+                    }
                     break;
                 }
             }
@@ -723,6 +757,10 @@ impl Engine {
         }
         let now = self.now_ms;
         let call = self.calls.get_mut(&channel).expect("syncing a call");
+        call.out_at = out_at.or(call.out_at);
+        if replaced {
+            call.rounds.over(now);
+        }
         if lost || merged_own {
             call.unordered = false;
             call.replacing = false;
@@ -760,7 +798,7 @@ impl Engine {
         if refused {
             // A commit this device's replay refuses: the group goes on
             // without it, under a group it starts in its place.
-            return self.replace_call_group(channel, page.epoch, &readers);
+            return self.replace_call_in_turn(channel, page.epoch, &readers);
         }
         if call.group.is_none() {
             if page.start == page.epoch {
@@ -818,6 +856,42 @@ impl Engine {
         self.plan_call_commit(channel, readers)
     }
 
+    /// Replaces a group that this device can't go on with, each time later
+    /// where that happens again and again.
+    fn replace_call_in_turn(
+        &mut self,
+        channel: Id,
+        at: u64,
+        readers: &Readers,
+    ) -> Result<(), ClientError> {
+        let now = self.now_ms;
+        let call = self.calls.get_mut(&channel).expect("syncing a call");
+        let from = call.rounds.begin(now, false);
+        if now < from {
+            call.read_again_at = Some(from);
+            self.call_idle(channel);
+            return Ok(());
+        }
+        call.rounds.over(now);
+        self.replace_call_group(channel, at, readers)
+    }
+
+    /// A member was taken out, who may have been the one that spoiled groups:
+    /// one that waits to be replaced is now.
+    pub(crate) fn rounds_forgotten(&mut self) {
+        let now = self.now_ms;
+        for s in self.slots.values_mut() {
+            if std::mem::take(&mut s.rounds).waits() {
+                s.turn_at = Some(now);
+            }
+        }
+        for call in self.calls.values_mut() {
+            if std::mem::take(&mut call.rounds).waits() {
+                call.read_again_at = Some(now);
+            }
+        }
+    }
+
     fn replace_call_group(
         &mut self,
         channel: Id,
@@ -828,6 +902,8 @@ impl Engine {
     }
 
     fn try_call_welcomes(&mut self, channel: Id, mut candidates: Vec<pb::GroupCommit>) {
+        let out_at = self.calls.get(&channel).and_then(|c| c.out_at);
+        candidates.retain(|c| out_at.is_none_or(|at| c.epoch >= at));
         let Some(by) = candidates.pop() else {
             // Not added yet: a member adds this device once it is in the
             // room, or it starts a group of its own after the wait.
@@ -1056,10 +1132,27 @@ impl Engine {
         let packages = |d: &PublicKey| claims.get(d).cloned().flatten().filter(|p| !p.is_empty());
         let update_due = !call.unordered && self.now_ms >= call.epoch_ms + UPDATE_EVERY_MS;
         let always = call.replacing || update_due;
-        match self
+        let made = self
             .call_device
-            .reconcile(group, &target, &packages, always)?
-        {
+            .reconcile(group, &target, &packages, always);
+        let made = match made {
+            Ok(made) => made,
+            // What a member's own commit put into the group keeps anyone from
+            // changing it: another takes its place.
+            Err(_) if !call.unordered => {
+                return self.replace_call_in_turn(channel, epoch, &readers);
+            }
+            Err(e) => {
+                call.retry_at = Some(self.now_ms + CALL_RETRY_MS);
+                self.call_idle(channel);
+                self.fail(
+                    Some(channel),
+                    format!("This call's encryption couldn't be changed ({e})."),
+                );
+                return Ok(());
+            }
+        };
+        match made {
             Some(commit) => {
                 call.sent_commit = Some(commit.commit.clone());
                 self.request(
@@ -1341,5 +1434,250 @@ mod tests {
         assert_eq!(call.group_wakeup(), None);
         call.unordered = false;
         assert_eq!(call.group_wakeup(), Some(T0 + UPDATE_EVERY_MS));
+    }
+
+    /// A call as the server has it: what was committed there, by whom this
+    /// device was added by its last-resort package.
+    struct Held {
+        r: crate::names_keys::Read,
+        other: Engine,
+        readers: Readers,
+        /// This device's, which opens every welcome made with it.
+        package: Vec<u8>,
+        commits: Vec<pb::GroupCommit>,
+        welcomes: BTreeMap<u64, pb::Welcome>,
+    }
+
+    impl Held {
+        /// The other's group, in which it added this device.
+        fn new() -> (Self, Group) {
+            let (mut r, [other, ..]) = crate::place::tests::four();
+            let channel = r.channel;
+            let mut readers = r.e.call_readers_with_me(channel).unwrap();
+            let both = [r.e.device.device_key(), other.device.device_key()];
+            readers.devices.retain(|d, _| both.contains(d));
+            let call = Call {
+                room: both.into(),
+                in_room: true,
+                published: true,
+                ..Call::default()
+            };
+            r.e.calls.insert(channel, call);
+            let package = r.e.call_device.last_resort_key_package().unwrap();
+            let mut held = Self {
+                r,
+                other,
+                readers,
+                package,
+                commits: vec![],
+                welcomes: BTreeMap::new(),
+            };
+            let group = held.start(0, true);
+            held.r.e.sync_call(channel);
+            held.read();
+            assert_eq!(held.call().group.as_ref().unwrap().epoch(), 1);
+            (held, group)
+        }
+
+        fn call(&mut self) -> &mut Call {
+            self.r.e.calls.get_mut(&self.r.channel).unwrap()
+        }
+
+        /// The other starts a group at `at`, where this device gets a welcome
+        /// if `welcome`.
+        fn start(&mut self, at: u64, welcome: bool) -> Group {
+            let device = &self.other.call_device;
+            let head = self.readers.head;
+            let mut group = device.create_call_group(self.r.channel, at, head).unwrap();
+            let readers = self.readers.clone();
+            self.change(&mut group, &readers, welcome);
+            group
+        }
+
+        fn change(&mut self, group: &mut Group, readers: &Readers, welcome: bool) {
+            let epoch = group.epoch();
+            let device = &self.other.call_device;
+            let package = |_: &PublicKey| Some(self.package.clone());
+            let made = device
+                .reconcile(group, readers, &package, true)
+                .unwrap()
+                .unwrap();
+            group.merge_own_commit(device).unwrap();
+            if let Some(sealed) = made.welcome.filter(|_| welcome) {
+                let tree = made.tree.unwrap();
+                let welcome = pb::Welcome {
+                    welcome: sealed,
+                    tree,
+                };
+                self.welcomes.insert(epoch, welcome);
+            }
+            self.ordered(epoch, made.commit);
+        }
+
+        /// A change to `group` that nobody can read.
+        fn spoil(&mut self, group: &Group) {
+            let id = group.group_id();
+            let mut commit = vec![0, 1, 0, 2, u8::try_from(id.len()).unwrap()];
+            commit.extend(id);
+            commit.extend((group.epoch() - group.start()).to_be_bytes());
+            commit.extend([3, 0, 0, 0]);
+            self.ordered(group.epoch(), commit);
+        }
+
+        fn ordered(&mut self, epoch: u64, commit: Vec<u8>) {
+            self.commits.push(pb::GroupCommit {
+                channel: self.r.channel,
+                epoch,
+                commit,
+                has_welcome: self.welcomes.contains_key(&epoch),
+                call: true,
+                ..Default::default()
+            });
+        }
+
+        /// Answers this device's readings of the call until it asks for
+        /// nothing more; the epochs of the welcomes it asked for.
+        fn read(&mut self) -> Vec<u64> {
+            let mut asked = vec![];
+            self.r.e.pump();
+            for _ in 0..20 {
+                let request = self.r.requests().into_iter().find_map(|(_, r)| match r {
+                    Request::GetCommits(g) if g.call => Some((Some(g.from_epoch), 0)),
+                    Request::GetWelcome(w) if w.call => Some((None, w.epoch)),
+                    _ => None,
+                });
+                match request {
+                    Some((Some(from), _)) => {
+                        let commits = self.commits.iter().filter(|c| c.epoch >= from);
+                        let page = pb::Commits {
+                            commits: commits.cloned().collect(),
+                            epoch: self.commits.last().unwrap().epoch + 1,
+                            ..Default::default()
+                        };
+                        let of = |p: &Pending| matches!(p, Pending::CallCommits { .. });
+                        self.r.answer(of, Reply::Commits(page));
+                    }
+                    Some((None, epoch)) => {
+                        asked.push(epoch);
+                        let of = |p: &Pending| matches!(p, Pending::CallWelcome { .. });
+                        let welcome = self.welcomes[&epoch].clone();
+                        self.r.answer(of, Reply::Welcome(welcome));
+                    }
+                    None => return asked,
+                }
+            }
+            panic!("it asks on and on: {asked:?}");
+        }
+    }
+
+    #[test]
+    fn a_call_group_that_another_device_replaced_is_joined_and_counted() {
+        for spoiled in [true, false] {
+            println!("spoiled by what cannot be read: {spoiled}");
+            let (mut held, group) = Held::new();
+            let (channel, now) = (held.r.channel, held.r.e.now_ms);
+            // The first round was at once; this one waits.
+            held.call().rounds.over(now);
+            if spoiled {
+                held.spoil(&group);
+                held.r.e.sync_call(channel);
+                assert!(held.read().is_empty());
+            } else {
+                let from = held.call().rounds.begin(now, false);
+                assert_eq!(from, now + 5_000);
+            }
+            assert!(held.call().rounds.waits());
+            let at = group.epoch() + u64::from(spoiled);
+            held.start(at, true);
+            held.r.e.sync_call(channel);
+            assert_eq!(held.read(), [at]);
+            let call = held.call();
+            assert_eq!(call.group.as_ref().unwrap().start(), at);
+            assert!(!call.unordered && !call.rounds.waits());
+            // Spoiled once more, it waits longer.
+            assert_eq!(call.rounds.begin(now, false), now + 15_000);
+        }
+    }
+
+    #[test]
+    fn a_device_left_out_of_a_calls_new_group_goes_by_no_older_welcome() {
+        let (mut held, group) = Held::new();
+        let channel = held.r.channel;
+        held.start(group.epoch(), false);
+        held.r.e.sync_call(channel);
+        assert!(held.read().is_empty());
+        // It waits to be added, then starts one.
+        assert!(held.call().waiting_since.is_some());
+        held.r.e.now_ms += ADD_WAIT_MS;
+        held.r.e.sync_call(channel);
+        held.read();
+        assert!(held.call().unordered && held.call().replacing);
+    }
+
+    #[test]
+    fn a_device_taken_out_of_a_call_is_in_again_by_the_welcome_since() {
+        let (mut held, mut group) = Held::new();
+        let (channel, both) = (held.r.channel, held.readers.clone());
+        let mut one = both.clone();
+        let me = held.r.e.device.device_key();
+        one.devices.retain(|d, _| *d != me);
+        held.change(&mut group, &one, false);
+        held.r.e.sync_call(channel);
+        assert!(held.read().is_empty());
+        assert!(held.call().group.is_none() && held.call().waiting_since.is_some());
+        held.change(&mut group, &both, true);
+        held.r.e.sync_call(channel);
+        assert_eq!(held.read(), [2]);
+        // Both at once.
+        held.change(&mut group, &one, false);
+        held.change(&mut group, &both, true);
+        held.r.e.sync_call(channel);
+        assert_eq!(held.read(), [4]);
+        let call = held.call();
+        assert!(!call.unordered);
+        assert_eq!(call.group.as_ref().unwrap().epoch(), group.epoch());
+    }
+
+    #[test]
+    fn a_call_whose_group_nobody_can_change_any_more_goes_on_in_another() {
+        let (mut r, them) = crate::place::tests::four();
+        let channel = r.channel;
+        let all = r.e.call_readers_with_me(channel).unwrap();
+        let device = &r.e.call_device;
+        let start = device.create_call_group(channel, 0, all.head).unwrap();
+        let others = them.each_ref().map(|o| &o.call_device);
+        let group = crate::place::tests::nobody_can_change(device, start, others, &all);
+        let epoch = group.epoch();
+        let call = Call {
+            group: Some(group),
+            room: all.devices.keys().copied().collect(),
+            busy: true,
+            ..Call::default()
+        };
+        r.e.calls.insert(channel, call);
+        // The group's keys are due to be renewed.
+        r.e.now_ms += UPDATE_EVERY_MS;
+        r.e.call_commit(channel).unwrap();
+        let call = &r.e.calls[&channel];
+        assert!(call.unordered && call.replacing);
+        assert_eq!(call.group.as_ref().unwrap().start(), epoch);
+        assert_eq!(call.claims.len(), 3);
+
+        // Spoiled again at once, it waits, but not once somebody was removed.
+        let device = &r.e.call_device;
+        let start = device.create_call_group(channel, 9, all.head).unwrap();
+        let others = them.each_ref().map(|o| &o.call_device);
+        let group = crate::place::tests::nobody_can_change(device, start, others, &all);
+        let call = r.e.calls.get_mut(&channel).unwrap();
+        (call.group, call.unordered, call.replacing) = (Some(group), false, false);
+        call.epoch_ms -= UPDATE_EVERY_MS;
+        r.e.call_commit(channel).unwrap();
+        let call = &r.e.calls[&channel];
+        assert!(!call.unordered);
+        assert_eq!(call.group_wakeup(), Some(r.e.now_ms + 5_000));
+        r.e.rounds_forgotten();
+        assert_eq!(r.e.calls[&channel].group_wakeup(), Some(r.e.now_ms));
+        r.e.call_commit(channel).unwrap();
+        assert!(r.e.calls[&channel].unordered);
     }
 }

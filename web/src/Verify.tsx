@@ -11,7 +11,7 @@ import { Dialog } from "./ui/Dialog";
 import { ScanQrCodeIcon, ShieldCheckIcon } from "./icons";
 import type { Contacts, KeyChange } from "./protocol";
 import { FormEnd } from "./ui/FormEnd";
-import { Notice } from "./ui/Notice";
+import { Notice, orSay } from "./ui/Notice";
 import { canScan, Scanner } from "./ui/Scanner";
 
 /// A small mark beside the name of someone this account verified.
@@ -32,7 +32,7 @@ export function KeyChangeNotice({ client, change }: { client: Client; change: Ke
     <Notice
       kind="warning"
       action={
-        <button type="button" onClick={() => void client.request({ op: "keyChangeSeen", identity: change.identity })}>
+        <button type="button" onClick={() => orSay(client.request({ op: "keyChangeSeen", identity: change.identity }))}>
           {change.hold ? "Continue" : "Done"}
         </button>
       }

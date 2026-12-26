@@ -16,6 +16,10 @@ export interface GivenFiles {
 /// What such a worker is told once, before or after the first requests.
 export type Given = GivenFiles | { missing: true };
 
+/// The code of a failure that comes of a part that isn't there: another try may
+/// find it.
+export const NO_PART = "NO_PART";
+
 /// Said where a part of the website's or the desktop app's didn't load.
 export const NOT_LOADED = "Part of the app didn't load. Check your connection, then reload the page.";
 

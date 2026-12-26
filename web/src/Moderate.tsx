@@ -120,7 +120,7 @@ export function RemoveDialog({
   /// What the reason starts as.
   about?: string;
   /// Closes the report this answers, offered with the rest.
-  report?: () => Promise<unknown>;
+  report?: () => void;
   onClose: () => void;
   /// Where closing it with nothing done leads, if elsewhere.
   onCancel?: () => void;
@@ -214,7 +214,7 @@ export function RemoveDialog({
       // What an earlier try deleted isn't in the count, so none is given.
       const count = deleted && !tries ? `, and ${messages(deleted)} deleted` : "";
       say(out ? `Cleaned up after ${name}${count}.` : `${name} was ${ban ? "banned" : "removed"}${count}.`);
-      if (closing) void report?.();
+      if (closing) report?.();
       onClose();
     } catch (e) {
       setError((e as Error).message);

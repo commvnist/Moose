@@ -5,8 +5,8 @@
 // isn't known here goes too; only of the properties of a HEIC or AVIF is it
 // listed what goes.
 
-import { onlyColours, packed, unpacked } from "./profile";
-import { ascii, type Box, boxes, type Bytes, bytesOf, clearTimes, Damaged, keep, MOST_NUMBERS, MOST_PIECES, need, overwriteBetween, viewOf } from "./bytes";
+import { clearCoder, onlyColours, onlyColoursIn, onlyColoursOf, packed, unpacked } from "./profile";
+import { ascii, type Box, boxes, boxesAndRest, type Bytes, bytesOf, clearTimes, Damaged, keep, MOST_NUMBERS, MOST_PIECES, need, overwriteBetween, viewOf } from "./bytes";
 
 // -- Which way up -------------------------------------------------------------------
 
@@ -202,7 +202,19 @@ export function pngPart(kind: string, body: Uint8Array): Bytes {
 // -- GIF ----------------------------------------------------------------------------
 
 /// How often it plays, and its colours.
-const GIF_KEPT = ["NETSCAPE2.0", "ANIMEXTS1.0", "ICCRGBG1012"];
+const GIF_KEPT = ["NETSCAPE2.0", "ANIMEXTS1.0"];
+const GIF_COLOURS = "ICCRGBG1012";
+
+/// `b` as a GIF holds what is longer than a byte can say.
+function gifBlocks(b: Bytes): Bytes {
+  const out = new Uint8Array(b.length + Math.ceil(b.length / 255) + 1);
+  for (let from = 0, at = 0; from < b.length; from += 255, at += 256) {
+    const part = b.subarray(from, from + 255);
+    out[at] = part.length;
+    out.set(part, at + 1);
+  }
+  return out;
+}
 
 export function gif(b: Bytes): Bytes[] {
   need(b.length > 13);
@@ -215,6 +227,7 @@ export function gif(b: Bytes): Bytes[] {
   let at = 13 + colours(b[10]);
   const kept: Bytes[] = [b.subarray(0, at)];
   let drawn = false;
+  let coloured = false;
   while (at < b.length && b[at] !== 0x3b) {
     const from = at;
     if (b[at] === 0) {
@@ -229,6 +242,20 @@ export function gif(b: Bytes): Bytes[] {
       need(b[at] === 0x21);
       const label = b[at + 1];
       at = past(at + 2);
+      if (label === 0xff && ascii(b, from + 3, 11) === GIF_COLOURS) {
+        if (coloured) continue;
+        coloured = true;
+        const whole = new Uint8Array(at - from);
+        let length = 0;
+        for (let i = from + 14; i < at && b[i] !== 0; i += b[i] + 1) {
+          const part = b.subarray(i + 1, Math.min(i + 1 + b[i], at));
+          whole.set(part, length);
+          length += part.length;
+        }
+        const colours = onlyColours(whole.subarray(0, length));
+        if (colours) keep(kept, b.subarray(from, from + 14), gifBlocks(colours));
+        continue;
+      }
       // How a frame is shown, or a part named above.
       if (label !== 0xf9 && !(label === 0xff && GIF_KEPT.includes(ascii(b, from + 3, 11)))) continue;
     }
@@ -332,9 +359,16 @@ export function heif(b: Bytes): Bytes[] {
 }
 
 /// Boxes with notes in a film become empty room, and it loses its times.
-function overwriteNotes(b: Uint8Array, within: Box) {
-  for (const box of boxes(b, within.from, within.end)) {
-    if (box.kind === "trak" || box.kind === "mdia") overwriteNotes(b, box);
+function overwriteNotes(b: Bytes, within: Box) {
+  for (const box of boxesAndRest(b, within.from, within.end)) {
+    if (["trak", "mdia", "minf", "stbl"].includes(box.kind)) overwriteNotes(b, box);
+    else if (box.kind === "stsd") {
+      for (const entry of boxesAndRest(b, box.from + 8, box.end)) {
+        if (!HEIF_PICTURE.includes(entry.kind) || entry.end - entry.from < 78) continue;
+        clearCoder(b, entry);
+        onlyColoursOf(b, entry);
+      }
+    }
     else if (box.kind === "mvhd" || box.kind === "tkhd" || box.kind === "mdhd") clearTimes(b, box);
     else if (box.kind === "udta" || box.kind === "meta" || box.kind === "uuid") {
       b.set(bytesOf("free"), box.at + 4);
@@ -344,7 +378,7 @@ function overwriteNotes(b: Uint8Array, within: Box) {
 }
 
 /// Answers where in the file the pictures lie.
-function overwriteItems(b: Uint8Array, meta: Box): [number, number][] {
+function overwriteItems(b: Bytes, meta: Box): [number, number][] {
   const v = viewOf(b);
   const parts = [...boxes(b, meta.from + 4, meta.end)];
   const only = (kind: string) => {
@@ -359,9 +393,18 @@ function overwriteItems(b: Uint8Array, meta: Box): [number, number][] {
   for (const part of parts) {
     if (!META_KEPT.includes(part.kind)) b.fill(0, part.from, part.end);
     if (part.kind !== "iprp") continue;
-    for (const list of boxes(b, part.from, part.end)) {
+    const inside = [...boxes(b, part.from, part.end)];
+    for (const list of inside) {
       if (list.kind !== "ipco") continue;
-      for (const said of boxes(b, list.from, list.end)) if (HEIF_SAID.includes(said.kind)) b.fill(0, said.from, said.end);
+      const gone = new Set<number>();
+      let number = 0;
+      for (const said of boxes(b, list.from, list.end)) {
+        number++;
+        if (HEIF_SAID.includes(said.kind)) b.fill(0, said.from, said.end);
+        else if (said.kind === "colr" && !onlyColoursIn(b, said)) gone.add(number);
+      }
+      // A picture isn't shown where it needs what a reader doesn't know.
+      if (gone.size > 0) for (const use of uses(b, inside)) if (gone.has(use.number)) b[use.at] &= 0x7f;
     }
   }
   const drawn: [number, number][] = [];
@@ -485,7 +528,6 @@ const NEEDED = /(auxid:1|alpha|hdrgainmap)$/;
 
 /// What each picture that goes with another says it is.
 function auxiliary(b: Uint8Array, parts: Box[]): Map<number, string> {
-  const v = viewOf(b);
   const says = new Map<number, string>();
   const props = parts.find((p) => p.kind === "iprp");
   if (!props) return says;
@@ -495,6 +537,18 @@ function auxiliary(b: Uint8Array, parts: Box[]): Map<number, string> {
   const known = (list ? [...boxes(b, list.from, list.end)] : []).map((prop) =>
     prop.kind === "auxC" ? ascii(b, prop.from + 4, Math.min(200, prop.end - prop.from - 4)).split("\0")[0] : null,
   );
+  for (const { id, number } of uses(b, inside)) {
+    const prop = known[number - 1];
+    need(says.size <= MOST_PIECES);
+    if (typeof prop === "string") says.set(id, prop);
+  }
+  return says;
+}
+
+/// Which item has which property, by its number in their list, and where that
+/// is said: its first bit is whether a reader has to know it.
+function* uses(b: Uint8Array, inside: Box[]): Generator<{ id: number; number: number; at: number }> {
+  const v = viewOf(b);
   for (const of of inside.filter((p) => p.kind === "ipma")) {
     const [wide, long] = [b[of.from] > 0, (b[of.from + 3] & 1) === 1];
     let at = of.from + 8;
@@ -503,14 +557,9 @@ function auxiliary(b: Uint8Array, parts: Box[]): Map<number, string> {
       at += wide ? 4 : 2;
       const count = b[at++];
       need(at + count * (long ? 2 : 1) <= of.end);
-      for (let n = 0; n < count; n++, at += long ? 2 : 1) {
-        const prop = known[(long ? v.getUint16(at) & 0x7fff : b[at] & 0x7f) - 1];
-        need(says.size <= MOST_PIECES);
-        if (typeof prop === "string") says.set(id, prop);
-      }
+      for (let n = 0; n < count; n++, at += long ? 2 : 1) yield { id, number: long ? v.getUint16(at) & 0x7fff : b[at] & 0x7f, at };
     }
   }
-  return says;
 }
 
 // -- TIFF ---------------------------------------------------------------------------
@@ -574,6 +623,12 @@ export function tiff(b: Bytes): Bytes[] {
       const of = viewOf(t.value);
       return Array.from({ length: t.count }, (_, i) => (t.kind === 3 ? of.getUint16(i * 2, little) : of.getUint32(i * 4, little)));
     };
+    const profile = tags.get(34675);
+    if (profile) {
+      const colours = onlyColours(profile.value);
+      if (colours) tags.set(34675, { kind: 7, count: colours.length, value: colours });
+      else tags.delete(34675);
+    }
     // A small copy of another page.
     if ((numbers(254)?.[0] ?? 0) & 1) continue;
     // An old way to hold a JPEG, whose parts lie where other tags say.

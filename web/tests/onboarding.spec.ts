@@ -3460,28 +3460,36 @@ test.describe.serial("a call in a community's voice channel", () => {
 
     // Neither the call server nor the network can tell when someone speaks
     // (callSound.ts): the browser's test sound beeps with silence between,
-    // and a packet of one size leaves every 20 ms all the same.
+    // and a packet of one size leaves every 20 ms all the same. A busy
+    // machine sends some late, or a few never, so they are counted over all of
+    // the time: were silence left out, few would be sent at all, as most of
+    // that sound is silence.
     for (const page of [owner, erin]) {
       const sent = await page.evaluate(async () => {
         const connections = (globalThis as { __peers?: RTCPeerConnection[] }).__peers ?? [];
         const read = async () => {
           for (const c of connections.filter((c) => c.connectionState === "connected")) {
-            for (const s of (await c.getStats()).values()) if (s.type === "outbound-rtp" && s.kind === "audio") return s as { packetsSent: number; bytesSent: number };
+            for (const s of (await c.getStats()).values()) if (s.type === "outbound-rtp" && s.kind === "audio") return s as { packetsSent: number; bytesSent: number; timestamp: number };
           }
           throw new Error("no sound is sent");
         };
-        const rates: { packets: number; size: number }[] = [];
+        const rates: { packets: number; size: number; ms: number }[] = [];
         for (let i = 0, before = await read(); i < 12; i++) {
           await new Promise((done) => setTimeout(done, 250));
           const now = await read();
-          rates.push({ packets: now.packetsSent - before.packetsSent, size: (now.bytesSent - before.bytesSent) / (now.packetsSent - before.packetsSent) });
+          rates.push({ packets: now.packetsSent - before.packetsSent, size: (now.bytesSent - before.bytesSent) / (now.packetsSent - before.packetsSent), ms: now.timestamp - before.timestamp });
           before = now;
         }
-        return { rates, told: connections.map((c) => c.remoteDescription?.sdp ?? "").filter((sdp) => sdp.includes("ssrc-audio-level")).length };
+        // Whether every codec for speech is to leave nothing out, at one rate.
+        const asked = connections.flatMap((c) => c.remoteDescription?.sdp.match(/^a=fmtp:\d+ .*usedtx=.*$/gm) ?? []);
+        return { rates, asked, told: connections.map((c) => c.remoteDescription?.sdp ?? "").filter((sdp) => sdp.includes("ssrc-audio-level")).length };
       });
-      expect(new Set(sent.rates.map((r) => r.size)).size, JSON.stringify(sent.rates)).toBe(1);
-      expect(Math.min(...sent.rates.map((r) => r.packets)), JSON.stringify(sent.rates)).toBeGreaterThan(5);
+      const sum = (of: "packets" | "ms") => sent.rates.reduce((all, r) => all + r[of], 0);
+      expect(new Set(sent.rates.filter((r) => r.packets > 0).map((r) => r.size)).size, JSON.stringify(sent.rates)).toBe(1);
+      expect(sum("packets") / (sum("ms") / 20), JSON.stringify(sent.rates)).toBeGreaterThan(0.5);
       expect(sent.told).toBe(0);
+      expect(sent.asked.length).toBeGreaterThan(0);
+      for (const line of sent.asked) expect(line.split(/[ ;]/)).toEqual(expect.arrayContaining(["usedtx=0", "cbr=1"]));
     }
 
     // Erin saves data: half the packets, each a fraction of the size and all
@@ -3490,13 +3498,14 @@ test.describe.serial("a call in a community's voice channel", () => {
       erin.evaluate(async () => {
         // Published anew, it is another stream; the one before may still be listed.
         const read = async () => {
-          const all = { packetsSent: 0, bytesSent: 0 };
+          const all = { packetsSent: 0, bytesSent: 0, at: 0 };
           for (const c of (globalThis as { __peers?: RTCPeerConnection[] }).__peers ?? []) {
             if (c.connectionState !== "connected") continue;
             for (const s of (await c.getStats()).values()) {
               if (s.type !== "outbound-rtp" || s.kind !== "audio") continue;
               all.packetsSent += s.packetsSent;
               all.bytesSent += s.bytesSent;
+              all.at = Math.max(all.at, s.timestamp);
             }
           }
           return all;
@@ -3505,7 +3514,7 @@ test.describe.serial("a call in a community's voice channel", () => {
         await new Promise((done) => setTimeout(done, 1_000));
         const now = await read();
         const packets = now.packetsSent - before.packetsSent;
-        return { packets, size: (now.bytesSent - before.bytesSent) / packets };
+        return { packets, size: (now.bytesSent - before.bytesSent) / packets, ms: now.at - before.at };
       });
     const saves = async (name: string) => {
       await (await settingsOf(erin, "Voice and video")).getByRole("radiogroup", { name: "Sound quality" }).locator("label", { hasText: name }).click();
@@ -3513,14 +3522,12 @@ test.describe.serial("a call in a community's voice channel", () => {
     };
     await saves("Less data");
     await expect.poll(async () => (await sound()).size, { timeout: 30_000 }).toBeLessThan(200);
-    const sizes = new Set<number>();
-    for (let i = 0; i < 4; i++) {
-      const { packets, size } = await sound();
-      expect(packets).toBeGreaterThan(20);
-      expect(packets).toBeLessThan(30);
-      sizes.add(size);
-    }
-    expect([...sizes]).toHaveLength(1);
+    const saved: Awaited<ReturnType<typeof sound>>[] = [];
+    for (let i = 0; i < 4; i++) saved.push(await sound());
+    const each = saved.reduce((ms, s) => ms + s.ms, 0) / saved.reduce((packets, s) => packets + s.packets, 0);
+    expect(each, JSON.stringify(saved)).toBeGreaterThan(33);
+    expect(each, JSON.stringify(saved)).toBeLessThan(50);
+    expect(new Set(saved.map((s) => s.size)).size, JSON.stringify(saved)).toBe(1);
     await expect(inLounge(owner).locator("li.speaking", { hasText: "Erin" })).toBeVisible({ timeout: 30_000 });
     await saves("Standard");
     await expect.poll(async () => (await sound()).size, { timeout: 30_000 }).toBeGreaterThan(400);
@@ -3587,17 +3594,24 @@ test.describe.serial("a call in a community's voice channel", () => {
     await expect.poll(audible, { timeout: 30_000 }).toBe(1);
 
     // Where the connection breaks as she shares, nothing is wrong with her
-    // screen: she is told what happened, and one press shares it.
-    breaks = "owner";
-    await share.click();
-    await expect(ownerBar).toContainText("The call dropped, so your screen isn't shared.", { timeout: 30_000 });
-    await expect(ownerBar).toContainText("Connected", { timeout: 30_000 });
-    await screen(owner, "19a-share-dropped");
-    await ownerBar.getByRole("button", { name: "Share again" }).click();
-    await expect.poll(audible, { timeout: 30_000 }).toBe(2);
-    await expect(ownerBar.getByRole("alert")).toHaveCount(0);
-    await share.click();
-    await expect.poll(audible, { timeout: 30_000 }).toBe(1);
+    // screen: she is told what happened, and one press shares it, with its
+    // sound. Then with the screen's first picture late, which LiveKit waits
+    // for a second: only the sound is on its way as the connection breaks.
+    for (let i = 0; i < 3; i++) {
+      if (i > 0) await owner.evaluate(() => void (HTMLVideoElement.prototype.requestVideoFrameCallback = () => 0));
+      breaks = "owner";
+      await share.click();
+      await expect(ownerBar).toContainText("The call dropped, so your screen isn't shared.", { timeout: 30_000 });
+      await expect(ownerBar).toContainText("Connected", { timeout: 30_000 });
+      if (i === 0) await screen(owner, "19a-share-dropped");
+      await ownerBar.getByRole("button", { name: "Share again" }).click();
+      await expect.poll(audible, { timeout: 30_000 }).toBe(2);
+      await expect.poll(playing(adaScreen), { timeout: 30_000 }).toBe(true);
+      await expect(ownerBar.getByRole("alert")).toHaveCount(0);
+      await share.click();
+      await expect.poll(audible, { timeout: 30_000 }).toBe(1);
+      await expect(erin.getByRole("region", { name: "Video" })).toHaveCount(0, { timeout: 30_000 });
+    }
 
     // The call server never holds a frame key: none of the keys either
     // browser gave LiveKit is anywhere in the LiveKit server's memory, as
@@ -16490,6 +16504,9 @@ async function comesBack(browser: Browser, port: number, name: string) {
       paths.push(kind);
       const n = `${paths.filter((p) => p === kind).length} ${kind}`;
       if (away && how === "down") return route.abort();
+      // Nothing gets further before the page is opened again, however long
+      // that takes on a busy machine: what is asked meanwhile ends with it.
+      if (reloads) return;
       if (how === "keys" && at && /rotate/.test(kind)) return route.abort();
       if (n !== at) return route.fallback();
       if (how === "503") return route.fulfill({ status: 503, body: "" });
@@ -16521,9 +16538,10 @@ async function comesBack(browser: Browser, port: number, name: string) {
         throw new Error(`stuck after ${how} at ${at} : ${said.join(" | ")}\n${paths.join("\n")}\n${text.slice(0, 1500)}`);
       }
       if (reloads) {
-        reloads = false;
         says("(opened again)");
-        await page.reload();
+        await page.reload({ waitUntil: "commit" });
+        reloads = false;
+        await page.waitForLoadState();
       }
       const alerts = (await page.getByRole("alert").allInnerTexts()).join(" ");
       if (alerts) says(alerts);

@@ -8,6 +8,36 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Android: the strips behind the phone's bars follow Moose's theme.** With
+  the phone dark and Moose light, or the other way round, they had the phone's
+  colour. The app's own windows and the picture shown as it starts follow too.
+- **One member's changed app can't stop a channel any more.** Keys nothing can
+  be encrypted to no longer keep others from joining, leaving or changing keys,
+  and a group that keeps failing is started anew ever less often.
+- **Someone who may only read a channel gets back in by themselves** when their
+  device couldn't follow a change of its encryption. The server and somebody
+  who may write there need this version.
+- **In a call,** an app that couldn't follow a change of the encryption joins the
+  group another app has started, instead of starting one more.
+- **Names and statuses are held up for an hour at most at a time** by a member
+  who makes keys and tells nobody, and new names after a lost key only once per
+  member.
+- **A suspended account can send for about an hour at most,** no longer two. The
+  same goes for a device removed from an account with very many removed.
+- **Nobody can list a device that is signed in to somebody else's account** on
+  the same server.
+- **What you asked for and failed is said,** everywhere, and the control goes
+  back to what is so.
+- **The app opens by itself** once a part of it that didn't load can be had, or
+  the release that replaced it. A tab that opens during an update keeps its
+  files.
+- **With large text** the list of members no longer cuts the name at the top of
+  a conversation.
+- **"Share again" after a dropped call** shares the screen and its sound every
+  time, or says that it couldn't.
+
 ## [0.17.0] - 2026-12-26
 
 This version adds nothing new. It mends what broke, stalled or got lost on the

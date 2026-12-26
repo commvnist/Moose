@@ -786,7 +786,7 @@ cd /opt/moose && sudo docker compose up -d --force-recreate
 | Older messages in a channel don't open | Read Message History is off there. Messages written while a device was away can stay unreadable on it, if people joined or the channel's access was changed meanwhile, or the app was closed before it had used the keys it was sent | Turn Read Message History on: other members' devices then give the keys back |
 | Names of channels or people can't be read | The device lacks the key to them. A message from someone who has it brings it | If nobody had it for three days, any member who may change their own nickname can press **Start names anew…**. Whoever manages the community then gives new names. In an app of 0.9.2, whoever pressed it shows as "…" if they have no nickname |
 | "This device is also on the device list of …" | That member's app was changed, and claims a device that isn't theirs. Others' apps may not let the real owner's device in | Remove the member it names |
-| Names stay unreadable for many, or statuses don't show, again and again | A member with a changed app can cause this. It opens no messages to them | If the community's audit log shows one member making new keys for the names again and again, remove them. Not every such trick leaves a trace there |
+| Names stay unreadable for many, or statuses don't show, again and again | A member with a changed app can hold them up for up to an hour at a time, and apps of 0.17.0 and before for longer. It opens no messages to them | Update the apps. If the community's audit log shows one member making new keys for the names again and again, remove them. Not every such trick leaves a trace there |
 | "… let people into #…, a channel … can't see" | A server let someone do what the community's rules don't allow. What people write in that channel waits until they press **Send anyway**; in a voice channel they leave the call, and can press **Join anyway**. A bot's posts wait too, and nobody is told of those. A device added to an account later doesn't hold what was opened before; the person's other devices do | Someone who may set who sees the channel presses **Who can see it…** and takes out who shouldn't be there. If the community's server still runs 0.9, a moderator may have done nothing wrong: update that server, best before the apps |
 | "… joined by an invite of …, who is banned", "… made while timed out" or "… was timed out, left and joined again" | The same, but they joined the community against its rules | Someone who may remove members presses **Remove …**, unless they belong there |
 | "This device can't show your recovery key any more" | The copy the app kept is gone or doesn't open, as after a change of password on another device | If they saved the key, nothing. If not, they keep the password or passkey safe and stay signed in on a second device: nobody can make them another key |
@@ -1028,11 +1028,11 @@ on every device, within seconds, and keeps it from signing in here until
 the account keeps its place in communities, on this server and others, and
 what its devices hold. It is also taken out of calls this server holds,
 sends no friend requests to people here, and webhooks it made take nothing
-meanwhile. A bot it added goes on, as an account of its own. For up to two
-hours a changed app could still send a few messages or files without a name,
-which it prepared before; removing the person from the community ends that at
-once. The same goes for a device removed from an account that has had more
-than 100 devices removed.
+meanwhile. A bot it added goes on, as an account of its own. For up to an
+hour and five minutes a changed app could still send a few messages or files
+without a name, which it prepared before; removing the person from the
+community ends that at once. The same goes for a device removed from an
+account that has had more than 100 devices removed.
 
 What the person's friends were asked for, to get the account back, ends, and
 nothing new is taken while the account is suspended. The friends stay chosen.

@@ -142,7 +142,7 @@ const box = (kind: string, ...body: Uint8Array[]) => cat(u32(8 + cat(...body).le
 const full = (kind: string, version: number, ...body: Uint8Array[]) => box(kind, Buffer.from([version, 0, 0, 0]), ...body);
 
 /// A frame of 64 by 64 in AV1, as AVIF, with Exif data and XMP beside it.
-async function avif(page: Page, brand = "avif") {
+async function avif(page: Page, brand = "avif", icc?: Buffer) {
   // Only a page of a server may make video.
   if (!page.url().startsWith("http")) await page.goto("/");
   const frame = Buffer.from(
@@ -191,8 +191,9 @@ async function avif(page: Page, brand = "avif") {
       box("xml ", text(SECRET)),
       box(
         "iprp",
-        box("ipco", full("ispe", 0, u32(64), u32(64)), box("av1C", Buffer.from([0x81, 0, 0x0c, 0])), full("pixi", 0, Buffer.from([3, 8, 8, 8])), full("udes", 0, text(`en\0${SECRET}\0\0\0`))),
-        full("ipma", 0, u32(1), u16(1), Buffer.from([3, 1, 0x82, 3])),
+        box("ipco", full("ispe", 0, u32(64), u32(64)), box("av1C", Buffer.from([0x81, 0, 0x0c, 0])), full("pixi", 0, Buffer.from([3, 8, 8, 8])), full("udes", 0, text(`en\0${SECRET}\0\0\0`)), ...(icc ? [box("colr", text("prof"), icc)] : [])),
+        // The profile as one that a reader has to know.
+        full("ipma", 0, u32(1), u16(1), Buffer.from(icc ? [4, 1, 0x82, 3, 0x85] : [3, 1, 0x82, 3])),
       ),
     );
   };
@@ -297,7 +298,7 @@ function tiffOf(...pages: [number, number, number, Buffer][][]) {
 
 test("a TIFF keeps its pages and nothing said of them", async () => {
   const short = (n: number) => Buffer.from([n, 0]);
-  const page = (picture: string, kind = 0): [number, number, number, Buffer][] => [
+  const page = (picture: string, kind = 0, icc?: Buffer): [number, number, number, Buffer][] => [
     [254, 4, 1, le32(kind)],
     [256, 3, 1, short(4)],
     [257, 3, 1, short(2)],
@@ -306,6 +307,7 @@ test("a TIFF keeps its pages and nothing said of them", async () => {
     [273, 4, 1, text(picture)],
     [279, 4, 1, le32(picture.length)],
     [34853, 4, 1, le32(8)],
+    ...(icc ? [[34675, 7, icc.length, icc] as [number, number, number, Buffer]] : []),
   ];
   const dirty = cat(tiffOf(page("PAGE-ONE"), page("SMALLCPY", 1), page("PAGE-TWO", 2)), text(SECRET));
   const left = await clean(dirty, "scan.tif", "image/tiff");
@@ -322,6 +324,14 @@ test("a TIFF keeps its pages and nothing said of them", async () => {
   const kept = [254, 256, 257, 262, 273, 279];
   expect(pages).toEqual([[kept, "PAGE-ONE"], [kept, "PAGE-TWO"]]);
   expect(await clean(left, "scan.tif", "image/tiff")).toEqual(left);
+  // Its colours' numbers stay, and a profile that can't be read goes.
+  const coloured = await clean(tiffOf(page("PAGE-ONE", 0, monitor()), page("PAGE-TWO", 2, text(SECRET.repeat(30)))), "scan.tif", "image/tiff");
+  expect([coloured.includes("GPS"), coloured.includes("PAGE-TWO"), coloured.toString("latin1").split("acsp").length]).toEqual([false, true, 2]);
+  const at = coloured.indexOf("acsp") - 36;
+  const icc = coloured.subarray(at, at + coloured.readUInt32BE(at));
+  expect(icc.equals(await onlyNumbers(monitor()))).toBe(true);
+  expect(coloured.includes(cat(Buffer.from([0x73, 0x87, 7, 0]), le32(icc.length), le32(at)))).toBe(true);
+  expect(await clean(coloured, "scan.tif", "image/tiff")).toEqual(coloured);
   // A JPEG in it as old programs wrote it can't be told apart from its notes.
   const old: [number, number, number, Buffer] = [259, 3, 1, short(6)];
   await expect(clean(tiffOf([...page("PAGE-ONE").slice(0, 3), old, ...page("PAGE-ONE").slice(3)]), "old.tif", "image/tiff")).rejects.toBeInstanceOf(Uncleanable);
@@ -358,6 +368,9 @@ function monitor(tags: [string, Buffer][] = [], version = 2, between = "XYZ ") {
     ...["rTRC", "gTRC", "bTRC"].map((t): [string, Buffer] => [t, cat(text("curv"), u32(0), u32(1), u16(0x0180), text(`..${SECRET}`))]),
     ...tags,
   ];
+  return profileOf(all, version, between);
+}
+function profileOf(all: [string, Buffer][], version = 2, between = "XYZ ") {
   let at = 132 + 12 * all.length;
   const list = all.map(([tag, body]) => {
     const entry = cat(text(tag), u32(at), u32(body.length));
@@ -393,6 +406,8 @@ async function soft(page: Page, type: string) {
 
 const riff = (body: Buffer) => cat(text("RIFF"), le32(body.length + 4), text("WEBP"), body);
 const chunkOf = (kind: string, body: Buffer) => cat(text(kind), le32(body.length), body, Buffer.alloc(body.length & 1));
+/// `icc` as it is written anew where there is room for all of it.
+const onlyNumbers = async (icc: Buffer) => COLOURED["image/webp"].get(await clean(COLOURED["image/webp"].put(riff(chunkOf("VP8 ", text("picture."))), icc), "a photo", "image/webp"))!;
 /// `plain` with `icc`, and what it has of one.
 const COLOURED: Record<string, { put: (plain: Buffer, icc: Buffer) => Buffer; get: (of: Buffer) => Buffer | null }> = {
   "image/jpeg": {
@@ -426,15 +441,32 @@ const COLOURED: Record<string, { put: (plain: Buffer, icc: Buffer) => Buffer; ge
       return at < 0 ? null : of.subarray(at + 8, at + 8 + of.readUInt32LE(at + 4));
     },
   },
+  "image/gif": {
+    // In pieces of 200, and a second one that is nobody's.
+    put: (plain, icc) => {
+      const pieces = (b: Buffer) => cat(Buffer.from([0x21, 0xff, 11]), text("ICCRGBG1012"), ...Array.from({ length: Math.ceil(b.length / 200) }, (_, i) => b.subarray(i * 200, i * 200 + 200)).flatMap((p) => [Buffer.from([p.length]), p]), Buffer.from([0]));
+      return cat(plain.subarray(0, 19), pieces(icc), pieces(text(SECRET)), plain.subarray(19));
+    },
+    get: (of) => {
+      const parts: Buffer[] = [];
+      const start = of.indexOf("ICCRGBG1012");
+      if (start < 0) return null;
+      for (let at = start + 11; of[at] !== 0; at += of[at] + 1) parts.push(of.subarray(at + 1, at + 1 + of[at]));
+      return cat(...parts);
+    },
+  },
 };
+/// Not every browser uses the profile of these; then its bytes tell alone.
+const plainOf = (page: Page, type: string) => (type === "image/gif" ? Buffer.from("R0lGODlhAQABAIAAAP8AAP///yH/C05FVFNDQVBFMi4wAwEAAAAh+QQAAAAAACwAAAAAAQABAAACAkQBADs=", "base64") : soft(page, type));
+const uses = (type: string) => type !== "image/gif";
 
 test("a colour profile keeps the numbers its picture is drawn by, and nobody's monitor, name or day", async ({ page }) => {
   test.skip(!CHROMIUM, "without a screen Firefox draws no picture by its colour profile, and WebKit built for Linux few");
   for (const [type, { put, get }] of Object.entries(COLOURED)) {
-    const plain = await soft(page, type);
+    const plain = await plainOf(page, type);
     for (const version of [2, 4]) {
       const dirty = put(plain, monitor([], version));
-      expect(await seen(page, dirty, type), "it is used").not.toBe(await seen(page, plain, type));
+      if (uses(type)) expect(await seen(page, dirty, type), "it is used").not.toBe(await seen(page, plain, type));
       const left = await clean(dirty, "a photo", type);
       expect(await seen(page, left, type), `${type} ${version}`).toBe(await seen(page, dirty, type));
       const icc = Buffer.from(get(left)!);
@@ -456,7 +488,7 @@ test("a colour profile keeps the numbers its picture is drawn by, and nobody's m
       for (const t of ["rTRC", "gTRC", "bTRC"]) with3.write("none", with3.indexOf(t), "latin1");
       for (const t of ["rTRC", "gTRC", "bTRC"]) with3.write(t, with3.indexOf(t.toLowerCase()), "latin1");
       const dirty = put(plain, with3);
-      expect(await seen(page, dirty, type)).not.toBe(await seen(page, put(plain, icc), type));
+      if (uses(type)) expect(await seen(page, dirty, type)).not.toBe(await seen(page, put(plain, icc), type));
       const left = await clean(dirty, "a photo", type);
       expect(await seen(page, left, type)).toBe(await seen(page, dirty, type));
       expect(left.includes("GPS")).toBe(false);
@@ -477,7 +509,7 @@ test("a colour profile keeps the numbers its picture is drawn by, and nobody's m
     for (const [version, table] of [[2, old], [4, fresh]] as const) {
       const dirty = put(plain, monitor([["A2B0", table], ["B2A0", old]], version, "Lab "));
       const shown = await seen(page, dirty, type);
-      expect(shown, "it is used").not.toBe(await seen(page, plain, type));
+      if (uses(type)) expect(shown, "it is used").not.toBe(await seen(page, plain, type));
       const left = await clean(dirty, "a photo", type);
       expect(await seen(page, left, type), `${type} table ${version}`).toBe(shown);
       expect(tagsOf(Buffer.from(get(left)!))).toContain("A2B0");
@@ -487,9 +519,47 @@ test("a colour profile keeps the numbers its picture is drawn by, and nobody's m
   }
 });
 
+test("the colour profile of an AVIF or HEIC is written anew where it stands", async ({ page }) => {
+  const type = "image/avif";
+  const room = (b: Buffer) => b.subarray(b.indexOf("colrprof") + 8, b.indexOf("ipma") - 4);
+  const plain = await seen(page, await avif(page), type);
+  for (const version of [2, 4]) {
+    const dirty = await avif(page, "avif", monitor([], version));
+    expect(await seen(page, dirty, type), "it is used").not.toBe(plain);
+    const left = await cleans(page, dirty, type);
+    expect([left.length, left.includes("GPS"), left.indexOf("ipma")]).toEqual([dirty.length, false, dirty.indexOf("ipma")]);
+    const icc = room(left);
+    expect(icc.readUInt32BE(0)).toBe(icc.length);
+    const anew = await onlyNumbers(monitor([], version));
+    expect(icc.subarray(4, anew.length).equals(anew.subarray(4))).toBe(true);
+    expect(icc.subarray(anew.length).every((n) => n === 0)).toBe(true);
+    // One made as small as can be, without the two parts that say what it is: its numbers have room.
+    const body = (i: number) => {
+      const [from, length] = [anew.readUInt32BE(136 + 12 * i), anew.readUInt32BE(140 + 12 * i)];
+      return anew.subarray(from, from + Math.ceil(length / 4) * 4);
+    };
+    const bare = profileOf(tagsOf(anew).map((tag, i): [string, Buffer] => [tag, body(i)]).slice(2), version);
+    const small = await clean(await avif(page, "avif", bare), "a photo", type);
+    expect(tagsOf(room(small))).toEqual(tagsOf(anew).slice(2));
+    expect(await seen(page, small, type)).toBe(await seen(page, dirty, type));
+  }
+  // One that can't be read becomes room that no reader has to know.
+  for (const icc of [text(SECRET.repeat(30)), monitor().subarray(0, 700)]) {
+    const left = await clean(await avif(page, "avif", icc), "a photo", type);
+    expect([left.includes("GPS"), left.includes("colr"), left.includes(Buffer.from([4, 1, 0x82, 3, 5]))]).toEqual([false, false, true]);
+    expect(await seen(page, left, type)).toBe(plain);
+  }
+  // In each frame's head, where it moves, with whose coder made it; and bytes that are no part.
+  const entry = box("av01", Buffer.concat([Buffer.alloc(12), text("ANNA"), Buffer.alloc(26), Buffer.from([12]), text("Made by Anna")], 78), box("colr", text("prof"), monitor()), box("colr", text("nclx"), Buffer.from([0, 1, 0, 13, 0, 6, 0x80]), text(SECRET)), Buffer.alloc(4));
+  const moving = cat(await avif(page), box("moov", box("trak", box("mdia", box("minf", box("stbl", full("stsd", 0, u32(1), entry, Buffer.alloc(4, "GPS "))), Buffer.alloc(4))))));
+  const left = await clean(moving, "a photo", type);
+  expect([left.length, left.includes("GPS") || /anna/i.test(left.toString("latin1")), left.includes("colrprof"), left.includes(cat(text("colrnclx"), Buffer.from([0, 1, 0, 13, 0, 6, 0x80])))]).toEqual([moving.length, false, true, true]);
+  expect((await clean(await avif(page, "heic", monitor()), "IMG_1.HEIC", "image/heic")).includes("GPS")).toBe(false);
+});
+
 test("a colour profile that can't be read goes, and damage at any byte lets no word through", async ({ page }) => {
   for (const [type, { put, get }] of Object.entries(COLOURED)) {
-    const plain = await soft(page, type);
+    const plain = await plainOf(page, type);
     const good = monitor();
     for (const icc of [text(SECRET.repeat(30)), good.subarray(0, 700), cat(good.subarray(0, 128), u32(0xffffffff), good.subarray(132)), cat(good.subarray(0, 36), text("GPS!"), good.subarray(40)), cat(good.subarray(0, 16), text("GPS!"), good.subarray(20))]) {
       const left = await clean(put(plain, icc), "a photo", type);

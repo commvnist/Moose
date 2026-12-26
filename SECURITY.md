@@ -91,8 +91,8 @@ server sees is under [Security model](README.md#security-model).
   sign in anywhere or cancel it, on that device or another. Each of them says
   so. Remove a lost device at once, or sign in anywhere with your password.
 - **A suspended account, or a device removed from an account that has had more
-  than 100 removed,** could with a changed app still send for up to two hours.
-  Removing the person from the community ends that at once.
+  than 100 removed,** could with a changed app still send for up to an hour and
+  five minutes. Removing the person from the community ends that at once.
 - **"Was this you?"** is answered for all your devices by any one that was on
   the account before that sign-in, also by one in a thief's hands.
 - **"No friend requests from strangers"** only hides them. Such a request still
@@ -158,6 +158,13 @@ server sees is under [Security model](README.md#security-model).
   into against the community's rules. Members' apps say so to people.
 - **Anyone with an account** can learn from the refusal of a push address
   whether a name exists in the server's own network, for a few names a minute.
-- **A member with a changed app** can keep names or statuses from showing for
-  others, or claim another person's device as theirs so that it isn't let in.
-  They read nothing by it, and it ends once they are removed.
+- **A member with a changed app** can hold up names or statuses for others for
+  up to an hour at a time, or new names for up to three days where nobody has the
+  key to the old ones. They can have a channel's encryption start anew several times an
+  hour. They can also claim another person's device as theirs, so that it isn't
+  let in, but only one that the server hasn't seen that person use, such as that
+  of somebody invited to a conversation from another server. They read nothing by
+  it, and it ends once they are removed. Apps of 0.17.0 and before can be held up
+  for longer.
+- **A device that may only read a channel** and can't follow a change of its
+  encryption asks to be let in anew. The server sees that it asks.

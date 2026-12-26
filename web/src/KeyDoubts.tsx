@@ -12,10 +12,9 @@ import { useStrict } from "./Stricter";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
-import { Notice } from "./ui/Notice";
+import { Notice, orSay, wordsOf } from "./ui/Notice";
 
 const homeOf = (address: string) => address.slice(address.lastIndexOf("@") + 1);
-const wordsOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const DAY_MS = 24 * 3600 * 1000;
 
 /// Whose word each of the two numbers of `doubt` is, by whom they name.
@@ -75,7 +74,7 @@ function KeyDoubtDialog({ doubt, onClose }: { doubt: ShownDoubt; onClose: () => 
     client.request<typeof home>({ op: "keyDoubtHome", address }).then(setHome, () => setHome("away"));
   }, [answer, friend, address]);
   const done = () => {
-    void client.request({ op: "keyDoubtDone", address }).catch(() => undefined);
+    orSay(client.request({ op: "keyDoubtDone", address }));
     onClose();
   };
   async function anew(friend: string) {

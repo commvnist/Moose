@@ -8,7 +8,7 @@ import { Setting } from "./Manage";
 import type { Screen } from "./protocol";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
-import { Notice } from "./ui/Notice";
+import { Notice, quietly } from "./ui/Notice";
 
 /// Whether this device can show the recovery key.
 export const keyHere = (screen: Screen) => screen.recoveryState === "plain" || screen.recoveryState === "copy";
@@ -51,7 +51,7 @@ export function RecoverySetting({
 }) {
   // Another device may have changed either since: offline, it shows what
   // was last known.
-  useEffect(() => void client.request({ op: "refreshRecovery" }).catch(() => {}), [client]);
+  useEffect(() => quietly(client.request({ op: "refreshRecovery" })), [client]);
   const stuck = screen.stuckIn;
   const state = screen.recoveryState;
   const unsaved = isUnsaved(screen);

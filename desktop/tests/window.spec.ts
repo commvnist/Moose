@@ -2,12 +2,14 @@
 // around the page.
 
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from "@playwright/test";
 import { PORT } from "../playwright.config";
+import { keys } from "./website.js";
 
 const SERVER = `http://localhost:${PORT + 4}`;
 let server: Server;
@@ -136,6 +138,72 @@ test("the number of unread messages goes with the page that counted them", async
   await app.evaluate(({ BrowserWindow }) => void BrowserWindow.getAllWindows()[0].loadURL("moose-app://setup/index.html"));
   await expect.poll(last).toBe(0);
   await app.close();
+});
+
+test("a call that begins while an update is copied into place goes on, and none can begin once it goes ahead", async () => {
+  const dir = home();
+  const signing = keys();
+  const [own, release, updates] = [path.join(dir, "Moose.AppImage"), path.join(dir, "release"), path.join(dir, "Moose", "updates")];
+  for (const folder of [release, updates]) mkdirSync(folder);
+  const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+  const about = `Moose v9.9.9\ncommit ${"a".repeat(40)}\ndate 2027-01-20\n`;
+  const sums = `${hash(about)}  RELEASE\n${hash("the new one")}  moose-linux-x64.AppImage\n`;
+  for (const [name, text] of Object.entries({ RELEASE: about, SHA256SUMS: sums, "SHA256SUMS.sig": signing.sign(sums), "release-signers": signing.signers })) writeFileSync(path.join(release, name), text);
+  signing.remove();
+  writeFileSync(own, "the old one", { mode: 0o755 });
+  writeFileSync(path.join(updates, "new.AppImage"), "the new one");
+  const one = { version: "9.9.9", sums: hash(sums) };
+  writeFileSync(path.join(updates, "updates.json"), JSON.stringify({ auto: false, asked: "9.9.9", offered: "9.9.9", waiting: [{ ...one, urgent: false, waited: 0, at: Date.now() }], ready: { ...one, file: "new.AppImage", hash: hash("the new one") } }));
+  Object.assign(process.env, { MOOSE_TEST_APPIMAGE: own, MOOSE_TEST_RELEASE: release });
+  const { app, page } = await launch(dir, ["-r", "./tests/update-start.cjs"]);
+  await expect.poll(() => seen(app)).toBe(true);
+  await app.evaluate(({ app, dialog }) => {
+    const did: string[] = [];
+    Object.assign(globalThis, { did });
+    app.relaunch = () => void did.push("opens again");
+    app.quit = () => void did.push("ends");
+    dialog.showMessageBox = (async (_over: unknown, { message }: { message: string }) => (did.push(message), { response: 0, checkboxChecked: false })) as unknown as typeof dialog.showMessageBox;
+  });
+  const did = () => app.evaluate(() => (globalThis as unknown as { did: string[] }).did);
+  const copied = async () => {
+    await expect.poll(() => app.evaluate(() => "copied" in globalThis)).toBe(true);
+    await app.evaluate(() => {
+      const { copied } = globalThis as unknown as { copied?: () => void };
+      delete (globalThis as { copied?: unknown }).copied;
+      copied!();
+    });
+  };
+  // Stands for the button that begins a call.
+  await page.evaluate(() => {
+    const { mooseDesktop } = window as unknown as { mooseDesktop: { restartable(can: boolean, busy: boolean): void } };
+    mooseDesktop.restartable(true, false);
+    const call = Object.assign(document.createElement("button"), { textContent: "Call", onclick: () => mooseDesktop.restartable(false, true) });
+    call.style.cssText = "position: fixed; inset: 0; z-index: 9999";
+    document.body.append(call);
+    Object.assign(window, { hangUp: () => mooseDesktop.restartable(true, false), calls: 0 });
+    call.addEventListener("click", () => (window as unknown as { calls: number }).calls++);
+  });
+  const calls = () => page.evaluate(() => (window as unknown as { calls: number }).calls);
+  await app.evaluate(({ Menu }) => {
+    const file = Menu.getApplicationMenu()!.items.find((i) => i.label === "File")!;
+    file.submenu!.items.find((i) => i.label === "Restart to Update to 9.9.9")!.click();
+  });
+  await expect.poll(() => app.evaluate(() => "copied" in globalThis)).toBe(true);
+  await page.mouse.click(200, 200);
+  await copied();
+  await page.waitForTimeout(3_000);
+  expect([await did(), readFileSync(own, "utf8"), await calls()]).toEqual([[], "the old one", 1]);
+  // The page is the person's again.
+  await page.mouse.click(200, 200);
+  expect(await calls()).toBe(2);
+  // After the call it asks, and goes ahead.
+  await page.evaluate(() => (window as unknown as { hangUp(): void }).hangUp());
+  await copied();
+  await expect.poll(did, { timeout: 10_000 }).toEqual(["Moose 9.9.9 is ready", "opens again", "ends"]);
+  expect(readFileSync(own, "utf8")).toBe("the new one");
+  await page.mouse.click(200, 200);
+  expect(await calls()).toBe(2);
+  await app.evaluate(({ app }) => app.exit());
 });
 
 for (const [when, more, arg] of [

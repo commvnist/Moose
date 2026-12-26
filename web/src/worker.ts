@@ -86,6 +86,7 @@ import wasmUrl from "./wasm/moose_wasm_bg.wasm?url";
 import { PutLost, UNOPENABLE, cutToSize, openFile, padFile, paddedSize, putSealed, sealFile } from "./files";
 import { FileSecrets, WrongLength, readSealed } from "./fileRead";
 import { cleaned, personName, thingName, visible } from "./clean";
+import { Cleanings } from "./cleaning";
 import { plain } from "./markdown";
 import { createPrivate, keepClosed } from "./privateChannel";
 import { recentOf, remove, type Hands } from "./removal";
@@ -164,7 +165,7 @@ import {
   REPORTED,
 } from "./protocol";
 import { Sent } from "./changes";
-import { cameraKind, isSong, lookInto, MOST as MOST_CLEANED, plainName, Uncleanable, withoutHidden } from "./hidden";
+import { cameraKind, isSong, lookInto, MOST as MOST_CLEANED, plainName, Uncleanable } from "./hidden";
 import { roomFor } from "./pictures";
 import { isRow, Reading } from "./reading";
 import { deletionKey, disappeared, emptied } from "./deletions";
@@ -239,7 +240,7 @@ import { Helpers, type HelperEntry } from "./helpers";
 import { isStrict, STRICT_CHOICES, strictOf, type Strict, type StrictChoice, type StrictEntry } from "./strict";
 import { Statuses, type Place as StatusPlace } from "./statuses";
 import { end, Saver, type Keep } from "./saver";
-import { GIVEN, NOT_LOADED, NOT_WHOLE, type Given, type GivenFiles } from "./given";
+import { GIVEN, NO_PART, NOT_LOADED, NOT_WHOLE, type Given, type GivenFiles } from "./given";
 import { heardState } from "./host";
 import { MIN_PASSWORD, giveCommon, passwordProblem } from "./password";
 import { KEY_STORES_OFFERED, freeUp, keeperFailed, type KeyStoreAnswer, type KeyStoreCall, type KeyStoreError, type KeyStoreKind, likelyStore } from "./keyStore";
@@ -267,16 +268,28 @@ const given =
           if ("id" in event.data) return;
           event.stopImmediatePropagation();
           removeEventListener("message", take);
-          if ("missing" in event.data) reject(new Problem(NOT_WHOLE));
+          if ("missing" in event.data) reject(new Problem(NOT_WHOLE, NO_PART));
           else resolve(event.data);
         };
         addEventListener("message", take);
       })
     : null;
 if (given) giveCommon(given.then(({ common }) => common));
-const ready = given ? init({ module_or_path: given.then(({ engine }) => engine) }) : loadEngine();
+let ready: Promise<unknown> = given ? init({ module_or_path: given.then(({ engine }) => engine) }) : loadEngine();
 // What isn't there is told to whoever asks for something.
 ready.catch(() => {});
+/// Whether the engine didn't load: whoever needs it next has it tried again,
+/// as the connection may be back.
+let missed = false;
+
+/// The engine is there from here on.
+function loaded(): Promise<unknown> {
+  if (missed) {
+    missed = false;
+    ready = loadEngine();
+  }
+  return ready;
+}
 
 /// Loads the engine, more than once where the connection drops meanwhile.
 async function loadEngine() {
@@ -288,7 +301,8 @@ async function loadEngine() {
       if (wait !== null) await new Promise((done) => setTimeout(done, wait));
     }
   }
-  throw new Problem(NOT_LOADED);
+  missed = true;
+  throw new Problem(NOT_LOADED, NO_PART);
 }
 
 // -- Small helpers ----------------------------------------------------------
@@ -7009,7 +7023,7 @@ interface Upload {
   blob: string | null;
   sent: number;
   total: number;
-  /// The PUT under way.
+  /// Ends the cleaning or the PUT under way.
   put: (() => void) | null;
   /// Whether it waits for the connection, on which it is asked for again.
   waits?: boolean;
@@ -7190,6 +7204,8 @@ function uploadAsIs(id: string) {
   push();
 }
 
+const cleanings = new Cleanings((call) => postMessage(call satisfies Push));
+
 /// Looks for hidden data in `u`, and takes it out where that is wanted.
 /// Answers false where it can't be, so that nothing is sent.
 async function prepare(u: Upload, gone: () => boolean): Promise<boolean> {
@@ -7210,7 +7226,9 @@ async function prepare(u: Upload, gone: () => boolean): Promise<boolean> {
   push();
   let file: File;
   try {
-    file = await withoutHidden(u.chosen, found, u.name, !strict("stripMusic"));
+    const cleaning = cleanings.clean({ file: u.chosen, name: u.name, songs: !strict("stripMusic") });
+    u.put = cleaning.stop;
+    file = await cleaning.done.finally(() => (u.put = null));
     if (await isSong(file)) {
       u.song = true;
       u.name = u.chosen.name;
@@ -16201,7 +16219,7 @@ async function openAccount(step?: string): Promise<Opened> {
     push();
     return { account: false, fresh: store.neverHeld() };
   }
-  await ready;
+  await loaded();
   saver.found(await store.loadQueued());
   saved = upgrade(raw, location.host);
   if (saved.recovery && !unsavedRecovery()) {
@@ -16361,7 +16379,7 @@ function reading(request: { conversation?: string; channel: number }): Reading |
 
 /// Requests that begin without the engine and wait for it where they need
 /// it: what a first visit shows doesn't wait for a megabyte to arrive.
-const BEFORE_ENGINE: ReadonlySet<Request["op"]> = new Set(["init", "preview", "signupOpen", "systemAnswer", "door", "linkTo"]);
+const BEFORE_ENGINE: ReadonlySet<Request["op"]> = new Set(["init", "preview", "signupOpen", "systemAnswer", "cleanAnswer", "door", "linkTo"]);
 
 /// The shown community's invites, each with its link where this device made
 /// it. Links that no longer work are forgotten.
@@ -16439,7 +16457,7 @@ function orRefused(screen: { notice: string | null; failures: number }, send: ()
 
 /// Does what the page asks; `on`: the community it showed then.
 async function serve(request: Request, on?: string): Promise<unknown> {
-  if (!BEFORE_ENGINE.has(request.op)) await ready;
+  if (!BEFORE_ENGINE.has(request.op)) await loaded();
   if (storageWarning && needsStoring(request)) throw new Problem(`That wasn't done. ${storageWarning}`);
   switch (request.op) {
     case "joinCall":
@@ -16493,6 +16511,9 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "systemAnswer":
       systemAsked.get(request.id)?.(request.answer);
       systemAsked.delete(request.id);
+      return null;
+    case "cleanAnswer":
+      cleanings.answered(request.id, request.answer);
       return null;
     case "unlockAgain":
       if (!store?.locked()) throw new Problem("This device isn't locked.");
@@ -16599,7 +16620,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         // A sealed name shows only when the link carries the key it opens
         // with; otherwise the server's placeholder stays.
         const sealed = names && preview.sealed_name;
-        if (sealed) await ready;
+        if (sealed) await loaded();
         const opened = sealed ? open_community_name(names, preview.sealed_name!) : undefined;
         return { name: thingName(opened ?? preview.name), member_count: preview.member_count };
       };

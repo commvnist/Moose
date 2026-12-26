@@ -71,6 +71,21 @@ export function say(text: string) {
   timer = window.setTimeout(() => put(null), 5000);
 }
 
+/// What went wrong, as text to show.
+export const wordsOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/// For what a person asked for, where nothing beside it tells how it went:
+/// says why, if `asked` fails.
+export function orSay(asked: Promise<unknown>) {
+  asked.catch((error: unknown) => say(wordsOf(error)));
+}
+
+/// For what the app does by itself: that it failed is of use to nobody but
+/// whoever reads the console.
+export function quietly(doing: Promise<unknown>) {
+  doing.catch((error: unknown) => console.warn("moose: not done:", error));
+}
+
 /// Where `say` speaks; once, at the app's root.
 export function Sayings() {
   const now = useSyncExternalStore(

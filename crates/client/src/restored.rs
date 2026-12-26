@@ -6,12 +6,11 @@
 //! started again ([`Engine::outside`]).
 
 use moose_core::community::{Hash, entry_hash, sign_vouch};
-use moose_core::encryption::Group;
 use moose_proto::v1::{self as pb, ErrorCode, Signed, client_frame::Request};
 
 use crate::sealed::random_below;
 use crate::{
-    BTreeSet, Candidate, Change, ClientError, ENTRIES_PAGE, Engine, Event, Id, Keep, Pending,
+    BTreeSet, Candidate, Change, ClientError, ENTRIES_PAGE, Engine, Event, Id, Pending,
     decode_entry,
 };
 
@@ -376,20 +375,9 @@ impl Engine {
         slot: Id,
         candidates: Vec<Candidate>,
     ) -> Result<(), ClientError> {
-        let s = self.slots.entry(slot).or_default();
-        s.sent_commit = None;
-        let groups: Vec<Group> = s
-            .group
-            .take()
-            .into_iter()
-            .chain(s.previous.take())
-            .collect();
-        for group in groups {
-            Self::keep_keys(&mut self.channels, &group);
-            group.delete(&self.device)?;
-            self.keep(Keep::Now);
-        }
-        self.unready(slot);
+        self.let_go(slot)?;
+        // The server counts from an older step again.
+        self.slots.entry(slot).or_default().out_at = None;
         self.restoring.lost.insert(slot);
         self.tell_restored();
         self.try_welcomes(slot, candidates);

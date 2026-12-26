@@ -121,6 +121,17 @@ for (const [what, answer] of Object.entries(ANSWERS)) {
     await devices.getByLabel("Again").fill("password12345");
     await devices.getByRole("button", { name: "Lock", exact: true }).click();
     await expect(devices.getByRole("alert")).toContainText("most common passwords", { timeout: 30_000 });
+
+    // A photo is cleaned in a worker that the page starts.
+    await page.keyboard.press("Escape");
+    await expect(settings).toHaveCount(0);
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+    await page.locator('form input[type="file"]').setInputFiles({ name: "trip.png", mimeType: "image/png", buffer: Buffer.concat([png, Buffer.from("GPS 52.3702N")]) });
+    const chosen = page.getByRole("list", { name: "Files to send" });
+    await expect(chosen.getByText("photo.png")).toBeVisible();
+    await expect(chosen.getByRole("progressbar")).toHaveCount(0, { timeout: 30_000 });
+    await expect(chosen.getByText("Hidden data can't be removed")).toHaveCount(0);
+
     const worker = page.workers().find((w) => /\/worker-/.test(w.url()))!;
     expect(await worker.evaluate(() => "theServers" in globalThis)).toBe(false);
     expect(asked).toEqual([]);
@@ -132,6 +143,33 @@ test("the Android app says so where its page can't read the engine", async ({ br
   await page.context().route("**/assets/*.wasm", (route) => route.fulfill({ status: 404, body: "" }));
   await page.goto(claim());
   await expect(page.getByText("The app couldn't read all of its own files. Quit it and open it again. If that doesn't help, update it.")).toBeVisible({ timeout: 30_000 });
+});
+
+test("the Android app opens though its page couldn't read the engine at first", async ({ browser }) => {
+  const page = await app(browser);
+  let missing = 1;
+  await page.context().route("**/assets/*.wasm", (route) => (missing-- > 0 ? route.fulfill({ status: 404, body: "" }) : route.fallback()));
+  await page.goto(claim());
+  await expect(page.getByLabel("Community name")).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByText("The app couldn't read all of its own files.")).toHaveCount(0);
+  expect(missing).toBeLessThan(0);
+});
+
+test("a page whose parts went with their release, as another took its place, opens that one", async ({ browser }) => {
+  const page = await app(browser, false);
+  // The server of the next release has none of this one's files, and names
+  // its own on its page. It is this one again, under other names.
+  let next = false;
+  await page.context().route("**/assets/worker-*.js", (route) => {
+    if (next) return route.fallback();
+    return route.fulfill({ status: 404, body: "" });
+  });
+  await page.context().route(`${ORIGIN}/`, (route) => {
+    next = true;
+    return route.fulfill({ contentType: "text/html", body: '<script type="module" src="/assets/index-next.js"></script>' });
+  });
+  await page.goto(claim());
+  await expect(page.getByLabel("Community name")).toBeVisible({ timeout: 30_000 });
 });
 
 test("on the website the worker reads its engine itself", async ({ browser }) => {

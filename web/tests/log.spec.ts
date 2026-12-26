@@ -113,6 +113,47 @@ test("a message that arrives, or a reaction to one, draws no other message again
   expect(reacted.rows).toEqual(["99998"]);
 });
 
+test("what a person asks for and doesn't get is told, and the control shows what is so", async ({ page }) => {
+  await open(page, "n=30");
+  const why = "Not connected yet.";
+  const said = page.locator(".toast");
+  await tell(page, (fake) => {
+    const { view } = fake.screen;
+    // An administrator who moderates: every permission there is.
+    fake.set({ view: { ...view!, community: { ...view!.community!, permissions: 2 ** 40 - 1, moderates: true } } });
+  });
+  await page.getByRole("button", { name: "Community settings" }).click();
+  const settings = page.getByRole("dialog", { name: "Community settings" });
+  await settings.getByRole("button", { name: "Moderation" }).click();
+  const none = settings.getByRole("radio", { name: "None" });
+  await expect(none).toBeChecked();
+  await tell(page, (fake) => fake.lose({ act: "Not connected yet." }));
+  await settings.getByRole("radio", { name: "Approval" }).click();
+  await expect(said).toHaveText(why);
+  await expect(none).toBeChecked();
+  await page.keyboard.press("Escape");
+  await expect(settings).toBeHidden();
+
+  // A list that doesn't come says so instead of loading without end, and is
+  // asked for again once the server is back.
+  await tell(page, (fake) => fake.lose({ fetchReports: "Not connected yet." }));
+  await page.getByRole("button", { name: "Reports" }).click();
+  const reports = page.getByRole("dialog", { name: "Reports" });
+  await expect(reports.getByRole("alert")).toHaveText(why);
+  await tell(page, (fake) => (fake.lose({}), fake.set({ connection: "offline" })));
+  await expect(reports.getByText("Loading reports…")).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  // What the page does by itself fails without a word: nothing is said, and
+  // no error is left for nobody (`watchConsole`).
+  await expect(said).toBeHidden({ timeout: 10_000 });
+  await tell(page, (fake) => fake.lose({ viewing: "lost", remember: "lost", latest: "lost", idle: "lost" }));
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await page.getByRole("button", { name: "design", exact: true }).click();
+  await settled(page);
+  await expect(said).toBeHidden();
+});
+
 test("in a large community only what changed is drawn again, and the browser goes only through the members in reach", async ({ page }) => {
   await open(page, "n=300&members=1000&channels=60");
   const drawn = async (act: (fake: Fake) => unknown) => {

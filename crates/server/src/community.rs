@@ -14,7 +14,7 @@ use std::net::IpAddr;
 use moose_core::address::Host;
 use moose_core::community::{self, Community, Effect, EntryError, Hash, Hub, Id, Invite};
 use moose_core::encryption::{Assignment, GroupMode, ReaderTracker, Readers};
-use moose_core::identity::KnownIdentity;
+use moose_core::identity::{KnownIdentity, REVOKED_KEPT, verify_document};
 use moose_core::keys::PublicKey;
 use moose_core::wait;
 use moose_proto::Message;
@@ -1037,6 +1037,41 @@ impl CommunityService {
         }
     }
 
+    /// Tells the devices that may commit to `group`, and nobody else, that
+    /// `device`, which reads there, asks to be added anew.
+    pub async fn announce_to_add_anew(&self, group: Id, device: &PublicKey) {
+        let guard = self.state.read().await;
+        let Some(state) = guard.as_ref() else { return };
+        let now = now_seconds();
+        let views = self.views.read().expect("views lock");
+        let readers = views.groups.readers(&views.tracker, group);
+        let Some((g, readers)) = views.groups.group(group).zip(readers) else {
+            return;
+        };
+        let mut others = readers.clone();
+        others.devices.remove(device);
+        others.devices.retain(|_, owner| {
+            g.channels.iter().any(|&c| {
+                state
+                    .channel_permissions(owner, c, now)
+                    .contains(moose_core::permissions::Permissions::SEND_MESSAGES)
+            })
+        });
+        let none = Default::default();
+        let waiting = views.waiting.get(&group).unwrap_or(&none);
+        let ranked = self.rank(state, group, &g.channels, &others, None, waiting, now);
+        self.events.send(Outgoing::to_readers(
+            self.space,
+            &others,
+            pb::event::Event::ToAddAnew(pb::ToAddAnew {
+                group,
+                device: device.to_vec(),
+                head_sequence: g.newest,
+                ranked,
+            }),
+        ));
+    }
+
     /// Sends `event` to every member now, wherever they are connected.
     pub async fn announce(&self, event: pb::event::Event) {
         self.tell_members(event, |out| self.events.send(out)).await;
@@ -1479,6 +1514,50 @@ impl CommunityService {
     /// 0 before the community is founded.
     pub async fn rights(&self) -> u64 {
         self.state.read().await.as_ref().map_or(0, |c| c.rights)
+    }
+
+    /// Whether, since `since` (Unix seconds), somebody lost the right to send
+    /// here without [`Self::rights`] saying so: an account here was suspended
+    /// or deleted, or a member changed a document that names so many removed
+    /// devices that older ones may have made room for the newest, whose
+    /// removal then doesn't show in their number.
+    pub(crate) async fn lost_unsaid_since(&self, since: u64) -> Result<bool, ServerError> {
+        let since = i64::try_from(since).unwrap_or(i64::MAX);
+        let ended: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM home_accounts WHERE suspended_at >= to_timestamp($1))
+                 OR EXISTS (SELECT 1 FROM closed_identities WHERE closed_at >= to_timestamp($1))",
+        )
+        .bind(since)
+        .fetch_one(&self.pool)
+        .await?;
+        if ended {
+            return Ok(true);
+        }
+        // No shorter entry holds that many keys. Read back from the newest one
+        // to the first from before: no index goes by time.
+        let least = i32::try_from(REVOKED_KEPT * 32).expect("a few thousand");
+        let entries: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT entry FROM governance_log
+             WHERE space = $1 AND length(entry) > $3 AND appended_at >= to_timestamp($2)
+               AND sequence > coalesce((SELECT sequence FROM governance_log
+                 WHERE space = $1 AND appended_at < to_timestamp($2)
+                 ORDER BY sequence DESC LIMIT 1), -1)",
+        )
+        .bind(self.sql_space())
+        .bind(since)
+        .bind(least)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(entries.iter().any(|entry| {
+            let signed = Signed::decode(entry.as_slice()).ok();
+            let entry = signed.and_then(|s| pb::CommunityEntry::decode(s.body.as_slice()).ok());
+            let Some(Change::UpdateIdentity(u)) = entry.and_then(|e| e.change) else {
+                return false;
+            };
+            u.document
+                .and_then(|d| verify_document(&d).ok())
+                .is_some_and(|d| d.revoked.len() >= REVOKED_KEPT)
+        }))
     }
 
     /// Whether `channel` has slow mode on, for anyone: a sealed text there
@@ -2599,8 +2678,13 @@ impl CommunityService {
     /// everyone. So what can be known here is asked before: a device signs
     /// its key packages, and they name the member it belongs to. They decide
     /// for someone who left too, or their devices could be taken while they
-    /// are out. A device with none here is taken as listed, and stays with
-    /// whoever that lists it for until they are out.
+    /// are out. Where it has none here, the account whose session showed that
+    /// it holds the device's key decides: members who join their home's
+    /// community do so with the keys others may know from elsewhere. A device
+    /// with neither is taken as listed, and stays with whoever that lists it
+    /// for until they are out. For a week after a backup was restored, no
+    /// session stops an entry given back: a server from before this rule may
+    /// have taken it, and the log can't go on without it.
     ///
     /// The device's own word also counts: `session`, the identity and the
     /// device that submit the entry, may list itself.
@@ -2652,10 +2736,20 @@ impl CommunityService {
             .await
             .map_err(ServerError::from)?;
             let owner = package.and_then(|p| moose_core::encryption::key_package_owner(&p));
-            let Some((owner, signer)) = owner else {
-                continue;
+            let anothers = match owner {
+                Some((owner, signer)) => signer == *device && owner != *was && owner != *is,
+                None if given_back.is_some()
+                    && crate::db::went_back_lately(&self.pool)
+                        .await
+                        .map_err(ServerError::from)? =>
+                {
+                    false
+                }
+                None => crate::operator::signed_in_to_another(&self.pool, device, &[*was, *is])
+                    .await
+                    .map_err(ServerError::from)?,
             };
-            if signer != *device || owner == *was || owner == *is {
+            if !anothers {
                 continue;
             }
             tracing::warn!(

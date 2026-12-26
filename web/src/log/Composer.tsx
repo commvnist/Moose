@@ -30,7 +30,7 @@ import {
 } from "../protocol";
 import type { Shown } from "../rich";
 import { client } from "../session";
-import { Notice, say } from "../ui/Notice";
+import { Notice, orSay, say } from "../ui/Notice";
 import { MentionPicker } from "./MentionPicker";
 import { useMentionOptions } from "./writing";
 
@@ -287,7 +287,7 @@ export function Composer({
       const asked = cleaning.current;
       client.request<string>({ op: "attach", channel, community: conversation ? undefined : where, conversation, file, clean: asked, batch, ...(size ? { size } : {}) }).then(
         (id) => {
-          if (cleaning.current !== asked) void client.request({ op: "cleanUploads", ids: [id], clean: cleaning.current });
+          if (cleaning.current !== asked) orSay(client.request({ op: "cleanUploads", ids: [id], clean: cleaning.current }));
           if (IMAGE_TYPES.includes(file.type)) thumbs.set(id, URL.createObjectURL(file));
           setThumbs((n) => n + 1);
           setAdding((now) => now.map((x) => (x === names[i] ? id : x)));
@@ -304,7 +304,7 @@ export function Composer({
 
   function takeOut(f: UploadChip) {
     setProblem(null);
-    void client.request({ op: "unattach", id: f.id });
+    orSay(client.request({ op: "unattach", id: f.id }));
     forgetThumb(f.id);
     box.current?.focus();
   }
@@ -390,7 +390,7 @@ export function Composer({
                       type="button"
                       onClick={() => {
                         setProblem(null);
-                        void client.request({ op: "uploadAsIs", id: f.id });
+                        orSay(client.request({ op: "uploadAsIs", id: f.id }));
                         box.current?.focus();
                       }}
                     >
@@ -418,7 +418,7 @@ export function Composer({
             onChange={(e) => {
               setClean(e.target.checked);
               setProblem(null);
-              void client.request({ op: "cleanUploads", ids: files.map((f) => f.id), clean: e.target.checked });
+              orSay(client.request({ op: "cleanUploads", ids: files.map((f) => f.id), clean: e.target.checked }));
             }}
           />
           <span>

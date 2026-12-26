@@ -135,6 +135,26 @@ test("files for calls that never arrive don't keep the next release out", async 
   await context.close();
 });
 
+test("a tab still opening as the next release takes over gets the files of its own", async ({ browser }) => {
+  const context = await browser.newContext({ serviceWorkers: "allow" });
+  const page = await context.newPage();
+  await release(page, "opening", NOW);
+  // A browser lists a tab only once its page is there: until then the next
+  // release sees none.
+  const unlisted = `const all = Clients.prototype.matchAll;
+Clients.prototype.matchAll = function (...given) { return self.unlisted ? Promise.resolve([]) : all.apply(this, given); };
+addEventListener("activate", () => { self.unlisted = true; });
+`;
+  await release(page, "taking", unlisted + NOW);
+  // It answers before it has put the caches in order.
+  await expect.poll(() => page.evaluate(() => navigator.serviceWorker.controller!.state)).toBe("activated");
+  expect(await gets(page, "opening")).toEqual(["index", "engine"]);
+  // They go with the release after next.
+  await release(page, "after", NOW);
+  await expect.poll(() => page.evaluate(() => caches.keys())).toEqual(["moose-taking", "moose-after"]);
+  await context.close();
+});
+
 test("a new release that wasn't let in at its install asks once more, of a worker that runs", async ({ browser }) => {
   test.skip(!CHROMIUM, "only Chromium forgets that a worker asked, and what it does is played here");
   const context = await browser.newContext({ serviceWorkers: "allow" });

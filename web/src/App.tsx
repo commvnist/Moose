@@ -6,7 +6,6 @@ import {
   useMemo,
   useRef,
   useState,
-  useSyncExternalStore,
   type FormEvent,
 } from "react";
 import { flushSync } from "react-dom";
@@ -45,7 +44,7 @@ import { FormEnd } from "./ui/FormEnd";
 import { useHeldOrder } from "./ui/heldOrder";
 import { useListsHere } from "./ui/listsHere";
 import { MoveTo, useMove } from "./ui/MoveTo";
-import { Notice, Told, say } from "./ui/Notice";
+import { Notice, Told, orSay, quietly, say, wordsOf } from "./ui/Notice";
 import { NeedsOwner } from "./NeedsOwner";
 import { NoticeBar, NoticeDialogs } from "./NoticeBar";
 import { useNoPasskeys } from "./noPasskeys";
@@ -168,7 +167,6 @@ import type {
   Former,
   Member,
   PendingMessage,
-  Request,
   Role,
   Screen,
   ServerTab,
@@ -305,8 +303,9 @@ export function App() {
       setScreen(null);
     });
     client
-      .request<InitReply>({ op: "init", step: stepAtStart() })
+      .open<InitReply>({ op: "init", step: stepAtStart() }, setFailure)
       .then((r) => {
+        setFailure(null);
         if ("locked" in r) {
           setLocked(r.locked);
           return;
@@ -317,9 +316,11 @@ export function App() {
         setArrived(r.account);
         if (!r.account) {
           noPushes();
-          void client
-            .request<boolean>({ op: "signupOpen" })
-            .then((open) => setSignup((now) => (open && now === "closed" ? "open" : now)));
+          quietly(
+            client
+              .request<boolean>({ op: "signupOpen" })
+              .then((open) => setSignup((now) => (open && now === "closed" ? "open" : now))),
+          );
         }
       })
       .catch(setFailure);
@@ -689,7 +690,7 @@ function SignIn({
       kind="warning"
       still
       action={
-        <button type="button" onClick={() => void client.request({ op: "forgetMoveTries" }).then(() => lookAtTries())}>
+        <button type="button" onClick={() => orSay(client.request({ op: "forgetMoveTries" }).then(() => lookAtTries()))}>
           Don't show again
         </button>
       }
@@ -936,7 +937,7 @@ function LinkHere({
     });
     return () => {
       live = false;
-      void client.request({ op: "linkCancel" });
+      quietly(client.request({ op: "linkCancel" }));
     };
   }, [attempt]);
 
@@ -1332,7 +1333,7 @@ function KeyStoreSlow() {
       <p className="muted" role="status">
         Waiting for {kind ? KEEPER[kind] : "this device's key storage"}. If you're asked for a password, enter it there.
       </p>
-      <button type="button" className="link" onClick={() => void client.request({ op: "unlockOther" })}>
+      <button type="button" className="link" onClick={() => orSay(client.request({ op: "unlockOther" }))}>
         Open another way
       </button>
     </>
@@ -1755,7 +1756,7 @@ function SignInName({
   /// What isn't a name as it stands is shown as the one it gives.
   const settle = () => {
     if (!wanted?.trim()) return onChoose?.(null);
-    void client.request<string>({ op: "userName", typed: wanted.trim() }).then(onChoose);
+    orSay(client.request<string>({ op: "userName", typed: wanted.trim() }).then(onChoose));
   };
   return (
     <div className={choosing ? "sign-in-name choosing" : "sign-in-name"}>
@@ -1915,7 +1916,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
     setError(null);
     const extra = { ...(founding ? { communityName: community } : {}), ...(chosen?.trim() ? { name: chosen.trim() } : {}) };
     if (usePassword || stage.step === "password") {
-      const problem = await passwordProblem(password, [name, chosen ?? ""]);
+      const problem = await passwordProblem(password, [name, chosen ?? ""]).catch(wordsOf);
       if (problem) {
         setError(problem);
         return;
@@ -2393,12 +2394,14 @@ function useIncomingSound(where: string, messages: Record<number, ChatMessage[]>
 function useViewing(place: string, channel: number | null) {
   useEffect(() => {
     const say = () =>
-      void client.request({
-        op: "viewing",
-        place,
-        channel,
-        visible: document.visibilityState === "visible" && document.hasFocus(),
-      });
+      quietly(
+        client.request({
+          op: "viewing",
+          place,
+          channel,
+          visible: document.visibilityState === "visible" && document.hasFocus(),
+        }),
+      );
     say();
     document.addEventListener("visibilitychange", say);
     window.addEventListener("focus", say);
@@ -2407,7 +2410,7 @@ function useViewing(place: string, channel: number | null) {
       document.removeEventListener("visibilitychange", say);
       window.removeEventListener("focus", say);
       window.removeEventListener("blur", say);
-      void client.request({ op: "viewing", place: null, channel: null, visible: false });
+      quietly(client.request({ op: "viewing", place: null, channel: null, visible: false }));
     };
   }, [place, channel]);
 }
@@ -2453,7 +2456,7 @@ function Shell({
     // was closed still counts as a member here until then.
     if (!invited?.confirmed || taken) return;
     // It may hold the key of the names here, for one who lacks it.
-    if (joining && lacksNames(screen.view)) void client.request({ op: "join", host: joining.host, inviteCode: joining.code }).catch(() => {});
+    if (joining && lacksNames(screen.view)) quietly(client.request({ op: "join", host: joining.host, inviteCode: joining.code }));
     setJoining(null);
   }, [invited?.confirmed, taken]);
   useUnreadSound(screen);
@@ -2467,13 +2470,13 @@ function Shell({
   useTalkKey(calls, inCall);
   useIdleLock();
   const parts = [screen, screen.home?.conversation];
-  useRestartable(inCall || parts.some((at) => !!at && at.pending.length + at.uploads.length > 0));
+  useRestartable(inCall, parts.some((at) => !!at && at.pending.length + at.uploads.length > 0));
   useEffect(() => {
     // The invite's code or the link is held here now; keep it out of the
     // address bar.
     // A setup link that someone signed in opened has nothing left to do.
     if (join || link || befriends || location.pathname === "/claim") forgetLink();
-    if (befriends && openedLink.text) void client.request({ op: "home", conversation: null });
+    if (befriends && openedLink.text) orSay(client.request({ op: "home", conversation: null }));
   }, [join, link, befriends]);
   return (
     <div className="shell">
@@ -2557,7 +2560,7 @@ function ServerRail({ screen, onAdd }: { screen: Screen; onAdd: () => void }) {
         aria-label={`Home${waiting ? `, ${plural(waiting, "unread message")}` : ""}${screen.home?.requests.length ? ", news" : ""}`}
         aria-current={screen.atHome ? "page" : undefined}
         title="Home: friends and conversations"
-        onClick={() => void client.request({ op: "home" })}
+        onClick={() => orSay(client.request({ op: "home" }))}
       >
         <HomeIcon size={20} />
         {waiting > 0 ? <Count n={waiting} /> : !screen.atHome && !!screen.home?.requests.length && <NewsDot />}
@@ -2573,7 +2576,7 @@ function ServerRail({ screen, onAdd }: { screen: Screen; onAdd: () => void }) {
                 {...(s.member ? placeRow({ kind: "community", where: s.host, name }) : {})}
                 aria-current={s.host === screen.host && !screen.atHome ? "page" : undefined}
                 title={`${name} (${serverName(s.host)})`}
-                onClick={() => void client.request({ op: "switch", host: s.host })}
+                onClick={() => orSay(client.request({ op: "switch", host: s.host }))}
               >
                 {/* The initials stand in for the server's picture, so they
                     are named as one, by the server's name. */}
@@ -2649,7 +2652,7 @@ function AddServer({ waits, onClose }: { waits: string | null; onClose: () => vo
   }
   return (
     <Dialog title="Add a server" onClose={onClose}>
-      <form onSubmit={(e) => void next(e)} className="stack">
+      <form onSubmit={(e) => void next(e).catch((e: unknown) => setError(wordsOf(e)))} className="stack">
         <label>
           <span>Invite link</span>
           <input value={link} onChange={(e) => setLink(e.target.value)} placeholder="Paste the link you were sent" autoFocus data-autofocus />
@@ -2725,7 +2728,7 @@ function JoinDialog({
     }
   }
   function cancel() {
-    if (working) void client.request({ op: "cancelJoin", host, inviteCode: code });
+    if (working) quietly(client.request({ op: "cancelJoin", host, inviteCode: code }));
     onClose();
   }
   return (
@@ -2902,7 +2905,7 @@ function RemoveServer({ host, name }: { host: string; name: string }) {
           about: "The messages your devices kept of it are deleted.",
           act: "Remove",
         });
-        if (yes) void client.request({ op: "forget", host });
+        if (yes) orSay(client.request({ op: "forget", host }));
       }}
     >
       Remove from your servers
@@ -2926,7 +2929,7 @@ async function leaveCommunity(name: string) {
     about: "You can come back with an invite, but the messages your devices kept of it are deleted.",
     act: "Leave",
   });
-  if (yes) void client.request({ op: "leave" });
+  if (yes) orSay(client.request({ op: "leave" }));
 }
 
 function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
@@ -2948,7 +2951,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   // On a screen with room for one pane, which one shows (see `.app[data-pane]`).
   const [pane, setPane] = useState<Pane>("main");
   const paneApp = usePaneFocus(pane);
-  const beside = useMembersBeside();
+  const [beside, membersRef] = useMembersBeside();
   const [focus, setFocus] = useState<Focus | null>(null);
   /// The thread open in place of its channel, by its root's id.
   const [thread, setThread] = useState<{ channel: number; root: number } | null>(null);
@@ -3013,7 +3016,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
         </p>
         <Told notice={screen.notice} />
         {screen.joinsAgain && (
-          <button type="button" className="primary" onClick={() => void client.request({ op: "joinAgain" })}>
+          <button type="button" className="primary" onClick={() => orSay(client.request({ op: "joinAgain" }))}>
             Try again
           </button>
         )}
@@ -3250,7 +3253,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
               root: thread?.channel === channel.id ? thread.root : null,
               onThread: (root) => {
                 setThread(root === null ? null : { channel: channel.id, root });
-                if (root !== null) void client.request({ op: "openThread", channel: channel.id, root });
+                if (root !== null) orSay(client.request({ op: "openThread", channel: channel.id, root }));
               },
             }}
           />
@@ -3263,7 +3266,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
           </div>
         )}
       </main>
-      <aside className="members" aria-label="Members">
+      <aside ref={membersRef} className="members" aria-label="Members">
         {beside && (
           <MemberList
             community={community}
@@ -3398,17 +3401,20 @@ function memberGroups(members: Member[], roles: Role[], viewers: Channel["viewer
   return groups.filter((g) => g.members.length).map((g) => ({ ...g, members: g.members.sort(byName) }));
 }
 
-/// Whether the window has room for the members beside the conversation, as
-/// styles.css has it. Without, their list isn't made: they may be thousands.
-const noRoomForMembers = matchMedia("(max-width: 56.25em), (max-height: 31.25em) and (max-width: 62.5em)");
-const useMembersBeside = () =>
-  useSyncExternalStore(
-    (changed) => {
-      noRoomForMembers.addEventListener("change", changed);
-      return () => noRoomForMembers.removeEventListener("change", changed);
-    },
-    () => !noRoomForMembers.matches,
-  );
+/// Whether styles.css shows the members beside the conversation, and the ref
+/// of where. Without room for them, their list isn't made: they may be
+/// thousands.
+function useMembersBeside(): [boolean, (aside: HTMLElement) => () => void] {
+  const [beside, setBeside] = useState(false);
+  const ref = useCallback((aside: HTMLElement) => {
+    const look = () => setBeside(aside.clientWidth > 0);
+    const watching = new ResizeObserver(look);
+    watching.observe(aside);
+    look();
+    return () => watching.disconnect();
+  }, []);
+  return [beside, ref];
+}
 
 /// Drawn again only when who is listed, or what is said of them, changed.
 const MemberList = memo(function MemberList({
@@ -4153,7 +4159,7 @@ function AccountWarning({ screen }: { screen: Screen }) {
         ...(signIn ? [{ label: signIn === "anew" ? "Make it again…" : "Sign in again…", run: () => setOpen(signIn) }] : []),
         ...(signIn && screen.startedOver ? [{ label: "Start fresh…", run: () => setOpen("fresh") }] : []),
       ],
-      onShown: () => void client.request({ op: "warningSeen", warning }),
+      onShown: () => quietly(client.request({ op: "warningSeen", warning })),
     },
   );
   return (
@@ -4247,12 +4253,6 @@ function SignUpAgain({ address, onClose, onRenamed }: { address: string; onClose
 /// Shared so a conversation with no webhooks passes the same list each
 /// render, and the memoized message list keeps its rows.
 const NO_WEBHOOKS: Webhook[] = [];
-
-/// Makes a request of the person's that holds no words of theirs, and says
-/// so where it fails.
-function tell(request: Request) {
-  client.request(request).catch((e: unknown) => say(e instanceof Error ? e.message : String(e)));
-}
 
 function Conversation({
   channel,
@@ -4499,7 +4499,7 @@ function Conversation({
   const files = screen.uploads.filter((u) => u.channel === channel.id);
 
   function setPins(next: ThreadRef[]) {
-    tell({ op: "setPins", channel: channel.id, pins: next });
+    orSay(client.request({ op: "setPins", channel: channel.id, pins: next }));
   }
 
   function unpin(id: number) {
@@ -4532,10 +4532,10 @@ function Conversation({
   const ask = (op: "earlier" | "later", around: { from: number; to: number }) => {
     if (asking.current || root) return;
     asking.current = true;
-    void client.request({ op, ...place, around }).finally(() => (asking.current = false));
+    quietly(client.request({ op, ...place, around }).finally(() => (asking.current = false)));
   };
   const onLatest = useCallback(() => {
-    if (span?.gap) void client.request({ op: "latest", channel: channel.id, conversation });
+    if (span?.gap) quietly(client.request({ op: "latest", channel: channel.id, conversation }));
   }, [span, channel.id, conversation]);
 
   /// The message gone to, from a search, a pin or a reply: marked, and
@@ -4599,9 +4599,11 @@ function Conversation({
     }
     if (left === 0 || root) return;
     // They go further back than what is held.
-    void client.request<number | null>({ op: "lastRead", ...place }).then(async (id) => {
-      if (id !== null && (await client.request<boolean>({ op: "showFrom", ...place, id }))) setReadTo(id);
-    });
+    quietly(
+      client.request<number | null>({ op: "lastRead", ...place }).then(async (id) => {
+        if (id !== null && (await client.request<boolean>({ op: "showFrom", ...place, id }))) setReadTo(id);
+      }),
+    );
   }, [messages.length]);
   useLayoutEffect(() => {
     if (readTo === null || !messages.some((m) => m.message.id > readTo)) return;
@@ -4670,16 +4672,18 @@ function Conversation({
 
   function react(m: Shown, emoji: string, custom: CustomEmoji | undefined, remove: boolean) {
     if (!m.message.ref) return;
-    tell({
-      op: "react",
-      ...place,
-      target: m.message.id,
-      targetRef: m.message.ref,
-      emoji,
-      ...(custom ? { custom } : {}),
-      remove,
-      ...(m.message.thread ? { thread: m.message.thread } : {}),
-    });
+    orSay(
+      client.request({
+        op: "react",
+        ...place,
+        target: m.message.id,
+        targetRef: m.message.ref,
+        emoji,
+        ...(custom ? { custom } : {}),
+        remove,
+        ...(m.message.thread ? { thread: m.message.thread } : {}),
+      }),
+    );
   }
 
   /// Its editor stays open, with the words, until the edit is taken.
@@ -4703,7 +4707,7 @@ function Conversation({
   }
 
   function dropEdit(m: ChatMessage) {
-    tell({ op: "dropEdit", ...place, id: m.id });
+    orSay(client.request({ op: "dropEdit", ...place, id: m.id }));
   }
 
   function editLast(): boolean {
@@ -4735,7 +4739,7 @@ function Conversation({
     pin,
     report: (m, name) => openReport?.(m.current, name),
     remove: (m, name, how) =>
-      void (how === "moderate" ? deleteMessage(m.message, name) : takeBack(client, m.message, where, how === "here")),
+      orSay(how === "moderate" ? deleteMessage(m.message, name) : takeBack(client, m.message, where, how === "here")),
     person: (id) => onPerson?.(id),
     jump: goTo,
     openPicture: setPicture,
@@ -4753,11 +4757,11 @@ function Conversation({
         });
         actions.discard(key);
       } else if (mine) hand(mine);
-      else void client.request({ op: "sendAgain", key, conversation }).catch((e: unknown) => say(e instanceof Error ? e.message : String(e)));
+      else orSay(client.request({ op: "sendAgain", key, conversation }));
     },
     discard: (key) => {
       forget(key);
-      void client.request({ op: "discard", key, conversation });
+      orSay(client.request({ op: "discard", key, conversation }));
     },
     hold: () => {},
     tools: () => {},
@@ -5274,7 +5278,7 @@ let openReport: ((m: ChatMessage, name: string) => void) | null = null;
 
 async function deleteMessage(m: ChatMessage, sender: string) {
   if (!(await ask(deleting(sender)))) return;
-  void act(client, { kind: "deleteMessage", channel: m.channel, id: m.id });
+  await act(client, { kind: "deleteMessage", channel: m.channel, id: m.id });
 }
 
 
@@ -5295,7 +5299,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
   useBack(useOnePane() && pane === "main", () => setPane("list"));
   const show = (conversation: string) => {
     setPane("main");
-    void client.request({ op: "home", conversation });
+    orSay(client.request({ op: "home", conversation }));
   };
   const banners = (
     <>
@@ -6002,7 +6006,7 @@ function Friends({
                     <VerifiedBadge identity={f.hex} contacts={contacts} />
                   </FriendName>
                   {f.conversation && (
-                    <button onClick={() => void client.request({ op: "home", conversation: f.conversation! })}>
+                    <button onClick={() => orSay(client.request({ op: "home", conversation: f.conversation! }))}>
                       Message
                     </button>
                   )}

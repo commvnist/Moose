@@ -1945,6 +1945,10 @@ async fn handle(
             Ok(lease) => to.reply(id, Reply::CommitLease(lease)),
             Err(f) => to.failure(id, f),
         },
+        Request::AddAnew(a) => match app.delivery.add_anew(community, session, &a).await {
+            Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+            Err(f) => to.failure(id, f),
+        },
         Request::GetSegments(g) => match app.delivery.segments(community, session, &g).await {
             Ok(segments) => to.reply(id, Reply::Segments(segments)),
             Err(f) => to.failure(id, f),

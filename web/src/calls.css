@@ -887,7 +887,7 @@ button.primary.accept {
 }
 
 /* The button says it. */
-@media (max-width: 56.25em) {
+@container shell (max-width: 56.25rem) {
   .call-start .call-status {
     display: none;
   }

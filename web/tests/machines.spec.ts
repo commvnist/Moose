@@ -311,6 +311,21 @@ test("the desktop app says that its disk is nearly full, once until there is muc
   await expect(line).toBeVisible();
 });
 
+test("the desktop app is told that a file waits here, and that this is no call", async ({ page }) => {
+  await page.addInitScript(() => {
+    const at = globalThis as unknown as { said: unknown[]; mooseDesktop: unknown };
+    at.said = [];
+    at.mooseDesktop = { onMuteKey: () => () => {}, setMuteKey: async () => true, freeSpace: async () => ({ bytes: 1e12 }), restartable: (...all: unknown[]) => at.said.push(all.slice(1)) };
+  });
+  const last = () => page.evaluate(() => (globalThis as unknown as { said: unknown[] }).said.at(-1));
+  const first = screen();
+  await open(page, first);
+  // Whether it is busy, and whether in a call.
+  await expect.poll(last).toEqual([false, false]);
+  await show(page, { uploads: [{ id: "1", name: "trip.png", size: 9, sent: 0, state: "stuck" }] as unknown as Screen["uploads"] });
+  await expect.poll(last).toEqual([true, false]);
+});
+
 test("a sign-in that may not be the person's is asked about before a disk nearly full and other notices, and what is put off hides no other", async ({ page }) => {
   await page.addInitScript(() => {
     const freeSpace = async () => ({ bytes: 8e8 });

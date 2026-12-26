@@ -72,34 +72,247 @@ function frameAt(b: Uint8Array, at: number): Frame | null {
   return { size, alike: ((one & 0xfe) << 8) | (two & 0x0c) };
 }
 
+/// Where the sound of an MP3's frame lies, which can start in the frames
+/// before it and end before it does.
+interface Held {
+  /// Where in the frame its room for sound starts.
+  from: number;
+  /// How many bytes before that its own sound starts.
+  back: number;
+  bytes: number;
+}
+
+/// What the frame at `at` says of its sound; null for one that isn't layer 3,
+/// or has no room for that.
+function heldBy(b: Uint8Array, at: number, end: number): Held | null {
+  const one = b[at + 1];
+  if ((one & 6) !== 2) return null;
+  const start = at + ((one & 1) === 0 ? 6 : 4);
+  const channels = b[at + 3] >> 6 === 3 ? 1 : 2;
+  const first = ((one >> 3) & 3) === 3;
+  const from = start + (first ? [17, 32] : [9, 17])[channels - 1];
+  if (from > end) return null;
+  const number = (bit: number, bits: number) => {
+    const i = start + (bit >> 3);
+    return (((b[i] << 16) | (b[i + 1] << 8) | b[i + 2]) >> (24 - (bit & 7) - bits)) & ((1 << bits) - 1);
+  };
+  // After it, each channel's length, in bits, once or twice.
+  const [lengths, apart, count] = first ? [16 + 2 * channels, 59, 2 * channels] : [8 + channels, 63, channels];
+  let bits = 0;
+  for (let i = 0; i < count; i++) bits += number(lengths + i * apart, 12);
+  return { from, back: number(0, first ? 9 : 8), bytes: Math.ceil(bits / 8) };
+}
+
+/// Whether the frame at `at` holds no sound but how long the whole MP3 is, as
+/// only the first of one does.
+const isFirst = (b: Uint8Array, at: number, { from }: Held) =>
+  ["Xing", "Info"].some((name) => says(b, from, name) || says(b, from - 2, name)) || says(b, at + 36, "VBRI");
+/// What the longest of these takes, with who wrote it. The third has none
+/// after it.
+const FIRST_SAYS = 156;
+
+/// Frames that follow each other, three numbers each: where one starts, where
+/// its room for sound does, and where it ends.
+type Near = number[];
+/// As many of them as sound can reach back over, at least.
+const NEAR = 32;
+
+/// Empties the `left` bytes of room that end `back` bytes before the end of
+/// `near`'s last.
+function emptyRoom(b: Bytes, near: Near, back: number, left: number) {
+  for (let i = near.length - 3; i >= 0 && left > 0; i -= 3) {
+    const [from, end] = [near[i + 1], near[i + 2]];
+    if (back >= end - from) {
+      back -= end - from;
+      continue;
+    }
+    const to = end - back;
+    const start = Math.max(from, to - left);
+    b.fill(0, start, to);
+    left -= to - start;
+    back = 0;
+  }
+}
+
+/// Empties what belongs to no sound before that of a frame which starts
+/// `back` bytes before the end of `near`'s last, and answers how much it was:
+/// less than none where the last one's own sound would go on into that frame,
+/// so that part of it is something else.
+function emptyRest(b: Bytes, near: Near, back: number): number {
+  const [at, , end] = near.slice(-3);
+  const held = heldBy(b, at, end)!;
+  const left = held.back + end - held.from - held.bytes - back;
+  emptyRoom(b, near, back, left);
+  return left;
+}
+
+/// How many letters in a row are words, signs among them, and how many where
+/// hardly any is a sign; and how many different ones at least. A gigabyte of
+/// sound hardly has them by chance.
+const MIXED = 24;
+const WORDS = 20;
+const LETTERS = 8;
+/// How many letters of other scripts than ours, in UTF-8.
+const OTHERS = 8;
+
+/// Whether most letters from `at` to `end` are those a few places before: the
+/// same sound over and over is written so.
+function repeats(b: Uint8Array, at: number, end: number, step: number): boolean {
+  for (let apart = 1; apart <= 8; apart++) {
+    let same = 0;
+    for (let k = at + apart * step; k < end; k += step) if (b[k] === b[k - apart * step]) same++;
+    if (2 * same * step >= end - at) return true;
+  }
+  return false;
+}
+
+/// Whether words stand from `at` to `end`, their letters side by side or with
+/// an empty byte between them.
+function wordsIn(b: Uint8Array, at: number, end: number): boolean {
+  const letter = (i: number) => b[i] >= 0x20 && b[i] < 0x7f;
+  const wide = (i: number) => letter(i) && (b[i + 1] === 0 || b[i - 1] === 0);
+  for (const [first, step, is] of [[at, 1, letter], [at, 2, wide], [at + 1, 2, wide]] as const)
+    for (let i = first; i + (WORDS - 1) * step < end; ) {
+      // From behind, so that most of the bytes needn't be looked at.
+      let n = WORDS - 1;
+      while (n >= 0 && is(i + n * step)) n--;
+      if (n >= 0) {
+        i += (n + 1) * step;
+        continue;
+      }
+      // All that goes on from there, so that none is looked at twice.
+      const from = i;
+      while (i < end && is(i)) i += step;
+      const kinds = new Set<number>();
+      for (let k = from; k < i && kinds.size < LETTERS; k += step) kinds.add(b[k]);
+      let signs = 0;
+      for (let k = from; k < i; k += step) if (!/[A-Za-z0-9 ]/.test(String.fromCharCode(b[k]))) signs++;
+      const chance = i - from < MIXED * step && 10 * signs * step > i - from;
+      if (!chance && kinds.size === LETTERS && !repeats(b, from, i, step)) return true;
+    }
+  for (let i = at; i < end; i++) {
+    let others = 0;
+    for (; i < end; i++) {
+      if (letter(i)) continue;
+      const more = b[i] >= 0xc3 && b[i] < 0xe0 ? 1 : b[i] >= 0xe0 && b[i] < 0xf0 ? 2 : b[i] >= 0xf0 && b[i] < 0xf5 ? 3 : 0;
+      if (more === 0 || i + more >= end) break;
+      let n = 0;
+      while (n < more && (b[i + n + 1] & 0xc0) === 0x80) n++;
+      if (n < more) break;
+      i += more;
+      if (++others >= OTHERS) return true;
+    }
+  }
+  return false;
+}
+
 /// How many files put together an MP3 may be of, by the room between them.
 const MOST_JOINTS = 20;
+
+/// How many of an MP3's frames can have been cut short, one of so many and
+/// that many in all, as in one put together of hundreds; in a short one, one
+/// of four. With more, it was made by a coder that writes its frames otherwise.
+const CUT_OF = 20;
+const MOST_CUT = 2_000;
+/// Under how many bytes a frame at `at` reaches back little: a quarter of what
+/// it can. A coder that had room to spare lends the next frame more.
+const littleBack = (b: Uint8Array, at: number) => (((b[at + 1] >> 3) & 3) === 3 ? 128 : 64);
+
+/// With so many bits a second or more a coder can lend the next frame hardly any.
+const FULL = 0xd0;
 
 /// The whole frames that start at `from`, one right after the other. All after
 /// them is no sound, whatever it is, and goes; more sound after that would go
 /// with it, so then the file can't be cleaned. A frame that was cut short may
 /// have taken its last bytes from notes after it, which can't be told from
 /// sound, so the last one is made silent. So is one before room or with notes
-/// in it, where a file that was cut may have been joined to another.
+/// in it, where a file that was cut may have been joined to another. An MP3
+/// tells more of such places: another one's first frame, sound that would go
+/// on into the next frame's, and a frame that uses next to nothing of the room
+/// the one before left. Each of these was held against what real coders write.
+/// What can stay is a note of numbers or of few words, or that much of one,
+/// before an MP3 that doesn't say how long it is: where that one begins in its
+/// middle, or has a coder that lends no room, or the highest rate. Nothing
+/// tells it from sound.
 function frames(b: Bytes, from: number): Bytes[] {
   const alike = frameAt(b, from)?.alike;
   let end = from;
   let last = from;
-  let joints = 0;
+  const aac = (b[from + 1] & 0xf6) === 0xf0;
+  const near: Near = [];
+  let [count, joints, reaching] = [0, 0, 0];
+  /// Those cut short, and those before a likely start, which counts only where
+  /// most frames use the room before them; more than a few are how this one
+  /// was made.
+  const [cut, likely]: Near[][] = [[], []];
+  const silence = (near: Near, at: number, end: number) => {
+    b.set(silent(b.slice(at, end)), at);
+    // What of its sound stood in those before belongs to nothing now.
+    if (near.length > 3 && near.at(-3) === at) emptyRest(b, near.slice(0, -3), 0);
+  };
   for (let at = from; ; ) {
     const frame = frameAt(b, at);
     if (!frame || frame.alike !== alike || at + frame.size > b.length) break;
     last = at;
     end = at += frame.size;
+    count++;
+    const own = aac ? null : heldBy(b, last, end);
+    const first = own !== null && isFirst(b, last, own);
+    if (first) near.length = 0;
+    else if (own) {
+      near.push(last, own.from, end);
+      if (near.length > 6 * NEAR) near.splice(0, 3 * NEAR);
+    }
     // Empty bytes between frames say nothing.
     while (b[at] === 0) at++;
-    if (at === end && !notesIn(b, last, end)) continue;
     const next = frameAt(b, at);
-    if (!next || next.alike !== alike || at + next.size > b.length) continue;
+    const follows = next !== null && next.alike === alike && at + next.size <= b.length;
+    if (at === end && !notesIn(b, last, end)) {
+      if (!follows || aac) continue;
+      const held = heldBy(b, at, at + next.size);
+      if (!held || !isFirst(b, at, held)) {
+        if (first) {
+          if (!says(b, last + 36, "VBRI") && own.from + FIRST_SAYS < end) b.fill(0, own.from + FIRST_SAYS, end);
+          continue;
+        }
+        const left = held && own ? emptyRest(b, near, held.back) : 0;
+        if (held && held.back > 0) reaching++;
+        // Before silence made here, it went on into the sound that was there.
+        const silentNext = held?.back === 0 && held.bytes === 0 && b.subarray(at + 4, at + next.size).every((n) => n === 0);
+        if (left < 0 && !silentNext && own!.bytes > 0) {
+          if (cut.length <= MOST_CUT) cut.push(near.slice(-3 * NEAR));
+        }
+        // Silence takes no room, and leaves what there was.
+        if (left > 0 && own!.bytes > 0 && held!.bytes > 0 && held!.back < littleBack(b, at) && (b[last + 2] & 0xf0) < FULL && likely.length <= MOST_JOINTS) likely.push(near.slice(-3 * NEAR));
+        continue;
+      }
+    }
+    if (!follows) continue;
     // An AAC's silence is shorter than what it takes the place of.
     // Room after frame upon frame is no joint, and most would go silent.
-    need((b[last + 1] & 0xf6) !== 0xf0 && ++joints <= MOST_JOINTS);
-    b.set(silent(b.slice(last, end)), last);
+    need(!aac && ++joints <= MOST_JOINTS);
+    silence(near, last, end);
+  }
+  const joined = [
+    ...(cut.length <= Math.min(MOST_CUT, count / 4, Math.max(MOST_JOINTS, count / CUT_OF)) ? cut : []),
+    // Not before the last frame, with which a coder ends as it can.
+    ...(2 * reaching > count && likely.length <= MOST_JOINTS ? likely.filter((near) => near.at(-1) !== last) : []),
+  ];
+  for (const near of joined) silence(near, near.at(-3)!, near.at(-1)!);
+  need(last > from);
+  if (!aac) silence(near, last, end);
+  // Only now: until the sound after it was looked at, a frame holds what its
+  // coder filled up with its name.
+  let worded = 0;
+  for (let at = from; !aac && at < end; ) {
+    const { size } = frameAt(b, at)!;
+    const own = heldBy(b, at, at + size);
+    if (!(own && isFirst(b, at, own)) && wordsIn(b, at + 4, at + size)) {
+      need(++worded <= MOST_JOINTS);
+      b.set(silent(b.slice(at, at + size)), at);
+    }
+    at += size;
+    while (b[at] === 0) at++;
   }
   // Whether three frames follow each other from `at` on, or fewer to the end.
   const sounds = (at: number) => {
@@ -112,8 +325,8 @@ function frames(b: Bytes, from: number): Bytes[] {
   };
   for (let at = b.indexOf(0xff, end); at >= 0; at = b.indexOf(0xff, at + 1)) need(!sounds(at));
   needNoFlac(b, end);
-  need(last > from);
-  return [b.subarray(from, last), silent(b.slice(last, last + frameAt(b, last)!.size))];
+  end = last + frameAt(b, last)!.size;
+  return aac ? [b.subarray(from, last), silent(b.slice(last, end))] : [b.subarray(from, end)];
 }
 
 /// Whether a frame from `at` to `end` holds notes whose start is known by

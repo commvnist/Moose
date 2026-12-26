@@ -80,6 +80,8 @@ test.beforeAll(async () => {
         transform(code, id) {
           if (id.endsWith("/fake/engine.ts"))
             return code + missing.map((n) => `\nexport const ${n} = () => { throw new Error("${n}: not in the stand-in"); };`).join("");
+          // One file that takes for ever.
+          if (id.includes("/src/hidden.worker.ts")) return `addEventListener("message", ({ data }) => { while (data.file.name === "endless.jpg"); });${code}`;
           if (id.includes("/src/worker.ts")) {
             const made = id.endsWith("?keeps-none") ? code.replace(/const KEEP_HISTORY = [^;]+;/, "const KEEP_HISTORY = false;") : code;
             return `${ALONE}globalThis.engineCut = ${cut.engine};${made}${INSIDE}`;
@@ -151,11 +153,15 @@ async function loaded(context: BrowserContext, script = "/src/worker.ts"): Promi
   const page = await context.newPage();
   await page.goto(origin);
   const started = page.waitForEvent("worker");
-  await page.evaluate((url) => {
+  await page.evaluate(async (url) => {
+    const cleaning = "/src/cleaning.ts";
+    const { cleaners } = await import(cleaning);
     const worker = new Worker(url, { type: "module" });
+    const clean = cleaners((id: string, answer: unknown) => worker.postMessage({ id: -1, request: { op: "cleanAnswer", id, answer } }), "not loaded");
     // As the page of a browser, which can't say how much of the disk is free.
     worker.addEventListener("message", ({ data }) => {
       if (data.type === "system" && data.call === "freeSpace") worker.postMessage({ id: -1, request: { op: "systemAnswer", id: data.id, answer: { error: "none" } } });
+      if (data.type === "clean") clean(data);
     });
   }, script);
   const worker = await started;
@@ -839,6 +845,47 @@ test("a photo that can't be cleaned goes as it is, and the one beside it without
     after: [["bad.jpg", "goes", false, true, true], ["photo.jpg", "goes", true, false, true]],
     carried: [[["bad.jpg", 18], ["photo.jpg", 12]]],
   });
+});
+
+test("messages and other files go on while one file is cleaned without an end, which then counts as one that can't be", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await says(one, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  await choosing(one);
+  await one.worker.evaluate(() => {
+    const g = globalThis as any;
+    const { setInterval } = g;
+    // Each second that a file may take passes once the test says so.
+    g.seconds = [];
+    g.setInterval = (act: () => void, ms: number, ...rest: unknown[]) => (ms === 1_000 ? g.seconds.push(act) : setInterval(act, ms, ...rest));
+    const photo = [0xff, 0xd8, 0xff, 0xfe, 0, 4, 71, 80, 0xff, 0xda, 0, 3, 1, 9, 9, 9, 0xff, 0xd9];
+    g.choose = (name: string) => g.attach(photo, name, "image/jpeg");
+  });
+  const choose = (name: string): Promise<string> => one.worker.evaluate((n) => (globalThis as any).choose(n), name);
+  const chips = () => one.worker.evaluate(() => (globalThis as any).chips());
+  const cleaners = () => one.page.workers().filter((w) => w.url().includes("hidden.worker")).length;
+  const pass = (seconds: number) => one.worker.evaluate((n) => { for (let i = 0; i < n; i++) (globalThis as any).seconds[0](); }, seconds);
+  const endless = await choose("endless.jpg");
+  await choose("p.jpg");
+  expect(await chips()).toEqual([["photo.jpg", "goes", true, false, false], ["photo-2.jpg", "goes", true, false, true]]);
+  await write(one, "said meanwhile");
+  expect(await sends(one)).toEqual(["said meanwhile"]);
+  await says(one, HOME, { space: "7", events: [message(1, "heard meanwhile")] });
+  expect(await shows(one)).toContain("heard meanwhile");
+  await pass(30);
+  expect((await chips())[0]).toEqual(["photo.jpg", "goes", true, false, false]);
+  expect(cleaners()).toBe(1);
+  await pass(1);
+  await expect.poll(chips).toEqual([["endless.jpg", "stuck", true, false, false], ["photo-2.jpg", "goes", true, false, true]]);
+  await expect.poll(cleaners).toBe(0);
+  // Only at the person's word, as it is.
+  await ask(one, { op: "uploadAsIs", id: endless });
+  await expect.poll(async () => (await chips())[0]).toEqual(["endless.jpg", "goes", false, true, true]);
+  // One taken out of the message while it is cleaned is cleaned no longer.
+  const again = await choose("endless.jpg");
+  expect(cleaners()).toBe(1);
+  await ask(one, { op: "unattach", id: again });
+  await expect.poll(cleaners).toBe(0);
 });
 
 test("a file sent again goes by the name it went by first", async ({ context }) => {
@@ -3602,6 +3649,50 @@ test("a part of the app that never loads is told in plain words, with what to do
     expect(await answer, JSON.stringify(parts)).toBe("Part of the app didn't load. Check your connection, then reload the page.");
     await page.close();
   }
+  cut = { script: 0, engine: 0 };
+  server.moduleGraph.invalidateAll();
+});
+
+test("the app opens by itself once a part of it that didn't load can be had", async ({ context }) => {
+  await device(context);
+  for (const parts of [{ script: 99, engine: 0 }, { script: 0, engine: 99 }]) {
+    server.moduleGraph.invalidateAll();
+    cut = { ...parts };
+    const page = await context.newPage();
+    await page.goto(origin);
+    await page.evaluate(async (client) => {
+      const { Client } = await import(client);
+      const g = globalThis as any;
+      g.told = [];
+      const made = new Client();
+      made.open({ op: "init" }, (e: Error) => g.told.push(e.message)).then((r: { account?: boolean }) => g.told.push(r.account));
+    }, "/src/client.ts");
+    const told = () => page.evaluate(() => (globalThis as any).told);
+    const missing = "Part of the app didn't load. Check your connection, then reload the page.";
+    await expect.poll(told, { message: JSON.stringify(parts), timeout: 30_000 }).toEqual([missing]);
+    // Still gone at the next try, and then back.
+    await expect.poll(told, { timeout: 30_000 }).toEqual([missing, missing]);
+    server.moduleGraph.invalidateAll();
+    cut = { script: 0, engine: 0 };
+    await page.evaluate(() => void dispatchEvent(new Event("online")));
+    await expect.poll(told, { timeout: 5_000 }).toEqual([missing, missing, true]);
+    await page.close();
+  }
+});
+
+test("an engine that didn't load is loaded again for the next one who needs it", async ({ context }) => {
+  server.moduleGraph.invalidateAll();
+  cut = { script: 0, engine: 3 };
+  const app = await loaded(context);
+  const asks = () =>
+    app.worker.evaluate(() =>
+      (globalThis as any).inside.serve({ op: "remember", step: "s", place: { home: null } }).then(
+        () => "done",
+        (e: Error) => e.message,
+      ),
+    );
+  expect(await asks()).toBe("Part of the app didn't load. Check your connection, then reload the page.");
+  expect(await asks()).toBe("done");
   cut = { script: 0, engine: 0 };
   server.moduleGraph.invalidateAll();
 });

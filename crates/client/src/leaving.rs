@@ -31,19 +31,25 @@ const APART_SECONDS: u64 = 600;
 impl Engine {
     /// Draws when to name a new key, if one is due that this app may name.
     pub(crate) fn plan_names_key(&mut self) {
+        self.look_for_names_key();
         let c = self.community.as_ref();
+        if !c.is_some_and(|c| c.names_key_due || self.names_keys_parted(c)) {
+            self.names_key_put_off_by.clear();
+        }
         let Some(c) = c.filter(|c| self.may_renew_names_key(c)) else {
             self.names_key_due_at = None;
             return;
         };
         // Whatever this app, or another like it, names links one it held; one
-        // that links nothing puts nothing off.
+        // that links nothing puts nothing off. Nor does a second one by the
+        // same member, while it is still due: theirs doesn't do.
         let steps = c.names_steps.values().filter(|s| !s.older.is_empty());
-        let linked = steps.max_by_key(|s| s.order).map(|s| s.id);
-        if self.names_key_due_at.is_some() && self.names_key_due_after == linked {
+        let linked = steps.max_by_key(|s| s.order).map(|s| (s.id, s.by));
+        let (after, by) = (linked.map(|(id, _)| id), linked.map(|(_, by)| by));
+        let put_off = by.is_some_and(|by| self.names_key_put_off_by.contains(&by));
+        if self.names_key_due_at.is_some() && (put_off || self.names_key_due_after == after) {
             return;
         }
-        self.names_key_due_after = linked;
         let newest = c.names_key_newest;
         let step = newest.and_then(|id| c.names_steps.get(&names::check_of(&id)));
         let apart = step.map_or(0, |s| {
@@ -53,6 +59,8 @@ impl Engine {
         let (least, most) = WINDOW_MS;
         let window = (c.members.len() as u64 * 1000).clamp(least, most);
         self.names_key_due_at = Some(self.now_ms + apart * 1000 + LEAST_MS + random_below(window));
+        self.names_key_due_after = after;
+        self.names_key_put_off_by.extend(by);
     }
 
     /// Not where the member appears offline: the entry would show they
@@ -73,13 +81,13 @@ impl Engine {
 
     /// Whether this device holds names keys that nobody has joined: no one
     /// it holds opens the others. Where it lacks the newest and the log says
-    /// that one opens them, it only has yet to hear of it.
+    /// that one opens them, it only has yet to hear of it, for a while.
     fn names_keys_parted(&self, c: &Community) -> bool {
         let roots = self.names_keys.roots();
         let Some(newest) = c.names_key_newest.filter(|_| roots.len() > 1) else {
             return false;
         };
-        if self.names_keys.get(&newest).is_some() {
+        if self.names_keys.get(&newest).is_some() || self.newest_never_came() {
             return true;
         }
         let mut linked: BTreeSet<KeyId> = [newest].into();
@@ -100,10 +108,19 @@ impl Engine {
     }
 
     pub(crate) fn names_key_due_wakeup(&self) -> Option<u64> {
-        self.names_key_due_at.filter(|_| self.signed_in)
+        // Where this device waits for a key that would join those it holds.
+        let doubts = || {
+            let missing = self.newest_missing.as_ref()?;
+            let parted = self.names_keys.roots().len() > 1;
+            Some(missing.until()).filter(|&at| parted && self.now_ms < at)
+        };
+        (self.names_key_due_at.or_else(doubts)).filter(|_| self.signed_in)
     }
 
     pub(crate) fn names_key_due_tick(&mut self) {
+        if self.names_key_due_at.is_none() && self.newest_never_came() {
+            self.plan_names_key();
+        }
         if !self
             .names_key_due_wakeup()
             .is_some_and(|at| self.now_ms >= at)

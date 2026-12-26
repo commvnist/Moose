@@ -13,7 +13,7 @@ import { full, sentence, when } from "./dates";
 import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
-import { Notice, say, Told } from "./ui/Notice";
+import { Notice, orSay, say, Told } from "./ui/Notice";
 
 interface Unread {
   key: string;
@@ -90,7 +90,7 @@ export function NamesUnread({ client, screen, community }: { client: Client; scr
         </button>
       )}
       {starts && (
-        <button type="button" onClick={() => void startAnew(client)}>
+        <button type="button" onClick={() => orSay(startAnew(client))}>
           Start names anew…
         </button>
       )}

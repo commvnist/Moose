@@ -3,6 +3,10 @@
 
 import { localSettings } from "./localSettings";
 
+/// The Android app's own windows and what is behind the system's bars
+/// follow the page (Themes.java); the desktop app looks by itself.
+const phone = (globalThis as { mooseTheme?: { chosen(theme: Theme): void } }).mooseTheme;
+
 const THEMES = ["system", "light", "dark"] as const;
 const SIZES = ["small", "normal", "large", "largest"] as const;
 export type Theme = (typeof THEMES)[number];
@@ -24,6 +28,7 @@ function show() {
   else root.theme = theme;
   if (text === "normal") delete root.text;
   else root.text = text;
+  phone?.chosen(theme);
 }
 
 show();

@@ -7,7 +7,7 @@ import { useBefriend } from "./KeyDoubts";
 import { Setting } from "./Manage";
 import type { HomeScreen, Member } from "./protocol";
 import { client } from "./session";
-import { Notice } from "./ui/Notice";
+import { Notice, orSay } from "./ui/Notice";
 
 export function FriendSetting({ member, name, home, onClose }: { member: Member; name: string; home: HomeScreen; onClose: () => void }) {
   const blocked = useBlocked();
@@ -38,7 +38,7 @@ export function FriendSetting({ member, name, home, onClose }: { member: Member;
               className="primary"
               onClick={() => {
                 onClose();
-                void client.request({ op: "home", conversation: friend.conversation! });
+                orSay(client.request({ op: "home", conversation: friend.conversation! }));
               }}
             >
               Message

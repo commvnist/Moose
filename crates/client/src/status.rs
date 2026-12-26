@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use moose_core::keys::PublicKey;
 use moose_core::member::is_member_address;
-use moose_core::names::{self, KeyId};
+use moose_core::names;
 use moose_core::status::{self, SEALED_BYTES, Status};
 use moose_proto::v1::client_frame::Request;
 use moose_proto::v1::community_entry::Change;
@@ -46,11 +46,6 @@ const POSTED_OFTEN_MS: u64 = 60 * 60 * 1000;
 /// How long a server that wasn't told whether its member appears offline
 /// waits for it, and this device before it lets on that it is there.
 pub(crate) const UNDECIDED_MS: u64 = 10_000;
-
-/// How long a status waits for the log's newest names key where this device
-/// lacks it. Past that it goes out under the newest it holds, and again once
-/// the other comes.
-const KEY_WAIT_MS: u64 = 10 * 60 * 1000;
 
 /// Where a [`Wish`] comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,9 +97,6 @@ pub(crate) struct Statuses {
     wish: Option<(Wish, Source)>,
     /// Chosen on this device, and its words aren't there yet.
     owed: Option<Status>,
-    /// The log's newest names key where this device lacks it, and since when
-    /// (ms).
-    key_missing: Option<(KeyId, u64)>,
     /// Its own went out meanwhile under an older one.
     under_older: bool,
     /// Another device may post the same before this time.
@@ -405,18 +397,6 @@ impl Engine {
         if let (Some(status), Some(at)) = (&mut wish.status, there) {
             status.changed_at = status.changed_at.max(at.saturating_add(1));
         }
-    }
-
-    /// Whether the log's newest names key is here, with since when it isn't.
-    fn look_for_names_key(&mut self) {
-        let c = self.community.as_ref();
-        let newest = c.and_then(|c| c.names_key_newest);
-        let lacked = newest.filter(|id| self.names_keys.get(id).is_none());
-        let s = &mut self.statuses;
-        // Each is waited for from when it was named: who has the one before
-        // may be who it was named for.
-        let since = s.key_missing.filter(|(id, _)| Some(*id) == lacked);
-        s.key_missing = lacked.map(|id| since.unwrap_or((id, self.now_ms)));
     }
 
     /// Whether this member's own row, sealed under an older names key, goes
@@ -841,9 +821,11 @@ impl Engine {
         Some(Some(wanted))
     }
 
-    /// Until when a status waits for the log's newest names key (ms).
+    /// Until when a status waits for the log's newest names key (ms). Past
+    /// that it goes out under the newest this device holds, and again once
+    /// the other comes.
     fn waits_for_key(&self) -> Option<u64> {
-        Some(self.statuses.key_missing?.1 + KEY_WAIT_MS)
+        Some(self.newest_missing.as_ref()?.until())
     }
 
     /// Whether the server is to be told of appearing offline or not.
@@ -883,7 +865,7 @@ impl Engine {
             return;
         }
         if status.is_some() {
-            self.statuses.under_older = self.statuses.key_missing.is_some();
+            self.statuses.under_older = self.newest_missing.is_some();
             self.statuses.count_post(self.now_ms);
         }
         let me = self.identity();
@@ -991,6 +973,7 @@ impl Engine {
 mod tests {
     use std::collections::VecDeque;
 
+    use crate::lost::KEY_WAIT_MS;
     use moose_core::identity::{
         add_device, issue_device_certificate, next_document, revoke_device,
     };
@@ -1513,6 +1496,37 @@ mod tests {
         give(&mut r, wish(State::Away, "lunch"), true);
         server.serve(&mut [&mut r]);
         assert_eq!(server.asked, 1);
+    }
+
+    #[test]
+    fn a_member_who_goes_on_naming_keys_nobody_is_told_keeps_no_status_back() {
+        let (mut r, mut server) = (Read::owned(), Server::default());
+        let bob = SigningKey::generate();
+        r.admit(&bob);
+        connect(&mut r, false);
+        server.serve(&mut [&mut r]);
+        let start = r.e.now_ms;
+        let old = r.e.newest_names_key_held().unwrap();
+        let mut posted = None;
+        for n in 0..12 {
+            let held = moose_core::names::NamesKeys::of(r.log(), [old]);
+            let (_, step) = names::next_step(&bob, r.log(), &held);
+            let nickname = Change::SetNickname(pb::SetNickname {
+                member: bob.public().to_vec(),
+                nickname: format!("Bob {n}"),
+                ..Default::default()
+            });
+            r.write(&bob, nickname, Some(step));
+            if n == 0 {
+                give(&mut r, wish(State::Away, "lunch"), true);
+            }
+            pass(&mut r, KEY_WAIT_MS - 60_000);
+            server.serve(&mut [&mut r]);
+            if posted.is_none() && server.asked > 0 {
+                posted = Some(r.e.now_ms - start);
+            }
+        }
+        assert!(posted.is_some_and(|at| at <= 3 * KEY_WAIT_MS), "{posted:?}");
     }
 
     /// Whoever went first may have been told the second key, or named it.
