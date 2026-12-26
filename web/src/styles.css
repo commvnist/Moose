@@ -2250,6 +2250,7 @@ button.link.start {
    than 32rem: the name then asks for more than the row has, up to its line. */
 .people li:has(> .icon-button) {
   flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
 .people li:has(> .icon-button) > .who {
