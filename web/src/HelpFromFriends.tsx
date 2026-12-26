@@ -178,10 +178,12 @@ export function ChooseHelpers({ screen, home, recovery: given = "", onClose }: {
       >
         <p>If you lose everything, call them. When most of them agree, you get your account back after 7 days.</p>
         <Notice kind="warning" still>
-          Most of these friends, together with whoever runs {host}, can take your account and read what it can read. So can whoever runs{" "}
-          {host} alone, if most of these friends use its website or have a password there that can be guessed.{" "}
+          Most of these friends can take your account and read what it can read: at once together with whoever runs {host}, else after 7
+          days if you don't stop it. So can whoever runs {host} alone, if most of these friends use its website or have a password there
+          that can be guessed.{" "}
           <strong>Don't choose anyone who runs {host}.</strong>
         </Notice>
+        <p className="muted">Friends whose app or server has a version before 0.16 can't help until it is updated.</p>
         <p className="muted">
           A stolen phone that is still signed in can stop your friends from helping. It can also remove them after 7 days, if you're signed
           in nowhere else.
@@ -435,7 +437,7 @@ export function HelpThem({ friend, home, onClose }: { friend: Friend; home: Home
           <input
             value={code}
             onChange={(e) => setCode(e.target.value)}
-            placeholder="XXXX-XXXX-XXXX-XXXX"
+            placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"
             autoComplete="off"
             autoCapitalize="characters"
             spellCheck={false}
@@ -479,7 +481,7 @@ export function AskFriends({ name: given, fixed, onDone, onBack, onStopped }: { 
       disabled={busy}
       onClick={() =>
         void (async () => {
-          const about = "The code is worth nothing then, and your friends have to say yes again to a new one.";
+          const about = "The code is worth nothing then, and what your friends said is gone. You can ask again with a new code, also for another account.";
           if (await ask({ title: "Stop asking your friends?", about, act: "Stop asking", keep: "Go on" })) await stop();
         })()
       }
@@ -522,7 +524,9 @@ export function AskFriends({ name: given, fixed, onDone, onBack, onStopped }: { 
     return (
       <div className="stack sign-in">
         <Notice kind="warning" still>
-          This has ended: one of your devices stopped it, somebody signed in, or 30 days went by.
+          {asking.isFalse
+            ? `The app stopped this: again and again, what ${location.hostname} passed on wasn't what friends you told the code would send. Whoever runs it, or one of your friends, may be trying to give you a false account. Tell your friends that.`
+            : "This has ended: one of your devices stopped it, somebody signed in, or 30 days went by."}
         </Notice>
         {error && <Notice kind="error">{error}</Notice>}
         <button type="button" className="primary" disabled={busy} onClick={() => void stop()}>
@@ -573,8 +577,9 @@ export function AskFriends({ name: given, fixed, onDone, onBack, onStopped }: { 
     <div className="stack sign-in">
       {asking.failed && (
         <Notice kind="warning" still>
-          What your friends passed on doesn't open your account. Ask one more of them, or start again: press “Stop asking” and read all of
-          them the new code.
+          {asking.differ
+            ? "Your friends know you by different keys, so the app can't tell which account is yours. Ask one more of them, and have them compare your safety number with each other."
+            : "What your friends passed on doesn't open your account. Ask one more of them, or start again: press “Stop asking” and read all of them the new code."}
         </Notice>
       )}
       <p>
@@ -585,12 +590,19 @@ export function AskFriends({ name: given, fixed, onDone, onBack, onStopped }: { 
         {asking.code}
       </p>
       <p role="status">
-        {asking.yes === 0
-          ? "Nobody has said yes yet."
-          : `${asking.yes} of the ${asking.needed} you need said yes.${asking.readyAt ? ` You get your account on ${day(asking.readyAt)} at the soonest.` : ""}`}
+        {asking.trouble !== null
+          ? `${asking.trouble} Your request goes on, and the code stays the same.`
+          : asking.yes === 0
+            ? "Nobody has said yes yet."
+            : `${asking.yes} of the ${asking.needed} you need said yes.${asking.readyAt ? ` You get your account on ${day(asking.readyAt)} at the soonest.` : ""}`}
       </p>
-      <p className="muted">They open your profile and choose “Help them get back in”. Have this page open while you call. You can close it in between: the code stays
-        the same.</p>
+      {asking.yes === 0 && asking.trouble === null && (
+        <p className="muted">Do friends hear that no device asks with this code? Press “Stop asking”, then ask again.</p>
+      )}
+      <p className="muted">
+        They open your profile and choose “Help them get back in”. Have this page open while you call. You can close it in between: the code
+        stays the same.
+      </p>
       <KeepsAsking asked />
       {error && <Notice kind="error">{error}</Notice>}
       {leave}

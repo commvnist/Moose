@@ -39,7 +39,7 @@ links carry it, so it can't change later. One machine runs one server.
 
 | Port | For |
 |---|---|
-| TCP 80 and 443, UDP 443 | the app, over HTTPS |
+| TCP 80 and 443, UDP 443 | the app, over HTTPS, and calls where a network allows only that |
 | TCP 7881, UDP 7882 | calls |
 
 A firewall on the machine itself, such as `ufw`, usually doesn't stop these,
@@ -326,7 +326,10 @@ machine is there:
   from before), and in each connection to it.
 - A web server (Caddy, which many sites use) with an empty page, and an open
   TCP port 7881, for calls. UDP 7882 answers only someone who was let into a
-  call. To anyone else it stays silent.
+  call. To anyone else it stays silent. With `MOOSE_CALLS_ON_443`, which new
+  servers have on, port 443 also takes what begins as a call does, so one
+  packet there shows a call server as an open 7881 does. To avoid both, turn
+  it off and close TCP 7881; calls then need UDP.
 - Traffic: who connects, when and how much. A call looks like a call.
 - What search engines, archives or people saw before you turned it on.
 - To the services that deliver notifications, the server's name; to GitHub,
@@ -665,6 +668,8 @@ the server. Taking the restore back opens it again. Tell people not to erase
 such a device or clear its data before: it may hold the only copy of their
 account.
 
+Whoever was getting their account back through friends has to ask them again.
+
 **What can be refused:** the server takes the changes back in order. It
 refuses one that lists a device belonging to another member, and no later
 change comes back past it. Its log then says "refused a change that
@@ -743,6 +748,7 @@ can show it to someone who helps.
 | The page doesn't open, or the browser warns about it | The name, port 80 or 443, or the certificate | `doctor` says which. After a DNS change, wait a few minutes. |
 | "Back in a moment" | The server is starting, or stopped | If it stays for more than 2 minutes: `doctor`. |
 | Calls don't connect, text works | TCP 7881 or UDP 7882 is closed, or the machine's address changed | Open both in your provider's or router's firewall. Check `MOOSE_PUBLIC_IP` with `sudo moose set`. |
+| "Your network seems to block calls", for some people only | Their network allows only web pages | [Let calls use port 443](#calls-on-restricted-networks) |
 | Nobody can send | The disk is full | Free some space or add a disk. The server goes on by itself then. Files members sent are kept; old backups in `/opt/moose/backups` can go. |
 | People read that their clock is off, and it isn't | The server's clock is wrong | `sudo timedatectl set-ntp true` |
 | Disappearing messages went too soon, or stay | The server's clock is wrong, or was when they were sent: one sent while it was days behind goes days early. After a jump ahead, and after more than an hour off, the server deletes none for an hour, so that you can set the clock right. A server that never runs for an hour at a stretch deletes none at all; up-to-date apps still clear theirs | `sudo timedatectl set-ntp true` |
@@ -839,6 +845,7 @@ backup is made. They are kept in `/opt/moose/.env`.
 | `MOOSE_FAILOVER` | `true` | Whether a conversation may go on here when its own server is gone |
 | `MOOSE_HOST_FOR_MEMBERS` | `false` | Whether conversations between members without an account here may move here |
 | `MOOSE_ACCOUNTS_FOR_HOSTED` | `true` | Whether people invited to a community that moved here may make an account |
+| `MOOSE_CALLS_ON_443` | `no`; `yes` on servers installed since 0.16 | Whether [calls also work on networks that allow only web pages](#calls-on-restricted-networks) |
 | `MOOSE_FEDERATED_CALLS` | `true` | Whether calls may use another server's call service, and others this one's |
 | `MOOSE_NETWORK_SERVERS` |  | The other servers of a network this server keeps, with commas between |
 | `MOOSE_NETWORK` |  | The invite of a network this server joined |
@@ -1025,6 +1032,9 @@ which it prepared before; removing the person from the community ends that at
 once. The same goes for a device removed from an account that has had more
 than 100 devices removed.
 
+What the person's friends were asked for, to get the account back, ends, and
+nothing new is taken while the account is suspended. The friends stay chosen.
+
 Changes to a community or conversation that the person signs while suspended
 aren't taken from other members' apps either. Those apps keep offering them,
 so one may still go in after `resume`. The server goes by the date in the
@@ -1146,9 +1156,49 @@ the push services, which a default install has. The desktop app shows notificati
 ### Calls on restricted networks
 
 Call media goes straight to your server: over UDP 7882, or over TCP 7881
-where UDP is blocked. A network that lets out only HTTPS (port 443),
-as some offices and hotels do, blocks both, and calls from it fail while
-text keeps working.
+where UDP is blocked. Some offices and hotels let out only web pages (port
+443), which blocks both. For them, calls can use port 443 too:
+
+```sh
+sudo moose set MOOSE_CALLS_ON_443=yes
+```
+
+New servers have this on from the start. One installed before 0.16 has it off
+until you turn it on, since it changes the way in for everyone: the site is
+away for a few seconds, and if HTTPS doesn't work afterwards, the change is
+taken back by itself. `no` turns it off again. Leave 7881 and 7882 open
+either way: calls there are better, and apps use 443 only where nothing else
+connects.
+
+With it on, a small part of the server called `front` holds port 443. It looks
+at the first bytes of a connection, which show whether it is a call or a web
+page, and passes it on unread to the call server or to Caddy. It holds no key
+or certificate, and leads nowhere else. Caddy then has port 14443 instead, for
+this machine alone. A program on the server itself could reach Caddy there, or
+at its container, and claim to come from another address; that address counts
+for limits on how often something may be tried. If you have changed Caddy's
+ports in a Compose file of your own, leave this off.
+
+`front` holds up to 12,000 connections at once; an open app uses one or two.
+There is always room for one more, so nobody shuts others out by keeping many
+open: when it is full, or two thirds of its 384 MB of memory are in use, it
+closes connections that said nothing for 5 seconds, then those of the network
+(an IPv4 address or IPv6 /56) that has the most. One network may thus have all
+the room that nobody else needs. Where Docker has no IPv6, everyone who comes
+over it seems to be one address, which may have 16 times as many as another
+before its connections go first. `sudo moose doctor` says when it was full in
+the last day. It also lets go of a connection that takes in nothing of what is
+sent to it for 5 minutes.
+
+Each update replaces `front`, so with this on, port 443 refuses connections
+for about half a second then, and calls that go through it connect again. Apps
+try again by themselves; someone who opens the site at that moment has to load
+it again.
+
+It doesn't help on networks that force everything through a web proxy, or that
+look into port 443 and drop what isn't HTTPS. The app says there that the
+network seems to block calls. Nor does it help if the address in
+`MOOSE_PUBLIC_IP` is a private one: browsers refuse those at port 443.
 
 LiveKit has a TURN server built in that can carry calls over more ports,
 off by default. To turn it on for UDP port 3478, which some networks
@@ -1180,11 +1230,10 @@ Clients reach TURN at your domain, so its DNS record must point at this
 machine, not at a proxy. To turn it off, delete the `COMPOSE_FILE` line
 and run `sudo moose update`.
 
-TURN over TLS on port 443, which gets calls through networks that allow
-only HTTPS, isn't available in this stack: Caddy holds port 443, and
-sharing it with TURN needs routing by TLS server name (a Caddy built with
-the layer4 module, and a `turn.` name of its own), or a second public
-address for TURN.
+TURN over TLS on port 443, which looks like HTTPS also to a network that
+checks, isn't available in this stack: it needs a name and a certificate of
+its own, and it is a relay, which anyone in a call could have send to other
+addresses.
 
 ### Limits per network
 

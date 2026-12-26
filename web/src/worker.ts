@@ -2681,6 +2681,7 @@ function connect(c: Conn) {
   const ended = (closed: CloseEvent) => {
     if (c.socket !== ws) return;
     const wasSignedIn = c.signedIn;
+    if (wasSignedIn && c.via === null && c.host === saved?.home) noticesDue = true;
     doubt(c.host);
     c.socket = null;
     c.signedIn = false;
@@ -11127,6 +11128,14 @@ const helpers = new Helpers({
     return !!chatWith(identity) && !waits();
   },
   notices: (kind) => accountNotices.filter((n) => n.kind === kind && !answeredNotices.has(n.id)).map((n) => n.id),
+  async homeTime() {
+    const response = await fetch("/.well-known/moose/server", { cache: "no-store", signal: AbortSignal.timeout(HOME_TIMEOUT_MS) }).catch(() => null);
+    if (!response) throw new Problem("Can't reach your server. Check your connection and try again.");
+    await refusal(response);
+    const said = Date.parse(response.headers.get("date") ?? "");
+    // It may be a second behind.
+    return Math.floor((said || Date.now()) / 1000) + 1;
+  },
   loadRequest: async () => store?.loadAsking(),
   async saveRequest(request) {
     if (!store) throw new Problem("This browser can't save anything for this site. Allow site data and try again.");
@@ -12698,6 +12707,18 @@ async function changePassword(
   }
 }
 
+/// What `ask` is answered once the server that has it slow down lets it: tried
+/// again a few times after as long as it says. Given up at once, a sign-in
+/// that asks for this next would begin anew, and be out of turns here again.
+async function inTurn(ask: () => Promise<Response>): Promise<Response> {
+  for (let tries = 1; ; tries++) {
+    const response = await ask();
+    const wait = Number(response.headers.get("retry-after"));
+    if (response.status !== 429 || !(wait > 0 && wait <= 15) || tries >= 5) return response;
+    await new Promise((done) => setTimeout(done, wait * 1000));
+  }
+}
+
 /// Puts the password `next` in place of the account's, with the vault key
 /// wrapped under it, by what `proof` makes of the password's upload. A copy
 /// of the recovery key (`kept`, where it isn't here plain) is there before
@@ -12705,7 +12726,7 @@ async function changePassword(
 async function setPassword(token: string, vaultKey: string, next: string, proof: (upload: string) => object, kept?: string) {
   const registration = new PasswordRegistration(next);
   try {
-    const response = await authed(token, "POST", "/v1/account/password/change/start", { request: registration.request });
+    const response = await inTurn(() => authed(token, "POST", "/v1/account/password/change/start", { request: registration.request }));
     if (response.status === 404 || response.status === 405) {
       throw new Problem("Your home server can't change passwords yet. Whoever runs it needs to update it.");
     }
@@ -12884,9 +12905,14 @@ let accountNotices: AccountNotice[] = [];
 /// Answered here, so a reading on its way then doesn't bring them back.
 const answeredNotices = new Set<number>();
 
+/// Since the home's connection ended: its next answer to anything has them
+/// read, as that connection may take a while to be tried again.
+let noticesDue = false;
+
 /// Reads them: at each sign-in, and when the home says something of the
 /// account's changed. A home of an older version has none to tell.
 async function readNotices() {
+  noticesDue = false;
   if (!saved?.token || movedTo()) return;
   try {
     const response = await account("GET", "/v1/account/notices");
@@ -13725,6 +13751,10 @@ async function dropPendingUnlessFor(name: string) {
 async function authed(token: string, method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<Response> {
   const own = signInsHere.current(token);
   const response = await sentAs(own, method, path, body, headers);
+  if (noticesDue && response.ok && own === saved?.token) {
+    void readNotices();
+    void helpers.read();
+  }
   if (response.status !== 401 || own !== saved?.token) return response;
   const said = (await response.clone().json().catch(() => null)) as { code?: string } | null;
   // Any other says that a proof was wrong.
@@ -13880,13 +13910,18 @@ async function relayPut(link: Linking, slot: number, data: string) {
       method: "PUT",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ data }),
+      ...limitOf("/v1/link"),
     });
   } catch {
-    throw new Problem("Can't reach your server. Check your connection and try again.");
+    throw new Problem(NOT_REACHED);
   }
   if (response.status === 404 || response.status === 409) throw new Problem(LINK_GONE, LINK_GONE_CODE);
   if (!response.ok) throw new Problem(noAnswer("Your server", response.status, "Start again on the new device."));
 }
+
+/// How long the relay is given to answer: it says after 30 seconds that
+/// nothing came.
+const RELAY_TIMEOUT_MS = 45_000;
 
 /// Waits for relay message `slot`, asking again each time the relay's
 /// 30-second wait ends with nothing.
@@ -13894,16 +13929,18 @@ async function relayGet(link: Linking, slot: number): Promise<string> {
   for (;;) {
     linkEnded(link);
     let response: Response;
+    let body: string;
     try {
-      response = await fetch(`/v1/link/${link.id}/${slot}`, { cache: "no-store" });
+      response = await fetch(`/v1/link/${link.id}/${slot}`, { cache: "no-store", signal: AbortSignal.timeout(RELAY_TIMEOUT_MS) });
+      body = await response.text();
     } catch {
-      throw new Problem("Can't reach your server. Check your connection and try again.");
+      throw new Problem(NOT_REACHED);
     }
     linkEnded(link);
     if (response.status === 204) continue;
     if (response.status === 404) throw new Problem(LINK_GONE);
     if (!response.ok) throw new Problem(noAnswer("Your server", response.status, "Start again on the new device."));
-    return ((await response.json()) as { data: string }).data;
+    return (JSON.parse(body) as { data: string }).data;
   }
 }
 
@@ -14104,7 +14141,7 @@ async function linkAccept(text: string): Promise<{ address: string }> {
 /// can't use passkeys, to sign it in with one here.
 async function linkOpen(text: string) {
   const parsed = parseLink(text);
-  if (!parsed || parsed.host !== location.host) throw new Problem(LINK_GONE);
+  if (!parsed || parsed.host !== location.host) throw new Problem(LINK_GONE, LINK_GONE_CODE);
   if (linking) linking.ended = true;
   const key = JSON.parse(link_key()) as { secret: string; public: string };
   const link: Linking = { role: "signedIn", id: parsed.id, shown: parsed.shown, peer: null, secret: key.secret, public: key.public, tries: 0, ended: false };
@@ -16262,7 +16299,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const c = conns.get(request.where);
       const s = c ? null : findSpace(request.where);
       const members = (c ?? s)?.screen.view?.community?.members ?? [];
-      return Object.fromEntries(members.map((m) => [m.id, { name: m.nickname || m.name, address: m.address }]));
+      return Object.fromEntries(members.map((m) => [m.id, { name: m.nickname || m.name, address: m.address, identity: m.identity }]));
     }
     case "init": {
       // A change of keys another tab makes starts groups anew, which this

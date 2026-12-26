@@ -3,7 +3,7 @@
 
 import { test, expect } from "@playwright/test";
 import { withoutStun } from "../src/callAddresses";
-import { evenly, evenMessage, evenTransformer, hush, padded, silent } from "../src/callSound";
+import { evenly, evenMessage, evenPackets, evenTransformer, hush, padded, silent, take } from "../src/callSound";
 
 const ANSWER = [
   "v=0",
@@ -46,6 +46,9 @@ test("the connection is asked for a constant bitrate, silence sent as sound is, 
       .map((l) => (l.startsWith("a=fmtp:111") ? "a=fmtp:111 minptime=10;maxaveragebitrate=96000;useinbandfec=0;usedtx=0;cbr=1" : l)),
   );
   expect(evenly(evenly(ANSWER)), "asked again").toBe(evenly(ANSWER));
+  const slower = evenly(ANSWER.replace("a=rtpmap:63", "a=ptime:20\r\na=maxptime:20\r\na=rtpmap:63"), 40).split("\r\n");
+  expect(slower.filter((l) => /ptime:/.test(l))).toEqual(["a=ptime:40"]);
+  expect(slower.filter((l) => !/ptime:/.test(l))).toEqual(lines);
   const bare = ANSWER.replace(/a=fmtp:111 .*\r\n/, "");
   expect(evenly(bare)).toContain("a=rtpmap:111 opus/48000/2\r\na=fmtp:111 useinbandfec=0;usedtx=0;cbr=1\r\n");
 });
@@ -158,4 +161,144 @@ test("speech, silence and a talk key not held leave in packets that look the sam
     expect((await sent(packets, "b", script)).map(frames)).toEqual(packets.map(frames));
   }
   expect(hush({ kind: "encode" })).toBe(false);
+});
+
+/// What comes out for `packets` a member sent, on the way to the decoder.
+async function received(packets: Uint8Array[], script: boolean) {
+  const out: Uint8Array[] = [];
+  const writable = new WritableStream({ write: (frame: { data: ArrayBuffer }) => void out.push(new Uint8Array(frame.data)) });
+  const readable = new ReadableStream();
+  let into: WritableStream;
+  if (script) into = evenTransformer({ readable, writable, options: { kind: "decode" } }).writable;
+  else {
+    const message = { kind: "decode", data: { readableStream: readable, writableStream: writable } };
+    evenMessage(message);
+    into = message.data.writableStream;
+  }
+  const writer = into.getWriter();
+  for (const p of packets) await writer.write({ data: p.slice().buffer });
+  await writer.close();
+  await expect.poll(() => out.length).toBe(packets.length);
+  return out;
+}
+
+// Each way Opus has at a low bitrate, 40 ms a packet: speech, speech with
+// high tones, and everything else in two frames, mono and stereo.
+const WAYS = [0x50, 0x68 | 1, 0x78 | 1, 0xd8 | 1, 0xf8 | 1, 0xfc | 1];
+
+test("sealed packets are all alike to the call server, and the others get what was in them", async () => {
+  const packets = WAYS.map((toc, i) => new Uint8Array([toc, ...sound(100, i)]));
+  take({ kind: "form", sealed: true, strict: false });
+  try {
+    for (const script of [false, true]) {
+      const seen = await sent(packets, "s", script);
+      // The second byte says that no frame follows, so that an app that
+      // can't open the packet plays nothing.
+      expect(new Set(seen.map((p) => `${p.length} ${p[0]} ${p[1]}`))).toEqual(new Set(["128 251 0"]));
+      expect((await received(seen, script)).map((p) => [p[0]! & 0xfc, frames(p)])).toEqual(packets.map((p) => [p[0]! & 0xfc, frames(p)]));
+      // What isn't sealed passes as it is.
+      expect(await received(packets, script)).toEqual(packets);
+    }
+  } finally {
+    take({ kind: "form", sealed: false, strict: false });
+  }
+});
+
+test("while a higher bitrate takes hold, what would tell by its first byte is sent as silence of the same length", async () => {
+  const low = WAYS.slice(0, 4).map((toc, i) => new Uint8Array([toc, ...sound(100, i)]));
+  const high = [0, 1].map((i) => new Uint8Array([0xf9, ...sound(480, i)]));
+  const stereo = [0, 1].map((i) => new Uint8Array([0xfd, ...sound(480, i)]));
+  expect(take({ kind: "form", sealed: false, strict: true })).toBe(true);
+  try {
+    for (const script of [false, true]) {
+      const seen = await sent([...low, ...high, ...low], "t", script);
+      expect(new Set(seen.map((p) => p[0]))).toEqual(new Set([0xfb]));
+      const none = [[0xff, 0xfe], [0xff, 0xfe]];
+      expect(seen.map(frames)).toEqual([...low.map(() => none), ...high.map(frames), ...low.map(() => none)]);
+      expect(new Set((await sent([...stereo, ...low], "u", script)).map((p) => p[0])), "in stereo too").toEqual(new Set([0xff]));
+    }
+  } finally {
+    take({ kind: "form", sealed: false, strict: false });
+  }
+  expect(take({ kind: "hush" })).toBe(false);
+});
+
+test("a talk key not held sends silence as long as the packets it stands for", async () => {
+  hush({ kind: "hush", track: "w", on: true });
+  const packets = WAYS.map((toc, i) => new Uint8Array([toc, ...sound(100, i)]));
+  const seen = await sent(packets, "w", false);
+  expect(seen.map((p) => p[0]! & 0xfc)).toEqual(WAYS.map((toc) => toc & 0xfc));
+  expect(seen.map((p) => frames(p).length)).toEqual(WAYS.map((toc) => (toc & 3) + 1));
+  hush({ kind: "hush", track: "w", on: false });
+});
+
+/// `evenPackets` on a clock of the test's own, in ms: when each of the packets
+/// of 20 ms that `came` at those times left, with a timer that comes every
+/// `timer` ms, but not while `busy`.
+async function left(came: number[], { timer = 5, busy = [0, 0] } = {}): Promise<number[]> {
+  const { setInterval: every, clearInterval: never } = globalThis;
+  const now = Object.getOwnPropertyDescriptor(performance, "now");
+  let at = 0;
+  let tick: (() => void) | null = null;
+  let due = 0;
+  Object.assign(globalThis, {
+    setInterval: (go: () => void) => { tick = go; due = at + timer; return 1; },
+    clearInterval: () => { tick = null; },
+  });
+  Object.defineProperty(performance, "now", { value: () => at, configurable: true });
+  try {
+    const { readable, writable } = evenPackets();
+    const writer = writable.getWriter();
+    const reader = readable.getReader();
+    const times: number[] = [];
+    const order: number[] = [];
+    const reading = (async () => {
+      for (let r = await reader.read(); !r.done; r = await reader.read()) {
+        times.push(at);
+        order.push((r.value as unknown as { n: number }).n);
+      }
+    })();
+    const settle = () => new Promise((done) => setImmediate(done));
+    let next = 0;
+    for (const end = came.at(-1)! + 100; at < end; at++) {
+      if (at >= busy[0]! && at < busy[1]!) continue;
+      for (; next < came.length && came[next]! <= at; next++) void writer.write({ data: new Uint8Array([0xf8, 1, 2]).buffer, n: next } as never);
+      await settle();
+      if (tick && at >= due) {
+        (tick as () => void)();
+        due = Math.max(due + timer, at + 1);
+      }
+      await settle();
+    }
+    await writer.close();
+    await reading;
+    expect(order, "all of them, in order").toEqual(came.map((_, i) => i));
+    return times;
+  } finally {
+    Object.assign(globalThis, { setInterval: every, clearInterval: never });
+    if (now) Object.defineProperty(performance, "now", now);
+    else delete (performance as { now?: unknown }).now;
+  }
+}
+
+const each20 = (count: number) => Array.from({ length: count }, (_, i) => i * 20);
+
+test("packets leave at a steady beat, however unevenly they come", async () => {
+  const uneven = each20(60).map((t, i) => t + [0, 3, 1, 4, 2][(i * 7) % 5]!);
+  const times = await left(uneven);
+  expect(new Set(times.slice(1).map((t, i) => t - times[i]!))).toEqual(new Set([20]));
+  for (const [i, t] of times.entries()) expect(t - uneven[i]!).toBeLessThanOrEqual(20);
+});
+
+test("after the computer was busy, or with a timer that comes seldom, packets wait no longer than before", async () => {
+  const came = each20(200);
+  const waits = (times: number[]) => times.map((t, i) => t - came[i]!);
+  for (const ms of [60, 300, 2_000]) {
+    const times = await left(came, { busy: [300, 300 + ms] });
+    const after = came.findIndex((t) => t >= 300 + ms * 1.5 + 50);
+    expect(Math.max(...waits(times).slice(after)), `${ms} ms`).toBeLessThanOrEqual(20);
+    // What waited leaves one by one.
+    expect(Math.min(...times.slice(1).map((t, i) => t - times[i]!)), `${ms} ms`).toBeGreaterThanOrEqual(4);
+  }
+  for (const timer of [7, 8, 16, 1_000]) expect(Math.max(...waits(await left(came, { timer }))), `each ${timer} ms`).toBeLessThanOrEqual(timer > 20 ? 45 : 20 + timer);
 });

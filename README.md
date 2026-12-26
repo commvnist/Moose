@@ -54,7 +54,7 @@ and Caddy (for HTTPS).
   voice activity or push to talk; a mute key, which works with the desktop
   app in the background; your own volume for each person, up to 200%, or
   mute them for you alone; your choice of microphone, speaker and camera,
-  with a microphone test; voice sent at 96 or 128 kbps; screens shared
+  with a microphone test; voice sent at 96 or 128 kbps, or at 24 to save data; screens shared
   at up to 1080p and 60 frames a second, or at their own size. Each person
   shows when they're muted and how good their connection is, and a call
   that drops reconnects by itself.
@@ -181,10 +181,11 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
   after you signed up, someone who has your unlocked phone can read it there
   and take the account.
 - **Friends who can get you back in** can also take your account, if most of
-  them work together with whoever runs your server. So can whoever runs that
-  server alone, if most of these friends use its website or have a password
-  there that can be guessed. Choose nobody who runs it. You choose them under
-  Settings › Privacy and security, and only if you want to.
+  them agree: after 7 days if you don't stop it, or at once together with
+  whoever runs your server. So can whoever runs that server alone, if most of
+  these friends use its website or have a password there that can be guessed.
+  Choose nobody who runs it. You choose them under Settings › Privacy and
+  security, and only if you want to.
 - **A stolen phone that is still signed in** can stop your friends from
   helping. It can remove them after 7 days if you're signed in nowhere else.
 - **A removed device still knows your account's keys** until you use "Change
@@ -232,8 +233,11 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 - **"Away" goes by your use of Moose alone** on the website, and in the desktop
   app under Linux with Wayland. Elsewhere the desktop app goes by the whole
   computer.
-- **Calls don't work in networks that let out only web pages** (port 443), as
-  in some hotels and offices. Messages do.
+- **Some networks still block calls.** Where only web pages get out (port 443),
+  as in some hotels and offices, calls work if the server
+  [lets them use that port](docs/self-hosting.md#calls-on-restricted-networks),
+  which new servers do. They don't where everything goes through a web proxy,
+  or where the network looks into port 443. Messages do.
 - **Push to talk** works only while Moose is the window in front.
 
 **The website**
@@ -431,9 +435,12 @@ getting over a power cut or a full disk.
   the network can tell from your voice's packets when you speak, how loudly
   or what: your app sends as many of one size in silence as in speech, and
   with push to talk also while the key isn't held. That takes about 60 MB
-  an hour for each person you hear, and the same for what you send.
-  They can tell whether you are muted, and when your camera or screen is
-  on; the size of a picture follows how much moves in it.
+  an hour for each person you hear, and the same for what you send; 19 MB
+  for whoever chose "Less data", once everyone in the call has 0.16.
+  Both can tell who chose "Less data", as their packets are smaller, and
+  when someone with an older app joins, since that person's choice then
+  waits. They can tell whether you are muted, and when your camera or screen
+  is on; the size of a picture follows how much moves in it.
 - **Who wrote a message.** In a community's channels the app sends
   messages without telling the server who wrote them, and so with files
   and messages that mention someone. The server does learn which members

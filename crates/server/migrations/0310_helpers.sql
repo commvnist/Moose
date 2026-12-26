@@ -9,6 +9,11 @@ CREATE TABLE helper_sets (
     -- The account's keys that it was made with: with others it opens nothing.
     identity_key BYTEA NOT NULL,
     recovery_key BYTEA NOT NULL,
+    -- The account's address then, to which what friends pass on is bound.
+    address TEXT NOT NULL,
+    -- Since when the account is suspended, as far as this took note of it:
+    -- `drops_at`, here and of each friend, comes so much later.
+    paused_at TIMESTAMPTZ,
     -- Requests made before this are over: from when it was chosen, somebody
     -- last signed in, stopped them or took a friend out.
     asks_from TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
@@ -43,8 +48,6 @@ CREATE TABLE helper_requests (
     set_id BYTEA NOT NULL,
     state TEXT NOT NULL DEFAULT 'asked' CHECK (state IN ('asked', 'waiting', 'given', 'ended')),
     key BYTEA NOT NULL CHECK (length(key) = 32),
-    -- Shows a friend who was told the code that the key is the device's.
-    proof BYTEA NOT NULL CHECK (length(proof) = 32),
     -- The networks it came from, hashed with a secret of this server.
     site BYTEA NOT NULL,
     wide BYTEA NOT NULL,

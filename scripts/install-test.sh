@@ -70,6 +70,19 @@ check "the database logs no values of a row it refuses" "[ \"\$(docker exec moos
 check "only the server reaches the database" "! docker exec moose-caddy-1 nc -zw2 postgres 5432 2>/dev/null && ! docker exec moose-livekit-1 nc -zw2 postgres 5432 2>/dev/null && [ \"\$(docker network inspect -f '{{.Internal}} {{len .Containers}}' moose_database)\" = 'true 2' ]"
 check "calls' ports and firewall are explained" "grep -q 'UDP port 7882 open' '$WORK/out2'"
 check "livekit answers through caddy" "curl -fsSk https://$DOMAIN/livekit/ >/dev/null"
+
+# Port 443, shared between pages and calls: on for a new server. A call shows
+# by its first bytes, and Caddy believes whom a connection is from only of
+# these containers' own network.
+stun() { printf '\000\024\000\001\000\000\041\022\244\102moose-test-1'; }
+says_443() { { "$@"; sleep 2; } | timeout 5 nc 127.0.0.1 443 2>/dev/null | head -c 12; }
+line='PROXY TCP4 9.9.9.9 9.9.9.8 1 2\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n'
+to_caddy() { docker exec "$1" sh -c "{ printf '$line'; sleep 2; } | nc -w 3 $2 443 2>/dev/null" | head -c 12; } # to_caddy <container> <address>
+check "a new server shares port 443 between pages and calls" "grep -qx 'MOOSE_CALLS_ON_443=true' '$WORK/stack/.env' && [ \"\$(docker inspect -f '{{.State.Health.Status}}' moose-front-1)\" = healthy ]"
+check "what isn't a call there reaches caddy" "[ \"\$(says_443 printf 'GET / HTTP/1.1\r\nHost: x\r\n\r\n')\" = 'HTTP/1.0 400' ]"
+check "what begins as a call does isn't answered by caddy" "[ -z \"\$(says_443 stun | tr -d '\\0')\" ]"
+check "caddy believes whom a connection is from inside its own network alone" "[ \"\$(to_caddy moose-valkey-1 caddy)\" = 'HTTP/1.0 400' ] && [ -z \"\$(to_caddy moose-caddy-1 127.0.0.1)\" ]"
+check "a word that is neither yes nor no is refused" "! MOOSE_DIR='$WORK/stack' sh '$WORK/stack/install.sh' set MOOSE_CALLS_ON_443=maybe > '$WORK/out443' 2>&1 && grep -q 'neither yes nor no' '$WORK/out443'"
 check "livekit keys and address are set" "grep -Eq '^LIVEKIT_API_SECRET=[0-9a-f]{64}\$' '$WORK/stack/.env' && grep -qx 'MOOSE_PUBLIC_IP=127.0.0.1' '$WORK/stack/.env'"
 check "the server is told where calls are" "(cd '$WORK/stack' && docker compose exec -T moosed env) | grep -qx 'MOOSE_LIVEKIT_URL=wss://$DOMAIN/livekit'"
 check "a media cap is set from the disk" "grep -Eq '^MOOSE_MEDIA_MAX_GB=[1-9][0-9]*\$' '$WORK/stack/.env'"
@@ -87,9 +100,20 @@ curl -sk -o /dev/null -A secret-agent "https://$DOMAIN/livekit/rtc/v1?access_tok
 curl -sk -o /dev/null --http1.1 -A secret-agent -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "https://$DOMAIN/livekit/rtc?access_token=secret-token" || true
 check "a browser gets a waiting page while the server is away, and an app the bare status" "[ \"\$(curl -sk -H 'Accept: text/html,*/*' -w '%{http_code}' https://$DOMAIN/ | grep -c -e 'Back in a moment</h1>' -e '</html>503')\" = 2 ] && [ \"\$(curl -sk -w '%{http_code}' https://$DOMAIN/v1/server)\" = 503 ]"
 (cd "$WORK/stack" && docker compose logs --no-log-prefix caddy > "$WORK/caddy.log" 2>&1 && docker compose start livekit moosed >/dev/null 2>&1)
-check "caddy logs what it couldn't hand on, and why" "grep '\"method\":\"POST\"' '$WORK/caddy.log' | grep -q 'no upstreams available' && grep '\"method\":\"GET\"' '$WORK/caddy.log' | grep -q 'lookup livekit\|dial tcp'"
+check "caddy logs what it couldn't hand on, and why" "grep '\"method\":\"POST\"' '$WORK/caddy.log' | grep -q 'no upstreams available\|dial tcp' && grep '\"method\":\"GET\"' '$WORK/caddy.log' | grep -q 'lookup livekit\|dial tcp'"
 check "caddy logs its certificate" "grep -q 'certificate obtained successfully' '$WORK/caddy.log'"
 check "caddy's log names no address, secret or token" "! grep -Eq 'secret-|remote_|client_ip|User-Agent|\"uri\"' '$WORK/caddy.log'"
+
+# Off and on again, once what the first Caddy wrote down is read: each makes a
+# new one.
+for word in no yes; do MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" set MOOSE_CALLS_ON_443=$word > "$WORK/out443$word" 2>&1 || { cat "$WORK/out443$word"; exit 1; }
+    [ "$word" = yes ] || check "with it off caddy has port 443 itself" "grep -qx 'MOOSE_CALLS_ON_443=' '$WORK/stack/.env' && [ -z \"\$(docker ps -aq --filter name=moose-front)\" ] && docker port moose-caddy-1 443/tcp | grep -q '0.0.0.0:443' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
+done
+check "and on again it is shared" "[ \"\$(docker port moose-caddy-1 443/tcp)\" = 127.0.0.1:14443 ] && docker port moose-front-1 8443/tcp | grep -q '0.0.0.0:443' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
+
+docker exec moose-front-1 sh -c 'echo "WARN port 443 is as full as it may be: x" > /proc/1/fd/1'
+{ MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" doctor || :; } > "$WORK/out443full" 2>&1
+check "doctor says when port 443 ran full" "grep -q 'Port 443 was as full as it may be' '$WORK/out443full'"
 
 # Running it again shows a fresh link while the server isn't set up, and
 # downloads nothing it already has (the test image exists only here).
@@ -669,6 +693,7 @@ invite="$(docker exec moose-moosed-1 moosed network-invite)"
 docker run -d --name test-friend --network test-friends --restart on-failure -p 127.0.0.1:8098:8080 -e MOOSE_DOMAIN=friend.example.net -e MOOSE_DATABASE_URL=postgres://moose:friend@test-friend-db:5432/moose \
     -e MOOSE_NETWORK="$invite" -e MOOSE_PEER_ORIGINS="$DOMAIN=http://$between:8096" "$IMAGE" >/dev/null
 friend_has() { docker exec test-friend-db psql -U moose -Atqc "SELECT door FROM doors WHERE domain = '$DOMAIN'" | grep -qxF "$1"; } # friend_has <door>
+until_friend_has() { for i in $(seq 90); do ! friend_has "$1" || return 0; sleep 1; done; return 1; }
 # Whether it gets in by what it has stored: started anew, it reads the network's
 # list from this server.
 friend_gets_in() {
@@ -1253,7 +1278,9 @@ check "the empty page's time is the one it had there" "[ \"\$(stat -c %Y '$WORK/
 check "it goes on installing new versions at night" "[ \"\$(cat '$WORK/new/.auto-update')\" = on ]"
 check "its data is there, and its backups go on being encrypted" "[ \"\$(docker exec moose-postgres-1 psql -U moose -Atqc \"SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'\")\" = findme-092 ] && cmp -s '$WORK/recipient2' '$WORK/new/backup-recipient'"
 until_out "server: friend.example.net ok"
-check "the device and the other server get in by the link that came back" "device_opens '$door' && says_out 'devices: 0' && friend_has '$door' && friend_gets_in"
+# What this server noted of the other is from the backup: only its next hello
+# brings that one the link.
+check "the device and the other server get in by the link that came back" "device_opens '$door' && says_out 'devices: 0' && until_friend_has '$door' && friend_gets_in"
 check "it says how to end a link that was ended after the backup" "grep -q 'you ended .*works again' '$WORK/outv' && grep -q 'sudo .* private new-link --now\$' '$WORK/outv' && ! grep -q 'private forget-old' '$WORK/outv'"
 gone
 # One made while two links worked. --visible changes nothing.
@@ -1263,7 +1290,7 @@ check "where two links came back, it says how to end the older" "stranger_gets_n
 until_out "server: friend.example.net ok"
 # shellcheck disable=SC2086 # its options
 new_here "$WORK/new/install.sh" private forget-old --yes $cut || { hide "$WORK/outv"; exit 1; }
-check "and that ends it" "! by_door '$door' && by_door '$door2' && friend_has '$door2'"
+check "and that ends it" "! by_door '$door' && by_door '$door2' && until_friend_has '$door2'"
 gone
 docker rm -fv test-front test-friend test-friend-db >/dev/null
 docker network rm test-friends >/dev/null
@@ -1475,5 +1502,22 @@ backup="$(ls -d "$WORK/stack/backups"/*Z | head -n 1)"
 (cd "$WORK/stack" && docker compose down -v >/dev/null 2>&1)
 if signed "$WORK/old" restore "$backup" --yes --releases > "$WORK/outs" 2>&1; then echo "FAIL a restore took an older release"; exit 1; fi
 check "a restore of 0.8.1's backup refuses a release older than ran since" "grep -q '98.0.0, which is older than 99.0.0' '$WORK/outs'"
+
+# From 0.15.2 and back to it: port 443 stays Caddy's until the owner shares it,
+# and is Caddy's again with a version that knows of no sharing.
+last_unshared=ff97e073cfb94d1aaedefad5d0261b70d5b14becb09f23c6940a19f80e9edfc7
+repo cat-file -e "$last_unshared" 2>/dev/null || repo fetch -q --depth=1 https://github.com/commvnist/Moose "$last_unshared"
+mkdir "$WORK/unshared"
+for f in compose.yaml Caddyfile livekit.yaml after-restore.sql install.sh; do repo show "$last_unshared:deploy/$f" > "$WORK/unshared/$f"; done
+clear_server
+unshared() { docker port moose-caddy-1 443/tcp | grep -q '0.0.0.0:443' && [ -z "$(docker ps -aq --filter name=moose-front)" ] && curl -fsSk "https://$DOMAIN/healthz" >/dev/null; }
+MOOSE_IMAGE="$IMAGE" MOOSE_SOURCE="$WORK/unshared" MOOSE_DIR="$WORK/stack" sh "$WORK/unshared/install.sh" "$DOMAIN" > "$WORK/outs" 2>&1 || { cat "$WORK/outs"; exit 1; }
+MOOSE_DIR="$WORK/stack" sh deploy/install.sh update > "$WORK/outs" 2>&1 || { cat "$WORK/outs"; exit 1; }
+check "an update from 0.15.2 leaves port 443 as it was" "unshared && grep -q '^  front:' '$WORK/stack/compose.yaml'"
+moose_here set MOOSE_CALLS_ON_443=yes > "$WORK/outs" 2>&1 || { cat "$WORK/outs"; exit 1; }
+check "its owner can share it" "docker port moose-front-1 8443/tcp | grep -q '0.0.0.0:443' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
+early="$(ls -d "$WORK/stack/backups"/*Z | head -n 1)"
+moose_here rollback "$(basename "$early")" > "$WORK/outs" 2>&1 < /dev/null || { cat "$WORK/outs"; exit 1; }
+check "going back to 0.15.2 gives port 443 back to caddy" "unshared && cmp -s '$WORK/unshared/compose.yaml' '$WORK/stack/compose.yaml'"
 
 echo "install test passed"

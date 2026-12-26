@@ -11,10 +11,10 @@ use crate::account::signin;
 use crate::error::ServerError;
 use crate::helpers;
 
-/// All of it or nothing; without it the server doesn't start. `domain`: this
-/// server's own.
-pub async fn settle(pool: &PgPool, domain: &str) -> Result<(), ServerError> {
-    let mut tx = pool.begin().await?;
+/// All of it or nothing; without it the server doesn't start. The time this
+/// version didn't run is added first to what waits (`helpers::begin`).
+pub async fn settle(pool: &PgPool) -> Result<(), ServerError> {
+    let mut tx = helpers::begin(pool).await?;
     let names: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM home_accounts
          WHERE name IN (SELECT name FROM password_requests UNION SELECT name FROM helper_sets
@@ -24,7 +24,7 @@ pub async fn settle(pool: &PgPool, domain: &str) -> Result<(), ServerError> {
     .fetch_all(&mut *tx)
     .await?;
     for name in names {
-        settle_one(&mut tx, &name, domain).await?;
+        settle_one(&mut tx, &name).await?;
     }
     // It knows no date for the devices it takes off, but the tables do.
     sqlx::query(
@@ -42,35 +42,12 @@ pub async fn settle(pool: &PgPool, domain: &str) -> Result<(), ServerError> {
     Ok(())
 }
 
-async fn settle_one(conn: &mut PgConnection, name: &str, domain: &str) -> Result<(), ServerError> {
+async fn settle_one(conn: &mut PgConnection, name: &str) -> Result<(), ServerError> {
     if way_in_was_shown(conn, name).await? {
         signin::way_in_shown(conn, name).await?;
     }
-    // One that is suspended can't stop them.
-    let suspended: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM home_accounts a JOIN helper_requests r USING (name)
-                        WHERE name = $1 AND a.suspended_at IS NOT NULL AND r.state <> 'ended')",
-    )
-    .bind(name)
-    .fetch_one(&mut *conn)
-    .await?;
-    if suspended {
-        helpers::end_requests(conn, name).await?;
-    }
-    let changed: Option<bool> = sqlx::query_scalar(
-        "SELECT s.recovery_key <> i.recovery_key OR s.identity_key <> a.identity_key
-                OR i.address <> a.name || '@' || $2
-         FROM helper_sets s JOIN home_accounts a USING (name)
-              JOIN identities i ON i.identity_key = a.identity_key
-         WHERE s.name = $1",
-    )
-    .bind(name)
-    .bind(domain)
-    .fetch_optional(&mut *conn)
-    .await?;
-    if changed == Some(true) {
-        helpers::forget(conn, name).await?;
-    }
+    // One that is suspended, or has other keys or another address by now.
+    helpers::settle(conn, name).await?;
     // What a device was given opens nothing any more.
     let replaced: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM helper_given g JOIN home_accounts a USING (name)

@@ -234,6 +234,7 @@ pub async fn after_restore(pool: &PgPool) -> Result<(), sqlx::Error> {
                     "moving the encryption groups' steps on after a restore; apps start the \
                      groups again by themselves"
                 );
+                crate::helpers::put_back(&mut connection).await?;
                 sqlx::raw_sql(MOVE_STEPS).execute(&mut *connection).await?;
             } else {
                 tracing::warn!(

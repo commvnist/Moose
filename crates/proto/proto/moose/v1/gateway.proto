@@ -1135,9 +1135,14 @@ message AttestationEvent {
 // on this server the answer is a VoiceToken, as before; where it is on
 // another, a CallTicket for that server (a server that doesn't run calls
 // for others answers as if `via` were empty).
+//
+// `sealed`: the app opens voice packets sent wholly sealed. The token then
+// says so to the others in the call (LiveKit's attribute `sealed`), who
+// send them so only once everyone there can open them.
 message JoinVoice {
   uint64 channel = 1;
   string via = 2;
+  bool sealed = 3;
 }
 
 // A CallTicket for `via`, which the device presents there

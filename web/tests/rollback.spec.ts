@@ -7,11 +7,14 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { closeSync, mkdirSync, openSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { expect, test, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
+import { expect as expects, test, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import config, { PORT } from "../playwright.config";
 import { watchConsole } from "./console";
 
 watchConsole();
+
+// What goes from server to server may take some seconds.
+const expect = expects.configure({ timeout: 30_000 });
 
 const HOSTS = { ra: PORT + 360, rb: PORT + 361 };
 test.use({
@@ -322,8 +325,6 @@ test("a server goes from 0.15.2 to this version and back, twice, and nobody on i
       await person(browser, "Pam", contexts),
       await person(browser, "Dot", contexts),
     ];
-    // So that she is offered notifications.
-    await contexts[0].grantPermissions(["notifications"], { origin: a.origin });
     // -- With 0.15.2: a password, a passkey, and a friend on another server.
     await founds(ada, a.setupLink("old"), "Quilting", "Ada");
     await founds(cleo, b.setupLink("old"), "Rook club", "Cleo");
@@ -445,7 +446,7 @@ test("a server goes from 0.15.2 to this version and back, twice, and nobody on i
         await stricter.getByRole("button", { name: "Done" }).click();
         await shutSettings(on);
       }
-      await expect(ada.getByRole("region", { name: "Notifications", exact: true })).toHaveCount(0);
+      await expect(ada.getByRole("region", { name: "Recovery key", exact: true })).toHaveCount(0);
       await expect(ada.locator(".me-open .status-mark.dnd")).toBeVisible();
     };
     const atHome = async () => {
@@ -453,7 +454,6 @@ test("a server goes from 0.15.2 to this version and back, twice, and nobody on i
       // Their names stand in its line, and open it.
       await region.locator("summary", { hasText: "Cleo" }).click();
       await expect(region.getByRole("list", { name: "Friends who can get you back in" }).getByRole("listitem")).toHaveCount(3);
-      await expect(region.getByText("counts from", { exact: false }).first()).toBeVisible();
       await shutSettings(ada);
     };
     /// Asks for a new password without the old one, from someone's settings.
@@ -471,6 +471,20 @@ test("a server goes from 0.15.2 to this version and back, twice, and nobody on i
     /// Ada's lists, as the server holds them.
     const lists = () => a.sql("SELECT item || ' ' || md5(ciphertext) FROM vault_items WHERE name = 'ada' AND item IN ('strict', 'helpers') ORDER BY item");
     let listed = "";
+    /// Ben and Dot chose friends too, whose yes to a new device waits.
+    const friendsAreAsked = () =>
+      a.sql(`
+        INSERT INTO helper_sets (name, set_id, needed, boxes, identity_key, recovery_key, address, asks_from)
+          SELECT o.name, decode(md5(o.name), 'hex'), needed, boxes, o.identity_key, i.recovery_key, i.address, now() - interval '1 second'
+          FROM helper_sets h, home_accounts o JOIN identities i USING (identity_key) WHERE h.name = 'ada' AND o.name IN ('ben', 'dot');
+        INSERT INTO helper_slots (name, slot, token_hash, answer_hash, answer, share)
+          SELECT o.name, slot, sha256(token_hash || o.set_id), sha256(answer_hash || o.set_id), answer, share
+          FROM helper_slots s, helper_sets o WHERE s.name = 'ada' AND o.name <> 'ada';
+        INSERT INTO helper_requests (name, id, set_id, state, key, site, wide, asked_at, waits_from)
+          SELECT name, sha256(set_id), set_id, 'waiting', sha256('key'), 'site', 'wide', now(), now()
+          FROM helper_sets WHERE name <> 'ada'`);
+    /// Whose friends stand, each with how far a request to them is.
+    const helped = () => a.sql("SELECT coalesce(string_agg(h.name || coalesce(' ' || state, ''), ', ' ORDER BY h.name), '') FROM helper_sets h LEFT JOIN helper_requests USING (name)");
     const meanwhile: Record<string, () => Promise<void>> = {
       async updated() {
         // Ada's sign-in is a week old, and gets its next token.
@@ -499,6 +513,7 @@ test("a server goes from 0.15.2 to this version and back, twice, and nobody on i
         a.sql("UPDATE home_accounts SET created_at = now() - interval '40 days'; UPDATE listed_devices SET listed_at = '-infinity'");
         await asksForPassword(region);
         await ada.getByRole("button", { name: "OK", exact: true }).click();
+        await expect(region.getByText("counts from", { exact: false }).first()).toBeVisible();
         await asksForPassword(await privacy(dot));
         await dot.getByRole("button", { name: "OK", exact: true }).click();
         await shutSettings(dot);
@@ -507,10 +522,8 @@ test("a server goes from 0.15.2 to this version and back, twice, and nobody on i
         await ada.locator(".me-open").click();
         await ada.getByRole("dialog", { name: "Your status" }).getByRole("radio", { name: /^Do not disturb/ }).check();
         await ada.keyboard.press("Escape");
-        // The question about notifications is answered once.
-        const offered = ada.getByRole("region", { name: "Notifications", exact: true });
-        for (const name of ["Your new password", "Your recovery key"]) await ada.getByRole("region", { name, exact: true }).getByRole("button", { name: "Later" }).click();
-        await offered.getByRole("button", { name: "No thanks" }).click();
+        // What she put off stays so.
+        for (const name of ["Your new password", "Recovery key"]) await ada.getByRole("region", { name, exact: true }).getByRole("button", { name: "Later" }).click();
         await settingsHold();
         await atHome();
         await expect.poll(lists).toMatch(/helpers .*\nstrict /);
@@ -521,12 +534,23 @@ test("a server goes from 0.15.2 to this version and back, twice, and nobody on i
         await expect(ada.locator(".me-open .status-mark.dnd")).toBeVisible();
         // Someone new, a new device by a password, one by a passkey, and
         // another PIN: all of it by 0.15.2 on what this version wrote.
+        friendsAreAsked();
+        expect(helped()).toBe("ada, ben waiting, dot waiting");
         const eve = (everyone.Eve = await person(browser, "Eve", contexts));
         await joins(eve, await inviteOf(ada), "Eve");
         const laptop = await person(browser, "Ben's laptop", contexts);
         await signsIn(laptop, a.origin, "ben");
         await expect(box(laptop)).toBeVisible();
         everyone["Ben's laptop"] = laptop;
+        // Dot replaces the recovery key that the friends would give back.
+        await dot.getByRole("button", { name: "Settings", exact: true }).click();
+        const account = dot.getByRole("dialog", { name: "Settings", exact: true });
+        await account.getByRole("button", { name: "Account", exact: true }).click();
+        await account.getByRole("button", { name: "Replace recovery key…" }).click();
+        await dot.getByRole("dialog", { name: "New recovery key" }).getByRole("button", { name: "Make a new key" }).click();
+        await dot.getByRole("dialog", { name: "Save your recovery key" }).getByRole("button", { name: "I've saved it" }).click();
+        await shutSettings(dot);
+        expect(helped()).toBe("ada, ben waiting, dot waiting");
         // Ada sets a password there while the one she asked for waits.
         await ada.getByRole("button", { name: "Settings", exact: true }).click();
         const hers = ada.getByRole("dialog", { name: "Settings", exact: true });
@@ -608,6 +632,9 @@ test("a server goes from 0.15.2 to this version and back, twice, and nobody on i
     const seen: string[] = ["at first"];
     for (const { name, server, app } of COURSE) {
       await Promise.all([a.run(server, app), b.run(server, app)]);
+      // Ben signed in with 0.15.2, and Dot's friends hold a key that is no
+      // more: made good before any app is answered.
+      if (name === "updated again") expect(helped()).toBe("ada, ben ended");
       // The app that was open goes on with the other server.
       await test.step(`${name}: the app still open`, async () => {
         await openChannel(ada, "general");
