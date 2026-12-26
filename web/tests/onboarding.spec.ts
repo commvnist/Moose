@@ -10,7 +10,7 @@ import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import AxeBuilder from "@axe-core/playwright";
 import { test, expect, type Browser, type BrowserContext, type Locator, type Page, type Route } from "@playwright/test";
-import { Encryption_Type, SignalResponse, type ParticipantInfo } from "@livekit/protocol";
+import { Encryption_Type, SignalRequest, SignalResponse, type ParticipantInfo } from "@livekit/protocol";
 import { DOMAIN_B, LIVEKIT_API_PORT, LIVEKIT_PORT, PEERS, PORT, PORT_B, originsOf } from "../playwright.config";
 import { P } from "../src/permissions";
 import { watchConsole } from "./console";
@@ -509,8 +509,10 @@ async function keepFrameKeys(page: Page) {
 }
 
 /// Which of `needles` the test LiveKit server's memory holds, read from
-/// /proc (the tests run as the user that started it).
-function inLiveKitMemory(needles: Buffer[]): boolean[] {
+/// /proc (the tests run as the user that started it). It lets others go on
+/// between its pieces: a page's signalling passes through this process, and a
+/// call whose signalling is silent for 15 s drops.
+async function inLiveKitMemory(needles: Buffer[]): Promise<boolean[]> {
   const pid = readdirSync("/proc").find((entry) => {
     if (!/^\d+$/.test(entry)) return false;
     try {
@@ -547,6 +549,7 @@ function inLiveKitMemory(needles: Buffer[]): boolean[] {
         needles.forEach((needle, i) => {
           if (!found[i] && view.includes(needle)) found[i] = true;
         });
+        await new Promise((done) => setImmediate(done));
         if (read < length) break;
       }
     }
@@ -903,6 +906,13 @@ test.describe.serial("a community from its setup link", () => {
   let goInvite: string;
   /// Erin's call signalling marks other members' tracks unencrypted.
   let unmark = false;
+  /// Whose signalling breaks as they next offer the call server a track.
+  let breaks: "owner" | "erin" | null = null;
+  const breaksNow = (who: "owner" | "erin", message: string | Buffer) => {
+    if (breaks !== who || typeof message === "string" || SignalRequest.fromBinary(new Uint8Array(message)).message.case !== "addTrack") return false;
+    breaks = null;
+    return true;
+  };
 
   test("the setup link founds the community with one passkey prompt", async ({ browser }) => {
     owner = (await person(browser)).page;
@@ -916,7 +926,7 @@ test.describe.serial("a community from its setup link", () => {
     await owner.routeWebSocket(/\/rtc/, (page) => {
       if (signalBlocked) return page.close();
       const server = page.connectToServer();
-      page.onMessage((message) => server.send(message));
+      page.onMessage((message) => (breaksNow("owner", message) ? page.close() : server.send(message)));
       server.onMessage((message) => page.send(message));
     });
     await owner.addInitScript(() => {
@@ -1037,7 +1047,7 @@ test.describe.serial("a community from its setup link", () => {
     await cuttable(erin);
     await erin.routeWebSocket(/\/rtc/, (page) => {
       const server = page.connectToServer();
-      page.onMessage((message) => server.send(message));
+      page.onMessage((message) => (breaksNow("erin", message) ? page.close() : server.send(message)));
       server.onMessage((message) => {
         if (!unmark || typeof message === "string") return page.send(message);
         const response = SignalResponse.fromBinary(new Uint8Array(message));
@@ -2925,6 +2935,19 @@ test.describe.serial("a community from its setup link", () => {
     await expect(erin.getByRole("region", { name: "Video" })).toHaveCount(0, { timeout: 30_000 });
     await expect.poll(audible, { timeout: 30_000 }).toBe(1);
 
+    // Where the connection breaks as she shares, nothing is wrong with her
+    // screen: she is told what happened, and one press shares it.
+    breaks = "owner";
+    await share.click();
+    await expect(ownerBar).toContainText("The call dropped, so your screen isn't shared.", { timeout: 30_000 });
+    await expect(ownerBar).toContainText("Connected", { timeout: 30_000 });
+    await screen(owner, "19a-share-dropped");
+    await ownerBar.getByRole("button", { name: "Share again" }).click();
+    await expect.poll(audible, { timeout: 30_000 }).toBe(2);
+    await expect(ownerBar.getByRole("alert")).toHaveCount(0);
+    await share.click();
+    await expect.poll(audible, { timeout: 30_000 }).toBe(1);
+
     // The call server never holds a frame key: none of the keys either
     // browser gave LiveKit is anywhere in the LiveKit server's memory, as
     // bytes, hex, base64 or base64url, though its own API secret is.
@@ -2932,7 +2955,7 @@ test.describe.serial("a community from its setup link", () => {
     const keys = [...new Set((await Promise.all(frameKeys)).flat())].map((hex) => Buffer.from(hex, "hex"));
     expect(keys.length).toBeGreaterThanOrEqual(4);
     const forms = keys.flatMap((key) => [key, ...(["hex", "base64", "base64url"] as const).map((form) => Buffer.from(key.toString(form)))]);
-    const [secret, ...held] = inLiveKitMemory([Buffer.from("e2e-livekit-secret-of-at-least-32-characters"), ...forms]);
+    const [secret, ...held] = await inLiveKitMemory([Buffer.from("e2e-livekit-secret-of-at-least-32-characters"), ...forms]);
     expect(secret).toBe(true);
     expect(held.filter(Boolean)).toHaveLength(0);
 
@@ -3017,9 +3040,13 @@ test.describe.serial("a community from its setup link", () => {
     // Back in touch, her device learns she may no longer join.
     await expect(erin.getByRole("button", { name: "Join Lounge" })).toBeDisabled({ timeout: 30_000 });
     await connect("Default");
+    // Her connection breaks as her microphone starts: she isn't left muted.
+    breaks = "erin";
     await erin.getByRole("button", { name: "Join Lounge" }).click();
     await expect(erin.getByRole("region", { name: "Call" })).toContainText("Connected", { timeout: 30_000 });
     await expect(inLounge(owner).locator("li.speaking", { hasText: "Erin" })).toBeVisible({ timeout: 30_000 });
+    expect(breaks).toBe(null);
+    await expect(erin.getByRole("button", { name: "Mute" })).toHaveAttribute("aria-pressed", "false");
 
     // Deafened, Erin plays nothing and is muted too; undeafened, her
     // microphone is back as it was.
@@ -10275,6 +10302,24 @@ test("a device linked by another finds a whole older vault", async ({ browser })
   }
 });
 
+/// What `page`'s worker says when it is asked for another code of the link
+/// it shows, which the page itself never does.
+const anotherCode = (page: Page) =>
+  page.workers()[0].evaluate(
+    () =>
+      new Promise<string>((done) => {
+        const scope = self as unknown as { postMessage: (m: unknown) => void };
+        const post = scope.postMessage.bind(self);
+        scope.postMessage = (m) => {
+          const { id, reply } = m as { id?: number; reply?: { ok: boolean; message?: string } };
+          if (id === -7) done(reply!.message ?? "another code");
+          else post(m);
+        };
+        dispatchEvent(new MessageEvent("message", { data: { id: -7, request: { op: "linkCode" } } }));
+        setTimeout(() => done("no answer"), 10_000);
+      }),
+  );
+
 /// Has `signedIn` send its account to `other`, which shows a link under
 /// "Use a signed-in device" in `where`.
 async function links(other: Page, where: Page | Locator, signedIn: Page) {
@@ -10285,6 +10330,8 @@ async function links(other: Page, where: Page | Locator, signedIn: Page) {
   const dialog = signedIn.getByRole("dialog", { name: "Link a device" });
   const code = other.locator(".link-code");
   await expect(code).toHaveText(/^\d{6}$/, { timeout: 30_000 });
+  // A second one would be another guess at the first.
+  expect(await anotherCode(other)).toBe("Start linking again.");
   await dialog.getByLabel("Code shown on the new device").fill((await code.textContent())!);
   await dialog.getByRole("button", { name: "Link device" }).click();
   await expect(dialog.getByRole("status")).toHaveText("Now press Sign in on the new device.", { timeout: 30_000 });

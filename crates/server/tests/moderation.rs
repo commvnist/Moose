@@ -961,7 +961,7 @@ async fn a_repeat_of_a_deleted_message_is_answered_beside_the_sweep_until_its_ma
             .unwrap()
     };
     assert_eq!(marks().await, 1);
-    sqlx::query("UPDATE deleted_sends SET deleted_at = now() - interval '91 days'")
+    sqlx::query("UPDATE deleted_sends SET deleted_at = now() - interval '181 days'")
         .execute(&server.pool)
         .await
         .unwrap();

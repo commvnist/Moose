@@ -26,7 +26,7 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use crate::App;
 use crate::account::{
     Failure, bearer_hash, check_name, check_order, decode_b64, lock_account, network_hash,
-    signed_in, tell_account,
+    signed_in, signin, tell_account,
 };
 use crate::community;
 use crate::error::ServerError;
@@ -85,14 +85,8 @@ pub struct SetPut {
     pub order: String,
 }
 
-/// `PUT /v1/account/helpers`: this set takes the place of any other, by the
-/// recovery key's order. Requests under way end.
-pub async fn put(
-    extract::State(app): extract::State<Arc<App>>,
-    headers: HeaderMap,
-    Json(body): Json<SetPut>,
-) -> Result<StatusCode, Failure> {
-    let name = signed_in(&app.pool, &headers).await?;
+/// The set that `body` holds, and how many of it must agree.
+pub(crate) fn set_of(body: &SetPut) -> Result<(HelperSet, usize), Failure> {
     let slots = body.slots.iter().map(|slot| {
         Ok(Slot {
             token_hash: bytes(&slot.token)?,
@@ -107,11 +101,20 @@ pub async fn put(
         boxes: decode_b64(&body.boxes)?,
     };
     let needed = helpers::majority(set.slots.len()).filter(|_| set.is_whole());
-    let Some(needed) = needed else {
-        return Err(Failure::malformed());
-    };
+    Ok((set, needed.ok_or_else(Failure::malformed)?))
+}
+
+/// `PUT /v1/account/helpers`: this set takes the place of any other, by the
+/// recovery key's order. Requests under way end.
+pub async fn put(
+    extract::State(app): extract::State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<SetPut>,
+) -> Result<StatusCode, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    let (set, needed) = set_of(&body)?;
     let session = bearer_hash(&headers)?;
-    let mut tx = app.pool.begin().await?;
+    let mut tx = begin(&app.pool).await?;
     lock_account(&mut tx, &name, &headers).await?;
     let order = RecoveryOrder::Helpers(&set.digest());
     check_order(&app, &mut tx, &name, order, &body.order, &session).await?;
@@ -177,7 +180,7 @@ pub async fn get(
     headers: HeaderMap,
 ) -> Result<Json<Helpers>, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
-    let mut tx = app.pool.begin().await?;
+    let mut tx = begin(&app.pool).await?;
     let set = settled(&mut tx, &name).await?;
     let gives_at: Option<i64> = sqlx::query_scalar(
         "SELECT extract(epoch FROM min(waits_from) + make_interval(days => $2))::bigint
@@ -254,7 +257,7 @@ pub async fn drop(
     let name = signed_in(&app.pool, &headers).await?;
     let id: helpers::SetId = bytes(&body.set)?;
     let session = bearer_hash(&headers)?;
-    let mut tx = app.pool.begin().await?;
+    let mut tx = begin(&app.pool).await?;
     lock_account(&mut tx, &name, &headers).await?;
     if settled(&mut tx, &name)
         .await?
@@ -309,7 +312,7 @@ pub async fn undo(
     headers: HeaderMap,
 ) -> Result<StatusCode, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
-    let mut tx = app.pool.begin().await?;
+    let mut tx = begin(&app.pool).await?;
     lock_account(&mut tx, &name, &headers).await?;
     settled(&mut tx, &name).await?;
     for undone in [
@@ -330,7 +333,7 @@ pub async fn stop(
     headers: HeaderMap,
 ) -> Result<StatusCode, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
-    let mut tx = app.pool.begin().await?;
+    let mut tx = begin(&app.pool).await?;
     lock_account(&mut tx, &name, &headers).await?;
     end_requests(&mut tx, &name).await?;
     tx.commit().await?;
@@ -418,7 +421,7 @@ pub async fn ask(
     .fetch_one(&app.pool)
     .await?;
     if told {
-        let mut tx = app.pool.begin().await?;
+        let mut tx = begin(&app.pool).await?;
         let set = settled(&mut tx, &name).await?;
         let answer = said(&mut tx, &name, &id, set.as_ref()).await?;
         tx.commit().await?;
@@ -556,7 +559,7 @@ pub async fn take_requests(app: Arc<App>) {
 /// and it wasn't made before they were the ones it is for.
 async fn keep(app: &App, request: &Arrived) -> Result<(), Failure> {
     let Arrived { name, id, .. } = request;
-    let mut tx = app.pool.begin().await?;
+    let mut tx = begin(&app.pool).await?;
     // Somebody busy with one account doesn't keep the others waiting.
     sqlx::query("SET LOCAL lock_timeout = '1s'")
         .execute(&mut *tx)
@@ -680,7 +683,7 @@ pub async fn look(
     if !is_slot(&app.pool, "token_hash", &name, &token).await? {
         return Ok(Json(Looked::default()));
     }
-    let mut tx = app.pool.begin().await?;
+    let mut tx = begin(&app.pool).await?;
     let set = settled(&mut tx, &name).await?;
     let slot: Option<(i16, Vec<u8>)> =
         sqlx::query_as("SELECT slot, answer FROM helper_slots WHERE name = $1 AND token_hash = $2")
@@ -774,7 +777,7 @@ async fn answering(
     if !is_slot(&app.pool, "answer_hash", &name, &answer).await? {
         return Err(over());
     }
-    let mut tx = app.pool.begin().await?;
+    let mut tx = begin(&app.pool).await?;
     let set = settled(&mut tx, &name).await?.ok_or_else(over)?;
     let found: Option<(i16, String)> = sqlx::query_as(
         "SELECT s.slot, r.state FROM helper_slots s JOIN helper_requests r USING (name)
@@ -1194,6 +1197,53 @@ const ASKED: &str = "friends";
 pub(crate) const GIVEN: &str = "friends-given";
 const CHANGED: &str = "friends-changed";
 
+/// Each transaction here begins so. What waits for the account's devices to
+/// stop it waits longer where the server didn't run, and that is made up for
+/// before anything is taken as due.
+async fn begin(pool: &PgPool) -> Result<Transaction<'static, Postgres>, ServerError> {
+    signin::alive_now(pool).await?;
+    Ok(pool.begin().await?)
+}
+
+/// Where this server didn't run for longer than `missed`: 7 days that began
+/// before are longer by the time since, as nobody could stop anything.
+pub(crate) async fn wait_longer(
+    tx: &mut PgConnection,
+    missed: Duration,
+) -> Result<(), ServerError> {
+    let missed = missed.as_secs_f64();
+    let off: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM server_alive WHERE now() - at > make_interval(secs => $1))",
+    )
+    .bind(missed)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !off {
+        return Ok(());
+    }
+    // The sets first, as in `settled`.
+    sqlx::query("SELECT 1 FROM helper_sets ORDER BY name FOR UPDATE")
+        .execute(&mut *tx)
+        .await?;
+    for sql in [
+        "UPDATE helper_sets SET drops_at = drops_at
+             + (now() - GREATEST(at, drops_at - make_interval(days => $1)))
+         FROM server_alive WHERE drops_at IS NOT NULL",
+        "UPDATE helper_slots SET drops_at = drops_at
+             + (now() - GREATEST(at, drops_at - make_interval(days => $1)))
+         FROM server_alive WHERE drops_at IS NOT NULL",
+    ] {
+        sqlx::query(sql).bind(WAIT_DAYS).execute(&mut *tx).await?;
+    }
+    sqlx::query(
+        "UPDATE helper_requests SET waits_from = waits_from + (now() - GREATEST(at, waits_from))
+         FROM server_alive WHERE state = 'waiting'",
+    )
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
 struct Set {
     id: helpers::SetId,
     needed: i16,
@@ -1337,7 +1387,7 @@ pub async fn expire(pool: &PgPool) -> Result<(), ServerError> {
     .fetch_all(pool)
     .await?;
     for name in names {
-        let mut tx = pool.begin().await?;
+        let mut tx = begin(pool).await?;
         match settled(&mut tx, &name).await {
             Ok(_) => tx.commit().await?,
             Err(e) => {
