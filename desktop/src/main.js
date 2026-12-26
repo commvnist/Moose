@@ -938,6 +938,8 @@ if (!app.requestSingleInstanceLock()) {
       webPreferences: PAGE,
     });
     win.on("show", () => (updates ? updates.tell() : tellUpdate()));
+    // One that ended twice while hidden (`pageEnded`) isn't waited for any longer.
+    win.on("show", () => win?.webContents.isCrashed() && win.webContents.reload());
     win.webContents.on("render-process-gone", (_event, { reason }) => pageEnded(reason));
     win.webContents.on("did-start-navigation", ({ isMainFrame, isSameDocument }) => {
       if (isMainFrame && !isSameDocument) restartable = busy = null;

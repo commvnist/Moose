@@ -83,6 +83,25 @@ test("a page whose process ended is loaded anew, and asked about when it goes on
   await app.close();
 });
 
+test("a page that ended twice in the tray is there again once the window is opened", async () => {
+  const { app } = await launch(home({ closeToTray: true }));
+  await expect.poll(() => seen(app)).toBe(true);
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
+  const page = () =>
+    app.evaluate(({ BrowserWindow }) => {
+      const contents = BrowserWindow.getAllWindows()[0].webContents;
+      return contents.isCrashed() ? 0 : contents.getOSProcessId();
+    });
+  const first = await page();
+  await app.evaluate((_electron, id) => void process.kill(id, "SIGKILL"), first);
+  await expect.poll(async () => ![0, first].includes(await page())).toBe(true);
+  await app.evaluate((_electron, id) => void process.kill(id, "SIGKILL"), await page());
+  await expect.poll(page).toBe(0);
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].show());
+  await expect.poll(page).not.toBe(0);
+  await app.close();
+});
+
 test("the window goes with the theme chosen in the page, also from its next start on", async () => {
   const dir = home();
   const first = await launch(dir);
