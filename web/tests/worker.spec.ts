@@ -23,6 +23,7 @@ const ALONE = `
 globalThis.sockets = [];
 globalThis.fetch = () => Promise.reject(new TypeError("offline"));
 globalThis.WebSocket = class {
+  static CONNECTING = 0;
   static OPEN = 1;
   readyState = 0;
   bufferedAmount = 0;
@@ -2650,6 +2651,27 @@ test("joining is tried again while many join from one network, and ends at once 
   await expect
     .poll(joined)
     .toEqual(["Too many people are joining from your network at the moment. Try again in a few minutes.", "JOIN_WAITED"]);
+});
+
+test("a join begun again as the network changed doesn't speak of others joining", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  await app.worker.evaluate((host) => {
+    const g = globalThis as any;
+    g.fetch = async () => new Response("card");
+    g.inside.serve({ op: "join", host, inviteCode: "code" }).catch(() => undefined);
+  }, HUB);
+  await expect.poll(() => connections(app, HUB)).toBe(1);
+  const closed = await app.worker.evaluate((host) => {
+    const g = globalThis as any;
+    dispatchEvent(new Event("online"));
+    const socket = g.sockets.findLast((s: any) => s.host === host);
+    socket.onclose({ code: 1006, reason: "" });
+    return socket.closed === true;
+  }, HUB);
+  expect(closed).toBe(true);
+  await expect.poll(() => connections(app, HUB), { timeout: 10_000 }).toBe(2);
+  expect(await app.worker.evaluate((host) => (globalThis as any).inside.conns.get(host).screen.joinWaits ?? null, HUB)).toBe(null);
 });
 
 test("a join closed for those signing in from everywhere says the server is busy, not that many join from the network", async ({

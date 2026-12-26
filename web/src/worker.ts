@@ -595,6 +595,8 @@ async function lookForDoor(c: Conn) {
 
 /// The connections closed to hear a door (`hearDoorSoon`).
 const closedForDoor = new WeakSet<WebSocket>();
+/// Those closed as the network changed while they were being made.
+const closedAnew = new WeakSet<WebSocket>();
 /// How long after joining that is, so that what joining sends is through.
 const HEAR_DOOR_MS = 2_000;
 
@@ -2720,7 +2722,7 @@ function connect(c: Conn) {
       // Closed to make room for others signing in, from anywhere: the
       // server is busy, not this network.
       const busy = closed.code === 1013 && !OWN_NETWORK.test(closed.reason);
-      void keepJoining(c, c.joining, busy);
+      void keepJoining(c, c.joining, busy, closedAnew.has(ws));
       return;
     }
     if (closedUnstored.has(ws) || closedForDoor.has(ws)) {
@@ -2768,8 +2770,9 @@ function connect(c: Conn) {
 /// uneven, growing waits: as many join behind one address as open a link
 /// together, and it takes a few at a time. One that isn't there is not.
 /// `busy`: it closed the connection for those signing in from everywhere,
-/// not for this network's.
-async function keepJoining(c: Conn, joining: NonNullable<Conn["joining"]>, busy: boolean) {
+/// not for this network's. `anew`: the app closed it itself, so nobody else is
+/// in the way.
+async function keepJoining(c: Conn, joining: NonNullable<Conn["joining"]>, busy: boolean, anew: boolean) {
   // Where too many are signing in at once it refuses the connection, which
   // looks here as if it were away: its card tells the two apart.
   const there = c.turnedAway || busy || (await isThere(c.host));
@@ -2784,7 +2787,7 @@ async function keepJoining(c: Conn, joining: NonNullable<Conn["joining"]>, busy:
         : "Too many people are joining from your network at the moment. Try again in a few minutes.",
       "JOIN_WAITED",
     );
-  c.screen.joinWaits = busy ? `${serverName(c.host)} is busy. Trying again…` : "Many people are joining from your network. Trying again…";
+  if (!anew) c.screen.joinWaits = busy ? `${serverName(c.host)} is busy. Trying again…` : "Many people are joining from your network. Trying again…";
   c.retryTimer = setTimeout(() => connect(c), c.backoff * (0.5 + Math.random()));
   c.backoff = Math.min(c.backoff * 1.5, 10_000);
   push();
@@ -10298,6 +10301,7 @@ function networkBack() {
       if (c.socket.readyState !== WebSocket.CONNECTING) continue;
       // Begun on the network that is gone, it could take minutes to fail.
       c.backoff = 1000;
+      closedAnew.add(c.socket);
       c.socket.close();
       continue;
     }
