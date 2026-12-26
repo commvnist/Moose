@@ -251,6 +251,33 @@ async fn followed_from(server: &TestServer, space: u64) -> Option<String> {
         .unwrap()
 }
 
+/// A failover that is stored is answered as taken, though the database
+/// failed just after.
+#[tokio::test]
+async fn a_failover_taken_is_answered_so_though_the_database_failed_just_after() {
+    let (all, cut) = three().await;
+    let b = &all[1];
+    let Split {
+        chat,
+        mut at_b_bob,
+        at_b,
+        ..
+    } = split_conversation(&all).await;
+    cut.send_replace(true);
+    at_b_bob.open_space(at_b).await.unwrap();
+    until_out_of_reach(b, at_b).await;
+    let moved = failover_entry(&mut at_b_bob, &chat.bob, B, at_b).await;
+    fail_after_landing(b).await;
+    let taken = at_b_bob.submit(moved).await;
+    sqlx::query("ALTER TABLE away RENAME TO governance_log")
+        .execute(&b.pool)
+        .await
+        .expect("the database failed once the failover was stored");
+    taken.unwrap();
+    let entry = at_b_bob.entry(&chat.bob.identity, invite(b"at b")).await;
+    at_b_bob.submit(entry).await.unwrap();
+}
+
 #[tokio::test]
 async fn a_conversation_cut_off_from_its_hub_fails_over_and_the_old_hub_gives_way_once_back() {
     let (all, cut) = three().await;

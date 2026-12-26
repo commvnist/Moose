@@ -188,6 +188,19 @@ pub async fn until<F: std::future::Future<Output = bool>>(
     }
 }
 
+/// Takes `server`'s log away, as `away`, with the next conversation that
+/// lands there: the first thing read after it fails.
+pub async fn fail_after_landing(server: &TestServer) {
+    for fails in [
+        "CREATE FUNCTION fail() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN ALTER TABLE governance_log RENAME TO away; RETURN NULL; END $$",
+        "CREATE CONSTRAINT TRIGGER fail AFTER UPDATE ON spaces DEFERRABLE INITIALLY DEFERRED
+         FOR EACH ROW WHEN (NEW.landed AND NOT OLD.landed) EXECUTE FUNCTION fail()",
+    ] {
+        sqlx::query(fails).execute(&server.pool).await.unwrap();
+    }
+}
+
 pub fn stop(server: &mut TestServer) {
     let _ = server.stop.take().unwrap().send(());
     server.task.abort();

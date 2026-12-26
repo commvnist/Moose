@@ -545,14 +545,7 @@ async fn a_landed_conversation_opens_though_the_database_failed_just_after() {
     let id = until_kept(&mut bob, A, chat.space, &chat.root).await;
     let ready = until_ready_to_move(&mut bob, A, chat.space, &chat.root).await;
     assert_eq!(ready, id);
-    for fails in [
-        "CREATE FUNCTION fail() RETURNS trigger LANGUAGE plpgsql AS
-         $$ BEGIN ALTER TABLE governance_log RENAME TO away; RETURN NULL; END $$",
-        "CREATE CONSTRAINT TRIGGER fail AFTER UPDATE ON spaces DEFERRABLE INITIALLY DEFERRED
-         FOR EACH ROW WHEN (NEW.landed AND NOT OLD.landed) EXECUTE FUNCTION fail()",
-    ] {
-        sqlx::query(fails).execute(&b.pool).await.unwrap();
-    }
+    fail_after_landing(b).await;
     move_there(&mut chat.at_a_alice, &chat.alice, B, id).await;
     until("the replica landing", || async {
         sqlx::query_scalar("SELECT to_regclass('away') IS NOT NULL")
