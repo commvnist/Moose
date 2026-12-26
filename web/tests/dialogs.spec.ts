@@ -505,6 +505,23 @@ test("an error in one of the worker's jobs doesn't fail the others", async ({ pa
   await logged;
 });
 
+test("a conversation opens by a press on it though the list is sorted anew meanwhile", async ({ page }) => {
+  const [bea, cho] = ["Bea", "Cho"].map((name) => ({ key: name, kind: "group", name, unread: false, mentions: 0, muted: false, other: null, blocked: null, gone: false }));
+  const listed = (...conversations: unknown[]) => ({ ...screen.home!, conversations }) as Screen["home"];
+  await open(page, { home: listed(bea, cho) });
+  await page.workers()[0].evaluate(() => postMessage({ type: "screen", change: { set: { atHome: true } } }));
+  const rows = page.getByRole("navigation", { name: "Conversations" }).getByRole("list").last().getByRole("button");
+  await expect(rows).toHaveText([/Bea/, /Cho/]);
+  const at = (await rows.first().boundingBox())!;
+  await page.mouse.move(at.x + at.width / 2, at.y + at.height / 2);
+  await page.mouse.down();
+  await page.workers()[0].evaluate((home) => postMessage({ type: "screen", change: { set: { home } } }), listed({ ...cho, unread: true }, bea));
+  await expect(page.locator(".channel.unread")).toHaveText(/Cho/);
+  await page.mouse.up();
+  await expect.poll(() => page.workers()[0].evaluate(() => (self as any).whole.filter((r: any) => r.op === "home"))).toEqual([{ op: "home", conversation: "Bea" }]);
+  await expect(rows).toHaveText([/Cho/, /Bea/]);
+});
+
 test("someone whose scanned code didn't match can't be marked as verified", async ({ page }) => {
   await page.addInitScript(() => {
     (globalThis as any).BarcodeDetector = class {
