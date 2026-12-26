@@ -1417,6 +1417,48 @@ for (const [what, drops] of [["a message is kept", null], ["a lock is set", true
   });
 }
 
+test("the whole account isn't read for each message kept or queued beside it, but where another tab saved it", async ({ tab }) => {
+  const page = await tab();
+  await page.evaluate(async () => {
+    const g = globalThis as any;
+    await store.save({ an: "account" }, []);
+    g.kept = await store.openHistory(() => {});
+    g.reads = 0;
+    const get = IDBObjectStore.prototype.get;
+    IDBObjectStore.prototype.get = function (name) {
+      if (name === "account") g.reads++;
+      return get.call(this, name);
+    };
+  });
+  const receive = (id: number) =>
+    page.evaluate(
+      async ([place, m]) => {
+        const g = globalThis as any;
+        g.reads = 0;
+        g.kept.keep(place, m);
+        await store.onDisk();
+        // Written to the history as well, and no longer beside the account.
+        await g.kept.newest(place, 1);
+        const queued = await store.saveQueued([{ place: "here", text: "queued" }]);
+        return { queued, reads: g.reads };
+      },
+      [place, message(id, "one")] as const,
+    );
+  expect(await receive(1)).toEqual({ queued: true, reads: 0 });
+  expect(await receive(2)).toEqual({ queued: true, reads: 0 });
+  const other = await tab();
+  await other.evaluate(async () => {
+    await store.load();
+    await store.save({ another: "account" }, []);
+  });
+  const after = await receive(3);
+  expect(after.queued).toBe(false);
+  expect(after.reads).toBeGreaterThan(0);
+  expect(await other.evaluate(async () => [await store.load(), await store.loadQueued()])).toEqual([{ another: "account" }, []]);
+  await page.evaluate(() => store.save({ an: "account" }, []));
+  expect(await receive(4)).toEqual({ queued: true, reads: 0 });
+});
+
 test("an account forgotten leaves none of the messages waiting beside it", async ({ tab }) => {
   const page = await tab();
   const waiting = await page.evaluate(
@@ -1427,7 +1469,7 @@ test("an account forgotten leaves none of the messages waiting beside it", async
       await new Function(`return (${holdHistory})()`)();
       history.keep(place, m);
       await store.onDisk();
-      const before = (await is.records("unkept")).length;
+      const before = (await is.records("unkept+")).length;
       // The messages' own database stays held, so this doesn't end.
       void store.forget();
       return before;

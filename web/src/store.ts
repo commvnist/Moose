@@ -1204,7 +1204,8 @@ export class Store {
   private parts: { name: string; weight: number }[] = [];
   private besideWeight = 0;
   private partsOverflowed = false;
-  /// The mark of the account saved last while `UNKEPT` goes with it.
+  /// The mark of the account saved last while `UNKEPT` with messages goes
+  /// with it.
   private carrying: string | null = null;
   /// Throws where the disk has no room to seal everything here again beside
   /// what is there (`NoRoom` with `took`), with nothing changed yet;
@@ -2109,7 +2110,8 @@ export class Store {
       const unkept = (this.held ?? this.history)?.unwritten() ?? [];
       const [sealed, rest, device] = await Promise.all([
         seal(this.key!, saved),
-        unkept.length > 0 ? seal(this.key!, unkept) : null,
+        // Also when there are none: `nowSaved` goes by it.
+        seal(this.key!, unkept),
         deviceMark(saved),
       ]);
       this.device = device;
@@ -2122,8 +2124,7 @@ export class Store {
         if (!this.signIn) s.put(signIn, SIGN_IN);
         if (queued) s.put(queued, QUEUED[name]);
         else s.delete(QUEUED[name]);
-        if (rest) s.put({ ...rest, of: mark(sealed) } satisfies Unkept, UNKEPT[at]);
-        else s.delete(UNKEPT[at]);
+        s.put({ ...rest, of: mark(sealed) } satisfies Unkept, UNKEPT[at]);
         // All of them are in what goes with it now.
         for (const name of UNKEPT) s.delete(since(name));
         this.besideWeight = unkept.reduce((sum, each) => sum + weight(each), 0);
@@ -2135,9 +2136,9 @@ export class Store {
       this.epoch = epoch;
       this.signIn = signIn;
       this.saved = mark(sealed);
-      this.carrying = rest && this.saved;
+      this.carrying = unkept.length > 0 ? this.saved : null;
       // Written meanwhile: nothing else would bring it up to date.
-      if (rest && this.history?.unwritten().length === 0) void this.history.follow();
+      if (this.carrying && this.history?.unwritten().length === 0) void this.history.follow();
     });
   }
 
@@ -2148,26 +2149,38 @@ export class Store {
     await this.exclusive(async () => {
       const of = this.carrying;
       if (!of) return;
-      const name = this.account();
-      const at = ACCOUNT.indexOf(name);
+      const at = ACCOUNT.indexOf(this.account());
       const unkept = (this.held ?? this.history)?.unwritten() ?? [];
-      const rest = unkept.length > 0 ? await seal(this.key!, unkept) : null;
-      await this.guarded(this.lock?.generation ?? null, (s) => {
-        const account = s.get(name);
-        account.onsuccess = () => {
+      const rest = await seal(this.key!, unkept);
+      await this.guarded(this.lock?.generation ?? null, (s) =>
+        this.nowSaved(s, (now) => {
           // Another tab's save brought its own.
-          if (!account.result || mark(account.result as Sealed) !== of) return;
-          if (rest) s.put({ ...rest, of } satisfies Unkept, UNKEPT[at]);
-          else s.delete(UNKEPT[at]);
+          if (now !== of) return;
+          s.put({ ...rest, of } satisfies Unkept, UNKEPT[at]);
           for (const name of UNKEPT) s.delete(since(name));
           this.besideWeight = unkept.reduce((sum, each) => sum + weight(each), 0);
           this.parts = [];
           this.partsOverflowed = false;
-        };
-        return account;
-      });
-      if (!rest) this.carrying = null;
+        }),
+      );
+      if (unkept.length === 0) this.carrying = null;
     });
+  }
+
+  /// Gives `then` the mark of the account as it is on the disk now, null
+  /// where there is none. The account holds megabytes in a large community,
+  /// and reading it for its mark takes a slow device longer than all else a
+  /// message does. While what this tab's last save put beside it stands, no
+  /// other save came after: each puts its own there, or deletes it.
+  private nowSaved(s: IDBObjectStore, then: (of: string | null) => void): IDBRequest {
+    const name = this.account();
+    const beside = s.get(UNKEPT[ACCOUNT.indexOf(name)]) as IDBRequest<Unkept | undefined>;
+    beside.onsuccess = () => {
+      if (this.saved !== null && beside.result?.of === this.saved) return then(this.saved);
+      const account = s.get(name) as IDBRequest<Sealed | undefined>;
+      account.onsuccess = () => then(account.result ? mark(account.result) : null);
+    };
+    return beside;
   }
 
   /// Writes what the history was just handed beside the account on the
@@ -2185,12 +2198,10 @@ export class Store {
         if (parts.length === 0 || !this.key) return;
         const beside = `${this.account() === ACCOUNT[0] ? UNKEPT[0] : UNKEPT[1]}${SINCE}`;
         const sealed = await seal(this.key, parts);
-        await this.guarded(this.lock?.generation ?? null, (s) => {
-          const account = s.get(this.account());
+        await this.guarded(this.lock?.generation ?? null, (s) => this.nowSaved(s, (of) => {
+          if (of === null) return;
           const last = s.openKeyCursor(since(beside.slice(0, -1)), "prev");
           last.onsuccess = () => {
-            if (!account.result) return;
-            const of = mark(account.result as Sealed);
             const name = `${beside}${String(last.result ? Number(String(last.result.key).slice(beside.length)) + 1 : 0).padStart(12, "0")}`;
             s.put({ ...sealed, of } satisfies Unkept, name);
             this.carrying ??= of;
@@ -2209,8 +2220,7 @@ export class Store {
               console.error(`moose: messages received wait beside the account past ${UNWRITTEN_MAX} characters with no save of it; the oldest ${gone} parts went, and more go until it is saved`);
             }
           };
-          return account;
-        });
+        }));
       }).catch((error: unknown) => {
         // The next save of the account takes them.
         if (!(error instanceof StaleKey)) console.error("moose: messages just received weren't written beside the account:", error);
@@ -2242,14 +2252,12 @@ export class Store {
       const queued = await seal(this.key!, { after, texts } satisfies Beside);
       let written = false;
       await this.guarded(this.lock?.generation ?? null, (s) => {
-        const read = s.get(name);
-        read.onsuccess = () => {
-          if (!read.result || mark(read.result as Sealed) !== after) return;
+        return this.nowSaved(s, (now) => {
+          if (now !== after) return;
           written = true;
           s.put(queued, QUEUED[name]);
           put(s);
-        };
-        return read;
+        });
       });
       return written;
     });
