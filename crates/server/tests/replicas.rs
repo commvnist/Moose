@@ -1402,7 +1402,7 @@ async fn a_replica_lands_where_its_conversation_moved_though_the_old_hub_is_gone
         match bob.submit(entry).await {
             Err(e) if code(&e) == ErrorCode::SpaceMoving => {
                 assert!(started.elapsed() < Duration::from_secs(60), "{e:?}");
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
             taken => {
                 taken.unwrap();

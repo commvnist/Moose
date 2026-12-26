@@ -13215,8 +13215,11 @@ test.describe.serial("reading and writing in a busy channel", () => {
     // The list is as long as the whole history from the start: its top is
     // the first message, which loads once it is gone to.
     const wasFirst = general(owner).getByText("note 1", { exact: true });
-    await general(owner).evaluate((el) => (el.scrollTop = 0));
-    await expect(wasFirst).toBeInViewport({ timeout: 30_000 });
+    // Again where the list was still being put to its end, just loaded.
+    await expect(async () => {
+      await general(owner).evaluate((el) => (el.scrollTop = 0));
+      await expect(wasFirst).toBeInViewport({ timeout: 5_000 });
+    }).toPass({ timeout: 30_000 });
     expect(await atEnd(owner)).toBe(false);
 
     // A message arriving meanwhile doesn't move the list; a bar offers it.

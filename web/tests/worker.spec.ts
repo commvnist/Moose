@@ -537,6 +537,7 @@ test("a picture sent is shown and kept without being fetched, and goes with its 
       };
     });
   const one = await tab(context);
+  await says(one, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
   await counting(one);
   const sent = await one.worker.evaluate(async (room) => {
     const { inside } = globalThis as any;
@@ -583,6 +584,7 @@ test("a picture sent is shown and kept without being fetched, and goes with its 
 test("a photo goes without its hidden data unless that is unticked, and one that can't be read waits for that", async ({ context }) => {
   await device(context);
   const one = await tab(context);
+  await says(one, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
   const went = await one.worker.evaluate(async (room) => {
     const g = globalThis as any;
     const { inside } = g;
@@ -668,6 +670,7 @@ async function choosing(one: Tab) {
 test("a photo that can't be cleaned goes as it is, and the one beside it without its place", async ({ context }) => {
   await device(context);
   const one = await tab(context);
+  await says(one, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
   await choosing(one);
   const went = await one.worker.evaluate(async (room) => {
     const g = globalThis as any;
@@ -695,6 +698,7 @@ test("a photo that can't be cleaned goes as it is, and the one beside it without
 test("a file sent again goes by the name it went by first", async ({ context }) => {
   await device(context);
   const one = await tab(context);
+  await says(one, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
   await choosing(one);
   await one.worker.evaluate(async (room) => {
     const g = globalThis as any;
@@ -735,6 +739,7 @@ test("a file larger than the server takes is refused before it is looked into", 
 test("files too large are named together, and one that is small enough without its hidden data goes", async ({ context }) => {
   await device(context);
   const one = await tab(context);
+  await says(one, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
   await choosing(one);
   await says(one, HOME, { space: "7", maxFile: 100_000 });
   const went = await one.worker.evaluate(async (room) => {
