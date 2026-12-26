@@ -442,7 +442,8 @@ test("one's own is chosen at the foot, with a message that clears by itself", as
   expect(await asked(page, "statusLine")).toEqual({ op: "statusLine", emoji: "👍", text: "Lunch", until: midnight.getTime() });
 });
 
-test("Do not disturb leaves the tab's title and the calling card without number and sound", async ({ page }) => {
+/// Counts the notes that `page` plays from its start on.
+async function listen(page: Page) {
   await page.addInitScript(() => {
     const start = AudioScheduledSourceNode.prototype.start;
     AudioScheduledSourceNode.prototype.start = function (...a) {
@@ -450,7 +451,29 @@ test("Do not disturb leaves the tab's title and the calling card without number 
       return start.apply(this, a);
     };
   });
-  const sounds = () => page.evaluate(() => (globalThis as any).sounds ?? 0);
+  return () => page.evaluate(() => (globalThis as any).sounds ?? 0);
+}
+
+test("a message that arrives sounds also where the device's clock is ten minutes fast, and an old one doesn't", async ({ page }) => {
+  const sounds = await listen(page);
+  const at = Math.floor(Date.now() / 1000);
+  const message = (id: number, serverTime: number) =>
+    ({ id, channel: 2, sender: members[1].id, sentAt: serverTime, serverTime, text: `Message ${id}`, attachments: [] }) as unknown as Screen["messages"][number][number];
+  const first = screen();
+  const fast = { ...first, view: { ...first.view!, serverAhead: -600 }, messages: { 2: [message(1, at - 700)] } };
+  await open(page, fast);
+  await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible();
+  await page.mouse.click(5, 5);
+  // Ten minutes old by the server's clock.
+  await show(page, { messages: { 2: [message(1, at - 700), message(2, at - 1200)] } });
+  await page.waitForTimeout(500);
+  expect(await sounds()).toBe(0);
+  await show(page, { messages: { 2: [message(1, at - 700), message(2, at - 1200), message(3, at - 600)] } });
+  await expect.poll(sounds).toBeGreaterThan(0);
+});
+
+test("Do not disturb leaves the tab's title and the calling card without number and sound", async ({ page }) => {
+  const sounds = await listen(page);
   const home = screen({ choice: "dnd" }, { atHome: true });
   await open(page, home);
   await expect(page.getByRole("heading", { name: "Home", exact: true })).toBeVisible();

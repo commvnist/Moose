@@ -174,6 +174,7 @@ import type {
   ThreadRef,
   Verification,
   Webhook,
+  View,
 } from "./protocol";
 
 showUnreadOnIcon(client);
@@ -2363,7 +2364,8 @@ const FRESH_SECONDS = 60;
 /// `messages` other than the one `shown`, or in any while the app is in the
 /// background. Only a channel's newest message counts, and only once it
 /// replaces the newest seen before, so loading history never chimes.
-function useIncomingSound(where: string, messages: Record<number, ChatMessage[]>, me: string | undefined, shown: number | null) {
+function useIncomingSound(where: string, messages: Record<number, ChatMessage[]>, view: View | null | undefined, shown: number | null) {
+  const me = view?.me;
   const blocked = useBlocked();
   const newest = useRef<Map<number, number> | null>(null);
   useEffect(() => {
@@ -2376,7 +2378,8 @@ function useIncomingSound(where: string, messages: Record<number, ChatMessage[]>
       const channel = Number(key);
       now.set(channel, m.id);
       if (!before || before.get(channel) === m.id || m.sender === me || m.reaction || m.edit || m.deleted || blocked.has(m.sender) || isQuiet(where, channel)) continue;
-      if (Date.now() / 1000 - m.serverTime > FRESH_SECONDS) continue;
+      // By the server's clock, as this device's may be wrong.
+      if (Date.now() / 1000 + (view?.serverAhead ?? 0) - m.serverTime > FRESH_SECONDS) continue;
       if (channel !== shown || document.hidden || !document.hasFocus()) arrived = true;
     }
     newest.current = now;
@@ -2958,7 +2961,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
     const people = Object.entries(JSON.parse(left) as Screen["former"]);
     return new Map([...people.map(([id, p]) => [id, former(id, p)] as const), ...members]);
   }, [members, left]);
-  useIncomingSound(screen.host, screen.messages, screen.view?.me, channel?.id ?? null);
+  useIncomingSound(screen.host, screen.messages, screen.view, channel?.id ?? null);
   useViewing(screen.host, channel?.id ?? null);
   const showChannel = (id: number) => {
     setSelected(id);
@@ -5444,7 +5447,7 @@ function ConversationPane({
       ]),
     [community, conversation.people],
   );
-  useIncomingSound(conversation.key, conversation.messages, conversation.view?.me, channel?.id ?? null);
+  useIncomingSound(conversation.key, conversation.messages, conversation.view, channel?.id ?? null);
   const [searching, setSearching] = useState(false);
   const onSearch = useCallback(() => setSearching(true), []);
   const [details, setDetails] = useState(false);
