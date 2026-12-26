@@ -686,9 +686,12 @@ async function changesKeys(page: Page, recovery: string, password: string) {
 async function moveHome(dialog: Locator): Promise<Page> {
   const page = dialog.page();
   await dialog.getByRole("button", { name: "Make this my home" }).click();
+  const agreeing = page.getByRole("dialog", { name: /^Make .* your home\?$/ });
+  await agreeing.getByLabel("Your password").fill(PASSWORD);
+  await agreeing.getByRole("button", { name: "Next" }).click();
   const [moving] = await Promise.all([
     page.context().waitForEvent("page"),
-    page.getByRole("alertdialog").getByRole("button", { name: "Hand over my account" }).click(),
+    agreeing.getByRole("button", { name: "Hand over my account" }).click(),
   ]);
   await moving.getByRole("button", { name: "Move it here" }).click();
   return moving;
