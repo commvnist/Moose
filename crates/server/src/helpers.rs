@@ -932,8 +932,10 @@ pub async fn pass(
     }
     if given || of.state == State::Given {
         sqlx::query(
-            "INSERT INTO helper_given (name, request, set_id, slots)
-             SELECT name, id, set_id, $3 FROM helper_requests WHERE name = $1 AND id = $2
+            "INSERT INTO helper_given (name, request, set_id, slots, recovery_key)
+             SELECT r.name, r.id, r.set_id, $3, s.recovery_key
+             FROM helper_requests r JOIN helper_sets s USING (name)
+             WHERE r.name = $1 AND r.id = $2
              ON CONFLICT (name, request) DO UPDATE SET slots = ARRAY(
                  SELECT DISTINCT unnest(helper_given.slots || EXCLUDED.slots) ORDER BY 1)",
         )

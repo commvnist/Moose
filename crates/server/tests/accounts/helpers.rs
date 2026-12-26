@@ -1227,6 +1227,24 @@ async fn what_the_version_before_did_counts_for_friends() {
             false,
             vec![],
         ),
+        // Friends were dropped before.
+        (
+            vec![
+                "UPDATE helper_requests SET state = 'ended'",
+                "DELETE FROM helper_sets",
+                "UPDATE identities SET recovery_key = sha256('new')",
+            ],
+            false,
+            false,
+            vec![],
+        ),
+        // As `moosed accounts suspend` does.
+        (
+            vec!["UPDATE home_accounts SET suspended_at = now()"],
+            true,
+            false,
+            vec![given],
+        ),
         (
             vec!["UPDATE identities SET address = 'owner@elsewhere.example'"],
             false,
@@ -1251,8 +1269,7 @@ async fn what_the_version_before_did_counts_for_friends() {
     ] {
         let mut case = case(3).await;
         case.has_all_passed_on().await;
-        let earlier =
-            "UPDATE account_sessions SET signed_in_at = signed_in_at - interval '7 days'";
+        let earlier = "UPDATE account_sessions SET signed_in_at = signed_in_at - interval '7 days'";
         for sql in [earlier].iter().chain(&done) {
             sqlx::query(*sql).execute(&case.server.pool).await.unwrap();
         }
@@ -1260,8 +1277,17 @@ async fn what_the_version_before_did_counts_for_friends() {
         for _ in 0..2 {
             case.server = case.server.restart_with(|_| {}).await;
         }
-        assert_eq!(!case.held().await["set"].is_null(), set, "{done:?}");
-        assert_eq!(case.asks().await["ended"] != true, goes_on, "{done:?}");
-        assert_eq!(case.notices(&case.token).await, told, "{done:?}");
+        // Read from the tables, as one that is suspended is told nothing.
+        let found: (bool, bool, Vec<String>) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM helper_sets),
+                    EXISTS (SELECT 1 FROM helper_requests WHERE state <> 'ended'),
+                    ARRAY(SELECT kind FROM account_notices
+                          WHERE kind LIKE 'friends%' AND kind <> 'friends-changed')",
+        )
+        .fetch_one(&case.server.pool)
+        .await
+        .unwrap();
+        let told = told.into_iter().map(String::from).collect();
+        assert_eq!(found, (set, goes_on, told), "{done:?}");
     }
 }

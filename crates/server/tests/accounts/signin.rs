@@ -1003,11 +1003,13 @@ async fn a_renewed_sign_in_holds_on_the_version_before() {
 async fn what_the_version_before_did_counts_for_a_password_that_waits() {
     let signed_in = "INSERT INTO account_sessions (token_hash, name, expires_at, device_key)
                      VALUES (sha256('t'), 'owner', now() + interval '30 days', NULL)";
-    let linked =
-        "UPDATE account_sessions SET linked_by = '\\x01' WHERE token_hash = sha256('t')";
+    let linked = "UPDATE account_sessions SET linked_by = '\\x01' WHERE token_hash = sha256('t')";
     for (done, waits) in [
         (vec![], true),
-        (vec!["UPDATE home_accounts SET opaque_record = '\\x01' WHERE name = 'owner'"], false),
+        (
+            vec!["UPDATE home_accounts SET opaque_record = '\\x01' WHERE name = 'owner'"],
+            false,
+        ),
         (vec![signed_in], false),
         // As this version does it.
         (vec![signed_in, linked], true),
@@ -1092,9 +1094,11 @@ async fn a_backup_put_back_later_holds_to_the_same() {
         }
         a.sql("UPDATE password_requests SET asked_at = asked_at - interval '10 days', due_at = due_at - interval '10 days'")
             .await;
-        a.sql("INSERT INTO server_alive (id, at) VALUES (1, now() - interval '10 days')
-               ON CONFLICT (id) DO UPDATE SET at = excluded.at")
-            .await;
+        a.sql(
+            "INSERT INTO server_alive (id, at) VALUES (1, now() - interval '10 days')
+               ON CONFLICT (id) DO UPDATE SET at = excluded.at",
+        )
+        .await;
         a.sql("UPDATE account_sessions SET signed_in_at = signed_in_at - interval '10 days'")
             .await;
         // Another table of settings, as a restored database has.
