@@ -817,7 +817,11 @@ pub(crate) async fn document_brought(
             .execute(&mut *conn)
             .await?;
     }
+    if before.recovery != after.recovery || before.address != after.address {
+        crate::helpers::forget(conn, &name).await?;
+    }
     if before.recovery != after.recovery {
+        crate::helpers::replaced(conn, &name).await?;
         way_in_shown(conn, &name).await?;
     }
     Ok(true)

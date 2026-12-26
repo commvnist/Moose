@@ -665,6 +665,8 @@ the server. Taking the restore back opens it again. Tell people not to erase
 such a device or clear its data before: it may hold the only copy of their
 account.
 
+Whoever was getting their account back through friends has to ask them again.
+
 **What can be refused:** the server takes the changes back in order. It
 refuses one that lists a device belonging to another member, and no later
 change comes back past it. Its log then says "refused a change that
@@ -1024,6 +1026,9 @@ hours a changed app could still send a few messages or files without a name,
 which it prepared before; removing the person from the community ends that at
 once. The same goes for a device removed from an account that has had more
 than 100 devices removed.
+
+What the person's friends were asked for, to get the account back, ends, and
+nothing new is taken while the account is suspended. The friends stay chosen.
 
 Changes to a community or conversation that the person signs while suspended
 aren't taken from other members' apps either. Those apps keep offering them,

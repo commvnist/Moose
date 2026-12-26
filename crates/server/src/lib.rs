@@ -391,7 +391,7 @@ pub async fn start(config: Config) -> Result<Started, ServerError> {
 pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, ServerError> {
     db::keep_domain(&pool, &config.domain).await?;
     db::after_restore(&pool).await?;
-    came_back::settle(&pool, config.domain.as_str()).await?;
+    came_back::settle(&pool).await?;
     let (bus, events) = match &config.valkey_url {
         Some(url) => {
             // Processes that serve one community share its database, and
