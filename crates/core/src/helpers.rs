@@ -367,8 +367,8 @@ pub fn pass_on(
 /// Why what was passed on gives no account back.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Short {
-    /// How many of the parts open: they come from who knows the code's word.
-    pub opened: usize,
+    /// The slots whose parts open: they come from who knows the code's word.
+    pub opened: BTreeSet<u8>,
     /// Those who sent them know the account by different keys.
     pub differ: bool,
 }
@@ -433,7 +433,11 @@ pub fn give_back(
         }
     }
     Err(Short {
-        opened: accounts.values().map(BTreeMap::len).sum(),
+        opened: accounts
+            .values()
+            .flat_map(BTreeMap::keys)
+            .copied()
+            .collect(),
         differ: accounts.len() > 1,
     })
 }
@@ -592,7 +596,7 @@ mod tests {
                     assert_eq!(owner, case.owner.public());
                     assert_eq!(back.to_display(), case.recovery.to_display());
                 } else {
-                    let opened = passed.len();
+                    let opened = passed.iter().map(|(slot, _)| *slot).collect();
                     let short = Short {
                         opened,
                         differ: false,
@@ -734,7 +738,7 @@ mod tests {
         assert!(back(&split).is_none());
         let differ = give_back(&secret, &real.address, &set.id, &tie, &split, &set.boxes);
         let short = Short {
-            opened: 2,
+            opened: [0, 1].into(),
             differ: true,
         };
         assert_eq!(differ.err(), Some(short));
@@ -821,7 +825,7 @@ mod tests {
         let back =
             |passed: &[_]| give_back(&secret, &case.address, &set.id, &right, passed, &set.boxes);
         let none = Some(Short {
-            opened: 0,
+            opened: BTreeSet::new(),
             differ: false,
         });
         assert!(back(&of(&right)).is_ok());
@@ -834,7 +838,7 @@ mod tests {
         assert_eq!(back(&beyond).err(), none);
         // One that doesn't open is told from the others.
         let mixed = [of(&right)[0].clone(), of(&wrong)[1].clone()];
-        assert_eq!(back(&mixed).err().unwrap().opened, 1);
+        assert_eq!(back(&mixed).err().unwrap().opened, [0].into());
     }
 
     fn hex(bytes: &[u8]) -> String {

@@ -556,21 +556,35 @@ test("nothing the home gets is made of the code's word, and what isn't from frie
   // Three who were told the code, of whom one knows Mira by another key.
   gives(share(0, tie), share(1, tie), share(2, tie, public_key_of(seedOf(8))));
   expect(await asks()).toMatchObject({ differ: true, bad: 0, failed: true, given: false, ended: false });
-  // One friend who wasn't told it sends something else each time: that ends
-  // nothing, as the others' parts fit.
-  for (let n = 1; n <= 9; n++) {
-    gives(share(0, tie), share(1, tie), share(2, seedOf(50 + n)));
-    expect(await asks(), `${n}`).toMatchObject({ differ: false, bad: 1, failed: true, given: false, ended: false });
+  const real = [share(0, tie), share(1, tie), share(2, tie)];
+  const wrong = (slot: number, n: number) => share(slot, seedOf(50 + n));
+  const five = [0, 1, 2, 3].map((slot) => wrong(slot, slot));
+  five.push([4, wrong(3, 4)[1]]);
+  const start = kept;
+  // Five friends of whom each sends something wrong, one after the other, are
+  // as many as there are. The same ones again aren't more.
+  for (const parts of [[0], [0, 1], [0, 1, 2], [0, 1, 2, 3], [0, 1, 2, 3, 4], [0, 1, 2], [0, 1, 2, 3]]) {
+    gives(...parts.map((slot) => five[slot]));
+    expect(await asks(), `${parts}`).toMatchObject({ bad: parts.length, failed: true, given: false, ended: false });
   }
-  // The home tries words of its own. The same once more isn't tried again.
-  for (let n = 1; n <= 5; n++) {
-    gives(...[0, 1, 2].map((slot) => share(slot, seedOf(100 + n))));
-    expect(await asks(), `${n}`).toMatchObject({ bad: 3, failed: true, given: false, ended: n === 5, isFalse: n === 5 });
-    expect(await asks()).toMatchObject({ ended: n === 5 });
+  gives(...real);
+  expect(await asks()).toMatchObject({ given: true, ended: false });
+  // A home that tries words of its own: alone, or beside a real part that it
+  // was passed, which fits each time.
+  for (const [beside, last] of [
+    [0, 2],
+    [1, 3],
+    [2, 6],
+  ]) {
+    kept = start;
+    for (let n = 1; n <= last; n++) {
+      gives(...real.slice(0, beside), ...[0, 1, 2].slice(beside).map((slot) => wrong(slot, 10 * n + slot)));
+      expect(await asks(), `${beside} ${n}`).toMatchObject({ differ: false, bad: 3 - beside, failed: true, given: false, ended: n === last, isFalse: n === last });
+    }
+    // The right ones come too late.
+    gives(...real);
+    expect(await asks()).toMatchObject({ given: false, ended: true });
   }
-  // The right ones come too late.
-  gives(share(0, tie), share(1, tie), share(2, tie));
-  expect(await asks()).toMatchObject({ given: false, ended: true });
 
   // The device's words, which are drawn before the code is made; none of it
   // changes whether a word was right.
@@ -645,6 +659,17 @@ test("a request stands while the home doesn't answer, and is gone once the accou
     expect(await device().handle({ do: "asking" })).toMatchObject({ code, trouble, ended: false, given: false });
     // Friends said yes to this code: no other is made in its place.
     expect(await device().handle({ do: "ask", name: "mira" })).toMatchObject({ code });
+  }
+  // Nor does the home stretch it: this device knows when the 30 days are over.
+  const [now, before] = [Date.now, kept];
+  try {
+    Date.now = () => now() + 29 * DAY;
+    expect(await device().handle({ do: "asking" })).toMatchObject({ ended: false });
+    Date.now = () => now() + 31 * DAY;
+    expect(await device().handle({ do: "asking" })).toMatchObject({ code, ended: true });
+  } finally {
+    Date.now = now;
+    kept = before;
   }
   await device(true).read();
   expect(kept).toBeNull();

@@ -572,7 +572,7 @@ async fn no_time_a_request_can_say_tells_who_has_helpers() {
             assert_eq!(reply.body, expected, "{name} {asked}");
         }
     }
-    // One of a clock that is ahead is told so, whoever it is for.
+    // One from the future is told so, whoever it is for.
     for (nth, asked) in [now + 90, now + 400 * day, i64::MAX]
         .into_iter()
         .enumerate()
@@ -581,7 +581,7 @@ async fn no_time_a_request_can_say_tells_who_has_helpers() {
             let reply = case.asks_as(name, [80 + nth as u8; 32], asked).await;
             assert_eq!(reply.status, 400, "{name} {asked}");
             let said = reply.body.to_string();
-            assert!(said.contains("clock is ahead"), "{said}");
+            assert!(said.contains("ahead of the server's clock"), "{said}");
         }
     }
 }
@@ -624,6 +624,16 @@ async fn whatever_is_asked_and_when_the_answer_is_the_same_without_a_yes() {
             answers.push(reply.body);
         }
         if ago < 0 {
+            // But for the number by which the log is searched.
+            for answer in &mut answers {
+                assert!(
+                    answer
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("reference")
+                        .is_some()
+                );
+            }
             assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
             continue;
         }

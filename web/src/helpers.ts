@@ -23,8 +23,9 @@ const AHEAD_MS = 10 * 60_000;
 /// first: each takes time, and the home says how many there are. An honest
 /// one has no more than 55.
 const LOOKED_THROUGH = 64;
-/// How often what the home gives as passed on may hold nothing at all from
-/// who was told the code.
+/// How many parts that don't fit the code a request may be given: each of five
+/// friends passes one on. With more the home makes them up, each a guess at
+/// the code's word.
 const MOST_FALSE = 5;
 /// How soon a chat that couldn't be read is tried again, and how long before
 /// the friend is asked instead.
@@ -207,9 +208,10 @@ interface Request {
   /// Why: how many of its parts don't fit the code, and whether the others
   /// are for different accounts.
   short?: { bad: number; differ: boolean };
-  /// How often none of what was given fitted the code. Friends don't get
-  /// there: one of them who sends something wrong leaves the others' parts.
-  falseGiven?: number;
+  /// Every part it was given that doesn't fit the code, once.
+  falseParts?: string[];
+  /// By this device's clock (Unix ms).
+  madeAt: number;
   ended?: true;
 }
 interface Given {
@@ -308,13 +310,13 @@ const isSame = (one: Given, other: Given | undefined) => JSON.stringify(one) ===
 const ms = (seconds: number | null) => (seconds === null ? null : seconds * 1000);
 
 /// What the home gave as passed on: the account's recovery key and identity
-/// key, or how many of the parts fit the request's code.
-function opened({ tie, secret, address }: Request, { set, shares, boxes }: Given): { recovery: string; identity: string } | { opened: number; differ: boolean } {
+/// key, or the slots of the parts that fit the request's code.
+function opened({ tie, secret, address }: Request, { set, shares, boxes }: Given): { recovery: string; identity: string } | { opened: number[]; differ: boolean } {
   try {
     return JSON.parse(helper_give_back(tie, secret, address, set, JSON.stringify(shares), boxes)) as ReturnType<typeof opened>;
   } catch {
     // Not in the form of what friends pass on.
-    return { opened: 0, differ: false };
+    return { opened: [], differ: false };
   }
 }
 
@@ -803,10 +805,10 @@ export class Helpers {
     const name = this.host.nameHere(typed);
     const address = `${name}@${location.hostname}`;
     // By the home's clock, as it takes none made before one that was stopped,
-    // and none too old: this device's may be wrong.
+    // none too old and none from the future: this device's may be wrong.
     const asked = await this.host.homeTime();
     const made = JSON.parse(helper_request(address, asked)) as Pick<Request, "token" | "secret" | "key" | "code" | "tie">;
-    const request: Request = { name, address, ...made, asked };
+    const request: Request = { name, address, ...made, asked, madeAt: Date.now() };
     await this.host.saveRequest(request);
     this.request = request;
     const asking = (await this.asking())!;
@@ -822,9 +824,11 @@ export class Helpers {
     const request = await this.asked();
     if (!request) return null;
     const { address, code, name, token, key, asked } = request;
-    const isFalse = () => (request.falseGiven ?? 0) >= MOST_FALSE;
+    const isFalse = () => (request.falseParts?.length ?? 0) > MOST_FALSE;
     let said: Asked = { ended: !!request.ended || isFalse(), yes: 0, needed: null, ready_at: null, given: null };
     let trouble: string | null = null;
+    // The home may not say that it is over.
+    if (!request.given && Date.now() > request.madeAt + REQUEST_MS) said.ended = request.ended = true;
     if (!request.given && !said.ended) {
       try {
         const response = await this.host.post(null, "/v1/helpers/ask", { name, token, key, asked });
@@ -842,8 +846,9 @@ export class Helpers {
         if ("recovery" in back) request.given = given;
         else {
           request.failed = given;
-          request.short = { bad: given.shares.length - back.opened, differ: back.differ };
-          if (back.opened === 0) request.falseGiven = (request.falseGiven ?? 0) + 1;
+          const bad = given.shares.filter(([slot]) => !back.opened.includes(slot));
+          request.short = { bad: bad.length, differ: back.differ };
+          request.falseParts = [...new Set([...(request.falseParts ?? []), ...bad.map(String)])];
         }
         await this.host.saveRequest(request);
       }

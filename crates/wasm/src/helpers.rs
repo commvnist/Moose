@@ -155,8 +155,8 @@ pub fn helper_pass(
 /// JSON `{recovery, identity}`: the recovery key, as shown to people, and the
 /// identity key of the account it is of, from the `shares` (JSON, `[slot,
 /// sealed]` each) passed on to the request with the `tie`, whose `secret`
-/// this is. Where they don't give it, `{opened, differ}`: how many of them
-/// open, and whether those are for different accounts.
+/// this is. Where they don't give it, `{opened, differ}`: the slots of those
+/// that open, and whether they are for different accounts.
 #[wasm_bindgen]
 pub fn helper_give_back(
     tie: &str,

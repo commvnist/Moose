@@ -432,7 +432,7 @@ pub async fn ask(
     // corrected. One from the future could be put again after it was stopped.
     if body.asked > now + AHEAD_SECONDS {
         return Err(Failure::bad_request(
-            "This device's clock is ahead of the server's. Set the right time, then ask again.",
+            "This request's time is ahead of the server's clock. Press “Stop asking” if you see it, then ask again.",
         ));
     }
     app.helper_inbox.put(Arrived {

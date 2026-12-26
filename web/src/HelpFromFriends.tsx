@@ -603,7 +603,7 @@ export function AskFriends({ name: given, fixed, onDone, onBack, onStopped }: { 
       {asking.failed && (
         <Notice kind="warning" still>
           {asking.bad > 0
-            ? `What ${asking.bad === 1 ? "one of your friends" : `${asking.bad} of your friends`} sent doesn't fit your code, and what the others sent isn't enough. Ask one more friend.`
+            ? `What ${asking.bad === 1 ? "one of your friends" : `${asking.bad} of your friends`} sent doesn't fit your code, and what the others sent isn't enough. Ask one more friend, or press “Stop asking”, ask again and read all of them the new code.`
             : asking.differ
             ? "Your friends know you by different keys, so the app can't tell which account is yours. Ask one more of them, and have them compare your safety number with each other."
             : "What your friends passed on doesn't open your account. Ask one more of them, or start again: press “Stop asking” and read all of them the new code."}
