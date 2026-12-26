@@ -16592,6 +16592,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     }
     case "leave": {
       const c = shown(on);
+      if (cantTake(c)) return null;
       c.screen.notice = null;
       const failures = c.screen.failures;
       c.leaving = true;

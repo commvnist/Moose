@@ -2557,6 +2557,21 @@ test("a leave whose answer was lost with the connection counts, unless somebody 
   expect(await listed()).toBe(false);
 });
 
+test("leaving a community that can't be reached says so at once, and isn't taken for a leave later", async ({ context }) => {
+  await device(context, false, { servers: { [HUB]: { snapshot: snapshotOf(""), intent: null, inviteLink: null } }, list: [{ server: HUB, addedAt: 1 }] });
+  const app = await tab(context);
+  const told = () => app.worker.evaluate((hub) => (globalThis as any).inside.conns.get(hub).screen.notice, HUB);
+  await app.worker.evaluate(async (hub) => {
+    const { inside } = globalThis as any;
+    await inside.serve({ op: "switch", host: hub });
+    await inside.serve({ op: "leave" }, hub);
+  }, HUB);
+  expect(await told()).toBe("This community can't be reached right now. Try again in a moment.");
+  await app.worker.evaluate((hub) => void ((globalThis as any).inside.conns.get(hub).screen.notice = null), HUB);
+  await says(app, HUB, { space: "", events: [{ type: "signedIn", member: true }] });
+  expect(await told()).toBeNull();
+});
+
 test("someone removed, for whom the server has no place, isn't tried again and again", async ({ context }) => {
   test.setTimeout(60_000);
   await device(context, false, { servers: { [HUB]: { snapshot: snapshotOf(""), intent: null, inviteLink: null } } });
