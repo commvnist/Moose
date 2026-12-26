@@ -1376,7 +1376,16 @@ async fn a_replica_lands_where_its_conversation_moved_though_the_old_hub_is_gone
     cut.send_replace(true);
     // Nor is it written before it landed, by a process started meanwhile:
     // the one landing it stopped, and its lease holds until it lapses.
+    drop(bob);
+    let stopped = Arc::downgrade(&b.app);
     let b = b.restart_with(|_| {}).await;
+    let ended = async {
+        while stopped.strong_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(3), ended).await;
+    ended.expect("the landing ends with its process");
     let document = chat.bob.document_at("bob@b.example", 1);
     let (mut bob, _) = Client::login_with(&b, &chat.bob, document).await;
     bob.open_space(id).await.unwrap();
