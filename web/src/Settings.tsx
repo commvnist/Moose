@@ -871,6 +871,7 @@ export function LinkDevice({ link, onClose }: { link?: string; onClose: () => vo
               disabled={busy}
               autoFocus data-autofocus
             />
+            <small className="muted">6 digits. If it doesn't work, update {APP} on the other device first.</small>
           </label>
           {error && (
             <Notice kind="error">{error}</Notice>

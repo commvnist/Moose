@@ -10367,7 +10367,7 @@ test("a page opened with a new device's link says what it waits for, and says so
     await expect(typed).toBeEnabled({ timeout: 30_000 });
     // Another link opened in the same tab takes the place of the first.
     await other.page.goto(never.link);
-    await expect(other.page.getByRole("alert")).toHaveText("This link has expired or was used. Start again on the new device.", { timeout: 30_000 });
+    await expect(other.page.getByRole("alert")).toContainText("This link has expired or was used. Start again on the new device.", { timeout: 30_000 });
     await expect(other.page.getByRole("button", { name: "Try again" })).toHaveCount(0);
     await other.page.goto(next.link);
     await expect(typed).toBeEnabled({ timeout: 30_000 });

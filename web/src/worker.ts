@@ -13864,7 +13864,7 @@ let linking: Linking | null = null;
 /// Wrong codes allowed before a link ends. Whoever swapped keys has a 1 in
 /// 1,000,000 chance that the one shown is right (core `link`).
 const LINK_TRIES = 3;
-const LINK_GONE = "This link has expired or was used. Start again on the new device.";
+const LINK_GONE = "This link has expired or was used. Start again on the new device. If it doesn't work, update Moose on the other device first.";
 const LINK_GONE_CODE = "LINK_GONE";
 
 function linkEnded(link: Linking) {
