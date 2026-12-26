@@ -689,12 +689,17 @@ async fn a_replica_copied_again_keeps_its_files() {
         )
         .await
         .unwrap();
-    let files: Vec<(i64, Option<i64>)> = sqlx::query_as("SELECT space, message FROM blobs")
-        .fetch_all(&b.pool)
-        .await
-        .unwrap();
-    assert_eq!(files, [(again as i64, Some(100))]);
-    assert!(b.app.config.media_dir.join("07".repeat(16)).exists());
+    let files: Vec<(i64, Option<i64>, String)> =
+        sqlx::query_as("SELECT space, message, encode(id, 'hex') FROM blobs")
+            .fetch_all(&b.pool)
+            .await
+            .unwrap();
+    // Under another name where b was just deleting the first copy's.
+    let [(space, message, name)] = files.as_slice() else {
+        panic!("one file: {files:?}");
+    };
+    assert_eq!((*space, *message), (again as i64, Some(100)));
+    assert!(b.app.config.media_dir.join(name).exists());
 }
 
 /// b's way to a, which the test cuts; counts what b asked meanwhile, and

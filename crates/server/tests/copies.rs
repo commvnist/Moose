@@ -330,7 +330,17 @@ async fn a_copy_keeps_each_message_as_long_as_its_sender_said() {
     let chat = conversation(a, pb::SpaceKind::Group).await;
     // Message 90 carries a file.
     stored_traffic(a, chat.space, 90, 8).await;
-    let hour = i64::try_from(moose_server::gateway::now_seconds() / 3600 * 3600).unwrap();
+    // The hub's own sweep, 5 seconds after its start, would delete them there.
+    let now = moose_server::gateway::now_seconds();
+    let held = serde_json::json!({ "at": now, "held_since": now });
+    moose_server::db::set_setting(
+        &a.pool,
+        moose_server::expiry::CLOCK,
+        &serde_json::to_vec(&held).unwrap(),
+    )
+    .await
+    .unwrap();
+    let hour = i64::try_from(now / 3600 * 3600).unwrap();
     sqlx::query("UPDATE messages SET expires_at = $1 WHERE id = 90")
         .bind(hour)
         .execute(&a.pool)
