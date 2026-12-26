@@ -12676,6 +12676,18 @@ async function changePassword(
   }
 }
 
+/// What `ask` is answered once the server that has it slow down lets it: tried
+/// again a few times after as long as it says. Given up at once, a sign-in
+/// that asks for this next would begin anew, and be out of turns here again.
+async function inTurn(ask: () => Promise<Response>): Promise<Response> {
+  for (let tries = 1; ; tries++) {
+    const response = await ask();
+    const wait = Number(response.headers.get("retry-after"));
+    if (response.status !== 429 || !(wait > 0 && wait <= 15) || tries >= 5) return response;
+    await new Promise((done) => setTimeout(done, wait * 1000));
+  }
+}
+
 /// Puts the password `next` in place of the account's, with the vault key
 /// wrapped under it, by what `proof` makes of the password's upload. A copy
 /// of the recovery key (`kept`, where it isn't here plain) is there before
@@ -12683,7 +12695,7 @@ async function changePassword(
 async function setPassword(token: string, vaultKey: string, next: string, proof: (upload: string) => object, kept?: string) {
   const registration = new PasswordRegistration(next);
   try {
-    const response = await authed(token, "POST", "/v1/account/password/change/start", { request: registration.request });
+    const response = await inTurn(() => authed(token, "POST", "/v1/account/password/change/start", { request: registration.request }));
     if (response.status === 404 || response.status === 405) {
       throw new Problem("Your home server can't change passwords yet. Whoever runs it needs to update it.");
     }
