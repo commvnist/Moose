@@ -8,6 +8,12 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Android: the strips behind the phone's bars follow Moose's theme.** With
+  the phone dark and Moose light, or the other way round, they had the phone's
+  colour. The app's own windows and the picture shown as it starts follow too.
+
 ## [0.17.0] - 2026-12-26
 
 This version adds nothing new. It mends what broke, stalled or got lost on the

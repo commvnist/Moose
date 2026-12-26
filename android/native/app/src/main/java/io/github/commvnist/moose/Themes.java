@@ -1,0 +1,66 @@
+package io.github.commvnist.moose;
+
+import android.app.UiModeManager;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.os.Build;
+import android.webkit.JavascriptInterface;
+import androidx.appcompat.app.AppCompatDelegate;
+import java.util.function.Consumer;
+
+/**
+ * Light or dark for all that Android draws of the app: behind the system's
+ * bars, their icons, and the app's own windows. As the page chose it under
+ * Settings › Appearance (web/src/appearance.ts), which says so as
+ * `mooseTheme`; kept, so that the next start has it before a page is there.
+ */
+final class Themes {
+    private static final String KEPT = "theme";
+
+    private final Consumer<String> chosen;
+
+    /** `chosen` is told what the page chose, on the page's own thread. */
+    Themes(Consumer<String> chosen) {
+        this.chosen = chosen;
+    }
+
+    @JavascriptInterface
+    public void chosen(String theme) {
+        if (known(theme)) chosen.accept(theme);
+    }
+
+    static boolean known(String theme) {
+        return "system".equals(theme) || "light".equals(theme) || "dark".equals(theme);
+    }
+
+    /** AppCompat's mode for `theme`; the phone's own for anything not known. */
+    static int mode(String theme) {
+        if ("dark".equals(theme)) return AppCompatDelegate.MODE_NIGHT_YES;
+        return "light".equals(theme) ? AppCompatDelegate.MODE_NIGHT_NO : AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM;
+    }
+
+    /** Before an activity is made: what was chosen last. */
+    static void beforeStart(Context context) {
+        AppCompatDelegate.setDefaultNightMode(mode(kept(context).getString(KEPT, "system")));
+    }
+
+    /** From now on `theme`. False where it is that already. */
+    static boolean take(Context context, String theme) {
+        SharedPreferences kept = kept(context);
+        if (theme.equals(kept.getString(KEPT, "system"))) return false;
+        kept.edit().putString(KEPT, theme).apply();
+        // What Android shows while the app starts goes by this alone.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            int mode = mode(theme);
+            context.getSystemService(UiModeManager.class).setApplicationNightMode(
+                mode == AppCompatDelegate.MODE_NIGHT_YES ? UiModeManager.MODE_NIGHT_YES : mode == AppCompatDelegate.MODE_NIGHT_NO ? UiModeManager.MODE_NIGHT_NO : UiModeManager.MODE_NIGHT_AUTO
+            );
+        }
+        AppCompatDelegate.setDefaultNightMode(mode(theme));
+        return true;
+    }
+
+    private static SharedPreferences kept(Context context) {
+        return context.getSharedPreferences("moose", Context.MODE_PRIVATE);
+    }
+}

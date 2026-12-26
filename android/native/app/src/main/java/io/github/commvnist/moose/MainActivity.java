@@ -51,6 +51,7 @@ public class MainActivity extends BridgeActivity {
         Intent asked = savedInstanceState == null ? getIntent() : unfinished(savedInstanceState.getString(UNFINISHED));
         WebViewActivity.beforeStart(this, asked);
         RoomWatch.beforeStart(this, asked);
+        Themes.beforeStart(this);
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
         servers = new Servers(this);
@@ -90,6 +91,10 @@ public class MainActivity extends BridgeActivity {
         if (Updates.isRelease(this)) view.addJavascriptInterface(new UpdatesBridge(() -> view.post(() -> {
             if (Routes.isAppPage(view.getUrl())) Updates.open(this);
         })), "mooseUpdates");
+        view.addJavascriptInterface(new Themes(theme -> view.post(() -> {
+            // The page learns from its view what the phone's own is, once it goes by that again.
+            if (Routes.isAppPage(view.getUrl()) && Themes.take(this, theme)) view.post(() -> view.dispatchConfigurationChanged(getResources().getConfiguration()));
+        })), "mooseTheme");
         view.addJavascriptInterface(new ServersBridge(view::getUrl, servers::remember, servers::forget, to -> client.open(view, setupPage(to)), view::post), "mooseServers");
         // Capacitor loads the bare setup page whenever the activity is made,
         // also when Android recreates it.

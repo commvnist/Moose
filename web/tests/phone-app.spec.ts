@@ -493,3 +493,16 @@ async function scans(page: Page, reader: "works" | "breaks" | "hangs" | "always 
   expect(await cameras()).toEqual(["ended"]);
   expect(first).toBe(reader === "works");
 }
+
+test("the Android app is told the theme as the page opens and whenever it is chosen", async ({ page }) => {
+  await page.addInitScript(() => {
+    const themes: string[] = [];
+    Object.assign(globalThis, { themes, mooseTheme: { chosen: (theme: string) => void themes.push(theme) } });
+  });
+  const themes = () => page.evaluate(() => (globalThis as unknown as { themes: string[] }).themes);
+  await open(page, "/", true);
+  expect(await themes()).toEqual(["system"]);
+  await page.evaluate(() => localStorage.setItem("moose.appearance", JSON.stringify({ theme: "dark" })));
+  await page.reload();
+  await expect.poll(themes).toEqual(["dark"]);
+});
