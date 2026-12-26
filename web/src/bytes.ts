@@ -77,6 +77,12 @@ export function* boxesAndRest(b: Uint8Array, from: number, end: number): Generat
   }
 }
 
+/// Of an `hdlr`, after what kind it is: who makes it and what they call it.
+export function clearName(b: Uint8Array, box: Box) {
+  need(box.from + 12 <= box.end);
+  b.fill(0, box.from + 12, box.end);
+}
+
 /// What lies in `room`, in the file's order, and isn't `drawn` goes: notes an
 /// app no longer names.
 export function overwriteBetween(b: Uint8Array, room: Box[], drawn: [number, number][]) {

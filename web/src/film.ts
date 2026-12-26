@@ -3,7 +3,7 @@
 // written over where it stands, so nothing the film is played from moves or
 // is compressed anew.
 
-import { ascii, type Box, boxes, type Bytes, bytesOf, clearTimes, Damaged, MOST_NUMBERS, need, overwriteBetween, viewOf } from "./bytes";
+import { ascii, type Box, boxes, type Bytes, bytesOf, clearName, clearTimes, Damaged, MOST_NUMBERS, need, overwriteBetween, viewOf } from "./bytes";
 import { clearCoder, onlyColoursOf } from "./profile";
 import { emptyFlac, emptyNotesOf } from "./sound";
 
@@ -235,7 +235,7 @@ function cleanTrack(b: Bytes, track: Box, left: Set<number>) {
   for (const part of boxes(b, tables.from, tables.end)) {
     if (NOTES.includes(part.kind)) empty(b, part);
     if (part.kind !== "stsd") continue;
-    const film = ascii(b, within(b, media, "hdlr").from + 8, 4) === "vide";
+    const film = ascii(b, within(b, media, "hdlr").from + 8, 4) !== "soun";
     for (const entry of boxes(b, part.from + 8, part.end)) {
       // Whose coder made it.
       if (entry.end - entry.from >= 16) b.fill(0, entry.from + 12, entry.from + 16);
@@ -259,12 +259,6 @@ function emptyNotes(b: Uint8Array, box: Box) {
     if (NOTES.includes(part.kind)) empty(b, part);
     else if (part.kind === "traf") emptyNotes(b, part);
   }
-}
-
-/// After what kind of track it is, who makes it and what they call it.
-function clearName(b: Uint8Array, box: Box) {
-  need(box.from + 12 <= box.end);
-  b.fill(0, box.from + 12, box.end);
 }
 
 // -- WebM and Matroska --------------------------------------------------------------
