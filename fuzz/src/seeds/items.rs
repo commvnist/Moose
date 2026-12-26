@@ -134,6 +134,10 @@ pub fn items() -> Seeds {
         ("order to sign in", proof(2, b"a")),
         ("order of a password", proof(2, b"ab")),
         ("order to delete", proof(2, b"abc")),
+        (
+            "orders about friends",
+            [proof(2, b"abcd"), proof(2, b"abcde")].concat(),
+        ),
         ("measured", one(MEASURED, measured.encode_to_vec())),
         ("friend", one(INBOX, item(friend))),
         ("invite", one(INBOX, item(invite))),

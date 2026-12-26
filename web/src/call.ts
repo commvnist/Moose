@@ -255,6 +255,8 @@ interface Live {
   screenSounds: Map<string, ScreenSound>;
   /// Connected, so there is something to publish the microphone to.
   joined: boolean;
+  /// How often its connection dropped (see `drops`).
+  drops: number;
   /// Changes to the microphone, one at a time, in order.
   microphone: Promise<void>;
   /// The microphone as captured, held here so it can be silenced while
@@ -506,6 +508,7 @@ export class Calls {
       meters: new Map(),
       screenSounds: new Map(),
       joined: false,
+      drops: 0,
       microphone: Promise.resolve(),
       captured: null,
       unfiltered: false,
@@ -735,6 +738,14 @@ export class Calls {
     live.worker?.postMessage({ kind: "hush", track: track.mediaStreamID, on } satisfies Hush);
   }
 
+  /// Tells later whether the connection was away at any time from now on:
+  /// what LiveKit was to publish then fails with nothing wrong with the device.
+  private drops(live: Live): () => boolean {
+    const { drops } = live;
+    const { status } = live.state;
+    return () => status !== "connected" || live.drops !== drops;
+  }
+
   /// Brings the microphone in line with mute and push to talk: captured
   /// whenever unmuted, and heard only while it `sends`. With push to talk
   /// the microphone is published as silence, so nothing is heard before
@@ -747,6 +758,7 @@ export class Calls {
       const participant = room.localParticipant;
       const source = live.lk.Track.Source.Microphone;
       const published = () => participant.getTrackPublication(source)?.track;
+      const dropped = this.drops(live);
       try {
         // Waits while LiveKit publishes it again after a new connection.
         if (!published() && live.captured) await participant.setMicrophoneEnabled(false);
@@ -782,6 +794,12 @@ export class Calls {
         else this.silence(live);
       } catch (e) {
         console.error("the microphone couldn't be turned on or off", e);
+        if (dropped()) {
+          this.silence(live);
+          // Once the connection is back it is tried again; it may be already.
+          if (state.status === "connected") void this.syncMicrophone(live, failure).then(() => this.changed());
+          return;
+        }
         state.muted = true;
         this.silence(live);
         this.error = failure;
@@ -894,6 +912,7 @@ export class Calls {
     const live = this.live;
     if (!live?.room || (on && (!live.state.canShareScreen || !canShareScreens))) return;
     if (!on) live.showing.sharing = false;
+    const dropped = this.drops(live);
     try {
       const shared = await live.room.localParticipant.setScreenShareEnabled(on, screenCapture(live.lk), screenPublish(live.lk));
       if (on && shared) {
@@ -907,7 +926,9 @@ export class Calls {
       const name = (e as Error).name;
       if (name !== "NotAllowedError" && name !== "AbortError") {
         console.error("the screen couldn't be shared", e);
-        this.error = "Your screen couldn't be shared.";
+        // Only a press may bring the browser's picker again.
+        if (on && dropped()) live.state.sharingStopped = true;
+        else this.error = "Your screen couldn't be shared.";
       }
     }
     this.roster(live);
@@ -917,6 +938,7 @@ export class Calls {
     const live = this.live;
     if (!live?.room || (on && !live.state.canVideo)) return;
     if (!on) live.showing.camera = false;
+    const dropped = this.drops(live);
     try {
       await live.room.localParticipant.setCameraEnabled(on);
       if (on) {
@@ -925,7 +947,8 @@ export class Calls {
       }
     } catch (e) {
       console.error("the camera couldn't be turned", on ? "on" : "off", e);
-      this.error = "Your camera isn't available.";
+      if (on && dropped()) live.state.cameraStopped = true;
+      else this.error = "Your camera isn't available.";
     }
     this.roster(live);
   }
@@ -1143,6 +1166,7 @@ export class Calls {
   /// LiveKit is getting the connection back by itself.
   private reconnecting(live: Live) {
     if (this.live !== live || live.state.status !== "connected") return;
+    live.drops++;
     live.state.status = "reconnecting";
     this.changed();
   }
