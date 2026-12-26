@@ -4,6 +4,7 @@ use super::*;
 use moose_core::account::RecoveryOrder;
 use moose_core::address::Address;
 use moose_core::helpers::{self, HelperSet};
+use moose_server::operator;
 
 /// An account "owner" with helpers, and a device that asks for it.
 struct Case {
@@ -201,7 +202,8 @@ impl Case {
             "UPDATE helper_requests SET asked_at = asked_at - $1::interval,
                     put_at = put_at - $1::interval, waits_from = waits_from - $1::interval",
             "UPDATE helper_sets SET drops_at = drops_at - $1::interval,
-                    asks_from = asks_from - $1::interval",
+                    asks_from = asks_from - $1::interval, paused_at = paused_at - $1::interval",
+            "UPDATE home_accounts SET suspended_at = suspended_at - $1::interval",
             "UPDATE helper_slots SET drops_at = drops_at - $1::interval",
             "UPDATE account_notices SET at = at - $1::interval WHERE kind LIKE 'friends%'",
         ] {
@@ -479,6 +481,7 @@ async fn no_time_a_request_can_say_tells_who_has_helpers() {
         (0, true),
         (now - 31 * day, true),
         (now - 29 * day, false),
+        (now + 30, false),
         (now + 400 * day, false),
         (i64::MAX, false),
     ]
@@ -737,6 +740,199 @@ async fn the_time_the_server_did_not_run_is_added_to_the_seven_days() {
     }
 }
 
+/// Nobody can stop anything while the account is suspended.
+#[tokio::test]
+async fn while_an_account_is_suspended_nothing_goes_on_that_its_person_could_stop() {
+    let mut case = case(4).await;
+    let pool = case.server.pool.clone();
+    case.asks().await;
+    for slot in 0..3 {
+        assert_eq!(case.says(slot, "yes").await, 200);
+    }
+    case.later("6 days").await;
+    operator::suspend(&pool, "owner").await.unwrap();
+    case.later("2 days").await;
+    assert_eq!(case.asks().await["ended"], true);
+    for slot in 0..3 {
+        assert_eq!(case.says(slot, "yes").await, 404);
+        assert_eq!(case.passes(slot).await, 404);
+    }
+    let before = now();
+    case.asks.0 = [6; 32];
+    case.asks_as("owner", [6; 32], before).await;
+    let found = case.looks("owner", &case.friends[0]).await;
+    assert_eq!(found["found"], Value::Null);
+
+    // One made meanwhile is over too, and one made since is as any other.
+    case.later("1 minute").await;
+    operator::resume(&pool, "owner").await.unwrap();
+    case.token = token_of(&password_login(&case.http, "owner", "pw").await);
+    case.later("1 minute").await;
+    case.asks_as("owner", [6; 32], before - 120).await;
+    assert!(case.open().await.is_empty());
+    case.asks().await;
+    assert_eq!(case.says(0, "yes").await, 200);
+    let told = case.notices(&case.token).await;
+    assert!(told.contains(&"friends".into()), "{told:?}");
+
+    // Given already, though its device didn't have it yet.
+    let case = self::case(4).await;
+    case.has_all_passed_on().await;
+    operator::suspend(&case.server.pool, "owner").await.unwrap();
+    assert_eq!(case.asks().await["given"], Value::Null);
+}
+
+/// An older version suspends or lets in without a word to this one's tables.
+#[tokio::test]
+async fn friends_a_session_removed_stay_as_much_longer_as_the_account_is_suspended() {
+    for by_an_older_version in [false, true] {
+        for (slot, left) in [(None, 0), (Some(3), 3)] {
+            let mut case = case(4).await;
+            let pool = case.server.pool.clone();
+            assert_eq!(case.drops(slot, None).await, 204);
+            case.later("5 days").await;
+            let set = async |to: &str| {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "UPDATE home_accounts SET suspended_at = {to}"
+                )))
+                .execute(&pool)
+                .await
+                .unwrap();
+            };
+            match by_an_older_version {
+                true => set("now()").await,
+                false => operator::suspend(&pool, "owner").await.unwrap(),
+            }
+            case.later("30 days").await;
+            moose_server::helpers::expire(&pool).await.unwrap();
+            case.looks("owner", &case.friends[0]).await;
+            case.later("30 days").await;
+            match by_an_older_version {
+                true => set("NULL").await,
+                false => operator::resume(&pool, "owner").await.unwrap(),
+            }
+            case.token = token_of(&password_login(&case.http, "owner", "pw").await);
+            let count = |held: Value| held["slots"].as_array().map_or(0, Vec::len);
+            assert_eq!(count(case.held().await), 4);
+            case.later("47 hours").await;
+            assert_eq!(count(case.held().await), 4);
+            case.later("1 hour").await;
+            assert_eq!(count(case.held().await), left);
+        }
+    }
+}
+
+/// What the backup was made before is as if it hadn't been.
+#[tokio::test]
+async fn what_was_stopped_since_the_backup_does_not_go_on_after_it_is_put_back() {
+    let case = case(4).await;
+    let pool = &case.server.pool;
+    case.asks().await;
+    for slot in 0..3 {
+        assert_eq!(case.says(slot, "yes").await, 200);
+    }
+    assert_eq!(case.drops(Some(3), None).await, 204);
+    case.later("6 days").await;
+    for sql in [
+        "INSERT INTO server_settings (name, value) VALUES ('restored',
+             convert_to('{\"at\":1,\"went_back\":true,\"steps_moved\":false}', 'UTF8'))
+         ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value",
+        "INSERT INTO server_settings (name, value)
+         SELECT 'database_seen', convert_to(s.system_identifier || '/' || d.oid || '/'
+                    || 'server_settings'::regclass::oid, 'UTF8')
+         FROM pg_database d, pg_control_system() s WHERE d.datname = current_database()
+         ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value",
+    ] {
+        sqlx::query(sql).execute(pool).await.unwrap();
+    }
+    moose_server::db::after_restore(pool).await.unwrap();
+    assert_eq!(case.asks().await["ended"], true);
+    assert_eq!(case.says(0, "yes").await, 404);
+    assert_eq!(case.notices(&case.token).await, Vec::<String>::new());
+    case.later("6 days 23 hours").await;
+    let count = |held: Value| held["slots"].as_array().map_or(0, Vec::len);
+    assert_eq!(count(case.held().await), 4);
+    // Once.
+    moose_server::db::after_restore(pool).await.unwrap();
+    case.later("1 hour").await;
+    assert_eq!(count(case.held().await), 3);
+}
+
+/// As a device brings it that signs in to a community here, after a change
+/// it made elsewhere.
+#[tokio::test]
+async fn a_recovery_key_or_address_changed_in_a_document_brought_here_ends_the_set() {
+    for what in ["recovery key", "address"] {
+        let case = case(4).await;
+        case.has_all_passed_on().await;
+        assert_eq!(case.notices(&case.token).await, ["friends-given"]);
+        let owner = &case.owner;
+        let stored = signed_document(&case.http, "owner").await;
+        let next = match what {
+            "address" => {
+                document_listing(owner, "owner@elsewhere.example", 2, &[], &owner.recovery)
+            }
+            _ => {
+                let new = RecoveryKey::generate();
+                let (own, old) = (&owner.identity, &owner.recovery);
+                moose_core::identity::change_recovery(own, &stored, old, &new, now()).unwrap()
+            }
+        };
+        assert_eq!(prove(&case.http, &case.token, &owner.device).await, 204);
+        signin::move_let(&case.server, "owner", &owner.device, "elsewhere.example").await;
+        let (_, signed_in) = Client::login_with(&case.server, owner, next).await;
+        signed_in.unwrap();
+        let held = case.held().await;
+        assert_eq!(held["set"], Value::Null, "{what}");
+        let replaced = what == "recovery key";
+        let still = held["given"].as_array().unwrap().len();
+        assert_eq!(still, usize::from(!replaced), "{what}");
+        assert_eq!(case.notices(&case.token).await.len(), still, "{what}");
+        assert_eq!(case.asks().await["ended"], true, "{what}");
+    }
+}
+
+/// Though nobody asks for the account.
+#[tokio::test]
+async fn a_request_nobody_answered_goes_after_two_days() {
+    let case = case(4).await;
+    let left = async || -> i64 {
+        moose_server::helpers::expire(&case.server.pool)
+            .await
+            .unwrap();
+        sqlx::query_scalar("SELECT count(*) FROM helper_requests")
+            .fetch_one(&case.server.pool)
+            .await
+            .unwrap()
+    };
+    case.asks().await;
+    case.later("47 hours").await;
+    assert_eq!(left().await, 1);
+    case.later("2 hours").await;
+    assert_eq!(left().await, 0);
+}
+
+/// The friends' apps check it against the code (`helpers::tie`), and one
+/// that says it is yet to be made could be put again once it was stopped.
+#[tokio::test]
+async fn the_time_a_request_says_is_kept_as_it_is_or_not_at_all() {
+    let case = case(4).await;
+    case.later("1 minute").await;
+    let now = now();
+    for (nth, asked) in [now - 5, now + 30, now + 300].into_iter().enumerate() {
+        case.asks_as("owner", [70 + nth as u8; 32], asked).await;
+    }
+    let found = case.looks("owner", &case.friends[0]).await["found"].clone();
+    let mut kept: Vec<u64> = found["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["asked"].as_u64().unwrap())
+        .collect();
+    kept.sort();
+    assert_eq!(kept, [now - 5, now + 30]);
+}
+
 #[tokio::test]
 async fn a_change_of_keys_address_or_recovery_key_ends_the_set() {
     // Changed keys.
@@ -976,6 +1172,7 @@ struct Walk {
     taken_back: u32,
     /// How many devices had what gives them the account.
     had: u32,
+    suspended: u32,
 }
 
 /// Everything that anybody can do, in any order: a new device never has the
@@ -1136,6 +1333,32 @@ async fn in_no_order_of_steps_is_an_account_given_untold_or_to_an_older_request(
                 case.chooses_again().await;
                 ends = true;
             }
+            // Whatever they all try meanwhile, over hours or weeks.
+            969..975 => {
+                let pool = case.server.pool.clone();
+                operator::suspend(&pool, "owner").await.unwrap();
+                for _ in 0..dice.below(12) {
+                    let by = [60, 20 * 3600, 8 * 24 * 3600][dice.below(3) as usize];
+                    case.later(&format!("{by} seconds")).await;
+                    walk.shifted += by as f64;
+                    let which = dice.below(3) as usize;
+                    case.asks.0 = devices[which].0;
+                    let slot = dice.below(4) as usize;
+                    match dice.below(4) {
+                        0 => assert_eq!(case.says(slot, "yes").await, 404, "step {nth}"),
+                        1 => assert_eq!(case.passes(slot).await, 404, "step {nth}"),
+                        2 => assert_eq!(case.asks().await["given"], Value::Null, "step {nth}"),
+                        _ => moose_server::helpers::expire(&pool).await.unwrap(),
+                    }
+                }
+                operator::resume(&pool, "owner").await.unwrap();
+                walk.suspended += 1;
+                let own = Some(B64.encode(case.owner.device.public().to_vec()));
+                let again = password_login_naming(&case.http, "owner", "pw", own).await;
+                case.token = token_of(&again);
+                phone = token_of(&password_login(&case.http, "owner", "pw").await);
+                ends = true;
+            }
             _ => moose_server::helpers::expire(&case.server.pool)
                 .await
                 .unwrap(),
@@ -1205,10 +1428,11 @@ async fn in_no_order_of_steps_is_an_account_given_untold_or_to_an_older_request(
         assert!(seen.unwrap_or_default() >= 5, "{from} to {to}: {seen:?}");
     }
     assert!(
-        walk.had >= 5 && walk.taken_back >= 1,
-        "{} {}",
+        walk.had >= 5 && walk.taken_back >= 1 && walk.suspended >= 5,
+        "{} {} {}",
         walk.had,
-        walk.taken_back
+        walk.taken_back,
+        walk.suspended
     );
 }
 

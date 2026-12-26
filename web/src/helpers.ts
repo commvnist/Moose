@@ -45,8 +45,12 @@ export interface GaveEntry extends Entry {
   /// What of it is noted here, each a set and slot.
   seen: string[];
 }
-/// Someone this account says yes to: `id` is "for:" and their identity key.
+/// One yes this account said to someone: `id` is "for:" and `note`, so that
+/// it is another entry than any other yes. Once removed on any device it is
+/// over, whatever a device that didn't know writes in it later.
 export interface HelpingEntry extends Entry {
+  /// Their identity key.
+  friend: string;
   address: string;
   name: string;
   set: string;
@@ -60,8 +64,8 @@ export interface HelpingEntry extends Entry {
   /// When this account said yes (Unix ms).
   yesAt: number;
   /// What the friend wrote since counts against it: since the request was
-  /// made, by what its device says, or since what this account's person knew
-  /// of when they said yes all the same.
+  /// made, by what its device says, but the yes at the latest; or since what
+  /// this account's person knew of when they said yes all the same.
   since: number;
   /// Until when their home takes a share for it.
   endsAt: number;
@@ -136,6 +140,9 @@ export interface Asking {
   /// What enough of them passed on didn't open the account.
   failed: boolean;
   ended: boolean;
+  /// Why the home couldn't be asked just now: `yes` and what follows it say
+  /// nothing then.
+  trouble: string | null;
 }
 
 export type HelpersRequest =
@@ -246,6 +253,9 @@ export interface HelpersHost {
   write(friend: string, text: string, key: string): Promise<boolean>;
   /// The unanswered notices of that kind.
   notices(kind: "friends" | "friends-changed" | "friends-given"): number[];
+  /// What time it is at the server this page is of (Unix seconds). Fails
+  /// where it doesn't answer.
+  homeTime(): Promise<number>;
   loadRequest(): Promise<unknown>;
   saveRequest(request: unknown): Promise<void>;
   nameHere(typed: string): string;
@@ -269,6 +279,10 @@ const FOR = "for:";
 /// said to go on.
 const givesAt = (e: HelpingEntry) => (isSure(e, "untold") ? e.yesAt : Math.max(e.yesAt, e.toldAt)) + HELP_WAIT_MS;
 const isSure = (e: HelpingEntry, of: HelpDoubt) => e.sureOf.includes(of);
+/// Whether a friend's home says that a request is over. A status alone
+/// doesn't: a home that runs an older version for a while answers with one.
+const isOver = async (response: Response) =>
+  response.status === 404 && ((await response.clone().json().catch(() => null)) as { code?: unknown } | null)?.code === "NOT_FOUND";
 const isSame = (one: Given, other: Given | undefined) => JSON.stringify(one) === JSON.stringify(other);
 const ms = (seconds: number | null) => (seconds === null ? null : seconds * 1000);
 
@@ -324,7 +338,7 @@ export class Helpers {
   }
 
   private helping(): HelpingEntry[] {
-    return this.host.list().filter((e): e is HelpingEntry => e.id.startsWith(FOR) && standing(e));
+    return this.host.list().filter((e): e is HelpingEntry => e.id.startsWith(FOR) && !e.removedAt);
   }
 
   private friend(identity: string): FriendEntry {
@@ -374,8 +388,9 @@ export class Helpers {
       asked: held?.gives_at === null ? host.notices("friends") : [],
       ownServer: ownServer === true,
       candidates: friends.map((f) => ({ identity: f.identity, name: f.name, address: f.address, trouble: host.trouble(f), gave: gave.some((g) => g.identity === f.identity) })),
-      helping: this.helping().map((e) => ({
-        identity: e.id.slice(FOR.length),
+      // Of two devices that each said yes without the other's, the last.
+      helping: this.helping().filter((e) => this.entryFor(e.friend) === e).map((e) => ({
+        identity: e.friend,
         name: e.name,
         givesAt: givesAt(e),
         endsAt: e.endsAt,
@@ -389,8 +404,9 @@ export class Helpers {
   /// something of the account's changed. One from before 0.16 has none.
   async read() {
     if (!this.host.me()) return;
-    // What a device without an account had asked for is had.
-    if (this.request) await this.forget();
+    // What a device without an account had asked for is had, also where the
+    // app ended before it could forget that.
+    if (await this.asked()) await this.forget();
     try {
       const response = await this.host.account("GET", "/v1/account/helpers");
       if (!response.ok) return;
@@ -418,9 +434,9 @@ export class Helpers {
       case "open":
         return this.host.follow(request.friend);
       case "look": {
-        const { open, identity } = await this.find(request.friend, request.code);
+        const { asked, identity } = await this.find(request.friend, request.code);
         const at = Date.now();
-        return { wrote: await this.host.wroteSince(identity, open.asked * 1000), at };
+        return { wrote: await this.host.wroteSince(identity, asked), at };
       }
       case "yes":
         return this.yes(request.friend, request.code, request.knows);
@@ -520,7 +536,12 @@ export class Helpers {
   }
 
   private entryFor(friend: string) {
-    return this.entry(FOR + friend);
+    return this.helping().findLast((e) => e.friend === friend);
+  }
+
+  /// Takes back what was said of that friend, on every device.
+  private async end(friend: string) {
+    for (const e of this.helping()) if (e.friend === friend) await this.host.mark(e.id, false, {});
   }
 
   private async post(address: string, what: string, body: object): Promise<Response> {
@@ -529,7 +550,9 @@ export class Helpers {
   }
 
   /// The request that has the code `typed`, at the friend's home, and the key
-  /// they have by now.
+  /// they have by now. `asked`: when it was made (Unix ms), by its device's
+  /// word, which the code covers. Whoever holds the device may lie, so it is
+  /// never later than now by this device's own clock.
   private async find(friend: string, typed: string) {
     const { host } = this;
     const me = host.me();
@@ -551,22 +574,23 @@ export class Helpers {
     }
     if (!found) throw host.problem(`${name} didn't choose you for this, or it was taken back since. If you were chosen just now, try again in a few minutes.`);
     let tie: string | undefined;
-    const open = found.requests.find((r) => (tie = helper_tie(typed, address, r.id, r.key, r.proof)));
+    const open = found.requests.find((r) => (tie = helper_tie(typed, address, r.id, r.key, r.proof, r.asked)));
     if (!open || !tie) {
       throw host.problem(
         `No device asks with that code. Ask ${name} to open the page that shows it, and to read it to you again. If it still doesn't fit then, someone may be in between: stop here.`,
       );
     }
-    const endsAt = open.asked * 1000 + REQUEST_MS;
+    const asked = Math.min(open.asked * 1000, Date.now());
+    const endsAt = asked + REQUEST_MS;
     if (Date.now() + HELP_WAIT_MS >= endsAt) {
       throw host.problem(`This code is too old: it ends on ${date(Math.floor(endsAt / 1000))}, before your 7 days would be over. Ask ${name} to press “Stop asking”, start again and read you the new code.`);
     }
-    return { me, identity, address, name, found, open, tie };
+    return { me, identity, address, name, found, open, tie, asked, endsAt };
   }
 
   private async yes(friend: string, typed: string, knows: number | null) {
     const { host } = this;
-    const { me, identity, address, name, found, open, tie } = await this.find(friend, typed);
+    const { me, identity, address, name, found, open, tie, asked, endsAt } = await this.find(friend, typed);
     let answer: string;
     try {
       answer = helper_answer(me.seed, address, found.set, found.slot, found.answer);
@@ -574,11 +598,12 @@ export class Helpers {
       throw host.problem(`What ${name}'s server gave doesn't open. Tell ${name} that.`);
     }
     // Before the home hears of it, so the wait begins with what is kept.
-    const id = FOR + identity;
-    const entry = { address, name, set: found.set, slot: found.slot, request: open.id, key: open.key, tie, answer };
+    const note = crypto.randomUUID();
+    const id = FOR + note;
+    const entry = { friend: identity, address, name, set: found.set, slot: found.slot, request: open.id, key: open.key, tie, answer };
     const yesAt = Date.now();
-    const asked = open.asked * 1000;
-    await host.mark(id, true, { ...entry, yesAt, since: Math.max(asked, knows ?? 0), endsAt: asked + REQUEST_MS, confirmed: false, note: crypto.randomUUID(), toldAt: 0, wroteAt: 0, sureAt: 0, sureOf: [] });
+    await this.end(identity);
+    await host.mark(id, true, { ...entry, yesAt, since: Math.min(yesAt, Math.max(asked, knows ?? 0)), endsAt, confirmed: false, note, toldAt: 0, wroteAt: 0, sureAt: 0, sureOf: [] });
     await this.confirm(id, true);
     await this.tell(id);
     host.push();
@@ -586,17 +611,18 @@ export class Helpers {
     return { givesAt: kept ? givesAt(kept) : null, told: !!kept?.toldAt };
   }
 
-  /// Has the friend's home hear of a yes it may not have. Only its clear
-  /// refusal takes the yes back: an answer lost on the way may have been one
-  /// that everybody else goes by, and a home put back to a version without all
-  /// this (405) comes forward again.
+  /// Has the friend's home hear of a yes it may not have. Only its word that
+  /// the request is over takes the yes back: an answer lost on the way may
+  /// have been one that everybody else goes by, and a home may run an older
+  /// version for a while. A yes said just now (`asked`) ends with any other
+  /// refusal too, of which its person is told.
   private async confirm(id: string, asked = false) {
     const entry = this.entry(id);
     if (!entry || entry.confirmed) return;
     const { address, request, answer } = entry;
     const response = await this.post(address, "yes", { request, answer }).catch(() => null);
     if (response?.ok) return this.note(id, { confirmed: true });
-    if (!response || response.status >= 500 || [405, 408, 429].includes(response.status)) return;
+    if (!response || (!(await isOver(response)) && (!asked || response.status >= 500 || [404, 405, 408, 429].includes(response.status)))) return;
     await this.host.mark(id, false, {});
     if (asked) await this.host.refusal(response);
   }
@@ -606,7 +632,7 @@ export class Helpers {
     const entry = this.entry(id);
     if (!entry || entry.toldAt) return;
     const text = "Someone who says they're you asked me for help to get your account back. If that isn't you, call me.";
-    if (await this.host.write(id.slice(FOR.length), text, entry.note)) await this.note(id, { toldAt: Date.now() });
+    if (await this.host.write(entry.friend, text, entry.note)) await this.note(id, { toldAt: Date.now() });
   }
 
   /// Changes the entry as it is by now, unless it ended meanwhile.
@@ -619,10 +645,10 @@ export class Helpers {
     const entry = this.entryFor(identity);
     if (!entry) return;
     // It is passed on by nobody from here on, whether or not the home hears.
-    await this.host.mark(entry.id, false, {});
+    await this.end(identity);
     this.host.push();
     const response = await this.post(entry.address, "no", { request: entry.request, answer: entry.answer });
-    if (response.status !== 404) await this.host.refusal(response);
+    if (response.status !== 404 && response.status !== 405) await this.host.refusal(response);
   }
 
   /// `sender` (an identity key) wrote: who has a device isn't locked out.
@@ -659,27 +685,31 @@ export class Helpers {
   }
 
   private async goOn(id: string) {
-    await this.confirm(id);
+    const entry = this.entry(id);
+    if (!entry) return;
     // Whoever said yes just now is telling them already, maybe on another
     // device.
-    if (Date.now() - (this.entry(id)?.yesAt ?? 0) >= TELL_AGAIN_MS) await this.tell(id);
+    const tells = !entry.toldAt && Date.now() - entry.yesAt >= TELL_AGAIN_MS;
+    if (entry.confirmed && !tells && Date.now() < givesAt(entry)) return;
+    // Taken back on another device while this one was away: that is read
+    // before anything is said or passed on.
+    const settled = await this.host.settled();
+    if (settled === false) return;
+    await this.confirm(id);
+    if (tells) await this.tell(id);
     const due = () => {
       const entry = this.entry(id);
       return entry && Date.now() >= givesAt(entry) && !(entry.wroteAt > entry.sureAt) && (entry.toldAt || isSure(entry, "untold")) ? entry : null;
     };
     const first = due();
     if (!first) return;
-    // Taken back on another device, or answered by the friend, while this one
-    // was away: both are read before anything is passed on.
-    const settled = await this.host.settled();
-    if (settled === false) return;
     if (settled === null && !isSure(first, "lists")) return this.cannotRead(id, "lists");
-    const wrote = await this.host.wroteSince(id.slice(FOR.length), Math.max(first.since, first.sureAt));
+    const wrote = await this.host.wroteSince(first.friend, Math.max(first.since, first.sureAt));
     if (wrote) return this.note(id, { wroteAt: Math.max(Date.now(), first.sureAt + 1) });
     if (wrote === null && !isSure(first, "unread")) return this.cannotRead(id, "unread");
     this.unread.delete(id);
-    const entry = due();
-    if (entry) await this.pass(entry, due);
+    const now = due();
+    if (now) await this.pass(now, due);
   }
 
   /// Tries again soon, as a server may only be slow, and then has the person
@@ -695,17 +725,22 @@ export class Helpers {
     const { id, request, answer, tie, key } = entry;
     const given = await this.post(entry.address, "share", { request, answer });
     // Stopped, or over.
-    if (given.status === 404) return this.host.mark(id, false, {});
+    if (await isOver(given)) return this.host.mark(id, false, {});
     if (!given.ok) return;
     const { share } = (await given.json()) as { share: string };
-    const sealed = helper_pass(me.seed, id.slice(FOR.length), entry.address, entry.set, entry.slot, share, tie, key);
+    const sealed = helper_pass(me.seed, entry.friend, entry.address, entry.set, entry.slot, share, tie, key);
     // Taken back, or a message came, while this waited.
     if (due()?.request !== request) return;
     const passed = await this.post(entry.address, "pass", { request, answer, sealed });
-    if (passed.ok || passed.status === 404) await this.host.mark(id, false, {});
+    if (passed.ok || (await isOver(passed))) await this.host.mark(id, false, {});
   }
 
   // -- A device that asks ---------------------------------------------------------
+
+  private async asked(): Promise<Request | null> {
+    if (this.request === undefined) this.request = ((await this.host.loadRequest()) as Request | null) ?? null;
+    return this.request;
+  }
 
   private async forget() {
     this.request = null;
@@ -713,34 +748,47 @@ export class Helpers {
   }
 
   private async ask(typed: string): Promise<Asking> {
+    // Friends may have said yes to this one: another would start over.
+    if (await this.asked()) return (await this.asking())!;
     const name = this.host.nameHere(typed);
     const address = `${name}@${location.hostname}`;
-    const made = JSON.parse(helper_request(address)) as Pick<Request, "token" | "secret" | "key" | "code" | "tie" | "proof">;
-    const request: Request = { name, address, ...made, asked: Math.floor(Date.now() / 1000) };
+    // By the home's clock, as it takes none made before one that was stopped,
+    // and none too old: this device's may be wrong.
+    const asked = await this.host.homeTime();
+    const made = JSON.parse(helper_request(address, asked)) as Pick<Request, "token" | "secret" | "key" | "code" | "tie" | "proof">;
+    const request: Request = { name, address, ...made, asked };
     await this.host.saveRequest(request);
     this.request = request;
-    return (await this.asking())!;
+    const asking = (await this.asking())!;
+    if (asking.trouble === null) return asking;
+    await this.forget();
+    throw this.host.problem(asking.trouble);
   }
 
   /// What came of this device's request, put again where the home had to
-  /// forget it; null where it has made none.
+  /// forget it; null where it has made none. It stands though the home
+  /// doesn't answer (`trouble`).
   private async asking(): Promise<Asking | null> {
-    if (this.request === undefined) this.request = ((await this.host.loadRequest()) as Request | null) ?? null;
-    const { request } = this;
+    const request = await this.asked();
     if (!request) return null;
     const { address, code, name, token, key, proof, asked } = request;
     let said: Asked = { ended: !!request.ended, yes: 0, needed: null, ready_at: null, given: null };
+    let trouble: string | null = null;
     if (!request.given && !request.ended) {
-      const response = await this.host.post(null, "/v1/helpers/ask", { name, token, key, proof, asked });
-      if (response.status === 404 || response.status === 405) throw this.host.problem("This server can't do this yet. Whoever runs it needs to update it.");
-      await this.host.refusal(response);
-      said = (await response.json()) as Asked;
+      try {
+        const response = await this.host.post(null, "/v1/helpers/ask", { name, token, key, proof, asked });
+        if (response.status === 404 || response.status === 405) throw this.host.problem("This server can't do this yet. Whoever runs it needs to update it.");
+        await this.host.refusal(response);
+        said = (await response.json()) as Asked;
+      } catch (error) {
+        trouble = (error as Error).message;
+      }
       const { given } = said;
       if (said.ended) request.ended = true;
       else if (given && !isSame(given, request.failed)) request.given = given;
       if (request.ended || request.given) await this.host.saveRequest(request);
     }
-    return { address, code, yes: said.yes, needed: said.needed, readyAt: ms(said.ready_at), given: !!request.given, failed: !!request.failed, ended: said.ended };
+    return { address, code, yes: said.yes, needed: said.needed, readyAt: ms(said.ready_at), given: !!request.given, failed: !!request.failed, ended: said.ended, trouble };
   }
 
   /// What friends passed on doesn't open the account: the home is asked again,
