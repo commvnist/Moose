@@ -2695,7 +2695,8 @@ impl Delivery {
                 // more, 16 KiB each.
                 sqlx::query_scalar::<_, Vec<u8>>(
                     "WITH swept AS
-                       (DELETE FROM key_packages WHERE space = $2 AND device_key <> ALL($1)
+                       (DELETE FROM key_packages WHERE space = $2
+                          AND device_key NOT IN (SELECT unnest($1))
                         RETURNING package, last_resort AND NOT call AS names_owner)
                      SELECT package FROM swept WHERE names_owner",
                 )
