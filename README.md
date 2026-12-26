@@ -172,8 +172,9 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
 - **Nobody can make you another recovery key,** whoever runs your server
   included. If you forgot your password, have no signed-in device, no recovery
   key and chose no friends who can get you back in, the account is lost. A
-  device that is still signed in can set a new password, which counts after
-  three days; a lost recovery key it can't bring back.
+  device that is still signed in, and has been on your account for 30 days,
+  can set a new password, which counts after three days. It can't for 30 days
+  after a device was removed, and a lost recovery key it can't bring back.
 - **A sign-in lasts while you use it.** A device you don't open for 180 days
   is signed out. One that was removed is signed out at once.
 - **Save the recovery key soon,** outside the device. In the first 30 days
@@ -185,7 +186,7 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
   there that can be guessed. Choose nobody who runs it. You choose them under
   Settings › Privacy and security, and only if you want to.
 - **A stolen phone that is still signed in** can stop your friends from
-  helping. It can remove them within 7 days if you're signed in nowhere else.
+  helping. It can remove them after 7 days if you're signed in nowhere else.
 - **A removed device still knows your account's keys** until you use "Change
   keys". Do that for a lost or stolen device.
 - **If your account's server is gone for good,** only a device that is still

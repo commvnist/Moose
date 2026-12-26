@@ -183,7 +183,7 @@ export function ChooseHelpers({ screen, home, recovery: given = "", onClose }: {
           <strong>Don't choose anyone who runs {host}.</strong>
         </Notice>
         <p className="muted">
-          A stolen phone that is still signed in can stop your friends from helping. It can also remove them within 7 days, if you're signed
+          A stolen phone that is still signed in can stop your friends from helping. It can also remove them after 7 days, if you're signed
           in nowhere else.
         </p>
         {ownServer && (
@@ -276,7 +276,7 @@ function DropHelper({ screen, name, slot, onDistrust, onClose }: { screen: Scree
           <>
             {name && <p className="muted">If too few are left, all of them go.</p>}
             {!keyHere && (
-              <KeyField value={recovery} onChange={setRecovery} disabled={busy} about="With it they go at once. Without it they go in 7 days." />
+              <KeyField value={recovery} onChange={setRecovery} disabled={busy} about="With it they go at once. Without it they go after 7 days." />
             )}
           </>
         )}
@@ -626,12 +626,7 @@ function NewKeys({ screen, canAsk, onClose }: { screen: Screen; canAsk: boolean;
       <Dialog title="New recovery key" onClose={onClose} start="dialog">
         <div className="stack">
           <p>You need the recovery key you have now to make a new one. Do you have it?</p>
-          <button type="button" className="wide" onClick={() => setStep("make")}>
-            I have it
-          </button>
-          <button type="button" className="wide" onClick={() => setStep("lost")}>
-            I don't have it
-          </button>
+          <FormEnd action="I have it" onAction={() => setStep("make")} cancel="I don't have it" onCancel={() => setStep("lost")} />
         </div>
       </Dialog>
     );
@@ -640,7 +635,7 @@ function NewKeys({ screen, canAsk, onClose }: { screen: Screen; canAsk: boolean;
     return (
       <Dialog title="Without your recovery key" onClose={onClose} start="dialog">
         <div className="stack">
-          <p>Nobody can replace it without the one you have now, not even you. Until then, whoever has it can sign in as you.</p>
+          <p>Nobody can replace it without having it, not even you. Until it is replaced, whoever has it can sign in as you.</p>
           <p>
             Look for it first: among your papers and files, and on your other devices under Settings › Privacy and security.
           </p>
@@ -734,7 +729,7 @@ export function HelperNotices({ screen, home }: { screen: Screen; home: HomeScre
       id: "friends-given",
       level: "act",
       name: "Your recovery key may be known",
-      text: `${handedBy.length > 0 ? `${new Intl.ListFormat("en").format(handedBy)} said yes to a new device that asked for your account. It` : "A new device asked your friends for your account, and"} may have your recovery key now. Not you? Make a new one, then change your keys.`,
+      text: `${handedBy.length > 0 ? `${new Intl.ListFormat("en").format(handedBy)} said yes to a new device that asked for your account. It` : "A new device asked your friends for your account, and"} may have your recovery key now. Not you? Make a new recovery key, then change your keys.`,
       actions: [
         { label: "Make a new key", dialog: (close) => <NewKeys screen={screen} canAsk={!!set} onClose={close} /> },
         { label: "It was me", run: () => tell({ do: "gaveSeen" }).then(() => seen(handed)) },
