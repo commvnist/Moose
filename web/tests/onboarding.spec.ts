@@ -10344,6 +10344,42 @@ test("a page opened with a new device's link says what it waits for, and says so
   }
 });
 
+test("a second link opened in a tab that shows an earlier one takes its place, on every page a link opens", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const { page: quinn, origin, end } = await oneHome(browser, 230, "sl");
+  const { context, page } = await person(browser);
+  /// Opens `first` and then `second` over it, as from the address bar:
+  /// `says` shows only with the second.
+  const over = async (first: string, second: string, says: Locator) => {
+    await page.goto("about:blank");
+    await page.goto(first);
+    await expect(page.getByRole("heading").first()).toBeVisible({ timeout: 30_000 });
+    await expect(says).toHaveCount(0);
+    await page.goto(second);
+    await expect.soft(says, second).toBeVisible({ timeout: 15_000 });
+  };
+  try {
+    const invite = await inviteFrom(quinn);
+    const wrong = `${origin}/invite#${"A".repeat(22)}`;
+    await over(wrong, invite, page.getByLabel("What should people call you?"));
+    await over(invite, wrong, page.getByRole("heading", { name: "This invite doesn't work" }));
+    const friend = (name: string) => `${origin}/friend#${name}.${"A".repeat(43)}`;
+    await over(friend("ada"), friend("bea"), page.getByText("bea@sl.localhost").first());
+    // Both pages look the same: that it started again tells.
+    for (const link of [(n: string) => `${origin}/claim#not-the-token-${n}`, (n: string) => `${origin}/join?server=other.localhost#${n.repeat(22)}`]) {
+      await page.goto("about:blank");
+      await page.goto(link("A"));
+      await expect(page.getByRole("heading").first()).toBeVisible({ timeout: 30_000 });
+      await page.evaluate(() => void ((globalThis as { earlier?: boolean }).earlier = true));
+      await page.goto(link("B"));
+      await expect.poll(() => page.evaluate(() => (globalThis as { earlier?: boolean }).earlier ?? false).catch(() => true), { message: link("B"), timeout: 15_000 }).toBe(false);
+    }
+  } finally {
+    await context.close();
+    await end();
+  }
+});
+
 test("a device linked by another finds a whole older vault", async ({ browser }) => {
   test.setTimeout(240_000);
   const { page: laptop, origin, sql, end } = await oneHome(browser, 68, "wl");

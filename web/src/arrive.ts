@@ -40,9 +40,9 @@ export function forgetDoor() {
   if (location.pathname === "/" && splitDoor(location.href).door) history.replaceState(history.state, "", "/");
 }
 
-// Going from a page to the same one with a door loads nothing: what someone
-// does whose device was shut out. The page starts again with the new door,
-// and with a new device's link opened over an earlier one.
+// Going from a page to the same one with something else in the fragment loads
+// nothing: what someone does whose device was shut out, or who opens another
+// link (App.tsx, `route`) over an earlier one. The page starts again with it.
 addEventListener("hashchange", () => {
-  if (splitDoor(location.href).door || location.pathname === "/link") location.reload();
+  if (splitDoor(location.href).door || location.pathname !== "/") location.reload();
 });
