@@ -354,8 +354,6 @@ pub struct Ask {
     pub token: String,
     /// The device's one-time key, to which the shares are sealed.
     pub key: String,
-    /// `helpers::proof`, for the friends.
-    pub proof: String,
     /// When it first asked (Unix seconds): the home may have had to forget
     /// the request since.
     pub asked: i64,
@@ -410,7 +408,6 @@ pub async fn ask(
     let name = check_name(&body.name)?;
     let id = helpers::request_id(&bytes(&body.token)?);
     let key: [u8; 32] = bytes(&body.key)?;
-    let proof: [u8; 32] = bytes(&body.proof)?;
     let now = now_seconds() as i64;
     if body.asked <= now - i64::from(REQUEST_DAYS) * 24 * 3600 {
         return Ok(Json(Asked::over()));
@@ -431,14 +428,14 @@ pub async fn ask(
         tx.commit().await?;
         return Ok(Json(answer));
     }
-    // The proof holds the time as the device says it, so it isn't corrected.
+    // Its code is made of the time as the device says it, so that isn't
+    // corrected.
     // One from the future could be put again after it was stopped.
     if body.asked <= now + AHEAD_SECONDS {
         app.helper_inbox.put(Arrived {
             name,
             id,
             key,
-            proof,
             asked: body.asked,
             ip: client_ip(app.config.behind_proxy, peer, &headers),
         });
@@ -499,7 +496,6 @@ struct Arrived {
     name: String,
     id: [u8; 32],
     key: [u8; 32],
-    proof: [u8; 32],
     asked: i64,
     ip: IpAddr,
 }
@@ -591,14 +587,13 @@ async fn keep(app: &App, request: &Arrived) -> Result<(), Failure> {
         );
         make_room(&mut tx, name, &site, &wide).await?;
         sqlx::query(
-            "INSERT INTO helper_requests (name, id, set_id, key, proof, site, wide, asked_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, to_timestamp($8))",
+            "INSERT INTO helper_requests (name, id, set_id, key, site, wide, asked_at)
+             VALUES ($1, $2, $3, $4, $5, $6, to_timestamp($7))",
         )
         .bind(name)
         .bind(id.as_slice())
         .bind(set.id.as_slice())
         .bind(request.key.as_slice())
-        .bind(request.proof.as_slice())
         .bind(site)
         .bind(wide)
         .bind(request.asked as f64)
@@ -667,13 +662,12 @@ pub struct Found {
 pub struct Open {
     pub id: String,
     pub key: String,
-    pub proof: String,
     /// When it was made, by what its device says (Unix seconds).
     pub asked: i64,
 }
 
-/// Its id, key and proof, and when it was made.
-type OpenRow = (Vec<u8>, Vec<u8>, Vec<u8>, i64);
+/// Its id and key, and when it was made.
+type OpenRow = (Vec<u8>, Vec<u8>, i64);
 
 /// `POST /v1/helpers/look`
 pub async fn look(
@@ -702,8 +696,8 @@ pub async fn look(
         return Ok(Json(Looked::default()));
     };
     let requests: Vec<OpenRow> = sqlx::query_as(
-        "SELECT id, key, proof, extract(epoch FROM asked_at)::bigint FROM helper_requests
-         WHERE name = $1 AND set_id = $2 AND state <> 'ended'",
+        "SELECT id, key, extract(epoch FROM asked_at)::bigint FROM helper_requests
+         WHERE name = $1 AND set_id = $2 AND state <> 'ended' ORDER BY asked_at DESC, id",
     )
     .bind(&name)
     .bind(set.id.as_slice())
@@ -717,10 +711,9 @@ pub async fn look(
             answer: B64.encode(answer),
             requests: requests
                 .into_iter()
-                .map(|(id, key, proof, asked)| Open {
+                .map(|(id, key, asked)| Open {
                     id: B64.encode(id),
                     key: B64.encode(key),
-                    proof: B64.encode(proof),
                     asked,
                 })
                 .collect(),

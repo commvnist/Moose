@@ -20,7 +20,7 @@ const PROTOCOL = [
     .concat(",name community,name category,name channel,name topic,name role,name nickname,name ban-reason,name reason,name profile,name older-key,name status")
     .concat(",friend door,bot command,invite code key,report seal,report,send-token,token-key,attach-secret,delete-secret,delete-tag,sealed-send-id,control-send-id")
     // Getting an account back through friends (crates/core/src/helpers.rs).
-    .concat(",helper-token,helper-share,helper-answer,helper-box,helper-pass,helper-code,helper-proof,helper-set,helper-drop,helper-request")
+    .concat(",helper-token,helper-share,helper-answer,helper-box,helper-pass,helper-code,helper-code-mask,helper-tie,helper-set,helper-drop,helper-request")
     // The web app's passkeys and device lock.
     .concat(",vault prf salt 000001,device-lock kek,device-lock auth,device-lock share,device-lock wrap,device-lock system-pin,device-lock finger,recovery-copy")
     .split(",")

@@ -181,10 +181,11 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
   after you signed up, someone who has your unlocked phone can read it there
   and take the account.
 - **Friends who can get you back in** can also take your account, if most of
-  them work together with whoever runs your server. So can whoever runs that
-  server alone, if most of these friends use its website or have a password
-  there that can be guessed. Choose nobody who runs it. You choose them under
-  Settings › Privacy and security, and only if you want to.
+  them agree: after 7 days if you don't stop it, or at once together with
+  whoever runs your server. So can whoever runs that server alone, if most of
+  these friends use its website or have a password there that can be guessed.
+  Choose nobody who runs it. You choose them under Settings › Privacy and
+  security, and only if you want to.
 - **A stolen phone that is still signed in** can stop your friends from
   helping. It can remove them after 7 days if you're signed in nowhere else.
 - **A removed device still knows your account's keys** until you use "Change

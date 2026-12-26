@@ -105,7 +105,6 @@ impl Case {
             "name": name,
             "token": B64.encode(token),
             "key": B64.encode(self.asks.2),
-            "proof": B64.encode(helpers::proof(&TIE)),
             "asked": asked.into(),
         });
         let reply = self.http.post("/v1/helpers/ask", body).await;
@@ -249,8 +248,6 @@ async fn enough_friends_give_the_recovery_key_back_after_seven_days_and_no_soone
     let found = case.looks("owner", &case.friends[2]).await["found"].clone();
     assert_eq!(found["slot"], 2);
     assert_eq!(found["requests"][0]["key"], B64.encode(case.asks.2));
-    let proof = B64.encode(helpers::proof(&TIE));
-    assert_eq!(found["requests"][0]["proof"], proof);
 
     for slot in 0..2 {
         assert_eq!(case.says(slot, "yes").await, 200);
@@ -827,7 +824,11 @@ async fn friends_a_session_removed_stay_as_much_longer_as_the_account_is_suspend
 async fn what_was_stopped_since_the_backup_does_not_go_on_after_it_is_put_back() {
     let case = case(4).await;
     let pool = &case.server.pool;
+    let before = now() - 5;
+    case.later("1 minute").await;
+    assert_eq!(case.asks_as("owner", [6; 32], before).await.status, 200);
     case.asks().await;
+    assert_eq!(case.open().await.len(), 2);
     for slot in 0..3 {
         assert_eq!(case.says(slot, "yes").await, 200);
     }
@@ -848,6 +849,9 @@ async fn what_was_stopped_since_the_backup_does_not_go_on_after_it_is_put_back()
     moose_server::db::after_restore(pool).await.unwrap();
     assert_eq!(case.asks().await["ended"], true);
     assert_eq!(case.says(0, "yes").await, 404);
+    // Nor does one that no friend had answered, which its device puts again.
+    assert_eq!(case.asks_as("owner", [6; 32], before).await.status, 200);
+    assert_eq!(case.open().await, Vec::<String>::new());
     assert_eq!(case.notices(&case.token).await, Vec::<String>::new());
     case.later("6 days 23 hours").await;
     let count = |held: Value| held["slots"].as_array().map_or(0, Vec::len);
@@ -889,6 +893,46 @@ async fn a_recovery_key_or_address_changed_in_a_document_brought_here_ends_the_s
         assert_eq!(still, usize::from(!replaced), "{what}");
         assert_eq!(case.notices(&case.token).await.len(), still, "{what}");
         assert_eq!(case.asks().await["ended"], true, "{what}");
+    }
+}
+
+/// Somebody who overheard the code, or a friend who was told it, asks with a
+/// key of their own. The home, which is honest, tells the two apart as little
+/// as anybody; the friends' apps do by the code alone.
+#[tokio::test]
+async fn whoever_was_told_the_code_is_not_given_the_account_for_it() {
+    let mut case = case(4).await;
+    let asked = now();
+    let (code, real) =
+        helpers::new_code(&case.address, &case.request(), &case.asks.2, asked as i64);
+    let (_, theirs) = helpers::request_key();
+    // Before the real one, and with an id that comes before it.
+    let token = (0..=u8::MAX)
+        .map(|n| [n; 32])
+        .find(|token| helpers::request_id(token) < case.request())
+        .unwrap();
+    let own = std::mem::replace(&mut case.asks.2, theirs);
+    assert_eq!(case.asks_as("owner", token, asked).await.status, 200);
+    case.asks.2 = own;
+    let device = case.asks.0;
+    assert_eq!(case.asks_as("owner", device, asked).await.status, 200);
+
+    for friend in &case.friends[..3] {
+        let found = case.looks("owner", friend).await;
+        let shown = found["found"]["requests"].as_array().unwrap().clone();
+        assert_eq!(shown.len(), 2);
+        let of = |v: &Value| -> [u8; 32] {
+            B64.decode(v.as_str().unwrap()).unwrap().try_into().unwrap()
+        };
+        let fits: Vec<_> = shown
+            .iter()
+            .filter_map(|r| {
+                let (id, key) = (of(&r["id"]), of(&r["key"]));
+                let at = r["asked"].as_i64().unwrap();
+                Some((id, key, helpers::tie(&code, &case.address, &id, &key, at)?))
+            })
+            .collect();
+        assert_eq!(fits, [(case.request(), own, real.clone())]);
     }
 }
 
@@ -1072,7 +1116,7 @@ async fn no_stranger_is_answered_later_for_what_an_account_is_busy_with() {
     for token in [case.asks.0, [9; 32]] {
         let body = json!({
             "name": "owner", "token": B64.encode(token), "key": B64.encode(case.asks.2),
-            "proof": B64.encode(helpers::proof(&TIE)), "asked": now(),
+            "asked": now(),
         });
         let asked = case.http.post("/v1/helpers/ask", body);
         let reply = tokio::time::timeout(within, asked).await.expect("ask");
@@ -1111,7 +1155,6 @@ async fn a_crowd_of_requests_is_answered_as_soon_for_any_name() {
                 "name": name,
                 "token": B64.encode(token),
                 "key": B64.encode(case.asks.2),
-                "proof": B64.encode(helpers::proof(&TIE)),
                 "asked": now(),
             });
             let request = case

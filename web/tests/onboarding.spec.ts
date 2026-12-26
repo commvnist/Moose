@@ -7207,7 +7207,7 @@ interface Core {
   new_recovery_key(): string;
   recovery_public(recovery: string): string;
   helper_set(seed: string, address: string, friends: string, recovery: string): string;
-  helper_tie(typed: string, address: string, id: string, key: string, proof: string, asked: number): string | undefined;
+  helper_tie(typed: string, address: string, id: string, key: string, asked: number): string | undefined;
   helper_pass(seed: string, owner: string, address: string, set: string, slot: number, sealed: string, tie: string, key: string): string;
   vault_open(key: string, item: string, sealed: string): Uint8Array;
   vault_seal(key: string, item: string, text: Uint8Array): string;
@@ -15519,7 +15519,7 @@ test("most of the friends someone chose give their account back after 7 days, an
       await page.getByLabel("Your name here").fill("mira");
       await page.getByRole("button", { name: "Ask your friends" }).click();
       const code = (await page.getByLabel("Your code").textContent({ timeout: 30_000 }))!.trim();
-      expect(code).toMatch(/^([0-9A-Z]{4}-){3}[0-9A-Z]{4}$/);
+      expect(code).toMatch(/^([0-9A-Z]{4}-){5}[0-9A-Z]{4}$/);
       return code;
     };
     await fresh.getByRole("button", { name: "Forgot your password?" }).click({ timeout: 30_000 });
@@ -15539,7 +15539,7 @@ test("most of the friends someone chose give their account back after 7 days, an
     await help.getByRole("button", { name: "OK" }).click();
     await helps(ann);
     await help.getByRole("button", { name: "We talked, and I knew their voice" }).click();
-    await help.getByLabel("Code").fill("AAAA-BBBB-CCCC-DDDD");
+    await help.getByLabel("Code").fill("AAAA-BBBB-CCCC-DDDD-EEEE-FFFF");
     await help.getByRole("button", { name: "It's Mira" }).click();
     await expect(help.getByText("No device asks with that code.")).toBeVisible({ timeout: 30_000 });
     // Typed as it was heard.
@@ -15622,6 +15622,10 @@ test("most of the friends someone chose give their account back after 7 days, an
 
     // A home that puts another device's key in the place of this one's; and a
     // yes that doesn't reach it at first.
+    // Somebody who was told the code asks too, and comes first by id.
+    const theirs = "id = decode(repeat('00', 32), 'hex')";
+    sql(`INSERT INTO helper_requests (name, id, set_id, key, site, wide, asked_at)
+         SELECT name, decode(repeat('00', 32), 'hex'), set_id, sha256('theirs'), site, wide, asked_at FROM helper_requests WHERE state = 'waiting'`);
     const swapped = async (route: Route) => {
       const answer = await route.fetch({ url: reached(route) });
       const said = (await answer.json()) as { found: { requests: { key: string }[] } };
@@ -15643,6 +15647,7 @@ test("most of the friends someone chose give their account back after 7 days, an
     await ruth.context().unroute("**/v1/helpers/yes", cut);
     await ruth.reload();
     await expect.poll(yesesOf, { timeout: 60_000 }).toBe("3");
+    expect(sql(`SELECT state FROM helper_requests WHERE ${theirs}`)).toBe("asked");
     await fresh.reload();
     await expect(fresh.getByText("3 of the 3 you need said yes.")).toBeVisible({ timeout: 30_000 });
     await screen(fresh, "156-friends-said-yes");
@@ -15976,7 +15981,7 @@ async function comesBack(browser: Browser, port: number, name: string) {
     const { context, page } = await person(browser);
     const before = JSON.parse(wasm.document_info(document())) as { identity: string; recovery: string };
     let given: object | null = null;
-    let asked: { token: string; key: string; proof: string; asked: number } | null = null;
+    let asked: { token: string; key: string; asked: number } | null = null;
     await context.route("**/v1/helpers/ask", (route) => {
       asked = route.request().postDataJSON() as typeof asked;
       return route.fulfill({ json: { ended: false, yes: given ? 3 : 0, needed: 3, ready_at: 1, given } });
@@ -15987,11 +15992,11 @@ async function comesBack(browser: Browser, port: number, name: string) {
     await page.getByLabel("Your name here").fill("quinn");
     await page.getByRole("button", { name: "Ask your friends" }).click();
     const code = (await page.getByLabel("Your code").textContent({ timeout: 30_000 }))!.trim();
-    const { token, key, proof } = asked!;
+    const { token, key } = asked!;
     const id = createHash("sha256").update("moose.v1 helper-request").update(Buffer.from(token, "base64url")).digest("base64url");
     const seeds = [2, 3, 4, 5].map(seedOf);
     const made = JSON.parse(wasm.helper_set(identitySeed, here, JSON.stringify(seeds.map(wasm.public_key_of)), recovery)) as { set: string; slots: { share: string }[]; boxes: string };
-    const tie = wasm.helper_tie(code, here, id, key, proof, asked!.asked)!;
+    const tie = wasm.helper_tie(code, here, id, key, asked!.asked)!;
     const shares = [0, 1, 2].map((i) => [i, wasm.helper_pass(seeds[i], before.identity, here, made.set, i, made.slots[i].share, tie, key)]);
     given = { set: made.set, shares, boxes: made.boxes };
     await page.reload();
