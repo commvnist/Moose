@@ -2755,9 +2755,10 @@ async fn slow_mode(
     now: u64,
 ) -> Result<(), Failure> {
     let member = &session.identity;
-    // Asked as if they had just sent: zero only where slow mode is off for
-    // them, which spares the query.
-    if community.slowmode_wait(member, channel, now, now).await == 0 {
+    // Asked as if they had just sent: the channel's whole interval, or zero
+    // where slow mode is off for them, which spares the query.
+    let interval = community.slowmode_wait(member, channel, now, now).await;
+    if interval == 0 {
         return Ok(());
     }
     let key = format!(
@@ -2777,17 +2778,17 @@ async fn slow_mode(
         .map(|d| d.as_bytes().to_vec())
         .collect();
     let last: Option<i64> = sqlx::query_scalar(
-        // One device at a time, each found at once by its index: asked for
-        // all together, PostgreSQL may read the whole channel instead.
-        "SELECT max(newest.server_time) FROM unnest($3) AS device, LATERAL (
-             SELECT server_time FROM messages
-             WHERE space = $1 AND channel = $2 AND sender_device = device
-               AND NOT control AND NOT pins
-             ORDER BY server_time DESC LIMIT 1) AS newest",
+        // A text older than the interval holds nobody back. Without that
+        // bound, PostgreSQL may read every message of the channel to find
+        // the last text of a member who wrote long ago or never.
+        "SELECT max(server_time) FROM messages
+         WHERE space = $1 AND channel = $2 AND sender_device = ANY($3)
+           AND NOT control AND NOT pins AND server_time > $4",
     )
     .bind(sp(community))
     .bind(i(channel))
     .bind(&devices)
+    .bind(i(now.saturating_sub(interval)))
     .fetch_one(&mut **tx)
     .await
     .map_err(ServerError::from)?;

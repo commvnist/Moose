@@ -173,10 +173,12 @@ async fn a_replica_follows_its_hub_within_seconds_under_load() {
         lags[lags.len() / 2],
         entry_lag.unwrap()
     );
-    // A busy machine holds up some messages for longer, and the only entry
-    // perhaps; a replica that follows too slowly is late with most.
-    let median = lags[lags.len() / 2];
-    assert!(median < Duration::from_secs(5), "half took {median:?}");
+    // A busy machine holds up a few messages for longer, and perhaps the
+    // only entry; a replica that follows too slowly is late with many.
+    let p90 = lags[lags.len() * 90 / 100];
+    assert!(p90 < Duration::from_secs(5), "a tenth took {p90:?} or more");
+    let entry = entry_lag.unwrap();
+    assert!(entry < Duration::from_secs(30), "the entry took {entry:?}");
     assert_eq!(stored(b, id).await, stored(a, chat.space).await);
 }
 

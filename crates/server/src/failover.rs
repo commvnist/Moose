@@ -219,7 +219,7 @@ pub async fn take(
         .await?;
     // Taken, whatever comes next: the member who asked is told so.
     if let Err(e) = app.spaces.land(conversation.space()).await {
-        tracing::warn!(error = %e, space = conversation.space(), "a conversation that failed over here couldn't be read again just after; read at the next change");
+        tracing::warn!(error = %e, space = conversation.space(), "a conversation that failed over here couldn't be read again just after; read again shortly");
     }
     tracing::info!(
         space = conversation.space(),
