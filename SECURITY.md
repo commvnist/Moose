@@ -111,8 +111,9 @@ server sees is under [Security model](README.md#security-model).
   the person is signed in nowhere else. A request can be stopped for 7 days at
   least. Once enough friends passed on their parts, whoever asked may have the
   recovery key, and every device says so until that key is replaced, which
-  takes the old one. The reasons are in
-  [record 0014](docs/adr/0014-getting-back-in-through-friends.md).
+  takes the old one. While a server is very busy, many timed requests could show
+  whether an account has such friends, though not who they are. The reasons are
+  in [record 0014](docs/adr/0014-getting-back-in-through-friends.md).
 - **Keys on Windows, macOS and in browsers** lie beside what they open, unless
   the person sets a lock. On Android and Linux the system keeps them by itself,
   once the app has seen that the account's password opens them too. After

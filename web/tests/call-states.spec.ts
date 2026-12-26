@@ -66,9 +66,11 @@ const worker = (screen: Screen, names: object) => `
 
 /// LiveKit as far as call.ts uses it. `lk.hold` keeps it from connecting,
 /// and while `lk.again` is set it changes the microphone only once that is
-/// over, as LiveKit does while it gets its connection back.
+/// over, as LiveKit does while it gets its connection back. `lk.fails` ends
+/// what is being published, and `lk.gone` is set where there is no microphone,
+/// `lk.refuses` where this device may no longer speak.
 const livekit = `
-  const lk = (window.lk = { hold: null, again: null, room: null, microphone: null, asked: null, joins: 0, there: [], old: [], published: [] });
+  const lk = (window.lk = { hold: null, again: null, room: null, microphone: null, asked: null, joins: 0, there: [], old: [], bitrates: [], fails: null, gone: false, refuses: false, captures: 0, publishing: 0, published: 0 });
   export const RoomEvent = new Proxy({}, { get: (_, name) => name });
   export const Track = { Source: { Microphone: "microphone", Camera: "camera", ScreenShare: "screen_share", ScreenShareAudio: "screen_share_audio" }, Kind: { Audio: "audio", Video: "video" } };
   export const DisconnectReason = { CLIENT_INITIATED: 1, 1: "CLIENT_INITIATED", SIGNAL_CLOSE: 9, 9: "SIGNAL_CLOSE" };
@@ -79,6 +81,8 @@ const livekit = `
   export const createKeyMaterialFromBuffer = async (bytes) => bytes;
   export async function createLocalAudioTrack(options) {
     lk.asked = options;
+    lk.captures += 1;
+    if (lk.gone) throw new DOMException("none", "NotFoundError");
     const track = new AudioContext().createMediaStreamDestination().stream.getAudioTracks()[0];
     const microphone = {
       mediaStreamTrack: track, mediaStreamID: track.id, isMuted: false, stop() { track.stop(); }, getProcessor() {}, async getSenderStats() {}, async stopProcessor() {},
@@ -91,7 +95,7 @@ const livekit = `
     trackPublications = new Map(); connectionQuality = "good"; isEncrypted = true; isCameraEnabled = false; isScreenShareEnabled = false;
     constructor(identity, name) { this.identity = identity; this.name = name; this.attributes = lk.old.includes(identity) ? {} : { sealed: "1" }; }
     getTrackPublication(source) { return this.trackPublications.get(source); }
-    async publishTrack(track, { source, audioPreset }) { lk.published.push(audioPreset?.maxBitrate); await lk.again; this.trackPublications.set(source, { track, isEncrypted: true, get isMuted() { return track.isMuted; } }); }
+    async publishTrack(track, { source, audioPreset }) { if (lk.refuses) throw new Error("insufficient permissions"); lk.publishing += 1; lk.bitrates.push(audioPreset?.maxBitrate); await lk.again; await lk.fails; lk.published += 1; this.trackPublications.set(source, { track, isEncrypted: true, get isMuted() { return track.isMuted; } }); }
     async unpublishTrack(track) { for (const [source, p] of this.trackPublications) if (p.track === track) this.trackPublications.delete(source); }
     async setMicrophoneEnabled(on) { await lk.again; const track = this.getTrackPublication("microphone")?.track; await (on ? track?.unmute() : track?.mute()); }
   }
@@ -252,6 +256,103 @@ test("mute and deafen hold from the press on, whatever the connection does", asy
   await page.clock.runFor(1_000);
   await expect(mute).toHaveAttribute("aria-pressed", "true");
   expect(await heard(app), "still muted once joined again").toBe(false);
+});
+
+test("a microphone whose connection broke as it was published is heard once that is back, unless it was turned off meanwhile", async ({ page }) => {
+  const app = await open(page);
+  const { bar, mute } = app;
+  /// Calls, and breaks the connection while the microphone is published.
+  const broken = async () => {
+    await app.lk((lk) => {
+      Object.assign(lk, { room: null, microphone: null, captures: 0, publishing: 0, published: 0 });
+      lk.fails = new Promise((_, no) => (lk.no = () => no(new Error("Cancelled publication by calling unpublish"))));
+      lk.fails.catch(() => {});
+    });
+    await app.call();
+    await token(app);
+    await keys(app, ["mine", ME]);
+    await expect.poll(() => app.lk((lk) => lk.publishing)).toBe(1);
+    await app.lk((lk) => lk.room.handlers.SignalReconnecting());
+  };
+  const back = () => app.lk((lk) => { lk.fails = null; lk.room.handlers.Reconnected(); });
+  const fail = () => app.lk((lk) => lk.no());
+  const leave = () => bar.getByRole("button", { name: "Leave call" }).click();
+  const counts = () => app.lk((lk) => [lk.captures, lk.published]);
+
+  await app.call();
+  await app.lk(() => true);
+  await leave();
+  app.tokens = 1;
+
+  // LiveKit gives the microphone up before the connection is back, or after.
+  for (const [first, then] of [[fail, back], [back, fail]]) {
+    await broken();
+    await first();
+    await page.clock.runFor(1_000);
+    await then();
+    await expect.poll(() => heard(app), "heard without a press").toBe(true);
+    await page.clock.runFor(1_000);
+    expect(await counts(), "captured again and published once").toEqual([2, 1]);
+    await expect(mute).toHaveAttribute("aria-pressed", "false");
+    await expect(bar.getByRole("alert")).toHaveCount(0);
+    await leave();
+  }
+
+  // Muted, deafened or no longer let speak (which LiveKit is told by the
+  // server) meanwhile, or gone from the call.
+  for (const off of ["Mute", "Deafen", "moderator", "Leave call"]) {
+    for (const order of [[fail, back], [back, fail]]) {
+      await broken();
+      if (off === "moderator") await app.lk((lk) => { lk.refuses = true; });
+      else await bar.getByRole("button", { name: off, exact: true }).click();
+      await page.clock.runFor(100);
+      for (const step of order) await step();
+      await page.clock.runFor(2_000);
+      expect(await heard(app), off).toBe(false);
+      expect((await counts() as number[])[1], off).toBe(0);
+      if (off !== "Leave call") await expect(mute, off).toHaveAttribute("aria-pressed", "true");
+      await app.lk((lk) => { lk.refuses = false; });
+      if (off !== "Leave call") await leave();
+      await page.clock.runFor(1_000);
+    }
+  }
+
+  // A microphone that is gone is said to be, and isn't asked for again.
+  await broken();
+  await fail();
+  await app.lk((lk) => { lk.gone = true; });
+  await back();
+  await expect(bar.getByRole("alert")).toContainText("Your microphone isn't available");
+  await expect(mute).toHaveAttribute("aria-pressed", "true");
+  await page.clock.runFor(60_000);
+  expect(await counts()).toEqual([2, 0]);
+});
+
+test("with push to talk a microphone published again after a break stays silent until the key is held", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("moose.voice", JSON.stringify({ mode: "ptt", talkKey: "F8" })));
+  const app = await open(page);
+  await app.call();
+  await app.lk((lk) => {
+    lk.fails = new Promise((_, no) => (lk.no = () => no(new Error("cancelled"))));
+    lk.fails.catch(() => {});
+  });
+  await token(app);
+  await keys(app, ["mine", ME]);
+  await expect.poll(() => app.lk((lk) => lk.publishing)).toBe(1);
+  // Held as it breaks, and let go before it is back.
+  await page.keyboard.down("F8");
+  await app.lk((lk) => { lk.room.handlers.SignalReconnecting(); lk.no(); });
+  await page.keyboard.up("F8");
+  await page.clock.runFor(1_000);
+  await app.lk((lk) => { lk.fails = null; lk.room.handlers.Reconnected(); });
+  await expect.poll(() => app.lk((lk) => lk.published)).toBe(1);
+  await page.clock.runFor(1_000);
+  expect(await heard(app)).toBe(false);
+  await page.keyboard.down("F8");
+  await expect.poll(() => heard(app)).toBe(true);
+  await page.keyboard.up("F8");
+  await page.clock.runFor(1_000);
+  await expect.poll(() => heard(app)).toBe(false);
 });
 
 test("a voice is captured in mono, so a microphone on one side of a stereo device is heard in both ears", async ({ page }) => {
@@ -527,7 +628,8 @@ test("someone verified carries the mark in a call, by the key they have everywhe
   await expect(mark, "gone with a change of their key").toHaveCount(0);
 });
 
-test("less data is sent sealed, and only while everyone's app can open it", async ({ page }) => {
+/// Chooses "Less data", and keeps what the worker is told of how to send.
+async function savesData(page: Page) {
   await page.addInitScript(() => {
     localStorage.setItem("moose.voice", JSON.stringify({ quality: "low" }));
     const forms: unknown[] = [];
@@ -538,10 +640,16 @@ test("less data is sent sealed, and only while everyone's app can open it", asyn
       return (post as any).call(this, message, ...rest);
     };
   });
+}
+
+const lastForm = (page: Page) => page.evaluate(() => (window as any).forms.at(-1));
+
+test("less data is sent sealed, and only while everyone's app can open it", async ({ page }) => {
+  await savesData(page);
   const app = await open(page);
-  const form = () => page.evaluate(() => (window as any).forms.at(-1));
+  const form = () => lastForm(page);
   await talking(app);
-  expect(await app.lk((lk) => lk.published)).toEqual([24_000]);
+  expect(await app.lk((lk) => lk.bitrates)).toEqual([24_000]);
   expect(await form()).toEqual({ sealed: true, strict: false });
 
   // Someone comes with an app from before: at once as at Standard, and
@@ -549,23 +657,54 @@ test("less data is sent sealed, and only while everyone's app can open it", asyn
   await app.lk((lk) => { lk.old = ["bea"]; lk.room.enter("bea"); });
   expect(await form()).toEqual({ sealed: false, strict: true });
   await page.clock.runFor(30_000);
-  expect(await app.lk((lk) => lk.published)).toEqual([24_000]);
+  expect(await app.lk((lk) => lk.bitrates)).toEqual([24_000]);
 
   // Gone again, and not back within the while it waits.
   await app.lk((lk) => { lk.room.leave("bea"); });
   await page.clock.runFor(9_000);
   expect(await form()).toEqual({ sealed: false, strict: true });
   await page.clock.runFor(2_000);
-  await expect.poll(() => app.lk((lk) => lk.published)).toEqual([24_000, 24_000]);
+  await expect.poll(() => app.lk((lk) => lk.bitrates)).toEqual([24_000, 24_000]);
   expect(await form()).toEqual({ sealed: true, strict: false });
   await expect.poll(() => heard(app)).toBe(true);
 
   // An old app that is there first.
   await app.bar.getByRole("button", { name: "Leave call" }).click();
-  await app.lk((lk) => { lk.there = ["bea"]; lk.published = []; });
+  await app.lk((lk) => { lk.there = ["bea"]; lk.bitrates = []; });
   await app.call();
   await token(app);
   await keys(app, ["mine", ME]);
-  await expect.poll(() => app.lk((lk) => lk.published)).toEqual([96_000]);
+  await expect.poll(() => app.lk((lk) => lk.bitrates)).toEqual([96_000]);
   expect(await form()).toEqual({ sealed: false, strict: false });
+});
+
+test("with less data a microphone published again after a break goes out sealed, or at Standard once someone's app can't open it", async ({ page }) => {
+  await savesData(page);
+  const app = await open(page);
+  for (const old of [false, true]) {
+    for (const backFirst of [false, true]) {
+      app.tokens = (await app.asked("joinCall")).length;
+      await app.call();
+      await app.lk((lk) => {
+        Object.assign(lk, { room: null, microphone: null, there: [], old: [], bitrates: [], publishing: 0, published: 0 });
+        lk.fails = new Promise((_, no) => (lk.no = () => no(new Error("Cancelled publication by calling unpublish"))));
+        lk.fails.catch(() => {});
+      });
+      await token(app);
+      await keys(app, ["mine", ME]);
+      await expect.poll(() => app.lk((lk) => lk.publishing)).toBe(1);
+      await app.lk((lk) => lk.room.handlers.SignalReconnecting());
+      if (old) await app.lk((lk) => { lk.old = ["bea"]; lk.room.enter("bea"); });
+      const fail = () => app.lk((lk) => lk.no());
+      const back = () => app.lk((lk) => { lk.fails = null; lk.room.handlers.Reconnected(); });
+      for (const step of backFirst ? [back, fail] : [fail, back]) {
+        await step();
+        await page.clock.runFor(1_000);
+      }
+      await expect.poll(() => heard(app)).toBe(true);
+      expect(await app.lk((lk) => lk.bitrates)).toEqual([24_000, old ? 96_000 : 24_000]);
+      expect(await lastForm(page)).toEqual({ sealed: !old, strict: false });
+      await app.bar.getByRole("button", { name: "Leave call" }).click();
+    }
+  }
 });

@@ -3,7 +3,7 @@
 
 import { test, expect } from "@playwright/test";
 import { withoutStun } from "../src/callAddresses";
-import { evenly, evenMessage, evenTransformer, hush, padded, silent, take } from "../src/callSound";
+import { evenly, evenMessage, evenPackets, evenTransformer, hush, padded, silent, take } from "../src/callSound";
 
 const ANSWER = [
   "v=0",
@@ -230,4 +230,46 @@ test("a talk key not held sends silence as long as the packets it stands for", a
   expect(seen.map((p) => p[0]! & 0xfc)).toEqual(WAYS.map((toc) => toc & 0xfc));
   expect(seen.map((p) => frames(p).length)).toEqual(WAYS.map((toc) => (toc & 3) + 1));
   hush({ kind: "hush", track: "w", on: false });
+});
+
+test("packets leave at a steady beat, whenever within it they came, and none waits more than 20 ms", async () => {
+  // The clock, turned by hand.
+  const { setInterval: real } = globalThis;
+  let tick = () => {};
+  (globalThis as any).setInterval = (go: () => void, ms: number) => {
+    expect(ms).toBe(5);
+    tick = go;
+    return 0;
+  };
+  try {
+    const { readable, writable } = evenPackets();
+    const writer = writable.getWriter();
+    const reader = readable.getReader();
+    let now = 0;
+    const left: number[] = [];
+    void (async () => {
+      while (!(await reader.read()).done) left.push(now);
+    })();
+    const settle = () => new Promise((done) => setTimeout(done, 1));
+    // One each 20 ms, which is 4 ticks, but for some that come early or late.
+    const came = [0, 4, 9, 11, 16, 22, 24, 27, 32];
+    for (; now < 40; now++) {
+      if (now) tick();
+      await settle();
+      if (came.includes(now)) void writer.write({ data: new Uint8Array([0xf8, 1, 2]).buffer } as RTCEncodedAudioFrame);
+      await settle();
+    }
+    expect(left).toEqual(came.map((_, i) => 3 + i * 4));
+    // After a pause, or where two clocks drift apart, it finds its step anew.
+    void writer.write({ data: new Uint8Array([0xf8, 1, 2]).buffer } as RTCEncodedAudioFrame);
+    await settle();
+    for (let i = 0; i < 4; i++) {
+      now++;
+      tick();
+      await settle();
+    }
+    expect(left).toHaveLength(came.length + 1);
+  } finally {
+    globalThis.setInterval = real;
+  }
 });

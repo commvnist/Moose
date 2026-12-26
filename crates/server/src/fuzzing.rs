@@ -13,8 +13,8 @@ use moose_proto::v1 as pb;
 use crate::peer::{self, PeerHeader};
 use crate::webhooks::Posted;
 use crate::{
-    account, bus, calls, device_lock, doors, failover, gateway, identity, inbox, link, media,
-    moves, network, push, relay, sealed, servers, status, tickets,
+    account, bus, calls, device_lock, doors, failover, gateway, helpers, identity, inbox, link,
+    media, moves, network, push, relay, sealed, servers, status, tickets,
 };
 
 fn with(name: HeaderName, value: &[u8]) -> Option<HeaderMap> {
@@ -233,6 +233,13 @@ pub fn link_message(body: &[u8]) -> Option<usize> {
     link::read_message(&message).ok().map(|m| m.len())
 }
 
+/// How many friends a set of those who can give an account back holds, and
+/// how many of them must agree.
+pub fn helper_set(body: &[u8]) -> Option<(usize, usize)> {
+    let (set, needed) = helpers::set_of(&serde_json::from_slice(body).ok()?).ok()?;
+    Some((set.slots.len(), needed))
+}
+
 /// How many items a vault sent whole holds.
 pub fn vault(body: &[u8]) -> Option<usize> {
     let items: Vec<account::VaultWrite> = serde_json::from_slice(body).ok()?;
@@ -278,4 +285,5 @@ bodies! {
     device_lock: LockPut, LockOpen;
     push: Wakes, WakesAnswer;
     account: Quiet;
+    helpers: SetPut, Drop, Ask, Look, Answer;
 }
