@@ -44,7 +44,7 @@ function anew(b: Bytes, room: number): Bytes {
     if (!KEPT.includes(tag) || found.has(tag)) continue;
     const [from, size] = [v.getUint32(at + 4), v.getUint32(at + 8)];
     need(from + size <= b.length);
-    const place = `${from} ${size} ${tag.slice(1)}`;
+    const place = `${from} ${size} ${TABLES.includes(tag) ? "table" : tag.slice(1)}`;
     if (!read.has(place)) read.set(place, numbers(tag, b.subarray(from, from + size)));
     const body = read.get(place);
     if (body) found.set(tag, body);
@@ -179,6 +179,10 @@ function steps(b: Bytes): Bytes | null {
     out.push(whole);
     end += whole.length;
   };
+  /// Where what stood at a place is now: curves can be those of more than one part.
+  const placed = new Map<number, number>();
+  /// As many as the largest part takes that has them.
+  const many = (from: number) => (from === v.getUint32(28) ? Math.max(ins, outs) : outs);
   /// Curves, one after the other.
   const curves = (from: number, count: number) => {
     for (let at = from; count > 0; count--) {
@@ -189,9 +193,9 @@ function steps(b: Bytes): Bytes | null {
     }
   };
   for (const [entry, part] of [
-    [12, (from: number) => curves(from, outs)],
+    [12, (from: number) => curves(from, many(from))],
     [16, (from: number) => (need(from + 48 <= b.length), add(b.slice(from, from + 48)))],
-    [20, (from: number) => curves(from, outs)],
+    [20, (from: number) => curves(from, many(from))],
     [
       24,
       (from: number) => {
@@ -208,7 +212,10 @@ function steps(b: Bytes): Bytes | null {
   ] as [number, (from: number) => void][]) {
     const from = v.getUint32(entry);
     if (from === 0) continue;
-    viewOf(out[0]).setUint32(entry, end);
+    const there = placed.get(from);
+    viewOf(out[0]).setUint32(entry, there ?? end);
+    if (there !== undefined) continue;
+    placed.set(from, end);
     part(from);
   }
   const whole = new Uint8Array(end);

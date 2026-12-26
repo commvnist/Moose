@@ -183,7 +183,7 @@ async function avif(page: Page, brand = "avif", icc?: Buffer) {
     return full(
       "meta",
       0,
-      full("hdlr", 0, u32(0), text("pict"), Buffer.alloc(13)),
+      full("hdlr", 0, u32(0), text("pict"), Buffer.alloc(12), text("GPS camera\0")),
       full("pitm", 0, u16(1)),
       full("iloc", 0, Buffer.from([0x44, 0]), u16(4), ...places),
       full("iinf", 0, u16(4), info(1, "av01"), info(2, "Exif"), info(3, "mime", "application/rdf+xml\0"), info(4, "iptc")),
@@ -541,6 +541,23 @@ test("the colour profile of an AVIF or HEIC is written anew where it stands", as
     expect(tagsOf(room(small))).toEqual(tagsOf(anew).slice(2));
     expect(await seen(page, small, type)).toBe(await seen(page, dirty, type));
   }
+  // One table for more than one way to show it is written once, as it stood: twice, it wouldn't fit.
+  const table = cat(text("mft1\0\0\0\0"), Buffer.from([3, 3, 9, 0]), ...[1, 0, 0, 0, 1, 0, 0, 0, 1].map(s15), Buffer.from(Array.from({ length: 768 + 9 ** 3 * 3 + 768 }, (_, i) => (i * 7) & 0x7f | 0x80)));
+  const ways = ["A2B0", "A2B1", "A2B2"];
+  const linked = monitor(ways.map((way, i): [string, Buffer] => [way, i ? Buffer.alloc(0) : table]), 2, "Lab ");
+  const first = 132 + 12 * tagsOf(linked).indexOf("A2B0");
+  for (const i of [1, 2]) linked.copy(linked, first + 12 * i + 4, first + 4, first + 12);
+  const shared = room(await clean(await avif(page, "avif", linked), "a photo", type));
+  expect([ways.every((way) => tagsOf(shared).includes(way)), shared.includes(table), shared.includes("GPS")]).toEqual([true, true, false]);
+  // So are curves that one table uses in more than one of its steps.
+  const curve = cat(text("para"), u32(0), u16(0), u16(0), s15(1.8));
+  const matrix = cat(...[0.5, 0, 0, 0, 1, 0, 0, 0, 1, 0.2, 0, 0].map(s15));
+  const steps = cat(text("mAB "), u32(0), Buffer.from([3, 3, 0, 0]), ...[32, 80, 32, 0, 0].map(u32), curve, curve, curve, matrix);
+  const tight = await avif(page, "avif", profileOf([["A2B0", steps]], 4, "Lab "));
+  const kept = await clean(tight, "a photo", type);
+  expect(kept.includes("colrprof"), "the profile is kept").toBe(true);
+  expect([tagsOf(room(kept)), room(kept).includes(steps)]).toEqual([["A2B0"], true]);
+  expect(await seen(page, kept, type)).toBe(await seen(page, tight, type));
   // One that can't be read becomes room that no reader has to know.
   for (const icc of [text(SECRET.repeat(30)), monitor().subarray(0, 700)]) {
     const left = await clean(await avif(page, "avif", icc), "a photo", type);
@@ -549,7 +566,8 @@ test("the colour profile of an AVIF or HEIC is written anew where it stands", as
   }
   // In each frame's head, where it moves, with whose coder made it; and bytes that are no part.
   const entry = box("av01", Buffer.concat([Buffer.alloc(12), text("ANNA"), Buffer.alloc(26), Buffer.from([12]), text("Made by Anna")], 78), box("colr", text("prof"), monitor()), box("colr", text("nclx"), Buffer.from([0, 1, 0, 13, 0, 6, 0x80]), text(SECRET)), Buffer.alloc(4));
-  const moving = cat(await avif(page), box("moov", box("trak", box("mdia", box("minf", box("stbl", full("stsd", 0, u32(1), entry, Buffer.alloc(4, "GPS "))), Buffer.alloc(4))))));
+  const handler = () => full("hdlr", 0, u32(0), text("pict"), Buffer.alloc(12), text("Anna's phone\0"));
+  const moving = cat(await avif(page), box("moov", box("trak", box("mdia", handler(), box("minf", handler(), box("stbl", full("stsd", 0, u32(1), entry, Buffer.alloc(4, "GPS "))), Buffer.alloc(4))))));
   const left = await clean(moving, "a photo", type);
   expect([left.length, left.includes("GPS") || /anna/i.test(left.toString("latin1")), left.includes("colrprof"), left.includes(cat(text("colrnclx"), Buffer.from([0, 1, 0, 13, 0, 6, 0x80])))]).toEqual([moving.length, false, true, true]);
   expect((await clean(await avif(page, "heic", monitor()), "IMG_1.HEIC", "image/heic")).includes("GPS")).toBe(false);
