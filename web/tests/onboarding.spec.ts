@@ -15974,7 +15974,8 @@ test("most of the friends someone chose give their account back after 7 days, an
     await screen(ann, "162-helping");
     await stands.getByRole("button", { name: "Take it back" }).click();
     await expect(stands).toHaveCount(0, { timeout: 30_000 });
-    expect(sql("SELECT count(*) FROM helper_answers")).toBe("0");
+    // It stands no more here before the home hears of it.
+    await expect.poll(() => sql("SELECT count(*) FROM helper_answers"), { timeout: 30_000 }).toBe("0");
     const once = await helps(ann);
     await once.getByRole("button", { name: "We met" }).click();
     await saysYes(ann, once);
