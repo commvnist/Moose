@@ -231,10 +231,12 @@ impl Rounds {
 
 /// A device that asked to be added anew to a group.
 pub(crate) struct Anew {
-    /// Its place in the group then ([`Group::place_of`]): with another, it was
-    /// added since.
-    place: Vec<u8>,
+    /// The start of the group that held it: another one's first commit added
+    /// it.
+    start: u64,
     at: u64,
+    /// A commit added it since, by whomever.
+    done: bool,
 }
 
 impl Engine {
@@ -353,11 +355,15 @@ impl Engine {
             return;
         };
         s.anew.retain(|_, a| now < a.at + ANEW_ONCE_MS);
-        let place = s.group.as_ref().and_then(|g| g.place_of(&device));
-        let Some(place) = place.filter(|_| !s.anew.contains_key(&device)) else {
+        let held = (s.group.as_ref()).filter(|g| g.members().iter().any(|(_, d)| *d == device));
+        let Some(start) = held.map(Group::start) else {
             return;
         };
-        s.anew.insert(device, Anew { place, at: now });
+        if s.anew.contains_key(&device) {
+            return;
+        }
+        let (at, done) = (now, false);
+        s.anew.insert(device, Anew { start, at, done });
         let ranked = ask.ranked.iter();
         let ranked = ranked.filter_map(|k| PublicKey::from_bytes(k).ok());
         s.ranked = Some((ask.head_sequence, ranked.collect()));
@@ -376,9 +382,23 @@ impl Engine {
                 && readers
                     .as_ref()
                     .is_some_and(|r| r.devices.contains_key(device))
-                && group.place_of(device).as_ref() == Some(&a.place)
+                && !a.done
+                && a.start == group.start()
         });
         due.map(|(device, _)| *device).collect()
+    }
+
+    /// The slot's group took a commit: who that added needs no other one.
+    pub(crate) fn added_anew(&mut self, slot: Id) {
+        let Some(s) = self.slots.get_mut(&slot) else {
+            return;
+        };
+        let added = s.group.iter().flat_map(Group::added);
+        for device in added {
+            if let Some(a) = s.anew.get_mut(device) {
+                a.done = true;
+            }
+        }
     }
 
     /// Whether `readers` hold this device as this identity's.
@@ -1182,9 +1202,12 @@ pub(crate) mod tests {
         claims.collect()
     }
 
-    #[test]
-    fn a_device_that_asks_to_be_added_anew_is_at_most_once_an_hour() {
-        let (mut r, them) = four();
+    /// The group of `r`'s channel with `them` in it, held by `r`, and by the
+    /// second of them; and what asks `r` to add a device anew.
+    fn asked_by_a_reader(
+        r: &mut Read,
+        them: &[Engine; 3],
+    ) -> (Group, impl Fn(PublicKey) -> pb::ToAddAnew + use<>) {
         let channel = r.channel;
         let readers = r.e.current_readers(channel).unwrap();
         let device = &r.e.device;
@@ -1193,76 +1216,150 @@ pub(crate) mod tests {
             .each_ref()
             .map(|o| (o.device.device_key(), o.device.key_package().unwrap()));
         let packages = BTreeMap::from(packages);
-        device
+        let commit = device
             .reconcile(&mut group, &readers, &|d| packages.get(d).cloned(), true)
+            .unwrap()
             .unwrap();
         group.merge_own_commit(device).unwrap();
         r.e.slots.entry(channel).or_default().group = Some(group);
-        let asker = &them[0].device;
-        let place = |r: &Read| {
-            let group = r.e.slots[&channel].group.as_ref().unwrap();
-            group.place_of(&asker.device_key()).unwrap()
-        };
-        let ask = |device: PublicKey, me: PublicKey| pb::ToAddAnew {
+        let hint = moose_core::encryption::commit_head_hint(&commit.commit);
+        let (welcome, tree) = (commit.welcome.unwrap(), commit.tree.unwrap());
+        let theirs = &them[1].device;
+        let theirs = theirs.join_at(&welcome, &tree, hint, |_| Ok(readers.clone()));
+        let (me, head_sequence) = (device.device_key(), readers.head.sequence);
+        let ask = move |device: PublicKey| pb::ToAddAnew {
             group: channel,
             device: device.to_vec(),
-            head_sequence: readers.head.sequence,
+            head_sequence,
             ranked: vec![me.to_vec()],
         };
-        let me = r.e.device.device_key();
+        (theirs.unwrap(), ask)
+    }
 
-        // One that reads nothing there isn't.
-        r.e.asked_to_add_anew(&ask(engine().device.device_key(), me));
-        r.e.pump();
-        assert!(r.requests().is_empty());
+    fn is_claim(p: &Pending) -> bool {
+        matches!(p, Pending::Claim { .. })
+    }
 
-        // Without a key package it isn't taken out either.
-        let first = place(&r);
-        r.e.asked_to_add_anew(&ask(asker.device_key(), me));
-        r.e.pump();
-        assert_eq!(
-            claims_in_step(&mut r, channel),
-            [asker.device_key().to_vec()]
-        );
-        let claim = |p: &Pending| matches!(p, Pending::Claim { .. });
-        r.answer(
-            claim,
-            Reply::Error(pb::Error {
+    fn commits(r: &mut Read) -> usize {
+        let asked = r.requests().into_iter();
+        asked
+            .filter(|(_, request)| matches!(request, Request::SubmitCommit(_)))
+            .count()
+    }
+
+    #[test]
+    fn a_device_that_asks_to_be_added_anew_is_at_most_once_an_hour() {
+        for last_resort in [false, true] {
+            let (mut r, them) = four();
+            let channel = r.channel;
+            let (_, ask) = asked_by_a_reader(&mut r, &them);
+            let asker = &them[0].device;
+            let key = asker.device_key();
+            let always = asker.last_resort_key_package().unwrap();
+            let epoch = |r: &Read| r.e.slots[&channel].group.as_ref().unwrap().epoch();
+
+            // One that reads nothing there isn't.
+            r.e.asked_to_add_anew(&ask(engine().device.device_key()));
+            r.e.pump();
+            assert!(r.requests().is_empty());
+
+            // Without a key package that can be used it isn't taken out
+            // either, nor asked for another at once.
+            let first = epoch(&r);
+            let none = Reply::Error(pb::Error {
                 code: ErrorCode::NotFound.into(),
                 ..Default::default()
-            }),
-        );
-        let commits = |r: &mut Read| {
-            let asked = r.requests().into_iter();
-            asked
-                .filter(|(_, request)| matches!(request, Request::SubmitCommit(_)))
-                .count()
-        };
-        assert_eq!(commits(&mut r), 0);
-        assert_eq!(place(&r), first);
-
-        for (hours, added) in [(1, true), (0, false), (1, true)] {
-            let before = place(&r);
-            r.e.set_time(r.e.now_ms + hours * HOUR_MS);
-            r.e.asked_to_add_anew(&ask(asker.device_key(), me));
-            r.e.pump();
-            if !added {
-                assert!(r.requests().is_empty(), "in step, and nothing to do");
-                continue;
+            });
+            let package = vec![7; 100];
+            let damaged = Reply::KeyPackage(pb::KeyPackage { package });
+            for unusable in [none, damaged] {
+                r.e.set_time(r.e.now_ms + HOUR_MS);
+                r.e.asked_to_add_anew(&ask(key));
+                r.e.pump();
+                assert_eq!(claims_in_step(&mut r, channel), [key.to_vec()]);
+                r.answer(is_claim, unusable);
+                assert_eq!(commits(&mut r), 0);
+                r.e.sync_slot(channel);
+                r.e.pump();
+                assert!(claims_in_step(&mut r, channel).is_empty());
             }
-            assert_eq!(
-                claims_in_step(&mut r, channel),
-                [asker.device_key().to_vec()]
-            );
-            let package = asker.key_package().unwrap();
-            r.answer(claim, Reply::KeyPackage(pb::KeyPackage { package }));
-            assert_eq!(commits(&mut r), 1);
+            assert_eq!(epoch(&r), first);
+
+            for (hours, added) in [(1, true), (0, false), (1, true)] {
+                let before = epoch(&r);
+                r.e.set_time(r.e.now_ms + hours * HOUR_MS);
+                r.e.asked_to_add_anew(&ask(key));
+                r.e.pump();
+                if !added {
+                    assert!(r.requests().is_empty(), "in step, and nothing to do");
+                    continue;
+                }
+                assert_eq!(claims_in_step(&mut r, channel), [key.to_vec()]);
+                let package = match last_resort {
+                    true => always.clone(),
+                    false => asker.key_package().unwrap(),
+                };
+                r.answer(is_claim, Reply::KeyPackage(pb::KeyPackage { package }));
+                assert_eq!(commits(&mut r), 1);
+                r.answer(
+                    |p| matches!(p, Pending::Commit { .. }),
+                    Reply::CommitAccepted(pb::CommitAccepted::default()),
+                );
+                assert_eq!(epoch(&r), before + 1);
+                assert!(claims_in_step(&mut r, channel).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_device_somebody_else_added_anew_is_not_added_once_more() {
+        let (mut r, them) = four();
+        let channel = r.channel;
+        let readers = r.e.current_readers(channel).unwrap();
+        let (mut theirs, ask) = asked_by_a_reader(&mut r, &them);
+        let asker = them[0].device.device_key();
+        let package = them[0].device.last_resort_key_package().unwrap();
+        // Their package stood there before, so the leaf stays the same.
+        for asked in [false, true] {
+            if asked {
+                r.e.asked_to_add_anew(&ask(asker));
+            } else {
+                r.e.sync_slot(channel);
+            }
+            r.e.pump();
+            r.requests();
+            let renew = moose_core::encryption::Renew {
+                if_added: [asker].into(),
+                ..Default::default()
+            };
+            let (own, epoch) = (&them[1].device, theirs.epoch());
+            let packages = |_: &PublicKey| Some(package.clone());
+            let commit = own
+                .reconcile_renewing(&mut theirs, &readers, &renew, &packages, false)
+                .unwrap()
+                .unwrap();
+            theirs.merge_own_commit(own).unwrap();
+            let commit = pb::GroupCommit {
+                epoch,
+                commit: commit.commit,
+                head_sequence: readers.head.sequence,
+                has_welcome: true,
+                ..Default::default()
+            };
             r.answer(
-                |p| matches!(p, Pending::Commit { .. }),
-                Reply::CommitAccepted(pb::CommitAccepted::default()),
+                |p| matches!(p, Pending::Commits { .. }),
+                Reply::Commits(pb::Commits {
+                    epoch: epoch + 1,
+                    head_sequence: readers.head.sequence,
+                    commits: vec![commit],
+                    ..Default::default()
+                }),
             );
-            assert_ne!(place(&r), before);
-            assert!(claims_in_step(&mut r, channel).is_empty());
+            let group = r.e.slots[&channel].group.as_ref().unwrap();
+            assert_eq!(group.epoch(), epoch + 1);
+            let claims =
+                |(_, request): &(u64, Request)| matches!(request, Request::ClaimKeyPackage(_));
+            assert!(!r.requests().iter().any(claims), "{asked}");
         }
     }
 

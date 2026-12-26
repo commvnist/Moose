@@ -5628,6 +5628,7 @@ impl Engine {
                 s.sent_commit = None;
                 s.unordered = false;
                 s.busy = false;
+                self.added_anew(slot);
                 self.moved_on(slot);
                 self.keep(Keep::Now);
                 self.sync_slot(slot);
@@ -8142,6 +8143,7 @@ impl Engine {
                 if sent == commit.commit {
                     group.merge_own_commit(&self.device)?;
                     moved = true;
+                    self.added_anew(slot);
                     came.extend(self.hand_on_left(slot));
                     self.keep(Keep::Now);
                     continue;
@@ -8255,6 +8257,7 @@ impl Engine {
                 self.unready(slot);
                 break;
             }
+            self.added_anew(slot);
             came.extend(self.hand_on_left(slot));
         }
         // Before a commit of this device's own, too.
@@ -8326,9 +8329,9 @@ impl Engine {
     /// is made only under the server's claim on it, so no two devices
     /// compute it; adding a device that has since published packages moves
     /// no head and needs none. A group's replacement after a commit every
-    /// device refuses doesn't come here: it is made at once, since the
+    /// device refuses doesn't come here ([`Engine::replace_in_turn`]): the
     /// claim is keyed by log head, which the refused commit already covers.
-    /// An orphaned group's start has a claim of its own
+    /// It and an orphaned group's start have a claim of their own
     /// ([`Engine::claim_restart`]).
     ///
     /// The only device that reads there waits for nobody and claims nothing:
@@ -9017,8 +9020,10 @@ impl Engine {
             .unwrap_or_else(|| self.lead(slot));
         let request_group = self.request_group(slot);
         let group = self.slots.get(&slot).and_then(|s| s.group.as_ref());
-        let mut renew = group.map(|g| self.returned(g, readers)).unwrap_or_default();
-        let anew = group.map(|g| self.asked_anew(slot, g)).unwrap_or_default();
+        let renew = group.map(|g| moose_core::encryption::Renew {
+            regardless: self.returned(g, readers),
+            if_added: self.asked_anew(slot, g),
+        });
         let names_key = self.names_key_carried(slot, Some(readers.head));
         let names_key = names_key.and_then(|id| self.names_keys.get(&id));
         // A group that ended while an answer was out commits nothing.
@@ -9029,12 +9034,16 @@ impl Engine {
         let group = s.group.as_mut().expect("checked above");
         let epoch = group.epoch();
         let packages = |d: &PublicKey| claims.get(d).cloned().flatten().filter(|p| !p.is_empty());
-        // Not taken out before it can be added again.
-        renew.extend(anew.into_iter().filter(|d| packages(d).is_some()));
         // A group started here is committed even alone, so the server
         // orders it.
         self.device.carry_newest_names_key(names_key);
-        let made = (self.device).reconcile_renewing(group, readers, &renew, &packages, s.unordered);
+        let made = (self.device).reconcile_renewing(
+            group,
+            readers,
+            &renew.unwrap_or_default(),
+            &packages,
+            s.unordered,
+        );
         self.device.carry_newest_names_key(None);
         let made = match made {
             Ok(made) => made,

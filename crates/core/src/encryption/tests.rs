@@ -5072,7 +5072,7 @@ fn a_key_package_no_commit_can_add_keeps_nobody_else_out() {
         &|_| key_package_with_init_key(&mallory, &NO_KEY),
         &|_| sent(key_package_with_leaf_key(&mallory, &NO_KEY)),
         // Run out before everybody will have taken the commit.
-        &|_| sent(key_package_for(&mallory, 60 * 60)),
+        &|_| sent(key_package_for(&mallory, COMMITS_KEPT_DAYS * 24 * 60 * 60)),
         // With the key of a node above the leaves.
         &|group| {
             let above = parent_keys(&group.mls).remove(0);
@@ -5101,6 +5101,62 @@ fn a_key_package_no_commit_can_add_keeps_nobody_else_out() {
         assert_eq!(inside.len(), 3, "{n}");
         assert!(n == 1 || inside.contains(&bob.id()), "{n}");
     }
+}
+
+#[test]
+fn a_device_to_add_anew_stays_where_its_package_cannot_be_used() {
+    let (owner, carol, bob) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &carol);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let sent = |package: KeyPackage| MlsMessageOut::from(package).to_bytes().unwrap();
+    let place = |group: &Group, person: &Person| {
+        let mut members = group.mls.members();
+        let leaf = members.find(|m| m.signature_key == person.device_key().as_bytes());
+        leaf.unwrap().encryption_key
+    };
+    let (owner_device, mut group, _) = group_of(&owner, &[&carol, &bob], &readers);
+    let mut damaged = carol.device().key_package().unwrap();
+    *damaged.last_mut().unwrap() ^= 1;
+    let bad = [
+        damaged,
+        sent(key_package_for(&carol, COMMITS_KEPT_DAYS * 24 * 60 * 60)),
+        sent(key_package_with_leaf_key(&carol, &place(&group, &bob))),
+        bob.device().key_package().unwrap(),
+    ];
+    let once = carol.device();
+    let (once, always) = (
+        once.key_package().unwrap(),
+        once.last_resort_key_package().unwrap(),
+    );
+    let anew: BTreeSet<_> = [carol.device_key()].into();
+    let mut renew = |renew: &Renew, package: &[u8]| {
+        let packages = |_: &PublicKey| Some(package.to_vec());
+        let made = owner_device.reconcile_renewing(&mut group, &readers, renew, &packages, false);
+        let made = made.unwrap().is_some();
+        if made {
+            group.merge_own_commit(&owner_device).unwrap();
+        }
+        (made, group.members().len(), group.added().clone())
+    };
+    let if_added = Renew {
+        if_added: anew.clone(),
+        ..Default::default()
+    };
+    for (n, package) in bad.iter().enumerate() {
+        assert!(!renew(&if_added, package).0, "{n}");
+    }
+    // By one package again and again, though its leaf stays the same then.
+    for package in [&once, &always, &always] {
+        assert_eq!(renew(&if_added, package), (true, 3, anew.clone()));
+    }
+    let regardless = Renew {
+        regardless: anew,
+        ..Default::default()
+    };
+    assert_eq!(renew(&regardless, &bad[0]), (true, 2, BTreeSet::new()));
 }
 
 #[test]
