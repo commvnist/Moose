@@ -8,6 +8,7 @@ import { APP } from "./name";
 import { useNotice } from "./notices";
 import type { HomeScreen, ShownDoubt } from "./protocol";
 import { client } from "./session";
+import { useStrict } from "./Stricter";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
@@ -207,12 +208,19 @@ export function YourFriendLink() {
     client.request<string>({ op: "friendLink" }).then(setLink, () => undefined);
   }, []);
   const copying = useCopy(link, "link");
+  const noStrangers = useStrict("noStrangers");
   if (!link) return null;
   return (
     <section aria-label="Your friend link">
       <Setting name="Your friend link" about="Whoever adds you by it gets you and nobody posing as you, as long as nobody changed the link on its way. Send it another way, such as by text or email.">
         <CopyButton copying={copying} label="Copy" />
       </Setting>
+      {noStrangers && (
+        <p className="fine">
+          You take no friend requests from strangers, so you aren't told when someone adds you by it. Ask for their address and add
+          them too: then you're friends.
+        </p>
+      )}
       {copying.failure && <input readOnly value={link} aria-label="Your friend link" onFocus={(e) => e.target.select()} />}
       {copying.failure}
     </section>
