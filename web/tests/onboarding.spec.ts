@@ -16441,6 +16441,9 @@ async function comesBack(browser: Browser, port: number, name: string) {
       paths.push(kind);
       const n = `${paths.filter((p) => p === kind).length} ${kind}`;
       if (away && how === "down") return route.abort();
+      // Nothing gets further before the page is opened again, however long
+      // that takes on a busy machine: what is asked meanwhile ends with it.
+      if (reloads) return;
       if (how === "keys" && at && /rotate/.test(kind)) return route.abort();
       if (n !== at) return route.fallback();
       if (how === "503") return route.fulfill({ status: 503, body: "" });
@@ -16472,9 +16475,10 @@ async function comesBack(browser: Browser, port: number, name: string) {
         throw new Error(`stuck after ${how} at ${at} : ${said.join(" | ")}\n${paths.join("\n")}\n${text.slice(0, 1500)}`);
       }
       if (reloads) {
-        reloads = false;
         says("(opened again)");
-        await page.reload();
+        await page.reload({ waitUntil: "commit" });
+        reloads = false;
+        await page.waitForLoadState();
       }
       const alerts = (await page.getByRole("alert").allInnerTexts()).join(" ");
       if (alerts) says(alerts);
