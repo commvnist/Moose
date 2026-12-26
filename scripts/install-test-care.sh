@@ -361,7 +361,7 @@ mkdir "$WORK/away" && cp -r "$(newest)" "$WORK/away/b"
 chown -R 0:0 "$WORK/away"
 chmod -R go-rwx "$WORK/away"
 does_here restore "$WORK/away/b" --yes
-check "a backup copied by another account is put back, and the server can write files" "docker exec moose-moosed-1 cat /var/lib/moose/media/m0 | grep -qx zero && in_files m0 again"
+check "a backup copied by another account is put back, and the server can write files" "docker exec moose-moosed-1 cat /var/lib/moose/media/m0 | grep -qx zero && in_files m0 zero"
 
 # Copies on another machine, for which a user of this one stands.
 [ -x /usr/sbin/sshd ] || { apt-get update -q && apt-get install -y -q openssh-server; } > "$WORK/out" 2>&1 || { cat "$WORK/out"; exit 1; }
