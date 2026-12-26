@@ -98,6 +98,9 @@ fn encoded_key_len(bytes: &[u8]) -> Option<usize> {
     };
     usize::try_from(len).ok()
 }
+/// How many bytes that size prefix takes before a key of the suite's length,
+/// the only one the trees here hold.
+const ENCODED_KEY_SIZE_BYTES: usize = 2;
 /// The group context extension holding the log head (private-use range).
 const HEAD_EXTENSION: u16 = 0xF0C0;
 /// The group info extension holding the names keys in a welcome (private-use
@@ -1015,14 +1018,20 @@ impl Device {
         let config = MlsGroupJoinConfig::builder()
             .use_ratchet_tree_extension(false)
             .build();
-        let opened =
-            ProcessedWelcome::new_from_welcome(&self.provider, &config, welcome).map_err(mls)?;
+        // A leaf keeps the lifetime of the key package that added it until its
+        // device first commits, which in a quiet channel may be never. It says
+        // when a package may be used, not who is a member: that says the log.
+        let mut join = StagedWelcome::build_from_welcome(&self.provider, &config, welcome)
+            .map_err(mls)?
+            .skip_lifetime_validation();
         // Its signature is checked with the tree.
+        let opened = join.processed_welcome();
         let names_keys = opened.unverified_group_info().extensions();
         let names_keys = names_keys.unknown(NAMES_KEYS_EXTENSION).cloned();
-        let staged = opened
-            .into_staged_welcome(&self.provider, tree)
-            .map_err(mls)?;
+        if let Some(tree) = tree {
+            join = join.with_ratchet_tree(tree);
+        }
+        let staged = join.build().map_err(mls)?;
         let by = staged.welcome_sender().map_err(mls)?;
         let by = self
             .verified
@@ -1100,6 +1109,13 @@ impl Device {
     /// it, adds it again in the same commit: an entitled device that may no
     /// longer hold the group's state, so can't read by the place it has.
     /// Never this device, which can't remove itself.
+    ///
+    /// A member's own commit may put a key into the tree that every member
+    /// must take, though it stops others: one nothing can be sealed to fails
+    /// their commits, and one that stands there twice keeps out whoever would
+    /// join. Whoever commits next takes such a device out, for a later commit
+    /// to add by its key package. Where no device's leaf holds the key, this
+    /// fails, and only another group helps.
     pub fn reconcile_renewing(
         &self,
         group: &mut Group,
@@ -1111,6 +1127,9 @@ impl Device {
         let mut present = BTreeSet::new();
         let mut removals = Vec::new();
         let mut used = BTreeSet::new();
+        let above = parent_keys(&group.mls);
+        let parents: BTreeSet<_> = above.iter().cloned().collect();
+        let repeated = parents.len() < above.len();
         for member in group.mls.members() {
             match self
                 .verified
@@ -1118,7 +1137,9 @@ impl Device {
             {
                 Ok((identity, device))
                     if readers.devices.get(&device) == Some(&identity)
-                        && (device == self.device_key() || !renew.contains(&device)) =>
+                        && (device == self.device_key()
+                            || !(renew.contains(&device)
+                                || parents.contains(&member.encryption_key))) =>
                 {
                     present.insert(device);
                     used.insert(member.encryption_key);
@@ -1126,6 +1147,7 @@ impl Device {
                 _ => removals.push(member.index),
             }
         }
+        used.extend(parents);
         let mut adds = Vec::new();
         for (device, identity) in &readers.devices {
             if present.contains(device) {
@@ -1150,49 +1172,28 @@ impl Device {
                 adds.push(package);
             }
         }
+        if repeated && !adds.is_empty() {
+            return Err(mls("two nodes of the group's tree have the same key"));
+        }
         let head_changes = group.head != Some(readers.head);
         if removals.is_empty() && adds.is_empty() && !head_changes && !always {
             return Ok(None);
         }
-        // A commit that only adds names its head in its authenticated data
-        // and needs no update path; one that removes (which needs a path
-        // anyway) or only moves the head sets it in the group context.
-        let add_only = removals.is_empty() && !adds.is_empty();
-        let builder = if add_only {
-            group.mls.set_aad(head_aad(readers.head));
-            group
-                .mls
-                .commit_builder()
-                .consume_proposal_store(false)
-                .propose_adds(adds)
-        } else {
-            group
-                .mls
-                .commit_builder()
-                .consume_proposal_store(false)
-                .propose_removals(removals)
-                .propose_adds(adds)
-                .propose_group_context_extensions(head_extensions(readers.head)?)
-                .map_err(mls)?
-        };
-        let names_keys = self.names_keys_told().filter(|_| !group.call);
-        let builder = builder.load_psks(self.provider.storage()).map_err(mls)?;
-        let builder = match names_keys {
-            Some(keys) => builder
-                .create_group_info_with_extensions([keys])
-                .map_err(mls)?,
-            None => builder,
-        };
-        let bundle = builder
-            .build(
-                self.provider.rand(),
-                self.provider.crypto(),
-                &DeviceSigner(&self.key),
-                |_| true,
-            )
-            .map_err(mls)?
-            .stage_commit(&self.provider)
-            .map_err(mls)?;
+        let mut built = self.build_commit(group, readers.head, &removals, &adds);
+        if built.is_err() {
+            let own = group.mls.own_leaf_index();
+            let kept = group.mls.members();
+            let kept = kept.filter(|m| m.index != own && !removals.contains(&m.index));
+            let unusable: Vec<_> = kept
+                .filter(|m| !seals_to(&self.provider, &m.encryption_key))
+                .map(|m| m.index)
+                .collect();
+            if !unusable.is_empty() {
+                removals.extend(unusable);
+                built = self.build_commit(group, readers.head, &removals, &adds);
+            }
+        }
+        let bundle = built?;
         group.pending_head = Some(readers.head);
         let (commit, welcome, _) = bundle.into_messages();
         // The tree the added devices join, as it stands after this commit.
@@ -1214,6 +1215,52 @@ impl Device {
             welcome: welcome.map(|w| w.to_bytes()).transpose().map_err(mls)?,
             tree,
         }))
+    }
+
+    /// Makes the commit that takes `removals` out of `group` and adds `adds`,
+    /// and keeps it with the group until the server has ordered it.
+    fn build_commit(
+        &self,
+        group: &mut Group,
+        head: Head,
+        removals: &[LeafNodeIndex],
+        adds: &[KeyPackage],
+    ) -> Result<CommitMessageBundle, EncryptionError> {
+        // A commit that only adds names its head in its authenticated data
+        // and needs no update path; one that removes (which needs a path
+        // anyway) or only moves the head sets it in the group context.
+        let add_only = removals.is_empty() && !adds.is_empty();
+        let aad = if add_only { head_aad(head) } else { vec![] };
+        group.mls.set_aad(aad);
+        let builder = (group.mls.commit_builder())
+            .consume_proposal_store(false)
+            .propose_adds(adds.iter().cloned());
+        let builder = if add_only {
+            builder
+        } else {
+            builder
+                .propose_removals(removals.iter().copied())
+                .propose_group_context_extensions(head_extensions(head)?)
+                .map_err(mls)?
+        };
+        let names_keys = self.names_keys_told().filter(|_| !group.call);
+        let builder = builder.load_psks(self.provider.storage()).map_err(mls)?;
+        let builder = match names_keys {
+            Some(keys) => builder
+                .create_group_info_with_extensions([keys])
+                .map_err(mls)?,
+            None => builder,
+        };
+        builder
+            .build(
+                self.provider.rand(),
+                self.provider.crypto(),
+                &DeviceSigner(&self.key),
+                |_| true,
+            )
+            .map_err(mls)?
+            .stage_commit(&self.provider)
+            .map_err(mls)
     }
 
     /// Applies another member's commit, if the head it names is no older
@@ -1734,6 +1781,17 @@ fn leaf_key(leaf: &LeafNode) -> Option<Vec<u8>> {
     Some(key.as_slice().to_vec())
 }
 
+/// The keys of a group's nodes above its leaves.
+fn parent_keys(group: &MlsGroup) -> Vec<Vec<u8>> {
+    let tree = group.export_ratchet_tree();
+    let encoded = tree.parents().map(|p| p.tls_serialize_detached().ok());
+    let keys = encoded.filter_map(|bytes| {
+        let mut bytes = bytes?.into_iter().skip(ENCODED_KEY_SIZE_BYTES);
+        Some(bytes.by_ref().take(HPKE_PUBLIC_KEY_BYTES).collect())
+    });
+    keys.collect()
+}
+
 /// Whether something can be sealed to `key`: one of the right length may
 /// still be none.
 fn seals_to(provider: &Provider, key: &[u8]) -> bool {
@@ -1741,6 +1799,12 @@ fn seals_to(provider: &Provider, key: &[u8]) -> bool {
     let sealed = provider.crypto().hpke_seal(config, key, &[], &[], &[]);
     sealed.is_ok()
 }
+
+/// For how many seconds a package added now has to be valid still: members
+/// who take the commit later refuse one that has run out by then, and with it
+/// the group. A device renews its packages every two weeks, with 84 days each,
+/// so only one that was away for eleven weeks waits until it is back.
+const PACKAGE_VALID_FOR: u64 = 7 * 24 * 60 * 60;
 
 /// Whether a commit can add `package` beside leaves and packages with the
 /// keys in `used`, which gets its own if so. MLS refuses a whole commit for
@@ -1753,7 +1817,9 @@ fn fits_beside(provider: &Provider, package: &KeyPackage, used: &mut BTreeSet<Ve
         return false;
     };
     let own = [leaf_key, package.hpke_init_key().as_slice().to_vec()];
+    let until = Lifetime::new(PACKAGE_VALID_FOR).not_after();
     let fits = package.ciphersuite() == CIPHERSUITE
+        && package.life_time().not_after() >= until
         && able.versions().contains(&ProtocolVersion::Mls10)
         && able.ciphersuites().contains(&CIPHERSUITE.into())
         && able.credentials().contains(&CredentialType::Basic)
@@ -2602,6 +2668,17 @@ impl Group {
             .members()
             .filter_map(|m| verified.leaf_owner(&m.credential, &m.signature_key).ok())
             .collect()
+    }
+
+    /// What tells `device`'s place in the group from any it had there before:
+    /// the key its leaf holds.
+    pub fn place_of(&self, device: &PublicKey) -> Option<Vec<u8>> {
+        let mut members = self.mls.members();
+        let holds = |m: &openmls::prelude::Member| {
+            let owner = self.verified.leaf_owner(&m.credential, &m.signature_key);
+            owner.is_ok_and(|(_, held)| held == *device)
+        };
+        members.find(holds).map(|m| m.encryption_key)
     }
 
     /// The keys of the channel the group is named by: for a group of one

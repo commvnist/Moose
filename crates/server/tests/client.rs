@@ -89,6 +89,10 @@ fn lacks(engine: &Engine, before: Option<Vec<(Vec<u8>, Vec<u8>)>>) -> bool {
 /// that device's engine and the real server.
 #[derive(Default)]
 struct Double {
+    /// Asks to be added anew, which are answered as a server that doesn't
+    /// know them does while `knows_no_anew`.
+    anew_asked: usize,
+    knows_no_anew: bool,
     /// Entries from this sequence on are kept from the device: never
     /// announced, never supplied, and the head it reports stops before.
     hide_from: Option<u64>,
@@ -535,6 +539,14 @@ impl Peer {
                     continue;
                 }
                 Some(Request::ClaimKeyPackage(_)) => self.claims += 1,
+                Some(Request::AddAnew(_)) => {
+                    self.double.anew_asked += 1;
+                    if self.double.knows_no_anew {
+                        // As it reads it.
+                        decoded.request = None;
+                        frame = decoded.encode_to_vec();
+                    }
+                }
                 Some(Request::ClaimKeyringRequest(_)) if self.double.refuse_keyring_claims > 0 => {
                     self.double.refuse_keyring_claims -= 1;
                     self.engine
@@ -8441,6 +8453,106 @@ async fn a_reader_who_may_not_send_never_takes_a_turn_to_commit() {
         .filter(|e| matches!(e, Event::Failed { .. }))
         .collect();
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// `peer`'s app opened anew, with other private keys in its groups than its
+/// own: what the next change to one holds for this device opens nothing, as
+/// where a member's changed app spoiled that part, and the others read it.
+async fn reopened_with_spoiled_keys(server: &TestServer, peer: Peer) -> Peer {
+    let mut state = pb::ClientState::decode(peer.engine.snapshot().as_slice()).unwrap();
+    let mut spoiled = 0;
+    for entry in &mut state.store {
+        // Those of its key packages, by which it is added anew, are fine.
+        if entry.key.windows(10).any(|w| w == b"KeyPackage") {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&entry.value).into_owned();
+        let mut parts = text.split("\"private_key\":");
+        let mut out = parts.next().unwrap().to_owned();
+        for part in parts {
+            let from = part.find('[').unwrap() + 1;
+            let to = from + part[from..].find([',', ']']).unwrap();
+            let byte: u8 = part[from..to].trim().parse().unwrap();
+            out += "\"private_key\":";
+            out += &part[..from];
+            out += &(byte ^ 1).to_string();
+            out += &part[to..];
+            spoiled += 1;
+        }
+        if out != text {
+            entry.value = out.into_bytes();
+        }
+    }
+    assert!(spoiled > 0);
+    drop(peer);
+    let engine = Engine::restore(&state.encode_to_vec(), DOMAIN).unwrap();
+    Peer::connect_engine(server, engine, Double::default()).await
+}
+
+/// The owner, Carol, who may read but not send, and Dave, all in the group
+/// of the channel given.
+async fn with_a_reader() -> (TestServer, Person, Peer, Peer, Peer, u64) {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let (carol, dave) = (Person::new(), Person::new());
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    alongside(&mut owner_peer, carol_peer.ready(general)).await;
+    let mut dave_peer = Peer::of(&server, &dave, joining()).await;
+    alongside(&mut owner_peer, dave_peer.ready(general)).await;
+    let deny = Change::SetOverwrite(pb::SetOverwrite {
+        target: Some(pb::set_overwrite::Target::Channel(general)),
+        subject: Some(pb::set_overwrite::Subject::Member(carol.id().to_vec())),
+        allow: 0,
+        deny: moose_core::permissions::Permissions::SEND_MESSAGES.0,
+    });
+    let mut admin = Client::login(&server, &owner).await.0;
+    let entry = admin.entry(&owner.identity, deny).await;
+    let denied = admin.submit(entry).await.unwrap().sequence;
+    alongside(&mut owner_peer, dave_peer.at_head(denied)).await;
+    alongside(&mut owner_peer, carol_peer.at_head(denied)).await;
+    (server, owner, owner_peer, carol_peer, dave_peer, general)
+}
+
+#[tokio::test]
+async fn a_reader_who_cannot_read_a_change_nor_make_one_is_added_anew() {
+    let (server, owner, mut owner_peer, carol_peer, mut dave_peer, general) = with_a_reader().await;
+    let mut carol_peer = reopened_with_spoiled_keys(&server, carol_peer).await;
+    let head = carol_peer.engine.community().unwrap().head_sequence;
+    alongside(&mut owner_peer, carol_peer.at_head(head)).await;
+
+    // Dave goes, which takes a change with a new secret for each who stays.
+    let mut admin = Client::login(&server, &owner).await.0;
+    let kick = Change::Kick(pb::Kick {
+        member: dave_peer.engine.identity().to_vec(),
+        ..Default::default()
+    });
+    let entry = admin.entry(&owner.identity, kick).await;
+    admin.submit(entry).await.unwrap();
+    alongside(&mut owner_peer, dave_peer.run_for(Duration::from_secs(2))).await;
+    owner_peer.send(general, "without Dave").await;
+    let refused =
+        |e: &Event| matches!(e, Event::Failed { message, .. } if message.contains("was refused"));
+    alongside(&mut owner_peer, carol_peer.until(refused)).await;
+
+    // A server that doesn't know what she asks: she says nothing of it, and
+    // asks again an hour later, or once somebody came online after a while.
+    carol_peer.double.knows_no_anew = true;
+    alongside(&mut owner_peer, carol_peer.run_for(Duration::from_secs(13))).await;
+    assert_eq!(carol_peer.double.anew_asked, 1);
+    let failed = |e: &Event| matches!(e, Event::Failed { .. });
+    assert!(
+        !carol_peer.events.iter().any(failed),
+        "{:?}",
+        carol_peer.events
+    );
+    carol_peer.double.knows_no_anew = false;
+    carol_peer.clock_ahead_ms += 16 * 60 * 1000;
+    let erin = Person::new();
+    let mut erin_peer = Peer::of(&server, &erin, joining()).await;
+    let ready = alongside(&mut erin_peer, carol_peer.ready(general));
+    alongside(&mut owner_peer, ready).await;
+    assert_eq!(carol_peer.double.anew_asked, 2);
+    owner_peer.send(general, "Carol is back").await;
+    alongside(&mut owner_peer, carol_peer.text(general, "Carol is back")).await;
 }
 
 #[tokio::test]

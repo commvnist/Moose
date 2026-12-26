@@ -4167,6 +4167,68 @@ async fn a_reply_sent_while_its_root_is_being_deleted_waits_and_is_refused() {
     assert_eq!(replies, 0);
 }
 
+/// Only those that may commit hear of it, and it is bounded.
+#[tokio::test]
+async fn a_reader_asks_those_who_may_commit_to_be_added_anew() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, ..) = channel_with_group(&owner, &mut client).await;
+    let entry = client.entry(&owner.identity, invite(b"welcome")).await;
+    client.submit(entry).await.unwrap();
+    let (reader, other) = (Person::new(), Person::new());
+    let mut peers = vec![];
+    for person in [&reader, &other] {
+        let (mut peer, _) = Client::login(&server, person).await;
+        let entry = peer.entry(&person.identity, join(person, b"welcome")).await;
+        peer.submit(entry).await.unwrap();
+        let deny = Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Channel(channel)),
+            subject: Some(pb::set_overwrite::Subject::Member(person.id().to_vec())),
+            allow: 0,
+            deny: moose_core::permissions::Permissions::SEND_MESSAGES.0,
+        });
+        client.submit_change(&owner.identity, deny).await;
+        peers.push(peer);
+    }
+    let ask = |group| Request::AddAnew(pb::AddAnew { group });
+    let (mut stranger, _) = Client::login(&server, &Person::new()).await;
+    for (who, group, refused) in [
+        (&mut stranger, channel, ErrorCode::NotPermitted),
+        (&mut peers[0], channel + 1000, ErrorCode::NotFound),
+    ] {
+        let err = who.request(ask(group)).await.unwrap_err();
+        assert_eq!(code(&err), refused);
+    }
+    let asks = moose_server::delivery::ADD_ANEW_ASKS as usize;
+    for _ in 0..asks {
+        peers[0].request(ask(channel)).await.unwrap();
+        let told = client
+            .event_where(|e| match e {
+                pb::event::Event::ToAddAnew(a) => Some(a),
+                _ => None,
+            })
+            .await;
+        assert_eq!(
+            (told.group, told.device, told.ranked),
+            (
+                channel,
+                reader.device.public().to_vec(),
+                vec![owner.device.public().to_vec()]
+            )
+        );
+    }
+    let err = peers[0].request(ask(channel)).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::RateLimited);
+    // Another's count is their own.
+    peers[1].request(ask(channel)).await.unwrap();
+    for peer in &mut peers {
+        peer.request(Request::GetHead(pb::GetHead::default()))
+            .await
+            .unwrap();
+        let told = |e: &pb::Event| matches!(e.event, Some(pb::event::Event::ToAddAnew(_)));
+        assert!(!peer.events.iter().any(told));
+    }
+}
+
 // -- Sealed sending (decision record 0006) -----------------------------------
 
 use moose_core::tokens::{Blinded, Class, Token};
@@ -4398,6 +4460,121 @@ async fn a_sealed_message_that_states_no_lifetime_is_refused_while_messages_disa
     assert_eq!(code(&refused.unwrap_err()), ErrorCode::Unavailable);
     // The tokens still pay, for the same text from an app that knows.
     sealed(&server, text(pay, Some(86_400))).await.unwrap();
+}
+
+/// Whether `token` pays for a text `seconds` into the hour after the one it is of,
+/// also where the group first has to follow the log.
+async fn pays_next_hour(
+    server: &TestServer,
+    channel: u64,
+    epoch: u64,
+    (answer, token): (&pb::SendTokens, &Token),
+    seconds: u64,
+) -> bool {
+    use moose_server::delivery::Sender;
+    let m = pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![1; 64],
+        send_id: token.input[..16].to_vec(),
+        payment: Some(payment(answer, std::slice::from_ref(token))),
+        ..Default::default()
+    };
+    let app = &server.app;
+    let now = (answer.period + 1) * moose_core::tokens::PERIOD_SECONDS + seconds;
+    let sender = Sender::Sealed(&app.tokens);
+    match app.delivery.send(&app.community, sender, &m, now).await {
+        Ok(_) => true,
+        Err(moose_server::community::Failure::Refused(e)) => {
+            assert!(matches!(
+                e.code,
+                ErrorCode::StaleToken | ErrorCode::GroupBehind
+            ));
+            e.code == ErrorCode::GroupBehind
+        }
+        Err(e) => panic!("{e:?}"),
+    }
+}
+
+/// Whose they are can't be told, so the hour after is cut for all.
+#[tokio::test]
+async fn tokens_end_five_minutes_into_the_next_hour_once_an_account_was_suspended() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let epoch = group.epoch();
+    let (answer, tokens) = fetch_tokens(&mut client, &[(Class::Send, channel, 5)]).await;
+    let pays = async |n: usize, seconds| {
+        pays_next_hour(&server, channel, epoch, (&answer, &tokens[0][n]), seconds).await
+    };
+    assert!(pays(0, 3_599).await);
+    // One suspended before they were issued had none of them.
+    make_strangers_account(&server, &Person::new(), "eve").await;
+    sqlx::query("UPDATE home_accounts SET suspended_at = now() - interval '3 hours'")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    assert!(pays(1, 3_599).await);
+    moose_server::operator::resume(&server.pool, "eve")
+        .await
+        .unwrap();
+    moose_server::operator::suspend(&server.pool, "eve")
+        .await
+        .unwrap();
+    assert!(pays(2, 299).await);
+    assert!(!pays(3, 300).await);
+    moose_server::operator::resume(&server.pool, "eve")
+        .await
+        .unwrap();
+    assert!(pays(4, 3_599).await);
+}
+
+#[tokio::test]
+async fn tokens_end_five_minutes_into_the_next_hour_once_one_of_many_devices_was_removed() {
+    use moose_core::identity::{
+        DocumentContent, MAX_REVOKED, REVOKED_KEPT, issue_device_certificate, revoke_device,
+        sign_document,
+    };
+    // At once, and with a later version that kept fewer of them.
+    for (before, kept) in [(MAX_REVOKED, MAX_REVOKED), (REVOKED_KEPT + 5, REVOKED_KEPT)] {
+        let (server, owner, mut client) = founded().await;
+        let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+        let lost = SigningKey::generate();
+        let certificate = |d| issue_device_certificate(&owner.identity, d, "Laptop", 1);
+        let removed = (0..before).map(|_| SigningKey::generate().public());
+        let mut document = DocumentContent {
+            recovery: owner.recovery.public(),
+            address: moose_core::address::Address::parse("someone@home.example").unwrap(),
+            display_name: "Someone".into(),
+            devices: [owner.device.public(), lost.public()]
+                .map(certificate)
+                .to_vec(),
+            revoked: removed.collect(),
+            version: 2,
+        };
+        let update = |document: &DocumentContent| {
+            Change::UpdateIdentity(pb::UpdateIdentity {
+                document: Some(sign_document(&owner.identity, document)),
+            })
+        };
+        client
+            .submit_change(&owner.identity, update(&document))
+            .await;
+        let (answer, tokens) = fetch_tokens(&mut client, &[(Class::Send, channel, 2)]).await;
+        revoke_device(&mut document, &lost.public());
+        document.revoked.drain(..document.revoked.len() - kept);
+        document.version += 1;
+        client
+            .submit_change(&owner.identity, update(&document))
+            .await;
+        let (after, _) = fetch_tokens(&mut client, &[(Class::Send, channel, 1)]).await;
+        assert_eq!(after.rights, answer.rights, "nothing says that one is gone");
+        let epoch = group.epoch();
+        for (n, seconds, pays) in [(0, 299, true), (1, 300, false)] {
+            let token = (&answer, &tokens[0][n]);
+            let paid = pays_next_hour(&server, channel, epoch, token, seconds).await;
+            assert_eq!(paid, pays, "{seconds}");
+        }
+    }
 }
 
 async fn spent_tokens(server: &TestServer) -> i64 {

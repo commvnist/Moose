@@ -23,6 +23,12 @@
 //! that keeps an entry back from this device can't have one signed here
 //! stand beside it. If the older key turns up after all, whoever holds both
 //! joins them ([`crate::leaving`]).
+//!
+//! A member may name a key and tell nobody. The log's newest is then one no
+//! device ever gets, and after a while each goes on as if it weren't there:
+//! [`Engine::newest_never_came`].
+
+use std::collections::BTreeMap;
 
 use moose_core::community::Community;
 use moose_core::identity::{self, Document};
@@ -55,6 +61,24 @@ const NAMES_TOLD_MS: u64 = TELL_EVERY_MS + 2 * 60 * 1000;
 /// time, the shorter one where they can read no name at all or joined after
 /// the key was named, and the first one's answer reaches the others.
 const NAMES_ASK_APART_MS: (u64, u64) = (5_000, 5 * 60 * 1000);
+
+/// How long the log's newest names key has to come where this device lacks
+/// it: until then its entry is taken at its word about what it opens, and
+/// what waits for it does.
+pub(crate) const KEY_WAIT_MS: u64 = 10 * 60 * 1000;
+
+/// The log's newest names key where this device lacks it.
+pub(crate) struct Missing {
+    id: KeyId,
+    /// Since when (ms).
+    since: u64,
+}
+
+impl Missing {
+    pub(crate) fn until(&self) -> u64 {
+        self.since + KEY_WAIT_MS
+    }
+}
 
 /// When this device asks for the newest names key, which it lacks.
 pub(crate) struct NamesAsk {
@@ -144,14 +168,19 @@ impl Engine {
             && c.base_permissions(&self.identity())
                 .contains(Permissions::CHANGE_NICKNAME)
             && self.has_read_all();
-        let steps = c.names_steps.values();
-        let named = steps.map(|s| s.at.saturating_mul(1000)).max();
         let since = self.names_lacked_since.filter(|_| may)?;
-        Some(
-            since
-                .max(named.unwrap_or(0))
-                .saturating_add(NAMED_ANEW_AFTER_MS),
-        )
+        // One key of each member who named any meanwhile: whoever goes on
+        // naming them and tells nobody would put it off for good.
+        let mut named = BTreeMap::new();
+        for step in c.names_steps.values() {
+            let at = step.at.saturating_mul(1000);
+            if at >= since {
+                let first = named.entry(step.by).or_insert(at);
+                *first = at.min(*first);
+            }
+        }
+        let named = named.into_values().max().unwrap_or(since);
+        Some(named.saturating_add(NAMED_ANEW_AFTER_MS))
     }
 
     /// Notes from when on this device lacks every key of the names here.
@@ -211,6 +240,48 @@ impl Engine {
         });
     }
 
+    /// Whether the log's newest names key is here, with since when it isn't.
+    pub(crate) fn look_for_names_key(&mut self) {
+        let Some(id) = self.newest_names_key_lacked() else {
+            self.newest_missing = None;
+            return;
+        };
+        if self.newest_missing.as_ref().is_some_and(|m| m.id == id) {
+            return;
+        }
+        // Each is waited for from when it was named, as who has the one
+        // before may be who it was named for; but no longer for one of a
+        // member who names one after another and tells nobody.
+        let before = self.newest_missing.take();
+        let before = before.filter(|_| self.is_of_who_keeps_keys(&id));
+        let since = before.map_or(self.now_ms, |m| m.since);
+        self.newest_missing = Some(Missing { id, since });
+    }
+
+    /// Whether the log's newest names key is one this device lacks and need
+    /// not expect any more: what its entry says it opens may be made up.
+    pub(crate) fn newest_never_came(&self) -> bool {
+        self.newest_missing
+            .as_ref()
+            .is_some_and(|m| self.now_ms >= m.until() || self.is_of_who_keeps_keys(&m.id))
+    }
+
+    /// Whether the member who named `id` named another before that never
+    /// came here, though it had time to.
+    fn is_of_who_keeps_keys(&self, id: &KeyId) -> bool {
+        let Some(c) = &self.community else {
+            return false;
+        };
+        let by = c.names_steps.get(&names::check_of(id)).map(|s| s.by);
+        let now = self.server_clock.at(self.now);
+        c.names_steps.values().any(|s| {
+            Some(s.by) == by
+                && s.id != *id
+                && s.at.saturating_add(KEY_WAIT_MS / 1000) <= now
+                && self.names_keys.get(&s.id).is_none()
+        })
+    }
+
     fn newest_names_key_lacked(&self) -> Option<KeyId> {
         let newest = self.community.as_ref()?.names_key_newest?;
         self.names_keys.get(&newest).is_none().then_some(newest)
@@ -248,15 +319,18 @@ impl Engine {
     /// Another device, of `member`, asks for the newest names key: whether
     /// this one leaves that to others, as it lacks it itself. Where it asks
     /// `just_now`, this one waits with its own request, as the answer
-    /// reaches it too.
+    /// reaches it too. Where that key never came to this one either, those
+    /// it holds are the most anyone may have, and it answers with them.
     pub(crate) fn leaves_names_ask(&mut self, member: PublicKey, just_now: bool) -> bool {
-        let lacks = self.newest_names_key_lacked().is_some();
+        self.look_for_names_key();
+        let lacks = self.newest_missing.is_some();
+        let has_most = self.newest_never_came() && !self.names_keys.roots().is_empty();
         self.plan_names_ask();
         let now = self.now_ms;
         if let Some(ask) = self.names_ask.as_mut().filter(|_| just_now) {
             ask.heard_asking(member, now);
         }
-        lacks
+        lacks && !has_most
     }
 
     /// Whether another device in `channel`'s group could answer this one.

@@ -86,6 +86,10 @@ const CLAIMS_FORGOTTEN_EVERY: Duration = Duration::from_secs(5);
 /// together can still take all 10 an hour. Counted in each process apart.
 pub const ONE_TIME_CLAIMS_PER_CLAIMER: f64 = 4.0;
 pub const ONE_TIME_CLAIMS_PER_DEVICE: f64 = 10.0;
+/// How often a member's devices may ask at once to be added anew to a group,
+/// refilled at this many an hour: each time, somebody's app makes a commit
+/// that every reader fetches. Counted in each process apart.
+pub const ADD_ANEW_ASKS: f64 = 4.0;
 
 /// Spaces whose commits and messages are stored at once. Each holds one of
 /// the pool's 20 connections and may ask for a second meanwhile, so this
@@ -113,6 +117,8 @@ pub struct Delivery {
     /// per device (each also per kind: call packages or not).
     one_time_by_claimer: Limiter<(PublicKey, PublicKey, bool)>,
     one_time_by_device: Limiter<(PublicKey, bool)>,
+    /// Asks of each member, by space and group, to be added anew.
+    add_anew_asks: Limiter<(u64, u64, PublicKey)>,
     /// Messages each bot may still send.
     bot_sends: Limiter<PublicKey>,
     /// Bytes of control messages members stored while timed out.
@@ -810,6 +816,7 @@ impl Delivery {
                 ONE_TIME_CLAIMS_PER_DEVICE / 3600.0,
                 ONE_TIME_CLAIMS_PER_DEVICE,
             ),
+            add_anew_asks: Limiter::new(ADD_ANEW_ASKS / 3600.0, ADD_ANEW_ASKS),
             bot_sends: crate::webhooks::bot_send_limits(),
             timed_out_bytes: Limiter::new(TIMED_OUT_BYTES / 3600.0, TIMED_OUT_BYTES),
             timed_out_refused: Episodes::default(),
@@ -1307,6 +1314,36 @@ impl Delivery {
             .await
             .map_err(ServerError::from)?;
         }
+        Ok(())
+    }
+
+    /// Passes on that the asking device, which reads in the group, can't read
+    /// a commit of it and has to be added anew.
+    pub async fn add_anew(
+        &self,
+        community: &CommunityService,
+        session: &Session,
+        a: &pb::AddAnew,
+    ) -> Result<(), Failure> {
+        community.catch_up().await?;
+        let Some(view) = community.group(a.group) else {
+            return Err(not_found("group").into());
+        };
+        if view.readers.devices.get(&session.device) != Some(&session.identity) {
+            return Err(ApiError::not_permitted().into());
+        }
+        let key = (community.space(), a.group, session.identity);
+        self.add_anew_asks
+            .take(&key, std::time::Instant::now())
+            .map_err(|wait| {
+                ApiError::new(
+                    ErrorCode::RateLimited,
+                    format!("Slow down. Try again {}.", wait::after(wait)),
+                )
+            })?;
+        community
+            .announce_to_add_anew(a.group, &session.device)
+            .await;
         Ok(())
     }
 

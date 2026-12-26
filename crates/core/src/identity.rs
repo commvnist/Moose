@@ -708,7 +708,7 @@ pub fn add_device(content: &mut DocumentContent, certificate: &Signed) {
 pub const MAX_REVOKED: usize = 100;
 /// The most of them a version that removes no device keeps, the newest:
 /// room for each of the devices a document can list (about 20).
-const REVOKED_KEPT: usize = 75;
+pub const REVOKED_KEPT: usize = 75;
 
 /// Moves the device `device_key` from the document's devices to its
 /// revoked keys, dropping the oldest revoked keys past [`MAX_REVOKED`].

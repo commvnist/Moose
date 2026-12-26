@@ -50,6 +50,12 @@ const BURST: f64 = 200.0;
 /// bounds how many one member can send.
 const MENTIONS_PER_HOUR: f64 = 30.0;
 
+/// How far into an hour apps still spend tokens of the hour before, before
+/// they fetch new ones (seconds). Later ones are taken too, for apps whose
+/// clocks are slow, unless somebody lost the right to send meanwhile and may
+/// hold some: which are whose can't be told.
+const HOUR_BEFORE_SECONDS: u64 = 5 * 60;
+
 /// A member, channel and class whose free tokens are counted.
 type FreeKey = (PublicKey, u64, Class);
 
@@ -353,6 +359,13 @@ pub(crate) async fn check(
         .map_err(|e| ServerError::Corrupt(format!("checking tokens stopped: {e}")))?;
     if !valid {
         return Err(not_paid().into());
+    }
+    let started = payment.period.saturating_mul(token::PERIOD_SECONDS);
+    if payment.period < token::period(now)
+        && now % token::PERIOD_SECONDS >= HOUR_BEFORE_SECONDS
+        && community.lost_unsaid_since(started).await?
+    {
+        return Err(stale().into());
     }
     let period = i64::try_from(payment.period).unwrap_or(i64::MAX);
     Ok(Paid {

@@ -3,6 +3,13 @@ use crate::address::Address;
 use crate::community::{Applied, sign_entry};
 use crate::identity::{DocumentContent, RecoveryKey, issue_device_certificate, sign_document};
 use moose_proto::v1::community_entry::Change;
+use openmls::prelude::tls_codec::SecretVLBytes;
+use openmls_traits::OpenMlsProvider;
+use openmls_traits::crypto::OpenMlsCrypto;
+use openmls_traits::types::{
+    AeadType, CryptoError, ExporterSecret, HashType, HpkeCiphertext, HpkeConfig, HpkeKeyPair,
+    KemOutput,
+};
 
 /// A person with one device.
 struct Person {
@@ -5046,9 +5053,7 @@ fn a_key_package_no_commit_can_add_keeps_nobody_else_out() {
     };
     let bobs = bob.device().key_package().unwrap();
     type Bad<'a> = &'a dyn Fn(&Group) -> Vec<u8>;
-    // As long as a key, and none.
-    let no_key = [0xff; HPKE_PUBLIC_KEY_BYTES];
-    let bad: [Bad; 5] = [
+    let bad: [Bad; 7] = [
         // With the key of a leaf there, or of another package.
         &|group| sent(key_package_with_leaf_key(&mallory, &carols(group))),
         &|_| {
@@ -5064,11 +5069,23 @@ fn a_key_package_no_commit_can_add_keeps_nobody_else_out() {
                     .build(),
             )
         },
-        &|_| key_package_with_init_key(&mallory, &no_key),
-        &|_| sent(key_package_with_leaf_key(&mallory, &no_key)),
+        &|_| key_package_with_init_key(&mallory, &NO_KEY),
+        &|_| sent(key_package_with_leaf_key(&mallory, &NO_KEY)),
+        // Run out before everybody will have taken the commit.
+        &|_| sent(key_package_for(&mallory, 60 * 60)),
+        // With the key of a node above the leaves.
+        &|group| {
+            let above = parent_keys(&group.mls).remove(0);
+            sent(key_package_with_leaf_key(&mallory, &above))
+        },
     ];
     for (n, bad) in bad.iter().enumerate() {
         let (owner_device, mut group, _) = group_of(&owner, &[&carol], &readers);
+        // The first commit with keys above the leaves.
+        let none = |_: &PublicKey| None;
+        let made = owner_device.reconcile(&mut group, &readers, &none, true);
+        assert!(made.unwrap().is_some());
+        group.merge_own_commit(&owner_device).unwrap();
         let bad = bad(&group);
         let packages = |d: &PublicKey| match *d {
             d if d == bob.device_key() => Some(bobs.clone()),
@@ -5158,6 +5175,412 @@ fn a_tree_holding_a_key_not_of_the_suites_length_is_refused_by_joiners_and_membe
         Ok(readers.clone())
     });
     assert_eq!(refused.err(), Some(EncryptionError::Malformed));
+}
+
+/// The crypto of a changed app: of the key pairs it makes, those counted by
+/// `spoils` get the public key `with`.
+struct Spoiling<'a> {
+    honest: &'a <Provider as OpenMlsProvider>::CryptoProvider,
+    made: std::sync::atomic::AtomicUsize,
+    spoils: std::ops::Range<usize>,
+    with: Vec<u8>,
+}
+
+impl OpenMlsCrypto for Spoiling<'_> {
+    fn supports(&self, c: Ciphersuite) -> Result<(), CryptoError> {
+        self.honest.supports(c)
+    }
+    fn supported_ciphersuites(&self) -> Vec<Ciphersuite> {
+        self.honest.supported_ciphersuites()
+    }
+    fn hkdf_extract(
+        &self,
+        h: HashType,
+        salt: &[u8],
+        ikm: &[u8],
+    ) -> Result<SecretVLBytes, CryptoError> {
+        self.honest.hkdf_extract(h, salt, ikm)
+    }
+    fn hmac(&self, h: HashType, key: &[u8], m: &[u8]) -> Result<SecretVLBytes, CryptoError> {
+        self.honest.hmac(h, key, m)
+    }
+    fn hkdf_expand(
+        &self,
+        h: HashType,
+        prk: &[u8],
+        info: &[u8],
+        len: usize,
+    ) -> Result<SecretVLBytes, CryptoError> {
+        self.honest.hkdf_expand(h, prk, info, len)
+    }
+    fn hash(&self, h: HashType, data: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        self.honest.hash(h, data)
+    }
+    fn aead_encrypt(
+        &self,
+        alg: AeadType,
+        key: &[u8],
+        data: &[u8],
+        nonce: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        self.honest.aead_encrypt(alg, key, data, nonce, aad)
+    }
+    fn aead_decrypt(
+        &self,
+        alg: AeadType,
+        key: &[u8],
+        data: &[u8],
+        nonce: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        self.honest.aead_decrypt(alg, key, data, nonce, aad)
+    }
+    fn signature_key_gen(&self, alg: SignatureScheme) -> Result<(Vec<u8>, Vec<u8>), CryptoError> {
+        self.honest.signature_key_gen(alg)
+    }
+    fn verify_signature(
+        &self,
+        alg: SignatureScheme,
+        data: &[u8],
+        pk: &[u8],
+        signature: &[u8],
+    ) -> Result<(), CryptoError> {
+        self.honest.verify_signature(alg, data, pk, signature)
+    }
+    fn sign(&self, alg: SignatureScheme, data: &[u8], key: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        self.honest.sign(alg, data, key)
+    }
+    fn hpke_seal(
+        &self,
+        config: HpkeConfig,
+        to: &[u8],
+        info: &[u8],
+        aad: &[u8],
+        text: &[u8],
+    ) -> Result<HpkeCiphertext, CryptoError> {
+        self.honest.hpke_seal(config, to, info, aad, text)
+    }
+    fn hpke_open(
+        &self,
+        config: HpkeConfig,
+        input: &HpkeCiphertext,
+        sk: &[u8],
+        info: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        self.honest.hpke_open(config, input, sk, info, aad)
+    }
+    fn hpke_setup_sender_and_export(
+        &self,
+        config: HpkeConfig,
+        to: &[u8],
+        info: &[u8],
+        context: &[u8],
+        len: usize,
+    ) -> Result<(KemOutput, ExporterSecret), CryptoError> {
+        self.honest
+            .hpke_setup_sender_and_export(config, to, info, context, len)
+    }
+    fn hpke_setup_receiver_and_export(
+        &self,
+        config: HpkeConfig,
+        enc: &[u8],
+        sk: &[u8],
+        info: &[u8],
+        context: &[u8],
+        len: usize,
+    ) -> Result<ExporterSecret, CryptoError> {
+        self.honest
+            .hpke_setup_receiver_and_export(config, enc, sk, info, context, len)
+    }
+    fn derive_hpke_keypair(
+        &self,
+        config: HpkeConfig,
+        ikm: &[u8],
+    ) -> Result<HpkeKeyPair, CryptoError> {
+        let mut pair = self.honest.derive_hpke_keypair(config, ikm)?;
+        let n = self.made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.spoils.contains(&n) {
+            pair.public = self.with.clone();
+        }
+        Ok(pair)
+    }
+}
+
+/// A commit of `device`'s with an update path and nothing else, for which its
+/// app made the key pairs `spoils` counts (the path's nodes from below, then
+/// its leaf) with the public key `with`. Merged into its own group.
+fn spoiled_commit(
+    device: &Device,
+    group: &mut Group,
+    head: Head,
+    spoils: std::ops::Range<usize>,
+    with: &[u8],
+) -> Vec<u8> {
+    let crypto = Spoiling {
+        honest: device.provider.crypto(),
+        made: Default::default(),
+        spoils,
+        with: with.to_vec(),
+    };
+    let bundle = group
+        .mls
+        .commit_builder()
+        .consume_proposal_store(false)
+        .propose_group_context_extensions(head_extensions(head).unwrap())
+        .unwrap()
+        .load_psks(device.provider.storage())
+        .unwrap()
+        .build(
+            device.provider.rand(),
+            &crypto,
+            &DeviceSigner(&device.key),
+            |_| true,
+        )
+        .unwrap()
+        .stage_commit(&device.provider)
+        .unwrap();
+    group.pending_head = Some(head);
+    let commit = bundle.into_messages().0.to_bytes().unwrap();
+    group.merge_own_commit(device).unwrap();
+    commit
+}
+
+/// As long as a key, and none.
+const NO_KEY: [u8; HPKE_PUBLIC_KEY_BYTES] = [0xff; HPKE_PUBLIC_KEY_BYTES];
+
+/// A channel's group of five, its log, and a sixth member outside it.
+/// `at` gives the person, device and group at a leaf.
+struct Five {
+    people: Vec<Person>,
+    readers: Readers,
+    at: BTreeMap<u32, (usize, Device, Group)>,
+}
+
+impl Five {
+    fn new() -> Self {
+        let people: Vec<Person> = (0..6).map(|_| Person::new()).collect();
+        let mut log = Log::found(&people[0]);
+        for person in &people[1..] {
+            log.admit(&people[0], person);
+        }
+        let channel = log.channel(&people[0]);
+        let mut readers = log.readers(channel);
+        readers.devices.remove(&people[5].device_key());
+        let others: Vec<_> = people[1..5].iter().collect();
+        let (device, group, joined) = group_of(&people[0], &others, &readers);
+        let everyone = std::iter::once((device, group)).chain(joined);
+        let at = everyone.enumerate();
+        let at = at.map(|(n, (d, g))| (g.own_leaf(), (n, d, g))).collect();
+        Self {
+            people,
+            readers,
+            at,
+        }
+    }
+
+    fn key(&self, leaf: u32) -> PublicKey {
+        self.at[&leaf].1.device_key()
+    }
+
+    /// The device at `leaf` commits what brings the group to the readers,
+    /// adding whoever is missing, and every other device takes it.
+    fn commit(&mut self, leaf: u32) -> Option<Commit> {
+        let people = &self.people;
+        let packages = |d: &PublicKey| {
+            let person = people.iter().find(|p| p.device_key() == *d);
+            let device = self.at.values().find(|(_, own, _)| own.device_key() == *d);
+            let package = match device {
+                Some((_, device, _)) => device.key_package(),
+                None => person?.device().key_package(),
+            };
+            package.ok()
+        };
+        let packages: BTreeMap<_, _> = (self.readers.devices.keys())
+            .filter_map(|d| Some((*d, packages(d)?)))
+            .collect();
+        let (_, device, group) = self.at.get_mut(&leaf).unwrap();
+        let commit = device
+            .reconcile(group, &self.readers, &|d| packages.get(d).cloned(), true)
+            .unwrap()?;
+        group.merge_own_commit(device).unwrap();
+        for (other, (_, device, group)) in &mut self.at {
+            if *other != leaf && group.is_active() {
+                let readers = self.readers.clone();
+                device
+                    .process_commit(group, &commit.commit, |_| Ok(readers))
+                    .unwrap();
+            }
+        }
+        Some(commit)
+    }
+
+    /// The device at leaf 3 commits with a leaf key of its choice, which
+    /// every other device takes.
+    fn spoil(&mut self, key: &[u8]) {
+        let head = self.readers.head;
+        let (_, device, group) = self.at.get_mut(&3).unwrap();
+        let commit = spoiled_commit(device, group, head, 3..4, key);
+        for (leaf, (_, device, group)) in &mut self.at {
+            if *leaf != 3 {
+                let readers = self.readers.clone();
+                device
+                    .process_commit(group, &commit, |_| Ok(readers))
+                    .unwrap();
+            }
+        }
+    }
+
+    fn holds(&self, leaf: u32, device: &PublicKey) -> bool {
+        let members = self.at[&leaf].2.members();
+        members.iter().any(|(_, d)| d == device)
+    }
+}
+
+#[test]
+fn a_member_whose_own_commit_left_a_key_nothing_seals_to_stops_nobody() {
+    // Whoever stands beside them renews the group's keys.
+    let mut five = Five::new();
+    five.spoil(&NO_KEY);
+    let theirs = five.key(3);
+    five.commit(2).unwrap();
+    assert!(!five.at[&3].2.is_active());
+    assert!(!five.holds(0, &theirs) && five.holds(0, &five.key(2)));
+    // The log still entitles that device: the next commit adds it anew.
+    five.commit(0).unwrap();
+    assert!(five.holds(2, &theirs) && five.holds(4, &theirs));
+
+    // Somebody else removes the one beside them, or them.
+    for gone in [2, 3] {
+        let mut five = Five::new();
+        five.spoil(&NO_KEY);
+        let (gone, stays) = (five.key(gone), five.key(1));
+        five.readers.devices.remove(&gone);
+        five.commit(0).unwrap();
+        assert!(!five.holds(1, &gone) && five.holds(4, &stays));
+        five.commit(1).unwrap();
+        five.commit(4).unwrap();
+        assert_eq!(five.at[&0].2.members().len(), 4);
+    }
+}
+
+#[test]
+fn a_member_whose_leaf_repeats_a_key_of_the_tree_keeps_nobody_from_joining() {
+    let mut five = Five::new();
+    // The key of the node above leaves 0 and 1, which 0's commit made.
+    five.commit(0).unwrap();
+    let key = parent_keys(&five.at[&3].2.mls).remove(0);
+    five.spoil(&key);
+    let late = &five.people[5];
+    let (late, id) = (late.device(), late.id());
+    five.readers.devices.insert(late.device_key(), id);
+    let packages = |d: &PublicKey| (*d == late.device_key()).then(|| late.key_package().unwrap());
+    let (_, device, group) = five.at.get_mut(&4).unwrap();
+    let commit = device.reconcile(group, &five.readers, &packages, false);
+    let commit = commit.unwrap().unwrap();
+    let joined = late.join_at(
+        &commit.welcome.unwrap(),
+        &commit.tree.unwrap(),
+        commit_head_hint(&commit.commit),
+        |_| Ok(five.readers.clone()),
+    );
+    let members = joined.unwrap().members();
+    assert_eq!(members.len(), 5);
+    assert!(!members.iter().any(|(_, d)| *d == five.key(3)));
+}
+
+/// Five devices, where the one at leaf 3 put a key of its choice (made of
+/// the group as it was) into the node above it and leaf 2: only leaf 2 can
+/// tell, and the others have taken the commit.
+fn spoiled_above(key: impl Fn(&Five) -> Vec<u8>) -> Five {
+    // Which node of the path the spoiled pair is for is up to chance.
+    for _ in 0..200 {
+        let mut five = Five::new();
+        five.commit(0).unwrap();
+        let key = key(&five);
+        let head = five.readers.head;
+        let (_, device, group) = five.at.get_mut(&3).unwrap();
+        let commit = spoiled_commit(device, group, head, 0..1, &key);
+        let readers = five.readers.clone();
+        let takes = |five: &mut Five, leaf| {
+            let (_, device, group) = five.at.get_mut(&leaf).unwrap();
+            let taken = device.process_commit(group, &commit, |_| Ok(readers.clone()));
+            taken.is_ok()
+        };
+        if [0, 1, 4].map(|leaf| takes(&mut five, leaf)) == [true; 3] {
+            assert!(!takes(&mut five, 2));
+            return five;
+        }
+    }
+    panic!("never that node");
+}
+
+#[test]
+fn a_group_whose_shared_keys_a_member_spoiled_says_so_to_who_would_change_it() {
+    // Nothing can be sealed to one: who has it beside their way up makes no
+    // commit.
+    let five = &mut spoiled_above(|_| NO_KEY.to_vec());
+    let readers = five.readers.clone();
+    let (_, device, group) = five.at.get_mut(&0).unwrap();
+    assert!(device.reconcile(group, &readers, &|_| None, true).is_err());
+    // Two are the same: no one could join by a commit that adds them.
+    let five = &mut spoiled_above(|five| parent_keys(&five.at[&3].2.mls).remove(0));
+    let late = five.people[5].device();
+    let (id, package) = (five.people[5].id(), late.key_package().unwrap());
+    let mut readers = five.readers.clone();
+    readers.devices.insert(late.device_key(), id);
+    let (_, device, group) = five.at.get_mut(&4).unwrap();
+    let added = device.reconcile(group, &readers, &|_| Some(package.clone()), false);
+    assert!(added.is_err());
+}
+
+/// `person`'s device's key package, valid for `seconds` from now.
+fn key_package_for(person: &Person, seconds: u64) -> KeyPackage {
+    let device = person.device();
+    let package = KeyPackage::builder()
+        .leaf_node_capabilities(capabilities())
+        .key_package_lifetime(Lifetime::new(seconds))
+        .build(
+            CIPHERSUITE,
+            &device.provider,
+            &DeviceSigner(&device.key),
+            device.credential(),
+        );
+    package.unwrap().key_package().clone()
+}
+
+#[test]
+fn a_device_that_never_committed_keeps_nobody_from_joining_once_its_package_ran_out() {
+    let (owner, quiet, late) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &quiet);
+    log.admit(&owner, &late);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let device = owner.device();
+    let mut group = device.create_group(channel, 0, readers.head).unwrap();
+    let package = key_package_for(&quiet, 2);
+    let ends = package.life_time().not_after();
+    device
+        .build_commit(&mut group, readers.head, &[], &[package])
+        .unwrap();
+    group.pending_head = Some(readers.head);
+    group.merge_own_commit(&device).unwrap();
+    while Lifetime::new(0).not_after() <= ends {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let late = late.device();
+    let packages = |d: &PublicKey| (*d == late.device_key()).then(|| late.key_package().unwrap());
+    let commit = device.reconcile(&mut group, &readers, &packages, false);
+    let commit = commit.unwrap().unwrap();
+    let joined = late.join_at(
+        &commit.welcome.unwrap(),
+        &commit.tree.unwrap(),
+        commit_head_hint(&commit.commit),
+        |_| Ok(readers.clone()),
+    );
+    assert_eq!(joined.unwrap().members().len(), 3);
 }
 
 /// Times opening 1,000 texts from one sender, a round at a time: what

@@ -198,6 +198,17 @@ impl NamesKeys {
         roots
     }
 
+    /// Those held that no other one held opens, the one that opens the most
+    /// before the others: a member who names many that open nothing pushes
+    /// out none that opens names.
+    fn most_first(&self, log: &Community) -> Vec<NamesKey> {
+        let mut roots = self.roots.clone();
+        let opens = |key: &NamesKey| NamesKeys::of(log, [*key]).keys.len();
+        let named = |key: &NamesKey| log.names_steps.get(&check(key)).map(|s| s.order);
+        roots.sort_by_cached_key(|key| std::cmp::Reverse((opens(key), named(key))));
+        roots
+    }
+
     /// The key that opens `sealed`, by the check it starts with.
     fn opening(&self, sealed: &[u8]) -> Option<&NamesKey> {
         self.keys.get(sealed.first_chunk::<CHECK>()?)
@@ -221,7 +232,7 @@ pub fn next_step(
     held: &NamesKeys,
 ) -> (NamesKey, pb::NamesKeyStep) {
     let (key, id) = new_key(identity);
-    let linked = held.newest_first(log).into_iter().take(MAX_OLDER);
+    let linked = held.most_first(log).into_iter().take(MAX_OLDER);
     let older = linked
         .filter_map(|older| {
             Some(pb::OlderKey {
