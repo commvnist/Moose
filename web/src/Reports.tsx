@@ -11,7 +11,7 @@ import { RemoveDialog, TimeoutDialog, deleting } from "./Moderate";
 import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
-import { Notice, Told } from "./ui/Notice";
+import { Notice, orSay, Told, wordsOf } from "./ui/Notice";
 import type { ChatMessage, Member, Report, ReportReason, Screen } from "./protocol";
 
 const REASONS: [ReportReason, string][] = [
@@ -107,15 +107,22 @@ export function ReportsDialog({
   onMember: (id: string) => void;
   onClose: () => void;
 }) {
+  const [failed, setFailed] = useState<string | null>(null);
+  // Again once the server is back.
   useEffect(() => {
-    void client.request({ op: "fetchReports" });
-  }, []);
+    client.request({ op: "fetchReports" }).then(
+      () => setFailed(null),
+      (e: unknown) => setFailed(wordsOf(e)),
+    );
+  }, [screen.connection]);
   const { reports, closedReports } = screen;
   const channelOf = (r: Report) => community.channels.find((c) => c.id === r.channel)?.name ?? "a deleted channel";
   return (
     <Dialog title="Reports" onClose={onClose} wide>
       <div className="stack">
-        {reports === null ? (
+        {reports === null && failed ? (
+          <Notice kind="error">{failed}</Notice>
+        ) : reports === null ? (
           <p className="muted">Loading reports…</p>
         ) : reports.length === 0 ? (
           <p className="muted">No open reports. When someone reports a message, it shows here, unless you wrote it.</p>
@@ -195,7 +202,7 @@ function ReportItem({
   const mayRemove = other && (can(p, P.kickMembers) || can(p, P.banMembers));
   const mayTimeout = other && can(p, P.timeoutMembers);
   const timedOut = sender && sender.timeoutUntil * 1000 > Date.now();
-  const close = () => client.request({ op: "closeReport", id: report.id });
+  const close = () => orSay(client.request({ op: "closeReport", id: report.id }));
   return (
     <li className="report">
       <p className="muted">
@@ -241,7 +248,7 @@ function ReportItem({
         )}
         {mayTimeout && !timedOut && <button onClick={() => setTiming(true)}>Time out…</button>}
         {mayRemove && <button onClick={() => setRemoving(sender)}>{can(p, P.kickMembers) ? "Remove…" : "Ban…"}</button>}
-        <button onClick={() => void close()}>Close report</button>
+        <button onClick={() => close()}>Close report</button>
       </div>
       {timing && sender && <TimeoutDialog client={client} member={sender} name={who} about={reasonOf(report)} onClose={() => setTiming(false)} />}
       {removing && (

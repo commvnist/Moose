@@ -8,7 +8,7 @@
 import type { Client } from "./client";
 import { dayOf } from "./dates";
 import type { Channel, Member, View } from "./protocol";
-import { Notice } from "./ui/Notice";
+import { Notice, orSay } from "./ui/Notice";
 
 type Of = Pick<NonNullable<View["community"]>, "trust"> & { members: Iterable<Member> };
 
@@ -49,7 +49,7 @@ export function OwnerAwayNotice({ client, conversation, channel, community }: { 
     );
   }
   if (!away?.holds) return null;
-  const answer = (send: boolean) => void client.request({ op: "ownerAway", conversation, channel: channel.id, since: trust.since, send });
+  const answer = (send: boolean) => orSay(client.request({ op: "ownerAway", conversation, channel: channel.id, since: trust.since, send }));
   return (
     <div className="notice answered warning" role="status">
       <span>

@@ -84,7 +84,8 @@ async function order() {
   // A tab still open on the release before asks for that release's
   // files under their own names (LiveKit as a call starts, the emoji
   // as the picker opens), and the server has them no more: its cache
-  // stays until the release after next, or now when no tab is open.
+  // stays until the release after next. Also where no tab is listed: one
+  // still opening isn't, though its page has come from here already.
   // Only a cache whose install finished holds the page (put last), so
   // one left empty by a failed install never takes the place of the
   // release a tab runs. One still without its files for calls does: the
@@ -92,9 +93,7 @@ async function order() {
   const before = (await caches.keys()).filter((name) => name.startsWith("moose-") && name !== CACHE);
   const whole = [];
   for (const name of before) if (await (await caches.open(name)).match(PAGE)) whole.push(name);
-  const open = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-  const kept = open.length > 0 ? whole.at(-1) : undefined;
-  for (const name of before) if (name !== kept) await caches.delete(name);
+  for (const name of before) if (name !== whole.at(-1)) await caches.delete(name);
 }
 
 /// Fetches the files left out at the install, all or none, so that whether

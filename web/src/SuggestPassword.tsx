@@ -2,6 +2,7 @@
 // manager that does it.
 
 import { useState } from "react";
+import { NOT_LOADED } from "./given";
 import { passwordProblem } from "./password";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { Notice } from "./ui/Notice";
@@ -12,7 +13,9 @@ import { Notice } from "./ui/Notice";
 const WORDS_IN_ONE = 5;
 
 export async function suggestedPassword(names: string[]): Promise<string> {
-  const { WORDS } = await import("./passwords/words");
+  const { WORDS } = await import("./passwords/words").catch(() => {
+    throw new Error(NOT_LOADED);
+  });
   for (;;) {
     // A power of two, so that each word is as likely.
     const picks = crypto.getRandomValues(new Uint16Array(WORDS_IN_ONE));

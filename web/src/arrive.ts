@@ -6,6 +6,7 @@
 
 import { parseHost, splitDoor } from "./links";
 import { client } from "./session";
+import { quietly } from "./ui/Notice";
 
 const { url, door } = splitDoor(location.href);
 
@@ -28,11 +29,13 @@ export function cameThrough(): string | null {
 
 // Asked before all else, so that the worker's first request goes through it.
 if (host && door) {
-  void client.request({ op: "door", host, door }).then(() => {
-    // Once it is kept. One in the fragment stays until the link has done its
-    // job: the Android app opens the page again by its address.
-    if (splitDoor(location.href).door && !location.hash.endsWith(`!${door}`)) history.replaceState(history.state, "", url);
-  });
+  quietly(
+    client.request({ op: "door", host, door }).then(() => {
+      // Once it is kept. One in the fragment stays until the link has done its
+      // job: the Android app opens the page again by its address.
+      if (splitDoor(location.href).door && !location.hash.endsWith(`!${door}`)) history.replaceState(history.state, "", url);
+    }),
+  );
 }
 
 /// Puts a server's own link (`/#!<door>`) away once there is an account here.

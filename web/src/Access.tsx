@@ -71,7 +71,7 @@ export function Access({ client, screen, community, channel }: { client: Client;
       closed,
       ...(self ? [{ member: me, allow: Number(allow), deny: Number(deny) }] : []),
     ]);
-    if (self) await act(client, { kind: "setOverwrite", channel: channel.id, member: me, allow: Number(allow), deny: Number(deny) });
+    if (self && !(await act(client, { kind: "setOverwrite", channel: channel.id, member: me, allow: Number(allow), deny: Number(deny) }))) return;
     await act(client, { kind: "setOverwrite", channel: channel.id, ...closed });
   }
 

@@ -20,6 +20,7 @@ import {
 } from "../icons";
 import { CallAround, goOnAnyway, OpenedWords, remedyOf } from "../Opened";
 import { client } from "../session";
+import { orSay } from "../ui/Notice";
 import { Popover } from "../ui/Popover";
 import { CallDevices } from "../VoiceSettings";
 import { hotkeyName, useVoiceSettings } from "../voice";
@@ -105,7 +106,7 @@ function LeftForLetIn({ ended: { place, text } }: { ended: CallEnd }) {
           Close
         </button>
         {channel && (
-          <button type="button" className="primary" onPointerEnter={calls.warm} onClick={() => void join()}>
+          <button type="button" className="primary" onPointerEnter={calls.warm} onClick={() => orSay(join())}>
             {opened ? "Join anyway" : "Join again"}
           </button>
         )}

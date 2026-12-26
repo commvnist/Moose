@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 
 import type { Client } from "./client";
 import { Dialog } from "./ui/Dialog";
 import type { FoundMessage, Screen } from "./protocol";
+import { orSay } from "./ui/Notice";
 
 // -- Going to a channel ---------------------------------------------------------
 
@@ -29,7 +30,7 @@ export function goToMessage(client: Client, screen: Screen | null, hit: FoundMes
   if (!hit.conversation) goToChannel(client, screen, hit.where, hit.channel);
   // One not sent yet has no id: it waits at the end of its channel.
   wanted = { host: hit.where, channel: hit.channel, message: hit.pending ? undefined : hit.id };
-  if (hit.conversation) void client.request({ op: "home", conversation: hit.where });
+  if (hit.conversation) orSay(client.request({ op: "home", conversation: hit.where }));
   for (const f of wanting) f();
 }
 
@@ -117,7 +118,7 @@ export function destinations(client: Client, screen: Screen): Destination[] {
       detail: t.kind === "direct" ? "Direct message" : "Group",
       unread: t.unread,
       mentions: t.mentions,
-      go: () => void client.request({ op: "home", conversation: t.key }),
+      go: () => orSay(client.request({ op: "home", conversation: t.key })),
     });
   }
   for (const s of screen.servers) {
@@ -129,7 +130,7 @@ export function destinations(client: Client, screen: Screen): Destination[] {
       detail: s.host,
       unread: s.unread,
       mentions: s.mentions,
-      go: () => void client.request({ op: "switch", host: s.host }),
+      go: () => orSay(client.request({ op: "switch", host: s.host })),
     });
   }
   return out;

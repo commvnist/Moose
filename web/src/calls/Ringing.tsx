@@ -10,6 +10,7 @@ import { useOwnStatus } from "../Status";
 import { isDnd } from "../status";
 import { Avatar } from "../ui/Avatar";
 import { useClear } from "../ui/clear";
+import { orSay } from "../ui/Notice";
 import { calls, setRings, useCall } from "./live";
 import { useView } from "./view";
 import "../calls.css";
@@ -95,7 +96,7 @@ export function Ringing({ conversations }: { conversations: ConversationTab[] })
     }
   };
   const answer = () => {
-    void client.request({ op: "home", conversation: c.key });
+    orSay(client.request({ op: "home", conversation: c.key }));
     const { channel, canSpeak, canVideo, canShareScreen } = call;
     void calls.join({ where: c.key, channel, title: c.name, kind: c.kind, underWay: true, canSpeak, canVideo, canShareScreen });
   };

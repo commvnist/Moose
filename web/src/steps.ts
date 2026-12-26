@@ -7,6 +7,7 @@ import { goToChannel, lastChannel } from "./Keyboard";
 import type { Remembered, Spot } from "./protocol";
 import { client } from "./session";
 import { onStep, showStep, stepAtStart } from "./ui/back";
+import { quietly } from "./ui/Notice";
 
 const places = new Map<string, Spot>();
 let step: string | null = null;
@@ -74,6 +75,6 @@ export function usePlace(place: Spot | null) {
     if (!step || !(back || onePane.matches)) step = crypto.randomUUID();
     places.set(step, now);
     showStep(step);
-    void client.request({ op: "remember", step, place: now });
+    quietly(client.request({ op: "remember", step, place: now }));
   }, [key]);
 }

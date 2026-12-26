@@ -239,7 +239,7 @@ import { Helpers, type HelperEntry } from "./helpers";
 import { isStrict, STRICT_CHOICES, strictOf, type Strict, type StrictChoice, type StrictEntry } from "./strict";
 import { Statuses, type Place as StatusPlace } from "./statuses";
 import { end, Saver, type Keep } from "./saver";
-import { GIVEN, NOT_LOADED, NOT_WHOLE, type Given, type GivenFiles } from "./given";
+import { GIVEN, NO_PART, NOT_LOADED, NOT_WHOLE, type Given, type GivenFiles } from "./given";
 import { heardState } from "./host";
 import { MIN_PASSWORD, giveCommon, passwordProblem } from "./password";
 import { KEY_STORES_OFFERED, freeUp, keeperFailed, type KeyStoreAnswer, type KeyStoreCall, type KeyStoreError, type KeyStoreKind, likelyStore } from "./keyStore";
@@ -267,16 +267,28 @@ const given =
           if ("id" in event.data) return;
           event.stopImmediatePropagation();
           removeEventListener("message", take);
-          if ("missing" in event.data) reject(new Problem(NOT_WHOLE));
+          if ("missing" in event.data) reject(new Problem(NOT_WHOLE, NO_PART));
           else resolve(event.data);
         };
         addEventListener("message", take);
       })
     : null;
 if (given) giveCommon(given.then(({ common }) => common));
-const ready = given ? init({ module_or_path: given.then(({ engine }) => engine) }) : loadEngine();
+let ready: Promise<unknown> = given ? init({ module_or_path: given.then(({ engine }) => engine) }) : loadEngine();
 // What isn't there is told to whoever asks for something.
 ready.catch(() => {});
+/// Whether the engine didn't load: whoever needs it next has it tried again,
+/// as the connection may be back.
+let missed = false;
+
+/// The engine is there from here on.
+function loaded(): Promise<unknown> {
+  if (missed) {
+    missed = false;
+    ready = loadEngine();
+  }
+  return ready;
+}
 
 /// Loads the engine, more than once where the connection drops meanwhile.
 async function loadEngine() {
@@ -288,7 +300,8 @@ async function loadEngine() {
       if (wait !== null) await new Promise((done) => setTimeout(done, wait));
     }
   }
-  throw new Problem(NOT_LOADED);
+  missed = true;
+  throw new Problem(NOT_LOADED, NO_PART);
 }
 
 // -- Small helpers ----------------------------------------------------------
@@ -16195,7 +16208,7 @@ async function openAccount(step?: string): Promise<Opened> {
     push();
     return { account: false, fresh: store.neverHeld() };
   }
-  await ready;
+  await loaded();
   saver.found(await store.loadQueued());
   saved = upgrade(raw, location.host);
   if (saved.recovery && !unsavedRecovery()) {
@@ -16433,7 +16446,7 @@ function orRefused(screen: { notice: string | null; failures: number }, send: ()
 
 /// Does what the page asks; `on`: the community it showed then.
 async function serve(request: Request, on?: string): Promise<unknown> {
-  if (!BEFORE_ENGINE.has(request.op)) await ready;
+  if (!BEFORE_ENGINE.has(request.op)) await loaded();
   if (storageWarning && needsStoring(request)) throw new Problem(`That wasn't done. ${storageWarning}`);
   switch (request.op) {
     case "joinCall":
@@ -16593,7 +16606,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         // A sealed name shows only when the link carries the key it opens
         // with; otherwise the server's placeholder stays.
         const sealed = names && preview.sealed_name;
-        if (sealed) await ready;
+        if (sealed) await loaded();
         const opened = sealed ? open_community_name(names, preview.sealed_name!) : undefined;
         return { name: thingName(opened ?? preview.name), member_count: preview.member_count };
       };

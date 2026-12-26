@@ -68,6 +68,9 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   grid-template-columns: 4rem 1fr;
   grid-template-rows: minmax(0, 1fr);
   height: 100%;
+  /* What stands beside what goes by how much of the chosen text size fits,
+     which a query of the window can't tell. */
+  container: shell / inline-size;
 }
 
 /* A banner about the account, over the rail and every page. */
@@ -981,9 +984,9 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   padding: 0 var(--space-8);
 }
 
-@media (max-width: 56.25em) {
+@container shell (max-width: 56.25rem) {
   .app {
-    grid-template-columns: minmax(0, min(12.5rem, 40vw)) minmax(0, 1fr);
+    grid-template-columns: minmax(0, min(12.5rem, 38vw)) minmax(0, 1fr);
   }
 
   .members {
@@ -2200,7 +2203,7 @@ button.link.start {
   contain-intrinsic-height: auto 2.5rem;
 }
 
-@media (max-width: 56.25em) {
+@container shell (max-width: 56.25rem) {
   .narrow-only {
     display: inline-flex;
     align-self: center;
@@ -2221,7 +2224,7 @@ button.link.start {
 /* -- Home: friends and conversations ---------------------------------------- */
 
 .app.home-view {
-  grid-template-columns: minmax(0, min(15rem, 40vw)) minmax(0, 1fr);
+  grid-template-columns: minmax(0, min(15rem, 38vw)) minmax(0, 1fr);
 }
 
 /* As wide as the pictures below it, so the names line up. */

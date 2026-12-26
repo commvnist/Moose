@@ -14,7 +14,7 @@ import { LINE, phonePush, type PhoneState, type PhoneSubscription, type PushWay 
 import type { Client, Notice } from "./client";
 import type { NotifyState, PushTaken, Screen, ServerTab, WakeLevel } from "./protocol";
 import { inPhoneApp } from "./system";
-import { say } from "./ui/Notice";
+import { orSay, quietly, say } from "./ui/Notice";
 
 function b64(bytes: ArrayBuffer | Uint8Array | null): string {
   if (!bytes) return "";
@@ -95,7 +95,7 @@ const stayAwake = async () => phoneSaid(await phonePush!.battery());
 /// Opens the place a notification names.
 function open(client: Client, place: string, conversation: boolean) {
   window.focus();
-  void client.request(conversation ? { op: "home", conversation: place } : { op: "switch", host: place });
+  orSay(client.request(conversation ? { op: "home", conversation: place } : { op: "switch", host: place }));
 }
 
 /// The place a notification clicked while the app was closed names
@@ -228,9 +228,9 @@ export function useNotifications(client: Client, notify: NotifyState | null | un
       let over = false;
       const go = async () => {
         if ((await subscribe(client, comes.current)) || over) return;
-        again = setTimeout(() => void go(), RETRY_MS);
+        again = setTimeout(() => quietly(go()), RETRY_MS);
       };
-      if (on && supported && permission() === "granted") void go();
+      if (on && supported && permission() === "granted") quietly(go());
       return () => {
         over = true;
         clearTimeout(again);
@@ -448,15 +448,18 @@ export function NotifyWay({ client }: { client: Client }) {
     const turning = subscribeOnPhone(client, true, false, way);
     registering = turning.catch(() => {});
     await turning.catch(() => {});
-    phoneSaid(await phonePush!.state());
-    setBusy(false);
+    try {
+      phoneSaid(await phonePush!.state());
+    } finally {
+      setBusy(false);
+    }
   }
   return (
     <>
       {(state.others || !state.own) && (
         <label className="setting">
           <span>How notifications reach this phone</span>
-          <select value={state.own ? "own" : "other"} disabled={busy} onChange={(e) => void choose(e.target.value as PushWay)}>
+          <select value={state.own ? "own" : "other"} disabled={busy} onChange={(e) => orSay(choose(e.target.value as PushWay))}>
             <option value="own">{APP}'s own connection</option>
             <option value="other">Another app, like ntfy</option>
           </select>
@@ -466,7 +469,7 @@ export function NotifyWay({ client }: { client: Client }) {
       {late(state) && (
         <p className="fine">
           Messages may come late while your phone sleeps.{" "}
-          <button type="button" className="link" onClick={() => void stayAwake()}>
+          <button type="button" className="link" onClick={() => orSay(stayAwake())}>
             Let {APP} stay connected
           </button>
         </p>
@@ -648,7 +651,7 @@ export function NotificationSettings({ client }: { client: Client }) {
           type="checkbox"
           checked={notify?.text !== false && !hidden}
           disabled={!notify?.on || hidden}
-          onChange={(e) => void client.request({ op: "notify", text: e.target.checked })}
+          onChange={(e) => orSay(client.request({ op: "notify", text: e.target.checked }))}
         />
         <span>
           <strong>Show message text</strong>
@@ -666,7 +669,7 @@ export function NotificationSettings({ client }: { client: Client }) {
               <span>{s.name ?? s.host}</span>
               <select
                 value={screen?.places[s.host]?.level ?? notify?.levels[s.host] ?? "mentions"}
-                onChange={(e) => void client.request({ op: "place", place: s.host, level: e.target.value as WakeLevel })}
+                onChange={(e) => orSay(client.request({ op: "place", place: s.host, level: e.target.value as WakeLevel }))}
               >
                 <option value="all">All messages</option>
                 <option value="mentions">Only mentions</option>

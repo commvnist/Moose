@@ -38,7 +38,7 @@ import { ask } from "./ui/ask";
 import { useListsHere } from "./ui/listsHere";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
-import { Notice, say } from "./ui/Notice";
+import { Notice, quietly, say, wordsOf } from "./ui/Notice";
 import { canScan, Scanner } from "./ui/Scanner";
 import { KEY_HERE, keyHere } from "./recovery";
 import { RemoveDevice } from "./RemoveDevice";
@@ -359,7 +359,7 @@ function MoveHome({ home, servers, onClose }: { home: HomeScreen; servers: Serve
   }
   if (chosen) {
     return (
-      <HandOver host={chosen.host} home={home} loses={loses ?? null} canTell={canTell} onGo={() => void handOver(chosen)} onClose={() => setChosen(null)} />
+      <HandOver host={chosen.host} home={home} loses={loses ?? null} canTell={canTell} onGo={() => void handOver(chosen).catch((e: unknown) => setError(wordsOf(e)))} onClose={() => setChosen(null)} />
     );
   }
   return (
@@ -403,7 +403,7 @@ function MoveHome({ home, servers, onClose }: { home: HomeScreen; servers: Serve
                     <strong>{s.name ?? serverName(s.host)}</strong>
                     <small className="muted">{serverName(s.host)}</small>
                   </span>
-                  <button type="button" disabled={(canTell && !mayMove) || loses === undefined} onClick={() => void moveTo(s.host)}>
+                  <button type="button" disabled={(canTell && !mayMove) || loses === undefined} onClick={() => void moveTo(s.host).catch((e: unknown) => setError(wordsOf(e)))}>
                     Make this my home
                   </button>
                 </li>
@@ -445,7 +445,7 @@ export function ChangeKeys({ onChanged, onClose }: { onChanged?: () => void; onC
     event.preventDefault();
     if (!needs) return;
     setError(null);
-    const problem = needs.password ? await passwordProblem(password, needs.names) : null;
+    const problem = needs.password ? await passwordProblem(password, needs.names).catch(wordsOf) : null;
     if (problem) {
       setError(problem);
       return;
@@ -780,7 +780,7 @@ export function LinkDevice({ link, onClose }: { link?: string; onClose: () => vo
     const opening = link ? setTimeout(() => void open(link), 0) : undefined;
     return () => {
       clearTimeout(opening);
-      void client.request({ op: "linkCancel" });
+      quietly(client.request({ op: "linkCancel" }));
     };
     // Opens the link it was given once; the dialog's own form does the rest.
   }, []);

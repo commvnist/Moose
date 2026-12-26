@@ -26,7 +26,7 @@ import { StricterDialog, StrictToggle, useLockState } from "./Stricter";
 import { NewRecoveryKey } from "./profiles";
 import { inApp } from "./system";
 import { useListsHere } from "./ui/listsHere";
-import { Notice } from "./ui/Notice";
+import { Notice, orSay } from "./ui/Notice";
 
 /// The parts of the page, for `openSettings` to lead to.
 export type Part = "keys" | "device" | "devices" | "reach" | "others" | "stricter";
@@ -237,7 +237,7 @@ export function PrivacySettings({ screen, at }: { screen: Screen; at: Part | nul
   }, [at]);
   const fix = (what: Fix) => {
     if (what === "devices" || what === "device") show(what);
-    else if (what === "lists") void useListsHere(home!.lacking!);
+    else if (what === "lists") orSay(useListsHere(home!.lacking!));
     else setOpen(what);
   };
   const waits = <p className="muted">This shows once your home server can be reached.</p>;
