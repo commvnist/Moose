@@ -8612,6 +8612,13 @@ fn refusals(peer: &Peer) -> usize {
     peer.events.iter().filter(refused).count()
 }
 
+/// Lets the 3 to 10 s pass after which `peer` asks to be added anew.
+async fn until_she_asks(peer: &mut Peer) {
+    peer.run_for(Duration::from_secs(2)).await;
+    peer.clock_ahead_ms += 10_000;
+    peer.run_for(Duration::from_secs(2)).await;
+}
+
 /// Such a package opens the same welcome again and again, which leads only to
 /// the change she can't read.
 #[tokio::test]
@@ -8630,7 +8637,7 @@ async fn a_reader_added_by_a_last_resort_package_asks_to_be_added_anew() {
         carol_peer.events.clear();
         carol_peer.double.anew_asked = 0;
         meddler.spoil(general).await;
-        carol_peer.run_for(Duration::from_secs(15)).await;
+        until_she_asks(&mut carol_peer).await;
         assert_eq!(
             (refusals(&carol_peer), carol_peer.double.anew_asked),
             (1, 1)
@@ -8639,7 +8646,7 @@ async fn a_reader_added_by_a_last_resort_package_asks_to_be_added_anew() {
         // Nor does an app opened anew look at it again.
         let engine = Engine::restore(&carol_peer.engine.snapshot(), DOMAIN).unwrap();
         carol_peer = Peer::connect_engine(&server, engine, Double::default()).await;
-        carol_peer.run_for(Duration::from_secs(15)).await;
+        until_she_asks(&mut carol_peer).await;
         assert_eq!(
             (refusals(&carol_peer), carol_peer.double.anew_asked),
             (0, 1)
@@ -8649,7 +8656,7 @@ async fn a_reader_added_by_a_last_resort_package_asks_to_be_added_anew() {
         let engine = Engine::restore(&owner_state, DOMAIN).unwrap();
         owner_peer = Peer::connect_engine(&server, engine, Double::default()).await;
         owner_peer.at_head(head).await;
-        alongside(&mut owner_peer, carol_peer.run_for(Duration::from_secs(8))).await;
+        alongside(&mut owner_peer, carol_peer.run_for(Duration::from_secs(3))).await;
         let text = format!("back {round}");
         owner_peer.send(general, &text).await;
         alongside(&mut owner_peer, carol_peer.text(general, &text)).await;
@@ -8665,7 +8672,7 @@ async fn a_reader_added_by_a_last_resort_package_and_taken_out_is_out_once() {
     drop(owner_peer);
     carol_peer.events.clear();
     meddler.renew(general, carol, &package, false).await;
-    carol_peer.run_for(Duration::from_secs(15)).await;
+    until_she_asks(&mut carol_peer).await;
     assert_eq!(told_of_place(&carol_peer, general).1, vec![]);
     assert_eq!(carol_peer.double.anew_asked, 1);
 }
