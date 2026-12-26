@@ -15931,6 +15931,28 @@ test("the person is told when too few of the friends who can get them back in ar
   }
 });
 
+test("what happened to the account is told by the home's first answer, though its connection isn't back", async ({ browser }) => {
+  const { page, origin, sql, restart, end } = await oneHome(browser, 178, "nd", cuttable);
+  try {
+    await page.goto(origin);
+    await expect(page.getByRole("heading", { name: "Quilting", exact: true })).toBeVisible({ timeout: 30_000 });
+    // The first look also shows the home this device's key, after which the
+    // app asks what happened anyway.
+    const looks = async () => {
+      await expect((await settingsOf(page, "Devices")).getByText("· This device")).toBeVisible();
+      await page.keyboard.press("Escape");
+    };
+    await looks();
+    await gatewayOf(page).evaluate(() => void ((self as unknown as { __gateway: { offline: boolean } }).__gateway.offline = true));
+    await restart(() => void sql("INSERT INTO account_notices (name, kind, session) SELECT name, 'passkey-added', '' FROM home_accounts"));
+    // Asks the home for the account's sign-ins, if nothing else did.
+    await looks();
+    await expect(page.getByRole("region", { name: "New passkey" })).toBeVisible({ timeout: 10_000 });
+  } finally {
+    await end();
+  }
+});
+
 /// How the last part of getting an account back is disturbed at one of its
 /// requests: the page is opened again before the server has it, or after,
 /// with the answer lost; that alone; the server refuses it; or nothing gets
