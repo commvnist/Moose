@@ -3004,12 +3004,6 @@ impl Engine {
         engine.changes_landed = state.changes_landed.into_iter().collect();
         engine.names_lacked_since = Some(state.names_lacked_since_ms).filter(|&at| at != 0);
         engine.measured = placement::Measured::restore(state.measurements, 0);
-        for rows in &state.empty_rows {
-            if rows.oldest < rows.before {
-                let ch = engine.channels.entry(rows.channel).or_default();
-                ch.empty = Some((rows.before, rows.oldest));
-            }
-        }
         engine.sent = state
             .sent
             .into_iter()
@@ -3189,6 +3183,12 @@ impl Engine {
             let ch = engine.channels.entry(heard.channel).or_default();
             ch.heard_deletions = Some(heard.up_to);
             ch.deletions_from = heard.from;
+        }
+        for rows in &state.empty_rows {
+            if rows.oldest < rows.before {
+                let ch = engine.channels.entry(rows.channel).or_default();
+                ch.empty = Some((rows.before, rows.oldest));
+            }
         }
         for o in state.opened.into_iter().rev().take(OPENED_KEPT).rev() {
             let Ok(body) = <[u8; 32]>::try_from(o.body_id.as_slice()) else {

@@ -392,6 +392,14 @@ fn rows_that_show_nothing_cost_no_pages_or_only_once() {
     assert!((2..=12).contains(&asked), "{asked}");
     restart(&mut r);
     assert!(history(&mut r, &rows, false) <= 3);
+
+    // Nor again where something written there still waits.
+    let (noted, now) = (r.e.channels[&r.channel].empty, r.e.now_ms);
+    r.e.signed_in = false;
+    r.e.send_text(r.channel, "hello", now);
+    restart(&mut r);
+    assert!(!r.e.channels[&r.channel].outbox.is_empty());
+    assert_eq!(r.e.channels[&r.channel].empty, noted);
 }
 
 /// The group is gone, as after a server went back, while pages come.
