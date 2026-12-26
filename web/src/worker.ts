@@ -17464,6 +17464,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "changeLostRead": {
       const place = request.key ?? on ?? active;
       lostRead(place, request.text);
+      // Gone from the screen, it is gone for good.
+      await keepNow();
       const k = placeKnown(place);
       if (k) k.screen.changesLost = lostIn(place);
       push();

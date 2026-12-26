@@ -3255,7 +3255,18 @@ test("changes lost with the connection are kept where they were made until they 
 
   await ask(other, { op: "changeLostRead", key: ROOM, text: both[1] });
   expect(await lost(other, ROOM)).toEqual(both);
+  // On a slow disk it stays on the screen until it is gone from there.
+  await other.worker.evaluate(() => {
+    const at = (globalThis as any).inside.store();
+    const write = at.changeWritten.bind(at);
+    at.changeWritten = async (...all: unknown[]) => {
+      await new Promise((done) => setTimeout(done, 300));
+      await write(...all);
+      (globalThis as any).written = true;
+    };
+  });
   await ask(other, { op: "changeLostRead", key: ROOM, text: both[0] });
+  expect(await other.worker.evaluate(() => (globalThis as any).written)).toBe(true);
   expect(await lost(other, ROOM)).toEqual([both[1]]);
   await other.worker.evaluate(() => (globalThis as any).inside.saver.settled());
   const third = await tab(context);
