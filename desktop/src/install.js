@@ -21,6 +21,9 @@ const EARLY_MS = 2 * 3600_000;
 const KEPT = 20;
 /// Far more than an installer has (about 110 MB), and room to grow.
 const LARGEST = 400_000_000;
+/// How long it may take to come, on a slow line too: 110 MB at 5 kB a second.
+/// One that stands still is given up long before (main.js `askFor`).
+export const FILE_MS = 6 * 3600_000;
 
 /** A release that waits: the SHA-256 of its list of files, and how long it was seen there, last at `at`.
  * @typedef {{ version: string, sums: string, urgent: boolean, waited: number, at: number }} Waiting */
@@ -96,6 +99,14 @@ export async function withoutRoom(/** @type {string[]} */ folders, /** @type {nu
   return null;
 }
 
+/** The folder it names has no room for an update. */
+export class NoRoom extends Error {
+  constructor(/** @type {string} */ folder) {
+    super(`no room in ${folder}`);
+    this.folder = folder;
+  }
+}
+
 /** The arguments the app starts again with: its switches (--no-sandbox, say), without a link it was opened with. */
 export const argsAgain = (/** @type {string[]} */ argv) => [...argv.slice(1).filter((one) => one.startsWith("--") && one !== UPDATED_ARG), UPDATED_ARG];
 
@@ -119,6 +130,8 @@ export class Installs {
   /** @type {Kept} */
   kept = nothingKept();
   #busy = false;
+  /// Ends with what is under way.
+  #done = Promise.resolve();
 
   /** @param {{
    *   dir: string, name: string, current: string,
@@ -126,9 +139,10 @@ export class Installs {
    *   newest: () => Promise<string | null>,
    *   get: (version: string, file: string, take: (part: Uint8Array) => void) => Promise<number>,
    *   now?: () => number,
+   *   room?: (folder: string) => Promise<string | null>,
    * }} io */
   constructor(io) {
-    this.io = { now: Date.now, ...io };
+    this.io = { now: Date.now, room: (/** @type {string} */ folder) => withoutRoom([folder], LARGEST), ...io };
     this.#state = path.join(io.dir, "updates.json");
   }
   #state;
@@ -215,12 +229,16 @@ export class Installs {
 
   /** Looks for newer releases, and with the person's yes fetches the one that
    * is due; `now` is the version the person asked for in the menu, which is
-   * fetched without the wait, and no other in its place. Whether one is
-   * ready. Throws where the releases page can't be asked.
+   * fetched without the wait, and no other in its place; a look under way is
+   * waited for then. Whether one is ready. Throws where the releases page can't be asked, or the disk has no
+   * room (NoRoom).
    */
   async look(/** @type {string | null} */ now = null) {
-    if (this.#busy) return this.kept.ready !== null;
-    this.#busy = true;
+    while (this.#busy) {
+      if (!now) return this.kept.ready !== null;
+      await this.#done;
+    }
+    const done = this.#begin();
     try {
       const newest = await this.io.newest();
       if (!newest) throw new Error("the releases page names no version");
@@ -236,13 +254,25 @@ export class Installs {
       await this.#clear();
       return this.kept.ready !== null;
     } finally {
-      this.#busy = false;
+      done();
     }
+  }
+
+  #begin() {
+    let over = () => {};
+    this.#busy = true;
+    this.#done = new Promise((resolve) => (over = resolve));
+    return () => {
+      this.#busy = false;
+      over();
+    };
   }
 
   async #fetch(/** @type {Waiting} */ { version, sums }) {
     const signed = await this.#signed(version);
     if (!signed || signed === "gone" || signed.sums !== sums || !signed.hash) throw new Error(`version ${version} isn't there to be fetched`);
+    const full = await this.io.room(this.io.dir);
+    if (full) throw new NoRoom(full);
     const file = `${version}-${this.io.name}`;
     const to = path.join(this.io.dir, file);
     const hash = createHash("sha256");
@@ -278,7 +308,7 @@ export class Installs {
   async take(hidden, within = 60_000, still = () => true) {
     const { ready } = this.kept;
     if (!ready || this.#busy) return null;
-    this.#busy = true;
+    const done = this.#begin();
     try {
       const said = await Promise.race([this.#ask(ready.version), new Promise((late) => setTimeout(late, within, null).unref())]);
       if (!said) return null;
@@ -295,7 +325,7 @@ export class Installs {
       await this.#save();
       return at;
     } finally {
-      this.#busy = false;
+      done();
     }
   }
 

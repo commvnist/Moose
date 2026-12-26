@@ -40,3 +40,24 @@ contextBridge.exposeInMainWorld("mooseDesktop", {
     forget: (origin) => void ipcRenderer.invoke("moose:forget-server", String(origin)),
   },
 });
+
+// `window.focus()` in the page brings its window back from the tray too.
+contextBridge.executeInMainWorld({
+  func: (/** @type {() => void} */ toFront) => {
+    const focus = window.focus.bind(window);
+    window.focus = () => {
+      focus();
+      toFront();
+    };
+  },
+  args: [() => void ipcRenderer.invoke("moose:to-front")],
+});
+
+// The theme chosen in Settings › Appearance (web/src/appearance.ts), for the
+// title bar, the menus and the app's other windows.
+addEventListener("DOMContentLoaded", () => {
+  const root = document.documentElement;
+  const tell = () => void ipcRenderer.invoke("moose:theme", root.dataset.theme ?? "system");
+  new MutationObserver(tell).observe(root, { attributes: true, attributeFilter: ["data-theme"] });
+  tell();
+});

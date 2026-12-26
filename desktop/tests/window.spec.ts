@@ -1,0 +1,148 @@
+// The app's window itself: where it opens, and what the person does and sees
+// around the page.
+
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { _electron as electron, expect, test, type ElectronApplication, type Page } from "@playwright/test";
+import { PORT } from "../playwright.config";
+
+const SERVER = `http://localhost:${PORT + 4}`;
+let server: Server;
+
+test.beforeAll(async () => {
+  // The app's own pages come from its files; this one only has to be there.
+  server = createServer((_request, response) => response.writeHead(404).end());
+  await new Promise<void>((done) => server.listen(PORT + 4, done));
+});
+test.afterAll(() => void server.close());
+
+/// A settings folder with `state` in it, as an earlier run left it.
+function home(state: object = {}) {
+  const dir = mkdtempSync(path.join(tmpdir(), "moose-window-"));
+  mkdirSync(path.join(dir, "Moose"));
+  writeFileSync(path.join(dir, "Moose", "state.json"), JSON.stringify({ servers: [SERVER], ...state }));
+  return dir;
+}
+
+async function launch(dir: string, args: string[] = []): Promise<{ app: ElectronApplication; page: Page }> {
+  const app = await electron.launch({ args: [...args, "."], cwd: path.resolve(import.meta.dirname, ".."), env: { ...process.env, XDG_CONFIG_HOME: dir } });
+  const page = await app.firstWindow();
+  await page.waitForURL((url) => url.protocol !== "about:", { waitUntil: "domcontentloaded" });
+  return { app, page };
+}
+
+const seen = (app: ElectronApplication) => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isVisible());
+
+test("the window opens where it was, and as large", async () => {
+  const dir = home();
+  const first = await launch(dir);
+  await expect.poll(() => seen(first.app)).toBe(true);
+  const box = { x: 60, y: 40, width: 700, height: 600 };
+  await first.app.evaluate(({ BrowserWindow }, to) => BrowserWindow.getAllWindows()[0].setBounds(to), box);
+  await first.page.waitForTimeout(1000);
+  await first.app.close();
+
+  const again = await launch(dir);
+  expect(await again.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getBounds())).toEqual(box);
+  await again.app.close();
+});
+
+test("a page that asks for the front, as when a notification is clicked, comes back from the tray", async () => {
+  const { app, page } = await launch(home({ closeToTray: true }));
+  await expect.poll(() => seen(app)).toBe(true);
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
+  expect(await seen(app)).toBe(false);
+  await page.evaluate(() => window.focus());
+  await expect.poll(() => seen(app)).toBe(true);
+  await app.close();
+});
+
+test("a page whose process ended is loaded anew, and asked about when it goes on so", async () => {
+  const { app, page } = await launch(home());
+  await expect.poll(() => seen(app)).toBe(true);
+  await app.evaluate(({ dialog }) => {
+    const asked: string[] = [];
+    Object.assign(globalThis, { asked });
+    dialog.showMessageBox = (async (_over: unknown, { message }: { message: string }) => {
+      asked.push(message);
+      return { response: 0, checkboxChecked: false };
+    }) as typeof dialog.showMessageBox;
+  });
+  const asked = () => app.evaluate(() => (globalThis as unknown as { asked: string[] }).asked);
+  /// Whether the page ends and one that draws takes its place.
+  const endsAndComesBack = async () => {
+    const before = await app.evaluate(({ BrowserWindow }) => {
+      const contents = BrowserWindow.getAllWindows()[0].webContents;
+      const id = contents.getOSProcessId();
+      process.kill(id, "SIGKILL");
+      return id;
+    });
+    await expect
+      .poll(() =>
+        app.evaluate(async ({ BrowserWindow }, old) => {
+          const contents = BrowserWindow.getAllWindows()[0].webContents;
+          if (contents.isCrashed() || contents.getOSProcessId() === old) return "";
+          return contents.executeJavaScript("document.body?.innerText.length > 0 ? location.origin : ''");
+        }, before),
+      )
+      .toBe(new URL(page.url()).origin);
+  };
+  await endsAndComesBack();
+  expect(await asked()).toEqual([]);
+  await endsAndComesBack();
+  expect(await asked()).toEqual(["Moose stopped working"]);
+  await app.close();
+});
+
+test("the window goes with the theme chosen in the page, also from its next start on", async () => {
+  const dir = home();
+  const first = await launch(dir);
+  const theme = (app: ElectronApplication) =>
+    app.evaluate(({ BrowserWindow, nativeTheme }) => [nativeTheme.themeSource, BrowserWindow.getAllWindows()[0].getBackgroundColor().toLowerCase()]);
+  const canvas = readFileSync(path.resolve(import.meta.dirname, "../../web/src/tokens.css"), "utf8").match(/--canvas: light-dark\((#\w+), (#\w+)\)/)!;
+  await first.page.evaluate(() => localStorage.setItem("moose.appearance", JSON.stringify({ theme: "dark" })));
+  await first.page.reload();
+  await expect.poll(() => theme(first.app)).toEqual(["dark", canvas[2]]);
+  await first.app.close();
+
+  const again = await launch(dir);
+  expect(await theme(again.app)).toEqual(["dark", canvas[2]]);
+  await again.page.evaluate(() => (document.documentElement.dataset.theme = "light"));
+  await expect.poll(() => theme(again.app)).toEqual(["light", canvas[1]]);
+  await again.page.evaluate(() => delete document.documentElement.dataset.theme);
+  await expect.poll(() => again.app.evaluate(({ nativeTheme }) => nativeTheme.themeSource)).toBe("system");
+  await again.app.close();
+});
+
+test("the number of unread messages goes with the page that counted them", async () => {
+  const dir = home();
+  const { app, page } = await launch(dir);
+  await app.evaluate(({ app }) => {
+    const counts: number[] = [];
+    Object.assign(globalThis, { counts });
+    app.setBadgeCount = (count) => counts.push(count!) > 0;
+  });
+  const last = () => app.evaluate(() => (globalThis as unknown as { counts: number[] }).counts.at(-1));
+  await page.evaluate(() => (window as unknown as { mooseDesktop: { setBadge(n: number): void } }).mooseDesktop.setBadge(3));
+  await expect.poll(last).toBe(3);
+  await app.evaluate(({ BrowserWindow }) => void BrowserWindow.getAllWindows()[0].loadURL("moose-app://setup/index.html"));
+  await expect.poll(last).toBe(0);
+  await app.close();
+});
+
+test("opened by the person while it starts at login, it shows its window", async () => {
+  const dir = home();
+  const args = ["-r", "./tests/slow-start.cjs"];
+  const env = { ...process.env, XDG_CONFIG_HOME: dir } as Record<string, string>;
+  const cwd = path.resolve(import.meta.dirname, "..");
+  const starting = electron.launch({ args: [...args, ".", "--hidden"], cwd, env });
+  await new Promise((later) => setTimeout(later, 1500));
+  spawnSync(path.join(cwd, "node_modules/electron/dist/electron"), ["--no-sandbox", "."], { cwd, env, timeout: 10_000 });
+  const app = await starting;
+  await app.firstWindow();
+  await expect.poll(() => seen(app)).toBe(true);
+  await app.close();
+});

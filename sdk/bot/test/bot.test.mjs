@@ -32,3 +32,13 @@ test("close ends a bot whose program could not start", { timeout: 5000 }, async 
   await once(bot, "error");
   assert.equal(await bot.close(), null);
 });
+
+test("sending while the program ends doesn't end the bot's own process", { timeout: 5000 }, async () => {
+  const bot = new Bot({ server: "chat.example", command: fake, args: ["--ends"] });
+  const ended = once(bot, "exit");
+  // More than a pipe holds, so that some of it is still under way then.
+  bot.on("ready", () => bot.send(12, "x".repeat(1_000_000)));
+  assert.deepEqual(await ended, [3]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(await bot.close(), 3);
+});

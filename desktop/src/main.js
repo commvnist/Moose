@@ -14,10 +14,12 @@ import {
   globalShortcut,
   ipcMain,
   Menu,
+  nativeTheme,
   net,
   powerMonitor,
   protocol,
   safeStorage,
+  screen,
   session,
   shell,
   Tray,
@@ -36,9 +38,10 @@ import { keyStore } from "./keys.js";
 import { autostartEntry, LOGIN_ARG, refreshedEntry } from "./login.js";
 import { isAppOrigin, isAppPage, isMovePage, linkFromAppLink, mayMove, mayNavigate, pageOf } from "./setup/routes.js";
 import { freeSpace } from "./space.js";
+import { boxFor, LEAST, readPlace } from "./place.js";
 import { accelerator, mayCaptureScreen, mayCheck, mayRequest, pageOrigin } from "./permissions.js";
 import { makePreview, pinnedFetch } from "./preview.js";
-import { Installs, ownFile, UPDATED_ARG } from "./install.js";
+import { FILE_MS, Installs, ownFile, UPDATED_ARG } from "./install.js";
 import { selfUpdate } from "./selfUpdate.js";
 import { isNewer, newerVersion, releaseFile, RELEASES, versionAt } from "./update.js";
 import { visit } from "./visitor.js";
@@ -164,6 +167,13 @@ let closeToTray = process.platform === "win32";
 /// The newer version the person was last told of, so each is told once; the
 /// menus go on offering it.
 let toldVersion = "";
+/// Where the window is, or was when it was last open.
+/** @type {import("./place.js").Place | null} */
+let place = null;
+/// Light or dark, as chosen in Settings › Appearance of the page that was
+/// open last: the title bar, menus and the app's other windows go with it.
+/** @type {"system" | "light" | "dark"} */
+let theme = "system";
 const statePath = () => path.join(app.getPath("userData"), "state.json");
 
 async function loadState() {
@@ -178,6 +188,8 @@ async function loadState() {
   }
   if (typeof saved?.closeToTray === "boolean") closeToTray = saved.closeToTray && TRAY;
   if (typeof saved?.toldVersion === "string") toldVersion = saved.toldVersion;
+  place = readPlace(saved?.window);
+  if (saved?.theme === "light" || saved?.theme === "dark") nativeTheme.themeSource = theme = saved.theme;
   const list = saved?.servers;
   servers = (Array.isArray(list) ? list : []).flatMap((origin) => {
     try {
@@ -195,7 +207,7 @@ async function loadState() {
 let saving = Promise.resolve();
 
 function saveState() {
-  const text = JSON.stringify({ servers, closeToTray, toldVersion });
+  const text = JSON.stringify({ servers, closeToTray, toldVersion, window: place, theme });
   saving = saving
     .then(() => writeFile(`${statePath()}.tmp`, text))
     .then(() => rename(`${statePath()}.tmp`, statePath()))
@@ -401,7 +413,7 @@ const installs = () => {
     current: app.getVersion(),
     signers: () => readFile(signersPath(), "utf8"),
     newest: async () => versionAt(await newestRelease()),
-    get: (version, file, take) => releaseGet(version, file, take, AbortSignal.timeout(WHOLE_MS)),
+    get: (version, file, take) => releaseGet(version, file, take, AbortSignal.timeout(file === name ? FILE_MS : WHOLE_MS)),
   });
 };
 
@@ -458,6 +470,7 @@ function openCheck() {
     minWidth: 360,
     minHeight: 420,
     title: "Check a server's website",
+    backgroundColor: ground(),
     autoHideMenuBar: true,
     show: false,
     webPreferences: {
@@ -514,6 +527,9 @@ const PAGE = {
   safeDialogs: true,
 };
 
+/// What a window has behind its page until that is drawn: `--canvas` of web/src/tokens.css.
+const ground = () => (nativeTheme.shouldUseDarkColors ? "#16161b" : "#ffffff");
+
 /// The windows accounts move in that are still to load, each with the one
 /// address it was opened for.
 /** @type {WeakMap<Electron.WebContents, string>} */
@@ -526,7 +542,7 @@ function guard(/** @type {Electron.WebContents} */ contents) {
     const [from, to] = [URL.parse(contents.getURL()), URL.parse(url)];
     if (from && to && frameName.startsWith("move:") && appOrigins.has(from.origin) && mayMove(from, to)) {
       appOrigins.add(to.origin);
-      return { action: "allow", overrideBrowserWindowOptions: { width: 900, height: 800, minWidth: 420, minHeight: 520, title: APP, webPreferences: PAGE } };
+      return { action: "allow", overrideBrowserWindowOptions: { width: 900, height: 800, minWidth: 420, minHeight: 520, title: APP, backgroundColor: ground(), webPreferences: PAGE } };
     }
     openOutside(url);
     return { action: "deny" };
@@ -646,6 +662,7 @@ async function pickScreen(/** @type {BrowserWindow} */ owner, /** @type {boolean
     width: 760,
     height: 560,
     title: "Share your screen",
+    backgroundColor: ground(),
     autoHideMenuBar: true,
     show: false,
     webPreferences: {
@@ -702,10 +719,14 @@ ipcMain.handle("moose:badge", (event, /** @type {unknown} */ count) => {
   const origin = event.senderFrame?.origin;
   if (!origin || !appOrigins.has(origin) || event.senderFrame !== event.sender.mainFrame) return false;
   if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return false;
+  return showUnread(count);
+});
+
+function showUnread(/** @type {number} */ count) {
   unread = count;
   tray?.setToolTip(count > 0 ? `${APP}: ${count} unread` : APP);
   return process.platform === "win32" || app.setBadgeCount(count);
-});
+}
 
 /** @type {Tray | null} */
 let tray = null;
@@ -757,6 +778,15 @@ ipcMain.handle("moose:show-servers", (event, /** @type {unknown} */ to) => {
 ipcMain.handle("moose:forget-server", (event, /** @type {unknown} */ origin) => {
   const from = event.senderFrame === event.sender.mainFrame && URL.parse(event.senderFrame?.url ?? "");
   if (from && from.protocol === "moose-app:" && from.host === "setup" && typeof origin === "string") forgetServer(origin);
+});
+
+/// The page asked to come to the front, as when a notification is clicked:
+/// for that Chromium only raises a window, and not one that is in the tray.
+ipcMain.handle("moose:to-front", (event) => {
+  if (pageOrigin(event.senderFrame, event.sender.mainFrame, appOrigins) === null) return;
+  const window = BrowserWindow.fromWebContents(event.sender);
+  if (window?.isMinimized()) window.restore();
+  window?.show();
 });
 
 const idle = idleClock(powerMonitor, { wayland: process.platform === "linux" && (process.env.XDG_SESSION_TYPE === "wayland" || !!process.env.WAYLAND_DISPLAY) });
@@ -902,23 +932,44 @@ if (!app.requestSingleInstanceLock()) {
   // Started at login: in the tray only, until the person opens it.
   let hidden = TRAY && process.argv.includes(LOGIN_ARG);
   let ready = false;
+  /// Kept a moment after the last change, so that it is on the disk however the app ends.
+  /** @type {NodeJS.Timeout | undefined} */
+  let placing;
+  const placed = () => {
+    clearTimeout(placing);
+    placing = setTimeout(() => {
+      if (!win?.isVisible() || win.isMinimized() || win.isFullScreen()) return;
+      place = { ...win.getNormalBounds(), maximized: win.isMaximized() };
+      saveState();
+    }, 300);
+  };
   const open = (/** @type {string} */ url) => {
+    const main = screen.getPrimaryDisplay();
+    const others = screen.getAllDisplays().filter(({ id }) => id !== main.id);
+    const maximized = place?.maximized === true;
     win = new BrowserWindow({
-      width: 1200,
-      height: 800,
-      minWidth: 420,
-      minHeight: 520,
+      ...boxFor(place, [main, ...others].map(({ workArea }) => workArea)),
+      ...LEAST,
       title: APP,
+      backgroundColor: ground(),
       show: false,
       webPreferences: PAGE,
     });
     win.on("show", () => (updates ? updates.tell() : tellUpdate()));
+    win.webContents.on("render-process-gone", (_event, { reason }) => pageEnded(reason));
     win.webContents.on("did-start-navigation", ({ isMainFrame, isSameDocument }) => {
       if (isMainFrame && !isSameDocument) restartable = busy = null;
     });
+    // The page counted them, and another starts anew: one of another server, or the setup page, which has none.
+    win.webContents.on("did-navigate", () => showUnread(0));
     const stayHidden = hidden;
     hidden = false;
+    if (maximized) win.once("show", () => win?.maximize());
     win.once("ready-to-show", () => stayHidden || win?.show());
+    win.on("resize", placed);
+    win.on("move", placed);
+    win.on("maximize", placed);
+    win.on("unmaximize", placed);
     // Closing hides the window into the tray, unless the app is quitting
     // or the person turned that off.
     win.on("close", (event) => {
@@ -939,6 +990,37 @@ if (!app.requestSingleInstanceLock()) {
     // It may be hidden in the tray, and this asked for in the window an account moved in.
     reveal();
   };
+  /// The page's process ended, for want of memory, say, and left an empty
+  /// window that brings no notifications: it is loaded anew. One that ends
+  /// again within a minute would go on so, and waits for the person.
+  let endedAt = 0;
+  const pageEnded = (/** @type {string} */ reason) => {
+    if (quitting) return;
+    console.error(`the page ended: ${reason}`);
+    const again = Date.now() - endedAt < 60_000;
+    endedAt = Date.now();
+    const reload = () => win?.webContents.isCrashed() && win.webContents.reload();
+    if (!again) return void setImmediate(reload);
+    if (!win?.isVisible()) return void setTimeout(reload, 60_000);
+    void dialog
+      .showMessageBox(win, {
+        type: "warning",
+        buttons: ["Open Again", "Quit"],
+        cancelId: 0,
+        noLink: true,
+        message: `${APP} stopped working`,
+        detail: "What was sent is safe. If this goes on, close other programs, as the computer may be short of memory, or restart it.",
+      })
+      .then(({ response }) => (response === 0 ? reload() : app.quit()));
+  };
+  nativeTheme.on("updated", () => win?.setBackgroundColor(ground()));
+  // Only the window's own page: one an account moves in is another server's, with a choice of its own.
+  ipcMain.handle("moose:theme", (event, /** @type {unknown} */ chosen) => {
+    if (event.sender !== win?.webContents || pageOrigin(event.senderFrame, event.sender.mainFrame, appOrigins) === null) return;
+    if (chosen === theme || (chosen !== "system" && chosen !== "light" && chosen !== "dark")) return;
+    nativeTheme.themeSource = theme = chosen;
+    saveState();
+  });
   const start = () => (servers.length ? `${servers[0]}/` : SETUP_URL);
   reveal = () => {
     if (!win) return open(start());
@@ -1039,18 +1121,18 @@ if (!app.requestSingleInstanceLock()) {
     }
     // A file the app saves (a message's "Download") goes where the person
     // picks in the system's save dialog, offered in their Downloads folder.
-    ses.on("will-download", (_event, item, contents) => {
-      const options = { defaultPath: path.join(app.getPath("downloads"), item.getFilename()) };
-      const owner = BrowserWindow.fromWebContents(contents);
-      const chosen = owner ? dialog.showSaveDialogSync(owner, options) : dialog.showSaveDialogSync(options);
-      if (chosen) item.setSavePath(chosen);
-      else item.cancel();
+    ses.on("will-download", (_event, item) => {
+      // Asked by Electron, as a dialog of ours that waits here would hold up
+      // every request of the page until it is answered.
+      item.setSaveDialogOptions({ title: "Save File", defaultPath: path.join(app.getPath("downloads"), item.getFilename()) });
     });
   });
   app.on("second-instance", (_event, argv) => {
     const link = linkIn(argv.slice(1));
     if (link) take(link);
     else if (ready) reveal();
+    // Opened by the person while it still starts at login.
+    else hidden = false;
   });
   // macOS hands moose:// links over here, before or after start.
   app.on("open-url", (event, url) => {

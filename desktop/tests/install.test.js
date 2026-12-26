@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, wr
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
-import { argsAgain, due, Installs, look, ownFile, replaceAppImage, toSay, withoutRoom } from "../src/install.js";
+import { argsAgain, due, Installs, look, NoRoom, ownFile, replaceAppImage, toSay, withoutRoom } from "../src/install.js";
 import { keys } from "./website.js";
 
 const HOUR = 3600_000;
@@ -142,6 +142,27 @@ test("asked for in the menu, that version comes without the wait", async () => {
   const gone = app({ "1.2.0": page["1.2.0"] }, other.dir);
   await gone.installs.open();
   assert.equal(await gone.installs.look("1.1.0"), false);
+});
+
+test("asked for while the app looks by itself, it comes after that", async () => {
+  const { installs } = app({ "1.1.0": offered("1.1.0") });
+  await installs.open();
+  const byItself = installs.look();
+  const askedFor = installs.look("1.1.0");
+  assert.equal(await installs.look(), false, "one that nobody asked for doesn't wait");
+  assert.deepEqual([await byItself, await askedFor], [false, true]);
+  assert.equal(installs.kept.ready?.version, "1.1.0");
+});
+
+test("without room for it, it isn't fetched, and that is said", async () => {
+  const { installs, dir } = app({ "1.1.0": offered("1.1.0") });
+  installs.io.room = async (folder) => folder;
+  await installs.open();
+  assert.equal(await installs.look(), false, "to look takes none");
+  await assert.rejects(installs.look("1.1.0"), (error) => error instanceof NoRoom && error.folder === dir);
+  assert.deepEqual(files(dir), []);
+  installs.io.room = async () => null;
+  assert.equal(await installs.look("1.1.0"), true);
 });
 
 test("nothing but what was signed for that version is taken", async () => {

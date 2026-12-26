@@ -26,7 +26,7 @@ It takes another server or link, and takes a server off the list, which deletes
 nothing. File lists every server the app holds an account on, to switch between
 them. Web links open in the browser.
 
-Servers' pages show in one window. Only an account that moves home gets a second, for the
+Servers' pages show in one window, which opens where it was and as large as it was. Only an account that moves home gets a second, for the
 two servers' pages to talk (`src/setup/routes.js` `mayMove`).
 
 Links of the form `moose://chat.example/invite#…` (or `…/claim#…`)
@@ -70,7 +70,8 @@ key's press but not its release.
 Hardening: context isolation, the Chromium sandbox for every page, no Node
 in pages, a preload (`src/preload.cjs`) that gives pages only the mute key,
 link previews, the unread count, how long the computer wasn't used
-(`src/idle.js`) and the system's key store (below), each
+(`src/idle.js`) and the system's key store (below), takes the theme chosen in
+Settings › Appearance for the title bar and menus, each
 answered only for the app's own pages,
 no `<webview>`, the server's own content security
 policy on every app page, all permissions refused except writing to the
