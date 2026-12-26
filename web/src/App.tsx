@@ -449,6 +449,14 @@ export function App() {
       </SignedOut>
     );
   }
+  // What it shows is on its way: none of the pages for who isn't signed in.
+  if (account && !screen) {
+    return (
+      <Centered>
+        <p className="muted">Loading…</p>
+      </Centered>
+    );
+  }
   const linked = arrived && (here.page === "claim" || here.page === "invite");
   if (linked && before === null) {
     return (
@@ -1037,20 +1045,24 @@ function PasskeyFor({ link, onBack }: { link: string; onBack: () => void }) {
   const [ended, setEnded] = useState(false);
   const [done, setDone] = useState(false);
   const { busy, error, run } = useRun();
+  const open = () =>
+    void run(async () => {
+      try {
+        await client.request({ op: "linkOpen", link });
+        setReady(true);
+      } catch (e) {
+        if (e instanceof WorkerError && e.code === "LINK_GONE") setEnded(true);
+        throw e;
+      }
+    });
   useEffect(() => {
     // On the next turn, as for `LinkDevice`.
-    const opening = setTimeout(
-      () =>
-        void run(async () => {
-          await client.request({ op: "linkOpen", link });
-          setReady(true);
-        }),
-      0,
-    );
+    const opening = setTimeout(open, 0);
     return () => clearTimeout(opening);
   }, []);
   const signIn = (event: FormEvent) => {
     event.preventDefault();
+    if (!ready) return open();
     void run(async () => {
       try {
         const { ceremony, options } = await client.request<{ ceremony: string; options: Parameters<typeof usePasskey>[0] }>({ op: "passkeyAsk" });
@@ -1084,8 +1096,8 @@ function PasskeyFor({ link, onBack }: { link: string; onBack: () => void }) {
         />
       </label>
       {error && <Notice kind="error">{error}</Notice>}
-      <button type="submit" className="primary" disabled={!ready || busy || ended || !code.trim()}>
-        {ready && busy ? "Signing it in…" : "Use your passkey"}
+      <button type="submit" className="primary" disabled={busy || ended || (ready ? !code.trim() : !error)}>
+        {ready ? (busy ? "Signing it in…" : "Use your passkey") : error && !ended ? "Try again" : busy ? "Opening…" : "Use your passkey"}
       </button>
       <button type="button" className="link" onClick={onBack} disabled={ready && busy}>
         Back
