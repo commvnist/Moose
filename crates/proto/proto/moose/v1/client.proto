@@ -106,6 +106,15 @@ message ClientState {
   // What the person chose where sending waits for the owner or two
   // moderators.
   repeated AwayAnswer away_answers = 320;
+  // Where this device last came to be in none of these groups, so that no
+  // older welcome leads it there again. A version that doesn't know it
+  // finds out anew.
+  repeated GroupLeft groups_left = 321;
+}
+
+message GroupLeft {
+  uint64 group = 1;
+  uint64 epoch = 2;
 }
 
 // Holds until the owner or two moderators are seen later than `since`; to
