@@ -345,6 +345,12 @@ async fn whoever_can_use_the_account_is_told_of_a_request_and_ends_it() {
         .unwrap();
         let path = "/v1/account/password/request";
         assert_eq!(case.http.delete_as(path, &case.token).await.status, 204);
+        // Nor by a device that another one links, which shows no way in.
+        let owner = &case.owner.device;
+        assert_eq!(prove(&case.http, &case.token, owner).await, 204);
+        let new = SigningKey::generate().public();
+        let linked = signin::links(&case.http, &case.token, owner, &new).await;
+        assert_eq!(linked.status, 200, "{:?}", linked.body);
         assert_eq!(case.asks().await["ended"], false, "{way}");
         let signed_in = match nth {
             0 => password_login(&case.http, "owner", "pw").await,

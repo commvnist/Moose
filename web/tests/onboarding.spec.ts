@@ -10307,6 +10307,24 @@ test("a device linked by another finds a whole older vault", async ({ browser })
   }
 });
 
+/// What `page`'s worker says when it is asked for another code of the link
+/// it shows, which the page itself never does.
+const anotherCode = (page: Page) =>
+  page.workers()[0].evaluate(
+    () =>
+      new Promise<string>((done) => {
+        const scope = self as unknown as { postMessage: (m: unknown) => void };
+        const post = scope.postMessage.bind(self);
+        scope.postMessage = (m) => {
+          const { id, reply } = m as { id?: number; reply?: { ok: boolean; message?: string } };
+          if (id === -7) done(reply!.message ?? "another code");
+          else post(m);
+        };
+        dispatchEvent(new MessageEvent("message", { data: { id: -7, request: { op: "linkCode" } } }));
+        setTimeout(() => done("no answer"), 10_000);
+      }),
+  );
+
 /// Has `signedIn` send its account to `other`, which shows a link under
 /// "Use a signed-in device" in `where`.
 async function links(other: Page, where: Page | Locator, signedIn: Page) {
@@ -10317,6 +10335,8 @@ async function links(other: Page, where: Page | Locator, signedIn: Page) {
   const dialog = signedIn.getByRole("dialog", { name: "Link a device" });
   const code = other.locator(".link-code");
   await expect(code).toHaveText(/^\d{6}$/, { timeout: 30_000 });
+  // A second one would be another guess at the first.
+  expect(await anotherCode(other)).toBe("Start linking again.");
   await dialog.getByLabel("Code shown on the new device").fill((await code.textContent())!);
   await dialog.getByRole("button", { name: "Link device" }).click();
   await expect(dialog.getByRole("status")).toHaveText("Now press Sign in on the new device.", { timeout: 30_000 });
