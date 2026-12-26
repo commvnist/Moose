@@ -2989,6 +2989,25 @@ test("what can be large is read from the home however long it takes, and the res
   await expect.poll(() => limited("/v1/account/vault")).toBe(false);
 });
 
+test("a save that fails and that nobody waits for is no error that nothing catches", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const lost = await app.worker.evaluate(async () => {
+    const g = globalThis as any;
+    const lost: string[] = [];
+    g.addEventListener("unhandledrejection", (e: PromiseRejectionEvent) => lost.push(String(e.reason)));
+    g.inside.store().save = () => Promise.reject(new DOMException("closing", "UnknownError"));
+    g.inside.enqueue("cy@here.example", "cc", { kind: "nothing" });
+    await g.inside.saver.settled();
+    const history = g.inside.kept();
+    history.run = () => Promise.reject(new DOMException("closing", "UnknownError"));
+    history.forget("nowhere.example");
+    await new Promise((over) => setTimeout(over, 200));
+    return lost;
+  });
+  expect(lost).toEqual([]);
+});
+
 test("signing out again after its deletion failed deletes the account", async ({ context }) => {
   await device(context);
   const one = await tab(context);

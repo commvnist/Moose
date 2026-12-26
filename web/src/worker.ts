@@ -2734,9 +2734,10 @@ function connect(c: Conn) {
     if (saved && !saved.unreachable?.[c.host]) {
       (saved.unreachable ??= {})[c.host] = Date.now();
       // Shown offline once kept, so what the page shows is what a reload finds.
-      void persist().finally(() => {
+      const shows = () => {
         if (!c.socket) setConnection(c, "offline");
-      });
+      };
+      void persist().then(shows, shows);
     } else {
       setConnection(c, "offline");
     }
@@ -5748,11 +5749,15 @@ function markLeft(host: string, root?: string) {
   void syncList();
 }
 
-async function persist() {
-  await saver.save().catch((error: unknown) => {
+/// Saves the account. Whoever waits hears of a failure; where nobody does,
+/// the saver tries again by itself, and says so (`accountWarning`).
+function persist(): Promise<void> {
+  const kept = saver.save().catch((error: unknown) => {
     if (error instanceof StaleKey) stale();
     throw error;
   });
+  kept.catch(() => undefined);
+  return kept;
 }
 
 /// What a person chose, being kept: what shows it waits (`onDisk`).
@@ -5763,9 +5768,10 @@ let choosing: Promise<void> | null = null;
 function keepChoice(): Promise<void> {
   const kept = persist();
   choosing = kept;
-  void kept.finally(() => {
+  const over = () => {
     if (choosing === kept) choosing = null;
-  });
+  };
+  void kept.then(over, over);
   return kept;
 }
 
